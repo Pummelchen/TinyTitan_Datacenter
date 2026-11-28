@@ -1,0 +1,9 @@
+{
+  "device": "Apple M2",
+  "buffer_bytes_each": 134217728,
+  "copy_iterations": 20,
+  "copy_gib_per_second_median": 85.539541,
+  "copy_ms_median": 2.922625,
+  "empty_submit_us_median": 20.980835,
+  "empty_submit_us_min": 18.954277
+}

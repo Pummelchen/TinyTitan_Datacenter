@@ -1,0 +1,40 @@
+{
+  "started_utc": "2026-11-28T22:37:50.856405+00:00",
+  "finished_utc": "2026-11-28T22:38:07.369984+00:00",
+  "path": "Downloads/TTDD/benchmarks/ssd-node3.bin",
+  "file_bytes": 8589115392,
+  "cache_policy": "F_NOCACHE",
+  "alignment_bytes": 16384,
+  "seed": 1414808644,
+  "offset_policy": "one random sample partitioned into disjoint arms without replacement",
+  "results": [
+    {
+      "record_bytes": 2768896,
+      "reads": 384,
+      "threads": 1,
+      "offset_sha256": "c89dd3e688c337fd078e000246e4de48a42c61fcba56fc0a570dd5a30796d144",
+      "elapsed_seconds": 1.013872708,
+      "gib_per_second": 0.9766851076930261,
+      "mean_completion_interval_us": 2640.2935104166663,
+      "request_latency_us_median": 3034.7709999999997,
+      "request_latency_us_p95": 4821.5,
+      "request_latency_us_p99": 4901.625,
+      "request_latency_us_max": 4971.583,
+      "checksum": 0
+    },
+    {
+      "record_bytes": 2768896,
+      "reads": 384,
+      "threads": 4,
+      "offset_sha256": "3f1b9233c14d5f6baf0815c1cb19368d58124548e7da8f542f0cf2792e152322",
+      "elapsed_seconds": 0.968730459,
+      "gib_per_second": 1.0221980384741882,
+      "mean_completion_interval_us": 2522.7355703125,
+      "request_latency_us_median": 11738.332999999999,
+      "request_latency_us_p95": 12134.709,
+      "request_latency_us_p99": 12625.416,
+      "request_latency_us_max": 18519.416,
+      "checksum": 0
+    }
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "server": "10.44.12.2",
+  "client_bind": "10.44.12.1",
+  "transport": "TCP_NODELAY echo",
+  "sizes": [
+    {
+      "payload_bytes": 64,
+      "iterations": 200,
+      "rtt_us_median": 348.33349999999996,
+      "rtt_us_p95": 392.791,
+      "rtt_us_min": 232.583,
+      "rtt_us_max": 416.584
+    },
+    {
+      "payload_bytes": 5120,
+      "iterations": 200,
+      "rtt_us_median": 234.3755,
+      "rtt_us_p95": 305.875,
+      "rtt_us_min": 162.084,
+      "rtt_us_max": 356.125
+    },
+    {
+      "payload_bytes": 10240,
+      "iterations": 200,
+      "rtt_us_median": 228.6255,
+      "rtt_us_p95": 283.959,
+      "rtt_us_min": 142.292,
+      "rtt_us_max": 404.375
+    },
+    {
+      "payload_bytes": 20480,
+      "iterations": 200,
+      "rtt_us_median": 246.95850000000002,
+      "rtt_us_p95": 301.292,
+      "rtt_us_min": 156.167,
+      "rtt_us_max": 313.333
+    },
+    {
+      "payload_bytes": 102400,
+      "iterations": 200,
+      "rtt_us_median": 311.64549999999997,
+      "rtt_us_p95": 361.667,
+      "rtt_us_min": 254.75,
+      "rtt_us_max": 418.792
+    },
+    {
+      "payload_bytes": 1048576,
+      "iterations": 200,
+      "rtt_us_median": 823.229,
+      "rtt_us_p95": 928.208,
+      "rtt_us_min": 625.125,
+      "rtt_us_max": 1000.917
+    }
+  ]
+}

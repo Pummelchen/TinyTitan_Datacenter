@@ -1,0 +1,16 @@
+{
+  "name": "ttdd-four-node-thunderbolt-ring",
+  "admin_user_prefix": "node",
+  "nodes": {
+    "node1": {"tailscale": "100.66.125.48", "tb_previous": "10.44.41.1", "tb_next": "10.44.12.1"},
+    "node2": {"tailscale": "100.97.158.87", "tb_previous": "10.44.12.2", "tb_next": "10.44.23.1"},
+    "node3": {"tailscale": "100.114.69.128", "tb_previous": "10.44.23.2", "tb_next": "10.44.34.1"},
+    "node4": {"tailscale": "100.80.144.76", "tb_previous": "10.44.34.2", "tb_next": "10.44.41.2"}
+  },
+  "links": [
+    {"name": "12", "client": "node1", "server": "node2"},
+    {"name": "23", "client": "node2", "server": "node3"},
+    {"name": "34", "client": "node3", "server": "node4"},
+    {"name": "41", "client": "node4", "server": "node1"}
+  ]
+}

@@ -1,6 +1,6 @@
 # TinyTitan Datacenter
 
-TinyTitan Datacenter (**TTDD**) is between architectures. The previous implementation was retired on 2026-11-28 and is preserved only as a reference under `legacy/pre-redesign/`. A replacement architecture has not yet been approved or implemented.
+TinyTitan Datacenter (**TTDD**) is between architectures. The previous implementation was retired on 2026-11-28 and is preserved only as a reference under `legacy/pre-redesign/`. A clean-sheet Qwen 3.8 architecture is proposed in `docs/redesign/2026-11-28-distributed-engine-design.md`; it is not yet approved or implemented.
 
 ## Naming
 
