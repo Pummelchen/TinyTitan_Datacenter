@@ -1,6 +1,6 @@
 # TinyTitan Datacenter
 
-TinyTitan Datacenter (**TTDD**) is between architectures. The previous implementation was retired on 2026-11-28 and is preserved only as a reference under `legacy/pre-redesign/`. A clean-sheet Qwen 3.8 architecture is proposed in `docs/redesign/2026-11-28-distributed-engine-design.md`; it is not yet approved or implemented.
+TinyTitan Datacenter (**TTDD**) is between architectures. The previous implementation was retired on 2026-11-28 and is preserved only as a reference under `legacy/pre-redesign/`. A clean-sheet Qwen 3.8 architecture is proposed in `docs/redesign/2026-11-28-distributed-engine-design.md` and remains unapproved. Source-independent implementation was authorized on 2026-11-29; the current product code is limited to the versioned manifest and deterministic ownership foundations.
 
 ## Naming
 
@@ -10,12 +10,13 @@ TinyTitan Datacenter (**TTDD**) is between architectures. The previous implement
 
 ## Repository state
 
-- There is intentionally no root `Package.swift` and no active product, build, test, or release target.
+- The root `Package.swift` uses Swift tools 6.4, Swift 6 language mode, macOS 26, and warnings as errors. It builds the `TTDDCore` and `TTDDPackage` libraries and their tests; there is no model runner or release target.
+- Keep new implementation within the user's authorized task scope. Model-dependent execution remains gated on a completed, verified source install.
+- Every project path on a node must be contained under `~/Downloads/TTDD`.
 - `legacy/pre-redesign/` is a complete snapshot of the former repository layout. Its historical instructions, manifests, tests, tools, benchmarks, and documents remain in their original relative locations.
 - Do not add features, optimizations, or routine maintenance to the legacy implementation. Consult it for measurements, design lessons, protocol details, and prior art only.
 - Run historical code only when a task explicitly requires a reference experiment. Run it from `legacy/pre-redesign/` and follow `legacy/pre-redesign/AGENTS.md`; model-dependent checks still require already installed models.
-- New design work belongs in `docs/redesign/`. It must not be presented as implemented behavior.
-- Do not create a replacement scaffold or choose a new architecture unless the user asks for that work.
+- New design work belongs in `docs/redesign/`. Proposed behavior must not be presented as implemented; implemented contracts must not be presented as architecture approval or model correctness evidence.
 
 ## Human-owned README
 

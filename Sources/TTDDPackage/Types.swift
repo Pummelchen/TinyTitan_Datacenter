@@ -1,0 +1,234 @@
+import Foundation
+import TTDDCore
+
+public enum TTDDPackageError: Error, Equatable, Sendable {
+    case emptyTensorID
+    case nonPositiveDimension(index: Int)
+    case byteRangeOverflow(offset: UInt64, length: UInt64)
+    case unalignedPayloadRange(offset: UInt64, length: UInt64)
+    case emptyPath
+    case absolutePath(String)
+    case escapingPath(String)
+    case duplicateReplica(UInt8)
+    case ownerListedAsReplica(UInt8)
+    case duplicateConsumer(UInt8)
+    case nodeRankMismatch
+    case formatVersionMismatch(manifest: UInt16, cluster: UInt16)
+    case placementNotPhysicalOnNode(tensor: String, node: String)
+    case invalidClusterManifestCount(Int)
+    case duplicateManifestRank(UInt8)
+    case clusterIdentityMismatch
+    case missingAuthoritativeCoverage(String)
+    case duplicateAuthoritativeCoverage(String)
+    case logicalCoverageGap(tensor: String, expected: UInt64, actual: UInt64)
+    case logicalCoverageOverlap(String)
+    case mixedLogicalCoverage(String)
+    case invalidLayer(UInt8)
+    case invalidExpert(UInt16)
+    case invalidPLEHead(UInt8)
+    case invalidQSAHead(UInt8)
+    case invalidRoutePlan
+}
+
+public struct TensorID: Hashable, Sendable {
+    public let rawValue: String
+
+    public init(rawValue: String) throws {
+        guard !rawValue.isEmpty else { throw TTDDPackageError.emptyTensorID }
+        self.rawValue = rawValue
+    }
+}
+
+extension TensorID: Codable {
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        try self.init(rawValue: container.decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+public struct TensorShape: Equatable, Sendable {
+    public let dimensions: [UInt64]
+
+    public init(dimensions: [UInt64]) throws {
+        for (index, dimension) in dimensions.enumerated() where dimension == 0 {
+            throw TTDDPackageError.nonPositiveDimension(index: index)
+        }
+        self.dimensions = dimensions
+    }
+}
+
+extension TensorShape: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case dimensions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(dimensions: container.decode([UInt64].self, forKey: .dimensions))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(dimensions, forKey: .dimensions)
+    }
+}
+
+public struct ByteRange: Equatable, Hashable, Sendable {
+    public let offset: UInt64
+    public let length: UInt64
+    public let end: UInt64
+
+    public init(offset: UInt64, length: UInt64) throws {
+        guard offset <= UInt64.max - length else {
+            throw TTDDPackageError.byteRangeOverflow(offset: offset, length: length)
+        }
+        self.offset = offset
+        self.length = length
+        self.end = offset + length
+    }
+
+    internal var isPayloadAligned: Bool {
+        offset.isMultiple(of: 16 * 1024) && length.isMultiple(of: 16 * 1024)
+    }
+}
+
+extension ByteRange: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case offset
+        case length
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            offset: container.decode(UInt64.self, forKey: .offset),
+            length: container.decode(UInt64.self, forKey: .length)
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(offset, forKey: .offset)
+        try container.encode(length, forKey: .length)
+    }
+}
+
+public struct PackagePath: Hashable, Sendable {
+    public let rawValue: String
+
+    public init(rawValue: String) throws {
+        guard !rawValue.isEmpty else { throw TTDDPackageError.emptyPath }
+        guard !rawValue.hasPrefix("/") else { throw TTDDPackageError.absolutePath(rawValue) }
+        guard !rawValue.split(separator: "/", omittingEmptySubsequences: false).contains("..") else {
+            throw TTDDPackageError.escapingPath(rawValue)
+        }
+        self.rawValue = rawValue
+    }
+}
+
+extension PackagePath: Codable {
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        try self.init(rawValue: container.decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+public struct TensorPlacement: Equatable, Sendable {
+    public let tensor: TensorID
+    public let shape: TensorShape
+    public let logicalRange: ByteRange?
+    public let payloadPath: PackagePath
+    public let payloadRange: ByteRange
+    public let authoritativeOwner: Rank
+    public let physicalReplicas: [Rank]
+    public let consumers: [Rank]
+
+    public var physicalRanks: [Rank] {
+        [authoritativeOwner] + physicalReplicas
+    }
+
+    public init(
+        tensor: TensorID,
+        shape: TensorShape,
+        logicalRange: ByteRange?,
+        payloadPath: PackagePath,
+        payloadRange: ByteRange,
+        authoritativeOwner: Rank,
+        physicalReplicas: [Rank],
+        consumers: [Rank]
+    ) throws {
+        var replicaSet = Set<Rank>()
+        for replica in physicalReplicas {
+            guard replica != authoritativeOwner else {
+                throw TTDDPackageError.ownerListedAsReplica(replica.rawValue)
+            }
+            guard replicaSet.insert(replica).inserted else {
+                throw TTDDPackageError.duplicateReplica(replica.rawValue)
+            }
+        }
+        var consumerSet = Set<Rank>()
+        for consumer in consumers {
+            guard consumerSet.insert(consumer).inserted else {
+                throw TTDDPackageError.duplicateConsumer(consumer.rawValue)
+            }
+        }
+
+        self.tensor = tensor
+        self.shape = shape
+        self.logicalRange = logicalRange
+        self.payloadPath = payloadPath
+        self.payloadRange = payloadRange
+        self.authoritativeOwner = authoritativeOwner
+        self.physicalReplicas = physicalReplicas.sorted()
+        self.consumers = consumers.sorted()
+    }
+}
+
+extension TensorPlacement: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case tensor
+        case shape
+        case logicalRange
+        case payloadPath
+        case payloadRange
+        case authoritativeOwner
+        case physicalReplicas
+        case consumers
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            tensor: container.decode(TensorID.self, forKey: .tensor),
+            shape: container.decode(TensorShape.self, forKey: .shape),
+            logicalRange: container.decodeIfPresent(ByteRange.self, forKey: .logicalRange),
+            payloadPath: container.decode(PackagePath.self, forKey: .payloadPath),
+            payloadRange: container.decode(ByteRange.self, forKey: .payloadRange),
+            authoritativeOwner: container.decode(Rank.self, forKey: .authoritativeOwner),
+            physicalReplicas: container.decode([Rank].self, forKey: .physicalReplicas),
+            consumers: container.decode([Rank].self, forKey: .consumers)
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(tensor, forKey: .tensor)
+        try container.encode(shape, forKey: .shape)
+        try container.encodeIfPresent(logicalRange, forKey: .logicalRange)
+        try container.encode(payloadPath, forKey: .payloadPath)
+        try container.encode(payloadRange, forKey: .payloadRange)
+        try container.encode(authoritativeOwner, forKey: .authoritativeOwner)
+        try container.encode(physicalReplicas, forKey: .physicalReplicas)
+        try container.encode(consumers, forKey: .consumers)
+    }
+}

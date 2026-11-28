@@ -13,7 +13,8 @@
 ## Global Constraints
 
 - TT is single-Mac TinyTitan; TTDD is TinyTitan Datacenter.
-- The current task authorizes benchmark scripts and planning documents only, not engine implementation.
+- Engine implementation was authorized on 2026-11-29, beginning with source-independent foundations. The architecture remains proposed; model-dependent work still requires a completed, verified source install.
+- Every project path on a node must be contained under `~/Downloads/TTDD`.
 - Do not use `legacy/pre-redesign/` as the new runtime base.
 - Never download, convert, move, or delete a model merely to make a gate pass.
 - Do not interrupt TT's active conversion. Use only a completed, verified source install.
@@ -49,8 +50,8 @@
 ### Task 2: Define and verify the four-package format
 
 **Files:**
-- Create: `docs/redesign/package-format.md`
-- Create: future `TTDDPackage` library and its tests when implementation is authorized.
+- Task 2A created `docs/redesign/2026-11-29-package-format.md`, `Package.swift`, `Sources/TTDDCore/`, `Sources/TTDDPackage/`, and their test targets.
+- The deterministic packer, verified source receipt, payload verification, resume behavior, and real package measurements remain future Task 2 work.
 
 - [ ] Specify cluster/node manifests, tensor ownership, range alignment, payload digests, format versions, source receipt, and resume semantics.
 - [ ] Implement a deterministic packer that reads the verified source once and emits four node packages under `~/Downloads/TTDD/models/qwen38-flash-next-hybrid/`.
@@ -126,4 +127,4 @@
 
 ## Task audit
 
-The sequence separates source conversion, package correctness, unsharded numerics, transport, one-layer feasibility, full state, and optimization so a failure identifies the responsible subsystem. No task assumes model availability, TT serving support, a specific expert-exchange winner, or 10 tok/s. Model distribution is Task 2; engine implementation begins only after a separate authorization following this planning task.
+The sequence separates source conversion, package correctness, unsharded numerics, transport, one-layer feasibility, full state, and optimization so a failure identifies the responsible subsystem. No task assumes model availability, TT serving support, a specific expert-exchange winner, or 10 tok/s. Engine implementation was authorized on 2026-11-29; Task 2A supplies only source-independent manifest and ownership foundations. Model distribution is Task 2, and model-dependent correctness remains gated on the completed, verified source install.
