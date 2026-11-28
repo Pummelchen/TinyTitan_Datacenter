@@ -69,7 +69,7 @@ Completion interval is elapsed time divided by record count; it is not request l
 
 These are synthetic cold-read results, not achieved model throughput. Actual hit rate, access order, APFS state, and concurrent Metal/network load can change them. Earlier repeated-read attempts produced implausible high values and were discarded; those results are not part of this report. Raw accepted results: `benchmark/results/ssd-node*.json`.
 
-The all-miss routed corpus is `48 × 10 × 2,768,896 B = 1.23779 GiB/token`. The measured four-node four-reader aggregate is 4.7515 GiB/s, so even perfect balance and zero other work require at least **61.6% cache hits** to fit SSD service within 100 ms. With balanced bytes, the slowest 1.061 GiB/s nodes require about **65.7% hits**. Actual routing skew can raise or lower these thresholds. This is a necessary SSD-only condition, not a full-engine performance prediction.
+The all-miss routed corpus is `48 × 10 × 2,768,896 B = 1.23779 GiB/token`. The sum of the four isolated-node four-reader rates is 4.7515 GiB/s; this arithmetic aggregate was not measured as a simultaneous cluster run. Even with perfect balance and zero other work, that sum implies at least **61.6% cache hits** to fit SSD service within 100 ms. With balanced bytes, the slowest node (node3, 1.022 GiB/s) requires about **67.0% hits**. Actual routing skew and simultaneous load can raise these thresholds. This is a necessary SSD-only condition, not a full-engine performance prediction.
 
 ## Metal memory and submission
 
