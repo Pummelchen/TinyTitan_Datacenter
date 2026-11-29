@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import argparse
-import ctypes
+import fcntl
 import hashlib
 import json
 import os
@@ -14,15 +14,12 @@ from pathlib import Path
 
 EXPERT_STRIDE = 2_768_896
 ALIGNMENT = 16_384
-F_NOCACHE = 48
+F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
 SEED = 0x54544444
 
 
 def set_nocache(descriptor):
-    libc = ctypes.CDLL(None, use_errno=True)
-    if libc.fcntl(descriptor, F_NOCACHE, 1) != 0:
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error))
+    fcntl.fcntl(descriptor, F_NOCACHE, 1)
 
 
 def create_file(path, size):

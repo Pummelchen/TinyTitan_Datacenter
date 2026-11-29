@@ -33,6 +33,10 @@ public enum TTDDPackageError: Error, Equatable, Sendable {
     case invalidQSAHead(UInt8)
     case invalidRoutePlan
     case duplicateRouteExpert(UInt16)
+    case invalidContainmentRoot(String)
+    case symlinkNotAllowed(String)
+    case missingContainedFile(String)
+    case notRegularFile(String)
 }
 
 public struct TensorID: Hashable, Sendable {

@@ -14,14 +14,21 @@ let package = Package(
     products: [
         .library(name: "TTDDCore", targets: ["TTDDCore"]),
         .library(name: "TTDDPackage", targets: ["TTDDPackage"]),
+        .library(name: "TTDDTransport", targets: ["TTDDTransport"]),
     ],
     targets: [
         .target(name: "TTDDCore", swiftSettings: swiftSettings),
         .target(name: "TTDDPackage", dependencies: ["TTDDCore"], swiftSettings: swiftSettings),
+        .target(name: "TTDDTransport", dependencies: ["TTDDCore"], swiftSettings: swiftSettings),
         .testTarget(name: "TTDDCoreTests", dependencies: ["TTDDCore"], swiftSettings: swiftSettings),
         .testTarget(
             name: "TTDDPackageTests",
             dependencies: ["TTDDPackage", "TTDDCore"],
+            swiftSettings: swiftSettings
+        ),
+        .testTarget(
+            name: "TTDDTransportTests",
+            dependencies: ["TTDDTransport", "TTDDCore"],
             swiftSettings: swiftSettings
         ),
     ]
