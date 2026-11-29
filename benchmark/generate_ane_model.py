@@ -31,7 +31,7 @@ def main():
     program.add_function("main", function)
     model = ct.convert(
         program,
-        compute_precision=ct.precision.FLOAT32,
+        compute_precision=ct.precision.FLOAT16,
         compute_units=ct.ComputeUnit.CPU_AND_NE,
     )
     model.author = "TTDD benchmark"

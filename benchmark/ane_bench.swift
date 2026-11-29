@@ -18,7 +18,7 @@ let iterations = args.count > 4 ? Int(args[4])! : 2000
 let configuration = MLModelConfiguration()
 configuration.computeUnits = .cpuAndNeuralEngine
 let model = try MLModel(contentsOf: URL(fileURLWithPath: args[1]), configuration: configuration)
-let input = try MLMultiArray(shape: [NSNumber(value: width), NSNumber(value: width)], dataType: .float32)
+let input = try MLMultiArray(shape: [NSNumber(value: width), NSNumber(value: width)], dataType: .float16)
 for index in 0..<(width * width) {
     input[index] = NSNumber(value: Float((index % 127) + 1) * 0.0001)
 }
