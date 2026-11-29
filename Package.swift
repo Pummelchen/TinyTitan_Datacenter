@@ -15,11 +15,13 @@ let package = Package(
         .library(name: "TTDDCore", targets: ["TTDDCore"]),
         .library(name: "TTDDPackage", targets: ["TTDDPackage"]),
         .library(name: "TTDDTransport", targets: ["TTDDTransport"]),
+        .library(name: "TTDDMetal", targets: ["TTDDMetal"]),
     ],
     targets: [
         .target(name: "TTDDCore", swiftSettings: swiftSettings),
         .target(name: "TTDDPackage", dependencies: ["TTDDCore"], swiftSettings: swiftSettings),
         .target(name: "TTDDTransport", dependencies: ["TTDDCore"], swiftSettings: swiftSettings),
+        .target(name: "TTDDMetal", dependencies: ["TTDDCore", "TTDDPackage"], swiftSettings: swiftSettings),
         .testTarget(name: "TTDDCoreTests", dependencies: ["TTDDCore"], swiftSettings: swiftSettings),
         .testTarget(
             name: "TTDDPackageTests",
@@ -29,6 +31,11 @@ let package = Package(
         .testTarget(
             name: "TTDDTransportTests",
             dependencies: ["TTDDTransport", "TTDDCore"],
+            swiftSettings: swiftSettings
+        ),
+        .testTarget(
+            name: "TTDDMetalTests",
+            dependencies: ["TTDDMetal", "TTDDPackage", "TTDDCore"],
             swiftSettings: swiftSettings
         ),
     ]
