@@ -1,6 +1,6 @@
 # TinyTitan Datacenter
 
-TinyTitan Datacenter (**TTDD**) is between architectures. The previous implementation was retired on 2026-11-28 and is preserved only as a reference under `legacy/pre-redesign/`. A clean-sheet Qwen 3.8 architecture is proposed in `docs/redesign/2026-11-29-distributed-engine-design-v2.md` (V2, superseding the 2026-11-28 V1 draft based on `docs/redesign/2026-11-29-plan-v2-audit-and-benchmarks.md`) and remains unapproved. Source-independent implementation was authorized on 2026-11-29; the current product code is limited to the versioned manifest and deterministic ownership foundations.
+TinyTitan Datacenter (**TTDD**) is between architectures. The previous implementation was retired on 2026-11-28 and is preserved only as a reference under `legacy/pre-redesign/`. A clean-sheet Qwen 3.8 architecture is proposed in `docs/redesign/2026-11-29-distributed-engine-design-v3.md` (V3, superseding V1/V2 based on `docs/redesign/2026-11-29-plan-v2-audit-and-benchmarks.md` and `docs/redesign/2026-11-29-plan-v3-reshaping-benchmarks.md`) and remains unapproved. Source-independent implementation was authorized on 2026-11-29; the current product code is limited to the versioned manifest and deterministic ownership foundations.
 
 ## Naming
 

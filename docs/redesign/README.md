@@ -1,20 +1,23 @@
 # TTDD redesign documents
 
-Current state: the distributed architecture remains proposed (currently **V2**, 2026-11-29). Source-independent `TTDDCore` and `TTDDPackage` manifest/ownership foundations are implemented; no model packer, transport, Metal backend, executor, or verified model package exists.
+Current state: the distributed architecture remains proposed (currently **V3**, 2026-11-29). Source-independent `TTDDCore` and `TTDDPackage` manifest/ownership foundations are implemented; no model packer, transport, Metal backend, executor, or verified model package exists.
 
-## Current (V2 — 2026-11-29)
+## Current (V3 — 2026-11-29)
 
-1. [Plan V2 empirical audit and four-node benchmarks](2026-11-29-plan-v2-audit-and-benchmarks.md) — reversal of V1 `AUD-011` (GDN per-head `[128]` RMSNorm), live M2 Metal Q8/Q4 GEMV timings, loaded native Swift 4-node Thunderbolt ring collectives (bidirectional 2-hop compact ring), corrected symmetric cold NVMe measurements (`1.78 GiB/s` 2R), real Qwen 3.8 trace straggler analysis, 8 GB swap probe, and Task 2A validation gaps.
-2. [Proposed distributed engine architecture (V2)](2026-11-29-distributed-engine-design-v2.md) — 48 dense + 48 compact expert bidirectional 2-hop collectives, symmetric 2-reader NVMe, on-disk buddy/full expert replication with deterministic load-balanced evaluator election, phased predictive prefetch / MTP path to 10+ tok/s, and ≤ 3.6–3.8 GiB zero-swap footprint.
-3. [Staged implementation plan (V2)](2026-11-29-implementation-plan-v2.md) — updated Tasks 1–7 incorporating Task 2A.1 hardening, 24 GB MacBook Task 3 target, bidirectional 2-hop transport, Phase B straggler elimination, and Phase C latency hiding / MTP qualification.
-4. [Package format foundations](2026-11-29-package-format.md) — canonical JSON, digest domains, verification states, ownership/replication, deterministic assignments, and path containment (Task 2A).
+1. [Plan V3 lossless SSDAI reshaping analysis and benchmarks](2026-11-29-plan-v3-reshaping-benchmarks.md) — 4-way group-64 tensor-sliced routed & shared experts (`192/192/128/128` rotated, zero re-quantization), live `node1` cold NVMe `544/816 KiB` 4R benchmarks (`1.62 GiB/s`), live fused 10-expert Metal Q4 GEMV (`70.94 GiB/s`), real trace straggler reduction (`2.05× → 1.10×`), and Metal-native packing.
+2. [Proposed distributed engine architecture (V3)](2026-11-29-distributed-engine-design-v3.md) — 4-way sliced experts on `41.48 GiB/node` disk, uniform `96 × 10 KiB` bidirectional 2-hop ring all-reduces (`~16.8 ms` loaded), fused 10-expert Metal Q4 GEMV, synchronized global cache (`~2,240` experts), Phase A (`~8.2 tok/s` demand-only) → Phase B (prefetch / MTP → `10.4–15+ tok/s`), and ≤ 3.6–3.8 GiB zero-swap footprint.
+3. [Staged implementation plan (V3)](2026-11-29-implementation-plan-v3.md) — updated Tasks 1–7 incorporating Task 2A.1 hardening & `SlicedExpertLayout`, deterministic V3 reshaping packer, 24 GB MacBook Task 3 fused-kernel reference, uniform `10 KiB` transport, and Phase B prefetch/MTP qualification.
+4. [Plan V2 empirical audit and four-node benchmarks](2026-11-29-plan-v2-audit-and-benchmarks.md) — foundational four-node measurements carried forward into V3 (reversal of `AUD-011`, loaded Swift BI 2-hop ring, M2 Q8 dense GEMV, symmetric cold NVMe, 8 GB swap probe, and Task 2A validation gaps).
+5. [Package format foundations](2026-11-29-package-format.md) — canonical JSON, digest domains, verification states, ownership/replication, deterministic assignments, and path containment (Task 2A).
 
-## Superseded / Historical (V1 — 2026-11-28)
+## Superseded / Historical (V2 & V1)
 
-5. [Four-node measured baseline (V1)](2026-11-28-four-node-baseline.md) — initial Thunderbolt topology/throughput/latency, Python SSD reads (later found affected by UBC write pollution in V2 audit), Metal copy bandwidth, and conversion observation.
-6. [Proposed distributed engine architecture (V1)](2026-11-28-distributed-engine-design.md) — superseded by V2.
-7. [Staged implementation plan (V1)](2026-11-28-implementation-plan.md) — superseded by V2.
-8. [Architecture audit (V1)](2026-11-28-architecture-audit.md) — V1 review corrections (`AUD-011` later reverted in V2 audit).
-9. [Pre-redesign retirement note](2026-11-28-pre-redesign-retirement.md) — archival record of `legacy/pre-redesign/`.
+6. [Proposed distributed engine architecture (V2)](2026-11-29-distributed-engine-design-v2.md) — superseded by V3 (replaced buddy disk replication with 4-way group-64 sliced experts).
+7. [Staged implementation plan (V2)](2026-11-29-implementation-plan-v2.md) — superseded by V3.
+8. [Four-node measured baseline (V1)](2026-11-28-four-node-baseline.md) — initial Thunderbolt topology/throughput/latency, Python SSD reads (later found affected by UBC write pollution), Metal copy bandwidth, and conversion observation.
+9. [Proposed distributed engine architecture (V1)](2026-11-28-distributed-engine-design.md) — superseded by V2/V3.
+10. [Staged implementation plan (V1)](2026-11-28-implementation-plan.md) — superseded by V2/V3.
+11. [Architecture audit (V1)](2026-11-28-architecture-audit.md) — V1 review corrections (`AUD-011` reverted in V2/V3).
+12. [Pre-redesign retirement note](2026-11-28-pre-redesign-retirement.md) — archival record of `legacy/pre-redesign/`.
 
-The V2 architecture and 10+ tok/s target are proposals to validate, not achieved results. Implementation was authorized on 2026-11-29, but model-dependent execution still requires a completed, verified source install. Microbenchmark sources and accepted raw results are under `benchmark/`.
+The V3 architecture and 10+ tok/s target are proposals to validate, not achieved results. Implementation was authorized on 2026-11-29, but model-dependent execution still requires a completed, verified SSDAI source install. Microbenchmark sources and accepted raw results are under `benchmark/`.
