@@ -26,13 +26,21 @@ def set_nocache(descriptor):
 
 
 def create_file(path, size):
-    block = bytes([0x5A]) * ALIGNMENT * 512
+    block = bytearray(os.urandom(ALIGNMENT * 256))  # 4 MiB non-compressible block
     with open(path, "xb", buffering=0) as output:
-        for _ in range(size // len(block)):
+        # Bypass UBC on write so 8 GB nodes do not retain warm pages or trigger reclaim stalls.
+        set_nocache(output.fileno())
+        full_blocks = size // len(block)
+        for i in range(full_blocks):
+            block[0] = i & 0xFF
+            block[1] = (i >> 8) & 0xFF
             output.write(block)
-        output.write(bytes([0x5A]) * (size % len(block)))
+        rem = size % len(block)
+        if rem:
+            output.write(block[:rem])
         output.flush()
         os.fsync(output.fileno())
+    time.sleep(2.0)  # let NVMe SLC write buffer settle before timed cold reads
 
 
 def timed_read(descriptor, offset, size):
