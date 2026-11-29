@@ -1,0 +1,59 @@
+import Foundation
+import XCTest
+
+final class CLIPackTests: XCTestCase {
+    func testPackRequiresExplicitSourceAndOutput() throws {
+        let result = try runCLI(["pack", "--source", "/missing"])
+        XCTAssertNotEqual(result.status, 0)
+        XCTAssertTrue(result.stderr.contains("--output"), result.stderr)
+    }
+
+    func testPackSucceedsWithStderrProgressAndFailsCleanlyForBadSource() throws {
+        let sourceRoot = temporaryURL("cli-source")
+        _ = try SSDAITestFixture.packFixture(root: sourceRoot)
+        let output = temporaryURL("cli-output")
+        defer {
+            try? FileManager.default.removeItem(at: sourceRoot)
+            try? FileManager.default.removeItem(at: output)
+        }
+
+        let success = try runCLI(["pack", "--source", sourceRoot.path, "--output", output.path])
+        XCTAssertEqual(success.status, 0, success.stderr)
+        XCTAssertTrue(success.stdout.isEmpty, success.stdout)
+        XCTAssertTrue(success.stderr.contains("routedExperts"), success.stderr)
+        XCTAssertTrue(success.stderr.contains("strictVerification"), success.stderr)
+        for node in 1...4 {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: output.appendingPathComponent("node\(node)/manifest.json").path))
+        }
+
+        let failure = try runCLI(["pack", "--source", "/definitely/missing", "--output", output.path])
+        XCTAssertNotEqual(failure.status, 0)
+        XCTAssertTrue(failure.stderr.contains("pack failed"), failure.stderr)
+    }
+
+    private func runCLI(_ arguments: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
+        let binary = Bundle(for: Self.self).bundleURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("ttdd")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: binary.path), binary.path)
+        let process = Process()
+        process.executableURL = binary
+        process.arguments = arguments
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.standardOutput = stdout
+        process.standardError = stderr
+        try process.run()
+        process.waitUntilExit()
+        return (
+            process.terminationStatus,
+            String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self),
+            String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        )
+    }
+
+    private func temporaryURL(_ label: String) -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-\(label)-\(UUID().uuidString)", isDirectory: true)
+    }
+}

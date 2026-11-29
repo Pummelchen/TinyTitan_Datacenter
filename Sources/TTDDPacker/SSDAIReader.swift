@@ -1,170 +1,583 @@
 import Foundation
-import CryptoKit
+import TTDDCore
 import TTDDPackage
 
 public enum SSDAIReaderError: Error, Sendable {
     case directoryNotFound(String)
     case missingRequiredFile(String)
     case invalidHeader(String)
+    case invalidManifest(String)
+    case invalidLayout(String)
     case tensorNotFound(String)
     case readFailed(String, Int32)
+    case unverifiedSource(String)
+    case sourceDigestMismatch(path: String, expected: String, actual: String)
 }
 
-/// Metadata for a single tensor in a safetensors or SSDAI shard file.
 public struct SSDAITensorEntry: Sendable, Codable {
     public let name: String
     public let dtype: String
+    public let bits: Int?
     public let shape: [Int]
     public let fileRelativePath: String
     public let dataOffset: UInt64
     public let byteLength: UInt64
+    public let scaleOffset: UInt64
+    public let scaleByteLength: UInt64
+    public let biasOffset: UInt64
+    public let biasByteLength: UInt64
 
     public init(
         name: String,
         dtype: String,
+        bits: Int? = nil,
         shape: [Int],
         fileRelativePath: String,
         dataOffset: UInt64,
-        byteLength: UInt64
+        byteLength: UInt64,
+        scaleOffset: UInt64 = 0,
+        scaleByteLength: UInt64 = 0,
+        biasOffset: UInt64 = 0,
+        biasByteLength: UInt64 = 0
     ) {
         self.name = name
         self.dtype = dtype
+        self.bits = bits
         self.shape = shape
         self.fileRelativePath = fileRelativePath
         self.dataOffset = dataOffset
         self.byteLength = byteLength
+        self.scaleOffset = scaleOffset
+        self.scaleByteLength = scaleByteLength
+        self.biasOffset = biasOffset
+        self.biasByteLength = biasByteLength
     }
 }
 
-/// Read-only reader for verified TinyTitan SSDAI or safetensors snapshot directories (M3-2).
 public final class SSDAIReader: Sendable {
     public let rootURL: URL
     public let tensors: [String: SSDAITensorEntry]
+    public let manifest: SSDAISourceManifest
+    public let pleConstants: SSDAIPLEConstants
     public let ngramTableURL: URL?
     public let ngramTableBytes: UInt64
+    private let packedLayers: [Int: (file: String, experts: [Int: SSDAIExpertLayoutEntry])]
 
     public init(rootDirectory: URL) throws {
         let fm = FileManager.default
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: rootDirectory.path, isDirectory: &isDir), isDir.boolValue else {
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: rootDirectory.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw SSDAIReaderError.directoryNotFound(rootDirectory.path)
         }
-        self.rootURL = rootDirectory
+        rootURL = rootDirectory.standardizedFileURL
 
-        // Locate n-gram table if present
-        let ngramURL = rootDirectory.appendingPathComponent("ngram_table.bin")
-        if fm.fileExists(atPath: ngramURL.path),
-           let attrs = try? fm.attributesOfItem(atPath: ngramURL.path),
-           let sz = attrs[.size] as? NSNumber {
-            self.ngramTableURL = ngramURL
-            self.ngramTableBytes = sz.uint64Value
+        let manifestURL = rootURL.appendingPathComponent("manifest.json")
+        let manifestData = try Self.readMetadata(at: manifestURL, maximumBytes: 16 * 1024 * 1024)
+        do {
+            manifest = try JSONDecoder().decode(SSDAISourceManifest.self, from: manifestData)
+        } catch {
+            throw SSDAIReaderError.invalidManifest("\(error)")
+        }
+        guard manifest.magic == "SSDAI" || manifest.magic == "GTURBO",
+              manifest.versionMajor == 1,
+              manifest.versionMinor >= 0,
+              !manifest.modelID.isEmpty,
+              manifest.numLayers > 0,
+              manifest.expertsPerLayer > 0,
+              manifest.expertStride > 0,
+              manifest.expertStride.isMultiple(of: 16_384),
+              manifest.arch.numLayers == manifest.numLayers,
+              manifest.arch.numExperts == manifest.expertsPerLayer,
+              manifest.hiddenSize > 0,
+              manifest.intermediateSize > 0,
+              manifest.arch.quantGroupSize(manifest.quant) == 64
+        else {
+            throw SSDAIReaderError.invalidManifest("unsupported identity or geometry")
+        }
+
+        let pleURL = rootURL.appendingPathComponent("ple_constants.json")
+        do {
+            pleConstants = try JSONDecoder().decode(
+                SSDAIPLEConstants.self,
+                from: Self.readMetadata(at: pleURL, maximumBytes: 1024 * 1024)
+            )
+        } catch {
+            throw SSDAIReaderError.invalidManifest("invalid ple_constants.json: \(error)")
+        }
+        guard pleConstants.pleNHeads == 16,
+              pleConstants.pleHeadDim > 0,
+              pleConstants.ngramHeadsOffsets.count == 16,
+              pleConstants.ngramHeadsVocabSizes.count == 16,
+              pleConstants.tableFile == "ngram_table.bin",
+              pleConstants.tableDtype == "float16"
+        else {
+            throw SSDAIReaderError.invalidManifest("invalid PLE table geometry")
+        }
+
+        let layoutURL = rootURL.appendingPathComponent("packed_experts/layout.json")
+        let layout: SSDAIPackedLayout
+        do {
+            layout = try JSONDecoder().decode(
+                SSDAIPackedLayout.self,
+                from: Self.readMetadata(at: layoutURL, maximumBytes: 128 * 1024 * 1024)
+            )
+        } catch {
+            throw SSDAIReaderError.invalidLayout("\(error)")
+        }
+        packedLayers = try Self.validateLayout(layout, manifest: manifest, root: rootURL)
+        tensors = try Self.parseResidentIndex(root: rootURL, manifest: manifest)
+
+        let ngramURL = rootURL.appendingPathComponent("ngram_table.bin")
+        if let size = try Self.regularFileSize(at: ngramURL) {
+            ngramTableURL = ngramURL
+            ngramTableBytes = size
         } else {
-            self.ngramTableURL = nil
-            self.ngramTableBytes = 0
+            ngramTableURL = nil
+            ngramTableBytes = 0
         }
-
-        // Index all *.safetensors files in rootDirectory
-        var map: [String: SSDAITensorEntry] = [:]
-        let items = try fm.contentsOfDirectory(atPath: rootDirectory.path).sorted()
-        for item in items where item.hasSuffix(".safetensors") {
-            let fileURL = rootDirectory.appendingPathComponent(item)
-            let entries = try Self.parseSafetensorsHeader(fileURL: fileURL, relativePath: item)
-            for e in entries {
-                map[e.name] = e
-            }
-        }
-        self.tensors = map
     }
 
-    /// Reads the raw bytes of a tensor using pread without loading the whole shard into RAM.
     public func readTensorBytes(named name: String) throws -> Data {
-        guard let entry = tensors[name] else {
-            throw SSDAIReaderError.tensorNotFound(name)
-        }
-        let fileURL = rootURL.appendingPathComponent(entry.fileRelativePath)
-        let fd = open(fileURL.path, O_RDONLY)
-        guard fd >= 0 else {
-            throw SSDAIReaderError.readFailed(fileURL.path, errno)
-        }
-        defer { close(fd) }
+        guard let entry = tensors[name] else { throw SSDAIReaderError.tensorNotFound(name) }
+        return try Self.readRange(of: entry, root: rootURL)
+    }
 
-        var data = Data(count: Int(entry.byteLength))
-        try data.withUnsafeMutableBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return }
-            var remaining = Int(entry.byteLength)
-            var fileOff = off_t(entry.dataOffset)
-            var memOff = 0
-            while remaining > 0 {
-                let n = pread(fd, base.advanced(by: memOff), remaining, fileOff)
-                if n <= 0 {
-                    throw SSDAIReaderError.readFailed(name, errno)
+    public func readTensorScaleBytes(named name: String) throws -> Data {
+        guard let entry = tensors[name] else { throw SSDAIReaderError.tensorNotFound(name) }
+        return try Self.readRange(
+            path: entry.fileRelativePath,
+            offset: entry.scaleOffset,
+            length: entry.scaleByteLength,
+            root: rootURL
+        )
+    }
+
+    public func readTensorBiasBytes(named name: String) throws -> Data {
+        guard let entry = tensors[name] else { throw SSDAIReaderError.tensorNotFound(name) }
+        return try Self.readRange(
+            path: entry.fileRelativePath,
+            offset: entry.biasOffset,
+            length: entry.biasByteLength,
+            root: rootURL
+        )
+    }
+
+    public func readTensorRange(named name: String, offset: UInt64, length: UInt64) throws -> Data {
+        guard let entry = tensors[name] else { throw SSDAIReaderError.tensorNotFound(name) }
+        let end = try Self.checkedAdd(offset, length, field: "tensor read range")
+        guard end <= entry.byteLength else {
+            throw SSDAIReaderError.invalidHeader("tensor read range exceeds \(name)")
+        }
+        return try Self.readRange(
+            path: entry.fileRelativePath,
+            offset: try Self.checkedAdd(entry.dataOffset, offset, field: "tensor read offset"),
+            length: length,
+            root: rootURL
+        )
+    }
+
+    public func readTensorScaleRange(named name: String, offset: UInt64, length: UInt64) throws -> Data {
+        guard let entry = tensors[name] else { throw SSDAIReaderError.tensorNotFound(name) }
+        let end = try Self.checkedAdd(offset, length, field: "scale read range")
+        guard end <= entry.scaleByteLength else { throw SSDAIReaderError.invalidHeader("scale read exceeds \(name)") }
+        return try Self.readRange(
+            path: entry.fileRelativePath,
+            offset: try Self.checkedAdd(entry.scaleOffset, offset, field: "scale read offset"),
+            length: length,
+            root: rootURL
+        )
+    }
+
+    public func readTensorBiasRange(named name: String, offset: UInt64, length: UInt64) throws -> Data {
+        guard let entry = tensors[name] else { throw SSDAIReaderError.tensorNotFound(name) }
+        let end = try Self.checkedAdd(offset, length, field: "bias read range")
+        guard end <= entry.biasByteLength else { throw SSDAIReaderError.invalidHeader("bias read exceeds \(name)") }
+        return try Self.readRange(
+            path: entry.fileRelativePath,
+            offset: try Self.checkedAdd(entry.biasOffset, offset, field: "bias read offset"),
+            length: length,
+            root: rootURL
+        )
+    }
+
+    public func readSourceFile(atRelativePath path: String) throws -> Data {
+        let packagePath = try PackagePath(rawValue: path)
+        _ = try PathContainment.resolveContainedFile(relativePath: packagePath, under: rootURL)
+        guard let expected = manifest.files[path], expected.size <= 128 * 1024 * 1024 else {
+            throw SSDAIReaderError.invalidManifest("source metadata missing or too large: \(path)")
+        }
+        return try Self.readRange(path: path, offset: 0, length: expected.size, root: rootURL)
+    }
+
+    public func packedExpert(layer: Int, expert: Int) throws -> SSDAIPackedExpert {
+        guard let layerEntry = packedLayers[layer], let expertEntry = layerEntry.experts[expert] else {
+            throw SSDAIReaderError.tensorNotFound("packed expert \(layer)/\(expert)")
+        }
+        var result: [String: SSDAITensorEntry] = [:]
+        for (name, tensor) in expertEntry.tensors {
+            let relativeOffset = try Self.checkedAdd(expertEntry.offset, tensor.offset, field: "expert tensor offset")
+            result[name] = SSDAITensorEntry(
+                name: name,
+                dtype: tensor.dtype,
+                bits: tensor.bits,
+                shape: tensor.shape.map(Int.init),
+                fileRelativePath: "packed_experts/\(layerEntry.file)",
+                dataOffset: relativeOffset,
+                byteLength: tensor.size
+            )
+        }
+        return SSDAIPackedExpert(layer: layer, expert: expert, tensors: result)
+    }
+
+    public func readPackedExpertTensor(layer: Int, expert: Int, tensor name: String) throws -> Data {
+        let packed = try packedExpert(layer: layer, expert: expert)
+        guard let entry = packed.tensors[name] else { throw SSDAIReaderError.tensorNotFound(name) }
+        return try Self.readRange(of: entry, root: rootURL)
+    }
+
+    @discardableResult
+    public func verifySource(onFileVerified: ((String) throws -> Void)? = nil) throws -> Digest {
+        let receiptURL = rootURL.appendingPathComponent("verified-install.json")
+        let receipt: SSDAIInstallReceipt
+        do {
+            receipt = try JSONDecoder().decode(
+                SSDAIInstallReceipt.self,
+                from: Self.readMetadata(at: receiptURL, maximumBytes: 16 * 1024 * 1024)
+            )
+        } catch {
+            throw SSDAIReaderError.unverifiedSource("missing or invalid verified-install.json: \(error)")
+        }
+        guard receipt.schemaVersion == 1,
+              !receipt.toolVersion.isEmpty,
+              !receipt.verificationTimestamp.isEmpty,
+              receipt.modelDirectoryPath == rootURL.path,
+              receipt.sourceRevision == manifest.sourceSnapshotHash
+        else {
+            throw SSDAIReaderError.unverifiedSource("receipt identity, path, or source revision mismatch")
+        }
+        var expectedFiles = manifest.files
+        expectedFiles["manifest.json"] = SSDAISourceFile(size: 0, sha256: receipt.manifestSha256)
+        guard Set(receipt.files.keys) == Set(expectedFiles.keys) else {
+            throw SSDAIReaderError.unverifiedSource("receipt and manifest file inventories differ")
+        }
+        let actualManifestDigest = try StreamingFileSHA256.digest(
+            ofFile: rootURL.appendingPathComponent("manifest.json")
+        )
+        guard actualManifestDigest.hex == receipt.manifestSha256 else {
+            throw SSDAIReaderError.sourceDigestMismatch(
+                path: "manifest.json",
+                expected: receipt.manifestSha256,
+                actual: actualManifestDigest.hex
+            )
+        }
+        for path in receipt.files.keys.sorted() {
+            guard let expected = receipt.files[path] else { continue }
+            let packagePath = try PackagePath(rawValue: path)
+            let url = try PathContainment.resolveContainedFile(relativePath: packagePath, under: rootURL)
+            guard let size = try Self.regularFileSize(at: url), size == expected.size else {
+                throw SSDAIReaderError.unverifiedSource("size mismatch for \(path)")
+            }
+            if path == "manifest.json" {
+                try onFileVerified?(path)
+                continue
+            }
+            guard let manifestEntry = manifest.files[path], manifestEntry == expected else {
+                throw SSDAIReaderError.unverifiedSource("receipt disagrees with manifest for \(path)")
+            }
+            let actual = try StreamingFileSHA256.digest(ofFile: url)
+            guard actual.hex == expected.sha256 else {
+                throw SSDAIReaderError.sourceDigestMismatch(
+                    path: path,
+                    expected: expected.sha256,
+                    actual: actual.hex
+                )
+            }
+            try onFileVerified?(path)
+        }
+        return actualManifestDigest
+    }
+
+    private static func parseResidentIndex(
+        root: URL,
+        manifest: SSDAISourceManifest
+    ) throws -> [String: SSDAITensorEntry] {
+        let path = "model_weights.bin"
+        let url = root.appendingPathComponent(path)
+        guard let fileSize = try regularFileSize(at: url), fileSize >= 24 else {
+            throw SSDAIReaderError.invalidHeader("missing or truncated model_weights.bin")
+        }
+        let header = try readRange(path: path, offset: 0, length: 24, root: root)
+        let indexSize = littleEndianUInt64(header, at: 0)
+        let residentSize = littleEndianUInt64(header, at: 8)
+        let entryCount = littleEndianUInt64(header, at: 16)
+        let tableBytes = try checkedMultiply(entryCount, 72, field: "resident entry table")
+        let tableEnd = try checkedAdd(24, tableBytes, field: "resident entry table")
+        let residentEnd = try checkedAdd(indexSize, residentSize, field: "resident payload")
+        guard indexSize.isMultiple(of: 16_384), indexSize >= tableEnd,
+              indexSize <= 64 * 1024 * 1024,
+              entryCount <= 1_000_000,
+              residentEnd == fileSize
+        else {
+            throw SSDAIReaderError.invalidHeader("invalid resident index geometry")
+        }
+        let index = try readRange(path: path, offset: 0, length: indexSize, root: root)
+        var result: [String: SSDAITensorEntry] = [:]
+        var ranges: [(start: UInt64, end: UInt64)] = []
+        for position in 0..<Int(entryCount) {
+            let offset = 24 + position * 72
+            let nameOffset = littleEndianUInt32(index, at: offset)
+            let nameLength = littleEndianUInt16(index, at: offset + 4)
+            let dtype = index[offset + 6]
+            guard index[offset + 7] == 0, dtype <= 7 else {
+                throw SSDAIReaderError.invalidHeader("invalid resident entry \(position)")
+            }
+            let nameEnd = try checkedAdd(UInt64(nameOffset), UInt64(nameLength), field: "resident name")
+            guard UInt64(nameOffset) >= tableEnd, nameEnd <= indexSize,
+                  let nameData = dataSlice(index, offset: UInt64(nameOffset), length: UInt64(nameLength)),
+                  let name = String(data: nameData, encoding: .utf8),
+                  !name.isEmpty, result[name] == nil
+            else {
+                throw SSDAIReaderError.invalidHeader("invalid or duplicate resident name")
+            }
+            let fileOffset = littleEndianUInt64(index, at: offset + 8)
+            let size = littleEndianUInt64(index, at: offset + 16)
+            let wireShape = (0..<4).map { littleEndianUInt32(index, at: offset + 24 + $0 * 4) }
+            let scaleOffset = littleEndianUInt64(index, at: offset + 40)
+            let scaleSize = littleEndianUInt64(index, at: offset + 48)
+            let biasOffset = littleEndianUInt64(index, at: offset + 56)
+            let biasSize = littleEndianUInt64(index, at: offset + 64)
+            try validateShape(wireShape)
+            let shape = wireShape.prefix { $0 > 0 }.map(Int.init)
+            try validatePayloadRange(fileOffset, size, indexSize, residentEnd, primary: true)
+            try validatePayloadRange(scaleOffset, scaleSize, indexSize, residentEnd, primary: false)
+            try validatePayloadRange(biasOffset, biasSize, indexSize, residentEnd, primary: false)
+            let elementSize: UInt64 = dtype == 0 || dtype == 3 ? 4 : (dtype == 1 || dtype == 2 ? 2 : 1)
+            guard fileOffset.isMultiple(of: elementSize), size.isMultiple(of: elementSize) else {
+                throw SSDAIReaderError.invalidHeader("misaligned resident tensor \(name)")
+            }
+            if dtype != 0 && dtype <= 3 {
+                let elements = try shape.reduce(UInt64(1)) { try checkedMultiply($0, UInt64($1), field: "tensor shape") }
+                guard try checkedMultiply(elements, elementSize, field: "tensor byte size") == size else {
+                    throw SSDAIReaderError.invalidHeader("tensor shape and byte size disagree for \(name)")
                 }
-                remaining -= n
-                memOff += n
-                fileOff += off_t(n)
+            }
+            let stem = name.hasSuffix(".weight") ? String(name.dropLast(7)) : name
+            if dtype == 0, let quant = manifest.quant[stem] {
+                guard shape.count == 2, shape[1] % quant.groupSize == 0,
+                      quant.scheme == "affine", quant.scaleType == "BF16", quant.biasType == "BF16"
+                else {
+                    throw SSDAIReaderError.invalidHeader("invalid quantization geometry for \(name)")
+                }
+                let elements = try checkedMultiply(UInt64(shape[0]), UInt64(shape[1]), field: "quantized shape")
+                let expectedWeights = try checkedMultiply(elements, UInt64(quant.weightBits), field: "quantized bits") / 8
+                let groups = try checkedMultiply(UInt64(shape[0]), UInt64(shape[1] / quant.groupSize), field: "quantized groups")
+                let expectedScales = try checkedMultiply(groups, 2, field: "quantized scales")
+                guard expectedWeights == size, expectedScales == scaleSize, expectedScales == biasSize else {
+                    throw SSDAIReaderError.invalidHeader("quantized byte geometry mismatch for \(name)")
+                }
+            }
+            for (rangeOffset, rangeSize) in [(fileOffset, size), (scaleOffset, scaleSize), (biasOffset, biasSize)] where rangeSize > 0 {
+                ranges.append((rangeOffset, try checkedAdd(rangeOffset, rangeSize, field: "payload range")))
+            }
+            result[name] = SSDAITensorEntry(
+                name: name,
+                dtype: ["U32", "BF16", "FP16", "FP32", "GGUF_Q8_0", "GGUF_NVFP4", "NVFP4", "MXFP8"][Int(dtype)],
+                shape: shape,
+                fileRelativePath: path,
+                dataOffset: fileOffset,
+                byteLength: size,
+                scaleOffset: scaleOffset,
+                scaleByteLength: scaleSize,
+                biasOffset: biasOffset,
+                biasByteLength: biasSize
+            )
+        }
+        let sorted = ranges.sorted { $0.start < $1.start }
+        for (previous, current) in zip(sorted, sorted.dropFirst()) where current.start < previous.end {
+            throw SSDAIReaderError.invalidHeader("overlapping resident payload ranges")
+        }
+        return result
+    }
+
+    private static func validateLayout(
+        _ layout: SSDAIPackedLayout,
+        manifest: SSDAISourceManifest,
+        root: URL
+    ) throws -> [Int: (file: String, experts: [Int: SSDAIExpertLayoutEntry])] {
+        guard layout.compression == nil,
+              layout.numLayers == manifest.numLayers,
+              layout.expertsPerLayer == manifest.expertsPerLayer,
+              layout.expertStride == manifest.expertStride,
+              layout.layers.count == layout.numLayers
+        else {
+            throw SSDAIReaderError.invalidLayout("manifest/layout geometry mismatch or unsupported compression")
+        }
+        var result: [Int: (file: String, experts: [Int: SSDAIExpertLayoutEntry])] = [:]
+        for layer in layout.layers {
+            let layerID = layer.layer
+            let expertCount = layer.expertsPerLayer ?? layout.expertsPerLayer
+            guard layerID >= 0, layerID < layout.numLayers, result[layerID] == nil,
+                  expertCount == layout.expertsPerLayer,
+                  layer.experts.count == expertCount,
+                  !layer.file.isEmpty,
+                  layer.file == URL(fileURLWithPath: layer.file).lastPathComponent
+            else {
+                throw SSDAIReaderError.invalidLayout("invalid layer or expert count")
+            }
+            let filePath = "packed_experts/\(layer.file)"
+            let expectedSize = try checkedMultiply(UInt64(expertCount), layout.expertStride, field: "layer file size")
+            guard manifest.files[filePath]?.size == expectedSize,
+                  try regularFileSize(at: root.appendingPathComponent(filePath)) == expectedSize
+            else {
+                throw SSDAIReaderError.invalidLayout("wrong size for \(filePath)")
+            }
+            var experts: [Int: SSDAIExpertLayoutEntry] = [:]
+            for (position, expert) in layer.experts.enumerated() {
+                let expertID = expert.expert ?? position
+                guard expertID >= 0, expertID < expertCount, experts[expertID] == nil,
+                      expert.offset == UInt64(expertID) * layout.expertStride,
+                      expert.size > 0, expert.size <= layout.expertStride
+                else {
+                    throw SSDAIReaderError.invalidLayout("invalid raw expert mapping")
+                }
+                var tensorRanges: [(start: UInt64, end: UInt64)] = []
+                for (name, tensor) in expert.tensors {
+                    guard !name.isEmpty, !tensor.shape.isEmpty, tensor.shape.allSatisfy({ $0 > 0 }), tensor.size > 0 else {
+                        throw SSDAIReaderError.invalidLayout("invalid packed subtensor \(name)")
+                    }
+                    let end = try checkedAdd(tensor.offset, tensor.size, field: "packed tensor")
+                    guard end <= expert.size else { throw SSDAIReaderError.invalidLayout("packed tensor exceeds expert") }
+                    tensorRanges.append((tensor.offset, end))
+                    if tensor.dtype == "U32", let bits = tensor.bits {
+                        guard tensor.shape.count == 2, tensor.shape[1].isMultiple(of: 64) else {
+                            throw SSDAIReaderError.invalidLayout("invalid quantized expert shape")
+                        }
+                        let elements = try checkedMultiply(UInt64(tensor.shape[0]), UInt64(tensor.shape[1]), field: "expert shape")
+                        guard try checkedMultiply(elements, UInt64(bits), field: "expert bits") / 8 == tensor.size else {
+                            throw SSDAIReaderError.invalidLayout("expert weight size mismatch")
+                        }
+                    }
+                }
+                let sorted = tensorRanges.sorted { $0.start < $1.start }
+                for (previous, current) in zip(sorted, sorted.dropFirst()) where current.start < previous.end {
+                    throw SSDAIReaderError.invalidLayout("overlapping packed tensor ranges")
+                }
+                experts[expertID] = expert
+            }
+            result[layerID] = (layer.file, experts)
+        }
+        return result
+    }
+
+    private static func validateShape(_ shape: [UInt32]) throws {
+        guard shape.first ?? 0 > 0 else { throw SSDAIReaderError.invalidHeader("empty tensor shape") }
+        var sawZero = false
+        for dimension in shape {
+            if dimension == 0 { sawZero = true } else if sawZero {
+                throw SSDAIReaderError.invalidHeader("non-trailing zero shape dimension")
+            }
+        }
+    }
+
+    private static func validatePayloadRange(
+        _ offset: UInt64,
+        _ size: UInt64,
+        _ indexSize: UInt64,
+        _ residentEnd: UInt64,
+        primary: Bool
+    ) throws {
+        if size == 0 {
+            guard !primary, offset == 0 else { throw SSDAIReaderError.invalidHeader("empty primary payload") }
+            return
+        }
+        let end = try checkedAdd(offset, size, field: "resident payload range")
+        guard offset >= indexSize, end <= residentEnd else {
+            throw SSDAIReaderError.invalidHeader("resident payload range outside file")
+        }
+    }
+
+    private static func readMetadata(at url: URL, maximumBytes: UInt64) throws -> Data {
+        guard let size = try regularFileSize(at: url), size <= maximumBytes else {
+            throw SSDAIReaderError.invalidHeader("metadata missing or exceeds size cap at \(url.path)")
+        }
+        let fd = open(url.path, O_RDONLY)
+        guard fd >= 0 else { throw SSDAIReaderError.readFailed(url.path, errno) }
+        defer { close(fd) }
+        return try readExact(fd: fd, offset: 0, length: size, label: url.path)
+    }
+
+    private static func readRange(of entry: SSDAITensorEntry, root: URL) throws -> Data {
+        try readRange(path: entry.fileRelativePath, offset: entry.dataOffset, length: entry.byteLength, root: root)
+    }
+
+    private static func readRange(path: String, offset: UInt64, length: UInt64, root: URL) throws -> Data {
+        let url = root.appendingPathComponent(path)
+        let fd = open(url.path, O_RDONLY)
+        guard fd >= 0 else { throw SSDAIReaderError.readFailed(url.path, errno) }
+        defer { close(fd) }
+        return try readExact(fd: fd, offset: offset, length: length, label: path)
+    }
+
+    private static func readExact(fd: Int32, offset: UInt64, length: UInt64, label: String) throws -> Data {
+        guard length <= UInt64(Int.max), offset <= UInt64(Int64.max) else {
+            throw SSDAIReaderError.invalidHeader("read range is too large for \(label)")
+        }
+        var data = Data(count: Int(length))
+        try data.withUnsafeMutableBytes { raw in
+            var moved = 0
+            while moved < raw.count {
+                guard let base = raw.baseAddress else { return }
+                let count = pread(fd, base.advanced(by: moved), raw.count - moved, off_t(offset) + off_t(moved))
+                if count < 0, errno == EINTR { continue }
+                guard count > 0 else { throw SSDAIReaderError.readFailed(label, count == 0 ? 0 : errno) }
+                moved += count
             }
         }
         return data
     }
 
-    private static func parseSafetensorsHeader(
-        fileURL: URL,
-        relativePath: String
-    ) throws -> [SSDAITensorEntry] {
-        let fd = open(fileURL.path, O_RDONLY)
-        guard fd >= 0 else {
-            throw SSDAIReaderError.readFailed(fileURL.path, errno)
-        }
+    private static func regularFileSize(at url: URL) throws -> UInt64? {
+        let fd = open(url.path, O_RDONLY)
+        guard fd >= 0 else { return nil }
         defer { close(fd) }
+        var status = stat()
+        guard fstat(fd, &status) == 0 else { throw SSDAIReaderError.readFailed(url.path, errno) }
+        guard (status.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return UInt64(status.st_size)
+    }
 
-        var headerLenLE: UInt64 = 0
-        let nLen = pread(fd, &headerLenLE, 8, 0)
-        guard nLen == 8 else {
-            throw SSDAIReaderError.invalidHeader("Failed to read 8-byte header length in \(relativePath)")
-        }
-        let headerLen = Int(UInt64(littleEndian: headerLenLE))
-        guard headerLen > 0 && headerLen < 128 * 1024 * 1024 else {
-            throw SSDAIReaderError.invalidHeader("Invalid header length \(headerLen) in \(relativePath)")
-        }
+    private static func dataSlice(_ data: Data, offset: UInt64, length: UInt64) -> Data? {
+        guard let end = try? checkedAdd(offset, length, field: "data slice"), end <= UInt64(data.count) else { return nil }
+        return data[Int(offset)..<Int(end)]
+    }
 
-        var headerBytes = Data(count: headerLen)
-        try headerBytes.withUnsafeMutableBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return }
-            let n = pread(fd, base, headerLen, 8)
-            guard n == headerLen else {
-                throw SSDAIReaderError.invalidHeader("Truncated header in \(relativePath)")
-            }
-        }
+    private static func littleEndianUInt16(_ data: Data, at offset: Int) -> UInt16 {
+        UInt16(data[offset]) | UInt16(data[offset + 1]) << 8
+    }
 
-        guard let obj = try JSONSerialization.jsonObject(with: headerBytes) as? [String: Any] else {
-            throw SSDAIReaderError.invalidHeader("Non-dictionary JSON header in \(relativePath)")
-        }
+    private static func littleEndianUInt32(_ data: Data, at offset: Int) -> UInt32 {
+        (0..<4).reduce(UInt32(0)) { $0 | UInt32(data[offset + $1]) << UInt32($1 * 8) }
+    }
 
-        let dataStart = UInt64(8 + headerLen)
-        var result: [SSDAITensorEntry] = []
-        result.reserveCapacity(obj.count)
+    private static func littleEndianUInt64(_ data: Data, at offset: Int) -> UInt64 {
+        (0..<8).reduce(UInt64(0)) { $0 | UInt64(data[offset + $1]) << UInt64($1 * 8) }
+    }
 
-        for (name, rawVal) in obj {
-            if name == "__metadata__" { continue }
-            guard let info = rawVal as? [String: Any],
-                  let dtype = info["dtype"] as? String,
-                  let shape = info["shape"] as? [Int],
-                  let offsets = info["data_offsets"] as? [NSNumber],
-                  offsets.count == 2 else {
-                continue
-            }
-            let start = offsets[0].uint64Value
-            let end = offsets[1].uint64Value
-            guard end >= start else { continue }
-            result.append(SSDAITensorEntry(
-                name: name,
-                dtype: dtype,
-                shape: shape,
-                fileRelativePath: relativePath,
-                dataOffset: dataStart + start,
-                byteLength: end - start
-            ))
-        }
-        return result
+    private static func checkedAdd(_ lhs: UInt64, _ rhs: UInt64, field: String) throws -> UInt64 {
+        let (value, overflow) = lhs.addingReportingOverflow(rhs)
+        guard !overflow else { throw SSDAIReaderError.invalidHeader("overflow in \(field)") }
+        return value
+    }
+
+    private static func checkedMultiply(_ lhs: UInt64, _ rhs: UInt64, field: String) throws -> UInt64 {
+        let (value, overflow) = lhs.multipliedReportingOverflow(by: rhs)
+        guard !overflow else { throw SSDAIReaderError.invalidHeader("overflow in \(field)") }
+        return value
+    }
+}
+
+private extension SSDAIArchitecture {
+    func quantGroupSize(_ quant: [String: SSDAIQuantization]) -> Int {
+        quant["routedExpert"]?.groupSize ?? 0
     }
 }

@@ -3,12 +3,43 @@ import TTDDCore
 import TTDDPackage
 
 public struct PackageReceipt: Codable, Equatable, Sendable {
+    private struct FileDigest: Codable {
+        let path: PackagePath
+        let digest: Digest
+    }
+
     public let sourceDigest: Digest
     public let fileDigests: [PackagePath: Digest]
 
     public init(sourceDigest: Digest, fileDigests: [PackagePath: Digest]) {
         self.sourceDigest = sourceDigest
         self.fileDigests = fileDigests
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sourceDigest
+        case fileDigests
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sourceDigest = try container.decode(Digest.self, forKey: .sourceDigest)
+        let entries = try container.decode([FileDigest].self, forKey: .fileDigests)
+        var digests: [PackagePath: Digest] = [:]
+        for entry in entries {
+            guard digests.updateValue(entry.digest, forKey: entry.path) == nil else {
+                throw TTDDPackerError.duplicateReceiptEntry(entry.path.rawValue)
+            }
+        }
+        fileDigests = digests
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(sourceDigest, forKey: .sourceDigest)
+        let entries = fileDigests.sorted { $0.key.rawValue < $1.key.rawValue }
+            .map { FileDigest(path: $0.key, digest: $0.value) }
+        try container.encode(entries, forKey: .fileDigests)
     }
 }
 
@@ -22,7 +53,7 @@ public struct VerifiedNodePackage: Sendable {
 /// Strict production package loader (Plan V3 M3-2).
 ///
 /// Rejects `.synthetic` and `.unverified` manifests, validates symlink-safe containment under `root`,
-/// and verifies SHA-256 digests of every referenced payload file against `receipt.json`.
+/// and verifies SHA-256 digests of every payload and receipt-listed metadata file against `receipt.json`.
 public enum PackageLoader {
     public static func loadVerifiedNodePackage(
         root: URL,
@@ -45,13 +76,13 @@ public enum PackageLoader {
 
         let receipt = try decoder.decode(PackageReceipt.self, from: Data(contentsOf: receiptURL))
         let uniquePaths = Set(manifest.placements.map(\.payloadPath))
+        for path in uniquePaths where receipt.fileDigests[path] == nil {
+            throw TTDDPackerError.missingReceiptEntry(path.rawValue)
+        }
         var resolved: [PackagePath: URL] = [:]
-        for relPath in uniquePaths {
+        for (relPath, expectedDigest) in receipt.fileDigests {
             let fileURL = try PathContainment.resolveContainedFile(relativePath: relPath, under: root)
-            guard let expectedDigest = receipt.fileDigests[relPath] else {
-                throw TTDDPackerError.missingReceiptEntry(relPath.rawValue)
-            }
-            let actualDigest = Digest.sha256(try Data(contentsOf: fileURL))
+            let actualDigest = try StreamingFileSHA256.digest(ofFile: fileURL)
             guard actualDigest == expectedDigest else {
                 throw TTDDPackerError.payloadDigestMismatch(
                     path: relPath.rawValue,
@@ -59,7 +90,7 @@ public enum PackageLoader {
                     actual: actualDigest.hex
                 )
             }
-            resolved[relPath] = fileURL
+            if uniquePaths.contains(relPath) { resolved[relPath] = fileURL }
         }
 
         return VerifiedNodePackage(

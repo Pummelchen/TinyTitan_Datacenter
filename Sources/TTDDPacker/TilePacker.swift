@@ -4,20 +4,19 @@ import TTDDPackage
 
 public enum TTDDPackerError: Error, Equatable, Sendable {
     case invalidTensorByteCount(expected: Int, actual: Int)
+    case invalidGeometry(String)
     case unverifiedPackageState(PackageVerificationState)
     case missingReceiptEntry(String)
+    case duplicateReceiptEntry(String)
     case payloadDigestMismatch(path: String, expected: String, actual: String)
     case invalidRecordCount(Int)
 }
 
-/// Lossless Plan V3 tile packer and 4-way group-64 sliced expert record builder (M3-2).
-/// Zero re-quantization: every packed weight, BF16 scale, and BF16 bias byte is copied verbatim.
 public enum TilePacker {
-    public static let q4TileBytes = 36 // 32 B packed nibbles + 2 B BF16 scale + 2 B BF16 bias
-    public static let q8TileBytes = 68 // 64 B packed bytes   + 2 B BF16 scale + 2 B BF16 bias
+    public static let q4TileBytes = 36
+    public static let q8TileBytes = 68
     public static let recordAlignment = 16 * 1024
 
-    /// Packs separate SSDAI `(packedWeights, scalesBF16, biasesBF16)` into inline 36-byte Q4 tiles.
     public static func packQ4Inline(
         packedWeights: Data,
         scalesBF16: Data,
@@ -25,31 +24,17 @@ public enum TilePacker {
         rows: Int,
         cols: Int
     ) throws -> Data {
-        precondition(cols % 64 == 0)
-        let groups = cols / 64
-        let expectedW = rows * groups * 32
-        let expectedSB = rows * groups * 2
-        guard packedWeights.count == expectedW else {
-            throw TTDDPackerError.invalidTensorByteCount(expected: expectedW, actual: packedWeights.count)
-        }
-        guard scalesBF16.count == expectedSB else {
-            throw TTDDPackerError.invalidTensorByteCount(expected: expectedSB, actual: scalesBF16.count)
-        }
-        guard biasesBF16.count == expectedSB else {
-            throw TTDDPackerError.invalidTensorByteCount(expected: expectedSB, actual: biasesBF16.count)
-        }
-        var out = Data(capacity: rows * groups * q4TileBytes)
-        for idx in 0..<(rows * groups) {
-            let wOff = idx * 32
-            let sbOff = idx * 2
-            out.append(packedWeights[wOff..<(wOff + 32)])
-            out.append(scalesBF16[sbOff..<(sbOff + 2)])
-            out.append(biasesBF16[sbOff..<(sbOff + 2)])
-        }
-        return out
+        try packInline(
+            packedWeights: packedWeights,
+            scalesBF16: scalesBF16,
+            biasesBF16: biasesBF16,
+            rows: rows,
+            cols: cols,
+            tileBytes: q4TileBytes,
+            packedBytesPerGroup: 32
+        )
     }
 
-    /// Packs separate SSDAI `(packedWeights, scalesBF16, biasesBF16)` into inline 68-byte Q8 tiles.
     public static func packQ8Inline(
         packedWeights: Data,
         scalesBF16: Data,
@@ -57,31 +42,17 @@ public enum TilePacker {
         rows: Int,
         cols: Int
     ) throws -> Data {
-        precondition(cols % 64 == 0)
-        let groups = cols / 64
-        let expectedW = rows * groups * 64
-        let expectedSB = rows * groups * 2
-        guard packedWeights.count == expectedW else {
-            throw TTDDPackerError.invalidTensorByteCount(expected: expectedW, actual: packedWeights.count)
-        }
-        guard scalesBF16.count == expectedSB else {
-            throw TTDDPackerError.invalidTensorByteCount(expected: expectedSB, actual: scalesBF16.count)
-        }
-        guard biasesBF16.count == expectedSB else {
-            throw TTDDPackerError.invalidTensorByteCount(expected: expectedSB, actual: biasesBF16.count)
-        }
-        var out = Data(capacity: rows * groups * q8TileBytes)
-        for idx in 0..<(rows * groups) {
-            let wOff = idx * 64
-            let sbOff = idx * 2
-            out.append(packedWeights[wOff..<(wOff + 64)])
-            out.append(scalesBF16[sbOff..<(sbOff + 2)])
-            out.append(biasesBF16[sbOff..<(sbOff + 2)])
-        }
-        return out
+        try packInline(
+            packedWeights: packedWeights,
+            scalesBF16: scalesBF16,
+            biasesBF16: biasesBF16,
+            rows: rows,
+            cols: cols,
+            tileBytes: q8TileBytes,
+            packedBytesPerGroup: 64
+        )
     }
 
-    /// Builds one 16 KiB-aligned V3 sliced routed-expert SSD record (`557,056 B` or `835,584 B` at K=2560).
     public static func packSlicedExpertRecord(
         layer: UInt8,
         expert: UInt16,
@@ -91,81 +62,214 @@ public enum TilePacker {
         downTiles: Data,
         hiddenDim K: Int = 2560
     ) throws -> Data {
-        precondition(K % 64 == 0)
-        let layout = SlicedExpertLayout()
-        let slice = try layout.routedSlice(layer: layer, expert: expert, rank: rank)
-        let cStart = Int(slice.channelStart)
-        let cCount = Int(slice.channelCount)
-        let gStart = cStart / 64
-        let gCount = cCount / 64
-        let kRowBytes = (K / 64) * q4TileBytes
-        let fullDownRowBytes = Int(SlicedExpertLayout.totalGroups) * q4TileBytes
-
-        let rawBytes = cCount * 2 * kRowBytes + K * gCount * q4TileBytes
-        let alignedBytes = ((rawBytes + recordAlignment - 1) / recordAlignment) * recordAlignment
-        var out = Data(capacity: alignedBytes)
-
-        // 1. Row-interleaved gate + up
-        for row in 0..<cCount {
-            let srcRow = cStart + row
-            let rStart = srcRow * kRowBytes
-            out.append(gateTiles[rStart..<(rStart + kRowBytes)])
-            out.append(upTiles[rStart..<(rStart + kRowBytes)])
-        }
-        // 2. Sliced down_proj
-        for outRow in 0..<K {
-            let rStart = outRow * fullDownRowBytes + gStart * q4TileBytes
-            out.append(downTiles[rStart..<(rStart + gCount * q4TileBytes)])
-        }
-        // 3. Zero-pad to 16 KiB boundary
-        if out.count < alignedBytes {
-            out.append(Data(count: alignedBytes - out.count))
-        }
-        return out
+        let slice = try SlicedExpertLayout().routedSlice(layer: layer, expert: expert, rank: rank)
+        return try packExpertRecord(
+            slice: slice,
+            gateTiles: gateTiles,
+            upTiles: upTiles,
+            downTiles: downTiles,
+            hiddenDim: K,
+            tileBytes: q4TileBytes,
+            alignedBytes: Int(slice.alignedRecordBytes)
+        )
     }
 
-    /// Reconstructs whole `(gateTiles, upTiles, downTiles)` bit-for-bit from the 4 rank records.
+    public static func packSharedExpertRecord(
+        layer: UInt8,
+        rank: Rank,
+        gateTiles: Data,
+        upTiles: Data,
+        downTiles: Data,
+        hiddenDim K: Int = 2560
+    ) throws -> Data {
+        let slice = try SlicedExpertLayout().sharedSlice(layer: layer, rank: rank)
+        let rawBytes = try rawExpertRecordBytes(channelCount: Int(slice.channelCount), hiddenDim: K, tileBytes: q8TileBytes)
+        return try packExpertRecord(
+            slice: slice,
+            gateTiles: gateTiles,
+            upTiles: upTiles,
+            downTiles: downTiles,
+            hiddenDim: K,
+            tileBytes: q8TileBytes,
+            alignedBytes: align(rawBytes)
+        )
+    }
+
     public static func reconstructWholeExpert(
         layer: UInt8,
         expert: UInt16,
         rankRecords: [Data],
         hiddenDim K: Int = 2560
     ) throws -> (gateTiles: Data, upTiles: Data, downTiles: Data) {
+        let slices = try SlicedExpertLayout().routedSlices(layer: layer, expert: expert)
+        return try reconstructExpert(
+            slices: slices,
+            rankRecords: rankRecords,
+            hiddenDim: K,
+            tileBytes: q4TileBytes,
+            expectedBytes: slices.map { Int($0.alignedRecordBytes) }
+        )
+    }
+
+    public static func reconstructSharedExpert(
+        layer: UInt8,
+        rankRecords: [Data],
+        hiddenDim K: Int = 2560
+    ) throws -> (gateTiles: Data, upTiles: Data, downTiles: Data) {
+        let slices = try SlicedExpertLayout().sharedSlices(layer: layer)
+        let expected = try slices.map { slice in
+            align(try rawExpertRecordBytes(channelCount: Int(slice.channelCount), hiddenDim: K, tileBytes: q8TileBytes))
+        }
+        return try reconstructExpert(
+            slices: slices,
+            rankRecords: rankRecords,
+            hiddenDim: K,
+            tileBytes: q8TileBytes,
+            expectedBytes: expected
+        )
+    }
+
+    private static func packInline(
+        packedWeights: Data,
+        scalesBF16: Data,
+        biasesBF16: Data,
+        rows: Int,
+        cols: Int,
+        tileBytes: Int,
+        packedBytesPerGroup: Int
+    ) throws -> Data {
+        guard rows >= 0, cols > 0, cols % 64 == 0 else {
+            throw TTDDPackerError.invalidGeometry("rows=\(rows), columns=\(cols)")
+        }
+        let groups = cols / 64
+        let tileCount = try checkedProduct(rows, groups)
+        let expectedW = try checkedProduct(tileCount, packedBytesPerGroup)
+        let expectedSB = try checkedProduct(tileCount, 2)
+        guard packedWeights.count == expectedW else {
+            throw TTDDPackerError.invalidTensorByteCount(expected: expectedW, actual: packedWeights.count)
+        }
+        guard scalesBF16.count == expectedSB else {
+            throw TTDDPackerError.invalidTensorByteCount(expected: expectedSB, actual: scalesBF16.count)
+        }
+        guard biasesBF16.count == expectedSB else {
+            throw TTDDPackerError.invalidTensorByteCount(expected: expectedSB, actual: biasesBF16.count)
+        }
+        var out = Data(capacity: try checkedProduct(tileCount, tileBytes))
+        for index in 0..<tileCount {
+            let weightOffset = index * packedBytesPerGroup
+            let scaleOffset = index * 2
+            out.append(packedWeights[weightOffset..<(weightOffset + packedBytesPerGroup)])
+            out.append(scalesBF16[scaleOffset..<(scaleOffset + 2)])
+            out.append(biasesBF16[scaleOffset..<(scaleOffset + 2)])
+        }
+        return out
+    }
+
+    private static func packExpertRecord(
+        slice: ExpertSlice,
+        gateTiles: Data,
+        upTiles: Data,
+        downTiles: Data,
+        hiddenDim K: Int,
+        tileBytes: Int,
+        alignedBytes: Int
+    ) throws -> Data {
+        guard K > 0, K % 64 == 0 else { throw TTDDPackerError.invalidGeometry("hiddenDim=\(K)") }
+        let channelStart = Int(slice.channelStart)
+        let channelCount = Int(slice.channelCount)
+        let groupStart = channelStart / 64
+        let groupCount = channelCount / 64
+        let totalChannels = Int(SlicedExpertLayout.intermediateWidth)
+        let gateRowBytes = try checkedProduct(K / 64, tileBytes)
+        let fullDownRowBytes = try checkedProduct(Int(SlicedExpertLayout.totalGroups), tileBytes)
+        let expectedGateBytes = try checkedProduct(totalChannels, gateRowBytes)
+        let expectedDownBytes = try checkedProduct(K, fullDownRowBytes)
+        guard gateTiles.count == expectedGateBytes else {
+            throw TTDDPackerError.invalidTensorByteCount(expected: expectedGateBytes, actual: gateTiles.count)
+        }
+        guard upTiles.count == expectedGateBytes else {
+            throw TTDDPackerError.invalidTensorByteCount(expected: expectedGateBytes, actual: upTiles.count)
+        }
+        guard downTiles.count == expectedDownBytes else {
+            throw TTDDPackerError.invalidTensorByteCount(expected: expectedDownBytes, actual: downTiles.count)
+        }
+        let rawBytes = try rawExpertRecordBytes(channelCount: channelCount, hiddenDim: K, tileBytes: tileBytes)
+        guard alignedBytes == align(rawBytes) else {
+            throw TTDDPackerError.invalidGeometry("record size \(alignedBytes) does not match \(rawBytes)")
+        }
+        var out = Data(capacity: alignedBytes)
+        for row in 0..<channelCount {
+            let sourceStart = (channelStart + row) * gateRowBytes
+            out.append(gateTiles[sourceStart..<(sourceStart + gateRowBytes)])
+            out.append(upTiles[sourceStart..<(sourceStart + gateRowBytes)])
+        }
+        let localDownBytes = groupCount * tileBytes
+        for outputRow in 0..<K {
+            let sourceStart = outputRow * fullDownRowBytes + groupStart * tileBytes
+            out.append(downTiles[sourceStart..<(sourceStart + localDownBytes)])
+        }
+        out.append(Data(count: alignedBytes - out.count))
+        return out
+    }
+
+    private static func reconstructExpert(
+        slices: [ExpertSlice],
+        rankRecords: [Data],
+        hiddenDim K: Int,
+        tileBytes: Int,
+        expectedBytes: [Int]
+    ) throws -> (gateTiles: Data, upTiles: Data, downTiles: Data) {
         guard rankRecords.count == 4 else { throw TTDDPackerError.invalidRecordCount(rankRecords.count) }
-        let layout = SlicedExpertLayout()
-        let slices = try layout.routedSlices(layer: layer, expert: expert)
-        let kRowBytes = (K / 64) * q4TileBytes
-        let totalC = Int(SlicedExpertLayout.intermediateWidth)
-        let fullDownRowBytes = Int(SlicedExpertLayout.totalGroups) * q4TileBytes
-
-        var gate = Data(count: totalC * kRowBytes)
-        var up = Data(count: totalC * kRowBytes)
-        var down = Data(count: K * fullDownRowBytes)
-
-        for r in 0..<4 {
-            let slice = slices[r]
-            let rec = rankRecords[r]
-            let cStart = Int(slice.channelStart)
-            let cCount = Int(slice.channelCount)
-            let gStart = cStart / 64
-            let gCount = cCount / 64
-
+        guard K > 0, K % 64 == 0 else { throw TTDDPackerError.invalidGeometry("hiddenDim=\(K)") }
+        for (record, expected) in zip(rankRecords, expectedBytes) where record.count != expected {
+            throw TTDDPackerError.invalidTensorByteCount(expected: expected, actual: record.count)
+        }
+        let gateRowBytes = try checkedProduct(K / 64, tileBytes)
+        let totalChannels = Int(SlicedExpertLayout.intermediateWidth)
+        let fullDownRowBytes = try checkedProduct(Int(SlicedExpertLayout.totalGroups), tileBytes)
+        var gate = Data(count: try checkedProduct(totalChannels, gateRowBytes))
+        var up = Data(count: gate.count)
+        var down = Data(count: try checkedProduct(K, fullDownRowBytes))
+        for rank in 0..<4 {
+            let slice = slices[rank]
+            let record = rankRecords[rank]
+            let channelStart = Int(slice.channelStart)
+            let channelCount = Int(slice.channelCount)
+            let groupStart = channelStart / 64
+            let groupCount = channelCount / 64
             var cursor = 0
-            for row in 0..<cCount {
-                let dstRow = cStart + row
-                let dstOff = dstRow * kRowBytes
-                gate.replaceSubrange(dstOff..<(dstOff + kRowBytes), with: rec[cursor..<(cursor + kRowBytes)])
-                cursor += kRowBytes
-                up.replaceSubrange(dstOff..<(dstOff + kRowBytes), with: rec[cursor..<(cursor + kRowBytes)])
-                cursor += kRowBytes
+            for row in 0..<channelCount {
+                let destination = (channelStart + row) * gateRowBytes
+                gate.replaceSubrange(destination..<(destination + gateRowBytes), with: record[cursor..<(cursor + gateRowBytes)])
+                cursor += gateRowBytes
+                up.replaceSubrange(destination..<(destination + gateRowBytes), with: record[cursor..<(cursor + gateRowBytes)])
+                cursor += gateRowBytes
             }
-            for outRow in 0..<K {
-                let dstOff = outRow * fullDownRowBytes + gStart * q4TileBytes
-                let len = gCount * q4TileBytes
-                down.replaceSubrange(dstOff..<(dstOff + len), with: rec[cursor..<(cursor + len)])
-                cursor += len
+            let localDownBytes = groupCount * tileBytes
+            for outputRow in 0..<K {
+                let destination = outputRow * fullDownRowBytes + groupStart * tileBytes
+                down.replaceSubrange(destination..<(destination + localDownBytes), with: record[cursor..<(cursor + localDownBytes)])
+                cursor += localDownBytes
             }
         }
         return (gate, up, down)
+    }
+
+    private static func rawExpertRecordBytes(channelCount: Int, hiddenDim: Int, tileBytes: Int) throws -> Int {
+        let gateUp = try checkedProduct(channelCount * 2 * (hiddenDim / 64), tileBytes)
+        let down = try checkedProduct(hiddenDim * (channelCount / 64), tileBytes)
+        let (sum, overflow) = gateUp.addingReportingOverflow(down)
+        guard !overflow else { throw TTDDPackerError.invalidGeometry("expert record size overflow") }
+        return sum
+    }
+
+    private static func checkedProduct(_ lhs: Int, _ rhs: Int) throws -> Int {
+        let (value, overflow) = lhs.multipliedReportingOverflow(by: rhs)
+        guard !overflow, value >= 0 else { throw TTDDPackerError.invalidGeometry("byte count overflow") }
+        return value
+    }
+
+    private static func align(_ value: Int) -> Int {
+        ((value + recordAlignment - 1) / recordAlignment) * recordAlignment
     }
 }
