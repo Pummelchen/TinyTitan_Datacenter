@@ -519,8 +519,15 @@ public final class SSDAIReader: Sendable {
         return try readExact(fd: fd, offset: offset, length: length, label: path)
     }
 
-    private static func readExact(fd: Int32, offset: UInt64, length: UInt64, label: String) throws -> Data {
-        guard length <= UInt64(Int.max), offset <= UInt64(Int64.max) else {
+    static func readExact(
+        fd: Int32,
+        offset: UInt64,
+        length: UInt64,
+        label: String,
+        maximumRequestSize: Int = 4 * 1024 * 1024,
+        onRead: ((Int) -> Void)? = nil
+    ) throws -> Data {
+        guard length <= UInt64(Int.max), offset <= UInt64(Int64.max), maximumRequestSize > 0 else {
             throw SSDAIReaderError.invalidHeader("read range is too large for \(label)")
         }
         var data = Data(count: Int(length))
@@ -528,10 +535,12 @@ public final class SSDAIReader: Sendable {
             var moved = 0
             while moved < raw.count {
                 guard let base = raw.baseAddress else { return }
-                let count = pread(fd, base.advanced(by: moved), raw.count - moved, off_t(offset) + off_t(moved))
+                let requestSize = min(raw.count - moved, maximumRequestSize)
+                let count = pread(fd, base.advanced(by: moved), requestSize, off_t(offset) + off_t(moved))
                 if count < 0, errno == EINTR { continue }
                 guard count > 0 else { throw SSDAIReaderError.readFailed(label, count == 0 ? 0 : errno) }
                 moved += count
+                onRead?(count)
             }
         }
         return data

@@ -147,7 +147,8 @@ final class V3PackageWriter {
     private func writeBytes(_ base: UnsafeRawPointer, count: Int, to handle: Int32) throws {
         var moved = 0
         while moved < count {
-            let written = Darwin.write(handle, base.advanced(by: moved), count - moved)
+            let requestSize = min(count - moved, 4 * 1024 * 1024)
+            let written = Darwin.write(handle, base.advanced(by: moved), requestSize)
             if written < 0, errno == EINTR { continue }
             guard written > 0 else { throw V3PackerError.ioFailed("Payload write failed: \(errno)") }
             moved += written

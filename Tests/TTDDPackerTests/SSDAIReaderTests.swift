@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import TTDDPacker
@@ -30,6 +31,32 @@ final class SSDAIReaderTests: XCTestCase {
         XCTAssertEqual(reader.manifest.expertsPerLayer, 1)
         XCTAssertEqual(reader.manifest.hiddenSize, 64)
         XCTAssertEqual(reader.manifest.intermediateSize, 64)
+    }
+
+    func testReadExactUsesBoundedRequestsForMultiChunkRawData() throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent("raw.bin")
+        let expected = Data((0..<200_000).map { UInt8(truncatingIfNeeded: $0) })
+        try expected.write(to: file)
+        let fd = open(file.path, O_RDONLY | O_NOFOLLOW)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { _ = close(fd) }
+        var reads: [Int] = []
+
+        let actual = try SSDAIReader.readExact(
+            fd: fd,
+            offset: 0,
+            length: UInt64(expected.count),
+            label: "bounded-raw-read",
+            maximumRequestSize: 32_768,
+            onRead: { reads.append($0) }
+        )
+
+        XCTAssertEqual(actual, expected)
+        XCTAssertEqual(reads, [32_768, 32_768, 32_768, 32_768, 32_768, 32_768, 3_392])
+        XCTAssertEqual(reads.reduce(0, +), expected.count)
     }
 
     func testRejectsTruncatedResidentPayloadAtReadTime() throws {
