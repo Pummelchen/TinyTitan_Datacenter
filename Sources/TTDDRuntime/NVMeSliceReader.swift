@@ -1,0 +1,119 @@
+import Darwin
+import Foundation
+import Metal
+
+public enum NVMeReaderError: Error, Equatable, Sendable {
+    case openFailed(path: String, errno: Int32)
+    case fcntlNoCacheFailed(errno: Int32)
+    case shortRead(offset: UInt64, expected: Int, actual: Int)
+}
+
+public struct SliceReadRequest: @unchecked Sendable {
+    public let fileOffset: UInt64
+    public let byteCount: Int
+    public let destination: UnsafeMutableRawPointer
+
+    public init(fileOffset: UInt64, byteCount: Int, destination: UnsafeMutableRawPointer) {
+        self.fileOffset = fileOffset
+        self.byteCount = byteCount
+        self.destination = destination
+    }
+}
+
+/// 4-worker `F_NOCACHE` parallel NVMe slice streamer (Plan V3 M4-1).
+/// Reads 16 KiB-aligned `544 KiB` / `816 KiB` expert slices directly into preallocated Metal buffers.
+public final class NVMeSliceReader: @unchecked Sendable {
+    private let fd: Int32
+    private let workers: [DispatchQueue]
+    private var closed = false
+    private let closeLock = NSLock()
+
+    public init(fileURL: URL, workerCount: Int = 4) throws {
+        precondition(workerCount >= 1 && workerCount <= 8)
+        let descriptor = Darwin.open(fileURL.path, O_RDONLY)
+        guard descriptor >= 0 else {
+            throw NVMeReaderError.openFailed(path: fileURL.path, errno: errno)
+        }
+        guard Darwin.fcntl(descriptor, F_NOCACHE, 1) == 0 else {
+            let err = errno
+            Darwin.close(descriptor)
+            throw NVMeReaderError.fcntlNoCacheFailed(errno: err)
+        }
+        self.fd = descriptor
+        self.workers = (0..<workerCount).map {
+            DispatchQueue(label: "ttdd.nvme.worker.\($0)", qos: .userInteractive)
+        }
+    }
+
+    deinit {
+        close()
+    }
+
+    public func close() {
+        closeLock.lock()
+        defer { closeLock.unlock() }
+        if !closed {
+            Darwin.close(fd)
+            closed = true
+        }
+    }
+
+    /// Reads all requested slices in parallel across the `F_NOCACHE` worker pool.
+    public func readBatch(_ requests: [SliceReadRequest]) throws {
+        if requests.isEmpty { return }
+        if requests.count == 1 {
+            try readOne(requests[0])
+            return
+        }
+        let grp = DispatchGroup()
+        let lock = NSLock()
+        let errBox = ReaderErrorBox()
+
+        for (index, req) in requests.enumerated() {
+            let queue = workers[index % workers.count]
+            grp.enter()
+            queue.async { [self] in
+                do {
+                    try self.readOne(req)
+                } catch {
+                    lock.lock()
+                    errBox.record(error)
+                    lock.unlock()
+                }
+                grp.leave()
+            }
+        }
+        grp.wait()
+        try errBox.throwIfPresent()
+    }
+
+    private func readOne(_ req: SliceReadRequest) throws {
+        var done = 0
+        while done < req.byteCount {
+            let n = Darwin.pread(
+                fd,
+                req.destination.advanced(by: done),
+                req.byteCount - done,
+                off_t(req.fileOffset) + off_t(done)
+            )
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw NVMeReaderError.shortRead(offset: req.fileOffset, expected: req.byteCount, actual: done)
+            }
+            if n == 0 {
+                throw NVMeReaderError.shortRead(offset: req.fileOffset, expected: req.byteCount, actual: done)
+            }
+            done += n
+        }
+    }
+}
+
+private final class ReaderErrorBox: @unchecked Sendable {
+    private var first: Error?
+    func record(_ error: Error) {
+        if first == nil { first = error }
+    }
+    func throwIfPresent() throws {
+        if let first { throw first }
+    }
+}
