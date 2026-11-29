@@ -9,12 +9,14 @@ public enum TTDDPackageError: Error, Equatable, Sendable {
     case emptyPath
     case absolutePath(String)
     case escapingPath(String)
+    case invalidPath(String)
     case duplicateReplica(UInt8)
     case ownerListedAsReplica(UInt8)
     case duplicateConsumer(UInt8)
     case nodeRankMismatch
     case formatVersionMismatch(manifest: UInt16, cluster: UInt16)
     case placementNotPhysicalOnNode(tensor: String, node: String)
+    case overlappingPayloadRange(path: String, first: ByteRange, second: ByteRange)
     case invalidClusterManifestCount(Int)
     case duplicateManifestRank(UInt8)
     case clusterIdentityMismatch
@@ -23,11 +25,14 @@ public enum TTDDPackageError: Error, Equatable, Sendable {
     case logicalCoverageGap(tensor: String, expected: UInt64, actual: UInt64)
     case logicalCoverageOverlap(String)
     case mixedLogicalCoverage(String)
+    case missingPhysicalReplica(tensor: String, rank: UInt8)
+    case mismatchedPhysicalReplica(tensor: String, rank: UInt8)
     case invalidLayer(UInt8)
     case invalidExpert(UInt16)
     case invalidPLEHead(UInt8)
     case invalidQSAHead(UInt8)
     case invalidRoutePlan
+    case duplicateRouteExpert(UInt16)
 }
 
 public struct TensorID: Hashable, Sendable {
@@ -93,7 +98,7 @@ public struct ByteRange: Equatable, Hashable, Sendable {
     }
 
     internal var isPayloadAligned: Bool {
-        offset.isMultiple(of: 16 * 1024) && length.isMultiple(of: 16 * 1024)
+        length > 0 && offset.isMultiple(of: 16 * 1024) && length.isMultiple(of: 16 * 1024)
     }
 }
 
@@ -124,8 +129,17 @@ public struct PackagePath: Hashable, Sendable {
     public init(rawValue: String) throws {
         guard !rawValue.isEmpty else { throw TTDDPackageError.emptyPath }
         guard !rawValue.hasPrefix("/") else { throw TTDDPackageError.absolutePath(rawValue) }
-        guard !rawValue.split(separator: "/", omittingEmptySubsequences: false).contains("..") else {
-            throw TTDDPackageError.escapingPath(rawValue)
+        guard !rawValue.hasSuffix("/"), !rawValue.contains("\\"), !rawValue.utf8.contains(0) else {
+            throw TTDDPackageError.invalidPath(rawValue)
+        }
+        let segments = rawValue.split(separator: "/", omittingEmptySubsequences: false)
+        for segment in segments {
+            if segment == ".." {
+                throw TTDDPackageError.escapingPath(rawValue)
+            }
+            if segment.isEmpty || segment == "." {
+                throw TTDDPackageError.invalidPath(rawValue)
+            }
         }
         self.rawValue = rawValue
     }

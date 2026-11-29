@@ -31,13 +31,13 @@ final class TTDDPackageTests: XCTestCase {
         ))
     }
 
-    func testPayloadRangesRequire16KiBAlignmentButLogicalRangesDoNot() throws {
+    func testPayloadRangesRequireNonZero16KiBAlignmentButLogicalRangesDoNot() throws {
         XCTAssertNoThrow(try makeManifest(placements: [makePlacement(
             logicalRange: ByteRange(offset: 1, length: 127),
             payloadOffset: 16 * 1024,
             payloadLength: 32 * 1024
         )]))
-        for (offset, length) in [(UInt64(1), UInt64(16 * 1024)), (UInt64(0), UInt64(1))] {
+        for (offset, length) in [(UInt64(1), UInt64(16 * 1024)), (UInt64(0), UInt64(1)), (UInt64(0), UInt64(0))] {
             XCTAssertThrowsError(try makeManifest(placements: [makePlacement(
                 payloadOffset: offset,
                 payloadLength: length
@@ -45,11 +45,14 @@ final class TTDDPackageTests: XCTestCase {
         }
     }
 
-    func testManifestPathsMustBeContainedRelativePaths() throws {
-        for path in ["payload.bin", "tensors/layer-0/expert-1.bin", "a/./b", "a//b"] {
+    func testManifestPathsMustBeCleanContainedRelativePaths() throws {
+        for path in ["payload.bin", "tensors/layer-0/expert-1.bin"] {
             XCTAssertEqual(try PackagePath(rawValue: path).rawValue, path)
         }
-        for path in ["", "/tmp/payload.bin", "../payload.bin", "a/../payload.bin", "a/../../payload.bin"] {
+        for path in [
+            "", "/tmp/payload.bin", "../payload.bin", "a/../payload.bin", "a/../../payload.bin",
+            "a/./b", "a//b", "dir/", ".", "a\\b", "payload\0.bin",
+        ] {
             XCTAssertThrowsError(try PackagePath(rawValue: path), "accepted invalid path: \(path)")
         }
         XCTAssertThrowsError(try JSONDecoder().decode(PackagePath.self, from: Data("\"../escape\"".utf8)))
@@ -74,9 +77,30 @@ final class TTDDPackageTests: XCTestCase {
         XCTAssertThrowsError(try makePlacement(consumers: [rank(1), rank(1)]))
     }
 
-    func testManifestRejectsNodeRankAndFormatVersionDisagreement() throws {
+    func testManifestRejectsNodeRankFormatVersionAndOverlappingPayloads() throws {
         XCTAssertThrowsError(try makeManifest(nodeIndex: 1, rank: rank(1)))
-        XCTAssertThrowsError(try makeManifest(formatVersion: 2))
+        XCTAssertThrowsError(try makeManifest(formatVersion: 1))
+
+        let first = try makePlacement(
+            tensor: "tensor-a",
+            payloadPath: "shared.bin",
+            payloadOffset: 0,
+            payloadLength: 32 * 1024
+        )
+        let overlapping = try makePlacement(
+            tensor: "tensor-b",
+            payloadPath: "shared.bin",
+            payloadOffset: 16 * 1024,
+            payloadLength: 16 * 1024
+        )
+        let adjacent = try makePlacement(
+            tensor: "tensor-b",
+            payloadPath: "shared.bin",
+            payloadOffset: 32 * 1024,
+            payloadLength: 16 * 1024
+        )
+        XCTAssertThrowsError(try makeManifest(placements: [first, overlapping]))
+        XCTAssertNoThrow(try makeManifest(placements: [first, adjacent]))
     }
 
     func testSyntheticFixturesCannotBeLabeledVerified() throws {
@@ -146,7 +170,7 @@ final class TTDDPackageTests: XCTestCase {
         XCTAssertThrowsError(try NodePackageManifest.validateCluster(manifests))
     }
 
-    func testIntentionalReplicasDoNotCountAsDuplicateAuthority() throws {
+    func testIntentionalReplicasAreValidatedAcrossClusterManifests() throws {
         let sharedRange = try ByteRange(offset: 0, length: 1024)
         let authoritative = try makePlacement(
             tensor: "replicated",
@@ -162,23 +186,51 @@ final class TTDDPackageTests: XCTestCase {
         )
         let manifests = try makeClusterManifests(placements: [[authoritative], [replica], [], []])
         XCTAssertNoThrow(try NodePackageManifest.validateCluster(manifests))
+
+        // Missing replica on declared rank 1 must fail.
+        let missingReplica = try makeClusterManifests(placements: [[authoritative], [], [], []])
+        XCTAssertThrowsError(try NodePackageManifest.validateCluster(missingReplica))
+
+        // Mismatched metadata (different consumers) on replica rank 1 must fail.
+        let mismatchedReplica = try makePlacement(
+            tensor: "replicated",
+            logicalRange: sharedRange,
+            owner: rank(0),
+            replicas: [rank(1)],
+            consumers: [rank(1)]
+        )
+        let mismatchedCluster = try makeClusterManifests(placements: [[authoritative], [mismatchedReplica], [], []])
+        XCTAssertThrowsError(try NodePackageManifest.validateCluster(mismatchedCluster))
     }
 
-    func testExpertOwnershipCoversEveryLayerAndExpertExactlyOnce() throws {
-        let ownership = ExpertOwnership()
-        let ranges = try (0..<4).map { try ownership.authoritativeRange(for: rank(UInt8($0))) }
-        XCTAssertEqual(ranges.map(\.lowerBound), [0, 128, 256, 384])
-        XCTAssertEqual(ranges.map(\.upperBound), [128, 256, 384, 512])
+    func testSlicedExpertLayoutCoversExactGroup64BoundariesWithEqualPerNodeBytes() throws {
+        let layout = SlicedExpertLayout()
+        var totalBytesPerRank = [UInt64](repeating: 0, count: 4)
 
         for layer in UInt8(0)..<UInt8(48) {
             for expert in UInt16(0)..<UInt16(512) {
-                let owner = try ownership.owner(layer: layer, expert: expert)
-                XCTAssertEqual(owner, rank(UInt8(expert / 128)))
-                XCTAssertEqual(ranges.filter { $0.contains(expert) }.count, 1)
+                let slices = try layout.routedSlices(layer: layer, expert: expert)
+                XCTAssertEqual(slices.count, 4)
+                XCTAssertEqual(slices.map(\.rank.rawValue), [0, 1, 2, 3])
+                var expectedStart: UInt16 = 0
+                for slice in slices {
+                    XCTAssertEqual(slice.channelStart, expectedStart)
+                    XCTAssertTrue(slice.channelCount == 128 || slice.channelCount == 192)
+                    XCTAssertEqual(slice.channelCount % SlicedExpertLayout.quantGroupSize, 0)
+                    XCTAssertTrue(slice.alignedRecordBytes.isMultiple(of: 16 * 1024))
+                    expectedStart += slice.channelCount
+                    totalBytesPerRank[Int(slice.rank.rawValue)] += slice.alignedRecordBytes
+                }
+                XCTAssertEqual(expectedStart, SlicedExpertLayout.intermediateWidth)
             }
+            let shared = try layout.sharedSlices(layer: layer)
+            XCTAssertEqual(shared.map(\.channelCount).reduce(0, +), SlicedExpertLayout.intermediateWidth)
         }
-        XCTAssertThrowsError(try ownership.owner(layer: 48, expert: 0))
-        XCTAssertThrowsError(try ownership.owner(layer: 0, expert: 512))
+        // Every node stores the exact same total routed-expert bytes across the 48 layers.
+        XCTAssertEqual(Set(totalBytesPerRank).count, 1)
+        XCTAssertThrowsError(try layout.routedSlices(layer: 48, expert: 0))
+        XCTAssertThrowsError(try layout.routedSlices(layer: 0, expert: 512))
+        XCTAssertThrowsError(try layout.sharedSlices(layer: 48))
     }
 
     func testPLEAssignsFourOfSixteenHeadsPerRank() throws {
@@ -217,18 +269,17 @@ final class TTDDPackageTests: XCTestCase {
         XCTAssertThrowsError(try QSAPlacement.assignment(forQueryHead: 24))
     }
 
-    func testRoutePlanPreservesEveryOriginalTopKSlotAndUsesAuthoritativeOwner() throws {
+    func testRoutePlanPreservesEveryOriginalTopKSlotAndRejectsDuplicates() throws {
         let experts: [UInt16] = [0, 127, 128, 255, 256, 383, 384, 511, 42, 400]
         let plan = try RoutePlan(layer: 47, expertIDs: experts)
         XCTAssertEqual(plan.slots.map(\.originalTopKSlot), Array(UInt16(0)..<UInt16(10)))
         XCTAssertEqual(plan.slots.map(\.expertID), experts)
-        XCTAssertEqual(plan.slots.map(\.authoritativeRank), [
-            rank(0), rank(0), rank(1), rank(1), rank(2),
-            rank(2), rank(3), rank(3), rank(0), rank(3),
-        ])
+        XCTAssertEqual(try JSONDecoder().decode(RoutePlan.self, from: canonicalEncode(plan)), plan)
+
         XCTAssertThrowsError(try RoutePlan(layer: 48, expertIDs: experts))
-        XCTAssertThrowsError(try RoutePlan(layer: 48, expertIDs: []))
+        XCTAssertThrowsError(try RoutePlan(layer: 0, expertIDs: []))
         XCTAssertThrowsError(try RoutePlan(layer: 0, expertIDs: [512]))
+        XCTAssertThrowsError(try RoutePlan(layer: 0, expertIDs: [10, 20, 10]))
     }
 }
 
@@ -247,7 +298,7 @@ private func digest(_ value: UInt8) -> Digest {
 private func makeIdentity() throws -> ClusterIdentity {
     try ClusterIdentity(
         protocolVersion: 1,
-        packageFormatVersion: 1,
+        packageFormatVersion: NodePackageManifest.currentFormatVersion,
         modelIdentity: "synthetic-model",
         topologyIdentity: "synthetic-ring",
         nodePackageDigests: Dictionary(uniqueKeysWithValues: (1...4).map {
@@ -262,6 +313,7 @@ private func makePlacement(
     owner: Rank = rank(0),
     replicas: [Rank] = [],
     consumers: [Rank] = [],
+    payloadPath: String? = nil,
     payloadOffset: UInt64 = 0,
     payloadLength: UInt64 = 16 * 1024
 ) throws -> TensorPlacement {
@@ -269,7 +321,7 @@ private func makePlacement(
         tensor: TensorID(rawValue: tensor),
         shape: TensorShape(dimensions: [1]),
         logicalRange: logicalRange,
-        payloadPath: PackagePath(rawValue: "payloads/\(tensor).bin"),
+        payloadPath: PackagePath(rawValue: payloadPath ?? "payloads/\(tensor).bin"),
         payloadRange: ByteRange(offset: payloadOffset, length: payloadLength),
         authoritativeOwner: owner,
         physicalReplicas: replicas,
@@ -280,7 +332,7 @@ private func makePlacement(
 private func makeManifest(
     nodeIndex: Int = 1,
     rank: Rank? = nil,
-    formatVersion: UInt16 = 1,
+    formatVersion: UInt16 = NodePackageManifest.currentFormatVersion,
     placements: [TensorPlacement]? = nil
 ) throws -> NodePackageManifest {
     let node = node(nodeIndex)

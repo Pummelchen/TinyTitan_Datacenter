@@ -1,22 +1,85 @@
 import Foundation
 import TTDDCore
 
-public struct ExpertOwnership: Sendable {
+/// Plan V3 4-way group-64 tensor-sliced expert geometry (`192/192/128/128` rotated).
+///
+/// Every routed and shared SwiGLU expert has `intermediateWidth = 640` (`10` quantization groups of `64`).
+/// Splitting those 10 groups as `3, 3, 2, 2` (`192, 192, 128, 128` channels) rotated by `(layer + expert) % 4`
+/// (and `layer % 4` for shared experts) cuts strictly on existing group-64 boundaries with zero re-quantization,
+/// exact 1/4 total byte balance per node, and 16 KiB-aligned SSD records (`544 KiB` / `816 KiB`).
+public struct ExpertSlice: Equatable, Hashable, Sendable, Codable {
+    public let rank: Rank
+    public let channelStart: UInt16
+    public let channelCount: UInt16
+    public let alignedRecordBytes: UInt64
+
+    public var channelRange: Range<UInt16> {
+        channelStart..<(channelStart + channelCount)
+    }
+
+    public var groupCount: UInt16 {
+        channelCount / SlicedExpertLayout.quantGroupSize
+    }
+}
+
+public struct SlicedExpertLayout: Sendable {
     public static let layerCount: UInt8 = 48
     public static let expertsPerLayer: UInt16 = 512
-    public static let expertsPerRank: UInt16 = 128
+    public static let intermediateWidth: UInt16 = 640
+    public static let quantGroupSize: UInt16 = 64
+    public static let totalGroups: UInt16 = 10
+
+    /// Exact 16 KiB-aligned 4-bit group-64 SwiGLU slice record sizes (`gate + up + down`, K=2560).
+    /// - 128 channels: `3 * 128 * 2560 * 0.5625 = 552,960 B` → `557,056 B` (`544 KiB`, 34 × 16 KiB)
+    /// - 192 channels: `3 * 192 * 2560 * 0.5625 = 829,440 B` → `835,584 B` (`816 KiB`, 51 × 16 KiB)
+    public static let aligned128ChannelBytes: UInt64 = 557_056
+    public static let aligned192ChannelBytes: UInt64 = 835_584
 
     public init() {}
 
-    public func authoritativeRange(for rank: Rank) throws -> Range<UInt16> {
-        let lowerBound = UInt16(rank.rawValue) * Self.expertsPerRank
-        return lowerBound..<(lowerBound + Self.expertsPerRank)
-    }
-
-    public func owner(layer: UInt8, expert: UInt16) throws -> Rank {
+    /// Returns the 4 disjoint, contiguous slices (ordered by rank `0..3`) for a routed expert.
+    public func routedSlices(layer: UInt8, expert: UInt16) throws -> [ExpertSlice] {
         guard layer < Self.layerCount else { throw TTDDPackageError.invalidLayer(layer) }
         guard expert < Self.expertsPerLayer else { throw TTDDPackageError.invalidExpert(expert) }
-        return Rank(rawValue: UInt8(expert / Self.expertsPerRank))!
+        let rotation = UInt8((UInt32(layer) + UInt32(expert)) & 3)
+        return makeSlices(rotation: rotation)
+    }
+
+    /// Returns the slice owned by `rank` for a routed expert.
+    public func routedSlice(layer: UInt8, expert: UInt16, rank: Rank) throws -> ExpertSlice {
+        try routedSlices(layer: layer, expert: expert)[Int(rank.rawValue)]
+    }
+
+    /// Returns the 4 disjoint, contiguous slices (ordered by rank `0..3`) for a layer's shared expert.
+    public func sharedSlices(layer: UInt8) throws -> [ExpertSlice] {
+        guard layer < Self.layerCount else { throw TTDDPackageError.invalidLayer(layer) }
+        return makeSlices(rotation: layer & 3)
+    }
+
+    /// Returns the slice owned by `rank` for a layer's shared expert.
+    public func sharedSlice(layer: UInt8, rank: Rank) throws -> ExpertSlice {
+        try sharedSlices(layer: layer)[Int(rank.rawValue)]
+    }
+
+    private func makeSlices(rotation: UInt8) -> [ExpertSlice] {
+        let wideA = rotation
+        let wideB = (rotation + 1) & 3
+        var offset: UInt16 = 0
+        var slices: [ExpertSlice] = []
+        slices.reserveCapacity(4)
+        for rawRank in UInt8(0)..<UInt8(4) {
+            let isWide = rawRank == wideA || rawRank == wideB
+            let count: UInt16 = isWide ? 192 : 128
+            let bytes = isWide ? Self.aligned192ChannelBytes : Self.aligned128ChannelBytes
+            slices.append(ExpertSlice(
+                rank: Rank(rawValue: rawRank)!,
+                channelStart: offset,
+                channelCount: count,
+                alignedRecordBytes: bytes
+            ))
+            offset += count
+        }
+        return slices
     }
 }
 
@@ -91,15 +154,15 @@ public enum QSAPlacement {
     }
 }
 
+/// One routed top-k slot in Plan V3. All 4 ranks evaluate their local `SlicedExpertLayout` slice
+/// for every selected expert and combine via a single `10 KiB` bidirectional 2-hop all-reduce.
 public struct RouteSlot: Codable, Equatable, Sendable {
     public let originalTopKSlot: UInt16
     public let expertID: UInt16
-    public let authoritativeRank: Rank
 
-    public init(originalTopKSlot: UInt16, expertID: UInt16, authoritativeRank: Rank) {
+    public init(originalTopKSlot: UInt16, expertID: UInt16) {
         self.originalTopKSlot = originalTopKSlot
         self.expertID = expertID
-        self.authoritativeRank = authoritativeRank
     }
 }
 
@@ -108,17 +171,21 @@ public struct RoutePlan: Equatable, Sendable {
     public let slots: [RouteSlot]
 
     public init(layer: UInt8, expertIDs: [UInt16]) throws {
-        guard layer < ExpertOwnership.layerCount else { throw TTDDPackageError.invalidLayer(layer) }
-        let ownership = ExpertOwnership()
+        guard layer < SlicedExpertLayout.layerCount else { throw TTDDPackageError.invalidLayer(layer) }
+        guard !expertIDs.isEmpty else { throw TTDDPackageError.invalidRoutePlan }
+        var seen = Set<UInt16>()
+        seen.reserveCapacity(expertIDs.count)
         var slots: [RouteSlot] = []
         slots.reserveCapacity(expertIDs.count)
         for (index, expert) in expertIDs.enumerated() {
+            guard expert < SlicedExpertLayout.expertsPerLayer else {
+                throw TTDDPackageError.invalidExpert(expert)
+            }
+            guard seen.insert(expert).inserted else {
+                throw TTDDPackageError.duplicateRouteExpert(expert)
+            }
             guard let slot = UInt16(exactly: index) else { throw TTDDPackageError.invalidRoutePlan }
-            slots.append(try RouteSlot(
-                originalTopKSlot: slot,
-                expertID: expert,
-                authoritativeRank: ownership.owner(layer: layer, expert: expert)
-            ))
+            slots.append(RouteSlot(originalTopKSlot: slot, expertID: expert))
         }
         self.layer = layer
         self.slots = slots

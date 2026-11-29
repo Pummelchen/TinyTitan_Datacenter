@@ -2,7 +2,8 @@ import Foundation
 import TTDDCore
 
 public struct NodePackageManifest: Equatable, Sendable {
-    public static let currentFormatVersion: UInt16 = 1
+    /// Format version 2 corresponds to Plan V3 (4-way group-64 sliced experts + hardened validation).
+    public static let currentFormatVersion: UInt16 = 2
 
     public let formatVersion: UInt16
     public let node: NodeID
@@ -67,6 +68,23 @@ public struct NodePackageManifest: Equatable, Sendable {
                 )
             }
         }
+        let placementsByPath = Dictionary(grouping: placements, by: \.payloadPath)
+        for (path, pathPlacements) in placementsByPath {
+            let sorted = pathPlacements.map(\.payloadRange).sorted {
+                ($0.offset, $0.length) < ($1.offset, $1.length)
+            }
+            for index in 1..<sorted.count {
+                let previous = sorted[index - 1]
+                let current = sorted[index]
+                if current.offset < previous.end {
+                    throw TTDDPackageError.overlappingPayloadRange(
+                        path: path.rawValue,
+                        first: previous,
+                        second: current
+                    )
+                }
+            }
+        }
     }
 
     public func canonicalEncoding() throws -> Data {
@@ -112,9 +130,36 @@ public struct NodePackageManifest: Equatable, Sendable {
                 guard wholeTensor.count == 1, authoritative.count == 1 else {
                     throw TTDDPackageError.duplicateAuthoritativeCoverage(tensor.rawValue)
                 }
-                continue
+            } else {
+                try validateLogicalCoverage(of: tensor, ranges: ranged)
             }
-            try validateLogicalCoverage(of: tensor, ranges: ranged)
+
+            // Verify every declared physical replica exists on its target node with matching metadata.
+            for authEntry in authoritative {
+                let auth = authEntry.placement
+                for replicaRank in auth.physicalReplicas {
+                    let matchingOnRank = entries.filter {
+                        $0.manifest.rank == replicaRank && $0.placement.logicalRange == auth.logicalRange
+                    }
+                    guard let replicaEntry = matchingOnRank.first else {
+                        throw TTDDPackageError.missingPhysicalReplica(
+                            tensor: tensor.rawValue,
+                            rank: replicaRank.rawValue
+                        )
+                    }
+                    let replica = replicaEntry.placement
+                    guard matchingOnRank.count == 1,
+                          replica.shape == auth.shape,
+                          replica.authoritativeOwner == auth.authoritativeOwner,
+                          replica.physicalReplicas == auth.physicalReplicas,
+                          replica.consumers == auth.consumers else {
+                        throw TTDDPackageError.mismatchedPhysicalReplica(
+                            tensor: tensor.rawValue,
+                            rank: replicaRank.rawValue
+                        )
+                    }
+                }
+            }
         }
     }
 

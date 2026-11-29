@@ -1,6 +1,6 @@
 # TTDD package format foundations
 
-Status: source-independent Task 2A contracts implemented in `TTDDCore` and `TTDDPackage`. The distributed architecture remains proposed. These types do not establish Qwen source compatibility, real package sizes, model correctness, or execution readiness.
+Status: source-independent Task 2A / 2A.1 contracts implemented in `TTDDCore` and `TTDDPackage` aligned with **Plan V3** (`formatVersion = 2`). The distributed architecture remains proposed. These types do not establish Qwen source compatibility, real package sizes, model correctness, or execution readiness.
 
 ## Scope and stable representations
 
@@ -21,7 +21,8 @@ Codable forms use JSON as follows:
 | `TensorPlacement` | Object containing tensor, shape, optional logical range, payload path/range, authoritative owner, physical replicas, and consumers |
 | `NodePackageManifest` | Object containing format version, node/rank, cluster identity, verification state, and placements |
 | `QSAKVAssignment` | Validated KV-head integer; all other assignment fields are derived deterministically |
-| `RoutePlan` | Layer plus original top-k slot, expert ID, and authoritative rank records |
+| `SlicedExpertLayout` / `ExpertSlice` | Plan V3 4-way group-64 intermediate-channel slicing (`192/192/128/128` rotated by `(layer + expert) % 4` for routed experts and `layer % 4` for shared experts), yielding exact 16 KiB-aligned `544 KiB` / `816 KiB` records |
+| `RoutePlan` | Layer plus original top-k slot and unique expert ID records (all 4 ranks evaluate their local slice) |
 
 ## Canonical JSON and digests
 
@@ -64,20 +65,20 @@ Each physical placement records one `authoritativeOwner`, zero or more `physical
 - Consumers identify ranks that use the value; consumer placement is independent of storage ownership and does not imply another authoritative evaluator.
 - A placement listed in a node manifest must be physically present on that node as either its authoritative copy or an intentional replica.
 
-Cluster coverage validation counts only authoritative copies. Replicas do not turn into duplicate authority. Whole tensors without logical ranges must have exactly one authoritative placement. Ranged tensors must have contiguous, nonoverlapping authoritative logical ranges beginning at zero; gaps, overlaps, and duplicate authority are rejected. The expected tensor namespace and expected final logical extent must come from the verified source inventory in the future packer.
+Cluster coverage validation counts only authoritative copies, and also verifies that every declared `physicalReplicas` rank contains a matching placement (`shape`, `logicalRange`, `authoritativeOwner`, `physicalReplicas`, `consumers`) on that node's manifest. Replicas do not turn into duplicate authority. Whole tensors without logical ranges must have exactly one authoritative placement. Ranged tensors must have contiguous, nonoverlapping authoritative logical ranges beginning at zero; gaps, overlaps, and duplicate authority are rejected. Within a single node manifest, duplicate or overlapping `(payloadPath, payloadRange)` intervals are rejected. The expected tensor namespace and expected final logical extent must come from the verified source inventory in the future packer.
 
-Initial deterministic assignments are:
+Deterministic Plan V3 assignments (`formatVersion = 2`) are:
 
-- Routed experts: 48 layers, 512 experts per layer, and four disjoint half-open ranges `0..<128`, `128..<256`, `256..<384`, and `384..<512` on ranks 0 through 3. Every `(layer, expert)` has exactly one initial authoritative owner.
-- PLE: 16 heads, four consecutive heads per rank, so rank `r` owns heads `4*r..<4*r+4`.
-- QSA KV: KV0 is physically present on ranks 0 and 1 for query heads 0 through 11, with rank 0 authoritative and rank 1 a replica. KV1 is physically present on ranks 2 and 3 for query heads 12 through 23, with rank 2 authoritative and rank 3 a replica. Each KV head therefore has two physical consumer/owner nodes without introducing two authoritative evaluators.
-- `RoutePlan`: preserves every original top-k slot and maps its expert ID to that expert's authoritative rank. It contains no remote activation request; replicated routing lets each owner start its own selected local work.
+- **Routed & shared experts (`SlicedExpertLayout`):** 48 layers, 512 routed experts per layer, `intermediateWidth = 640` (`10` quantization groups of `64`). Every routed expert is sliced across all 4 ranks on exact group-64 boundaries as `192/192/128/128` channels (`3, 3, 2, 2` groups), rotated by `(layer + expert) % 4` (and `layer % 4` for shared experts). Every node stores exact 1/4 of total bytes (`557,056 B` / `835,584 B` 16 KiB-aligned records).
+- **PLE:** 16 heads, four consecutive heads per rank, so rank `r` owns heads `4*r..<4*r+4`.
+- **QSA KV:** KV0 is physically present on ranks 0 and 1 for query heads 0 through 11, with rank 0 authoritative and rank 1 a replica. KV1 is physically present on ranks 2 and 3 for query heads 12 through 23, with rank 2 authoritative and rank 3 a replica.
+- **`RoutePlan`:** preserves every original top-k slot, rejects empty plans and duplicate `expertID`s, and drives local slice evaluation on all 4 ranks with zero remote activation requests.
 
 ## Range and path containment
 
-Byte-range addition is checked before computing `end`; an overflowing range is invalid. Payload offsets and lengths must be multiples of 16 KiB. Logical tensor ranges do not require payload alignment. All four cluster manifests must have distinct ranks and the same cluster identity.
+Byte-range addition is checked before computing `end`; an overflowing range is invalid. Payload offsets and lengths must be multiples of 16 KiB, and payload lengths must be strictly positive (`length > 0`). Logical tensor ranges do not require payload alignment. All four cluster manifests must have distinct ranks and the same cluster identity.
 
-Manifest payload paths are nonempty relative strings. Absolute paths and any `..` path component are rejected. This string rule does not normalize paths, access the filesystem, or detect symlinks.
+Manifest payload paths are nonempty, clean relative strings. Absolute paths, trailing slashes, empty segments (`//`), `.` segments, `..` components, backslashes, and NUL bytes are rejected. This string rule does not normalize paths, access the filesystem, or detect symlinks.
 
 The future loader must contain filesystem resolution under the selected node root. It must resolve every path component, reject unsafe links (including symlink escapes), and verify that the opened payload remains beneath that root. String validation alone is not a symlink check and must not be represented as one.
 
