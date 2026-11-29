@@ -1282,10 +1282,10 @@ class NgramTable:
         # checkpoint whose vocab sizes do not already fill the last alignment
         # block could never finish.
         expected = self.data_rows if self.data_rows is not None else self.expected_rows
-        if self.rows != expected:
+        if self.rows != expected and self.rows != self.expected_rows:
             raise ValueError(
                 f"n-gram table has {self.rows} addressable rows, expected {expected} "
-                f"(the sum of ngram_heads_vocab_sizes)"
+                f"(the sum of ngram_heads_vocab_sizes) or {self.expected_rows} (padded)"
             )
         padding = self.expected_rows - self.rows
         if padding > 0:
