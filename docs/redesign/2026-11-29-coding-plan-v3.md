@@ -219,7 +219,7 @@ public struct WireFrameHeader: Sendable {
 
 #### M5-3: Phase B2 — Qwen 3.8 MTP Speculative Decoding (Blocked) & 10+ tok/s Gate (`TTDDRuntime`)
 - **Files:** Future `Sources/TTDDRuntime/MTPSpeculativeDecoder.swift`, release qualification report.
-- **Spec:** The verified Phase A source contains no `mtp.*` tensors, so MTP implementation is blocked and no MTP throughput claim is allowed. Re-open only with a separately verified MTP-bearing source; then draft `K = 2..3`, use lossless rejection sampling, and run the full qualification matrix.
+- **Spec:** The base Phase A source contains no `mtp.*` tensors. A separate 31-tensor BF16 artifact exists at `models/qwen3.8-flash-next_mtp/`; first create a new verified MTP-bearing SSDAI clone and repack. MTP execution is not implemented and no MTP throughput claim is allowed. Then draft `K = 1` for correctness before `K = 2..3` with lossless rejection sampling and the full qualification matrix.
 - **Gate:** Sustained post-warmup **≥ 10.0 decode tok/s** at 32K with all correctness and ≤ 3.8 GiB zero-swap memory gates green in the same configuration.
 
 ---

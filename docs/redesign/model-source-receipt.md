@@ -19,6 +19,16 @@ Read-only inspection of the verified resident index found **zero `mtp.*` tensor 
 
 Source constants are retained bit-for-bit for reconstruction. HC `1/HC`, GDN `1/√DV`, and `exp(A_log)` are applied kernel-side rather than replacing source values during packing.
 
+## Separate MTP artifact located
+
+`models/qwen3.8-flash-next_mtp/mtp.safetensors` now provides **31 unchanged BF16 `mtp.*` tensors** (5,214,305,544 bytes including header) for one full-attention/MoE draft layer. It is a separate artifact, not a standalone model, and is not referenced by the verified base SSDAI or the four existing Phase A packages.
+
+- `mtp.safetensors` SHA-256: `fc2df58dee2bfa2d7e3e73c0f0b2b7ef403501d4441886d5bb7c82f1b73f623b`
+- `config.json` SHA-256: `889658f2508e8c61d409b02e70e0d78d8d4452ec65aaafbe129805d213d2e74b`
+- `generation_config.json` SHA-256: `e70c136c1b78ddc1fb0905bac8e733a4dc448d4f852a5dd75143fffc70be550e`
+
+Phase B2 next requires a deterministic converter that creates a **new verified MTP-bearing SSDAI clone**, preserving every base byte and receipt invariant. Existing packages remain `absent_unavailable`; this artifact does not change their identity. Execution, `phaseB2Ready`, and performance claims remain false/pending until converted, repacked, and implemented.
+
 ## Verified File SHA-256 Digests
 
 | Relative Path | Size (Bytes) | SHA-256 |

@@ -26,7 +26,7 @@ The delivered verified SSDAI source install has this exact precision layout (`co
 - **PLE n-gram table (`ngram_table.bin`):** original 16-bit FP16 (`16` prime-sized heads, `320,001,446 × 160` = `95.368 GiB`).
 - **All other quantized matrices (`embed_tokens`, `lm_head`, GDN, QSA, HC mixers, PLE projections, indexer, router, shared expert):** 8-bit affine group-64.
 - **Norms, conv1d, `A_log`, `dt_bias`:** BF16 (`linear_attn.norm.weight` verified `BF16 [128]` per V-head).
-- **MTP draft head (`mtp.*`):** **Absent from the verified Phase A SSDAI source.** Packages record `absent_unavailable` and `phaseB2Ready = false`; Phase B2 requires a separately verified MTP-bearing source.
+- **MTP draft head (`mtp.*`):** Absent from the verified base SSDAI and existing Phase A packages. A separate `models/qwen3.8-flash-next_mtp/mtp.safetensors` artifact now supplies 31 BF16 MTP tensors with recorded hashes. A converter must produce a new verified MTP-bearing SSDAI clone before repacking; execution and `phaseB2Ready` remain disabled.
 
 The TTDD packer consumes this verified SSDAI install directly with **zero re-quantization** in the baseline path.
 
@@ -112,7 +112,7 @@ Compute (`~32 ms`) + Uniform Ring Comm (`~16.8 ms`) = **`~48.8 ms/token` (~20.5 
    - Synchronized global LRU/S3-FIFO cache (`~2,240` global experts = `1.44 GiB/node`), 4-reader parallel slice streaming (`~71–74 ms` exposed SSD), fused 10-expert Metal Q4 GEMV, uniform `10 KiB` BI 2-hop collectives. Proves full 48-layer parity, 32K prefill/decode, and zero-swap stability on `41.48 GiB/node` disk.
 2. **V3 Phase B — Bridging the Final ~22 ms to ≥ 10 tok/s:**
    - **B1 — Cross-Layer Predictive SSD Prefetch:** Predict next-layer top-k misses during layer `l`'s compute/comm and prefetch their `544–816 KiB` slices on idle NVMe queues. Because all 4 nodes prefetch slices in parallel, hiding just **35% of misses** cuts exposed SSD from `~73 ms` to **`~47 ms`** → **`~96 ms/token` (`10.4 tok/s`)**; hiding 55% reaches **`~12.2 tok/s`**.
-   - **B2 — Qwen 3.8 MTP Speculative Decoding (Blocked):** The verified Phase A source contains no `mtp.*` tensors. Do not draft, invent, or claim `12–16+ tok/s`. Re-open only with a separately verified MTP-bearing source, then qualify `K = 2–3` using lossless rejection sampling and measured net throughput.
+   - **B2 — Qwen 3.8 MTP Speculative Decoding (Converter/Execution Open):** The base and existing Phase A packages contain no `mtp.*` tensors. A separate 31-tensor BF16 artifact is now available and hashed. Create a verified MTP-bearing clone, repack, and implement `K = 1` before qualifying `K = 2–3` with lossless rejection sampling. No MTP throughput is claimed.
 
 ---
 

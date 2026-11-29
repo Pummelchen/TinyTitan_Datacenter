@@ -6,7 +6,7 @@
 
 **Architecture Spec:** [2026-11-29-distributed-engine-design-v3.md](2026-11-29-distributed-engine-design-v3.md)
 
-**Delivered Source Format:** Verified SSDAI (`4-bit` group-64 routed experts, `16-bit` FP16 PLE n-gram table, `8-bit` group-64 all other quantized matrices, `BF16` norms/convs). The verified source has **no `mtp.*` tensors**; Phase B2 is blocked pending a separately verified MTP-bearing source.
+**Delivered Source Format:** Verified SSDAI (`4-bit` group-64 routed experts, `16-bit` FP16 PLE n-gram table, `8-bit` group-64 all other quantized matrices, `BF16` norms/convs). The base has no `mtp.*` tensors. A separate 31-tensor BF16 MTP artifact is now present and hashed at `models/qwen3.8-flash-next_mtp/`; conversion into a new verified SSDAI clone and actual execution remain open.
 
 **Tech Stack:** Swift 6.4 (strict concurrency, `-warnings-as-errors`), Metal, Darwin/POSIX TCP (`TCP_NODELAY`, uniform `10 KiB` BI 2-hop ring), 4-reader `F_NOCACHE` NVMe streaming.
 
@@ -127,7 +127,7 @@
 - Create: predictive prefetch / MTP modules, performance reports, frozen golden results, runbook
 
 - [ ] **Phase B1 — Cross-Layer Predictive SSD Prefetch:** Predict next-layer top-k misses during layer `l`'s compute/comm and prefetch their `544–816 KiB` slices on idle NVMe queues across all 4 nodes in parallel; retain only if it delivers a verified net drop in exposed SSD (target: ≥ 35% hidden → ≥ 10.4 tok/s) under the ≤ 3.8 GiB zero-swap cap with bit-identical outputs.
-- [ ] **Phase B2 — Qwen 3.8 MTP Speculative Decoding (Blocked):** The verified Phase A source has no `mtp.*` tensors. Do not implement or claim MTP throughput. Re-open only with a separately verified MTP-bearing source; then draft/verify `K = 2–3` with lossless rejection sampling and measure net tok/s and quality parity.
+- [ ] **Phase B2 — Qwen 3.8 MTP Speculative Decoding (Converter/Execution Open):** A separate 31-tensor BF16 artifact now exists at `models/qwen3.8-flash-next_mtp/`. First convert it into a new verified MTP-bearing SSDAI clone and repack. Then implement `K = 1` correctness before qualifying `K = 2–3` with lossless rejection sampling. Existing packages remain `absent_unavailable`; no speed claim is allowed.
 - [ ] Evaluate **S3-FIFO / TinyLFU** vs **LRU**, **KV4** vs **KV8**, and optional **on-disk co-activation ordering** one variable at a time under alternating A/B runs with identical prompts and thermals.
 - [ ] Run full qualification matrix: cold- and warm-cache prompt sets, long prefill, 32K decode, repeated sessions, and single-link/node failure recovery.
 - [ ] Accept the **10+ decode tok/s** gate only when sustained post-warmup throughput **≥ 10.0 tok/s** passes **all correctness and ≤ 3.8 GiB zero-swap memory gates in the same configuration**. If any gate falls short, publish the exact measured ceiling and dominant bottleneck rather than weakening any gate.
