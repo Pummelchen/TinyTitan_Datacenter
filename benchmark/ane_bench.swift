@@ -18,6 +18,29 @@ let iterations = args.count > 4 ? Int(args[4])! : 2000
 let configuration = MLModelConfiguration()
 configuration.computeUnits = .cpuAndNeuralEngine
 let model = try MLModel(contentsOf: URL(fileURLWithPath: args[1]), configuration: configuration)
+let planSemaphore = DispatchSemaphore(value: 0)
+var loadedPlan: MLComputePlan?
+var planError: Error?
+Task {
+    do {
+        loadedPlan = try await MLComputePlan.load(contentsOf: URL(fileURLWithPath: args[1]), configuration: configuration)
+    } catch {
+        planError = error
+    }
+    planSemaphore.signal()
+}
+planSemaphore.wait()
+if let planError { throw planError }
+var operationDevices: [String: String] = [:]
+if let plan = loadedPlan, case .program(let program) = plan.modelStructure {
+    for operation in program.functions["main"]?.block.operations ?? [] {
+        if let usage = plan.deviceUsage(for: operation) {
+            let output = operation.outputs.first?.name ?? operation.operatorName
+            operationDevices["\(operation.operatorName):\(output)"] = String(describing: usage.preferred)
+        }
+    }
+}
+let deviceJSON = try JSONSerialization.data(withJSONObject: operationDevices, options: [.sortedKeys])
 let input = try MLMultiArray(shape: [NSNumber(value: width), NSNumber(value: width)], dataType: .float16)
 for index in 0..<(width * width) {
     input[index] = NSNumber(value: Float((index % 127) + 1) * 0.0001)
@@ -47,5 +70,6 @@ print("  \"prediction_ms_median\": \(number(median)),")
 print("  \"prediction_ms_p95\": \(number(percentile(samples, 0.95))),")
 print("  \"prediction_ms_p99\": \(number(percentile(samples, 0.99))),")
 print("  \"matmul_tops_median\": \(number(operations / (median / 1000) / 1e12)),")
+print("  \"operation_devices\": \(String(decoding: deviceJSON, as: UTF8.self)),")
 print("  \"output_checksum\": \(number(outputChecksum))")
 print("}")
