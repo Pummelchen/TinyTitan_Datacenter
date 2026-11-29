@@ -41,8 +41,44 @@ public struct V3PackerConfig: Sendable {
     }
 }
 
+/// UTC-timestamped SHA-256 audit record for downloaded/source inputs and converted outputs.
+public struct SHA256AuditEntry: Codable, Equatable, Sendable {
+    public let utcTimestamp: String
+    public let stage: String // "input_source" or "converted_output"
+    public let relativePath: String
+    public let byteSize: UInt64
+    public let sha256: String
+
+    public init(utcTimestamp: String, stage: String, relativePath: String, byteSize: UInt64, sha256: String) {
+        self.utcTimestamp = utcTimestamp
+        self.stage = stage
+        self.relativePath = relativePath
+        self.byteSize = byteSize
+        self.sha256 = sha256
+    }
+}
+
 /// Packs verified SSDAI tensors into 4× rank-owned Plan V3 node packages with SHA-256 verification.
 public enum V3Packer {
+    public static func currentUTCTimestamp() -> String {
+        ISO8601DateFormatter().string(from: Date())
+    }
+
+    public static func appendAuditEntry(_ entry: SHA256AuditEntry, to logURL: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var line = try encoder.encode(entry)
+        line.append(0x0A)
+        if FileManager.default.fileExists(atPath: logURL.path) {
+            let handle = try FileHandle(forWritingTo: logURL)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try handle.write(contentsOf: line)
+        } else {
+            try line.write(to: logURL, options: .atomic)
+        }
+    }
+
     public static func sha256Digest(ofFile url: URL) throws -> TTDDCore.Digest {
         let fd = open(url.path, O_RDONLY)
         guard fd >= 0 else {

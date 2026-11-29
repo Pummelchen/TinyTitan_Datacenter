@@ -221,3 +221,15 @@ public struct WireFrameHeader: Sendable {
 - **Files:** `Sources/TTDDRuntime/MTPSpeculativeDecoder.swift`, release qualification report.
 - **Spec:** Wire checkpoint `mtp.*` draft head to draft `K = 2..3` tokens and verify in one batched sliced-expert pass with lossless rejection sampling; run full qualification matrix (cold/warm prompts, 32K prefill/decode, repeated sessions, link/node failure recovery).
 - **Gate:** Sustained post-warmup **≥ 10.0 decode tok/s** at 32K with all correctness and ≤ 3.8 GiB zero-swap memory gates green in the same configuration.
+
+---
+
+### Milestone 6 — Post-Release & Cluster Scaling
+
+#### M6-1: Dedicated Switch LAN Control Plane (Offload Admin Traffic from TB4 Ring)
+- **Scope:** Connect the Gigabit Ethernet LAN ports of all 4 Mac minis to a dedicated switch and move all administrative, SSH, deployment, health-check, telemetry, and control-plane traffic onto the LAN interface so the Thunderbolt 4 ring carries exclusively hot-path tensor collectives (`allReduceFP32`, `broadcast`, `allGather`, `globalArgmax`).
+- **Gate:** Zero administrative/SSH/telemetry packets on the TB4 ring interfaces during decode; measured jitter and p99 `10 KiB` BI 2-hop all-reduce tail latency documented before vs. after isolation.
+
+#### M6-2: 8-Node Cluster Scaling Investigation (+4 Mac minis)
+- **Scope:** Model and benchmark the throughput, memory, NVMe, and ring-latency impact of scaling TTDD from 4 to 8 Mac minis (e.g., 8-way group-64 expert slicing `64/128` channels/node vs. 4-way TP × 2-way pipeline/data-parallel hybrid, `~21 GiB/node` NVMe footprint, 2× aggregate SSD bandwidth & RAM cache capacity, and BI 4-hop vs. 2D torus/mesh collective cost).
+- **Gate:** Quantitative scaling report in `docs/redesign/` with measured/projected tok/s, per-node RAM/SSD budget, collective latency model, and a clear go/no-go architecture recommendation for an 8-node TTDD cluster.
