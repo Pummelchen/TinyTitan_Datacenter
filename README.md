@@ -12,7 +12,7 @@
 
 ## Project Target
 
-Run **Qwen 3.8 Flash Next (125B-A6B)** on a four-node **Mac mini M2 8 GB** Thunderbolt 4 ring (`≤ 3.8 GiB/node` zero-swap RAM, `41.5 GiB/node` SSD, `32K` context, targeting **10+ single-stream decode tok/s**).
+Run **Qwen 3.8 Flash Next (125B-A6B)** on a four-node **Mac mini M2 8GB.
 
 **TinyTitan Datacenter** is the distributed sister project to **[TinyTitan](https://github.com/Pummelchen/TinyTitan)** (the single-Mac engine). It uses lossless 4-way group-64 sliced experts, parallel `F_NOCACHE` NVMe streaming, fused Metal Q4/Q8 kernels, and uniform `10 KiB` bidirectional 2-hop Thunderbolt ring collectives.
 
