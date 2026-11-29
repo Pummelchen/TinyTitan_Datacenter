@@ -12,13 +12,14 @@
 
 ## Project Target
 
-Run large >120B MOE LLM on a distributed network of Mac Mini/Studio's using **expert parallelism** with SSD streaming to reduce RAM requirements.
+Run **Qwen 3.8 Flash Next (125B-A6B)** on a four-node **Mac mini M2 8 GB** Thunderbolt 4 ring (`≤ 3.8 GiB/node` zero-swap RAM, `41.5 GiB/node` SSD, `32K` context, targeting **10+ single-stream decode tok/s**).
+
+**TTDD** (TinyTitan Datacenter) is the distributed sister project to **[TinyTitan](https://github.com/Pummelchen/TinyTitan)** (**TT**, the single-Mac engine). It uses lossless 4-way group-64 sliced experts, parallel `F_NOCACHE` NVMe streaming, fused Metal Q4/Q8 kernels, and uniform `10 KiB` bidirectional 2-hop Thunderbolt ring collectives.
 
 ## Project Status
 
-- Single nodes in a 4x Mac Mini cluster exceed decode tok/s over the sister project TinyTitan by 10-15% so the new engine build from scratch is performing better than expected.
-- The network stack is working and performing well over raw TCP on 1GBit LAN.
-- Cluster tok/s is still below a single node - the core work in this project.
+- Clean-sheet **Plan V3** architecture, hardware benchmarks, and coding blueprint are published in [docs/redesign/](docs/redesign/README.md) and tracked in the [Wiki Project Tracker](https://github.com/Pummelchen/TinyTitan_Datacenter/wiki/Project-Tracker).
+- Source-independent Swift 6.4 package/ownership foundations (`TTDDCore`, `TTDDPackage`) are implemented; the distributed transport, Metal kernels, packer, and runtime are next.
 
 ## License
 
