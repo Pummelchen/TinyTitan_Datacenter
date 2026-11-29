@@ -1,0 +1,12 @@
+{
+  "compute_units": "cpuAndNeuralEngine",
+  "width": 1024,
+  "layers": 4,
+  "iterations": 100,
+  "prediction_ms_median": 1.778959000,
+  "prediction_ms_p95": 2.080292000,
+  "prediction_ms_p99": 2.214667000,
+  "matmul_tops_median": 4.828629885,
+  "operation_devices": {"cast:x_to_fp16":"<MLNeuralEngineComputeDevice: 0x102dacbd0>","cast:y":"<MLNeuralEngineComputeDevice: 0x102dacbd0>","matmul:matmul_0_cast_fp16":"<MLNeuralEngineComputeDevice: 0x102dacbd0>","matmul:matmul_1_cast_fp16":"<MLNeuralEngineComputeDevice: 0x102dacbd0>","matmul:matmul_2_cast_fp16":"<MLNeuralEngineComputeDevice: 0x102dacbd0>","matmul:matmul_3_cast_fp16":"<MLNeuralEngineComputeDevice: 0x102dacbd0>","sigmoid:sigmoid_0_cast_fp16":"<MLNeuralEngineComputeDevice: 0x102dacbd0>","sigmoid:sigmoid_1_cast_fp16":"<MLNeuralEngineComputeDevice: 0x102dacbd0>","sigmoid:sigmoid_2_cast_fp16":"<MLNeuralEngineComputeDevice: 0x102dacbd0>","sigmoid:sigmoid_3_cast_fp16":"<MLNeuralEngineComputeDevice: 0x102dacbd0>"},
+  "output_checksum": 0.499267578
+}

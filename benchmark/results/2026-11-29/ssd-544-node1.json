@@ -1,0 +1,54 @@
+{
+  "started_utc": "2026-11-29T19:09:21.137333+00:00",
+  "finished_utc": "2026-11-29T19:09:26.478997+00:00",
+  "path": "Downloads/TTDD/benchmarks/current/ssd-544.bin",
+  "file_bytes": 4294901760,
+  "cache_policy": "F_NOCACHE",
+  "alignment_bytes": 16384,
+  "seed": 1414808644,
+  "offset_policy": "one random sample partitioned into disjoint arms without replacement",
+  "results": [
+    {
+      "record_bytes": 557056,
+      "reads": 200,
+      "threads": 1,
+      "offset_sha256": "3068826779ef26f102d776009194571b31dc14e87e42569f0b1923b797c5930f",
+      "elapsed_seconds": 0.119898292,
+      "gib_per_second": 0.8653981962061644,
+      "mean_completion_interval_us": 599.49146,
+      "request_latency_us_median": 540.875,
+      "request_latency_us_p95": 809.0,
+      "request_latency_us_p99": 1872.834,
+      "request_latency_us_max": 3042.542,
+      "checksum": 151
+    },
+    {
+      "record_bytes": 557056,
+      "reads": 200,
+      "threads": 2,
+      "offset_sha256": "4c058c1775d0c3a062954e205ffae5c216adf8d37b4a16db94fcc5ff3450df9d",
+      "elapsed_seconds": 0.065810375,
+      "gib_per_second": 1.5766475365776291,
+      "mean_completion_interval_us": 329.051875,
+      "request_latency_us_median": 630.7085,
+      "request_latency_us_p95": 677.75,
+      "request_latency_us_p99": 998.917,
+      "request_latency_us_max": 2217.0,
+      "checksum": 158
+    },
+    {
+      "record_bytes": 557056,
+      "reads": 200,
+      "threads": 4,
+      "offset_sha256": "28b462cf80b407975632f4a6b324f40b325d880d53c176559a4ef18e9ef2555c",
+      "elapsed_seconds": 0.067759959,
+      "gib_per_second": 1.5312843625687556,
+      "mean_completion_interval_us": 338.79979499999996,
+      "request_latency_us_median": 1273.8539999999998,
+      "request_latency_us_p95": 1491.916,
+      "request_latency_us_p99": 2816.375,
+      "request_latency_us_max": 3023.0,
+      "checksum": 43
+    }
+  ]
+}

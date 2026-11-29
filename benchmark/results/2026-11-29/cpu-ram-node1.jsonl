@@ -1,0 +1,39 @@
+{
+  "ram_copy_bytes_each": 268435456,
+  "ram_copy_gib_per_second_median": 75.152654,
+  "ram_copy_ms_median": 6.653125,
+  "ram_copy_checksum": 6510615555426900570,
+  "vdsp_float_elements": 33554432,
+  "vdsp_dot_gflops_median": 16.645954,
+  "vdsp_dot_checksum": 133116.000000,
+  "sgemm_shape": "1024x1024x1024",
+  "sgemm_gflops_median": 1367.025532,
+  "sgemm_ms_median": 1.570917,
+  "sgemm_checksum": 0.064684
+}
+{
+  "ram_copy_bytes_each": 268435456,
+  "ram_copy_gib_per_second_median": 75.644396,
+  "ram_copy_ms_median": 6.609875,
+  "ram_copy_checksum": 6510615555426900570,
+  "vdsp_float_elements": 33554432,
+  "vdsp_dot_gflops_median": 16.641484,
+  "vdsp_dot_checksum": 133116.000000,
+  "sgemm_shape": "1024x1024x1024",
+  "sgemm_gflops_median": 1366.446219,
+  "sgemm_ms_median": 1.571583,
+  "sgemm_checksum": 0.064684
+}
+{
+  "ram_copy_bytes_each": 268435456,
+  "ram_copy_gib_per_second_median": 75.588178,
+  "ram_copy_ms_median": 6.614791,
+  "ram_copy_checksum": 6510615555426900570,
+  "vdsp_float_elements": 33554432,
+  "vdsp_dot_gflops_median": 16.623280,
+  "vdsp_dot_checksum": 133116.000000,
+  "sgemm_shape": "1024x1024x1024",
+  "sgemm_gflops_median": 1364.926337,
+  "sgemm_ms_median": 1.573333,
+  "sgemm_checksum": 0.064684
+}

@@ -1,0 +1,11 @@
+{
+  "compute_units": "cpuAndNeuralEngine",
+  "width": 1024,
+  "layers": 4,
+  "iterations": 1000,
+  "prediction_ms_median": 7.262042000,
+  "prediction_ms_p95": 8.057084000,
+  "prediction_ms_p99": 8.183292000,
+  "matmul_tops_median": 1.182853885,
+  "output_checksum": 0.499224782
+}

@@ -4,6 +4,8 @@ Current state: **Plan V3** is proposed and implementation is authorized. The ver
 
 ## Current (V3 — 2026-11-29)
 
+- **[Current four-node performance report](2026-11-29-current-node-performance.md)** — fresh CPU/RAM/GPU/ANE/SSD/TB4 measurements with repeated rounds, qualified ANE device plans, loaded ring contention, full-duplex throughput, thermals, memory, and accepted raw results.
+
 1. [Plan V3 lossless SSDAI reshaping analysis and benchmarks](2026-11-29-plan-v3-reshaping-benchmarks.md) — 4-way group-64 tensor-sliced routed & shared experts (`192/192/128/128` rotated, zero re-quantization), live `node1` cold NVMe `544/816 KiB` 4R benchmarks (`1.62 GiB/s`), live fused 10-expert Metal Q4 GEMV (`70.94 GiB/s`), real trace straggler reduction (`2.05× → 1.10×`), and Metal-native packing.
 2. [Proposed distributed engine architecture (V3)](2026-11-29-distributed-engine-design-v3.md) — 4-way sliced experts on `41.48 GiB/node` disk, uniform `96 × 10 KiB` bidirectional 2-hop ring all-reduces (`~16.8 ms` loaded), fused 10-expert Metal Q4 GEMV, synchronized global cache (`~2,240` experts), Phase A (`~8.2 tok/s` demand-only) → Phase B (prefetch / MTP → `10.4–15+ tok/s`), and ≤ 3.6–3.8 GiB zero-swap footprint.
 3. [Staged implementation plan (V3)](2026-11-29-implementation-plan-v3.md) — updated Tasks 1–7 incorporating Task 2A.1 hardening & `SlicedExpertLayout`, deterministic V3 reshaping packer, 24 GB MacBook Task 3 fused-kernel reference, uniform `10 KiB` transport, and Phase B prefetch/MTP qualification.

@@ -1,0 +1,27 @@
+{
+  "device": "Apple M2",
+  "buffer_bytes_each": 134217728,
+  "copy_iterations": 20,
+  "copy_gib_per_second_median": 86.277555,
+  "copy_ms_median": 2.897625,
+  "empty_submit_us_median": 21.934509,
+  "empty_submit_us_min": 18.000603
+}
+{
+  "device": "Apple M2",
+  "buffer_bytes_each": 134217728,
+  "copy_iterations": 20,
+  "copy_gib_per_second_median": 86.432914,
+  "copy_ms_median": 2.892417,
+  "empty_submit_us_median": 18.000603,
+  "empty_submit_us_min": 12.993813
+}
+{
+  "device": "Apple M2",
+  "buffer_bytes_each": 134217728,
+  "copy_iterations": 20,
+  "copy_gib_per_second_median": 86.715227,
+  "copy_ms_median": 2.883000,
+  "empty_submit_us_median": 18.000603,
+  "empty_submit_us_min": 13.947487
+}

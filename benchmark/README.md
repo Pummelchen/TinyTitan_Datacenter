@@ -77,3 +77,28 @@ PY
 ```
 
 Do not compare runs from different fixture sizes, cache policies, link paths, or concurrent-load conditions as though they were equivalent.
+
+## CPU and RAM
+
+```bash
+swiftc -O benchmark/cpu_ram_bench.swift -o cpu_ram_bench \
+  -framework Foundation -framework Accelerate
+./cpu_ram_bench
+```
+
+Run three isolated rounds per node. The harness measures 256 MiB copies, a large vDSP dot product, and 1024³ SGEMM with deterministic checksums.
+
+## Qualified ANE measurement
+
+Generate the deterministic FP16 matrix model on a host with coremltools 9, copy the `.mlpackage` and `ane_bench.swift` to the node, then compile and run all paths beneath `~/Downloads/TTDD`:
+
+```bash
+python3 benchmark/generate_ane_model.py ane-matmul.mlpackage
+xcrun coremlcompiler compile ane-matmul.mlpackage .
+swiftc -O ane_bench.swift -o ane_bench -framework Foundation -framework CoreML
+./ane_bench ane-matmul.mlmodelc 1024 4 500
+```
+
+Run three identical rounds. Accept ANE execution only when every operation reports `MLNeuralEngineComputeDevice` in `operation_devices`. Do not qualify from latency or zero/unsupported power telemetry alone. The accepted 2026-11-29 result includes three final rounds per node and the rejected FP32 fallback is excluded.
+
+For current raw outputs, derived spreads, and full-duplex ring results, see `docs/redesign/2026-11-29-current-node-performance.md` and `benchmark/results/2026-11-29/`.

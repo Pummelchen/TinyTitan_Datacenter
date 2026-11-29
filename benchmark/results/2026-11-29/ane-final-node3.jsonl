@@ -1,0 +1,36 @@
+{
+  "compute_units": "cpuAndNeuralEngine",
+  "width": 1024,
+  "layers": 4,
+  "iterations": 500,
+  "prediction_ms_median": 1.290917000,
+  "prediction_ms_p95": 2.000792000,
+  "prediction_ms_p99": 2.261583000,
+  "matmul_tops_median": 6.654133916,
+  "operation_devices": {"cast:x_to_fp16":"<MLNeuralEngineComputeDevice: 0x1036f38b0>","cast:y":"<MLNeuralEngineComputeDevice: 0x1036f38b0>","matmul:matmul_0_cast_fp16":"<MLNeuralEngineComputeDevice: 0x1036f38b0>","matmul:matmul_1_cast_fp16":"<MLNeuralEngineComputeDevice: 0x1036f38b0>","matmul:matmul_2_cast_fp16":"<MLNeuralEngineComputeDevice: 0x1036f38b0>","matmul:matmul_3_cast_fp16":"<MLNeuralEngineComputeDevice: 0x1036f38b0>","sigmoid:sigmoid_0_cast_fp16":"<MLNeuralEngineComputeDevice: 0x1036f38b0>","sigmoid:sigmoid_1_cast_fp16":"<MLNeuralEngineComputeDevice: 0x1036f38b0>","sigmoid:sigmoid_2_cast_fp16":"<MLNeuralEngineComputeDevice: 0x1036f38b0>","sigmoid:sigmoid_3_cast_fp16":"<MLNeuralEngineComputeDevice: 0x1036f38b0>"},
+  "output_checksum": 0.499267578
+}
+{
+  "compute_units": "cpuAndNeuralEngine",
+  "width": 1024,
+  "layers": 4,
+  "iterations": 500,
+  "prediction_ms_median": 1.286916000,
+  "prediction_ms_p95": 1.346208000,
+  "prediction_ms_p99": 1.383083000,
+  "matmul_tops_median": 6.674821505,
+  "operation_devices": {"cast:x_to_fp16":"<MLNeuralEngineComputeDevice: 0x1056e78b0>","cast:y":"<MLNeuralEngineComputeDevice: 0x1056e78b0>","matmul:matmul_0_cast_fp16":"<MLNeuralEngineComputeDevice: 0x1056e78b0>","matmul:matmul_1_cast_fp16":"<MLNeuralEngineComputeDevice: 0x1056e78b0>","matmul:matmul_2_cast_fp16":"<MLNeuralEngineComputeDevice: 0x1056e78b0>","matmul:matmul_3_cast_fp16":"<MLNeuralEngineComputeDevice: 0x1056e78b0>","sigmoid:sigmoid_0_cast_fp16":"<MLNeuralEngineComputeDevice: 0x1056e78b0>","sigmoid:sigmoid_1_cast_fp16":"<MLNeuralEngineComputeDevice: 0x1056e78b0>","sigmoid:sigmoid_2_cast_fp16":"<MLNeuralEngineComputeDevice: 0x1056e78b0>","sigmoid:sigmoid_3_cast_fp16":"<MLNeuralEngineComputeDevice: 0x1056e78b0>"},
+  "output_checksum": 0.499267578
+}
+{
+  "compute_units": "cpuAndNeuralEngine",
+  "width": 1024,
+  "layers": 4,
+  "iterations": 500,
+  "prediction_ms_median": 1.286208000,
+  "prediction_ms_p95": 1.336958000,
+  "prediction_ms_p99": 1.359250000,
+  "matmul_tops_median": 6.678495696,
+  "operation_devices": {"cast:x_to_fp16":"<MLNeuralEngineComputeDevice: 0x10485b8b0>","cast:y":"<MLNeuralEngineComputeDevice: 0x10485b8b0>","matmul:matmul_0_cast_fp16":"<MLNeuralEngineComputeDevice: 0x10485b8b0>","matmul:matmul_1_cast_fp16":"<MLNeuralEngineComputeDevice: 0x10485b8b0>","matmul:matmul_2_cast_fp16":"<MLNeuralEngineComputeDevice: 0x10485b8b0>","matmul:matmul_3_cast_fp16":"<MLNeuralEngineComputeDevice: 0x10485b8b0>","sigmoid:sigmoid_0_cast_fp16":"<MLNeuralEngineComputeDevice: 0x10485b8b0>","sigmoid:sigmoid_1_cast_fp16":"<MLNeuralEngineComputeDevice: 0x10485b8b0>","sigmoid:sigmoid_2_cast_fp16":"<MLNeuralEngineComputeDevice: 0x10485b8b0>","sigmoid:sigmoid_3_cast_fp16":"<MLNeuralEngineComputeDevice: 0x10485b8b0>"},
+  "output_checksum": 0.499267578
+}
