@@ -115,132 +115,109 @@ public struct WireFrameHeader: Sendable {
 
 ## 3. Milestone-by-Milestone Coding Plan
 
-### Milestone 1 — `TTDDTransport` + `PathContainment` + `ssd_bench` Fix (Source-Independent)
+### Milestone 0 — Core & Package Foundations (DONE)
 
-**Files to create/edit:**
-1. `Sources/TTDDPackage/PathContainment.swift`:
-   - `public enum PathContainment { public static func resolveContainedFile(relativePath: PackagePath, under root: URL) throws -> URL }`
-   - Walk every path component under `root`, call `lstat` on each prefix, reject any symlink (`S_ISLNK`), resolve `realpath`, and assert `resolved.hasPrefix(canonicalRoot + "/")`.
-2. `Sources/TTDDTransport/Topology.swift`:
-   - `RingTopology` mapping ranks `0..3` to `(bindPrevIP, connectNextIP, port)` (supports both `10.44.x.x` production ring and `127.0.0.1` local 4-rank loopback for unit tests!).
-3. `Sources/TTDDTransport/DirectSocket.swift`:
-   - POSIX `socket`, `setsockopt` (`TCP_NODELAY = 1`, `SO_NOSIGPIPE = 1`, `SO_SNDBUF = 4 MiB`, `SO_RCVBUF = 4 MiB`, `SO_REUSEADDR = 1`), `sendAll`, `recvAll` with explicit timeout (`SO_RCVTIMEO` / `SO_SNDTIMEO`).
-4. `Sources/TTDDTransport/RingTransport.swift`:
-   - Dedicated `DispatchQueue`s (`qos: .userInteractive`) for simultaneous `sendNext`, `sendPrev`, `recvNext`, `recvPrev`.
-   - Preallocated 64-byte-aligned scratch buffers (`bSelf`, `bPrev`, `bNext`, `bOpp`).
-   - Exact **Bidirectional 2-Hop Ring** methods:
-     - `func allReduceFP32(inPlace ptr: UnsafeMutablePointer<Float>, count: Int, layer: UInt8) throws`:
-       - Hop 1: simultaneously send `ptr` → `next` & `prev`; recv `bPrev` ← `prev` and `bNext` ← `next`.
-       - Hop 2: simultaneously send `bPrev` → `next`; recv `bOpp` ← `prev`.
-       - Map `(bSelf, bPrev, bNext, bOpp)` to canonical rank pointers `(p0, p1, p2, p3)` and compute `ptr[i] = (p0[i] + p1[i]) + (p2[i] + p3[i])` for `0..<count` (guaranteed bit-identical across all 4 ranks!).
-     - `func broadcast(root: Rank, buffer: UnsafeMutableRawPointer, byteCount: Int) throws` (2-hop BI).
-     - `func allGather(local: UnsafeRawPointer, output: UnsafeMutableRawPointer, chunkBytes: Int) throws` (2-hop BI, places rank `r` at `output + r * chunkBytes`).
-     - `func globalArgmax(localLogit: Float, localToken: UInt32) throws -> (logit: Float, token: UInt32)` (8-byte BI 2-hop all-gather; tie-break by **smaller `token`**).
-5. `benchmark/ssd_bench.py`:
-   - Fix `create_file()` to call `set_nocache(output.fileno())` before writing so 8 GB nodes never suffer UBC write pollution.
+#### M0-1: Core Identity & Canonical Digest Primitives (`TTDDCore`)
+- **Status:** Done (`c355b614`).
+- **Files:** `Sources/TTDDCore/Identity.swift`, `Tests/TTDDCoreTests/TTDDCoreTests.swift`.
+- **Contract:** `Rank` (`0..3`), `NodeID` (`node1..node4`), `Digest` (SHA-256 + domain separation), `CanonicalJSON`, `ClusterIdentity`, `PackageVerificationState` (`synthetic`/`unverified`/`verified`), `RunID`, `SequenceID`.
 
-**Milestone 1 Acceptance Gate:**
-- `swift test --filter TTDDPackageTests` (including symlink-escape tests for `PathContainment`).
-- `swift test --filter TTDDTransportTests` running a **4-rank in-process loopback ring** verifying:
-  - Bit-identical FP32 `allReduceFP32` across all 4 ranks for `2560` floats.
-  - Exact `broadcast`, `allGather` (`5120 B`), and `globalArgmax` (including exact tie-break on equal logits).
-  - Clean abort on corrupt magic, wrong `clusterDigestPrefix`, truncated payload, and peer disconnect.
-- Loaded 4-node Thunderbolt benchmark (`96 × 10 KiB` + embed/PLE/argmax) ≤ `18 ms` p99.
+#### M0-2: Plan V3 Package Contracts & Validation Hardening (`TTDDPackage`)
+- **Status:** Done (`e61371b8`, 30/30 Swift 6.4 tests green).
+- **Files:** `Sources/TTDDPackage/{Types,Manifest,Ownership}.swift`, `Tests/TTDDPackageTests/TTDDPackageTests.swift`.
+- **Contract:** `formatVersion = 2`, `SlicedExpertLayout` (`192/192/128/128` rotated group-64 slices, `557,056 B` / `835,584 B`), duplicate-free `RoutePlan`, `PLEAssignment`, `QSAPlacement`, non-zero 16 KiB payload alignment, non-overlapping node payload ranges, cluster replica verification, hardened `PackagePath`.
 
 ---
 
-### Milestone 2 — `TTDDMetal` Kernels & Unsharded Reference (Task 3, Run on 24 GB MacBook)
+### Milestone 1 — Containment, Transport & NVMe Benchmark Fix (Source-Independent)
 
-**Files to create:**
-1. `Sources/TTDDMetal/MetalContext.swift`: `MTLDevice`, `MTLCommandQueue`, compiled shader library, `MTLSharedEvent` helpers, buffer pool with 16 KiB alignment.
-2. `Sources/TTDDMetal/Shaders/gemv_q8.metal`:
-   - `gemv_q8_g64_inline`: 1 simdgroup (32 threads) per output row, 4 rows/threadgroup (128 threads), reads inline 68-byte Q8 tiles (`16 × UInt32` + `BF16` scale + `BF16` bias), accumulates in FP32.
-3. `Sources/TTDDMetal/Shaders/moe_sliced_q4.metal`:
-   - **`moe_fused10_gate_up_swiglu_q4`**: Dispatches a single 2D grid covering all 10 active local slices (`C_k ∈ {128, 192}`, total `~1,600` rows per layer). Each simdgroup reads 1 interleaved `(gate_row, up_row)` pair (40 inline Q4 tiles each), computes `silu(gate_dot) * up_dot` in registers, and writes FP32 `hidden[slot][row]`.
-   - **`moe_fused10_down_accum_q4`**: Single grid over `2560` output rows. For each output row, loops `slot = 0..9` in **fixed top-k order**, computes `dot(down_slice[slot][row], hidden[slot]) * routingWeight[slot]`, and accumulates into `out[row]`.
-4. `Sources/TTDDMetal/Shaders/gdn.metal`:
-   - `gdn_conv_decode` (depthwise K=4 + SiLU + tail shift).
-   - `gdn_delta_decode` (12 local V-heads, `DK = DV = 128`, FP32 recurrent state `[12, 128, 128]`).
-   - `gdn_gated_norm` (**STRICTLY per-head over `Dv = 128`** using `linear_attn.norm.weight [128]` and `sigmoid(z)` — **NO cross-head or cross-node reduction!**).
-5. `Sources/TTDDMetal/Shaders/qsa.metal`:
-   - `qsa_rope_and_kv8_write` (NeoX RoPE over first 64 dims, group-64 KV8 write).
-   - `qsa_indexer_pool_score` (pools every 4th token into `pooled[b]` and drops raw keys for completed blocks; scores `relu(q @ pooled.T).sum(head)` and keeps top `2048 + 3` by `(score desc, block asc)`).
-   - `qsa_sparse_attention_decode` (6 local Q-heads attending to 1 local KV8 head over kept indices + `sigmoid(gate)`).
-6. `Sources/TTDDMetal/Shaders/hc_ple.metal`:
-   - `hc_read_norm`, `hc_write_inject`, `ple_gate_and_conv` (grouped RMSNorm, signed-sqrt gate, dilated conv K=4 dilation=3).
+#### M1-1: Symlink-Safe Path Containment (`TTDDPackage`)
+- **Files:** `Sources/TTDDPackage/PathContainment.swift`, `Tests/TTDDPackageTests/PathContainmentTests.swift`.
+- **Spec:** Implement `PathContainment.resolveContainedFile(relativePath: PackagePath, under root: URL) throws -> URL`. Walk every path component under `root`, call `lstat` on each prefix, reject any symlink (`S_ISLNK`), resolve `realpath`, and assert `resolved.hasPrefix(canonicalRoot + "/")`.
+- **Gate:** Unit tests prove normal nested files pass and symlinks inside or escaping `root` throw.
 
-**Milestone 2 Acceptance Gate (24 GB MacBook):**
-- `swift test --filter TTDDMetalTests`: every kernel matches a pure-Swift FP64/FP32 CPU oracle within `1e-3` max abs error on random inputs, AND **4-way sliced `moe_fused10_*` summed across ranks `0..3` matches un-sliced whole-expert CPU oracle within `1e-4`**.
-- Once Task 1 SSDAI install completes: unsharded 48-layer FP16-state reference matches Task 1 frozen outputs at 32K; KV8 passes separate parity gate.
+#### M1-2: Direct-Link TCP Socket & Wire Framing (`TTDDTransport`)
+- **Files:** `Sources/TTDDTransport/{Topology,Frame,DirectSocket}.swift`.
+- **Spec:** Implement `RingTopology` (both `10.44.x.x` production ring and `127.0.0.1` 4-rank loopback), 32-byte little-endian `WireFrameHeader` (`magic = 0x54544433`, `protocolVersion = 2`, `clusterDigestPrefix`), and `DirectSocket` (`TCP_NODELAY = 1`, `SO_NOSIGPIPE = 1`, `4 MiB` `SO_SNDBUF`/`SO_RCVBUF`, explicit `SO_RCVTIMEO`/`SO_SNDTIMEO`, `sendAll`/`recvAll`, full 32-byte `ClusterIdentity` handshake).
+- **Gate:** Rejects corrupt magic, wrong digest, truncated payload, and peer disconnect with clean abort.
+
+#### M1-3: Uniform Bidirectional 2-Hop Ring Collectives (`TTDDTransport`)
+- **Files:** `Sources/TTDDTransport/RingTransport.swift`, `Tests/TTDDTransportTests/RingTransportTests.swift`.
+- **Spec:** Dedicated `DispatchQueue`s (`qos: .userInteractive`), preallocated 64-byte-aligned scratch buffers (`bSelf`, `bPrev`, `bNext`, `bOpp`). Implement `allReduceFP32(inPlace:count:layer:)` (Hop 1 full-duplex `next`+`prev`, Hop 2 forward `prev→next` & recv `opp←prev`, fixed rank reduction `(p0+p1)+(p2+p3)`), `broadcast(root:buffer:byteCount:)`, `allGather(local:output:chunkBytes:)`, and `globalArgmax(localLogit:localToken:)` (tie-break by smaller `token`).
+- **Gate:** 4-rank loopback test proves bit-identical FP32 all-reduce across all 4 ranks; loaded 4-node Thunderbolt benchmark (`96 × 10 KiB` + embed/PLE/argmax) ≤ `18 ms` p99.
+
+#### M1-4: Fix Cold NVMe Benchmark (`benchmark/ssd_bench.py`)
+- **Files:** `benchmark/ssd_bench.py`, `benchmark/results/ssd-v3-node*.json`.
+- **Spec:** Call `set_nocache(output.fileno())` in `create_file()` before writing so 8 GB nodes never suffer UBC write pollution; record symmetric 1R/2R/4R cold NVMe rates for `557,056 B` (`544 KiB`) and `835,584 B` (`816 KiB`) across `node1`–`node4`.
+- **Gate:** All 4 nodes report symmetric `~1.62 GiB/s` at 4R.
 
 ---
 
-### Milestone 3 — `TTDDPacker` & `PackageLoader` (Task 2B, Gated on Task 1 SSDAI Install)
+### Milestone 2 — Metal Kernels & Unsharded Reference (`TTDDMetal`, 24 GB MacBook)
 
-**Files to create:**
-1. `Sources/TTDDPacker/SSDAIReader.swift`: Reads verified SSDAI manifest, safetensors/binary weight tables, `ple_constants.json`, and `ngram_table.bin`. Asserts `linear_attn.norm.weight` shape is `[128]` and routed experts are `4-bit` group-64 `[512, 640, 2560]`.
-2. `Sources/TTDDPacker/TilePacker.swift`: Pure functions converting SSDAI `(packed, scales, biases)` into V3 inline Q4/Q8 tiles and building `557,056 B` / `835,584 B` sliced expert records (zero re-quantization!).
-3. `Sources/TTDDPacker/V3Packer.swift`:
-   - Reads the verified SSDAI source once, writes 4 node packages under `~/Downloads/TTDD/models/qwen38-flash-next-hybrid/node{1..4}/`:
-     - `payloads/dense.bin` (sharded GDN/QSA/shared/LM head + replicated HC/router/PLE proj/indexer)
-     - `payloads/embed_tokens.bin` (vocabulary-sharded `/4`, on-demand SSD)
-     - `payloads/routed_experts.bin` (4-way `192/192/128/128` rotated slices, 16 KiB-aligned)
-     - `payloads/ple_ngram.bin` (4 of 16 prime-sized FP16 heads)
-     - `manifest.json` (`NodePackageManifest`, `formatVersion = 2`, `verificationState = .verified`) + `receipt.json` (SHA-256 of every payload file + source SSDAI digest).
-   - Supports atomic write + resume.
-4. `Sources/TTDDPacker/PackageLoader.swift`:
-   - **MUST reject `.synthetic` and `.unverified` manifests!**
-   - Validates `PathContainment.resolveContainedFile` for every payload path, verifies SHA-256 receipts, and `NodePackageManifest.validateCluster` across all 4 manifests before opening any file.
+#### M2-1: Metal Context & Inline Group-64 Q8 Dense GEMV (`TTDDMetal`)
+- **Files:** `Sources/TTDDMetal/MetalContext.swift`, `Sources/TTDDMetal/Shaders/gemv_q8.metal`, `Sources/TTDDMetal/DenseOps.swift`.
+- **Spec:** `MTLDevice`/`MTLCommandQueue`, `MTLSharedEvent` helpers, 16 KiB-aligned buffer pool, and `gemv_q8_g64_inline` (1 simdgroup/row, 4 rows/TG, reads 68-byte inline Q8 tiles, FP32 accumulation).
+- **Gate:** Matches FP64 CPU oracle within `1e-3` max abs error on random inputs.
 
-**Milestone 3 Acceptance Gate:**
-- `swift test --filter TTDDPackerTests`: round-trip test packs synthetic SSDAI tensors into 4 node packages and **reconstructs every original matrix bit-for-bit** from the 4 node packages!
-- Rejects `.synthetic`, `.unverified`, corrupted payload byte, symlink escape, and missing shard.
-- Real SSDAI pack produces `~41.48 GiB/node`.
+#### M2-2: Mandatory Fused 10-Expert Sliced Q4 MoE Kernels (`TTDDMetal`)
+- **Files:** `Sources/TTDDMetal/Shaders/moe_sliced_q4.metal`, `Sources/TTDDMetal/SlicedMoEOps.swift`.
+- **Spec:** Implement `moe_fused10_gate_up_swiglu_q4` (single grid covering all 10 active local `128`/`192`-channel slices, reading interleaved `(gate_row, up_row)` inline 36-byte Q4 tiles and computing register SwiGLU) and `moe_fused10_down_accum_q4` (single grid over `2560` rows accumulating slots `0..9` in fixed top-k order weighted by `routingWeight[slot]`).
+- **Gate:** 4-way sliced `moe_fused10_*` summed across ranks `0..3` matches un-sliced whole-expert CPU oracle within `1e-4`; achieves `~70 GiB/s` on M2.
+
+#### M2-3: GDN, QSA, HC, PLE Kernels & Unsharded 32K Parity (`TTDDMetal`)
+- **Files:** `Sources/TTDDMetal/Shaders/{gdn,qsa,hc_ple}.metal`, `Sources/TTDDMetal/{GDNOps,QSAOps,HCOps,PLEOps}.swift`, `Tests/TTDDMetalTests/`.
+- **Spec:** `gdn_conv_decode`, `gdn_delta_decode`, `gdn_gated_norm` (**strictly per-head `Dv = 128`**, zero cross-node reduction), `qsa_rope_and_kv8_write`, `qsa_indexer_pool_score` (drops raw keys on finalized 4-token blocks), `qsa_sparse_attention_decode`, `hc_read_norm`, `hc_write_inject`, `ple_gate_and_conv`.
+- **Gate:** All unit tests pass vs CPU oracle; once SSDAI install finishes, unsharded 48-layer FP16 reference on 24 GB MacBook matches frozen outputs at 32K and KV8 passes parity.
 
 ---
 
-### Milestone 4 — `TTDDRuntime` Core & One-Layer Distributed Gate (Tasks 5–6)
+### Milestone 3 — Verified SSDAI Source & V3 Reshaping Packer (`TTDDPacker`)
 
-**Files to create:**
-1. `Sources/TTDDRuntime/GlobalExpertCache.swift`:
-   - Deterministic synchronized LRU (and optional S3-FIFO) keyed by `(layer: UInt8, expert: UInt16)` with capacity `2,035–2,345` slots (`1.31–1.51 GiB/node`).
-   - Because every node sees the exact same `RoutePlan` in the exact same order, cache state is **100% identical across all 4 nodes with zero cache-coherence traffic**.
-   - Each slot owns a preallocated `835,584 B` (16 KiB-aligned) `MTLBuffer` (`storageModeShared`).
-2. `Sources/TTDDRuntime/NVMeSliceReader.swift`:
-   - Opens `routed_experts.bin` with `O_RDONLY` + `fcntl(fd, F_NOCACHE, 1)`.
-   - Pool of **4 dedicated `DispatchQueue` reader workers** (`qos: .userInteractive`) reading directly into target cache slot `MTLBuffer.contents()` pointers via `pread()`.
-   - Exposes `func loadMissingSlices(_ misses: [(layer: UInt8, expert: UInt16, dstBuffer: MTLBuffer)]) throws` returning when all misses finish (or streaming completion events per slice).
-3. `Sources/TTDDRuntime/SessionState.swift`:
-   - Demand-grown 32K buffers (`≤ 256 MiB/node`): pairwise KV8 (`204 MiB` max), pooled-only FP16 indexer (`24 MiB` max + 4-token active tail), sharded FP32 GDN (`27.5 MiB`), PLE conv (`0.35 MiB`), HC wide stream (`40 KiB`), token history.
-4. `Sources/TTDDRuntime/LayerExecutor.swift`:
-   - Exact per-layer decode loop (grouping GPU ops into **2 Metal command buffers per layer** — never `waitUntilCompleted` per tiny op!):
-     1. **CB1 (Attention/GDN):** `hc_read(attn)` → GDN (with local per-head `[128]` norm) or QSA → `out_proj` partial.
-     2. **Comm 1:** `transport.allReduceFP32(attnOut, count: 2560, layer: l)` (`10 KiB` BI 2-hop).
-     3. **CB2a (HC + Router + Hit Experts):** `hc_write(attn)` → `hc_read(mlp)` → router top-10 (FP32, ascending tie-break).
-     4. **Overlap:** Immediately launch `nvmeReader.loadMissingSlices(misses)` on the 4 NVMe threads **while** GPU executes cached-hit slices + sliced shared expert.
-     5. **CB2b (Miss Experts + Combine):** Wait for `nvmeReader`, run fused Q4 GEMV on loaded miss slices, accumulate in fixed top-k order `0..9` + gated shared partial.
-     6. **Comm 2:** `transport.allReduceFP32(moeOut, count: 2560, layer: l)` (`10 KiB` BI 2-hop) → `hc_write(mlp)`.
-5. `Sources/TTDDRuntime/ModelRunner.swift` & `Checkpoint.swift`:
-   - Full 48-layer loop (PLE at layer 1, on-demand SSD `embed_tokens` + `10 KiB` broadcast, final HC read, sharded `lm_head`, `globalArgmax` / sampled decode).
-   - Chunked distributed prefill + full-state checkpoint/restore (KV8 + pooled indexer + GDN + HC + PLE) + clean abort on any transport/NVMe error.
+#### M3-1: Freeze Verified SSDAI Source Receipt & Routing Traces
+- **Files:** `docs/redesign/model-source-receipt.md`, `benchmark/qwen38_routing_trace.py`.
+- **Spec:** Verify completed TT `--bits 4 --rest-8bit` SSDAI install (`4-bit` experts, `16-bit` FP16 PLE, `8-bit` rest, `BF16` norms/convs, `linear_attn.norm.weight: BF16 [128]`, `mtp.*`), record SHA-256 receipts, and capture frozen 32K prompts, reference outputs, and routing traces.
+- **Gate:** Receipt and trace schemas validated and reproducible.
 
-**Milestone 4 Acceptance Gate (4× Mac mini M2 8 GB):**
-- **Task 5 One-Layer Gate:** 1 real GDN layer + 1 real QSA layer match Task 3 unsharded reference within predeclared tolerances; slowest-node loaded layer time projects `~120 ms/token` (`~8.2 tok/s`).
-- **Task 6 Full 48-Layer Phase A Gate:** 32K prefill + decode matches reference; every node `phys_footprint ≤ 3.8 GiB` with `vm.swapusage = 0`; complete GPU/SSD/comm/idle timing ledger published.
+#### M3-2: Deterministic V3 Reshaping Packer & Strict Loader (`TTDDPacker`)
+- **Files:** `Sources/TTDDPacker/{SSDAIReader,TilePacker,V3Packer,PackageLoader}.swift`, `Tests/TTDDPackerTests/`.
+- **Spec:** Read SSDAI once and emit four `41.48 GiB` node packages under `~/Downloads/TTDD/models/qwen38-flash-next-hybrid/node{1..4}/` (`dense.bin`, `embed_tokens.bin`, `routed_experts.bin` with `544/816 KiB` rotated slices, `ple_ngram.bin`, `manifest.json` `formatVersion = 2`, `receipt.json`). `PackageLoader` MUST reject `.synthetic`, `.unverified`, symlink escapes, and SHA-256 mismatches.
+- **Gate:** Round-trip test reconstructs every original SSDAI matrix bit-for-bit from the 4 node packages; loader rejects all tampered/unverified fixtures.
 
 ---
 
-### Milestone 5 — `TTDDCLI` & Phase B Latency Hiding / MTP (Task 7, 10+ tok/s Gate)
+### Milestone 4 — 4-Node Distributed Runtime & Phase A (`TTDDRuntime`, ~8.2 tok/s)
 
-**Files to create:**
-1. `Sources/TTDDCLI/main.swift`: Subcommands `pack`, `bench-ring`, `bench-nvme`, `run-layer`, `run`.
-2. `Sources/TTDDRuntime/PredictivePrefetcher.swift` (**Phase B1**):
-   - After `attn_hc` write in layer `l`, run a lightweight lookahead (layer `l+1` router on current residual or learned/shadow predictor) to prefetch top predicted misses for layer `l+1` on idle NVMe worker slots during layer `l`'s MoE GPU + comm window.
-   - Must never alter numerical outputs or exceed `≤ 3.8 GiB` footprint.
-3. `Sources/TTDDRuntime/MTPSpeculativeDecoder.swift` (**Phase B2**):
-   - Uses the checkpoint's `mtp.*` draft head (`mtp.hyper_connection_mixer.*`, `mtp.layers.0.*`) to draft `K = 2..3` tokens and verify them in a single batched sliced-expert pass with lossless rejection sampling.
+#### M4-1: Synchronized Global Expert Cache & 4-Reader NVMe Streamer (`TTDDRuntime`)
+- **Files:** `Sources/TTDDRuntime/{GlobalExpertCache,NVMeSliceReader,SessionState}.swift`.
+- **Spec:** Deterministic synchronized LRU/S3-FIFO cache (`2,035–2,345` global slots = `1.31–1.51 GiB/node`, preallocated `835,584 B` 16 KiB-aligned `MTLBuffer`s), 4-worker `F_NOCACHE` `pread` pool reading directly into cache slot pointers, and demand-grown 32K `SessionState` (`≤ 256 MiB/node`).
+- **Gate:** Unit tests verify zero cache drift across 4 ranks and zero-swap `phys_footprint ≤ 3.8 GiB`.
 
-**Milestone 5 Acceptance Gate (Final Release Qualification):**
-- Sustained post-warmup single-stream decode **≥ 10.0 tok/s** at 32K across all 4 nodes.
-- All correctness gates green (greedy & sampled) and **≤ 3.8 GiB zero-swap** memory gate green in the **exact same configuration**.
-- Clean failure recovery verified for link disconnect, timeout, corrupt frame, missing shard, and short read.
+#### M4-2: One-Layer Hybrid Gate (GDN + QSA + 4-Way Sliced MoE) (`TTDDRuntime`)
+- **Files:** `Sources/TTDDRuntime/LayerExecutor.swift`, `Tests/TTDDRuntimeTests/LayerExecutorTests.swift`.
+- **Spec:** 6-step per-layer loop using 2 Metal CBs (`CB1` attention/GDN → `10 KiB` BI 2-hop all-reduce → `CB2a` HC+router+cached hits overlapped with 4R NVMe misses → `CB2b` fused miss Q4 GEMV + sliced shared → `10 KiB` BI 2-hop all-reduce → `hc_write`).
+- **Gate:** Real 1-layer GDN + 1-layer QSA match M2-3 unsharded reference; slowest-node timing projects `~120 ms/tok` (`~8.2 tok/s`).
+
+#### M4-3: Full 48-Layer Phase A Runtime, 32K Prefill & Checkpointing (`TTDDRuntime`)
+- **Files:** `Sources/TTDDRuntime/{ModelRunner,Checkpoint}.swift`.
+- **Spec:** Compose all 48 layers (layer-1 PLE `5 KiB` gather, on-demand SSD `embed_tokens` + `10 KiB` broadcast, final HC mix, sharded `lm_head`, `globalArgmax` / sampled decode), chunked 32K prefill, full-state checkpoint/restore (KV8 + pooled indexer + GDN + HC + PLE), and clean abort on link/disk error.
+- **Gate:** 4-node 32K prefill+decode matches reference, `phys_footprint ≤ 3.8 GiB`, `vm.swapusage = 0`, Phase A ledger published (`~8.1–8.3 tok/s`).
+
+---
+
+### Milestone 5 — CLI, Phase B Prefetch/MTP & 10+ tok/s Release Qualification (`TTDDCLI`)
+
+#### M5-1: Unified CLI & Cluster Diagnostics (`TTDDCLI`)
+- **Files:** `Sources/TTDDCLI/main.swift`.
+- **Spec:** Subcommands `pack`, `bench-ring`, `bench-nvme`, `run-layer`, and `run` with structured per-token GPU/SSD/comm/memory/idle ledgers.
+- **Gate:** End-to-end CLI smoke test passes on 4-node cluster.
+
+#### M5-2: Phase B1 — Cross-Layer Predictive SSD Prefetch (`TTDDRuntime`)
+- **Files:** `Sources/TTDDRuntime/PredictivePrefetcher.swift`.
+- **Spec:** Predict layer `l+1` top-k misses after layer `l`'s `attn_hc` write and prefetch `544/816 KiB` slices on idle NVMe queues during layer `l`'s MoE + comm window.
+- **Gate:** Bit-identical outputs, `phys_footprint ≤ 3.8 GiB`, measurable net drop in exposed SSD (target ≥ 35% hidden → ≥ `10.4 tok/s`).
+
+#### M5-3: Phase B2 — Qwen 3.8 MTP Speculative Decoding & 10+ tok/s Gate (`TTDDRuntime`)
+- **Files:** `Sources/TTDDRuntime/MTPSpeculativeDecoder.swift`, release qualification report.
+- **Spec:** Wire checkpoint `mtp.*` draft head to draft `K = 2..3` tokens and verify in one batched sliced-expert pass with lossless rejection sampling; run full qualification matrix (cold/warm prompts, 32K prefill/decode, repeated sessions, link/node failure recovery).
+- **Gate:** Sustained post-warmup **≥ 10.0 decode tok/s** at 32K with all correctness and ≤ 3.8 GiB zero-swap memory gates green in the same configuration.
