@@ -41,6 +41,19 @@ struct TTDDCLI {
                 fputs("pack failed: \(error)\n", stderr)
                 exit(1)
             }
+        case "integrate-mtp":
+            do {
+                let options = try parseIntegrateMTPOptions(Array(args.dropFirst()))
+                let result = try MTPIntegrator.integrate(
+                    baseDirectory: URL(fileURLWithPath: options.base),
+                    mtpFile: URL(fileURLWithPath: options.mtp),
+                    outputDirectory: URL(fileURLWithPath: options.output)
+                )
+                print("integrate-mtp complete: \(result.tensorCount) tensors, \(result.outputDirectory.path)")
+            } catch {
+                fputs("integrate-mtp failed: \(error)\n", stderr)
+                exit(1)
+            }
         case "metal-check":
             do {
                 let ctx = try MetalContext()
@@ -84,11 +97,45 @@ struct TTDDCLI {
         return (source, output)
     }
 
+    static func parseIntegrateMTPOptions(_ args: [String]) throws -> (base: String, mtp: String, output: String) {
+        var base: String?
+        var mtp: String?
+        var output: String?
+        var index = 0
+        while index < args.count {
+            let flag = args[index]
+            guard ["--base", "--mtp", "--output"].contains(flag), index + 1 < args.count else {
+                throw V3PackerError.ioFailed("usage: ttdd integrate-mtp --base <verified-base-ssdai> --mtp <mtp.safetensors> --output <new-source-directory>")
+            }
+            let value = args[index + 1]
+            guard !value.isEmpty, !value.hasPrefix("--") else {
+                throw V3PackerError.ioFailed("missing value for \(flag)")
+            }
+            switch flag {
+            case "--base":
+                guard base == nil else { throw V3PackerError.ioFailed("duplicate --base") }
+                base = value
+            case "--mtp":
+                guard mtp == nil else { throw V3PackerError.ioFailed("duplicate --mtp") }
+                mtp = value
+            default:
+                guard output == nil else { throw V3PackerError.ioFailed("duplicate --output") }
+                output = value
+            }
+            index += 2
+        }
+        guard let base, let mtp, let output else {
+            throw V3PackerError.ioFailed("--base, --mtp, and --output are required")
+        }
+        return (base, mtp, output)
+    }
+
     static func printUsage() {
         print("""
         Usage: ttdd <command>
           info          Print Plan V3 geometry, format, and protocol versions
           pack          Pack --source <verified-ssdai> into --output <local-root>
+          integrate-mtp Clone --base with --mtp BF16 tensors into new --output source
           metal-check   Verify Metal device and compile Plan V3 shader pipelines
         """)
     }

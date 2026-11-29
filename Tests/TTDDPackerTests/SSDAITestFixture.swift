@@ -76,8 +76,16 @@ struct SSDAITestFixture {
             resident.append(.bf16(name: "mtp.layers.0.norm", shape: [4], seed: 201))
         }
 
+        let nameBase = 24 + resident.count * 72
+        var names = Data()
+        var nameOffsets: [Int] = []
+        for tensor in resident {
+            nameOffsets.append(nameBase + names.count)
+            names.append(Data(tensor.name.utf8))
+        }
+        let indexSize = align(UInt64(nameBase + names.count), to: 16_384)
         var entries: [(tensor: SSDAITestTensor, offset: UInt64, scaleOffset: UInt64, biasOffset: UInt64)] = []
-        var cursor: UInt64 = 16_384
+        var cursor = indexSize
         for tensor in resident {
             cursor = align(cursor, to: 16)
             let offset = cursor
@@ -88,16 +96,9 @@ struct SSDAITestFixture {
             cursor += UInt64(tensor.biases.count)
             entries.append((tensor, offset, scaleOffset, biasOffset))
         }
-        let nameBase = 24 + entries.count * 72
-        var names = Data()
-        var nameOffsets: [Int] = []
-        for tensor in resident {
-            nameOffsets.append(nameBase + names.count)
-            names.append(Data(tensor.name.utf8))
-        }
         var index = Data()
-        appendLE(16_384 as UInt64, to: &index)
-        appendLE(cursor - 16_384, to: &index)
+        appendLE(indexSize, to: &index)
+        appendLE(cursor - indexSize, to: &index)
         appendLE(UInt64(entries.count), to: &index)
         for (entry, nameOffset) in zip(entries, nameOffsets) {
             appendLE(UInt32(nameOffset), to: &index)
@@ -113,7 +114,7 @@ struct SSDAITestFixture {
             appendLE(UInt64(entry.tensor.biases.count), to: &index)
         }
         index.append(names)
-        index.append(Data(count: 16_384 - index.count))
+        index.append(Data(count: Int(indexSize) - index.count))
         for entry in entries {
             index.append(entry.tensor.payload)
             index.append(entry.tensor.scales)
