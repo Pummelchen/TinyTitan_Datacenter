@@ -8,7 +8,10 @@
 - **Total Verified Files:** `57` files (`175,775,487,501` bytes)
 - **Manifest SHA-256:** `061fbb54ee96024265a5aa820b08add10ff3e0f1281c861ef77258cd7cb5828b`
 - **Structural Verification:** `TinyTitanRepack --verify-install` passed (`exit 0`, `57 files`, `0` mismatches).
-- **Runtime Verification:** 50-prompt TinyTitan suite (`--ram-budget 12G --max-context 32768 --kv-bits 8 --temperature 0 --seed 42`, 25 short + 25 medium prompts) passed with coherent, factually accurate outputs and zero runtime/NaN errors (`~3.4–3.5 tok/s` single-M3 baseline).
+- **Runtime Verification:** 50-prompt TinyTitan suite (`--ram-budget 12G --max-context 32768 --kv-bits 8 --temperature 0 --seed 42`, 25 short + 25 medium prompts) passed with coherent, factually accurate outputs and zero runtime/NaN errors.
+- **Single-Mac Reference Decode Baseline (`"difference swift vs c++ in detail"`, 512 tokens, `--ram-budget 12G --max-context 32768 --kv-bits 8 --temperature 0 --seed 42` on MacBook M3 24 GB, `slots=48`):**
+  - **Prefill:** `7 tok` in `2.738 s`
+  - **Decode:** `512 tok` in `152.186 s` → **`3.364 tok/s`**
 
 ## Verified File SHA-256 Digests
 
