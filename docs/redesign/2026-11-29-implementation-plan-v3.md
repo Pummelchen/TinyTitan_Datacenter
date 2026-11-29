@@ -1,6 +1,6 @@
 # TTDD Distributed Engine Implementation Plan (V3)
 
-> **Status:** Version 3 (2026-11-29). Supersedes [2026-11-28-implementation-plan.md](2026-11-28-implementation-plan.md) (V1) and [2026-11-29-implementation-plan-v2.md](2026-11-29-implementation-plan-v2.md) (V2) based on [2026-11-29-plan-v3-reshaping-benchmarks.md](2026-11-29-plan-v3-reshaping-benchmarks.md). Task 2A foundations exist in `TTDDCore` and `TTDDPackage`; Tasks 1, 2A.1, 2B, and 3–7 remain pending.
+> **Status:** Version 3 (2026-11-29), superseding V1/V2. M0 foundations and M1 containment/transport/NVMe benchmarks are complete. M2 kernels, M3-2 packer components, M4-1 runtime components, and M5 CLI/prefetch foundations exist with synthetic tests. M3-1 source verification and the TT M3 baseline are complete. TTDD unsharded 32K parity, real four-package production/distribution, the distributed one-layer gate, full 48-layer execution, and Phase B qualification remain open.
 
 **Goal:** Build, verify, and qualify a clean-sheet four-node Qwen 3.8 Flash Next runtime on 4× Mac mini M2 8 GB using **lossless 4-way group-64 tensor-sliced experts**, **uniform `10 KiB` bidirectional 2-hop Thunderbolt ring collectives**, and **fused 10-expert Metal Q4 GEMV**, achieving **≥ 10.0 correct single-stream decode tok/s** within **≤ 3.6–3.8 GiB/node zero-swap RAM** and **`41.48 GiB/node` disk**.
 
@@ -29,12 +29,11 @@
 - Create: `benchmark/qwen38_routing_trace.py`
 - Update: `benchmark/ssd_bench.py` (or replace with native Swift cold NVMe benchmark)
 
-- [ ] Confirm TT's `--bits 4 --rest-8bit` conversion completes and produces a verified SSDAI install (`4-bit` experts, `16-bit` FP16 n-gram table, `8-bit` rest, `BF16` norms/convs).
-- [ ] Record source checkpoint identity, SSDAI receipt, tensor counts, byte counts, quantization recipe (confirming `linear_attn.norm.weight: BF16 [128]` and `mtp.*`), tokenizer hashes, and TT reference commit.
-- [ ] Fix `benchmark/ssd_bench.py` (`V2-AUD-004`): write test files with `F_NOCACHE` and add a native Swift preallocated-buffer benchmark verifying symmetric cold NVMe rates across `node1`–`node4` for V3 sliced records (`544 KiB` / `816 KiB` at 1R/2R/4R → `~1.62 GiB/s` at 4R).
-- [ ] Capture frozen representative prompts, reference outputs, top-10 expert traces, n-gram row IDs, and QSA sparse-attention selections at 32K on the verified `--rest-8bit` install.
-- [ ] Validate synchronized global cache hit curves (LRU vs S3-FIFO/TinyLFU) at `2,035–2,345` global sliced experts (`1.31–1.51 GiB/node`) and confirm `~1.10×` straggler ratio on fresh traces.
-- [ ] Commit receipts, traces, and fixed NVMe benchmark after schema and reproducibility checks pass.
+- [x] Confirm TT's `--bits 4 --rest-8bit` conversion completed and produced a verified SSDAI install (`4-bit` experts, `16-bit` FP16 n-gram table, `8-bit` rest, `BF16` norms/convs).
+- [x] Record source checkpoint identity, SSDAI receipt, tensor counts, byte counts, quantization recipe, tokenizer hashes, and TT reference commit in `docs/redesign/model-source-receipt.md`.
+- [x] Fix `benchmark/ssd_bench.py` (`V2-AUD-004`) with `F_NOCACHE` writes and record symmetric cold NVMe rates across all four nodes, including V3 `544/816 KiB` slices.
+- [x] Capture representative TT prompts, reference outputs, top-10 expert traces, and cache/straggler simulations; record the verified 32K KV8 configuration and 50-prompt check.
+- [x] Validate synchronized global cache hit curves and the V3 straggler reduction on the captured traces; commit receipts, traces, benchmarks, and reproducibility notes.
 
 ---
 
@@ -45,13 +44,13 @@
 - Create: future `TTDDPacker` target + CLI + tests
 
 #### Task 2A.1 — Close Validation Gaps & Add V3 Sliced-Expert Contracts (Source-Independent)
-- [ ] Close all 5 `V2-AUD-006` gaps in `TTDDPackage`:
+- [x] Close all 5 `V2-AUD-006` gaps in `TTDDPackage`:
   - Verify replica presence and metadata agreement (`shape`, `logicalRange`, `authoritativeOwner`, `physicalReplicas`, `consumers`) in `NodePackageManifest.validateCluster`.
   - Reject duplicate or overlapping `(payloadPath, payloadRange)` intervals in `NodePackageManifest.validate`.
   - Reject zero-length payload ranges (`ByteRange.length == 0`) for tensor placements.
   - Reject duplicate `expertID`s in `RoutePlan.init(layer:expertIDs:)`.
   - Harden `PackagePath` against `.` segments, trailing slashes, backslashes, and NUL bytes; add symlink-safe root-containment helper for the loader.
-- [ ] Add V3 `SlicedExpertLayout` (`192/192/128/128` group-64 intermediate channels rotated by `(layer + expert) % 4` for routed experts and `layer % 4` for shared experts) with exact group-64 boundary validation (`10` total groups across ranks `0..3` with zero gaps or overlaps) and format version bump (`formatVersion = 2` for V3 sliced packages).
+- [x] Add V3 `SlicedExpertLayout` (`192/192/128/128` group-64 intermediate channels rotated by `(layer + expert) % 4` for routed experts and `layer % 4` for shared experts) with exact group-64 boundary validation (`10` total groups across ranks `0..3` with zero gaps or overlaps) and format version bump (`formatVersion = 2` for V3 sliced packages).
 
 #### Task 2B — Deterministic V3 Reshaping Packer (Gated on Task 1 SSDAI Install)
 - [ ] Implement a deterministic packer that reads the verified SSDAI source once and emits four balanced `41.48 GiB` node packages under `~/Downloads/TTDD/models/qwen38-flash-next-hybrid/<node-id>/`:

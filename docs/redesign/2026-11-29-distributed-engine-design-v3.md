@@ -4,7 +4,7 @@
 
 **Version 3 (2026-11-29).** Supersedes V2 ([2026-11-29-distributed-engine-design-v2.md](2026-11-29-distributed-engine-design-v2.md)) and V1 ([2026-11-28-distributed-engine-design.md](2026-11-28-distributed-engine-design.md)) by incorporating **lossless 4-way group-64 tensor-sliced experts** and **Metal-native weight packing**, validated empirically in [2026-11-29-plan-v3-reshaping-benchmarks.md](2026-11-29-plan-v3-reshaping-benchmarks.md) and [2026-11-29-plan-v2-audit-and-benchmarks.md](2026-11-29-plan-v2-audit-and-benchmarks.md).
 
-This remains a **proposed architecture**, not an implemented engine. **TT** means single-Mac TinyTitan; **TTDD** means TinyTitan Datacenter. Source-independent Task 2A manifest/ownership foundations exist in `TTDDCore` and `TTDDPackage`; no packer, transport, Metal backend, or model executor exists yet. Model-dependent execution remains gated on the completed, verified SSDAI source install.
+This remains a **proposed architecture**, not a completed engine. **TT** means single-Mac TinyTitan; **TTDD** means TinyTitan Datacenter. Implementation is authorized. The repository contains `TTDDCore`, `TTDDPackage`, `TTDDTransport`, `TTDDMetal`, `TTDDPacker`, `TTDDRuntime`, and a small `ttdd` CLI with synthetic/unit coverage. The verified SSDAI source receipt and TT single-Mac baseline are complete. Full-source four-package production/distribution, TTDD unsharded 32K reference parity, the real distributed one-layer gate, and a 48-layer model runner remain open.
 
 ---
 

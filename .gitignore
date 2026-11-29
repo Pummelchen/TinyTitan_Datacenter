@@ -63,3 +63,7 @@ models/gguf/
 
 # Agent scratch (worktrees, caches); keep git status clean
 .claude/
+
+# Operator-local recovery runbooks can contain private network addresses
+boot_nodes.txt
+gui_less_nodes_prompt.txt

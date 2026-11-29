@@ -1,6 +1,6 @@
 # TTDD redesign documents
 
-Current state: the distributed architecture remains proposed (currently **V3**, 2026-11-29). Source-independent `TTDDCore` and `TTDDPackage` manifest/ownership foundations are implemented; no model packer, transport, Metal backend, executor, or verified model package exists.
+Current state: **Plan V3** is proposed and implementation is authorized. The verified Qwen SSDAI source, routing/cache evidence, and TT M3 baseline are complete. The package contains Core, Package, Transport, Metal, Packer, Runtime, and CLI components with synthetic/unit tests. Real four-package production/distribution, TTDD unsharded 32K parity, the distributed one-layer gate, and a 48-layer model runner remain open.
 
 ## Current (V3 — 2026-11-29)
 
@@ -21,4 +21,4 @@ Current state: the distributed architecture remains proposed (currently **V3**, 
 11. [Architecture audit (V1)](2026-11-28-architecture-audit.md) — V1 review corrections (`AUD-011` reverted in V2/V3).
 12. [Pre-redesign retirement note](2026-11-28-pre-redesign-retirement.md) — archival record of `legacy/pre-redesign/`.
 
-The V3 architecture and 10+ tok/s target are proposals to validate, not achieved results. Implementation was authorized on 2026-11-29, but model-dependent execution still requires a completed, verified SSDAI source install. Microbenchmark sources and accepted raw results are under `benchmark/`.
+The V3 architecture and 10+ tok/s target remain proposals to validate, not achieved distributed results. The source install is verified, but TTDD model-dependent correctness still requires its own reference and distributed gates. Microbenchmark sources and accepted raw results are under `benchmark/`.
