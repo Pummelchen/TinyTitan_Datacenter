@@ -23,7 +23,7 @@ Run **Qwen 3.8 Flash Next (125B-A6B)** on a four-node **Mac mini M2 8 GB** Thund
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Copyright (c) 2026 André Borchert.
+MIT — see [LICENSE](LICENSE). Copyright © 2026 André Borchert.
 
 ## Contact
 
