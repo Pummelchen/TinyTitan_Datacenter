@@ -202,4 +202,215 @@ public enum TTDDMetalOps {
         )
         enc.endEncoding()
     }
+
+    public static func encodeGDNConvDecode(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        x: MTLBuffer,
+        state: MTLBuffer,
+        weightBF16: MTLBuffer,
+        out: MTLBuffer,
+        channels: Int
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var cU = UInt32(channels)
+        enc.setComputePipelineState(context.gdnConvDecodePSO)
+        enc.setBuffer(x, offset: 0, index: 0)
+        enc.setBuffer(state, offset: 0, index: 1)
+        enc.setBuffer(weightBF16, offset: 0, index: 2)
+        enc.setBuffer(out, offset: 0, index: 3)
+        enc.setBytes(&cU, length: 4, index: 4)
+        enc.dispatchThreads(
+            MTLSize(width: channels, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: min(256, channels), height: 1, depth: 1)
+        )
+        enc.endEncoding()
+    }
+
+    public static func encodeGDNDeltaDecode(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        q: MTLBuffer,
+        k: MTLBuffer,
+        v: MTLBuffer,
+        decay: MTLBuffer,
+        beta: MTLBuffer,
+        state: MTLBuffer,
+        y: MTLBuffer,
+        localHeads H: Int,
+        keyDim Dk: Int = 128,
+        valueDim Dv: Int = 128
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var hU = UInt32(H)
+        var dkU = UInt32(Dk)
+        var dvU = UInt32(Dv)
+        enc.setComputePipelineState(context.gdnDeltaDecodePSO)
+        enc.setBuffer(q, offset: 0, index: 0)
+        enc.setBuffer(k, offset: 0, index: 1)
+        enc.setBuffer(v, offset: 0, index: 2)
+        enc.setBuffer(decay, offset: 0, index: 3)
+        enc.setBuffer(beta, offset: 0, index: 4)
+        enc.setBuffer(state, offset: 0, index: 5)
+        enc.setBuffer(y, offset: 0, index: 6)
+        enc.setBytes(&hU, length: 4, index: 7)
+        enc.setBytes(&dkU, length: 4, index: 8)
+        enc.setBytes(&dvU, length: 4, index: 9)
+        enc.dispatchThreads(
+            MTLSize(width: Dv, height: H, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: min(64, Dv), height: 1, depth: 1)
+        )
+        enc.endEncoding()
+    }
+
+    public static func encodeQSARopeAndKV8Write(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        q: MTLBuffer,
+        k: MTLBuffer,
+        v: MTLBuffer,
+        kCache: MTLBuffer,
+        kScales: MTLBuffer,
+        vCache: MTLBuffer,
+        vScales: MTLBuffer,
+        numQHeads Hq: Int,
+        numKVHeads Hkv: Int,
+        headDim: Int,
+        rotaryDim: Int,
+        position pos: Int,
+        ropeTheta: Float = 1_000_000.0
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var hqU = UInt32(Hq)
+        var hkvU = UInt32(Hkv)
+        var hdU = UInt32(headDim)
+        var rdU = UInt32(rotaryDim)
+        var posU = UInt32(pos)
+        var thetaF = ropeTheta
+        enc.setComputePipelineState(context.qsaRopeAndKV8WritePSO)
+        enc.setBuffer(q, offset: 0, index: 0)
+        enc.setBuffer(k, offset: 0, index: 1)
+        enc.setBuffer(v, offset: 0, index: 2)
+        enc.setBuffer(kCache, offset: 0, index: 3)
+        enc.setBuffer(kScales, offset: 0, index: 4)
+        enc.setBuffer(vCache, offset: 0, index: 5)
+        enc.setBuffer(vScales, offset: 0, index: 6)
+        enc.setBytes(&hqU, length: 4, index: 7)
+        enc.setBytes(&hkvU, length: 4, index: 8)
+        enc.setBytes(&hdU, length: 4, index: 9)
+        enc.setBytes(&rdU, length: 4, index: 10)
+        enc.setBytes(&posU, length: 4, index: 11)
+        enc.setBytes(&thetaF, length: 4, index: 12)
+        enc.dispatchThreadgroups(
+            MTLSize(width: Hq + Hkv, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+        )
+        enc.endEncoding()
+    }
+
+    public static func encodeQSAIndexerPoolScore(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        qIdx: MTLBuffer,
+        kCache: MTLBuffer,
+        kScales: MTLBuffer,
+        scores: MTLBuffer,
+        seqLen: Int,
+        numKVHeads Hkv: Int,
+        headDim: Int,
+        kvHead: Int = 0
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var sU = UInt32(seqLen)
+        var hkvU = UInt32(Hkv)
+        var hdU = UInt32(headDim)
+        var khU = UInt32(kvHead)
+        enc.setComputePipelineState(context.qsaIndexerPoolScorePSO)
+        enc.setBuffer(qIdx, offset: 0, index: 0)
+        enc.setBuffer(kCache, offset: 0, index: 1)
+        enc.setBuffer(kScales, offset: 0, index: 2)
+        enc.setBuffer(scores, offset: 0, index: 3)
+        enc.setBytes(&sU, length: 4, index: 4)
+        enc.setBytes(&hkvU, length: 4, index: 5)
+        enc.setBytes(&hdU, length: 4, index: 6)
+        enc.setBytes(&khU, length: 4, index: 7)
+        enc.dispatchThreads(
+            MTLSize(width: seqLen, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: min(64, max(1, seqLen)), height: 1, depth: 1)
+        )
+        enc.endEncoding()
+    }
+
+    public static func encodeQSASparseAttentionDecode(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        q: MTLBuffer,
+        kCache: MTLBuffer,
+        kScales: MTLBuffer,
+        vCache: MTLBuffer,
+        vScales: MTLBuffer,
+        indices: MTLBuffer,
+        out: MTLBuffer,
+        numQHeads Hq: Int,
+        numKVHeads Hkv: Int,
+        headDim: Int,
+        topK: Int
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var hqU = UInt32(Hq)
+        var hkvU = UInt32(Hkv)
+        var hdU = UInt32(headDim)
+        var kU = UInt32(topK)
+        enc.setComputePipelineState(context.qsaSparseAttentionDecodePSO)
+        enc.setBuffer(q, offset: 0, index: 0)
+        enc.setBuffer(kCache, offset: 0, index: 1)
+        enc.setBuffer(kScales, offset: 0, index: 2)
+        enc.setBuffer(vCache, offset: 0, index: 3)
+        enc.setBuffer(vScales, offset: 0, index: 4)
+        enc.setBuffer(indices, offset: 0, index: 5)
+        enc.setBuffer(out, offset: 0, index: 6)
+        enc.setBytes(&hqU, length: 4, index: 7)
+        enc.setBytes(&hkvU, length: 4, index: 8)
+        enc.setBytes(&hdU, length: 4, index: 9)
+        enc.setBytes(&kU, length: 4, index: 10)
+        enc.dispatchThreadgroups(
+            MTLSize(width: Hq, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+        )
+        enc.endEncoding()
+    }
+
+    public static func encodePLEGateAndConv(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        x: MTLBuffer,
+        gate: MTLBuffer,
+        ple: MTLBuffer,
+        hiddenDim D: Int = 2560
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var dU = UInt32(D)
+        enc.setComputePipelineState(context.pleGateAndConvPSO)
+        enc.setBuffer(x, offset: 0, index: 0)
+        enc.setBuffer(gate, offset: 0, index: 1)
+        enc.setBuffer(ple, offset: 0, index: 2)
+        enc.setBytes(&dU, length: 4, index: 3)
+        enc.dispatchThreads(
+            MTLSize(width: D, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: min(256, D), height: 1, depth: 1)
+        )
+        enc.endEncoding()
+    }
 }

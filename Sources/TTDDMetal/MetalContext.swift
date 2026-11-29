@@ -22,6 +22,12 @@ public final class MetalContext: @unchecked Sendable {
     public let gdnGatedNormPSO: MTLComputePipelineState
     public let hcGroupedRMSNormPSO: MTLComputePipelineState
     public let hcWriteInjectPSO: MTLComputePipelineState
+    public let gdnConvDecodePSO: MTLComputePipelineState
+    public let gdnDeltaDecodePSO: MTLComputePipelineState
+    public let qsaRopeAndKV8WritePSO: MTLComputePipelineState
+    public let qsaIndexerPoolScorePSO: MTLComputePipelineState
+    public let qsaSparseAttentionDecodePSO: MTLComputePipelineState
+    public let pleGateAndConvPSO: MTLComputePipelineState
 
     public init() throws {
         guard let dev = MTLCreateSystemDefaultDevice() else {
@@ -45,6 +51,12 @@ public final class MetalContext: @unchecked Sendable {
         self.gdnGatedNormPSO = try Self.makePSO(dev: dev, lib: lib, name: "gdn_gated_norm")
         self.hcGroupedRMSNormPSO = try Self.makePSO(dev: dev, lib: lib, name: "hc_grouped_rms_norm")
         self.hcWriteInjectPSO = try Self.makePSO(dev: dev, lib: lib, name: "hc_write_inject")
+        self.gdnConvDecodePSO = try Self.makePSO(dev: dev, lib: lib, name: "gdn_conv_decode")
+        self.gdnDeltaDecodePSO = try Self.makePSO(dev: dev, lib: lib, name: "gdn_delta_decode")
+        self.qsaRopeAndKV8WritePSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_rope_and_kv8_write")
+        self.qsaIndexerPoolScorePSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_indexer_pool_score")
+        self.qsaSparseAttentionDecodePSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_sparse_attention_decode")
+        self.pleGateAndConvPSO = try Self.makePSO(dev: dev, lib: lib, name: "ple_gate_and_conv")
     }
 
     private static func makePSO(dev: MTLDevice, lib: MTLLibrary, name: String) throws -> MTLComputePipelineState {

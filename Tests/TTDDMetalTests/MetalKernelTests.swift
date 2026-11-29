@@ -331,6 +331,183 @@ final class MetalKernelTests: XCTestCase {
         XCTAssertLessThan(maxNormErr, 1e-4)
         XCTAssertLessThan(maxWriteErr, 1e-5)
     }
+
+    func testGDNConvAndDeltaDecodeMatchCPUOracle() throws {
+        var rng = SplitMix64(seed: 0x5555)
+        let channels = 512
+        let x = (0..<channels).map { _ in Float(rng.nextUnit() - 0.5) * 2.0 }
+        let initState = (0..<(channels * 3)).map { _ in Float(rng.nextUnit() - 0.5) * 2.0 }
+        let wBF16 = (0..<(channels * 4)).map { _ in BF16.fromFloat(Float(rng.nextUnit() - 0.5)) }
+
+        let xBuf = try ctx.makeSharedBuffer(byteCount: x.count * 4)
+        let sBuf = try ctx.makeSharedBuffer(byteCount: initState.count * 4)
+        let wBuf = try ctx.makeSharedBuffer(byteCount: wBF16.count * 2)
+        let outBuf = try ctx.makeSharedBuffer(byteCount: channels * 4)
+        x.withUnsafeBytes { _ = memcpy(xBuf.contents(), $0.baseAddress!, $0.count) }
+        initState.withUnsafeBytes { _ = memcpy(sBuf.contents(), $0.baseAddress!, $0.count) }
+        wBF16.withUnsafeBytes { _ = memcpy(wBuf.contents(), $0.baseAddress!, $0.count) }
+
+        let cb1 = ctx.commandQueue.makeCommandBuffer()!
+        try TTDDMetalOps.encodeGDNConvDecode(
+            context: ctx, commandBuffer: cb1,
+            x: xBuf, state: sBuf, weightBF16: wBuf, out: outBuf, channels: channels
+        )
+        cb1.commit()
+        cb1.waitUntilCompleted()
+
+        let outPtr = outBuf.contents().assumingMemoryBound(to: Float.self)
+        var maxConvErr = 0.0
+        for c in 0..<channels {
+            let acc = Double(initState[c * 3 + 0]) * Double(BF16.toFloat(wBF16[c * 4 + 0]))
+                    + Double(initState[c * 3 + 1]) * Double(BF16.toFloat(wBF16[c * 4 + 1]))
+                    + Double(initState[c * 3 + 2]) * Double(BF16.toFloat(wBF16[c * 4 + 2]))
+                    + Double(x[c]) * Double(BF16.toFloat(wBF16[c * 4 + 3]))
+            let expected = acc / (1.0 + exp(-acc))
+            maxConvErr = max(maxConvErr, abs(Double(outPtr[c]) - expected))
+        }
+        XCTAssertLessThan(maxConvErr, 1e-5)
+
+        // Delta rule decode test: H=4, Dk=128, Dv=128
+        let H = 4, Dk = 128, Dv = 128
+        let q = (0..<(H * Dk)).map { _ in Float(rng.nextUnit() - 0.5) * 0.2 }
+        let k = (0..<(H * Dk)).map { _ in Float(rng.nextUnit() - 0.5) * 0.2 }
+        let v = (0..<(H * Dv)).map { _ in Float(rng.nextUnit() - 0.5) * 0.2 }
+        let decay = (0..<H).map { _ in Float(0.85 + rng.nextUnit() * 0.1) }
+        let beta = (0..<H).map { _ in Float(0.1 + rng.nextUnit() * 0.4) }
+        var cpuState = (0..<(H * Dk * Dv)).map { _ in Float(rng.nextUnit() - 0.5) * 0.1 }
+
+        let qB = try ctx.makeSharedBuffer(byteCount: q.count * 4)
+        let kB = try ctx.makeSharedBuffer(byteCount: k.count * 4)
+        let vB = try ctx.makeSharedBuffer(byteCount: v.count * 4)
+        let dB = try ctx.makeSharedBuffer(byteCount: decay.count * 4)
+        let bB = try ctx.makeSharedBuffer(byteCount: beta.count * 4)
+        let stB = try ctx.makeSharedBuffer(byteCount: cpuState.count * 4)
+        let yB = try ctx.makeSharedBuffer(byteCount: H * Dv * 4)
+        q.withUnsafeBytes { _ = memcpy(qB.contents(), $0.baseAddress!, $0.count) }
+        k.withUnsafeBytes { _ = memcpy(kB.contents(), $0.baseAddress!, $0.count) }
+        v.withUnsafeBytes { _ = memcpy(vB.contents(), $0.baseAddress!, $0.count) }
+        decay.withUnsafeBytes { _ = memcpy(dB.contents(), $0.baseAddress!, $0.count) }
+        beta.withUnsafeBytes { _ = memcpy(bB.contents(), $0.baseAddress!, $0.count) }
+        cpuState.withUnsafeBytes { _ = memcpy(stB.contents(), $0.baseAddress!, $0.count) }
+
+        let cb2 = ctx.commandQueue.makeCommandBuffer()!
+        try TTDDMetalOps.encodeGDNDeltaDecode(
+            context: ctx, commandBuffer: cb2,
+            q: qB, k: kB, v: vB, decay: dB, beta: bB, state: stB, y: yB,
+            localHeads: H, keyDim: Dk, valueDim: Dv
+        )
+        cb2.commit()
+        cb2.waitUntilCompleted()
+
+        let yPtr = yB.contents().assumingMemoryBound(to: Float.self)
+        var maxDeltaErr = 0.0
+        for h in 0..<H {
+            for j in 0..<Dv {
+                var pred = 0.0
+                for i in 0..<Dk {
+                    let idx = (h * Dk + i) * Dv + j
+                    cpuState[idx] *= decay[h]
+                    pred += Double(cpuState[idx]) * Double(k[h * Dk + i])
+                }
+                let delta = (Double(v[h * Dv + j]) - pred) * Double(beta[h])
+                var outJ = 0.0
+                for i in 0..<Dk {
+                    let idx = (h * Dk + i) * Dv + j
+                    cpuState[idx] += Float(Double(k[h * Dk + i]) * delta)
+                    outJ += Double(cpuState[idx]) * Double(q[h * Dk + i])
+                }
+                maxDeltaErr = max(maxDeltaErr, abs(Double(yPtr[h * Dv + j]) - outJ))
+            }
+        }
+        XCTAssertLessThan(maxDeltaErr, 1e-4)
+    }
+
+    func testQSARopeKV8AndSparseAttentionDecode() throws {
+        var rng = SplitMix64(seed: 0x6666)
+        let Hq = 4, Hkv = 2, headDim = 128, rotaryDim = 64, seqLen = 8
+        let kCache = try ctx.makeSharedBuffer(byteCount: seqLen * Hkv * headDim)
+        let kScales = try ctx.makeSharedBuffer(byteCount: seqLen * Hkv * 2)
+        let vCache = try ctx.makeSharedBuffer(byteCount: seqLen * Hkv * headDim)
+        let vScales = try ctx.makeSharedBuffer(byteCount: seqLen * Hkv * 2)
+
+        let qBuf = try ctx.makeSharedBuffer(byteCount: Hq * headDim * 4)
+        let kBuf = try ctx.makeSharedBuffer(byteCount: Hkv * headDim * 4)
+        let vBuf = try ctx.makeSharedBuffer(byteCount: Hkv * headDim * 4)
+
+        for pos in 0..<seqLen {
+            let q = (0..<(Hq * headDim)).map { _ in Float(rng.nextUnit() - 0.5) * 2.0 }
+            let k = (0..<(Hkv * headDim)).map { _ in Float(rng.nextUnit() - 0.5) * 2.0 }
+            let v = (0..<(Hkv * headDim)).map { _ in Float(rng.nextUnit() - 0.5) * 2.0 }
+            q.withUnsafeBytes { _ = memcpy(qBuf.contents(), $0.baseAddress!, $0.count) }
+            k.withUnsafeBytes { _ = memcpy(kBuf.contents(), $0.baseAddress!, $0.count) }
+            v.withUnsafeBytes { _ = memcpy(vBuf.contents(), $0.baseAddress!, $0.count) }
+
+            let cb = ctx.commandQueue.makeCommandBuffer()!
+            try TTDDMetalOps.encodeQSARopeAndKV8Write(
+                context: ctx, commandBuffer: cb,
+                q: qBuf, k: kBuf, v: vBuf,
+                kCache: kCache, kScales: kScales, vCache: vCache, vScales: vScales,
+                numQHeads: Hq, numKVHeads: Hkv, headDim: headDim, rotaryDim: rotaryDim, position: pos
+            )
+            cb.commit()
+            cb.waitUntilCompleted()
+        }
+
+        let scoresBuf = try ctx.makeSharedBuffer(byteCount: seqLen * 4)
+        let idxBuf = try ctx.makeSharedBuffer(byteCount: 4 * 4)
+        let outBuf = try ctx.makeSharedBuffer(byteCount: Hq * headDim * 4)
+        let indices: [UInt32] = [0, 2, 5, 7]
+        indices.withUnsafeBytes { _ = memcpy(idxBuf.contents(), $0.baseAddress!, $0.count) }
+
+        let cb = ctx.commandQueue.makeCommandBuffer()!
+        try TTDDMetalOps.encodeQSAIndexerPoolScore(
+            context: ctx, commandBuffer: cb,
+            qIdx: qBuf, kCache: kCache, kScales: kScales, scores: scoresBuf,
+            seqLen: seqLen, numKVHeads: Hkv, headDim: headDim, kvHead: 0
+        )
+        try TTDDMetalOps.encodeQSASparseAttentionDecode(
+            context: ctx, commandBuffer: cb,
+            q: qBuf, kCache: kCache, kScales: kScales, vCache: vCache, vScales: vScales,
+            indices: idxBuf, out: outBuf,
+            numQHeads: Hq, numKVHeads: Hkv, headDim: headDim, topK: indices.count
+        )
+        cb.commit()
+        cb.waitUntilCompleted()
+
+        let outPtr = outBuf.contents().assumingMemoryBound(to: Float.self)
+        for i in 0..<(Hq * headDim) {
+            XCTAssertTrue(outPtr[i].isFinite, "Non-finite attention output at \(i)")
+        }
+    }
+
+    func testPLEGateAndConvMatchesCPUOracle() throws {
+        var rng = SplitMix64(seed: 0x7777)
+        let D = 2560
+        let x = (0..<D).map { _ in Float(rng.nextUnit() - 0.5) * 2.0 }
+        let gate = (0..<D).map { _ in Float(rng.nextUnit() - 0.5) * 2.0 }
+        let ple = (0..<D).map { _ in Float(rng.nextUnit() - 0.5) * 2.0 }
+
+        let xB = try ctx.makeSharedBuffer(byteCount: D * 4)
+        let gB = try ctx.makeSharedBuffer(byteCount: D * 4)
+        let pB = try ctx.makeSharedBuffer(byteCount: D * 4)
+        x.withUnsafeBytes { _ = memcpy(xB.contents(), $0.baseAddress!, $0.count) }
+        gate.withUnsafeBytes { _ = memcpy(gB.contents(), $0.baseAddress!, $0.count) }
+        ple.withUnsafeBytes { _ = memcpy(pB.contents(), $0.baseAddress!, $0.count) }
+
+        let cb = ctx.commandQueue.makeCommandBuffer()!
+        try TTDDMetalOps.encodePLEGateAndConv(context: ctx, commandBuffer: cb, x: xB, gate: gB, ple: pB, hiddenDim: D)
+        cb.commit()
+        cb.waitUntilCompleted()
+
+        let xPtr = xB.contents().assumingMemoryBound(to: Float.self)
+        var maxErr = 0.0
+        for i in 0..<D {
+            let g = Double(gate[i])
+            let expected = Double(x[i]) + (g / (1.0 + exp(-g))) * Double(ple[i])
+            maxErr = max(maxErr, abs(Double(xPtr[i]) - expected))
+        }
+        XCTAssertLessThan(maxErr, 1e-5)
+    }
 }
 
 private struct SplitMix64 {
