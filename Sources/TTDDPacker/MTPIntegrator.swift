@@ -364,15 +364,20 @@ public enum MTPIntegrator {
         }
     }
 
-    private static func verifyOtherFiles(base: URL, output: URL, baseFiles: Set<String>) throws {
+    static func verifyOtherFiles(base: URL, output: URL, baseFiles: Set<String>) throws {
         let outputFiles = try MTPFileIO.regularFiles(under: output)
         guard outputFiles == baseFiles else { throw MTPIntegrationError.rejected("clone file inventory differs") }
         let replaced: Set<String> = ["manifest.json", "model_weights.bin", "verified-install.json"]
         for path in baseFiles.subtracting(replaced) {
-            let size = try MTPFileIO.requireRegularFile(base.appendingPathComponent(path))
+            let baseURL = base.appendingPathComponent(path)
+            let outputURL = output.appendingPathComponent(path)
+            let size = try MTPFileIO.requireRegularFile(baseURL)
+            guard try MTPFileIO.requireRegularFile(outputURL) == size else {
+                throw MTPIntegrationError.rejected("unrelated source file size changed: \(path)")
+            }
             guard try MTPFileIO.rangesEqual(
-                base.appendingPathComponent(path), 0,
-                output.appendingPathComponent(path), 0,
+                baseURL, 0,
+                outputURL, 0,
                 length: size
             ) else {
                 throw MTPIntegrationError.rejected("unrelated source file changed: \(path)")

@@ -185,23 +185,62 @@ final class MTPIntegratorTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
     }
 
-    func testRejectsOverflowAndTruncatedPayload() throws {
-        do {
-            let test = try makeCase()
-            defer { test.cleanup() }
-            let header = MTPTestFixture.rawHeader([
-                MTPTestFixture.descriptor(name: "mtp.fc_hidden.weight", offsets: "18446744073709551614,18446744073709551615"),
-            ])
-            let mtp = try MTPTestFixture.make(url: test.mtp.url, rawHeader: header)
-            XCTAssertThrowsError(try integrate(test, configuration: MTPTestFixture.configuration(digest: mtp.digest)))
-            XCTAssertFalse(FileManager.default.fileExists(atPath: test.output.path))
+    func testCompleteInventoryReachesCheckedShapeOverflow() throws {
+        let test = try makeCase()
+        defer { test.cleanup() }
+        let tensors = MTPTestFixture.tensors
+        var cursor = 0
+        var expectedShapes: [String: [UInt32]] = [:]
+        var descriptors: [String] = []
+        for (index, tensor) in tensors.enumerated() {
+            let shape = index == 0 ? [UInt32.max, UInt32.max, UInt32.max, UInt32.max] : tensor.shape
+            let length = index == 0 ? 0 : tensor.payload.count
+            expectedShapes[tensor.name] = shape
+            descriptors.append(MTPTestFixture.descriptor(
+                name: tensor.name,
+                shape: shape,
+                offsets: "\(cursor),\(cursor + length)"
+            ))
+            cursor += length
         }
+        let mtp = try MTPTestFixture.make(
+            url: test.mtp.url,
+            rawHeader: MTPTestFixture.rawHeader(descriptors)
+        )
+        XCTAssertEqual(expectedShapes.count, 31)
+
         do {
-            let test = try makeCase(truncateBy: 1)
-            defer { test.cleanup() }
-            XCTAssertThrowsError(try integrate(test))
-            XCTAssertFalse(FileManager.default.fileExists(atPath: test.output.path))
+            _ = try MTPSafetensorsReader.read(url: mtp.url, expectedShapes: expectedShapes)
+            XCTFail("expected checked shape overflow")
+        } catch let MTPIntegrationError.rejected(message) {
+            XCTAssertEqual(message, "overflow in MTP shape")
         }
+    }
+
+    func testRejectsTruncatedPayload() throws {
+        let test = try makeCase(truncateBy: 1)
+        defer { test.cleanup() }
+        XCTAssertThrowsError(try integrate(test))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: test.output.path))
+    }
+
+    func testRejectsAppendedDataInUnrelatedOutputFile() throws {
+        let test = try makeCase()
+        defer { test.cleanup() }
+        try Data("original".utf8).write(to: test.base.appendingPathComponent("unrelated.bin"))
+        _ = try integrate(test)
+        let outputFile = test.output.appendingPathComponent("unrelated.bin")
+        let handle = try FileHandle(forWritingTo: outputFile)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("appended".utf8))
+        try handle.close()
+        let baseFiles = try MTPFileIO.regularFiles(under: test.base)
+
+        XCTAssertThrowsError(try MTPIntegrator.verifyOtherFiles(
+            base: test.base,
+            output: test.output,
+            baseFiles: baseFiles
+        ))
     }
 
     func testRefusesExistingOutputSymlinksAndNonregularInputs() throws {
