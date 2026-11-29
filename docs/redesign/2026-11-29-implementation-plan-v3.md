@@ -56,12 +56,12 @@
 - [ ] Implement a deterministic packer that reads the verified SSDAI source once and emits four balanced `41.48 GiB` node packages under `~/Downloads/TTDD/models/qwen38-flash-next-hybrid/<node-id>/`:
   - [x] Slices every routed expert (`512/layer × 48`) and shared expert (`48`) strictly on group-64 boundaries (`192/192/128/128` rotated) with **zero re-quantization**.
   - [x] Packs each expert slice into a single 16 KiB-aligned (`544 KiB` / `816 KiB`) Metal-native record with row-interleaved `gate`+`up` and inline group-64 `weight+scale+bias` tiles.
-  - [ ] Pre-fold exact constants (`1/HC`, `1/√DV`, `exp(A_log)`); the local lossless package stores the original BF16 values and therefore requires kernel-side application. `embed_tokens` vocabulary shards are implemented for on-demand SSD lookup (`0 MiB` RAM).
+  - [x] Preserve source constants bit-for-bit and apply `1/HC`, `1/√DV`, and `exp(A_log)` in kernels rather than rewriting values during packing. `embed_tokens` vocabulary shards are implemented for on-demand SSD lookup (`0 MiB` RAM).
   - [x] Partition the 16 prime-sized PLE heads (`4/node`, `23.84 GiB/node`) and pack any present `mtp.*` tensors without claiming Phase B readiness. The verified Phase A source has no MTP tensors; packages record `absent_unavailable` and `phaseB2Ready = false`.
 - [x] Verify exact bit-level reconstructibility of every synthetic source tensor (round-trip tests reconstruct original SSDAI matrices from the 4 node packages!), interruption/staging safety, canonical SHA-256 payload receipts, and strict loader rejection of `synthetic`/`unverified`/corrupted packages.
 - [ ] Measure ingestion speed (MacBook → `node1` via Tailscale/Ethernet → Thunderbolt ring redistribution) and verify actual per-node disk footprints.
 
-**Local M3-2 status:** implementation, actual-source metadata smoke parsing, synthetic round-trip gates, and the full serial suite are complete. The real 175 GB pack and actual package sizes remain unrun; the parent checkbox stays open for that real gate and constant-folding decision.
+**Local M3-2 status:** implementation, actual-source metadata smoke parsing, synthetic round-trip gates, and the full serial suite are complete. The real 175 GB pack and actual package sizes remain unrun; the parent checkbox stays open for that real gate.
 
 ---
 

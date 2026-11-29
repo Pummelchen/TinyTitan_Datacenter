@@ -55,6 +55,11 @@ public struct NodePackageManifest: Equatable, Sendable {
             )
         }
         for placement in placements {
+            if placement.logicalRange != nil {
+                guard placement.logicalDimension >= 0,
+                      placement.logicalDimension < placement.shape.dimensions.count
+                else { throw TTDDPackageError.invalidLogicalDimension(placement.logicalDimension) }
+            }
             guard placement.payloadRange.isPayloadAligned else {
                 throw TTDDPackageError.unalignedPayloadRange(
                     offset: placement.payloadRange.offset,
@@ -131,7 +136,16 @@ public struct NodePackageManifest: Equatable, Sendable {
                     throw TTDDPackageError.duplicateAuthoritativeCoverage(tensor.rawValue)
                 }
             } else {
-                try validateLogicalCoverage(of: tensor, ranges: ranged)
+                let placements = authoritative.map(\.placement)
+                guard let first = placements.first else { throw TTDDPackageError.missingAuthoritativeCoverage(tensor.rawValue) }
+                for placement in placements where placement.shape != first.shape || placement.logicalDimension != first.logicalDimension {
+                    throw TTDDPackageError.inconsistentLogicalGeometry(tensor.rawValue)
+                }
+                try validateLogicalCoverage(
+                    of: tensor,
+                    ranges: ranged,
+                    expectedExtent: first.shape.dimensions[first.logicalDimension]
+                )
             }
 
             // Verify every declared physical replica exists on its target node with matching metadata.
@@ -150,6 +164,7 @@ public struct NodePackageManifest: Equatable, Sendable {
                     let replica = replicaEntry.placement
                     guard matchingOnRank.count == 1,
                           replica.shape == auth.shape,
+                          replica.logicalDimension == auth.logicalDimension,
                           replica.authoritativeOwner == auth.authoritativeOwner,
                           replica.physicalReplicas == auth.physicalReplicas,
                           replica.consumers == auth.consumers else {
@@ -163,7 +178,11 @@ public struct NodePackageManifest: Equatable, Sendable {
         }
     }
 
-    private static func validateLogicalCoverage(of tensor: TensorID, ranges: [ByteRange]) throws {
+    private static func validateLogicalCoverage(
+        of tensor: TensorID,
+        ranges: [ByteRange],
+        expectedExtent: UInt64
+    ) throws {
         let sorted = ranges.sorted {
             ($0.offset, $0.length) < ($1.offset, $1.length)
         }
@@ -183,6 +202,13 @@ public struct NodePackageManifest: Equatable, Sendable {
                 throw TTDDPackageError.logicalCoverageOverlap(tensor.rawValue)
             }
             expectedOffset = range.end
+        }
+        guard expectedOffset == expectedExtent else {
+            throw TTDDPackageError.logicalCoverageExtentMismatch(
+                tensor: tensor.rawValue,
+                expected: expectedExtent,
+                actual: expectedOffset
+            )
         }
     }
 }

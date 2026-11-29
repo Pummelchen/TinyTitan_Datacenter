@@ -8,6 +8,7 @@ public enum TTDDPackerError: Error, Equatable, Sendable {
     case unverifiedPackageState(PackageVerificationState)
     case missingReceiptEntry(String)
     case duplicateReceiptEntry(String)
+    case packageIdentityMismatch(node: String, expected: String, actual: String)
     case payloadDigestMismatch(path: String, expected: String, actual: String)
     case invalidRecordCount(Int)
 }

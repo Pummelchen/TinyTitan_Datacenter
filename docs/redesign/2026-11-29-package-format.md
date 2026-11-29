@@ -18,7 +18,7 @@ Codable forms use JSON as follows:
 | `TensorID`, `PackagePath` | Validated strings |
 | `TensorShape` | Object containing a `dimensions` array; every present dimension must be positive |
 | `ByteRange` | Object containing unsigned 64-bit `offset` and `length`; the derived `end` is checked for overflow and is not separately encoded |
-| `TensorPlacement` | Object containing tensor, shape, optional logical range, payload path/range, authoritative owner, physical replicas, and consumers |
+| `TensorPlacement` | Object containing tensor, shape, optional logical range, logical dimension (default `0` when decoding older fixtures), payload path/range, authoritative owner, physical replicas, and consumers |
 | `NodePackageManifest` | Object containing format version, node/rank, cluster identity, verification state, and placements |
 | `QSAKVAssignment` | Validated KV-head integer; all other assignment fields are derived deterministically |
 | `SlicedExpertLayout` / `ExpertSlice` | Plan V3 4-way group-64 intermediate-channel slicing (`192/192/128/128` rotated by `(layer + expert) % 4` for routed experts and `layer % 4` for shared experts), yielding exact 16 KiB-aligned `544 KiB` / `816 KiB` records |
@@ -44,7 +44,7 @@ cluster identity = SHA256("TTDD.cluster-identity.v1" || 0x00 || canonicalJSON(Cl
 node manifest    = SHA256("TTDD.node-package-manifest.v1" || 0x00 || canonicalJSON(NodePackageManifest))
 ```
 
-`ClusterIdentity` binds protocol version, package format version, model identity, topology identity, and four node package digests. Changing any one changes the canonical preimage and therefore the expected digest. The four package digest values are supplied by package assembly/receipts; they are not recursively the canonical digests of manifests that embed the cluster identity.
+`ClusterIdentity` binds protocol version, package format version, model identity, topology identity, and four node package digests. Changing any one changes the canonical preimage and therefore the expected digest. The four package digest values are supplied by package assembly. Each binds the canonical receipt and a canonical, nonrecursive manifest representation containing format/node/rank/state/placements and the other cluster fields. The self-referential `nodePackageDigests` map itself is excluded; the strict loader recomputes this authenticated manifest/package identity before hashing the receipt-listed physical files.
 
 A manifest has its own `formatVersion`, which must agree with the cluster identity's package format version. No backward compatibility or migration rule is claimed for future versions yet.
 
@@ -65,7 +65,7 @@ Each physical placement records one `authoritativeOwner`, zero or more `physical
 - Consumers identify ranks that use the value; consumer placement is independent of storage ownership and does not imply another authoritative evaluator.
 - A placement listed in a node manifest must be physically present on that node as either its authoritative copy or an intentional replica.
 
-Cluster coverage validation counts only authoritative copies, and also verifies that every declared `physicalReplicas` rank contains a matching placement (`shape`, `logicalRange`, `authoritativeOwner`, `physicalReplicas`, `consumers`) on that node's manifest. Replicas do not turn into duplicate authority. Whole tensors without logical ranges must have exactly one authoritative placement. Ranged tensors must have contiguous, nonoverlapping authoritative logical ranges beginning at zero; gaps, overlaps, and duplicate authority are rejected. Within a single node manifest, duplicate or overlapping `(payloadPath, payloadRange)` intervals are rejected. The expected tensor namespace and expected final logical extent must come from the verified source inventory in the future packer.
+Cluster coverage validation counts only authoritative copies, and also verifies that every declared `physicalReplicas` rank contains a matching placement (`shape`, `logicalRange`, `logicalDimension`, `authoritativeOwner`, `physicalReplicas`, `consumers`) on that node's manifest. Replicas do not turn into duplicate authority. Whole tensors without logical ranges must have exactly one authoritative placement. Ranged tensors must have contiguous, nonoverlapping authoritative logical ranges beginning at zero and ending exactly at `shape.dimensions[logicalDimension]`; gaps, overlaps, missing final shards, and duplicate authority are rejected. Within a single node manifest, duplicate or overlapping `(payloadPath, payloadRange)` intervals are rejected. The expected tensor namespace comes from the verified source inventory in the packer.
 
 Deterministic Plan V3 assignments (`formatVersion = 2`) are:
 

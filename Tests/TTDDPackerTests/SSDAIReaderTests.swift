@@ -84,6 +84,24 @@ final class SSDAIReaderTests: XCTestCase {
         }
     }
 
+    func testRawExpertOffsetOverflowThrowsCleanly() {
+        XCTAssertThrowsError(try SSDAIReader.rawExpertOffset(expertID: 2, stride: UInt64.max))
+    }
+
+    func testOverflowingPLEHeadGeometryIsRejectedDuringInitialization() throws {
+        let fixture = try SSDAITestFixture.make(root: temporaryRoot())
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        try updateJSON(fixture.root.appendingPathComponent("ple_constants.json")) { json in
+            var offsets = json["ngram_heads_offsets"] as? [Any] ?? []
+            var sizes = json["ngram_heads_vocab_sizes"] as? [Any] ?? []
+            offsets[15] = UInt64.max
+            sizes[15] = 2
+            json["ngram_heads_offsets"] = offsets
+            json["ngram_heads_vocab_sizes"] = sizes
+        }
+        XCTAssertThrowsError(try SSDAIReader(rootDirectory: fixture.root))
+    }
+
     func testSourceVerificationRejectsBadDigestMissingReceiptAndMovedPath() throws {
         do {
             let fixture = try SSDAITestFixture.make(root: temporaryRoot())

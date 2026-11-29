@@ -150,6 +150,18 @@ final class TTDDPackageTests: XCTestCase {
         XCTAssertThrowsError(try NodePackageManifest.validateCluster(wholeTensorDuplicates))
     }
 
+    func testGlobalCoverageRejectsMissingFinalExtent() throws {
+        let manifests = try makeClusterManifests(ranges: [
+            ByteRange(offset: 0, length: 256),
+            ByteRange(offset: 256, length: 256),
+            nil,
+            nil,
+        ])
+        XCTAssertThrowsError(try NodePackageManifest.validateCluster(manifests)) { error in
+            XCTAssertEqual(error as? TTDDPackageError, .logicalCoverageExtentMismatch(tensor: "covered", expected: 1_024, actual: 512))
+        }
+    }
+
     func testGlobalCoverageRejectsGaps() throws {
         let manifests = try makeClusterManifests(ranges: [
             ByteRange(offset: 0, length: 512),
@@ -309,6 +321,7 @@ private func makeIdentity() throws -> ClusterIdentity {
 
 private func makePlacement(
     tensor: String = "tensor",
+    shape: [UInt64] = [1_024],
     logicalRange: ByteRange? = nil,
     owner: Rank = rank(0),
     replicas: [Rank] = [],
@@ -319,7 +332,7 @@ private func makePlacement(
 ) throws -> TensorPlacement {
     try TensorPlacement(
         tensor: TensorID(rawValue: tensor),
-        shape: TensorShape(dimensions: [1]),
+        shape: TensorShape(dimensions: shape),
         logicalRange: logicalRange,
         payloadPath: PackagePath(rawValue: payloadPath ?? "payloads/\(tensor).bin"),
         payloadRange: ByteRange(offset: payloadOffset, length: payloadLength),

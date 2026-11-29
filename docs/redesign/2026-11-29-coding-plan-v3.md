@@ -81,10 +81,10 @@ For each `(layer, expert, rank)` with `C = slice.channelCount` (`128` or `192` f
 | **Total 16 KiB-aligned record** | | **`557,056 B` (`544 KiB`)** | **`835,584 B` (`816 KiB`)** |
 
 - **Storage file per node:** `payloads/routed_experts.bin`, ordered by `(layer 0..47, expert 0..511)` with exact offsets recorded in `NodePackageManifest` (every offset is a multiple of `16,384 B`).
-- **Pre-folded exact constants (applied once during packing, zero quality loss):**
-  - `hc_read`: fold `0.25` (`1 / HC`) into `input_mix_weight_down` scales/biases (or apply in kernel).
-  - `hc_write`: fold `0.25` into `block_inject_weight`.
-  - `gdn`: fold `1 / sqrt(128.0)` into `linear_attn.norm.weight` (`BF16 [128]`), and store `exp(A_log)` in FP32 `[48]` (sliced to `[12]` per node).
+- **Source-preserving constants (mandatory):** packing never rewrites quantized scales/biases, norms, or `A_log`; source bytes remain bit-reconstructible. Kernels apply all numeric transforms:
+  - `hc_read`: apply `0.25` (`1 / HC`) when evaluating `input_mix_weight_down`.
+  - `hc_write`: apply `0.25` when evaluating `block_inject_weight`.
+  - `gdn`: apply `1 / sqrt(128.0)` when evaluating `linear_attn.norm.weight` (`BF16 [128]`), and evaluate `exp(A_log)` in FP32 from the preserved source values (sliced to `[12]` per node).
 
 ### 2.3 `TTDDTransport` Wire Frame Header (32 Bytes, Little-Endian)
 

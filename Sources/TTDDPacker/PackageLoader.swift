@@ -75,6 +75,15 @@ public enum PackageLoader {
         }
 
         let receipt = try decoder.decode(PackageReceipt.self, from: Data(contentsOf: receiptURL))
+        let actualIdentity = try V3PackageIdentity.digest(manifest: manifest, receipt: receipt)
+        guard let expectedIdentity = manifest.clusterIdentity.nodePackageDigests[manifest.node],
+              expectedIdentity == actualIdentity else {
+            throw TTDDPackerError.packageIdentityMismatch(
+                node: manifest.node.name,
+                expected: manifest.clusterIdentity.nodePackageDigests[manifest.node]?.hex ?? "missing",
+                actual: actualIdentity.hex
+            )
+        }
         let uniquePaths = Set(manifest.placements.map(\.payloadPath))
         for path in uniquePaths where receipt.fileDigests[path] == nil {
             throw TTDDPackerError.missingReceiptEntry(path.rawValue)

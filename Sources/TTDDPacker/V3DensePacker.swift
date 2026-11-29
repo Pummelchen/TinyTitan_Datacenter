@@ -9,6 +9,15 @@ final class V3DensePacker {
         let length: UInt64
         let owner: Rank
         let replicas: [Rank]
+        let consumers: [Rank]
+
+        init(offset: UInt64, length: UInt64, owner: Rank, replicas: [Rank], consumers: [Rank] = V3PackageWriter.allRanks) {
+            self.offset = offset
+            self.length = length
+            self.owner = owner
+            self.replicas = replicas
+            self.consumers = consumers
+        }
     }
 
     private let reader: SSDAIReader
@@ -107,7 +116,7 @@ final class V3DensePacker {
                         let data = try readQ8Rows(tensor, start: start, count: count)
                         try writeQ8(
                             data, tensor: tensor, rank: rank, shard: shard,
-                            logicalOffset: start, logicalLength: count
+                            logicalOffset: start, logicalLength: count, logicalDimension: 0
                         )
                         start += count
                     }
@@ -115,7 +124,7 @@ final class V3DensePacker {
                     let data = try readQ8Columns(tensor, start: shard.offset, count: shard.length)
                     try writeQ8(
                         data, tensor: tensor, rank: rank, shard: shard,
-                        logicalOffset: shard.offset, logicalLength: shard.length
+                        logicalOffset: shard.offset, logicalLength: shard.length, logicalDimension: 1
                     )
                 }
             }
@@ -177,16 +186,19 @@ final class V3DensePacker {
         rank: Rank,
         shard: Shard,
         logicalOffset: UInt64,
-        logicalLength: UInt64
+        logicalLength: UInt64,
+        logicalDimension: Int
     ) throws {
         try writers[Int(rank.rawValue)].write(
             data,
             tensor: tensor.name,
             shape: tensor.shape.map(UInt64.init),
             logicalRange: (logicalOffset, logicalLength),
+            logicalDimension: logicalDimension,
             payloadPath: payloadPath(for: tensor.name),
             owner: shard.owner,
-            replicas: shard.replicas
+            replicas: shard.replicas,
+            consumers: shard.consumers
         )
     }
 
@@ -268,7 +280,13 @@ final class V3DensePacker {
             let headRows = UInt64(reader.manifest.arch.fullHeadDim)
             return (.rows, try (UInt8(0)..<UInt8(2)).map { head in
                 let assignment = try QSAPlacement.assignment(forKVHead: head)
-                return Shard(offset: UInt64(head) * headRows, length: headRows, owner: assignment.authoritativeOwner, replicas: assignment.physicalReplicas)
+                return Shard(
+                    offset: UInt64(head) * headRows,
+                    length: headRows,
+                    owner: assignment.authoritativeOwner,
+                    replicas: assignment.physicalReplicas,
+                    consumers: assignment.consumers
+                )
             })
         }
         if name.contains(".self_attn.o_proj.weight") {
@@ -322,6 +340,7 @@ final class V3DensePacker {
 
     private func isReplicated(_ name: String) -> Bool {
         name.contains(".hyper_connection") ||
+        name.contains("_hyper_connection.") ||
         name.contains(".mlp.gate.weight") ||
         name.contains(".mlp.shared_expert_gate.weight") ||
         name.contains(".self_attn.indexer.") ||

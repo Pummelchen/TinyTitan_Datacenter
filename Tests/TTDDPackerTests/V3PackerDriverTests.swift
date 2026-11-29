@@ -62,6 +62,30 @@ final class V3PackerDriverTests: XCTestCase {
         XCTAssertEqual(packages.count, 4)
     }
 
+    func testPostPublicationVerificationFailureRollsBackEveryFinalRoot() throws {
+        enum Stop: Error { case requested }
+        let source = try makePackFixture(includeMTP: false)
+        defer { try? FileManager.default.removeItem(at: source.root) }
+        let output = temporaryURL("post-publication")
+        defer { try? FileManager.default.removeItem(at: output) }
+
+        XCTAssertThrowsError(try V3Packer.pack(
+            sourceDirectory: source.root,
+            outputRootDirectory: output,
+            progress: { progress in
+                if progress.stage == "postPublicationVerification" { throw Stop.requested }
+            }
+        ))
+        for node in 1...4 {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: output.appendingPathComponent("node\(node)").path))
+        }
+        let staging = try FileManager.default.contentsOfDirectory(atPath: output.path).filter { $0.contains(".staging-") }
+        XCTAssertEqual(staging.count, 4)
+
+        let retry = try V3Packer.pack(sourceDirectory: source.root, outputRootDirectory: output)
+        XCTAssertEqual(retry.count, 4)
+    }
+
     func testPackWithoutMTPRecordsAbsentAndDoesNotClaimPhaseB2Readiness() throws {
         let source = try makePackFixture(includeMTP: false)
         defer { try? FileManager.default.removeItem(at: source.root) }
@@ -77,6 +101,35 @@ final class V3PackerDriverTests: XCTestCase {
             XCTAssertFalse(capabilities.phaseB2Ready)
             XCTAssertFalse(package.manifest.placements.contains { $0.tensor.rawValue.contains("mtp") })
         }
+    }
+
+    func testLoaderRejectsEqualSizeRangeSwapAndTensorRemapping() throws {
+        let source = try makePackFixture(includeMTP: false)
+        defer { try? FileManager.default.removeItem(at: source.root) }
+        let output = temporaryURL("manifest-remap")
+        defer { try? FileManager.default.removeItem(at: output) }
+        let package = try V3Packer.pack(sourceDirectory: source.root, outputRootDirectory: output)[0]
+        let manifestURL = package.root.appendingPathComponent("manifest.json")
+        let originalData = try Data(contentsOf: manifestURL)
+        let manifest = package.manifest
+        let candidates = manifest.placements.enumerated().filter {
+            $0.element.tensor.rawValue.hasPrefix("metadata:") && $0.element.payloadRange.length == 16_384
+        }
+        let first = try XCTUnwrap(candidates.first)
+        let second = try XCTUnwrap(candidates.dropFirst().first)
+
+        var rangeSwapped = manifest.placements
+        rangeSwapped[first.offset] = try replacing(rangeSwapped[first.offset], payloadRange: second.element.payloadRange)
+        rangeSwapped[second.offset] = try replacing(rangeSwapped[second.offset], payloadRange: first.element.payloadRange)
+        try write(manifest, placements: rangeSwapped, to: manifestURL)
+        XCTAssertThrowsError(try PackageLoader.loadVerifiedNodePackage(root: package.root))
+
+        try originalData.write(to: manifestURL)
+        var tensorSwapped = manifest.placements
+        tensorSwapped[first.offset] = try replacing(tensorSwapped[first.offset], tensor: second.element.tensor)
+        tensorSwapped[second.offset] = try replacing(tensorSwapped[second.offset], tensor: first.element.tensor)
+        try write(manifest, placements: tensorSwapped, to: manifestURL)
+        XCTAssertThrowsError(try PackageLoader.loadVerifiedNodePackage(root: package.root))
     }
 
     func testCapabilityMetadataTamperingFailsStrictVerification() throws {
@@ -233,6 +286,39 @@ final class V3PackerDriverTests: XCTestCase {
             biases.append(data[(offset + packedBytes + 2)..<(offset + packedBytes + 4)])
         }
         return (weights, scales, biases)
+    }
+
+    private func replacing(
+        _ placement: TensorPlacement,
+        tensor: TensorID? = nil,
+        payloadRange: ByteRange? = nil
+    ) throws -> TensorPlacement {
+        try TensorPlacement(
+            tensor: tensor ?? placement.tensor,
+            shape: placement.shape,
+            logicalRange: placement.logicalRange,
+            payloadPath: placement.payloadPath,
+            payloadRange: payloadRange ?? placement.payloadRange,
+            authoritativeOwner: placement.authoritativeOwner,
+            physicalReplicas: placement.physicalReplicas,
+            consumers: placement.consumers
+        )
+    }
+
+    private func write(
+        _ manifest: NodePackageManifest,
+        placements: [TensorPlacement],
+        to url: URL
+    ) throws {
+        let mutated = try NodePackageManifest(
+            formatVersion: manifest.formatVersion,
+            node: manifest.node,
+            rank: manifest.rank,
+            clusterIdentity: manifest.clusterIdentity,
+            verificationState: manifest.verificationState,
+            placements: placements
+        )
+        try mutated.canonicalEncoding().write(to: url)
     }
 
     private func temporaryURL(_ label: String) -> URL {

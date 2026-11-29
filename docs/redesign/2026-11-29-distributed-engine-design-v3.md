@@ -46,7 +46,7 @@ All node-side packages live strictly under:
 | PLE FP16 n-gram table | 4 of 16 prime-sized heads per node | **23.84 GiB** | Streamed (`4` rows = `1,280 B/tok`) |
 | `embed_tokens` (8-bit) | Vocabulary-sharded `/4` on SSD, read on demand (`2.72 KiB/tok`) | **0.16 GiB** | **0 MiB** (streamed) |
 | Sharded GDN, QSA, Shared Experts, `lm_head` (8-bit) | Head/column/row sharded `/4` (QSA KV pairwise `/2`; shared experts 4-way sliced `192/192/128/128` rotated by `l%4`) | **0.89 GiB** | **0.888 GiB** |
-| Replicated HC mixers, routers, PLE proj, QSA indexers (8-bit) | Replicated on all 4 nodes; pre-fold `1/HC`, `1/√DV`, `exp(A_log)` | **0.75 GiB** | **0.749 GiB** |
+| Replicated HC mixers, routers, PLE proj, QSA indexers (8-bit) | Replicated on all 4 nodes; preserve source constants bit-for-bit and apply `1/HC`, `1/√DV`, `exp(A_log)` in kernels | **0.75 GiB** | **0.749 GiB** |
 | **Total per node** | **Symmetric across all 4 nodes (zero buddy duplication needed)** | **41.48 GiB** | **1.637 GiB fixed weights** |
 
 ---

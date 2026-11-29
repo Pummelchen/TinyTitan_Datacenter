@@ -4,6 +4,42 @@ import TTDDPackage
 @testable import TTDDPacker
 
 final class DenseShardTests: XCTestCase {
+    func testDeliveredHyperConnectionNamesAreReplicated() throws {
+        let sourceRoot = temporaryURL()
+        let names = ["attn_hyper_connection", "mlp_hyper_connection"].flatMap { prefix in
+            ["block_inject_weight", "input_mix_weight_down", "input_mix_weight_up"].map {
+                "model.language_model.layers.0.\(prefix).\($0).weight"
+            }
+        }
+        let extra = names.enumerated().map { q8($1, 4, 2_560, UInt8($0 + 80)) }
+        _ = try SSDAITestFixture.packFixture(root: sourceRoot, extraResident: extra)
+        let output = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: sourceRoot); try? FileManager.default.removeItem(at: output) }
+
+        let packages = try V3Packer.pack(sourceDirectory: sourceRoot, outputRootDirectory: output)
+        for name in names {
+            let placements = packages.flatMap { $0.manifest.placements.filter { $0.tensor.rawValue == name } }
+            XCTAssertEqual(placements.count, 4, name)
+            XCTAssertTrue(placements.allSatisfy { $0.logicalRange == nil && $0.authoritativeOwner.rawValue == 0 }, name)
+            XCTAssertTrue(placements.allSatisfy { $0.physicalReplicas.map(\.rawValue) == [1, 2, 3] }, name)
+        }
+    }
+
+    func testQSAKVPlacementsRestrictConsumersToPhysicalPair() throws {
+        let sourceRoot = temporaryURL()
+        let extra = [q8("model.language_model.layers.0.self_attn.k_proj.weight", 512, 2_560, 90)]
+        _ = try SSDAITestFixture.packFixture(root: sourceRoot, extraResident: extra)
+        let output = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: sourceRoot); try? FileManager.default.removeItem(at: output) }
+
+        let packages = try V3Packer.pack(sourceDirectory: sourceRoot, outputRootDirectory: output)
+        let placements = packages.flatMap { $0.manifest.placements.filter { $0.tensor.rawValue == extra[0].name } }
+        for placement in placements {
+            let expected: [UInt8] = placement.authoritativeOwner.rawValue == 0 ? [0, 1] : [2, 3]
+            XCTAssertEqual(placement.consumers.map(\.rawValue), expected)
+        }
+    }
+
     func testRealShapeGDNAndQSAPlacementsReconstructEveryByte() throws {
         let sourceRoot = temporaryURL()
         let extra = [
@@ -34,6 +70,8 @@ final class DenseShardTests: XCTestCase {
             else if tensor.name.contains(".q_proj") { expectedPlacementCount = 8 }
             else { expectedPlacementCount = 4 }
             XCTAssertEqual(logicalRanges(placements).count, expectedPlacementCount, tensor.name)
+            let expectedDimension = tensor.name.contains(".out_proj.weight") || tensor.name.contains(".o_proj.weight") ? 1 : 0
+            XCTAssertTrue(placements.allSatisfy { $0.1.logicalDimension == expectedDimension }, tensor.name)
             if tensor.dtype == 0 {
                 try assertQ8RoundTrip(tensor, placements: placements)
             } else {

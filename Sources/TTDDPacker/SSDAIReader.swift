@@ -135,6 +135,7 @@ public final class SSDAIReader: Sendable {
             ngramTableURL = nil
             ngramTableBytes = 0
         }
+        try Self.validatePLEGeometry(pleConstants, tableBytes: ngramTableBytes)
     }
 
     public func readTensorBytes(named name: String) throws -> Data {
@@ -435,7 +436,7 @@ public final class SSDAIReader: Sendable {
             for (position, expert) in layer.experts.enumerated() {
                 let expertID = expert.expert ?? position
                 guard expertID >= 0, expertID < expertCount, experts[expertID] == nil,
-                      expert.offset == UInt64(expertID) * layout.expertStride,
+                      expert.offset == (try rawExpertOffset(expertID: expertID, stride: layout.expertStride)),
                       expert.size > 0, expert.size <= layout.expertStride
                 else {
                     throw SSDAIReaderError.invalidLayout("invalid raw expert mapping")
@@ -561,6 +562,32 @@ public final class SSDAIReader: Sendable {
 
     private static func littleEndianUInt64(_ data: Data, at offset: Int) -> UInt64 {
         (0..<8).reduce(UInt64(0)) { $0 | UInt64(data[offset + $1]) << UInt64($1 * 8) }
+    }
+
+    private static func validatePLEGeometry(_ constants: SSDAIPLEConstants, tableBytes: UInt64) throws {
+        let rowBytes = try checkedMultiply(UInt64(constants.pleHeadDim), 2, field: "PLE row bytes")
+        guard tableBytes > 0, tableBytes % rowBytes == 0 else {
+            throw SSDAIReaderError.invalidManifest("PLE table size is not whole FP16 rows")
+        }
+        var expectedOffset: UInt64 = 0
+        for head in 0..<constants.pleNHeads {
+            let start = constants.ngramHeadsOffsets[head]
+            let rows = constants.ngramHeadsVocabSizes[head]
+            let end = try checkedAdd(start, rows, field: "PLE head end")
+            guard rows > 0, start == expectedOffset else {
+                throw SSDAIReaderError.invalidManifest("PLE head ranges are not contiguous")
+            }
+            expectedOffset = end
+        }
+        let totalRows = tableBytes / rowBytes
+        guard totalRows >= expectedOffset, totalRows - expectedOffset <= 1_048_576 else {
+            throw SSDAIReaderError.invalidManifest("PLE table size disagrees with head geometry")
+        }
+    }
+
+    static func rawExpertOffset(expertID: Int, stride: UInt64) throws -> UInt64 {
+        guard expertID >= 0 else { throw SSDAIReaderError.invalidLayout("negative expert ID") }
+        return try checkedMultiply(UInt64(expertID), stride, field: "raw expert offset")
     }
 
     private static func checkedAdd(_ lhs: UInt64, _ rhs: UInt64, field: String) throws -> UInt64 {

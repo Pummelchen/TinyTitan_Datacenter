@@ -59,7 +59,7 @@ final class PackerTests: XCTestCase {
         try payloadData.write(to: payloadURL)
 
         let relPath = try PackagePath(rawValue: "payloads/dense.bin")
-        let identity = try ClusterIdentity(
+        var identity = try ClusterIdentity(
             protocolVersion: 2,
             packageFormatVersion: NodePackageManifest.currentFormatVersion,
             modelIdentity: "qwen38-test",
@@ -83,6 +83,22 @@ final class PackerTests: XCTestCase {
             fileDigests: [relPath: Digest.sha256(payloadData)]
         )
         try CanonicalJSON.encode(receipt).write(to: root.appendingPathComponent("receipt.json"))
+        let provisional = try NodePackageManifest(
+            node: NodeID(name: "node1"),
+            rank: Rank(rawValue: 0)!,
+            clusterIdentity: identity,
+            verificationState: .verified,
+            placements: [placement]
+        )
+        var packageDigests = identity.nodePackageDigests
+        packageDigests[provisional.node] = try V3PackageIdentity.digest(manifest: provisional, receipt: receipt)
+        identity = try ClusterIdentity(
+            protocolVersion: identity.protocolVersion,
+            packageFormatVersion: identity.packageFormatVersion,
+            modelIdentity: identity.modelIdentity,
+            topologyIdentity: identity.topologyIdentity,
+            nodePackageDigests: packageDigests
+        )
 
         // 1. Verified manifest succeeds
         let verifiedManifest = try NodePackageManifest(

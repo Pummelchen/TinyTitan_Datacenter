@@ -24,6 +24,9 @@ public enum TTDDPackageError: Error, Equatable, Sendable {
     case duplicateAuthoritativeCoverage(String)
     case logicalCoverageGap(tensor: String, expected: UInt64, actual: UInt64)
     case logicalCoverageOverlap(String)
+    case logicalCoverageExtentMismatch(tensor: String, expected: UInt64, actual: UInt64)
+    case invalidLogicalDimension(Int)
+    case inconsistentLogicalGeometry(String)
     case mixedLogicalCoverage(String)
     case missingPhysicalReplica(tensor: String, rank: UInt8)
     case mismatchedPhysicalReplica(tensor: String, rank: UInt8)
@@ -165,6 +168,7 @@ public struct TensorPlacement: Equatable, Sendable {
     public let tensor: TensorID
     public let shape: TensorShape
     public let logicalRange: ByteRange?
+    public let logicalDimension: Int
     public let payloadPath: PackagePath
     public let payloadRange: ByteRange
     public let authoritativeOwner: Rank
@@ -179,6 +183,7 @@ public struct TensorPlacement: Equatable, Sendable {
         tensor: TensorID,
         shape: TensorShape,
         logicalRange: ByteRange?,
+        logicalDimension: Int = 0,
         payloadPath: PackagePath,
         payloadRange: ByteRange,
         authoritativeOwner: Rank,
@@ -204,6 +209,7 @@ public struct TensorPlacement: Equatable, Sendable {
         self.tensor = tensor
         self.shape = shape
         self.logicalRange = logicalRange
+        self.logicalDimension = logicalDimension
         self.payloadPath = payloadPath
         self.payloadRange = payloadRange
         self.authoritativeOwner = authoritativeOwner
@@ -217,6 +223,7 @@ extension TensorPlacement: Codable {
         case tensor
         case shape
         case logicalRange
+        case logicalDimension
         case payloadPath
         case payloadRange
         case authoritativeOwner
@@ -230,6 +237,7 @@ extension TensorPlacement: Codable {
             tensor: container.decode(TensorID.self, forKey: .tensor),
             shape: container.decode(TensorShape.self, forKey: .shape),
             logicalRange: container.decodeIfPresent(ByteRange.self, forKey: .logicalRange),
+            logicalDimension: container.decodeIfPresent(Int.self, forKey: .logicalDimension) ?? 0,
             payloadPath: container.decode(PackagePath.self, forKey: .payloadPath),
             payloadRange: container.decode(ByteRange.self, forKey: .payloadRange),
             authoritativeOwner: container.decode(Rank.self, forKey: .authoritativeOwner),
@@ -243,6 +251,7 @@ extension TensorPlacement: Codable {
         try container.encode(tensor, forKey: .tensor)
         try container.encode(shape, forKey: .shape)
         try container.encodeIfPresent(logicalRange, forKey: .logicalRange)
+        try container.encode(logicalDimension, forKey: .logicalDimension)
         try container.encode(payloadPath, forKey: .payloadPath)
         try container.encode(payloadRange, forKey: .payloadRange)
         try container.encode(authoritativeOwner, forKey: .authoritativeOwner)

@@ -155,7 +155,6 @@ public enum V3Packer {
         let capabilityDigest = Digest.sha256(capabilityData)
         let capabilityPath = try PackagePath(rawValue: "capabilities.json")
         var receipts: [PackageReceipt] = []
-        var packageDigests: [NodeID: Digest] = [:]
         for (index, writer) in writers.enumerated() {
             var fileDigests: [PackagePath: Digest] = [:]
             for path in Set(writer.placements.map(\.payloadPath)).sorted(by: { $0.rawValue < $1.rawValue }) {
@@ -164,13 +163,22 @@ public enum V3Packer {
                 )
             }
             fileDigests[capabilityPath] = capabilityDigest
-            let receipt = PackageReceipt(sourceDigest: sourceDigest, fileDigests: fileDigests)
-            receipts.append(receipt)
-            let node = try NodeID(name: "node\(index + 1)")
-            packageDigests[node] = Digest.sha256(
-                domain: "TTDD.node-package-receipt.v1",
-                content: try CanonicalJSON.encode(receipt)
-            )
+            receipts.append(PackageReceipt(sourceDigest: sourceDigest, fileDigests: fileDigests))
+        }
+        let placeholderDigests = Dictionary(uniqueKeysWithValues: try (UInt8(0)..<UInt8(4)).map {
+            (try NodeID(name: "node\(Int($0) + 1)"), Digest.sha256(Data([$0])))
+        })
+        let provisionalIdentity = try ClusterIdentity(
+            protocolVersion: 2,
+            packageFormatVersion: NodePackageManifest.currentFormatVersion,
+            modelIdentity: reader.manifest.modelID,
+            topologyIdentity: topologyIdentity,
+            nodePackageDigests: placeholderDigests
+        )
+        let provisionalManifests = try makeManifests(writers: writers, identity: provisionalIdentity)
+        var packageDigests: [NodeID: Digest] = [:]
+        for (manifest, receipt) in zip(provisionalManifests, receipts) {
+            packageDigests[manifest.node] = try V3PackageIdentity.digest(manifest: manifest, receipt: receipt)
         }
         let identity = try ClusterIdentity(
             protocolVersion: 2,
@@ -179,16 +187,9 @@ public enum V3Packer {
             topologyIdentity: topologyIdentity,
             nodePackageDigests: packageDigests
         )
-        var manifests: [NodePackageManifest] = []
+        let manifests = try makeManifests(writers: writers, identity: identity)
         for index in 0..<4 {
-            let manifest = try NodePackageManifest(
-                node: NodeID(name: "node\(index + 1)"),
-                rank: Rank(rawValue: UInt8(index))!,
-                clusterIdentity: identity,
-                verificationState: .verified,
-                placements: writers[index].placements
-            )
-            manifests.append(manifest)
+            let manifest = manifests[index]
             try manifest.canonicalEncoding().write(to: stagingRoots[index].appendingPathComponent("manifest.json"))
             try CanonicalJSON.encode(receipts[index]).write(to: stagingRoots[index].appendingPathComponent("receipt.json"))
             try capabilityData.write(to: stagingRoots[index].appendingPathComponent("capabilities.json"))
@@ -234,11 +235,43 @@ public enum V3Packer {
                 try fm.moveItem(at: stagingRoots[index], to: finalRoots[index])
                 moved.append((stagingRoots[index], finalRoots[index]))
             }
+            var published: [VerifiedNodePackage] = []
+            for index in 0..<4 {
+                try progress?(V3PackProgress(stage: "postPublicationVerification", completed: index + 1, total: 4))
+                published.append(try PackageLoader.loadVerifiedNodePackage(root: finalRoots[index], clusterManifests: manifests))
+            }
+            return published
         } catch {
-            for pair in moved.reversed() { try? fm.moveItem(at: pair.final, to: pair.staging) }
+            var rollbackFailures: [String] = []
+            for pair in moved.reversed() {
+                do {
+                    try fm.moveItem(at: pair.final, to: pair.staging)
+                } catch {
+                    rollbackFailures.append("\(pair.final.path): \(error)")
+                }
+            }
+            if !rollbackFailures.isEmpty {
+                throw V3PackerError.ioFailed(
+                    "Publication failed with rollback errors: \(rollbackFailures.joined(separator: "; "))"
+                )
+            }
             throw error
         }
-        return try finalRoots.map { try PackageLoader.loadVerifiedNodePackage(root: $0, clusterManifests: manifests) }
+    }
+
+    private static func makeManifests(
+        writers: [V3PackageWriter],
+        identity: ClusterIdentity
+    ) throws -> [NodePackageManifest] {
+        try writers.enumerated().map { index, writer in
+            try NodePackageManifest(
+                node: NodeID(name: "node\(index + 1)"),
+                rank: Rank(rawValue: UInt8(index))!,
+                clusterIdentity: identity,
+                verificationState: .verified,
+                placements: writer.placements
+            )
+        }
     }
 
     public static func writeVerifiedNodePackageMetadata(
@@ -253,7 +286,8 @@ public enum V3Packer {
             let url = try PathContainment.resolveContainedFile(relativePath: relPath, under: nodeDirectory)
             fileDigests[relPath] = try sha256Digest(ofFile: url)
         }
-        let manifest = try NodePackageManifest(
+        let receipt = PackageReceipt(sourceDigest: config.sourceDigest, fileDigests: fileDigests)
+        let provisional = try NodePackageManifest(
             formatVersion: NodePackageManifest.currentFormatVersion,
             node: node,
             rank: rank,
@@ -261,7 +295,23 @@ public enum V3Packer {
             verificationState: .verified,
             placements: placements
         )
-        let receipt = PackageReceipt(sourceDigest: config.sourceDigest, fileDigests: fileDigests)
+        var packageDigests = config.clusterIdentity.nodePackageDigests
+        packageDigests[node] = try V3PackageIdentity.digest(manifest: provisional, receipt: receipt)
+        let identity = try ClusterIdentity(
+            protocolVersion: config.clusterIdentity.protocolVersion,
+            packageFormatVersion: config.clusterIdentity.packageFormatVersion,
+            modelIdentity: config.clusterIdentity.modelIdentity,
+            topologyIdentity: config.clusterIdentity.topologyIdentity,
+            nodePackageDigests: packageDigests
+        )
+        let manifest = try NodePackageManifest(
+            formatVersion: NodePackageManifest.currentFormatVersion,
+            node: node,
+            rank: rank,
+            clusterIdentity: identity,
+            verificationState: .verified,
+            placements: placements
+        )
         try manifest.canonicalEncoding().write(to: nodeDirectory.appendingPathComponent("manifest.json"), options: .atomic)
         try CanonicalJSON.encode(receipt).write(to: nodeDirectory.appendingPathComponent("receipt.json"), options: .atomic)
         return try PackageLoader.loadVerifiedNodePackage(root: nodeDirectory)
@@ -347,7 +397,7 @@ public enum V3Packer {
     private static func packPLE(reader: SSDAIReader, writers: [V3PackageWriter]) throws {
         guard let table = reader.ngramTableURL else { throw V3PackerError.missingTensor("ngram_table.bin") }
         let constants = reader.pleConstants
-        let rowBytes = UInt64(constants.pleHeadDim * 2)
+        let rowBytes = try checkedMultiply(UInt64(constants.pleHeadDim), 2, field: "PLE row bytes")
         guard rowBytes > 0, reader.ngramTableBytes % rowBytes == 0 else {
             throw V3PackerError.invalidSourceGeometry("PLE table row alignment")
         }
@@ -359,7 +409,7 @@ public enum V3Packer {
             guard start == expectedOffset, addressable > 0 else {
                 throw V3PackerError.invalidSourceGeometry("PLE head ranges are not contiguous")
             }
-            expectedOffset += addressable
+            expectedOffset = try checkedAdd(expectedOffset, addressable, field: "PLE head coverage")
         }
         guard totalRows >= expectedOffset, totalRows - expectedOffset <= 1_048_576 else {
             throw V3PackerError.invalidSourceGeometry("PLE table size disagrees with head geometry")
@@ -367,12 +417,14 @@ public enum V3Packer {
         for head in 0..<constants.pleNHeads {
             let rank = try PLEAssignment.owner(ofHead: UInt8(head))
             var rows = constants.ngramHeadsVocabSizes[head]
-            if head == constants.pleNHeads - 1 { rows += totalRows - expectedOffset }
+            if head == constants.pleNHeads - 1 {
+                rows = try checkedAdd(rows, totalRows - expectedOffset, field: "PLE padding rows")
+            }
             let start = constants.ngramHeadsOffsets[head]
             try writers[Int(rank.rawValue)].copy(
                 source: table,
-                sourceOffset: start * rowBytes,
-                byteCount: rows * rowBytes,
+                sourceOffset: try checkedMultiply(start, rowBytes, field: "PLE source offset"),
+                byteCount: try checkedMultiply(rows, rowBytes, field: "PLE copy bytes"),
                 tensor: "ngram_table",
                 shape: [totalRows, UInt64(constants.pleHeadDim)],
                 logicalRange: (start, rows),
@@ -403,5 +455,17 @@ public enum V3Packer {
                 )
             }
         }
+    }
+
+    private static func checkedAdd(_ lhs: UInt64, _ rhs: UInt64, field: String) throws -> UInt64 {
+        let (value, overflow) = lhs.addingReportingOverflow(rhs)
+        guard !overflow else { throw V3PackerError.invalidSourceGeometry("overflow in \(field)") }
+        return value
+    }
+
+    private static func checkedMultiply(_ lhs: UInt64, _ rhs: UInt64, field: String) throws -> UInt64 {
+        let (value, overflow) = lhs.multipliedReportingOverflow(by: rhs)
+        guard !overflow else { throw V3PackerError.invalidSourceGeometry("overflow in \(field)") }
+        return value
     }
 }
