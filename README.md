@@ -22,7 +22,7 @@ A cluster of 4x M5 Pro Minis beats an M5 Ultra by:
 
 .. while having same RAM bandwidth of 1228 GB/s in total and 960 GBit/s full mesh RDMA bandwidth.
 
-**TinyTitan Datacenter** is the distributed sister project to **[TinyTitan](https://github.com/Pummelchen/TinyTitan)** (the single-Mac engine). It uses lossless 4-way group-64 sliced experts, parallel `F_NOCACHE` NVMe streaming, fused Metal Q4/Q8 kernels, and uniform `10 KiB` bidirectional 2-hop Thunderbolt ring collectives.
+**TinyTitan Datacenter** is the distributed sister project to **[TinyTitan](https://github.com/Pummelchen/TinyTitan)** (the single-Mac engine).
 
 ## Project Status
 
