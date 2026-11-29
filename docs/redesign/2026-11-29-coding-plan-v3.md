@@ -176,7 +176,7 @@ public struct WireFrameHeader: Sendable {
 
 #### M3-1: Freeze Verified SSDAI Source Receipt & Routing Traces
 - **Files:** `docs/redesign/model-source-receipt.md`, `benchmark/qwen38_routing_trace.py`.
-- **Spec:** Verify completed TT `--bits 4 --rest-8bit` SSDAI install (`4-bit` experts, `16-bit` FP16 PLE, `8-bit` rest, `BF16` norms/convs, `linear_attn.norm.weight: BF16 [128]`, `mtp.*`), record SHA-256 receipts, and capture frozen 32K prompts, reference outputs, and routing traces.
+- **Spec:** Verify completed TT `--bits 4 --rest-8bit` SSDAI install (`4-bit` experts, `16-bit` FP16 PLE, `8-bit` rest, `BF16` norms/convs, `linear_attn.norm.weight: BF16 [128]`), record SHA-256 receipts, and capture frozen 32K prompts, reference outputs, and routing traces. Record that the verified source contains no `mtp.*` entries; do not infer MTP capability.
 - **Gate:** Receipt and trace schemas validated and reproducible.
 
 #### M3-2: Deterministic V3 Reshaping Packer & Strict Loader (`TTDDPacker`)
@@ -217,9 +217,9 @@ public struct WireFrameHeader: Sendable {
 - **Spec:** Predict layer `l+1` top-k misses after layer `l`'s `attn_hc` write and prefetch `544/816 KiB` slices on idle NVMe queues during layer `l`'s MoE + comm window.
 - **Gate:** Bit-identical outputs, `phys_footprint ≤ 3.8 GiB`, measurable net drop in exposed SSD (target ≥ 35% hidden → ≥ `10.4 tok/s`).
 
-#### M5-3: Phase B2 — Qwen 3.8 MTP Speculative Decoding & 10+ tok/s Gate (`TTDDRuntime`)
-- **Files:** `Sources/TTDDRuntime/MTPSpeculativeDecoder.swift`, release qualification report.
-- **Spec:** Wire checkpoint `mtp.*` draft head to draft `K = 2..3` tokens and verify in one batched sliced-expert pass with lossless rejection sampling; run full qualification matrix (cold/warm prompts, 32K prefill/decode, repeated sessions, link/node failure recovery).
+#### M5-3: Phase B2 — Qwen 3.8 MTP Speculative Decoding (Blocked) & 10+ tok/s Gate (`TTDDRuntime`)
+- **Files:** Future `Sources/TTDDRuntime/MTPSpeculativeDecoder.swift`, release qualification report.
+- **Spec:** The verified Phase A source contains no `mtp.*` tensors, so MTP implementation is blocked and no MTP throughput claim is allowed. Re-open only with a separately verified MTP-bearing source; then draft `K = 2..3`, use lossless rejection sampling, and run the full qualification matrix.
 - **Gate:** Sustained post-warmup **≥ 10.0 decode tok/s** at 32K with all correctness and ≤ 3.8 GiB zero-swap memory gates green in the same configuration.
 
 ---

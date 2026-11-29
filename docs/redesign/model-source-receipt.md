@@ -13,6 +13,12 @@
   - **Prefill:** `7 tok` in `2.738 s`
   - **Decode:** `512 tok` in `152.186 s` → **`3.364 tok/s`**
 
+## Capability correction
+
+Read-only inspection of the verified resident index found **zero `mtp.*` tensor entries** among the 1,079 resident tensors. The earlier assumption that MTP was retained was incorrect. Phase A does not use MTP; V3 packages record `absent_unavailable`, `phaseAUsesMTP = false`, and `phaseB2Ready = false`. Phase B2 remains blocked until a separately verified MTP-bearing source exists. No MTP throughput is claimed.
+
+Source constants are retained bit-for-bit for reconstruction. HC `1/HC`, GDN `1/√DV`, and `exp(A_log)` are applied kernel-side rather than replacing source values during packing.
+
 ## Verified File SHA-256 Digests
 
 | Relative Path | Size (Bytes) | SHA-256 |
