@@ -22,11 +22,63 @@ final class DistributedModelRunnerTests: XCTestCase {
         XCTAssertEqual(fixture.state.pleEvents.map { "\($0).\($1)" }, ["1.0", "2.1"])
         XCTAssertEqual(runner.nextPosition, 2)
 
-        let decoded = try runner.decode(token: prefill[0].outputToken)
+        let decoded = try runner.decode()
         XCTAssertEqual(decoded.position, 2)
         XCTAssertEqual(fixture.state.embeddedTokens, [1])
         XCTAssertEqual(fixture.state.pleEvents.map { "\($0).\($1)" }.last, "1.2")
         XCTAssertEqual(runner.nextPosition, 3)
+    }
+
+    func testPLERunsAfterLayerZeroAndBeforeLayerOne() throws {
+        let fixture = SyntheticRunnerFixture()
+        let runner = try fixture.makeRunner()
+
+        _ = try runner.prefill(tokens: [2])
+
+        let ordered = fixture.state.events.filter {
+            $0 == "layer.0.0" || $0 == "layer.1.0" || $0 == "ple.2.0"
+        }
+        XCTAssertEqual(ordered, ["layer.0.0", "ple.2.0", "layer.1.0"])
+    }
+
+    func testPrefillNeverStopsOnPromptSideStopLogits() throws {
+        let fixture = SyntheticRunnerFixture()
+        fixture.state.forcedOutputToken = 248044
+        let runner = try fixture.makeRunner()
+
+        let results = try runner.prefill(tokens: [2, 3, 4])
+
+        XCTAssertEqual(results.map(\.position), [0, 1, 2])
+        XCTAssertTrue(results.allSatisfy { !$0.shouldStop })
+        XCTAssertEqual(runner.phase, .ready)
+        XCTAssertEqual(runner.nextPosition, 3)
+        XCTAssertTrue(try runner.decode().shouldStop)
+        XCTAssertEqual(runner.phase, .finished)
+    }
+
+    func testDecodeConsumesLastPrefillOutputAtNextPosition() throws {
+        let fixture = SyntheticRunnerFixture()
+        fixture.state.outputByInput = [2: 4, 3: 5, 4: 6, 5: 7]
+        let runner = try fixture.makeRunner()
+
+        let prefill = try runner.prefill(tokens: [2, 3])
+        XCTAssertEqual(prefill.map(\.outputToken), [4, 5])
+        let decoded = try runner.decode()
+
+        XCTAssertEqual(decoded.position, 2)
+        XCTAssertEqual(decoded.outputToken, 7)
+        XCTAssertEqual(fixture.state.pleEvents.map { "\($0).\($1)" }, ["2.0", "3.1", "5.2"])
+        XCTAssertEqual(fixture.layer.calls.suffix(48).map(\.position), Array(repeating: 2, count: 48))
+    }
+
+    func testDecodeRequiresAnExistingGeneratedToken() throws {
+        let fixture = SyntheticRunnerFixture()
+        let runner = try fixture.makeRunner()
+
+        XCTAssertThrowsError(try runner.decode()) {
+            XCTAssertEqual($0 as? DistributedModelRunnerError, .missingGeneratedToken)
+        }
+        XCTAssertTrue(fixture.state.events.isEmpty)
     }
 
     func testCapacityAndInputValidationHappenBeforeMutation() throws {
@@ -49,7 +101,7 @@ final class DistributedModelRunnerTests: XCTestCase {
 
         _ = try runner.prefill(tokens: [1, 2])
         let checkpoint = try runner.checkpoint()
-        XCTAssertThrowsError(try runner.decode(token: 1)) {
+        XCTAssertThrowsError(try runner.decode()) {
             XCTAssertEqual($0 as? DistributedModelRunnerError, .contextOverflow)
         }
         let afterRejectedDecode = try runner.checkpoint()
@@ -76,14 +128,14 @@ final class DistributedModelRunnerTests: XCTestCase {
         let runner = try fixture.makeRunner()
         _ = try runner.prefill(tokens: [3])
         let checkpoint = try runner.checkpoint()
-        let expected = try runner.decode(token: 4)
+        let expected = try runner.decode()
         let expectedCheckpoint = try runner.checkpoint()
 
         try runner.restore(checkpoint)
         XCTAssertEqual(runner.nextPosition, 1)
         XCTAssertEqual(fixture.state.embeddedTokens, [3])
         XCTAssertEqual(fixture.state.pleEvents.map { "\($0).\($1)" }, ["3.0"])
-        let actual = try runner.decode(token: 4)
+        let actual = try runner.decode()
 
         XCTAssertEqual(actual, expected)
         XCTAssertEqual(try runner.checkpoint(), expectedCheckpoint)
@@ -91,18 +143,24 @@ final class DistributedModelRunnerTests: XCTestCase {
 
     func testDecodeFailureRestoresFullStateAndRetryDoesNotDuplicateLayers() throws {
         let fixture = SyntheticRunnerFixture()
-        fixture.layer.failure = SyntheticLayerCall(layer: 5, position: 0, kind: .gdn)
         let runner = try fixture.makeRunner()
+        _ = try runner.prefill(tokens: [1])
         let checkpoint = try runner.checkpoint()
+        let checkpointEvents = fixture.state.events
+        fixture.layer.failure = SyntheticLayerCall(layer: 5, position: 1, kind: .gdn)
 
-        XCTAssertThrowsError(try runner.decode(token: 2))
+        XCTAssertThrowsError(try runner.decode())
         XCTAssertEqual(try runner.checkpoint(), checkpoint)
-        XCTAssertTrue(fixture.state.events.isEmpty)
+        XCTAssertEqual(fixture.state.events, checkpointEvents)
+        XCTAssertEqual(fixture.layer.recurrentState, Array(0..<48))
+        XCTAssertEqual(fixture.layer.cacheState, Array(0..<48))
 
-        let retry = try runner.decode(token: 2)
-        XCTAssertEqual(retry.position, 0)
-        XCTAssertEqual(fixture.layer.calls.count, 54)
-        XCTAssertEqual(fixture.state.layerUpdates, Array(0..<48))
+        let retry = try runner.decode()
+        XCTAssertEqual(retry.position, 1)
+        XCTAssertEqual(fixture.layer.calls.count, 102)
+        XCTAssertEqual(fixture.state.layerUpdates, Array(0..<48) + Array(0..<48))
+        XCTAssertEqual(fixture.layer.recurrentState, Array(0..<48) + Array(0..<48))
+        XCTAssertEqual(fixture.layer.cacheState, Array(0..<48) + Array(0..<48))
     }
 
     func testPrefillFailureRollsBackTheWholeRequest() throws {
@@ -125,38 +183,133 @@ final class DistributedModelRunnerTests: XCTestCase {
             let fixture = SyntheticRunnerFixture()
             fixture.state.forcedOutputToken = stopToken
             let runner = try fixture.makeRunner()
+            _ = try runner.prefill(tokens: [1])
             let checkpoint = try runner.checkpoint()
 
-            let result = try runner.decode(token: 1)
+            let result = try runner.decode()
             XCTAssertEqual(result.outputToken, stopToken)
             XCTAssertTrue(result.shouldStop)
             XCTAssertEqual(runner.phase, .finished)
-            XCTAssertThrowsError(try runner.decode(token: 1)) {
+            XCTAssertThrowsError(try runner.decode()) {
                 XCTAssertEqual($0 as? DistributedModelRunnerError, .runFinished)
             }
 
             try runner.restore(checkpoint)
             XCTAssertEqual(runner.phase, .ready)
-            XCTAssertTrue(try runner.decode(token: 1).shouldStop)
+            XCTAssertTrue(try runner.decode().shouldStop)
         }
     }
 
     func testAbortBlocksFurtherWorkUntilFullStateRestore() throws {
         let fixture = SyntheticRunnerFixture()
         let runner = try fixture.makeRunner()
+        _ = try runner.prefill(tokens: [1])
         let checkpoint = try runner.checkpoint()
 
         try runner.abort()
         XCTAssertEqual(runner.phase, .aborted)
         XCTAssertEqual(fixture.state.abortCount, 1)
-        XCTAssertThrowsError(try runner.decode(token: 1)) {
+        XCTAssertThrowsError(try runner.decode()) {
             XCTAssertEqual($0 as? DistributedModelRunnerError, .runAborted)
         }
-        XCTAssertTrue(fixture.layer.calls.isEmpty)
+        XCTAssertEqual(fixture.layer.calls.count, 48)
 
         try runner.restore(checkpoint)
         XCTAssertEqual(runner.phase, .ready)
-        XCTAssertEqual(try runner.decode(token: 1).position, 0)
+        XCTAssertEqual(try runner.decode().position, 1)
+    }
+
+    func testCheckpointRejectsInvalidPositionResidualTokenAndPhaseBeforeMutation() throws {
+        let fixture = SyntheticRunnerFixture()
+        let runner = try fixture.makeRunner()
+        _ = try runner.prefill(tokens: [2])
+        let valid = try runner.checkpoint()
+        let invalidResidual = [Float16](repeating: 0, count: 4 * 2560)
+        var nonFiniteResidual = invalidResidual
+        nonFiniteResidual[0] = .nan
+        let invalid = [
+            valid.replacing(nextPosition: -1),
+            valid.replacing(nextPosition: runner.configuration.maxContextLength + 1),
+            valid.replacing(residual: []),
+            valid.replacing(residual: nonFiniteResidual),
+            valid.replacing(lastOutputToken: -1),
+            valid.replacing(lastOutputToken: runner.configuration.vocabularySize),
+            valid.replacing(nextPosition: 0),
+            valid.replacing(clearLastOutputToken: true),
+            valid.replacing(phase: .finished),
+            valid.replacing(nextPosition: 0, clearLastOutputToken: true, phase: .finished),
+        ]
+
+        for checkpoint in invalid {
+            XCTAssertThrowsError(try runner.restore(checkpoint)) {
+                XCTAssertEqual($0 as? DistributedModelRunnerError, .incompatibleCheckpoint)
+            }
+            XCTAssertEqual(try runner.checkpoint(), valid)
+        }
+    }
+
+    func testCapacityCheckRejectsExhaustedIntMaxContextWithoutOverflow() throws {
+        let fixture = SyntheticRunnerFixture()
+        let configuration = DistributedModelRunConfiguration(
+            maxContextLength: Int.max, prefillChunkSize: 1, vocabularySize: 8,
+            stoppingTokenIDs: [6, 7]
+        )
+        let runner = try fixture.makeRunner(configuration: configuration)
+        let checkpoint = DistributedModelCheckpoint(
+            configuration: configuration,
+            residual: [Float16](repeating: 0, count: 4 * 2560),
+            nextPosition: Int.max,
+            lastOutputToken: 1,
+            phase: .ready,
+            backendState: try fixture.state.snapshot(),
+            layerExecutorState: try fixture.layer.captureFullState()
+        )
+        try runner.restore(checkpoint)
+
+        XCTAssertThrowsError(try runner.decode()) {
+            XCTAssertEqual($0 as? DistributedModelRunnerError, .contextOverflow)
+        }
+        XCTAssertEqual(try runner.checkpoint(), checkpoint)
+    }
+
+    func testFinalLogitsRequireExactVocabularyWidthAndRetryAfterRollback() throws {
+        let fixture = SyntheticRunnerFixture()
+        let configuration = DistributedModelRunConfiguration(
+            maxContextLength: 8, prefillChunkSize: 1, vocabularySize: 8,
+            stoppingTokenIDs: [6, 7]
+        )
+        let runner = try fixture.makeRunner(configuration: configuration)
+        let checkpoint = try runner.checkpoint()
+        fixture.backend.logitsOverride = [0, 1]
+
+        XCTAssertThrowsError(try runner.prefill(tokens: [2])) {
+            XCTAssertEqual(
+                $0 as? DistributedModelRunnerError,
+                .invalidLogitsShape(expected: 8, actual: 2)
+            )
+        }
+        XCTAssertEqual(try runner.checkpoint(), checkpoint)
+
+        fixture.backend.logitsOverride = nil
+        XCTAssertEqual(try runner.prefill(tokens: [2]).map(\.position), [0])
+    }
+
+    func testFinalLogitsRejectNonFiniteValuesAndRetryAfterRollback() throws {
+        let fixture = SyntheticRunnerFixture()
+        let runner = try fixture.makeRunner()
+        let checkpoint = try runner.checkpoint()
+        fixture.backend.logitsOverride = [Float](
+            repeating: 0, count: runner.configuration.vocabularySize
+        )
+        fixture.backend.logitsOverride?[3] = .infinity
+
+        XCTAssertThrowsError(try runner.prefill(tokens: [2])) {
+            XCTAssertEqual($0 as? DistributedModelRunnerError, .nonFiniteLogits)
+        }
+        XCTAssertEqual(try runner.checkpoint(), checkpoint)
+
+        fixture.backend.logitsOverride = nil
+        XCTAssertEqual(try runner.prefill(tokens: [2]).map(\.position), [0])
     }
 
     func testDefaultRunConfigurationUses32KAndBothRawStopTokens() {
@@ -184,6 +337,7 @@ private struct SyntheticRunnerSnapshot: Codable, Equatable {
 }
 
 private final class SyntheticRunnerState {
+    var outputByInput: [Int: Int] = [:]
     var events: [String] = []
     var embeddedTokens: [Int] = []
     var pleTokens: [Int] = []
@@ -223,7 +377,16 @@ private enum SyntheticRunnerFailure: Error {
     case injected
 }
 
+private struct SyntheticLayerExecutorState: Codable {
+    var recurrentState: [Int]
+    var indexerState: [Int]
+    var cacheState: [Int]
+}
+
 private final class SyntheticLayerExecutor: DistributedModelLayerExecuting {
+    var recurrentState: [Int] = []
+    var indexerState: [Int] = []
+    var cacheState: [Int] = []
     let state: SyntheticRunnerState
     var calls: [SyntheticLayerCall] = []
     var failure: SyntheticLayerCall?
@@ -239,6 +402,9 @@ private final class SyntheticLayerExecutor: DistributedModelLayerExecuting {
         calls.append(call)
         state.events.append("layer.\(layer).\(position)")
         state.layerUpdates.append(layer)
+        recurrentState.append(layer)
+        if kind == .qsa { indexerState.append(position) }
+        cacheState.append(layer)
         if failure == call {
             failure = nil
             throw SyntheticRunnerFailure.injected
@@ -247,10 +413,26 @@ private final class SyntheticLayerExecutor: DistributedModelLayerExecuting {
             residual: residual, attentionOutput: [], moeOutput: [], routes: [], trace: []
         )
     }
+    func captureFullState() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try encoder.encode(SyntheticLayerExecutorState(
+            recurrentState: recurrentState, indexerState: indexerState, cacheState: cacheState
+        ))
+    }
+
+    func restoreFullState(from data: Data) throws {
+        let saved = try JSONDecoder().decode(SyntheticLayerExecutorState.self, from: data)
+        recurrentState = saved.recurrentState
+        indexerState = saved.indexerState
+        cacheState = saved.cacheState
+    }
 }
 
 private final class SyntheticRunnerBackend: DistributedModelRunnerBackend {
     let state: SyntheticRunnerState
+    var vocabularySize = 248320
+    var logitsOverride: [Float]?
 
     init(state: SyntheticRunnerState) {
         self.state = state
@@ -272,8 +454,10 @@ private final class SyntheticRunnerBackend: DistributedModelRunnerBackend {
 
     func finalLogits(residual: [Float16]) throws -> [Float] {
         state.events.append("logits")
-        let output = state.forcedOutputToken ?? 1
-        var logits = [Float](repeating: 0, count: 248320)
+        if let logitsOverride { return logitsOverride }
+        let input = state.pleTokens.last ?? 0
+        let output = state.forcedOutputToken ?? state.outputByInput[input] ?? 1
+        var logits = [Float](repeating: 0, count: vocabularySize)
         logits[output] = 1
         return logits
     }
@@ -299,8 +483,29 @@ private final class SyntheticRunnerFixture {
     func makeRunner(
         configuration: DistributedModelRunConfiguration = DistributedModelRunConfiguration()
     ) throws -> DistributedModelRunner<SyntheticRunnerBackend> {
-        try DistributedModelRunner(
+        backend.vocabularySize = configuration.vocabularySize
+        return try DistributedModelRunner(
             configuration: configuration, layerExecutor: layer, backend: backend
+        )
+    }
+}
+
+private extension DistributedModelCheckpoint {
+    func replacing(
+        residual: [Float16]? = nil,
+        nextPosition: Int? = nil,
+        lastOutputToken: Int? = nil,
+        clearLastOutputToken: Bool = false,
+        phase: DistributedModelRunnerPhase? = nil
+    ) -> DistributedModelCheckpoint {
+        DistributedModelCheckpoint(
+            configuration: configuration,
+            residual: residual ?? self.residual,
+            nextPosition: nextPosition ?? self.nextPosition,
+            lastOutputToken: clearLastOutputToken ? nil : (lastOutputToken ?? self.lastOutputToken),
+            phase: phase ?? self.phase,
+            backendState: backendState,
+            layerExecutorState: layerExecutorState
         )
     }
 }

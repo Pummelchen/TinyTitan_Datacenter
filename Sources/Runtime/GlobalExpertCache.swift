@@ -2,7 +2,7 @@ import Foundation
 import Core
 import Package
 
-public struct ExpertKey: Hashable, Sendable {
+public struct ExpertKey: Hashable, Codable, Sendable {
     public let layer: UInt8
     public let expert: UInt16
 
@@ -19,6 +19,20 @@ public struct CacheLookupResult: Equatable, Sendable {
 
 public struct CacheReservation: Sendable {
     public let lookups: [CacheLookupResult]
+    fileprivate let keyToSlot: [ExpertKey: Int]
+    fileprivate let slotToKey: [ExpertKey?]
+    fileprivate let lruOrder: [Int]
+    fileprivate let freeSlots: [Int]
+    fileprivate let hits: UInt64
+    fileprivate let misses: UInt64
+}
+
+public enum GlobalExpertCacheError: Error, Equatable, Sendable {
+    case incompatibleCheckpoint
+}
+
+public struct SynchronizedGlobalExpertCacheState: Codable, Equatable, Sendable {
+    fileprivate let capacity: Int
     fileprivate let keyToSlot: [ExpertKey: Int]
     fileprivate let slotToKey: [ExpertKey?]
     fileprivate let lruOrder: [Int]
@@ -105,6 +119,23 @@ public final class SynchronizedGlobalExpertCache {
         freeSlots = reservation.freeSlots
         hits = reservation.hits
         misses = reservation.misses
+    }
+
+    public func captureFullState() -> SynchronizedGlobalExpertCacheState {
+        SynchronizedGlobalExpertCacheState(
+            capacity: capacity, keyToSlot: keyToSlot, slotToKey: slotToKey,
+            lruOrder: lruOrder, freeSlots: freeSlots, hits: hits, misses: misses
+        )
+    }
+
+    public func restoreFullState(from saved: SynchronizedGlobalExpertCacheState) throws {
+        guard saved.capacity == capacity else { throw GlobalExpertCacheError.incompatibleCheckpoint }
+        keyToSlot = saved.keyToSlot
+        slotToKey = saved.slotToKey
+        lruOrder = saved.lruOrder
+        freeSlots = saved.freeSlots
+        hits = saved.hits
+        misses = saved.misses
     }
 
     /// Deterministic snapshot of `(slotIndex, key)` for cross-rank drift verification in tests.

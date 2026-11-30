@@ -144,11 +144,19 @@ public protocol DistributedLayerBackend {
     func sharedPartial(layer: Int, input: [Float], slice: ExpertSlice) throws -> [Float]
     func commitExpertSlices()
     func rollbackExpertSlices()
+    func captureFullState() throws -> Data
+    func restoreFullState(from data: Data) throws
 }
 
 extension DistributedLayerBackend {
     public func commitExpertSlices() {}
     public func rollbackExpertSlices() {}
+}
+
+private struct DistributedLayerExecutorState: Codable {
+    let backendState: Data
+    let cacheState: SynchronizedGlobalExpertCacheState
+    let lastTrace: [DistributedLayerTraceEntry]
 }
 
 public final class DistributedLayerExecutor {
@@ -310,6 +318,23 @@ public final class DistributedLayerExecutor {
             residual: finalResidual, attentionOutput: attentionOutput,
             moeOutput: moeOutput, routes: routes, trace: trace
         )
+    }
+
+    public func captureFullState() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try encoder.encode(DistributedLayerExecutorState(
+            backendState: try backend.captureFullState(),
+            cacheState: cache.captureFullState(),
+            lastTrace: lastTrace
+        ))
+    }
+
+    public func restoreFullState(from data: Data) throws {
+        let saved = try JSONDecoder().decode(DistributedLayerExecutorState.self, from: data)
+        try backend.restoreFullState(from: saved.backendState)
+        try cache.restoreFullState(from: saved.cacheState)
+        lastTrace = saved.lastTrace
     }
 
     private func reduce(

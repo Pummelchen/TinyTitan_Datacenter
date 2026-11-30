@@ -144,6 +144,39 @@ final class DistributedLayerExecutorTests: XCTestCase {
         XCTAssertEqual(retry.trace.first { $0.step == .cacheResolve }?.cacheMisses, 10)
     }
 
+    func testCheckpointRestoreIncludesRecurrentIndexerAndCacheState() throws {
+        let backend = SyntheticDistributedBackend()
+        let cache = SynchronizedGlobalExpertCache(capacity: 32)
+        let executor = DistributedLayerExecutor(
+            rank: Rank(rawValue: 2)!, backend: backend,
+            allReduce: SyntheticAllReducer(), cache: cache
+        )
+        let residual = [Float16](repeating: 0, count: 4 * 2560)
+
+        _ = try executor.execute(layer: 3, position: 4, kind: .qsa, residual: residual)
+        _ = try executor.execute(layer: 5, position: 7, kind: .gdn, residual: residual)
+        let saved = try executor.captureFullState()
+        let savedTrace = executor.lastTrace
+        _ = try executor.execute(layer: 3, position: 5, kind: .qsa, residual: residual)
+        _ = try executor.execute(layer: 5, position: 8, kind: .gdn, residual: residual)
+        XCTAssertEqual(backend.recurrentState, [7, 8])
+        XCTAssertEqual(backend.indexerState, [4, 5])
+        XCTAssertEqual(cache.hits, 20)
+
+        try executor.restoreFullState(from: saved)
+        XCTAssertEqual(backend.recurrentState, [7])
+        XCTAssertEqual(backend.indexerState, [4])
+        XCTAssertEqual(cache.hits, 0)
+        XCTAssertEqual(cache.misses, 20)
+        XCTAssertEqual(executor.lastTrace, savedTrace)
+        backend.loads.removeAll()
+
+        let replay = try executor.execute(layer: 5, position: 8, kind: .gdn, residual: residual)
+        XCTAssertTrue(backend.loads.isEmpty)
+        XCTAssertEqual(replay.trace.first { $0.step == .cacheResolve }?.cacheHits, 10)
+        XCTAssertEqual(backend.recurrentState, [7, 8])
+    }
+
     func testRouterUsesNormalizedTop10WithLowerExpertIDTieBreak() throws {
         let backend = SyntheticDistributedBackend()
         backend.logits = [Float](repeating: -50, count: 512)
@@ -365,7 +398,15 @@ private final class SyntheticAllReducer: DistributedFP32AllReducing {
     }
 }
 
+private struct SyntheticDistributedBackendState: Codable {
+    var calls: [String]
+    var recurrentState: [Float]
+    var indexerState: [Float]
+}
+
 private final class SyntheticDistributedBackend: DistributedLayerBackend {
+    var recurrentState: [Float] = []
+    var indexerState: [Float] = []
     var calls: [String] = []
     var loads: [[DistributedRoutedSlice]] = []
     var routedSlices: [[DistributedRoutedSlice]] = []
@@ -390,11 +431,13 @@ private final class SyntheticDistributedBackend: DistributedLayerBackend {
 
     func localGDN(layer: Int, position: Int, input: [Float]) throws -> [Float] {
         calls.append("gdn.\(layer).\(position)")
+        recurrentState.append(Float(position))
         return attention
     }
 
     func localQSA(layer: Int, position: Int, input: [Float]) throws -> [Float] {
         calls.append("qsa.\(layer).\(position)")
+        indexerState.append(Float(position))
         return [Float](repeating: 1, count: 2560)
     }
 
@@ -437,6 +480,21 @@ private final class SyntheticDistributedBackend: DistributedLayerBackend {
         calls.append("shared")
         sharedSlices.append(slice)
         return shared
+    }
+
+    func captureFullState() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try encoder.encode(SyntheticDistributedBackendState(
+            calls: calls, recurrentState: recurrentState, indexerState: indexerState
+        ))
+    }
+
+    func restoreFullState(from data: Data) throws {
+        let saved = try JSONDecoder().decode(SyntheticDistributedBackendState.self, from: data)
+        calls = saved.calls
+        recurrentState = saved.recurrentState
+        indexerState = saved.indexerState
     }
 
     func recordFailure(trace: [DistributedLayerTraceEntry]) {
