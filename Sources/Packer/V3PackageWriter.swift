@@ -59,9 +59,10 @@ final class V3PackageWriter {
         byteCount: UInt64,
         tensor: String,
         shape: [UInt64],
-        logicalRange: (offset: UInt64, length: UInt64),
+        logicalRange: (offset: UInt64, length: UInt64)? = nil,
         payloadPath: String,
-        owner: Rank
+        owner: Rank,
+        replicas: [Rank] = []
     ) throws {
         let range = try reserve(byteCount: byteCount, payloadPath: payloadPath)
         let sourceFD = open(source.path, O_RDONLY)
@@ -92,11 +93,11 @@ final class V3PackageWriter {
         placements.append(try TensorPlacement(
             tensor: TensorID(rawValue: tensor),
             shape: TensorShape(dimensions: shape),
-            logicalRange: ByteRange(offset: logicalRange.offset, length: logicalRange.length),
+            logicalRange: try logicalRange.map { try ByteRange(offset: $0.offset, length: $0.length) },
             payloadPath: PackagePath(rawValue: payloadPath),
             payloadRange: range,
             authoritativeOwner: owner,
-            physicalReplicas: [],
+            physicalReplicas: replicas,
             consumers: Self.allRanks
         ))
     }
