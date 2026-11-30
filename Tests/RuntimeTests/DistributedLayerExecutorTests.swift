@@ -2,6 +2,7 @@ import Foundation
 import XCTest
 import Core
 import Package
+import Transport
 @testable import Runtime
 
 final class DistributedLayerExecutorTests: XCTestCase {
@@ -76,6 +77,44 @@ final class DistributedLayerExecutorTests: XCTestCase {
         XCTAssertEqual(backend.routedSlices[0].map(\.cache.slotIndex), backend.routedSlices[1].map(\.cache.slotIndex))
     }
 
+    func testFailedCacheLoadRollsBackEverySliceAndRetriesAsMisses() throws {
+        enum LoadFailure: Error { case failedOnce }
+        let backend = SyntheticDistributedBackend()
+        let cache = SynchronizedGlobalExpertCache(capacity: 16)
+        backend.loadFailure = LoadFailure.failedOnce
+        let executor = DistributedLayerExecutor(
+            rank: Rank(rawValue: 2)!, backend: backend,
+            allReduce: SyntheticAllReducer(), cache: cache
+        )
+        let residual = [Float16](repeating: 0, count: 4 * 2560)
+
+        XCTAssertThrowsError(try executor.execute(
+            layer: 5, position: 0, kind: .gdn, residual: residual
+        )) { error in
+            guard case DistributedLayerError.stageFailed(let step, _) = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+            XCTAssertEqual(step, .cacheLoad)
+        }
+        XCTAssertEqual(cache.snapshot, Array(repeating: nil, count: 16))
+        XCTAssertEqual(cache.hits, 0)
+        XCTAssertEqual(cache.misses, 0)
+        XCTAssertEqual(executor.lastTrace.last?.step, .cacheLoad)
+        XCTAssertEqual(executor.lastTrace.last?.outcome, .failed)
+
+        let retry = try executor.execute(layer: 5, position: 1, kind: .gdn, residual: residual)
+        XCTAssertEqual(backend.loads.count, 2)
+        XCTAssertEqual(retry.trace.first { $0.step == .cacheResolve }?.cacheHits, 0)
+        XCTAssertEqual(retry.trace.first { $0.step == .cacheResolve }?.cacheMisses, 10)
+        XCTAssertEqual(cache.misses, 10)
+
+        backend.loads.removeAll()
+        let committed = try executor.execute(layer: 5, position: 2, kind: .gdn, residual: residual)
+        XCTAssertTrue(backend.loads.isEmpty)
+        XCTAssertEqual(committed.trace.first { $0.step == .cacheResolve }?.cacheHits, 10)
+        XCTAssertEqual(committed.trace.first { $0.step == .cacheResolve }?.cacheMisses, 0)
+    }
+
     func testRouterUsesNormalizedTop10WithLowerExpertIDTieBreak() throws {
         let backend = SyntheticDistributedBackend()
         backend.logits = [Float](repeating: -50, count: 512)
@@ -131,33 +170,108 @@ final class DistributedLayerExecutorTests: XCTestCase {
         }
     }
 
-    func testCompositionUsesIndependentFixedRankPairwiseReduction() throws {
-        let backend = SyntheticDistributedBackend()
-        let reducer = SyntheticAllReducer { values, _, phase in
-            let marker: Float = phase == .attention ? 10 : 20
-            let partials = (0..<4).map { rank in
-                [Float](repeating: marker + Float(rank), count: 2560)
-            }
-            let expected = (0..<2560).map { column in
-                (partials[0][column] + partials[1][column]) + (partials[2][column] + partials[3][column])
-            }
-            values.withUnsafeMutableBufferPointer { output in
-                expected.withUnsafeBufferPointer { input in
-                    output.baseAddress!.update(from: input.baseAddress!, count: 2560)
-                }
-            }
+    func testFourLoopbackTransportAdaptersReduceDistinctNonassociativeInputs() throws {
+        let digest = Digest.sha256(Data("distributed-layer-loopback-v3".utf8))
+        let transports = try connectDistributedLoopbackCluster(
+            topology: RingTopology.loopback(basePort: 46200),
+            digest: digest
+        )
+        defer { transports.forEach { $0.close() } }
+        let attentionPartials = [
+            [Float](repeating: 1e20, count: 2560),
+            [Float](repeating: 3, count: 2560),
+            [Float](repeating: -1e20, count: 2560),
+            [Float](repeating: 5, count: 2560),
+        ]
+        let moePartials = [
+            [Float](repeating: 1e20, count: 2560),
+            [Float](repeating: 7, count: 2560),
+            [Float](repeating: -1e20, count: 2560),
+            [Float](repeating: 11, count: 2560),
+        ]
+        let backends = (0..<4).map { rank in
+            let backend = SyntheticDistributedBackend()
+            backend.attention = attentionPartials[rank]
+            backend.routed = moePartials[rank]
+            backend.shared = [Float](repeating: 0, count: 2560)
+            return backend
         }
-        let executor = DistributedLayerExecutor(
-            rank: Rank(rawValue: 1)!, backend: backend, allReduce: reducer, cacheCapacity: 32
-        )
+        let executors = (0..<4).map { rank in
+            DistributedLayerExecutor(
+                rank: Rank(rawValue: UInt8(rank))!, backend: backends[rank],
+                allReduce: transports[rank], cacheCapacity: 32
+            )
+        }
 
-        _ = try executor.execute(
-            layer: 0, position: 0, kind: .gdn,
-            residual: [Float16](repeating: 0, count: 4 * 2560)
+        let results = try runDistributedLayer(executors).map { try $0.get() }
+        let expectedAttention = (0..<2560).map { column in
+            (attentionPartials[0][column] + attentionPartials[1][column])
+                + (attentionPartials[2][column] + attentionPartials[3][column])
+        }
+        let expectedMoE = (0..<2560).map { column in
+            (moePartials[0][column] + moePartials[1][column])
+                + (moePartials[2][column] + moePartials[3][column])
+        }
+        XCTAssertEqual(expectedAttention, [Float](repeating: 0, count: 2560))
+        XCTAssertNotEqual(expectedAttention, [Float](repeating: 5, count: 2560))
+        XCTAssertEqual(expectedMoE, [Float](repeating: 0, count: 2560))
+        XCTAssertNotEqual(expectedMoE, [Float](repeating: 11, count: 2560))
+        for rank in 0..<4 {
+            XCTAssertEqual(results[rank].attentionOutput, expectedAttention, "rank \(rank)")
+            XCTAssertEqual(results[rank].moeOutput, expectedMoE, "rank \(rank)")
+            XCTAssertEqual(backends[rank].attentionBlocks, [expectedAttention])
+            XCTAssertEqual(backends[rank].moeBlocks, [expectedMoE])
+        }
+    }
+
+    func testRankDivergentMoEOverflowCoordinatesAllReduceFailureTrace() throws {
+        let digest = Digest.sha256(Data("distributed-layer-nonfinite-loopback-v3".utf8))
+        let transports = try connectDistributedLoopbackCluster(
+            topology: RingTopology.loopback(basePort: 46210), digest: digest
         )
-        XCTAssertEqual(backend.attentionBlocks, [[Float](repeating: 46, count: 2560)])
-        XCTAssertEqual(backend.moeBlocks, [[Float](repeating: 86, count: 2560)])
-        XCTAssertEqual(reducer.widths, [2560, 2560])
+        defer { transports.forEach { $0.close() } }
+        let backends = (0..<4).map { _ in SyntheticDistributedBackend() }
+        backends[0].routed = [Float](repeating: .greatestFiniteMagnitude, count: 2560)
+        backends[0].shared = [Float](repeating: .greatestFiniteMagnitude, count: 2560)
+        let executors = (0..<4).map { rank in
+            DistributedLayerExecutor(
+                rank: Rank(rawValue: UInt8(rank))!, backend: backends[rank],
+                allReduce: transports[rank], cacheCapacity: 32
+            )
+        }
+
+        let results = runDistributedLayer(executors)
+        for rank in 0..<4 {
+            guard case .failure(let error) = results[rank] else {
+                XCTFail("Rank \(rank) unexpectedly succeeded")
+                continue
+            }
+            XCTAssertEqual(error as? DistributedLayerError, .nonFiniteOutput(.moeAllReduce), "rank \(rank)")
+            XCTAssertEqual(executors[rank].lastTrace.last?.step, .moeAllReduce, "rank \(rank)")
+            XCTAssertEqual(executors[rank].lastTrace.last?.outcome, .failed, "rank \(rank)")
+            XCTAssertFalse(backends[rank].calls.contains("hcWrite.mlp"), "rank \(rank)")
+        }
+    }
+
+    func testHCWriteRejectsNonFiniteResidualAtBothPhases() throws {
+        for phase in [DistributedHCPhase.attention, .mlp] {
+            let backend = SyntheticDistributedBackend()
+            backend.nonFiniteHCWrite = phase
+            let executor = DistributedLayerExecutor(
+                rank: Rank(rawValue: 0)!, backend: backend,
+                allReduce: SyntheticAllReducer(), cacheCapacity: 32
+            )
+            let expectedStep: DistributedLayerStep = phase == .attention ? .attentionHCWrite : .mlpHCWrite
+
+            XCTAssertThrowsError(try executor.execute(
+                layer: 0, position: 0, kind: .gdn,
+                residual: [Float16](repeating: 0, count: 4 * 2560)
+            )) { error in
+                XCTAssertEqual(error as? DistributedLayerError, .nonFiniteOutput(expectedStep))
+            }
+            XCTAssertEqual(executor.lastTrace.last?.step, expectedStep)
+            XCTAssertEqual(executor.lastTrace.last?.outcome, .failed)
+        }
     }
 
     func testFailureRecordsFailingStageAndStopsLaterTransitions() throws {
@@ -230,8 +344,11 @@ private final class SyntheticDistributedBackend: DistributedLayerBackend {
     var attentionBlocks: [[Float]] = []
     var moeBlocks: [[Float]] = []
     var logits = (0..<512).map { Float(511 - $0) }
+    var attention = [Float](repeating: 1, count: 2560)
     var routed = [Float](repeating: 1, count: 2560)
     var shared = [Float](repeating: 1, count: 2560)
+    var loadFailure: (any Error)?
+    var nonFiniteHCWrite: DistributedHCPhase?
     var failureTrace: [DistributedLayerTraceEntry]? {
         didSet { }
     }
@@ -243,7 +360,7 @@ private final class SyntheticDistributedBackend: DistributedLayerBackend {
 
     func localGDN(layer: Int, position: Int, input: [Float]) throws -> [Float] {
         calls.append("gdn.\(layer).\(position)")
-        return [Float](repeating: 1, count: 2560)
+        return attention
     }
 
     func localQSA(layer: Int, position: Int, input: [Float]) throws -> [Float] {
@@ -257,6 +374,9 @@ private final class SyntheticDistributedBackend: DistributedLayerBackend {
     ) throws -> [Float16] {
         calls.append("hcWrite.\(phase.rawValue)")
         if phase == .attention { attentionBlocks.append(blockOutput) } else { moeBlocks.append(blockOutput) }
+        if nonFiniteHCWrite == phase {
+            return [Float16](repeating: .nan, count: 4 * 2560)
+        }
         return residual
     }
 
@@ -267,6 +387,10 @@ private final class SyntheticDistributedBackend: DistributedLayerBackend {
 
     func loadExpertSlices(_ slices: [DistributedRoutedSlice]) throws {
         loads.append(slices)
+        if let loadFailure {
+            self.loadFailure = nil
+            throw loadFailure
+        }
     }
 
     func routedQ4Partial(layer: Int, input: [Float], slices: [DistributedRoutedSlice]) throws -> [Float] {
@@ -283,5 +407,96 @@ private final class SyntheticDistributedBackend: DistributedLayerBackend {
 
     func recordFailure(trace: [DistributedLayerTraceEntry]) {
         failureTrace = trace
+    }
+}
+
+
+private func connectDistributedLoopbackCluster(
+    topology: RingTopology,
+    digest: Digest
+) throws -> [BidirectionalRingTransport] {
+    let group = DispatchGroup()
+    let results = SyncTransportResultArray(count: 4)
+    for rank in 0..<4 {
+        group.enter()
+        DispatchQueue.global(qos: .userInteractive).async {
+            results.set(rank, Result {
+                try BidirectionalRingTransport.connect(
+                    rank: Rank(rawValue: UInt8(rank))!, topology: topology,
+                    clusterDigest: digest, timeoutSeconds: 3
+                )
+            })
+            group.leave()
+        }
+    }
+    group.wait()
+    return try results.getAll()
+}
+
+private final class SyncTransportResultArray: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [Result<BidirectionalRingTransport, Error>?]
+
+    init(count: Int) {
+        storage = Array(repeating: nil, count: count)
+    }
+
+    func set(_ index: Int, _ value: Result<BidirectionalRingTransport, Error>) {
+        lock.lock()
+        storage[index] = value
+        lock.unlock()
+    }
+
+    func getAll() throws -> [BidirectionalRingTransport] {
+        lock.lock()
+        defer { lock.unlock() }
+        return try storage.map { try $0!.get() }
+    }
+}
+
+private struct DistributedExecutorBox: @unchecked Sendable {
+    let executor: DistributedLayerExecutor
+}
+
+private func runDistributedLayer(
+    _ executors: [DistributedLayerExecutor]
+) -> [Result<DistributedLayerResult, Error>] {
+    let group = DispatchGroup()
+    let results = SyncLayerResultArray(count: executors.count)
+    for (rank, executor) in executors.enumerated() {
+        let box = DistributedExecutorBox(executor: executor)
+        group.enter()
+        DispatchQueue.global(qos: .userInteractive).async {
+            results.set(rank, Result {
+                try box.executor.execute(
+                    layer: 0, position: 0, kind: .gdn,
+                    residual: [Float16](repeating: 0, count: 4 * 2560)
+                )
+            })
+            group.leave()
+        }
+    }
+    group.wait()
+    return results.getAll()
+}
+
+private final class SyncLayerResultArray: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [Result<DistributedLayerResult, Error>?]
+
+    init(count: Int) {
+        storage = Array(repeating: nil, count: count)
+    }
+
+    func set(_ index: Int, _ value: Result<DistributedLayerResult, Error>) {
+        lock.lock()
+        storage[index] = value
+        lock.unlock()
+    }
+
+    func getAll() -> [Result<DistributedLayerResult, Error>] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage.map { $0! }
     }
 }

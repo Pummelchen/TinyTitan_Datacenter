@@ -221,6 +221,9 @@ public final class DistributedLayerExecutor {
                 normalized: attentionRead.normalized, blockOutput: attentionOutput
             )
             try requireShape(output, Self.hcStreams * Self.hiddenDim, step: .attentionHCWrite)
+            guard output.allSatisfy(\.isFinite) else {
+                throw DistributedLayerError.nonFiniteOutput(.attentionHCWrite)
+            }
             return output
         }
 
@@ -238,22 +241,29 @@ public final class DistributedLayerExecutor {
             }
             return routes
         }
-        let routedSlices = try perform(.cacheResolve, trace: &trace) {
+        let (reservation, routedSlices) = try perform(.cacheResolve, trace: &trace) {
             let plan = try RoutePlan(layer: layerID, expertIDs: routes.map { UInt16($0.expertID) })
-            let lookups = cache.resolve(plan: plan)
-            return try zip(routes, lookups).map { route, lookup in
+            let reservation = cache.reserve(plan: plan)
+            let slices = try zip(routes, reservation.lookups).map { route, lookup in
                 DistributedRoutedSlice(
                     route: route, cache: lookup,
                     slice: try layout.routedSlice(layer: layerID, expert: UInt16(route.expertID), rank: rank)
                 )
             }
+            return (reservation, slices)
         }
         let cacheHits = routedSlices.reduce(0) { $0 + ($1.cache.isHit ? 1 : 0) }
         trace[trace.count - 1].cacheHits = cacheHits
         trace[trace.count - 1].cacheMisses = routedSlices.count - cacheHits
-        try perform(.cacheLoad, trace: &trace) {
-            let misses = routedSlices.filter { !$0.cache.isHit }
-            if !misses.isEmpty { try backend.loadExpertSlices(misses) }
+        do {
+            try perform(.cacheLoad, trace: &trace) {
+                let misses = routedSlices.filter { !$0.cache.isHit }
+                if !misses.isEmpty { try backend.loadExpertSlices(misses) }
+            }
+            cache.commit(reservation)
+        } catch {
+            cache.rollback(reservation)
+            throw error
         }
         var moePartial = try perform(.routedQ4Partial, trace: &trace) {
             let output = try backend.routedQ4Partial(layer: layer, input: mlpRead.input, slices: routedSlices)
@@ -271,9 +281,6 @@ public final class DistributedLayerExecutor {
         for column in 0..<Self.hiddenDim {
             moePartial[column] += shared[column]
         }
-        guard moePartial.allSatisfy(\.isFinite) else {
-            throw DistributedLayerError.nonFiniteOutput(.sharedPartial)
-        }
         let moeOutput = try reduce(moePartial, layer: layerID, phase: .moe, trace: &trace)
         let finalResidual = try perform(.mlpHCWrite, trace: &trace) {
             let output = try backend.hcWrite(
@@ -281,6 +288,9 @@ public final class DistributedLayerExecutor {
                 normalized: mlpRead.normalized, blockOutput: moeOutput
             )
             try requireShape(output, Self.hcStreams * Self.hiddenDim, step: .mlpHCWrite)
+            guard output.allSatisfy(\.isFinite) else {
+                throw DistributedLayerError.nonFiniteOutput(.mlpHCWrite)
+            }
             return output
         }
         return DistributedLayerResult(

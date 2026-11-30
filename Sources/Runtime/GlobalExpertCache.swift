@@ -17,6 +17,16 @@ public struct CacheLookupResult: Equatable, Sendable {
     public let isHit: Bool
 }
 
+public struct CacheReservation: Sendable {
+    public let lookups: [CacheLookupResult]
+    fileprivate let keyToSlot: [ExpertKey: Int]
+    fileprivate let slotToKey: [ExpertKey?]
+    fileprivate let lruOrder: [Int]
+    fileprivate let freeSlots: [Int]
+    fileprivate let hits: UInt64
+    fileprivate let misses: UInt64
+}
+
 /// Deterministic synchronized global LRU cache for Plan V3 4-way sliced experts (M4-1).
 ///
 /// Because all 4 nodes observe the exact same `RoutePlan` sequence, every node maintains
@@ -69,6 +79,32 @@ public final class SynchronizedGlobalExpertCache {
     /// Resolves all top-k slots of a `RoutePlan` in canonical order, returning `(slotIndex, isHit)` per slot.
     public func resolve(plan: RoutePlan) -> [CacheLookupResult] {
         plan.slots.map { access(ExpertKey(layer: plan.layer, expert: $0.expertID)) }
+    }
+
+    public func reserve(plan: RoutePlan) -> CacheReservation {
+        let reservation = CacheReservation(
+            lookups: [], keyToSlot: keyToSlot, slotToKey: slotToKey,
+            lruOrder: lruOrder, freeSlots: freeSlots, hits: hits, misses: misses
+        )
+        let lookups = resolve(plan: plan)
+        return CacheReservation(
+            lookups: lookups, keyToSlot: reservation.keyToSlot, slotToKey: reservation.slotToKey,
+            lruOrder: reservation.lruOrder, freeSlots: reservation.freeSlots,
+            hits: reservation.hits, misses: reservation.misses
+        )
+    }
+
+    public func commit(_ reservation: CacheReservation) {
+        _ = reservation
+    }
+
+    public func rollback(_ reservation: CacheReservation) {
+        keyToSlot = reservation.keyToSlot
+        slotToKey = reservation.slotToKey
+        lruOrder = reservation.lruOrder
+        freeSlots = reservation.freeSlots
+        hits = reservation.hits
+        misses = reservation.misses
     }
 
     /// Deterministic snapshot of `(slotIndex, key)` for cross-rank drift verification in tests.
