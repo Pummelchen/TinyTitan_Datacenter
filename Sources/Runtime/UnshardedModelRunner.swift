@@ -90,14 +90,12 @@ public final class UnshardedModelRunner {
     ) throws -> UnshardedForwardResult {
         try validateForward(token: token, position: position, state: state)
         guard let weights = weightStore else { throw UnshardedModelRunnerError.missingWeightStore }
-        if position == 0 {
-            let embedding = try weights.embeddingRow(tokenID: token)
-            guard embedding.count == geometry.hiddenDim else {
-                throw UnshardedOperatorError.invalidShape("embedding")
-            }
-            state.residual = (0..<geometry.hcStreams).flatMap { _ in embedding.map(Float16.init) }
-            try record(&trace, layer: -1, position: position, name: "embedding.repeated", values: embedding)
+        let embedding = try weights.embeddingRow(tokenID: token)
+        guard embedding.count == geometry.hiddenDim else {
+            throw UnshardedOperatorError.invalidShape("embedding")
         }
+        state.residual = (0..<geometry.hcStreams).flatMap { _ in embedding.map(Float16.init) }
+        try record(&trace, layer: -1, position: position, name: "embedding.repeated", values: embedding)
         for layer in geometry.layerKinds.indices {
             let prefix = "model.language_model.layers.\(layer)"
             if layer == 1 {

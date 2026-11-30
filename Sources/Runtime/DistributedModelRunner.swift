@@ -46,13 +46,11 @@ public enum DistributedModelRunnerPhase: String, Codable, Sendable {
 
 public struct DistributedModelStepResult: Equatable, Sendable {
     public let outputToken: Int
-    public let finalLogits: [Float]
     public let position: Int
     public let shouldStop: Bool
 
-    public init(outputToken: Int, finalLogits: [Float], position: Int, shouldStop: Bool) {
+    public init(outputToken: Int, position: Int, shouldStop: Bool) {
         self.outputToken = outputToken
-        self.finalLogits = finalLogits
         self.position = position
         self.shouldStop = shouldStop
     }
@@ -96,6 +94,15 @@ public protocol DistributedModelLayerExecuting {
     func captureFullState() throws -> Data
     func validateFullState(_ data: Data) throws
     func restoreFullState(from data: Data) throws
+    func captureCheckpointState() throws -> Data
+    func validateCheckpointState(_ data: Data) throws
+    func restoreCheckpointState(from data: Data) throws
+}
+
+extension DistributedModelLayerExecuting {
+    func captureCheckpointState() throws -> Data { try captureFullState() }
+    func validateCheckpointState(_ data: Data) throws { try validateFullState(data) }
+    func restoreCheckpointState(from data: Data) throws { try restoreFullState(from: data) }
 }
 
 extension DistributedLayerExecutor: DistributedModelLayerExecuting {}
@@ -161,8 +168,11 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             results.reserveCapacity(tokens.count)
             for start in stride(from: 0, to: tokens.count, by: configuration.prefillChunkSize) {
                 let end = min(start + configuration.prefillChunkSize, tokens.count)
-                for token in tokens[start..<end] {
-                    let result = try performForward(token: token, isDecode: false)
+                for index in start..<end {
+                    let result = try performForward(
+                        token: tokens[index], isDecode: false,
+                        isFinalPrefillToken: index == tokens.count - 1
+                    )
                     results.append(result)
                 }
             }
@@ -197,22 +207,22 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             lastOutputToken: lastOutputToken,
             phase: phase,
             backendState: try backend.captureFullState(),
-            layerExecutorState: try layerExecutor.captureFullState()
+            layerExecutorState: try layerExecutor.captureCheckpointState()
         )
     }
 
     public func restore(_ checkpoint: DistributedModelCheckpoint) throws {
         try validateCheckpoint(checkpoint)
-        try layerExecutor.validateFullState(checkpoint.layerExecutorState)
+        try layerExecutor.validateCheckpointState(checkpoint.layerExecutorState)
         try backend.validateFullState(checkpoint.backendState)
-        let savedLayerExecutorState = try layerExecutor.captureFullState()
+        let savedLayerExecutorState = try layerExecutor.captureCheckpointState()
         let savedBackendState = try backend.captureFullState()
         do {
-            try layerExecutor.restoreFullState(from: checkpoint.layerExecutorState)
+            try layerExecutor.restoreCheckpointState(from: checkpoint.layerExecutorState)
             try backend.restoreFullState(from: checkpoint.backendState)
         } catch {
             var rollbackErrors: [String] = []
-            do { try layerExecutor.restoreFullState(from: savedLayerExecutorState) } catch {
+            do { try layerExecutor.restoreCheckpointState(from: savedLayerExecutorState) } catch {
                 rollbackErrors.append("layerExecutor=\(error)")
             }
             do { try backend.restoreFullState(from: savedBackendState) } catch {
@@ -236,12 +246,12 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         phase = .aborted
     }
 
-    private func performForward(token: Int, isDecode: Bool) throws -> DistributedModelStepResult {
+    private func performForward(
+        token: Int, isDecode: Bool, isFinalPrefillToken: Bool = false
+    ) throws -> DistributedModelStepResult {
         let position = nextPosition
-        if position == 0 {
-            residual = try backend.embedding(token: token)
-            try validateResidual(residual)
-        }
+        residual = try backend.embedding(token: token)
+        try validateResidual(residual)
         for layer in Self.all48LayerOrder {
             if layer == 1 {
                 residual = try backend.applyPLE(token: token, position: position, residual: residual)
@@ -261,11 +271,11 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         let outputToken = try UnshardedMath.greedyArgmax(logits)
         nextPosition += 1
         lastOutputToken = outputToken
-        let shouldStop = isDecode && configuration.stoppingTokenIDs.contains(outputToken)
+        let shouldStop = (isDecode || isFinalPrefillToken)
+            && configuration.stoppingTokenIDs.contains(outputToken)
         if shouldStop { phase = .finished }
         return DistributedModelStepResult(
             outputToken: outputToken,
-            finalLogits: logits,
             position: position,
             shouldStop: shouldStop
         )

@@ -18,13 +18,13 @@ final class DistributedModelRunnerTests: XCTestCase {
         XCTAssertEqual(fixture.layer.calls.map(\.position), Array(repeating: 0, count: 48) + Array(repeating: 1, count: 48))
         let qsaLayers = [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47]
         XCTAssertEqual(fixture.layer.calls.filter { $0.kind == .qsa }.map(\.layer), qsaLayers + qsaLayers)
-        XCTAssertEqual(fixture.state.embeddedTokens, [1])
+        XCTAssertEqual(fixture.state.embeddedTokens, [1, 2])
         XCTAssertEqual(fixture.state.pleEvents.map { "\($0).\($1)" }, ["1.0", "2.1"])
         XCTAssertEqual(runner.nextPosition, 2)
 
         let decoded = try runner.decode()
         XCTAssertEqual(decoded.position, 2)
-        XCTAssertEqual(fixture.state.embeddedTokens, [1])
+        XCTAssertEqual(fixture.state.embeddedTokens, [1, 2, 1])
         XCTAssertEqual(fixture.state.pleEvents.map { "\($0).\($1)" }.last, "1.2")
         XCTAssertEqual(runner.nextPosition, 3)
     }
@@ -41,7 +41,7 @@ final class DistributedModelRunnerTests: XCTestCase {
         XCTAssertEqual(ordered, ["layer.0.0", "ple.2.0", "layer.1.0"])
     }
 
-    func testPrefillNeverStopsOnPromptSideStopLogits() throws {
+    func testPrefillStopsOnlyOnFinalPromptSideStopLogits() throws {
         let fixture = SyntheticRunnerFixture()
         fixture.state.forcedOutputToken = 248044
         let runner = try fixture.makeRunner()
@@ -49,11 +49,13 @@ final class DistributedModelRunnerTests: XCTestCase {
         let results = try runner.prefill(tokens: [2, 3, 4])
 
         XCTAssertEqual(results.map(\.position), [0, 1, 2])
-        XCTAssertTrue(results.allSatisfy { !$0.shouldStop })
-        XCTAssertEqual(runner.phase, .ready)
-        XCTAssertEqual(runner.nextPosition, 3)
-        XCTAssertTrue(try runner.decode().shouldStop)
+        XCTAssertEqual(results.map(\.shouldStop), [false, false, true])
         XCTAssertEqual(runner.phase, .finished)
+        XCTAssertEqual(runner.nextPosition, 3)
+        XCTAssertThrowsError(try runner.decode()) {
+            XCTAssertEqual($0 as? DistributedModelRunnerError, .runFinished)
+        }
+        XCTAssertEqual(fixture.state.embeddedTokens, [2, 3, 4])
     }
 
     func testDecodeConsumesLastPrefillOutputAtNextPosition() throws {
@@ -196,10 +198,10 @@ final class DistributedModelRunnerTests: XCTestCase {
     func testBothStoppingTokensFinishRunnerUntilCheckpointRestore() throws {
         for stopToken in [248046, 248044] {
             let fixture = SyntheticRunnerFixture()
-            fixture.state.forcedOutputToken = stopToken
             let runner = try fixture.makeRunner()
             _ = try runner.prefill(tokens: [1])
             let checkpoint = try runner.checkpoint()
+            fixture.state.forcedOutputToken = stopToken
 
             let result = try runner.decode()
             XCTAssertEqual(result.outputToken, stopToken)
@@ -211,6 +213,7 @@ final class DistributedModelRunnerTests: XCTestCase {
 
             try runner.restore(checkpoint)
             XCTAssertEqual(runner.phase, .ready)
+            fixture.state.forcedOutputToken = stopToken
             XCTAssertTrue(try runner.decode().shouldStop)
         }
     }
@@ -325,6 +328,34 @@ final class DistributedModelRunnerTests: XCTestCase {
 
         fixture.backend.logitsOverride = nil
         XCTAssertEqual(try runner.prefill(tokens: [2]).map(\.position), [0])
+    }
+
+    func testRunnerCheckpointDoesNotNestLayerBackendState() throws {
+        let layerBackend = SyntheticDistributedBackend()
+        layerBackend.checkpointPayload = [UInt8](repeating: 0x5a, count: 1024 * 1024)
+        let executor = DistributedLayerExecutor(
+            rank: Rank(rawValue: 0)!, backend: layerBackend,
+            allReduce: SyntheticAllReducer(), cacheCapacity: 32
+        )
+        let fixture = SyntheticRunnerFixture()
+        let runner = try DistributedModelRunner(layerExecutor: executor, backend: fixture.backend)
+        _ = try runner.prefill(tokens: [1])
+
+        let checkpoint = try runner.checkpoint()
+
+        XCTAssertLessThan(checkpoint.layerExecutorState.count, layerBackend.checkpointPayload.count)
+    }
+
+    func testPrefillResultStorageAt32KHasNoVocabularyLogits() {
+        let results = (0..<32768).map {
+            DistributedModelStepResult(
+                outputToken: $0, position: $0, shouldStop: false
+            )
+        }
+
+        XCTAssertLessThanOrEqual(MemoryLayout<DistributedModelStepResult>.stride, 24)
+        XCTAssertLessThanOrEqual(results.count * MemoryLayout<DistributedModelStepResult>.stride, 1_048_576)
+        XCTAssertEqual(results.last?.position, 32767)
     }
 
     func testDefaultRunConfigurationUses32KAndBothRawStopTokens() {

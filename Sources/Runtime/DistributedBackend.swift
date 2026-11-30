@@ -160,6 +160,8 @@ public final class DistributedBackend: DistributedLayerBackend {
     private var shardData: [DistributedWeightKey: [UInt8]] = [:]
     private var sharedWeights: [Int: DistributedSharedWeights] = [:]
     private var expertLoadBackups: [Int: [UInt8]] = [:]
+    private var expertKeyBackups: [Int: ExpertKey?] = [:]
+    private var expertSlotKeys: [ExpertKey?]
     private var activeExpertLayer: Int?
 
     var packagePlacements: [TensorPlacement] { manifest.placements }
@@ -201,6 +203,7 @@ public final class DistributedBackend: DistributedLayerBackend {
         self.resolvedPayloads = resolvedPayloads
         self.configuration = configuration
         self.cacheCapacity = cacheCapacity
+        self.expertSlotKeys = Array(repeating: nil, count: cacheCapacity)
         self.additionalState = try DistributedBackendAdditionalState(context: context, configuration: configuration)
         let maximumChannels = 192
         let rawMaximum = maximumChannels * 2 * (configuration.hiddenDim / 64) * 36
@@ -293,7 +296,7 @@ public final class DistributedBackend: DistributedLayerBackend {
 
     public func loadExpertSlices(_ slices: [DistributedRoutedSlice]) throws {
         rollbackExpertSlices()
-        let requests = try slices.map { routed -> (NVMeSliceReader, SliceReadRequest, Int, MTLBuffer, Int) in
+        let requests = try slices.map { routed -> (NVMeSliceReader, SliceReadRequest, Int, MTLBuffer, Int, ExpertKey) in
             let slot = routed.cache.slotIndex
             guard slot >= 0, slot < cacheCapacity else {
                 throw DistributedBackendError.invalidCacheSlot(slot)
@@ -311,7 +314,10 @@ public final class DistributedBackend: DistributedLayerBackend {
             return (reader, SliceReadRequest(
                 fileOffset: placement.payloadRange.offset,
                 byteCount: expected, destination: staging.contents()
-            ), slot, staging, expected)
+            ), slot, staging, expected, ExpertKey(
+                layer: UInt8(try activeExpertLayer ?? Self.expertLayer(placement: placement)),
+                expert: UInt16(routed.route.expertID)
+            ))
         }
         let grouped = Dictionary(grouping: requests, by: { ObjectIdentifier($0.0) })
         for group in grouped.values {
@@ -320,19 +326,22 @@ public final class DistributedBackend: DistributedLayerBackend {
                 try reader.readBatch(group.map(\.1))
             }
         }
-        for (_, _, slot, _, expected) in requests {
+        for (_, _, slot, _, expected, _) in requests {
             let source = expertSlab.contents().advanced(by: slot * slotByteStride)
             expertLoadBackups[slot] = Array(UnsafeBufferPointer(
                 start: source.assumingMemoryBound(to: UInt8.self), count: expected
             ))
+            expertKeyBackups[slot] = expertSlotKeys[slot]
         }
-        for (_, _, slot, staging, expected) in requests {
+        for (_, _, slot, staging, expected, key) in requests {
             memcpy(expertSlab.contents().advanced(by: slot * slotByteStride), staging.contents(), expected)
+            expertSlotKeys[slot] = key
         }
     }
 
     public func commitExpertSlices() {
         expertLoadBackups.removeAll(keepingCapacity: true)
+        expertKeyBackups.removeAll(keepingCapacity: true)
     }
 
     public func rollbackExpertSlices() {
@@ -341,7 +350,9 @@ public final class DistributedBackend: DistributedLayerBackend {
                 memcpy(expertSlab.contents().advanced(by: slot * slotByteStride), $0.baseAddress, $0.count)
             }
         }
+        for (slot, key) in expertKeyBackups { expertSlotKeys[slot] = key }
         expertLoadBackups.removeAll(keepingCapacity: true)
+        expertKeyBackups.removeAll(keepingCapacity: true)
     }
 
     public func routedQ4Partial(
@@ -705,6 +716,14 @@ public final class DistributedBackend: DistributedLayerBackend {
         return match
     }
 
+    private static func expertLayer(placement: TensorPlacement) throws -> Int {
+        let parts = placement.tensor.rawValue.split(separator: ".")
+        guard parts.count >= 4, parts[0] == "routed", parts[1] == "layer",
+              let layer = Int(parts[2]), layer >= 0, layer < 48
+        else { throw DistributedBackendError.invalidPlacement(placement.tensor.rawValue) }
+        return layer
+    }
+
     private func alignedExpertBytes(channels: Int, tileBytes: Int) -> Int {
         let raw = channels * 2 * (configuration.hiddenDim / 64) * tileBytes
             + configuration.hiddenDim * (channels / 64) * tileBytes
@@ -770,7 +789,7 @@ private struct DistributedBackendFullState: Codable {
     let qsaRawIndexKeys: [Data]
     let qsaPooledIndexKeys: [Data]
     let pleHistory: Data
-    let expertSlab: Data
+    let expertSlotKeys: [ExpertKey?]
     let activeExpertLayer: Int?
 }
 
@@ -779,8 +798,8 @@ extension DistributedBackend {
         guard expertLoadBackups.isEmpty else {
             throw DistributedBackendError.unsupported("checkpoint with pending expert slices")
         }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
         return try encoder.encode(DistributedBackendFullState(
             currentPosition: state.currentPosition,
             gdnPositions: additionalState.gdnPositions,
@@ -796,13 +815,13 @@ extension DistributedBackend {
             qsaRawIndexKeys: additionalState.qsaRawIndexKeys.map(Self.stateData),
             qsaPooledIndexKeys: additionalState.qsaPooledIndexKeys.map(Self.stateData),
             pleHistory: Self.stateData(additionalState.pleState.history),
-            expertSlab: Self.stateData(expertSlab),
+            expertSlotKeys: expertSlotKeys,
             activeExpertLayer: activeExpertLayer
         ))
     }
 
     public func validateFullState(_ data: Data) throws {
-        let saved = try JSONDecoder().decode(DistributedBackendFullState.self, from: data)
+        let saved = try PropertyListDecoder().decode(DistributedBackendFullState.self, from: data)
         let validPosition = { (position: Int) in (0...self.configuration.maxSeqLen).contains(position) }
         guard saved.currentPosition >= 0,
               saved.currentPosition <= configuration.maxSeqLen,
@@ -822,7 +841,11 @@ extension DistributedBackend {
               Self.matches(saved.qsaRawIndexKeys, additionalState.qsaRawIndexKeys),
               Self.matches(saved.qsaPooledIndexKeys, additionalState.qsaPooledIndexKeys),
               saved.pleHistory.count == additionalState.pleState.history.length,
-              saved.expertSlab.count == expertSlab.length
+              saved.expertSlotKeys.count == cacheCapacity,
+              saved.expertSlotKeys.allSatisfy({ key in
+                  guard let key else { return true }
+                  return key.layer < 48 && key.expert < 512
+              })
         else {
             throw DistributedBackendError.invalidShape("checkpoint state")
         }
@@ -830,7 +853,7 @@ extension DistributedBackend {
 
     public func restoreFullState(from data: Data) throws {
         try validateFullState(data)
-        let saved = try JSONDecoder().decode(DistributedBackendFullState.self, from: data)
+        let saved = try PropertyListDecoder().decode(DistributedBackendFullState.self, from: data)
         state.currentPosition = saved.currentPosition
         additionalState.gdnPositions = saved.gdnPositions
         additionalState.qsaPositions = saved.qsaPositions
@@ -846,9 +869,25 @@ extension DistributedBackend {
         Self.restore(saved.qsaPooledIndexKeys, to: additionalState.qsaPooledIndexKeys)
         additionalState.pleState.reset()
         Self.restore(saved.pleHistory, to: additionalState.pleState.history)
-        Self.restore(saved.expertSlab, to: expertSlab)
+        memset(expertSlab.contents(), 0, expertSlab.length)
+        expertSlotKeys = saved.expertSlotKeys
+        try reloadExpertSlots()
         activeExpertLayer = saved.activeExpertLayer
         expertLoadBackups.removeAll(keepingCapacity: true)
+        expertKeyBackups.removeAll(keepingCapacity: true)
+    }
+
+    private func reloadExpertSlots() throws {
+        for (slot, storedKey) in expertSlotKeys.enumerated() {
+            guard let key = storedKey else { continue }
+            activeExpertLayer = Int(key.layer)
+            let slice = try layout.routedSlice(layer: key.layer, expert: key.expert, rank: rank)
+            try loadExpertSlices([DistributedRoutedSlice(
+                route: UnshardedRoute(expertID: Int(key.expert), weight: 0),
+                cache: CacheLookupResult(slotIndex: slot, isHit: false), slice: slice
+            )])
+            commitExpertSlices()
+        }
     }
 
     private static func stateData(_ buffer: MTLBuffer) -> Data {

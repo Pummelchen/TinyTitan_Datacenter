@@ -405,7 +405,7 @@ final class DistributedLayerExecutorTests: XCTestCase {
     }
 }
 
-private final class SyntheticAllReducer: DistributedFP32AllReducing {
+final class SyntheticAllReducer: DistributedFP32AllReducing {
     var widths: [Int] = []
     var phases: [DistributedReductionPhase] = []
     private let body: (inout [Float], UInt8, DistributedReductionPhase) throws -> Void
@@ -427,9 +427,10 @@ private struct SyntheticDistributedBackendState: Codable {
     var calls: [String]
     var recurrentState: [Float]
     var indexerState: [Float]
+    var checkpointPayload: [UInt8]
 }
 
-private final class SyntheticDistributedBackend: DistributedLayerBackend {
+final class SyntheticDistributedBackend: DistributedLayerBackend {
     var recurrentState: [Float] = []
     var indexerState: [Float] = []
     var calls: [String] = []
@@ -445,6 +446,7 @@ private final class SyntheticDistributedBackend: DistributedLayerBackend {
     var loadFailure: (any Error)?
     var routedFailure: (any Error)?
     var restoreFailure: (any Error)?
+    var checkpointPayload: [UInt8] = []
     var nonFiniteHCWrite: DistributedHCPhase?
     var failureTrace: [DistributedLayerTraceEntry]? {
         didSet { }
@@ -512,7 +514,8 @@ private final class SyntheticDistributedBackend: DistributedLayerBackend {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         return try encoder.encode(SyntheticDistributedBackendState(
-            calls: calls, recurrentState: recurrentState, indexerState: indexerState
+            calls: calls, recurrentState: recurrentState, indexerState: indexerState,
+            checkpointPayload: checkpointPayload
         ))
     }
 
@@ -525,6 +528,7 @@ private final class SyntheticDistributedBackend: DistributedLayerBackend {
         calls = saved.calls
         recurrentState = saved.recurrentState
         indexerState = saved.indexerState
+        checkpointPayload = saved.checkpointPayload
         if let restoreFailure {
             self.restoreFailure = nil
             throw restoreFailure

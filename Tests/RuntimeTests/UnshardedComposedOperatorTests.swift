@@ -380,6 +380,7 @@ final class UnshardedComposedOperatorTests: XCTestCase {
 
 class ScriptedWeights: UnshardedWeightProviding {
     var headRows = 0, expertReads = 0
+    var embeddingTokens: [Int] = []
     var failingName: String?
     var didFail = false
 
@@ -393,7 +394,10 @@ class ScriptedWeights: UnshardedWeightProviding {
     func bf16Vector(named name: String, expectedCount: Int) throws -> [Float] {
         [Float](repeating: 0, count: expectedCount)
     }
-    func embeddingRow(tokenID: Int) throws -> [Float] { [Float](repeating: 0.25, count: 2560) }
+    func embeddingRow(tokenID: Int) throws -> [Float] {
+        embeddingTokens.append(tokenID)
+        return [Float](repeating: 0.25, count: 2560)
+    }
     func lmHeadRow(tokenID: Int) throws -> [Float] {
         headRows += 1
         return [Float](repeating: 0, count: 2560)

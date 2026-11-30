@@ -66,6 +66,7 @@ public enum DistributedLayerError: Error, Equatable, Sendable {
     case invalidRouteCount(Int)
     case nonFiniteOutput(DistributedLayerStep)
     case stageFailed(DistributedLayerStep, String)
+    case invalidCheckpoint
     case rollbackFailed(String)
 }
 
@@ -156,7 +157,7 @@ extension DistributedLayerBackend {
 }
 
 private struct DistributedLayerExecutorState: Codable {
-    let backendState: Data
+    let backendState: Data?
     let cacheState: SynchronizedGlobalExpertCacheState
     let lastTrace: [DistributedLayerTraceEntry]
 }
@@ -334,17 +335,50 @@ public final class DistributedLayerExecutor {
 
     public func validateFullState(_ data: Data) throws {
         let saved = try JSONDecoder().decode(DistributedLayerExecutorState.self, from: data)
-        try backend.validateFullState(saved.backendState)
+        guard let backendState = saved.backendState else {
+            throw DistributedLayerError.invalidCheckpoint
+        }
+        try backend.validateFullState(backendState)
         try cache.validateFullState(saved.cacheState)
+    }
+
+    public func captureCheckpointState() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try encoder.encode(DistributedLayerExecutorState(
+            backendState: nil, cacheState: cache.captureFullState(), lastTrace: lastTrace
+        ))
+    }
+
+    public func validateCheckpointState(_ data: Data) throws {
+        let saved = try JSONDecoder().decode(DistributedLayerExecutorState.self, from: data)
+        guard saved.backendState == nil else { throw DistributedLayerError.invalidCheckpoint }
+        try cache.validateFullState(saved.cacheState)
+    }
+
+    public func restoreCheckpointState(from data: Data) throws {
+        try validateCheckpointState(data)
+        let saved = try JSONDecoder().decode(DistributedLayerExecutorState.self, from: data)
+        let savedCacheState = cache.captureFullState()
+        do {
+            try cache.restoreFullState(from: saved.cacheState)
+        } catch {
+            try cache.restoreFullState(from: savedCacheState)
+            throw error
+        }
+        lastTrace = saved.lastTrace
     }
 
     public func restoreFullState(from data: Data) throws {
         try validateFullState(data)
         let saved = try JSONDecoder().decode(DistributedLayerExecutorState.self, from: data)
+        guard let backendState = saved.backendState else {
+            throw DistributedLayerError.invalidCheckpoint
+        }
         let savedBackendState = try backend.captureFullState()
         let savedCacheState = cache.captureFullState()
         do {
-            try backend.restoreFullState(from: saved.backendState)
+            try backend.restoreFullState(from: backendState)
             try cache.restoreFullState(from: saved.cacheState)
         } catch {
             var rollbackErrors: [String] = []

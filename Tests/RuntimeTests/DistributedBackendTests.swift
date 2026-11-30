@@ -217,6 +217,14 @@ final class DistributedBackendTests: XCTestCase {
         XCTAssertEqual(actual, expected)
     }
 
+    func testFullScaleCheckpointExcludesExpertPayloadAndFitsBoundedStateBudget() throws {
+        let backend = try DistributedBackendFixture(configuration: .fullScale).makeBackend(cacheCapacity: 2240)
+
+        let checkpoint = try backend.captureFullState()
+
+        XCTAssertLessThanOrEqual(checkpoint.count, 512 * 1024 * 1024)
+    }
+
     func testFullStateRestoreRoundTripsPersistentBackendState() throws {
         let backend = try DistributedBackendFixture(configuration: .parity).makeBackend()
         let saved = try backend.captureFullState()
@@ -458,6 +466,21 @@ final class DistributedBackendFixture {
 }
 
 extension DistributedBackendConfiguration {
+    static var fullScale: DistributedBackendConfiguration {
+        DistributedBackendConfiguration(
+            hiddenDim: 2560, hcStreams: 4, hcLowRank: 320,
+            gdnLocalKeyHeads: 4, gdnLocalValueHeads: 12, gdnKeyDim: 128, gdnValueDim: 128,
+            qsaLocalQHeads: 6, qsaLocalKVHeads: 1, qsaHeadDim: 256, qsaRotaryDim: 64,
+            indexerHeads: 4, indexerHeadDim: 128, indexerBudget: 2048, indexerCompressRatio: 4,
+            maxSeqLen: 32768, pleHeads: 16, pleHeadDim: 160,
+            pleConstants: DistributedPLEConstants(
+                eosTokenID: 248044, ngramSize: 3,
+                offsets: (0..<16).map { UInt64($0 * 8) }, vocabularySizes: [UInt64](repeating: 8, count: 16),
+                layerMultipliers: [1_000_003, 1_000_033, 1_000_037]
+            )
+        )
+    }
+
     static var parity: DistributedBackendConfiguration {
         DistributedBackendConfiguration(
             hiddenDim: 64, hcStreams: 4, hcLowRank: 64,

@@ -3,6 +3,19 @@ import XCTest
 @testable import Runtime
 
 final class UnshardedPrefillTests: XCTestCase {
+    func testPrefillEmbedsEveryPromptTokenInOrder() throws {
+        let weights = ScriptedWeights()
+        let runner = UnshardedModelRunner(
+            geometry: try UnshardedGeometryTests.validGeometry(), weightStore: weights
+        )
+        let state = UnshardedSessionState(geometry: runner.geometry)
+        var trace = try ReferenceTrace()
+
+        _ = try runner.prefill(tokens: [2, 3, 4], state: state, trace: &trace)
+
+        XCTAssertEqual(weights.embeddingTokens, [2, 3, 4])
+    }
+
     func testRaggedPrefillMatchesSequentialResultsTraceStateAndDecodeExactly() throws {
         let geometry = try UnshardedGeometryTests.validGeometry()
         let tokens = [1, 2, 3]
