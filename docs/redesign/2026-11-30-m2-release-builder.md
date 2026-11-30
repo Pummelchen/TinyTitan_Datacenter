@@ -46,3 +46,25 @@ The `bin/` directory is intentionally ignored: running the builder produces loca
 ```sh
 python3 -m unittest tools.tests.test_build_m2_release -v
 ```
+
+## M2 SoC optimization policy
+
+The production builder above is the safe baseline. It must not be changed to an experimental configuration merely because a flag exists. Future optimization profiles are built separately and named in their receipts.
+
+### Verified toolchain surface
+
+Xcode 27.2 / Swift 6.4.2 exposes `-whole-module-optimization`, `-cross-module-optimization`, `-lto=llvm-thin`, `-lto=llvm-full`, `-profile-generate`, `-profile-use`, `-ir-profile-generate`, `-ir-profile-use`, `-Osize`, `-Ounchecked`, and `-target-cpu apple-m2`. Availability is not evidence of benefit. ThinLTO and FullLTO are alternatives, never combined.
+
+### Experimental ladder
+
+1. Establish a clean, committed production baseline with the exact model/config, node telemetry, and output hashes.
+2. Measure whole-module and cross-module optimization separately, then ThinLTO/FullLTO separately. Evaluate `-Osize` for instruction-cache-sensitive paths.
+3. Generate representative profiles before evaluating PGO; record profile provenance and never benchmark with stale or synthetic-only profiles.
+4. Evaluate C/C++ `-O3`, ThinLTO, vectorization, strict aliasing, and loop unrolling against the required `-O2` baseline. Fast math and FP contraction require explicit numerical qualification.
+5. `-Ounchecked` is allowed only in an isolated, thoroughly validated computational module after a measured benefit and safety audit. It is never a package-wide default.
+6. Use Accelerate/BNNS for suitable CPU/AMX-backed work, Metal/MPS for GPU work, and Core ML for ANE work. Do not use undocumented AMX instructions or private APIs. Small operations stay on the cheapest latency path rather than being offloaded by assumption.
+7. Profile shared unified-memory bandwidth, allocations, copies, synchronization, thermal state, and swap. Preserve bounded buffers and zero-copy paths where safe.
+8. Metal fast-math modes and Core ML low-precision accumulation are experimental numerics changes, not free performance. They require identical discrete outputs and predeclared continuous error budgets.
+9. Prove ANE operation placement using Core ML `MLComputePlan`/performance tooling. A `computeUnits` setting alone does not prove ANE execution.
+
+Every material change requires interleaved release A/B rounds, a measured noise floor, per-round deltas, output invariance, per-node GPU/SSD/comm/CPU/ANE and memory counters, and sustained end-to-end evidence. Revert changes whose benefit does not exceed measurement noise or that regress correctness, memory, or sustained throughput.
