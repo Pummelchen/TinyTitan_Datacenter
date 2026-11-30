@@ -1,0 +1,667 @@
+import Foundation
+import Metal
+import Core
+import Package
+import Packer
+import MetalBackend
+import Transport
+
+public enum DistributedBackendError: Error, Equatable, Sendable {
+    case unverifiedPackage
+    case rankMismatch
+    case missingPlacement(String)
+    case invalidPlacement(String)
+    case invalidShape(String)
+    case invalidPosition(layer: Int, expected: Int, actual: Int)
+    case invalidCacheSlot(Int)
+    case unsupported(String)
+    case commandBufferCreationFailed
+    case gpuExecutionFailed(String)
+}
+
+public enum DistributedBackendResource: String, Codable, Sendable {
+    case cpu
+    case gpu
+    case nvme
+    case network
+}
+
+public struct DistributedBackendLedgerEntry: Equatable, Codable, Sendable {
+    public let operation: String
+    public let resource: DistributedBackendResource
+    public let durationNanoseconds: UInt64
+
+    public init(operation: String, resource: DistributedBackendResource, durationNanoseconds: UInt64) {
+        self.operation = operation
+        self.resource = resource
+        self.durationNanoseconds = durationNanoseconds
+    }
+}
+
+public struct DistributedPLEConstants: Sendable {
+    public let eosTokenID: Int
+    public let ngramSize: Int
+    public let offsets: [UInt64]
+    public let vocabularySizes: [UInt64]
+    public let layerMultipliers: [Int64]
+
+    public init(
+        eosTokenID: Int, ngramSize: Int, offsets: [UInt64], vocabularySizes: [UInt64],
+        layerMultipliers: [Int64]
+    ) {
+        self.eosTokenID = eosTokenID
+        self.ngramSize = ngramSize
+        self.offsets = offsets
+        self.vocabularySizes = vocabularySizes
+        self.layerMultipliers = layerMultipliers
+    }
+}
+
+struct DistributedBackendConfiguration: Sendable {
+    let hiddenDim: Int
+    let hcStreams: Int
+    let hcLowRank: Int
+    let gdnLocalKeyHeads: Int
+    let gdnLocalValueHeads: Int
+    let gdnKeyDim: Int
+    let gdnValueDim: Int
+    let qsaLocalQHeads: Int
+    let qsaLocalKVHeads: Int
+    let qsaHeadDim: Int
+    let qsaRotaryDim: Int
+    let indexerHeads: Int
+    let indexerHeadDim: Int
+    let indexerBudget: Int
+    let indexerCompressRatio: Int
+    let maxSeqLen: Int
+    let pleHeads: Int
+    let pleHeadDim: Int
+    let pleConstants: DistributedPLEConstants
+
+    static func qwen38(package: VerifiedNodePackage) throws -> DistributedBackendConfiguration {
+        let name = "metadata:ple_constants.json"
+        guard let placement = package.manifest.placements.first(where: { $0.tensor.rawValue == name }),
+              let url = package.resolvedPayloads[placement.payloadPath]
+        else { throw DistributedBackendError.missingPlacement(name) }
+        let document = try JSONDecoder().decode(DistributedPLEDocument.self, from: Data(
+            contentsOf: url
+        ))
+        return DistributedBackendConfiguration(
+            hiddenDim: 2560, hcStreams: 4, hcLowRank: 320,
+            gdnLocalKeyHeads: 4, gdnLocalValueHeads: 12, gdnKeyDim: 128, gdnValueDim: 128,
+            qsaLocalQHeads: 6, qsaLocalKVHeads: 1, qsaHeadDim: 256, qsaRotaryDim: 64,
+            indexerHeads: 4, indexerHeadDim: 128, indexerBudget: 2048, indexerCompressRatio: 4,
+            maxSeqLen: 32768, pleHeads: 16, pleHeadDim: 160,
+            pleConstants: DistributedPLEConstants(
+                eosTokenID: document.eosTokenID, ngramSize: document.ngramSize,
+                offsets: document.ngramHeadsOffsets, vocabularySizes: document.ngramHeadsVocabSizes,
+                layerMultipliers: document.layerMultipliers
+            )
+        )
+    }
+}
+
+private struct DistributedPLEDocument: Decodable {
+    let eosTokenID: Int
+    let ngramSize: Int
+    let ngramHeadsOffsets: [UInt64]
+    let ngramHeadsVocabSizes: [UInt64]
+    let layerMultipliers: [Int64]
+
+    enum CodingKeys: String, CodingKey {
+        case eosTokenID = "eos_token_id"
+        case ngramSize = "ngram_size"
+        case ngramHeadsOffsets = "ngram_heads_offsets"
+        case ngramHeadsVocabSizes = "ngram_heads_vocab_sizes"
+        case layerMultipliers = "layer_multipliers"
+    }
+}
+
+private struct DistributedWeightKey: Hashable {
+    let name: String
+    let offset: UInt64
+    let length: UInt64
+}
+
+private struct DistributedSharedWeights {
+    let gate: MTLBuffer
+    let up: MTLBuffer
+    let down: MTLBuffer
+    let channels: Int
+}
+
+public struct DistributedBackendExecution: Sendable {
+    public let result: DistributedLayerResult
+    public let ledger: [DistributedBackendLedgerEntry]
+
+    public init(result: DistributedLayerResult, ledger: [DistributedBackendLedgerEntry]) {
+        self.result = result
+        self.ledger = ledger
+    }
+}
+
+public final class DistributedBackend: DistributedLayerBackend {
+    public let rank: Rank
+    public private(set) var timingLedger: [DistributedBackendLedgerEntry] = []
+
+    let context: MetalContext
+    let state: SessionState
+    let configuration: DistributedBackendConfiguration
+    let additionalState: DistributedBackendAdditionalState
+    private let manifest: NodePackageManifest
+    private let packageRoot: URL
+    private let resolvedPayloads: [PackagePath: URL]
+    private let layout = SlicedExpertLayout()
+    private let cacheCapacity: Int
+    private let expertSlab: MTLBuffer
+    private let slotByteStride: Int
+    private var readers: [PackagePath: NVMeSliceReader] = [:]
+    private var buffers: [DistributedWeightKey: MTLBuffer] = [:]
+    private var shardData: [DistributedWeightKey: [UInt8]] = [:]
+    private var sharedWeights: [Int: DistributedSharedWeights] = [:]
+    private var activeExpertLayer: Int?
+
+    var packagePlacements: [TensorPlacement] { manifest.placements }
+
+    public convenience init(package: VerifiedNodePackage, cacheCapacity: Int = 2240) throws {
+        guard package.manifest.verificationState == .verified else {
+            throw DistributedBackendError.unverifiedPackage
+        }
+        let configuration = try DistributedBackendConfiguration.qwen38(package: package)
+        let context = try MetalContext()
+        let state = try SessionState(context: context, config: SessionState.Config(
+            hiddenDim: configuration.hiddenDim, hcStreams: configuration.hcStreams,
+            gdnLocalHeads: configuration.gdnLocalValueHeads,
+            gdnKeyDim: configuration.gdnKeyDim, gdnValueDim: configuration.gdnValueDim,
+            gdnLocalConvChannels: configuration.gdnLocalKeyHeads * configuration.gdnKeyDim * 2
+                + configuration.gdnLocalValueHeads * configuration.gdnValueDim,
+            qsaLocalQHeads: configuration.qsaLocalQHeads,
+            qsaLocalKVHeads: configuration.qsaLocalKVHeads,
+            qsaHeadDim: configuration.qsaHeadDim, maxSeqLen: configuration.maxSeqLen
+        ))
+        try self.init(
+            context: context, state: state, manifest: package.manifest,
+            packageRoot: package.root, resolvedPayloads: package.resolvedPayloads,
+            configuration: configuration, cacheCapacity: cacheCapacity
+        )
+    }
+
+    init(
+        context: MetalContext, state: SessionState, manifest: NodePackageManifest,
+        packageRoot: URL, resolvedPayloads: [PackagePath: URL],
+        configuration: DistributedBackendConfiguration, cacheCapacity: Int
+    ) throws {
+        guard cacheCapacity > 0 else { throw DistributedBackendError.invalidShape("cache capacity") }
+        self.context = context
+        self.state = state
+        self.manifest = manifest
+        self.rank = manifest.rank
+        self.packageRoot = packageRoot
+        self.resolvedPayloads = resolvedPayloads
+        self.configuration = configuration
+        self.cacheCapacity = cacheCapacity
+        self.additionalState = try DistributedBackendAdditionalState(context: context, configuration: configuration)
+        let maximumChannels = 192
+        let rawMaximum = maximumChannels * 2 * (configuration.hiddenDim / 64) * 36
+            + configuration.hiddenDim * (maximumChannels / 64) * 36
+        self.slotByteStride = (rawMaximum + 16_383) / 16_384 * 16_384
+        self.expertSlab = try context.makeSharedBuffer(byteCount: cacheCapacity * slotByteStride)
+    }
+
+    deinit {
+        for reader in readers.values { reader.close() }
+    }
+
+    public func hcRead(
+        layer: Int, phase: DistributedHCPhase, residual: [Float16]
+    ) throws -> DistributedHCRead {
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        guard residual.count == wide else { throw DistributedBackendError.invalidShape("HC residual") }
+        let prefix = try hcPrefix(layer: layer, phase: phase)
+        let norm = try bf16Buffer(named: prefix + ".hc_norm", shape: [UInt64(wide)], label: "hc_norm")
+        try copy(residual.map(Float.init), to: state.wideResidual)
+        try gpu("hc.norm") { command in
+            try MetalOps.encodeHCGroupedRMSNorm(
+                context: context, commandBuffer: command,
+                wide: state.wideResidual, gammaBF16: norm, out: state.normedWide,
+                hiddenDim: configuration.hiddenDim
+            )
+        }
+        let normalized = floats(state.normedWide, count: wide).map { Float(Float16($0)) }
+        let down = try q8Project(
+            name: prefix + ".input_mix_weight_down.weight",
+            rows: configuration.hcLowRank, columns: wide, input: normalized
+        )
+        let activated = down.map { value in
+            let scaled = value / Float(configuration.hcStreams)
+            return Float(Float16(scaled / (1 + exp(-scaled))))
+        }
+        let mixed = try q8Project(
+            name: prefix + ".input_mix_weight_up.weight",
+            rows: wide, columns: configuration.hcLowRank, input: activated
+        )
+        var input = [Float](repeating: 0, count: configuration.hiddenDim)
+        for stream in 0..<configuration.hcStreams {
+            for column in 0..<configuration.hiddenDim {
+                let index = stream * configuration.hiddenDim + column
+                let gate = Float(Float16(1 / (1 + exp(-mixed[index]))))
+                input[column] += gate * normalized[index] / Float(configuration.hcStreams)
+            }
+        }
+        return DistributedHCRead(
+            input: input.map { Float(Float16($0)) }, normalized: normalized
+        )
+    }
+
+    public func hcWrite(
+        layer: Int, phase: DistributedHCPhase, residual: [Float16],
+        normalized: [Float], blockOutput: [Float]
+    ) throws -> [Float16] {
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        guard residual.count == wide, normalized.count == wide,
+              blockOutput.count == configuration.hiddenDim
+        else { throw DistributedBackendError.invalidShape("HC write") }
+        let prefix = try hcPrefix(layer: layer, phase: phase)
+        let projection = try q8Project(
+            name: prefix + ".block_inject_weight.weight",
+            rows: configuration.hcStreams, columns: wide, input: normalized
+        )
+        let inject: [Float] = projection.map { value in
+            Float(Float16(2 / (1 + exp(-value / Float(configuration.hcStreams)))))
+        }
+        try copy(residual.map(Float.init), to: state.wideResidual)
+        try copy(blockOutput, to: state.blockOut)
+        let injectBuffer = try buffer(inject)
+        try gpu("hc.write") { command in
+            try MetalOps.encodeHCWriteInject(
+                context: context, commandBuffer: command,
+                wide: state.wideResidual, blockOut: state.blockOut,
+                inject: injectBuffer, hiddenDim: configuration.hiddenDim
+            )
+        }
+        return floats(state.wideResidual, count: wide).map { Float16($0) }
+    }
+
+    public func routerLogits(layer: Int, input: [Float]) throws -> [Float] {
+        activeExpertLayer = layer
+        return try q8Project(
+            name: "model.language_model.layers.\(layer).mlp.gate.weight",
+            rows: 512, columns: configuration.hiddenDim, input: input
+        )
+    }
+
+    public func loadExpertSlices(_ slices: [DistributedRoutedSlice]) throws {
+        let requests = try slices.map { routed -> (NVMeSliceReader, SliceReadRequest) in
+            let slot = routed.cache.slotIndex
+            guard slot >= 0, slot < cacheCapacity else {
+                throw DistributedBackendError.invalidCacheSlot(slot)
+            }
+            let placement = try expertPlacement(routed: routed)
+            let expected = alignedExpertBytes(channels: Int(routed.slice.channelCount), tileBytes: 36)
+            guard placement.payloadRange.length == UInt64(expected) else {
+                throw DistributedBackendError.invalidPlacement(placement.tensor.rawValue)
+            }
+            guard let url = resolvedPayloads[placement.payloadPath] else {
+                throw DistributedBackendError.missingPlacement(placement.payloadPath.rawValue)
+            }
+            let reader = try reader(path: placement.payloadPath, url: url)
+            let destination = expertSlab.contents().advanced(by: slot * slotByteStride)
+            return (reader, SliceReadRequest(
+                fileOffset: placement.payloadRange.offset,
+                byteCount: expected, destination: destination
+            ))
+        }
+        let grouped = Dictionary(grouping: requests, by: { ObjectIdentifier($0.0) })
+        for group in grouped.values {
+            let reader = group[0].0
+            try measure(.nvme, operation: "experts.load") {
+                try reader.readBatch(group.map(\.1))
+            }
+        }
+    }
+
+    public func routedQ4Partial(
+        layer: Int, input: [Float], slices: [DistributedRoutedSlice]
+    ) throws -> [Float] {
+        guard !slices.isEmpty, slices.count <= 10,
+              input.count == configuration.hiddenDim
+        else { throw DistributedBackendError.invalidShape("routed Q4") }
+        var descriptors: [FusedSliceDescriptor] = []
+        var hiddenOffset: UInt32 = 0
+        var maximumChannels = 0
+        for routed in slices {
+            let channels = Int(routed.slice.channelCount)
+            let slot = routed.cache.slotIndex
+            guard slot >= 0, slot < cacheCapacity else {
+                throw DistributedBackendError.invalidCacheSlot(slot)
+            }
+            let base = slot * slotByteStride
+            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * 36
+            descriptors.append(FusedSliceDescriptor(
+                gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
+                channelCount: UInt32(channels), hiddenOffset: hiddenOffset,
+                routingWeight: routed.route.weight
+            ))
+            hiddenOffset += UInt32(channels)
+            maximumChannels = max(maximumChannels, channels)
+        }
+        try copy(input.map { Float(Float16($0)) }, to: state.blockIn)
+        let descriptorBuffer = try buffer(descriptors)
+        try gpu("moe.routed_q4") { command in
+            try MetalOps.encodeFusedSlicedMoE(
+                context: context, commandBuffer: command,
+                slab: expertSlab, descriptors: descriptorBuffer,
+                numSlots: slices.count, maxChannelCount: maximumChannels,
+                x: state.blockIn, hidden: state.moeHidden,
+                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim
+            )
+        }
+        return floats(state.moePartialOut, count: configuration.hiddenDim)
+    }
+
+    public func sharedPartial(layer: Int, input: [Float], slice: ExpertSlice) throws -> [Float] {
+        guard input.count == configuration.hiddenDim else {
+            throw DistributedBackendError.invalidShape("shared input")
+        }
+        let weights = try loadShared(layer: layer, slice: slice)
+        let rounded = input.map { Float(Float16($0)) }
+        let gate = try q8ProjectExisting(
+            buffer: weights.gate, rows: weights.channels,
+            columns: configuration.hiddenDim, input: rounded, operation: "shared.gate"
+        )
+        let up = try q8ProjectExisting(
+            buffer: weights.up, rows: weights.channels,
+            columns: configuration.hiddenDim, input: rounded, operation: "shared.up"
+        )
+        let hidden = gate.indices.map {
+            Float(Float16(gate[$0] / (1 + exp(-gate[$0])) * up[$0]))
+        }
+        let down = try q8ProjectExisting(
+            buffer: weights.down, rows: configuration.hiddenDim,
+            columns: weights.channels, input: hidden, operation: "shared.down"
+        )
+        let gateLogit = try q8Project(
+            name: "model.language_model.layers.\(layer).mlp.shared_expert_gate.weight",
+            rows: 1, columns: configuration.hiddenDim, input: rounded
+        )[0]
+        let scalarGate = 1 / (1 + exp(-gateLogit))
+        return down.map { $0 * scalarGate }
+    }
+
+    public func execute(
+        layer: Int, position: Int, kind: Qwen38Geometry.LayerKind,
+        residual: [Float16], executor: DistributedLayerExecutor
+    ) throws -> DistributedBackendExecution {
+        timingLedger.removeAll(keepingCapacity: true)
+        let checkpoint = additionalState.checkpoint(layer: layer, kind: kind, state: state)
+        do {
+            let result = try executor.execute(layer: layer, position: position, kind: kind, residual: residual)
+            appendNetworkLedger(result.trace)
+            return DistributedBackendExecution(result: result, ledger: timingLedger)
+        } catch {
+            additionalState.restore(checkpoint, state: state)
+            appendNetworkLedger(executor.lastTrace)
+            throw error
+        }
+    }
+
+    func appendNetworkLedger(_ trace: [DistributedLayerTraceEntry]) {
+        for entry in trace where entry.step == .attentionAllReduce || entry.step == .moeAllReduce {
+            timingLedger.append(DistributedBackendLedgerEntry(
+                operation: entry.step.rawValue, resource: .network,
+                durationNanoseconds: entry.durationNanoseconds
+            ))
+        }
+    }
+
+    func hcPrefix(layer: Int, phase: DistributedHCPhase) throws -> String {
+        guard layer >= 0, layer < 48 else { throw DistributedBackendError.invalidShape("layer") }
+        return "model.language_model.layers.\(layer)." +
+            (phase == .attention ? "attn_hyper_connection" : "mlp_hyper_connection")
+    }
+
+    func q8Project(
+        name: String, rows: Int, columns: Int, input: [Float],
+        logicalRange: (offset: UInt64, length: UInt64)? = nil,
+        logicalDimension: Int = 0
+    ) throws -> [Float] {
+        let placement = try placement(
+            named: name, shape: [UInt64(rows), UInt64(columns)],
+            logicalRange: logicalRange, logicalDimension: logicalDimension
+        )
+        let localRows = logicalDimension == 0 && logicalRange != nil ? Int(logicalRange!.length) : rows
+        let localColumns = logicalDimension == 1 && logicalRange != nil ? Int(logicalRange!.length) : columns
+        let weight = try weightBuffer(
+            placement: placement, expectedBytes: localRows * (localColumns / 64) * 68
+        )
+        return try q8ProjectExisting(
+            buffer: weight, rows: localRows, columns: localColumns,
+            input: input, operation: placement.tensor.rawValue
+        )
+    }
+
+    func q8ProjectExisting(
+        buffer tiles: MTLBuffer, rows: Int, columns: Int, input: [Float], operation: String
+    ) throws -> [Float] {
+        guard columns > 0, columns % 64 == 0, input.count == columns else {
+            throw DistributedBackendError.invalidShape(operation)
+        }
+        let rounded = input.map { Float(Float16($0)) }
+        let inputBuffer = try buffer(rounded)
+        let output = try context.makeSharedBuffer(byteCount: rows * 4)
+        try gpu(operation) { command in
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: tiles, x: inputBuffer, y: output, rows: rows, cols: columns
+            )
+        }
+        return floats(output, count: rows).map { Float(Float16($0)) }
+    }
+
+    func bf16Buffer(named name: String, shape: [UInt64], label: String) throws -> MTLBuffer {
+        let placement = try placement(named: name, shape: shape, logicalRange: nil, logicalDimension: 0)
+        let elements = shape.reduce(UInt64(1), *)
+        guard elements <= UInt64(Int.max) else { throw DistributedBackendError.invalidPlacement(label) }
+        return try weightBuffer(placement: placement, expectedBytes: Int(elements) * 2)
+    }
+
+    func placement(
+        named name: String, shape: [UInt64],
+        logicalRange: (offset: UInt64, length: UInt64)?,
+        logicalDimension: Int
+    ) throws -> TensorPlacement {
+        let matches = manifest.placements.filter {
+            $0.tensor.rawValue == name && $0.logicalDimension == logicalDimension &&
+            $0.logicalRange?.offset == logicalRange?.offset &&
+            $0.logicalRange?.length == logicalRange?.length
+        }
+        guard let placement = matches.first, matches.count == 1 else {
+            throw DistributedBackendError.missingPlacement(name)
+        }
+        guard placement.shape.dimensions == shape,
+              placement.physicalRanks.contains(rank)
+        else { throw DistributedBackendError.invalidPlacement(name) }
+        return placement
+    }
+
+    func weightBuffer(placement: TensorPlacement, expectedBytes: Int) throws -> MTLBuffer {
+        let key = DistributedWeightKey(
+            name: placement.tensor.rawValue,
+            offset: placement.logicalRange?.offset ?? 0,
+            length: placement.logicalRange?.length ?? 0
+        )
+        if let cached = buffers[key] { return cached }
+        guard expectedBytes > 0, UInt64(expectedBytes) <= placement.payloadRange.length else {
+            throw DistributedBackendError.invalidPlacement(placement.tensor.rawValue)
+        }
+        let output = try context.makeSharedBuffer(byteCount: expectedBytes)
+        try read(placement: placement, byteCount: expectedBytes, destination: output.contents())
+        buffers[key] = output
+        return output
+    }
+
+
+    func cachedShardData(placement: TensorPlacement, byteCount: Int) throws -> [UInt8] {
+        let key = DistributedWeightKey(
+            name: placement.tensor.rawValue,
+            offset: placement.logicalRange?.offset ?? 0,
+            length: placement.logicalRange?.length ?? 0
+        )
+        if let cached = shardData[key] { return cached }
+        let data = try readData(placement: placement, byteCount: byteCount)
+        shardData[key] = data
+        return data
+    }
+    func readData(placement: TensorPlacement, offset: UInt64 = 0, byteCount: Int? = nil) throws -> [UInt8] {
+        let count: Int
+        if let byteCount {
+            count = byteCount
+        } else {
+            guard placement.payloadRange.length <= UInt64(Int.max) else {
+                throw DistributedBackendError.invalidPlacement(placement.tensor.rawValue)
+            }
+            count = Int(placement.payloadRange.length)
+        }
+        guard count >= 0, offset <= placement.payloadRange.length,
+              UInt64(count) <= placement.payloadRange.length - offset
+        else { throw DistributedBackendError.invalidPlacement(placement.tensor.rawValue) }
+        let output = UnsafeMutableRawPointer.allocate(byteCount: count, alignment: 16)
+        defer { output.deallocate() }
+        try read(placement: placement, relativeOffset: offset, byteCount: count, destination: output)
+        let pointer = output.assumingMemoryBound(to: UInt8.self)
+        return Array(UnsafeBufferPointer(start: pointer, count: count))
+    }
+
+    func read(
+        placement: TensorPlacement, relativeOffset: UInt64 = 0,
+        byteCount: Int, destination: UnsafeMutableRawPointer
+    ) throws {
+        guard let url = resolvedPayloads[placement.payloadPath] else {
+            throw DistributedBackendError.missingPlacement(placement.payloadPath.rawValue)
+        }
+        let reader = try reader(path: placement.payloadPath, url: url)
+        try measure(.nvme, operation: placement.tensor.rawValue) {
+            try reader.readBatch([SliceReadRequest(
+                fileOffset: placement.payloadRange.offset + relativeOffset,
+                byteCount: byteCount, destination: destination
+            )])
+        }
+    }
+
+    func gpu(_ operation: String, encode: (MTLCommandBuffer) throws -> Void) throws {
+        try measure(.gpu, operation: operation) {
+            guard let command = context.commandQueue.makeCommandBuffer() else {
+                throw DistributedBackendError.commandBufferCreationFailed
+            }
+            try encode(command)
+            command.commit()
+            command.waitUntilCompleted()
+            guard command.status == .completed else {
+                throw DistributedBackendError.gpuExecutionFailed(command.error.map(String.init(describing:)) ?? "unknown")
+            }
+        }
+    }
+
+    func measure<T>(
+        _ resource: DistributedBackendResource, operation: String, body: () throws -> T
+    ) throws -> T {
+        let start = DispatchTime.now().uptimeNanoseconds
+        defer {
+            timingLedger.append(DistributedBackendLedgerEntry(
+                operation: operation, resource: resource,
+                durationNanoseconds: DispatchTime.now().uptimeNanoseconds &- start
+            ))
+        }
+        return try body()
+    }
+
+    func copy<T>(_ values: [T], to buffer: MTLBuffer) throws {
+        try values.withUnsafeBytes { raw in
+            guard raw.count <= buffer.length else {
+                throw DistributedBackendError.invalidShape("Metal buffer copy")
+            }
+            guard let base = raw.baseAddress else { return }
+            memcpy(buffer.contents(), base, raw.count)
+        }
+    }
+
+    func buffer<T>(_ values: [T]) throws -> MTLBuffer {
+        let result = try context.makeSharedBuffer(byteCount: values.count * MemoryLayout<T>.stride)
+        try copy(values, to: result)
+        return result
+    }
+
+    func floats(_ buffer: MTLBuffer, count: Int) -> [Float] {
+        let pointer = buffer.contents().bindMemory(to: Float.self, capacity: count)
+        return Array(UnsafeBufferPointer(start: pointer, count: count))
+    }
+
+    private func expertPlacement(routed: DistributedRoutedSlice) throws -> TensorPlacement {
+        let range = (UInt64(routed.slice.channelStart), UInt64(routed.slice.channelCount))
+        if let layer = activeExpertLayer {
+            return try placement(
+                named: "routed.layer.\(layer).expert.\(routed.route.expertID)",
+                shape: [640, UInt64(configuration.hiddenDim)],
+                logicalRange: range, logicalDimension: 0
+            )
+        }
+        let suffix = ".expert.\(routed.route.expertID)"
+        let matches = manifest.placements.filter {
+            $0.tensor.rawValue.hasPrefix("routed.layer.") && $0.tensor.rawValue.hasSuffix(suffix) &&
+            $0.logicalRange?.offset == range.0 && $0.logicalRange?.length == range.1
+        }
+        guard let match = matches.first, matches.count == 1 else {
+            throw DistributedBackendError.missingPlacement(suffix)
+        }
+        return match
+    }
+
+    private func alignedExpertBytes(channels: Int, tileBytes: Int) -> Int {
+        let raw = channels * 2 * (configuration.hiddenDim / 64) * tileBytes
+            + configuration.hiddenDim * (channels / 64) * tileBytes
+        return (raw + 16_383) / 16_384 * 16_384
+    }
+
+    private func loadShared(layer: Int, slice: ExpertSlice) throws -> DistributedSharedWeights {
+        if let cached = sharedWeights[layer] { return cached }
+        let name = "shared.layer.\(layer)"
+        let placement = try placement(
+            named: name, shape: [640, UInt64(configuration.hiddenDim)],
+            logicalRange: (UInt64(slice.channelStart), UInt64(slice.channelCount)),
+            logicalDimension: 0
+        )
+        let channels = Int(slice.channelCount)
+        let expected = alignedExpertBytes(channels: channels, tileBytes: 68)
+        guard placement.payloadRange.length == UInt64(expected) else {
+            throw DistributedBackendError.invalidPlacement(name)
+        }
+        let record = try readData(placement: placement)
+        let rowBytes = configuration.hiddenDim / 64 * 68
+        let downBytes = configuration.hiddenDim * (channels / 64) * 68
+        var gate = [UInt8](), up = [UInt8](), down = [UInt8]()
+        gate.reserveCapacity(channels * rowBytes)
+        up.reserveCapacity(channels * rowBytes)
+        down.reserveCapacity(downBytes)
+        for row in 0..<channels {
+            let base = row * 2 * rowBytes
+            gate.append(contentsOf: record[base..<(base + rowBytes)])
+            up.append(contentsOf: record[(base + rowBytes)..<(base + 2 * rowBytes)])
+        }
+        let downBase = channels * 2 * rowBytes
+        down.append(contentsOf: record[downBase..<(downBase + downBytes)])
+        let loaded = DistributedSharedWeights(
+            gate: try buffer(gate), up: try buffer(up), down: try buffer(down), channels: channels
+        )
+        sharedWeights[layer] = loaded
+        return loaded
+    }
+
+    private func reader(path: PackagePath, url: URL) throws -> NVMeSliceReader {
+        if let cached = readers[path] { return cached }
+        let resolved = try PathContainment.resolveContainedFile(relativePath: path, under: packageRoot)
+        guard resolved == url else { throw DistributedBackendError.invalidPlacement(path.rawValue) }
+        let created = try NVMeSliceReader(fileURL: resolved)
+        readers[path] = created
+        return created
+    }
+}
