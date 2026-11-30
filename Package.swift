@@ -7,59 +7,59 @@ let swiftSettings: [SwiftSetting] = [
 ]
 
 let package = Package(
-    name: "TTDD",
+    name: "TinyTitanDatacenter",
     platforms: [
         .macOS(.v26),
     ],
     products: [
-        .library(name: "TTDDCore", targets: ["TTDDCore"]),
-        .library(name: "TTDDPackage", targets: ["TTDDPackage"]),
-        .library(name: "TTDDTransport", targets: ["TTDDTransport"]),
-        .library(name: "TTDDMetal", targets: ["TTDDMetal"]),
-        .library(name: "TTDDPacker", targets: ["TTDDPacker"]),
-        .library(name: "TTDDRuntime", targets: ["TTDDRuntime"]),
-        .executable(name: "ttdd", targets: ["TTDDCLI"]),
+        .library(name: "Core", targets: ["Core"]),
+        .library(name: "Package", targets: ["Package"]),
+        .library(name: "Transport", targets: ["Transport"]),
+        .library(name: "MetalBackend", targets: ["MetalBackend"]),
+        .library(name: "Packer", targets: ["Packer"]),
+        .library(name: "Runtime", targets: ["Runtime"]),
+        .executable(name: "ttdd", targets: ["CLI"]),
     ],
     targets: [
-        .target(name: "TTDDCore", swiftSettings: swiftSettings),
-        .target(name: "TTDDPackage", dependencies: ["TTDDCore"], swiftSettings: swiftSettings),
-        .target(name: "TTDDTransport", dependencies: ["TTDDCore"], swiftSettings: swiftSettings),
-        .target(name: "TTDDMetal", dependencies: ["TTDDCore", "TTDDPackage"], swiftSettings: swiftSettings),
-        .target(name: "TTDDPacker", dependencies: ["TTDDCore", "TTDDPackage"], swiftSettings: swiftSettings),
+        .target(name: "Core", swiftSettings: swiftSettings),
+        .target(name: "Package", dependencies: ["Core"], swiftSettings: swiftSettings),
+        .target(name: "Transport", dependencies: ["Core"], swiftSettings: swiftSettings),
+        .target(name: "MetalBackend", dependencies: ["Core", "Package"], swiftSettings: swiftSettings),
+        .target(name: "Packer", dependencies: ["Core", "Package"], swiftSettings: swiftSettings),
         .target(
-            name: "TTDDRuntime",
-            dependencies: ["TTDDCore", "TTDDPackage", "TTDDTransport", "TTDDMetal", "TTDDPacker"],
+            name: "Runtime",
+            dependencies: ["Core", "Package", "Transport", "MetalBackend", "Packer"],
             swiftSettings: swiftSettings
         ),
         .executableTarget(
-            name: "TTDDCLI",
-            dependencies: ["TTDDCore", "TTDDPackage", "TTDDTransport", "TTDDMetal", "TTDDPacker", "TTDDRuntime"],
+            name: "CLI",
+            dependencies: ["Core", "Package", "Transport", "MetalBackend", "Packer", "Runtime"],
             swiftSettings: swiftSettings
         ),
-        .testTarget(name: "TTDDCoreTests", dependencies: ["TTDDCore"], swiftSettings: swiftSettings),
+        .testTarget(name: "CoreTests", dependencies: ["Core"], swiftSettings: swiftSettings),
         .testTarget(
-            name: "TTDDPackageTests",
-            dependencies: ["TTDDPackage", "TTDDCore"],
-            swiftSettings: swiftSettings
-        ),
-        .testTarget(
-            name: "TTDDTransportTests",
-            dependencies: ["TTDDTransport", "TTDDCore"],
+            name: "PackageTests",
+            dependencies: ["Package", "Core"],
             swiftSettings: swiftSettings
         ),
         .testTarget(
-            name: "TTDDMetalTests",
-            dependencies: ["TTDDMetal", "TTDDPackage", "TTDDCore"],
+            name: "TransportTests",
+            dependencies: ["Transport", "Core"],
             swiftSettings: swiftSettings
         ),
         .testTarget(
-            name: "TTDDPackerTests",
-            dependencies: ["TTDDPacker", "TTDDPackage", "TTDDCore"],
+            name: "MetalBackendTests",
+            dependencies: ["MetalBackend", "Package", "Core"],
             swiftSettings: swiftSettings
         ),
         .testTarget(
-            name: "TTDDRuntimeTests",
-            dependencies: ["TTDDRuntime", "TTDDMetal", "TTDDPackage", "TTDDCore"],
+            name: "PackerTests",
+            dependencies: ["Packer", "Package", "Core"],
+            swiftSettings: swiftSettings
+        ),
+        .testTarget(
+            name: "RuntimeTests",
+            dependencies: ["Runtime", "MetalBackend", "Package", "Core"],
             swiftSettings: swiftSettings
         ),
     ]

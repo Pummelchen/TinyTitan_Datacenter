@@ -1,0 +1,82 @@
+import Foundation
+import Metal
+
+public enum MetalBackendError: Error, Sendable {
+    case noMetalDevice
+    case commandQueueCreationFailed
+    case libraryCompilationFailed(String)
+    case functionNotFound(String)
+    case bufferAllocationFailed(Int)
+    case encoderCreationFailed
+}
+
+/// Shared Metal execution context for Plan V3 kernels (M2-1).
+public final class MetalContext: @unchecked Sendable {
+    public let device: MTLDevice
+    public let commandQueue: MTLCommandQueue
+    public let library: MTLLibrary
+
+    public let gemvQ8InlinePSO: MTLComputePipelineState
+    public let moeFusedGateUpSwiGLUPSO: MTLComputePipelineState
+    public let moeFusedDownAccumPSO: MTLComputePipelineState
+    public let gdnGatedNormPSO: MTLComputePipelineState
+    public let hcGroupedRMSNormPSO: MTLComputePipelineState
+    public let hcWriteInjectPSO: MTLComputePipelineState
+    public let gdnConvDecodePSO: MTLComputePipelineState
+    public let gdnDeltaDecodePSO: MTLComputePipelineState
+    public let qsaNormRoPEAndKV8WritePSO: MTLComputePipelineState
+    public let qsaIndexerPoolScorePSO: MTLComputePipelineState
+    public let qsaIndexerSelectPSO: MTLComputePipelineState
+    public let qsaSparseAttentionDecodePSO: MTLComputePipelineState
+    public let pleFP16ToFloatPSO: MTLComputePipelineState
+    public let pleGateValuePSO: MTLComputePipelineState
+    public let pleConvResidualPSO: MTLComputePipelineState
+
+    public init() throws {
+        guard let dev = MTLCreateSystemDefaultDevice() else {
+            throw MetalBackendError.noMetalDevice
+        }
+        guard let queue = dev.makeCommandQueue() else {
+            throw MetalBackendError.commandQueueCreationFailed
+        }
+        let lib: MTLLibrary
+        do {
+            lib = try dev.makeLibrary(source: MetalShaders.source, options: nil)
+        } catch {
+            throw MetalBackendError.libraryCompilationFailed(String(describing: error))
+        }
+        self.device = dev
+        self.commandQueue = queue
+        self.library = lib
+        self.gemvQ8InlinePSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_q8_g64_inline")
+        self.moeFusedGateUpSwiGLUPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_gate_up_swiglu_q4")
+        self.moeFusedDownAccumPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_down_accum_q4")
+        self.gdnGatedNormPSO = try Self.makePSO(dev: dev, lib: lib, name: "gdn_gated_norm")
+        self.hcGroupedRMSNormPSO = try Self.makePSO(dev: dev, lib: lib, name: "hc_grouped_rms_norm")
+        self.hcWriteInjectPSO = try Self.makePSO(dev: dev, lib: lib, name: "hc_write_inject")
+        self.gdnConvDecodePSO = try Self.makePSO(dev: dev, lib: lib, name: "gdn_conv_decode")
+        self.gdnDeltaDecodePSO = try Self.makePSO(dev: dev, lib: lib, name: "gdn_delta_decode")
+        self.qsaNormRoPEAndKV8WritePSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_norm_rope_and_kv8_write")
+        self.qsaIndexerPoolScorePSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_indexer_pool_score")
+        self.qsaIndexerSelectPSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_select_decode")
+        self.qsaSparseAttentionDecodePSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_sparse_attention_decode")
+        self.pleFP16ToFloatPSO = try Self.makePSO(dev: dev, lib: lib, name: "ple_fp16_to_float")
+        self.pleGateValuePSO = try Self.makePSO(dev: dev, lib: lib, name: "ple_gate_value")
+        self.pleConvResidualPSO = try Self.makePSO(dev: dev, lib: lib, name: "ple_conv_residual")
+    }
+
+    private static func makePSO(dev: MTLDevice, lib: MTLLibrary, name: String) throws -> MTLComputePipelineState {
+        guard let fn = lib.makeFunction(name: name) else {
+            throw MetalBackendError.functionNotFound(name)
+        }
+        return try dev.makeComputePipelineState(function: fn)
+    }
+
+    public func makeSharedBuffer(byteCount: Int) throws -> MTLBuffer {
+        let aligned = max(16, (byteCount + 15) & ~15)
+        guard let buf = device.makeBuffer(length: aligned, options: .storageModeShared) else {
+            throw MetalBackendError.bufferAllocationFailed(aligned)
+        }
+        return buf
+    }
+}
