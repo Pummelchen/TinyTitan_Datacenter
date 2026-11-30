@@ -6,6 +6,10 @@ extension UnshardedOperators {
         aLog: [Float], dtBias: [Float], normWeight: [Float],
         state: UnshardedGDNState, geometry: Qwen38Geometry
     ) throws -> UnshardedGDNOutput {
+        let qkv = qkv.map { Float(Float16($0)) }
+        let z = z.map { Float(Float16($0)) }
+        let a = a.map { Float(Float16($0)) }
+        let b = b.map { Float(Float16($0)) }
         let hk = geometry.gdnKeyHeads, hv = geometry.gdnValueHeads
         let dk = geometry.gdnKeyDim, dv = geometry.gdnValueDim
         let channels = hk * dk * 2 + hv * dv
@@ -19,14 +23,14 @@ extension UnshardedOperators {
         var convolved = [Float](repeating: 0, count: channels)
         for channel in 0..<channels {
             let stateBase = channel * 3, weightBase = channel * 4
-            var value = state.convolution[stateBase] * convolutionWeight[weightBase]
-            value += state.convolution[stateBase + 1] * convolutionWeight[weightBase + 1]
-            value += state.convolution[stateBase + 2] * convolutionWeight[weightBase + 2]
+            var value = Float(state.convolution[stateBase]) * convolutionWeight[weightBase]
+            value += Float(state.convolution[stateBase + 1]) * convolutionWeight[weightBase + 1]
+            value += Float(state.convolution[stateBase + 2]) * convolutionWeight[weightBase + 2]
             value += qkv[channel] * convolutionWeight[weightBase + 3]
             convolved[channel] = Float(Float16(value / (1 + exp(-value))))
             state.convolution[stateBase] = state.convolution[stateBase + 1]
             state.convolution[stateBase + 1] = state.convolution[stateBase + 2]
-            state.convolution[stateBase + 2] = qkv[channel]
+            state.convolution[stateBase + 2] = Float16(qkv[channel])
         }
         for head in 0..<hk {
             for query in [true, false] {

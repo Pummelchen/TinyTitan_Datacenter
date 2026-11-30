@@ -141,3 +141,58 @@ All commands ran on node1 in `/Users/node1/Downloads/TTDD/project` with `TMPDIR=
 This is an intentionally synchronous reference implementation, not a performance path. Synthetic coverage is not checkpoint parity. Chunked prefill, the real one-layer/32K parity gates, separate KV8 qualification, checkpoint restore parity, and distributed execution remain open and unclaimed. The verified real model source must be staged and verified before controller-approved execution.
 
 The future real-reference command is unchanged from the section above and was **not run**.
+
+
+## Independent-review remediation: TT FP16 and transactional forward
+
+### Status
+
+**REMEDIATED for the synthetic fixed-FP16 reference scope.** The three high-severity findings against `a9417c05` were reproduced and addressed. The runner now follows TT's FP16 activation boundaries, uses typed FP16 convolution/PLE/indexer state, and rolls back the complete session and trace after any forward error. No real model was executed and no checkpoint parity is claimed.
+
+Commit: `HEAD` containing this remediation report; the exact hash is returned to the controller. No push was performed.
+
+### FP16 corrections
+
+TT source inspection covered `HyperConnection`, `PLEBlock`, GDN and QSA kernels, `utility.metal`, `rmsnorm.metal`, and MoE down-reduce kernels. The implementation now rounds:
+
+- Q8 inputs and outputs, embedding/HC/PLE/GDN/QSA projections, HC grouped norms, SiLU low-rank state, read gates/read output, and write gates.
+- GDN raw QKV/gates, causal-convolution output and FP16 tail state, existing q/k/readout/gated boundaries, while keeping recurrence FP32.
+- QSA input projections, raw indexer keys, pooled means, norm/RoPE outputs, and attention output; raw and pooled indexer arrays are now typed `Float16`.
+- PLE key/value, grouped norms, score, signed-root gate, gated value, normalized history, SiLU convolution, and two separate residual additions; history is typed `Float16`.
+- MoE gate/up/activation/shared stages, normalized stored route weights, combined routed/shared output, and final routed sum. As in TT, individual Q4 down values and routed accumulation remain FP32 until the final FP16 sum.
+
+`UnshardedSessionState` retains FP32 GDN recurrence but uses FP16 convolution tails, PLE history, and QSA raw/pooled indexer history. `UnshardedModelRunner` enforces provider-independent FP16 projection boundaries; the real store also rounds direct Q8 GEMV inputs/outputs.
+
+### Transactional correction
+
+`forward` checkpoints residual, PLE history/tokens, every instantiated GDN recurrence/convolution state, every QSA KV/raw/pooled/finalized state, next position, and the trace. Any thrown error restores all of them before rethrowing. The injected failure occurs at layer-3 `self_attn.o_proj`, after earlier residual/PLE/GDN mutation and the current QSA cache append. The test proves pristine-state/trace restoration and exact output/state/trace equality between a successful retry and an untouched clean run.
+
+### Validation strengthening
+
+- The nonzero 48-layer fixture uses distinct nonzero GDN/QSA output and shared-down wiring, nonzero PLE/GDN/QSA intermediates, and independently hand-computed FP16 residual/final-mixer/head values. It proves final logits for distinct rows and greedy output token `7`, and checks exact tensor names across first/last and GDN/QSA layers.
+- GDN recurrence oracles now exercise value heads `0`, `1`, `3`, and `47`, including key heads `1` and `15`, rather than sharing only key head zero.
+- Composed sparse selection covers dense `2051`, boundary `2052` (including its partial boundary block), tied `2055`, and distinct-score `2055` cases.
+- Existing HC/PLE/Q4/shared oracles now independently include the observed FP16 gates, activations, and residual additions. The real-format weight-store test requires exact `Float16` Q8 output.
+- The old zero fixture remains as structural coverage, with its route expectation corrected to the TT FP16 stored weight.
+
+### RED/GREEN evidence
+
+- `/Users/node1/Downloads/TTDD/review-fp16-transaction-red.log`: intended RED, missing state snapshot and FP16 state API.
+- `review-fp16-operators-green-1.log` through `-4.log`: compilation/oracle corrections isolated test-input mistakes; no semantic tolerance was loosened. `-5.log` is GREEN: 12 Runtime plus 2 Packer tests, 0 failures.
+- `review-transaction-nonzero-green-1.log`: rollback/retry passed. The nonzero test initially queried intentionally absent detailed trace entries for layers 4–47; only the test range was corrected to documented detailed layers 0–3.
+- `review-nonzero-green-2.log`: nonzero full-stack residual/head/argmax test passed.
+- `review-math-green.log` and `-2.log`: old FP32 weight/output expectations failed as intended after TT FP16 routing/addition. `review-math-green-3.log`: 5 tests, 0 failures.
+
+### Final verification
+
+On node1 with the same contained `TMPDIR` and `HOME`:
+
+- `swift test --no-parallel --filter Unsharded`: **28 tests, 0 failures**. Log: `/Users/node1/Downloads/TTDD/review-focused-final.log`.
+- `swift test --no-parallel`: **130 tests, 0 failures, 2 existing opt-in model diagnostics skipped**. Log: `/Users/node1/Downloads/TTDD/review-full-final.log`.
+- Both logs contain zero warning, error, or failure diagnostics. The local SSH wrapper reached its 900-second limit after the focused pass, but the original remote full-suite process continued, exited, and recorded every target passing; no duplicate suite was started.
+- `git diff --check`: exit 0. Final review was author self-review because subagents were explicitly prohibited.
+- No real model, other node, push, package repack, or MacBook retained edit occurred.
+
+### Remaining concerns
+
+Synthetic fixed-FP16 tests are still not real-model parity. Chunked prefill, real one-layer/32K gates, KV8 qualification, checkpoint parity, and distributed execution remain open and unclaimed. The future real-reference command above remains unrun.

@@ -14,6 +14,10 @@ extension UnshardedOperators {
               indexQueryNorm.count == idim, indexKeyNorm.count == idim,
               position >= 0
         else { throw UnshardedOperatorError.invalidShape("QSA layer \(layer)") }
+        let queryGate = queryGate.map { Float(Float16($0)) }
+        let values = values.map { Float(Float16($0)) }
+        let indexQuery = indexQuery.map { Float(Float16($0)) }
+        let indexKey = indexKey.map { Float(Float16($0)) }
         var queries = queryGate
         for head in 0..<qh {
             normalizeRoPE(
@@ -21,7 +25,7 @@ extension UnshardedOperators {
                 weight: queryNorm, position: position, theta: geometry.ropeTheta
             )
         }
-        var currentKeys = keys
+        var currentKeys = keys.map { Float(Float16($0)) }
         for head in 0..<kvh {
             normalizeRoPE(
                 &currentKeys, base: head * dim, dim: dim, rotary: geometry.qsaRotaryDim,
@@ -40,7 +44,7 @@ extension UnshardedOperators {
         let pooled = cache.pooledIndexerKeys + (cache.rawCurrentBlock.isEmpty ? [] : [mean(cache.rawCurrentBlock, dim: idim)])
         var scores = [Float](repeating: 0, count: pooled.count)
         for block in pooled.indices {
-            var key = pooled[block]
+            var key = pooled[block].map(Float.init)
             normalizeRoPE(
                 &key, base: 0, dim: idim, rotary: idim, weight: indexKeyNorm,
                 position: block * geometry.indexerCompressRatio, theta: geometry.ropeTheta
@@ -109,9 +113,9 @@ extension UnshardedOperators {
         }
     }
 
-    private static func mean(_ rows: [[Float]], dim: Int) -> [Float] {
+    private static func mean(_ rows: [[Float16]], dim: Int) -> [Float16] {
         (0..<dim).map { column in
-            rows.reduce(Float(0)) { $0 + $1[column] } / Float(rows.count)
+            Float16(rows.reduce(Float(0)) { $0 + Float($1[column]) } / Float(rows.count))
         }
     }
 

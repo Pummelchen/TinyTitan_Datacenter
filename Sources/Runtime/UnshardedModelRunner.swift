@@ -28,6 +28,23 @@ public final class UnshardedModelRunner {
         state: UnshardedSessionState,
         trace: inout ReferenceTrace
     ) throws -> UnshardedForwardResult {
+        let savedState = state.snapshot()
+        let savedTrace = trace
+        do {
+            return try performForward(token: token, position: position, state: state, trace: &trace)
+        } catch {
+            state.restore(savedState)
+            trace = savedTrace
+            throw error
+        }
+    }
+
+    private func performForward(
+        token: Int,
+        position: Int,
+        state: UnshardedSessionState,
+        trace: inout ReferenceTrace
+    ) throws -> UnshardedForwardResult {
         guard let weights = weightStore else { throw UnshardedModelRunnerError.missingWeightStore }
         guard position == state.nextPosition else {
             throw UnshardedModelRunnerError.invalidPosition(expected: state.nextPosition, actual: position)
@@ -84,6 +101,7 @@ public final class UnshardedModelRunner {
                 )
                 for column in routed.indices { routed[column] += contribution[column] }
             }
+            routed = routed.map { Float(Float16($0)) }
             try detail(&trace, layer: layer, position: position, name: "mlp.routed", values: routed)
             let sharedGate = try project(
                 weights, prefix + ".mlp.shared_expert.gate_proj.weight",
@@ -93,7 +111,9 @@ public final class UnshardedModelRunner {
                 weights, prefix + ".mlp.shared_expert.up_proj.weight",
                 geometry.expertIntermediate, geometry.hiddenDim, mlpRead.input
             )
-            let sharedHidden = sharedGate.indices.map { sharedGate[$0] / (1 + exp(-sharedGate[$0])) * sharedUp[$0] }
+            let sharedHidden = sharedGate.indices.map {
+                Float(Float16(sharedGate[$0] / (1 + exp(-sharedGate[$0])) * sharedUp[$0]))
+            }
             let shared = try project(
                 weights, prefix + ".mlp.shared_expert.down_proj.weight",
                 geometry.hiddenDim, geometry.expertIntermediate, sharedHidden
@@ -155,7 +175,7 @@ public final class UnshardedModelRunner {
         try detail(&trace, layer: 1, position: position, name: "ple.normalized", values: result.normalized)
         try detail(&trace, layer: 1, position: position, name: "ple.convolution", values: result.convolution)
         state.residual = result.residual
-        try state.appendPLE(token: token, normalized: result.normalized)
+        try state.appendPLE(token: token, normalized: result.normalized.map { Float16($0) })
         try detail(&trace, layer: 1, position: position, name: "ple.residual", values: state.residual.map(Float.init))
     }
 
@@ -259,9 +279,10 @@ public final class UnshardedModelRunner {
         _ weights: any UnshardedWeightProviding, _ name: String,
         _ rows: Int, _ columns: Int, _ input: [Float]
     ) throws -> [Float] {
-        let output = try weights.q8GEMV(named: name, rows: rows, columns: columns, input: input)
+        let roundedInput = input.map { Float(Float16($0)) }
+        let output = try weights.q8GEMV(named: name, rows: rows, columns: columns, input: roundedInput)
         guard output.count == rows else { throw UnshardedOperatorError.invalidShape(name) }
-        return output
+        return output.map { Float(Float16($0)) }
     }
 
     private func detail(

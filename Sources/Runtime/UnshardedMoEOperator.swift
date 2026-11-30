@@ -4,27 +4,28 @@ extension UnshardedOperators {
     static func routedExpert(
         input: [Float], expert: UnshardedRawExpert, route: UnshardedRoute, geometry: Qwen38Geometry
     ) throws -> [Float] {
+        let input = input.map { Float(Float16($0)) }
         guard input.count == geometry.hiddenDim, route.expertID == expert.expert else {
             throw UnshardedOperatorError.invalidShape("routed expert input or identity")
         }
         let gate = try q4GEMV(
             tensors: expert.tensors, stem: "gate", rows: geometry.expertIntermediate,
-            columns: geometry.hiddenDim, input: input
+            columns: geometry.hiddenDim, input: input, roundOutput: true
         )
         let up = try q4GEMV(
             tensors: expert.tensors, stem: "up", rows: geometry.expertIntermediate,
-            columns: geometry.hiddenDim, input: input
+            columns: geometry.hiddenDim, input: input, roundOutput: true
         )
-        let hidden = gate.indices.map { gate[$0] / (1 + exp(-gate[$0])) * up[$0] }
+        let hidden = gate.indices.map { Float(Float16(gate[$0] / (1 + exp(-gate[$0])) * up[$0])) }
         let down = try q4GEMV(
             tensors: expert.tensors, stem: "down", rows: geometry.hiddenDim,
-            columns: geometry.expertIntermediate, input: hidden
+            columns: geometry.expertIntermediate, input: hidden, roundOutput: false
         )
         return down.map { $0 * route.weight }
     }
 
     private static func q4GEMV(
-        tensors: [String: Data], stem: String, rows: Int, columns: Int, input: [Float]
+        tensors: [String: Data], stem: String, rows: Int, columns: Int, input: [Float], roundOutput: Bool
     ) throws -> [Float] {
         guard input.count == columns, columns.isMultiple(of: 64),
               let weights = tensors[stem], let scales = tensors["\(stem)_scales"],
@@ -48,7 +49,7 @@ extension UnshardedOperators {
                     total += (Float(code) * scale + bias) * input[column]
                 }
             }
-            output[row] = total
+            output[row] = roundOutput ? Float(Float16(total)) : total
         }
         return output
     }

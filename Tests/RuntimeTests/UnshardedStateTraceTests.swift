@@ -10,16 +10,16 @@ final class UnshardedStateTraceTests: XCTestCase {
         XCTAssertTrue(state.qsaStates.isEmpty)
         let gdn = state.gdn(layer: 0)
         XCTAssertEqual(gdn.recurrence, [Float](repeating: 0, count: 48 * 128 * 128))
-        XCTAssertEqual(gdn.convolution, [Float](repeating: 0, count: (16 * 128 * 2 + 48 * 128) * 3))
+        XCTAssertEqual(gdn.convolution, [Float16](repeating: 0, count: (16 * 128 * 2 + 48 * 128) * 3))
         gdn.recurrence[17] = 0.75
         XCTAssertEqual(state.gdn(layer: 0).recurrence[17], 0.75)
         for position in 0..<5 {
-            try state.appendPLE(token: position, normalized: [Float](repeating: Float(position + 1), count: 4 * 2560))
+            try state.appendPLE(token: position, normalized: [Float16](repeating: Float16(position + 1), count: 4 * 2560))
         }
         XCTAssertEqual(state.pleHistory.count, 9)
-        XCTAssertEqual(state.pleHistory[4], [Float](repeating: 1, count: 4 * 2560))
-        XCTAssertEqual(state.pleHistory[8], [Float](repeating: 5, count: 4 * 2560))
-        try state.appendPLE(token: state.geometry.eosTokenID, normalized: [Float](repeating: 6, count: 4 * 2560))
+        XCTAssertEqual(state.pleHistory[4], [Float16](repeating: 1, count: 4 * 2560))
+        XCTAssertEqual(state.pleHistory[8], [Float16](repeating: 5, count: 4 * 2560))
+        try state.appendPLE(token: state.geometry.eosTokenID, normalized: [Float16](repeating: 6, count: 4 * 2560))
         XCTAssertTrue(state.lastTokenWasEOS)
         XCTAssertEqual(state.pleTokens, [0, 1, 2, 3, 4, state.geometry.eosTokenID])
     }
@@ -39,9 +39,9 @@ final class UnshardedStateTraceTests: XCTestCase {
         XCTAssertEqual(qsa.keys.count, 5 * 2 * 256)
         XCTAssertEqual(qsa.values.count, 5 * 2 * 256)
         XCTAssertEqual(qsa.pooledIndexerKeys.count, 1)
-        XCTAssertEqual(qsa.pooledIndexerKeys[0], [Float](repeating: 2.5, count: 128))
+        XCTAssertEqual(qsa.pooledIndexerKeys[0], [Float16](repeating: 2.5, count: 128))
         XCTAssertEqual(qsa.rawCurrentBlock.count, 1)
-        XCTAssertEqual(qsa.rawCurrentBlock[0], [Float](repeating: 5, count: 128))
+        XCTAssertEqual(qsa.rawCurrentBlock[0], [Float16](repeating: 5, count: 128))
         XCTAssertEqual(qsa.finalizedPositions, 4)
     }
 

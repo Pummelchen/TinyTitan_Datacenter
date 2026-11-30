@@ -72,6 +72,7 @@ public final class UnshardedWeightStore: UnshardedWeightProviding {
 
     public func q8GEMV(named name: String, rows: Int, columns: Int, input: [Float]) throws -> [Float] {
         let entry = try quantizedEntry(named: name, bits: 8)
+        let input = input.map { Float(Float16($0)) }
         guard entry.shape == [rows, columns], input.count == columns else {
             throw UnshardedWeightStoreError.invalidTensor(name)
         }
@@ -89,7 +90,7 @@ public final class UnshardedWeightStore: UnshardedWeightProviding {
                     total += (Float(tiles[tile + lane]) * scale + bias) * input[column]
                 }
             }
-            output[row] = total
+            output[row] = Float(Float16(total))
         }
         return output
     }

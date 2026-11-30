@@ -46,7 +46,7 @@ enum UnshardedOperators {
         guard low.count == lowRank else { throw UnshardedOperatorError.invalidShape("HC down") }
         let activated = low.map { value -> Float in
             let scaled = value / Float(streams)
-            return scaled / (1 + exp(-scaled))
+            return Float(Float16(scaled / (1 + exp(-scaled))))
         }
         let mixed = try up(activated)
         guard mixed.count == wide else { throw UnshardedOperatorError.invalidShape("HC up") }
@@ -54,11 +54,11 @@ enum UnshardedOperators {
         for stream in 0..<streams {
             for column in 0..<hiddenDim {
                 let index = stream * hiddenDim + column
-                let gate = 1 / (1 + exp(-mixed[index]))
+                let gate = Float(Float16(1 / (1 + exp(-mixed[index]))))
                 input[column] += gate * normalized[index] / Float(streams)
             }
         }
-        return UnshardedHCReadOutput(input: input, normalized: normalized)
+        return UnshardedHCReadOutput(input: input.map { Float(Float16($0)) }, normalized: normalized)
     }
 
     static func hcWrite(
@@ -73,7 +73,7 @@ enum UnshardedOperators {
         guard projection.count == streams else { throw UnshardedOperatorError.invalidShape("HC inject") }
         var output = residual
         for stream in 0..<streams {
-            let gate = 2 / (1 + exp(-projection[stream] / Float(streams)))
+            let gate = Float(Float16(2 / (1 + exp(-projection[stream] / Float(streams)))))
             for column in 0..<hiddenDim {
                 let index = stream * hiddenDim + column
                 output[index] = Float16(Float(residual[index]) + blockOutput[column] * gate)
@@ -95,7 +95,7 @@ enum UnshardedOperators {
             let scale = 1 / sqrt(sum / Float(dim) + 1e-6)
             for column in 0..<dim {
                 let index = base + column
-                output[index] = input[index] * scale * weight[index]
+                output[index] = Float(Float16(input[index] * scale * weight[index]))
             }
         }
         return output

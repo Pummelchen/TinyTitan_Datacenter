@@ -21,8 +21,8 @@ final class UnshardedComposedOperatorTests: XCTestCase {
         }
         let result = try UnshardedOperators.hcRead(
             residual: residual, norm: norm, hiddenDim: dim, streams: streams, lowRank: rank,
-            down: { input in (0..<rank).map { dot(down, $0, input) } },
-            up: { input in (0..<(streams * dim)).map { dot(up, $0, input) } }
+            down: { input in (0..<rank).map { Float(Float16(dot(down, $0, input))) } },
+            up: { input in (0..<(streams * dim)).map { Float(Float16(dot(up, $0, input))) } }
         )
         var expectedNorm = [Float](repeating: 0, count: streams * dim)
         for stream in 0..<streams {
@@ -33,33 +33,35 @@ final class UnshardedComposedOperatorTests: XCTestCase {
             }
             let scale = 1 / sqrt(sum / Float(dim) + 1e-6)
             for column in 0..<dim {
-                expectedNorm[base + column] = Float(residual[base + column]) * scale * norm[base + column]
+                expectedNorm[base + column] = Float(Float16(Float(residual[base + column]) * scale * norm[base + column]))
             }
         }
         let low = (0..<rank).map { row -> Float in
             let value = dot(down, row, expectedNorm) / 4
-            return value / (1 + exp(-value))
+            return Float(Float16(value / (1 + exp(-value))))
         }
         var expected = [Float](repeating: 0, count: dim)
         for stream in 0..<streams {
             for column in 0..<dim {
                 let index = stream * dim + column
-                let mix = 1 / (1 + exp(-dot(up, index, low)))
+                let mix = Float(Float16(1 / (1 + exp(-dot(up, index, low)))))
                 expected[column] += mix * expectedNorm[index] / 4
             }
         }
-        assertClose(result.input, expected)
+        let expectedInput = expected.map { Float(Float16($0)) }
+        assertClose(result.input, expectedInput)
         assertClose(result.normalized, expectedNorm)
+        for value in result.input + result.normalized { XCTAssertEqual(value, Float(Float16(value))) }
         let written = try UnshardedOperators.hcWrite(
-            residual: residual, normalized: expectedNorm, blockOutput: expected,
+            residual: residual, normalized: expectedNorm, blockOutput: expectedInput,
             hiddenDim: dim, streams: streams,
-            inject: { input in (0..<streams).map { dot(inject, $0, input) } }
+            inject: { input in (0..<streams).map { Float(Float16(dot(inject, $0, input))) } }
         )
         for stream in 0..<streams {
-            let gate = 2 / (1 + exp(-dot(inject, stream, expectedNorm) / 4))
+            let gate = Float(Float16(2 / (1 + exp(-dot(inject, stream, expectedNorm) / 4))))
             for column in 0..<dim {
                 let index = stream * dim + column
-                XCTAssertEqual(Float(written[index]), Float(Float16(Float(residual[index]) + expected[column] * gate)))
+                XCTAssertEqual(Float(written[index]), Float(Float16(Float(residual[index]) + expectedInput[column] * gate)))
             }
         }
     }
@@ -73,22 +75,34 @@ final class UnshardedComposedOperatorTests: XCTestCase {
         qkv[16 * 128] = -0.5
         qkv[2 * 16 * 128] = 2
         qkv[2 * 16 * 128 + 128] = 3
-        let z = (0..<(48 * 128)).map { Float($0 % 9) * 0.1 - 0.4 }
-        let a = (0..<48).map { Float($0) * 0.01 - 0.2 }
-        let b = (0..<48).map { Float($0) * -0.02 + 0.3 }
+        for keyHead in [1, 15] {
+            qkv[keyHead * 128] = 0.625 + Float(keyHead) * 0.01
+            qkv[16 * 128 + keyHead * 128] = -0.375
+        }
+        qkv[2 * 16 * 128 + 3 * 128] = 1.5
+        qkv[2 * 16 * 128 + 47 * 128] = 2.5
+        var z = (0..<(48 * 128)).map { Float($0 % 9) * 0.1 - 0.4 }
+        var a = (0..<48).map { Float($0) * 0.01 - 0.2 }
+        var b = (0..<48).map { Float($0) * -0.02 + 0.3 }
         let conv = (0..<(channels * 4)).map { Float($0 % 11) * 0.01 - 0.05 }
         let aLog = (0..<48).map { Float($0) * 0.02 - 0.5 }
         let dtBias = (0..<48).map { Float($0) * -0.01 + 0.1 }
         let norm = (0..<128).map { Float($0 % 8) * 0.1 + 0.5 }
+        qkv = qkv.map { Float(Float16($0)) }
+        z = z.map { Float(Float16($0)) }
+        a = a.map { Float(Float16($0)) }
+        b = b.map { Float(Float16($0)) }
         state.recurrence[0] = 0.75
         state.recurrence[128 * 128] = -0.25
+        state.recurrence[3 * 128 * 128] = 0.5
+        state.recurrence[47 * 128 * 128] = -0.75
         let before = state.recurrence
         let result = try UnshardedOperators.gdn(
             qkv: qkv, z: z, a: a, b: b, convolutionWeight: conv,
             aLog: aLog, dtBias: dtBias, normWeight: norm,
             state: state, geometry: geometry
         )
-        for head in [0, 1] {
+        for head in [0, 1, 3, 47] {
             let hk = head / 3
             let qBase = hk * 128, kBase = 16 * 128 + hk * 128, vBase = 2 * 16 * 128 + head * 128
             func activated(_ source: Int) -> Float {
@@ -126,7 +140,7 @@ final class UnshardedComposedOperatorTests: XCTestCase {
             let expected = output / sqrt(sum / 128 + 1e-6) * norm[0] / sqrt(128) / (1 + exp(-z[head * 128]))
             XCTAssertEqual(result.output[head * 128], Float(Float16(expected)), accuracy: 2e-6)
         }
-        XCTAssertEqual(state.convolution[2], qkv[0])
+        XCTAssertEqual(state.convolution[2], Float16(qkv[0]))
     }
 
     func testQSAFP16HistorySparseSelectionAndGateMatchIndependentOracle() throws {
@@ -171,6 +185,16 @@ final class UnshardedComposedOperatorTests: XCTestCase {
 
     func testQSASelectionMatchesTailBoundaryAndLowerBlockTies() {
         let geometry = try! UnshardedGeometryTests.validGeometry()
+        XCTAssertEqual(
+            UnshardedOperators.select(scores: [Float](repeating: 1, count: 513), visible: 2051, geometry: geometry),
+            Array(0..<2051)
+        )
+        let boundary = UnshardedOperators.select(
+            scores: (0..<513).map { Float($0) }, visible: 2052, geometry: geometry
+        )
+        XCTAssertEqual(boundary.count, 2051)
+        XCTAssertEqual(boundary, [0, 1, 2] + Array(4..<2052))
+        XCTAssertFalse(boundary.contains(3))
         let tied = UnshardedOperators.select(
             scores: [Float](repeating: 2, count: 514), visible: 2055, geometry: geometry
         )
@@ -203,12 +227,14 @@ final class UnshardedComposedOperatorTests: XCTestCase {
         let output = try UnshardedOperators.routedExpert(
             input: input, expert: expert, route: UnshardedRoute(expertID: 0, weight: 0.25), geometry: geometry
         )
-        let activated = (2 / (1 + exp(-Float(2)))) * 4
-        XCTAssertEqual(output[0], activated * 3 * 0.25, accuracy: 1e-5)
+        let activated = Float(Float16((2 / (1 + exp(-Float(2)))) * 4))
+        let expectedOutput = Float(Float16(activated * 3 * 0.25))
+        XCTAssertEqual(output[0], expectedOutput, accuracy: 0)
         XCTAssertTrue(output.dropFirst().allSatisfy { $0 == 0 })
         let gateLogit: Float = 0.75
         let combined = UnshardedMath.addShared(routed: output, shared: output, gateLogit: gateLogit)
-        XCTAssertEqual(combined[0], output[0] * (1 + 1 / (1 + exp(-gateLogit))), accuracy: 1e-6)
+        let expectedCombined = Float(Float16(output[0] + output[0] / (1 + exp(-gateLogit))))
+        XCTAssertEqual(combined[0], expectedCombined, accuracy: 0)
     }
 
     func testPLECompositionMatchesIndependentHistoryAndResidualOracle() throws {
@@ -216,10 +242,10 @@ final class UnshardedComposedOperatorTests: XCTestCase {
         let wide = geometry.hcStreams * geometry.hiddenDim
         let residual = (0..<wide).map { Float16(Float($0 % 19) * 0.02 - 0.18) }
         let history = (0..<9).map { row in
-            (0..<wide).map { Float(($0 + row * 3) % 23) * 0.01 - 0.1 }
+            (0..<wide).map { Float16(Float(($0 + row * 3) % 23) * 0.01 - 0.1) }
         }
-        let key = (0..<wide).map { Float($0 % 29) * 0.03 - 0.4 }
-        let value = (0..<geometry.hiddenDim).map { Float($0 % 13) * 0.04 - 0.2 }
+        let key = (0..<wide).map { Float(Float16(Float($0 % 29) * 0.03 - 0.4)) }
+        let value = (0..<geometry.hiddenDim).map { Float(Float16(Float($0 % 13) * 0.04 - 0.2)) }
         let normKey = (0..<wide).map { Float($0 % 7) * 0.05 + 0.6 }
         let normQuery = (0..<wide).map { Float($0 % 11) * 0.03 + 0.7 }
         let normConv = (0..<wide).map { Float($0 % 5) * 0.07 + 0.5 }
@@ -234,26 +260,28 @@ final class UnshardedComposedOperatorTests: XCTestCase {
             let sum = (0..<geometry.hiddenDim).reduce(Float(0)) {
                 $0 + input[base + $1] * input[base + $1]
             }
-            return input[base + column] / sqrt(sum / Float(geometry.hiddenDim) + 1e-6) * weight[base + column]
+            return Float(Float16(input[base + column] / sqrt(sum / Float(geometry.hiddenDim) + 1e-6) * weight[base + column]))
         }
         for stream in 0..<geometry.hcStreams {
-            let score = (0..<geometry.hiddenDim).reduce(Float(0)) {
+            let score = Float(Float16((0..<geometry.hiddenDim).reduce(Float(0)) {
                 $0 + normalized(key, normKey, stream, $1)
                     * normalized(residual.map(Float.init), normQuery, stream, $1)
-            } / sqrt(Float(geometry.hiddenDim))
+            } / sqrt(Float(geometry.hiddenDim))))
             let root = sqrt(max(abs(score), 1e-6))
-            let gate = 1 / (1 + exp(-(score < 0 ? -root : root)))
+            let gate = Float(Float16(1 / (1 + exp(-(score < 0 ? -root : root)))))
             for column in [0, 1, 127, 2559] {
                 let index = stream * geometry.hiddenDim + column
-                XCTAssertEqual(result.gated[index], value[column] * gate, accuracy: 1e-5)
-                let expectedConvolution = conv[index * 4] * history[0][index]
-                    + conv[index * 4 + 1] * history[3][index]
-                    + conv[index * 4 + 2] * history[6][index]
+                let expectedGated = Float(Float16(value[column] * gate))
+                XCTAssertEqual(result.gated[index], expectedGated, accuracy: 0)
+                let convolutionAccumulator = conv[index * 4] * Float(history[0][index])
+                    + conv[index * 4 + 1] * Float(history[3][index])
+                    + conv[index * 4 + 2] * Float(history[6][index])
                     + conv[index * 4 + 3] * result.normalized[index]
-                XCTAssertEqual(result.convolution[index], expectedConvolution, accuracy: 1e-5)
-                let expected = Float(residual[index]) + result.gated[index]
-                    + expectedConvolution / (1 + exp(-expectedConvolution))
-                XCTAssertEqual(result.residual[index], Float16(expected))
+                let expectedConvolution = Float(Float16(convolutionAccumulator / (1 + exp(-convolutionAccumulator))))
+                XCTAssertEqual(result.convolution[index], expectedConvolution, accuracy: 0)
+                let firstAddition = Float16(Float(residual[index]) + expectedGated)
+                let expected = Float16(Float(firstAddition) + expectedConvolution)
+                XCTAssertEqual(result.residual[index], expected)
             }
         }
     }
@@ -278,7 +306,7 @@ final class UnshardedComposedOperatorTests: XCTestCase {
         for layer in 0..<48 {
             let route = try XCTUnwrap(trace.layers.first { $0.layer == layer && $0.name == "router.top10" })
             XCTAssertEqual(route.routes.map(\.expertID), Array(0..<10))
-            XCTAssertEqual(route.routes.map(\.weight), [Float](repeating: 0.1, count: 10))
+            XCTAssertEqual(route.routes.map(\.weight), [Float](repeating: Float(Float16(0.1)), count: 10))
         }
         for layer in 0...3 {
             for name in ["attention.hc_read", "attention.output", "mlp.hc_read", "mlp.output"] {
@@ -319,11 +347,17 @@ final class UnshardedComposedOperatorTests: XCTestCase {
     }
 }
 
-private final class ScriptedWeights: UnshardedWeightProviding {
+class ScriptedWeights: UnshardedWeightProviding {
     var headRows = 0, expertReads = 0
+    var failingName: String?
+    var didFail = false
 
     func q8GEMV(named name: String, rows: Int, columns: Int, input: [Float]) throws -> [Float] {
-        [Float](repeating: 0, count: rows)
+        if name == failingName, !didFail {
+            didFail = true
+            throw UnshardedOperatorError.missingTensor("injected: " + name)
+        }
+        return [Float](repeating: 0, count: rows)
     }
     func bf16Vector(named name: String, expectedCount: Int) throws -> [Float] {
         [Float](repeating: 0, count: expectedCount)

@@ -31,7 +31,7 @@ final class UnshardedWeightStoreTests: XCTestCase {
         for row in 0..<2 {
             let weights = try Self.decodeRow(dense, row: row)
             let expected = input.indices.reduce(Float(0)) { $0 + weights[$1] * input[$1] }
-            XCTAssertEqual(projected[row], expected)
+            XCTAssertEqual(projected[row], Float(Float16(expected)))
         }
 
         let expectedEmbedding = try Self.decodeRow(embedding, row: 1)

@@ -34,7 +34,9 @@ public enum UnshardedMath {
             denominator += weight
         }
         guard denominator.isFinite, denominator > 0 else { throw UnshardedMathError.nonFiniteLogits }
-        return zip(selected, weights).map { UnshardedRoute(expertID: $0, weight: $1 / denominator) }
+        return zip(selected, weights).map {
+            UnshardedRoute(expertID: $0, weight: Float(Float16($1 / denominator)))
+        }
     }
 
     public static func greedyArgmax(_ logits: [Float]) throws -> Int {
@@ -48,6 +50,6 @@ public enum UnshardedMath {
     public static func addShared(routed: [Float], shared: [Float], gateLogit: Float) -> [Float] {
         precondition(routed.count == shared.count)
         let gate = 1 / (1 + exp(-gateLogit))
-        return routed.indices.map { routed[$0] + shared[$0] * gate }
+        return routed.indices.map { Float(Float16(routed[$0] + shared[$0] * gate)) }
     }
 }
