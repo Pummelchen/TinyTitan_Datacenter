@@ -54,6 +54,7 @@ node_modules/
 
 # Standalone release binaries
 Binary/
+bin/
 
 # 72-combo harness mock (test scaffolding)
 benchmark/mock/
