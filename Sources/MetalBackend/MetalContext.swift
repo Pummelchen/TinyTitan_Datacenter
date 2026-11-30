@@ -8,6 +8,7 @@ public enum MetalBackendError: Error, Sendable {
     case functionNotFound(String)
     case bufferAllocationFailed(Int)
     case encoderCreationFailed
+    case invalidShape(String)
 }
 
 /// Shared Metal execution context for Plan V3 kernels (M2-1).
@@ -17,6 +18,9 @@ public final class MetalContext: @unchecked Sendable {
     public let library: MTLLibrary
 
     public let gemvQ8InlinePSO: MTLComputePipelineState
+    public let gemmQ8InlinePSO: MTLComputePipelineState
+    public let prefillQ4GateUpPSO: MTLComputePipelineState
+    public let prefillQ4DownPSO: MTLComputePipelineState
     public let moeFusedGateUpSwiGLUPSO: MTLComputePipelineState
     public let moeFusedDownAccumPSO: MTLComputePipelineState
     public let gdnGatedNormPSO: MTLComputePipelineState
@@ -49,6 +53,9 @@ public final class MetalContext: @unchecked Sendable {
         self.commandQueue = queue
         self.library = lib
         self.gemvQ8InlinePSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_q8_g64_inline")
+        self.gemmQ8InlinePSO = try Self.makePSO(dev: dev, lib: lib, name: "gemm_q8_g64_inline")
+        self.prefillQ4GateUpPSO = try Self.makePSO(dev: dev, lib: lib, name: "prefill_q4_gate_up_swiglu")
+        self.prefillQ4DownPSO = try Self.makePSO(dev: dev, lib: lib, name: "prefill_q4_down_accum")
         self.moeFusedGateUpSwiGLUPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_gate_up_swiglu_q4")
         self.moeFusedDownAccumPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_down_accum_q4")
         self.gdnGatedNormPSO = try Self.makePSO(dev: dev, lib: lib, name: "gdn_gated_norm")

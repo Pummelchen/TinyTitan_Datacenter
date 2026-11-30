@@ -61,6 +61,202 @@ internal enum MetalShaders {
         if (simd_lane == 0) Y[row] = acc;
     }
 
+    // Batched Q8 GEMM. Each simdgroup owns one row and up to four tokens;
+    // group order and simd_sum provide a fixed FP32 accumulation policy.
+    kernel void gemm_q8_g64_inline(
+        device const uchar*  tiles  [[buffer(0)]],
+        device const float*  X      [[buffer(1)]],
+        device float*        Y      [[buffer(2)]],
+        constant uint&       M      [[buffer(3)]],
+        constant uint&       K      [[buffer(4)]],
+        constant uint&       N      [[buffer(5)]],
+        uint2 tg_id    [[threadgroup_position_in_grid]],
+        uint simd_lane [[thread_index_in_simdgroup]],
+        uint simd_id   [[simdgroup_index_in_threadgroup]]
+    ) {
+        uint row = tg_id.x * 4 + simd_id;
+        uint first_token = tg_id.y * 4;
+        if (row >= M) return;
+        uint groups = K >> 6;
+        ulong row_base = ulong(row) * ulong(groups) * 68ul;
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float acc2 = 0.0f;
+        float acc3 = 0.0f;
+        for (uint g = 0; g < groups; g += 2) {
+            uint g_idx = g + (simd_lane >> 4);
+            if (g_idx < groups) {
+                uint lane_in_g = simd_lane & 15;
+                device const uchar* tile = tiles + row_base + ulong(g_idx) * 68ul;
+                uint word = *(device const uint*)(tile + lane_in_g * 4);
+                float sc = bf16_to_float(*(device const ushort*)(tile + 64));
+                float bi = bf16_to_float(*(device const ushort*)(tile + 66));
+                float4 wv = float4(
+                    float(word & 0xFFu), float((word >> 8) & 0xFFu),
+                    float((word >> 16) & 0xFFu), float((word >> 24) & 0xFFu)
+                ) * sc + bi;
+                uint x_off = g_idx * 64 + lane_in_g * 4;
+                if (first_token < N) {
+                    acc0 += dot(wv, *(device const float4*)(X + ulong(first_token) * K + x_off));
+                }
+                if (first_token + 1 < N) {
+                    acc1 += dot(wv, *(device const float4*)(X + ulong(first_token + 1) * K + x_off));
+                }
+                if (first_token + 2 < N) {
+                    acc2 += dot(wv, *(device const float4*)(X + ulong(first_token + 2) * K + x_off));
+                }
+                if (first_token + 3 < N) {
+                    acc3 += dot(wv, *(device const float4*)(X + ulong(first_token + 3) * K + x_off));
+                }
+            }
+        }
+        acc0 = simd_sum(acc0);
+        acc1 = simd_sum(acc1);
+        acc2 = simd_sum(acc2);
+        acc3 = simd_sum(acc3);
+        if (simd_lane == 0) {
+            if (first_token < N) Y[ulong(first_token) * M + row] = acc0;
+            if (first_token + 1 < N) Y[ulong(first_token + 1) * M + row] = acc1;
+            if (first_token + 2 < N) Y[ulong(first_token + 2) * M + row] = acc2;
+            if (first_token + 3 < N) Y[ulong(first_token + 3) * M + row] = acc3;
+        }
+    }
+
+    struct PrefillSliceDesc {
+        ulong gateUpByteOffset;
+        ulong downByteOffset;
+        uint expertID;
+        uint channelCount;
+    };
+
+    struct PrefillHit {
+        uint tokenIndex;
+        uint expertIndex;
+        uint hiddenOffset;
+        uint pad;
+    };
+
+    struct PrefillTokenRoute {
+        uint expertIndex;
+        float routingWeight;
+        uint hiddenOffset;
+        uint pad;
+    };
+
+    // Unique-expert grid with four-hit register tiles. A weight word is loaded
+    // once for as many as four tokens; every hit retains fixed group/SIMD order.
+    kernel void prefill_q4_gate_up_swiglu(
+        device const uchar*              slab       [[buffer(0)]],
+        device const PrefillSliceDesc*   slices     [[buffer(1)]],
+        device const float*              X          [[buffer(2)]],
+        device float*                    hidden     [[buffer(3)]],
+        device const uint*               offsets    [[buffer(4)]],
+        device const PrefillHit*         hits       [[buffer(5)]],
+        constant uint&                   K          [[buffer(6)]],
+        uint2 tg_id    [[threadgroup_position_in_grid]],
+        uint simd_lane [[thread_index_in_simdgroup]],
+        uint simd_id   [[simdgroup_index_in_threadgroup]]
+    ) {
+        uint expert = tg_id.y;
+        PrefillSliceDesc slice = slices[expert];
+        uint row = tg_id.x * 4 + simd_id;
+        if (row >= slice.channelCount) return;
+        uint groups = K >> 6;
+        ulong row_bytes = ulong(groups) * 36ul;
+        device const uchar* gate_base = slab + slice.gateUpByteOffset + ulong(row) * 2ul * row_bytes;
+        device const uchar* up_base = gate_base + row_bytes;
+        uint begin = offsets[expert];
+        uint end = offsets[expert + 1];
+
+        for (uint hit_base = begin; hit_base < end; hit_base += 4) {
+            float4 acc_g = float4(0.0f);
+            float4 acc_u = float4(0.0f);
+            for (uint g = 0; g < groups; g += 4) {
+                uint g_idx = g + (simd_lane >> 3);
+                if (g_idx < groups) {
+                    uint lane_in_g = simd_lane & 7;
+                    uint x_off = g_idx * 64 + lane_in_g * 8;
+                    device const uchar* gt = gate_base + ulong(g_idx) * 36ul;
+                    uint gw = *(device const uint*)(gt + lane_in_g * 4);
+                    float gsc = bf16_to_float(*(device const ushort*)(gt + 32));
+                    float gbi = bf16_to_float(*(device const ushort*)(gt + 34));
+                    float4 gw0 = float4(float(gw & 0xFu), float((gw >> 4) & 0xFu), float((gw >> 8) & 0xFu), float((gw >> 12) & 0xFu)) * gsc + gbi;
+                    float4 gw1 = float4(float((gw >> 16) & 0xFu), float((gw >> 20) & 0xFu), float((gw >> 24) & 0xFu), float((gw >> 28) & 0xFu)) * gsc + gbi;
+                    device const uchar* ut = up_base + ulong(g_idx) * 36ul;
+                    uint uw = *(device const uint*)(ut + lane_in_g * 4);
+                    float usc = bf16_to_float(*(device const ushort*)(ut + 32));
+                    float ubi = bf16_to_float(*(device const ushort*)(ut + 34));
+                    float4 uw0 = float4(float(uw & 0xFu), float((uw >> 4) & 0xFu), float((uw >> 8) & 0xFu), float((uw >> 12) & 0xFu)) * usc + ubi;
+                    float4 uw1 = float4(float((uw >> 16) & 0xFu), float((uw >> 20) & 0xFu), float((uw >> 24) & 0xFu), float((uw >> 28) & 0xFu)) * usc + ubi;
+                    for (uint j = 0; j < 4 && hit_base + j < end; ++j) {
+                        uint token = hits[hit_base + j].tokenIndex;
+                        device const float* x = X + ulong(token) * K + x_off;
+                        float4 x0 = *(device const float4*)x;
+                        float4 x1 = *(device const float4*)(x + 4);
+                        acc_g[j] += dot(gw0, x0) + dot(gw1, x1);
+                        acc_u[j] += dot(uw0, x0) + dot(uw1, x1);
+                    }
+                }
+            }
+            for (uint j = 0; j < 4 && hit_base + j < end; ++j) {
+                acc_g[j] = simd_sum(acc_g[j]);
+                acc_u[j] = simd_sum(acc_u[j]);
+                if (simd_lane == 0) {
+                    PrefillHit hit = hits[hit_base + j];
+                    hidden[hit.hiddenOffset + row] = silu_f(acc_g[j]) * acc_u[j];
+                }
+            }
+        }
+    }
+
+    // Per-token route order is canonical; misses are skipped and no atomics are used.
+    kernel void prefill_q4_down_accum(
+        device const uchar*              slab       [[buffer(0)]],
+        device const PrefillSliceDesc*   slices     [[buffer(1)]],
+        device const float*              hidden     [[buffer(2)]],
+        device float*                    out        [[buffer(3)]],
+        device const uint*               offsets    [[buffer(4)]],
+        device const PrefillTokenRoute*  routes     [[buffer(5)]],
+        constant uint&                   K          [[buffer(6)]],
+        uint2 tg_id    [[threadgroup_position_in_grid]],
+        uint simd_lane [[thread_index_in_simdgroup]],
+        uint simd_id   [[simdgroup_index_in_threadgroup]]
+    ) {
+        uint out_row = tg_id.x * 4 + simd_id;
+        uint token = tg_id.y;
+        if (out_row >= K) return;
+        float total = 0.0f;
+        for (uint route_index = offsets[token]; route_index < offsets[token + 1]; ++route_index) {
+            PrefillTokenRoute route = routes[route_index];
+            if (route.expertIndex == 0xFFFFFFFFu) continue;
+            PrefillSliceDesc slice = slices[route.expertIndex];
+            uint groups = slice.channelCount >> 6;
+            ulong row_bytes = ulong(groups) * 36ul;
+            device const uchar* row_ptr = slab + slice.downByteOffset + ulong(out_row) * row_bytes;
+            device const float* h_ptr = hidden + route.hiddenOffset;
+            float dot_s = 0.0f;
+            for (uint g = 0; g < groups; g += 4) {
+                uint g_idx = g + (simd_lane >> 3);
+                if (g_idx < groups) {
+                    uint lane_in_g = simd_lane & 7;
+                    device const uchar* dt = row_ptr + ulong(g_idx) * 36ul;
+                    uint dw = *(device const uint*)(dt + lane_in_g * 4);
+                    float dsc = bf16_to_float(*(device const ushort*)(dt + 32));
+                    float dbi = bf16_to_float(*(device const ushort*)(dt + 34));
+                    uint h_off = g_idx * 64 + lane_in_g * 8;
+                    float4 h0 = *(device const float4*)(h_ptr + h_off);
+                    float4 h1 = *(device const float4*)(h_ptr + h_off + 4);
+                    float4 w0 = float4(float(dw & 0xFu), float((dw >> 4) & 0xFu), float((dw >> 8) & 0xFu), float((dw >> 12) & 0xFu)) * dsc + dbi;
+                    float4 w1 = float4(float((dw >> 16) & 0xFu), float((dw >> 20) & 0xFu), float((dw >> 24) & 0xFu), float((dw >> 28) & 0xFu)) * dsc + dbi;
+                    dot_s += dot(w0, h0) + dot(w1, h1);
+                }
+            }
+            dot_s = simd_sum(dot_s);
+            if (simd_lane == 0) total += route.routingWeight * dot_s;
+        }
+        if (simd_lane == 0) out[ulong(token) * K + out_row] = total;
+    }
+
     // -------------------------------------------------------------------------
     // M2-2: Mandatory Fused 10-Expert Sliced Q4 MoE Kernels
     // Each Q4 inline tile is 36 bytes: 8x uint32 packed nibbles + bf16 scale + bf16 bias.
