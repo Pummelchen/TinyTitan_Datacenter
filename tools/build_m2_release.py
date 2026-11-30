@@ -62,8 +62,8 @@ def passed_flags(command: list[str], language_flag: str) -> list[str]:
 
 
 def _compiler_kind(words: list[str]) -> str | None:
-    names = {pathlib.PurePath(word).name for word in words[:2]}
-    if "swiftc" in names:
+    names = {pathlib.PurePath(word).name for word in words}
+    if "swiftc" in names and "-c" in words:
         return "swift"
     if "clang++" in names and "-c" in words:
         return "cxx"
@@ -80,8 +80,23 @@ def _require_sequence(words: list[str], flag: str, value: str, label: str) -> No
         raise BuildVerificationError(f"{label} compiler invocation lacks {flag} {value}")
 
 
+def expand_response_files(words: list[str]) -> list[str]:
+    expanded = []
+    for word in words:
+        if word.startswith("@/"):
+            response = pathlib.Path(word[1:])
+            try:
+                expanded.extend(shlex.split(response.read_text(encoding="utf-8")))
+            except OSError as exc:
+                raise BuildVerificationError(f"cannot read response file {response}") from exc
+        else:
+            expanded.append(word)
+    return expanded
+
+
 def verify_compiler_log(log: str) -> dict[str, int]:
     counts = {"swift": 0, "c": 0, "cxx": 0}
+    ttdd_swift = 0
     for line in log.splitlines():
         try:
             words = shlex.split(line)
@@ -95,21 +110,49 @@ def verify_compiler_log(log: str) -> dict[str, int]:
             _require_sequence(words, "-target-cpu", "apple-m2", "Swift")
             if "-O" not in words:
                 raise BuildVerificationError("Swift compiler invocation lacks -O")
-            if "-warnings-as-errors" not in words:
+            if any("/TinyTitanDatacenter.build/" in word for word in words):
+                ttdd_swift += 1
+                if "-warnings-as-errors" not in words:
+                    raise BuildVerificationError(
+                        "TTDD Swift compiler invocation lacks -warnings-as-errors"
+                    )
+            if not any(
+                word == "-target"
+                and index + 1 < len(words)
+                and words[index + 1] in {TARGET, "arm64-apple-macos26.0"}
+                for index, word in enumerate(words)
+            ):
                 raise BuildVerificationError(
-                    "Swift compiler invocation lacks -warnings-as-errors"
+                    "Swift compiler invocation lacks the native arm64 target"
                 )
-            _require_sequence(words, "-target", TARGET, "Swift")
         else:
+            words = expand_response_files(words)
             if "-O2" not in words:
                 raise BuildVerificationError(f"{kind.upper()} compiler invocation lacks -O2")
             if "-mcpu=apple-m2" not in words:
                 raise BuildVerificationError(
                     f"{kind.upper()} compiler invocation lacks -mcpu=apple-m2"
                 )
-            _require_sequence(words, "-arch", "arm64", kind.upper())
+            has_arm64_arch = any(
+                word == "-arch"
+                and index + 1 < len(words)
+                and words[index + 1] == "arm64"
+                for index, word in enumerate(words)
+            )
+            has_arm64_target = any(
+                word == "-target"
+                and index + 1 < len(words)
+                and words[index + 1] in {TARGET, "arm64-apple-macos26.0"}
+                for index, word in enumerate(words)
+            )
+            if not (has_arm64_arch or has_arm64_target):
+                raise BuildVerificationError(
+                    f"{kind.upper()} compiler invocation lacks the native arm64 architecture"
+                )
     if counts["swift"] == 0:
         raise BuildVerificationError("build log contains no Swift compiler invocations")
+    if ttdd_swift == 0:
+        raise BuildVerificationError("build log contains no TTDD Swift compiler invocations")
     return counts
 
 

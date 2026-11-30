@@ -42,8 +42,9 @@ class BuildCommandTests(unittest.TestCase):
 class CompilerLogTests(unittest.TestCase):
     def test_swift_compiler_invocations_require_release_m2_and_arm64(self) -> None:
         valid = (
-            "/usr/bin/swiftc -c -O -warnings-as-errors "
-            "-target arm64-apple-macosx26.0 -target-cpu apple-m2 Sources/CLI/main.swift\n"
+            "builtin-SwiftDriver -- /usr/bin/swiftc -c -O -warnings-as-errors "
+            "-target arm64-apple-macos26.0 -target-cpu apple-m2 "
+            "-output-file-map /tmp/TinyTitanDatacenter.build/CLI-output.json\n"
         )
         self.assertEqual(release.verify_compiler_log(valid)["swift"], 1)
 
@@ -51,7 +52,7 @@ class CompilerLogTests(unittest.TestCase):
             valid.replace("-O ", "-Onone "),
             valid.replace("-warnings-as-errors ", ""),
             valid.replace("-target-cpu apple-m2", "-target-cpu generic"),
-            valid.replace("arm64-apple-macosx26.0", "x86_64-apple-macosx26.0"),
+            valid.replace("arm64-apple-macos26.0", "x86_64-apple-macos26.0"),
         ):
             with self.subTest(invalid=invalid):
                 with self.assertRaises(release.BuildVerificationError):
@@ -60,7 +61,8 @@ class CompilerLogTests(unittest.TestCase):
     def test_c_and_cxx_compile_invocations_require_o2_and_m2(self) -> None:
         swift = (
             "/usr/bin/swiftc -c -O -warnings-as-errors "
-            "-target arm64-apple-macosx26.0 -target-cpu apple-m2 Sources/CLI/main.swift\n"
+            "-target arm64-apple-macos26.0 -target-cpu apple-m2 "
+            "-output-file-map /tmp/TinyTitanDatacenter.build/CLI-output.json\n"
         )
         valid = swift + (
             "/usr/bin/clang -c -O2 -mcpu=apple-m2 -arch arm64 source.c\n"
@@ -76,6 +78,40 @@ class CompilerLogTests(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 with self.assertRaises(release.BuildVerificationError):
                     release.verify_compiler_log(invalid)
+
+    def test_c_response_file_supplies_m2_flags_with_native_target(self) -> None:
+        swift = (
+            "/usr/bin/swiftc -c -O -warnings-as-errors -target arm64-apple-macos26.0 "
+            "-target-cpu apple-m2 /tmp/TinyTitanDatacenter.build/Core.swift\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="ttdd-m2-response-") as directory:
+            response = pathlib.Path(directory) / "common-args.resp"
+            response.write_text("-DXcode -O2 '-mcpu=apple-m2'\n", encoding="utf-8")
+            compile = (
+                f"clang -c -target arm64-apple-macos26.0 @{response} source.c\n"
+            )
+            self.assertEqual(release.verify_compiler_log(swift + compile)["c"], 1)
+
+    def test_dependency_swift_compile_does_not_inherit_package_unsafe_flag(self) -> None:
+        ttdd = (
+            "/usr/bin/swiftc -c -O -warnings-as-errors -target arm64-apple-macos26.0 "
+            "-target-cpu apple-m2 /tmp/TinyTitanDatacenter.build/Core.swift\n"
+        )
+        dependency = (
+            "/usr/bin/swiftc -c -O -target arm64-apple-macos26.0 "
+            "-target-cpu apple-m2 /tmp/swift-transformers.build/Tokenizer.swift\n"
+        )
+        self.assertEqual(
+            release.verify_compiler_log(ttdd + dependency)["swift"], 2
+        )
+
+    def test_swift_metadata_queries_are_not_compile_invocations(self) -> None:
+        compile = (
+            "/usr/bin/swiftc -c -O -warnings-as-errors -target arm64-apple-macos26.0 "
+            "-target-cpu apple-m2 /tmp/TinyTitanDatacenter.build/Core.swift\n"
+        )
+        metadata = "/usr/bin/swiftc -print-target-info -target arm64-apple-macos26.0\n"
+        self.assertEqual(release.verify_compiler_log(compile + metadata)["swift"], 1)
 
     def test_empty_build_log_cannot_verify_a_release(self) -> None:
         with self.assertRaises(release.BuildVerificationError):

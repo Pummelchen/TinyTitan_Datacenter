@@ -33,7 +33,7 @@ swift build --configuration release \
 
 ## Verification and outputs
 
-The verbose log is saved as `bin/ttdd.build.log`. Every logged `swiftc` invocation must contain `-O`, `-target-cpu apple-m2`, `-warnings-as-errors`, and the native arm64 target. Every logged C or C++ compile invocation must contain `-O2`, `-mcpu=apple-m2`, and `-arch arm64`. A log with no Swift compiler invocation is rejected.
+The verbose log is saved as `bin/ttdd.build.log`. Every logged `swiftc` invocation must contain `-O`, `-target-cpu apple-m2`, and the native arm64 target. TTDD's own invocations, identified by their `TinyTitanDatacenter.build` output paths, must also contain `-warnings-as-errors`; SwiftPM does not propagate that package unsafe flag to dependency targets. Every logged C or C++ compile invocation must contain `-O2`, `-mcpu=apple-m2`, and either `-arch arm64` or the native arm64 target. Absolute Clang response files are expanded before this check because Swift Build places the C flags in `common-args.resp`. A log with no Swift or no TTDD Swift compiler invocation is rejected.
 
 Both the built executable and the delivered copy must make `lipo -archs` print exactly `arm64`. Outputs are:
 
