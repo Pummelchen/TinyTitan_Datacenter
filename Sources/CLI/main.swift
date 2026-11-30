@@ -4,11 +4,12 @@ import Package
 import Transport
 import MetalBackend
 import Packer
+import Runtime
 
 /// TTDD Plan V3 local diagnostics and package assembly.
 @main
 struct CLI {
-    static func main() {
+    static func main() async {
         let args = Array(CommandLine.arguments.dropFirst())
         guard let subcommand = args.first else {
             printUsage()
@@ -39,6 +40,41 @@ struct CLI {
                 fputs("pack complete: \(packages.count) verified packages\n", stderr)
             } catch {
                 fputs("pack failed: \(error)\n", stderr)
+                exit(1)
+            }
+        case "reference":
+            do {
+                let root = FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent("Downloads/TTDD", isDirectory: true)
+                let options = try ReferenceCommandOptions.parse(Array(args.dropFirst()), ttddRoot: root)
+                let reader = try SSDAIReader(rootDirectory: URL(fileURLWithPath: options.source))
+                try reader.verifySource()
+                let geometry = try Qwen38Geometry(reader: reader)
+                let runner = UnshardedModelRunner(
+                    geometry: geometry,
+                    weightStore: UnshardedWeightStore(reader: reader)
+                )
+                let tokenIDs: [Int]
+                if let explicit = options.tokenIDs {
+                    tokenIDs = explicit
+                } else {
+                    let tokenizer = try await QwenRawTokenizer(
+                        tokenizerDirectory: reader.rootURL.appendingPathComponent("tokenizer", isDirectory: true)
+                    )
+                    tokenIDs = tokenizer.encode(options.prompt ?? "")
+                }
+                let state = UnshardedSessionState(geometry: geometry)
+                var trace = ReferenceTrace(vocabSize: geometry.vocabSize)
+                for (position, token) in tokenIDs.enumerated() {
+                    _ = try runner.forward(token: token, position: position, state: state, trace: &trace)
+                }
+                let data = try JSONEncoder().encode(trace)
+                try FileManager.default.createDirectory(
+                    at: options.traceOutput.deletingLastPathComponent(), withIntermediateDirectories: true
+                )
+                try data.write(to: options.traceOutput, options: .atomic)
+            } catch {
+                fputs("reference blocked: \(error)\n", stderr)
                 exit(1)
             }
         case "integrate-mtp":
@@ -137,6 +173,7 @@ struct CLI {
           pack          Pack --source <verified-ssdai> into --output <local-root>
           integrate-mtp Clone --base with --mtp BF16 tensors into new --output source
           metal-check   Verify Metal device and compile Plan V3 shader pipelines
+          reference     Run raw --prompt/--token-ids against --source; write --trace under TTDD
         """)
     }
 }

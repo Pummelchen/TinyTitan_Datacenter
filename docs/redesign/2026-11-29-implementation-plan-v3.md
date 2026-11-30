@@ -67,6 +67,8 @@
 
 ### Task 3: Build the Unsharded TTDD Correctness Reference & Fused Metal Kernels (24 GB MacBook)
 
+**Node1 reference update (2026-11-30):** BLOCKED. Under the explicit node1 task authorization, strict geometry, direct SSDAI streaming, FP16/FP32 state containers, routing/argmax, trace support, pinned raw tokenization, CLI parsing, and a fail-closed runner skeleton are implemented and tested. Composed model operators and `forward` remain blocked; no model correctness or 32K parity is claimed. See `.superpowers/sdd/2026-11-28-implementation-plan/task-unsharded-reference-report.md`.
+
 **Files:**
 - Create: future `MetalBackend` and `TTDDReference` targets + tests
 

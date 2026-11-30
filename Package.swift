@@ -20,6 +20,12 @@ let package = Package(
         .library(name: "Runtime", targets: ["Runtime"]),
         .executable(name: "ttdd", targets: ["CLI"]),
     ],
+    dependencies: [
+        .package(
+            url: "https://github.com/huggingface/swift-transformers.git",
+            revision: "2fa33e1f5e7131a7fc64c28e6d161dcec0d24820"
+        ),
+    ],
     targets: [
         .target(name: "Core", swiftSettings: swiftSettings),
         .target(name: "Package", dependencies: ["Core"], swiftSettings: swiftSettings),
@@ -28,7 +34,10 @@ let package = Package(
         .target(name: "Packer", dependencies: ["Core", "Package"], swiftSettings: swiftSettings),
         .target(
             name: "Runtime",
-            dependencies: ["Core", "Package", "Transport", "MetalBackend", "Packer"],
+            dependencies: [
+                "Core", "Package", "Transport", "MetalBackend", "Packer",
+                .product(name: "Transformers", package: "swift-transformers"),
+            ],
             swiftSettings: swiftSettings
         ),
         .executableTarget(
@@ -54,7 +63,7 @@ let package = Package(
         ),
         .testTarget(
             name: "PackerTests",
-            dependencies: ["Packer", "Package", "Core"],
+            dependencies: ["Packer", "Runtime", "Package", "Core"],
             swiftSettings: swiftSettings
         ),
         .testTarget(

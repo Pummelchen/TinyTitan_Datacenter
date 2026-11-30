@@ -383,6 +383,7 @@ public final class SSDAIReader: Sendable {
             result[name] = SSDAITensorEntry(
                 name: name,
                 dtype: ["U32", "BF16", "FP16", "FP32", "GGUF_Q8_0", "GGUF_NVFP4", "NVFP4", "MXFP8"][Int(dtype)],
+                bits: dtype == 0 ? manifest.quant[stem]?.weightBits : nil,
                 shape: shape,
                 fileRelativePath: path,
                 dataOffset: fileOffset,
