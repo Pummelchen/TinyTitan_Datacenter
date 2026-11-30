@@ -223,6 +223,12 @@ public struct WireFrameHeader: Sendable {
 - **Spec:** BF16 MTP conversion and four-package packing are complete (`present_packed`; `phaseB2Ready = false`). Implement the official draft dataflow and separate draft state, starting with `K = 1` correctness before `K = 2..3` and lossless rejection sampling. Run the full qualification matrix only after execution exists. No MTP throughput claim is allowed.
 - **Gate:** Sustained post-warmup **≥ 10.0 decode tok/s** at 32K with all correctness and ≤ 3.8 GiB zero-swap memory gates green in the same configuration.
 
+#### M5-4: ANE Distributed Prefill (Required)
+- **Files:** Future ANE prefill graph/partition runtime under `Sources/Runtime/`, fixed-shape model artifacts generated on the MacBook, and node runtime metadata under `~/Downloads/TTDD`.
+- **Requirement:** Distributed prefill computation must execute on the Apple Neural Engine, including the Qwen GDN/QSA/HC/PLE and streamed-MoE layer schedules. Existing Metal prefill primitives are intermediate infrastructure, not satisfaction of this gate.
+- **Implementation constraints:** Use fixed-shape ANE graph partitions and chunked execution up to 32K without retaining the full 32K activation trace. Preserve BF16/FP16 source numerics, quantized weight layouts, exact QSA selections/routes/PLE rows, checkpoint semantics, and the ≤ 3.8 GiB/node zero-swap ceiling. Compile/package artifacts on the MacBook; deploy only binaries and required runtime artifacts to M2 nodes. Any C/C++ support code uses `-O2`; Swift products target `apple-m2`.
+- **Gate:** Prove ANE assignment for every prefill graph rather than inferring it from CoreML use. Compare against the approved unsharded FP16 reference with predeclared tolerances and exact discrete decisions, repeat for determinism, and measure loaded 32K prefill latency/memory on all four nodes. A CPU/GPU fallback is a failed gate, not an ANE result.
+
 ---
 
 ### Milestone 6 — Post-Release & Cluster Scaling
