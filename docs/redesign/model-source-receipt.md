@@ -27,7 +27,7 @@ Source constants are retained bit-for-bit for reconstruction. HC `1/HC`, GDN `1/
 - `config.json` SHA-256: `889658f2508e8c61d409b02e70e0d78d8d4452ec65aaafbe129805d213d2e74b`
 - `generation_config.json` SHA-256: `e70c136c1b78ddc1fb0905bac8e733a4dc448d4f852a5dd75143fffc70be550e`
 
-Phase B2 next requires a deterministic converter that creates a **new verified MTP-bearing SSDAI clone**, preserving every base byte and receipt invariant. Existing packages remain `absent_unavailable`; this artifact does not change their identity. Execution, `phaseB2Ready`, and performance claims remain false/pending until converted, repacked, and implemented.
+Phase B2 conversion is complete: `models/qwen3.8-flash-next_125B_A6B_4E-8R-16N-mtp1-bf16` is a verified 1,110-tensor clone, and `models/qwen3.8-flash-next-v3-mtp1-bf16/` contains four verified MTP-bearing packages with `present_packed`. Existing base packages remain `absent_unavailable` and have a different identity. MTP execution and `phaseB2Ready` remain false/pending. See `2026-11-30-mtp-integration-report.md`.
 
 ## Verified File SHA-256 Digests
 

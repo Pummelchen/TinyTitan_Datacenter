@@ -112,7 +112,7 @@ Compute (`~32 ms`) + Uniform Ring Comm (`~16.8 ms`) = **`~48.8 ms/token` (~20.5 
    - Synchronized global LRU/S3-FIFO cache (`~2,240` global experts = `1.44 GiB/node`), 4-reader parallel slice streaming (`~71–74 ms` exposed SSD), fused 10-expert Metal Q4 GEMV, uniform `10 KiB` BI 2-hop collectives. Proves full 48-layer parity, 32K prefill/decode, and zero-swap stability on `41.48 GiB/node` disk.
 2. **V3 Phase B — Bridging the Final ~22 ms to ≥ 10 tok/s:**
    - **B1 — Cross-Layer Predictive SSD Prefetch:** Predict next-layer top-k misses during layer `l`'s compute/comm and prefetch their `544–816 KiB` slices on idle NVMe queues. Because all 4 nodes prefetch slices in parallel, hiding just **35% of misses** cuts exposed SSD from `~73 ms` to **`~47 ms`** → **`~96 ms/token` (`10.4 tok/s`)**; hiding 55% reaches **`~12.2 tok/s`**.
-   - **B2 — Qwen 3.8 MTP Speculative Decoding (Converter/Execution Open):** The base and existing Phase A packages contain no `mtp.*` tensors. A separate 31-tensor BF16 artifact is now available and hashed. Create a verified MTP-bearing clone, repack, and implement `K = 1` before qualifying `K = 2–3` with lossless rejection sampling. No MTP throughput is claimed.
+   - **B2 — Qwen 3.8 MTP Speculative Decoding (Execution Open):** The verified 1,110-tensor BF16 clone and four `present_packed` packages are complete. Implement official draft dataflow with separate state, beginning with `K = 1` before qualifying `K = 2–3` using lossless rejection sampling. `phaseB2Ready` remains false and no MTP throughput is claimed.
 
 ---
 
