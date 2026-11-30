@@ -10,11 +10,11 @@ extension UnshardedOperators {
         }
         let gate = try q4GEMV(
             tensors: expert.tensors, stem: "gate", rows: geometry.expertIntermediate,
-            columns: geometry.hiddenDim, input: input, roundOutput: true
+            columns: geometry.hiddenDim, input: input, roundOutput: false
         )
         let up = try q4GEMV(
             tensors: expert.tensors, stem: "up", rows: geometry.expertIntermediate,
-            columns: geometry.hiddenDim, input: input, roundOutput: true
+            columns: geometry.hiddenDim, input: input, roundOutput: false
         )
         let hidden = gate.indices.map { Float(Float16(gate[$0] / (1 + exp(-gate[$0])) * up[$0])) }
         let down = try q4GEMV(

@@ -159,7 +159,7 @@ TT source inspection covered `HyperConnection`, `PLEBlock`, GDN and QSA kernels,
 - GDN raw QKV/gates, causal-convolution output and FP16 tail state, existing q/k/readout/gated boundaries, while keeping recurrence FP32.
 - QSA input projections, raw indexer keys, pooled means, norm/RoPE outputs, and attention output; raw and pooled indexer arrays are now typed `Float16`.
 - PLE key/value, grouped norms, score, signed-root gate, gated value, normalized history, SiLU convolution, and two separate residual additions; history is typed `Float16`.
-- MoE gate/up/activation/shared stages, normalized stored route weights, combined routed/shared output, and final routed sum. As in TT, individual Q4 down values and routed accumulation remain FP32 until the final FP16 sum.
+- Shared INT8 gate/up and routed/shared SwiGLU activations, normalized stored route weights, combined routed/shared output, and final routed sum. Routed Q4 gate/up remain FP32 through the fused activation; individual Q4 down values and routed accumulation remain FP32 until the final FP16 sum.
 
 `UnshardedSessionState` retains FP32 GDN recurrence but uses FP16 convolution tails, PLE history, and QSA raw/pooled indexer history. `UnshardedModelRunner` enforces provider-independent FP16 projection boundaries; the real store also rounds direct Q8 GEMV inputs/outputs.
 
@@ -196,3 +196,19 @@ On node1 with the same contained `TMPDIR` and `HOME`:
 ### Remaining concerns
 
 Synthetic fixed-FP16 tests are still not real-model parity. Chunked prefill, real one-layer/32K gates, KV8 qualification, checkpoint parity, and distributed execution remain open and unclaimed. The future real-reference command above remains unrun.
+
+
+## Routed Q4 activation-boundary correction
+
+**FIXED.** Re-review of `491ebd73` correctly distinguished fused routed Q4 from shared INT8: TT keeps routed `gateAcc` and `upAcc` FP32 through `SiLU(gate) * up`, rounding only the combined activation to FP16. The production change is limited to the two routed gate/up `roundOutput` flags. Shared INT8 retains its separate FP16 gate/up projections.
+
+The independent test uses BF16 scale `0.51` and FP16 input `0.04`. Exact gate/up produce FP16 activation `0.0002117156982421875`; extra input rounding produces `0.00021183490753173828`. It verifies the FP32 down/route result directly, leaving final routed-sum rounding in the runner.
+
+- RED: `/Users/node1/Downloads/TTDD/review-routed-q4-red.log`: actual `0.0006355047`, expected `0.0006351471` after proving the activation distinction.
+- GREEN: `/Users/node1/Downloads/TTDD/review-routed-q4-green.log`: 7 routed/shared/math tests, 0 failures.
+- Focused final: `review-routed-focused-final.log`: **29 tests, 0 failures**.
+- Full final: `review-routed-full-final.log`: **131 tests, 0 failures, 2 existing opt-in diagnostics skipped**.
+- Combined command exit 0; both logs contain zero warning, error, or failure diagnostics. `git diff --check` exit 0.
+- The earlier blanket MoE wording above is corrected to state routed Q4 gate/up FP32 explicitly. No prefill work, real model, other node, push, or MacBook edit occurred.
+
+Commit: `HEAD` containing this correction; exact hash returned to the controller.

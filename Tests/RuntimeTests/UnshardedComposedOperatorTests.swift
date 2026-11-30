@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import MetalBackend
 @testable import Runtime
 
 final class UnshardedComposedOperatorTests: XCTestCase {
@@ -235,6 +236,36 @@ final class UnshardedComposedOperatorTests: XCTestCase {
         let combined = UnshardedMath.addShared(routed: output, shared: output, gateLogit: gateLogit)
         let expectedCombined = Float(Float16(output[0] + output[0] / (1 + exp(-gateLogit))))
         XCTAssertEqual(combined[0], expectedCombined, accuracy: 0)
+    }
+
+    func testRoutedQ4KeepsGateAndUpFP32UntilCombinedActivation() throws {
+        let geometry = try UnshardedGeometryTests.validGeometry()
+        var gate = Self.q4Matrix(rows: 640, columns: 2560, nonzero: (0, 0, 1))
+        var up = Self.q4Matrix(rows: 640, columns: 2560, nonzero: (0, 0, 1))
+        let down = Self.q4Matrix(rows: 2560, columns: 640, nonzero: (0, 0, 3))
+        let scaleBits = BF16.fromFloat(0.51).littleEndian
+        for (stem, tensor) in [("gate", gate), ("up", up)] {
+            var scales = try XCTUnwrap(tensor["gate_scales"])
+            withUnsafeBytes(of: scaleBits) { scales.replaceSubrange(0..<2, with: $0) }
+            if stem == "gate" { gate["gate_scales"] = scales } else { up["gate_scales"] = scales }
+        }
+        var tensors = gate
+        for (key, value) in up { tensors["up" + key.dropFirst(4)] = value }
+        for (key, value) in down { tensors["down" + key.dropFirst(4)] = value }
+        var input = [Float](repeating: 0, count: 2560)
+        input[0] = Float(Float16(0.04))
+        let output = try UnshardedOperators.routedExpert(
+            input: input,
+            expert: UnshardedRawExpert(layer: 0, expert: 0, tensors: tensors),
+            route: UnshardedRoute(expertID: 0, weight: 1), geometry: geometry
+        )
+        let gateAndUp = Float(BF16.toFloat(scaleBits)) * Float(Float16(0.04))
+        let exactActivation = Float(Float16((gateAndUp / (1 + exp(-gateAndUp))) * gateAndUp))
+        let roundedInputs = Float(Float16(gateAndUp))
+        let extraRoundingActivation = Float(Float16((roundedInputs / (1 + exp(-roundedInputs))) * roundedInputs))
+        XCTAssertNotEqual(exactActivation, extraRoundingActivation)
+        XCTAssertEqual(output[0], exactActivation * 3)
+        XCTAssertNotEqual(exactActivation * 3, extraRoundingActivation * 3)
     }
 
     func testPLECompositionMatchesIndependentHistoryAndResidualOracle() throws {
