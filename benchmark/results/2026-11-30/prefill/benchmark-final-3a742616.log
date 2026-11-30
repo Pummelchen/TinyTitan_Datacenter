@@ -1,0 +1,89 @@
+Building for debugging...
+[Computing dependencies]
+[17 / 117]
+[23 / 121] InternalCollectionsUtilities
+[32 / 119] CoreTests-product
+[35 / 119] Package
+[45 / 108] MetalBackend
+[49 / 102] Jinja
+[54 / 97] MetalBackend
+[57 / 96]
+[65 / 96] Hub
+[68 / 99] Tokenizers
+[76 / 108] Tokenizers
+[77 / 108] Hub
+[81 / 110] Tokenizers
+[89 / 119] Generation
+[94 / 121] Generation
+[99 / 124] Models
+[102 / 127] Runtime
+[113 / 136] Runtime
+[114 / 135] Runtime
+[116 / 133] Runtime
+[118 / 135] Runtime
+[124 / 140] RuntimeTests-product
+[132 / 158] PackerTests-product
+[133 / 159] ttdd-product
+[141 / 156] PackerTests-product
+[144 / 153] PackerTests-product
+[147 / 153] ttdd-product
+[147 / 153] PackerTests-product
+[151 / 153] PackerTests-product
+Build complete! (5,77 secs)
+Test Suite 'Selected tests' started at 2026-11-30 17:23:31.602.
+Test Suite 'TransportTests.xctest' started at 2026-11-30 17:23:31.603.
+Test Suite 'TransportTests.xctest' passed at 2026-11-30 17:23:31.603.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds
+Test Suite 'Selected tests' passed at 2026-11-30 17:23:31.603.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds
+Test Suite 'Selected tests' started at 2026-11-30 17:23:31.683.
+Test Suite 'RuntimeTests.xctest' started at 2026-11-30 17:23:31.683.
+Test Suite 'RuntimeTests.xctest' passed at 2026-11-30 17:23:31.683.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds
+Test Suite 'Selected tests' passed at 2026-11-30 17:23:31.683.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds
+Test Suite 'Selected tests' started at 2026-11-30 17:23:31.764.
+Test Suite 'PackerTests.xctest' started at 2026-11-30 17:23:31.765.
+Test Suite 'PackerTests.xctest' passed at 2026-11-30 17:23:31.765.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds
+Test Suite 'Selected tests' passed at 2026-11-30 17:23:31.765.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds
+Test Suite 'Selected tests' started at 2026-11-30 17:23:31.841.
+Test Suite 'PackageTests.xctest' started at 2026-11-30 17:23:31.842.
+Test Suite 'PackageTests.xctest' passed at 2026-11-30 17:23:31.842.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds
+Test Suite 'Selected tests' passed at 2026-11-30 17:23:31.842.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds
+Test Suite 'Selected tests' started at 2026-11-30 17:23:31.901.
+Test Suite 'MetalBackendTests.xctest' started at 2026-11-30 17:23:31.902.
+Test Suite 'PrefillGEMMTests' started at 2026-11-30 17:23:31.902.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMPairedDecodeBenchmark]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMPairedDecodeBenchmark]' passed (0.135 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchPairedDecodeBenchmark]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchPairedDecodeBenchmark]' passed (2.124 seconds).
+Test Suite 'PrefillGEMMTests' passed at 2026-11-30 17:23:34.161.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 2.259 (2.259) seconds
+Test Suite 'MetalBackendTests.xctest' passed at 2026-11-30 17:23:34.161.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 2.259 (2.259) seconds
+Test Suite 'Selected tests' passed at 2026-11-30 17:23:34.161.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 2.259 (2.260) seconds
+Q8_BENCH round=0 tokens=128 rows=256 K=2560 decode_ms=1.837875 batch_ms=0.903291 speedup=2.034643320923158 bit_exact=true
+Q8_BENCH round=1 tokens=128 rows=256 K=2560 decode_ms=1.765584 batch_ms=0.82975 speedup=2.127850557396806 bit_exact=true
+Q8_BENCH round=2 tokens=128 rows=256 K=2560 decode_ms=1.7965 batch_ms=0.922917 speedup=1.9465455723537437 bit_exact=true
+Q8_BENCH round=3 tokens=128 rows=256 K=2560 decode_ms=1.879375 batch_ms=0.879 speedup=2.1380830489192264 bit_exact=true
+Q8_BENCH round=4 tokens=128 rows=256 K=2560 decode_ms=1.849916 batch_ms=0.901916 speedup=2.051095667445749 bit_exact=true
+Q8_BENCH round=5 tokens=128 rows=256 K=2560 decode_ms=1.864042 batch_ms=0.879333 speedup=2.1198362850023824 bit_exact=true
+Q8_BENCH round=6 tokens=128 rows=256 K=2560 decode_ms=1.825584 batch_ms=0.947375 speedup=1.9269919514447815 bit_exact=true
+Q4_BENCH round=0 tokens=32 union=10 hits=320 hidden_bytes=204800 decode_ms=13.844833 batch_ms=6.7885 speedup=2.0394539294394933 bit_exact=true
+Q4_BENCH round=1 tokens=32 union=10 hits=320 hidden_bytes=204800 decode_ms=13.399625 batch_ms=6.075166 speedup=2.205639319156053 bit_exact=true
+Q4_BENCH round=2 tokens=32 union=10 hits=320 hidden_bytes=204800 decode_ms=12.691125 batch_ms=5.311875 speedup=2.389198729262266 bit_exact=true
+Q4_BENCH round=3 tokens=32 union=10 hits=320 hidden_bytes=204800 decode_ms=11.737959 batch_ms=4.817959 speedup=2.4362928368630783 bit_exact=true
+Q4_BENCH round=4 tokens=32 union=10 hits=320 hidden_bytes=204800 decode_ms=11.171209 batch_ms=4.112959 speedup=2.7161002577463087 bit_exact=true
+Q4_BENCH round=5 tokens=32 union=10 hits=320 hidden_bytes=204800 decode_ms=11.05075 batch_ms=4.1525 speedup=2.6612281757977123 bit_exact=true
+Q4_BENCH round=6 tokens=32 union=10 hits=320 hidden_bytes=204800 decode_ms=10.784417 batch_ms=4.1665 speedup=2.5883636145445816 bit_exact=true
+Test Suite 'Selected tests' started at 2026-11-30 17:23:34.238.
+Test Suite 'CoreTests.xctest' started at 2026-11-30 17:23:34.239.
+Test Suite 'CoreTests.xctest' passed at 2026-11-30 17:23:34.239.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds
+Test Suite 'Selected tests' passed at 2026-11-30 17:23:34.239.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds

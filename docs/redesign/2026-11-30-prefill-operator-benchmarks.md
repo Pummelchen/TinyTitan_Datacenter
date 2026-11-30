@@ -7,7 +7,8 @@
 - Repository: `/Users/node2/Downloads/TTDD/project`.
 - Benchmarked source commit: `3a742616c8c661644f069a1757e40facccb311db` (`feat: add optimized prefill Q8 and Q4 GEMM`). Its parent is `77013444ba3dd59d21f3f91d49d1ee8956b2285f`.
 - The benchmark run used the clean committed tree at that commit. No real model, Runtime integration, distributed execution, or model-throughput claim is part of this evidence.
-- Original operator report: `.build/ttdd-prefill/report.md`. Final raw timing log: `.build/ttdd-prefill/benchmark-final-3a742616.log`, SHA-256 `2904a2377f09d7aeae4b9b09c96f0ee5db52b66d6d89cf1dc538025c552d8681`. `.build/` is intentionally ignored; this document preserves all timing rows and the checks needed to interpret them. The earlier `benchmark-precheck.log` is superseded and is not mixed into these aggregates.
+- Tracked original operator report: `benchmark/results/2026-11-30/prefill/report.md`. Final raw timing log: `benchmark/results/2026-11-30/prefill/benchmark-final-3a742616.log`, SHA-256 `2904a2377f09d7aeae4b9b09c96f0ee5db52b66d6d89cf1dc538025c552d8681`.
+- The tracked artifacts were copied byte-for-byte from `.build/ttdd-prefill/`; the source directory remains intentionally ignored. `benchmark/results/2026-11-30/prefill/SHA256SUMS.txt` authenticates the original report, final paired timing log, focused debug log, and full-release log. This document preserves all timing rows and the checks needed to interpret them. The earlier `benchmark-precheck.log` is superseded and is not mixed into these aggregates.
 
 ## Exact commands
 
@@ -83,7 +84,7 @@ Aggregates recomputed from the seven raw rows:
 
 Both harnesses call `XCTAssertEqual` on the complete decode and batched output `[Float]` arrays after warmup and again after every timed round. The Q8 assertion covers all `128 × 256` output floats. The Q4 assertion flattens and compares all 32 decode output vectors against the complete `32 × 2560` batched output. Every printed timing row follows its round's successful assertion and has `bit_exact=true`; both benchmark tests passed.
 
-The raw-log label `bit_exact` therefore means the harness's exact `Float`-array equality assertion passed. The harness does not separately `memcmp` the output buffers; this document does not claim a distinct byte-comparison test. Separate repeated-output correctness tests cover deterministic outputs, and independent FP64-oracle errors are recorded in `.build/ttdd-prefill/report.md`.
+The raw-log label `bit_exact` therefore means the harness's exact `Float`-array equality assertion passed. The harness does not separately `memcmp` the output buffers; this document does not claim a distinct byte-comparison test. Separate repeated-output correctness tests cover deterministic outputs, and independent FP64-oracle errors are recorded in `benchmark/results/2026-11-30/prefill/report.md`.
 
 ## Correctness results and intentional skips
 

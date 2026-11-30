@@ -1,0 +1,561 @@
+Building for production...
+[Computing dependencies]
+[Pre-planning 1 / 944]
+[Planning deferred tasks]
+[183 / 385]
+[191 / 392] yyjson
+[201 / 403]
+[204 / 403] EventSource
+[218 / 476]
+[225 / 476]
+[233 / 476]
+[240 / 476]
+[243 / 476] InternalCollectionsUtilities
+[258 / 478]
+[262 / 478]
+[266 / 478]
+[272 / 478]
+[278 / 478]
+[281 / 478]
+[282 / 478]
+[284 / 478]
+[288 / 478]
+[289 / 478] Crypto
+[295 / 478] Crypto
+[295 / 478] EventSource
+[309 / 480] OrderedCollections
+[310 / 480] Core
+[324 / 485] Jinja
+[327 / 486] Package
+[331 / 488] CoreTests-product
+[340 / 519]
+[343 / 519]
+[347 / 519]
+[351 / 519]
+[353 / 519]
+[355 / 519]
+[368 / 520]
+[368 / 520] TransportTests-product
+[372 / 521]
+[373 / 521]
+[375 / 521] Package
+[387 / 524] MetalBackend
+[391 / 526] PackageTests-product
+[393 / 527] CoreTests-product
+[398 / 527] CoreTests-product
+[400 / 527] CoreTests-product
+[413 / 527] MetalBackend
+[417 / 528] TransportTests-product
+[419 / 528] TransportTests-product
+[425 / 528] PackageTests-product
+[428 / 529] PackageTests-product
+[430 / 529] PackageTests-product
+[432 / 529] MetalBackendTests-product
+[437 / 529] MetalBackendTests-product
+[439 / 529] MetalBackendTests-product
+[441 / 529] Packer
+[448 / 529] HuggingFace
+[454 / 529] Jinja
+[461 / 530] Hub
+[471 / 572]
+[474 / 572]
+[480 / 572]
+[483 / 572]
+[487 / 572]
+[490 / 572]
+[497 / 572]
+[499 / 572]
+[500 / 572]
+[504 / 572] Hub
+[511 / 573] Tokenizers
+[513 / 574] Tokenizers
+[520 / 575] Generation
+[526 / 583]
+[527 / 583]
+[529 / 583] Generation
+[536 / 584] Models
+[538 / 585] Models
+[545 / 586] Runtime
+[549 / 590]
+[550 / 590] Runtime
+[568 / 593] ttdd-product
+[570 / 594] PackerTests-product
+[574 / 596] ttdd-product
+[576 / 596] ttdd-product
+[577 / 596] ttdd-product
+[578 / 596] RuntimeTests-product
+[583 / 596] RuntimeTests-product
+[585 / 596] RuntimeTests-product
+[587 / 596] PackerTests-product
+[592 / 596] PackerTests-product
+[594 / 596] PackerTests-product
+Build complete! (42,19 secs)
+Test Suite 'All tests' started at 2026-11-30 17:21:52.060.
+Test Suite 'TransportTests.xctest' started at 2026-11-30 17:21:52.061.
+Test Suite 'RingTransportTests' started at 2026-11-30 17:21:52.061.
+Test Case '-[TransportTests.RingTransportTests testFourRankLoopbackAllReduceBroadcastAllGatherAndArgmax]' started.
+Test Case '-[TransportTests.RingTransportTests testFourRankLoopbackAllReduceBroadcastAllGatherAndArgmax]' passed (0.034 seconds).
+Test Case '-[TransportTests.RingTransportTests testHandshakeRejectsMismatchedClusterDigest]' started.
+Test Case '-[TransportTests.RingTransportTests testHandshakeRejectsMismatchedClusterDigest]' passed (0.031 seconds).
+Test Case '-[TransportTests.RingTransportTests testWireFrameHeaderRoundTripsAndRejectsCorruption]' started.
+Test Case '-[TransportTests.RingTransportTests testWireFrameHeaderRoundTripsAndRejectsCorruption]' passed (0.000 seconds).
+Test Suite 'RingTransportTests' passed at 2026-11-30 17:21:52.127.
+	 Executed 3 tests, with 0 failures (0 unexpected) in 0.066 (0.066) seconds
+Test Suite 'TransportTests.xctest' passed at 2026-11-30 17:21:52.127.
+	 Executed 3 tests, with 0 failures (0 unexpected) in 0.066 (0.066) seconds
+Test Suite 'All tests' passed at 2026-11-30 17:21:52.127.
+	 Executed 3 tests, with 0 failures (0 unexpected) in 0.066 (0.067) seconds
+Test Suite 'All tests' started at 2026-11-30 17:21:52.637.
+Test Suite 'RuntimeTests.xctest' started at 2026-11-30 17:21:52.638.
+Test Suite 'RuntimeTests' started at 2026-11-30 17:21:52.638.
+Test Case '-[RuntimeTests.RuntimeTests testNVMeSliceReaderReadsAlignedRecordsInParallelIntoMetalBuffers]' started.
+Test Case '-[RuntimeTests.RuntimeTests testNVMeSliceReaderReadsAlignedRecordsInParallelIntoMetalBuffers]' passed (0.019 seconds).
+Test Case '-[RuntimeTests.RuntimeTests testSynchronizedGlobalExpertCacheHasZeroDriftAcrossFourRanks]' started.
+Test Case '-[RuntimeTests.RuntimeTests testSynchronizedGlobalExpertCacheHasZeroDriftAcrossFourRanks]' passed (0.001 seconds).
+Test Suite 'RuntimeTests' passed at 2026-11-30 17:21:52.658.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.020 (0.020) seconds
+Test Suite 'UnshardedComposedOperatorTests' started at 2026-11-30 17:21:52.658.
+Test Case '-[RuntimeTests.UnshardedComposedOperatorTests testFullRunnerPopulatesDetailedTraceAndAdvancesFivePositions]' started.
+Test Case '-[RuntimeTests.UnshardedComposedOperatorTests testFullRunnerPopulatesDetailedTraceAndAdvancesFivePositions]' passed (5.377 seconds).
+Test Case '-[RuntimeTests.UnshardedComposedOperatorTests testGDNCompositionMatchesIndependentStateAndExpansionOracle]' started.
+Test Case '-[RuntimeTests.UnshardedComposedOperatorTests testGDNCompositionMatchesIndependentStateAndExpansionOracle]' passed (0.004 seconds).
+Test Case '-[RuntimeTests.UnshardedComposedOperatorTests testHCReadWriteMatchesIndependentNonlinearOracle]' started.
+Test Case '-[RuntimeTests.UnshardedComposedOperatorTests testHCReadWriteMatchesIndependentNonlinearOracle]' passed (0.028 seconds).
+Test Case '-[RuntimeTests.UnshardedComposedOperatorTests testPLECompositionMatchesIndependentHistoryAndResidualOracle]' started.
+Test Case '-[RuntimeTests.UnshardedComposedOperatorTests testPLECompositionMatchesIndependentHistoryAndResidualOracle]' passed (0.102 seconds).
+Test Case '-[RuntimeTests.UnshardedComposedOperatorTests testQSAFP16HistorySparseSelectionAndGateMatchIndependentOracle]' started.
+Test Case '-[RuntimeTests.UnshardedComposedOperatorTests testQSAFP16HistorySparseSelectionAndGateMatchIndependentOracle]' passed (0.001 seconds).
+Test Case '-[RuntimeTests.UnshardedComposedOperatorTests testQSASelectionMatchesTailBoundaryAndLowerBlockTies]' started.
+Test Case '-[RuntimeTests.UnshardedComposedOperatorTests testQSASelectionMatchesTailBoundaryAndLowerBlockTies]' passed (0.001 seconds).
+Test Case '-[RuntimeTests.UnshardedComposedOperatorTests testRoutedQ4KeepsGateAndUpFP32UntilCombinedActivation]' started.
+Test Case '-[RuntimeTests.UnshardedComposedOperatorTests testRoutedQ4KeepsGateAndUpFP32UntilCombinedActivation]' passed (0.001 seconds).
+Test Case '-[RuntimeTests.UnshardedComposedOperatorTests testWholeExpertQ4AndSharedAdditionMatchIndependentOracle]' started.
+Test Case '-[RuntimeTests.UnshardedComposedOperatorTests testWholeExpertQ4AndSharedAdditionMatchIndependentOracle]' passed (0.001 seconds).
+Test Suite 'UnshardedComposedOperatorTests' passed at 2026-11-30 17:21:58.172.
+	 Executed 8 tests, with 0 failures (0 unexpected) in 5.513 (5.514) seconds
+Test Suite 'UnshardedFP16ReviewTests' started at 2026-11-30 17:21:58.172.
+Test Case '-[RuntimeTests.UnshardedFP16ReviewTests testMidForwardFailureRestoresAllStateAndTraceThenRetriesExactly]' started.
+Test Case '-[RuntimeTests.UnshardedFP16ReviewTests testMidForwardFailureRestoresAllStateAndTraceThenRetriesExactly]' passed (2.193 seconds).
+Test Case '-[RuntimeTests.UnshardedFP16ReviewTests testNonzeroFullStackMatchesHandComputedFP16ResidualHeadAndArgmax]' started.
+Test Case '-[RuntimeTests.UnshardedFP16ReviewTests testNonzeroFullStackMatchesHandComputedFP16ResidualHeadAndArgmax]' passed (1.071 seconds).
+Test Suite 'UnshardedFP16ReviewTests' passed at 2026-11-30 17:22:01.436.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 3.264 (3.264) seconds
+Test Suite 'UnshardedGeometryTests' started at 2026-11-30 17:22:01.436.
+Test Case '-[RuntimeTests.UnshardedGeometryTests testGeometryRejectsMissingEOSAndInconsistentMask]' started.
+Test Case '-[RuntimeTests.UnshardedGeometryTests testGeometryRejectsMissingEOSAndInconsistentMask]' passed (0.000 seconds).
+Test Case '-[RuntimeTests.UnshardedGeometryTests testStrictRealFormatGeometryDecodesQwenConstants]' started.
+Test Case '-[RuntimeTests.UnshardedGeometryTests testStrictRealFormatGeometryDecodesQwenConstants]' passed (0.000 seconds).
+Test Suite 'UnshardedGeometryTests' passed at 2026-11-30 17:22:01.437.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.001 (0.001) seconds
+Test Suite 'UnshardedMathTests' started at 2026-11-30 17:22:01.437.
+Test Case '-[RuntimeTests.UnshardedMathTests testRoutedThenSeparatelyGatedSharedAdditionOrder]' started.
+Test Case '-[RuntimeTests.UnshardedMathTests testRoutedThenSeparatelyGatedSharedAdditionOrder]' passed (0.000 seconds).
+Test Case '-[RuntimeTests.UnshardedMathTests testRouterNormalizesVeryNegativeFiniteLogits]' started.
+Test Case '-[RuntimeTests.UnshardedMathTests testRouterNormalizesVeryNegativeFiniteLogits]' passed (0.000 seconds).
+Test Case '-[RuntimeTests.UnshardedMathTests testRouterRejectsWrongCountAndNonFiniteInputs]' started.
+Test Case '-[RuntimeTests.UnshardedMathTests testRouterRejectsWrongCountAndNonFiniteInputs]' passed (0.000 seconds).
+Test Case '-[RuntimeTests.UnshardedMathTests testRouterUsesFP32TopTenSelectionAndStoresFP16WeightsInSlotOrder]' started.
+Test Case '-[RuntimeTests.UnshardedMathTests testRouterUsesFP32TopTenSelectionAndStoresFP16WeightsInSlotOrder]' passed (0.000 seconds).
+Test Case '-[RuntimeTests.UnshardedMathTests testStableGreedyArgmaxUsesLowerTokenOnExactTie]' started.
+Test Case '-[RuntimeTests.UnshardedMathTests testStableGreedyArgmaxUsesLowerTokenOnExactTie]' passed (0.000 seconds).
+Test Suite 'UnshardedMathTests' passed at 2026-11-30 17:22:01.438.
+	 Executed 5 tests, with 0 failures (0 unexpected) in 0.001 (0.001) seconds
+Test Suite 'UnshardedPrefillTests' started at 2026-11-30 17:22:01.438.
+Test Case '-[RuntimeTests.UnshardedPrefillTests testBoundedTraceEnforcesByteAndSelectionLimitsBeforeAppend]' started.
+Test Case '-[RuntimeTests.UnshardedPrefillTests testBoundedTraceEnforcesByteAndSelectionLimitsBeforeAppend]' passed (0.000 seconds).
+Test Case '-[RuntimeTests.UnshardedPrefillTests testBoundedTraceFailsClosedAtEntryLimitForSynthetic32KStream]' started.
+Test Case '-[RuntimeTests.UnshardedPrefillTests testBoundedTraceFailsClosedAtEntryLimitForSynthetic32KStream]' passed (0.000 seconds).
+Test Case '-[RuntimeTests.UnshardedPrefillTests testBoundedTraceRetainsSelectedDetailsAndOnlyDiscreteMetadataElsewhere]' started.
+Test Case '-[RuntimeTests.UnshardedPrefillTests testBoundedTraceRetainsSelectedDetailsAndOnlyDiscreteMetadataElsewhere]' passed (0.001 seconds).
+Test Case '-[RuntimeTests.UnshardedPrefillTests testContext32767AcceptsFinalTokenAnd32768RejectsDecodeBeforeMutation]' started.
+Test Case '-[RuntimeTests.UnshardedPrefillTests testContext32767AcceptsFinalTokenAnd32768RejectsDecodeBeforeMutation]' passed (0.000 seconds).
+Test Case '-[RuntimeTests.UnshardedPrefillTests testContinuationPrefillPreservesExistingNonemptyStateAndTrace]' started.
+Test Case '-[RuntimeTests.UnshardedPrefillTests testContinuationPrefillPreservesExistingNonemptyStateAndTrace]' passed (7.849 seconds).
+Test Case '-[RuntimeTests.UnshardedPrefillTests testLatePrefillFailureRollsBackWholeRequestAndSuccessfulRetryMatchesClean]' started.
+Test Case '-[RuntimeTests.UnshardedPrefillTests testLatePrefillFailureRollsBackWholeRequestAndSuccessfulRetryMatchesClean]' passed (10.716 seconds).
+Test Case '-[RuntimeTests.UnshardedPrefillTests testPrefillRejectsInvalidRequestsBeforeMutation]' started.
+Test Case '-[RuntimeTests.UnshardedPrefillTests testPrefillRejectsInvalidRequestsBeforeMutation]' passed (0.000 seconds).
+Test Case '-[RuntimeTests.UnshardedPrefillTests testRaggedPrefillMatchesSequentialResultsTraceStateAndDecodeExactly]' started.
+Test Case '-[RuntimeTests.UnshardedPrefillTests testRaggedPrefillMatchesSequentialResultsTraceStateAndDecodeExactly]' passed (9.258 seconds).
+Test Case '-[RuntimeTests.UnshardedPrefillTests testTraceDuplicateIndexHandlesManyUniqueEntries]' started.
+Test Case '-[RuntimeTests.UnshardedPrefillTests testTraceDuplicateIndexHandlesManyUniqueEntries]' passed (0.001 seconds).
+Test Suite 'UnshardedPrefillTests' passed at 2026-11-30 17:22:29.262.
+	 Executed 9 tests, with 0 failures (0 unexpected) in 27.824 (27.825) seconds
+Test Suite 'UnshardedRunnerOptionsTests' started at 2026-11-30 17:22:29.262.
+Test Case '-[RuntimeTests.UnshardedRunnerOptionsTests testForwardWithoutWeightsFailsBeforeStateMutation]' started.
+Test Case '-[RuntimeTests.UnshardedRunnerOptionsTests testForwardWithoutWeightsFailsBeforeStateMutation]' passed (0.000 seconds).
+Test Case '-[RuntimeTests.UnshardedRunnerOptionsTests testReferenceOptionsParseChunkSizeAndBoundedTraceControls]' started.
+Test Case '-[RuntimeTests.UnshardedRunnerOptionsTests testReferenceOptionsParseChunkSizeAndBoundedTraceControls]' passed (0.001 seconds).
+Test Case '-[RuntimeTests.UnshardedRunnerOptionsTests testReferenceOptionsRequireRawInputAndContainedTrace]' started.
+Test Case '-[RuntimeTests.UnshardedRunnerOptionsTests testReferenceOptionsRequireRawInputAndContainedTrace]' passed (0.001 seconds).
+Test Case '-[RuntimeTests.UnshardedRunnerOptionsTests testTraceOutputRejectsExistingAndAbsentSymlinkEscapes]' started.
+Test Case '-[RuntimeTests.UnshardedRunnerOptionsTests testTraceOutputRejectsExistingAndAbsentSymlinkEscapes]' passed (0.002 seconds).
+Test Suite 'UnshardedRunnerOptionsTests' passed at 2026-11-30 17:22:29.266.
+	 Executed 4 tests, with 0 failures (0 unexpected) in 0.004 (0.004) seconds
+Test Suite 'UnshardedStateTraceTests' started at 2026-11-30 17:22:29.266.
+Test Case '-[RuntimeTests.UnshardedStateTraceTests testCompleteLayerScheduleHasNoExtraNormPlusOne]' started.
+Test Case '-[RuntimeTests.UnshardedStateTraceTests testCompleteLayerScheduleHasNoExtraNormPlusOne]' passed (0.000 seconds).
+Test Case '-[RuntimeTests.UnshardedStateTraceTests testQSAUsesFP16KVAndEvictsRawKeysOnlyAfterFinalizedPool]' started.
+Test Case '-[RuntimeTests.UnshardedStateTraceTests testQSAUsesFP16KVAndEvictsRawKeysOnlyAfterFinalizedPool]' passed (0.000 seconds).
+Test Case '-[RuntimeTests.UnshardedStateTraceTests testStateStartsZeroedAndRetainsNonzeroRecurrenceAndPLEHistory]' started.
+Test Case '-[RuntimeTests.UnshardedStateTraceTests testStateStartsZeroedAndRetainsNonzeroRecurrenceAndPLEHistory]' passed (0.008 seconds).
+Test Case '-[RuntimeTests.UnshardedStateTraceTests testTraceRejectsEmptyMissingLogitsAndWrongVocabulary]' started.
+Test Case '-[RuntimeTests.UnshardedStateTraceTests testTraceRejectsEmptyMissingLogitsAndWrongVocabulary]' passed (0.000 seconds).
+Test Case '-[RuntimeTests.UnshardedStateTraceTests testTraceRejectsMalformedDecodedEntryWithoutZipTruncation]' started.
+Test Case '-[RuntimeTests.UnshardedStateTraceTests testTraceRejectsMalformedDecodedEntryWithoutZipTruncation]' passed (0.070 seconds).
+Test Case '-[RuntimeTests.UnshardedStateTraceTests testTraceShapeCheckingAndFirstDivergence]' started.
+Test Case '-[RuntimeTests.UnshardedStateTraceTests testTraceShapeCheckingAndFirstDivergence]' passed (0.000 seconds).
+Test Suite 'UnshardedStateTraceTests' passed at 2026-11-30 17:22:29.346.
+	 Executed 6 tests, with 0 failures (0 unexpected) in 0.079 (0.080) seconds
+Test Suite 'UnshardedTokenizerTests' started at 2026-11-30 17:22:29.346.
+Test Case '-[RuntimeTests.UnshardedTokenizerTests testPinnedTokenizerProducesKnownRawIDsWithoutSpecialTokens]' started.
+Test Case '-[RuntimeTests.UnshardedTokenizerTests testPinnedTokenizerProducesKnownRawIDsWithoutSpecialTokens]' passed (0.006 seconds).
+Test Suite 'UnshardedTokenizerTests' passed at 2026-11-30 17:22:29.352.
+	 Executed 1 test, with 0 failures (0 unexpected) in 0.006 (0.006) seconds
+Test Suite 'RuntimeTests.xctest' passed at 2026-11-30 17:22:29.352.
+	 Executed 39 tests, with 0 failures (0 unexpected) in 36.712 (36.714) seconds
+Test Suite 'All tests' passed at 2026-11-30 17:22:29.352.
+	 Executed 39 tests, with 0 failures (0 unexpected) in 36.712 (36.715) seconds
+Test Suite 'All tests' started at 2026-11-30 17:22:29.809.
+Test Suite 'PackerTests.xctest' started at 2026-11-30 17:22:29.810.
+Test Suite 'CLIIntegrateMTPTests' started at 2026-11-30 17:22:29.810.
+Test Case '-[PackerTests.CLIIntegrateMTPTests testIntegrateMTPFailureHasCleanStreamsAndNoOutput]' started.
+Test Case '-[PackerTests.CLIIntegrateMTPTests testIntegrateMTPFailureHasCleanStreamsAndNoOutput]' passed (0.475 seconds).
+Test Case '-[PackerTests.CLIIntegrateMTPTests testIntegrateMTPRejectsMissingAndDuplicateOptionsOnStderr]' started.
+Test Case '-[PackerTests.CLIIntegrateMTPTests testIntegrateMTPRejectsMissingAndDuplicateOptionsOnStderr]' passed (0.132 seconds).
+Test Suite 'CLIIntegrateMTPTests' passed at 2026-11-30 17:22:30.418.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.607 (0.608) seconds
+Test Suite 'CLIPackTests' started at 2026-11-30 17:22:30.418.
+Test Case '-[PackerTests.CLIPackTests testPackRequiresExplicitSourceAndOutput]' started.
+Test Case '-[PackerTests.CLIPackTests testPackRequiresExplicitSourceAndOutput]' passed (0.066 seconds).
+Test Case '-[PackerTests.CLIPackTests testPackSucceedsWithStderrProgressAndFailsCleanlyForBadSource]' started.
+Test Case '-[PackerTests.CLIPackTests testPackSucceedsWithStderrProgressAndFailsCleanlyForBadSource]' passed (0.254 seconds).
+Test Suite 'CLIPackTests' passed at 2026-11-30 17:22:30.739.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.320 (0.321) seconds
+Test Suite 'DenseShardTests' started at 2026-11-30 17:22:30.739.
+Test Case '-[PackerTests.DenseShardTests testDeliveredHyperConnectionNamesAreReplicated]' started.
+Test Case '-[PackerTests.DenseShardTests testDeliveredHyperConnectionNamesAreReplicated]' passed (0.090 seconds).
+Test Case '-[PackerTests.DenseShardTests testQSAKVPlacementsRestrictConsumersToPhysicalPair]' started.
+Test Case '-[PackerTests.DenseShardTests testQSAKVPlacementsRestrictConsumersToPhysicalPair]' passed (0.095 seconds).
+Test Case '-[PackerTests.DenseShardTests testQSAQueryProjectionPacksSixCompleteInterleavedHeadsPerRank]' started.
+Test Case '-[PackerTests.DenseShardTests testQSAQueryProjectionPacksSixCompleteInterleavedHeadsPerRank]' passed (1.411 seconds).
+Test Case '-[PackerTests.DenseShardTests testRealShapeGDNAndQSAPlacementsReconstructEveryByte]' started.
+Test Case '-[PackerTests.DenseShardTests testRealShapeGDNAndQSAPlacementsReconstructEveryByte]' passed (2.390 seconds).
+Test Suite 'DenseShardTests' passed at 2026-11-30 17:22:34.725.
+	 Executed 4 tests, with 0 failures (0 unexpected) in 3.986 (3.986) seconds
+Test Suite 'MTPFileIOTests' started at 2026-11-30 17:22:34.725.
+Test Case '-[PackerTests.MTPFileIOTests testCopyRangeRejectsRangeBeyondEOFAfterWritingOnlyAvailableBytes]' started.
+Test Case '-[PackerTests.MTPFileIOTests testCopyRangeRejectsRangeBeyondEOFAfterWritingOnlyAvailableBytes]' passed (0.002 seconds).
+Test Case '-[PackerTests.MTPFileIOTests testReadExactRejectsRangeBeyondEOF]' started.
+Test Case '-[PackerTests.MTPFileIOTests testReadExactRejectsRangeBeyondEOF]' passed (0.000 seconds).
+Test Suite 'MTPFileIOTests' passed at 2026-11-30 17:22:34.727.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.002 (0.002) seconds
+Test Suite 'MTPIntegratorTests' started at 2026-11-30 17:22:34.727.
+Test Case '-[PackerTests.MTPIntegratorTests testCanonicalOutputRepeatsAtSamePathWithInjectedTimestamp]' started.
+Test Case '-[PackerTests.MTPIntegratorTests testCanonicalOutputRepeatsAtSamePathWithInjectedTimestamp]' passed (0.039 seconds).
+Test Case '-[PackerTests.MTPIntegratorTests testCompleteInventoryReachesCheckedShapeOverflow]' started.
+Test Case '-[PackerTests.MTPIntegratorTests testCompleteInventoryReachesCheckedShapeOverflow]' passed (0.003 seconds).
+Test Case '-[PackerTests.MTPIntegratorTests testGrowsAlignedIndexAndMovesOriginalPayloadWithoutChangingBytes]' started.
+Test Case '-[PackerTests.MTPIntegratorTests testGrowsAlignedIndexAndMovesOriginalPayloadWithoutChangingBytes]' passed (0.056 seconds).
+Test Case '-[PackerTests.MTPIntegratorTests testIntegratesEveryTensorAndPreservesBothInputs]' started.
+Test Case '-[PackerTests.MTPIntegratorTests testIntegratesEveryTensorAndPreservesBothInputs]' passed (0.028 seconds).
+Test Case '-[PackerTests.MTPIntegratorTests testOfficialInventoryContainsThirtyOneBF16TensorsAndPackedExpertShapes]' started.
+Test Case '-[PackerTests.MTPIntegratorTests testOfficialInventoryContainsThirtyOneBF16TensorsAndPackedExpertShapes]' passed (0.000 seconds).
+Test Case '-[PackerTests.MTPIntegratorTests testRefusesExistingOutputSymlinksAndNonregularInputs]' started.
+Test Case '-[PackerTests.MTPIntegratorTests testRefusesExistingOutputSymlinksAndNonregularInputs]' passed (0.020 seconds).
+Test Case '-[PackerTests.MTPIntegratorTests testRejectsAppendedDataInUnrelatedOutputFile]' started.
+Test Case '-[PackerTests.MTPIntegratorTests testRejectsAppendedDataInUnrelatedOutputFile]' passed (0.022 seconds).
+Test Case '-[PackerTests.MTPIntegratorTests testRejectsDuplicateSafetensorsNames]' started.
+Test Case '-[PackerTests.MTPIntegratorTests testRejectsDuplicateSafetensorsNames]' passed (0.005 seconds).
+Test Case '-[PackerTests.MTPIntegratorTests testRejectsMissingExtraNonMTPAndNonBF16Tensors]' started.
+Test Case '-[PackerTests.MTPIntegratorTests testRejectsMissingExtraNonMTPAndNonBF16Tensors]' passed (0.020 seconds).
+Test Case '-[PackerTests.MTPIntegratorTests testRejectsTruncatedPayload]' started.
+Test Case '-[PackerTests.MTPIntegratorTests testRejectsTruncatedPayload]' passed (0.005 seconds).
+Test Case '-[PackerTests.MTPIntegratorTests testRejectsWrongBaseIdentityAndGeometry]' started.
+Test Case '-[PackerTests.MTPIntegratorTests testRejectsWrongBaseIdentityAndGeometry]' passed (0.013 seconds).
+Test Case '-[PackerTests.MTPIntegratorTests testRejectsWrongMTPHashWithoutCreatingOutput]' started.
+Test Case '-[PackerTests.MTPIntegratorTests testRejectsWrongMTPHashWithoutCreatingOutput]' passed (0.007 seconds).
+Test Case '-[PackerTests.MTPIntegratorTests testSyntheticIntegratedSourcePassesExistingV3Packer]' started.
+Test Case '-[PackerTests.MTPIntegratorTests testSyntheticIntegratedSourcePassesExistingV3Packer]' passed (0.137 seconds).
+Test Suite 'MTPIntegratorTests' passed at 2026-11-30 17:22:35.082.
+	 Executed 13 tests, with 0 failures (0 unexpected) in 0.355 (0.355) seconds
+Test Suite 'PackageWriterTests' started at 2026-11-30 17:22:35.082.
+Test Case '-[PackerTests.PackageWriterTests testPaddingIsIndependentOfCurrentPayloadOffset]' started.
+Test Case '-[PackerTests.PackageWriterTests testPaddingIsIndependentOfCurrentPayloadOffset]' passed (0.001 seconds).
+Test Suite 'PackageWriterTests' passed at 2026-11-30 17:22:35.083.
+	 Executed 1 test, with 0 failures (0 unexpected) in 0.001 (0.001) seconds
+Test Suite 'PackerTests' started at 2026-11-30 17:22:35.083.
+Test Case '-[PackerTests.PackerTests testPackageLoaderEnforcesVerifiedStateReceiptsAndContainment]' started.
+Test Case '-[PackerTests.PackerTests testPackageLoaderEnforcesVerifiedStateReceiptsAndContainment]' passed (0.003 seconds).
+Test Case '-[PackerTests.PackerTests testSlicedExpertRecordBitExactRoundTripAcrossAllFourRanks]' started.
+Test Case '-[PackerTests.PackerTests testSlicedExpertRecordBitExactRoundTripAcrossAllFourRanks]' passed (0.001 seconds).
+Test Suite 'PackerTests' passed at 2026-11-30 17:22:35.087.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.004 (0.004) seconds
+Test Suite 'RealMTPReadDiagnosticTests' started at 2026-11-30 17:22:35.087.
+Test Case '-[PackerTests.RealMTPReadDiagnosticTests testRealBaseAndConvertedLargestOriginalTensorMatch]' started.
+/Users/node2/Downloads/TTDD/project/Tests/PackerTests/RealMTPReadDiagnosticTests.swift:99: -[PackerTests.RealMTPReadDiagnosticTests testRealBaseAndConvertedLargestOriginalTensorMatch] : Test skipped - Set TTDD_REAL_MODEL_ROOT to the local models directory for real read diagnostics
+Test Case '-[PackerTests.RealMTPReadDiagnosticTests testRealBaseAndConvertedLargestOriginalTensorMatch]' skipped (0.001 seconds).
+Test Case '-[PackerTests.RealMTPReadDiagnosticTests testRealThreeDimensionalRawReadAboveInt32Limit]' started.
+/Users/node2/Downloads/TTDD/project/Tests/PackerTests/RealMTPReadDiagnosticTests.swift:99: -[PackerTests.RealMTPReadDiagnosticTests testRealThreeDimensionalRawReadAboveInt32Limit] : Test skipped - Set TTDD_REAL_MODEL_ROOT to the local models directory for real read diagnostics
+Test Case '-[PackerTests.RealMTPReadDiagnosticTests testRealThreeDimensionalRawReadAboveInt32Limit]' skipped (0.000 seconds).
+Test Suite 'RealMTPReadDiagnosticTests' passed at 2026-11-30 17:22:35.088.
+	 Executed 2 tests, with 2 tests skipped and 0 failures (0 unexpected) in 0.001 (0.001) seconds
+Test Suite 'SSDAIReaderTests' started at 2026-11-30 17:22:35.088.
+Test Case '-[PackerTests.SSDAIReaderTests testOverflowingPLEHeadGeometryIsRejectedDuringInitialization]' started.
+Test Case '-[PackerTests.SSDAIReaderTests testOverflowingPLEHeadGeometryIsRejectedDuringInitialization]' passed (0.003 seconds).
+Test Case '-[PackerTests.SSDAIReaderTests testRawExpertOffsetOverflowThrowsCleanly]' started.
+Test Case '-[PackerTests.SSDAIReaderTests testRawExpertOffsetOverflowThrowsCleanly]' passed (0.000 seconds).
+Test Case '-[PackerTests.SSDAIReaderTests testReadExactUsesBoundedRequestsForMultiChunkRawData]' started.
+Test Case '-[PackerTests.SSDAIReaderTests testReadExactUsesBoundedRequestsForMultiChunkRawData]' passed (0.001 seconds).
+Test Case '-[PackerTests.SSDAIReaderTests testReadsActualResidentIndexAndPackedExpertLayout]' started.
+Test Case '-[PackerTests.SSDAIReaderTests testReadsActualResidentIndexAndPackedExpertLayout]' passed (0.003 seconds).
+Test Case '-[PackerTests.SSDAIReaderTests testRejectsOverflowingAndMisalignedResidentEntries]' started.
+Test Case '-[PackerTests.SSDAIReaderTests testRejectsOverflowingAndMisalignedResidentEntries]' passed (0.006 seconds).
+Test Case '-[PackerTests.SSDAIReaderTests testRejectsPackedExpertMisalignmentAndManifestGeometryMismatch]' started.
+Test Case '-[PackerTests.SSDAIReaderTests testRejectsPackedExpertMisalignmentAndManifestGeometryMismatch]' passed (0.005 seconds).
+Test Case '-[PackerTests.SSDAIReaderTests testRejectsTruncatedResidentPayloadAtReadTime]' started.
+Test Case '-[PackerTests.SSDAIReaderTests testRejectsTruncatedResidentPayloadAtReadTime]' passed (0.003 seconds).
+Test Case '-[PackerTests.SSDAIReaderTests testSourceVerificationRejectsBadDigestMissingReceiptAndMovedPath]' started.
+Test Case '-[PackerTests.SSDAIReaderTests testSourceVerificationRejectsBadDigestMissingReceiptAndMovedPath]' passed (0.010 seconds).
+Test Suite 'SSDAIReaderTests' passed at 2026-11-30 17:22:35.118.
+	 Executed 8 tests, with 0 failures (0 unexpected) in 0.030 (0.031) seconds
+Test Suite 'SharedExpertTileTests' started at 2026-11-30 17:22:35.118.
+Test Case '-[PackerTests.SharedExpertTileTests testInlinePackersThrowInsteadOfTrappingOnBadGeometry]' started.
+Test Case '-[PackerTests.SharedExpertTileTests testInlinePackersThrowInsteadOfTrappingOnBadGeometry]' passed (0.000 seconds).
+Test Case '-[PackerTests.SharedExpertTileTests testSharedExpertQ8SlicesReconstructBitExactly]' started.
+Test Case '-[PackerTests.SharedExpertTileTests testSharedExpertQ8SlicesReconstructBitExactly]' passed (0.005 seconds).
+Test Case '-[PackerTests.SharedExpertTileTests testSlicedRecordRejectsTruncatedInputs]' started.
+Test Case '-[PackerTests.SharedExpertTileTests testSlicedRecordRejectsTruncatedInputs]' passed (0.000 seconds).
+Test Suite 'SharedExpertTileTests' passed at 2026-11-30 17:22:35.123.
+	 Executed 3 tests, with 0 failures (0 unexpected) in 0.005 (0.005) seconds
+Test Suite 'StreamingVerificationTests' started at 2026-11-30 17:22:35.123.
+Test Case '-[PackerTests.StreamingVerificationTests testPackageReceiptCanonicalEncodingSortsFileDigests]' started.
+Test Case '-[PackerTests.StreamingVerificationTests testPackageReceiptCanonicalEncodingSortsFileDigests]' passed (0.000 seconds).
+Test Case '-[PackerTests.StreamingVerificationTests testStreamingSHA256RejectsNonPositiveChunkSize]' started.
+Test Case '-[PackerTests.StreamingVerificationTests testStreamingSHA256RejectsNonPositiveChunkSize]' passed (0.000 seconds).
+Test Case '-[PackerTests.StreamingVerificationTests testStreamingSHA256UsesBoundedChunksAndMatchesWholeContentDigest]' started.
+Test Case '-[PackerTests.StreamingVerificationTests testStreamingSHA256UsesBoundedChunksAndMatchesWholeContentDigest]' passed (0.000 seconds).
+Test Suite 'StreamingVerificationTests' passed at 2026-11-30 17:22:35.124.
+	 Executed 3 tests, with 0 failures (0 unexpected) in 0.001 (0.001) seconds
+Test Suite 'UnshardedWeightStoreTests' started at 2026-11-30 17:22:35.124.
+Test Case '-[PackerTests.UnshardedWeightStoreTests testRealFormatPLEGatherUsesHashEOSLatchingAndFP16Rows]' started.
+Test Case '-[PackerTests.UnshardedWeightStoreTests testRealFormatPLEGatherUsesHashEOSLatchingAndFP16Rows]' passed (0.003 seconds).
+Test Case '-[PackerTests.UnshardedWeightStoreTests testRealFormatSyntheticSourceStreamsQ8BF16AndWholeExperts]' started.
+Test Case '-[PackerTests.UnshardedWeightStoreTests testRealFormatSyntheticSourceStreamsQ8BF16AndWholeExperts]' passed (0.004 seconds).
+Test Suite 'UnshardedWeightStoreTests' passed at 2026-11-30 17:22:35.131.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.007 (0.007) seconds
+Test Suite 'V3PackerDriverTests' started at 2026-11-30 17:22:35.131.
+Test Case '-[PackerTests.V3PackerDriverTests testCapabilityMetadataTamperingFailsStrictVerification]' started.
+Test Case '-[PackerTests.V3PackerDriverTests testCapabilityMetadataTamperingFailsStrictVerification]' passed (0.073 seconds).
+Test Case '-[PackerTests.V3PackerDriverTests testLoaderRejectsEqualSizeRangeSwapAndTensorRemapping]' started.
+Test Case '-[PackerTests.V3PackerDriverTests testLoaderRejectsEqualSizeRangeSwapAndTensorRemapping]' passed (0.075 seconds).
+Test Case '-[PackerTests.V3PackerDriverTests testPackFailureLeavesOnlyStagingAndNeverOverwritesFinalPackage]' started.
+Test Case '-[PackerTests.V3PackerDriverTests testPackFailureLeavesOnlyStagingAndNeverOverwritesFinalPackage]' passed (0.084 seconds).
+Test Case '-[PackerTests.V3PackerDriverTests testPackRefusesUnverifiedSourceBeforeCreatingPackages]' started.
+Test Case '-[PackerTests.V3PackerDriverTests testPackRefusesUnverifiedSourceBeforeCreatingPackages]' passed (0.003 seconds).
+Test Case '-[PackerTests.V3PackerDriverTests testPackRoundTripsEveryFixtureComponentAndIsCanonical]' started.
+Test Case '-[PackerTests.V3PackerDriverTests testPackRoundTripsEveryFixtureComponentAndIsCanonical]' passed (0.146 seconds).
+Test Case '-[PackerTests.V3PackerDriverTests testPackWithoutMTPRecordsAbsentAndDoesNotClaimPhaseB2Readiness]' started.
+Test Case '-[PackerTests.V3PackerDriverTests testPackWithoutMTPRecordsAbsentAndDoesNotClaimPhaseB2Readiness]' passed (0.073 seconds).
+Test Case '-[PackerTests.V3PackerDriverTests testPostPublicationVerificationFailureRollsBackEveryFinalRoot]' started.
+Test Case '-[PackerTests.V3PackerDriverTests testPostPublicationVerificationFailureRollsBackEveryFinalRoot]' passed (0.121 seconds).
+Test Suite 'V3PackerDriverTests' passed at 2026-11-30 17:22:35.708.
+	 Executed 7 tests, with 0 failures (0 unexpected) in 0.576 (0.576) seconds
+Test Suite 'PackerTests.xctest' passed at 2026-11-30 17:22:35.708.
+	 Executed 51 tests, with 2 tests skipped and 0 failures (0 unexpected) in 5.894 (5.898) seconds
+Test Suite 'All tests' passed at 2026-11-30 17:22:35.708.
+	 Executed 51 tests, with 2 tests skipped and 0 failures (0 unexpected) in 5.894 (5.899) seconds
+Test Suite 'All tests' started at 2026-11-30 17:22:36.106.
+Test Suite 'PackageTests.xctest' started at 2026-11-30 17:22:36.106.
+Test Suite 'PackageTests' started at 2026-11-30 17:22:36.106.
+Test Case '-[PackageTests.PackageTests testByteRangeRejectsOverflowBeforeComputingItsEnd]' started.
+Test Case '-[PackageTests.PackageTests testByteRangeRejectsOverflowBeforeComputingItsEnd]' passed (0.001 seconds).
+Test Case '-[PackageTests.PackageTests testGlobalCoverageAcceptsDisjointCompleteRanges]' started.
+Test Case '-[PackageTests.PackageTests testGlobalCoverageAcceptsDisjointCompleteRanges]' passed (0.001 seconds).
+Test Case '-[PackageTests.PackageTests testGlobalCoverageRejectsDuplicateAuthoritativeCoverage]' started.
+Test Case '-[PackageTests.PackageTests testGlobalCoverageRejectsDuplicateAuthoritativeCoverage]' passed (0.000 seconds).
+Test Case '-[PackageTests.PackageTests testGlobalCoverageRejectsGaps]' started.
+Test Case '-[PackageTests.PackageTests testGlobalCoverageRejectsGaps]' passed (0.000 seconds).
+Test Case '-[PackageTests.PackageTests testGlobalCoverageRejectsMissingFinalExtent]' started.
+Test Case '-[PackageTests.PackageTests testGlobalCoverageRejectsMissingFinalExtent]' passed (0.000 seconds).
+Test Case '-[PackageTests.PackageTests testGlobalCoverageRejectsOverlaps]' started.
+Test Case '-[PackageTests.PackageTests testGlobalCoverageRejectsOverlaps]' passed (0.000 seconds).
+Test Case '-[PackageTests.PackageTests testIntentionalReplicasAreValidatedAcrossClusterManifests]' started.
+Test Case '-[PackageTests.PackageTests testIntentionalReplicasAreValidatedAcrossClusterManifests]' passed (0.000 seconds).
+Test Case '-[PackageTests.PackageTests testManifestCanonicalEncodingAndDigestIgnorePlacementOrder]' started.
+Test Case '-[PackageTests.PackageTests testManifestCanonicalEncodingAndDigestIgnorePlacementOrder]' passed (0.001 seconds).
+Test Case '-[PackageTests.PackageTests testManifestPathsMustBeCleanContainedRelativePaths]' started.
+Test Case '-[PackageTests.PackageTests testManifestPathsMustBeCleanContainedRelativePaths]' passed (0.000 seconds).
+Test Case '-[PackageTests.PackageTests testManifestRejectsNodeRankFormatVersionAndOverlappingPayloads]' started.
+Test Case '-[PackageTests.PackageTests testManifestRejectsNodeRankFormatVersionAndOverlappingPayloads]' passed (0.000 seconds).
+Test Case '-[PackageTests.PackageTests testPayloadRangesRequireNonZero16KiBAlignmentButLogicalRangesDoNot]' started.
+Test Case '-[PackageTests.PackageTests testPayloadRangesRequireNonZero16KiBAlignmentButLogicalRangesDoNot]' passed (0.000 seconds).
+Test Case '-[PackageTests.PackageTests testPlacementSeparatesAuthoritativeOwnerReplicasAndConsumers]' started.
+Test Case '-[PackageTests.PackageTests testPlacementSeparatesAuthoritativeOwnerReplicasAndConsumers]' passed (0.000 seconds).
+Test Case '-[PackageTests.PackageTests testPLEAssignsFourOfSixteenHeadsPerRank]' started.
+Test Case '-[PackageTests.PackageTests testPLEAssignsFourOfSixteenHeadsPerRank]' passed (0.000 seconds).
+Test Case '-[PackageTests.PackageTests testQSAKVOwnershipUsesTwoPhysicalConsumerNodesPerHead]' started.
+Test Case '-[PackageTests.PackageTests testQSAKVOwnershipUsesTwoPhysicalConsumerNodesPerHead]' passed (0.000 seconds).
+Test Case '-[PackageTests.PackageTests testRoutePlanPreservesEveryOriginalTopKSlotAndRejectsDuplicates]' started.
+Test Case '-[PackageTests.PackageTests testRoutePlanPreservesEveryOriginalTopKSlotAndRejectsDuplicates]' passed (0.000 seconds).
+Test Case '-[PackageTests.PackageTests testSlicedExpertLayoutCoversExactGroup64BoundariesWithEqualPerNodeBytes]' started.
+Test Case '-[PackageTests.PackageTests testSlicedExpertLayoutCoversExactGroup64BoundariesWithEqualPerNodeBytes]' passed (0.102 seconds).
+Test Case '-[PackageTests.PackageTests testSyntheticFixturesCannotBeLabeledVerified]' started.
+Test Case '-[PackageTests.PackageTests testSyntheticFixturesCannotBeLabeledVerified]' passed (0.000 seconds).
+Test Case '-[PackageTests.PackageTests testTensorIDAndShapeHaveValidatedStableCodableForms]' started.
+Test Case '-[PackageTests.PackageTests testTensorIDAndShapeHaveValidatedStableCodableForms]' passed (0.000 seconds).
+Test Suite 'PackageTests' passed at 2026-11-30 17:22:36.214.
+	 Executed 18 tests, with 0 failures (0 unexpected) in 0.107 (0.108) seconds
+Test Suite 'PathContainmentTests' started at 2026-11-30 17:22:36.214.
+Test Case '-[PackageTests.PathContainmentTests testRejectsMissingFileAndDirectoryLeaf]' started.
+Test Case '-[PackageTests.PathContainmentTests testRejectsMissingFileAndDirectoryLeaf]' passed (0.001 seconds).
+Test Case '-[PackageTests.PathContainmentTests testRejectsSymlinkDirectoryComponentEvenInsideRoot]' started.
+Test Case '-[PackageTests.PathContainmentTests testRejectsSymlinkDirectoryComponentEvenInsideRoot]' passed (0.001 seconds).
+Test Case '-[PackageTests.PathContainmentTests testRejectsSymlinkFileEscapingRoot]' started.
+Test Case '-[PackageTests.PathContainmentTests testRejectsSymlinkFileEscapingRoot]' passed (0.001 seconds).
+Test Case '-[PackageTests.PathContainmentTests testResolvesContainedNestedRegularFile]' started.
+Test Case '-[PackageTests.PathContainmentTests testResolvesContainedNestedRegularFile]' passed (0.001 seconds).
+Test Suite 'PathContainmentTests' passed at 2026-11-30 17:22:36.218.
+	 Executed 4 tests, with 0 failures (0 unexpected) in 0.004 (0.004) seconds
+Test Suite 'PackageTests.xctest' passed at 2026-11-30 17:22:36.218.
+	 Executed 22 tests, with 0 failures (0 unexpected) in 0.111 (0.112) seconds
+Test Suite 'All tests' passed at 2026-11-30 17:22:36.218.
+	 Executed 22 tests, with 0 failures (0 unexpected) in 0.111 (0.113) seconds
+Test Suite 'All tests' started at 2026-11-30 17:22:36.596.
+Test Suite 'MetalBackendTests.xctest' started at 2026-11-30 17:22:36.597.
+Test Suite 'MetalKernelTests' started at 2026-11-30 17:22:36.597.
+Test Case '-[MetalBackendTests.MetalKernelTests testFourWaySlicedFused10MoEMatchesUnslicedCPUOracle]' started.
+Test Case '-[MetalBackendTests.MetalKernelTests testFourWaySlicedFused10MoEMatchesUnslicedCPUOracle]' passed (0.028 seconds).
+Test Case '-[MetalBackendTests.MetalKernelTests testGDNConvAndDeltaDecodeMatchCPUOracle]' started.
+Test Case '-[MetalBackendTests.MetalKernelTests testGDNConvAndDeltaDecodeMatchCPUOracle]' passed (0.001 seconds).
+Test Case '-[MetalBackendTests.MetalKernelTests testGDNPerHeadRMSNormMatchesCPUOracle]' started.
+Test Case '-[MetalBackendTests.MetalKernelTests testGDNPerHeadRMSNormMatchesCPUOracle]' passed (0.001 seconds).
+Test Case '-[MetalBackendTests.MetalKernelTests testHCGroupedRMSNormAndWriteInjectMatchCPUOracle]' started.
+Test Case '-[MetalBackendTests.MetalKernelTests testHCGroupedRMSNormAndWriteInjectMatchCPUOracle]' passed (0.001 seconds).
+Test Case '-[MetalBackendTests.MetalKernelTests testInlineQ8GEMVMatchesCPUOracle]' started.
+Test Case '-[MetalBackendTests.MetalKernelTests testInlineQ8GEMVMatchesCPUOracle]' passed (0.001 seconds).
+Test Suite 'MetalKernelTests' passed at 2026-11-30 17:22:36.628.
+	 Executed 5 tests, with 0 failures (0 unexpected) in 0.031 (0.031) seconds
+Test Suite 'PLEKernelTests' started at 2026-11-30 17:22:36.628.
+Test Case '-[MetalBackendTests.PLEKernelTests testFullPLECompositionAndNineRowStateMatchIndependentCPUOracle]' started.
+Test Case '-[MetalBackendTests.PLEKernelTests testFullPLECompositionAndNineRowStateMatchIndependentCPUOracle]' passed (0.146 seconds).
+Test Suite 'PLEKernelTests' passed at 2026-11-30 17:22:36.774.
+	 Executed 1 test, with 0 failures (0 unexpected) in 0.146 (0.146) seconds
+Test Suite 'PrefillGEMMTests' started at 2026-11-30 17:22:36.774.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMAdjacent2051And2052InputRowsMatchOracle]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMAdjacent2051And2052InputRowsMatchOracle]' passed (0.001 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMIsBitwiseDeterministic]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMIsBitwiseDeterministic]' passed (0.001 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMPairedDecodeBenchmark]' started.
+/Users/node2/Downloads/TTDD/project/Tests/MetalBackendTests/PrefillGEMMTests.swift:387: -[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMPairedDecodeBenchmark] : Test skipped - set TTDD_PREFILL_BENCHMARK=1 to run performance evidence
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMPairedDecodeBenchmark]' skipped (0.001 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMRejectsInvalidShapesAndShortBuffers]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMRejectsInvalidShapesAndShortBuffers]' passed (0.000 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMShortAndRaggedChunksMatchFP64Oracle]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMShortAndRaggedChunksMatchFP64Oracle]' passed (0.002 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchAllMissesWriteZero]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchAllMissesWriteZero]' passed (0.001 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchIsBitwiseDeterministicInTokenRouteOrder]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchIsBitwiseDeterministicInTokenRouteOrder]' passed (0.001 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchPairedDecodeBenchmark]' started.
+/Users/node2/Downloads/TTDD/project/Tests/MetalBackendTests/PrefillGEMMTests.swift:453: -[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchPairedDecodeBenchmark] : Test skipped - set TTDD_PREFILL_BENCHMARK=1 to run performance evidence
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchPairedDecodeBenchmark]' skipped (0.000 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchRejectsInvalidPlansAndBufferRanges]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchRejectsInvalidPlansAndBufferRanges]' passed (0.000 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchShortRaggedChunksMatchFP64Oracle]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchShortRaggedChunksMatchFP64Oracle]' passed (0.005 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertUnionDeduplicatesAndBoundsHiddenStorage]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertUnionDeduplicatesAndBoundsHiddenStorage]' passed (0.000 seconds).
+Test Suite 'PrefillGEMMTests' passed at 2026-11-30 17:22:36.787.
+	 Executed 11 tests, with 2 tests skipped and 0 failures (0 unexpected) in 0.013 (0.013) seconds
+Test Suite 'QSAKernelTests' started at 2026-11-30 17:22:36.787.
+Test Case '-[MetalBackendTests.QSAKernelTests testAffineKV8HandlesNegativeConstantZeroScaleAndPartialGroups]' started.
+Test Case '-[MetalBackendTests.QSAKernelTests testAffineKV8HandlesNegativeConstantZeroScaleAndPartialGroups]' passed (0.001 seconds).
+Test Case '-[MetalBackendTests.QSAKernelTests testIndexerPoolsRawKeysAndSumsFourIndependentReLUHeads]' started.
+Test Case '-[MetalBackendTests.QSAKernelTests testIndexerPoolsRawKeysAndSumsFourIndependentReLUHeads]' passed (0.004 seconds).
+Test Case '-[MetalBackendTests.QSAKernelTests testIndexerSelectionMatchesDenseBoundaryTiesPartialBudgetAndRaggedTail]' started.
+Test Case '-[MetalBackendTests.QSAKernelTests testIndexerSelectionMatchesDenseBoundaryTiesPartialBudgetAndRaggedTail]' passed (0.001 seconds).
+Test Case '-[MetalBackendTests.QSAKernelTests testIndexerSelectionRanksDistinctScoresDescending]' started.
+Test Case '-[MetalBackendTests.QSAKernelTests testIndexerSelectionRanksDistinctScoresDescending]' passed (0.001 seconds).
+Test Case '-[MetalBackendTests.QSAKernelTests testSparseAttentionSingleLiteralKVRow]' started.
+Test Case '-[MetalBackendTests.QSAKernelTests testSparseAttentionSingleLiteralKVRow]' passed (0.001 seconds).
+Test Case '-[MetalBackendTests.QSAKernelTests testSparseAttentionTwoLiteralRowsUsesNormalizedSoftmax]' started.
+Test Case '-[MetalBackendTests.QSAKernelTests testSparseAttentionTwoLiteralRowsUsesNormalizedSoftmax]' passed (0.000 seconds).
+Test Case '-[MetalBackendTests.QSAKernelTests testWeightedNormNeoXRoPEKV8AndOutputGateMatchCPUOracle]' started.
+Test Case '-[MetalBackendTests.QSAKernelTests testWeightedNormNeoXRoPEKV8AndOutputGateMatchCPUOracle]' passed (0.002 seconds).
+Test Suite 'QSAKernelTests' passed at 2026-11-30 17:22:36.797.
+	 Executed 7 tests, with 0 failures (0 unexpected) in 0.010 (0.010) seconds
+Test Suite 'MetalBackendTests.xctest' passed at 2026-11-30 17:22:36.797.
+	 Executed 24 tests, with 2 tests skipped and 0 failures (0 unexpected) in 0.199 (0.200) seconds
+Test Suite 'All tests' passed at 2026-11-30 17:22:36.797.
+	 Executed 24 tests, with 2 tests skipped and 0 failures (0 unexpected) in 0.199 (0.201) seconds
+Q8_ORACLE_MAX_ABS batch=1 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=2 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q4_ORACLE_MAX_ABS batch=1 error=8.87725240539261e-10
+Q4_ORACLE_MAX_ABS batch=2 error=1.7014314696722765e-09
+Q4_ORACLE_MAX_ABS batch=3 error=2.1479279813108043e-09
+Q4_ORACLE_MAX_ABS batch=4 error=1.5265324310176354e-08
+Q4_ORACLE_MAX_ABS batch=5 error=6.946216477010658e-09
+Test Suite 'All tests' started at 2026-11-30 17:22:37.158.
+Test Suite 'CoreTests.xctest' started at 2026-11-30 17:22:37.159.
+Test Suite 'CoreTests' started at 2026-11-30 17:22:37.159.
+Test Case '-[CoreTests.CoreTests testClusterIdentityCanonicalDigestIsIndependentOfDictionaryOrder]' started.
+Test Case '-[CoreTests.CoreTests testClusterIdentityCanonicalDigestIsIndependentOfDictionaryOrder]' passed (0.002 seconds).
+Test Case '-[CoreTests.CoreTests testClusterIdentityDigestChangesForEveryBoundField]' started.
+Test Case '-[CoreTests.CoreTests testClusterIdentityDigestChangesForEveryBoundField]' passed (0.001 seconds).
+Test Case '-[CoreTests.CoreTests testClusterIdentityDigestUsesDomainSeparation]' started.
+Test Case '-[CoreTests.CoreTests testClusterIdentityDigestUsesDomainSeparation]' passed (0.000 seconds).
+Test Case '-[CoreTests.CoreTests testClusterIdentityRequiresExactlyFourDistinctRanks]' started.
+Test Case '-[CoreTests.CoreTests testClusterIdentityRequiresExactlyFourDistinctRanks]' passed (0.000 seconds).
+Test Case '-[CoreTests.CoreTests testDigestRequiresExactly32BytesAndCanonicalLowercaseHex]' started.
+Test Case '-[CoreTests.CoreTests testDigestRequiresExactly32BytesAndCanonicalLowercaseHex]' passed (0.000 seconds).
+Test Case '-[CoreTests.CoreTests testNodeIDCodableUsesCanonicalNameAndValidatesIt]' started.
+Test Case '-[CoreTests.CoreTests testNodeIDCodableUsesCanonicalNameAndValidatesIt]' passed (0.000 seconds).
+Test Case '-[CoreTests.CoreTests testNodeIDMapsCanonicalNamesToUniqueRanks]' started.
+Test Case '-[CoreTests.CoreTests testNodeIDMapsCanonicalNamesToUniqueRanks]' passed (0.000 seconds).
+Test Case '-[CoreTests.CoreTests testNodeIDRejectsInvalidNamesAndRankMismatch]' started.
+Test Case '-[CoreTests.CoreTests testNodeIDRejectsInvalidNamesAndRankMismatch]' passed (0.000 seconds).
+Test Case '-[CoreTests.CoreTests testPackageVerificationStatesHaveDistinctStableCodableNames]' started.
+Test Case '-[CoreTests.CoreTests testPackageVerificationStatesHaveDistinctStableCodableNames]' passed (0.000 seconds).
+Test Case '-[CoreTests.CoreTests testRankAcceptsOnlyTheFourClusterRanks]' started.
+Test Case '-[CoreTests.CoreTests testRankAcceptsOnlyTheFourClusterRanks]' passed (0.000 seconds).
+Test Case '-[CoreTests.CoreTests testRankCodableIsAValidatedInteger]' started.
+Test Case '-[CoreTests.CoreTests testRankCodableIsAValidatedInteger]' passed (0.000 seconds).
+Test Case '-[CoreTests.CoreTests testRunAndSequenceIDsPreserveFullUInt64ValuesWithoutRandomness]' started.
+Test Case '-[CoreTests.CoreTests testRunAndSequenceIDsPreserveFullUInt64ValuesWithoutRandomness]' passed (0.000 seconds).
+Test Case '-[CoreTests.CoreTests testSHA256UsesTheStandardContentDigest]' started.
+Test Case '-[CoreTests.CoreTests testSHA256UsesTheStandardContentDigest]' passed (0.000 seconds).
+Test Suite 'CoreTests' passed at 2026-11-30 17:22:37.165.
+	 Executed 13 tests, with 0 failures (0 unexpected) in 0.005 (0.006) seconds
+Test Suite 'CoreTests.xctest' passed at 2026-11-30 17:22:37.165.
+	 Executed 13 tests, with 0 failures (0 unexpected) in 0.005 (0.006) seconds
+Test Suite 'All tests' passed at 2026-11-30 17:22:37.165.
+	 Executed 13 tests, with 0 failures (0 unexpected) in 0.005 (0.007) seconds
+◇ Test run started.
+↳ Testing Library Version: 2403
+↳ Target Platform: arm64e-apple-macos14.0
+✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.
+◇ Test run started.
+↳ Testing Library Version: 2403
+↳ Target Platform: arm64e-apple-macos14.0
+✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.
+◇ Test run started.
+↳ Testing Library Version: 2403
+↳ Target Platform: arm64e-apple-macos14.0
+✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.
+◇ Test run started.
+↳ Testing Library Version: 2403
+↳ Target Platform: arm64e-apple-macos14.0
+✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.
+◇ Test run started.
+↳ Testing Library Version: 2403
+↳ Target Platform: arm64e-apple-macos14.0
+✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.
+◇ Test run started.
+↳ Testing Library Version: 2403
+↳ Target Platform: arm64e-apple-macos14.0
+✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.

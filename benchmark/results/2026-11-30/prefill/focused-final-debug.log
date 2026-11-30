@@ -1,0 +1,277 @@
+Building for debugging...
+[Computing dependencies]
+[1 / 5]
+[2 / 11] MetalBackend
+[4 / 13] MetalBackend
+[9 / 14] MetalBackend
+[10 / 13] MetalBackendTests-product
+[12 / 15] MetalBackendTests-product
+[17 / 19] MetalBackendTests-product
+[20 / 21] PackerTests-product
+[23 / 24] RuntimeTests-product
+[28 / 29] ttdd-product
+Build complete! (3,00 secs)
+Test Suite 'Selected tests' started at 2026-11-30 17:20:04.762.
+Test Suite 'TransportTests.xctest' started at 2026-11-30 17:20:04.762.
+Test Suite 'TransportTests.xctest' passed at 2026-11-30 17:20:04.762.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds
+Test Suite 'Selected tests' passed at 2026-11-30 17:20:04.762.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds
+Test Suite 'Selected tests' started at 2026-11-30 17:20:04.843.
+Test Suite 'RuntimeTests.xctest' started at 2026-11-30 17:20:04.844.
+Test Suite 'RuntimeTests.xctest' passed at 2026-11-30 17:20:04.844.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds
+Test Suite 'Selected tests' passed at 2026-11-30 17:20:04.844.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds
+Test Suite 'Selected tests' started at 2026-11-30 17:20:04.924.
+Test Suite 'PackerTests.xctest' started at 2026-11-30 17:20:04.925.
+Test Suite 'PackerTests.xctest' passed at 2026-11-30 17:20:04.925.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds
+Test Suite 'Selected tests' passed at 2026-11-30 17:20:04.925.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds
+Test Suite 'Selected tests' started at 2026-11-30 17:20:05.003.
+Test Suite 'PackageTests.xctest' started at 2026-11-30 17:20:05.003.
+Test Suite 'PackageTests.xctest' passed at 2026-11-30 17:20:05.003.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds
+Test Suite 'Selected tests' passed at 2026-11-30 17:20:05.003.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds
+Test Suite 'Selected tests' started at 2026-11-30 17:20:05.062.
+Test Suite 'MetalBackendTests.xctest' started at 2026-11-30 17:20:05.063.
+Test Suite 'PrefillGEMMTests' started at 2026-11-30 17:20:05.063.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMAdjacent2051And2052InputRowsMatchOracle]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMAdjacent2051And2052InputRowsMatchOracle]' passed (0.026 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMIsBitwiseDeterministic]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMIsBitwiseDeterministic]' passed (0.002 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMPairedDecodeBenchmark]' started.
+/Users/node2/Downloads/TTDD/project/Tests/MetalBackendTests/PrefillGEMMTests.swift:387: -[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMPairedDecodeBenchmark] : Test skipped - set TTDD_PREFILL_BENCHMARK=1 to run performance evidence
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMPairedDecodeBenchmark]' skipped (0.001 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMRejectsInvalidShapesAndShortBuffers]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMRejectsInvalidShapesAndShortBuffers]' passed (0.000 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMShortAndRaggedChunksMatchFP64Oracle]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testInlineQ8GEMMShortAndRaggedChunksMatchFP64Oracle]' passed (0.005 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchAllMissesWriteZero]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchAllMissesWriteZero]' passed (0.001 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchIsBitwiseDeterministicInTokenRouteOrder]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchIsBitwiseDeterministicInTokenRouteOrder]' passed (0.007 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchPairedDecodeBenchmark]' started.
+/Users/node2/Downloads/TTDD/project/Tests/MetalBackendTests/PrefillGEMMTests.swift:453: -[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchPairedDecodeBenchmark] : Test skipped - set TTDD_PREFILL_BENCHMARK=1 to run performance evidence
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchPairedDecodeBenchmark]' skipped (0.000 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchRejectsInvalidPlansAndBufferRanges]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchRejectsInvalidPlansAndBufferRanges]' passed (0.000 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchShortRaggedChunksMatchFP64Oracle]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertBatchShortRaggedChunksMatchFP64Oracle]' passed (0.147 seconds).
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertUnionDeduplicatesAndBoundsHiddenStorage]' started.
+Test Case '-[MetalBackendTests.PrefillGEMMTests testSlicedQ4ExpertUnionDeduplicatesAndBoundsHiddenStorage]' passed (0.000 seconds).
+Test Suite 'PrefillGEMMTests' passed at 2026-11-30 17:20:05.252.
+	 Executed 11 tests, with 2 tests skipped and 0 failures (0 unexpected) in 0.188 (0.189) seconds
+Test Suite 'MetalBackendTests.xctest' passed at 2026-11-30 17:20:05.252.
+	 Executed 11 tests, with 2 tests skipped and 0 failures (0 unexpected) in 0.188 (0.189) seconds
+Test Suite 'Selected tests' passed at 2026-11-30 17:20:05.252.
+	 Executed 11 tests, with 2 tests skipped and 0 failures (0 unexpected) in 0.188 (0.190) seconds
+Q8_ORACLE_MAX_ABS batch=1 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=1 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=1 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=1 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=1 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=1 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=1 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=2 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=2 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=2 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=2 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=2 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=2 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=2 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=2 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=2 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=2 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=2 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=2 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=2 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=2 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=3 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=5 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=8 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q8_ORACLE_MAX_ABS batch=9 error=3.2146954254130833e-06
+Q4_ORACLE_MAX_ABS batch=1 error=8.87725240539261e-10
+Q4_ORACLE_MAX_ABS batch=2 error=1.7014314696722765e-09
+Q4_ORACLE_MAX_ABS batch=3 error=2.1479279813108043e-09
+Q4_ORACLE_MAX_ABS batch=4 error=1.5265324310176354e-08
+Q4_ORACLE_MAX_ABS batch=5 error=6.946216477010658e-09
+Test Suite 'Selected tests' started at 2026-11-30 17:20:05.329.
+Test Suite 'CoreTests.xctest' started at 2026-11-30 17:20:05.330.
+Test Suite 'CoreTests.xctest' passed at 2026-11-30 17:20:05.330.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds
+Test Suite 'Selected tests' passed at 2026-11-30 17:20:05.330.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds
