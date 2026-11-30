@@ -1,0 +1,353 @@
+import Foundation
+import Core
+import Package
+import Transport
+
+public enum DistributedHCPhase: String, Codable, Sendable {
+    case attention
+    case mlp
+}
+
+public enum DistributedReductionPhase: String, Codable, Sendable {
+    case attention
+    case moe
+}
+
+public enum DistributedLayerStep: String, Codable, Sendable {
+    case attentionHCRead
+    case gdn
+    case qsa
+    case attentionAllReduce
+    case attentionHCWrite
+    case mlpHCRead
+    case routerTop10
+    case cacheResolve
+    case cacheLoad
+    case routedQ4Partial
+    case sharedPartial
+    case moeAllReduce
+    case mlpHCWrite
+}
+
+public enum DistributedLayerTraceOutcome: String, Codable, Sendable {
+    case succeeded
+    case failed
+}
+
+public struct DistributedLayerTraceEntry: Equatable, Codable, Sendable {
+    public let step: DistributedLayerStep
+    public let outcome: DistributedLayerTraceOutcome
+    public let durationNanoseconds: UInt64
+    public var cacheHits: Int
+    public var cacheMisses: Int
+    public let failure: String?
+
+    public init(
+        step: DistributedLayerStep,
+        outcome: DistributedLayerTraceOutcome,
+        durationNanoseconds: UInt64,
+        cacheHits: Int = 0,
+        cacheMisses: Int = 0,
+        failure: String? = nil
+    ) {
+        self.step = step
+        self.outcome = outcome
+        self.durationNanoseconds = durationNanoseconds
+        self.cacheHits = cacheHits
+        self.cacheMisses = cacheMisses
+        self.failure = failure
+    }
+}
+
+public enum DistributedLayerError: Error, Equatable, Sendable {
+    case invalidLayer(Int)
+    case invalidPosition(Int)
+    case invalidShape(step: DistributedLayerStep, expected: Int, actual: Int)
+    case invalidRouteCount(Int)
+    case nonFiniteOutput(DistributedLayerStep)
+    case stageFailed(DistributedLayerStep, String)
+}
+
+public struct DistributedHCRead: Equatable, Sendable {
+    public let input: [Float]
+    public let normalized: [Float]
+
+    public init(input: [Float], normalized: [Float]) {
+        self.input = input
+        self.normalized = normalized
+    }
+}
+
+public struct DistributedRoutedSlice: Equatable, Sendable {
+    public let route: UnshardedRoute
+    public let cache: CacheLookupResult
+    public let slice: ExpertSlice
+
+    public init(route: UnshardedRoute, cache: CacheLookupResult, slice: ExpertSlice) {
+        self.route = route
+        self.cache = cache
+        self.slice = slice
+    }
+}
+
+public struct DistributedLayerResult: Equatable, Sendable {
+    public let residual: [Float16]
+    public let attentionOutput: [Float]
+    public let moeOutput: [Float]
+    public let routes: [UnshardedRoute]
+    public let trace: [DistributedLayerTraceEntry]
+
+    public init(
+        residual: [Float16], attentionOutput: [Float], moeOutput: [Float],
+        routes: [UnshardedRoute], trace: [DistributedLayerTraceEntry]
+    ) {
+        self.residual = residual
+        self.attentionOutput = attentionOutput
+        self.moeOutput = moeOutput
+        self.routes = routes
+        self.trace = trace
+    }
+}
+
+public protocol DistributedFP32AllReducing {
+    func allReduceFP32(
+        _ values: inout [Float], layer: UInt8, phase: DistributedReductionPhase
+    ) throws
+}
+
+extension BidirectionalRingTransport: DistributedFP32AllReducing {
+    public func allReduceFP32(
+        _ values: inout [Float], layer: UInt8, phase: DistributedReductionPhase
+    ) throws {
+        try values.withUnsafeMutableBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            try allReduceFP32(inPlace: base, count: buffer.count, layer: layer)
+        }
+    }
+}
+
+public protocol DistributedLayerBackend {
+    func hcRead(
+        layer: Int, phase: DistributedHCPhase, residual: [Float16]
+    ) throws -> DistributedHCRead
+    func localGDN(layer: Int, position: Int, input: [Float]) throws -> [Float]
+    func localQSA(layer: Int, position: Int, input: [Float]) throws -> [Float]
+    func hcWrite(
+        layer: Int, phase: DistributedHCPhase, residual: [Float16],
+        normalized: [Float], blockOutput: [Float]
+    ) throws -> [Float16]
+    func routerLogits(layer: Int, input: [Float]) throws -> [Float]
+    func loadExpertSlices(_ slices: [DistributedRoutedSlice]) throws
+    func routedQ4Partial(
+        layer: Int, input: [Float], slices: [DistributedRoutedSlice]
+    ) throws -> [Float]
+    func sharedPartial(layer: Int, input: [Float], slice: ExpertSlice) throws -> [Float]
+}
+
+public final class DistributedLayerExecutor {
+    public static let hiddenDim = 2560
+    public static let hcStreams = 4
+    public static let expertCount = 512
+    public static let topK = 10
+
+    public let rank: Rank
+    public let cache: SynchronizedGlobalExpertCache
+    public private(set) var lastTrace: [DistributedLayerTraceEntry] = []
+
+    private let backend: any DistributedLayerBackend
+    private let allReduce: any DistributedFP32AllReducing
+    private let layout = SlicedExpertLayout()
+
+    public init(
+        rank: Rank,
+        backend: any DistributedLayerBackend,
+        allReduce: any DistributedFP32AllReducing,
+        cache: SynchronizedGlobalExpertCache
+    ) {
+        self.rank = rank
+        self.backend = backend
+        self.allReduce = allReduce
+        self.cache = cache
+    }
+
+    public convenience init(
+        rank: Rank,
+        backend: any DistributedLayerBackend,
+        allReduce: any DistributedFP32AllReducing,
+        cacheCapacity: Int
+    ) {
+        self.init(
+            rank: rank, backend: backend, allReduce: allReduce,
+            cache: SynchronizedGlobalExpertCache(capacity: cacheCapacity)
+        )
+    }
+
+    public func execute(
+        layer: Int,
+        position: Int,
+        kind: Qwen38Geometry.LayerKind,
+        residual: [Float16]
+    ) throws -> DistributedLayerResult {
+        guard layer >= 0 && layer < Int(SlicedExpertLayout.layerCount) else {
+            throw DistributedLayerError.invalidLayer(layer)
+        }
+        guard position >= 0 else { throw DistributedLayerError.invalidPosition(position) }
+        let layerID = UInt8(layer)
+        var trace: [DistributedLayerTraceEntry] = []
+        defer { lastTrace = trace }
+
+        let attentionRead = try perform(.attentionHCRead, trace: &trace) {
+            try requireShape(residual, Self.hcStreams * Self.hiddenDim, step: .attentionHCRead)
+            let read = try backend.hcRead(layer: layer, phase: .attention, residual: residual)
+            try requireHCRead(read, step: .attentionHCRead)
+            return read
+        }
+        let localAttention = try perform(kind == .gdn ? .gdn : .qsa, trace: &trace) {
+            let output = switch kind {
+            case .gdn:
+                try backend.localGDN(layer: layer, position: position, input: attentionRead.input)
+            case .qsa:
+                try backend.localQSA(layer: layer, position: position, input: attentionRead.input)
+            }
+            try requireBlock(output, step: kind == .gdn ? .gdn : .qsa)
+            return output
+        }
+        let attentionOutput = try reduce(
+            localAttention, layer: layerID, phase: .attention, trace: &trace
+        )
+        let attentionResidual = try perform(.attentionHCWrite, trace: &trace) {
+            let output = try backend.hcWrite(
+                layer: layer, phase: .attention, residual: residual,
+                normalized: attentionRead.normalized, blockOutput: attentionOutput
+            )
+            try requireShape(output, Self.hcStreams * Self.hiddenDim, step: .attentionHCWrite)
+            return output
+        }
+
+        let mlpRead = try perform(.mlpHCRead, trace: &trace) {
+            let read = try backend.hcRead(layer: layer, phase: .mlp, residual: attentionResidual)
+            try requireHCRead(read, step: .mlpHCRead)
+            return read
+        }
+        let routes = try perform(.routerTop10, trace: &trace) {
+            let logits = try backend.routerLogits(layer: layer, input: mlpRead.input)
+            try requireShape(logits, Self.expertCount, step: .routerTop10)
+            let routes = try UnshardedMath.route(logits: logits, topK: Self.topK)
+            guard routes.count == Self.topK else {
+                throw DistributedLayerError.invalidRouteCount(routes.count)
+            }
+            return routes
+        }
+        let routedSlices = try perform(.cacheResolve, trace: &trace) {
+            let plan = try RoutePlan(layer: layerID, expertIDs: routes.map { UInt16($0.expertID) })
+            let lookups = cache.resolve(plan: plan)
+            return try zip(routes, lookups).map { route, lookup in
+                DistributedRoutedSlice(
+                    route: route, cache: lookup,
+                    slice: try layout.routedSlice(layer: layerID, expert: UInt16(route.expertID), rank: rank)
+                )
+            }
+        }
+        let cacheHits = routedSlices.reduce(0) { $0 + ($1.cache.isHit ? 1 : 0) }
+        trace[trace.count - 1].cacheHits = cacheHits
+        trace[trace.count - 1].cacheMisses = routedSlices.count - cacheHits
+        try perform(.cacheLoad, trace: &trace) {
+            let misses = routedSlices.filter { !$0.cache.isHit }
+            if !misses.isEmpty { try backend.loadExpertSlices(misses) }
+        }
+        var moePartial = try perform(.routedQ4Partial, trace: &trace) {
+            let output = try backend.routedQ4Partial(layer: layer, input: mlpRead.input, slices: routedSlices)
+            try requireBlock(output, step: .routedQ4Partial)
+            return output
+        }
+        let shared = try perform(.sharedPartial, trace: &trace) {
+            let output = try backend.sharedPartial(
+                layer: layer, input: mlpRead.input,
+                slice: try layout.sharedSlice(layer: layerID, rank: rank)
+            )
+            try requireBlock(output, step: .sharedPartial)
+            return output
+        }
+        for column in 0..<Self.hiddenDim {
+            moePartial[column] += shared[column]
+        }
+        guard moePartial.allSatisfy(\.isFinite) else {
+            throw DistributedLayerError.nonFiniteOutput(.sharedPartial)
+        }
+        let moeOutput = try reduce(moePartial, layer: layerID, phase: .moe, trace: &trace)
+        let finalResidual = try perform(.mlpHCWrite, trace: &trace) {
+            let output = try backend.hcWrite(
+                layer: layer, phase: .mlp, residual: attentionResidual,
+                normalized: mlpRead.normalized, blockOutput: moeOutput
+            )
+            try requireShape(output, Self.hcStreams * Self.hiddenDim, step: .mlpHCWrite)
+            return output
+        }
+        return DistributedLayerResult(
+            residual: finalResidual, attentionOutput: attentionOutput,
+            moeOutput: moeOutput, routes: routes, trace: trace
+        )
+    }
+
+    private func reduce(
+        _ local: [Float], layer: UInt8,
+        phase: DistributedReductionPhase,
+        trace: inout [DistributedLayerTraceEntry]
+    ) throws -> [Float] {
+        let step: DistributedLayerStep = phase == .attention ? .attentionAllReduce : .moeAllReduce
+        return try perform(step, trace: &trace) {
+            var output = local
+            try allReduce.allReduceFP32(&output, layer: layer, phase: phase)
+            try requireBlock(output, step: step)
+            return output
+        }
+    }
+
+    private func perform<T>(
+        _ step: DistributedLayerStep,
+        trace: inout [DistributedLayerTraceEntry],
+        operation: () throws -> T
+    ) throws -> T {
+        let start = DispatchTime.now().uptimeNanoseconds
+        do {
+            let value = try operation()
+            let entry = DistributedLayerTraceEntry(
+                step: step, outcome: .succeeded,
+                durationNanoseconds: DispatchTime.now().uptimeNanoseconds &- start
+            )
+            trace.append(entry)
+            return value
+        } catch {
+            trace.append(DistributedLayerTraceEntry(
+                step: step, outcome: .failed,
+                durationNanoseconds: DispatchTime.now().uptimeNanoseconds &- start,
+                failure: String(describing: error)
+            ))
+            if let distributed = error as? DistributedLayerError { throw distributed }
+            throw DistributedLayerError.stageFailed(step, String(describing: error))
+        }
+    }
+
+    private func requireHCRead(_ read: DistributedHCRead, step: DistributedLayerStep) throws {
+        try requireShape(read.input, Self.hiddenDim, step: step)
+        try requireShape(read.normalized, Self.hcStreams * Self.hiddenDim, step: step)
+        guard read.input.allSatisfy(\.isFinite), read.normalized.allSatisfy(\.isFinite) else {
+            throw DistributedLayerError.nonFiniteOutput(step)
+        }
+    }
+
+    private func requireBlock(_ output: [Float], step: DistributedLayerStep) throws {
+        try requireShape(output, Self.hiddenDim, step: step)
+        guard output.allSatisfy(\.isFinite) else {
+            throw DistributedLayerError.nonFiniteOutput(step)
+        }
+    }
+
+    private func requireShape<T>(
+        _ values: [T], _ expected: Int, step: DistributedLayerStep
+    ) throws {
+        guard values.count == expected else {
+            throw DistributedLayerError.invalidShape(step: step, expected: expected, actual: values.count)
+        }
+    }
+}
