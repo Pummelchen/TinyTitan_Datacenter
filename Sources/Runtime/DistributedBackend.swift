@@ -222,6 +222,11 @@ public final class DistributedBackend: DistributedLayerBackend {
         let wide = configuration.hcStreams * configuration.hiddenDim
         guard residual.count == wide else { throw DistributedBackendError.invalidShape("HC residual") }
         let prefix = try hcPrefix(layer: layer, phase: phase)
+        return try hcRead(prefix: prefix, residual: residual)
+    }
+
+    private func hcRead(prefix: String, residual: [Float16]) throws -> DistributedHCRead {
+        let wide = configuration.hcStreams * configuration.hiddenDim
         let norm = try bf16Buffer(named: prefix + ".hc_norm", shape: [UInt64(wide)], label: "hc_norm")
         try copy(residual.map(Float.init), to: state.wideResidual)
         try gpu("hc.norm") { command in
@@ -774,6 +779,56 @@ public final class DistributedBackend: DistributedLayerBackend {
     }
 }
 
+extension DistributedBackend {
+    public func embeddingRow(token: Int, vocabularySize: Int) throws -> [Float] {
+        guard vocabularySize > 0, vocabularySize % 4 == 0, token >= 0, token < vocabularySize else {
+            throw DistributedBackendError.invalidShape("embedding token")
+        }
+        let shardSize = vocabularySize / 4
+        let root = Rank(rawValue: UInt8(token / shardSize))!
+        guard rank == root else { return [] }
+        let tiles = try q8WeightBuffer(
+            named: "model.language_model.embed_tokens.weight",
+            shape: [UInt64(vocabularySize), UInt64(configuration.hiddenDim)],
+            logicalRange: (UInt64(token), 1), logicalDimension: 0,
+            expectedBytes: (configuration.hiddenDim / 64) * 68
+        )
+        let data = Self.stateData(tiles)
+        return (0..<configuration.hiddenDim).map { column in
+            let group = column / 64
+            let base = group * 68
+            let scale = BF16.toFloat(UInt16(data[base + 64]) | UInt16(data[base + 65]) << 8)
+            let bias = BF16.toFloat(UInt16(data[base + 66]) | UInt16(data[base + 67]) << 8)
+            return Float(data[base + column % 64]) * scale + bias
+        }
+    }
+
+    public func finalDecision(
+        residual: [Float16], vocabularySize: Int, transport: any DistributedRunnerTransporting
+    ) throws -> (logit: Float, token: Int) {
+        guard vocabularySize > 0, vocabularySize % 4 == 0 else {
+            throw DistributedBackendError.invalidShape("vocabulary")
+        }
+        let hidden = try hcRead(
+            prefix: "model.language_model.hyper_connection_mixer", residual: residual
+        ).input
+        let shardSize = vocabularySize / 4
+        let offset = Int(rank.rawValue) * shardSize
+        let logits = try q8Project(
+            name: "lm_head.weight", rows: vocabularySize, columns: configuration.hiddenDim,
+            input: hidden, logicalRange: (UInt64(offset), UInt64(shardSize)), logicalDimension: 0
+        )
+        guard logits.count == shardSize, logits.allSatisfy(\.isFinite) else {
+            throw DistributedBackendError.invalidShape("local LM head")
+        }
+        var localIndex = 0
+        for index in logits.indices where logits[index] > logits[localIndex] { localIndex = index }
+        return try transport.globalArgmax(
+            localLogit: logits[localIndex], localToken: offset + localIndex
+        )
+    }
+}
+
 private struct DistributedBackendFullState: Codable {
     let currentPosition: Int
     let gdnPositions: [Int]
@@ -794,6 +849,28 @@ private struct DistributedBackendFullState: Codable {
 }
 
 extension DistributedBackend {
+    public func checkpointDescriptor() throws -> DistributedCheckpointDescriptor {
+        DistributedCheckpointDescriptor(
+            rank: rank.rawValue,
+            clusterIdentity: try manifest.clusterIdentity.canonicalDigest().hex,
+            modelIdentity: manifest.clusterIdentity.modelIdentity,
+            packageIdentity: manifest.clusterIdentity.nodePackageDigests[manifest.node]?.hex,
+            position: state.currentPosition, cacheCapacity: cacheCapacity
+        )
+    }
+
+    public func checkpointDescriptor(for data: Data) throws -> DistributedCheckpointDescriptor {
+        try validateFullState(data)
+        let saved = try PropertyListDecoder().decode(DistributedBackendFullState.self, from: data)
+        return DistributedCheckpointDescriptor(
+            rank: rank.rawValue,
+            clusterIdentity: try manifest.clusterIdentity.canonicalDigest().hex,
+            modelIdentity: manifest.clusterIdentity.modelIdentity,
+            packageIdentity: manifest.clusterIdentity.nodePackageDigests[manifest.node]?.hex,
+            position: saved.currentPosition, cacheCapacity: cacheCapacity
+        )
+    }
+
     public func captureFullState() throws -> Data {
         guard expertLoadBackups.isEmpty else {
             throw DistributedBackendError.unsupported("checkpoint with pending expert slices")

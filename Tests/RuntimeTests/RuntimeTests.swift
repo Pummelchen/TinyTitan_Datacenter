@@ -80,6 +80,16 @@ final class RuntimeTests: XCTestCase {
             ("key maps to empty slot", makeCacheState(keyToSlot: [keyA: 0])),
             ("orphan LRU slot", makeCacheState(lruOrder: [0])),
             ("malformed empty state", makeCacheState(freeSlots: [])),
+            ("layer outside model", makeCacheState(
+                keyToSlot: [ExpertKey(layer: 48, expert: 0): 0],
+                slotToKey: [ExpertKey(layer: 48, expert: 0), nil, nil, nil],
+                lruOrder: [0], freeSlots: [3, 2, 1]
+            )),
+            ("expert outside model", makeCacheState(
+                keyToSlot: [ExpertKey(layer: 0, expert: 512): 0],
+                slotToKey: [ExpertKey(layer: 0, expert: 512), nil, nil, nil],
+                lruOrder: [0], freeSlots: [3, 2, 1]
+            )),
         ]
 
         for (name, state) in invalid {
@@ -88,6 +98,20 @@ final class RuntimeTests: XCTestCase {
             }
             XCTAssertEqual(cache.captureFullState(), beforeRestore, name)
         }
+    }
+
+    func testGlobalExpertCacheUsesCanonicalKeySlotEntries() throws {
+        let cache = SynchronizedGlobalExpertCache(capacity: 4)
+        _ = cache.access(ExpertKey(layer: 2, expert: 9))
+        _ = cache.access(ExpertKey(layer: 1, expert: 3))
+
+        let object = try JSONSerialization.jsonObject(
+            with: JSONEncoder().encode(cache.captureFullState())
+        ) as? [String: Any]
+        let entries = object?["keyToSlot"] as? [[String: Any]]
+
+        XCTAssertEqual(entries?.count, 2)
+        XCTAssertEqual(entries?.first?["key"] as? [String: Int], ["layer": 1, "expert": 3])
     }
 
     func testNVMeSliceReaderReadsAlignedRecordsInParallelIntoMetalBuffers() throws {
@@ -126,9 +150,14 @@ final class RuntimeTests: XCTestCase {
     }
 }
 
+private struct TestExpertSlotEntry: Codable {
+    let key: ExpertKey
+    let slot: Int
+}
+
 private struct TestGlobalExpertCacheState: Codable {
     let capacity: Int
-    let keyToSlot: [ExpertKey: Int]
+    let keyToSlot: [TestExpertSlotEntry]
     let slotToKey: [ExpertKey?]
     let lruOrder: [Int]
     let freeSlots: [Int]
@@ -146,7 +175,9 @@ private func makeCacheState(
     misses: UInt64 = 0
 ) throws -> SynchronizedGlobalExpertCacheState {
     let data = try JSONEncoder().encode(TestGlobalExpertCacheState(
-        capacity: capacity, keyToSlot: keyToSlot, slotToKey: slotToKey,
+        capacity: capacity,
+        keyToSlot: keyToSlot.map { TestExpertSlotEntry(key: $0.key, slot: $0.value) },
+        slotToKey: slotToKey,
         lruOrder: lruOrder, freeSlots: freeSlots, hits: hits, misses: misses
     ))
     return try JSONDecoder().decode(SynchronizedGlobalExpertCacheState.self, from: data)

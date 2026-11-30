@@ -110,6 +110,26 @@ final class RingTransportTests: XCTestCase {
         }
     }
 
+    func testCheckpointBarrierRequiresSamePositionOnAllFourRanks() throws {
+        let digest = Digest.sha256(Data("checkpoint-barrier-v3".utf8))
+        let transports = try connectLoopbackCluster(
+            topology: RingTopology.loopback(basePort: 46140), digests: Array(repeating: digest, count: 4)
+        )
+        defer { transports.forEach { $0.close() } }
+
+        XCTAssertNoThrow(try runOnAllFour(transports) { _, transport in
+            try transport.checkpointBarrier(position: 32768)
+        })
+        let mismatches = try runOnAllFour(transports) { rank, transport in
+            Result { try transport.checkpointBarrier(position: rank == 2 ? 8 : 7) }
+        }
+        for (rank, result) in mismatches.enumerated() {
+            XCTAssertThrowsError(try result.get()) {
+                XCTAssertEqual($0 as? TransportError, .checkpointMismatch(rank == 2 ? 8 : 7))
+            }
+        }
+    }
+
     func testHandshakeRejectsMismatchedClusterDigest() throws {
         let good = Digest.sha256(Data("good-cluster".utf8))
         let bad = Digest.sha256(Data("bad-cluster".utf8))

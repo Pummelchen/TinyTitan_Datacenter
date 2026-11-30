@@ -323,6 +323,15 @@ public final class DistributedLayerExecutor {
         )
     }
 
+    public func checkpointDescriptor() throws -> DistributedCheckpointDescriptor {
+        DistributedCheckpointDescriptor(rank: rank.rawValue, cacheCapacity: cache.capacity)
+    }
+
+    public func abort() throws {
+        guard let transport = allReduce as? DistributedAborting else { return }
+        try transport.abortDistributed()
+    }
+
     public func captureFullState() throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys

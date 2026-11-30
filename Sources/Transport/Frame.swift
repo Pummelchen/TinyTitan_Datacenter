@@ -17,6 +17,8 @@ public enum TransportError: Error, Equatable, Sendable {
     case unexpectedSequenceID(expected: UInt64, actual: UInt64)
     case unexpectedPayloadLength(expected: UInt32, actual: UInt32)
     case bufferCapacityExceeded(required: Int, capacity: Int)
+    case checkpointMismatch(Int)
+    case abortFailed(String)
 }
 
 public enum WireMessageType: UInt16, Sendable {

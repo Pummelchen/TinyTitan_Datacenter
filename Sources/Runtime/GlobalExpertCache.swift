@@ -31,6 +31,11 @@ public enum GlobalExpertCacheError: Error, Equatable, Sendable {
     case incompatibleCheckpoint
 }
 
+private struct ExpertSlotEntry: Codable {
+    let key: ExpertKey
+    let slot: Int
+}
+
 public struct SynchronizedGlobalExpertCacheState: Codable, Equatable, Sendable {
     fileprivate let capacity: Int
     fileprivate let keyToSlot: [ExpertKey: Int]
@@ -39,6 +44,56 @@ public struct SynchronizedGlobalExpertCacheState: Codable, Equatable, Sendable {
     fileprivate let freeSlots: [Int]
     fileprivate let hits: UInt64
     fileprivate let misses: UInt64
+
+    private enum CodingKeys: String, CodingKey {
+        case capacity, keyToSlot, slotToKey, lruOrder, freeSlots, hits, misses
+    }
+
+    fileprivate init(
+        capacity: Int, keyToSlot: [ExpertKey: Int], slotToKey: [ExpertKey?],
+        lruOrder: [Int], freeSlots: [Int], hits: UInt64, misses: UInt64
+    ) {
+        self.capacity = capacity
+        self.keyToSlot = keyToSlot
+        self.slotToKey = slotToKey
+        self.lruOrder = lruOrder
+        self.freeSlots = freeSlots
+        self.hits = hits
+        self.misses = misses
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let entries = try container.decode([ExpertSlotEntry].self, forKey: .keyToSlot)
+        var keyToSlot: [ExpertKey: Int] = [:]
+        for entry in entries {
+            guard keyToSlot.updateValue(entry.slot, forKey: entry.key) == nil else {
+                throw GlobalExpertCacheError.incompatibleCheckpoint
+            }
+        }
+        self.init(
+            capacity: try container.decode(Int.self, forKey: .capacity), keyToSlot: keyToSlot,
+            slotToKey: try container.decode([ExpertKey?].self, forKey: .slotToKey),
+            lruOrder: try container.decode([Int].self, forKey: .lruOrder),
+            freeSlots: try container.decode([Int].self, forKey: .freeSlots),
+            hits: try container.decode(UInt64.self, forKey: .hits),
+            misses: try container.decode(UInt64.self, forKey: .misses)
+        )
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(capacity, forKey: .capacity)
+        let entries = keyToSlot.map { ExpertSlotEntry(key: $0.key, slot: $0.value) }.sorted {
+            ($0.key.layer, $0.key.expert, $0.slot) < ($1.key.layer, $1.key.expert, $1.slot)
+        }
+        try container.encode(entries, forKey: .keyToSlot)
+        try container.encode(slotToKey, forKey: .slotToKey)
+        try container.encode(lruOrder, forKey: .lruOrder)
+        try container.encode(freeSlots, forKey: .freeSlots)
+        try container.encode(hits, forKey: .hits)
+        try container.encode(misses, forKey: .misses)
+    }
 }
 
 /// Deterministic synchronized global LRU cache for Plan V3 4-way sliced experts (M4-1).
@@ -143,7 +198,8 @@ public final class SynchronizedGlobalExpertCache {
         let occupiedKeys = saved.slotToKey.compactMap { $0 }
         let lruSlots = Set(saved.lruOrder)
         let freeSlots = Set(saved.freeSlots)
-        guard Set(occupiedKeys).count == occupiedKeys.count,
+        guard occupiedKeys.allSatisfy({ $0.layer < 48 && $0.expert < 512 }),
+              Set(occupiedKeys).count == occupiedKeys.count,
               saved.keyToSlot.count == occupiedKeys.count,
               Set(saved.keyToSlot.keys) == Set(occupiedKeys),
               saved.keyToSlot.allSatisfy({ key, slot in saved.slotToKey[slot] == key }),

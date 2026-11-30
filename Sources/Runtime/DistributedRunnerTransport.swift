@@ -1,0 +1,95 @@
+import Foundation
+import Core
+import Transport
+
+public protocol DistributedRunnerTransporting: AnyObject, DistributedPLEAllGathering {
+    func broadcastFP32(_ values: inout [Float], root: Rank) throws
+    func allGatherPLEFP16(_ local: [Float16]) throws -> [Float16]
+    func globalArgmax(localLogit: Float, localToken: Int) throws -> (logit: Float, token: Int)
+    func abort() throws
+    func checkpointBarrier(position: Int) throws
+}
+
+public protocol DistributedAborting {
+    func abortDistributed() throws
+}
+
+extension BidirectionalRingTransport: DistributedAborting {
+    public func abortDistributed() throws { try abort() }
+}
+
+extension BidirectionalRingTransport: DistributedRunnerTransporting {
+    public func broadcastFP32(_ values: inout [Float], root: Rank) throws {
+        try values.withUnsafeMutableBytes { buffer in
+            try broadcast(root: root, buffer: buffer.baseAddress!, byteCount: buffer.count)
+        }
+    }
+
+    public func globalArgmax(localLogit: Float, localToken: Int) throws -> (logit: Float, token: Int) {
+        guard localToken >= 0, localToken <= Int(UInt32.max) else {
+            throw TransportError.checkpointMismatch(localToken)
+        }
+        let result = try globalArgmax(localLogit: localLogit, localToken: UInt32(localToken))
+        return (result.logit, Int(result.token))
+    }
+}
+
+public final class DistributedCoordinatedTransport: DistributedRunnerTransporting, DistributedFP32AllReducing {
+    private var transport: BidirectionalRingTransport?
+    private let reconnect: () throws -> BidirectionalRingTransport
+
+    public init(
+        transport: BidirectionalRingTransport,
+        reconnect: @escaping () throws -> BidirectionalRingTransport
+    ) {
+        self.transport = transport
+        self.reconnect = reconnect
+    }
+
+    private func current() throws -> BidirectionalRingTransport {
+        if let transport { return transport }
+        let connected = try reconnect()
+        transport = connected
+        return connected
+    }
+
+    public func allReduceFP32(
+        _ values: inout [Float], layer: UInt8, phase: DistributedReductionPhase
+    ) throws {
+        let count = values.count
+        try values.withUnsafeMutableBytes { buffer in
+            try current().allReduceFP32(
+                inPlace: buffer.baseAddress!.assumingMemoryBound(to: Float.self),
+                count: count, layer: layer
+            )
+        }
+    }
+
+    public func broadcastFP32(_ values: inout [Float], root: Rank) throws {
+        try current().broadcastFP32(&values, root: root)
+    }
+
+    public func allGatherPLEFP16(_ local: [Float16]) throws -> [Float16] {
+        try current().allGatherPLEFP16(local)
+    }
+
+    public func globalArgmax(localLogit: Float, localToken: Int) throws -> (logit: Float, token: Int) {
+        try current().globalArgmax(localLogit: localLogit, localToken: localToken)
+    }
+
+    public func abortDistributed() throws { try abort() }
+
+    public func abort() throws {
+        guard let transport else { return }
+        self.transport = nil
+        do { try transport.abort() } catch {
+            transport.close()
+            throw error
+        }
+        transport.close()
+    }
+
+    public func checkpointBarrier(position: Int) throws {
+        try current().checkpointBarrier(position: position)
+    }
+}

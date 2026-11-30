@@ -17,6 +17,7 @@ public enum DistributedModelRunnerError: Error, Equatable, Sendable {
     case runAborted
     case incompatibleCheckpoint
     case rollbackFailed(String)
+    case abortFailed(String)
 }
 
 public struct DistributedModelRunConfiguration: Equatable, Codable, Sendable {
@@ -56,6 +57,29 @@ public struct DistributedModelStepResult: Equatable, Sendable {
     }
 }
 
+public struct DistributedCheckpointDescriptor: Equatable, Codable, Sendable {
+    public let rank: UInt8?
+    public let clusterIdentity: String?
+    public let modelIdentity: String?
+    public let packageIdentity: String?
+    public let position: Int?
+    public let cacheCapacity: Int?
+
+    public init(
+        rank: UInt8? = nil, clusterIdentity: String? = nil, modelIdentity: String? = nil,
+        packageIdentity: String? = nil, position: Int? = nil, cacheCapacity: Int? = nil
+    ) {
+        self.rank = rank
+        self.clusterIdentity = clusterIdentity
+        self.modelIdentity = modelIdentity
+        self.packageIdentity = packageIdentity
+        self.position = position
+        self.cacheCapacity = cacheCapacity
+    }
+
+    public static let unspecified = DistributedCheckpointDescriptor()
+}
+
 public struct DistributedModelCheckpoint: Equatable, Codable, Sendable {
     public let configuration: DistributedModelRunConfiguration
     public let residual: [Float16]
@@ -64,6 +88,9 @@ public struct DistributedModelCheckpoint: Equatable, Codable, Sendable {
     public let phase: DistributedModelRunnerPhase
     public let backendState: Data
     public let layerExecutorState: Data
+    public let schemaVersion: Int
+    public let backendDescriptor: DistributedCheckpointDescriptor
+    public let layerDescriptor: DistributedCheckpointDescriptor
 
     public init(
         configuration: DistributedModelRunConfiguration,
@@ -72,7 +99,10 @@ public struct DistributedModelCheckpoint: Equatable, Codable, Sendable {
         lastOutputToken: Int?,
         phase: DistributedModelRunnerPhase,
         backendState: Data,
-        layerExecutorState: Data
+        layerExecutorState: Data,
+        schemaVersion: Int = 1,
+        backendDescriptor: DistributedCheckpointDescriptor = .unspecified,
+        layerDescriptor: DistributedCheckpointDescriptor = .unspecified
     ) {
         self.configuration = configuration
         self.residual = residual
@@ -81,6 +111,9 @@ public struct DistributedModelCheckpoint: Equatable, Codable, Sendable {
         self.phase = phase
         self.backendState = backendState
         self.layerExecutorState = layerExecutorState
+        self.schemaVersion = schemaVersion
+        self.backendDescriptor = backendDescriptor
+        self.layerDescriptor = layerDescriptor
     }
 }
 
@@ -97,12 +130,16 @@ public protocol DistributedModelLayerExecuting {
     func captureCheckpointState() throws -> Data
     func validateCheckpointState(_ data: Data) throws
     func restoreCheckpointState(from data: Data) throws
+    func checkpointDescriptor() throws -> DistributedCheckpointDescriptor
+    func abort() throws
 }
 
 extension DistributedModelLayerExecuting {
-    func captureCheckpointState() throws -> Data { try captureFullState() }
-    func validateCheckpointState(_ data: Data) throws { try validateFullState(data) }
-    func restoreCheckpointState(from data: Data) throws { try restoreFullState(from: data) }
+    public func captureCheckpointState() throws -> Data { try captureFullState() }
+    public func validateCheckpointState(_ data: Data) throws { try validateFullState(data) }
+    public func restoreCheckpointState(from data: Data) throws { try restoreFullState(from: data) }
+    public func checkpointDescriptor() throws -> DistributedCheckpointDescriptor { .unspecified }
+    public func abort() throws {}
 }
 
 extension DistributedLayerExecutor: DistributedModelLayerExecuting {}
@@ -110,11 +147,18 @@ extension DistributedLayerExecutor: DistributedModelLayerExecuting {}
 public protocol DistributedModelRunnerBackend: AnyObject {
     func embedding(token: Int) throws -> [Float16]
     func applyPLE(token: Int, position: Int, residual: [Float16]) throws -> [Float16]
-    func finalLogits(residual: [Float16]) throws -> [Float]
+    func finalDecision(residual: [Float16]) throws -> (logit: Float, token: Int)
     func captureFullState() throws -> Data
     func validateFullState(_ data: Data) throws
     func restoreFullState(from data: Data) throws
+    func checkpointDescriptor() throws -> DistributedCheckpointDescriptor
+    func checkpointBarrier(position: Int) throws
     func abort() throws
+}
+
+extension DistributedModelRunnerBackend {
+    public func checkpointDescriptor() throws -> DistributedCheckpointDescriptor { .unspecified }
+    public func checkpointBarrier(position: Int) throws {}
 }
 
 public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend> {
@@ -178,6 +222,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             }
             return results
         } catch {
+            try? abort()
             try rollback(to: saved, originalError: error)
             throw error
         }
@@ -194,6 +239,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         do {
             return try performForward(token: token, isDecode: true)
         } catch {
+            try? abort()
             try rollback(to: saved, originalError: error)
             throw error
         }
@@ -207,11 +253,35 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             lastOutputToken: lastOutputToken,
             phase: phase,
             backendState: try backend.captureFullState(),
-            layerExecutorState: try layerExecutor.captureCheckpointState()
+            layerExecutorState: try layerExecutor.captureCheckpointState(),
+            backendDescriptor: try backend.checkpointDescriptor(),
+            layerDescriptor: try layerExecutor.checkpointDescriptor()
         )
     }
 
     public func restore(_ checkpoint: DistributedModelCheckpoint) throws {
+        let current = try self.checkpoint()
+        do {
+            try backend.checkpointBarrier(position: checkpoint.nextPosition)
+            try applyRestore(checkpoint)
+            try backend.checkpointBarrier(position: checkpoint.nextPosition)
+        } catch {
+            let originalError = error
+            do { try applyRestore(current) } catch {
+                phase = .aborted
+                throw DistributedModelRunnerError.rollbackFailed(
+                    "original=\(originalError); rollback=\(error)"
+                )
+            }
+            if case DistributedModelRunnerError.incompatibleCheckpoint = originalError {
+                throw originalError
+            }
+            try? abort()
+            throw originalError
+        }
+    }
+
+    private func applyRestore(_ checkpoint: DistributedModelCheckpoint) throws {
         try validateCheckpoint(checkpoint)
         try layerExecutor.validateCheckpointState(checkpoint.layerExecutorState)
         try backend.validateFullState(checkpoint.backendState)
@@ -242,8 +312,13 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
     }
 
     public func abort() throws {
-        try backend.abort()
         phase = .aborted
+        var errors: [String] = []
+        do { try layerExecutor.abort() } catch { errors.append("layerExecutor=\(error)") }
+        do { try backend.abort() } catch { errors.append("backend=\(error)") }
+        guard errors.isEmpty else {
+            throw DistributedModelRunnerError.abortFailed(errors.joined(separator: "; "))
+        }
     }
 
     private func performForward(
@@ -266,9 +341,10 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             residual = result.residual
             try validateResidual(residual)
         }
-        let logits = try backend.finalLogits(residual: residual)
-        try validateLogits(logits)
-        let outputToken = try UnshardedMath.greedyArgmax(logits)
+        let decision = try backend.finalDecision(residual: residual)
+        guard decision.logit.isFinite else { throw DistributedModelRunnerError.nonFiniteLogits }
+        let outputToken = decision.token
+        try validateToken(outputToken)
         nextPosition += 1
         lastOutputToken = outputToken
         let shouldStop = (isDecode || isFinalPrefillToken)
@@ -314,6 +390,40 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                 throw DistributedModelRunnerError.incompatibleCheckpoint
             }
         }
+        guard checkpoint.schemaVersion == 1 else { throw DistributedModelRunnerError.incompatibleCheckpoint }
+        let currentBackend = try backend.checkpointDescriptor()
+        let currentLayer = try layerExecutor.checkpointDescriptor()
+        guard Self.matches(checkpoint.backendDescriptor, currentBackend),
+              Self.matches(checkpoint.layerDescriptor, currentLayer)
+        else { throw DistributedModelRunnerError.incompatibleCheckpoint }
+        for position in [checkpoint.backendDescriptor.position, checkpoint.layerDescriptor.position] {
+            if let position { guard position == checkpoint.nextPosition else {
+                throw DistributedModelRunnerError.incompatibleCheckpoint
+            } }
+        }
+        let backend = checkpoint.backendDescriptor
+        let layer = checkpoint.layerDescriptor
+        guard Self.sharedMatch(backend.rank, layer.rank),
+              Self.sharedMatch(backend.clusterIdentity, layer.clusterIdentity),
+              Self.sharedMatch(backend.modelIdentity, layer.modelIdentity),
+              Self.sharedMatch(backend.packageIdentity, layer.packageIdentity),
+              Self.sharedMatch(backend.position, layer.position),
+              Self.sharedMatch(backend.cacheCapacity, layer.cacheCapacity)
+        else { throw DistributedModelRunnerError.incompatibleCheckpoint }
+    }
+
+    private static func matches(
+        _ saved: DistributedCheckpointDescriptor, _ current: DistributedCheckpointDescriptor
+    ) -> Bool {
+        sharedMatch(saved.rank, current.rank) &&
+            sharedMatch(saved.clusterIdentity, current.clusterIdentity) &&
+            sharedMatch(saved.modelIdentity, current.modelIdentity) &&
+            sharedMatch(saved.packageIdentity, current.packageIdentity) &&
+            sharedMatch(saved.cacheCapacity, current.cacheCapacity)
+    }
+
+    private static func sharedMatch<T: Equatable>(_ lhs: T?, _ rhs: T?) -> Bool {
+        lhs == nil || rhs == nil || lhs == rhs
     }
 
     private func validateCapacity(tokenCount: Int) throws {
@@ -341,17 +451,6 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         }
         guard values.allSatisfy(\.isFinite) else {
             throw DistributedModelRunnerError.nonFiniteResidual
-        }
-    }
-
-    private func validateLogits(_ logits: [Float]) throws {
-        guard logits.count == configuration.vocabularySize else {
-            throw DistributedModelRunnerError.invalidLogitsShape(
-                expected: configuration.vocabularySize, actual: logits.count
-            )
-        }
-        guard logits.allSatisfy(\.isFinite) else {
-            throw DistributedModelRunnerError.nonFiniteLogits
         }
     }
 

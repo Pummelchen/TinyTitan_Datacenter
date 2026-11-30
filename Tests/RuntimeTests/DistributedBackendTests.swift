@@ -287,8 +287,14 @@ final class DistributedBackendFixture {
         )
     }
 
-    func addQ8(named name: String, rows: Int, columns: Int, tiles: [UInt8]) throws {
-        try addRaw(named: name, shape: [UInt64(rows), UInt64(columns)], data: Data(tiles))
+    func addQ8(
+        named name: String, rows: Int, columns: Int, tiles: [UInt8],
+        shape: [UInt64]? = nil, logicalRange: (offset: UInt64, length: UInt64)? = nil
+    ) throws {
+        try addRaw(
+            named: name, shape: shape ?? [UInt64(rows), UInt64(columns)],
+            data: Data(tiles), logicalRange: logicalRange
+        )
     }
 
     func addBF16(named name: String, shape: [UInt64], values: [UInt16]) throws {

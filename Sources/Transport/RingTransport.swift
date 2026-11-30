@@ -104,6 +104,36 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         sockPrev.close()
     }
 
+    public func abort() throws {
+        let header = WireFrameHeader(
+            messageType: .abort, senderRank: rank, hopIndex: 0, layer: 0xFF,
+            payloadLength: 0, sequenceID: nextSeq(), clusterDigestPrefix: digestPrefix
+        )
+        var errors: [String] = []
+        do { try sockNext.sendFrame(header: header, payload: nil) } catch { errors.append("\(error)") }
+        do { try sockPrev.sendFrame(header: header, payload: nil) } catch { errors.append("\(error)") }
+        guard errors.isEmpty else { throw TransportError.abortFailed(errors.joined(separator: "; ")) }
+    }
+
+    public func checkpointBarrier(position: Int) throws {
+        guard position >= 0, position <= Int(UInt32.max) else {
+            throw TransportError.checkpointMismatch(position)
+        }
+        var local = UInt32(position).littleEndian
+        var gathered = [UInt32](repeating: 0, count: 4)
+        try withUnsafeBytes(of: &local) { source in
+            try gathered.withUnsafeMutableBytes { output in
+                try allGather(
+                    local: source.baseAddress!, output: output.baseAddress!,
+                    chunkBytes: 4, layer: 0xFF
+                )
+            }
+        }
+        guard gathered.allSatisfy({ UInt32(littleEndian: $0) == position }) else {
+            throw TransportError.checkpointMismatch(position)
+        }
+    }
+
     private func nextSeq() -> UInt64 {
         let s = sequenceID
         sequenceID &+= 1
