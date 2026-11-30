@@ -754,3 +754,119 @@ public final class DistributedBackend: DistributedLayerBackend {
         return created
     }
 }
+
+private struct DistributedBackendFullState: Codable {
+    let currentPosition: Int
+    let gdnPositions: [Int]
+    let qsaPositions: [Int]
+    let gdnRecurrentStates: [Data]
+    let gdnConvStates: [Data]
+    let qsaKCache: [Data]
+    let qsaVCache: [Data]
+    let qsaKScales: [Data]
+    let qsaKBiases: [Data]
+    let qsaVScales: [Data]
+    let qsaVBiases: [Data]
+    let qsaRawIndexKeys: [Data]
+    let qsaPooledIndexKeys: [Data]
+    let pleHistory: Data
+    let expertSlab: Data
+    let activeExpertLayer: Int?
+}
+
+extension DistributedBackend {
+    public func captureFullState() throws -> Data {
+        guard expertLoadBackups.isEmpty else {
+            throw DistributedBackendError.unsupported("checkpoint with pending expert slices")
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try encoder.encode(DistributedBackendFullState(
+            currentPosition: state.currentPosition,
+            gdnPositions: additionalState.gdnPositions,
+            qsaPositions: additionalState.qsaPositions,
+            gdnRecurrentStates: state.gdnRecurrentStates.map(Self.stateData),
+            gdnConvStates: state.gdnConvStates.map(Self.stateData),
+            qsaKCache: state.qsaKCache.map(Self.stateData),
+            qsaVCache: state.qsaVCache.map(Self.stateData),
+            qsaKScales: additionalState.qsaKScales.map(Self.stateData),
+            qsaKBiases: additionalState.qsaKBiases.map(Self.stateData),
+            qsaVScales: additionalState.qsaVScales.map(Self.stateData),
+            qsaVBiases: additionalState.qsaVBiases.map(Self.stateData),
+            qsaRawIndexKeys: additionalState.qsaRawIndexKeys.map(Self.stateData),
+            qsaPooledIndexKeys: additionalState.qsaPooledIndexKeys.map(Self.stateData),
+            pleHistory: Self.stateData(additionalState.pleState.history),
+            expertSlab: Self.stateData(expertSlab),
+            activeExpertLayer: activeExpertLayer
+        ))
+    }
+
+    public func validateFullState(_ data: Data) throws {
+        let saved = try JSONDecoder().decode(DistributedBackendFullState.self, from: data)
+        let validPosition = { (position: Int) in (0...self.configuration.maxSeqLen).contains(position) }
+        guard saved.currentPosition >= 0,
+              saved.currentPosition <= configuration.maxSeqLen,
+              saved.gdnPositions.count == 48,
+              saved.gdnPositions.allSatisfy(validPosition),
+              saved.qsaPositions.count == 48,
+              saved.qsaPositions.allSatisfy(validPosition),
+              saved.activeExpertLayer.map({ (0..<48).contains($0) }) ?? true,
+              Self.matches(saved.gdnRecurrentStates, state.gdnRecurrentStates),
+              Self.matches(saved.gdnConvStates, state.gdnConvStates),
+              Self.matches(saved.qsaKCache, state.qsaKCache),
+              Self.matches(saved.qsaVCache, state.qsaVCache),
+              Self.matches(saved.qsaKScales, additionalState.qsaKScales),
+              Self.matches(saved.qsaKBiases, additionalState.qsaKBiases),
+              Self.matches(saved.qsaVScales, additionalState.qsaVScales),
+              Self.matches(saved.qsaVBiases, additionalState.qsaVBiases),
+              Self.matches(saved.qsaRawIndexKeys, additionalState.qsaRawIndexKeys),
+              Self.matches(saved.qsaPooledIndexKeys, additionalState.qsaPooledIndexKeys),
+              saved.pleHistory.count == additionalState.pleState.history.length,
+              saved.expertSlab.count == expertSlab.length
+        else {
+            throw DistributedBackendError.invalidShape("checkpoint state")
+        }
+    }
+
+    public func restoreFullState(from data: Data) throws {
+        try validateFullState(data)
+        let saved = try JSONDecoder().decode(DistributedBackendFullState.self, from: data)
+        state.currentPosition = saved.currentPosition
+        additionalState.gdnPositions = saved.gdnPositions
+        additionalState.qsaPositions = saved.qsaPositions
+        Self.restore(saved.gdnRecurrentStates, to: state.gdnRecurrentStates)
+        Self.restore(saved.gdnConvStates, to: state.gdnConvStates)
+        Self.restore(saved.qsaKCache, to: state.qsaKCache)
+        Self.restore(saved.qsaVCache, to: state.qsaVCache)
+        Self.restore(saved.qsaKScales, to: additionalState.qsaKScales)
+        Self.restore(saved.qsaKBiases, to: additionalState.qsaKBiases)
+        Self.restore(saved.qsaVScales, to: additionalState.qsaVScales)
+        Self.restore(saved.qsaVBiases, to: additionalState.qsaVBiases)
+        Self.restore(saved.qsaRawIndexKeys, to: additionalState.qsaRawIndexKeys)
+        Self.restore(saved.qsaPooledIndexKeys, to: additionalState.qsaPooledIndexKeys)
+        additionalState.pleState.reset()
+        Self.restore(saved.pleHistory, to: additionalState.pleState.history)
+        Self.restore(saved.expertSlab, to: expertSlab)
+        activeExpertLayer = saved.activeExpertLayer
+        expertLoadBackups.removeAll(keepingCapacity: true)
+    }
+
+    private static func stateData(_ buffer: MTLBuffer) -> Data {
+        Data(bytes: buffer.contents(), count: buffer.length)
+    }
+
+    private static func matches(_ data: [Data], _ buffers: [MTLBuffer]) -> Bool {
+        data.count == buffers.count && zip(data, buffers).allSatisfy { $0.count == $1.length }
+    }
+
+    private static func restore(_ data: [Data], to buffers: [MTLBuffer]) {
+        for (bytes, buffer) in zip(data, buffers) { restore(bytes, to: buffer) }
+    }
+
+    private static func restore(_ data: Data, to buffer: MTLBuffer) {
+        data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
+            memcpy(buffer.contents(), base, data.count)
+        }
+    }
+}

@@ -141,6 +141,21 @@ final class DistributedModelRunnerTests: XCTestCase {
         XCTAssertEqual(try runner.checkpoint(), expectedCheckpoint)
     }
 
+    func testBackendRestoreFailurePreservesEntirePreRestoreCheckpoint() throws {
+        let fixture = SyntheticRunnerFixture()
+        let runner = try fixture.makeRunner()
+        _ = try runner.prefill(tokens: [1])
+        let target = try runner.checkpoint()
+        _ = try runner.prefill(tokens: [2])
+        let beforeRestore = try runner.checkpoint()
+        fixture.backend.restoreFailure = SyntheticRunnerFailure.injected
+
+        XCTAssertThrowsError(try runner.restore(target)) {
+            XCTAssertEqual($0 as? SyntheticRunnerFailure, .injected)
+        }
+        XCTAssertEqual(try runner.checkpoint(), beforeRestore)
+    }
+
     func testDecodeFailureRestoresFullStateAndRetryDoesNotDuplicateLayers() throws {
         let fixture = SyntheticRunnerFixture()
         let runner = try fixture.makeRunner()
@@ -360,6 +375,10 @@ private final class SyntheticRunnerState {
         ))
     }
 
+    func validate(_ data: Data) throws {
+        _ = try JSONDecoder().decode(SyntheticRunnerSnapshot.self, from: data)
+    }
+
     func restore(_ data: Data) throws {
         let saved = try JSONDecoder().decode(SyntheticRunnerSnapshot.self, from: data)
         events = saved.events
@@ -373,7 +392,7 @@ private final class SyntheticRunnerState {
     }
 }
 
-private enum SyntheticRunnerFailure: Error {
+private enum SyntheticRunnerFailure: Error, Equatable {
     case injected
 }
 
@@ -421,6 +440,10 @@ private final class SyntheticLayerExecutor: DistributedModelLayerExecuting {
         ))
     }
 
+    func validateFullState(_ data: Data) throws {
+        _ = try JSONDecoder().decode(SyntheticLayerExecutorState.self, from: data)
+    }
+
     func restoreFullState(from data: Data) throws {
         let saved = try JSONDecoder().decode(SyntheticLayerExecutorState.self, from: data)
         recurrentState = saved.recurrentState
@@ -433,6 +456,7 @@ private final class SyntheticRunnerBackend: DistributedModelRunnerBackend {
     let state: SyntheticRunnerState
     var vocabularySize = 248320
     var logitsOverride: [Float]?
+    var restoreFailure: (any Error)?
 
     init(state: SyntheticRunnerState) {
         self.state = state
@@ -466,7 +490,15 @@ private final class SyntheticRunnerBackend: DistributedModelRunnerBackend {
         try state.snapshot()
     }
 
+    func validateFullState(_ data: Data) throws {
+        try state.validate(data)
+    }
+
     func restoreFullState(from data: Data) throws {
+        if let restoreFailure {
+            self.restoreFailure = nil
+            throw restoreFailure
+        }
         try state.restore(data)
     }
 

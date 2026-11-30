@@ -66,6 +66,7 @@ public enum DistributedLayerError: Error, Equatable, Sendable {
     case invalidRouteCount(Int)
     case nonFiniteOutput(DistributedLayerStep)
     case stageFailed(DistributedLayerStep, String)
+    case rollbackFailed(String)
 }
 
 public struct DistributedHCRead: Equatable, Sendable {
@@ -145,6 +146,7 @@ public protocol DistributedLayerBackend {
     func commitExpertSlices()
     func rollbackExpertSlices()
     func captureFullState() throws -> Data
+    func validateFullState(_ data: Data) throws
     func restoreFullState(from data: Data) throws
 }
 
@@ -330,10 +332,35 @@ public final class DistributedLayerExecutor {
         ))
     }
 
-    public func restoreFullState(from data: Data) throws {
+    public func validateFullState(_ data: Data) throws {
         let saved = try JSONDecoder().decode(DistributedLayerExecutorState.self, from: data)
-        try backend.restoreFullState(from: saved.backendState)
-        try cache.restoreFullState(from: saved.cacheState)
+        try backend.validateFullState(saved.backendState)
+        try cache.validateFullState(saved.cacheState)
+    }
+
+    public func restoreFullState(from data: Data) throws {
+        try validateFullState(data)
+        let saved = try JSONDecoder().decode(DistributedLayerExecutorState.self, from: data)
+        let savedBackendState = try backend.captureFullState()
+        let savedCacheState = cache.captureFullState()
+        do {
+            try backend.restoreFullState(from: saved.backendState)
+            try cache.restoreFullState(from: saved.cacheState)
+        } catch {
+            var rollbackErrors: [String] = []
+            do { try backend.restoreFullState(from: savedBackendState) } catch {
+                rollbackErrors.append("backend=\(error)")
+            }
+            do { try cache.restoreFullState(from: savedCacheState) } catch {
+                rollbackErrors.append("cache=\(error)")
+            }
+            guard rollbackErrors.isEmpty else {
+                throw DistributedLayerError.rollbackFailed(
+                    "original=\(error); rollback=\(rollbackErrors.joined(separator: "; "))"
+                )
+            }
+            throw error
+        }
         lastTrace = saved.lastTrace
     }
 

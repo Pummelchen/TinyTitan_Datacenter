@@ -177,6 +177,31 @@ final class DistributedLayerExecutorTests: XCTestCase {
         XCTAssertEqual(backend.recurrentState, [7, 8])
     }
 
+    func testBackendRestoreFailurePreservesExecutorBackendCacheAndTrace() throws {
+        enum RestoreFailure: Error, Equatable { case injectedAfterMutation }
+        let backend = SyntheticDistributedBackend()
+        let cache = SynchronizedGlobalExpertCache(capacity: 32)
+        let executor = DistributedLayerExecutor(
+            rank: Rank(rawValue: 2)!, backend: backend,
+            allReduce: SyntheticAllReducer(), cache: cache
+        )
+        let residual = [Float16](repeating: 0, count: 4 * 2560)
+        _ = try executor.execute(layer: 3, position: 4, kind: .qsa, residual: residual)
+        let target = try executor.captureFullState()
+        _ = try executor.execute(layer: 5, position: 8, kind: .gdn, residual: residual)
+        let beforeBackend = try backend.captureFullState()
+        let beforeCache = cache.captureFullState()
+        let beforeTrace = executor.lastTrace
+        backend.restoreFailure = RestoreFailure.injectedAfterMutation
+
+        XCTAssertThrowsError(try executor.restoreFullState(from: target)) {
+            XCTAssertEqual($0 as? RestoreFailure, .injectedAfterMutation)
+        }
+        XCTAssertEqual(try backend.captureFullState(), beforeBackend)
+        XCTAssertEqual(cache.captureFullState(), beforeCache)
+        XCTAssertEqual(executor.lastTrace, beforeTrace)
+    }
+
     func testRouterUsesNormalizedTop10WithLowerExpertIDTieBreak() throws {
         let backend = SyntheticDistributedBackend()
         backend.logits = [Float](repeating: -50, count: 512)
@@ -419,6 +444,7 @@ private final class SyntheticDistributedBackend: DistributedLayerBackend {
     var shared = [Float](repeating: 1, count: 2560)
     var loadFailure: (any Error)?
     var routedFailure: (any Error)?
+    var restoreFailure: (any Error)?
     var nonFiniteHCWrite: DistributedHCPhase?
     var failureTrace: [DistributedLayerTraceEntry]? {
         didSet { }
@@ -490,11 +516,19 @@ private final class SyntheticDistributedBackend: DistributedLayerBackend {
         ))
     }
 
+    func validateFullState(_ data: Data) throws {
+        _ = try JSONDecoder().decode(SyntheticDistributedBackendState.self, from: data)
+    }
+
     func restoreFullState(from data: Data) throws {
         let saved = try JSONDecoder().decode(SyntheticDistributedBackendState.self, from: data)
         calls = saved.calls
         recurrentState = saved.recurrentState
         indexerState = saved.indexerState
+        if let restoreFailure {
+            self.restoreFailure = nil
+            throw restoreFailure
+        }
     }
 
     func recordFailure(trace: [DistributedLayerTraceEntry]) {

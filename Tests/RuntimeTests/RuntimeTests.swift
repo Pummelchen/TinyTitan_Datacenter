@@ -22,6 +22,74 @@ final class RuntimeTests: XCTestCase {
         XCTAssertGreaterThan(caches[0].hits + caches[0].misses, 0)
     }
 
+    func testGlobalExpertCacheRejectsMalformedCheckpointsWithoutMutation() throws {
+        let keyA = ExpertKey(layer: 0, expert: 1)
+        let keyB = ExpertKey(layer: 1, expert: 2)
+        let cache = SynchronizedGlobalExpertCache(capacity: 4)
+        _ = cache.access(keyA)
+        _ = cache.access(keyB)
+        _ = cache.access(keyA)
+        let beforeRestore = cache.captureFullState()
+        let invalid: [(String, SynchronizedGlobalExpertCacheState)] = try [
+            ("capacity", makeCacheState(capacity: 3)),
+            ("slot table count", makeCacheState(slotToKey: [])),
+            ("negative key slot", makeCacheState(
+                keyToSlot: [keyA: -1], slotToKey: [keyA, nil, nil, nil],
+                lruOrder: [0], freeSlots: [3, 2, 1]
+            )),
+            ("key slot above capacity", makeCacheState(
+                keyToSlot: [keyA: 4], slotToKey: [keyA, nil, nil, nil],
+                lruOrder: [0], freeSlots: [3, 2, 1]
+            )),
+            ("negative free slot", makeCacheState(freeSlots: [3, 2, 1, -1])),
+            ("free slot above capacity", makeCacheState(freeSlots: [4, 2, 1, 0])),
+            ("negative LRU slot", makeCacheState(
+                keyToSlot: [keyA: 0], slotToKey: [keyA, nil, nil, nil],
+                lruOrder: [-1], freeSlots: [3, 2, 1]
+            )),
+            ("LRU slot above capacity", makeCacheState(
+                keyToSlot: [keyA: 0], slotToKey: [keyA, nil, nil, nil],
+                lruOrder: [4], freeSlots: [3, 2, 1]
+            )),
+            ("duplicate slot key", makeCacheState(
+                keyToSlot: [keyA: 0], slotToKey: [keyA, keyA, nil, nil],
+                lruOrder: [1, 0], freeSlots: [3, 2]
+            )),
+            ("duplicate free slot", makeCacheState(freeSlots: [2, 2, 1, 0])),
+            ("duplicate LRU slot", makeCacheState(
+                keyToSlot: [keyA: 0], slotToKey: [keyA, nil, nil, nil],
+                lruOrder: [0, 0], freeSlots: [3, 2, 1]
+            )),
+            ("free and occupied overlap", makeCacheState(
+                keyToSlot: [keyA: 0], slotToKey: [keyA, nil, nil, nil],
+                lruOrder: [0], freeSlots: [3, 2, 1, 0]
+            )),
+            ("occupied slot missing from LRU", makeCacheState(
+                keyToSlot: [keyA: 0], slotToKey: [keyA, nil, nil, nil],
+                lruOrder: [], freeSlots: [3, 2, 1]
+            )),
+            ("free slot omitted", makeCacheState(freeSlots: [2, 1, 0])),
+            ("forward and reverse slot mismatch", makeCacheState(
+                keyToSlot: [keyA: 1], slotToKey: [keyA, nil, nil, nil],
+                lruOrder: [0], freeSlots: [3, 2, 1]
+            )),
+            ("occupied slot missing reverse key", makeCacheState(
+                keyToSlot: [:], slotToKey: [keyA, nil, nil, nil],
+                lruOrder: [0], freeSlots: [3, 2, 1]
+            )),
+            ("key maps to empty slot", makeCacheState(keyToSlot: [keyA: 0])),
+            ("orphan LRU slot", makeCacheState(lruOrder: [0])),
+            ("malformed empty state", makeCacheState(freeSlots: [])),
+        ]
+
+        for (name, state) in invalid {
+            XCTAssertThrowsError(try cache.restoreFullState(from: state), name) {
+                XCTAssertEqual($0 as? GlobalExpertCacheError, .incompatibleCheckpoint, name)
+            }
+            XCTAssertEqual(cache.captureFullState(), beforeRestore, name)
+        }
+    }
+
     func testNVMeSliceReaderReadsAlignedRecordsInParallelIntoMetalBuffers() throws {
         let ctx = try MetalContext()
         let tempURL = FileManager.default.temporaryDirectory
@@ -56,4 +124,30 @@ final class RuntimeTests: XCTestCase {
             XCTAssertEqual(ptr[recSize - 1], expected)
         }
     }
+}
+
+private struct TestGlobalExpertCacheState: Codable {
+    let capacity: Int
+    let keyToSlot: [ExpertKey: Int]
+    let slotToKey: [ExpertKey?]
+    let lruOrder: [Int]
+    let freeSlots: [Int]
+    let hits: UInt64
+    let misses: UInt64
+}
+
+private func makeCacheState(
+    capacity: Int = 4,
+    keyToSlot: [ExpertKey: Int] = [:],
+    slotToKey: [ExpertKey?] = [nil, nil, nil, nil],
+    lruOrder: [Int] = [],
+    freeSlots: [Int] = [3, 2, 1, 0],
+    hits: UInt64 = 0,
+    misses: UInt64 = 0
+) throws -> SynchronizedGlobalExpertCacheState {
+    let data = try JSONEncoder().encode(TestGlobalExpertCacheState(
+        capacity: capacity, keyToSlot: keyToSlot, slotToKey: slotToKey,
+        lruOrder: lruOrder, freeSlots: freeSlots, hits: hits, misses: misses
+    ))
+    return try JSONDecoder().decode(SynchronizedGlobalExpertCacheState.self, from: data)
 }

@@ -217,6 +217,30 @@ final class DistributedBackendTests: XCTestCase {
         XCTAssertEqual(actual, expected)
     }
 
+    func testFullStateRestoreRoundTripsPersistentBackendState() throws {
+        let backend = try DistributedBackendFixture(configuration: .parity).makeBackend()
+        let saved = try backend.captureFullState()
+        backend.state.currentPosition = 3
+        backend.additionalState.gdnPositions[0] = 2
+        backend.additionalState.qsaPositions[3] = 1
+        let buffers = [
+            backend.state.gdnRecurrentStates[0], backend.state.gdnConvStates[0],
+            backend.state.qsaKCache[0], backend.state.qsaVCache[0],
+            backend.additionalState.qsaKScales[0], backend.additionalState.qsaKBiases[0],
+            backend.additionalState.qsaVScales[0], backend.additionalState.qsaVBiases[0],
+            backend.additionalState.qsaRawIndexKeys[0],
+            backend.additionalState.qsaPooledIndexKeys[0], backend.additionalState.pleState.history,
+        ]
+        for buffer in buffers {
+            buffer.contents().assumingMemoryBound(to: UInt8.self)[0] = 0xa5
+        }
+        XCTAssertNotEqual(try backend.captureFullState(), saved)
+
+        try backend.restoreFullState(from: saved)
+
+        XCTAssertEqual(try backend.captureFullState(), saved)
+    }
+
 }
 
 final class DistributedBackendFixture {

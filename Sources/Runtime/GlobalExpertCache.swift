@@ -128,8 +128,38 @@ public final class SynchronizedGlobalExpertCache {
         )
     }
 
+    public func validateFullState(_ saved: SynchronizedGlobalExpertCacheState) throws {
+        guard saved.capacity == capacity,
+              saved.slotToKey.count == capacity,
+              saved.keyToSlot.values.allSatisfy({ (0..<capacity).contains($0) }),
+              saved.lruOrder.allSatisfy({ (0..<capacity).contains($0) }),
+              saved.freeSlots.allSatisfy({ (0..<capacity).contains($0) })
+        else {
+            throw GlobalExpertCacheError.incompatibleCheckpoint
+        }
+
+        let occupiedSlots = saved.slotToKey.indices.filter { saved.slotToKey[$0] != nil }
+        let emptySlots = saved.slotToKey.indices.filter { saved.slotToKey[$0] == nil }
+        let occupiedKeys = saved.slotToKey.compactMap { $0 }
+        let lruSlots = Set(saved.lruOrder)
+        let freeSlots = Set(saved.freeSlots)
+        guard Set(occupiedKeys).count == occupiedKeys.count,
+              saved.keyToSlot.count == occupiedKeys.count,
+              Set(saved.keyToSlot.keys) == Set(occupiedKeys),
+              saved.keyToSlot.allSatisfy({ key, slot in saved.slotToKey[slot] == key }),
+              saved.lruOrder.count == occupiedSlots.count,
+              lruSlots.count == saved.lruOrder.count,
+              lruSlots == Set(occupiedSlots),
+              saved.freeSlots.count == emptySlots.count,
+              freeSlots.count == saved.freeSlots.count,
+              freeSlots == Set(emptySlots)
+        else {
+            throw GlobalExpertCacheError.incompatibleCheckpoint
+        }
+    }
+
     public func restoreFullState(from saved: SynchronizedGlobalExpertCacheState) throws {
-        guard saved.capacity == capacity else { throw GlobalExpertCacheError.incompatibleCheckpoint }
+        try validateFullState(saved)
         keyToSlot = saved.keyToSlot
         slotToKey = saved.slotToKey
         lruOrder = saved.lruOrder

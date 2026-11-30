@@ -94,6 +94,7 @@ public protocol DistributedModelLayerExecuting {
         residual: [Float16]
     ) throws -> DistributedLayerResult
     func captureFullState() throws -> Data
+    func validateFullState(_ data: Data) throws
     func restoreFullState(from data: Data) throws
 }
 
@@ -104,6 +105,7 @@ public protocol DistributedModelRunnerBackend: AnyObject {
     func applyPLE(token: Int, position: Int, residual: [Float16]) throws -> [Float16]
     func finalLogits(residual: [Float16]) throws -> [Float]
     func captureFullState() throws -> Data
+    func validateFullState(_ data: Data) throws
     func restoreFullState(from data: Data) throws
     func abort() throws
 }
@@ -201,8 +203,28 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
 
     public func restore(_ checkpoint: DistributedModelCheckpoint) throws {
         try validateCheckpoint(checkpoint)
-        try layerExecutor.restoreFullState(from: checkpoint.layerExecutorState)
-        try backend.restoreFullState(from: checkpoint.backendState)
+        try layerExecutor.validateFullState(checkpoint.layerExecutorState)
+        try backend.validateFullState(checkpoint.backendState)
+        let savedLayerExecutorState = try layerExecutor.captureFullState()
+        let savedBackendState = try backend.captureFullState()
+        do {
+            try layerExecutor.restoreFullState(from: checkpoint.layerExecutorState)
+            try backend.restoreFullState(from: checkpoint.backendState)
+        } catch {
+            var rollbackErrors: [String] = []
+            do { try layerExecutor.restoreFullState(from: savedLayerExecutorState) } catch {
+                rollbackErrors.append("layerExecutor=\(error)")
+            }
+            do { try backend.restoreFullState(from: savedBackendState) } catch {
+                rollbackErrors.append("backend=\(error)")
+            }
+            guard rollbackErrors.isEmpty else {
+                throw DistributedModelRunnerError.rollbackFailed(
+                    "original=\(error); rollback=\(rollbackErrors.joined(separator: "; "))"
+                )
+            }
+            throw error
+        }
         residual = checkpoint.residual
         nextPosition = checkpoint.nextPosition
         lastOutputToken = checkpoint.lastOutputToken
