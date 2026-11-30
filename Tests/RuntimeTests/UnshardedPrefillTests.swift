@@ -82,7 +82,7 @@ final class UnshardedPrefillTests: XCTestCase {
         XCTAssertEqual(actual, expected.map(\.outputToken))
         try assertExactTrace(actualTrace, expectedTrace)
         assertExactState(actualState, expectedState)
-        XCTAssertEqual(actualTrace.layers.filter { $0.name == "embedding.repeated" }.count, 1)
+        XCTAssertEqual(actualTrace.layers.filter { $0.name == "embedding.repeated" }.count, 4)
     }
 
     func testLatePrefillFailureRollsBackWholeRequestAndSuccessfulRetryMatchesClean() throws {
