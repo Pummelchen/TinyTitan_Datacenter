@@ -4,6 +4,9 @@ public enum UnshardedModelRunnerError: Error, Equatable, Sendable {
     case missingWeightStore
     case invalidPosition(expected: Int, actual: Int)
     case invalidToken(Int)
+    case emptyPrefill
+    case invalidChunkSize(Int)
+    case contextOverflow
 }
 
 public struct UnshardedForwardResult: Equatable, Sendable {
@@ -13,6 +16,8 @@ public struct UnshardedForwardResult: Equatable, Sendable {
 
 public final class UnshardedModelRunner {
     public static let missingOperators: [String] = []
+
+    public static let maximumContextLength = 32768
 
     public let geometry: Qwen38Geometry
     private let weightStore: (any UnshardedWeightProviding)?
@@ -27,6 +32,41 @@ public final class UnshardedModelRunner {
         position: Int,
         state: UnshardedSessionState,
         trace: inout ReferenceTrace
+    ) throws -> UnshardedForwardResult {
+        try validateForward(token: token, position: position, state: state)
+        return try transactionalForward(token: token, position: position, state: state, trace: &trace)
+    }
+
+    public func prefill(
+        tokens: [Int],
+        chunkSize: Int = 128,
+        state: UnshardedSessionState,
+        trace: inout ReferenceTrace
+    ) throws -> [UnshardedForwardResult] {
+        try validatePrefill(tokens: tokens, chunkSize: chunkSize, state: state)
+        let savedState = state.snapshot()
+        let savedTrace = trace
+        do {
+            var results: [UnshardedForwardResult] = []
+            results.reserveCapacity(tokens.count)
+            for start in stride(from: 0, to: tokens.count, by: chunkSize) {
+                let end = min(start + chunkSize, tokens.count)
+                for token in tokens[start..<end] {
+                    results.append(try performForward(
+                        token: token, position: state.nextPosition, state: state, trace: &trace
+                    ))
+                }
+            }
+            return results
+        } catch {
+            state.restore(savedState)
+            trace = savedTrace
+            throw error
+        }
+    }
+
+    private func transactionalForward(
+        token: Int, position: Int, state: UnshardedSessionState, trace: inout ReferenceTrace
     ) throws -> UnshardedForwardResult {
         let savedState = state.snapshot()
         let savedTrace = trace
@@ -45,11 +85,8 @@ public final class UnshardedModelRunner {
         state: UnshardedSessionState,
         trace: inout ReferenceTrace
     ) throws -> UnshardedForwardResult {
+        try validateForward(token: token, position: position, state: state)
         guard let weights = weightStore else { throw UnshardedModelRunnerError.missingWeightStore }
-        guard position == state.nextPosition else {
-            throw UnshardedModelRunnerError.invalidPosition(expected: state.nextPosition, actual: position)
-        }
-        guard token >= 0, token < geometry.vocabSize else { throw UnshardedModelRunnerError.invalidToken(token) }
         if position == 0 {
             let embedding = try weights.embeddingRow(tokenID: token)
             guard embedding.count == geometry.hiddenDim else {
@@ -145,6 +182,27 @@ public final class UnshardedModelRunner {
         try trace.setFinalLogits(logits)
         state.nextPosition += 1
         return UnshardedForwardResult(outputToken: try UnshardedMath.greedyArgmax(logits), finalLogits: logits)
+    }
+
+    func validatePrefill(tokens: [Int], chunkSize: Int, state: UnshardedSessionState) throws {
+        guard !tokens.isEmpty else { throw UnshardedModelRunnerError.emptyPrefill }
+        guard chunkSize > 0 else { throw UnshardedModelRunnerError.invalidChunkSize(chunkSize) }
+        guard state.nextPosition >= 0,
+              tokens.count <= Self.maximumContextLength - state.nextPosition
+        else { throw UnshardedModelRunnerError.contextOverflow }
+        for token in tokens {
+            guard token >= 0, token < geometry.vocabSize else { throw UnshardedModelRunnerError.invalidToken(token) }
+        }
+    }
+
+    private func validateForward(token: Int, position: Int, state: UnshardedSessionState) throws {
+        guard position == state.nextPosition else {
+            throw UnshardedModelRunnerError.invalidPosition(expected: state.nextPosition, actual: position)
+        }
+        guard position >= 0, position < Self.maximumContextLength else {
+            throw UnshardedModelRunnerError.contextOverflow
+        }
+        guard token >= 0, token < geometry.vocabSize else { throw UnshardedModelRunnerError.invalidToken(token) }
     }
 
     private func runPLE(
@@ -289,7 +347,7 @@ public final class UnshardedModelRunner {
         _ trace: inout ReferenceTrace, layer: Int, position: Int, name: String,
         values: [Float], qsaSelections: [Int] = [], pleRows: Int? = nil
     ) throws {
-        if layer <= 3 {
+        if trace.shouldRecordDetail(layer: layer, position: position, name: name) {
             try trace.record(
                 layer: layer, position: position, name: name, values: values,
                 qsaSelections: qsaSelections, pleRows: pleRows

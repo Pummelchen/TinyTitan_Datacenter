@@ -212,3 +212,32 @@ The independent test uses BF16 scale `0.51` and FP16 input `0.04`. Exact gate/up
 - The earlier blanket MoE wording above is corrected to state routed Q4 gate/up FP32 explicitly. No prefill work, real model, other node, push, or MacBook edit occurred.
 
 Commit: `HEAD` containing this correction; exact hash returned to the controller.
+
+## Source-independent chunked prefill
+
+### Status
+
+**IMPLEMENTED as an unoptimized sequential-operator correctness scaffold on reviewed `5c196f4f`.** `prefill(tokens:chunkSize:state:trace:)` returns ordered per-token results, supports fresh and continuation state, and is independent of scheduling chunk size. It takes one whole-request state/trace checkpoint and invokes the internal nontransactional forward for each token; public `forward` retains its own transactional rollback. No batched GEMM, expert-union scheduling, optimized prefill, real-model execution, or model parity is claimed.
+
+Commit: `HEAD` containing this report; the exact hash is returned to the controller. No push was performed.
+
+### Implemented files
+
+- `Sources/Runtime/UnshardedModelRunner.swift`: ordered chunked-loop prefill, upfront empty/chunk/token/32768-capacity validation, one whole-prefill rollback checkpoint, shared internal forward, and overflow-decode rejection before mutation.
+- `Sources/Runtime/ReferenceTrace.swift`: hash-indexed duplicate detection, Codable-compatible full/bounded retention policy, selected-position full details, and discrete-only routes/QSA selections/PLE row metadata elsewhere. Existing short-test full traces and layers 0–3 detail behavior remain the default.
+- `Sources/Runtime/ReferenceCommandOptions.swift`: positive `--chunk-size`, `--trace-mode full|bounded`, and nonnegative `--trace-positions`; canonical symlink-safe output containment is unchanged.
+- `Sources/CLI/main.swift`: reference input now uses prefill and the selected trace policy.
+- `Tests/RuntimeTests/UnshardedPrefillTests.swift`: fresh/ragged and continuation equivalence, subsequent decode, FP16/FP32 bit patterns, discrete choices, second-requested-token late failure, exact successful retry, validation immutability, direct 32767/32768 boundaries, bounded retention/Codable, and 2000-entry duplicate indexing.
+- `Tests/RuntimeTests/UnshardedRunnerOptionsTests.swift`: chunk/trace CLI controls and rejection cases.
+
+### RED/GREEN evidence
+
+- RED: `/Users/node1/Downloads/TTDD/prefill-red.log` failed compilation because prefill, capacity errors, and bounded retention were absent.
+- Initial focused execution: `/Users/node1/Downloads/TTDD/prefill-green-3.log` passed all 7 prefill tests in 1654.496 seconds. Its only failure was a test assertion comparing canonical `/private/var` output against noncanonical `/var`; production containment was not implicated. The assertion was corrected to the existing canonical-path helper.
+- Final focused GREEN: `/Users/node1/Downloads/TTDD/prefill-focused-final.log`: **5 tests, 0 failures**, including the strengthened failure on the second requested token and all four CLI option tests. Zero warning or error diagnostics.
+- Direct CLI containment check: `/Users/node1/Downloads/TTDD/prefill-cli-reject.log` reports `traceOutsideTTDD` before reading the nonexistent source.
+- Full final GREEN: `/Users/node1/Downloads/TTDD/prefill-full-final.log`: **139 tests, 0 failures, 2 existing opt-in real-model diagnostics skipped**; exit 0 and zero warning/error diagnostics. `git diff --check` exit 0.
+
+### Concerns and unclaimed gates
+
+This scaffold deliberately schedules the existing sequential operator path; chunking provides transaction/API semantics, not speedup. Bounded traces retain discrete metadata for every position, so they remain linear in context length while avoiding unselected floating-point payloads. Ordered per-token results still include each full final-logit vector by API contract. Synthetic exact equivalence is not real-model parity. The real one-layer/32K gates, KV8 qualification, checkpoint parity, distributed execution, and optimized batched prefill remain open and unclaimed. No real model, other node, MacBook edit, package repack, subagent, or push occurred.

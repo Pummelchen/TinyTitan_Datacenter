@@ -64,10 +64,10 @@ struct CLI {
                     tokenIDs = tokenizer.encode(options.prompt ?? "")
                 }
                 let state = UnshardedSessionState(geometry: geometry)
-                var trace = try ReferenceTrace(vocabSize: geometry.vocabSize)
-                for (position, token) in tokenIDs.enumerated() {
-                    _ = try runner.forward(token: token, position: position, state: state, trace: &trace)
-                }
+                var trace = try ReferenceTrace(vocabSize: geometry.vocabSize, policy: options.tracePolicy)
+                _ = try runner.prefill(
+                    tokens: tokenIDs, chunkSize: options.chunkSize, state: state, trace: &trace
+                )
                 let data = try JSONEncoder().encode(trace)
                 try FileManager.default.createDirectory(
                     at: options.traceOutput.deletingLastPathComponent(), withIntermediateDirectories: true
@@ -173,7 +173,7 @@ struct CLI {
           pack          Pack --source <verified-ssdai> into --output <local-root>
           integrate-mtp Clone --base with --mtp BF16 tensors into new --output source
           metal-check   Verify Metal device and compile Plan V3 shader pipelines
-          reference     Run raw --prompt/--token-ids against --source; write --trace under TTDD
+          reference     Prefill raw --prompt/--token-ids with --chunk-size and bounded/full trace controls
         """)
     }
 }

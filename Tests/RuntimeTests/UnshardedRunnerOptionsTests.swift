@@ -56,6 +56,41 @@ final class UnshardedRunnerOptionsTests: XCTestCase {
         XCTAssertEqual(try Self.parse(trace: "safe/existing.json", root: root).traceOutput.path, Self.canonical(regular))
     }
 
+
+    func testReferenceOptionsParseChunkSizeAndBoundedTraceControls() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-prefill-options-\(UUID().uuidString)/TTDD", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let defaults = try ReferenceCommandOptions.parse([
+            "--source", "source", "--token-ids", "1", "--trace", "trace.json",
+        ], ttddRoot: root)
+        XCTAssertEqual(defaults.chunkSize, 128)
+        XCTAssertEqual(defaults.tracePolicy, .full)
+        let bounded = try ReferenceCommandOptions.parse([
+            "--source", "source", "--token-ids", "1,2", "--trace", "bounded.json",
+            "--chunk-size", "3", "--trace-mode", "bounded", "--trace-positions", "0,2,5",
+        ], ttddRoot: root)
+        XCTAssertEqual(bounded.chunkSize, 3)
+        XCTAssertEqual(bounded.tracePolicy, .bounded(selectedPositions: [0, 2, 5]))
+        XCTAssertTrue(bounded.traceOutput.path.hasPrefix(Self.canonical(root)))
+        for chunk in ["0", "-1", "abc"] {
+            XCTAssertThrowsError(try ReferenceCommandOptions.parse([
+                "--source", "source", "--token-ids", "1", "--trace", "trace.json", "--chunk-size", chunk,
+            ], ttddRoot: root))
+        }
+        XCTAssertThrowsError(try ReferenceCommandOptions.parse([
+            "--source", "source", "--token-ids", "1", "--trace", "trace.json", "--trace-mode", "unknown",
+        ], ttddRoot: root))
+        XCTAssertThrowsError(try ReferenceCommandOptions.parse([
+            "--source", "source", "--token-ids", "1", "--trace", "trace.json",
+            "--trace-mode", "bounded", "--trace-positions", "0,-1",
+        ], ttddRoot: root))
+        XCTAssertThrowsError(try ReferenceCommandOptions.parse([
+            "--source", "source", "--token-ids", "1", "--trace", "trace.json", "--trace-positions", "0",
+        ], ttddRoot: root))
+    }
+
     private static func canonical(_ url: URL) -> String {
         let pointer = realpath(url.path, nil)!
         defer { free(pointer) }

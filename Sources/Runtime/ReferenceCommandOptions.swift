@@ -10,6 +10,8 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
     public let source: String
     public let prompt: String?
     public let tokenIDs: [Int]?
+    public let chunkSize: Int
+    public let tracePolicy: ReferenceTrace.RetentionPolicy
     public let traceOutput: URL
 
     public static func parse(_ arguments: [String], ttddRoot: URL) throws -> ReferenceCommandOptions {
@@ -17,10 +19,13 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
         var prompt: String?
         var tokenText: String?
         var trace: String?
+        var chunkSize = 128
+        var traceMode = "full"
+        var selectedPositions: Set<Int>?
         var index = 0
         while index < arguments.count {
             let flag = arguments[index]
-            guard ["--source", "--prompt", "--token-ids", "--trace"].contains(flag), index + 1 < arguments.count else {
+            guard ["--source", "--prompt", "--token-ids", "--trace", "--chunk-size", "--trace-mode", "--trace-positions"].contains(flag), index + 1 < arguments.count else {
                 throw ReferenceCommandError.invalidArguments("unknown or incomplete option")
             }
             let value = arguments[index + 1]
@@ -30,7 +35,26 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
             case "--prompt" where prompt == nil: prompt = value
             case "--token-ids" where tokenText == nil: tokenText = value
             case "--trace" where trace == nil: trace = value
-            case "--source", "--prompt", "--token-ids", "--trace":
+            case "--chunk-size":
+                guard let parsed = Int(value), parsed > 0 else {
+                    throw ReferenceCommandError.invalidArguments("invalid chunk size")
+                }
+                chunkSize = parsed
+            case "--trace-mode":
+                guard value == "full" || value == "bounded" else {
+                    throw ReferenceCommandError.invalidArguments("invalid trace mode")
+                }
+                traceMode = value
+            case "--trace-positions" where selectedPositions == nil:
+                let positions = try value.split(separator: ",", omittingEmptySubsequences: false).map {
+                    guard let position = Int($0), position >= 0 else {
+                        throw ReferenceCommandError.invalidArguments("invalid trace position")
+                    }
+                    return position
+                }
+                guard !positions.isEmpty else { throw ReferenceCommandError.invalidArguments("empty trace positions") }
+                selectedPositions = Set(positions)
+            case "--source", "--prompt", "--token-ids", "--trace", "--trace-positions":
                 throw ReferenceCommandError.invalidArguments("duplicate \(flag)")
             default: throw ReferenceCommandError.invalidArguments("invalid option")
             }
@@ -49,10 +73,20 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
             }
             guard tokenIDs?.isEmpty == false else { throw ReferenceCommandError.invalidArguments("empty token IDs") }
         } else { tokenIDs = nil }
+        if traceMode == "full" {
+            guard selectedPositions == nil else {
+                throw ReferenceCommandError.invalidArguments("--trace-positions requires bounded mode")
+            }
+        }
+        let tracePolicy: ReferenceTrace.RetentionPolicy = traceMode == "bounded"
+            ? .bounded(selectedPositions: selectedPositions ?? [0, 1, 2, 3]) : .full
         let root = ttddRoot.standardizedFileURL
         let traceURL = URL(fileURLWithPath: trace, relativeTo: root).standardizedFileURL
         guard traceURL.path.hasPrefix(root.path + "/") else { throw ReferenceCommandError.traceOutsideTTDD }
         let containedTrace = try PathContainment.resolveContainedOutputFile(traceURL, under: root)
-        return ReferenceCommandOptions(source: source, prompt: prompt, tokenIDs: tokenIDs, traceOutput: containedTrace)
+        return ReferenceCommandOptions(
+            source: source, prompt: prompt, tokenIDs: tokenIDs, chunkSize: chunkSize,
+            tracePolicy: tracePolicy, traceOutput: containedTrace
+        )
     }
 }
