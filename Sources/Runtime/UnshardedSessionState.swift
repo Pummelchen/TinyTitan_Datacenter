@@ -40,6 +40,7 @@ public final class UnshardedSessionState {
     public var residual: [Float16]
     public private(set) var pleHistory: [[Float]]
     public private(set) var pleTokens: [Int] = []
+    public internal(set) var nextPosition = 0
     public var lastTokenWasEOS: Bool { pleTokens.last == geometry.eosTokenID }
     private var gdnStorage: [Int: UnshardedGDNState] = [:]
     private var qsaStorage: [Int: UnshardedQSAState] = [:]

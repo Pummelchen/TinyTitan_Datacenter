@@ -1,0 +1,349 @@
+import Foundation
+import XCTest
+@testable import Runtime
+
+final class UnshardedComposedOperatorTests: XCTestCase {
+    func testHCReadWriteMatchesIndependentNonlinearOracle() throws {
+        let streams = 4, dim = 2560, rank = 320
+        let residual = (0..<(streams * dim)).map { Float16(Float($0 % 31) * 0.01 - 0.15) }
+        let norm = (0..<(streams * dim)).map { Float($0 % 17) * 0.02 + 0.4 }
+        let down = (0..<rank).map { row in
+            (0..<(streams * dim)).map { column in Float((row &+ column) % 13) * 0.001 - 0.006 }
+        }
+        let up = (0..<(streams * dim)).map { row in
+            (0..<rank).map { column in Float((row &+ column) % 7) * 0.002 - 0.005 }
+        }
+        let inject = (0..<streams).map { row in
+            (0..<(streams * dim)).map { column in Float((row &+ column) % 5) * 0.003 - 0.004 }
+        }
+        func dot(_ matrix: [[Float]], _ row: Int, _ input: [Float]) -> Float {
+            input.indices.reduce(Float(0)) { $0 + matrix[row][$1] * input[$1] }
+        }
+        let result = try UnshardedOperators.hcRead(
+            residual: residual, norm: norm, hiddenDim: dim, streams: streams, lowRank: rank,
+            down: { input in (0..<rank).map { dot(down, $0, input) } },
+            up: { input in (0..<(streams * dim)).map { dot(up, $0, input) } }
+        )
+        var expectedNorm = [Float](repeating: 0, count: streams * dim)
+        for stream in 0..<streams {
+            let base = stream * dim
+            let sum = (0..<dim).reduce(Float(0)) {
+                let value = Float(residual[base + $1])
+                return $0 + value * value
+            }
+            let scale = 1 / sqrt(sum / Float(dim) + 1e-6)
+            for column in 0..<dim {
+                expectedNorm[base + column] = Float(residual[base + column]) * scale * norm[base + column]
+            }
+        }
+        let low = (0..<rank).map { row -> Float in
+            let value = dot(down, row, expectedNorm) / 4
+            return value / (1 + exp(-value))
+        }
+        var expected = [Float](repeating: 0, count: dim)
+        for stream in 0..<streams {
+            for column in 0..<dim {
+                let index = stream * dim + column
+                let mix = 1 / (1 + exp(-dot(up, index, low)))
+                expected[column] += mix * expectedNorm[index] / 4
+            }
+        }
+        assertClose(result.input, expected)
+        assertClose(result.normalized, expectedNorm)
+        let written = try UnshardedOperators.hcWrite(
+            residual: residual, normalized: expectedNorm, blockOutput: expected,
+            hiddenDim: dim, streams: streams,
+            inject: { input in (0..<streams).map { dot(inject, $0, input) } }
+        )
+        for stream in 0..<streams {
+            let gate = 2 / (1 + exp(-dot(inject, stream, expectedNorm) / 4))
+            for column in 0..<dim {
+                let index = stream * dim + column
+                XCTAssertEqual(Float(written[index]), Float(Float16(Float(residual[index]) + expected[column] * gate)))
+            }
+        }
+    }
+
+    func testGDNCompositionMatchesIndependentStateAndExpansionOracle() throws {
+        let geometry = try UnshardedGeometryTests.validGeometry()
+        let state = UnshardedGDNState(geometry: geometry)
+        let channels = 16 * 128 * 2 + 48 * 128
+        var qkv = [Float](repeating: 0, count: channels)
+        qkv[0] = 0.75
+        qkv[16 * 128] = -0.5
+        qkv[2 * 16 * 128] = 2
+        qkv[2 * 16 * 128 + 128] = 3
+        let z = (0..<(48 * 128)).map { Float($0 % 9) * 0.1 - 0.4 }
+        let a = (0..<48).map { Float($0) * 0.01 - 0.2 }
+        let b = (0..<48).map { Float($0) * -0.02 + 0.3 }
+        let conv = (0..<(channels * 4)).map { Float($0 % 11) * 0.01 - 0.05 }
+        let aLog = (0..<48).map { Float($0) * 0.02 - 0.5 }
+        let dtBias = (0..<48).map { Float($0) * -0.01 + 0.1 }
+        let norm = (0..<128).map { Float($0 % 8) * 0.1 + 0.5 }
+        state.recurrence[0] = 0.75
+        state.recurrence[128 * 128] = -0.25
+        let before = state.recurrence
+        let result = try UnshardedOperators.gdn(
+            qkv: qkv, z: z, a: a, b: b, convolutionWeight: conv,
+            aLog: aLog, dtBias: dtBias, normWeight: norm,
+            state: state, geometry: geometry
+        )
+        for head in [0, 1] {
+            let hk = head / 3
+            let qBase = hk * 128, kBase = 16 * 128 + hk * 128, vBase = 2 * 16 * 128 + head * 128
+            func activated(_ source: Int) -> Float {
+                let value = qkv[source] * conv[source * 4 + 3]
+                return Float(Float16(value / (1 + exp(-value))))
+            }
+            let qActivated = (0..<128).map { activated(qBase + $0) }
+            let kActivated = (0..<128).map { activated(kBase + $0) }
+            let qScale = 1 / sqrt(qActivated.reduce(0) { $0 + $1 * $1 } / 128 + 1e-6) / 128
+            let kScale = 1 / sqrt(kActivated.reduce(0) { $0 + $1 * $1 } / 128 + 1e-6) / sqrt(128)
+            let expectedQ = qActivated.map { Float(Float16($0 * qScale)) }
+            let expectedK = kActivated.map { Float(Float16($0 * kScale)) }
+            let expectedV = (0..<128).map { activated(vBase + $0) }
+            let softplus = log(1 + exp(a[head] + dtBias[head]))
+            let decay = exp(-exp(aLog[head]) * softplus)
+            let beta = 1 / (1 + exp(-b[head]))
+            var prediction: Float = 0
+            for key in 0..<128 {
+                let index = (head * 128) * 128 + key
+                prediction += before[index] * decay * expectedK[key]
+            }
+            let delta = (expectedV[0] - prediction) * beta
+            var output: Float = 0
+            for key in 0..<128 {
+                let index = (head * 128) * 128 + key
+                let expectedState = before[index] * decay + expectedK[key] * delta
+                XCTAssertEqual(state.recurrence[index], expectedState, accuracy: 2e-6)
+                output += expectedState * expectedQ[key]
+            }
+            output = Float(Float16(output))
+            let sum = (0..<128).reduce(Float(0)) {
+                let value = Float(Float16(result.recurrenceOutput[head * 128 + $1]))
+                return $0 + value * value
+            }
+            let expected = output / sqrt(sum / 128 + 1e-6) * norm[0] / sqrt(128) / (1 + exp(-z[head * 128]))
+            XCTAssertEqual(result.output[head * 128], Float(Float16(expected)), accuracy: 2e-6)
+        }
+        XCTAssertEqual(state.convolution[2], qkv[0])
+    }
+
+    func testQSAFP16HistorySparseSelectionAndGateMatchIndependentOracle() throws {
+        let geometry = try UnshardedGeometryTests.validGeometry()
+        let state = UnshardedSessionState(geometry: geometry)
+        let onesMain = [Float](repeating: 1, count: 256), onesIndex = [Float](repeating: 1, count: 128)
+        var last: UnshardedQSAOutput?
+        for position in 0..<5 {
+            var queryGate = [Float](repeating: 0, count: 24 * 2 * 256)
+            queryGate[0] = 1
+            var keys = [Float](repeating: 0, count: 2 * 256)
+            keys[0] = 1
+            var values = [Float](repeating: 0, count: 2 * 256)
+            values[0] = Float(position + 1)
+            var indexQuery = [Float](repeating: 0, count: 4 * 128)
+            indexQuery[0] = 1
+            var indexKey = [Float](repeating: 0, count: 128)
+            indexKey[0] = 1
+            last = try UnshardedOperators.qsa(
+                queryGate: queryGate, keys: keys, values: values,
+                indexQuery: indexQuery, indexKey: indexKey,
+                queryNorm: onesMain, keyNorm: onesMain,
+                indexQueryNorm: onesIndex, indexKeyNorm: onesIndex,
+                layer: 3, position: position, state: state, geometry: geometry
+            )
+            XCTAssertEqual(last?.selections, Array(0...position))
+            let referenceWeights = (0...position).map { cell -> Float in
+                let angle = Float(position - cell)
+                return exp(16 * cos(angle))
+            }
+            let denominator = referenceWeights.reduce(0, +)
+            let attention = referenceWeights.enumerated().reduce(Float(0)) {
+                $0 + $1.element * Float($1.offset + 1) / denominator
+            }
+            XCTAssertEqual(try XCTUnwrap(last).output[0], Float(Float16(attention * 0.5)), accuracy: 2e-4)
+            XCTAssertEqual(state.qsa(layer: 3).keys.count, (position + 1) * 2 * 256)
+        }
+        XCTAssertEqual(state.qsa(layer: 3).pooledIndexerKeys.count, 1)
+        XCTAssertEqual(state.qsa(layer: 3).rawCurrentBlock.count, 1)
+        XCTAssertEqual(last?.scores.count, 2)
+    }
+
+    func testQSASelectionMatchesTailBoundaryAndLowerBlockTies() {
+        let geometry = try! UnshardedGeometryTests.validGeometry()
+        let tied = UnshardedOperators.select(
+            scores: [Float](repeating: 2, count: 514), visible: 2055, geometry: geometry
+        )
+        XCTAssertEqual(tied, Array(0..<2048) + [2052, 2053, 2054])
+        let scores = (0..<513).map { Float(($0 * 37) % 513) }
+        let selected = UnshardedOperators.select(scores: scores, visible: 2055, geometry: geometry)
+        let ranked: [Int] = scores.indices.sorted { (left: Int, right: Int) -> Bool in
+            if scores[left] != scores[right] { return scores[left] > scores[right] }
+            return left < right
+        }
+        var expected = Set([2052, 2053, 2054])
+        for block in 0..<512 {
+            for offset in 0..<4 { expected.insert(ranked[block] * 4 + offset) }
+        }
+        XCTAssertEqual(Set(selected), expected)
+        XCTAssertEqual(selected, selected.sorted())
+    }
+
+    func testWholeExpertQ4AndSharedAdditionMatchIndependentOracle() throws {
+        let geometry = try UnshardedGeometryTests.validGeometry()
+        let gate = Self.q4Matrix(rows: 640, columns: 2560, nonzero: (0, 0, 1))
+        let up = Self.q4Matrix(rows: 640, columns: 2560, nonzero: (0, 0, 2))
+        let down = Self.q4Matrix(rows: 2560, columns: 640, nonzero: (0, 0, 3))
+        var tensors = gate
+        for (key, value) in up { tensors["up" + key.dropFirst(4)] = value }
+        for (key, value) in down { tensors["down" + key.dropFirst(4)] = value }
+        let expert = UnshardedRawExpert(layer: 0, expert: 0, tensors: tensors)
+        var input = [Float](repeating: 0, count: 2560)
+        input[0] = 2
+        let output = try UnshardedOperators.routedExpert(
+            input: input, expert: expert, route: UnshardedRoute(expertID: 0, weight: 0.25), geometry: geometry
+        )
+        let activated = (2 / (1 + exp(-Float(2)))) * 4
+        XCTAssertEqual(output[0], activated * 3 * 0.25, accuracy: 1e-5)
+        XCTAssertTrue(output.dropFirst().allSatisfy { $0 == 0 })
+        let gateLogit: Float = 0.75
+        let combined = UnshardedMath.addShared(routed: output, shared: output, gateLogit: gateLogit)
+        XCTAssertEqual(combined[0], output[0] * (1 + 1 / (1 + exp(-gateLogit))), accuracy: 1e-6)
+    }
+
+    func testPLECompositionMatchesIndependentHistoryAndResidualOracle() throws {
+        let geometry = try UnshardedGeometryTests.validGeometry()
+        let wide = geometry.hcStreams * geometry.hiddenDim
+        let residual = (0..<wide).map { Float16(Float($0 % 19) * 0.02 - 0.18) }
+        let history = (0..<9).map { row in
+            (0..<wide).map { Float(($0 + row * 3) % 23) * 0.01 - 0.1 }
+        }
+        let key = (0..<wide).map { Float($0 % 29) * 0.03 - 0.4 }
+        let value = (0..<geometry.hiddenDim).map { Float($0 % 13) * 0.04 - 0.2 }
+        let normKey = (0..<wide).map { Float($0 % 7) * 0.05 + 0.6 }
+        let normQuery = (0..<wide).map { Float($0 % 11) * 0.03 + 0.7 }
+        let normConv = (0..<wide).map { Float($0 % 5) * 0.07 + 0.5 }
+        let conv = (0..<(wide * 4)).map { Float($0 % 17) * 0.02 - 0.15 }
+        let result = try UnshardedOperators.ple(
+            residual: residual, history: history, key: key, value: value,
+            normKey: normKey, normQuery: normQuery, normConv: normConv,
+            convolutionWeight: conv, geometry: geometry
+        )
+        func normalized(_ input: [Float], _ weight: [Float], _ stream: Int, _ column: Int) -> Float {
+            let base = stream * geometry.hiddenDim
+            let sum = (0..<geometry.hiddenDim).reduce(Float(0)) {
+                $0 + input[base + $1] * input[base + $1]
+            }
+            return input[base + column] / sqrt(sum / Float(geometry.hiddenDim) + 1e-6) * weight[base + column]
+        }
+        for stream in 0..<geometry.hcStreams {
+            let score = (0..<geometry.hiddenDim).reduce(Float(0)) {
+                $0 + normalized(key, normKey, stream, $1)
+                    * normalized(residual.map(Float.init), normQuery, stream, $1)
+            } / sqrt(Float(geometry.hiddenDim))
+            let root = sqrt(max(abs(score), 1e-6))
+            let gate = 1 / (1 + exp(-(score < 0 ? -root : root)))
+            for column in [0, 1, 127, 2559] {
+                let index = stream * geometry.hiddenDim + column
+                XCTAssertEqual(result.gated[index], value[column] * gate, accuracy: 1e-5)
+                let expectedConvolution = conv[index * 4] * history[0][index]
+                    + conv[index * 4 + 1] * history[3][index]
+                    + conv[index * 4 + 2] * history[6][index]
+                    + conv[index * 4 + 3] * result.normalized[index]
+                XCTAssertEqual(result.convolution[index], expectedConvolution, accuracy: 1e-5)
+                let expected = Float(residual[index]) + result.gated[index]
+                    + expectedConvolution / (1 + exp(-expectedConvolution))
+                XCTAssertEqual(result.residual[index], Float16(expected))
+            }
+        }
+    }
+
+    func testFullRunnerPopulatesDetailedTraceAndAdvancesFivePositions() throws {
+        let geometry = try UnshardedGeometryTests.validGeometry()
+        let weights = ScriptedWeights()
+        let runner = UnshardedModelRunner(geometry: geometry, weightStore: weights)
+        let state = UnshardedSessionState(geometry: geometry)
+        var trace = try ReferenceTrace(vocabSize: geometry.vocabSize)
+        for position in 0..<5 {
+            let result = try runner.forward(token: position + 1, position: position, state: state, trace: &trace)
+            XCTAssertEqual(result.outputToken, 0)
+            XCTAssertEqual(result.finalLogits, [Float](repeating: 0, count: geometry.vocabSize))
+        }
+        XCTAssertEqual(weights.headRows, 5 * geometry.vocabSize)
+        XCTAssertEqual(weights.expertReads, 5 * 48 * 10)
+        XCTAssertEqual(state.pleTokens, [1, 2, 3, 4, 5])
+        XCTAssertEqual(state.qsa(layer: 3).keys.count, 5 * 2 * 256)
+        XCTAssertEqual(state.qsa(layer: 3).pooledIndexerKeys.count, 1)
+        XCTAssertEqual(state.nextPosition, 5)
+        for layer in 0..<48 {
+            let route = try XCTUnwrap(trace.layers.first { $0.layer == layer && $0.name == "router.top10" })
+            XCTAssertEqual(route.routes.map(\.expertID), Array(0..<10))
+            XCTAssertEqual(route.routes.map(\.weight), [Float](repeating: 0.1, count: 10))
+        }
+        for layer in 0...3 {
+            for name in ["attention.hc_read", "attention.output", "mlp.hc_read", "mlp.output"] {
+                XCTAssertNotNil(trace.layers.first { $0.layer == layer && $0.name == name })
+            }
+        }
+        let ple = try XCTUnwrap(trace.layers.first { $0.layer == 1 && $0.name == "ple.gather" })
+        XCTAssertEqual(ple.pleRows, 16)
+        XCTAssertEqual(ple.shape, [2560])
+        let qsaEntries = trace.layers.filter { $0.layer == 3 && $0.name == "qsa.selection" }
+        XCTAssertEqual(qsaEntries.count, 5)
+        let qsa = try XCTUnwrap(qsaEntries.last)
+        XCTAssertEqual(qsa.position, 4)
+        XCTAssertEqual(qsa.qsaSelections, [0, 1, 2, 3, 4])
+        XCTAssertNotNil(trace.layers.first { $0.layer == 48 && $0.name == "final.mixer" })
+        XCTAssertThrowsError(try runner.forward(token: 6, position: 0, state: state, trace: &trace)) {
+            XCTAssertEqual($0 as? UnshardedModelRunnerError, .invalidPosition(expected: 5, actual: 0))
+        }
+    }
+
+    private static func q4Matrix(
+        rows: Int, columns: Int, nonzero: (row: Int, column: Int, value: UInt8)
+    ) -> [String: Data] {
+        var weights = Data(count: rows * columns / 2)
+        let index = nonzero.row * columns / 2 + nonzero.column / 2
+        weights[index] = nonzero.value << UInt8((nonzero.column % 2) * 4)
+        var scales = Data(count: rows * (columns / 64) * 2)
+        let biases = Data(count: scales.count)
+        let group = (nonzero.row * (columns / 64) + nonzero.column / 64) * 2
+        scales[group + 1] = 0x3F
+        scales[group] = 0x80
+        return ["gate": weights, "gate_scales": scales, "gate_biases": biases]
+    }
+
+    private func assertClose(_ actual: [Float], _ expected: [Float], accuracy: Float = 2e-4) {
+        XCTAssertEqual(actual.count, expected.count)
+        for index in actual.indices { XCTAssertEqual(actual[index], expected[index], accuracy: accuracy, "index \(index)") }
+    }
+}
+
+private final class ScriptedWeights: UnshardedWeightProviding {
+    var headRows = 0, expertReads = 0
+
+    func q8GEMV(named name: String, rows: Int, columns: Int, input: [Float]) throws -> [Float] {
+        [Float](repeating: 0, count: rows)
+    }
+    func bf16Vector(named name: String, expectedCount: Int) throws -> [Float] {
+        [Float](repeating: 0, count: expectedCount)
+    }
+    func embeddingRow(tokenID: Int) throws -> [Float] { [Float](repeating: 0.25, count: 2560) }
+    func lmHeadRow(tokenID: Int) throws -> [Float] {
+        headRows += 1
+        return [Float](repeating: 0, count: 2560)
+    }
+    func pleGather(token: Int, previousTokens: [Int]) throws -> UnshardedPLEGather {
+        UnshardedPLEGather(rows: Array(0..<16), values: [Float16](repeating: 0, count: 2560))
+    }
+    func readWholeExpert(layer: Int, expert: Int) throws -> UnshardedRawExpert {
+        expertReads += 1
+        let gate = Data(count: 640 * 2560 / 2), gateScales = Data(count: 640 * (2560 / 64) * 2)
+        let down = Data(count: 2560 * 640 / 2), downScales = Data(count: 2560 * (640 / 64) * 2)
+        return UnshardedRawExpert(layer: layer, expert: expert, tensors: [
+            "gate": gate, "gate_scales": gateScales, "gate_biases": gateScales,
+            "up": gate, "up_scales": gateScales, "up_biases": gateScales,
+            "down": down, "down_scales": downScales, "down_biases": downScales,
+        ])
+    }
+}

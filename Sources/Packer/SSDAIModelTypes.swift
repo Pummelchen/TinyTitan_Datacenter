@@ -95,6 +95,10 @@ public struct SSDAIPackedExpert: Sendable {
 }
 
 public struct SSDAIPLEConstants: Decodable, Sendable {
+    public let layerMultipliers: [Int64]
+    public let eosTokenID: Int
+    public let ngramSize: Int
+    public let headsPerNgram: Int
     public let ngramHeadsOffsets: [UInt64]
     public let ngramHeadsVocabSizes: [UInt64]
     public let pleNHeads: Int
@@ -103,6 +107,10 @@ public struct SSDAIPLEConstants: Decodable, Sendable {
     public let tableDtype: String
 
     enum CodingKeys: String, CodingKey {
+        case layerMultipliers = "layer_multipliers"
+        case eosTokenID = "eos_token_id"
+        case ngramSize = "ngram_size"
+        case headsPerNgram = "heads_per_ngram"
         case ngramHeadsOffsets = "ngram_heads_offsets"
         case ngramHeadsVocabSizes = "ngram_heads_vocab_sizes"
         case pleNHeads = "ple_n_heads"

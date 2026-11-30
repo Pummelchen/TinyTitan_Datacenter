@@ -15,6 +15,7 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
 
     public struct LayerEntry: Equatable, Codable, Sendable {
         public let layer: Int
+        public let position: Int?
         public let name: String
         public let shape: [Int]
         public let values: [Float]
@@ -36,13 +37,14 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
 
     public mutating func record(
         layer: Int,
+        position: Int? = nil,
         name: String,
         values: [Float],
         routes: [UnshardedRoute] = [],
         qsaSelections: [Int] = [],
         pleRows: Int? = nil
     ) throws {
-        if let existing = layers.first(where: { $0.layer == layer && $0.name == name }) {
+        if let existing = layers.first(where: { $0.layer == layer && $0.position == position && $0.name == name }) {
             guard existing.shape == [values.count] else {
                 throw ReferenceTraceError.shapeMismatch(
                     layer: layer, name: name, expected: existing.shape, actual: [values.count]
@@ -51,7 +53,7 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
             throw ReferenceTraceError.duplicateEntry(layer: layer, name: name)
         }
         layers.append(LayerEntry(
-            layer: layer, name: name, shape: [values.count], values: values,
+            layer: layer, position: position, name: name, shape: [values.count], values: values,
             routes: routes, qsaSelections: qsaSelections, pleRows: pleRows
         ))
     }
@@ -76,7 +78,8 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
         }
         for (left, right) in zip(expected.layers, actual.layers) {
             let prefix = "layer \(left.layer) \(left.name)"
-            guard left.name == right.name, left.layer == right.layer, left.shape == right.shape else {
+            guard left.name == right.name, left.layer == right.layer,
+                  left.position == right.position, left.shape == right.shape else {
                 return "\(prefix): entry identity or shape differs"
             }
             for index in left.values.indices {
