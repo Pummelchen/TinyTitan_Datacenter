@@ -22,10 +22,15 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
         var chunkSize = 128
         var traceMode = "full"
         var selectedPositions: Set<Int>?
+        var maxEntries = ReferenceTrace.TraceLimits.default.maxEntries
+        var maxBytes = ReferenceTrace.TraceLimits.default.maxBytes
+        var maxSelections = ReferenceTrace.TraceLimits.default.maxSelections
+        var maxSelectedPositions = ReferenceTrace.TraceLimits.default.maxSelectedPositions
+        var traceBudgetSpecified = false
         var index = 0
         while index < arguments.count {
             let flag = arguments[index]
-            guard ["--source", "--prompt", "--token-ids", "--trace", "--chunk-size", "--trace-mode", "--trace-positions"].contains(flag), index + 1 < arguments.count else {
+            guard ["--source", "--prompt", "--token-ids", "--trace", "--chunk-size", "--trace-mode", "--trace-positions", "--trace-max-entries", "--trace-max-bytes", "--trace-max-selections", "--trace-max-selected-positions"].contains(flag), index + 1 < arguments.count else {
                 throw ReferenceCommandError.invalidArguments("unknown or incomplete option")
             }
             let value = arguments[index + 1]
@@ -45,6 +50,18 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
                     throw ReferenceCommandError.invalidArguments("invalid trace mode")
                 }
                 traceMode = value
+            case "--trace-max-entries":
+                maxEntries = try Self.nonnegative(value, flag: flag)
+                traceBudgetSpecified = true
+            case "--trace-max-bytes":
+                maxBytes = try Self.nonnegative(value, flag: flag)
+                traceBudgetSpecified = true
+            case "--trace-max-selections":
+                maxSelections = try Self.nonnegative(value, flag: flag)
+                traceBudgetSpecified = true
+            case "--trace-max-selected-positions":
+                maxSelectedPositions = try Self.nonnegative(value, flag: flag)
+                traceBudgetSpecified = true
             case "--trace-positions" where selectedPositions == nil:
                 let positions = try value.split(separator: ",", omittingEmptySubsequences: false).map {
                     guard let position = Int($0), position >= 0 else {
@@ -74,12 +91,19 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
             guard tokenIDs?.isEmpty == false else { throw ReferenceCommandError.invalidArguments("empty token IDs") }
         } else { tokenIDs = nil }
         if traceMode == "full" {
-            guard selectedPositions == nil else {
-                throw ReferenceCommandError.invalidArguments("--trace-positions requires bounded mode")
+            guard selectedPositions == nil, !traceBudgetSpecified else {
+                throw ReferenceCommandError.invalidArguments("trace positions and budgets require bounded mode")
             }
         }
         let tracePolicy: ReferenceTrace.RetentionPolicy = traceMode == "bounded"
-            ? .bounded(selectedPositions: selectedPositions ?? [0, 1, 2, 3]) : .full
+            ? .bounded(
+                selectedPositions: selectedPositions ?? [0, 1, 2, 3],
+                limits: ReferenceTrace.TraceLimits(
+                    maxEntries: maxEntries, maxBytes: maxBytes, maxSelections: maxSelections,
+                    maxSelectedPositions: maxSelectedPositions
+                )
+            ) : .full
+        _ = try ReferenceTrace(policy: tracePolicy)
         let root = ttddRoot.standardizedFileURL
         let traceURL = URL(fileURLWithPath: trace, relativeTo: root).standardizedFileURL
         guard traceURL.path.hasPrefix(root.path + "/") else { throw ReferenceCommandError.traceOutsideTTDD }
@@ -88,5 +112,12 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
             source: source, prompt: prompt, tokenIDs: tokenIDs, chunkSize: chunkSize,
             tracePolicy: tracePolicy, traceOutput: containedTrace
         )
+    }
+
+    private static func nonnegative(_ value: String, flag: String) throws -> Int {
+        guard let parsed = Int(value), parsed >= 0 else {
+            throw ReferenceCommandError.invalidArguments("invalid \(flag)")
+        }
+        return parsed
     }
 }

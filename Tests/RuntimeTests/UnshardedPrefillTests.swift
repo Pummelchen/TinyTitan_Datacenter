@@ -16,8 +16,14 @@ final class UnshardedPrefillTests: XCTestCase {
         let chunkedState = UnshardedSessionState(geometry: geometry)
         var chunkedTrace = try ReferenceTrace(vocabSize: geometry.vocabSize)
         let chunkedRunner = UnshardedModelRunner(geometry: geometry, weightStore: NonzeroWeights())
-        let actual = try chunkedRunner.prefill(tokens: tokens, chunkSize: 2, state: chunkedState, trace: &chunkedTrace)
-        try assertExactResults(actual, expected)
+        var consumed = 0
+        let actual: [Int] = try chunkedRunner.prefill(
+            tokens: tokens, chunkSize: 2, state: chunkedState, trace: &chunkedTrace
+        ) { result in
+            try self.assertExactResult(result, expected[consumed])
+            consumed += 1
+        }
+        XCTAssertEqual(consumed, expected.count)
         try assertExactTrace(chunkedTrace, sequentialTrace)
         assertExactState(chunkedState, sequentialState)
 
@@ -27,10 +33,10 @@ final class UnshardedPrefillTests: XCTestCase {
         let actualDecode = try chunkedRunner.forward(
             token: 4, position: 3, state: chunkedState, trace: &chunkedTrace
         )
-        try assertExactResults([actualDecode], [expectedDecode])
+        try assertExactResult(actualDecode, expectedDecode)
         try assertExactTrace(chunkedTrace, sequentialTrace)
         assertExactState(chunkedState, sequentialState)
-        XCTAssertEqual(actual.map(\.outputToken), [7, 7, 7])
+        XCTAssertEqual(actual, [7, 7, 7])
     }
 
     func testContinuationPrefillPreservesExistingNonemptyStateAndTrace() throws {
@@ -52,10 +58,15 @@ final class UnshardedPrefillTests: XCTestCase {
         actualState.restore(initialState.snapshot())
         var actualTrace = initialTrace
         let actualRunner = UnshardedModelRunner(geometry: geometry, weightStore: ScriptedWeights())
-        let actual = try actualRunner.prefill(
+        var consumed = 0
+        let actual: [Int] = try actualRunner.prefill(
             tokens: [2, 3, 4], chunkSize: 1, state: actualState, trace: &actualTrace
-        )
-        try assertExactResults(actual, expected)
+        ) { result in
+            try self.assertExactResult(result, expected[consumed])
+            consumed += 1
+        }
+        XCTAssertEqual(consumed, expected.count)
+        XCTAssertEqual(actual, expected.map(\.outputToken))
         try assertExactTrace(actualTrace, expectedTrace)
         assertExactState(actualState, expectedState)
         XCTAssertEqual(actualTrace.layers.filter { $0.name == "embedding.repeated" }.count, 1)
@@ -95,7 +106,7 @@ final class UnshardedPrefillTests: XCTestCase {
         var cleanTrace = savedTrace
         let cleanRunner = UnshardedModelRunner(geometry: geometry, weightStore: ScriptedWeights())
         let clean = try cleanRunner.prefill(tokens: [2, 3, 4], chunkSize: 1, state: cleanState, trace: &cleanTrace)
-        try assertExactResults(retried, clean)
+        XCTAssertEqual(retried, clean)
         try assertExactTrace(trace, cleanTrace)
         assertExactState(state, cleanState)
     }
@@ -189,13 +200,62 @@ final class UnshardedPrefillTests: XCTestCase {
         XCTAssertThrowsError(try trace.record(layer: 0, position: 1_999, name: "router.top10", values: [1]))
     }
 
-    private func assertExactResults(
-        _ actual: [UnshardedForwardResult], _ expected: [UnshardedForwardResult], file: StaticString = #filePath, line: UInt = #line
+    func testBoundedTraceFailsClosedAtEntryLimitForSynthetic32KStream() throws {
+        let limits = ReferenceTrace.TraceLimits(
+            maxEntries: 64, maxBytes: 1_000_000, maxSelections: 1_000, maxSelectedPositions: 2
+        )
+        var trace = try ReferenceTrace(policy: .bounded(selectedPositions: [0, 1], limits: limits))
+        let routes = [UnshardedRoute(expertID: 0, weight: 1), UnshardedRoute(expertID: 1, weight: 0)]
+        XCTAssertThrowsError(try {
+            for position in 0..<32768 {
+                try trace.record(layer: 0, position: position, name: "router.top10", values: [1, 0], routes: routes)
+            }
+        }()) { XCTAssertEqual($0 as? ReferenceTraceError, .entryLimitExceeded) }
+        XCTAssertEqual(trace.layers.count, 64)
+        XCTAssertEqual(trace.usage.entryCount, 64)
+        XCTAssertEqual(trace.usage.selectionCount, 128)
+        XCTAssertLessThanOrEqual(trace.usage.estimatedBytes, limits.maxBytes)
+        XCTAssertEqual(trace.layers.last?.position, 63)
+    }
+
+    func testBoundedTraceEnforcesByteAndSelectionLimitsBeforeAppend() throws {
+        let byteLimits = ReferenceTrace.TraceLimits(
+            maxEntries: 10, maxBytes: 256, maxSelections: 100, maxSelectedPositions: 1
+        )
+        var byteTrace = try ReferenceTrace(policy: .bounded(selectedPositions: [0], limits: byteLimits))
+        XCTAssertThrowsError(try byteTrace.record(
+            layer: 0, position: 0, name: "attention.output", values: [Float](repeating: 1, count: 256)
+        )) { XCTAssertEqual($0 as? ReferenceTraceError, .byteLimitExceeded) }
+        XCTAssertTrue(byteTrace.layers.isEmpty)
+        XCTAssertEqual(byteTrace.usage, .zero)
+
+        let selectionLimits = ReferenceTrace.TraceLimits(
+            maxEntries: 100, maxBytes: 100_000, maxSelections: 6, maxSelectedPositions: 0
+        )
+        var selectionTrace = try ReferenceTrace(policy: .bounded(selectedPositions: [], limits: selectionLimits))
+        let routes = (0..<4).map { UnshardedRoute(expertID: $0, weight: 0.25) }
+        try selectionTrace.record(layer: 0, position: 0, name: "router.top10", values: [0.25], routes: routes)
+        XCTAssertThrowsError(try selectionTrace.record(
+            layer: 3, position: 0, name: "qsa.selection", values: [1], qsaSelections: [0, 1, 2]
+        )) { XCTAssertEqual($0 as? ReferenceTraceError, .selectionLimitExceeded) }
+        XCTAssertEqual(selectionTrace.layers.count, 1)
+        XCTAssertEqual(selectionTrace.usage.selectionCount, 4)
+        XCTAssertThrowsError(try ReferenceTrace(policy: .bounded(
+            selectedPositions: [0, 1],
+            limits: ReferenceTrace.TraceLimits(maxEntries: 1, maxBytes: 1, maxSelections: 1, maxSelectedPositions: 1)
+        ))) { XCTAssertEqual($0 as? ReferenceTraceError, .selectedPositionLimitExceeded) }
+        XCTAssertThrowsError(try ReferenceTrace(policy: .bounded(
+            selectedPositions: [],
+            limits: ReferenceTrace.TraceLimits(maxEntries: -1, maxBytes: 1, maxSelections: 1, maxSelectedPositions: 1)
+        ))) { XCTAssertEqual($0 as? ReferenceTraceError, .invalidLimits) }
+    }
+
+    private func assertExactResult(
+        _ actual: UnshardedForwardResult, _ expected: UnshardedForwardResult,
+        file: StaticString = #filePath, line: UInt = #line
     ) throws {
-        XCTAssertEqual(actual.map(\.outputToken), expected.map(\.outputToken), file: file, line: line)
-        for (left, right) in zip(actual, expected) {
-            XCTAssertEqual(left.finalLogits.map(\.bitPattern), right.finalLogits.map(\.bitPattern), file: file, line: line)
-        }
+        XCTAssertEqual(actual.outputToken, expected.outputToken, file: file, line: line)
+        XCTAssertEqual(actual.finalLogits.map(\.bitPattern), expected.finalLogits.map(\.bitPattern), file: file, line: line)
     }
 
     private func assertExactTrace(

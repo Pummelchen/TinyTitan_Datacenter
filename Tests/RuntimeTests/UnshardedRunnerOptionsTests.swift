@@ -70,9 +70,16 @@ final class UnshardedRunnerOptionsTests: XCTestCase {
         let bounded = try ReferenceCommandOptions.parse([
             "--source", "source", "--token-ids", "1,2", "--trace", "bounded.json",
             "--chunk-size", "3", "--trace-mode", "bounded", "--trace-positions", "0,2,5",
+            "--trace-max-entries", "7", "--trace-max-bytes", "8192",
+            "--trace-max-selections", "32", "--trace-max-selected-positions", "3",
         ], ttddRoot: root)
         XCTAssertEqual(bounded.chunkSize, 3)
-        XCTAssertEqual(bounded.tracePolicy, .bounded(selectedPositions: [0, 2, 5]))
+        XCTAssertEqual(bounded.tracePolicy, .bounded(
+            selectedPositions: [0, 2, 5],
+            limits: ReferenceTrace.TraceLimits(
+                maxEntries: 7, maxBytes: 8192, maxSelections: 32, maxSelectedPositions: 3
+            )
+        ))
         XCTAssertTrue(bounded.traceOutput.path.hasPrefix(Self.canonical(root)))
         for chunk in ["0", "-1", "abc"] {
             XCTAssertThrowsError(try ReferenceCommandOptions.parse([
@@ -88,6 +95,17 @@ final class UnshardedRunnerOptionsTests: XCTestCase {
         ], ttddRoot: root))
         XCTAssertThrowsError(try ReferenceCommandOptions.parse([
             "--source", "source", "--token-ids", "1", "--trace", "trace.json", "--trace-positions", "0",
+        ], ttddRoot: root))
+        XCTAssertThrowsError(try ReferenceCommandOptions.parse([
+            "--source", "source", "--token-ids", "1", "--trace", "trace.json",
+            "--trace-mode", "bounded", "--trace-positions", "0,1", "--trace-max-selected-positions", "1",
+        ], ttddRoot: root))
+        XCTAssertThrowsError(try ReferenceCommandOptions.parse([
+            "--source", "source", "--token-ids", "1", "--trace", "trace.json",
+            "--trace-mode", "bounded", "--trace-max-entries", "-1",
+        ], ttddRoot: root))
+        XCTAssertThrowsError(try ReferenceCommandOptions.parse([
+            "--source", "source", "--token-ids", "1", "--trace", "trace.json", "--trace-max-bytes", "10",
         ], ttddRoot: root))
     }
 

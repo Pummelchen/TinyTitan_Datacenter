@@ -41,23 +41,26 @@ public final class UnshardedModelRunner {
         tokens: [Int],
         chunkSize: Int = 128,
         state: UnshardedSessionState,
-        trace: inout ReferenceTrace
-    ) throws -> [UnshardedForwardResult] {
+        trace: inout ReferenceTrace,
+        consume: ((UnshardedForwardResult) throws -> Void)? = nil
+    ) throws -> [Int] {
         try validatePrefill(tokens: tokens, chunkSize: chunkSize, state: state)
         let savedState = state.snapshot()
         let savedTrace = trace
         do {
-            var results: [UnshardedForwardResult] = []
-            results.reserveCapacity(tokens.count)
+            var outputTokens: [Int] = []
+            outputTokens.reserveCapacity(tokens.count)
             for start in stride(from: 0, to: tokens.count, by: chunkSize) {
                 let end = min(start + chunkSize, tokens.count)
                 for token in tokens[start..<end] {
-                    results.append(try performForward(
+                    let result = try performForward(
                         token: token, position: state.nextPosition, state: state, trace: &trace
-                    ))
+                    )
+                    try consume?(result)
+                    outputTokens.append(result.outputToken)
                 }
             }
-            return results
+            return outputTokens
         } catch {
             state.restore(savedState)
             trace = savedTrace

@@ -241,3 +241,39 @@ Commit: `HEAD` containing this report; the exact hash is returned to the control
 ### Concerns and unclaimed gates
 
 This scaffold deliberately schedules the existing sequential operator path; chunking provides transaction/API semantics, not speedup. Bounded traces retain discrete metadata for every position, so they remain linear in context length while avoiding unselected floating-point payloads. Ordered per-token results still include each full final-logit vector by API contract. Synthetic exact equivalence is not real-model parity. The real one-layer/32K gates, KV8 qualification, checkpoint parity, distributed execution, and optimized batched prefill remain open and unclaimed. No real model, other node, MacBook edit, package repack, subagent, or push occurred.
+
+## Prefill resource-bound remediation
+
+### Status
+
+**FIXED on reviewed `c3806d08`.** Prefill now streams each `UnshardedForwardResult` to an optional throwing consumer and returns only `[Int]` output tokens. The CLI supplies no consumer and never accumulates full per-token logits. The consumer runs in token order inside the existing whole-request transaction; sequential state/trace behavior is unchanged. Trace bounded mode now has hard entry, estimated-byte, route/QSA-selection, and selected-position limits and fails closed before mutation when any limit would be exceeded.
+
+Commit: `HEAD` containing this report; exact hash returned to the controller. No push was performed.
+
+### Resource arithmetic and policy
+
+- Previous full-logit accumulation at 32768 tokens: `32768 * 248320 * 4 = 32,547,799,040 bytes = 30.3125 GiB`, excluding array/struct overhead.
+- New returned output-token storage: `32768 * 8 = 262,144 bytes = 0.00024414 GiB`. Each full-logit result is released after its consumer call unless that caller deliberately retains it; the CLI retains none.
+- Default bounded trace limits: 4096 entries, 64 MiB estimated stored payload/metadata bytes, 65536 route/QSA selections, and four selected positions. All four are configurable through CLI flags. Entry-byte accounting includes stored Float values, routes, QSA selections, shape/name/fixed metadata, and the single current final-logit vector; the entry cap also bounds index/dictionary growth.
+- There is no silent truncation. An over-budget append or final-logit update throws and leaves the trace unchanged; prefill therefore restores its whole initial state/trace checkpoint. Full mode remains available for short reference tests.
+
+### Implemented files
+
+- `Sources/Runtime/UnshardedModelRunner.swift`: incremental result consumer and output-token-only return, with no full-result array.
+- `Sources/Runtime/ReferenceTrace.swift`: `TraceLimits`, `Usage`, fail-closed pre-append accounting, selected-position limits, final-logit replacement accounting, decode-time policy/usage validation, and bounded Codable policy limits.
+- `Sources/Runtime/ReferenceCommandOptions.swift`: `--trace-max-entries`, `--trace-max-bytes`, `--trace-max-selections`, and `--trace-max-selected-positions`, with bounded-mode validation and unchanged output containment.
+- `Tests/RuntimeTests/UnshardedPrefillTests.swift`: bounded streaming equivalence sink, output-token-only API, and synthetic 32768-position entry-budget test plus byte/selection/selected-position fail-closed checks.
+- `Tests/RuntimeTests/UnshardedRunnerOptionsTests.swift`: explicit CLI budget parsing and invalid/full-mode/selected-count rejection.
+
+### RED/GREEN evidence
+
+- RED: `/Users/node1/Downloads/TTDD/prefill-resource-red.log`: missing streaming result API, `TraceLimits`, and trace-budget options.
+- Initial implementation compile required only explicit `self` in the XCTest consumer closures; no production semantic change followed.
+- Resource GREEN: `/Users/node1/Downloads/TTDD/prefill-resource-green-2.log`: **4 tests, 0 failures**, zero warnings/errors. The synthetic 32768-position stream stopped at exactly 64 entries/128 selections; byte and selection overflow left content and usage unchanged.
+- CLI containment: `/Users/node1/Downloads/TTDD/prefill-resource-cli-reject.log` reports `traceOutsideTTDD` with all budget flags before nonexistent-source access.
+- Focused final GREEN: `/Users/node1/Downloads/TTDD/prefill-resource-focused-final.log`: **13 tests, 0 failures**, including all nine prefill tests and four CLI option tests; zero warning/error diagnostics.
+- Full final GREEN: `/Users/node1/Downloads/TTDD/prefill-resource-full-final.log`: **141 tests, 0 failures, 2 existing opt-in real-model diagnostics skipped**; exit 0 with zero warning/error diagnostics. `git diff --check` exit 0.
+
+### Concerns
+
+The runner remains an unoptimized sequential correctness scaffold. Byte usage is deterministic policy accounting rather than a claim about allocator RSS; entry count separately bounds overhead-bearing objects. Full mode is intentionally unbounded and must not be selected for untrusted long runs. Synthetic bounds and exact streaming equivalence are not real-model parity. No real model, other node, MacBook edit, subagent, or push occurred.
