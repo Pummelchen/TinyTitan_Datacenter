@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import XCTest
 import Core
 import Package
@@ -153,12 +154,54 @@ final class DistributedBackendAttentionTests: XCTestCase {
         for index in 0..<64 {
             XCTAssertEqual(Double(actual[index]), Double(expected[index]), accuracy: 0.025, "column \(index)")
         }
-        XCTAssertEqual(backend.position(layer: 3, kind: .qsa), 2)
-        XCTAssertThrowsError(try backend.localQSA(layer: 3, position: 1, input: inputs[1]))
-        XCTAssertEqual(backend.position(layer: 3, kind: .qsa), 2)
+        for position in 2...4 {
+            _ = try backend.localQSA(layer: 3, position: position, input: inputs[position % 2])
+        }
+        let index = DistributedBackendAdditionalState.qsaIndex(3)
+        let indexKeys = [inputs[0], inputs[1], inputs[0], inputs[1]].map {
+            DistributedBackendFixture.q8Project(ik, rows: 64, columns: 64, input: $0).map { Float16($0) }
+        }
+        let expectedPooled = (0..<64).map { column in
+            Float16(indexKeys.reduce(Float(0)) { $0 + Float($1[column]) } / 4)
+        }
+        XCTAssertEqual(Self.halves(backend.additionalState.qsaPooledIndexKeys[index], offset: 0, count: 64), expectedPooled)
+        XCTAssertEqual(
+            Self.halves(backend.additionalState.qsaRawIndexKeys[index], offset: 0, count: 64),
+            DistributedBackendFixture.q8Project(ik, rows: 64, columns: 64, input: inputs[0]).map { Float16($0) }
+        )
+        XCTAssertEqual(backend.position(layer: 3, kind: .qsa), 5)
+        XCTAssertThrowsError(try backend.localQSA(layer: 3, position: 4, input: inputs[0]))
+        XCTAssertEqual(backend.position(layer: 3, kind: .qsa), 5)
     }
 
-    func testPLEGathersOwnedRowsAndMatchesIndependentConvolutionState() throws {
+    func testQSAIndexerCheckpointRestoresFinalizedAndRaggedRows() throws {
+        let fixture = DistributedBackendFixture(configuration: .parity)
+        let backend = try fixture.makeBackend()
+        let additional = backend.additionalState
+        let index = DistributedBackendAdditionalState.qsaIndex(3)
+        let dim = fixture.configuration.indexerHeadDim
+        let originalRaw = (0..<dim).map { Float16(Float($0) * 0.01 + 0.25) }
+        let originalPooled = (0..<dim).map { Float16(Float($0) * -0.02 + 0.5) }
+        let rawOffset = dim * 2
+        Self.write(originalRaw, to: additional.qsaRawIndexKeys[index], offset: rawOffset)
+        Self.write(originalPooled, to: additional.qsaPooledIndexKeys[index], offset: 0)
+        additional.qsaPositions[3] = 1
+        backend.state.currentPosition = 1
+
+        let checkpoint = additional.checkpoint(layer: 3, kind: .qsa, state: backend.state)
+        Self.write([Float16](repeating: 9, count: dim), to: additional.qsaRawIndexKeys[index], offset: rawOffset)
+        Self.write([Float16](repeating: -7, count: dim), to: additional.qsaPooledIndexKeys[index], offset: 0)
+        additional.qsaPositions[3] = 2
+        backend.state.currentPosition = 9
+        additional.restore(checkpoint, state: backend.state)
+
+        XCTAssertEqual(Self.halves(additional.qsaRawIndexKeys[index], offset: rawOffset, count: dim), originalRaw)
+        XCTAssertEqual(Self.halves(additional.qsaPooledIndexKeys[index], offset: 0, count: dim), originalPooled)
+        XCTAssertEqual(additional.qsaPositions[3], 1)
+        XCTAssertEqual(backend.state.currentPosition, 1)
+    }
+
+    func testPLEMultipleStepsMatchIndependentFixedFP16ResidualAndHistory() throws {
         let fixture = DistributedBackendFixture(configuration: .parity)
         let prefix = "model.language_model.layers.1.ple"
         let key = DistributedBackendFixture.q8(rows: 256, columns: 2560, seed: 51)
@@ -191,55 +234,70 @@ final class DistributedBackendAttentionTests: XCTestCase {
             let head = row / 8, local = row % 8
             return Array(table[head][(local * 160)..<((local + 1) * 160)])
         }
-        let gatherer = DistributedPLEGatherer(expectedLocal: rows[0..<4].flatMap { row in
-            let local = row % 8
-            return Array(table[row / 8][(local * 160)..<((local + 1) * 160)])
-        }, gathered: gathered)
-        let residual = (0..<256).map { Float16((Float($0 % 19) - 9) * 0.02) }
+        let expectedLocals = [(2, [1]), (3, [2])].map { token, previous in
+            DistributedBackendFixture.pleRows(
+                token: token, previous: previous, constants: fixture.configuration.pleConstants
+            )[0..<4].flatMap { row in
+                let local = row % 8
+                return Array(table[row / 8][(local * 160)..<((local + 1) * 160)])
+            }
+        }
+        let gatherer = DistributedPLEGatherer(expectedLocals: expectedLocals, gathered: gathered)
+        var expected = (0..<256).map { Float16((Float($0 % 19) - 9) * 0.02) }
+        var expectedHistory = [[Float16]](repeating: [Float16](repeating: 0, count: 256), count: 9)
 
-        let actual = try backend.executePLE(
-            token: 2, previousTokens: [1], residual: residual, transport: gatherer
-        )
-
-        let projectedKey = Self.q8ProjectFP32(key, rows: 256, columns: 2560, input: gathered.map(Float.init))
-        let projectedValue = Self.q8ProjectFP32(value, rows: 64, columns: 2560, input: gathered.map(Float.init))
-        let keyNorm = Self.groupedNormFP32(projectedKey, gamma: norm, dim: 64)
-        let queryNorm = Self.groupedNormFP32(residual.map(Float.init), gamma: norm, dim: 64)
-        var gated = [Float](repeating: 0, count: 256)
-        for stream in 0..<4 {
-            let dot = (0..<64).reduce(Float(0)) { $0 + keyNorm[stream * 64 + $1] * queryNorm[stream * 64 + $1] }
-            let score = dot / 8
-            let root = sqrt(max(abs(score), 1e-6))
-            let gate = 1 / (1 + exp(-(score < 0 ? -root : root)))
-            for column in 0..<64 { gated[stream * 64 + column] = projectedValue[column] * gate }
+        for step in 0..<2 {
+            let actual = try backend.executePLE(
+                token: 2 + step, previousTokens: [1 + step], residual: expected, transport: gatherer
+            )
+            let projectedKey = try backend.q8ProjectExisting(
+                buffer: backend.buffer(key), rows: 256, columns: 2560,
+                input: gathered.map(Float.init), operation: "PLE key oracle input"
+            )
+            let projectedValue = try backend.q8ProjectExisting(
+                buffer: backend.buffer(value), rows: 64, columns: 2560,
+                input: gathered.map(Float.init), operation: "PLE value oracle input"
+            )
+            let keyNorm = Self.groupedNormFP32(projectedKey, gamma: norm, dim: 64)
+            let queryNorm = Self.groupedNormFP32(expected.map(Float.init), gamma: norm, dim: 64)
+            var gated = [Float](repeating: 0, count: 256)
+            for stream in 0..<4 {
+                let dot = (0..<64).reduce(Float(0)) { $0 + keyNorm[stream * 64 + $1] * queryNorm[stream * 64 + $1] }
+                let score = Float(Float16(dot / 8))
+                let root = sqrt(max(abs(score), 1e-6))
+                let gate = Float(Float16(1 / (1 + exp(-(score < 0 ? -root : root)))))
+                for column in 0..<64 {
+                    gated[stream * 64 + column] = Float(Float16(projectedValue[column] * gate))
+                }
+            }
+            let normalized = Self.groupedNormFP32(gated, gamma: norm, dim: 64)
+            for channel in 0..<256 {
+                var convolution = BF16.toFloat(conv[channel * 4]) * Float(expectedHistory[0][channel])
+                convolution += BF16.toFloat(conv[channel * 4 + 1]) * Float(expectedHistory[3][channel])
+                convolution += BF16.toFloat(conv[channel * 4 + 2]) * Float(expectedHistory[6][channel])
+                convolution += BF16.toFloat(conv[channel * 4 + 3]) * normalized[channel]
+                let activated = Float16(convolution / (1 + exp(-convolution)))
+                let first = Float16(Float(expected[channel]) + gated[channel])
+                expected[channel] = Float16(Float(first) + Float(activated))
+            }
+            XCTAssertEqual(actual, expected, "step \(step)")
+            expectedHistory = Array((expectedHistory + [normalized.map { Float16($0) }]).dropFirst())
+            let historyPointer = backend.additionalState.pleState.history.contents()
+                .bindMemory(to: Float.self, capacity: 9 * 256)
+            let actualHistory = (0..<(9 * 256)).map { Float16(historyPointer[$0]) }
+            XCTAssertEqual(actualHistory, expectedHistory.flatMap { $0 }, "history step \(step)")
         }
-        let normalized = Self.groupedNormFP32(gated, gamma: norm, dim: 64)
-        var expected = residual
-        for channel in 0..<256 {
-            let convolution = normalized[channel] * BF16.toFloat(conv[channel * 4 + 3])
-            let activated = convolution / (1 + exp(-convolution))
-            expected[channel] = Float16(Float(residual[channel]) + gated[channel] + activated)
-        }
-        for index in 0..<256 {
-            XCTAssertEqual(Double(actual[index]), Double(expected[index]), accuracy: 0.004, "channel \(index)")
-        }
-        XCTAssertEqual(gatherer.calls, 1)
+        XCTAssertEqual(gatherer.calls, 2)
     }
 
 
-    private static func q8ProjectFP32(_ tiles: [UInt8], rows: Int, columns: Int, input: [Float]) -> [Float] {
-        (0..<rows).map { row in
-            var total: Float = 0
-            for group in 0..<(columns / 64) {
-                let base = (row * (columns / 64) + group) * 68
-                let scale = DistributedBackendFixture.bf16(tiles, base + 64)
-                let bias = DistributedBackendFixture.bf16(tiles, base + 66)
-                for lane in 0..<64 {
-                    total += (Float(tiles[base + lane]) * scale + bias) * input[group * 64 + lane]
-                }
-            }
-            return total
-        }
+    private static func write(_ values: [Float16], to buffer: MTLBuffer, offset: Int) {
+        _ = values.withUnsafeBytes { memcpy(buffer.contents().advanced(by: offset), $0.baseAddress, $0.count) }
+    }
+
+    private static func halves(_ buffer: MTLBuffer, offset: Int, count: Int) -> [Float16] {
+        let pointer = buffer.contents().advanced(by: offset).bindMemory(to: Float16.self, capacity: count)
+        return Array(UnsafeBufferPointer(start: pointer, count: count))
     }
 
     private static func groupedNormFP32(_ input: [Float], gamma: [UInt16], dim: Int) -> [Float] {
@@ -249,7 +307,7 @@ final class DistributedBackendAttentionTests: XCTestCase {
             let scale = 1 / sqrt(sum / Float(dim) + 1e-6)
             return (0..<dim).map {
                 let index = base + $0
-                return input[index] * scale * BF16.toFloat(gamma[index])
+                return Float(Float16(input[index] * scale * BF16.toFloat(gamma[index])))
             }
         }
     }
@@ -283,17 +341,17 @@ final class DistributedBackendAttentionTests: XCTestCase {
 }
 
 private final class DistributedPLEGatherer: DistributedPLEAllGathering {
-    let expectedLocal: [Float16]
+    let expectedLocals: [[Float16]]
     let gathered: [Float16]
     var calls = 0
 
-    init(expectedLocal: [Float16], gathered: [Float16]) {
-        self.expectedLocal = expectedLocal
+    init(expectedLocals: [[Float16]], gathered: [Float16]) {
+        self.expectedLocals = expectedLocals
         self.gathered = gathered
     }
 
     func allGatherPLEFP16(_ local: [Float16]) throws -> [Float16] {
-        XCTAssertEqual(local, expectedLocal)
+        XCTAssertEqual(local, expectedLocals[calls])
         calls += 1
         return gathered
     }

@@ -720,6 +720,74 @@ internal enum MetalShaders {
         scores[block] = total;
     }
 
+    kernel void qsa_indexer_pooled_score(
+        device const half*  qIdx     [[buffer(0)]],
+        device const half*  pooled   [[buffer(1)]],
+        device const half*  raw      [[buffer(2)]],
+        device const ushort* qNorm   [[buffer(3)]],
+        device const ushort* kNorm   [[buffer(4)]],
+        device float*       scores   [[buffer(5)]],
+        constant uint&      finalized [[buffer(6)]],
+        constant uint&      rawCount [[buffer(7)]],
+        constant uint&      position [[buffer(8)]],
+        constant uint&      H        [[buffer(9)]],
+        constant uint&      D        [[buffer(10)]],
+        constant uint&      ratio    [[buffer(11)]],
+        constant float&     theta    [[buffer(12)]],
+        constant float&     eps      [[buffer(13)]],
+        uint block [[threadgroup_position_in_grid]]
+    ) {
+        uint blocks = finalized + (rawCount > 0u ? 1u : 0u);
+        if (block >= blocks) return;
+        float q[512];
+        for (uint h = 0; h < H; ++h) {
+            float sumsq = 0.0f;
+            for (uint d = 0; d < D; ++d) {
+                float value = float(qIdx[h * D + d]);
+                sumsq += value * value;
+            }
+            float inv = 1.0f / sqrt(sumsq / float(D) + eps);
+            for (uint d = 0; d < D; ++d) {
+                q[h * D + d] = float(half(float(qIdx[h * D + d]) * inv * bf16_to_float(qNorm[d])));
+            }
+            for (uint pair = 0; pair < D / 2; ++pair) {
+                float angle = float(position) * pow(theta, -float(2 * pair) / float(D));
+                float c = cos(angle), s = sin(angle);
+                float lower = q[h * D + pair], upper = q[h * D + D / 2 + pair];
+                q[h * D + pair] = float(half(lower * c - upper * s));
+                q[h * D + D / 2 + pair] = float(half(lower * s + upper * c));
+            }
+        }
+        float key[128];
+        float sumsq = 0.0f;
+        for (uint d = 0; d < D; ++d) {
+            if (block < finalized) {
+                key[d] = float(pooled[block * D + d]);
+            } else {
+                float sum = 0.0f;
+                for (uint member = 0; member < rawCount; ++member) sum += float(raw[member * D + d]);
+                key[d] = float(half(sum / float(rawCount)));
+            }
+            sumsq += key[d] * key[d];
+        }
+        float inv = 1.0f / sqrt(sumsq / float(D) + eps);
+        for (uint d = 0; d < D; ++d) key[d] = float(half(key[d] * inv * bf16_to_float(kNorm[d])));
+        for (uint pair = 0; pair < D / 2; ++pair) {
+            float angle = float(block * ratio) * pow(theta, -float(2 * pair) / float(D));
+            float c = cos(angle), s = sin(angle);
+            float lower = key[pair], upper = key[D / 2 + pair];
+            key[pair] = float(half(lower * c - upper * s));
+            key[D / 2 + pair] = float(half(lower * s + upper * c));
+        }
+        float total = 0.0f;
+        for (uint h = 0; h < H; ++h) {
+            float dot = 0.0f;
+            for (uint d = 0; d < D; ++d) dot += q[h * D + d] * key[d];
+            total += max(dot, 0.0f);
+        }
+        scores[block] = total;
+    }
+
     static inline uint qsa_orderable(float score) {
         if (score == 0.0f) score = 0.0f;
         uint bits = as_type<uint>(score);

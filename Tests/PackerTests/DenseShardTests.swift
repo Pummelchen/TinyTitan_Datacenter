@@ -1,6 +1,8 @@
 import Foundation
 import XCTest
 import Package
+import MetalBackend
+@testable import Runtime
 @testable import Packer
 
 final class DenseShardTests: XCTestCase {
@@ -118,6 +120,81 @@ final class DenseShardTests: XCTestCase {
         let kv = logicalRanges(authoritative("model.language_model.layers.0.self_attn.k_proj.weight", packages: packages))
         XCTAssertEqual(kv[0].placement.physicalReplicas.map(\.rawValue), [1])
         XCTAssertEqual(kv[1].placement.physicalReplicas.map(\.rawValue), [3])
+    }
+
+    func testDistributedBackendLoadsCompleteOrderedRealPackerQ8RowSequence() throws {
+        let sourceRoot = temporaryURL()
+        let generated = q8("model.language_model.layers.0.self_attn.q_proj.weight", 12_288, 2_560, 73)
+        var scales = Data(count: generated.scales.count)
+        let scale = BF16.fromFloat(1.0 / 1_024).littleEndian
+        for offset in stride(from: 0, to: scales.count, by: 2) {
+            withUnsafeBytes(of: scale) { scales.replaceSubrange(offset..<(offset + 2), with: $0) }
+        }
+        let tensor = SSDAITestTensor(
+            name: generated.name, dtype: generated.dtype, shape: generated.shape, bits: generated.bits,
+            payload: generated.payload, scales: scales, biases: Data(count: generated.biases.count)
+        )
+        _ = try SSDAITestFixture.packFixture(root: sourceRoot, extraResident: [tensor])
+        let output = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: sourceRoot); try? FileManager.default.removeItem(at: output) }
+        let packages = try V3Packer.pack(sourceDirectory: sourceRoot, outputRootDirectory: output)
+        let package = packages[0]
+        let placements = package.manifest.placements.filter {
+            $0.tensor.rawValue == tensor.name && $0.logicalRange != nil
+        }.sorted { $0.logicalRange!.offset < $1.logicalRange!.offset }
+        XCTAssertEqual(placements.count, 192)
+        XCTAssertTrue(placements.allSatisfy { $0.logicalRange!.length == 16 })
+
+        let configuration = DistributedBackendConfiguration(
+            hiddenDim: 2_560, hcStreams: 4, hcLowRank: 320,
+            gdnLocalKeyHeads: 4, gdnLocalValueHeads: 12, gdnKeyDim: 128, gdnValueDim: 128,
+            qsaLocalQHeads: 6, qsaLocalKVHeads: 1, qsaHeadDim: 256, qsaRotaryDim: 64,
+            indexerHeads: 4, indexerHeadDim: 128, indexerBudget: 2_048, indexerCompressRatio: 4,
+            maxSeqLen: 16, pleHeads: 16, pleHeadDim: 160,
+            pleConstants: DistributedPLEConstants(
+                eosTokenID: 0, ngramSize: 3, offsets: (0..<16).map(UInt64.init),
+                vocabularySizes: [UInt64](repeating: 1, count: 16), layerMultipliers: [1, 2, 3]
+            )
+        )
+        let context = try MetalContext()
+        let backend = try DistributedBackend(
+            context: context,
+            state: SessionState(context: context, config: SessionState.Config(maxSeqLen: 16)),
+            manifest: package.manifest, packageRoot: package.root,
+            resolvedPayloads: package.resolvedPayloads,
+            configuration: configuration, cacheCapacity: 1
+        )
+        let input = (0..<2_560).map { Float($0 % 17) * 0.002 - 0.016 }
+
+        let actual = try backend.q8Project(
+            name: tensor.name, rows: 12_288, columns: 2_560, input: input,
+            logicalRange: (0, 3_072), logicalDimension: 0
+        )
+
+        let expectedTiles = try TilePacker.packQ8Inline(
+            packedWeights: tensor.payload.prefix(3_072 * 2_560),
+            scalesBF16: tensor.scales.prefix(3_072 * 40 * 2),
+            biasesBF16: tensor.biases.prefix(3_072 * 40 * 2),
+            rows: 3_072, cols: 2_560
+        )
+        let expected = Self.projectQ8(expectedTiles, rows: 3_072, columns: 2_560, input: input)
+        XCTAssertEqual(actual, expected)
+    }
+
+    private static func projectQ8(_ tiles: Data, rows: Int, columns: Int, input: [Float]) -> [Float] {
+        let bytes = [UInt8](tiles)
+        return (0..<rows).map { row in
+            var total: Float = 0
+            for group in 0..<(columns / 64) {
+                let base = (row * (columns / 64) + group) * TilePacker.q8TileBytes
+                let scale = BF16.toFloat(UInt16(bytes[base + 64]) | UInt16(bytes[base + 65]) << 8)
+                let bias = BF16.toFloat(UInt16(bytes[base + 66]) | UInt16(bytes[base + 67]) << 8)
+                for lane in 0..<64 {
+                    total += (Float(bytes[base + lane]) * scale + bias) * Float(Float16(input[group * 64 + lane]))
+                }
+            }
+            return Float(Float16(total))
+        }
     }
 
     private func assertQ8RoundTrip(

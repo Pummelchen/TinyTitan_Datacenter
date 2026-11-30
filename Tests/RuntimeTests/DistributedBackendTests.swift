@@ -126,6 +126,62 @@ final class DistributedBackendTests: XCTestCase {
         try Data(record).write(to: truncated)
         XCTAssertNoThrow(try failing.loadExpertSlices([missing]))
     }
+    func testEvictingShortReadPreservesCommittedSlotBytesForRetry() throws {
+        let fixture = DistributedBackendFixture(configuration: .parity)
+        let slice = try SlicedExpertLayout().routedSlice(layer: 0, expert: 0, rank: Rank(rawValue: 0)!)
+        let firstRecord = DistributedBackendFixture.q4Record(slice: slice, hiddenDim: 64, seed: 81)
+        let secondRecord = DistributedBackendFixture.q4Record(slice: slice, hiddenDim: 64, seed: 82)
+        try fixture.addExpert(layer: 0, expert: 0, slice: slice, record: firstRecord)
+        let replacementURL = try fixture.addExpert(layer: 0, expert: 1, slice: slice, record: secondRecord)
+        let backend = try fixture.makeBackend(cacheCapacity: 1)
+        let cache = SynchronizedGlobalExpertCache(capacity: 1)
+        let input = [Float](repeating: 0.25, count: 64)
+
+        let firstReservation = cache.reserve(plan: try RoutePlan(layer: 0, expertIDs: [0]))
+        let first = DistributedRoutedSlice(
+            route: UnshardedRoute(expertID: 0, weight: 1), cache: firstReservation.lookups[0], slice: slice
+        )
+        try backend.loadExpertSlices([first])
+        cache.commit(firstReservation)
+        backend.commitExpertSlices()
+        let expected = try backend.routedQ4Partial(layer: 0, input: input, slices: [first])
+
+        try Data(secondRecord.dropLast(16_384)).write(to: replacementURL)
+        let secondReservation = cache.reserve(plan: try RoutePlan(layer: 0, expertIDs: [1]))
+        XCTAssertEqual(secondReservation.lookups[0].slotIndex, first.cache.slotIndex)
+        let second = DistributedRoutedSlice(
+            route: UnshardedRoute(expertID: 1, weight: 1), cache: secondReservation.lookups[0], slice: slice
+        )
+        XCTAssertThrowsError(try backend.loadExpertSlices([second]))
+        cache.rollback(secondReservation)
+
+        XCTAssertEqual(cache.snapshot, [ExpertKey(layer: 0, expert: 0)])
+        XCTAssertEqual(try backend.routedQ4Partial(layer: 0, input: input, slices: [first]), expected)
+        try Data(secondRecord).write(to: replacementURL)
+        let failedReservation = cache.reserve(plan: try RoutePlan(layer: 0, expertIDs: [1]))
+        let failed = DistributedRoutedSlice(
+            route: UnshardedRoute(expertID: 1, weight: 1), cache: failedReservation.lookups[0], slice: slice
+        )
+        try backend.loadExpertSlices([failed])
+        cache.rollback(failedReservation)
+        backend.rollbackExpertSlices()
+        XCTAssertEqual(try backend.routedQ4Partial(layer: 0, input: input, slices: [first]), expected)
+        let retryReservation = cache.reserve(plan: try RoutePlan(layer: 0, expertIDs: [1]))
+        let retry = DistributedRoutedSlice(
+            route: UnshardedRoute(expertID: 1, weight: 1), cache: retryReservation.lookups[0], slice: slice
+        )
+        try backend.loadExpertSlices([retry])
+        cache.commit(retryReservation)
+        backend.commitExpertSlices()
+        let expectedReplacement = DistributedBackendFixture.q4SliceOutput(
+            record: secondRecord, slice: slice, hiddenDim: 64, input: input, weight: 1
+        )
+        let actualReplacement = try backend.routedQ4Partial(layer: 0, input: input, slices: [retry])
+        for index in 0..<64 {
+            XCTAssertEqual(Double(actualReplacement[index]), expectedReplacement[index], accuracy: 2e-4)
+        }
+    }
+
     func testSharedQ8SliceMatchesIndependentSwiGLUAndSigmoidGateOracle() throws {
         let fixture = DistributedBackendFixture(configuration: .parity)
         let slice = try SlicedExpertLayout().sharedSlice(layer: 0, rank: Rank(rawValue: 0)!)
@@ -174,8 +230,12 @@ final class DistributedBackendFixture {
     init(configuration: DistributedBackendConfiguration, rank: UInt8 = 0) {
         self.configuration = configuration
         self.rank = Rank(rawValue: rank)!
-        root = URL(fileURLWithPath: "/Users/node1/Downloads/TTDD/.distributed-backend-tests")
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let candidate = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-distributed-backend-\(UUID().uuidString)", isDirectory: true)
+        try! FileManager.default.createDirectory(at: candidate, withIntermediateDirectories: true)
+        let canonical = realpath(candidate.path, nil)!
+        defer { free(canonical) }
+        root = URL(fileURLWithPath: String(cString: canonical), isDirectory: true)
     }
 
     deinit { try? FileManager.default.removeItem(at: root) }

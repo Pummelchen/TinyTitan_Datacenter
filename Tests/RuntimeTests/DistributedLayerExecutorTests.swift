@@ -115,6 +115,35 @@ final class DistributedLayerExecutorTests: XCTestCase {
         XCTAssertEqual(committed.trace.first { $0.step == .cacheResolve }?.cacheMisses, 0)
     }
 
+    func testFailureAfterCacheLoadRollsBackReservationAndRetriesAsMisses() throws {
+        enum RoutedFailure: Error { case failedOnce }
+        let backend = SyntheticDistributedBackend()
+        backend.routedFailure = RoutedFailure.failedOnce
+        let cache = SynchronizedGlobalExpertCache(capacity: 16)
+        let executor = DistributedLayerExecutor(
+            rank: Rank(rawValue: 2)!, backend: backend,
+            allReduce: SyntheticAllReducer(), cache: cache
+        )
+        let residual = [Float16](repeating: 0, count: 4 * 2560)
+
+        XCTAssertThrowsError(try executor.execute(
+            layer: 5, position: 0, kind: .gdn, residual: residual
+        )) { error in
+            guard case DistributedLayerError.stageFailed(let step, _) = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+            XCTAssertEqual(step, .routedQ4Partial)
+        }
+        XCTAssertEqual(cache.snapshot, Array(repeating: nil, count: 16))
+        XCTAssertEqual(cache.hits, 0)
+        XCTAssertEqual(cache.misses, 0)
+
+        let retry = try executor.execute(layer: 5, position: 1, kind: .gdn, residual: residual)
+        XCTAssertEqual(backend.loads.count, 2)
+        XCTAssertEqual(retry.trace.first { $0.step == .cacheResolve }?.cacheHits, 0)
+        XCTAssertEqual(retry.trace.first { $0.step == .cacheResolve }?.cacheMisses, 10)
+    }
+
     func testRouterUsesNormalizedTop10WithLowerExpertIDTieBreak() throws {
         let backend = SyntheticDistributedBackend()
         backend.logits = [Float](repeating: -50, count: 512)
@@ -348,6 +377,7 @@ private final class SyntheticDistributedBackend: DistributedLayerBackend {
     var routed = [Float](repeating: 1, count: 2560)
     var shared = [Float](repeating: 1, count: 2560)
     var loadFailure: (any Error)?
+    var routedFailure: (any Error)?
     var nonFiniteHCWrite: DistributedHCPhase?
     var failureTrace: [DistributedLayerTraceEntry]? {
         didSet { }
@@ -396,6 +426,10 @@ private final class SyntheticDistributedBackend: DistributedLayerBackend {
     func routedQ4Partial(layer: Int, input: [Float], slices: [DistributedRoutedSlice]) throws -> [Float] {
         calls.append("routed")
         routedSlices.append(slices)
+        if let routedFailure {
+            self.routedFailure = nil
+            throw routedFailure
+        }
         return routed
     }
 

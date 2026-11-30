@@ -374,6 +374,55 @@ public enum MetalOps {
         enc.endEncoding()
     }
 
+    public static func encodeQSAIndexerPooledScore(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        qIdx: MTLBuffer,
+        pooledKeys: MTLBuffer,
+        rawCurrentKeys: MTLBuffer,
+        qNormBF16: MTLBuffer,
+        kNormBF16: MTLBuffer,
+        scores: MTLBuffer,
+        finalizedBlocks: Int,
+        rawCount: Int,
+        position: Int,
+        numHeads H: Int = 4,
+        headDim: Int = 128,
+        blockRatio: Int = 4,
+        ropeTheta: Float = 10_000_000.0,
+        eps: Float = 1e-6
+    ) throws {
+        precondition(finalizedBlocks >= 0 && rawCount >= 0 && rawCount < blockRatio)
+        precondition(finalizedBlocks + rawCount > 0 && H > 0 && headDim > 0 && headDim <= 128)
+        precondition(H * headDim <= 512 && headDim % 2 == 0 && blockRatio > 0)
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var finalizedU = UInt32(finalizedBlocks), rawU = UInt32(rawCount), posU = UInt32(position)
+        var headsU = UInt32(H), dimU = UInt32(headDim), ratioU = UInt32(blockRatio)
+        var thetaF = ropeTheta, epsF = eps
+        enc.setComputePipelineState(context.qsaIndexerPooledScorePSO)
+        enc.setBuffer(qIdx, offset: 0, index: 0)
+        enc.setBuffer(pooledKeys, offset: 0, index: 1)
+        enc.setBuffer(rawCurrentKeys, offset: 0, index: 2)
+        enc.setBuffer(qNormBF16, offset: 0, index: 3)
+        enc.setBuffer(kNormBF16, offset: 0, index: 4)
+        enc.setBuffer(scores, offset: 0, index: 5)
+        enc.setBytes(&finalizedU, length: 4, index: 6)
+        enc.setBytes(&rawU, length: 4, index: 7)
+        enc.setBytes(&posU, length: 4, index: 8)
+        enc.setBytes(&headsU, length: 4, index: 9)
+        enc.setBytes(&dimU, length: 4, index: 10)
+        enc.setBytes(&ratioU, length: 4, index: 11)
+        enc.setBytes(&thetaF, length: 4, index: 12)
+        enc.setBytes(&epsF, length: 4, index: 13)
+        enc.dispatchThreadgroups(
+            MTLSize(width: finalizedBlocks + (rawCount > 0 ? 1 : 0), height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1)
+        )
+        enc.endEncoding()
+    }
+
     public static func encodeQSAIndexerSelect(
         context: MetalContext,
         commandBuffer: MTLCommandBuffer,

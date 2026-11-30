@@ -30,6 +30,7 @@ public final class MetalContext: @unchecked Sendable {
     public let gdnDeltaDecodePSO: MTLComputePipelineState
     public let qsaNormRoPEAndKV8WritePSO: MTLComputePipelineState
     public let qsaIndexerPoolScorePSO: MTLComputePipelineState
+    public let qsaIndexerPooledScorePSO: MTLComputePipelineState
     public let qsaIndexerSelectPSO: MTLComputePipelineState
     public let qsaSparseAttentionDecodePSO: MTLComputePipelineState
     public let pleFP16ToFloatPSO: MTLComputePipelineState
@@ -65,6 +66,7 @@ public final class MetalContext: @unchecked Sendable {
         self.gdnDeltaDecodePSO = try Self.makePSO(dev: dev, lib: lib, name: "gdn_delta_decode")
         self.qsaNormRoPEAndKV8WritePSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_norm_rope_and_kv8_write")
         self.qsaIndexerPoolScorePSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_indexer_pool_score")
+        self.qsaIndexerPooledScorePSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_indexer_pooled_score")
         self.qsaIndexerSelectPSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_select_decode")
         self.qsaSparseAttentionDecodePSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_sparse_attention_decode")
         self.pleFP16ToFloatPSO = try Self.makePSO(dev: dev, lib: lib, name: "ple_fp16_to_float")

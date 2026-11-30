@@ -99,6 +99,8 @@
 
 ### Task 5: Implement and Gate One Real Hybrid Layer (GDN + QSA + 4-Way Sliced MoE)
 
+**Node1 backend review update (2026-11-30):** Synthetic/real-packer tests now cover complete ordered 16-row Q8 assembly, transactional expert-cache bytes through post-load failure, finalized+pooled/ragged QSA indexing with checkpoints, and exact fixed-FP16 multi-step PLE state. These are not real-model layer evidence. Node distribution, Task 3 32K parity, the real GDN/QSA layer comparisons and loaded timing below remain open. See `2026-11-30-node1-distributed-backend-review.md`.
+
 **Files:**
 - Create: future `TTDDDistributed` layer-scheduler target + tests
 

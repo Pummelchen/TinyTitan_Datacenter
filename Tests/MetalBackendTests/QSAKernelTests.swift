@@ -299,6 +299,92 @@ final class QSAKernelTests: XCTestCase {
         }
     }
 
+    func testFinalizedPooledAndRaggedIndexerBlocksMatchLongContextSelectionReference() throws {
+        let finalized = 514
+        let rawCount = 3
+        let visible = finalized * 4 + rawCount
+        let heads = 4
+        let dim = 128
+        let pooled = (0..<(finalized * dim)).map {
+            Float16((Float(($0 * 17) % 31) - 15) * 0.015)
+        }
+        let raw = (0..<(rawCount * dim)).map {
+            Float16((Float(($0 * 13) % 23) - 11) * 0.02)
+        }
+        let query = (0..<(heads * dim)).map { Float16((Float(($0 * 7) % 19) - 9) * 0.025) }
+        let ones = [UInt16](repeating: BF16.fromFloat(1), count: dim)
+        let blockCount = finalized + 1
+        let scoresB = try ctx.makeSharedBuffer(byteCount: blockCount * 4)
+        let keepB = try ctx.makeSharedBuffer(byteCount: visible)
+        let cb = ctx.commandQueue.makeCommandBuffer()!
+        try MetalOps.encodeQSAIndexerPooledScore(
+            context: ctx, commandBuffer: cb,
+            qIdx: try buffer(query), pooledKeys: try buffer(pooled), rawCurrentKeys: try buffer(raw),
+            qNormBF16: try buffer(ones), kNormBF16: try buffer(ones), scores: scoresB,
+            finalizedBlocks: finalized, rawCount: rawCount, position: visible - 1,
+            numHeads: heads, headDim: dim, blockRatio: 4
+        )
+        try MetalOps.encodeQSAIndexerSelect(
+            context: ctx, commandBuffer: cb,
+            scores: scoresB, keep: keepB, visibleKeys: visible, budget: 2_048, blockRatio: 4
+        )
+        cb.commit()
+        cb.waitUntilCompleted()
+        XCTAssertEqual(cb.status, .completed)
+
+        let expectedQuery = Self.fixedFP16IndexNormRoPE(
+            query, heads: heads, dim: dim, position: visible - 1
+        )
+        var current = [Float16](repeating: 0, count: dim)
+        for d in 0..<dim {
+            current[d] = Float16((0..<rawCount).reduce(Float(0)) { $0 + Float(raw[$1 * dim + d]) } / Float(rawCount))
+        }
+        let expectedScores = (0..<blockCount).map { block -> Float in
+            let key = block < finalized ? Array(pooled[(block * dim)..<((block + 1) * dim)]) : current
+            let normed = Self.fixedFP16IndexNormRoPE(key, heads: 1, dim: dim, position: block * 4)[0]
+            return expectedQuery.reduce(Float(0)) { total, head in
+                var dot: Float = 0
+                for d in 0..<dim { dot += head[d] * normed[d] }
+                return total + max(0, dot)
+            }
+        }
+        let actualScores = floats(scoresB, count: blockCount)
+        for block in 0..<blockCount {
+            XCTAssertEqual(actualScores[block], expectedScores[block], accuracy: 0.01, "block \(block)")
+        }
+        var expectedKeep = [UInt8](repeating: 0, count: visible)
+        for cell in (visible / 4 * 4)..<visible { expectedKeep[cell] = 1 }
+        let ranked = (0..<finalized).sorted {
+            if expectedScores[$0] != expectedScores[$1] { return expectedScores[$0] > expectedScores[$1] }
+            return $0 < $1
+        }
+        for block in ranked.prefix(512) {
+            for offset in 0..<4 { expectedKeep[block * 4 + offset] = 1 }
+        }
+        let actualKeep = Array(UnsafeBufferPointer(
+            start: keepB.contents().bindMemory(to: UInt8.self, capacity: visible), count: visible
+        ))
+        XCTAssertEqual(actualKeep, expectedKeep)
+        XCTAssertEqual(actualKeep.reduce(0) { $0 + Int($1) }, 2_051)
+    }
+
+    private static func fixedFP16IndexNormRoPE(
+        _ values: [Float16], heads: Int, dim: Int, position: Int
+    ) -> [[Float]] {
+        (0..<heads).map { head in
+            let input = Array(values[(head * dim)..<((head + 1) * dim)]).map(Float.init)
+            let sum = input.reduce(Float(0)) { $0 + $1 * $1 }
+            var result = input.map { Float(Float16($0 / sqrt(sum / Float(dim) + 1e-6))) }
+            for pair in 0..<(dim / 2) {
+                let angle = Float(position) * Float(pow(10_000_000.0, -2.0 * Double(pair) / Double(dim)))
+                let lower = result[pair], upper = result[pair + dim / 2]
+                result[pair] = Float(Float16(lower * cos(angle) - upper * sin(angle)))
+                result[pair + dim / 2] = Float(Float16(lower * sin(angle) + upper * cos(angle)))
+            }
+            return result
+        }
+    }
+
     func testIndexerSelectionMatchesDenseBoundaryTiesPartialBudgetAndRaggedTail() throws {
         for visible in [2051, 2052, 2055] {
             let blocks = (visible + 3) / 4

@@ -27,6 +27,17 @@ public final class PLEConvolutionState {
         index = 0
     }
 
+    public func append(_ normalized: [Float16]) {
+        precondition(normalized.count == channels)
+        let pointer = nextHistory.contents().bindMemory(to: Float.self, capacity: Self.historyRows * channels)
+        let previous = history.contents().bindMemory(to: Float.self, capacity: Self.historyRows * channels)
+        for row in 0..<(Self.historyRows - 1) {
+            for channel in 0..<channels { pointer[row * channels + channel] = previous[(row + 1) * channels + channel] }
+        }
+        for channel in 0..<channels { pointer[(Self.historyRows - 1) * channels + channel] = Float(normalized[channel]) }
+        advance()
+    }
+
     func advance() {
         index = 1 - index
     }

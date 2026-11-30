@@ -159,6 +159,7 @@ public final class DistributedBackend: DistributedLayerBackend {
     private var buffers: [DistributedWeightKey: MTLBuffer] = [:]
     private var shardData: [DistributedWeightKey: [UInt8]] = [:]
     private var sharedWeights: [Int: DistributedSharedWeights] = [:]
+    private var expertLoadBackups: [Int: [UInt8]] = [:]
     private var activeExpertLayer: Int?
 
     var packagePlacements: [TensorPlacement] { manifest.placements }
@@ -291,7 +292,8 @@ public final class DistributedBackend: DistributedLayerBackend {
     }
 
     public func loadExpertSlices(_ slices: [DistributedRoutedSlice]) throws {
-        let requests = try slices.map { routed -> (NVMeSliceReader, SliceReadRequest) in
+        rollbackExpertSlices()
+        let requests = try slices.map { routed -> (NVMeSliceReader, SliceReadRequest, Int, MTLBuffer, Int) in
             let slot = routed.cache.slotIndex
             guard slot >= 0, slot < cacheCapacity else {
                 throw DistributedBackendError.invalidCacheSlot(slot)
@@ -305,11 +307,11 @@ public final class DistributedBackend: DistributedLayerBackend {
                 throw DistributedBackendError.missingPlacement(placement.payloadPath.rawValue)
             }
             let reader = try reader(path: placement.payloadPath, url: url)
-            let destination = expertSlab.contents().advanced(by: slot * slotByteStride)
+            let staging = try context.makeSharedBuffer(byteCount: expected)
             return (reader, SliceReadRequest(
                 fileOffset: placement.payloadRange.offset,
-                byteCount: expected, destination: destination
-            ))
+                byteCount: expected, destination: staging.contents()
+            ), slot, staging, expected)
         }
         let grouped = Dictionary(grouping: requests, by: { ObjectIdentifier($0.0) })
         for group in grouped.values {
@@ -318,6 +320,28 @@ public final class DistributedBackend: DistributedLayerBackend {
                 try reader.readBatch(group.map(\.1))
             }
         }
+        for (_, _, slot, _, expected) in requests {
+            let source = expertSlab.contents().advanced(by: slot * slotByteStride)
+            expertLoadBackups[slot] = Array(UnsafeBufferPointer(
+                start: source.assumingMemoryBound(to: UInt8.self), count: expected
+            ))
+        }
+        for (_, _, slot, staging, expected) in requests {
+            memcpy(expertSlab.contents().advanced(by: slot * slotByteStride), staging.contents(), expected)
+        }
+    }
+
+    public func commitExpertSlices() {
+        expertLoadBackups.removeAll(keepingCapacity: true)
+    }
+
+    public func rollbackExpertSlices() {
+        for (slot, bytes) in expertLoadBackups {
+            _ = bytes.withUnsafeBytes {
+                memcpy(expertSlab.contents().advanced(by: slot * slotByteStride), $0.baseAddress, $0.count)
+            }
+        }
+        expertLoadBackups.removeAll(keepingCapacity: true)
     }
 
     public func routedQ4Partial(
@@ -425,18 +449,16 @@ public final class DistributedBackend: DistributedLayerBackend {
         logicalRange: (offset: UInt64, length: UInt64)? = nil,
         logicalDimension: Int = 0
     ) throws -> [Float] {
-        let placement = try placement(
-            named: name, shape: [UInt64(rows), UInt64(columns)],
-            logicalRange: logicalRange, logicalDimension: logicalDimension
-        )
         let localRows = logicalDimension == 0 && logicalRange != nil ? Int(logicalRange!.length) : rows
         let localColumns = logicalDimension == 1 && logicalRange != nil ? Int(logicalRange!.length) : columns
-        let weight = try weightBuffer(
-            placement: placement, expectedBytes: localRows * (localColumns / 64) * 68
+        let weight = try q8WeightBuffer(
+            named: name, shape: [UInt64(rows), UInt64(columns)],
+            logicalRange: logicalRange, logicalDimension: logicalDimension,
+            expectedBytes: localRows * (localColumns / 64) * 68
         )
         return try q8ProjectExisting(
             buffer: weight, rows: localRows, columns: localColumns,
-            input: input, operation: placement.tensor.rawValue
+            input: input, operation: name
         )
     }
 
@@ -482,6 +504,73 @@ public final class DistributedBackend: DistributedLayerBackend {
               placement.physicalRanks.contains(rank)
         else { throw DistributedBackendError.invalidPlacement(name) }
         return placement
+    }
+
+    func q8WeightBuffer(
+        named name: String, shape: [UInt64],
+        logicalRange: (offset: UInt64, length: UInt64)?, logicalDimension: Int,
+        expectedBytes: Int
+    ) throws -> MTLBuffer {
+        let key = DistributedWeightKey(
+            name: name, offset: logicalRange?.offset ?? 0, length: logicalRange?.length ?? 0
+        )
+        if let cached = buffers[key] { return cached }
+        let matches = manifest.placements.filter {
+            $0.tensor.rawValue == name && $0.logicalDimension == logicalDimension &&
+            $0.physicalRanks.contains(rank)
+        }
+        guard !matches.isEmpty, expectedBytes > 0 else {
+            throw DistributedBackendError.missingPlacement(name)
+        }
+        guard matches.allSatisfy({ $0.shape.dimensions == shape }) else {
+            throw DistributedBackendError.invalidPlacement(name)
+        }
+        let ordered: [TensorPlacement]
+        if let logicalRange {
+            ordered = matches.filter {
+                guard let range = $0.logicalRange else { return false }
+                return range.offset >= logicalRange.offset && range.end <= logicalRange.offset + logicalRange.length
+            }.sorted { $0.logicalRange!.offset < $1.logicalRange!.offset }
+        } else {
+            ordered = matches.filter { $0.logicalRange == nil }
+        }
+        guard !ordered.isEmpty else { throw DistributedBackendError.missingPlacement(name) }
+        let output = try context.makeSharedBuffer(byteCount: expectedBytes)
+        var written = 0
+        var nextOffset = logicalRange?.offset
+        for placement in ordered {
+            guard placement.logicalDimension == logicalDimension else {
+                throw DistributedBackendError.invalidPlacement(name)
+            }
+            if let range = placement.logicalRange {
+                guard nextOffset == range.offset else {
+                    throw DistributedBackendError.invalidPlacement(name)
+                }
+                nextOffset = range.end
+            } else if logicalRange != nil || ordered.count != 1 {
+                throw DistributedBackendError.invalidPlacement(name)
+            }
+            let chunk: Int
+            if logicalDimension == 0, let range = placement.logicalRange {
+                chunk = Int(range.length) * (Int(shape[1]) / 64) * TilePacker.q8TileBytes
+            } else if logicalDimension == 1, let range = placement.logicalRange {
+                chunk = Int(shape[0]) * (Int(range.length) / 64) * TilePacker.q8TileBytes
+            } else {
+                chunk = expectedBytes
+            }
+            guard chunk > 0, written <= expectedBytes, chunk <= expectedBytes - written,
+                  UInt64(chunk) <= placement.payloadRange.length
+            else { throw DistributedBackendError.invalidPlacement(name) }
+            try read(
+                placement: placement, byteCount: chunk,
+                destination: output.contents().advanced(by: written)
+            )
+            written += chunk
+        }
+        guard written == expectedBytes, logicalRange == nil || nextOffset == logicalRange!.offset + logicalRange!.length
+        else { throw DistributedBackendError.invalidPlacement(name) }
+        buffers[key] = output
+        return output
     }
 
     func weightBuffer(placement: TensorPlacement, expectedBytes: Int) throws -> MTLBuffer {

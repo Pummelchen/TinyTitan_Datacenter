@@ -142,6 +142,13 @@ public protocol DistributedLayerBackend {
         layer: Int, input: [Float], slices: [DistributedRoutedSlice]
     ) throws -> [Float]
     func sharedPartial(layer: Int, input: [Float], slice: ExpertSlice) throws -> [Float]
+    func commitExpertSlices()
+    func rollbackExpertSlices()
+}
+
+extension DistributedLayerBackend {
+    public func commitExpertSlices() {}
+    public func rollbackExpertSlices() {}
 }
 
 public final class DistributedLayerExecutor {
@@ -194,7 +201,15 @@ public final class DistributedLayerExecutor {
         guard position >= 0 else { throw DistributedLayerError.invalidPosition(position) }
         let layerID = UInt8(layer)
         var trace: [DistributedLayerTraceEntry] = []
-        defer { lastTrace = trace }
+        var cacheReservation: CacheReservation?
+        var cacheCommitted = false
+        defer {
+            lastTrace = trace
+            if let cacheReservation, !cacheCommitted {
+                cache.rollback(cacheReservation)
+                backend.rollbackExpertSlices()
+            }
+        }
 
         let attentionRead = try perform(.attentionHCRead, trace: &trace) {
             try requireShape(residual, Self.hcStreams * Self.hiddenDim, step: .attentionHCRead)
@@ -244,6 +259,7 @@ public final class DistributedLayerExecutor {
         let (reservation, routedSlices) = try perform(.cacheResolve, trace: &trace) {
             let plan = try RoutePlan(layer: layerID, expertIDs: routes.map { UInt16($0.expertID) })
             let reservation = cache.reserve(plan: plan)
+            cacheReservation = reservation
             let slices = try zip(routes, reservation.lookups).map { route, lookup in
                 DistributedRoutedSlice(
                     route: route, cache: lookup,
@@ -255,15 +271,9 @@ public final class DistributedLayerExecutor {
         let cacheHits = routedSlices.reduce(0) { $0 + ($1.cache.isHit ? 1 : 0) }
         trace[trace.count - 1].cacheHits = cacheHits
         trace[trace.count - 1].cacheMisses = routedSlices.count - cacheHits
-        do {
-            try perform(.cacheLoad, trace: &trace) {
-                let misses = routedSlices.filter { !$0.cache.isHit }
-                if !misses.isEmpty { try backend.loadExpertSlices(misses) }
-            }
-            cache.commit(reservation)
-        } catch {
-            cache.rollback(reservation)
-            throw error
+        try perform(.cacheLoad, trace: &trace) {
+            let misses = routedSlices.filter { !$0.cache.isHit }
+            if !misses.isEmpty { try backend.loadExpertSlices(misses) }
         }
         var moePartial = try perform(.routedQ4Partial, trace: &trace) {
             let output = try backend.routedQ4Partial(layer: layer, input: mlpRead.input, slices: routedSlices)
@@ -293,6 +303,9 @@ public final class DistributedLayerExecutor {
             }
             return output
         }
+        backend.commitExpertSlices()
+        cache.commit(reservation)
+        cacheCommitted = true
         return DistributedLayerResult(
             residual: finalResidual, attentionOutput: attentionOutput,
             moeOutput: moeOutput, routes: routes, trace: trace

@@ -33,6 +33,7 @@ struct DistributedBackendCheckpoint {
     let second: [UInt8]?
     let qsaRows: [[UInt8]]
     let rawIndexKey: [UInt8]?
+    let pooledIndexKey: [UInt8]?
     let pleHistory: [UInt8]?
 }
 
@@ -44,11 +45,13 @@ final class DistributedBackendAdditionalState {
     let qsaVScales: [MTLBuffer]
     let qsaVBiases: [MTLBuffer]
     let qsaRawIndexKeys: [MTLBuffer]
+    let qsaPooledIndexKeys: [MTLBuffer]
     let pleState: PLEConvolutionState
     private let maxSeqLen: Int
     private let qsaKVHeads: Int
     private let qsaHeadDim: Int
     private let indexerHeadDim: Int
+    private let indexerBlockRatio: Int
 
     init(context: MetalContext, configuration: DistributedBackendConfiguration) throws {
         gdnPositions = [Int](repeating: 0, count: 48)
@@ -57,6 +60,7 @@ final class DistributedBackendAdditionalState {
         qsaKVHeads = configuration.qsaLocalKVHeads
         qsaHeadDim = configuration.qsaHeadDim
         indexerHeadDim = configuration.indexerHeadDim
+        indexerBlockRatio = configuration.indexerCompressRatio
         let groups = (configuration.qsaHeadDim + 63) / 64
         let affineBytes = configuration.maxSeqLen * configuration.qsaLocalKVHeads * groups * 2
         qsaKScales = try (0..<12).map { _ in try context.makeSharedBuffer(byteCount: affineBytes) }
@@ -64,7 +68,12 @@ final class DistributedBackendAdditionalState {
         qsaVScales = try (0..<12).map { _ in try context.makeSharedBuffer(byteCount: affineBytes) }
         qsaVBiases = try (0..<12).map { _ in try context.makeSharedBuffer(byteCount: affineBytes) }
         qsaRawIndexKeys = try (0..<12).map { _ in
-            try context.makeSharedBuffer(byteCount: configuration.maxSeqLen * configuration.indexerHeadDim * 2)
+            try context.makeSharedBuffer(byteCount: configuration.indexerCompressRatio * configuration.indexerHeadDim * 2)
+        }
+        qsaPooledIndexKeys = try (0..<12).map { _ in
+            try context.makeSharedBuffer(
+                byteCount: (configuration.maxSeqLen / configuration.indexerCompressRatio) * configuration.indexerHeadDim * 2
+            )
         }
         pleState = try PLEConvolutionState(
             context: context, channels: configuration.hcStreams * configuration.hiddenDim
@@ -79,6 +88,7 @@ final class DistributedBackendAdditionalState {
         var second: [UInt8]?
         var rows: [[UInt8]] = []
         var raw: [UInt8]?
+        var pooled: [UInt8]?
         if kind == .gdn {
             let index = Self.gdnIndex(layer)
             first = bytes(state.gdnRecurrentStates[index])
@@ -96,19 +106,23 @@ final class DistributedBackendAdditionalState {
             }
             let rawBytes = indexerHeadDim * 2
             raw = position < maxSeqLen ? bytes(
-                qsaRawIndexKeys[index], offset: position * rawBytes, count: rawBytes
+                qsaRawIndexKeys[index], offset: (position % indexerBlockRatio) * rawBytes, count: rawBytes
+            ) : nil
+            pooled = position < maxSeqLen ? bytes(
+                qsaPooledIndexKeys[index], offset: (position / indexerBlockRatio) * rawBytes, count: rawBytes
             ) : nil
         }
         return DistributedBackendCheckpoint(
             layer: layer, kind: kind, position: position, currentPosition: state.currentPosition,
-            first: first, second: second, qsaRows: rows, rawIndexKey: raw, pleHistory: nil
+            first: first, second: second, qsaRows: rows, rawIndexKey: raw,
+            pooledIndexKey: pooled, pleHistory: nil
         )
     }
 
     func checkpointPLE(state: SessionState) -> DistributedBackendCheckpoint {
         DistributedBackendCheckpoint(
             layer: 1, kind: nil, position: 0, currentPosition: state.currentPosition,
-            first: nil, second: nil, qsaRows: [], rawIndexKey: nil,
+            first: nil, second: nil, qsaRows: [], rawIndexKey: nil, pooledIndexKey: nil,
             pleHistory: bytes(pleState.history)
         )
     }
@@ -132,7 +146,16 @@ final class DistributedBackendAdditionalState {
                     restore(row, to: buffer, offset: checkpoint.position * (buffer.length / maxSeqLen))
                 }
                 if let raw = checkpoint.rawIndexKey {
-                    restore(raw, to: qsaRawIndexKeys[index], offset: checkpoint.position * indexerHeadDim * 2)
+                    restore(
+                        raw, to: qsaRawIndexKeys[index],
+                        offset: (checkpoint.position % indexerBlockRatio) * indexerHeadDim * 2
+                    )
+                }
+                if let pooled = checkpoint.pooledIndexKey {
+                    restore(
+                        pooled, to: qsaPooledIndexKeys[index],
+                        offset: (checkpoint.position / indexerBlockRatio) * indexerHeadDim * 2
+                    )
                 }
             }
         }
@@ -258,24 +281,97 @@ extension DistributedBackend {
             let normQuery = try bf16Buffer(named: prefix + ".norm_query", shape: [UInt64(wide)], label: "norm_query")
             let normConv = try bf16Buffer(named: prefix + ".norm_conv", shape: [UInt64(wide)], label: "norm_conv")
             let conv = try bf16Buffer(named: prefix + ".conv1d", shape: [UInt64(wide), 4], label: "conv1d")
-            try copy(residual.map(Float.init), to: state.wideResidual)
-            let gatheredBuffer = try buffer(gathered)
-            try gpu("ple.block") { command in
-                try MetalOps.encodePLEBlock(
-                    context: context, commandBuffer: command,
-                    gatheredFP16: gatheredBuffer,
-                    keyProjectionTiles: keyBuffer, valueProjectionTiles: valueBuffer,
-                    normKeyBF16: normKey, normQueryBF16: normQuery, normConvBF16: normConv,
-                    convWeightBF16: conv, wide: state.wideResidual,
-                    state: additionalState.pleState, hiddenDim: configuration.hiddenDim,
-                    streamCount: configuration.hcStreams
-                )
-            }
-            return floats(state.wideResidual, count: wide).map { Float16($0) }
+            let gatheredFloat = gathered.map(Float.init)
+            let key = try q8ProjectExisting(
+                buffer: keyBuffer, rows: wide, columns: embeddingDim,
+                input: gatheredFloat, operation: "ple.key_projection"
+            )
+            let value = try q8ProjectExisting(
+                buffer: valueBuffer, rows: configuration.hiddenDim, columns: embeddingDim,
+                input: gatheredFloat, operation: "ple.value_projection"
+            )
+            let result = try fixedFP16PLE(
+                residual: residual, key: key, value: value,
+                normKey: bf16Values(normKey), normQuery: bf16Values(normQuery),
+                normConv: bf16Values(normConv), convolutionWeight: bf16Values(conv)
+            )
+            additionalState.pleState.append(result.normalized)
+            try copy(result.residual.map(Float.init), to: state.wideResidual)
+            return result.residual
         } catch {
             additionalState.restore(checkpoint, state: state)
             throw error
         }
+    }
+
+    private func bf16Values(_ buffer: MTLBuffer) -> [Float] {
+        let count = buffer.length / 2
+        let pointer = buffer.contents().bindMemory(to: UInt16.self, capacity: count)
+        return (0..<count).map { BF16.toFloat(pointer[$0]) }
+    }
+
+    private func fixedFP16PLE(
+        residual: [Float16], key: [Float], value: [Float],
+        normKey: [Float], normQuery: [Float], normConv: [Float], convolutionWeight: [Float]
+    ) throws -> (residual: [Float16], normalized: [Float16]) {
+        let dim = configuration.hiddenDim, streams = configuration.hcStreams, wide = dim * streams
+        guard residual.count == wide, key.count == wide, value.count == dim,
+              normKey.count == wide, normQuery.count == wide, normConv.count == wide,
+              convolutionWeight.count == wide * 4
+        else { throw DistributedBackendError.invalidShape("PLE fixed FP16") }
+        let historyPointer = additionalState.pleState.history.contents().bindMemory(
+            to: Float.self, capacity: 9 * wide
+        )
+        let history = (0..<9).map { row in
+            (0..<wide).map { Float16(historyPointer[row * wide + $0]) }
+        }
+        let keyNormed = fixedPLEGroupedNorm(key, weight: normKey)
+        let queryNormed = fixedPLEGroupedNorm(residual.map(Float.init), weight: normQuery)
+        var gated = [Float](repeating: 0, count: wide)
+        for stream in 0..<streams {
+            var dot: Float = 0
+            for column in 0..<dim {
+                let index = stream * dim + column
+                dot += keyNormed[index] * queryNormed[index]
+            }
+            let score = Float(Float16(dot / sqrt(Float(dim))))
+            let root = sqrt(max(abs(score), 1e-6))
+            let gate = Float(Float16(1 / (1 + exp(-(score < 0 ? -root : root)))))
+            for column in 0..<dim {
+                gated[stream * dim + column] = Float(Float16(value[column] * gate))
+            }
+        }
+        let normalized = fixedPLEGroupedNorm(gated, weight: normConv)
+        var output = residual
+        for channel in 0..<wide {
+            var value = convolutionWeight[channel * 4] * Float(history[0][channel])
+            value += convolutionWeight[channel * 4 + 1] * Float(history[3][channel])
+            value += convolutionWeight[channel * 4 + 2] * Float(history[6][channel])
+            value += convolutionWeight[channel * 4 + 3] * normalized[channel]
+            let activated = Float16(value / (1 + exp(-value)))
+            let first = Float16(Float(residual[channel]) + gated[channel])
+            output[channel] = Float16(Float(first) + Float(activated))
+        }
+        return (output, normalized.map { Float16($0) })
+    }
+
+    private func fixedPLEGroupedNorm(_ input: [Float], weight: [Float]) -> [Float] {
+        let dim = configuration.hiddenDim
+        var output = [Float](repeating: 0, count: input.count)
+        for stream in 0..<configuration.hcStreams {
+            let base = stream * dim
+            var sum: Float = 0
+            for column in 0..<dim {
+                let value = input[base + column]
+                sum += value * value
+            }
+            let scale = 1 / sqrt(sum / Float(dim) + 1e-6)
+            for column in 0..<dim {
+                let index = base + column
+                output[index] = Float(Float16(input[index] * scale * weight[index]))
+            }
+        }
+        return output
     }
 
     private static let gdnLayerMask = Array(repeating: [2, 2, 2, 1], count: 12).flatMap { $0 }
@@ -455,19 +551,25 @@ extension DistributedBackend {
         let rawBuffer = additionalState.qsaRawIndexKeys[index]
         let rawValues = indexKey.map { Float16($0) }
         _ = rawValues.withUnsafeBytes {
-            memcpy(rawBuffer.contents().advanced(by: position * configuration.indexerHeadDim * 2), $0.baseAddress!, $0.count)
+            memcpy(
+                rawBuffer.contents().advanced(by: (position % configuration.indexerCompressRatio) * configuration.indexerHeadDim * 2),
+                $0.baseAddress!, $0.count
+            )
         }
         let visible = position + 1
-        let rawPointer = rawBuffer.contents().bindMemory(to: Float16.self, capacity: visible * configuration.indexerHeadDim)
-        let raw = (0..<(visible * configuration.indexerHeadDim)).map { Float(rawPointer[$0]) }
-        let rawFloatBuffer = try buffer(raw)
-        let scores = try context.makeSharedBuffer(byteCount: ((visible + 3) / 4) * 4)
+        let finalized = visible / configuration.indexerCompressRatio
+        let rawCount = visible % configuration.indexerCompressRatio
+        if rawCount == 0 {
+            finalizeQSAIndexerBlock(index: index, block: finalized - 1)
+        }
+        let scores = try context.makeSharedBuffer(byteCount: (finalized + (rawCount > 0 ? 1 : 0)) * 4)
         try gpu("qsa.indexer_score") { command in
-            try MetalOps.encodeQSAIndexerPoolScore(
+            try MetalOps.encodeQSAIndexerPooledScore(
                 context: context, commandBuffer: command,
-                qIdx: try buffer(indexQuery), rawKeys: rawFloatBuffer,
+                qIdx: try buffer(indexQuery.map { Float16($0) }),
+                pooledKeys: additionalState.qsaPooledIndexKeys[index], rawCurrentKeys: rawBuffer,
                 qNormBF16: iqNorm, kNormBF16: ikNorm, scores: scores,
-                seqLen: visible, position: position,
+                finalizedBlocks: finalized, rawCount: rawCount, position: position,
                 numHeads: configuration.indexerHeads, headDim: configuration.indexerHeadDim,
                 blockRatio: configuration.indexerCompressRatio
             )
@@ -505,6 +607,19 @@ extension DistributedBackend {
                 UInt64(configuration.qsaLocalQHeads * configuration.qsaHeadDim)
             ), logicalDimension: 1
         )
+    }
+
+    private func finalizeQSAIndexerBlock(index: Int, block: Int) {
+        let dim = configuration.indexerHeadDim, ratio = configuration.indexerCompressRatio
+        let raw = additionalState.qsaRawIndexKeys[index].contents().bindMemory(to: Float16.self, capacity: ratio * dim)
+        var pooled = [Float16](repeating: 0, count: dim)
+        for column in 0..<dim {
+            var sum: Float = 0
+            for row in 0..<ratio { sum += Float(raw[row * dim + column]) }
+            pooled[column] = Float16(sum / Float(ratio))
+        }
+        let destination = additionalState.qsaPooledIndexKeys[index].contents().advanced(by: block * dim * 2)
+        _ = pooled.withUnsafeBytes { memcpy(destination, $0.baseAddress, $0.count) }
     }
 
     private func gdnNormalize(_ values: inout [Float], heads: Int, scale: Float) {
