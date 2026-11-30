@@ -123,6 +123,35 @@ struct CLI {
                 fputs("integrate-mtp failed: \(error)\n", stderr)
                 exit(1)
             }
+        case "pack-mtp-overlay":
+            do {
+                let options = try parseMTPOverlayOptions(Array(args.dropFirst()), requireMTP: true)
+                let overlays = try MTPOverlayPacker.pack(
+                    basePackagesDirectory: URL(fileURLWithPath: options.basePackages),
+                    mtpFile: URL(fileURLWithPath: options.mtp!),
+                    outputRootDirectory: URL(fileURLWithPath: options.output)
+                )
+                for overlay in overlays {
+                    print("overlay \(overlay.manifest.node.name) bytes: \(overlay.byteSize)")
+                }
+            } catch {
+                fputs("pack-mtp-overlay failed: \(error)\n", stderr)
+                exit(1)
+            }
+        case "verify-mtp-overlay":
+            do {
+                let options = try parseMTPOverlayOptions(Array(args.dropFirst()), requireMTP: false)
+                let overlays = try MTPOverlayPacker.verify(
+                    basePackagesDirectory: URL(fileURLWithPath: options.basePackages),
+                    overlaysDirectory: URL(fileURLWithPath: options.output)
+                )
+                for overlay in overlays {
+                    print("verified \(overlay.manifest.node.name) bytes: \(overlay.byteSize)")
+                }
+            } catch {
+                fputs("verify-mtp-overlay failed: \(error)\n", stderr)
+                exit(1)
+            }
         case "metal-check":
             do {
                 let ctx = try MetalContext()
@@ -221,6 +250,42 @@ struct CLI {
         return (base, mtp, output)
     }
 
+    static func parseMTPOverlayOptions(
+        _ args: [String], requireMTP: Bool
+    ) throws -> (basePackages: String, mtp: String?, output: String) {
+        var basePackages: String?
+        var mtp: String?
+        var output: String?
+        var index = 0
+        while index < args.count {
+            let flag = args[index]
+            let allowed = requireMTP ? ["--base-packages", "--mtp", "--output"] : ["--base-packages", "--output"]
+            guard allowed.contains(flag), index + 1 < args.count else {
+                throw V3PackerError.ioFailed("invalid or incomplete MTP overlay options")
+            }
+            let value = args[index + 1]
+            guard !value.isEmpty, !value.hasPrefix("--") else {
+                throw V3PackerError.ioFailed("missing value for \(flag)")
+            }
+            switch flag {
+            case "--base-packages":
+                guard basePackages == nil else { throw V3PackerError.ioFailed("duplicate --base-packages") }
+                basePackages = value
+            case "--mtp":
+                guard mtp == nil else { throw V3PackerError.ioFailed("duplicate --mtp") }
+                mtp = value
+            default:
+                guard output == nil else { throw V3PackerError.ioFailed("duplicate --output") }
+                output = value
+            }
+            index += 2
+        }
+        guard let basePackages, let output, (!requireMTP || mtp != nil) else {
+            throw V3PackerError.ioFailed("incomplete MTP overlay options")
+        }
+        return (basePackages, mtp, output)
+    }
+
     static func printUsage() {
         print("""
         Usage: ttdd <command>
@@ -228,6 +293,8 @@ struct CLI {
           pack          Pack --source <verified-ssdai> into --output <local-root>
           verify        Verify four packages under --packages <local-root>
           integrate-mtp Clone --base with --mtp BF16 tensors into new --output source
+          pack-mtp-overlay Pack --mtp against --base-packages into --output/node1...node4
+          verify-mtp-overlay Verify --output overlays against --base-packages and print exact bytes
           metal-check   Verify Metal device and compile Plan V3 shader pipelines
           reference     Prefill raw --prompt/--token-ids with --chunk-size and bounded/full trace controls
         """)

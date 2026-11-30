@@ -31,6 +31,21 @@ final class CLIPackTests: XCTestCase {
         XCTAssertTrue(failure.stderr.contains("pack failed"), failure.stderr)
     }
 
+    func testMTPOverlayCommandsRequireCompleteOptionsAndFailCleanly() throws {
+        for command in ["pack-mtp-overlay", "verify-mtp-overlay"] {
+            let missing = try runCLI([command, "--base-packages", "/missing"])
+            XCTAssertNotEqual(missing.status, 0)
+            XCTAssertTrue(missing.stdout.isEmpty)
+            XCTAssertTrue(missing.stderr.contains("failed"), missing.stderr)
+        }
+        let duplicate = try runCLI([
+            "pack-mtp-overlay", "--base-packages", "/a", "--base-packages", "/b",
+            "--mtp", "/c", "--output", "/d",
+        ])
+        XCTAssertNotEqual(duplicate.status, 0)
+        XCTAssertTrue(duplicate.stderr.contains("duplicate --base-packages"), duplicate.stderr)
+    }
+
     private func runCLI(_ arguments: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
         let binary = Bundle(for: Self.self).bundleURL
             .deletingLastPathComponent()
