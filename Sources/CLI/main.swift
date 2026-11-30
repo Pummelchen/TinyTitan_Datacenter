@@ -42,6 +42,39 @@ struct CLI {
                 fputs("pack failed: \(error)\n", stderr)
                 exit(1)
             }
+        case "verify":
+            do {
+                let root = URL(fileURLWithPath: try parseVerifyOptions(Array(args.dropFirst())), isDirectory: true)
+                let manifests = try (1...4).map { node in
+                    let manifestPath = try PackagePath(rawValue: "node\(node)/manifest.json")
+                    let manifestURL = try PathContainment.resolveContainedFile(
+                        relativePath: manifestPath,
+                        under: root
+                    )
+                    return try JSONDecoder().decode(
+                        NodePackageManifest.self,
+                        from: Data(contentsOf: manifestURL)
+                    )
+                }
+                try NodePackageManifest.validateCluster(manifests)
+                let packages = try manifests.map { manifest in
+                    try PackageLoader.loadVerifiedNodePackage(
+                        root: root.appendingPathComponent(manifest.node.name, isDirectory: true),
+                        clusterManifests: manifests
+                    )
+                }
+                for package in packages {
+                    let manifest = package.manifest
+                    guard let digest = manifest.clusterIdentity.nodePackageDigests[manifest.node] else {
+                        throw V3PackerError.ioFailed("missing package identity for \(manifest.node.name)")
+                    }
+                    print("verified \(manifest.node.name) rank=\(manifest.rank.rawValue) package=\(digest.hex)")
+                }
+                print("cluster digest=\(try manifests[0].clusterIdentity.canonicalDigest().hex)")
+            } catch {
+                fputs("verify failed: \(error)\n", stderr)
+                exit(1)
+            }
         case "reference":
             do {
                 let root = FileManager.default.homeDirectoryForCurrentUser
@@ -133,6 +166,28 @@ struct CLI {
         return (source, output)
     }
 
+    static func parseVerifyOptions(_ args: [String]) throws -> String {
+        var packages: String?
+        var index = 0
+        while index < args.count {
+            let flag = args[index]
+            guard flag == "--packages", index + 1 < args.count else {
+                throw V3PackerError.ioFailed("usage: ttdd verify --packages <root>")
+            }
+            let value = args[index + 1]
+            guard !value.isEmpty, !value.hasPrefix("--") else {
+                throw V3PackerError.ioFailed("missing value for \(flag)")
+            }
+            guard packages == nil else { throw V3PackerError.ioFailed("duplicate --packages") }
+            packages = value
+            index += 2
+        }
+        guard let packages else {
+            throw V3PackerError.ioFailed("--packages is required")
+        }
+        return packages
+    }
+
     static func parseIntegrateMTPOptions(_ args: [String]) throws -> (base: String, mtp: String, output: String) {
         var base: String?
         var mtp: String?
@@ -171,6 +226,7 @@ struct CLI {
         Usage: ttdd <command>
           info          Print Plan V3 geometry, format, and protocol versions
           pack          Pack --source <verified-ssdai> into --output <local-root>
+          verify        Verify four packages under --packages <local-root>
           integrate-mtp Clone --base with --mtp BF16 tensors into new --output source
           metal-check   Verify Metal device and compile Plan V3 shader pipelines
           reference     Prefill raw --prompt/--token-ids with --chunk-size and bounded/full trace controls
