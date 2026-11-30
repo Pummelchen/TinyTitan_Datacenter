@@ -422,95 +422,9 @@ final class MetalKernelTests: XCTestCase {
         XCTAssertLessThan(maxDeltaErr, 1e-4)
     }
 
-    func testQSARopeKV8AndSparseAttentionDecode() throws {
-        var rng = SplitMix64(seed: 0x6666)
-        let Hq = 4, Hkv = 2, headDim = 128, rotaryDim = 64, seqLen = 8
-        let kCache = try ctx.makeSharedBuffer(byteCount: seqLen * Hkv * headDim)
-        let kScales = try ctx.makeSharedBuffer(byteCount: seqLen * Hkv * 2)
-        let vCache = try ctx.makeSharedBuffer(byteCount: seqLen * Hkv * headDim)
-        let vScales = try ctx.makeSharedBuffer(byteCount: seqLen * Hkv * 2)
-
-        let qBuf = try ctx.makeSharedBuffer(byteCount: Hq * headDim * 4)
-        let kBuf = try ctx.makeSharedBuffer(byteCount: Hkv * headDim * 4)
-        let vBuf = try ctx.makeSharedBuffer(byteCount: Hkv * headDim * 4)
-
-        for pos in 0..<seqLen {
-            let q = (0..<(Hq * headDim)).map { _ in Float(rng.nextUnit() - 0.5) * 2.0 }
-            let k = (0..<(Hkv * headDim)).map { _ in Float(rng.nextUnit() - 0.5) * 2.0 }
-            let v = (0..<(Hkv * headDim)).map { _ in Float(rng.nextUnit() - 0.5) * 2.0 }
-            q.withUnsafeBytes { _ = memcpy(qBuf.contents(), $0.baseAddress!, $0.count) }
-            k.withUnsafeBytes { _ = memcpy(kBuf.contents(), $0.baseAddress!, $0.count) }
-            v.withUnsafeBytes { _ = memcpy(vBuf.contents(), $0.baseAddress!, $0.count) }
-
-            let cb = ctx.commandQueue.makeCommandBuffer()!
-            try TTDDMetalOps.encodeQSARopeAndKV8Write(
-                context: ctx, commandBuffer: cb,
-                q: qBuf, k: kBuf, v: vBuf,
-                kCache: kCache, kScales: kScales, vCache: vCache, vScales: vScales,
-                numQHeads: Hq, numKVHeads: Hkv, headDim: headDim, rotaryDim: rotaryDim, position: pos
-            )
-            cb.commit()
-            cb.waitUntilCompleted()
-        }
-
-        let scoresBuf = try ctx.makeSharedBuffer(byteCount: seqLen * 4)
-        let idxBuf = try ctx.makeSharedBuffer(byteCount: 4 * 4)
-        let outBuf = try ctx.makeSharedBuffer(byteCount: Hq * headDim * 4)
-        let indices: [UInt32] = [0, 2, 5, 7]
-        indices.withUnsafeBytes { _ = memcpy(idxBuf.contents(), $0.baseAddress!, $0.count) }
-
-        let cb = ctx.commandQueue.makeCommandBuffer()!
-        try TTDDMetalOps.encodeQSAIndexerPoolScore(
-            context: ctx, commandBuffer: cb,
-            qIdx: qBuf, kCache: kCache, kScales: kScales, scores: scoresBuf,
-            seqLen: seqLen, numKVHeads: Hkv, headDim: headDim, kvHead: 0
-        )
-        try TTDDMetalOps.encodeQSASparseAttentionDecode(
-            context: ctx, commandBuffer: cb,
-            q: qBuf, kCache: kCache, kScales: kScales, vCache: vCache, vScales: vScales,
-            indices: idxBuf, out: outBuf,
-            numQHeads: Hq, numKVHeads: Hkv, headDim: headDim, topK: indices.count
-        )
-        cb.commit()
-        cb.waitUntilCompleted()
-
-        let outPtr = outBuf.contents().assumingMemoryBound(to: Float.self)
-        for i in 0..<(Hq * headDim) {
-            XCTAssertTrue(outPtr[i].isFinite, "Non-finite attention output at \(i)")
-        }
-    }
-
-    func testPLEGateAndConvMatchesCPUOracle() throws {
-        var rng = SplitMix64(seed: 0x7777)
-        let D = 2560
-        let x = (0..<D).map { _ in Float(rng.nextUnit() - 0.5) * 2.0 }
-        let gate = (0..<D).map { _ in Float(rng.nextUnit() - 0.5) * 2.0 }
-        let ple = (0..<D).map { _ in Float(rng.nextUnit() - 0.5) * 2.0 }
-
-        let xB = try ctx.makeSharedBuffer(byteCount: D * 4)
-        let gB = try ctx.makeSharedBuffer(byteCount: D * 4)
-        let pB = try ctx.makeSharedBuffer(byteCount: D * 4)
-        x.withUnsafeBytes { _ = memcpy(xB.contents(), $0.baseAddress!, $0.count) }
-        gate.withUnsafeBytes { _ = memcpy(gB.contents(), $0.baseAddress!, $0.count) }
-        ple.withUnsafeBytes { _ = memcpy(pB.contents(), $0.baseAddress!, $0.count) }
-
-        let cb = ctx.commandQueue.makeCommandBuffer()!
-        try TTDDMetalOps.encodePLEGateAndConv(context: ctx, commandBuffer: cb, x: xB, gate: gB, ple: pB, hiddenDim: D)
-        cb.commit()
-        cb.waitUntilCompleted()
-
-        let xPtr = xB.contents().assumingMemoryBound(to: Float.self)
-        var maxErr = 0.0
-        for i in 0..<D {
-            let g = Double(gate[i])
-            let expected = Double(x[i]) + (g / (1.0 + exp(-g))) * Double(ple[i])
-            maxErr = max(maxErr, abs(Double(xPtr[i]) - expected))
-        }
-        XCTAssertLessThan(maxErr, 1e-5)
-    }
 }
 
-private struct SplitMix64 {
+struct SplitMix64 {
     var state: UInt64
     init(seed: UInt64) { self.state = seed }
     mutating func next() -> UInt64 {

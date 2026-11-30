@@ -40,6 +40,43 @@ final class DenseShardTests: XCTestCase {
         }
     }
 
+    func testQSAQueryProjectionPacksSixCompleteInterleavedHeadsPerRank() throws {
+        let sourceRoot = temporaryURL()
+        let tensor = markedQSAQueryProjection()
+        _ = try SSDAITestFixture.packFixture(root: sourceRoot, extraResident: [tensor])
+        let output = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: sourceRoot); try? FileManager.default.removeItem(at: output) }
+
+        let packages = try V3Packer.pack(sourceDirectory: sourceRoot, outputRootDirectory: output)
+        let groups = 2_560 / 64
+        for rank in 0..<4 {
+            let placements = authoritative(tensor.name, packages: packages)
+                .filter { $0.1.authoritativeOwner.rawValue == UInt8(rank) }
+                .sorted { $0.1.logicalRange!.offset < $1.1.logicalRange!.offset }
+            let expectedStart = UInt64(rank * 6 * 2 * 256)
+            XCTAssertEqual(placements.map(\.1.logicalRange!.offset).first, expectedStart)
+            XCTAssertEqual(placements.map(\.1.logicalRange!.length).reduce(0, +), 6 * 2 * 256)
+            var next = expectedStart
+            for (package, placement) in placements {
+                let range = try XCTUnwrap(placement.logicalRange)
+                XCTAssertEqual(range.offset, next)
+                next += range.length
+                let data = try read(placement, package: package).prefix(Int(range.length) * groups * TilePacker.q8TileBytes)
+                for localRow in 0..<Int(range.length) {
+                    let sourceRow = Int(range.offset) + localRow
+                    let marker = [UInt8(sourceRow & 0xFF), UInt8(sourceRow >> 8)]
+                    for group in 0..<groups {
+                        let tile = (localRow * groups + group) * TilePacker.q8TileBytes
+                        XCTAssertEqual(Array(data[tile..<(tile + 64)]), Array(repeating: marker, count: 32).flatMap { $0 })
+                        XCTAssertEqual(Array(data[(tile + 64)..<(tile + 68)]), marker + marker)
+                    }
+                }
+            }
+            XCTAssertEqual(next, expectedStart + 6 * 2 * 256)
+        }
+        try assertQ8RoundTrip(tensor, placements: authoritative(tensor.name, packages: packages))
+    }
+
     func testRealShapeGDNAndQSAPlacementsReconstructEveryByte() throws {
         let sourceRoot = temporaryURL()
         let extra = [
@@ -67,7 +104,7 @@ final class DenseShardTests: XCTestCase {
             let expectedPlacementCount: Int
             if tensor.name.contains("in_proj_qkv") || tensor.name.contains("conv1d") { expectedPlacementCount = 12 }
             else if tensor.name.contains(".k_proj") || tensor.name.contains(".v_proj") { expectedPlacementCount = 2 }
-            else if tensor.name.contains(".q_proj") { expectedPlacementCount = 8 }
+            else if tensor.name.contains(".q_proj") { expectedPlacementCount = 4 }
             else { expectedPlacementCount = 4 }
             XCTAssertEqual(logicalRanges(placements).count, expectedPlacementCount, tensor.name)
             let expectedDimension = tensor.name.contains(".out_proj.weight") || tensor.name.contains(".o_proj.weight") ? 1 : 0
@@ -203,6 +240,45 @@ final class DenseShardTests: XCTestCase {
         defer { try? handle.close() }
         try handle.seek(toOffset: placement.payloadRange.offset)
         return try XCTUnwrap(try handle.read(upToCount: Int(placement.payloadRange.length)))
+    }
+
+    private func markedQSAQueryProjection() -> SSDAITestTensor {
+        let rows = 12_288
+        let columns = 2_560
+        let groups = columns / 64
+        var weights = Data(count: rows * columns)
+        var scales = Data(count: rows * groups * 2)
+        var biases = Data(count: rows * groups * 2)
+        for row in 0..<rows {
+            let marker = [UInt8(row & 0xFF), UInt8(row >> 8)]
+            weights.withUnsafeMutableBytes { raw in
+                let bytes = raw.bindMemory(to: UInt8.self)
+                for column in stride(from: 0, to: columns, by: 2) {
+                    bytes[row * columns + column] = marker[0]
+                    bytes[row * columns + column + 1] = marker[1]
+                }
+            }
+            func markCompanion(_ data: inout Data) {
+                data.withUnsafeMutableBytes { raw in
+                    let bytes = raw.bindMemory(to: UInt8.self)
+                    for group in 0..<groups {
+                        bytes[(row * groups + group) * 2] = marker[0]
+                        bytes[(row * groups + group) * 2 + 1] = marker[1]
+                    }
+                }
+            }
+            markCompanion(&scales)
+            markCompanion(&biases)
+        }
+        return SSDAITestTensor(
+            name: "model.language_model.layers.0.self_attn.q_proj.weight",
+            dtype: 0,
+            shape: [UInt32(rows), UInt32(columns), 0, 0],
+            bits: 8,
+            payload: weights,
+            scales: scales,
+            biases: biases
+        )
     }
 
     private func q8(_ name: String, _ rows: Int, _ columns: Int, _ seed: UInt8) -> SSDAITestTensor {

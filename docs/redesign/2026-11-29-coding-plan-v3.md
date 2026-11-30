@@ -167,8 +167,9 @@ public struct WireFrameHeader: Sendable {
 
 #### M2-3: GDN, QSA, HC, PLE Kernels & Unsharded 32K Parity (`TTDDMetal`)
 - **Files:** `Sources/TTDDMetal/Shaders/{gdn,qsa,hc_ple}.metal`, `Sources/TTDDMetal/{GDNOps,QSAOps,HCOps,PLEOps}.swift`, `Tests/TTDDMetalTests/`.
-- **Spec:** `gdn_conv_decode`, `gdn_delta_decode`, `gdn_gated_norm` (**strictly per-head `Dv = 128`**, zero cross-node reduction), `qsa_rope_and_kv8_write`, `qsa_indexer_pool_score` (drops raw keys on finalized 4-token blocks), `qsa_sparse_attention_decode`, `hc_read_norm`, `hc_write_inject`, `ple_gate_and_conv`.
-- **Gate:** All unit tests pass vs CPU oracle; once SSDAI install finishes, unsharded 48-layer FP16 reference on 24 GB MacBook matches frozen outputs at 32K and KV8 passes parity.
+- **Spec:** `gdn_conv_decode`, `gdn_delta_decode`, `gdn_gated_norm` (**strictly per-head `Dv = 128`**, zero cross-node reduction), `qsa_norm_rope_and_kv8_write`, `qsa_indexer_pool_score`, `qsa_select_decode`, `qsa_sparse_attention_decode`, `hc_read_norm`, `hc_write_inject`, and the composed PLE decode block with explicit `PLEConvolutionState`.
+- **Corrected primitive contracts:** Q/K weighted per-head RMSNorm precedes NeoX half RoPE (`64/256`, `theta = 10,000,000`); query+gate heads stay interleaved and sigmoid-gate attention output. KV8 is unsigned affine group-64 with FP16 scale+bias, not symmetric per-head Int8. The four-head indexer pools raw keys by four, applies stored norms and full 128-D RoPE, sums per-head `relu(dot)` without `1/sqrt(D)`, and implements exact descending-score/lower-index selection with forced ragged tail and `budget + 3` width. PLE flattens 16×160 FP16 gathers, projects key/value, grouped-normalizes key/query/gated state, adds unnormalized gated value plus separate SiLU dilated convolution, and carries exactly nine rows.
+- **Gate:** All primitive unit tests pass against independent numerical CPU oracles, including nonzero positions, rotation boundaries, KV8 edge cases, score ties, visible-key `2051/2052`, partial blocks, and nonzero PLE history. The unsharded 48-layer FP16 reference on the 24 GB MacBook, frozen 32K output parity, and separate KV8 qualification remain open; corrected primitives are not a model-correctness claim.
 
 ---
 

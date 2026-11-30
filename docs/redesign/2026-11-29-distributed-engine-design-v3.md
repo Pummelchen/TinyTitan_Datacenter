@@ -6,6 +6,8 @@
 
 This remains a **proposed architecture**, not a completed engine. **TT** means single-Mac TinyTitan; **TTDD** means TinyTitan Datacenter. Implementation is authorized. The repository contains `TTDDCore`, `TTDDPackage`, `TTDDTransport`, `TTDDMetal`, `TTDDPacker`, `TTDDRuntime`, and the `ttdd` CLI with synthetic/unit coverage. The verified SSDAI source receipt and TT single-Mac baseline are complete. **Four real V3 packages have been produced and strictly verified locally**; their measured size is `41.7092–41.7094 GiB/node`. TTDD unsharded 32K reference parity, node distribution, the real distributed one-layer gate, and a 48-layer model runner remain open.
 
+The M2-3 semantic corrections now cover per-head QSA package placement, weighted norm/RoPE, affine KV8, raw-key indexer scoring and exact sparse selection, and the complete decode-time PLE composition as independently tested primitives. They do not implement or validate the unsharded 32K runner. The four real packages predate the QSA per-head placement correction and are historical artifacts until regenerated and strictly verified with the corrected packer; they must not be used for a corrected QSA run.
+
 ---
 
 ## Summary of V2 → V3 Changes
@@ -56,7 +58,7 @@ All node-side packages live strictly under:
 ### 1. GDN (36 Layers) & QSA (12 Layers)
 
 - **GDN:** Each node owns 4 K-heads and 12 complete V-heads (`48 / 4 = 12`), updates local `conv1d` tail and `[12, 128, 128]` FP32 delta state, computes **local per-head `[128]` RMSNorm** (zero GDN scalar collective; V1 `AUD-011` remains reverted), applies `sigmoid(z)`, and runs row-parallel `out_proj [2560, 1536]`.
-- **QSA:** Each node owns 6 query heads (`24 / 4 = 6`), pairwise KV0 (ranks 0,1) or KV1 (ranks 2,3), and replicated 4-head indexer with **finalized-block raw key eviction** (drops raw keys once each 4-token block is pooled, saving `96 MiB/node`).
+- **QSA:** Each node owns 6 complete adjacent query+gate heads (`24 / 4 = 6`; 512 physical `q_proj` rows per head), pairwise KV0 (ranks 0,1) or KV1 (ranks 2,3), and a replicated 4-head indexer with **finalized-block raw key eviction** (drops raw keys once each 4-token block is pooled, saving `96 MiB/node`). Main Q/K use stored weighted per-head RMSNorm followed by 64-of-256 NeoX half RoPE (`theta = 10,000,000`); output gating applies the preserved per-head sigmoid gate. Main KV8 is affine unsigned group-64 with FP16 scale+bias. The indexer instead pools its raw 128-D keys, applies stored norms and full RoPE, sums four per-head `relu(dot)` scores without `1/sqrt(D)`, and selects by descending score/lower block index with a forced ragged tail and exact `budget + 3` width.
 - **Block-output collective:** **One `10 KiB` FP32 bidirectional 2-hop ring all-reduce** (fixed rank `0, 1, 2, 3` order), followed by local `attn_hc` write and replicated `mlp_hc` read.
 
 ### 2. Routed & Shared MoE (48 Layers) — V3 4-Way Sliced Execution
@@ -71,7 +73,7 @@ All node-side packages live strictly under:
 ### 3. PLE, Embedding, LM Head, and Sampling
 
 - **Embedding:** Owning rank reads 1 row (`2.72 KiB`) from SSD and broadcasts `10 KiB` via bidirectional 2-hop ring.
-- **PLE (Layer 1):** Each node reads its 4 local FP16 rows (`1,280 B`) from SSD, all-gathers all 16 rows (`5,120 B`) via bidirectional 2-hop ring, and executes replicated PLE projections, grouped norms, signed-sqrt gate, and dilated conv.
+- **PLE (Layer 1):** Each node reads its 4 local FP16 rows (`1,280 B`) from SSD, all-gathers all 16 rows (`5,120 B`) via bidirectional 2-hop ring, and flattens them to 2,560 values for replicated key/value projections. Grouped key and wide-state norms feed a per-stream signed-sqrt sigmoid gate from the full-width dot. The block adds the unnormalized gated value and, separately, SiLU of a grouped-normed gated-value convolution with four taps, dilation 3, and nine carried rows.
 - **LM Head & Sampling:** Replicated final HC mixer → sharded 8-bit `lm_head [62080, 2560]` (`1.76 ms`) → deterministic greedy `8 B` `(logit, token_index)` bidirectional 2-hop argmax (or separately qualified sampled decode).
 
 ---

@@ -268,10 +268,10 @@ final class V3DensePacker {
         if name.contains(".self_attn.q_proj.weight") {
             let queryRows = UInt64(reader.manifest.arch.numHeads * reader.manifest.arch.fullHeadDim)
             let gated = reader.manifest.arch.attnOutputGate ?? false
-            guard rows == queryRows * (gated ? 2 : 1) else { throw V3PackerError.invalidSourceGeometry("QSA q_proj shape") }
-            var result = try balancedShards(total: queryRows, parts: 4)
-            if gated { result += try balancedShards(total: queryRows, parts: 4).map { Shard(offset: $0.offset + queryRows, length: $0.length, owner: $0.owner, replicas: []) } }
-            return (.rows, result)
+            guard reader.manifest.arch.numHeads % 4 == 0,
+                  rows == queryRows * (gated ? 2 : 1)
+            else { throw V3PackerError.invalidSourceGeometry("QSA q_proj shape") }
+            return (.rows, try balancedShards(total: rows, parts: 4))
         }
         if name.contains(".self_attn.k_proj.weight") || name.contains(".self_attn.v_proj.weight") {
             guard reader.manifest.arch.numKVHeads == 2, rows == UInt64(2 * reader.manifest.arch.fullHeadDim) else {

@@ -345,202 +345,381 @@ internal enum TTDDMetalShaders {
         y[h * Dv + j] = out_j;
     }
 
-    // -------------------------------------------------------------------------
-    // M2-3: QSA Partial RoPE + Per-Head Symmetric Int8 KV Cache Write
-    // -------------------------------------------------------------------------
-    kernel void qsa_rope_and_kv8_write(
-        device float*       q          [[buffer(0)]], // [Hq * headDim] in-place RoPE
-        device float*       k          [[buffer(1)]], // [Hkv * headDim] in-place RoPE
-        device const float* v          [[buffer(2)]], // [Hkv * headDim]
-        device char*        kCache     [[buffer(3)]], // [maxSeq, Hkv, headDim] int8
-        device half*        kScales    [[buffer(4)]], // [maxSeq, Hkv] fp16
-        device char*        vCache     [[buffer(5)]], // [maxSeq, Hkv, headDim] int8
-        device half*        vScales    [[buffer(6)]], // [maxSeq, Hkv] fp16
-        constant uint&      Hq         [[buffer(7)]],
-        constant uint&      Hkv        [[buffer(8)]],
-        constant uint&      headDim    [[buffer(9)]],
-        constant uint&      rotaryDim  [[buffer(10)]],
-        constant uint&      pos        [[buffer(11)]],
-        constant float&     ropeTheta  [[buffer(12)]],
+    // Weighted per-head Q/K RMSNorm, NeoX half rotation, and affine unsigned KV8.
+    kernel void qsa_norm_rope_and_kv8_write(
+        device float*       queryGate [[buffer(0)]], // [Hq, 2, headDim], query in-place
+        device float*       k         [[buffer(1)]], // [Hkv, headDim], in-place
+        device const float* v         [[buffer(2)]], // [Hkv, headDim]
+        device const ushort* qNorm    [[buffer(3)]], // BF16 [headDim]
+        device const ushort* kNorm    [[buffer(4)]], // BF16 [headDim]
+        device uchar*       kCache    [[buffer(5)]], // [maxSeq, Hkv, headDim]
+        device half*        kScales   [[buffer(6)]], // [maxSeq, Hkv, ceil(headDim/64)]
+        device half*        kBiases   [[buffer(7)]],
+        device uchar*       vCache    [[buffer(8)]],
+        device half*        vScales   [[buffer(9)]],
+        device half*        vBiases   [[buffer(10)]],
+        constant uint&      Hq        [[buffer(11)]],
+        constant uint&      Hkv       [[buffer(12)]],
+        constant uint&      headDim   [[buffer(13)]],
+        constant uint&      rotaryDim [[buffer(14)]],
+        constant uint&      pos       [[buffer(15)]],
+        constant float&     ropeTheta [[buffer(16)]],
+        constant float&     eps       [[buffer(17)]],
         uint head [[threadgroup_position_in_grid]],
-        uint tid  [[thread_index_in_threadgroup]]
+        uint tid [[thread_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]],
+        uint simd [[simdgroup_index_in_threadgroup]]
     ) {
-        // Apply RoPE to Q heads (0..<Hq) and K heads (Hq..<Hq+Hkv)
-        uint halfRot = rotaryDim >> 1;
-        if (head < Hq) {
-            uint base = head * headDim;
-            for (uint i = tid; i < halfRot; i += 64) {
-                float freq = 1.0f / pow(ropeTheta, float(2 * i) / float(rotaryDim));
-                float angle = float(pos) * freq;
-                float c = cos(angle), s = sin(angle);
-                float x0 = q[base + 2 * i];
-                float x1 = q[base + 2 * i + 1];
-                q[base + 2 * i]     = x0 * c - x1 * s;
-                q[base + 2 * i + 1] = x0 * s + x1 * c;
-            }
-            return;
+        if (head >= Hq + Hkv) return;
+        bool isQ = head < Hq;
+        uint localHead = isQ ? head : head - Hq;
+        uint base = localHead * headDim * (isQ ? 2u : 1u);
+        device float* data = isQ ? queryGate : k;
+        device const ushort* norm = isQ ? qNorm : kNorm;
+        threadgroup float partial[8];
+        float sumsq = 0.0f;
+        for (uint d = tid; d < headDim; d += 256) {
+            float value = data[base + d];
+            sumsq = fma(value, value, sumsq);
         }
-        uint kvh = head - Hq;
-        if (kvh >= Hkv) return;
-
-        uint base = kvh * headDim;
-        for (uint i = tid; i < halfRot; i += 64) {
-            float freq = 1.0f / pow(ropeTheta, float(2 * i) / float(rotaryDim));
-            float angle = float(pos) * freq;
-            float c = cos(angle), s = sin(angle);
-            float x0 = k[base + 2 * i];
-            float x1 = k[base + 2 * i + 1];
-            k[base + 2 * i]     = x0 * c - x1 * s;
-            k[base + 2 * i + 1] = x0 * s + x1 * c;
-        }
-        threadgroup_barrier(mem_flags::mem_device);
-
-        // Per-head absmax quantization to int8
-        threadgroup float kmax_tg[64];
-        threadgroup float vmax_tg[64];
-        float km = 0.0f, vm = 0.0f;
-        for (uint i = tid; i < headDim; i += 64) {
-            km = max(km, fabs(k[base + i]));
-            vm = max(vm, fabs(v[base + i]));
-        }
-        kmax_tg[tid] = km;
-        vmax_tg[tid] = vm;
+        sumsq = simd_sum(sumsq);
+        if (lane == 0) partial[simd] = sumsq;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0) {
-            float bk = 0.0f, bv = 0.0f;
-            for (uint t = 0; t < 64; ++t) {
-                bk = max(bk, kmax_tg[t]);
-                bv = max(bv, vmax_tg[t]);
-            }
-            kmax_tg[0] = max(bk / 127.0f, 1e-8f);
-            vmax_tg[0] = max(bv / 127.0f, 1e-8f);
-            uint scale_idx = pos * Hkv + kvh;
-            kScales[scale_idx] = half(kmax_tg[0]);
-            vScales[scale_idx] = half(vmax_tg[0]);
+            float total = 0.0f;
+            for (uint s = 0; s < 8; ++s) total += partial[s];
+            partial[0] = rsqrt(total / float(headDim) + eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float invK = 1.0f / float(half(kmax_tg[0]));
-        float invV = 1.0f / float(half(vmax_tg[0]));
-        ulong dst = (ulong(pos) * ulong(Hkv) + ulong(kvh)) * ulong(headDim);
-        for (uint i = tid; i < headDim; i += 64) {
-            kCache[dst + i] = char(clamp(rint(k[base + i] * invK), -127.0f, 127.0f));
-            vCache[dst + i] = char(clamp(rint(v[base + i] * invV), -127.0f, 127.0f));
+        float inv = partial[0];
+        for (uint d = tid; d < headDim; d += 256) {
+            data[base + d] = data[base + d] * inv * bf16_to_float(norm[d]);
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        uint halfRot = rotaryDim >> 1;
+        for (uint pair = tid; pair < halfRot; pair += 256) {
+            float angle = float(pos) * pow(ropeTheta, -float(2 * pair) / float(rotaryDim));
+            float c = cos(angle), s = sin(angle);
+            float lower = data[base + pair];
+            float upper = data[base + halfRot + pair];
+            data[base + pair] = lower * c - upper * s;
+            data[base + halfRot + pair] = lower * s + upper * c;
+        }
+        if (isQ) return;
+        threadgroup_barrier(mem_flags::mem_device);
+
+        threadgroup float kMin[8], kMax[8], vMin[8], vMax[8];
+        threadgroup float ks, kb, vs, vb;
+        uint groups = (headDim + 63u) >> 6;
+        for (uint group = 0; group < groups; ++group) {
+            float kLo = INFINITY, kHi = -INFINITY, vLo = INFINITY, vHi = -INFINITY;
+            for (uint d = tid; d < 64; d += 256) {
+                uint i = group * 64 + d;
+                if (i < headDim) {
+                    float kv = k[base + i];
+                    float vv = v[base + i];
+                    kLo = min(kLo, kv); kHi = max(kHi, kv);
+                    vLo = min(vLo, vv); vHi = max(vHi, vv);
+                }
+            }
+            kLo = simd_min(kLo); kHi = simd_max(kHi);
+            vLo = simd_min(vLo); vHi = simd_max(vHi);
+            if (lane == 0) {
+                kMin[simd] = kLo; kMax[simd] = kHi;
+                vMin[simd] = vLo; vMax[simd] = vHi;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint affineIndex = (pos * Hkv + localHead) * groups + group;
+            if (tid == 0) {
+                for (uint s = 1; s < 8; ++s) {
+                    kLo = min(kLo, kMin[s]); kHi = max(kHi, kMax[s]);
+                    vLo = min(vLo, vMin[s]); vHi = max(vHi, vMax[s]);
+                }
+                ks = float(half(kHi > kLo ? (kHi - kLo) / 255.0f : 0.0f));
+                kb = float(half(kLo));
+                vs = float(half(vHi > vLo ? (vHi - vLo) / 255.0f : 0.0f));
+                vb = float(half(vLo));
+                kScales[affineIndex] = half(ks); kBiases[affineIndex] = half(kb);
+                vScales[affineIndex] = half(vs); vBiases[affineIndex] = half(vb);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            ulong dst = (ulong(pos) * ulong(Hkv) + ulong(localHead)) * ulong(headDim);
+            for (uint d = tid; d < 64; d += 256) {
+                uint i = group * 64 + d;
+                if (i < headDim) {
+                    kCache[dst + i] = ks > 0.0f ? uchar(rint(clamp((k[base + i] - kb) / ks, 0.0f, 255.0f))) : 0u;
+                    vCache[dst + i] = vs > 0.0f ? uchar(rint(clamp((v[base + i] - vb) / vs, 0.0f, 255.0f))) : 0u;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 
-    // -------------------------------------------------------------------------
-    // M2-3: QSA Sparse Indexer Score (dot product against KV8 keys)
-    // -------------------------------------------------------------------------
+    // Raw indexer keys are pooled in groups of four, then normalized and fully roped.
     kernel void qsa_indexer_pool_score(
-        device const float* qIdx      [[buffer(0)]], // [headDim]
-        device const char*  kCache    [[buffer(1)]], // [maxSeq, Hkv, headDim]
-        device const half*  kScales   [[buffer(2)]], // [maxSeq, Hkv]
-        device float*       scores    [[buffer(3)]], // [seqLen]
-        constant uint&      seqLen    [[buffer(4)]],
-        constant uint&      Hkv       [[buffer(5)]],
-        constant uint&      headDim   [[buffer(6)]],
-        constant uint&      kvHead    [[buffer(7)]],
-        uint t [[thread_position_in_grid]]
+        device const float* qIdx   [[buffer(0)]], // [H, D]
+        device const float* rawKeys [[buffer(1)]], // [seqLen, D]
+        device const ushort* qNorm  [[buffer(2)]], // BF16 [D]
+        device const ushort* kNorm  [[buffer(3)]], // BF16 [D]
+        device float*       scores  [[buffer(4)]], // [ceil(seqLen/ratio)]
+        constant uint&      seqLen  [[buffer(5)]],
+        constant uint&      position [[buffer(6)]],
+        constant uint&      H       [[buffer(7)]],
+        constant uint&      D       [[buffer(8)]],
+        constant uint&      ratio   [[buffer(9)]],
+        constant float&     theta   [[buffer(10)]],
+        constant float&     eps     [[buffer(11)]],
+        uint block [[threadgroup_position_in_grid]]
     ) {
-        if (t >= seqLen) return;
-        float sc = float(kScales[t * Hkv + kvHead]);
-        ulong base = (ulong(t) * ulong(Hkv) + ulong(kvHead)) * ulong(headDim);
-        float acc = 0.0f;
-        for (uint i = 0; i < headDim; ++i) {
-            acc = fma(qIdx[i], float(kCache[base + i]) * sc, acc);
+        uint blocks = (seqLen + ratio - 1u) / ratio;
+        if (block >= blocks) return;
+        float q[512];
+        for (uint h = 0; h < H; ++h) {
+            float sumsq = 0.0f;
+            for (uint d = 0; d < D; ++d) {
+                float value = qIdx[h * D + d];
+                sumsq = fma(value, value, sumsq);
+            }
+            float inv = rsqrt(sumsq / float(D) + eps);
+            for (uint d = 0; d < D; ++d) {
+                q[h * D + d] = qIdx[h * D + d] * inv * bf16_to_float(qNorm[d]);
+            }
+            for (uint pair = 0; pair < D / 2; ++pair) {
+                float angle = float(position) * pow(theta, -float(2 * pair) / float(D));
+                float c = cos(angle), s = sin(angle);
+                float lower = q[h * D + pair];
+                float upper = q[h * D + D / 2 + pair];
+                q[h * D + pair] = lower * c - upper * s;
+                q[h * D + D / 2 + pair] = lower * s + upper * c;
+            }
         }
-        scores[t] = acc / sqrt(float(headDim));
+        float pooled[128];
+        uint first = block * ratio;
+        uint count = min(ratio, seqLen - first);
+        float sumsq = 0.0f;
+        for (uint d = 0; d < D; ++d) {
+            float sum = 0.0f;
+            for (uint member = 0; member < count; ++member) {
+                sum += rawKeys[(first + member) * D + d];
+            }
+            pooled[d] = sum / float(count);
+            sumsq = fma(pooled[d], pooled[d], sumsq);
+        }
+        float inv = rsqrt(sumsq / float(D) + eps);
+        for (uint d = 0; d < D; ++d) pooled[d] *= inv * bf16_to_float(kNorm[d]);
+        for (uint pair = 0; pair < D / 2; ++pair) {
+            float angle = float(first) * pow(theta, -float(2 * pair) / float(D));
+            float c = cos(angle), s = sin(angle);
+            float lower = pooled[pair];
+            float upper = pooled[D / 2 + pair];
+            pooled[pair] = lower * c - upper * s;
+            pooled[D / 2 + pair] = lower * s + upper * c;
+        }
+        float total = 0.0f;
+        for (uint h = 0; h < H; ++h) {
+            float dot = 0.0f;
+            for (uint d = 0; d < D; ++d) dot = fma(q[h * D + d], pooled[d], dot);
+            total += max(dot, 0.0f);
+        }
+        scores[block] = total;
     }
 
-    // -------------------------------------------------------------------------
-    // M2-3: QSA Sparse GQA Decode over Top-K Selected Token Indices
-    // 1 threadgroup (64 threads) per Q head
-    // -------------------------------------------------------------------------
+    static inline uint qsa_orderable(float score) {
+        if (score == 0.0f) score = 0.0f;
+        uint bits = as_type<uint>(score);
+        return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+    }
+
+    static inline ulong qsa_select_key(device const float* scores, uint index) {
+        return (ulong(qsa_orderable(scores[index])) << 32) | ulong(0xFFFFFFFFu - index);
+    }
+
+    kernel void qsa_select_decode(
+        device const float* scores [[buffer(0)]],
+        device uchar*       keep   [[buffer(1)]],
+        constant uint&      visible [[buffer(2)]],
+        constant uint&      ratio  [[buffer(3)]],
+        constant uint&      width  [[buffer(4)]],
+        uint lid [[thread_index_in_threadgroup]],
+        uint lsize [[threads_per_threadgroup]]
+    ) {
+        if (visible <= width) {
+            for (uint cell = lid; cell < visible; cell += lsize) keep[cell] = 1u;
+            return;
+        }
+        threadgroup atomic_uint hist[256];
+        threadgroup ulong prefix_tg;
+        threadgroup uint rank_tg;
+        uint complete = (visible / ratio) * ratio;
+        uint tail = visible - complete;
+        for (uint cell = complete + lid; cell < visible; cell += lsize) keep[cell] = 1u;
+        if (width <= tail) {
+            for (uint cell = lid; cell < complete; cell += lsize) keep[cell] = 0u;
+            return;
+        }
+        uint remaining = width - tail;
+        uint blocks = complete / ratio;
+        uint rankB = remaining / ratio;
+        uint partial = remaining - rankB * ratio;
+        if (rankB >= blocks) {
+            for (uint cell = lid; cell < complete; cell += lsize) keep[cell] = 1u;
+            return;
+        }
+        if (lid == 0) { prefix_tg = 0ul; rank_tg = rankB; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int pass = 7; pass >= 0; --pass) {
+            uint shift = uint(pass) * 8u;
+            for (uint h = lid; h < 256u; h += lsize) {
+                atomic_store_explicit(&hist[h], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            ulong prefix = prefix_tg;
+            ulong mask = pass == 7 ? 0ul : (~0ul << (shift + 8u));
+            for (uint block = lid; block < blocks; block += lsize) {
+                ulong key = qsa_select_key(scores, block);
+                if ((key & mask) == prefix) {
+                    atomic_fetch_add_explicit(&hist[uint((key >> shift) & 0xFFul)], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (lid == 0) {
+                uint rank = rank_tg;
+                uint digit = 0u;
+                for (int h = 255; h >= 0; --h) {
+                    uint n = atomic_load_explicit(&hist[uint(h)], memory_order_relaxed);
+                    if (rank < n) { digit = uint(h); break; }
+                    rank -= n;
+                }
+                rank_tg = rank;
+                prefix_tg = prefix | (ulong(digit) << shift);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        ulong boundary = prefix_tg;
+        for (uint block = lid; block < blocks; block += lsize) {
+            ulong key = qsa_select_key(scores, block);
+            bool whole = key > boundary;
+            bool atRank = key == boundary;
+            for (uint cell = 0; cell < ratio; ++cell) {
+                keep[block * ratio + cell] = whole ? 1u : (atRank && cell < partial ? 1u : 0u);
+            }
+        }
+    }
+
+    // Sparse GQA over the exact indexer keep mask, followed by sigmoid output gating.
     kernel void qsa_sparse_attention_decode(
-        device const float* q        [[buffer(0)]], // [Hq, headDim]
-        device const char*  kCache   [[buffer(1)]], // [maxSeq, Hkv, headDim]
-        device const half*  kScales  [[buffer(2)]], // [maxSeq, Hkv]
-        device const char*  vCache   [[buffer(3)]], // [maxSeq, Hkv, headDim]
-        device const half*  vScales  [[buffer(4)]], // [maxSeq, Hkv]
-        device const uint*  indices  [[buffer(5)]], // [topK]
-        device float*       out      [[buffer(6)]], // [Hq, headDim]
-        constant uint&      Hq       [[buffer(7)]],
-        constant uint&      Hkv      [[buffer(8)]],
-        constant uint&      headDim  [[buffer(9)]],
-        constant uint&      topK     [[buffer(10)]],
+        device const float* queryGate [[buffer(0)]], // [Hq, 2, headDim]
+        device const uchar* kCache    [[buffer(1)]],
+        device const half*  kScales   [[buffer(2)]],
+        device const half*  kBiases   [[buffer(3)]],
+        device const uchar* vCache    [[buffer(4)]],
+        device const half*  vScales   [[buffer(5)]],
+        device const half*  vBiases   [[buffer(6)]],
+        device const uchar* keep      [[buffer(7)]],
+        device float*       out       [[buffer(8)]], // [Hq, headDim]
+        constant uint&      Hq        [[buffer(9)]],
+        constant uint&      Hkv       [[buffer(10)]],
+        constant uint&      headDim   [[buffer(11)]],
+        constant uint&      visible   [[buffer(12)]],
         uint qh  [[threadgroup_position_in_grid]],
         uint tid [[thread_index_in_threadgroup]]
     ) {
         if (qh >= Hq) return;
         uint kvh = (qh * Hkv) / Hq;
-        uint qBase = qh * headDim;
+        uint groups = (headDim + 63u) >> 6;
+        uint qBase = qh * 2 * headDim;
         float invSqrtD = rsqrt(float(headDim));
-
-        // Online softmax per Q head: threadgroup computes dot(q, k_t) then updates acc[i]
         threadgroup float partial[64];
-        threadgroup float m_running;
-        threadgroup float l_running;
-        threadgroup float w_cur;
-        threadgroup float rescale_prev;
-
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // supports headDim up to 256 (4 per thread for 64 threads)
-        if (tid == 0) {
-            m_running = -INFINITY;
-            l_running = 0.0f;
-        }
+        threadgroup float m_running, l_running, w_cur, rescale_prev;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (tid == 0) { m_running = -INFINITY; l_running = 0.0f; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint idx = 0; idx < topK; ++idx) {
-            uint pos = indices[idx];
-            float ksc = float(kScales[pos * Hkv + kvh]);
+        for (uint pos = 0; pos < visible; ++pos) {
+            if (keep[pos] == 0u) continue;
             ulong kvBase = (ulong(pos) * ulong(Hkv) + ulong(kvh)) * ulong(headDim);
             float dot_p = 0.0f;
-            for (uint i = tid; i < headDim; i += 64) {
-                dot_p = fma(q[qBase + i], float(kCache[kvBase + i]) * ksc, dot_p);
+            for (uint d = tid; d < headDim; d += 64) {
+                uint affine = (pos * Hkv + kvh) * groups + (d >> 6);
+                float key = float(kCache[kvBase + d]) * float(kScales[affine]) + float(kBiases[affine]);
+                dot_p = fma(queryGate[qBase + d], key, dot_p);
             }
             partial[tid] = dot_p;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid == 0) {
-                float s = 0.0f;
-                for (uint t = 0; t < 64; ++t) s += partial[t];
-                float score = s * invSqrtD;
-                float m_new = max(m_running, score);
-                float alpha = exp(m_running - m_new);
-                float w = exp(score - m_new);
-                l_running = l_running * alpha + w;
-                m_running = m_new;
-                rescale_prev = alpha;
-                w_cur = w;
+                float sum = 0.0f;
+                for (uint t = 0; t < 64; ++t) sum += partial[t];
+                float score = sum * invSqrtD;
+                float nextM = max(m_running, score);
+                rescale_prev = exp(m_running - nextM);
+                w_cur = exp(score - nextM);
+                l_running = l_running * rescale_prev + w_cur;
+                m_running = nextM;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float vsc = float(vScales[pos * Hkv + kvh]);
-            float alpha = rescale_prev;
-            float w = w_cur;
             uint slot = 0;
-            for (uint i = tid; i < headDim; i += 64, ++slot) {
-                acc[slot] = acc[slot] * alpha + w * (float(vCache[kvBase + i]) * vsc);
+            for (uint d = tid; d < headDim; d += 64, ++slot) {
+                uint affine = (pos * Hkv + kvh) * groups + (d >> 6);
+                float value = float(vCache[kvBase + d]) * float(vScales[affine]) + float(vBiases[affine]);
+                acc[slot] = acc[slot] * rescale_prev + w_cur * value;
             }
         }
-
-        float invL = (l_running > 0.0f) ? (1.0f / l_running) : 0.0f;
+        float invL = l_running > 0.0f ? 1.0f / l_running : 0.0f;
         uint slot = 0;
-        for (uint i = tid; i < headDim; i += 64, ++slot) {
-            out[qBase + i] = acc[slot] * invL;
+        for (uint d = tid; d < headDim; d += 64, ++slot) {
+            float gate = sigmoid_f(queryGate[qBase + headDim + d]);
+            out[qh * headDim + d] = acc[slot] * invL * gate;
         }
     }
 
-    // -------------------------------------------------------------------------
-    // M2-3: Per-Layer Embedding (PLE) Gate & Residual Add
-    // -------------------------------------------------------------------------
-    kernel void ple_gate_and_conv(
-        device float*       x     [[buffer(0)]], // [D] in-place residual
-        device const float* gate  [[buffer(1)]], // [D]
-        device const float* ple   [[buffer(2)]], // [D]
-        constant uint&      D     [[buffer(3)]],
+    // PLE gathered FP16 rows flatten to 2560 values before the two projections.
+    kernel void ple_fp16_to_float(
+        device const half* input  [[buffer(0)]],
+        device float*      output [[buffer(1)]],
+        constant uint&     count  [[buffer(2)]],
         uint i [[thread_position_in_grid]]
     ) {
-        if (i >= D) return;
-        x[i] = fma(silu_f(gate[i]), ple[i], x[i]);
+        if (i < count) output[i] = float(input[i]);
+    }
+
+    // One signed-square-root sigmoid gate per stream from the full 2560-wide dot.
+    kernel void ple_gate_value(
+        device const float* key     [[buffer(0)]], // grouped-normed [S, D]
+        device const float* query   [[buffer(1)]], // grouped-normed wide HC state
+        device const float* value   [[buffer(2)]], // [D]
+        device float*       gated   [[buffer(3)]], // [S, D], unnormalized
+        constant uint&      D       [[buffer(4)]],
+        constant uint&      S       [[buffer(5)]],
+        uint stream [[thread_position_in_grid]]
+    ) {
+        if (stream >= S) return;
+        float dot = 0.0f;
+        uint base = stream * D;
+        for (uint d = 0; d < D; ++d) dot = fma(key[base + d], query[base + d], dot);
+        float score = dot / sqrt(float(D));
+        float root = sqrt(max(fabs(score), 1e-6f));
+        float gate = sigmoid_f(score < 0.0f ? -root : root);
+        for (uint d = 0; d < D; ++d) gated[base + d] = value[d] * gate;
+    }
+
+    // K=4, dilation=3: taps read history rows 0, 3, 6 and the normalized current row.
+    kernel void ple_conv_residual(
+        device const float*  history    [[buffer(0)]], // [9, C], oldest to newest
+        device const float*  normalized [[buffer(1)]], // current grouped-normed gated value
+        device const float*  gated      [[buffer(2)]], // current unnormalized gated value
+        device const ushort* weight     [[buffer(3)]], // BF16 [C, 4]
+        device float*        wide       [[buffer(4)]], // [C], in-place
+        device float*        next       [[buffer(5)]], // [9, C]
+        constant uint&       C          [[buffer(6)]],
+        uint channel [[thread_position_in_grid]]
+    ) {
+        if (channel >= C) return;
+        float acc = bf16_to_float(weight[channel * 4]) * history[channel]
+                  + bf16_to_float(weight[channel * 4 + 1]) * history[3 * C + channel]
+                  + bf16_to_float(weight[channel * 4 + 2]) * history[6 * C + channel]
+                  + bf16_to_float(weight[channel * 4 + 3]) * normalized[channel];
+        wide[channel] += gated[channel] + silu_f(acc);
+        for (uint row = 0; row < 8; ++row) next[row * C + channel] = history[(row + 1) * C + channel];
+        next[8 * C + channel] = normalized[channel];
     }
     """
 }

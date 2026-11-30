@@ -71,6 +71,7 @@ Deterministic Plan V3 assignments (`formatVersion = 2`) are:
 
 - **Routed & shared experts (`SlicedExpertLayout`):** 48 layers, 512 routed experts per layer, `intermediateWidth = 640` (`10` quantization groups of `64`). Every routed expert is sliced across all 4 ranks on exact group-64 boundaries as `192/192/128/128` channels (`3, 3, 2, 2` groups), rotated by `(layer + expert) % 4` (and `layer % 4` for shared experts). Every node stores exact 1/4 of total bytes (`557,056 B` / `835,584 B` 16 KiB-aligned records).
 - **PLE:** 16 heads, four consecutive heads per rank, so rank `r` owns heads `4*r..<4*r+4`.
+- **QSA query projection:** Rank `r` owns six complete adjacent heads `6*r..<6*r+6`. Each head is 512 adjacent physical rows (256 query rows immediately followed by 256 gate rows), including every group-64 weight, scale, and bias tile; query and gate regions are never sharded separately.
 - **QSA KV:** KV0 is physically present on ranks 0 and 1 for query heads 0 through 11, with rank 0 authoritative and rank 1 a replica. KV1 is physically present on ranks 2 and 3 for query heads 12 through 23, with rank 2 authoritative and rank 3 a replica.
 - **`RoutePlan`:** preserves every original top-k slot, rejects empty plans and duplicate `expertID`s, and drives local slice evaluation on all 4 ranks with zero remote activation requests.
 

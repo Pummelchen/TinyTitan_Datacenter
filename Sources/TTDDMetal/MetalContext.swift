@@ -24,10 +24,13 @@ public final class MetalContext: @unchecked Sendable {
     public let hcWriteInjectPSO: MTLComputePipelineState
     public let gdnConvDecodePSO: MTLComputePipelineState
     public let gdnDeltaDecodePSO: MTLComputePipelineState
-    public let qsaRopeAndKV8WritePSO: MTLComputePipelineState
+    public let qsaNormRoPEAndKV8WritePSO: MTLComputePipelineState
     public let qsaIndexerPoolScorePSO: MTLComputePipelineState
+    public let qsaIndexerSelectPSO: MTLComputePipelineState
     public let qsaSparseAttentionDecodePSO: MTLComputePipelineState
-    public let pleGateAndConvPSO: MTLComputePipelineState
+    public let pleFP16ToFloatPSO: MTLComputePipelineState
+    public let pleGateValuePSO: MTLComputePipelineState
+    public let pleConvResidualPSO: MTLComputePipelineState
 
     public init() throws {
         guard let dev = MTLCreateSystemDefaultDevice() else {
@@ -53,10 +56,13 @@ public final class MetalContext: @unchecked Sendable {
         self.hcWriteInjectPSO = try Self.makePSO(dev: dev, lib: lib, name: "hc_write_inject")
         self.gdnConvDecodePSO = try Self.makePSO(dev: dev, lib: lib, name: "gdn_conv_decode")
         self.gdnDeltaDecodePSO = try Self.makePSO(dev: dev, lib: lib, name: "gdn_delta_decode")
-        self.qsaRopeAndKV8WritePSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_rope_and_kv8_write")
+        self.qsaNormRoPEAndKV8WritePSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_norm_rope_and_kv8_write")
         self.qsaIndexerPoolScorePSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_indexer_pool_score")
+        self.qsaIndexerSelectPSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_select_decode")
         self.qsaSparseAttentionDecodePSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_sparse_attention_decode")
-        self.pleGateAndConvPSO = try Self.makePSO(dev: dev, lib: lib, name: "ple_gate_and_conv")
+        self.pleFP16ToFloatPSO = try Self.makePSO(dev: dev, lib: lib, name: "ple_fp16_to_float")
+        self.pleGateValuePSO = try Self.makePSO(dev: dev, lib: lib, name: "ple_gate_value")
+        self.pleConvResidualPSO = try Self.makePSO(dev: dev, lib: lib, name: "ple_conv_residual")
     }
 
     private static func makePSO(dev: MTLDevice, lib: MTLLibrary, name: String) throws -> MTLComputePipelineState {

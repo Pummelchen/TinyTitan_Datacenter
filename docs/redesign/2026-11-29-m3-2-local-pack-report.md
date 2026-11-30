@@ -33,6 +33,8 @@ Every node package has:
 
 The real outputs passed manifest/payload identity binding and SHA-256 verification. Synthetic independent reconstruction covers every fixture component and the real-shaped GDN/QSA mappings. A second full real-source byte reconstruction was not run; real numerical/operator correctness remains Task 3/M2-3, not a packaging claim.
 
+**2026-11-30 semantic-correction notice:** these four packages predate the per-head QSA `q_proj` placement correction. They remain historical verification evidence, not inputs for a corrected QSA run. Regenerate and strictly verify all four packages with the corrected packer before any such run; no regeneration or model execution was performed by the semantic-correction task.
+
 ## Actual physical sizes
 
 | Node | Total bytes | Total GiB |
