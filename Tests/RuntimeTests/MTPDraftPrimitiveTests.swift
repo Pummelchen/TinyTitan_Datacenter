@@ -40,14 +40,45 @@ final class MTPDraftPrimitiveTests: XCTestCase {
         XCTAssertNotEqual(result.residual[0], result.residual[2_560])
     }
 
+    func testHyperConnectionMixerMatchesIndependentBF16NumericalOracle() throws {
+        let residual: [Float] = [1, -2, 0.5, 4]
+        let norm: [Float] = [1, 0.5, 1.5, 2]
+        let down: [[Float]] = [[0.25, -0.5, 1, 0.75], [-1, 0.5, 0.25, -0.25]]
+        let up: [[Float]] = [[0.5, 1], [-1, 0.25], [0.75, -0.5], [1.25, 0.5]]
+        var observedDown: [Float] = []
+        var observedUp: [Float] = []
+
+        let result = try MTPHyperConnectionMixer.read(
+            residual: residual, norm: norm, hiddenDim: 2, streams: 2, lowRank: 2,
+            down: { input in
+                observedDown = input
+                return down.map { row in row.indices.reduce(Float(0)) { $0 + row[$1] * input[$1] } }
+            },
+            up: { input in
+                observedUp = input
+                return up.map { row in row.indices.reduce(Float(0)) { $0 + row[$1] * input[$1] } }
+            }
+        )
+
+        XCTAssertEqual(observedDown, [0.6328125, -0.6328125, 0.263671875, 2.8125])
+        XCTAssertEqual(observedUp, [1.1484375, -0.2470703125])
+        XCTAssertEqual(result.normalized, observedDown)
+        XCTAssertEqual(result.input, [0.279296875, 1.0390625])
+    }
+
     func testDraftRunsFullQSAMoEWithBothHCAndSeparateHiddenStates() throws {
         let state = MTPDraftState()
         var events: [String] = []
         var observedDraftPosition: Int?
         let operations = MTPDraftLayerOperations(
+            mixerRead: { residual in
+                events.append("mixerHCRead")
+                XCTAssertEqual(residual, [Float](repeating: 1.5, count: 10_240))
+                return MTPHCRead(input: [Float](repeating: 3, count: 2_560), normalized: residual)
+            },
             attentionRead: { residual in
                 events.append("attentionHCRead")
-                return MTPHCRead(input: Array(residual.prefix(2_560)), normalized: residual)
+                return MTPHCRead(input: residual, normalized: [Float](repeating: 1.5, count: 10_240))
             },
             qsa: { input, position, qsaState in
                 events.append("qsa")
@@ -84,16 +115,16 @@ final class MTPDraftPrimitiveTests: XCTestCase {
         let result = try Self.runDraft(state: state, token: 1, operations: operations)
 
         XCTAssertEqual(events, [
-            "attentionHCRead", "qsa", "attentionHCWrite", "mlpHCRead",
+            "mixerHCRead", "attentionHCRead", "qsa", "attentionHCWrite", "mlpHCRead",
             "moe", "mlpHCWrite", "sampleNorm", "lmHead",
         ])
         XCTAssertEqual(observedDraftPosition, 0)
         XCTAssertEqual(result.token, 1)
-        XCTAssertEqual(result.multiHidden, [Float](repeating: 8, count: 2_560))
-        XCTAssertEqual(result.sampleHidden, [Float](repeating: 20, count: 2_560))
+        XCTAssertEqual(result.multiHidden, [Float](repeating: 11, count: 2_560))
+        XCTAssertEqual(result.sampleHidden, [Float](repeating: 27.5, count: 2_560))
         XCTAssertEqual(state.multiHidden, result.multiHidden)
         XCTAssertEqual(state.sampleHidden, result.sampleHidden)
-        XCTAssertEqual(state.residual, [Float](repeating: 12, count: 10_240))
+        XCTAssertEqual(state.residual, [Float](repeating: 16.5, count: 10_240))
         XCTAssertEqual(state.nextPosition, 1)
         XCTAssertEqual(state.revision, 1)
         XCTAssertEqual(state.qsa.keys, [1, 2])
@@ -105,7 +136,8 @@ final class MTPDraftPrimitiveTests: XCTestCase {
         enum Failure: Error { case forced }
         let state = MTPDraftState()
         let operations = MTPDraftLayerOperations(
-            attentionRead: { MTPHCRead(input: Array($0.prefix(2_560)), normalized: $0) },
+            mixerRead: { MTPHCRead(input: Array($0.prefix(2_560)), normalized: $0) },
+            attentionRead: { MTPHCRead(input: $0, normalized: [Float](repeating: 0, count: 10_240)) },
             qsa: { _, _, qsaState in
                 try qsaState.append(keys: [1], values: [2], indexerKeys: [3])
                 return [Float](repeating: 1, count: 2_560)

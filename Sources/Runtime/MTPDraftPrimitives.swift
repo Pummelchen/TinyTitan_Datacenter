@@ -66,6 +66,42 @@ public struct MTPHCRead: Equatable, Sendable {
     }
 }
 
+enum MTPHyperConnectionMixer {
+    static func read(
+        residual: [Float], norm: [Float], hiddenDim: Int, streams: Int, lowRank: Int,
+        down: ([Float]) throws -> [Float], up: ([Float]) throws -> [Float]
+    ) throws -> MTPHCRead {
+        let wide = hiddenDim * streams
+        guard hiddenDim > 0, streams > 0, lowRank > 0,
+              residual.count == wide, norm.count == wide
+        else { throw MTPError.invalidShape("MTP mixer HC read") }
+        var normalized = [Float](repeating: 0, count: wide)
+        for stream in 0..<streams {
+            let base = stream * hiddenDim
+            let input = Array(residual[base..<(base + hiddenDim)])
+            let weight = Array(norm[base..<(base + hiddenDim)])
+            normalized.replaceSubrange(base..<(base + hiddenDim), with: MTPBF16.normalize(input, weight: weight))
+        }
+        let low = try down(normalized).map(MTPBF16.round)
+        guard low.count == lowRank else { throw MTPError.invalidShape("MTP mixer HC down") }
+        let activated = low.map { value -> Float in
+            let scaled = value / Float(streams)
+            return MTPBF16.round(scaled / (1 + exp(-scaled)))
+        }
+        let mixed = try up(activated).map(MTPBF16.round)
+        guard mixed.count == wide else { throw MTPError.invalidShape("MTP mixer HC up") }
+        var input = [Float](repeating: 0, count: hiddenDim)
+        for stream in 0..<streams {
+            for column in 0..<hiddenDim {
+                let index = stream * hiddenDim + column
+                let gate = MTPBF16.round(1 / (1 + exp(-mixed[index])))
+                input[column] += gate * normalized[index] / Float(streams)
+            }
+        }
+        return MTPHCRead(input: input.map(MTPBF16.round), normalized: normalized)
+    }
+}
+
 public final class MTPDraftQSAState {
     public private(set) var keys: [Float] = []
     public private(set) var values: [Float] = []
@@ -144,6 +180,7 @@ struct MTPDraftStateSnapshot {
 }
 
 public struct MTPDraftLayerOperations {
+    let mixerRead: ([Float]) throws -> MTPHCRead
     let attentionRead: ([Float]) throws -> MTPHCRead
     let qsa: ([Float], Int, MTPDraftQSAState) throws -> [Float]
     let attentionWrite: ([Float], [Float], [Float]) throws -> [Float]
@@ -154,6 +191,7 @@ public struct MTPDraftLayerOperations {
     let lmHead: ([Float]) throws -> [Float]
 
     public init(
+        mixerRead: @escaping ([Float]) throws -> MTPHCRead,
         attentionRead: @escaping ([Float]) throws -> MTPHCRead,
         qsa: @escaping ([Float], Int, MTPDraftQSAState) throws -> [Float],
         attentionWrite: @escaping ([Float], [Float], [Float]) throws -> [Float],
@@ -163,6 +201,7 @@ public struct MTPDraftLayerOperations {
         sampleNorm: @escaping ([Float], [Float]) throws -> [Float],
         lmHead: @escaping ([Float]) throws -> [Float]
     ) {
+        self.mixerRead = mixerRead
         self.attentionRead = attentionRead
         self.qsa = qsa
         self.attentionWrite = attentionWrite
@@ -194,7 +233,10 @@ public enum MTPDraftExecutor {
                 hidden: hidden, embedding: embedding, hiddenNorm: hiddenNorm, embeddingNorm: embeddingNorm,
                 fcHidden: fcHidden, fcEmbedding: fcEmbedding
             )
-            let attention = try operations.attentionRead(combined.residual)
+            let mixed = try operations.mixerRead(combined.residual)
+            try require(mixed.input.count == MTPPreFC.hiddenDim, "MTP mixer HC input")
+            try require(mixed.normalized.count == MTPPreFC.hiddenWidth, "MTP mixer HC norm")
+            let attention = try operations.attentionRead(mixed.input)
             try require(attention.input.count == MTPPreFC.hiddenDim, "MTP attention HC input")
             try require(attention.normalized.count == MTPPreFC.hiddenWidth, "MTP attention HC norm")
             let qsa = try operations.qsa(attention.input, state.nextPosition, state.qsa).map(MTPBF16.round)

@@ -31,6 +31,32 @@ final class MTPK1TransactionTests: XCTestCase {
         XCTAssertEqual(state.qsa.indexerKeys, [])
     }
 
+    func testForcedRejectRestoresNonemptyCheckpointExactly() throws {
+        let state = MTPDraftState()
+        let checkpointDraft = MTPK1Transaction(state: state)
+        try checkpointDraft.draft { try Self.draft(state: state, token: 7).token }
+        _ = try checkpointDraft.verify(targetToken: 7)
+        _ = try checkpointDraft.commit()
+        let residual = state.residual
+        let multiHidden = state.multiHidden
+        let sampleHidden = state.sampleHidden
+        XCTAssertFalse(residual.allSatisfy { $0 == 0 })
+        XCTAssertEqual(state.qsa.keys, [1])
+
+        let rejected = MTPK1Transaction(state: state)
+        try rejected.draft { try Self.draft(state: state, token: 8).token }
+        XCTAssertEqual(try rejected.verify(targetToken: 99), 99)
+        XCTAssertEqual(try rejected.commit(), 99)
+
+        XCTAssertEqual(state.nextPosition, 1)
+        XCTAssertEqual(state.residual, residual)
+        XCTAssertEqual(state.multiHidden, multiHidden)
+        XCTAssertEqual(state.sampleHidden, sampleHidden)
+        XCTAssertEqual(state.qsa.keys, [1])
+        XCTAssertEqual(state.qsa.values, [2])
+        XCTAssertEqual(state.qsa.indexerKeys, [3])
+    }
+
     func testRetryAfterRejectStartsFromRestoredCheckpoint() throws {
         let state = MTPDraftState()
         let rejected = MTPK1Transaction(state: state)
@@ -62,12 +88,13 @@ final class MTPK1TransactionTests: XCTestCase {
 
     private static func draft(state: MTPDraftState, token: Int) throws -> MTPDraftResult {
         let operations = MTPDraftLayerOperations(
-            attentionRead: { MTPHCRead(input: Array($0.prefix(2_560)), normalized: $0) },
+            mixerRead: { MTPHCRead(input: Array($0.prefix(2_560)), normalized: $0) },
+            attentionRead: { MTPHCRead(input: $0, normalized: [Float](repeating: 0, count: 10_240)) },
             qsa: { input, _, qsaState in
                 try qsaState.append(keys: [1], values: [2], indexerKeys: [3])
                 return input
             },
-            attentionWrite: { residual, _, _ in residual },
+            attentionWrite: { residual, _, _ in residual.map { $0 + 0.25 } },
             mlpRead: { MTPHCRead(input: Array($0.prefix(2_560)), normalized: $0) },
             moe: { $0 },
             mlpWrite: { residual, _, _ in residual },
