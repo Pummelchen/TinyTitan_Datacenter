@@ -1,0 +1,352 @@
+import Foundation
+
+public enum MTPBF16TensorInventory {
+    public static let production: [String: [Int]] = [
+        "mtp.fc_embedding.weight": [2560, 2560],
+        "mtp.fc_hidden.weight": [2560, 2560],
+        "mtp.hyper_connection_mixer.hc_norm.weight": [10240],
+        "mtp.hyper_connection_mixer.input_mix_weight_down.weight": [320, 10240],
+        "mtp.hyper_connection_mixer.input_mix_weight_up.weight": [10240, 320],
+        "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight": [4, 10240],
+        "mtp.layers.0.attn_hyper_connection.hc_norm.weight": [10240],
+        "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight": [320, 10240],
+        "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight": [10240, 320],
+        "mtp.layers.0.mlp.experts.down_proj": [512, 2560, 640],
+        "mtp.layers.0.mlp.experts.gate_up_proj": [512, 1280, 2560],
+        "mtp.layers.0.mlp.gate.weight": [512, 2560],
+        "mtp.layers.0.mlp.shared_expert.down_proj.weight": [2560, 640],
+        "mtp.layers.0.mlp.shared_expert.gate_proj.weight": [640, 2560],
+        "mtp.layers.0.mlp.shared_expert.up_proj.weight": [640, 2560],
+        "mtp.layers.0.mlp.shared_expert_gate.weight": [1, 2560],
+        "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight": [4, 10240],
+        "mtp.layers.0.mlp_hyper_connection.hc_norm.weight": [10240],
+        "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight": [320, 10240],
+        "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight": [10240, 320],
+        "mtp.layers.0.self_attn.indexer.index_qk_proj.weight": [640, 2560],
+        "mtp.layers.0.self_attn.indexer.k_layernorm.weight": [128],
+        "mtp.layers.0.self_attn.indexer.q_layernorm.weight": [128],
+        "mtp.layers.0.self_attn.k_norm.weight": [256],
+        "mtp.layers.0.self_attn.k_proj.weight": [512, 2560],
+        "mtp.layers.0.self_attn.o_proj.weight": [2560, 6144],
+        "mtp.layers.0.self_attn.q_norm.weight": [256],
+        "mtp.layers.0.self_attn.q_proj.weight": [12288, 2560],
+        "mtp.layers.0.self_attn.v_proj.weight": [512, 2560],
+        "mtp.pre_fc_norm_embedding.weight": [2560],
+        "mtp.pre_fc_norm_hidden.weight": [10240],
+    ]
+}
+
+import Darwin
+import Package
+import Packer
+
+public enum MTPBF16AdapterError: Error, Equatable, Sendable {
+    case missingTensor(String)
+    case unexpectedTensor(String)
+    case invalidDescriptor(String)
+    case invalidRange(String)
+    case readTooLarge(String)
+    case shortRead(String)
+}
+
+public struct MTPBF16TensorDescriptor: Equatable, Sendable {
+    public let name: String
+    public let shape: [Int]
+    public let byteLength: UInt64
+
+    public init(name: String, shape: [Int], byteLength: UInt64) {
+        self.name = name
+        self.shape = shape
+        self.byteLength = byteLength
+    }
+}
+
+public struct MTPBF16Tensor: Equatable, Sendable {
+    public let descriptor: MTPBF16TensorDescriptor
+    public let bytes: Data
+}
+
+public final class MTPBF16TensorAdapter {
+    public static let defaultMaximumReadBytes = 4 * 1024 * 1024
+
+    public let descriptors: [String: MTPBF16TensorDescriptor]
+    private let maximumReadBytes: Int
+    private let readBody: (String, UInt64, UInt64) throws -> Data
+
+    public convenience init(sourceRoot: URL) throws {
+        try self.init(sourceRoot: sourceRoot, expectedShapes: MTPBF16TensorInventory.production)
+    }
+
+    init(
+        sourceRoot: URL,
+        expectedShapes: [String: [Int]],
+        maximumReadBytes: Int = MTPBF16TensorAdapter.defaultMaximumReadBytes
+    ) throws {
+        let reader = try SSDAIReader(rootDirectory: sourceRoot)
+        _ = try reader.verifySource()
+        let descriptors = try Self.sourceDescriptors(reader: reader, expectedShapes: expectedShapes)
+        self.descriptors = descriptors
+        self.maximumReadBytes = maximumReadBytes
+        readBody = { name, offset, length in
+            try reader.readTensorRange(named: name, offset: offset, length: length)
+        }
+    }
+
+    public convenience init(packageRoot: URL, clusterManifests: [NodePackageManifest]? = nil) throws {
+        try self.init(
+            packageRoot: packageRoot,
+            clusterManifests: clusterManifests,
+            expectedShapes: MTPBF16TensorInventory.production
+        )
+    }
+
+    init(
+        packageRoot: URL,
+        clusterManifests: [NodePackageManifest]? = nil,
+        expectedShapes: [String: [Int]],
+        maximumReadBytes: Int = MTPBF16TensorAdapter.defaultMaximumReadBytes
+    ) throws {
+        let package = try PackageLoader.loadVerifiedNodePackage(
+            root: packageRoot, clusterManifests: clusterManifests
+        )
+        descriptors = try Self.packageDescriptors(package: package, expectedShapes: expectedShapes)
+        self.maximumReadBytes = maximumReadBytes
+        readBody = { name, offset, length in
+            let placements = package.manifest.placements.filter { $0.tensor.rawValue == name }
+            guard let placement = placements.first, placements.count == 1,
+                  let url = package.resolvedPayloads[placement.payloadPath]
+            else { throw MTPBF16AdapterError.missingTensor(name) }
+            let (payloadOffset, overflow) = placement.payloadRange.offset.addingReportingOverflow(offset)
+            guard !overflow, payloadOffset <= UInt64(Int64.max), length <= UInt64(Int.max)
+            else { throw MTPBF16AdapterError.invalidRange(name) }
+            return try Self.readPackage(
+                url: url, offset: payloadOffset, length: Int(length), name: name
+            )
+        }
+    }
+
+    public func descriptor(named name: String) throws -> MTPBF16TensorDescriptor {
+        guard let descriptor = descriptors[name] else { throw MTPBF16AdapterError.missingTensor(name) }
+        return descriptor
+    }
+
+    public func read(named name: String, offset: UInt64 = 0, length: UInt64) throws -> Data {
+        let descriptor = try descriptor(named: name)
+        let (end, overflow) = offset.addingReportingOverflow(length)
+        guard maximumReadBytes > 0, length <= UInt64(maximumReadBytes) else {
+            throw MTPBF16AdapterError.readTooLarge(name)
+        }
+        guard !overflow, end <= descriptor.byteLength,
+              offset.isMultiple(of: 2), length.isMultiple(of: 2)
+        else { throw MTPBF16AdapterError.invalidRange(name) }
+        let data = try readBody(name, offset, length)
+        guard data.count == Int(length) else { throw MTPBF16AdapterError.shortRead(name) }
+        return data
+    }
+
+    public func tensor(named name: String) throws -> MTPBF16Tensor {
+        let descriptor = try descriptor(named: name)
+        return MTPBF16Tensor(
+            descriptor: descriptor, bytes: try read(named: name, length: descriptor.byteLength)
+        )
+    }
+
+    public func bf16Values(named name: String) throws -> [Float] {
+        let descriptor = try descriptor(named: name)
+        guard descriptor.shape.count == 1 else {
+            throw MTPBF16AdapterError.invalidDescriptor(name)
+        }
+        return Self.decode(try tensor(named: name).bytes)
+    }
+
+    public func gemv(named name: String, input: [Float]) throws -> [Float] {
+        let descriptor = try descriptor(named: name)
+        guard descriptor.shape.count == 2, input.count == descriptor.shape[1] else {
+            throw MTPBF16AdapterError.invalidDescriptor(name)
+        }
+        let rows = descriptor.shape[0]
+        let columns = descriptor.shape[1]
+        let rowBytes = UInt64(columns * 2)
+        guard rowBytes <= UInt64(maximumReadBytes) else {
+            throw MTPBF16AdapterError.readTooLarge(name)
+        }
+        var output = [Float](repeating: 0, count: rows)
+        for row in 0..<rows {
+            let data = try read(named: name, offset: UInt64(row) * rowBytes, length: rowBytes)
+            let weights = Self.decode(data)
+            var total = Float.zero
+            for column in 0..<columns { total += weights[column] * input[column] }
+            output[row] = MTPBF16.round(total)
+        }
+        return output
+    }
+
+    public func readExpert(
+        named name: String,
+        expert: Int,
+        offset: UInt64 = 0,
+        length: UInt64? = nil
+    ) throws -> Data {
+        let descriptor = try descriptor(named: name)
+        guard descriptor.shape.count == 3, expert >= 0, expert < descriptor.shape[0] else {
+            throw MTPBF16AdapterError.invalidDescriptor(name)
+        }
+        let expertElements = descriptor.shape.dropFirst().reduce(1, *)
+        let expertBytes = UInt64(expertElements * 2)
+        let expertOffset = UInt64(expert) * expertBytes
+        let requested = length ?? expertBytes
+        let (relativeEnd, rangeOverflow) = offset.addingReportingOverflow(requested)
+        let (absoluteOffset, offsetOverflow) = expertOffset.addingReportingOverflow(offset)
+        guard !rangeOverflow, !offsetOverflow, relativeEnd <= expertBytes else {
+            throw MTPBF16AdapterError.invalidRange(name)
+        }
+        return try read(named: name, offset: absoluteOffset, length: requested)
+    }
+
+    private static func sourceDescriptors(
+        reader: SSDAIReader, expectedShapes: [String: [Int]]
+    ) throws -> [String: MTPBF16TensorDescriptor] {
+        let actualNames = Set(reader.tensors.keys.filter { $0.hasPrefix("mtp.") })
+        try requireInventory(actualNames: actualNames, expectedShapes: expectedShapes)
+        var result: [String: MTPBF16TensorDescriptor] = [:]
+        for (name, shape) in expectedShapes {
+            let expectedBytes = try expectedByteLength(name: name, shape: shape)
+            guard let entry = reader.tensors[name], entry.dtype == "BF16", entry.bits == nil,
+                  entry.shape == shape, entry.scaleByteLength == 0, entry.biasByteLength == 0,
+                  entry.byteLength == expectedBytes
+            else { throw MTPBF16AdapterError.invalidDescriptor(name) }
+            result[name] = MTPBF16TensorDescriptor(name: name, shape: shape, byteLength: entry.byteLength)
+        }
+        return result
+    }
+
+    private static func packageDescriptors(
+        package: VerifiedNodePackage, expectedShapes: [String: [Int]]
+    ) throws -> [String: MTPBF16TensorDescriptor] {
+        let mtp = package.manifest.placements.filter { $0.tensor.rawValue.hasPrefix("mtp.") }
+        let actualNames = Set(mtp.map(\.tensor.rawValue))
+        try requireInventory(actualNames: actualNames, expectedShapes: expectedShapes)
+        guard mtp.count == expectedShapes.count else {
+            throw MTPBF16AdapterError.invalidDescriptor("duplicate MTP placement")
+        }
+        var result: [String: MTPBF16TensorDescriptor] = [:]
+        for placement in mtp {
+            let name = placement.tensor.rawValue
+            guard let shape = expectedShapes[name],
+                  placement.shape.dimensions == shape.map(UInt64.init),
+                  placement.logicalRange == nil,
+                  placement.physicalRanks.contains(package.manifest.rank)
+            else { throw MTPBF16AdapterError.invalidDescriptor(name) }
+            let bytes = try expectedByteLength(name: name, shape: shape)
+            guard placement.payloadRange.length >= bytes,
+                  package.resolvedPayloads[placement.payloadPath] != nil
+            else { throw MTPBF16AdapterError.invalidDescriptor(name) }
+            result[name] = MTPBF16TensorDescriptor(name: name, shape: shape, byteLength: bytes)
+        }
+        return result
+    }
+
+    private static func requireInventory(
+        actualNames: Set<String>, expectedShapes: [String: [Int]]
+    ) throws {
+        for name in Set(expectedShapes.keys).subtracting(actualNames) {
+            throw MTPBF16AdapterError.missingTensor(name)
+        }
+        for name in actualNames.subtracting(Set(expectedShapes.keys)) {
+            throw MTPBF16AdapterError.unexpectedTensor(name)
+        }
+    }
+
+    private static func expectedByteLength(name: String, shape: [Int]) throws -> UInt64 {
+        guard !shape.isEmpty, shape.count <= 4, shape.allSatisfy({ $0 > 0 }) else {
+            throw MTPBF16AdapterError.invalidDescriptor(name)
+        }
+        var elements = UInt64(1)
+        for dimension in shape {
+            let result = elements.multipliedReportingOverflow(by: UInt64(dimension))
+            guard !result.overflow else { throw MTPBF16AdapterError.invalidDescriptor(name) }
+            elements = result.partialValue
+        }
+        let bytes = elements.multipliedReportingOverflow(by: 2)
+        guard !bytes.overflow else { throw MTPBF16AdapterError.invalidDescriptor(name) }
+        return bytes.partialValue
+    }
+
+    private static func decode(_ data: Data) -> [Float] {
+        (0..<(data.count / 2)).map { index in
+            let bits = UInt16(data[index * 2]) | UInt16(data[index * 2 + 1]) << 8
+            return Float(bitPattern: UInt32(bits) << 16)
+        }
+    }
+
+    private static func readPackage(url: URL, offset: UInt64, length: Int, name: String) throws -> Data {
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+        guard descriptor >= 0 else { throw MTPBF16AdapterError.shortRead(name) }
+        defer { Darwin.close(descriptor) }
+        var status = stat()
+        guard fstat(descriptor, &status) == 0, status.st_mode & S_IFMT == S_IFREG,
+              status.st_size >= 0, offset + UInt64(length) <= UInt64(status.st_size)
+        else { throw MTPBF16AdapterError.shortRead(name) }
+        var data = Data(count: length)
+        let moved = data.withUnsafeMutableBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return 0 }
+            var total = 0
+            while total < length {
+                let count = pread(
+                    descriptor, base.advanced(by: total), length - total, off_t(offset) + off_t(total)
+                )
+                if count < 0, errno == EINTR { continue }
+                guard count > 0 else { return total }
+                total += count
+            }
+            return total
+        }
+        guard moved == length else { throw MTPBF16AdapterError.shortRead(name) }
+        return data
+    }
+}
+
+public enum MTPHyperConnectionPart: Sendable {
+    case mixer
+    case attention
+    case mlp
+}
+
+public final class MTPDraftPrimitiveAdapter {
+    private let tensors: MTPBF16TensorAdapter
+
+    public init(tensors: MTPBF16TensorAdapter) {
+        self.tensors = tensors
+    }
+
+    public func preFC(hidden: [Float], embedding: [Float]) throws -> MTPPreFCOutput {
+        try MTPPreFC.combine(
+            hidden: hidden,
+            embedding: embedding,
+            hiddenNorm: tensors.bf16Values(named: "mtp.pre_fc_norm_hidden.weight"),
+            embeddingNorm: tensors.bf16Values(named: "mtp.pre_fc_norm_embedding.weight"),
+            fcHidden: { try tensors.gemv(named: "mtp.fc_hidden.weight", input: $0) },
+            fcEmbedding: { try tensors.gemv(named: "mtp.fc_embedding.weight", input: $0) }
+        )
+    }
+
+    public func hyperConnectionRead(
+        _ part: MTPHyperConnectionPart, residual: [Float]
+    ) throws -> MTPHCRead {
+        let prefix: String
+        switch part {
+        case .mixer: prefix = "mtp.hyper_connection_mixer"
+        case .attention: prefix = "mtp.layers.0.attn_hyper_connection"
+        case .mlp: prefix = "mtp.layers.0.mlp_hyper_connection"
+        }
+        return try MTPHyperConnectionMixer.read(
+            residual: residual,
+            norm: tensors.bf16Values(named: "\(prefix).hc_norm.weight"),
+            hiddenDim: MTPPreFC.hiddenDim,
+            streams: MTPPreFC.streams,
+            lowRank: 320,
+            down: { try tensors.gemv(named: "\(prefix).input_mix_weight_down.weight", input: $0) },
+            up: { try tensors.gemv(named: "\(prefix).input_mix_weight_up.weight", input: $0) }
+        )
+    }
+}
