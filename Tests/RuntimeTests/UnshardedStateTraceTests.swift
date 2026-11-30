@@ -46,20 +46,63 @@ final class UnshardedStateTraceTests: XCTestCase {
     }
 
     func testTraceShapeCheckingAndFirstDivergence() throws {
-        var expected = ReferenceTrace(vocabSize: 4)
+        var expected = try ReferenceTrace()
         try expected.record(layer: 0, name: "attention.output", values: [1, 2])
         try expected.record(layer: 1, name: "ple.rows", values: [3], qsaSelections: [], pleRows: 16)
-        try expected.setFinalLogits([1, 2, 3, 4])
+        try expected.setFinalLogits(Self.logits([1, 2, 3, 4]))
         var actual = expected
-        try actual.setFinalLogits([1, 2, 3, 5])
-        XCTAssertEqual(ReferenceTrace.firstDivergence(expected: expected, actual: actual), "final.logits[3]: expected 4.0, actual 5.0")
+        try actual.setFinalLogits(Self.logits([1, 2, 3, 5]))
+        XCTAssertEqual(try ReferenceTrace.firstDivergence(expected: expected, actual: actual), "final.logits[3]: expected 4.0, actual 5.0")
         XCTAssertThrowsError(try actual.record(layer: 0, name: "attention.output", values: [9]))
         var nonFinite = expected
-        try nonFinite.setFinalLogits([1, 2, .nan, 4])
+        try nonFinite.setFinalLogits(Self.logits([1, 2, .nan, 4]))
         XCTAssertEqual(
-            ReferenceTrace.firstDivergence(expected: expected, actual: nonFinite),
+            try ReferenceTrace.firstDivergence(expected: expected, actual: nonFinite),
             "final.logits[2]: expected 3.0, actual nan"
         )
+        for tolerance in [Float.nan, .infinity, -1] {
+            XCTAssertThrowsError(try ReferenceTrace.firstDivergence(
+                expected: expected, actual: actual, tolerance: tolerance
+            )) { XCTAssertEqual($0 as? ReferenceTraceError, .invalidTolerance) }
+        }
+    }
+
+    func testTraceRejectsEmptyMissingLogitsAndWrongVocabulary() throws {
+        XCTAssertThrowsError(try ReferenceTrace(vocabSize: 4)) {
+            XCTAssertEqual($0 as? ReferenceTraceError, .invalidVocabSize(expected: 248320, actual: 4))
+        }
+        let empty = try ReferenceTrace()
+        XCTAssertThrowsError(try ReferenceTrace.firstDivergence(expected: empty, actual: empty)) {
+            XCTAssertEqual($0 as? ReferenceTraceError, .missingFinalLogits)
+        }
+        var complete = empty
+        try complete.setFinalLogits(Self.logits([]))
+        XCTAssertThrowsError(try ReferenceTrace.firstDivergence(expected: complete, actual: empty)) {
+            XCTAssertEqual($0 as? ReferenceTraceError, .missingFinalLogits)
+        }
+        XCTAssertEqual(try ReferenceTrace.firstDivergence(expected: complete, actual: complete), nil)
+    }
+
+    func testTraceRejectsMalformedDecodedEntryWithoutZipTruncation() throws {
+        var expected = try ReferenceTrace()
+        try expected.record(layer: 0, name: "attention.output", values: [1, 2])
+        try expected.setFinalLogits(Self.logits([]))
+        let object: [String: Any] = [
+            "vocabSize": 248320,
+            "layers": [[
+                "layer": 0, "name": "attention.output", "shape": [2], "values": [1],
+                "routes": [], "qsaSelections": [], "pleRows": NSNull(),
+            ]],
+            "finalLogits": Self.logits([]),
+        ]
+        let malformed = try JSONDecoder().decode(ReferenceTrace.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertThrowsError(try ReferenceTrace.firstDivergence(expected: expected, actual: malformed)) {
+            XCTAssertEqual($0 as? ReferenceTraceError, .invalidEntryShape(layer: 0, name: "attention.output"))
+        }
+    }
+
+    private static func logits(_ prefix: [Float]) -> [Float] {
+        prefix + [Float](repeating: 0, count: 248320 - prefix.count)
     }
 
     func testCompleteLayerScheduleHasNoExtraNormPlusOne() throws {

@@ -80,3 +80,13 @@ TMPDIR=/Users/node1/Downloads/TTDD/tmp HOME=/Users/node1/Downloads/TTDD/home \
   --prompt "difference swift vs c++ in detail" \
   --trace /Users/node1/Downloads/TTDD/traces/unsharded-review.json
 ```
+
+## Controller review remediation
+
+- Geometry RED/GREEN logs: `/Users/node1/Downloads/TTDD/review-geometry-red.log` and `review-geometry-green.log`. The real-format repeating mask is `[2,2,2,1]`: `1=QSA`, `2=GDN`. Full vocabulary is `248320`; PLE EOS is `248044`.
+- Trace RED/GREEN logs: `review-trace-red.log` and `review-trace-green.log`. Comparison now requires vocabulary `248320`, nonempty exact-length final logits, valid entry shape/value counts, and finite nonnegative tolerance before indexing; empty/missing/malformed traces throw.
+- Trace-output RED/GREEN logs: `review-path-red.log` and `review-path-green.log`. Existing and absent outputs use canonical, component-wise symlink-safe containment; missing directories are created individually and existing outside files are untouched.
+- Raw generation stopping must include both token IDs `248046` and `248044`. PLE EOS `248044` is not the complete stopping rule.
+- Focused review verification: 12 tests, 0 failures (`/Users/node1/Downloads/TTDD/review-focused.log`).
+- Final full verification: 121 tests, 0 failures, 2 existing diagnostics skipped, zero warnings (`/Users/node1/Downloads/TTDD/review-full.log`).
+- `git diff --check`: exit 0. Remediation commit: `HEAD`; exact hash returned to the controller. No real model or other node was used; no push performed.

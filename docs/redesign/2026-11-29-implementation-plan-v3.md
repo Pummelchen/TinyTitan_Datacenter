@@ -115,7 +115,7 @@
 **Files:**
 - Create: future `Runtime` (model runner, synchronized global cache, session-state store, checkpointing, CLI) + tests
 
-- [ ] Compose all 48 layers with demand-grown 32K state (`≤ 256 MiB/node` KV8 + pooled-only indexer + sharded GDN + PLE conv), on-demand SSD `embed_tokens`, final HC mixing, vocabulary-sharded LM head, greedy argmax, and separately qualified sampled decode.
+- [ ] Compose all 48 layers with demand-grown 32K state (`≤ 256 MiB/node` KV8 + pooled-only indexer + sharded GDN + PLE conv), on-demand SSD `embed_tokens`, final HC mixing, vocabulary-sharded LM head, greedy argmax, and separately qualified sampled decode. Stopping must include both token IDs `248046` and `248044`; PLE EOS alone is insufficient.
 - [ ] Implement chunked distributed prefill for GDN/QSA/PLE, per-position sparse selection, batched sliced-expert prefill GEMM, and exact state handoff to decode; validate against sequential Task 3 oracle across 32K and record TTFT and peak memory.
 - [ ] Implement cancellation, coordinated teardown, full-state checkpoint/restore (KV + indexer + GDN + HC + PLE), and clean link/node failure abort without duplicate recurrent updates.
 - [ ] Verify **every node's physical footprint stays ≤ 3.8 GiB** with **`vm.swapusage` = 0 sustained paging** in both prefill and decode, with `~2,035–2,345` global sliced experts cached (`1.31–1.51 GiB/node`).

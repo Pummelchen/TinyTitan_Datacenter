@@ -64,7 +64,7 @@ struct CLI {
                     tokenIDs = tokenizer.encode(options.prompt ?? "")
                 }
                 let state = UnshardedSessionState(geometry: geometry)
-                var trace = ReferenceTrace(vocabSize: geometry.vocabSize)
+                var trace = try ReferenceTrace(vocabSize: geometry.vocabSize)
                 for (position, token) in tokenIDs.enumerated() {
                     _ = try runner.forward(token: token, position: position, state: state, trace: &trace)
                 }

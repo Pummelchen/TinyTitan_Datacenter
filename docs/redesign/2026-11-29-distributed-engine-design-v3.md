@@ -74,7 +74,7 @@ All node-side packages live strictly under:
 
 - **Embedding:** Owning rank reads 1 row (`2.72 KiB`) from SSD and broadcasts `10 KiB` via bidirectional 2-hop ring.
 - **PLE (Layer 1):** Each node reads its 4 local FP16 rows (`1,280 B`) from SSD, all-gathers all 16 rows (`5,120 B`) via bidirectional 2-hop ring, and flattens them to 2,560 values for replicated key/value projections. Grouped key and wide-state norms feed a per-stream signed-sqrt sigmoid gate from the full-width dot. The block adds the unnormalized gated value and, separately, SiLU of a grouped-normed gated-value convolution with four taps, dilation 3, and nine carried rows.
-- **LM Head & Sampling:** Replicated final HC mixer → sharded 8-bit `lm_head [62080, 2560]` (`1.76 ms`) → deterministic greedy `8 B` `(logit, token_index)` bidirectional 2-hop argmax (or separately qualified sampled decode).
+- **LM Head & Sampling:** Replicated final HC mixer → 8-bit `lm_head [248320, 2560]` (`[62080, 2560]` per rank, `1.76 ms`) → deterministic greedy `8 B` `(logit, token_index)` bidirectional 2-hop argmax (or separately qualified sampled decode). Raw stopping must recognize token IDs `248046` and `248044`; PLE EOS `248044` alone is not the complete stopping rule.
 
 ---
 

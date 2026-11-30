@@ -43,7 +43,7 @@ public struct Qwen38Geometry: Equatable, Sendable {
     public let pleNgramSize = 3
     public let pleConvKernelSize = 4
     public let eosTokenID: Int
-    public let vocabSize = 62080
+    public let vocabSize = 248320
 
     public init(reader: SSDAIReader) throws {
         try self.init(
@@ -66,7 +66,7 @@ public struct Qwen38Geometry: Equatable, Sendable {
         }
         let arch = source.arch
         guard tokenizer.eosToken != nil else { throw Qwen38GeometryError.missingTokenizerEOS }
-        let expectedMask = (0..<48).map { $0 % 4 == 3 ? 2 : 1 }
+        let expectedMask = Array(repeating: [2, 2, 2, 1], count: 12).flatMap { $0 }
         guard arch.fullAttentionLayerMask == expectedMask,
               arch.pleLayerIndices == [1]
         else { throw Qwen38GeometryError.inconsistentLayerMask }
@@ -132,7 +132,7 @@ public struct Qwen38Geometry: Equatable, Sendable {
             throw Qwen38GeometryError.invalidSource("Qwen 3.8 constants differ: \(failed)")
         }
         eosTokenID = ple.eosTokenID
-        let kinds = expectedMask.map { $0 == 2 ? LayerKind.qsa : LayerKind.gdn }
+        let kinds = expectedMask.map { $0 == 1 ? LayerKind.qsa : LayerKind.gdn }
         layerKinds = kinds
         gdnLayers = kinds.indices.filter { kinds[$0] == .gdn }
         qsaLayers = kinds.indices.filter { kinds[$0] == .qsa }

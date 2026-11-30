@@ -1,4 +1,5 @@
 import Foundation
+import Package
 
 public enum ReferenceCommandError: Error, Equatable, Sendable {
     case invalidArguments(String)
@@ -51,6 +52,7 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
         let root = ttddRoot.standardizedFileURL
         let traceURL = URL(fileURLWithPath: trace, relativeTo: root).standardizedFileURL
         guard traceURL.path.hasPrefix(root.path + "/") else { throw ReferenceCommandError.traceOutsideTTDD }
-        return ReferenceCommandOptions(source: source, prompt: prompt, tokenIDs: tokenIDs, traceOutput: traceURL)
+        let containedTrace = try PathContainment.resolveContainedOutputFile(traceURL, under: root)
+        return ReferenceCommandOptions(source: source, prompt: prompt, tokenIDs: tokenIDs, traceOutput: containedTrace)
     }
 }

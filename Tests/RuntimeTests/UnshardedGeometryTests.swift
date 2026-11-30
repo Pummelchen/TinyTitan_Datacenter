@@ -18,6 +18,7 @@ final class UnshardedGeometryTests: XCTestCase {
             pleConstantsData: Self.pleConstants()
         )
         XCTAssertEqual(geometry.layerKinds.count, 48)
+        XCTAssertEqual(geometry.layerKinds.prefix(8).map(\.rawValue), ["gdn", "gdn", "gdn", "qsa", "gdn", "gdn", "gdn", "qsa"])
         XCTAssertEqual(geometry.gdnLayers, (0..<48).filter { $0 % 4 != 3 })
         XCTAssertEqual(geometry.qsaLayers, (0..<48).filter { $0 % 4 == 3 })
         XCTAssertEqual(geometry.hiddenDim, 2560)
@@ -39,8 +40,8 @@ final class UnshardedGeometryTests: XCTestCase {
         XCTAssertEqual(geometry.pleHeads, 16)
         XCTAssertEqual(geometry.pleHeadDim, 160)
         XCTAssertEqual(geometry.pleNgramSize, 3)
-        XCTAssertEqual(geometry.eosTokenID, 62079)
-        XCTAssertEqual(geometry.vocabSize, 62080)
+        XCTAssertEqual(geometry.eosTokenID, 248044)
+        XCTAssertEqual(geometry.vocabSize, 248320)
     }
 
     func testGeometryRejectsMissingEOSAndInconsistentMask() throws {
@@ -74,7 +75,7 @@ final class UnshardedGeometryTests: XCTestCase {
                 "moeIntermediateSize": 640,
                 "numLayers": 48,
                 "numExperts": 512,
-                "vocabSize": 62080,
+                "vocabSize": 248320,
                 "numHeads": 24,
                 "numKVHeads": 2,
                 "fullHeadDim": 256,
@@ -95,7 +96,7 @@ final class UnshardedGeometryTests: XCTestCase {
                 "fullRopeTheta": 10_000_000,
                 "partialRotaryFactor": 0.25,
                 "topKExperts": 10,
-                "fullAttentionLayerMask": (0..<48).map { $0 % 4 == 3 ? 2 : 1 },
+                "fullAttentionLayerMask": Array(repeating: [2, 2, 2, 1], count: 12).flatMap { $0 },
                 "pleLayerIndices": [1],
                 "pleEmbedDim": 2560,
                 "pleConvKernelSize": 4,
@@ -108,6 +109,6 @@ final class UnshardedGeometryTests: XCTestCase {
     }
 
     static func pleConstants() -> Data {
-        Data("{\"eos_token_id\":62079,\"ngram_size\":3,\"ple_n_heads\":16,\"ple_head_dim\":160}".utf8)
+        Data("{\"eos_token_id\":248044,\"ngram_size\":3,\"ple_n_heads\":16,\"ple_head_dim\":160}".utf8)
     }
 }
