@@ -40,11 +40,11 @@
 ### Task 2: Upgrade & Harden Package Contracts (2A.1) and Build the V3 Reshaping Packer (2B)
 
 **Files:**
-- Update: `Sources/TTDDCore/`, `Sources/TTDDPackage/`, `Tests/TTDDPackageTests/`, `docs/redesign/2026-11-29-package-format.md`
-- Create: future `TTDDPacker` target + CLI + tests
+- Update: `Sources/Core/`, `Sources/Package/`, `Tests/PackageTests/`, `docs/redesign/2026-11-29-package-format.md`
+- Create: future `Packer` target + CLI + tests
 
 #### Task 2A.1 — Close Validation Gaps & Add V3 Sliced-Expert Contracts (Source-Independent)
-- [x] Close all 5 `V2-AUD-006` gaps in `TTDDPackage`:
+- [x] Close all 5 `V2-AUD-006` gaps in `Package`:
   - Verify replica presence and metadata agreement (`shape`, `logicalRange`, `authoritativeOwner`, `physicalReplicas`, `consumers`) in `NodePackageManifest.validateCluster`.
   - Reject duplicate or overlapping `(payloadPath, payloadRange)` intervals in `NodePackageManifest.validate`.
   - Reject zero-length payload ranges (`ByteRange.length == 0`) for tensor placements.
@@ -68,7 +68,7 @@
 ### Task 3: Build the Unsharded TTDD Correctness Reference & Fused Metal Kernels (24 GB MacBook)
 
 **Files:**
-- Create: future `TTDDMetal` and `TTDDReference` targets + tests
+- Create: future `MetalBackend` and `TTDDReference` targets + tests
 
 - [ ] Target the **24 GB MacBook** explicitly (unsharded 8-bit dense `4.90 GiB` + 32K FP16 state `1.07 GiB` = `5.97 GiB` exceeds an 8 GB node's zero-swap envelope).
 - [ ] Implement Qwen 3.8 geometry, V3 Metal-native weight reader, and Metal kernels:
@@ -84,14 +84,14 @@
 ### Task 4: Build and Prove the Uniform `10 KiB` Swift/Darwin Data Plane
 
 **Files:**
-- Create: future `TTDDTransport` target + tests + loaded cluster microbenchmark
+- Create: future `Transport` target + tests + loaded cluster microbenchmark
 
 - [ ] Implement persistent TCP connections over the four direct `10.44.x.x` Thunderbolt 4 links (`TCP_NODELAY`, `SO_NOSIGPIPE`, 4 MiB buffers, preallocated 64-byte-aligned frame pools, length-bounded framing, `ClusterIdentity` hash handshake, dedicated high-priority POSIX/GCD I/O threads).
 - [ ] Implement the **Uniform Bidirectional 2-Hop Ring Collective** (the only core collective primitive needed in V3):
   - `10 KiB` FP32 dense & MoE block-output all-reduce (fixed rank `0, 1, 2, 3` order).
   - `10 KiB` embedding broadcast, `5 KiB` PLE row all-gather, `8 B` greedy `(logit, token_index)` argmax, and separately tested sampled-decode logits/token broadcast.
 - [ ] Test fixed accumulation determinism, malformed frames, duplicate frames, timeout, disconnect, and partial read/write abort handling.
-- [ ] Verify production `TTDDTransport` achieves **≤ 17–18 ms/token** loaded p99 for `96 × 10 KiB` BI 2-hop all-reduces + embed/PLE/argmax under concurrent 4-reader cold NVMe (`544/816 KiB` slices) + Metal GEMV load across all 4 nodes.
+- [ ] Verify production `Transport` achieves **≤ 17–18 ms/token** loaded p99 for `96 × 10 KiB` BI 2-hop all-reduces + embed/PLE/argmax under concurrent 4-reader cold NVMe (`544/816 KiB` slices) + Metal GEMV load across all 4 nodes.
 
 ---
 
@@ -111,7 +111,7 @@
 ### Task 6: Complete 48-Layer V3 Phase A Runtime & Bounded 32K Session State
 
 **Files:**
-- Create: future `TTDDRuntime` (model runner, synchronized global cache, session-state store, checkpointing, CLI) + tests
+- Create: future `Runtime` (model runner, synchronized global cache, session-state store, checkpointing, CLI) + tests
 
 - [ ] Compose all 48 layers with demand-grown 32K state (`≤ 256 MiB/node` KV8 + pooled-only indexer + sharded GDN + PLE conv), on-demand SSD `embed_tokens`, final HC mixing, vocabulary-sharded LM head, greedy argmax, and separately qualified sampled decode.
 - [ ] Implement chunked distributed prefill for GDN/QSA/PLE, per-position sparse selection, batched sliced-expert prefill GEMM, and exact state handoff to decode; validate against sequential Task 3 oracle across 32K and record TTFT and peak memory.

@@ -10,7 +10,7 @@ TinyTitan Datacenter (**TTDD**) is implementing the clean-sheet Plan V3 proposal
 
 ## Repository state
 
-- The root `Package.swift` uses Swift tools 6.4, Swift 6 language mode, macOS 26, and warnings as errors. It builds `TTDDCore`, `TTDDPackage`, `TTDDTransport`, `TTDDMetal`, `TTDDPacker`, `TTDDRuntime`, and the `ttdd` CLI with tests. Synthetic kernel/transport/package/runtime components exist. Four real V3 packages have passed local strict/post-publication verification; node distribution, TTDD unsharded 32K parity, the real one-layer gate, and distributed 48-layer execution remain open.
+- The root `Package.swift` uses Swift tools 6.4, Swift 6 language mode, macOS 26, and warnings as errors. It builds `Core`, `Package`, `Transport`, `MetalBackend`, `Packer`, `Runtime`, and the `ttdd` CLI with tests. Synthetic kernel/transport/package/runtime components exist. Four real V3 packages have passed local strict/post-publication verification; node distribution, TTDD unsharded 32K parity, the real one-layer gate, and distributed 48-layer execution remain open.
 - Keep new implementation within the user's authorized task scope. Model-dependent claims require the completed, verified source install and the corresponding real gate.
 - Every project path on a node must be contained under `~/Downloads/TTDD`.
 - Nodes currently run GUI-less with autologin off. Verify console, full ring, fan, Tailscale, Wi-Fi/default route, memory, and existing processes before any distributed run; never start a degraded three-node workload. Local recovery runbooks `boot_nodes.txt` and `gui_less_nodes_prompt.txt` are intentionally gitignored because they contain private addresses.

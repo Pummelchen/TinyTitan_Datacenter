@@ -1,6 +1,6 @@
 # TTDD package format foundations
 
-Status: source-independent Task 2A / 2A.1 contracts implemented in `TTDDCore` and `TTDDPackage` aligned with **Plan V3** (`formatVersion = 2`). The distributed architecture remains proposed. These types do not establish Qwen source compatibility, real package sizes, model correctness, or execution readiness.
+Status: source-independent Task 2A / 2A.1 contracts implemented in `Core` and `Package` aligned with **Plan V3** (`formatVersion = 2`). The distributed architecture remains proposed. These types do not establish Qwen source compatibility, real package sizes, model correctness, or execution readiness.
 
 ## Scope and stable representations
 
