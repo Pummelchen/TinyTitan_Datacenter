@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import Runtime
 
 final class CLIPackTests: XCTestCase {
     func testPackRequiresExplicitSourceAndOutput() throws {
@@ -51,6 +52,33 @@ final class CLIPackTests: XCTestCase {
         XCTAssertNotEqual(result.status, 0)
         XCTAssertTrue(result.stdout.isEmpty, result.stdout)
         XCTAssertTrue(result.stderr.lowercased().contains("rank"), result.stderr)
+    }
+
+    func testCompareNormalizedCaptureJSON() throws {
+        let root = temporaryURL("compare-cli")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let capture = ReferenceCapture(
+            promptTokenIDs: [1], generatedTokenIDs: [2],
+            positions: [ReferencePosition(
+                position: 0, inputTokenID: 1,
+                tensors: [ReferenceTensor(name: "logits", quantity: .logits, values: [1, 2])],
+                routes: [:], qsa: [:], ple: nil
+            )]
+        )
+        let expected = root.appendingPathComponent("expected.json")
+        let actual = root.appendingPathComponent("actual.json")
+        try JSONEncoder().encode(capture).write(to: expected)
+        try JSONEncoder().encode(capture).write(to: actual)
+        let success = try runCLI(["compare", "--expected", expected.path, "--actual", actual.path])
+        XCTAssertEqual(success.status, 0, success.stderr)
+        XCTAssertTrue(success.stdout.contains("parity passed"), success.stdout)
+        var diverged = capture
+        diverged.generatedTokenIDs = [3]
+        try JSONEncoder().encode(diverged).write(to: actual)
+        let failure = try runCLI(["compare", "--expected", expected.path, "--actual", actual.path])
+        XCTAssertNotEqual(failure.status, 0)
+        XCTAssertTrue(failure.stderr.contains("generated token IDs differ"), failure.stderr)
     }
 
     private func runCLI(_ arguments: [String]) throws -> (status: Int32, stdout: String, stderr: String) {

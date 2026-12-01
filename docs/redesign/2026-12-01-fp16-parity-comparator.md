@@ -56,3 +56,9 @@ At 32K, expected K/V codes/scales/biases total 408 MiB versus 768 MiB FP16; repo
 ## Execution order
 
 Implement/test comparator on the MacBook, capture both real references twice on the 24 GB MacBook, then run the real distributed one-layer GDN/QSA gate only after FP16 and KV8 pass. Full-model correctness and throughput remain unclaimed until those real gates complete.
+
+## Current implementation evidence
+
+`Sources/Runtime/ReferenceParityComparator.swift` now provides normalized Codable capture records, exact prompt/generated-token and route/QSA/PLE comparisons, per-quantity tolerances, missing/duplicate/shape/non-finite checks, and first-divergence diagnostics. `ttdd compare --expected <capture.json> --actual <capture.json>` compares two normalized JSON captures and fails nonzero on the first divergence.
+
+Nine focused comparator tests and two CLI tests pass, including JSON round-trip, empty-capture rejection, relative/absolute tolerances, and CLI success/mismatch paths. The final complete serial suite passed **278 tests, 4 skipped, 0 failures, 0 warnings** across all six XCTest bundles. No TT file adapter, real model capture, or real parity result exists yet.

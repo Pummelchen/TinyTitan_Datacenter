@@ -37,6 +37,29 @@ struct CLI {
                 fputs("tb4-check failed: \(error)\n", stderr)
                 exit(1)
             }
+        case "compare":
+            do {
+                let options = try parseCompareOptions(Array(args.dropFirst()))
+                let decoder = JSONDecoder()
+                let expected = try decoder.decode(
+                    ReferenceCapture.self,
+                    from: Data(contentsOf: URL(fileURLWithPath: options.expected))
+                )
+                let actual = try decoder.decode(
+                    ReferenceCapture.self,
+                    from: Data(contentsOf: URL(fileURLWithPath: options.actual))
+                )
+                if let difference = try ReferenceParityComparator.firstDivergence(
+                    expected: expected, actual: actual
+                ) {
+                    fputs("compare failed: \(difference)\n", stderr)
+                    exit(1)
+                }
+                print("parity passed: \(expected.positions.count) positions")
+            } catch {
+                fputs("compare failed: \(error)\n", stderr)
+                exit(1)
+            }
         case "pack":
             do {
                 let options = try parsePackOptions(Array(args.dropFirst()))
@@ -208,6 +231,34 @@ struct CLI {
         return (source, output)
     }
 
+    static func parseCompareOptions(_ args: [String]) throws -> (expected: String, actual: String) {
+        var expected: String?
+        var actual: String?
+        var index = 0
+        while index < args.count {
+            let flag = args[index]
+            guard flag == "--expected" || flag == "--actual", index + 1 < args.count else {
+                throw V3PackerError.ioFailed("usage: ttdd compare --expected <capture.json> --actual <capture.json>")
+            }
+            let value = args[index + 1]
+            guard !value.isEmpty, !value.hasPrefix("--") else {
+                throw V3PackerError.ioFailed("missing value for \(flag)")
+            }
+            if flag == "--expected" {
+                guard expected == nil else { throw V3PackerError.ioFailed("duplicate --expected") }
+                expected = value
+            } else {
+                guard actual == nil else { throw V3PackerError.ioFailed("duplicate --actual") }
+                actual = value
+            }
+            index += 2
+        }
+        guard let expected, let actual else {
+            throw V3PackerError.ioFailed("both --expected and --actual are required")
+        }
+        return (expected, actual)
+    }
+
     static func parseVerifyOptions(_ args: [String]) throws -> String {
         var packages: String?
         var index = 0
@@ -304,6 +355,7 @@ struct CLI {
         Usage: ttdd <command>
           info          Print Plan V3 geometry, format, and protocol versions
           tb4-check     Validate direct Thunderbolt links for --rank <0...3>
+          compare       Compare normalized --expected and --actual capture JSON
           pack          Pack --source <verified-ssdai> into --output <local-root>
           verify        Verify four packages under --packages <local-root>
           integrate-mtp Clone --base with --mtp BF16 tensors into new --output source
