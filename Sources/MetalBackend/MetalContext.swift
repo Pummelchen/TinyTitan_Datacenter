@@ -42,6 +42,7 @@ public final class MetalContext: @unchecked Sendable {
     public let sharedSwiGLUFP16PSO: MTLComputePipelineState
     public let sharedScalarScalePSO: MTLComputePipelineState
     public let gdnPrepQKDecayBetaPSO: MTLComputePipelineState
+    public let gemvBF16PSO: MTLComputePipelineState
 
     public init() throws {
         guard let dev = MTLCreateSystemDefaultDevice() else {
@@ -84,6 +85,7 @@ public final class MetalContext: @unchecked Sendable {
         self.sharedSwiGLUFP16PSO = try Self.makePSO(dev: dev, lib: lib, name: "shared_swiglu_fp16")
         self.sharedScalarScalePSO = try Self.makePSO(dev: dev, lib: lib, name: "shared_scalar_scale")
         self.gdnPrepQKDecayBetaPSO = try Self.makePSO(dev: dev, lib: lib, name: "gdn_prep_qk_decay_beta")
+        self.gemvBF16PSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_bf16")
     }
 
     private static func makePSO(dev: MTLDevice, lib: MTLLibrary, name: String) throws -> MTLComputePipelineState {

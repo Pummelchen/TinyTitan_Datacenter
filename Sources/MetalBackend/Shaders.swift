@@ -1099,5 +1099,26 @@ internal enum MetalShaders {
             beta[tid] = 1.0f / (1.0f + exp(-bv));
         }
     }
+
+    kernel void gemv_bf16(
+        device const ushort* W [[buffer(0)]], // [M, K] BF16
+        device const float*  x [[buffer(1)]], // [K]
+        device float*        y [[buffer(2)]], // [M]
+        constant uint&       M [[buffer(3)]],
+        constant uint&       K [[buffer(4)]],
+        uint tgid      [[threadgroup_position_in_grid]],
+        uint simd_id   [[simdgroup_index_in_threadgroup]],
+        uint simd_lane [[thread_index_in_simdgroup]]
+    ) {
+        uint row = tgid * 4 + simd_id;
+        if (row >= M) return;
+        device const ushort* wRow = W + ulong(row) * ulong(K);
+        float acc = 0.0f;
+        for (uint k = simd_lane; k < K; k += 32) {
+            acc = fma(bf16_to_float(wRow[k]), x[k], acc);
+        }
+        acc = simd_sum(acc);
+        if (simd_lane == 0) y[row] = acc;
+    }
     """
 }
