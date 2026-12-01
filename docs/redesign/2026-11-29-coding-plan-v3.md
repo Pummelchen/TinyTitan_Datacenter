@@ -139,7 +139,8 @@ public struct WireFrameHeader: Sendable {
 #### M1-2: Direct-Link TCP Socket & Wire Framing (`Transport`)
 - **Files:** `Sources/Transport/{Topology,Frame,DirectSocket}.swift`.
 - **Spec:** Implement `RingTopology` (both `10.44.x.x` production ring and `127.0.0.1` 4-rank loopback), 32-byte little-endian `WireFrameHeader` (`magic = 0x54544433`, `protocolVersion = 2`, `clusterDigestPrefix`), and `DirectSocket` (`TCP_NODELAY = 1`, `SO_NOSIGPIPE = 1`, `4 MiB` `SO_SNDBUF`/`SO_RCVBUF`, explicit `SO_RCVTIMEO`/`SO_SNDTIMEO`, `sendAll`/`recvAll`, full 32-byte `ClusterIdentity` handshake).
-- **Gate:** Rejects corrupt magic, wrong digest, truncated payload, and peer disconnect with clean abort.
+- **Required transport gate:** Before production connection, enumerate SystemConfiguration/getifaddrs interfaces and accept only active Thunderbolt `/30` IPv4 links with MTU 9000, expected direct peer, and direct route. Reject Wi-Fi, USB Ethernet, Tailscale, hostname-selected, ambiguous, indirect, down, or changed-topology paths. Validate the expected sender rank on every received frame. See `2026-12-01-tb4-discovery.md`.
+- **Gate:** Rejects corrupt magic, wrong digest, truncated payload, wrong sender rank, and peer disconnect with clean abort.
 
 #### M1-3: Uniform Bidirectional 2-Hop Ring Collectives (`Transport`)
 - **Files:** `Sources/Transport/RingTransport.swift`, `Tests/TransportTests/RingTransportTests.swift`.
