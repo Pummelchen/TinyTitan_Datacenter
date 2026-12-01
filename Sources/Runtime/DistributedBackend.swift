@@ -83,9 +83,29 @@ struct DistributedBackendConfiguration: Sendable {
         guard let placement = package.manifest.placements.first(where: { $0.tensor.rawValue == name }),
               let url = package.resolvedPayloads[placement.payloadPath]
         else { throw DistributedBackendError.missingPlacement(name) }
-        let document = try JSONDecoder().decode(DistributedPLEDocument.self, from: Data(
-            contentsOf: url
-        ))
+        let pleData: Data = try {
+            let fd = open(url.path, O_RDONLY)
+            guard fd >= 0 else {
+                throw DistributedBackendError.invalidPlacement("failed to open \(url.path): errno \(errno)")
+            }
+            defer { close(fd) }
+            let logicalLength = placement.shape.dimensions.first.map(Int.init)
+            let count = min(logicalLength ?? Int(placement.payloadRange.length), Int(placement.payloadRange.length))
+            var buf = Data(count: count)
+            try buf.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var readSoFar = 0
+                while readSoFar < count {
+                    let n = pread(fd, base.advanced(by: readSoFar), count - readSoFar, off_t(placement.payloadRange.offset) + off_t(readSoFar))
+                    if n <= 0 {
+                        throw DistributedBackendError.invalidPlacement("short read on \(name): errno \(errno)")
+                    }
+                    readSoFar += n
+                }
+            }
+            return buf
+        }()
+        let document = try JSONDecoder().decode(DistributedPLEDocument.self, from: pleData)
         return DistributedBackendConfiguration(
             hiddenDim: 2560, hcStreams: 4, hcLowRank: 320,
             gdnLocalKeyHeads: 4, gdnLocalValueHeads: 12, gdnKeyDim: 128, gdnValueDim: 128,
