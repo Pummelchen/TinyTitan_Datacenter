@@ -293,7 +293,7 @@ public final class DistributedBackend: DistributedLayerBackend {
 
     public func routerLogits(layer: Int, input: [Float]) throws -> [Float] {
         activeExpertLayer = layer
-        return try q8Project(
+        return try q8ProjectRaw(
             name: "model.language_model.layers.\(layer).mlp.gate.weight",
             rows: 512, columns: configuration.hiddenDim, input: input
         )
@@ -476,6 +476,42 @@ public final class DistributedBackend: DistributedLayerBackend {
             buffer: weight, rows: localRows, columns: localColumns,
             input: input, operation: name
         )
+    }
+
+    func q8ProjectRaw(
+        name: String, rows: Int, columns: Int, input: [Float],
+        logicalRange: (offset: UInt64, length: UInt64)? = nil,
+        logicalDimension: Int = 0
+    ) throws -> [Float] {
+        let localRows = logicalDimension == 0 && logicalRange != nil ? Int(logicalRange!.length) : rows
+        let localColumns = logicalDimension == 1 && logicalRange != nil ? Int(logicalRange!.length) : columns
+        let weight = try q8WeightBuffer(
+            named: name, shape: [UInt64(rows), UInt64(columns)],
+            logicalRange: logicalRange, logicalDimension: logicalDimension,
+            expectedBytes: localRows * (localColumns / 64) * 68
+        )
+        return try q8ProjectExistingRaw(
+            buffer: weight, rows: localRows, columns: localColumns,
+            input: input, operation: name
+        )
+    }
+
+    func q8ProjectExistingRaw(
+        buffer tiles: MTLBuffer, rows: Int, columns: Int, input: [Float], operation: String
+    ) throws -> [Float] {
+        guard columns > 0, columns % 64 == 0, input.count == columns else {
+            throw DistributedBackendError.invalidShape(operation)
+        }
+        let rounded = input.map { Float(Float16($0)) }
+        let inputBuffer = try buffer(rounded)
+        let output = try context.makeSharedBuffer(byteCount: rows * 4)
+        try gpu(operation) { command in
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: tiles, x: inputBuffer, y: output, rows: rows, cols: columns
+            )
+        }
+        return floats(output, count: rows)
     }
 
     func q8ProjectExisting(

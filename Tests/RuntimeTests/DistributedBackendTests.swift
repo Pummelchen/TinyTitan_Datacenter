@@ -249,6 +249,38 @@ final class DistributedBackendTests: XCTestCase {
         XCTAssertEqual(try backend.captureFullState(), saved)
     }
 
+    func testRouterUsesRawFP32Q8OutputForNearTieWithoutChangingOrdinaryProjection() throws {
+        let fixture = DistributedBackendFixture(configuration: .parity)
+        let name = "model.language_model.layers.0.mlp.gate.weight"
+        var tiles = [UInt8](repeating: 0, count: 512 * 68)
+        for lane in 0..<31 { tiles[lane] = 255 }
+        tiles[31] = 127
+        putBF16(1, into: &tiles, at: 64)
+        for lane in 0..<63 { tiles[68 + lane] = 255 }
+        putBF16(0.5, into: &tiles, at: 68 + 64)
+        try fixture.addQ8(named: name, rows: 512, columns: 64, tiles: tiles)
+        let backend = try fixture.makeBackend()
+        let input = [Float](repeating: 1, count: 64)
+
+        let ordinary = try backend.q8Project(name: name, rows: 512, columns: 64, input: input)
+        XCTAssertEqual(Array(ordinary.prefix(2)), [8_032, 8_032])
+
+        let logits = try backend.routerLogits(layer: 0, input: input)
+        XCTAssertEqual(Array(logits.prefix(2)), [8_032, 8_032.5])
+        let rounded = logits.map { Float(Float16($0)) }
+        XCTAssertEqual(rounded[0], rounded[1])
+        XCTAssertEqual(try UnshardedMath.route(logits: rounded, topK: 1).first?.expertID, 0)
+        let routes = try UnshardedMath.route(logits: logits, topK: 1)
+        XCTAssertEqual(routes.map(\.expertID), [1])
+        XCTAssertEqual(routes.map(\.weight), [1])
+    }
+
+    private func putBF16(_ value: Float, into data: inout [UInt8], at offset: Int) {
+        let bits = BF16.fromFloat(value)
+        data[offset] = UInt8(bits & 0xFF)
+        data[offset + 1] = UInt8(bits >> 8)
+    }
+
 }
 
 final class DistributedBackendFixture {

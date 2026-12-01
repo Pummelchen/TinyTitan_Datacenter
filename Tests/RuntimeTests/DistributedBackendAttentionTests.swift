@@ -74,7 +74,7 @@ final class DistributedBackendAttentionTests: XCTestCase {
             }
             readout[column] = Float(Float16(value))
         }
-        let rms = 1 / sqrt(readout.reduce(Float(0)) { $0 + $1 * $1 } / 64 + 1e-6) / 8
+        let rms = 1 / sqrt(readout.reduce(Float(0)) { $0 + $1 * $1 } / 64 + 1e-6)
         let gated = (0..<64).map {
             Float(Float16(readout[$0] * rms * BF16.toFloat(norm[$0]) / (1 + exp(-projectedZ[$0]))))
         }

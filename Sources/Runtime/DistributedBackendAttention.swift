@@ -481,9 +481,7 @@ extension DistributedBackend {
                 vHeads: configuration.gdnLocalValueHeads, headDim: configuration.gdnValueDim
             )
         }
-        let gatedValues = floats(gated, count: localV).map {
-            Float(Float16($0 / sqrt(Float(configuration.gdnValueDim))))
-        }
+        let gatedValues = floats(gated, count: localV).map { Float(Float16($0)) }
         return try q8Project(
             name: prefix + ".out_proj.weight", rows: configuration.hiddenDim, columns: vRows,
             input: gatedValues,
