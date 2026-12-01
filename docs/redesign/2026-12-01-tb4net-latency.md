@@ -41,3 +41,9 @@ Across 552 successful sends, timing-only B produced START 668–695, FIN 878–9
 For the current fixed single-lane channel, READY supplies no lane route. Initial DATA may be able to follow START immediately if inbound allocation and duplicate/reordering/loss handling are made explicit. DONE must retain its exact integrity-acknowledgment role. This requires focused fault tests and paired release measurements; it is not an adopted optimization.
 
 No TB4Net core protocol, pacing, FEC, ARQ, or retry algorithm was changed. Temporary instrumentation was removed, and the official node binary remained `a3f1b21c…220db9`. Experimental artifacts stayed under contained node `Downloads/TTDD/latency-investigation-*` directories. Raw results are gitignored under `benchmark-results/latency-investigation/`.
+
+## Rejected early-data prototype
+
+A bounded provisional-inbound implementation accepted DATA/parity before START while retaining DONE integrity acknowledgment. After correcting an ASan-found parity allocation bug, node1 passed 5/5 focused early-data tests, 3/3 recovery tests, and 5/5 ring benchmark tests. However, the existing induced data+parity loss case reported two retransmissions instead of one; interleaved candidate failure rates were 2/5, then 4/10 after a broadcast variant, while baseline remained 0/5 and 0/10.
+
+This exposed a timing-sensitive duplicate-NACK/retransmission interaction. Further repair would require speculative ARQ/retry scheduling changes, which are outside the authorized invariant-preserving experiment. The prototype and its intentionally failing test were removed. No production diff, release performance result, or model workload remains. Failure/ASan logs are contained under node1 `Downloads/TTDD/early-data-*`.
