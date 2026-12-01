@@ -40,6 +40,8 @@ struct DistributedBackendCheckpoint {
 final class DistributedBackendAdditionalState {
     var gdnPositions: [Int]
     var qsaPositions: [Int]
+    var lastQSAObservation: DistributedQSAObservation?
+    var lastPLEObservation: DistributedPLEObservation?
     let qsaKScales: [MTLBuffer]
     let qsaKBiases: [MTLBuffer]
     let qsaVScales: [MTLBuffer]
@@ -187,7 +189,15 @@ final class DistributedBackendAdditionalState {
     }
 }
 
-extension DistributedBackend {
+extension DistributedBackend: DistributedQSAObserving {
+    public var lastQSAObservation: DistributedQSAObservation? {
+        additionalState.lastQSAObservation
+    }
+
+    public var lastPLEObservation: DistributedPLEObservation? {
+        additionalState.lastPLEObservation
+    }
+
     public func localGDN(layer: Int, position: Int, input: [Float]) throws -> [Float] {
         guard layer >= 0, layer < 48, Self.gdnLayerMask[layer] == 2 else {
             throw DistributedBackendError.unsupported("GDN layer \(layer)")
@@ -223,10 +233,11 @@ extension DistributedBackend {
         }
         let checkpoint = additionalState.checkpoint(layer: layer, kind: .qsa, state: state)
         do {
-            let output = try performQSA(layer: layer, position: position, input: input)
+            let execution = try performQSA(layer: layer, position: position, input: input)
+            additionalState.lastQSAObservation = execution.observation
             additionalState.qsaPositions[layer] += 1
             state.currentPosition = position + 1
-            return output
+            return execution.output
         } catch {
             additionalState.restore(checkpoint, state: state)
             throw error
@@ -297,6 +308,7 @@ extension DistributedBackend {
             )
             additionalState.pleState.append(result.normalized)
             try copy(result.residual.map(Float.init), to: state.wideResidual)
+            additionalState.lastPLEObservation = DistributedPLEObservation(rowIDs: rows)
             return result.residual
         } catch {
             additionalState.restore(checkpoint, state: state)
@@ -490,7 +502,9 @@ extension DistributedBackend {
         )
     }
 
-    private func performQSA(layer: Int, position: Int, input: [Float]) throws -> [Float] {
+    private func performQSA(
+        layer: Int, position: Int, input: [Float]
+    ) throws -> (output: [Float], observation: DistributedQSAObservation) {
         let prefix = "model.language_model.layers.\(layer).self_attn"
         let localQ = configuration.qsaLocalQHeads * 2 * configuration.qsaHeadDim
         let localKV = configuration.qsaLocalKVHeads * configuration.qsaHeadDim
@@ -597,13 +611,20 @@ extension DistributedBackend {
         }
         let gated = floats(attention, count: configuration.qsaLocalQHeads * configuration.qsaHeadDim)
             .map { Float(Float16($0)) }
-        return try q8Project(
+        let output = try q8Project(
             name: prefix + ".o_proj.weight", rows: configuration.hiddenDim,
             columns: globalQHeads * configuration.qsaHeadDim, input: gated,
             logicalRange: (
                 UInt64(Int(rank.rawValue) * configuration.qsaLocalQHeads * configuration.qsaHeadDim),
                 UInt64(configuration.qsaLocalQHeads * configuration.qsaHeadDim)
             ), logicalDimension: 1
+        )
+        let scoreCount = finalized + (rawCount > 0 ? 1 : 0)
+        let keepBytes = keep.contents().bindMemory(to: UInt8.self, capacity: visible)
+        let selections = (0..<visible).filter { keepBytes[$0] != 0 }
+        return (
+            output,
+            DistributedQSAObservation(scores: floats(scores, count: scoreCount), selections: selections)
         )
     }
 

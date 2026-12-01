@@ -53,6 +53,8 @@ The rejected arithmetic variants all collapse a real FP32 router margin into an 
 
 The distributed GDN path now also removes the extra `sqrt(Dv)` division. On node2, the old implementation failed the independent oracle by that exact factor and the corrected path passed. Distributed router selection now retains raw FP32 Q8 outputs while ordinary projections retain FP16 rounding. Its node2 near-tie regression changed from rounded logits `[8032, 8032]`/expert 0 to raw `[8032, 8032.5]`/expert 1 as required. These focused results do not complete real layer or 32K parity.
 
+The distributed observation surface now exposes exact layer entry, both HC reads, attention output/residual, MLP output/final residual, routes/raw router logits, real QSA scores/selections, and PLE row IDs without changing execution. The three new observation tests and 18 neighboring executor/attention tests passed on both node2 and node3 from source-free bundles. This enables the CLI parity driver; it is not itself a real model-layer pass.
+
 ## Next gate
 
 Investigate the remaining accumulation drift without widening tolerances, then capture both engines twice and require deterministic exact discrete decisions/tokens plus continuous budgets. TT `b416572f` now supplies selected-row prefill probes with canonical decode names. A four-prompt-token pair using TT chunk 32 and TTDD per-position records reaches the same layer-37 residual mismatch with complete coverage. TTDD's head-position policy now excludes final mixer/logits from early prompt probes; its focused tests pass. Before the full 32K case, implement bounded streaming decisions rather than retaining every route/QSA/PLE record in memory. TT rejects prefill chunk size 1; production TT uses chunk 32.

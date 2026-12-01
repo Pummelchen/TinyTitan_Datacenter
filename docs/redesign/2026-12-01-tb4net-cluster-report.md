@@ -26,6 +26,19 @@ Values are microseconds across the four nodes. Range columns show the lowest/hig
 
 The first corrected 10 KiB run and the subsequent sweep are separate measurements; only the sweep's uniform candidate/configuration is tabulated above. Raw per-rank JSON remains in each node's `Downloads/TTDD/benchmark-results/`; MacBook copies are gitignored under `benchmark-results/`.
 
+## Final attested idle runs
+
+The final runs used official binary `a3f1b21c549e7fc8881579d50dc67f4ba18834334281bcef8051ddc614220db9`, built from transport/benchmark commit `1fae3777`; the deployed script matched that commit. The enclosing checkout later gained unrelated numerical/observation edits, but the transport/benchmark scope was unchanged and the attested binary was identical. All ranks again passed exact output checks with zero errors/retransmissions/FEC recovery.
+
+| Payload | Operation | p50 range (µs) | Max p99 (µs) | Payload/time MB/s range |
+| --- | --- | ---: | ---: | ---: |
+| 10 KiB | all-reduce | 1,705.625–1,904.917 | 2,570.416 | 5.461–5.699 |
+| 10 KiB | all-gather | 1,577.750–1,702.083 | 2,548.917 | 5.742–5.941 |
+| 1 MiB | all-reduce | 6,486.375–6,844.375 | 8,365.291 | 151.844–155.136 |
+| 1 MiB | all-gather | 6,411.875–6,551.250 | 8,115.458 | 155.486–158.407 |
+
+Throughput is payload bytes divided by measured time, not aggregate wire traffic. Raw final logs and SHA-256 identities are retained under gitignored `benchmark-results/final-10240*` and `final-1048576*`. Before and after, the complete ring replied, the default route remained `en1`, fans were healthy, and no TTDD/test process remained.
+
 ## Interpretation and remaining gates
 
 TB4Net is functional on the physical ring, but the measurements show substantial fixed per-message latency and do not establish saturation of TB4 bandwidth. The current adapter uses a correctness-first message path; adapter-level scheduling and multi-lane utilization are future measured optimization work without changing the vendored core.

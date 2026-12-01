@@ -80,6 +80,55 @@ public struct DistributedHCRead: Equatable, Sendable {
     }
 }
 
+public struct DistributedQSAObservation: Equatable, Sendable {
+    public let scores: [Float]
+    public let selections: [Int]
+
+    public init(scores: [Float], selections: [Int]) {
+        self.scores = scores
+        self.selections = selections
+    }
+}
+
+public struct DistributedPLEObservation: Equatable, Sendable {
+    public let rowIDs: [Int]
+
+    public init(rowIDs: [Int]) {
+        self.rowIDs = rowIDs
+    }
+}
+
+public struct DistributedLayerObservation: Equatable, Sendable {
+    public let layerEntry: [Float16]
+    public let attentionHCReadInput: [Float]
+    public let attentionOutput: [Float]
+    public let attentionResidual: [Float16]
+    public let mlpHCReadInput: [Float]
+    public let mlpOutput: [Float]
+    public let finalResidual: [Float16]
+    public let routes: [UnshardedRoute]
+    public let routerLogits: [Float]
+    public let qsa: DistributedQSAObservation?
+
+    public init(
+        layerEntry: [Float16], attentionHCReadInput: [Float], attentionOutput: [Float],
+        attentionResidual: [Float16], mlpHCReadInput: [Float], mlpOutput: [Float],
+        finalResidual: [Float16], routes: [UnshardedRoute], routerLogits: [Float],
+        qsa: DistributedQSAObservation?
+    ) {
+        self.layerEntry = layerEntry
+        self.attentionHCReadInput = attentionHCReadInput
+        self.attentionOutput = attentionOutput
+        self.attentionResidual = attentionResidual
+        self.mlpHCReadInput = mlpHCReadInput
+        self.mlpOutput = mlpOutput
+        self.finalResidual = finalResidual
+        self.routes = routes
+        self.routerLogits = routerLogits
+        self.qsa = qsa
+    }
+}
+
 public struct DistributedRoutedSlice: Equatable, Sendable {
     public let route: UnshardedRoute
     public let cache: CacheLookupResult
@@ -98,16 +147,19 @@ public struct DistributedLayerResult: Equatable, Sendable {
     public let moeOutput: [Float]
     public let routes: [UnshardedRoute]
     public let trace: [DistributedLayerTraceEntry]
+    public let observation: DistributedLayerObservation?
 
     public init(
         residual: [Float16], attentionOutput: [Float], moeOutput: [Float],
-        routes: [UnshardedRoute], trace: [DistributedLayerTraceEntry]
+        routes: [UnshardedRoute], trace: [DistributedLayerTraceEntry],
+        observation: DistributedLayerObservation? = nil
     ) {
         self.residual = residual
         self.attentionOutput = attentionOutput
         self.moeOutput = moeOutput
         self.routes = routes
         self.trace = trace
+        self.observation = observation
     }
 }
 
@@ -126,6 +178,10 @@ extension BidirectionalRingTransport: DistributedFP32AllReducing {
             try allReduceFP32(inPlace: base, count: buffer.count, layer: layer)
         }
     }
+}
+
+public protocol DistributedQSAObserving {
+    var lastQSAObservation: DistributedQSAObservation? { get }
 }
 
 public protocol DistributedLayerBackend {
@@ -228,6 +284,7 @@ public final class DistributedLayerExecutor {
             try requireHCRead(read, step: .attentionHCRead)
             return read
         }
+        var qsaObservation: DistributedQSAObservation?
         let localAttention = try perform(kind == .gdn ? .gdn : .qsa, trace: &trace) {
             let output = switch kind {
             case .gdn:
@@ -237,6 +294,9 @@ public final class DistributedLayerExecutor {
             }
             try requireBlock(output, step: kind == .gdn ? .gdn : .qsa)
             return output
+        }
+        if kind == .qsa {
+            qsaObservation = (backend as? DistributedQSAObserving)?.lastQSAObservation
         }
         let attentionOutput = try reduce(
             localAttention, layer: layerID, phase: .attention, trace: &trace
@@ -258,9 +318,11 @@ public final class DistributedLayerExecutor {
             try requireHCRead(read, step: .mlpHCRead)
             return read
         }
+        var routerLogits: [Float] = []
         let routes = try perform(.routerTop10, trace: &trace) {
             let logits = try backend.routerLogits(layer: layer, input: mlpRead.input)
             try requireShape(logits, Self.expertCount, step: .routerTop10)
+            routerLogits = logits
             let routes = try UnshardedMath.route(logits: logits, topK: Self.topK)
             guard routes.count == Self.topK else {
                 throw DistributedLayerError.invalidRouteCount(routes.count)
@@ -319,7 +381,19 @@ public final class DistributedLayerExecutor {
         cacheCommitted = true
         return DistributedLayerResult(
             residual: finalResidual, attentionOutput: attentionOutput,
-            moeOutput: moeOutput, routes: routes, trace: trace
+            moeOutput: moeOutput, routes: routes, trace: trace,
+            observation: DistributedLayerObservation(
+                layerEntry: residual,
+                attentionHCReadInput: attentionRead.input,
+                attentionOutput: attentionOutput,
+                attentionResidual: attentionResidual,
+                mlpHCReadInput: mlpRead.input,
+                mlpOutput: moeOutput,
+                finalResidual: finalResidual,
+                routes: routes,
+                routerLogits: routerLogits,
+                qsa: qsaObservation
+            )
         )
     }
 
