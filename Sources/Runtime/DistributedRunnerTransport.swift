@@ -20,8 +20,14 @@ extension BidirectionalRingTransport: DistributedAborting {
 
 extension BidirectionalRingTransport: DistributedRunnerTransporting {
     public func broadcastFP32(_ values: inout [Float], root: Rank) throws {
+        guard !values.isEmpty else {
+            throw DistributedBackendError.invalidShape("empty broadcastFP32 payload")
+        }
         try values.withUnsafeMutableBytes { buffer in
-            try broadcast(root: root, buffer: buffer.baseAddress!, byteCount: buffer.count)
+            guard let base = buffer.baseAddress else {
+                throw DistributedBackendError.invalidShape("nil broadcastFP32 baseAddress")
+            }
+            try broadcast(root: root, buffer: base, byteCount: buffer.count)
         }
     }
 
@@ -57,9 +63,15 @@ public final class DistributedCoordinatedTransport: DistributedRunnerTransportin
         _ values: inout [Float], layer: UInt8, phase: DistributedReductionPhase
     ) throws {
         let count = values.count
+        guard count > 0 else {
+            throw DistributedBackendError.invalidShape("empty allReduceFP32 payload")
+        }
         try values.withUnsafeMutableBytes { buffer in
+            guard let base = buffer.baseAddress else {
+                throw DistributedBackendError.invalidShape("nil allReduceFP32 baseAddress")
+            }
             try current().allReduceFP32(
-                inPlace: buffer.baseAddress!.assumingMemoryBound(to: Float.self),
+                inPlace: base.assumingMemoryBound(to: Float.self),
                 count: count, layer: layer
             )
         }

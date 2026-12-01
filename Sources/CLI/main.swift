@@ -490,6 +490,7 @@ struct CLI {
           info          Print Plan V3 geometry, format, and protocol versions
           tb4-check     Validate direct Thunderbolt links for --rank <0...3>
           bench-ring    Verify/benchmark TB4Net with --rank and optional rounds/payload/warmup/timeout
+          run           Execute full 48-layer distributed inference with --rank and --prompt-tokens
           run-layer     Execute one layer against --expected with --rank and --layer
           compare       Compare normalized --expected and --actual capture JSON
           pack          Pack --source <verified-ssdai> into --output <local-root>

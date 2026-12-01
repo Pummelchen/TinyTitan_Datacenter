@@ -40,6 +40,15 @@ public struct DistributedModelRunConfiguration: Equatable, Codable, Sendable {
         self.stoppingTokenIDs = stoppingTokenIDs
         self.perTokenRollbackCheckpoint = perTokenRollbackCheckpoint
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.maxContextLength = try c.decode(Int.self, forKey: .maxContextLength)
+        self.prefillChunkSize = try c.decode(Int.self, forKey: .prefillChunkSize)
+        self.vocabularySize = try c.decode(Int.self, forKey: .vocabularySize)
+        self.stoppingTokenIDs = try c.decode([Int].self, forKey: .stoppingTokenIDs)
+        self.perTokenRollbackCheckpoint = try c.decodeIfPresent(Bool.self, forKey: .perTokenRollbackCheckpoint) ?? true
+    }
 }
 
 public enum DistributedModelRunnerPhase: String, Codable, Sendable {

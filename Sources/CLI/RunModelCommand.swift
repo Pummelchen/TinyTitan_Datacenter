@@ -204,6 +204,10 @@ public enum RunModelCommand {
                 let ttddRoot = FileManager.default.homeDirectoryForCurrentUser
                     .appending(path: "Downloads/TTDD", directoryHint: .isDirectory)
                 let safeURL = try PathContainment.resolveContainedOutputFile(outputURL, under: ttddRoot)
+                try FileManager.default.createDirectory(
+                    at: safeURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
                 try encoder.encode(report).write(to: safeURL, options: .atomic)

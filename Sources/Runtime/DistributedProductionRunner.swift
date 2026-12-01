@@ -22,11 +22,16 @@ public final class DistributedProductionRunnerBackend: DistributedModelRunnerBac
     }
 
     public func embedding(token: Int) throws -> [Float16] {
+        guard token >= 0, token < configuration.vocabularySize, configuration.vocabularySize % 4 == 0 else {
+            throw DistributedModelRunnerError.invalidToken(token)
+        }
         var values = try backend.embeddingRow(
             token: token, vocabularySize: configuration.vocabularySize
         )
         let shardSize = configuration.vocabularySize / 4
-        let root = Rank(rawValue: UInt8(token / shardSize))!
+        guard let root = Rank(rawValue: UInt8(token / shardSize)) else {
+            throw DistributedModelRunnerError.invalidToken(token)
+        }
         let hiddenDim = backend.configuration.hiddenDim
         if values.isEmpty { values = [Float](repeating: 0, count: hiddenDim) }
         try transport.broadcastFP32(&values, root: root)
