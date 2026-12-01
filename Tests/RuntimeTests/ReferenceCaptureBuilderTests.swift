@@ -49,6 +49,7 @@ final class ReferenceCaptureBuilderTests: XCTestCase {
         var trace = try ReferenceTrace(policy: .bounded(selectedPositions: [0, 2]))
         for position in 0...2 {
             try trace.record(layer: -1, position: position, name: "embedding.repeated", values: [1])
+            try trace.record(layer: 48, position: position, name: "final.mixer", values: [1])
             try trace.record(layer: 1, position: position, name: "ple.rows", values: [4], pleRows: 1)
         }
         try trace.setFinalLogits([Float](repeating: 9, count: ReferenceTrace.requiredVocabSize))
@@ -57,8 +58,9 @@ final class ReferenceCaptureBuilderTests: XCTestCase {
         let capture = try ReferenceCapture(
             trace: trace, promptTokenIDs: [10, 11, 12], generatedTokenIDs: [],
             logitsByPosition: logits)
-        XCTAssertEqual(capture.positions[0].tensors.last?.name, "final.logits")
-        XCTAssertEqual(capture.positions[0].tensors.last?.values[0], 1)
+        XCTAssertEqual(capture.positions[0].tensors.last?.name, "embedding.repeated")
+        XCTAssertFalse(capture.positions[0].tensors.contains(where: { $0.name == "final.logits" }))
+        XCTAssertFalse(capture.positions[0].tensors.contains(where: { $0.name == "final.mixer" }))
         XCTAssertFalse(capture.positions[1].tensors.contains(where: { $0.name == "final.logits" }))
         XCTAssertEqual(capture.positions[2].tensors.last?.values[0], 2)
     }

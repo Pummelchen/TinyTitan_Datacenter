@@ -29,11 +29,15 @@ With exact generated IDs `3709,5513`, the first remaining failure in the capture
 
 TT's original decode capture lacked `L3_mlp_out.f16` because it checked the next loop index rather than the completed layer. TT `545b80ca` corrects that guard and adds final-layer drain records. A fresh capture with this revision now covers the full common surface and directly reaches the layer-37 residual mismatch; no diagnostic tensor removal is used. The earlier diagnostic copies remain non-evidence.
 
-A separate experiment with TT's gated-shared/MoE combine rounding was also rejected: token two changed from `5513` to `248046` and HC divergence moved earlier. It was fully reverted. The current TTDD tree remains at `d89de4c8` with only the verified GDN/Q8 corrections.
+Separate experiments with TT-style gated-shared/MoE combine rounding, GDN reduction ordering, and HC grouped-norm reduction were rejected by real-output gates. They respectively produced second-token `248046`, `248046`, and `1`, with earlier continuous divergence. All three experiments were fully reverted. The verified baseline retains only the GDN output-scaling and Q8 arithmetic corrections.
 
 ## Verification
 
 The complete serial suite on the corrected capture/GDN/Q8 implementation passed **298 tests, 4 skipped, 0 failures, 0 warnings** across six XCTest bundles. This verifies the implementation and synthetic gates; it does not override the real continuous-parity failures above.
+
+## Router-tie diagnosis for rejected experiments
+
+The rejected arithmetic variants all collapse a real FP32 router margin into an FP16 tie at position 1, layer 5. TT's FP32 logits for experts 288 and 80 are `-4.071483612` and `-4.072058201`, selecting 288; the affected TTDD variants produce equal FP16 values and select lower-index 80. The true margin is only `0.0005746`. TT's active router writes unrounded FP32 SIMD results, while TTDD's Q8 helper currently rounds to FP16 before selection. This artificial route flip prevents the rejected variants from being evaluated as local arithmetic evidence and is the next isolated correction. No Q4 experiment is being restored before this precision distinction is fixed.
 
 ## Next gate
 

@@ -23,6 +23,7 @@ public extension ReferenceCapture {
             guard expectedTokens.indices.contains(position) else {
                 throw ReferenceCaptureBuilderError.invalidPosition(position)
             }
+            if position < promptTokenIDs.count - 1, entry.name == "final.mixer" { continue }
             var builder = builders[position] ?? PositionBuilder(
                 position: position, inputTokenID: expectedTokens[position])
             try builder.add(entry)
@@ -32,6 +33,7 @@ public extension ReferenceCapture {
             throw ReferenceCaptureBuilderError.positionCoverage
         }
         for (position, logits) in logitsByPosition.sorted(by: { $0.key < $1.key }) {
+            if position < promptTokenIDs.count - 1 { continue }
             guard expectedTokens.indices.contains(position), logits.count == trace.vocabSize,
                   logits.allSatisfy(\.isFinite)
             else { throw ReferenceCaptureBuilderError.missingValues(position: position, name: "final.logits") }
