@@ -2,7 +2,7 @@
 
 > **Status:** Version 3 (2026-11-29), superseding V1/V2. M0 foundations and M1 containment/transport/NVMe benchmarks are complete. M2 kernels, M4-1 runtime components, and M5 CLI/prefetch foundations exist with synthetic tests. M3-1 source verification and the TT M3 baseline are complete. **M3-2 local real four-package packing and verification is complete** (`41.7092–41.7094 GiB/node`); distribution remains blocked by maintenance mode. TTDD unsharded 32K parity, the distributed one-layer gate, full 48-layer execution, and Phase B qualification remain open.
 
-**Goal:** Build, verify, and qualify a clean-sheet four-node Qwen 3.8 Flash Next runtime on 4× Mac mini M2 8 GB using **lossless 4-way group-64 tensor-sliced experts**, **uniform `10 KiB` bidirectional 2-hop Thunderbolt ring collectives**, and **fused 10-expert Metal Q4 GEMV**, achieving **≥ 10.0 correct single-stream decode tok/s** within **≤ 4.0 GB/node zero-swap RAM** and **`41.48 GiB/node` disk**.
+**Goal:** Build, verify, and qualify a clean-sheet four-node Qwen 3.8 Flash Next runtime on 4× Mac mini M2 8 GB using **lossless 4-way group-64 tensor-sliced experts**, **uniform `10 KiB` bidirectional 2-hop Thunderbolt ring collectives**, and **fused 10-expert Metal Q4 GEMV**, achieving **≥ 10.0 correct single-stream decode tok/s** within **≤ 4.0 GiB/node zero-swap RAM** and **`41.48 GiB/node` disk**.
 
 **Architecture Spec:** [2026-11-29-distributed-engine-design-v3.md](2026-11-29-distributed-engine-design-v3.md)
 
@@ -120,7 +120,7 @@
 - [ ] Compose all 48 layers with demand-grown 32K state (`≤ 256 MiB/node` KV8 + pooled-only indexer + sharded GDN + PLE conv), on-demand SSD `embed_tokens`, final HC mixing, vocabulary-sharded LM head, greedy argmax, and separately qualified sampled decode. Stopping must include both token IDs `248046` and `248044`; PLE EOS alone is insufficient.
 - [ ] Implement chunked distributed prefill for GDN/QSA/PLE, per-position sparse selection, batched sliced-expert prefill GEMM, and exact state handoff to decode; validate against sequential Task 3 oracle across 32K and record TTFT and peak memory.
 - [ ] Implement cancellation, coordinated teardown, full-state checkpoint/restore (KV + indexer + GDN + HC + PLE), and clean link/node failure abort without duplicate recurrent updates.
-- [ ] Verify **every node's physical footprint stays ≤ 4.0 GB** with **`vm.swapusage` = 0 sustained paging** in both prefill and decode, with `~2,035–2,345` global sliced experts cached (`1.31–1.51 GiB/node`).
+- [ ] Verify **every node's physical footprint stays ≤ 4.0 GiB** with **`vm.swapusage` = 0 sustained paging** in both prefill and decode, with `~2,035–2,345` global sliced experts cached (`1.31–1.51 GiB/node`).
 - [ ] Benchmark **V3 Phase A** demand-only runtime on frozen prompts (`~8.1–8.3 tok/s` expected) with complete GPU/SSD/network/memory/I/O ledgers.
 
 ---
@@ -130,8 +130,8 @@
 **Files:**
 - Create: predictive prefetch / MTP modules, performance reports, frozen golden results, runbook
 
-- [ ] **Phase B1 — Cross-Layer Predictive SSD Prefetch:** Predict next-layer top-k misses during layer `l`'s compute/comm and prefetch their `544–816 KiB` slices on idle NVMe queues across all 4 nodes in parallel; retain only if it delivers a verified net drop in exposed SSD (target: ≥ 35% hidden → ≥ 10.4 tok/s) under the ≤ 4.0 GB zero-swap cap with bit-identical outputs.
+- [ ] **Phase B1 — Cross-Layer Predictive SSD Prefetch:** Predict next-layer top-k misses during layer `l`'s compute/comm and prefetch their `544–816 KiB` slices on idle NVMe queues across all 4 nodes in parallel; retain only if it delivers a verified net drop in exposed SSD (target: ≥ 35% hidden → ≥ 10.4 tok/s) under the ≤ 4.0 GiB zero-swap cap with bit-identical outputs.
 - [ ] **Phase B2 — Qwen 3.8 MTP Speculative Decoding (Execution Open):** The separate 31-tensor BF16 artifact has been integrated into a verified 1,110-tensor SSDAI clone and four `present_packed` packages. Deterministic MTP-only overlays now bind to the verified base package identities and avoid base payload duplication; see `2026-11-30-mtp-overlay.md`. Existing base packages remain `absent_unavailable`. Implement official draft dataflow and separate draft state, starting with `K = 1` correctness before qualifying `K = 2–3` with lossless rejection sampling. `phaseB2Ready` remains false and no speed claim is allowed.
 - [ ] Evaluate **S3-FIFO / TinyLFU** vs **LRU**, **KV4** vs **KV8**, and optional **on-disk co-activation ordering** one variable at a time under alternating A/B runs with identical prompts and thermals.
 - [ ] Run full qualification matrix: cold- and warm-cache prompt sets, long prefill, 32K decode, repeated sessions, and single-link/node failure recovery.
-- [ ] Accept the **10+ decode tok/s** gate only when sustained post-warmup throughput **≥ 10.0 tok/s** passes **all correctness and ≤ 4.0 GB zero-swap memory gates in the same configuration**. If any gate falls short, publish the exact measured ceiling and dominant bottleneck rather than weakening any gate.
+- [ ] Accept the **10+ decode tok/s** gate only when sustained post-warmup throughput **≥ 10.0 tok/s** passes **all correctness and ≤ 4.0 GiB zero-swap memory gates in the same configuration**. If any gate falls short, publish the exact measured ceiling and dominant bottleneck rather than weakening any gate.
