@@ -504,11 +504,34 @@ extension DistributedBackend: DistributedQSAObserving {
             return exp(-exp(aLog[head]) * softplus)
         }
         let beta = b.map { 1 / (1 + exp(-$0)) }
+        let repeatFactor = configuration.gdnLocalValueHeads / configuration.gdnLocalKeyHeads
+        let qExpanded: [Float]
+        let kExpanded: [Float]
+        if repeatFactor > 1 {
+            let dim = configuration.gdnKeyDim
+            var qOut = [Float](repeating: 0, count: configuration.gdnLocalValueHeads * dim)
+            var kOut = [Float](repeating: 0, count: configuration.gdnLocalValueHeads * dim)
+            for kh in 0..<configuration.gdnLocalKeyHeads {
+                let src = kh * dim
+                for r in 0..<repeatFactor {
+                    let dst = (kh * repeatFactor + r) * dim
+                    for d in 0..<dim {
+                        qOut[dst + d] = q[src + d]
+                        kOut[dst + d] = k[src + d]
+                    }
+                }
+            }
+            qExpanded = qOut
+            kExpanded = kOut
+        } else {
+            qExpanded = q
+            kExpanded = k
+        }
         let y = try context.makeSharedBuffer(byteCount: localV * 4)
         try gpu("gdn.delta") { command in
             try MetalOps.encodeGDNDeltaDecode(
                 context: context, commandBuffer: command,
-                q: try buffer(q), k: try buffer(k), v: try buffer(v),
+                q: try buffer(qExpanded), k: try buffer(kExpanded), v: try buffer(v),
                 decay: try buffer(decay), beta: try buffer(beta),
                 state: state.gdnRecurrentStates[index], y: y,
                 localHeads: configuration.gdnLocalValueHeads,
