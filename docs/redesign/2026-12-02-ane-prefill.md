@@ -1,0 +1,44 @@
+# M5-4 distributed ANE prefill
+
+## Qualified rank-local QSA projection
+
+On December 2, node4 executed the real layer-3 query and gate projection from its installed V3 Qwen 3.8 package on the M2 Neural Engine. The fixed graph takes eight FP16 vectors of width 2,560 and produces eight rank-local vectors of width 3,072. The exporter reads the 192 sorted 16-row placements, applies their original unsigned Q8 weights and group-64 BF16 scales and biases in FP32, then rounds the effective weights once to FP16. Each compiled rank/layer constant matrix occupies 15 MiB. The model metadata binds it to the rank, tensor and package identity.
+
+| Check on node4 | Result |
+| --- | --- |
+| Executable Core ML operations assigned to the ANE | 1 of 1, `ios16.linear` |
+| Values compared against source Q8 weights with FP64 dot-product accumulation | 24,576 |
+| Values outside the frozen repository FP16 tolerance | 0 |
+| Maximum absolute error | 0.0010911226 |
+| Repeated full batch and one-token zero-padded batch | Identical output bits for each matching input |
+
+The qualification program uses eight distinct deterministic dense activation vectors. These measurements cover the projection and its weight binding. Real activation traces, full distributed prefill parity, 32K prefill performance, memory and zero swap remain separate gates. The [machine-readable result](../../benchmark/results/2026-12-02/ane-prefill/node4-layer3.json) identifies the package digest.
+
+## Reproducing the check
+
+Export on the MacBook with Python, NumPy and coremltools. Create the work directory inside the project. Build the Swift qualification binary using the release `Core` and `Package` modules and object files for arm64.
+
+```sh
+mkdir -p .runtime/ane-prefill
+python3 tools/export_ane_qsa.py models/qwen38-flash-next-hybrid/node4 \
+  .runtime/ane-prefill/layer3.mlpackage --layer 3
+xcrun coremlcompiler compile .runtime/ane-prefill/layer3.mlpackage .runtime/ane-prefill
+xcrun swiftc -swift-version 6 -warnings-as-errors -O -target arm64-apple-macos26.0 \
+  -target-cpu apple-m2 -parse-as-library -I .build/release \
+  .build/release/Core.o .build/release/Package.o \
+  Sources/Runtime/ANEPrefillQSA.swift Sources/Runtime/ReferenceParityComparator.swift \
+  benchmark/ane_qsa.swift -o .runtime/ane-prefill/qualify-projection
+```
+
+Deploy the qualification binary and compiled model to the target node under `~/Downloads/TTDD/qualification/ane-prefill`. Run on that node.
+
+```sh
+cd ~/Downloads/TTDD/qualification/ane-prefill
+./qualify-projection layer3.mlmodelc ~/Downloads/TTDD/models/qwen38-flash-next-hybrid/node4 3
+```
+
+## Partition selection
+
+TT v6.3's full-attention graph provides the fixed-shape sidecar precedent. Its Qwen attention combines the folded sparse mask with score, softmax, value mixing and gating. Its exporter qualifies variants when at least one operation uses the ANE. TTDD checks every executable operation in its partition. [TT v6.3 exporter](https://github.com/Pummelchen/TinyTitan/blob/v6.3/tools/export_ane_prefill.py)
+
+On node4 the dynamic gated attention graph preferred CPU at 8, 64, 512 and 2,048 key positions. Flat matrices, elementwise reductions and arithmetic masking also selected CPU at 64 positions. A compressed projection that chained three Core ML constant affine transforms assigned its linear operation to CPU. The historical matrix benchmark positive control placed all ten operations on ANE in the same environment. Consequently the qualified partition uses a materialized FP16 weight constant. GDN, QSA selection and attention, HC, PLE and streamed MoE still need qualified distributed ANE partitions.

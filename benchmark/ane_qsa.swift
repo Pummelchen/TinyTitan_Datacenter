@@ -1,0 +1,120 @@
+import Core
+import Foundation
+import Package
+
+/// Node-only placement, determinism and numerical check against original Q8
+/// rank payloads. Compares every projected value of eight distinct dense rows.
+@main
+enum ANEQSAQualification {
+    enum Failure: Error {
+        case usage
+        case packageIdentity
+        case sourceExtent
+        case nonDeterministic
+        case parity(Int)
+    }
+
+    struct Report: Encodable {
+        let rank: Int
+        let layer: Int
+        let packageDigest: String
+        let neuralEngineOperations: [String]
+        let comparedElements: Int
+        let mismatches: Int
+        let maxAbsoluteError: Float
+    }
+
+    static func main() async {
+        do { try await qualify() }
+        catch {
+            FileHandle.standardError.write(Data("ANE QSA qualification failed: \(error)\n".utf8))
+            exit(EXIT_FAILURE)
+        }
+    }
+
+    static func qualify() async throws {
+        let args = CommandLine.arguments
+        guard args.count == 4, let layer = Int(args[3]), (3..<48).contains(layer), layer % 4 == 3
+        else { throw Failure.usage }
+        let root = URL(fileURLWithPath: args[2], isDirectory: true)
+        let manifest = try JSONDecoder().decode(NodePackageManifest.self, from: Data(contentsOf: root.appending(path: "manifest.json")))
+        guard let digest = manifest.clusterIdentity.nodePackageDigests[manifest.node]?.hex
+        else { throw Failure.packageIdentity }
+        let rank = Int(manifest.rank.rawValue)
+        let projection = try await ANEPrefillQSA(
+            compiledModel: URL(fileURLWithPath: args[1], isDirectory: true),
+            rank: rank, layer: layer, packageDigest: digest
+        )
+        let width = ANEPrefillQSA.columns, rows = ANEPrefillQSA.rows, batch = ANEPrefillQSA.batchSize
+        var state: UInt64 = 0x515341
+        let input: [[Float16]] = (0..<batch).map { _ in
+            (0..<width).map { _ in
+                state = state &* 6364136223846793005 &+ 1442695040888963407
+                return Float16(Int(state >> 55) - 256) / 256
+            }
+        }
+        let actual = try projection.project(input)
+        let repeated = try projection.project(input)
+        let partial = try projection.project([input[0]])
+        guard zip(actual.joined(), repeated.joined()).allSatisfy({ $0.bitPattern == $1.bitPattern }),
+              zip(actual[0], partial[0]).allSatisfy({ $0.bitPattern == $1.bitPattern })
+        else { throw Failure.nonDeterministic }
+
+        let name = "model.language_model.layers.\(layer).self_attn.q_proj.weight"
+        let placements = manifest.placements.filter { $0.tensor.rawValue == name }.sorted {
+            ($0.logicalRange?.offset ?? 0) < ($1.logicalRange?.offset ?? 0)
+        }
+        var covered = 0, mismatches = 0
+        var largest: Float = 0
+        let groups = width / 64
+        let tolerance = ReferenceTolerance.fp16
+        for p in placements {
+            guard p.authoritativeOwner == manifest.rank, p.logicalDimension == 0,
+                  let range = p.logicalRange, range.offset == UInt64(rank * rows + covered),
+                  range.length > 0, range.length <= UInt64(rows - covered)
+            else { throw Failure.sourceExtent }
+            let count = Int(range.length) * groups * 68
+            guard count <= p.payloadRange.length else { throw Failure.sourceExtent }
+            let url = try PathContainment.resolveContainedFile(relativePath: p.payloadPath, under: root)
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            try file.seek(toOffset: p.payloadRange.offset)
+            guard let data = try file.read(upToCount: count), data.count == count
+            else { throw Failure.sourceExtent }
+            data.withUnsafeBytes { bytes in
+                let tiles = bytes.bindMemory(to: UInt8.self)
+                for local in 0..<Int(range.length) {
+                    var dot = [Double](repeating: 0, count: batch)
+                    for group in 0..<groups {
+                        let base = (local * groups + group) * 68
+                        func bf16(_ offset: Int) -> Float {
+                            Float(bitPattern: UInt32(tiles[offset]) << 16 | UInt32(tiles[offset + 1]) << 24)
+                        }
+                        let scale = bf16(base + 64), bias = bf16(base + 66)
+                        for d in 0..<64 {
+                            let weight = Double(Float(tiles[base + d]) * scale + bias)
+                            for token in 0..<batch {
+                                dot[token] += Double(input[token][group * 64 + d]) * weight
+                            }
+                        }
+                    }
+                    for token in 0..<batch {
+                        let expected = Float(dot[token]), observed = Float(actual[token][covered + local])
+                        let delta = abs(expected - observed)
+                        largest = max(largest, delta)
+                        if !delta.isFinite || delta > tolerance.absolute + tolerance.relative * max(abs(expected), abs(observed)) {
+                            mismatches += 1
+                        }
+                    }
+                }
+            }
+            covered += Int(range.length)
+        }
+        guard covered == rows else { throw Failure.sourceExtent }
+        let report = Report(rank: rank, layer: layer, packageDigest: digest,
+                            neuralEngineOperations: projection.operationNames, comparedElements: covered * batch,
+                            mismatches: mismatches, maxAbsoluteError: largest)
+        print(String(decoding: try JSONEncoder().encode(report), as: UTF8.self))
+        guard mismatches == 0 else { throw Failure.parity(mismatches) }
+    }
+}
