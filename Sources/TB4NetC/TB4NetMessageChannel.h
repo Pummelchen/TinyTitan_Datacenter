@@ -1,0 +1,63 @@
+#ifndef TTDD_TB4NET_MESSAGE_CHANNEL_H
+#define TTDD_TB4NET_MESSAGE_CHANNEL_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct wt_tb4_message_channel wt_tb4_message_channel_t;
+
+typedef struct wt_tb4_message_channel_stats {
+  uint64_t messages_sent;
+  uint64_t messages_received;
+  uint64_t retransmits;
+  uint64_t fec_recovered;
+  uint64_t duplicate_packets;
+  uint64_t malformed_packets;
+  uint64_t wrong_transfer_packets;
+  uint64_t flow_control_waits;
+  uint64_t queue_high_watermark;
+  uint32_t last_packets_total;
+  int32_t last_sha256_ok;
+} wt_tb4_message_channel_stats_t;
+
+#define WT_TB4_FAULT_DROP_DATA 1
+#define WT_TB4_FAULT_DROP_PARITY 2
+#define WT_TB4_FAULT_HOLD_DATA 3
+#define WT_TB4_FAULT_DUPLICATE_DATA 4
+#define WT_TB4_FAULT_WRONG_TRANSFER_DATA 5
+#define WT_TB4_FAULT_CORRUPT_DATA 6
+#define WT_TB4_FAULT_TRUNCATE_DATA 7
+
+int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
+                                    const char *peer_host, uint16_t peer_port,
+                                    uint32_t chunk_size, uint32_t fec_k,
+                                    uint32_t timeout_ms, uint32_t max_message_bytes,
+                                    uint32_t max_queued_messages,
+                                    wt_tb4_message_channel_t **out_channel);
+
+int32_t wt_tb4_message_channel_send(wt_tb4_message_channel_t *channel, uint32_t transfer_id,
+                                    const uint8_t *data, size_t length);
+
+int32_t wt_tb4_message_channel_recv(wt_tb4_message_channel_t *channel, uint8_t *buffer,
+                                    size_t capacity, size_t *out_length);
+
+uint16_t wt_tb4_message_channel_local_port(const wt_tb4_message_channel_t *channel);
+
+int32_t wt_tb4_message_channel_inject_fault(wt_tb4_message_channel_t *channel, int32_t fault,
+                                            uint32_t packet_index);
+
+int32_t wt_tb4_message_channel_get_stats(wt_tb4_message_channel_t *channel,
+                                         wt_tb4_message_channel_stats_t *out_stats);
+
+void wt_tb4_message_channel_close(wt_tb4_message_channel_t *channel);
+void wt_tb4_message_channel_destroy(wt_tb4_message_channel_t *channel);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

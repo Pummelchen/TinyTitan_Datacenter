@@ -47,7 +47,11 @@ let package = Package(
             dependencies: ["Core", "Package", "Transport", "MetalBackend", "Packer", "Runtime"],
             swiftSettings: swiftSettings
         ),
-        .testTarget(name: "TB4NetTests", swiftSettings: swiftSettings),
+        .testTarget(
+            name: "TB4NetTests",
+            dependencies: ["TB4Net", "TB4NetC", "Transport", "Core"],
+            swiftSettings: swiftSettings
+        ),
         .testTarget(name: "CoreTests", dependencies: ["Core"], swiftSettings: swiftSettings),
         .testTarget(
             name: "PackageTests",

@@ -1,0 +1,377 @@
+import Darwin
+import Foundation
+import XCTest
+import Core
+import Transport
+@testable import TB4Net
+
+final class TB4NetMessageChannelTests: XCTestCase {
+    private static let host = "127.0.0.1"
+
+    func testSimultaneousOppositeDirectionSendsPreserveExactFrames() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 4096)
+        defer { pair.close() }
+        let _: any FrameChannel = pair.first
+        let _: any FrameChannel = pair.second
+
+        let payloadAB = Self.bytes(1031, salt: 7)
+        let payloadBA = Self.bytes(777, salt: 19)
+        let headerAB = Self.header(sender: 1, sequence: 41, layer: 8, payloadLength: payloadAB.count)
+        let headerBA = Self.header(sender: 2, sequence: 42, layer: 9, payloadLength: payloadBA.count)
+        let sends = AsyncResults(count: 2)
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global().async {
+            sends.set(0, Result { try Self.send(pair.first, header: headerAB, payload: payloadAB) })
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global().async {
+            sends.set(1, Result { try Self.send(pair.second, header: headerBA, payload: payloadBA) })
+            group.leave()
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 3), .success)
+        try sends.get()
+
+        let receivedAB = try Self.receive(pair.second, matching: headerAB)
+        let receivedBA = try Self.receive(pair.first, matching: headerBA)
+        XCTAssertEqual(receivedAB.header, headerAB)
+        XCTAssertEqual(receivedAB.payload, payloadAB)
+        XCTAssertEqual(receivedBA.header, headerBA)
+        XCTAssertEqual(receivedBA.payload, payloadBA)
+        XCTAssertEqual(Self.stats(pair.first).messagesSent, 1)
+        XCTAssertEqual(Self.stats(pair.first).messagesReceived, 1)
+        XCTAssertEqual(Self.stats(pair.second).messagesSent, 1)
+        XCTAssertEqual(Self.stats(pair.second).messagesReceived, 1)
+    }
+
+    func testWrongFrameSenderIsRejectedBeforePayloadBufferIsChanged() throws {
+        let pair = try Self.makePair()
+        defer { pair.close() }
+        let payload: [UInt8] = [0x10, 0x20, 0x30, 0x40]
+        let expected = Self.header(sender: 1, sequence: 9, layer: 3, payloadLength: payload.count)
+        try Self.send(pair.first, header: expected, payload: payload)
+
+        let destination = UnsafeMutableRawPointer.allocate(byteCount: payload.count, alignment: 1)
+        defer { destination.deallocate() }
+        destination.initializeMemory(as: UInt8.self, repeating: 0xCC, count: payload.count)
+        XCTAssertThrowsError(try pair.second.recvFrame(
+            expectedType: expected.wireType,
+            expectedSequenceID: expected.sequenceID,
+            expectedDigestPrefix: expected.clusterDigestPrefix,
+            expectedLength: expected.payloadLength,
+            payloadBuffer: destination,
+            expectedSenderRank: 2
+        )) { error in
+            XCTAssertEqual(error as? TransportError, .unexpectedSenderRank(expected: 2, actual: 1))
+        }
+        XCTAssertEqual(Array(UnsafeRawBufferPointer(start: destination, count: payload.count)), [UInt8](repeating: 0xCC, count: 4))
+    }
+
+    func testLostDataAndParityCauseOnlySelectiveRetransmission() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 4096)
+        defer { pair.close() }
+        try pair.first.injectPacketFault(.dropData, packetIndex: 1)
+        try pair.first.injectPacketFault(.dropParity, packetIndex: 0)
+        let payload = Self.bytes(900, salt: 11)
+        let expected = Self.header(sender: 1, sequence: 50, layer: 0, payloadLength: payload.count)
+        try Self.send(pair.first, header: expected, payload: payload)
+
+        let actual = try Self.receive(pair.second, matching: expected)
+        XCTAssertEqual(actual.payload, payload)
+        XCTAssertEqual(Self.stats(pair.first).retransmissions, 1)
+        XCTAssertEqual(Self.stats(pair.second).lastSHA256OK, true)
+    }
+
+    func testSinglePacketLossIsRecoveredByFECWithoutRetransmission() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 4096)
+        defer { pair.close() }
+        try pair.first.injectPacketFault(.dropData, packetIndex: 1)
+        let payload = Self.bytes(700, salt: 13)
+        let expected = Self.header(sender: 1, sequence: 51, layer: 1, payloadLength: payload.count)
+        try Self.send(pair.first, header: expected, payload: payload)
+
+        XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
+        XCTAssertEqual(Self.stats(pair.second).fecRecovered, 1)
+        XCTAssertEqual(Self.stats(pair.first).retransmissions, 0)
+    }
+
+    func testDuplicateAndOutOfOrderDataDeliverOneExactMessage() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, timeoutMilliseconds: 150, maxMessageBytes: 4096)
+        defer { pair.close() }
+        try pair.first.injectPacketFault(.holdData, packetIndex: 0)
+        try pair.first.injectPacketFault(.duplicateData, packetIndex: 1)
+        let payload = Self.bytes(800, salt: 17)
+        let expected = Self.header(sender: 1, sequence: 52, layer: 2, payloadLength: payload.count)
+        try Self.send(pair.first, header: expected, payload: payload)
+
+        XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
+        XCTAssertGreaterThanOrEqual(Self.stats(pair.second).duplicatePackets, 1)
+        XCTAssertEqual(Self.stats(pair.second).messagesReceived, 1)
+        XCTAssertThrowsError(try Self.receive(pair.second, matching: expected)) {
+            XCTAssertEqual($0 as? TB4NetFrameChannelError, .timeout)
+        }
+    }
+
+    func testWrongTransferPacketIsRejectedAndOriginalBytesStillArrive() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 4096)
+        defer { pair.close() }
+        try pair.first.injectPacketFault(.wrongTransferData, packetIndex: 0)
+        let payload = Self.bytes(600, salt: 23)
+        let expected = Self.header(sender: 1, sequence: 53, layer: 4, payloadLength: payload.count)
+        try Self.send(pair.first, header: expected, payload: payload)
+
+        XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
+        XCTAssertEqual(Self.stats(pair.second).wrongTransferPackets, 1)
+    }
+
+    func testCorruptAndTruncatedPacketsFailCRCOrLengthChecksBeforeAcceptance() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 4096)
+        defer { pair.close() }
+        try pair.first.injectPacketFault(.corruptData, packetIndex: 0)
+        try pair.first.injectPacketFault(.truncateData, packetIndex: 1)
+        let payload = Self.bytes(650, salt: 29)
+        let expected = Self.header(sender: 1, sequence: 54, layer: 5, payloadLength: payload.count)
+        try Self.send(pair.first, header: expected, payload: payload)
+
+        XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
+        XCTAssertGreaterThanOrEqual(Self.stats(pair.second).malformedPackets, 2)
+    }
+
+    func testReceiveQueueBoundBackpressuresSenderUntilSpaceIsAvailable() throws {
+        let pair = try Self.makePair(timeoutMilliseconds: 2_000, maxQueuedMessages: 1)
+        defer { pair.close() }
+        let firstPayload = Self.bytes(200, salt: 31)
+        let secondPayload = Self.bytes(220, salt: 37)
+        let first = Self.header(sender: 1, sequence: 60, layer: 0, payloadLength: firstPayload.count)
+        let second = Self.header(sender: 1, sequence: 61, layer: 0, payloadLength: secondPayload.count)
+        try Self.send(pair.first, header: first, payload: firstPayload)
+
+        let pending = AsyncResults(count: 1)
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global().async {
+            pending.set(0, Result { try Self.send(pair.first, header: second, payload: secondPayload) })
+            group.leave()
+        }
+        let deadline = Date().addingTimeInterval(1)
+        while Self.stats(pair.second).flowControlWaits == 0 && Date() < deadline {
+            usleep(5_000)
+        }
+        XCTAssertGreaterThan(Self.stats(pair.second).flowControlWaits, 0)
+        XCTAssertNil(pending.value(at: 0))
+        XCTAssertEqual(try Self.receive(pair.second, matching: first).payload, firstPayload)
+        XCTAssertEqual(group.wait(timeout: .now() + 2), .success)
+        try pending.get()
+        XCTAssertEqual(try Self.receive(pair.second, matching: second).payload, secondPayload)
+        XCTAssertEqual(Self.stats(pair.second).queueHighWatermark, 1)
+    }
+
+    func testOversizeMessageAndWildcardBindAreRejectedLocally() throws {
+        let pair = try Self.makePair(maxMessageBytes: 128)
+        defer { pair.close() }
+        let payload = Self.bytes(200, salt: 41)
+        let tooLarge = Self.header(sender: 1, sequence: 70, layer: 0, payloadLength: payload.count)
+        XCTAssertThrowsError(try Self.send(pair.first, header: tooLarge, payload: payload)) {
+            XCTAssertEqual($0 as? TB4NetFrameChannelError, .messageTooLarge)
+        }
+        XCTAssertThrowsError(try TB4NetFrameChannel(
+            localHost: "0.0.0.0", localPort: 0,
+            peerHost: Self.host, peerPort: pair.second.localPort
+        )) {
+            XCTAssertEqual($0 as? TB4NetFrameChannelError, .invalidArgument)
+        }
+    }
+
+    func testReceiveTimeoutReturnsWithoutAMessage() throws {
+        let pair = try Self.makePair(timeoutMilliseconds: 60)
+        defer { pair.close() }
+        let expected = Self.header(sender: 1, sequence: 80, layer: 0, payloadLength: 1)
+        let start = Date()
+        XCTAssertThrowsError(try Self.receive(pair.second, matching: expected)) {
+            XCTAssertEqual($0 as? TB4NetFrameChannelError, .timeout)
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+    }
+
+    func testCloseUnblocksPendingReceiveAndHandshake() throws {
+        let unusedPort = try Self.reservePort()
+        let channel = try TB4NetFrameChannel(
+            localHost: Self.host, localPort: 0,
+            peerHost: Self.host, peerPort: unusedPort,
+            timeoutMilliseconds: 10_000
+        )
+        let pending = AsyncResults(count: 2)
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global().async {
+            pending.set(0, Result {
+                _ = try Self.receive(channel, matching: Self.header(sender: 2, sequence: 90, layer: 0, payloadLength: 1))
+            })
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global().async {
+            pending.set(1, Result {
+                try Self.send(channel, header: Self.header(sender: 1, sequence: 91, layer: 0, payloadLength: 1), payload: [0xAA])
+            })
+            group.leave()
+        }
+        usleep(100_000)
+        channel.close()
+        XCTAssertEqual(group.wait(timeout: .now() + 2), .success)
+        for index in 0..<2 {
+            guard case .failure(let error)? = pending.value(at: index) else {
+                XCTFail("Pending operation \(index) did not fail on close")
+                continue
+            }
+            XCTAssertEqual(error as? TB4NetFrameChannelError, .closed)
+        }
+        channel.close()
+    }
+
+    private static func makePair(
+        chunkSize: UInt32 = 256,
+        fecK: UInt32 = 4,
+        timeoutMilliseconds: UInt32 = 1_000,
+        maxMessageBytes: UInt32 = 16 * 1024,
+        maxQueuedMessages: UInt32 = 4
+    ) throws -> ChannelPair {
+        let firstPort = try Self.reservePort()
+        var secondPort = try Self.reservePort()
+        while secondPort == firstPort { secondPort = try Self.reservePort() }
+        let first = try TB4NetFrameChannel(
+            localHost: Self.host, localPort: firstPort,
+            peerHost: Self.host, peerPort: secondPort,
+            chunkSize: chunkSize, fecK: fecK,
+            timeoutMilliseconds: timeoutMilliseconds,
+            maxMessageBytes: maxMessageBytes,
+            maxQueuedMessages: maxQueuedMessages
+        )
+        do {
+            let second = try TB4NetFrameChannel(
+                localHost: Self.host, localPort: secondPort,
+                peerHost: Self.host, peerPort: firstPort,
+                chunkSize: chunkSize, fecK: fecK,
+                timeoutMilliseconds: timeoutMilliseconds,
+                maxMessageBytes: maxMessageBytes,
+                maxQueuedMessages: maxQueuedMessages
+            )
+            return ChannelPair(first: first, second: second)
+        } catch {
+            first.close()
+            throw error
+        }
+    }
+
+    private static func reservePort() throws -> UInt16 {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { throw POSIXError(.EIO) }
+        defer { close(fd) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        XCTAssertEqual(inet_pton(AF_INET, host, &address.sin_addr), 1)
+        let result = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard result == 0 else { throw POSIXError(.EIO) }
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        guard withUnsafeMutablePointer(to: &address, {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &length)
+            }
+        }) == 0 else { throw POSIXError(.EIO) }
+        return UInt16(bigEndian: address.sin_port)
+    }
+
+    private static func header(sender: UInt8, sequence: UInt64, layer: UInt8, payloadLength: Int) -> WireFrameHeader {
+        WireFrameHeader(
+            messageType: .allGather,
+            senderRank: Rank(rawValue: sender)!,
+            hopIndex: 0,
+            layer: layer,
+            payloadLength: UInt32(payloadLength),
+            sequenceID: sequence,
+            clusterDigestPrefix: 0xF0E0_D0C0_B0A0_9080
+        )
+    }
+
+    private static func bytes(_ count: Int, salt: UInt8) -> [UInt8] {
+        (0..<count).map { index in
+            UInt8(truncatingIfNeeded: index &* 31 &+ Int(salt) &* 7)
+        }
+    }
+
+    private static func send(_ channel: TB4NetFrameChannel, header: WireFrameHeader, payload: [UInt8]) throws {
+        try payload.withUnsafeBytes { bytes in
+            try channel.sendFrame(header: header, payload: bytes.baseAddress)
+        }
+    }
+
+    private static func receive(
+        _ channel: TB4NetFrameChannel,
+        matching expected: WireFrameHeader
+    ) throws -> (header: WireFrameHeader, payload: [UInt8]) {
+        let count = Int(expected.payloadLength)
+        let destination = UnsafeMutableRawPointer.allocate(byteCount: max(1, count), alignment: 1)
+        defer { destination.deallocate() }
+        let actual = try channel.recvFrame(
+            expectedType: expected.wireType,
+            expectedSequenceID: expected.sequenceID,
+            expectedDigestPrefix: expected.clusterDigestPrefix,
+            expectedLength: expected.payloadLength,
+            payloadBuffer: destination,
+            expectedSenderRank: expected.senderRank
+        )
+        return (actual, Array(UnsafeRawBufferPointer(start: destination, count: count)))
+    }
+
+    private static func stats(_ channel: TB4NetFrameChannel) -> TB4NetMessageChannelStats {
+        channel.statistics
+    }
+}
+
+private extension WireFrameHeader {
+    var wireType: WireMessageType { WireMessageType(rawValue: messageType)! }
+}
+
+private final class AsyncResults: @unchecked Sendable {
+    private let lock = NSLock()
+    private var results: [Result<Void, Error>?]
+
+    init(count: Int) {
+        results = Array(repeating: nil, count: count)
+    }
+
+    func set(_ index: Int, _ result: Result<Void, Error>) {
+        lock.lock()
+        results[index] = result
+        lock.unlock()
+    }
+
+    func value(at index: Int) -> Result<Void, Error>? {
+        lock.lock()
+        defer { lock.unlock() }
+        return results[index]
+    }
+
+    func get() throws {
+        for index in results.indices {
+            guard let result = value(at: index) else { continue }
+            try result.get()
+        }
+    }
+}
+
+private struct ChannelPair {
+    let first: TB4NetFrameChannel
+    let second: TB4NetFrameChannel
+
+    func close() {
+        first.close()
+        second.close()
+    }
+}
