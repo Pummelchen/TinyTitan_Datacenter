@@ -11,6 +11,7 @@ Current state: **Plan V3** is proposed and implementation is authorized. The ver
 - **[BF16 MTP-only overlay design and report](2026-11-30-mtp-overlay.md)** — deterministic base-bound overlays, strict cluster validation, CLI usage, exact original-byte coverage, and the unchanged execution gate.
 - **[Fail-closed TB4 discovery](2026-12-01-tb4-discovery.md)** — hardware/interface, direct-route, MTU, topology, and peer-rank validation before production collectives.
 - **[Four-node weight integrity](2026-12-01-weight-verification.md)** — complete base/overlay source hashes and the node3 range repair.
+- **[FP16 parity comparator gate](2026-12-01-fp16-parity-comparator.md)** — bounded 32K TT↔TTDD comparison surface, fixed tolerances, and separate KV8 qualification.
 - **[Node1 distributed backend review report](2026-11-30-node1-distributed-backend-review.md)** — real-packer Q8 assembly, transactional expert bytes, pooled/ragged QSA checkpoints, fixed-FP16 PLE, and the unchanged real-layer gates. Synthetic tests are not production-ready evidence.
 
 1. [Plan V3 lossless SSDAI reshaping analysis and benchmarks](2026-11-29-plan-v3-reshaping-benchmarks.md) — 4-way group-64 tensor-sliced routed & shared experts (`192/192/128/128` rotated, zero re-quantization), live `node1` cold NVMe `544/816 KiB` 4R benchmarks (`1.62 GiB/s`), live fused 10-expert Metal Q4 GEMV (`70.94 GiB/s`), real trace straggler reduction (`2.05× → 1.10×`), and Metal-native packing.
