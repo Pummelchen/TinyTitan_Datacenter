@@ -264,6 +264,7 @@ public final class DistributedLayerExecutor {
     private let backend: any DistributedLayerBackend
     private let allReduce: any DistributedFP32AllReducing
     private let layout = SlicedExpertLayout()
+    private let prefetcher = PredictivePrefetcher()
     private let observeRoutedActivations: Bool
 
     public init(
@@ -412,6 +413,12 @@ public final class DistributedLayerExecutor {
         try perform(.cacheLoad, trace: &trace) {
             let misses = routedSlices.filter { !$0.cache.isHit }
             if !misses.isEmpty { try backend.loadExpertSlices(misses) }
+        }
+        if let concrete = backend as? DistributedBackend {
+            let predicted = prefetcher.recordAndPredictNext(
+                layer: layer, routedExperts: routes.map(\.expertID), maxPrefetch: 6
+            )
+            concrete.prefetchExpertKeys(predicted)
         }
         var moePartial: [Float]
         let routedActivations: [Float16]?

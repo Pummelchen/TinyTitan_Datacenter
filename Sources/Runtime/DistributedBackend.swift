@@ -186,6 +186,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private let cacheCapacity: Int
     private let expertSlab: MTLBuffer
     private let slotByteStride: Int
+    private let prefetchPool: PrefetchStagingPool
     private var readers: [PackagePath: NVMeSliceReader] = [:]
     private var buffers: [DistributedWeightKey: MTLBuffer] = [:]
     private var cachedLMHeadBuffer: MTLBuffer?
@@ -255,6 +256,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             + configuration.hiddenDim * (maximumChannels / 64) * 36
         self.slotByteStride = (rawMaximum + 16_383) / 16_384 * 16_384
         self.expertSlab = try context.makeSharedBuffer(byteCount: cacheCapacity * slotByteStride)
+        self.prefetchPool = PrefetchStagingPool(maxSlots: 6, slotByteStride: self.slotByteStride)
     }
 
     deinit {
@@ -558,9 +560,29 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
     }
 
+    public func prefetchExpertKeys(_ keys: [ExpertKey]) {
+        guard !enableExpertRollbackBackups, !keys.isEmpty else { return }
+        let resident = Set(expertSlotKeys.compactMap { $0 })
+        var reqs: [(key: ExpertKey, reader: NVMeSliceReader, fileOffset: UInt64, byteCount: Int)] = []
+        for key in keys where !resident.contains(key) {
+            guard let slice = try? layout.routedSlice(layer: key.layer, expert: key.expert, rank: rank) else { continue }
+            let name = "model.language_model.layers.\(key.layer).mlp.experts.\(key.expert).fused_q4"
+            guard let placement = manifest.placements.first(where: { $0.tensor.rawValue == name }),
+                  let url = resolvedPayloads[placement.payloadPath],
+                  let r = try? reader(path: placement.payloadPath, url: url)
+            else { continue }
+            let expected = alignedExpertBytes(channels: Int(slice.channelCount), tileBytes: 36)
+            guard placement.payloadRange.length == UInt64(expected) else { continue }
+            reqs.append((key: key, reader: r, fileOffset: placement.payloadRange.offset, byteCount: expected))
+        }
+        prefetchPool.schedule(requests: reqs)
+    }
+
     public func loadExpertSlices(_ slices: [DistributedRoutedSlice]) throws {
         if !enableExpertRollbackBackups {
-            let directRequests = try slices.map { routed -> (NVMeSliceReader, SliceReadRequest, Int, ExpertKey) in
+            var diskRequests: [(NVMeSliceReader, SliceReadRequest, Int, ExpertKey)] = []
+            var loadedSlots: [(Int, ExpertKey)] = []
+            for routed in slices {
                 let slot = routed.cache.slotIndex
                 guard slot >= 0, slot < cacheCapacity else {
                     throw DistributedBackendError.invalidCacheSlot(slot)
@@ -570,27 +592,35 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 guard placement.payloadRange.length == UInt64(expected) else {
                     throw DistributedBackendError.invalidPlacement(placement.tensor.rawValue)
                 }
+                let dest = expertSlab.contents().advanced(by: slot * slotByteStride)
+                let key = ExpertKey(
+                    layer: UInt8(try activeExpertLayer ?? Self.expertLayer(placement: placement)),
+                    expert: UInt16(routed.route.expertID)
+                )
+                if prefetchPool.waitAndCopyIfReady(key: key, destination: dest, expectedBytes: expected) {
+                    loadedSlots.append((slot, key))
+                    continue
+                }
                 guard let url = resolvedPayloads[placement.payloadPath] else {
                     throw DistributedBackendError.missingPlacement(placement.payloadPath.rawValue)
                 }
                 let reader = try reader(path: placement.payloadPath, url: url)
-                let dest = expertSlab.contents().advanced(by: slot * slotByteStride)
-                return (reader, SliceReadRequest(
+                diskRequests.append((reader, SliceReadRequest(
                     fileOffset: placement.payloadRange.offset,
                     byteCount: expected, destination: dest
-                ), slot, ExpertKey(
-                    layer: UInt8(try activeExpertLayer ?? Self.expertLayer(placement: placement)),
-                    expert: UInt16(routed.route.expertID)
-                ))
+                ), slot, key))
+                loadedSlots.append((slot, key))
             }
-            let grouped = Dictionary(grouping: directRequests, by: { ObjectIdentifier($0.0) })
-            for group in grouped.values {
-                let reader = group[0].0
-                try measure(.nvme, operation: "experts.load") {
-                    try reader.readBatch(group.map(\.1))
+            if !diskRequests.isEmpty {
+                let grouped = Dictionary(grouping: diskRequests, by: { ObjectIdentifier($0.0) })
+                for group in grouped.values {
+                    let reader = group[0].0
+                    try measure(.nvme, operation: "experts.load") {
+                        try reader.readBatch(group.map(\.1))
+                    }
                 }
             }
-            for (_, _, slot, key) in directRequests {
+            for (slot, key) in loadedSlots {
                 expertSlotKeys[slot] = key
             }
             return

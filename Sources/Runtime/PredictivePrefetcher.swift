@@ -34,3 +34,74 @@ public final class PredictivePrefetcher: @unchecked Sendable {
         return candidates.map { ExpertKey(layer: UInt8(nextLayer), expert: UInt16($0)) }
     }
 }
+
+/// Thread-safe, 16 KiB-aligned staging pool for Phase B1 asynchronous F_NOCACHE NVMe prefetching.
+public final class PrefetchStagingPool: @unchecked Sendable {
+    private let maxSlots: Int
+    private let slotByteStride: Int
+    private let storage: UnsafeMutableRawPointer
+    private let queue = DispatchQueue(label: "ttdd.nvme.prefetch", qos: .userInitiated)
+    private let lock = NSLock()
+    private let group = DispatchGroup()
+    private var ready: [ExpertKey: (slot: Int, byteCount: Int)] = [:]
+
+    public init(maxSlots: Int = 6, slotByteStride: Int) {
+        self.maxSlots = maxSlots
+        self.slotByteStride = slotByteStride
+        self.storage = UnsafeMutableRawPointer.allocate(byteCount: maxSlots * slotByteStride, alignment: 16_384)
+    }
+
+    deinit {
+        group.wait()
+        storage.deallocate()
+    }
+
+    public func schedule(
+        requests: [(key: ExpertKey, reader: NVMeSliceReader, fileOffset: UInt64, byteCount: Int)]
+    ) {
+        group.wait()
+        let capped = Array(requests.prefix(maxSlots))
+        lock.lock()
+        ready.removeAll(keepingCapacity: true)
+        lock.unlock()
+        guard !capped.isEmpty else { return }
+
+        group.enter()
+        queue.async { [self] in
+            defer { self.group.leave() }
+            var grouped: [ObjectIdentifier: (NVMeSliceReader, [SliceReadRequest], [(ExpertKey, Int, Int)])] = [:]
+            for (slot, item) in capped.enumerated() {
+                guard item.byteCount <= self.slotByteStride else { continue }
+                let dest = self.storage.advanced(by: slot * self.slotByteStride)
+                let req = SliceReadRequest(fileOffset: item.fileOffset, byteCount: item.byteCount, destination: dest)
+                let id = ObjectIdentifier(item.reader)
+                if var entry = grouped[id] {
+                    entry.1.append(req)
+                    entry.2.append((item.key, slot, item.byteCount))
+                    grouped[id] = entry
+                } else {
+                    grouped[id] = (item.reader, [req], [(item.key, slot, item.byteCount)])
+                }
+            }
+            for (_, (reader, readReqs, meta)) in grouped {
+                if (try? reader.readBatch(readReqs)) != nil {
+                    self.lock.lock()
+                    for (key, slot, byteCount) in meta {
+                        self.ready[key] = (slot, byteCount)
+                    }
+                    self.lock.unlock()
+                }
+            }
+        }
+    }
+
+    public func waitAndCopyIfReady(key: ExpertKey, destination: UnsafeMutableRawPointer, expectedBytes: Int) -> Bool {
+        group.wait()
+        lock.lock()
+        let entry = ready.removeValue(forKey: key)
+        lock.unlock()
+        guard let entry, entry.byteCount == expectedBytes else { return false }
+        memcpy(destination, storage.advanced(by: entry.slot * slotByteStride), expectedBytes)
+        return true
+    }
+}
