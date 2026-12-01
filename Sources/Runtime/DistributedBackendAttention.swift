@@ -407,15 +407,17 @@ extension DistributedBackend: DistributedQSAObserving {
             UInt64(qRows + Int(rank.rawValue) * localQ),
             UInt64(qRows * 2 + Int(rank.rawValue) * localV),
         ]
-        var qkv: [Float] = []
+        var qkvBuffers: [(MTLBuffer, Int)] = []
         var convBytes: [UInt8] = []
         for (index, offset) in ranges.enumerated() {
             let rows = index == 2 ? localV : localQ
-            qkv += try q8Project(
-                name: prefix + ".in_proj_qkv.weight", rows: totalRows,
-                columns: configuration.hiddenDim, input: input,
-                logicalRange: (offset, UInt64(rows)), logicalDimension: 0
+            let w = try q8WeightBuffer(
+                named: prefix + ".in_proj_qkv.weight",
+                shape: [UInt64(totalRows), UInt64(configuration.hiddenDim)],
+                logicalRange: (offset, UInt64(rows)), logicalDimension: 0,
+                expectedBytes: rows * (configuration.hiddenDim / 64) * 68
             )
+            qkvBuffers.append((w, rows))
             let conv: TensorPlacement
             if let p3d = try? placement(
                 named: prefix + ".conv1d.weight", shape: [UInt64(totalRows), 1, 4],
@@ -430,24 +432,42 @@ extension DistributedBackend: DistributedQSAObserving {
             }
             convBytes += try cachedShardData(placement: conv, byteCount: rows * 4 * 2)
         }
-        let z = try q8Project(
-            name: prefix + ".in_proj_z.weight", rows: vRows,
-            columns: configuration.hiddenDim, input: input,
+        let zBuf = try q8WeightBuffer(
+            named: prefix + ".in_proj_z.weight",
+            shape: [UInt64(vRows), UInt64(configuration.hiddenDim)],
             logicalRange: (UInt64(Int(rank.rawValue) * localV), UInt64(localV)),
-            logicalDimension: 0
+            logicalDimension: 0,
+            expectedBytes: localV * (configuration.hiddenDim / 64) * 68
         )
-        let a = try q8Project(
-            name: prefix + ".in_proj_a.weight", rows: valueHeads,
-            columns: configuration.hiddenDim, input: input,
+        let aBuf = try q8WeightBuffer(
+            named: prefix + ".in_proj_a.weight",
+            shape: [UInt64(valueHeads), UInt64(configuration.hiddenDim)],
             logicalRange: (UInt64(Int(rank.rawValue) * configuration.gdnLocalValueHeads), UInt64(configuration.gdnLocalValueHeads)),
-            logicalDimension: 0
+            logicalDimension: 0,
+            expectedBytes: configuration.gdnLocalValueHeads * (configuration.hiddenDim / 64) * 68
         )
-        let b = try q8Project(
-            name: prefix + ".in_proj_b.weight", rows: valueHeads,
-            columns: configuration.hiddenDim, input: input,
+        let bBuf = try q8WeightBuffer(
+            named: prefix + ".in_proj_b.weight",
+            shape: [UInt64(valueHeads), UInt64(configuration.hiddenDim)],
             logicalRange: (UInt64(Int(rank.rawValue) * configuration.gdnLocalValueHeads), UInt64(configuration.gdnLocalValueHeads)),
-            logicalDimension: 0
+            logicalDimension: 0,
+            expectedBytes: configuration.gdnLocalValueHeads * (configuration.hiddenDim / 64) * 68
         )
+        let batched = try q8ProjectBatch(
+            input: input,
+            projections: [
+                qkvBuffers[0], qkvBuffers[1], qkvBuffers[2],
+                (zBuf, localV),
+                (aBuf, configuration.gdnLocalValueHeads),
+                (bBuf, configuration.gdnLocalValueHeads),
+            ],
+            columns: configuration.hiddenDim,
+            operation: prefix + ".in_proj_batch"
+        )
+        let qkv = batched[0] + batched[1] + batched[2]
+        let z = batched[3]
+        let a = batched[4]
+        let b = batched[5]
         let aLog = try bf16Shard(
             named: prefix + ".A_log", count: valueHeads,
             offset: Int(rank.rawValue) * configuration.gdnLocalValueHeads,

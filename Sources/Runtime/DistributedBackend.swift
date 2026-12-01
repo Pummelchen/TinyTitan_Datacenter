@@ -582,6 +582,32 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         return floats(output, count: rows)
     }
 
+    func q8ProjectBatch(
+        input: [Float],
+        projections: [(buffer: MTLBuffer, rows: Int)],
+        columns: Int,
+        operation: String
+    ) throws -> [[Float]] {
+        guard columns > 0, columns % 64 == 0, input.count == columns else {
+            throw DistributedBackendError.invalidShape(operation)
+        }
+        let rounded = input.map { Float(Float16($0)) }
+        let inputBuffer = try buffer(rounded)
+        let outputs = try projections.map { try context.makeSharedBuffer(byteCount: $0.rows * 4) }
+        try gpu(operation) { command in
+            for (index, proj) in projections.enumerated() {
+                try MetalOps.encodeInlineQ8GEMV(
+                    context: context, commandBuffer: command,
+                    tiles: proj.buffer, x: inputBuffer, y: outputs[index],
+                    rows: proj.rows, cols: columns
+                )
+            }
+        }
+        return zip(outputs, projections).map { out, proj in
+            floats(out, count: proj.rows).map { Float(Float16($0)) }
+        }
+    }
+
     func q8ProjectExisting(
         buffer tiles: MTLBuffer, rows: Int, columns: Int, input: [Float], operation: String
     ) throws -> [Float] {
