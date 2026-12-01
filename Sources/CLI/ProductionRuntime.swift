@@ -11,6 +11,7 @@ extension DistributedCoordinatedTransport: ProductionRuntimeTransporting {}
 final class ProductionRuntime {
     let package: VerifiedNodePackage
     let backend: DistributedBackend
+    let coordinatedTransport: DistributedCoordinatedTransport
     let transport: any ProductionRuntimeTransporting
     let executor: DistributedLayerExecutor
 
@@ -18,7 +19,8 @@ final class ProductionRuntime {
         rank: Rank,
         packagesRoot: URL,
         cacheCapacity: Int = 2_240,
-        timeoutSeconds: Int = 10
+        timeoutSeconds: Int = 10,
+        observeRoutedActivations: Bool = true
     ) throws -> ProductionRuntime {
         let packageRoot = packagesRoot.appending(path: "node\(rank.rawValue + 1)", directoryHint: .isDirectory)
         let package = try PackageLoader.loadVerifiedNodePackage(root: packageRoot)
@@ -45,11 +47,12 @@ final class ProductionRuntime {
             backend: backend,
             allReduce: transport,
             cacheCapacity: cacheCapacity,
-            observeRoutedActivations: true
+            observeRoutedActivations: observeRoutedActivations
         )
         return ProductionRuntime(
             package: package,
             backend: backend,
+            coordinatedTransport: transport,
             transport: transport,
             executor: executor
         )
@@ -105,11 +108,13 @@ final class ProductionRuntime {
     private init(
         package: VerifiedNodePackage,
         backend: DistributedBackend,
+        coordinatedTransport: DistributedCoordinatedTransport,
         transport: any ProductionRuntimeTransporting,
         executor: DistributedLayerExecutor
     ) {
         self.package = package
         self.backend = backend
+        self.coordinatedTransport = coordinatedTransport
         self.transport = transport
         self.executor = executor
     }

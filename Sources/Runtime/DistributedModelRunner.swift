@@ -25,17 +25,20 @@ public struct DistributedModelRunConfiguration: Equatable, Codable, Sendable {
     public let prefillChunkSize: Int
     public let vocabularySize: Int
     public let stoppingTokenIDs: [Int]
+    public let perTokenRollbackCheckpoint: Bool
 
     public init(
         maxContextLength: Int = 32768,
         prefillChunkSize: Int = 128,
         vocabularySize: Int = 248320,
-        stoppingTokenIDs: [Int] = [248046, 248044]
+        stoppingTokenIDs: [Int] = [248046, 248044],
+        perTokenRollbackCheckpoint: Bool = true
     ) {
         self.maxContextLength = maxContextLength
         self.prefillChunkSize = prefillChunkSize
         self.vocabularySize = vocabularySize
         self.stoppingTokenIDs = stoppingTokenIDs
+        self.perTokenRollbackCheckpoint = perTokenRollbackCheckpoint
     }
 }
 
@@ -206,7 +209,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         guard !tokens.isEmpty else { throw DistributedModelRunnerError.emptyPrefill }
         try validateCapacity(tokenCount: tokens.count)
         for token in tokens { try validateToken(token) }
-        let saved = try checkpoint()
+        let saved = configuration.perTokenRollbackCheckpoint ? try checkpoint() : nil
         do {
             var results: [DistributedModelStepResult] = []
             results.reserveCapacity(tokens.count)
@@ -223,7 +226,11 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             return results
         } catch {
             try? abort()
-            try rollback(to: saved, originalError: error)
+            if let saved {
+                try rollback(to: saved, originalError: error)
+            } else {
+                phase = .aborted
+            }
             throw error
         }
     }
@@ -235,12 +242,16 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         }
         try validateCapacity(tokenCount: 1)
         try validateToken(token)
-        let saved = try checkpoint()
+        let saved = configuration.perTokenRollbackCheckpoint ? try checkpoint() : nil
         do {
             return try performForward(token: token, isDecode: true)
         } catch {
             try? abort()
-            try rollback(to: saved, originalError: error)
+            if let saved {
+                try rollback(to: saved, originalError: error)
+            } else {
+                phase = .aborted
+            }
             throw error
         }
     }

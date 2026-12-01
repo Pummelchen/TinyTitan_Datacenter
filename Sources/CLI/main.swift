@@ -38,6 +38,17 @@ struct CLI {
                 fputs("tb4-check failed: \(error)\n", stderr)
                 exit(1)
             }
+        case "run":
+            do {
+                let options = try RunModelOptions.parse(Array(args.dropFirst()))
+                let report = try RunModelCommand.run(options: options)
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                print(String(decoding: try encoder.encode(report), as: UTF8.self))
+            } catch {
+                fputs("run failed: \(error)\n", stderr)
+                exit(1)
+            }
         case "run-layer":
             do {
                 let options = try RunLayerOptions.parse(Array(args.dropFirst()))
