@@ -134,14 +134,58 @@ struct CLI {
                 }
                 let state = UnshardedSessionState(geometry: geometry)
                 var trace = try ReferenceTrace(vocabSize: geometry.vocabSize, policy: options.tracePolicy)
-                _ = try runner.prefill(
-                    tokens: tokenIDs, chunkSize: options.chunkSize, state: state, trace: &trace
-                )
+                var generatedTokenIDs: [Int32] = []
+                var logitsByPosition: [Int: [Float]] = [:]
+                func retainsLogits(_ position: Int) -> Bool {
+                    switch options.tracePolicy {
+                    case .full: true
+                    case .bounded(let selectedPositions, _): selectedPositions.contains(position)
+                    }
+                }
+                if options.maxNewTokens > 0 {
+                    generatedTokenIDs = try ReferenceGeneration.generate(
+                        promptTokens: tokenIDs, maxNewTokens: options.maxNewTokens,
+                        prefill: {
+                            try runner.prefill(
+                                tokens: tokenIDs, chunkSize: options.chunkSize, state: state, trace: &trace,
+                                consume: { result in
+                                    let position = state.nextPosition - 1
+                                    if retainsLogits(position) { logitsByPosition[position] = result.finalLogits }
+                                })
+                        },
+                        decode: { token, position in
+                            let result = try runner.forward(
+                                token: token, position: position, state: state, trace: &trace)
+                            if retainsLogits(position) { logitsByPosition[position] = result.finalLogits }
+                            return result
+                        })
+                } else {
+                    _ = try runner.prefill(
+                        tokens: tokenIDs, chunkSize: options.chunkSize, state: state, trace: &trace,
+                        consume: { result in
+                            let position = state.nextPosition - 1
+                            if retainsLogits(position) { logitsByPosition[position] = result.finalLogits }
+                        })
+                }
                 let data = try JSONEncoder().encode(trace)
                 try FileManager.default.createDirectory(
                     at: options.traceOutput.deletingLastPathComponent(), withIntermediateDirectories: true
                 )
                 try data.write(to: options.traceOutput, options: .atomic)
+                if let captureOutput = options.captureOutput {
+                    let capture = try ReferenceCapture(
+                        trace: trace,
+                        promptTokenIDs: tokenIDs.map {
+                            guard let id = Int32(exactly: $0) else {
+                                throw UnshardedModelRunnerError.invalidToken($0)
+                            }
+                            return id
+                        }, generatedTokenIDs: generatedTokenIDs, logitsByPosition: logitsByPosition)
+                    let captureData = try JSONEncoder().encode(capture)
+                    try FileManager.default.createDirectory(
+                        at: captureOutput.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try captureData.write(to: captureOutput, options: .atomic)
+                }
             } catch {
                 fputs("reference blocked: \(error)\n", stderr)
                 exit(1)

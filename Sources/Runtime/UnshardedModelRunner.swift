@@ -98,6 +98,9 @@ public final class UnshardedModelRunner {
         try record(&trace, layer: -1, position: position, name: "embedding.repeated", values: embedding)
         for layer in geometry.layerKinds.indices {
             let prefix = "model.language_model.layers.\(layer)"
+            try detail(
+                &trace, layer: layer, position: position, name: "entry",
+                values: state.residual.map(Float.init))
             if layer == 1 {
                 try runPLE(weights: weights, token: token, position: position, state: state, trace: &trace, prefix: prefix)
             }

@@ -13,12 +13,16 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
     public let chunkSize: Int
     public let tracePolicy: ReferenceTrace.RetentionPolicy
     public let traceOutput: URL
+    public let captureOutput: URL?
+    public let maxNewTokens: Int
 
     public static func parse(_ arguments: [String], ttddRoot: URL) throws -> ReferenceCommandOptions {
         var source: String?
         var prompt: String?
         var tokenText: String?
         var trace: String?
+        var capture: String?
+        var maxNewTokens = 0
         var chunkSize = 128
         var traceMode = "full"
         var selectedPositions: Set<Int>?
@@ -30,7 +34,7 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
         var index = 0
         while index < arguments.count {
             let flag = arguments[index]
-            guard ["--source", "--prompt", "--token-ids", "--trace", "--chunk-size", "--trace-mode", "--trace-positions", "--trace-max-entries", "--trace-max-bytes", "--trace-max-selections", "--trace-max-selected-positions"].contains(flag), index + 1 < arguments.count else {
+            guard ["--source", "--prompt", "--token-ids", "--trace", "--capture", "--max-new", "--chunk-size", "--trace-mode", "--trace-positions", "--trace-max-entries", "--trace-max-bytes", "--trace-max-selections", "--trace-max-selected-positions"].contains(flag), index + 1 < arguments.count else {
                 throw ReferenceCommandError.invalidArguments("unknown or incomplete option")
             }
             let value = arguments[index + 1]
@@ -40,6 +44,12 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
             case "--prompt" where prompt == nil: prompt = value
             case "--token-ids" where tokenText == nil: tokenText = value
             case "--trace" where trace == nil: trace = value
+            case "--capture" where capture == nil: capture = value
+            case "--max-new" where maxNewTokens == 0:
+                guard let parsed = Int(value), parsed > 0 else {
+                    throw ReferenceCommandError.invalidArguments("invalid maximum new tokens")
+                }
+                maxNewTokens = parsed
             case "--chunk-size":
                 guard let parsed = Int(value), parsed > 0 else {
                     throw ReferenceCommandError.invalidArguments("invalid chunk size")
@@ -71,7 +81,7 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
                 }
                 guard !positions.isEmpty else { throw ReferenceCommandError.invalidArguments("empty trace positions") }
                 selectedPositions = Set(positions)
-            case "--source", "--prompt", "--token-ids", "--trace", "--trace-positions":
+            case "--source", "--prompt", "--token-ids", "--trace", "--capture", "--max-new", "--trace-positions":
                 throw ReferenceCommandError.invalidArguments("duplicate \(flag)")
             default: throw ReferenceCommandError.invalidArguments("invalid option")
             }
@@ -108,9 +118,15 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
         let traceURL = URL(fileURLWithPath: trace, relativeTo: root).standardizedFileURL
         guard traceURL.path.hasPrefix(root.path + "/") else { throw ReferenceCommandError.traceOutsideTTDD }
         let containedTrace = try PathContainment.resolveContainedOutputFile(traceURL, under: root)
+        let containedCapture = try capture.map {
+            let url = URL(fileURLWithPath: $0, relativeTo: root).standardizedFileURL
+            guard url.path.hasPrefix(root.path + "/") else { throw ReferenceCommandError.traceOutsideTTDD }
+            return try PathContainment.resolveContainedOutputFile(url, under: root)
+        }
         return ReferenceCommandOptions(
             source: source, prompt: prompt, tokenIDs: tokenIDs, chunkSize: chunkSize,
-            tracePolicy: tracePolicy, traceOutput: containedTrace
+            tracePolicy: tracePolicy, traceOutput: containedTrace, captureOutput: containedCapture,
+            maxNewTokens: maxNewTokens
         )
     }
 

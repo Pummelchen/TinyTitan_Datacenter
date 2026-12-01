@@ -47,6 +47,10 @@ final class UnshardedFP16ReviewTests: XCTestCase {
         }
         XCTAssertEqual(state.residual, [Float16](repeating: expectedResidual, count: 4 * 2560))
         for layer in 0...3 {
+            let entry = try XCTUnwrap(trace.layers.first {
+                $0.layer == layer && $0.position == 0 && $0.name == "entry"
+            })
+            XCTAssertEqual(entry.values.count, 4 * 2560)
             let attention = try XCTUnwrap(trace.layers.first {
                 $0.layer == layer && $0.position == 0 && $0.name == "attention.output"
             })

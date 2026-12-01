@@ -225,7 +225,7 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
     }
 
     func isDiscreteOnly(position: Int?, name: String) -> Bool {
-        guard isDiscreteName(name) else { return false }
+        guard isDiscreteName(name), name != "ple.rows" else { return false }
         if case .bounded(let selectedPositions, _) = policy {
             return position.map { !selectedPositions.contains($0) } ?? true
         }

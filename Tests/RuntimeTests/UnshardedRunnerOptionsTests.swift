@@ -57,6 +57,29 @@ final class UnshardedRunnerOptionsTests: XCTestCase {
     }
 
 
+    func testReferenceOptionsParseContainedCaptureSidecar() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-capture-options-\(UUID().uuidString)/TTDD", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let defaults = try ReferenceCommandOptions.parse([
+            "--source", "source", "--token-ids", "1", "--trace", "trace.json",
+        ], ttddRoot: root)
+        XCTAssertNil(defaults.captureOutput)
+        XCTAssertEqual(defaults.maxNewTokens, 0)
+        let options = try ReferenceCommandOptions.parse([
+            "--source", "source", "--token-ids", "1", "--trace", "trace.json",
+            "--capture", "captures/reference.json", "--max-new", "2",
+        ], ttddRoot: root)
+        XCTAssertEqual(options.maxNewTokens, 2)
+        XCTAssertEqual(options.captureOutput?.lastPathComponent, "reference.json")
+        XCTAssertTrue(options.captureOutput?.path.hasPrefix(Self.canonical(root)) == true)
+        XCTAssertThrowsError(try ReferenceCommandOptions.parse([
+            "--source", "source", "--token-ids", "1", "--trace", "trace.json",
+            "--capture", "/tmp/reference.json",
+        ], ttddRoot: root))
+    }
+
     func testReferenceOptionsParseChunkSizeAndBoundedTraceControls() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("ttdd-prefill-options-\(UUID().uuidString)/TTDD", isDirectory: true)

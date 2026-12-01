@@ -57,8 +57,21 @@ At 32K, expected K/V codes/scales/biases total 408 MiB versus 768 MiB FP16; repo
 
 Implement/test comparator on the MacBook, capture both real references twice on the 24 GB MacBook, then run the real distributed one-layer GDN/QSA gate only after FP16 and KV8 pass. Full-model correctness and throughput remain unclaimed until those real gates complete.
 
+## Frozen capture provenance
+
+The pending real TT capture uses clean TT revision `178ed97afb3f2ff899e5d7e4408fd0b8a470bd10`. Its existing release binary has SHA-256 `fa474d1f307d3447951ed374bec6b321a557bb5584163b58150969b72ffb9f44`; the toolchain is Swift 6.4.2 on `arm64-apple-macosx27.2.0`, running on the 24 GB MacBook Pro M3. These values identify the reference artifact; they are not a real capture or parity result.
+
 ## Current implementation evidence
 
 `Sources/Runtime/ReferenceParityComparator.swift` now provides normalized Codable capture records, exact prompt/generated-token and route/QSA/PLE comparisons, per-quantity tolerances, missing/duplicate/shape/non-finite checks, and first-divergence diagnostics. `ttdd compare --expected <capture.json> --actual <capture.json>` compares two normalized JSON captures and fails nonzero on the first divergence.
 
-Nine focused comparator tests and two CLI tests pass, including JSON round-trip, empty-capture rejection, relative/absolute tolerances, and CLI success/mismatch paths. The final complete serial suite passed **278 tests, 4 skipped, 0 failures, 0 warnings** across all six XCTest bundles. No TT file adapter, real model capture, or real parity result exists yet.
+Nine focused comparator tests and two CLI tests pass, including JSON round-trip, empty-capture rejection, relative/absolute tolerances, and CLI success/mismatch paths. The previous complete serial suite passed **278 tests, 4 skipped, 0 failures, 0 warnings** across all six XCTest bundles.
+
+The capture path now also includes:
+
+- `TinyTitanCaptureLoader`, which validates frozen FP16 manifests, every artifact hash and byte count, complete executed-token coverage, numeric position order, run identity, tensor encoding, and route/QSA/PLE probe consistency. Known TT-only diagnostic tensors are explicitly excluded from the common surface; unknown activation stages fail closed.
+- `ReferenceCapture` trace conversion with exact range/integrality checks for routes, QSA selections, and PLE rows. Bounded traces retain PLE row IDs at nonprobe positions and collect complete logits only at selected positions.
+- `ttdd reference --capture <capture.json> [--max-new <count>]`, using the existing trace output unchanged. Greedy generation feeds each output into the next position, includes terminal `248044`/`248046`, validates token range and context bounds, and writes the normalized capture atomically under the TTDD root.
+- Layer-entry residual records for the common tensor surface.
+
+Fourteen fast capture/decode/option tests and the real synthetic 48-layer forward regression pass. The final complete serial suite on this capture implementation passed **292 tests, 4 skipped, 0 failures, 0 warnings** across all six XCTest bundles. No real TT capture, real TTDD model capture, or real FP16 parity result exists yet.
