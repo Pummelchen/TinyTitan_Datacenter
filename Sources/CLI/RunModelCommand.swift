@@ -130,6 +130,9 @@ public struct RunModelReport: Codable, Equatable, Sendable {
     public let journalEntryCount: Int
     public let journalEvictedCount: Int
     public let latestCheckpointID: String?
+    public let lastLayerGPUSeconds: Double
+    public let lastLayerNVMeSeconds: Double
+    public let lastLayerOtherSeconds: Double
 }
 
 public enum RunModelCommand {
@@ -187,6 +190,11 @@ public enum RunModelCommand {
             let decodeTokPerSec = decodeSeconds > 0 ? Double(decodeSteps) / decodeSeconds : 0.0
             let swapUsed = SessionState.currentSwapUsedBytes()
 
+            let ledger = runtime.backend.timingLedger
+            let gpuSec = Double(ledger.filter { $0.resource == .gpu }.reduce(UInt64(0)) { $0 + $1.durationNanoseconds }) / 1_000_000_000.0
+            let nvmeSec = Double(ledger.filter { $0.resource == .nvme }.reduce(UInt64(0)) { $0 + $1.durationNanoseconds }) / 1_000_000_000.0
+            let otherSec = Double(ledger.filter { $0.resource != .gpu && $0.resource != .nvme }.reduce(UInt64(0)) { $0 + $1.durationNanoseconds }) / 1_000_000_000.0
+
             let report = RunModelReport(
                 rank: options.rank.rawValue,
                 promptTokenCount: options.promptTokens.count,
@@ -198,7 +206,10 @@ public enum RunModelCommand {
                 swapUsedBytes: swapUsed,
                 journalEntryCount: journal.count,
                 journalEvictedCount: journal.evictedCount,
-                latestCheckpointID: journal.latest()?.checkpointID.hex
+                latestCheckpointID: journal.latest()?.checkpointID.hex,
+                lastLayerGPUSeconds: gpuSec,
+                lastLayerNVMeSeconds: nvmeSec,
+                lastLayerOtherSeconds: otherSec
             )
 
             if let outputURL = options.outputPath {
