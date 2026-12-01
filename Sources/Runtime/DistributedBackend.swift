@@ -293,7 +293,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             try MetalOps.encodeHCGroupedRMSNorm(
                 context: context, commandBuffer: command,
                 wide: state.wideResidual, gammaBF16: norm, out: state.normedWide,
-                hiddenDim: configuration.hiddenDim
+                hiddenDim: configuration.hiddenDim, roundToFP16: true
             )
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,
@@ -437,7 +437,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             try MetalOps.encodeHCGroupedRMSNorm(
                 context: context, commandBuffer: command,
                 wide: state.wideResidual, gammaBF16: mlpNorm, out: state.normedWide,
-                hiddenDim: configuration.hiddenDim
+                hiddenDim: configuration.hiddenDim, roundToFP16: true
             )
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,

@@ -18,3 +18,7 @@ The candidate sampled physical footprint at step boundaries. Swap was already in
 ## Four-manifest validation
 
 Startup exchanges each locally verified manifest in bounded TB4Net frames, checks the sending rank, and validates all four manifests together before creating the distributed backend. A validation error after connection enters coordinated abort. Each declared replica must match its owner, and an extra copy on a rank the owner did not declare fails validation. The package test bundle passed all 22 tests on node1, including the undeclared-copy regression.
+
+## Precision boundaries in fused kernels
+
+The node2 runtime suite found a mismatch against the independent HC input oracle. The fused graph fed the FP32 grouped norm directly into the next projection. TTDD now rounds at the original FP16 boundaries for HC normalization and residual injection, and for fused GDN convolution input, convolution output and gate input. The standalone FP32 normalization and convolution entry points retain their previous defaults. On node4, the exact HC oracle, the fused-layer loopback and all four distributed attention tests passed (six tests total). Physical token parity remains a separate gate.

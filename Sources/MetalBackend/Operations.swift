@@ -129,7 +129,8 @@ public enum MetalOps {
         out: MTLBuffer,
         vHeads: Int = 12,
         headDim: Int = 128,
-        eps: Float = 1e-6
+        eps: Float = 1e-6,
+        roundToFP16: Bool = false
     ) throws {
         guard let enc = commandBuffer.makeComputeCommandEncoder() else {
             throw MetalBackendError.encoderCreationFailed
@@ -137,6 +138,8 @@ public enum MetalOps {
         var hvU = UInt32(vHeads)
         var dvU = UInt32(headDim)
         var epsF = eps
+        var roundFlag: UInt32 = roundToFP16 ? 1 : 0
+        enc.setBytes(&roundFlag, length: 4, index: 7)
         enc.setComputePipelineState(context.gdnGatedNormPSO)
         enc.setBuffer(y, offset: 0, index: 0)
         enc.setBuffer(z, offset: 0, index: 1)
@@ -159,12 +162,14 @@ public enum MetalOps {
         gammaBF16: MTLBuffer,
         out: MTLBuffer,
         hiddenDim D: Int = 2560,
-        eps: Float = 1e-6
+        eps: Float = 1e-6,
+        roundToFP16: Bool = false
     ) throws {
         guard let enc = commandBuffer.makeComputeCommandEncoder() else {
             throw MetalBackendError.encoderCreationFailed
         }
         var dU = UInt32(D)
+        var roundFlag: UInt32 = roundToFP16 ? 1 : 0
         var epsF = eps
         enc.setComputePipelineState(context.hcGroupedRMSNormPSO)
         enc.setBuffer(wide, offset: 0, index: 0)
@@ -172,6 +177,7 @@ public enum MetalOps {
         enc.setBuffer(out, offset: 0, index: 2)
         enc.setBytes(&dU, length: 4, index: 3)
         enc.setBytes(&epsF, length: 4, index: 4)
+        enc.setBytes(&roundFlag, length: 4, index: 5)
         enc.dispatchThreadgroups(
             MTLSize(width: 4, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
@@ -210,12 +216,15 @@ public enum MetalOps {
         state: MTLBuffer,
         weightBF16: MTLBuffer,
         out: MTLBuffer,
-        channels: Int
+        channels: Int,
+        roundToFP16: Bool = false
     ) throws {
         guard let enc = commandBuffer.makeComputeCommandEncoder() else {
             throw MetalBackendError.encoderCreationFailed
         }
         var cU = UInt32(channels)
+        var roundFlag: UInt32 = roundToFP16 ? 1 : 0
+        enc.setBytes(&roundFlag, length: 4, index: 5)
         enc.setComputePipelineState(context.gdnConvDecodePSO)
         enc.setBuffer(x, offset: 0, index: 0)
         enc.setBuffer(state, offset: 0, index: 1)

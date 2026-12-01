@@ -388,6 +388,7 @@ internal enum MetalShaders {
         constant uint&       Hv     [[buffer(4)]],
         constant uint&       Dv     [[buffer(5)]],
         constant float&      eps    [[buffer(6)]],
+        constant uint&       roundGateToFP16 [[buffer(7)]],
         uint tg_id     [[threadgroup_position_in_grid]],
         uint tid       [[thread_index_in_threadgroup]],
         uint simd_lane [[thread_index_in_simdgroup]],
@@ -414,7 +415,8 @@ internal enum MetalShaders {
         float inv_rms = rsqrt(partial[0] / float(Dv) + eps);
         for (uint i = tid; i < Dv; i += 128) {
             float normed = y[base + i] * inv_rms * bf16_to_float(weight[i]);
-            out[base + i] = normed * sigmoid_f(z[base + i]);
+            float gate = roundGateToFP16 ? float(half(z[base + i])) : z[base + i];
+            out[base + i] = normed * sigmoid_f(gate);
         }
     }
 
@@ -427,6 +429,7 @@ internal enum MetalShaders {
         device float*        out    [[buffer(2)]], // [HC * D]
         constant uint&       D      [[buffer(3)]],
         constant float&      eps    [[buffer(4)]],
+        constant uint&       roundToFP16 [[buffer(5)]],
         uint stream_id [[threadgroup_position_in_grid]],
         uint tid       [[thread_index_in_threadgroup]],
         uint simd_lane [[thread_index_in_simdgroup]],
@@ -450,7 +453,8 @@ internal enum MetalShaders {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float inv_rms = rsqrt(partial[0] / float(D) + eps);
         for (uint i = tid; i < D; i += 256) {
-            out[base + i] = wide[base + i] * inv_rms * bf16_to_float(gamma[base + i]);
+            float value = wide[base + i] * inv_rms * bf16_to_float(gamma[base + i]);
+            out[base + i] = roundToFP16 ? float(half(value)) : value;
         }
     }
 
@@ -479,6 +483,7 @@ internal enum MetalShaders {
         device const ushort* weight   [[buffer(2)]], // BF16 [channels * 4]
         device float*        out      [[buffer(3)]], // [channels]
         constant uint&       channels [[buffer(4)]],
+        constant uint&       roundToFP16 [[buffer(5)]],
         uint c [[thread_position_in_grid]]
     ) {
         if (c >= channels) return;
@@ -487,7 +492,7 @@ internal enum MetalShaders {
         float s0 = state[s_base + 0];
         float s1 = state[s_base + 1];
         float s2 = state[s_base + 2];
-        float xt = x[c];
+        float xt = roundToFP16 ? float(half(x[c])) : x[c];
         float acc = s0 * bf16_to_float(weight[w_base + 0])
                   + s1 * bf16_to_float(weight[w_base + 1])
                   + s2 * bf16_to_float(weight[w_base + 2])
@@ -495,7 +500,8 @@ internal enum MetalShaders {
         state[s_base + 0] = s1;
         state[s_base + 1] = s2;
         state[s_base + 2] = xt;
-        out[c] = silu_f(acc);
+        float activated = silu_f(acc);
+        out[c] = roundToFP16 ? float(half(activated)) : activated;
     }
 
     // -------------------------------------------------------------------------
@@ -1031,7 +1037,7 @@ internal enum MetalShaders {
         if (stream < streams) {
             float v = float(half(logits[stream])) / float(streams);
             float inj = float(half(2.0f / (1.0f + exp(-v))));
-            wide[gid] = fma(blockOut[col], inj, wide[gid]);
+            wide[gid] = float(half(fma(blockOut[col], inj, wide[gid])));
         }
     }
 

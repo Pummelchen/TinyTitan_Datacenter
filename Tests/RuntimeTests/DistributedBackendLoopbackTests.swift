@@ -28,7 +28,10 @@ final class DistributedBackendLoopbackTests: XCTestCase {
             XCTAssertEqual(execution.result.attentionOutput, [Float](repeating: 0, count: 2560))
             XCTAssertEqual(execution.result.moeOutput, [Float](repeating: 0, count: 2560))
             XCTAssertEqual(execution.result.routes.map(\.expertID), Array(0..<10))
-            XCTAssertEqual(execution.result.trace.count, 12)
+            XCTAssertEqual(execution.result.trace.map(\.step), [
+                .attentionHCRead, .gdn, .attentionAllReduce, .routerTop10, .cacheResolve,
+                .cacheLoad, .routedQ4Partial, .moeAllReduce, .mlpHCWrite,
+            ])
             XCTAssertEqual(execution.ledger.filter { $0.resource == .network }.count, 2)
             XCTAssertTrue(execution.ledger.contains { $0.resource == .gpu })
             XCTAssertTrue(execution.ledger.contains { $0.resource == .nvme })

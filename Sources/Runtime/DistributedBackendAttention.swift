@@ -570,7 +570,7 @@ extension DistributedBackend: DistributedQSAObserving {
             try MetalOps.encodeGDNConvDecode(
                 context: context, commandBuffer: command,
                 x: additionalState.gdnQKVBuf, state: state.gdnConvStates[index], weightBF16: convBuffer,
-                out: additionalState.gdnConvOutBuf, channels: qkvCount
+                out: additionalState.gdnConvOutBuf, channels: qkvCount, roundToFP16: true
             )
             try MetalOps.encodeGDNPrepQKDecayBeta(
                 context: context, commandBuffer: command,
@@ -597,7 +597,7 @@ extension DistributedBackend: DistributedQSAObserving {
                 context: context, commandBuffer: command,
                 y: additionalState.gdnYBuf, z: additionalState.gdnZBuf,
                 weightBF16: norm, out: additionalState.gdnGatedBuf,
-                vHeads: configuration.gdnLocalValueHeads, headDim: configuration.gdnValueDim
+                vHeads: configuration.gdnLocalValueHeads, headDim: configuration.gdnValueDim, roundToFP16: true
             )
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,
