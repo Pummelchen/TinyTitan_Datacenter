@@ -527,35 +527,43 @@ extension DistributedBackend: DistributedQSAObserving {
             qExpanded = q
             kExpanded = k
         }
+        let outProjBuf = try q8WeightBuffer(
+            named: prefix + ".out_proj.weight",
+            shape: [UInt64(configuration.hiddenDim), UInt64(vRows)],
+            logicalRange: (UInt64(Int(rank.rawValue) * localV), UInt64(localV)),
+            logicalDimension: 1,
+            expectedBytes: configuration.hiddenDim * (localV / 64) * 68
+        )
+        let qBuf = try buffer(qExpanded)
+        let kBuf = try buffer(kExpanded)
+        let vBuf = try buffer(v)
+        let decayBuf = try buffer(decay)
+        let betaBuf = try buffer(beta)
+        let zBuffer = try buffer(z)
         let y = try context.makeSharedBuffer(byteCount: localV * 4)
-        try gpu("gdn.delta") { command in
+        let gated = try context.makeSharedBuffer(byteCount: localV * 4)
+        let outBuffer = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
+        try gpu("gdn.delta_norm_out") { command in
             try MetalOps.encodeGDNDeltaDecode(
                 context: context, commandBuffer: command,
-                q: try buffer(qExpanded), k: try buffer(kExpanded), v: try buffer(v),
-                decay: try buffer(decay), beta: try buffer(beta),
+                q: qBuf, k: kBuf, v: vBuf,
+                decay: decayBuf, beta: betaBuf,
                 state: state.gdnRecurrentStates[index], y: y,
                 localHeads: configuration.gdnLocalValueHeads,
                 keyDim: configuration.gdnKeyDim, valueDim: configuration.gdnValueDim
             )
-        }
-        let readout = floats(y, count: localV).map { Float(Float16($0)) }
-        let readoutBuffer = try buffer(readout)
-        let zBuffer = try buffer(z)
-        let gated = try context.makeSharedBuffer(byteCount: localV * 4)
-        try gpu("gdn.norm") { command in
             try MetalOps.encodeGDNPerHeadNorm(
                 context: context, commandBuffer: command,
-                y: readoutBuffer, z: zBuffer, weightBF16: norm, out: gated,
+                y: y, z: zBuffer, weightBF16: norm, out: gated,
                 vHeads: configuration.gdnLocalValueHeads, headDim: configuration.gdnValueDim
             )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: outProjBuf, x: gated, y: outBuffer,
+                rows: configuration.hiddenDim, cols: localV
+            )
         }
-        let gatedValues = floats(gated, count: localV).map { Float(Float16($0)) }
-        return try q8Project(
-            name: prefix + ".out_proj.weight", rows: configuration.hiddenDim, columns: vRows,
-            input: gatedValues,
-            logicalRange: (UInt64(Int(rank.rawValue) * localV), UInt64(localV)),
-            logicalDimension: 1
-        )
+        return floats(outBuffer, count: configuration.hiddenDim).map { Float(Float16($0)) }
     }
 
     private func performQSA(
@@ -649,28 +657,36 @@ extension DistributedBackend: DistributedQSAObserving {
         if rawCount == 0 {
             finalizeQSAIndexerBlock(index: index, block: finalized - 1)
         }
+        let localOCols = configuration.qsaLocalQHeads * configuration.qsaHeadDim
+        let oProjBuf = try q8WeightBuffer(
+            named: prefix + ".o_proj.weight",
+            shape: [UInt64(configuration.hiddenDim), UInt64(globalQHeads * configuration.qsaHeadDim)],
+            logicalRange: (
+                UInt64(Int(rank.rawValue) * localOCols),
+                UInt64(localOCols)
+            ), logicalDimension: 1,
+            expectedBytes: configuration.hiddenDim * (localOCols / 64) * 68
+        )
+        let qIdxBuf = try buffer(indexQuery.map { Float16($0) })
         let scores = try context.makeSharedBuffer(byteCount: (finalized + (rawCount > 0 ? 1 : 0)) * 4)
-        try gpu("qsa.indexer_score") { command in
+        let keep = try context.makeSharedBuffer(byteCount: visible)
+        let attention = try context.makeSharedBuffer(byteCount: localOCols * 4)
+        let outBuffer = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
+        try gpu("qsa.score_select_attn_out") { command in
             try MetalOps.encodeQSAIndexerPooledScore(
                 context: context, commandBuffer: command,
-                qIdx: try buffer(indexQuery.map { Float16($0) }),
+                qIdx: qIdxBuf,
                 pooledKeys: additionalState.qsaPooledIndexKeys[index], rawCurrentKeys: rawBuffer,
                 qNormBF16: iqNorm, kNormBF16: ikNorm, scores: scores,
                 finalizedBlocks: finalized, rawCount: rawCount, position: position,
                 numHeads: configuration.indexerHeads, headDim: configuration.indexerHeadDim,
                 blockRatio: configuration.indexerCompressRatio
             )
-        }
-        let keep = try context.makeSharedBuffer(byteCount: visible)
-        try gpu("qsa.indexer_select") { command in
             try MetalOps.encodeQSAIndexerSelect(
                 context: context, commandBuffer: command,
                 scores: scores, keep: keep, visibleKeys: visible,
                 budget: configuration.indexerBudget, blockRatio: configuration.indexerCompressRatio
             )
-        }
-        let attention = try context.makeSharedBuffer(byteCount: configuration.qsaLocalQHeads * configuration.qsaHeadDim * 4)
-        try gpu("qsa.attention") { command in
             try MetalOps.encodeQSASparseAttentionDecode(
                 context: context, commandBuffer: command,
                 queryGate: qBuffer,
@@ -683,17 +699,13 @@ extension DistributedBackend: DistributedQSAObserving {
                 numKVHeads: configuration.qsaLocalKVHeads,
                 headDim: configuration.qsaHeadDim, visibleKeys: visible
             )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: oProjBuf, x: attention, y: outBuffer,
+                rows: configuration.hiddenDim, cols: localOCols
+            )
         }
-        let gated = floats(attention, count: configuration.qsaLocalQHeads * configuration.qsaHeadDim)
-            .map { Float(Float16($0)) }
-        let output = try q8Project(
-            name: prefix + ".o_proj.weight", rows: configuration.hiddenDim,
-            columns: globalQHeads * configuration.qsaHeadDim, input: gated,
-            logicalRange: (
-                UInt64(Int(rank.rawValue) * configuration.qsaLocalQHeads * configuration.qsaHeadDim),
-                UInt64(configuration.qsaLocalQHeads * configuration.qsaHeadDim)
-            ), logicalDimension: 1
-        )
+        let output = floats(outBuffer, count: configuration.hiddenDim).map { Float(Float16($0)) }
         let scoreCount = finalized + (rawCount > 0 ? 1 : 0)
         let keepBytes = keep.contents().bindMemory(to: UInt8.self, capacity: visible)
         let selections = (0..<visible).filter { keepBytes[$0] != 0 }
