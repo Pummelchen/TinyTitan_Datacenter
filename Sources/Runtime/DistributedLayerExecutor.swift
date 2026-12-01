@@ -339,33 +339,60 @@ public final class DistributedLayerExecutor {
         let attentionOutput = try reduce(
             localAttention, layer: layerID, phase: .attention, trace: &trace
         )
-        let attentionResidual = try perform(.attentionHCWrite, trace: &trace) {
-            let output = try backend.hcWrite(
-                layer: layer, phase: .attention, residual: residual,
-                normalized: attentionRead.normalized, blockOutput: attentionOutput
-            )
-            try requireShape(output, Self.hcStreams * Self.hiddenDim, step: .attentionHCWrite)
-            guard output.allSatisfy(\.isFinite) else {
-                throw DistributedLayerError.nonFiniteOutput(.attentionHCWrite)
-            }
-            return output
-        }
-
-        let mlpRead = try perform(.mlpHCRead, trace: &trace) {
-            let read = try backend.hcRead(layer: layer, phase: .mlp, residual: attentionResidual)
-            try requireHCRead(read, step: .mlpHCRead)
-            return read
-        }
+        let attentionResidual: [Float16]
+        let mlpRead: DistributedHCRead
         var routerLogits: [Float] = []
-        let routes = try perform(.routerTop10, trace: &trace) {
-            let logits = try backend.routerLogits(layer: layer, input: mlpRead.input)
-            try requireShape(logits, Self.expertCount, step: .routerTop10)
-            routerLogits = logits
-            let routes = try UnshardedMath.route(logits: logits, topK: Self.topK)
-            guard routes.count == Self.topK else {
-                throw DistributedLayerError.invalidRouteCount(routes.count)
+        let routes: [UnshardedRoute]
+        if let concrete = backend as? DistributedBackend {
+            let fused = try perform(.routerTop10, trace: &trace) {
+                let res = try concrete.hcWriteReadRouter(
+                    layer: layer, residual: residual,
+                    attnNormalized: attentionRead.normalized, attnBlockOutput: attentionOutput
+                )
+                try requireShape(res.attentionResidual, Self.hcStreams * Self.hiddenDim, step: .attentionHCWrite)
+                guard res.attentionResidual.allSatisfy(\.isFinite) else {
+                    throw DistributedLayerError.nonFiniteOutput(.attentionHCWrite)
+                }
+                try requireHCRead(res.mlpRead, step: .mlpHCRead)
+                try requireShape(res.routerLogits, Self.expertCount, step: .routerTop10)
+                let r = try UnshardedMath.route(logits: res.routerLogits, topK: Self.topK)
+                guard r.count == Self.topK else {
+                    throw DistributedLayerError.invalidRouteCount(r.count)
+                }
+                return (res.attentionResidual, res.mlpRead, res.routerLogits, r)
             }
-            return routes
+            attentionResidual = fused.0
+            mlpRead = fused.1
+            routerLogits = fused.2
+            routes = fused.3
+        } else {
+            attentionResidual = try perform(.attentionHCWrite, trace: &trace) {
+                let output = try backend.hcWrite(
+                    layer: layer, phase: .attention, residual: residual,
+                    normalized: attentionRead.normalized, blockOutput: attentionOutput
+                )
+                try requireShape(output, Self.hcStreams * Self.hiddenDim, step: .attentionHCWrite)
+                guard output.allSatisfy(\.isFinite) else {
+                    throw DistributedLayerError.nonFiniteOutput(.attentionHCWrite)
+                }
+                return output
+            }
+
+            mlpRead = try perform(.mlpHCRead, trace: &trace) {
+                let read = try backend.hcRead(layer: layer, phase: .mlp, residual: attentionResidual)
+                try requireHCRead(read, step: .mlpHCRead)
+                return read
+            }
+            routes = try perform(.routerTop10, trace: &trace) {
+                let logits = try backend.routerLogits(layer: layer, input: mlpRead.input)
+                try requireShape(logits, Self.expertCount, step: .routerTop10)
+                routerLogits = logits
+                let routes = try UnshardedMath.route(logits: logits, topK: Self.topK)
+                guard routes.count == Self.topK else {
+                    throw DistributedLayerError.invalidRouteCount(routes.count)
+                }
+                return routes
+            }
         }
         let (reservation, routedSlices) = try perform(.cacheResolve, trace: &trace) {
             let plan = try RoutePlan(layer: layerID, expertIDs: routes.map { UInt16($0.expertID) })
@@ -386,26 +413,40 @@ public final class DistributedLayerExecutor {
             let misses = routedSlices.filter { !$0.cache.isHit }
             if !misses.isEmpty { try backend.loadExpertSlices(misses) }
         }
-        var moePartial = try perform(.routedQ4Partial, trace: &trace) {
-            let output = try backend.routedQ4Partial(layer: layer, input: mlpRead.input, slices: routedSlices)
-            try requireBlock(output, step: .routedQ4Partial)
-            return output
-        }
-        let routedActivations = try observeRoutedActivations
-            ? perform(.routedActivationObservation, trace: &trace) {
-                try routedActivationObservation(layer: layerID, slices: routedSlices)
+        var moePartial: [Float]
+        let routedActivations: [Float16]?
+        if let concrete = backend as? DistributedBackend, !observeRoutedActivations {
+            moePartial = try perform(.routedQ4Partial, trace: &trace) {
+                let output = try concrete.routedAndSharedPartial(
+                    layer: layer, input: mlpRead.input, slices: routedSlices,
+                    sharedSlice: try layout.sharedSlice(layer: layerID, rank: rank)
+                )
+                try requireBlock(output, step: .routedQ4Partial)
+                return output
             }
-            : nil
-        let shared = try perform(.sharedPartial, trace: &trace) {
-            let output = try backend.sharedPartial(
-                layer: layer, input: mlpRead.input,
-                slice: try layout.sharedSlice(layer: layerID, rank: rank)
-            )
-            try requireBlock(output, step: .sharedPartial)
-            return output
-        }
-        for column in 0..<Self.hiddenDim {
-            moePartial[column] += shared[column]
+            routedActivations = nil
+        } else {
+            moePartial = try perform(.routedQ4Partial, trace: &trace) {
+                let output = try backend.routedQ4Partial(layer: layer, input: mlpRead.input, slices: routedSlices)
+                try requireBlock(output, step: .routedQ4Partial)
+                return output
+            }
+            routedActivations = try observeRoutedActivations
+                ? perform(.routedActivationObservation, trace: &trace) {
+                    try routedActivationObservation(layer: layerID, slices: routedSlices)
+                }
+                : nil
+            let shared = try perform(.sharedPartial, trace: &trace) {
+                let output = try backend.sharedPartial(
+                    layer: layer, input: mlpRead.input,
+                    slice: try layout.sharedSlice(layer: layerID, rank: rank)
+                )
+                try requireBlock(output, step: .sharedPartial)
+                return output
+            }
+            for column in 0..<Self.hiddenDim {
+                moePartial[column] += shared[column]
+            }
         }
         let moeOutput = try reduce(moePartial, layer: layerID, phase: .moe, trace: &trace)
         let finalResidual = try perform(.mlpHCWrite, trace: &trace) {
