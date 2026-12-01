@@ -471,14 +471,25 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
         let weights = try loadShared(layer: layer, slice: slice)
         let rounded = input.map { Float(Float16($0)) }
-        let gate = try q8ProjectExisting(
-            buffer: weights.gate, rows: weights.channels,
-            columns: configuration.hiddenDim, input: rounded, operation: "shared.gate"
+        let sharedGateBuf = try q8WeightBuffer(
+            named: "model.language_model.layers.\(layer).mlp.shared_expert_gate.weight",
+            shape: [1, UInt64(configuration.hiddenDim)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: (configuration.hiddenDim / 64) * 68
         )
-        let up = try q8ProjectExisting(
-            buffer: weights.up, rows: weights.channels,
-            columns: configuration.hiddenDim, input: rounded, operation: "shared.up"
+        let batched = try q8ProjectBatch(
+            input: rounded,
+            projections: [
+                (weights.gate, weights.channels),
+                (weights.up, weights.channels),
+                (sharedGateBuf, 1),
+            ],
+            columns: configuration.hiddenDim,
+            operation: "shared.gate_up_scalar"
         )
+        let gate = batched[0]
+        let up = batched[1]
+        let gateLogit = batched[2][0]
         let hidden = gate.indices.map {
             Float(Float16(gate[$0] / (1 + exp(-gate[$0])) * up[$0]))
         }
@@ -486,10 +497,6 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             buffer: weights.down, rows: configuration.hiddenDim,
             columns: weights.channels, input: hidden, operation: "shared.down"
         )
-        let gateLogit = try q8Project(
-            name: "model.language_model.layers.\(layer).mlp.shared_expert_gate.weight",
-            rows: 1, columns: configuration.hiddenDim, input: rounded
-        )[0]
         let scalarGate = 1 / (1 + exp(-gateLogit))
         return down.map { $0 * scalarGate }
     }
