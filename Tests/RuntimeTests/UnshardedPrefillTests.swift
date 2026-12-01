@@ -16,6 +16,22 @@ final class UnshardedPrefillTests: XCTestCase {
         XCTAssertEqual(weights.embeddingTokens, [2, 3, 4])
     }
 
+    func testTraceRecordsRawGateUpForEveryRouteSlot() throws {
+        let geometry = try UnshardedGeometryTests.validGeometry()
+        let runner = UnshardedModelRunner(geometry: geometry, weightStore: ScriptedWeights())
+        let state = UnshardedSessionState(geometry: geometry)
+        var trace = try ReferenceTrace(vocabSize: geometry.vocabSize)
+
+        _ = try runner.forward(token: 1, position: 0, state: state, trace: &trace)
+
+        let routes = try XCTUnwrap(trace.layers.first { $0.name == "router.top10" }?.routes)
+        for name in ["mlp.routed.gate", "mlp.routed.up"] {
+            let entry = try XCTUnwrap(trace.layers.first { $0.name == name })
+            XCTAssertEqual(entry.values, [Float](
+                repeating: 0, count: routes.count * geometry.expertIntermediate))
+        }
+    }
+
     func testRaggedPrefillMatchesSequentialResultsTraceStateAndDecodeExactly() throws {
         let geometry = try UnshardedGeometryTests.validGeometry()
         let tokens = [1, 2, 3]

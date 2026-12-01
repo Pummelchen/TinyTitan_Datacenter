@@ -23,6 +23,9 @@ public struct ReferenceTolerance: Equatable, Codable, Sendable {
     public static let qsaScore = ReferenceTolerance(
         uncheckedAbsolute: 0.000244, uncheckedRelative: 0.0000153
     )
+    public static let fp32 = ReferenceTolerance(
+        uncheckedAbsolute: 0.000244, uncheckedRelative: 0.0000153
+    )
     public static let logits = ReferenceTolerance(
         uncheckedAbsolute: 0.015625, uncheckedRelative: 0.0078125
     )
@@ -36,12 +39,14 @@ public enum ReferenceParityError: Error, Equatable, Codable, Sendable {
 public enum ReferenceQuantity: Equatable, Codable, Sendable {
     case fp16
     case qsaScore
+    case fp32
     case logits
 
     public var tolerance: ReferenceTolerance {
         switch self {
         case .fp16: .fp16
         case .qsaScore: .qsaScore
+        case .fp32: .fp32
         case .logits: .logits
         }
     }

@@ -1,9 +1,23 @@
 import Foundation
 
+struct UnshardedRoutedExpertResult {
+    let contribution: [Float]
+    let gate: [Float]
+    let up: [Float]
+    let activations: [Float]
+}
+
 extension UnshardedOperators {
     static func routedExpert(
         input: [Float], expert: UnshardedRawExpert, route: UnshardedRoute, geometry: Qwen38Geometry
     ) throws -> [Float] {
+        try routedExpertDetailed(
+            input: input, expert: expert, route: route, geometry: geometry).contribution
+    }
+
+    static func routedExpertDetailed(
+        input: [Float], expert: UnshardedRawExpert, route: UnshardedRoute, geometry: Qwen38Geometry
+    ) throws -> UnshardedRoutedExpertResult {
         let input = input.map { Float(Float16($0)) }
         guard input.count == geometry.hiddenDim, route.expertID == expert.expert else {
             throw UnshardedOperatorError.invalidShape("routed expert input or identity")
@@ -21,7 +35,8 @@ extension UnshardedOperators {
             tensors: expert.tensors, stem: "down", rows: geometry.hiddenDim,
             columns: geometry.expertIntermediate, input: hidden, roundOutput: false
         )
-        return down.map { $0 * route.weight }
+        return UnshardedRoutedExpertResult(
+            contribution: down.map { $0 * route.weight }, gate: gate, up: up, activations: hidden)
     }
 
     private static func q4GEMV(

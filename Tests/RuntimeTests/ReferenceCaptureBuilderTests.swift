@@ -14,6 +14,9 @@ final class ReferenceCaptureBuilderTests: XCTestCase {
             layer: 3, position: 0, name: "qsa.selection", values: [3.5, -1], qsaSelections: [0, 2])
         try trace.record(layer: 0, position: 0, name: "gdn.qkv", values: [9])
         try trace.record(layer: 2, position: 0, name: "mlp.routed", values: [9])
+        try trace.record(layer: 2, position: 0, name: "mlp.routed.activations", values: [1, 2, 3, 4])
+        try trace.record(layer: 2, position: 0, name: "mlp.routed.gate", values: [0.5, -1, 2.5, 3])
+        try trace.record(layer: 2, position: 0, name: "mlp.routed.up", values: [4, 5, -6, 7])
         try trace.record(layer: 3, position: 0, name: "qsa.gated", values: [9])
         try trace.record(layer: 1, position: 0, name: "ple.residual", values: [9])
         try trace.record(layer: 48, position: 0, name: "final.mixer", values: [1, 2])
@@ -31,9 +34,12 @@ final class ReferenceCaptureBuilderTests: XCTestCase {
         XCTAssertEqual(position.ple, PLEParityDecision(inputTokenID: 11, rowIDs: [17, 4]))
         XCTAssertEqual(position.tensors.map(\.name), [
             "embedding.repeated", "layer2.router.weights", "layer2.router.logits",
-            "layer3.qsa.scores", "final.mixer", "final.logits",
+            "layer3.qsa.scores", "layer2.mlp.routed.activations", "layer2.mlp.routed.gate",
+            "layer2.mlp.routed.up", "final.mixer", "final.logits",
         ])
-        XCTAssertEqual(position.tensors.map(\.quantity), [.fp16, .fp16, .fp16, .qsaScore, .fp16, .logits])
+        XCTAssertEqual(
+            position.tensors.map(\.quantity),
+            [.fp16, .fp16, .fp32, .qsaScore, .fp16, .fp32, .fp32, .fp16, .logits])
     }
 
     func testBoundedTraceRetainsExactPLERowsOutsideTensorProbePositions() throws {

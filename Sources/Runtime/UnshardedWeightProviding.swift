@@ -12,6 +12,7 @@ public struct UnshardedPLEGather: Sendable {
 
 public protocol UnshardedWeightProviding: AnyObject {
     func q8GEMV(named name: String, rows: Int, columns: Int, input: [Float]) throws -> [Float]
+    func q8GEMVUnrounded(named name: String, rows: Int, columns: Int, input: [Float]) throws -> [Float]
     func bf16Vector(named name: String, expectedCount: Int) throws -> [Float]
     func embeddingRow(tokenID: Int) throws -> [Float]
     func lmHeadRow(tokenID: Int) throws -> [Float]

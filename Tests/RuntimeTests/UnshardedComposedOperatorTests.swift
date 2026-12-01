@@ -225,17 +225,68 @@ final class UnshardedComposedOperatorTests: XCTestCase {
         let expert = UnshardedRawExpert(layer: 0, expert: 0, tensors: tensors)
         var input = [Float](repeating: 0, count: 2560)
         input[0] = 2
-        let output = try UnshardedOperators.routedExpert(
+        let result = try UnshardedOperators.routedExpertDetailed(
             input: input, expert: expert, route: UnshardedRoute(expertID: 0, weight: 0.25), geometry: geometry
         )
         let activated = Float(Float16((2 / (1 + exp(-Float(2)))) * 4))
         let expectedOutput = Float(Float16(activated * 3 * 0.25))
-        XCTAssertEqual(output[0], expectedOutput, accuracy: 0)
-        XCTAssertTrue(output.dropFirst().allSatisfy { $0 == 0 })
+        XCTAssertEqual(result.gate, [2] + [Float](repeating: 0, count: 639))
+        XCTAssertEqual(result.up, [4] + [Float](repeating: 0, count: 639))
+        XCTAssertEqual(result.activations, [activated] + [Float](repeating: 0, count: 639))
+        XCTAssertEqual(result.contribution[0], expectedOutput, accuracy: 0)
+        XCTAssertTrue(result.contribution.dropFirst().allSatisfy { $0 == 0 })
         let gateLogit: Float = 0.75
-        let combined = UnshardedMath.addShared(routed: output, shared: output, gateLogit: gateLogit)
-        let expectedCombined = Float(Float16(output[0] + output[0] / (1 + exp(-gateLogit))))
+        let combined = UnshardedMath.addShared(
+            routed: result.contribution, shared: result.contribution, gateLogit: gateLogit)
+        let expectedCombined = Float(Float16(
+            result.contribution[0] + result.contribution[0] / (1 + exp(-gateLogit))))
         XCTAssertEqual(combined[0], expectedCombined, accuracy: 0)
+    }
+
+    func testRoutedExpertDetailedPreservesRawGateUpAndActivationRouteSlotOrder() throws {
+        let geometry = try UnshardedGeometryTests.validGeometry()
+        var input = [Float](repeating: 0, count: 2560)
+        input[0] = 2
+        let down = Self.q4Matrix(rows: 2560, columns: 640, nonzero: (0, 0, 1))
+        let routes = [UnshardedRoute(expertID: 7, weight: 0.75), UnshardedRoute(expertID: 3, weight: 0.25)]
+        var contributions: [[Float]] = []
+        var gates: [Float] = []
+        var ups: [Float] = []
+        var activations: [Float] = []
+        for (slot, route) in routes.enumerated() {
+            let gate = Self.q4Matrix(rows: 640, columns: 2560, nonzero: (0, 0, UInt8(slot + 1)))
+            let up = Self.q4Matrix(rows: 640, columns: 2560, nonzero: (0, 0, 2))
+            var tensors = gate
+            for (key, value) in up { tensors["up" + key.dropFirst(4)] = value }
+            for (key, value) in down { tensors["down" + key.dropFirst(4)] = value }
+            let expert = UnshardedRawExpert(layer: 0, expert: route.expertID, tensors: tensors)
+            let result = try UnshardedOperators.routedExpertDetailed(
+                input: input, expert: expert, route: route, geometry: geometry)
+            contributions.append(result.contribution)
+            gates.append(contentsOf: result.gate)
+            ups.append(contentsOf: result.up)
+            activations.append(contentsOf: result.activations)
+        }
+        var expectedGates: [Float] = []
+        var expectedUps: [Float] = []
+        var expected: [Float] = []
+        for slot in routes.indices {
+            let gateValue = Float(slot + 1) * 2
+            let activated = Float(Float16(gateValue / (1 + exp(-gateValue)) * 4))
+            expectedGates.append(gateValue)
+            expectedGates.append(contentsOf: [Float](repeating: 0, count: 639))
+            expectedUps.append(4)
+            expectedUps.append(contentsOf: [Float](repeating: 0, count: 639))
+            expected.append(activated)
+            expected.append(contentsOf: [Float](repeating: 0, count: 639))
+        }
+        XCTAssertEqual(gates, expectedGates)
+        XCTAssertEqual(ups, expectedUps)
+        XCTAssertEqual(activations, expected)
+        XCTAssertEqual(gates.count, routes.count * 640)
+        XCTAssertEqual(ups.count, routes.count * 640)
+        XCTAssertEqual(activations.count, routes.count * 640)
+        XCTAssertEqual(contributions.count, routes.count)
     }
 
     func testRoutedQ4KeepsGateAndUpFP32UntilCombinedActivation() throws {
@@ -254,17 +305,20 @@ final class UnshardedComposedOperatorTests: XCTestCase {
         for (key, value) in down { tensors["down" + key.dropFirst(4)] = value }
         var input = [Float](repeating: 0, count: 2560)
         input[0] = Float(Float16(0.04))
-        let output = try UnshardedOperators.routedExpert(
+        let result = try UnshardedOperators.routedExpertDetailed(
             input: input,
             expert: UnshardedRawExpert(layer: 0, expert: 0, tensors: tensors),
             route: UnshardedRoute(expertID: 0, weight: 1), geometry: geometry
         )
         let gateAndUp = Float(BF16.toFloat(scaleBits)) * Float(Float16(0.04))
+        XCTAssertEqual(result.gate[0], gateAndUp)
+        XCTAssertEqual(result.up[0], gateAndUp)
+        XCTAssertNotEqual(result.gate[0], Float(Float16(result.gate[0])))
         let exactActivation = Float(Float16((gateAndUp / (1 + exp(-gateAndUp))) * gateAndUp))
         let roundedInputs = Float(Float16(gateAndUp))
         let extraRoundingActivation = Float(Float16((roundedInputs / (1 + exp(-roundedInputs))) * roundedInputs))
         XCTAssertNotEqual(exactActivation, extraRoundingActivation)
-        XCTAssertEqual(output[0], exactActivation * 3)
+        XCTAssertEqual(result.contribution[0], exactActivation * 3)
         XCTAssertNotEqual(exactActivation * 3, extraRoundingActivation * 3)
     }
 
@@ -390,6 +444,9 @@ class ScriptedWeights: UnshardedWeightProviding {
             throw UnshardedOperatorError.missingTensor("injected: " + name)
         }
         return [Float](repeating: 0, count: rows)
+    }
+    func q8GEMVUnrounded(named name: String, rows: Int, columns: Int, input: [Float]) throws -> [Float] {
+        try q8GEMV(named: name, rows: rows, columns: columns, input: input)
     }
     func bf16Vector(named name: String, expectedCount: Int) throws -> [Float] {
         [Float](repeating: 0, count: expectedCount)

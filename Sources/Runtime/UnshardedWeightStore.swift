@@ -80,6 +80,15 @@ public final class UnshardedWeightStore: UnshardedWeightProviding {
         return try UnshardedMath.q8GEMV(tiles: tiles, rows: rows, columns: columns, input: input)
     }
 
+    public func q8GEMVUnrounded(named name: String, rows: Int, columns: Int, input: [Float]) throws -> [Float] {
+        let entry = try quantizedEntry(named: name, bits: 8)
+        guard entry.shape == [rows, columns], input.count == columns else {
+            throw UnshardedWeightStoreError.invalidTensor(name)
+        }
+        let tiles = try inlineQ8(named: name)
+        return try UnshardedMath.q8GEMVRaw(tiles: tiles, rows: rows, columns: columns, input: input)
+    }
+
     public func pleGather(token: Int, previousTokens: [Int]) throws -> UnshardedPLEGather {
         let constants = reader.pleConstants
         let eos = constants.eosTokenID

@@ -47,7 +47,17 @@ public enum UnshardedMath {
         return best
     }
 
+    static func q8GEMVRaw(tiles: Data, rows: Int, columns: Int, input: [Float]) throws -> [Float] {
+        try q8GEMV(tiles: tiles, rows: rows, columns: columns, input: input, roundOutput: false)
+    }
+
     static func q8GEMV(tiles: Data, rows: Int, columns: Int, input: [Float]) throws -> [Float] {
+        try q8GEMV(tiles: tiles, rows: rows, columns: columns, input: input, roundOutput: true)
+    }
+
+    private static func q8GEMV(
+        tiles: Data, rows: Int, columns: Int, input: [Float], roundOutput: Bool
+    ) throws -> [Float] {
         let groups = columns / 64
         guard rows >= 0, columns > 0, columns % 64 == 0, input.count == columns,
               tiles.count == rows * groups * 68
@@ -73,7 +83,7 @@ public enum UnshardedMath {
                 for lane in 0..<stride { lanes[lane] += lanes[lane + stride] }
                 stride /= 2
             }
-            return Float(Float16(lanes[0]))
+            return roundOutput ? Float(Float16(lanes[0])) : lanes[0]
         }
     }
 

@@ -13,6 +13,10 @@ The real gate is **not passing yet**. A one-prompt-token smoke capture now produ
 - TT probe positions `0,1`, layer detail limit 3, QSA budget 2048, 256 MiB capture budget.
 - TTDD uses chunk size 1 and the same probe positions and 256 MiB budget. A 64 MiB initial attempt failed closed with `byteLimitExceeded` and was discarded.
 
+## TT reference repeatability
+
+A fresh TT capture at `b416572f` generated the same IDs `3709,5513` with the same frozen inputs. All 492 manifest artifact hashes/counts passed. Against the compatible fixed TT capture, all 491 artifacts excluding `capture-run.json` matched paths; all 489 non-decision artifacts were byte-identical, and both decision records matched after excluding `run_id`. This establishes TT reference repeatability, not TTDD parity.
+
 ## Confirmed fixes
 
 1. **GDN output normalization:** TTDD incorrectly divided the gated output by an additional `sqrt(Dv)`. The first mismatch was layer-0 attention output index 0: TT `0.12384033`, TTDD `0.010948181`, approximately the erroneous `sqrt(128)` factor. Removing the division passed the corrected independent operator oracle and the full synthetic 48-layer forward regression.
@@ -33,11 +37,17 @@ Separate experiments with TT-style gated-shared/MoE combine rounding, GDN reduct
 
 ## Verification
 
-The complete serial suite on the corrected capture/GDN/Q8 implementation passed **298 tests, 4 skipped, 0 failures, 0 warnings** across six XCTest bundles. This verifies the implementation and synthetic gates; it does not override the real continuous-parity failures above.
+The complete serial suite on the corrected capture/GDN/Q8 implementation passed **298 tests, 4 skipped, 0 failures, 0 warnings** across six XCTest bundles. After raw FP32 gate/up wiring, the explicit unrounded-provider contract, and TB4Net integration, the final suite passed **334 tests, 4 skipped, 0 failures, 0 warnings** across seven bundles. This verifies the implementation and synthetic gates; it does not override the real continuous-parity failures above.
+
+## Per-slot MoE evidence
+
+Instrumentation now exposes TTDD's existing post-SwiGLU activations in route-slot order and maps TT `moe_acts` without changing arithmetic. Across two positions and layers 0–2, 7,457/38,400 activation values are bit-exact; the maximum absolute difference is 0.0009765625. This is not yet proof of a Q4 defect: layer-0 attention and MLP inputs already differ before Q4. All route IDs at layers 0–2 match at both positions. Across all layers, two route-order swaps occur at position 0 (layers 20 and 21), while selected sets remain equal.
+
+TT `f8c996d8` supplies `moe_layer<L>_slot<S>_gate.f32` and `moe_layer<L>_slot<S>_up.f32` before SwiGLU. TTDD now records its existing raw gate/up results in the same router-rank order; normalized captures expose `layer<L>.mlp.routed.gate` and `layer<L>.mlp.routed.up` as FP32 tensors. The loader accepts captures without this opt-in surface and rejects incomplete pairs or inconsistent slot widths. Focused synthetic loader, builder, comparator, and runner tests cover the wiring. No real same-input gate/up capture has been run yet, so there is no raw-projection parity measurement and no new arithmetic conclusion. Raw TT gate/up artifacts are decode-only: the paired diagnostic must select only position `1` in both engines, because prefill position `0` makes TT capture freezing fail and would create asymmetric tensor coverage.
 
 ## Router-tie diagnosis for rejected experiments
 
-The rejected arithmetic variants all collapse a real FP32 router margin into an FP16 tie at position 1, layer 5. TT's FP32 logits for experts 288 and 80 are `-4.071483612` and `-4.072058201`, selecting 288; the affected TTDD variants produce equal FP16 values and select lower-index 80. The true margin is only `0.0005746`. TT's active router writes unrounded FP32 SIMD results, while TTDD's Q8 helper currently rounds to FP16 before selection. This artificial route flip prevents the rejected variants from being evaluated as local arithmetic evidence and is the next isolated correction. No Q4 experiment is being restored before this precision distinction is fixed.
+The rejected arithmetic variants all collapse a real FP32 router margin into an FP16 tie at position 1, layer 5. TT's FP32 logits for experts 288 and 80 are `-4.071483612` and `-4.072058201`, selecting 288; the affected TTDD variants produce equal FP16 values and select lower-index 80. The true margin is only `0.0005746`. TT's active router writes unrounded FP32 SIMD results, while TTDD's Q8 helper currently rounds to FP16 before selection. This artificial route flip prevented the rejected variants from being evaluated as local arithmetic evidence. TTDD now has an explicit unrounded Q8 path for router selection; ordinary projections and FP16 route weights remain unchanged. Focused raw-FP32 and capture tests pass. A fresh real capture preserves generated IDs `3709,5513` and reaches the same layer-37 residual mismatch without the artificial route flip. Previously rejected Q4/HC variants must be reevaluated independently against this corrected router baseline.
 
 ## Next gate
 

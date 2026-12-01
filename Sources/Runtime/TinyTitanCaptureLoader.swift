@@ -252,7 +252,38 @@ public enum TinyTitanCaptureLoader {
             tensors.append(ReferenceTensor(
                 name: "layer\(route.layer).router.weights", quantity: .fp16, values: weights))
             tensors.append(ReferenceTensor(
-                name: "layer\(route.layer).router.logits", quantity: .fp16, values: logits))
+                name: "layer\(route.layer).router.logits", quantity: .fp32, values: logits))
+            var rawGate: [Float] = []
+            var rawUp: [Float] = []
+            var rawWidth: Int?
+            for slot in ids.indices {
+                let base = "\(prefix)moe_layer\(route.layer)_slot\(slot)"
+                let gatePath = base + "_gate.f32"
+                let upPath = base + "_up.f32"
+                switch (artifacts[gatePath], artifacts[upPath]) {
+                case (nil, nil):
+                    continue
+                case let (gateData?, upData?):
+                    let gate = try floats32(gateData, path: gatePath)
+                    let up = try floats32(upData, path: upPath)
+                    guard !gate.isEmpty, gate.count == up.count,
+                          rawWidth == nil || rawWidth == gate.count
+                    else { throw TinyTitanCaptureLoaderError.invalidTensor(base) }
+                    rawWidth = gate.count
+                    rawGate.append(contentsOf: gate)
+                    rawUp.append(contentsOf: up)
+                default:
+                    throw TinyTitanCaptureLoaderError.invalidTensor(base)
+                }
+            }
+            if let rawWidth {
+                guard rawGate.count == ids.count * rawWidth, rawUp.count == rawGate.count
+                else { throw TinyTitanCaptureLoaderError.invalidTensor(base) }
+                tensors.append(ReferenceTensor(
+                    name: "layer\(route.layer).mlp.routed.gate", quantity: .fp32, values: rawGate))
+                tensors.append(ReferenceTensor(
+                    name: "layer\(route.layer).mlp.routed.up", quantity: .fp32, values: rawUp))
+            }
         }
         for selection in decision.qsa.sorted(by: { $0.layer < $1.layer }) {
             let path = "\(prefix)qsa_layer\(selection.layer).json"
@@ -306,7 +337,7 @@ public enum TinyTitanCaptureLoader {
             "ple_score", "ple_gate",
         ]
         if exact.contains(stage) { return true }
-        let suffixes = ["_moe_acts", "_kraw", "_vraw", "_after", "_ple_pre"]
+        let suffixes = ["_kraw", "_vraw", "_after", "_ple_pre"]
         return stage.hasPrefix("L") && suffixes.contains(where: { stage.hasSuffix($0) })
     }
 

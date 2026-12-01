@@ -33,6 +33,7 @@ For each element, `s = max(abs(expected), abs(actual))` and the accepted error i
 | --- | ---: | ---: |
 | FP16 activations/residuals/route weights and FP16-produced router logits | 0.000977 (`2^-10`) | 0.003906 (`2^-8`) |
 | FP32 QSA block scores | 0.000244 (`2^-12`) | 0.0000153 (`2^-16`) |
+| FP32 router logits and raw per-slot gate/up projections | 0.000244 (`2^-12`) | 0.0000153 (`2^-16`) |
 | Final vocabulary logits | 0.015625 (`2^-6`) | 0.0078125 (`2^-7`) |
 
 Do not widen these budgets to accommodate a mismatch. Exact routes, QSA selections, PLE rows, and generated tokens never receive a numerical exception. Record router/QSA/top-2 margins for diagnosis, not as exemptions.
@@ -74,4 +75,4 @@ The capture path now also includes:
 - `ttdd reference --capture <capture.json> [--max-new <count>]`, using the existing trace output unchanged. Greedy generation feeds each output into the next position, includes terminal `248044`/`248046`, validates token range and context bounds, and writes the normalized capture atomically under the TTDD root.
 - Layer-entry residual records for the common tensor surface.
 
-Fourteen fast capture/decode/option tests and the real synthetic 48-layer forward regression pass. The final complete serial suite on this capture implementation passed **292 tests, 4 skipped, 0 failures, 0 warnings** across all six XCTest bundles. Real one-token TT/TTDD smoke captures now exist and match generated IDs `3709,5513` after the GDN/Q8 corrections, but continuous residual tolerances still fail at layers 37/38 and TT lacks one layer-3 MLP probe. See `2026-12-01-real-fp16-parity.md`; neither smoke nor 32K parity is passing.
+Fourteen fast capture/decode/option tests and the real synthetic 48-layer forward regression pass. The final complete serial suite on this capture implementation passed **292 tests, 4 skipped, 0 failures, 0 warnings** across all six XCTest bundles. Real one-token TT/TTDD smoke captures now exist and match generated IDs `3709,5513` after the GDN/Q8 corrections, but continuous residual tolerances still fail at layers 37/38. Corrected TT captures now cover the common layer-3 surface. The subsequent raw-projection/provider and TB4Net tree passed **334 tests, 4 skipped, 0 failures, 0 warnings** across seven bundles. See `2026-12-01-real-fp16-parity.md`; neither smoke nor 32K parity is passing.

@@ -19,15 +19,50 @@ final class TinyTitanCaptureLoaderTests: XCTestCase {
         XCTAssertEqual(captured.ple, PLEParityDecision(inputTokenID: 11, rowIDs: [17, 4]))
         XCTAssertEqual(captured.tensors, [
             ReferenceTensor(name: "layer2.entry", quantity: .fp16, values: [9]),
+            ReferenceTensor(name: "layer2.mlp.routed.activations", quantity: .fp16, values: [9]),
             ReferenceTensor(name: "embedding.repeated", quantity: .fp16, values: [0.25, -1.5]),
             ReferenceTensor(name: "final.logits", quantity: .logits, values: [1, -2]),
             ReferenceTensor(name: "layer1.ple.key", quantity: .fp16, values: [0.5]),
             ReferenceTensor(name: "layer2.router.weights", quantity: .fp16, values: [0.75, 0.25]),
             ReferenceTensor(
-                name: "layer2.router.logits", quantity: .fp16,
+                name: "layer2.router.logits", quantity: .fp32,
                 values: [0.5, -2, 3.25, 0, 0, 0, 0, 0]),
             ReferenceTensor(name: "layer3.qsa.scores", quantity: .qsaScore, values: [3.5, -1]),
         ])
+    }
+
+    func testLoadsRawGateUpInRouteSlotOrderForFP32Comparison() throws {
+        let root = try makeValidCapture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for (slot, gate, up) in [
+            (0, [Float(0.5), -1], [Float(4), 5]),
+            (1, [Float(2.5), 3], [Float(-6), 7]),
+        ] {
+            try writeFloat32(
+                gate, to: root.appendingPathComponent("pos1/moe_layer2_slot\(slot)_gate.f32"))
+            try writeFloat32(
+                up, to: root.appendingPathComponent("pos1/moe_layer2_slot\(slot)_up.f32"))
+        }
+        try rewriteManifest(root: root)
+
+        let capture = try TinyTitanCaptureLoader.load(root: root)
+        XCTAssertEqual(capture.positions[1].tensors.filter { $0.name.contains("routed.gate") }, [
+            ReferenceTensor(
+                name: "layer2.mlp.routed.gate", quantity: .fp32, values: [0.5, -1, 2.5, 3]),
+        ])
+        XCTAssertEqual(capture.positions[1].tensors.filter { $0.name.contains("routed.up") }, [
+            ReferenceTensor(
+                name: "layer2.mlp.routed.up", quantity: .fp32, values: [4, 5, -6, 7]),
+        ])
+
+        var mismatched = capture
+        let gateIndex = try XCTUnwrap(mismatched.positions[1].tensors.firstIndex {
+            $0.name == "layer2.mlp.routed.gate"
+        })
+        mismatched.positions[1].tensors[gateIndex].values[2] = 3
+        XCTAssertEqual(
+            try ReferenceParityComparator.firstDivergence(expected: capture, actual: mismatched),
+            "position 1 tensor layer2.mlp.routed.gate[2]: expected 2.5, actual 3.0")
     }
 
     func testReferenceCaptureInputLoadsTTDirectoryOrNormalizedJSON() throws {

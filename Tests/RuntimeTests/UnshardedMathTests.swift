@@ -43,6 +43,14 @@ final class UnshardedMathTests: XCTestCase {
         XCTAssertEqual(actual, expected)
     }
 
+    func testUnroundedPrecisionRequirementDispatchesProviderImplementation() throws {
+        func project(_ provider: any UnshardedWeightProviding) throws -> [Float] {
+            try provider.q8GEMVUnrounded(named: "router", rows: 1, columns: 64, input: [])
+        }
+
+        XCTAssertEqual(try project(PrecisionContractWeights()), [0.5001])
+    }
+
     func testQ8GEMVUsesGroupFactoringAndLaneReduction() throws {
         var tile = Data(repeating: 0, count: 68)
         for lane in 0..<64 { tile[lane] = UInt8(lane) }
@@ -64,5 +72,21 @@ final class UnshardedMathTests: XCTestCase {
         }
         let result = try UnshardedMath.q8GEMV(tiles: tile, rows: 1, columns: 64, input: input)
         XCTAssertEqual(result, [Float(Float16(lanes[0]))])
+        let raw = try UnshardedMath.q8GEMVRaw(tiles: tile, rows: 1, columns: 64, input: input)
+        XCTAssertEqual(raw, [lanes[0]])
+    }
+}
+
+private final class PrecisionContractWeights: ScriptedWeights {
+    override func q8GEMV(
+        named name: String, rows: Int, columns: Int, input: [Float]
+    ) throws -> [Float] {
+        [0.5]
+    }
+
+    override func q8GEMVUnrounded(
+        named name: String, rows: Int, columns: Int, input: [Float]
+    ) throws -> [Float] {
+        [0.5001]
     }
 }

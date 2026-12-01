@@ -128,20 +128,36 @@ public final class UnshardedModelRunner {
 
             let mlpRead = try hcRead(weights: weights, prefix: prefix + ".mlp_hyper_connection", state: state)
             try detail(&trace, layer: layer, position: position, name: "mlp.hc_read", values: mlpRead.input)
-            let routerLogits = try project(weights, prefix + ".mlp.gate.weight", geometry.expertCount, geometry.hiddenDim, mlpRead.input)
+            let routerLogits = try weights.q8GEMVUnrounded(
+                named: prefix + ".mlp.gate.weight", rows: geometry.expertCount,
+                columns: geometry.hiddenDim, input: mlpRead.input)
             let routes = try UnshardedMath.route(logits: routerLogits, topK: geometry.topKExperts)
             try trace.record(
                 layer: layer, position: position, name: "router.top10", values: routes.map(\.weight), routes: routes
             )
             try detail(&trace, layer: layer, position: position, name: "router.logits", values: routerLogits)
             var routed = [Float](repeating: 0, count: geometry.hiddenDim)
+            var routedGate: [Float] = []
+            var routedUp: [Float] = []
+            var routedActivations: [Float] = []
+            routedGate.reserveCapacity(routes.count * geometry.expertIntermediate)
+            routedUp.reserveCapacity(routes.count * geometry.expertIntermediate)
+            routedActivations.reserveCapacity(routes.count * geometry.expertIntermediate)
             for route in routes {
                 let expert = try weights.readWholeExpert(layer: layer, expert: route.expertID)
-                let contribution = try UnshardedOperators.routedExpert(
+                let result = try UnshardedOperators.routedExpertDetailed(
                     input: mlpRead.input, expert: expert, route: route, geometry: geometry
                 )
-                for column in routed.indices { routed[column] += contribution[column] }
+                routedGate.append(contentsOf: result.gate)
+                routedUp.append(contentsOf: result.up)
+                routedActivations.append(contentsOf: result.activations)
+                for column in routed.indices { routed[column] += result.contribution[column] }
             }
+            try detail(&trace, layer: layer, position: position, name: "mlp.routed.gate", values: routedGate)
+            try detail(&trace, layer: layer, position: position, name: "mlp.routed.up", values: routedUp)
+            try detail(
+                &trace, layer: layer, position: position,
+                name: "mlp.routed.activations", values: routedActivations)
             routed = routed.map { Float(Float16($0)) }
             try detail(&trace, layer: layer, position: position, name: "mlp.routed", values: routed)
             let sharedGate = try project(

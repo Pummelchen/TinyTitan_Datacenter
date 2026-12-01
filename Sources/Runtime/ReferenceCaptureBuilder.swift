@@ -121,7 +121,11 @@ private struct PositionBuilder {
             throw ReferenceCaptureBuilderError.duplicateEntry(position: position, name: name)
         }
         names.insert(name)
-        let quantity: ReferenceQuantity = entry.name == "qsa.selection" ? .qsaScore : .fp16
+        let quantity: ReferenceQuantity = switch entry.name {
+        case "qsa.selection": .qsaScore
+        case "router.logits", "mlp.routed.gate", "mlp.routed.up": .fp32
+        default: .fp16
+        }
         tensors.append(ReferenceTensor(name: name, quantity: quantity, values: entry.values))
     }
 
@@ -134,7 +138,8 @@ private struct PositionBuilder {
     private func isCommonTensor(_ name: String) -> Bool {
         let exact: Set<String> = [
             "embedding.repeated", "entry", "attention.hc_read", "attention.output",
-            "attention.residual", "mlp.hc_read", "mlp.output", "router.top10",
+            "attention.residual", "mlp.hc_read", "mlp.output", "mlp.routed.activations",
+            "mlp.routed.gate", "mlp.routed.up", "router.top10",
             "router.logits", "qsa.selection", "ple.gather", "ple.key", "ple.value",
             "ple.gated", "ple.convolution", "final.mixer",
         ]
