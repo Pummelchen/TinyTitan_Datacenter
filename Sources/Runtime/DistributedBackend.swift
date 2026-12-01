@@ -853,13 +853,42 @@ extension DistributedBackend {
         let shardSize = vocabularySize / 4
         let root = Rank(rawValue: UInt8(token / shardSize))!
         guard rank == root else { return [] }
-        let tiles = try q8WeightBuffer(
-            named: "model.language_model.embed_tokens.weight",
-            shape: [UInt64(vocabularySize), UInt64(configuration.hiddenDim)],
-            logicalRange: (UInt64(token), 1), logicalDimension: 0,
-            expectedBytes: (configuration.hiddenDim / 64) * 68
-        )
-        let data = Self.stateData(tiles)
+        let rowBytes = (configuration.hiddenDim / 64) * 68
+        let name = "model.language_model.embed_tokens.weight"
+        let data: Data
+        if let block = manifest.placements.first(where: { p in
+            guard p.tensor.rawValue == name, let lr = p.logicalRange else { return false }
+            return UInt64(token) >= lr.offset && UInt64(token) < lr.end
+        }), let url = resolvedPayloads[block.payloadPath] {
+            let rowInBlock = token - Int(block.logicalRange!.offset)
+            let fileOffset = off_t(block.payloadRange.offset) + off_t(rowInBlock * rowBytes)
+            let fd = open(url.path, O_RDONLY)
+            guard fd >= 0 else {
+                throw DistributedBackendError.invalidPlacement("failed to open \(url.path): errno \(errno)")
+            }
+            defer { close(fd) }
+            var buf = Data(count: rowBytes)
+            try buf.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var readSoFar = 0
+                while readSoFar < rowBytes {
+                    let n = pread(fd, base.advanced(by: readSoFar), rowBytes - readSoFar, fileOffset + off_t(readSoFar))
+                    if n <= 0 {
+                        throw DistributedBackendError.invalidPlacement("short read on \(name): errno \(errno)")
+                    }
+                    readSoFar += n
+                }
+            }
+            data = buf
+        } else {
+            let tiles = try q8WeightBuffer(
+                named: name,
+                shape: [UInt64(vocabularySize), UInt64(configuration.hiddenDim)],
+                logicalRange: (UInt64(token), 1), logicalDimension: 0,
+                expectedBytes: rowBytes
+            )
+            data = Self.stateData(tiles)
+        }
         return (0..<configuration.hiddenDim).map { column in
             let group = column / 64
             let base = group * 68
@@ -880,10 +909,65 @@ extension DistributedBackend {
         ).input
         let shardSize = vocabularySize / 4
         let offset = Int(rank.rawValue) * shardSize
-        let logits = try q8Project(
-            name: "lm_head.weight", rows: vocabularySize, columns: configuration.hiddenDim,
-            input: hidden, logicalRange: (UInt64(offset), UInt64(shardSize)), logicalDimension: 0
-        )
+        let logits: [Float]
+        let lmHeadBlocks = manifest.placements
+            .filter { $0.tensor.rawValue == "lm_head.weight" && $0.logicalRange != nil }
+            .sorted { $0.logicalRange!.offset < $1.logicalRange!.offset }
+        if lmHeadBlocks.count > 1 {
+            let rowBytes = (configuration.hiddenDim / 64) * 68
+            let totalBytes = shardSize * rowBytes
+            let tilesBuffer = try context.makeSharedBuffer(byteCount: totalBytes)
+            let dst = tilesBuffer.contents()
+            for block in lmHeadBlocks {
+                guard let lr = block.logicalRange, let url = resolvedPayloads[block.payloadPath] else {
+                    throw DistributedBackendError.missingPlacement("lm_head.weight")
+                }
+                let localRow = Int(lr.offset) - offset
+                let blockBytes = Int(lr.length) * rowBytes
+                guard localRow >= 0, localRow + Int(lr.length) <= shardSize else {
+                    throw DistributedBackendError.invalidPlacement("lm_head.weight range out of shard")
+                }
+                let fd = open(url.path, O_RDONLY)
+                guard fd >= 0 else {
+                    throw DistributedBackendError.invalidPlacement("failed to open \(url.path): errno \(errno)")
+                }
+                defer { close(fd) }
+                var readSoFar = 0
+                while readSoFar < blockBytes {
+                    let n = pread(
+                        fd,
+                        dst.advanced(by: localRow * rowBytes + readSoFar),
+                        blockBytes - readSoFar,
+                        off_t(block.payloadRange.offset) + off_t(readSoFar)
+                    )
+                    if n <= 0 {
+                        throw DistributedBackendError.invalidPlacement("short read on lm_head.weight: errno \(errno)")
+                    }
+                    readSoFar += n
+                }
+            }
+            let xBuf = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
+            let yBuf = try context.makeSharedBuffer(byteCount: shardSize * 4)
+            let xPtr = xBuf.contents().assumingMemoryBound(to: Float.self)
+            for i in 0..<configuration.hiddenDim { xPtr[i] = Float(hidden[i]) }
+            guard let cb = context.commandQueue.makeCommandBuffer() else {
+                throw DistributedBackendError.invalidShape("command buffer")
+            }
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: cb,
+                tiles: tilesBuffer, x: xBuf, y: yBuf,
+                rows: shardSize, cols: configuration.hiddenDim
+            )
+            cb.commit()
+            cb.waitUntilCompleted()
+            let yPtr = yBuf.contents().assumingMemoryBound(to: Float.self)
+            logits = Array(UnsafeBufferPointer(start: yPtr, count: shardSize))
+        } else {
+            logits = try q8Project(
+                name: "lm_head.weight", rows: vocabularySize, columns: configuration.hiddenDim,
+                input: hidden, logicalRange: (UInt64(offset), UInt64(shardSize)), logicalDimension: 0
+            )
+        }
         guard logits.count == shardSize, logits.allSatisfy(\.isFinite) else {
             throw DistributedBackendError.invalidShape("local LM head")
         }

@@ -291,7 +291,12 @@ extension DistributedBackend: DistributedQSAObserving {
             let normKey = try bf16Buffer(named: prefix + ".norm_key", shape: [UInt64(wide)], label: "norm_key")
             let normQuery = try bf16Buffer(named: prefix + ".norm_query", shape: [UInt64(wide)], label: "norm_query")
             let normConv = try bf16Buffer(named: prefix + ".norm_conv", shape: [UInt64(wide)], label: "norm_conv")
-            let conv = try bf16Buffer(named: prefix + ".conv1d", shape: [UInt64(wide), 4], label: "conv1d")
+            let conv: MTLBuffer
+            if let c3d = try? bf16Buffer(named: prefix + ".conv1d", shape: [UInt64(wide), 1, 4], label: "conv1d") {
+                conv = c3d
+            } else {
+                conv = try bf16Buffer(named: prefix + ".conv1d", shape: [UInt64(wide), 4], label: "conv1d")
+            }
             let gatheredFloat = gathered.map(Float.init)
             let key = try q8ProjectExisting(
                 buffer: keyBuffer, rows: wide, columns: embeddingDim,
@@ -411,10 +416,18 @@ extension DistributedBackend: DistributedQSAObserving {
                 columns: configuration.hiddenDim, input: input,
                 logicalRange: (offset, UInt64(rows)), logicalDimension: 0
             )
-            let conv = try placement(
-                named: prefix + ".conv1d.weight", shape: [UInt64(totalRows), 4],
+            let conv: TensorPlacement
+            if let p3d = try? placement(
+                named: prefix + ".conv1d.weight", shape: [UInt64(totalRows), 1, 4],
                 logicalRange: (offset, UInt64(rows)), logicalDimension: 0
-            )
+            ) {
+                conv = p3d
+            } else {
+                conv = try placement(
+                    named: prefix + ".conv1d.weight", shape: [UInt64(totalRows), 4],
+                    logicalRange: (offset, UInt64(rows)), logicalDimension: 0
+                )
+            }
             convBytes += try cachedShardData(placement: conv, byteCount: rows * 4 * 2)
         }
         let z = try q8Project(
