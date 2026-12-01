@@ -250,38 +250,51 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private func hcRead(prefix: String, residual: [Float16]) throws -> DistributedHCRead {
         let wide = configuration.hcStreams * configuration.hiddenDim
         let norm = try bf16Buffer(named: prefix + ".hc_norm", shape: [UInt64(wide)], label: "hc_norm")
+        let downWeight = try q8WeightBuffer(
+            named: prefix + ".input_mix_weight_down.weight",
+            shape: [UInt64(configuration.hcLowRank), UInt64(wide)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: configuration.hcLowRank * (wide / 64) * 68
+        )
+        let upWeight = try q8WeightBuffer(
+            named: prefix + ".input_mix_weight_up.weight",
+            shape: [UInt64(wide), UInt64(configuration.hcLowRank)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: wide * (configuration.hcLowRank / 64) * 68
+        )
         try copy(residual.map(Float.init), to: state.wideResidual)
-        try gpu("hc.norm") { command in
+        let downBuf = try context.makeSharedBuffer(byteCount: configuration.hcLowRank * 4)
+        let mixedBuf = try context.makeSharedBuffer(byteCount: wide * 4)
+        let outBuf = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
+        try gpu("hc.read_fused") { command in
             try MetalOps.encodeHCGroupedRMSNorm(
                 context: context, commandBuffer: command,
                 wide: state.wideResidual, gammaBF16: norm, out: state.normedWide,
                 hiddenDim: configuration.hiddenDim
             )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: downWeight, x: state.normedWide, y: downBuf,
+                rows: configuration.hcLowRank, cols: wide
+            )
+            try MetalOps.encodeHCSiLUScaleFP16(
+                context: context, commandBuffer: command,
+                data: downBuf, count: configuration.hcLowRank, streams: configuration.hcStreams
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: upWeight, x: downBuf, y: mixedBuf,
+                rows: wide, cols: configuration.hcLowRank
+            )
+            try MetalOps.encodeHCReadMixFP16(
+                context: context, commandBuffer: command,
+                normalized: state.normedWide, mixed: mixedBuf, out: outBuf,
+                hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
+            )
         }
         let normalized = floats(state.normedWide, count: wide).map { Float(Float16($0)) }
-        let down = try q8Project(
-            name: prefix + ".input_mix_weight_down.weight",
-            rows: configuration.hcLowRank, columns: wide, input: normalized
-        )
-        let activated = down.map { value in
-            let scaled = value / Float(configuration.hcStreams)
-            return Float(Float16(scaled / (1 + exp(-scaled))))
-        }
-        let mixed = try q8Project(
-            name: prefix + ".input_mix_weight_up.weight",
-            rows: wide, columns: configuration.hcLowRank, input: activated
-        )
-        var input = [Float](repeating: 0, count: configuration.hiddenDim)
-        for stream in 0..<configuration.hcStreams {
-            for column in 0..<configuration.hiddenDim {
-                let index = stream * configuration.hiddenDim + column
-                let gate = Float(Float16(1 / (1 + exp(-mixed[index]))))
-                input[column] += gate * normalized[index] / Float(configuration.hcStreams)
-            }
-        }
-        return DistributedHCRead(
-            input: input.map { Float(Float16($0)) }, normalized: normalized
-        )
+        let input = floats(outBuf, count: configuration.hiddenDim)
+        return DistributedHCRead(input: input, normalized: normalized)
     }
 
     public func hcWrite(
@@ -293,21 +306,27 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
               blockOutput.count == configuration.hiddenDim
         else { throw DistributedBackendError.invalidShape("HC write") }
         let prefix = try hcPrefix(layer: layer, phase: phase)
-        let projection = try q8Project(
-            name: prefix + ".block_inject_weight.weight",
-            rows: configuration.hcStreams, columns: wide, input: normalized
+        let injectWeight = try q8WeightBuffer(
+            named: prefix + ".block_inject_weight.weight",
+            shape: [UInt64(configuration.hcStreams), UInt64(wide)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: configuration.hcStreams * (wide / 64) * 68
         )
-        let inject: [Float] = projection.map { value in
-            Float(Float16(2 / (1 + exp(-value / Float(configuration.hcStreams)))))
-        }
         try copy(residual.map(Float.init), to: state.wideResidual)
         try copy(blockOutput, to: state.blockOut)
-        let injectBuffer = try buffer(inject)
-        try gpu("hc.write") { command in
-            try MetalOps.encodeHCWriteInject(
+        try copy(normalized.map { Float(Float16($0)) }, to: state.normedWide)
+        let logitsBuf = try context.makeSharedBuffer(byteCount: configuration.hcStreams * 4)
+        try gpu("hc.write_fused") { command in
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: injectWeight, x: state.normedWide, y: logitsBuf,
+                rows: configuration.hcStreams, cols: wide
+            )
+            try MetalOps.encodeHCWriteInjectLogits(
                 context: context, commandBuffer: command,
                 wide: state.wideResidual, blockOut: state.blockOut,
-                inject: injectBuffer, hiddenDim: configuration.hiddenDim
+                logits: logitsBuf, hiddenDim: configuration.hiddenDim,
+                streams: configuration.hcStreams
             )
         }
         return floats(state.wideResidual, count: wide).map { Float16($0) }
@@ -477,28 +496,43 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             logicalRange: nil, logicalDimension: 0,
             expectedBytes: (configuration.hiddenDim / 64) * 68
         )
-        let batched = try q8ProjectBatch(
-            input: rounded,
-            projections: [
-                (weights.gate, weights.channels),
-                (weights.up, weights.channels),
-                (sharedGateBuf, 1),
-            ],
-            columns: configuration.hiddenDim,
-            operation: "shared.gate_up_scalar"
-        )
-        let gate = batched[0]
-        let up = batched[1]
-        let gateLogit = batched[2][0]
-        let hidden = gate.indices.map {
-            Float(Float16(gate[$0] / (1 + exp(-gate[$0])) * up[$0]))
+        let inputBuffer = try buffer(rounded)
+        let gateBuf = try context.makeSharedBuffer(byteCount: weights.channels * 4)
+        let upBuf = try context.makeSharedBuffer(byteCount: weights.channels * 4)
+        let scalarBuf = try context.makeSharedBuffer(byteCount: 4)
+        let hiddenBuf = try context.makeSharedBuffer(byteCount: weights.channels * 4)
+        let downBuf = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
+        try gpu("shared.fused") { command in
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: weights.gate, x: inputBuffer, y: gateBuf,
+                rows: weights.channels, cols: configuration.hiddenDim
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: weights.up, x: inputBuffer, y: upBuf,
+                rows: weights.channels, cols: configuration.hiddenDim
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: sharedGateBuf, x: inputBuffer, y: scalarBuf,
+                rows: 1, cols: configuration.hiddenDim
+            )
+            try MetalOps.encodeSharedSwiGLUFP16(
+                context: context, commandBuffer: command,
+                gate: gateBuf, up: upBuf, out: hiddenBuf, count: weights.channels
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: weights.down, x: hiddenBuf, y: downBuf,
+                rows: configuration.hiddenDim, cols: weights.channels
+            )
+            try MetalOps.encodeSharedScalarScale(
+                context: context, commandBuffer: command,
+                data: downBuf, logit: scalarBuf, count: configuration.hiddenDim
+            )
         }
-        let down = try q8ProjectExisting(
-            buffer: weights.down, rows: configuration.hiddenDim,
-            columns: weights.channels, input: hidden, operation: "shared.down"
-        )
-        let scalarGate = 1 / (1 + exp(-gateLogit))
-        return down.map { $0 * scalarGate }
+        return floats(downBuf, count: configuration.hiddenDim)
     }
 
     public func execute(

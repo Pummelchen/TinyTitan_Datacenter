@@ -985,5 +985,78 @@ internal enum MetalShaders {
         for (uint row = 0; row < 8; ++row) next[row * C + channel] = history[(row + 1) * C + channel];
         next[8 * C + channel] = normalized[channel];
     }
+
+    kernel void hc_silu_scale_fp16(
+        device float*   data       [[buffer(0)]],
+        constant uint&  count      [[buffer(1)]],
+        constant float& invStreams [[buffer(2)]],
+        uint gid [[thread_position_in_grid]]
+    ) {
+        if (gid >= count) return;
+        float s = float(half(data[gid])) * invStreams;
+        data[gid] = float(half(s / (1.0f + exp(-s))));
+    }
+
+    kernel void hc_read_mix_fp16(
+        device const float* normalized [[buffer(0)]],
+        device const float* mixed      [[buffer(1)]],
+        device float*       out        [[buffer(2)]],
+        constant uint&      D          [[buffer(3)]],
+        constant uint&      streams    [[buffer(4)]],
+        uint col [[thread_position_in_grid]]
+    ) {
+        if (col >= D) return;
+        float acc = 0.0f;
+        float invS = 1.0f / float(streams);
+        for (uint s = 0; s < streams; ++s) {
+            uint idx = s * D + col;
+            float m = float(half(mixed[idx]));
+            float g = float(half(1.0f / (1.0f + exp(-m))));
+            acc += g * float(half(normalized[idx])) * invS;
+        }
+        out[col] = float(half(acc));
+    }
+
+    kernel void hc_write_inject_logits(
+        device float*       wide     [[buffer(0)]],
+        device const float* blockOut [[buffer(1)]],
+        device const float* logits   [[buffer(2)]],
+        constant uint&      D        [[buffer(3)]],
+        constant uint&      streams  [[buffer(4)]],
+        uint gid [[thread_position_in_grid]]
+    ) {
+        uint stream = gid / D;
+        uint col = gid % D;
+        if (stream < streams) {
+            float v = float(half(logits[stream])) / float(streams);
+            float inj = float(half(2.0f / (1.0f + exp(-v))));
+            wide[gid] = fma(blockOut[col], inj, wide[gid]);
+        }
+    }
+
+    kernel void shared_swiglu_fp16(
+        device const float* gate [[buffer(0)]],
+        device const float* up   [[buffer(1)]],
+        device float*       out  [[buffer(2)]],
+        constant uint&      N    [[buffer(3)]],
+        uint gid [[thread_position_in_grid]]
+    ) {
+        if (gid >= N) return;
+        float g = float(half(gate[gid]));
+        float u = float(half(up[gid]));
+        out[gid] = float(half((g / (1.0f + exp(-g))) * u));
+    }
+
+    kernel void shared_scalar_scale(
+        device float*       data  [[buffer(0)]],
+        device const float* logit [[buffer(1)]],
+        constant uint&      N     [[buffer(2)]],
+        uint gid [[thread_position_in_grid]]
+    ) {
+        if (gid >= N) return;
+        float l = float(half(logit[0]));
+        float s = 1.0f / (1.0f + exp(-l));
+        data[gid] = float(half(data[gid])) * s;
+    }
     """
 }

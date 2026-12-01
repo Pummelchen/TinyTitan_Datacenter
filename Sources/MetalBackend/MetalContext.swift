@@ -36,6 +36,11 @@ public final class MetalContext: @unchecked Sendable {
     public let pleFP16ToFloatPSO: MTLComputePipelineState
     public let pleGateValuePSO: MTLComputePipelineState
     public let pleConvResidualPSO: MTLComputePipelineState
+    public let hcSiLUScaleFP16PSO: MTLComputePipelineState
+    public let hcReadMixFP16PSO: MTLComputePipelineState
+    public let hcWriteInjectLogitsPSO: MTLComputePipelineState
+    public let sharedSwiGLUFP16PSO: MTLComputePipelineState
+    public let sharedScalarScalePSO: MTLComputePipelineState
 
     public init() throws {
         guard let dev = MTLCreateSystemDefaultDevice() else {
@@ -72,6 +77,11 @@ public final class MetalContext: @unchecked Sendable {
         self.pleFP16ToFloatPSO = try Self.makePSO(dev: dev, lib: lib, name: "ple_fp16_to_float")
         self.pleGateValuePSO = try Self.makePSO(dev: dev, lib: lib, name: "ple_gate_value")
         self.pleConvResidualPSO = try Self.makePSO(dev: dev, lib: lib, name: "ple_conv_residual")
+        self.hcSiLUScaleFP16PSO = try Self.makePSO(dev: dev, lib: lib, name: "hc_silu_scale_fp16")
+        self.hcReadMixFP16PSO = try Self.makePSO(dev: dev, lib: lib, name: "hc_read_mix_fp16")
+        self.hcWriteInjectLogitsPSO = try Self.makePSO(dev: dev, lib: lib, name: "hc_write_inject_logits")
+        self.sharedSwiGLUFP16PSO = try Self.makePSO(dev: dev, lib: lib, name: "shared_swiglu_fp16")
+        self.sharedScalarScalePSO = try Self.makePSO(dev: dev, lib: lib, name: "shared_scalar_scale")
     }
 
     private static func makePSO(dev: MTLDevice, lib: MTLLibrary, name: String) throws -> MTLComputePipelineState {

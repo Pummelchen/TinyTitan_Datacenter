@@ -498,4 +498,113 @@ public enum MetalOps {
         enc.endEncoding()
     }
 
+    public static func encodeHCSiLUScaleFP16(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        data: MTLBuffer,
+        count: Int,
+        streams: Int
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var countU = UInt32(count)
+        var invS = Float(1.0 / Double(streams))
+        enc.setComputePipelineState(context.hcSiLUScaleFP16PSO)
+        enc.setBuffer(data, offset: 0, index: 0)
+        enc.setBytes(&countU, length: 4, index: 1)
+        enc.setBytes(&invS, length: 4, index: 2)
+        enc.dispatchThreads(MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(count, 64), height: 1, depth: 1))
+        enc.endEncoding()
+    }
+
+    public static func encodeHCReadMixFP16(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        normalized: MTLBuffer,
+        mixed: MTLBuffer,
+        out: MTLBuffer,
+        hiddenDim D: Int,
+        streams: Int
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var dU = UInt32(D)
+        var sU = UInt32(streams)
+        enc.setComputePipelineState(context.hcReadMixFP16PSO)
+        enc.setBuffer(normalized, offset: 0, index: 0)
+        enc.setBuffer(mixed, offset: 0, index: 1)
+        enc.setBuffer(out, offset: 0, index: 2)
+        enc.setBytes(&dU, length: 4, index: 3)
+        enc.setBytes(&sU, length: 4, index: 4)
+        enc.dispatchThreads(MTLSize(width: D, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(D, 256), height: 1, depth: 1))
+        enc.endEncoding()
+    }
+
+    public static func encodeHCWriteInjectLogits(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        wide: MTLBuffer,
+        blockOut: MTLBuffer,
+        logits: MTLBuffer,
+        hiddenDim D: Int,
+        streams: Int
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var dU = UInt32(D)
+        var sU = UInt32(streams)
+        let total = D * streams
+        enc.setComputePipelineState(context.hcWriteInjectLogitsPSO)
+        enc.setBuffer(wide, offset: 0, index: 0)
+        enc.setBuffer(blockOut, offset: 0, index: 1)
+        enc.setBuffer(logits, offset: 0, index: 2)
+        enc.setBytes(&dU, length: 4, index: 3)
+        enc.setBytes(&sU, length: 4, index: 4)
+        enc.dispatchThreads(MTLSize(width: total, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(total, 256), height: 1, depth: 1))
+        enc.endEncoding()
+    }
+
+    public static func encodeSharedSwiGLUFP16(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        gate: MTLBuffer,
+        up: MTLBuffer,
+        out: MTLBuffer,
+        count: Int
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var nU = UInt32(count)
+        enc.setComputePipelineState(context.sharedSwiGLUFP16PSO)
+        enc.setBuffer(gate, offset: 0, index: 0)
+        enc.setBuffer(up, offset: 0, index: 1)
+        enc.setBuffer(out, offset: 0, index: 2)
+        enc.setBytes(&nU, length: 4, index: 3)
+        enc.dispatchThreads(MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(count, 256), height: 1, depth: 1))
+        enc.endEncoding()
+    }
+
+    public static func encodeSharedScalarScale(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        data: MTLBuffer,
+        logit: MTLBuffer,
+        count: Int
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var nU = UInt32(count)
+        enc.setComputePipelineState(context.sharedScalarScalePSO)
+        enc.setBuffer(data, offset: 0, index: 0)
+        enc.setBuffer(logit, offset: 0, index: 1)
+        enc.setBytes(&nU, length: 4, index: 2)
+        enc.dispatchThreads(MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(count, 256), height: 1, depth: 1))
+        enc.endEncoding()
+    }
+
 }
