@@ -54,11 +54,25 @@ final class CLIRunLayerTests: XCTestCase {
         XCTAssertFalse(result.stderr.contains("TB4"), result.stderr)
     }
 
+    func testRunLayerAcceptsRoutedActivationsBeforeRuntimeAccess() throws {
+        let expected = try writeCapture(tensors: [
+            entry(layer: 2),
+            ReferenceTensor(name: "layer2.mlp.routed.activations", quantity: .fp16, values: [1]),
+        ])
+        defer { try? FileManager.default.removeItem(at: expected.deletingLastPathComponent()) }
+
+        let result = try runSelectedLayer(2, expected: expected)
+
+        XCTAssertNotEqual(result.status, 0)
+        XCTAssertFalse(result.stderr.localizedCaseInsensitiveContains("unsupported"), result.stderr)
+        XCTAssertTrue(result.stderr.contains(missingPackages), result.stderr)
+    }
+
     func testRunLayerRejectsUnsupportedSelectedLayerSurfaceBeforeRuntimeAccess() throws {
-        for name in ["layer2.mlp.routed.activations", "layer2.mlp.routed.gate", "layer2.mlp.routed.up"] {
+        for name in ["layer2.mlp.routed.gate", "layer2.mlp.routed.up"] {
             let expected = try writeCapture(tensors: [
                 entry(layer: 2),
-                ReferenceTensor(name: name, quantity: name.hasSuffix("activations") ? .fp16 : .fp32, values: [1]),
+                ReferenceTensor(name: name, quantity: .fp32, values: [1]),
             ])
             defer { try? FileManager.default.removeItem(at: expected.deletingLastPathComponent()) }
             let result = try runSelectedLayer(2, expected: expected)
@@ -243,6 +257,35 @@ final class CLIRunLayerTests: XCTestCase {
         XCTAssertEqual(position.tensors.first { $0.name == "layer1.ple.input" }?.values, pre)
         XCTAssertEqual(position.tensors.first { $0.name == "layer1.ple.residual" }?.values, post)
         XCTAssertEqual(position.tensors.first { $0.name == "layer1.attention.hc_read" }?.values, [0.25])
+    }
+
+    func testRoutedActivationObservationUsesCanonicalRouteSlotOrder() throws {
+        let expected = (0..<6_400).map { Float(Float16(bitPattern: UInt16($0 + 1))) }
+        let capture = ReferenceCapture(
+            promptTokenIDs: [10], generatedTokenIDs: [],
+            positions: [ReferencePosition(
+                position: 0, inputTokenID: 10,
+                tensors: [
+                    entry(layer: 2),
+                    ReferenceTensor(
+                        name: "layer2.mlp.routed.activations", quantity: .fp16, values: expected
+                    ),
+                ], routes: [:], qsa: [:], ple: nil
+            )]
+        )
+        let runtime = FakeRunLayerRuntime()
+        runtime.routedActivations = expected.map(Float16.init)
+        var actual: ReferenceCapture?
+
+        _ = try RunLayerCapture.execute(
+            plan: Plan(expected: capture, layer: 2),
+            output: ttddTemporaryURL("routed-activations").appendingPathComponent("actual.json"),
+            runtime: runtime, writeCapture: { capture, _ in actual = capture }
+        )
+
+        XCTAssertEqual(actual?.positions.first?.tensors.first {
+            $0.name == "layer2.mlp.routed.activations"
+        }?.values, expected)
     }
 
     func testPLEAndLayerExecutionFailuresAbortAndPreserveOriginalError() throws {
@@ -463,6 +506,9 @@ private final class FakeProductionTransport: ProductionRuntimeTransporting {
     ) throws {}
 
     func allGatherPLEFP16(_ local: [Float16]) throws -> [Float16] { local }
+    func allGatherRoutedActivationsFP16(_ local: [Float16], layer: UInt8) throws -> [Float16] {
+        Array(repeating: local, count: 4).flatMap { $0 }
+    }
     func abort() throws { abortCount += 1 }
 }
 
@@ -476,6 +522,7 @@ private final class FakeRunLayerRuntime: RunLayerRuntime {
     var layerResiduals: [[Float16]] = []
     var attentionRead: [Float] = [0]
     var attentionOutput: [Float] = [0]
+    var routedActivations: [Float16]?
     var lastPLEObservation: DistributedPLEObservation?
 
     func executePLE(
@@ -500,7 +547,8 @@ private final class FakeRunLayerRuntime: RunLayerRuntime {
             mlpHCReadInput: hidden,
             mlpOutput: hidden,
             finalResidual: residual,
-            routes: [], routerLogits: [], qsa: nil
+            routes: [], routerLogits: [], qsa: nil,
+            routedActivations: routedActivations
         )
         return DistributedBackendExecution(
             result: DistributedLayerResult(

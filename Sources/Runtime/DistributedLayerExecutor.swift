@@ -24,6 +24,7 @@ public enum DistributedLayerStep: String, Codable, Sendable {
     case cacheResolve
     case cacheLoad
     case routedQ4Partial
+    case routedActivationObservation
     case sharedPartial
     case moeAllReduce
     case mlpHCWrite
@@ -66,6 +67,7 @@ public enum DistributedLayerError: Error, Equatable, Sendable {
     case invalidRouteCount(Int)
     case nonFiniteOutput(DistributedLayerStep)
     case stageFailed(DistributedLayerStep, String)
+    case observationUnsupported(DistributedLayerStep)
     case invalidCheckpoint
     case rollbackFailed(String)
 }
@@ -109,12 +111,13 @@ public struct DistributedLayerObservation: Equatable, Sendable {
     public let routes: [UnshardedRoute]
     public let routerLogits: [Float]
     public let qsa: DistributedQSAObservation?
+    public let routedActivations: [Float16]?
 
     public init(
         layerEntry: [Float16], attentionHCReadInput: [Float], attentionOutput: [Float],
         attentionResidual: [Float16], mlpHCReadInput: [Float], mlpOutput: [Float],
         finalResidual: [Float16], routes: [UnshardedRoute], routerLogits: [Float],
-        qsa: DistributedQSAObservation?
+        qsa: DistributedQSAObservation?, routedActivations: [Float16]? = nil
     ) {
         self.layerEntry = layerEntry
         self.attentionHCReadInput = attentionHCReadInput
@@ -126,6 +129,7 @@ public struct DistributedLayerObservation: Equatable, Sendable {
         self.routes = routes
         self.routerLogits = routerLogits
         self.qsa = qsa
+        self.routedActivations = routedActivations
     }
 }
 
@@ -180,8 +184,37 @@ extension BidirectionalRingTransport: DistributedFP32AllReducing {
     }
 }
 
+public protocol DistributedRoutedActivationAllGathering {
+    func allGatherRoutedActivationsFP16(_ local: [Float16], layer: UInt8) throws -> [Float16]
+}
+
+extension BidirectionalRingTransport: DistributedRoutedActivationAllGathering {
+    public func allGatherRoutedActivationsFP16(_ local: [Float16], layer: UInt8) throws -> [Float16] {
+        let rankValueCount = DistributedLayerExecutor.topK * 192
+        guard local.count == rankValueCount else {
+            throw DistributedLayerError.invalidShape(
+                step: .routedActivationObservation, expected: rankValueCount, actual: local.count
+            )
+        }
+        var output = [Float16](repeating: 0, count: local.count * 4)
+        try local.withUnsafeBytes { source in
+            try output.withUnsafeMutableBytes { destination in
+                try allGather(
+                    local: source.baseAddress!, output: destination.baseAddress!,
+                    chunkBytes: source.count, layer: layer
+                )
+            }
+        }
+        return output
+    }
+}
+
 public protocol DistributedQSAObserving {
     var lastQSAObservation: DistributedQSAObservation? { get }
+}
+
+public protocol DistributedRoutedActivationObserving {
+    func localRoutedActivationsFP16(slices: [DistributedRoutedSlice]) throws -> [Float16]
 }
 
 public protocol DistributedLayerBackend {
@@ -231,28 +264,33 @@ public final class DistributedLayerExecutor {
     private let backend: any DistributedLayerBackend
     private let allReduce: any DistributedFP32AllReducing
     private let layout = SlicedExpertLayout()
+    private let observeRoutedActivations: Bool
 
     public init(
         rank: Rank,
         backend: any DistributedLayerBackend,
         allReduce: any DistributedFP32AllReducing,
-        cache: SynchronizedGlobalExpertCache
+        cache: SynchronizedGlobalExpertCache,
+        observeRoutedActivations: Bool = false
     ) {
         self.rank = rank
         self.backend = backend
         self.allReduce = allReduce
         self.cache = cache
+        self.observeRoutedActivations = observeRoutedActivations
     }
 
     public convenience init(
         rank: Rank,
         backend: any DistributedLayerBackend,
         allReduce: any DistributedFP32AllReducing,
-        cacheCapacity: Int
+        cacheCapacity: Int,
+        observeRoutedActivations: Bool = false
     ) {
         self.init(
             rank: rank, backend: backend, allReduce: allReduce,
-            cache: SynchronizedGlobalExpertCache(capacity: cacheCapacity)
+            cache: SynchronizedGlobalExpertCache(capacity: cacheCapacity),
+            observeRoutedActivations: observeRoutedActivations
         )
     }
 
@@ -353,6 +391,11 @@ public final class DistributedLayerExecutor {
             try requireBlock(output, step: .routedQ4Partial)
             return output
         }
+        let routedActivations = try observeRoutedActivations
+            ? perform(.routedActivationObservation, trace: &trace) {
+                try routedActivationObservation(layer: layerID, slices: routedSlices)
+            }
+            : nil
         let shared = try perform(.sharedPartial, trace: &trace) {
             let output = try backend.sharedPartial(
                 layer: layer, input: mlpRead.input,
@@ -392,7 +435,8 @@ public final class DistributedLayerExecutor {
                 finalResidual: finalResidual,
                 routes: routes,
                 routerLogits: routerLogits,
-                qsa: qsaObservation
+                qsa: qsaObservation,
+                routedActivations: routedActivations
             )
         )
     }
@@ -479,6 +523,51 @@ public final class DistributedLayerExecutor {
             throw error
         }
         lastTrace = saved.lastTrace
+    }
+
+    private func routedActivationObservation(
+        layer: UInt8, slices: [DistributedRoutedSlice]
+    ) throws -> [Float16] {
+        guard let observing = backend as? DistributedRoutedActivationObserving,
+              let gathering = allReduce as? DistributedRoutedActivationAllGathering
+        else { throw DistributedLayerError.observationUnsupported(.routedActivationObservation) }
+        let local = try observing.localRoutedActivationsFP16(slices: slices)
+        let localValueCount = slices.reduce(0) { $0 + Int($1.slice.channelCount) }
+        try requireShape(local, localValueCount, step: .routedActivationObservation)
+
+        let sliceStride = 192
+        let rankValueCount = Self.topK * sliceStride
+        var padded = [Float16](repeating: 0, count: rankValueCount)
+        var localOffset = 0
+        for (routeSlot, routed) in slices.enumerated() {
+            let count = Int(routed.slice.channelCount)
+            let destination = routeSlot * sliceStride
+            padded.replaceSubrange(
+                destination..<(destination + count),
+                with: local[localOffset..<(localOffset + count)]
+            )
+            localOffset += count
+        }
+        let gathered = try gathering.allGatherRoutedActivationsFP16(padded, layer: layer)
+        try requireShape(gathered, 4 * rankValueCount, step: .routedActivationObservation)
+
+        let intermediateWidth = Int(SlicedExpertLayout.intermediateWidth)
+        var output = [Float16](repeating: 0, count: Self.topK * intermediateWidth)
+        for (routeSlot, routed) in slices.enumerated() {
+            for sourceRank in UInt8(0)..<4 {
+                let slice = try layout.routedSlice(
+                    layer: layer, expert: UInt16(routed.route.expertID), rank: Rank(rawValue: sourceRank)!
+                )
+                let count = Int(slice.channelCount)
+                let source = Int(sourceRank) * rankValueCount + routeSlot * sliceStride
+                let destination = routeSlot * intermediateWidth + Int(slice.channelStart)
+                output.replaceSubrange(
+                    destination..<(destination + count),
+                    with: gathered[source..<(source + count)]
+                )
+            }
+        }
+        return output
     }
 
     private func reduce(

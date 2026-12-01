@@ -34,10 +34,82 @@ final class DistributedObservationTests: XCTestCase {
         XCTAssertEqual(observation.routerLogits, backend.logits)
         XCTAssertEqual(observation.routes, result.routes)
         XCTAssertEqual(observation.qsa, backend.qsaObservation)
+        XCTAssertNil(observation.routedActivations)
+        XCTAssertTrue(backend.routedActivationRequests.isEmpty)
         XCTAssertEqual(result.attentionOutput, observation.attentionOutput)
         XCTAssertEqual(result.moeOutput, observation.mlpOutput)
         XCTAssertEqual(result.residual, observation.finalResidual)
         XCTAssertEqual(result.routes.map(\.expertID).prefix(2), [1, 0])
+    }
+
+    func testRoutedActivationObservationAssemblesRotatedWholeExpertsInRouteSlotOrder() throws {
+        let layer = 5
+        let routeOrder = [3, 0, 7, 2, 11, 5, 1, 9, 4, 8]
+        let expected = (0..<6_400).map { routedActivationValue(routeSlot: $0 / 640, channel: $0 % 640) }
+        let layout = SlicedExpertLayout()
+
+        for rawRank in UInt8(0)..<4 {
+            let rank = Rank(rawValue: rawRank)!
+            let backend = ObservationBackend(routeOrder: routeOrder)
+            let gatherer = SyntheticRoutedActivationGatherer { local, observedLayer in
+                XCTAssertEqual(observedLayer, UInt8(layer))
+                var gathered = [Float16](repeating: 0, count: 4 * 10 * 192)
+                for sourceRank in UInt8(0)..<4 {
+                    for (routeSlot, expert) in routeOrder.enumerated() {
+                        let slice = try layout.routedSlice(
+                            layer: UInt8(layer), expert: UInt16(expert), rank: Rank(rawValue: sourceRank)!
+                        )
+                        for localChannel in 0..<Int(slice.channelCount) {
+                            gathered[Int(sourceRank) * 1920 + routeSlot * 192 + localChannel] =
+                                routedActivationValue(
+                                    routeSlot: routeSlot,
+                                    channel: Int(slice.channelStart) + localChannel
+                                )
+                        }
+                    }
+                }
+                XCTAssertEqual(local, Array(gathered[Int(rawRank) * 1920..<Int(rawRank + 1) * 1920]))
+                return gathered
+            }
+            let executor = DistributedLayerExecutor(
+                rank: rank, backend: backend, allReduce: gatherer,
+                cacheCapacity: 32, observeRoutedActivations: true
+            )
+
+            let result = try executor.execute(
+                layer: layer, position: 0, kind: .gdn,
+                residual: [Float16](repeating: 0, count: 4 * 2560)
+            )
+
+            XCTAssertEqual(result.routes.map(\.expertID), routeOrder)
+            XCTAssertEqual(result.observation?.routedActivations, expected, "rank \(rawRank)")
+            XCTAssertEqual(backend.routedActivationRequests.count, 1)
+            XCTAssertEqual(result.trace.map(\.step), [
+                .attentionHCRead, .gdn, .attentionAllReduce, .attentionHCWrite,
+                .mlpHCRead, .routerTop10, .cacheResolve, .cacheLoad,
+                .routedQ4Partial, .routedActivationObservation, .sharedPartial,
+                .moeAllReduce, .mlpHCWrite,
+            ])
+        }
+    }
+
+    func testRoutedActivationObservationRejectsPartialGatherInsteadOfReturningLocalShards() throws {
+        let backend = ObservationBackend()
+        let gatherer = SyntheticRoutedActivationGatherer { local, _ in local }
+        let executor = DistributedLayerExecutor(
+            rank: Rank(rawValue: 2)!, backend: backend, allReduce: gatherer,
+            cacheCapacity: 32, observeRoutedActivations: true
+        )
+
+        XCTAssertThrowsError(try executor.execute(
+            layer: 0, position: 0, kind: .gdn,
+            residual: [Float16](repeating: 0, count: 4 * 2560)
+        )) { error in
+            XCTAssertEqual(error as? DistributedLayerError, .invalidShape(
+                step: .routedActivationObservation, expected: 4 * 10 * 192, actual: 10 * 192
+            ))
+        }
+        XCTAssertFalse(backend.calls.contains("shared"))
     }
 
     func testRealQSAObservationReadsScoresAndMetalKeepMask() throws {
@@ -126,7 +198,27 @@ final class DistributedObservationTests: XCTestCase {
     }
 }
 
-private final class ObservationBackend: DistributedLayerBackend, DistributedQSAObserving {
+private func routedActivationValue(routeSlot: Int, channel: Int) -> Float16 {
+    Float16(bitPattern: UInt16(routeSlot * 640 + channel + 1))
+}
+
+private final class SyntheticRoutedActivationGatherer: DistributedFP32AllReducing, DistributedRoutedActivationAllGathering {
+    private let body: ([Float16], UInt8) throws -> [Float16]
+
+    init(body: @escaping ([Float16], UInt8) throws -> [Float16]) {
+        self.body = body
+    }
+
+    func allReduceFP32(
+        _ values: inout [Float], layer: UInt8, phase: DistributedReductionPhase
+    ) throws {}
+
+    func allGatherRoutedActivationsFP16(_ local: [Float16], layer: UInt8) throws -> [Float16] {
+        try body(local, layer)
+    }
+}
+
+private final class ObservationBackend: DistributedLayerBackend, DistributedQSAObserving, DistributedRoutedActivationObserving {
     let attentionRead = DistributedHCRead(
         input: [Float](repeating: 0.375, count: 2560),
         normalized: [Float](repeating: 0.125, count: 4 * 2560)
@@ -137,10 +229,18 @@ private final class ObservationBackend: DistributedLayerBackend, DistributedQSAO
     )
     var logits = [Float](repeating: -100, count: 512)
     var qsaObservation: DistributedQSAObservation?
+    var calls: [String] = []
+    var routedActivationRequests: [[DistributedRoutedSlice]] = []
 
-    init() {
-        logits[0] = 8032
-        logits[1] = 8032.5
+    init(routeOrder: [Int]? = nil) {
+        if let routeOrder {
+            for (index, expert) in routeOrder.enumerated() {
+                logits[expert] = Float(10_000 - index)
+            }
+        } else {
+            logits[0] = 8032
+            logits[1] = 8032.5
+        }
     }
 
     var lastQSAObservation: DistributedQSAObservation? { qsaObservation }
@@ -175,8 +275,21 @@ private final class ObservationBackend: DistributedLayerBackend, DistributedQSAO
         [Float](repeating: 2, count: 2560)
     }
 
+    func localRoutedActivationsFP16(slices: [DistributedRoutedSlice]) throws -> [Float16] {
+        routedActivationRequests.append(slices)
+        return slices.enumerated().flatMap { routeSlot, routed in
+            (0..<Int(routed.slice.channelCount)).map { localChannel in
+                routedActivationValue(
+                    routeSlot: routeSlot,
+                    channel: Int(routed.slice.channelStart) + localChannel
+                )
+            }
+        }
+    }
+
     func sharedPartial(layer: Int, input: [Float], slice: ExpertSlice) throws -> [Float] {
-        [Float](repeating: 0.5, count: 2560)
+        calls.append("shared")
+        return [Float](repeating: 0.5, count: 2560)
     }
 
     func captureFullState() throws -> Data { Data() }

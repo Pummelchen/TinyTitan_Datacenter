@@ -34,7 +34,7 @@ extension BidirectionalRingTransport: DistributedRunnerTransporting {
     }
 }
 
-public final class DistributedCoordinatedTransport: DistributedRunnerTransporting, DistributedFP32AllReducing {
+public final class DistributedCoordinatedTransport: DistributedRunnerTransporting, DistributedFP32AllReducing, DistributedRoutedActivationAllGathering {
     private var transport: BidirectionalRingTransport?
     private let reconnect: () throws -> BidirectionalRingTransport
 
@@ -71,6 +71,10 @@ public final class DistributedCoordinatedTransport: DistributedRunnerTransportin
 
     public func allGatherPLEFP16(_ local: [Float16]) throws -> [Float16] {
         try current().allGatherPLEFP16(local)
+    }
+
+    public func allGatherRoutedActivationsFP16(_ local: [Float16], layer: UInt8) throws -> [Float16] {
+        try current().allGatherRoutedActivationsFP16(local, layer: layer)
     }
 
     public func globalArgmax(localLogit: Float, localToken: Int) throws -> (logit: Float, token: Int) {

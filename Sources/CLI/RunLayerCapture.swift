@@ -105,7 +105,7 @@ struct RunLayerReport: Codable {
     let ledger: [DistributedBackendLedgerEntry]
 }
 
-protocol ProductionRuntimeTransporting: AnyObject, DistributedFP32AllReducing, DistributedPLEAllGathering {
+protocol ProductionRuntimeTransporting: AnyObject, DistributedFP32AllReducing, DistributedPLEAllGathering, DistributedRoutedActivationAllGathering {
     func abort() throws
 }
 
@@ -385,6 +385,7 @@ private enum TensorSurface {
     case mlpResidual
     case routerWeights
     case routerLogits
+    case routedActivations
     case qsaScores
     case pleInput
     case pleResidual
@@ -401,6 +402,7 @@ private enum TensorSurface {
         case prefix + "mlp.residual": self = .mlpResidual
         case prefix + "router.weights": self = .routerWeights
         case prefix + "router.logits": self = .routerLogits
+        case prefix + "mlp.routed.activations": self = .routedActivations
         case prefix + "qsa.scores": self = .qsaScores
         case "layer1.ple.input" where layer == 1: self = .pleInput
         case "layer1.ple.residual" where layer == 1: self = .pleResidual
@@ -430,6 +432,11 @@ private enum TensorSurface {
         case .mlpResidual: return observation.finalResidual.map(Float.init)
         case .routerWeights: return observation.routes.map(\.weight)
         case .routerLogits: return observation.routerLogits
+        case .routedActivations:
+            guard let activations = observation.routedActivations else {
+                throw RunLayerCaptureError.missingObservation("mlp.routed.activations")
+            }
+            return activations.map(Float.init)
         case .qsaScores:
             guard let qsa = observation.qsa else {
                 throw RunLayerCaptureError.missingObservation("QSA scores")

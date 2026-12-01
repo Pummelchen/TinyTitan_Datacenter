@@ -44,7 +44,8 @@ final class ProductionRuntime {
             rank: rank,
             backend: backend,
             allReduce: transport,
-            cacheCapacity: cacheCapacity
+            cacheCapacity: cacheCapacity,
+            observeRoutedActivations: true
         )
         return ProductionRuntime(
             package: package,

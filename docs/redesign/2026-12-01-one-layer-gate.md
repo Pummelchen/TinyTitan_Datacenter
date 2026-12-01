@@ -12,12 +12,13 @@
 - Keeps layer-1 entry/PLE input pre-PLE while attention consumes post-PLE residual. QSA selection order, route order, and PLE row identity remain exact.
 - Uses coordinated abort on execution, observation, output, and comparison failures while preserving the original error. Backend initialization failure after connection follows the same path.
 - Writes capture output atomically through symlink-safe containment under `~/Downloads/TTDD`.
+- Reconstructs exact 10×640 FP16 routed activations in route-slot/whole-expert order from the rotated distributed slices. This observation-only gather is enabled for `run-layer`, bounded to 3,840 contributed bytes per rank, and does not add a collective to normal inference.
 
-Unsupported observations fail explicitly before runtime. In particular, raw routed gate/up/activations and PLE gather/key/value/gated/convolution tensors are not fabricated. The layer-1 full-surface gate remains open until those are implemented.
+Unsupported observations fail explicitly before runtime. Routed activations are now supported exactly; raw routed gate/up and PLE gather/key/value/gated/convolution tensors are not fabricated. The layer-1 full-surface gate remains open until those are implemented.
 
 ## Verification
 
-The implementation has watched RED failures on node2 and final green results on both node2 and node3: **13/13 process-level tests and 20/20 direct observation/runtime-boundary tests**, with zero failures. Compilation used warnings-as-errors. Tests execute only on nodes from compiled bundles; no source tree is deployed.
+The implementation has watched RED failures on node2 and final green results on both node2 and node3. The corrected base path passed 13/13 process-level and 20/20 direct tests. Routed activation observation subsequently passed 6/6 observation tests, 15/15 neighboring runtime tests, 14/14 standard CLI tests, and 22/22 direct tests on each node. Compilation used warnings-as-errors. Tests execute only on nodes from compiled bundles; no source tree is deployed.
 
 These tests cover arguments, selected-layer coverage, input ordering/contiguity, residual shape, quantity/tolerance enforcement, PLE identity and entry semantics, output containment/symlinks, local manifest coverage, coordinated abort, and original-error preservation. They do not constitute a real model-layer run.
 

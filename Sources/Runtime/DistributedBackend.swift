@@ -140,7 +140,7 @@ public struct DistributedBackendExecution: Sendable {
     }
 }
 
-public final class DistributedBackend: DistributedLayerBackend {
+public final class DistributedBackend: DistributedLayerBackend, DistributedRoutedActivationObserving {
     public let rank: Rank
     public private(set) var timingLedger: [DistributedBackendLedgerEntry] = []
 
@@ -399,6 +399,14 @@ public final class DistributedBackend: DistributedLayerBackend {
         return floats(state.moePartialOut, count: configuration.hiddenDim)
     }
 
+    public func localRoutedActivationsFP16(slices: [DistributedRoutedSlice]) throws -> [Float16] {
+        let count = slices.reduce(0) { $0 + Int($1.slice.channelCount) }
+        guard !slices.isEmpty, slices.count <= 10, count <= state.moeHidden.length / 4 else {
+            throw DistributedBackendError.invalidShape("routed activations")
+        }
+        return floats(state.moeHidden, count: count).map(Float16.init)
+    }
+
     public func sharedPartial(layer: Int, input: [Float], slice: ExpertSlice) throws -> [Float] {
         guard input.count == configuration.hiddenDim else {
             throw DistributedBackendError.invalidShape("shared input")
@@ -446,7 +454,9 @@ public final class DistributedBackend: DistributedLayerBackend {
     }
 
     func appendNetworkLedger(_ trace: [DistributedLayerTraceEntry]) {
-        for entry in trace where entry.step == .attentionAllReduce || entry.step == .moeAllReduce {
+        for entry in trace where entry.step == .attentionAllReduce || entry.step == .moeAllReduce
+            || entry.step == .routedActivationObservation
+        {
             timingLedger.append(DistributedBackendLedgerEntry(
                 operation: entry.step.rawValue, resource: .network,
                 durationNanoseconds: entry.durationNanoseconds

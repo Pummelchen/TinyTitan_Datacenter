@@ -182,6 +182,26 @@ final class DistributedBackendTests: XCTestCase {
         }
     }
 
+    func testRoutedActivationObservationReadsCompactFP16SlicesWithoutChangingHiddenBuffer() throws {
+        let backend = try DistributedBackendFixture(configuration: .parity).makeBackend()
+        let layout = SlicedExpertLayout()
+        let slices = try [0, 1].map { expert in
+            DistributedRoutedSlice(
+                route: UnshardedRoute(expertID: expert, weight: 0.5),
+                cache: CacheLookupResult(slotIndex: expert, isHit: true),
+                slice: try layout.routedSlice(layer: 0, expert: UInt16(expert), rank: Rank(rawValue: 0)!)
+            )
+        }
+        XCTAssertEqual(slices.map { Int($0.slice.channelCount) }, [192, 128])
+        let hidden = (0..<320).map { Float($0) + 0.25 }
+        try backend.copy(hidden, to: backend.state.moeHidden)
+
+        let observed = try backend.localRoutedActivationsFP16(slices: slices)
+
+        XCTAssertEqual(observed, hidden.map(Float16.init))
+        XCTAssertEqual(backend.floats(backend.state.moeHidden, count: hidden.count), hidden)
+    }
+
     func testSharedQ8SliceMatchesIndependentSwiGLUAndSigmoidGateOracle() throws {
         let fixture = DistributedBackendFixture(configuration: .parity)
         let slice = try SlicedExpertLayout().sharedSlice(layer: 0, rank: Rank(rawValue: 0)!)
