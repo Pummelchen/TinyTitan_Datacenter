@@ -2,8 +2,21 @@ import Darwin
 import Foundation
 import Core
 
+public protocol FrameChannel: AnyObject, Sendable {
+    func sendFrame(header: WireFrameHeader, payload: UnsafeRawPointer?) throws
+    func recvFrame(
+        expectedType: WireMessageType,
+        expectedSequenceID: UInt64,
+        expectedDigestPrefix: UInt64,
+        expectedLength: UInt32,
+        payloadBuffer: UnsafeMutableRawPointer,
+        expectedSenderRank: UInt8?
+    ) throws -> WireFrameHeader
+    func close()
+}
+
 /// Low-level POSIX TCP socket tuned for direct Thunderbolt 4 links (Plan V3 M1-2).
-public final class DirectSocket: @unchecked Sendable {
+public final class DirectSocket: FrameChannel, @unchecked Sendable {
     public let fd: Int32
     private var isClosed = false
     private let closeLock = NSLock()

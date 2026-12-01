@@ -28,7 +28,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "TB4NetC"),
-        .target(name: "TB4Net", dependencies: ["TB4NetC"], swiftSettings: swiftSettings),
+        .target(name: "TB4Net", dependencies: ["TB4NetC", "Transport"], swiftSettings: swiftSettings),
         .target(name: "Core", swiftSettings: swiftSettings),
         .target(name: "Package", dependencies: ["Core"], swiftSettings: swiftSettings),
         .target(name: "Transport", dependencies: ["Core"], swiftSettings: swiftSettings),

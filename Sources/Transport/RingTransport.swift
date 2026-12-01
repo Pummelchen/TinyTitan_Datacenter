@@ -11,8 +11,8 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     public let digestPrefix: UInt64
     public let maxPayloadBytes: Int
 
-    private let sockNext: DirectSocket
-    private let sockPrev: DirectSocket
+    private let sockNext: any FrameChannel
+    private let sockPrev: any FrameChannel
 
     private let qSendNext: DispatchQueue
     private let qSendPrev: DispatchQueue
@@ -26,8 +26,8 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     private init(
         rank: Rank,
         clusterDigest: Digest,
-        sockNext: DirectSocket,
-        sockPrev: DirectSocket,
+        sockNext: any FrameChannel,
+        sockPrev: any FrameChannel,
         maxPayloadBytes: Int
     ) {
         self.rank = rank
