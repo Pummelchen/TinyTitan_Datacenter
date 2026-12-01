@@ -7,8 +7,8 @@ The real gate is **not passing yet**. A one-prompt-token smoke capture now produ
 ## Frozen inputs and execution
 
 - Verified SSDAI install manifest SHA-256: `061fbb54ee96024265a5aa820b08add10ff3e0f1281c861ef77258cd7cb5828b`.
-- TT source revision: `178ed97afb3f2ff899e5d7e4408fd0b8a470bd10` (clean).
-- Rebuilt TT release binary SHA-256: `10cbb2f5dc0ae6123f9e4dddab99799041c21d3ee2a56547a470dc6368beabe2`. The earlier binary was stale and rejected raw-ID capture flags; it was not used for valid evidence.
+- Initial TT source revision: `178ed97afb3f2ff899e5d7e4408fd0b8a470bd10` (clean). The current capture reference is TT `545b80ca0c89f9c085b281bc5c5bb5fcfc8dc699`, which fixes completed-layer/final-layer drain instrumentation without changing inference arithmetic.
+- Current TT release binary SHA-256: `1d25f29a679aef8eadd34a972e18df4567aeabf34cb516f98702757ccd19ccba`. The original stale binary rejected raw-ID capture flags and was not used for valid evidence.
 - Raw prompt IDs: `[100]`; maximum two generated tokens; greedy, FP16 KV, 32K context, no sampling or MTP.
 - TT probe positions `0,1`, layer detail limit 3, QSA budget 2048, 256 MiB capture budget.
 - TTDD uses chunk size 1 and the same probe positions and 256 MiB budget. A 64 MiB initial attempt failed closed with `byteLimitExceeded` and was discarded.
@@ -27,7 +27,9 @@ A reconstructed TT Q4 full-block/remainder implementation was tested against the
 
 With exact generated IDs `3709,5513`, the first remaining failure in the captured common surface is layer-37 entry index 403: TT `-0.41186523`, TTDD `-0.40820312` (difference `0.00366211`). At index 2311 the difference is `0.00488281`. Three of 10,240 layer-37 values exceed the frozen budget. A diagnostic-only correction of those values advances the comparison to layer-38 entry index 403: TT `-0.38330078`, TTDD `-0.3798828`. These diagnostic copies are not evidence of a pass and are not committed.
 
-TT's real decode capture also lacks `L3_mlp_out.f16`; its pending-MoE drain at the next layer does not emit that QSA-layer record. Comparisons used a diagnostic copy without TTDD's corresponding `layer3.mlp.output` to reach numerical mismatches. A complete parity pass cannot hide this coverage gap.
+TT's original decode capture lacked `L3_mlp_out.f16` because it checked the next loop index rather than the completed layer. TT `545b80ca` corrects that guard and adds final-layer drain records. A fresh capture with this revision now covers the full common surface and directly reaches the layer-37 residual mismatch; no diagnostic tensor removal is used. The earlier diagnostic copies remain non-evidence.
+
+A separate experiment with TT's gated-shared/MoE combine rounding was also rejected: token two changed from `5513` to `248046` and HC divergence moved earlier. It was fully reverted. The current TTDD tree remains at `d89de4c8` with only the verified GDN/Q8 corrections.
 
 ## Verification
 
