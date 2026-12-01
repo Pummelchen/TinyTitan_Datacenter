@@ -14,3 +14,7 @@ Each rank ran `ttdd run --rank R --prompt-tokens 100 --max-tokens 12 --cache-cap
 | 3 | 3.775 | 1.169 | 1.711 | 3,548,433,336 | 155,844,608 |
 
 The candidate sampled physical footprint at step boundaries. Swap was already in use before launch. The reference mismatch, short context, early EOS and nonzero swap leave the correctness, memory and sustained-throughput qualification gates open. The acceptance ceiling is 4,294,967,296 bytes per node.
+
+## Four-manifest validation
+
+Startup exchanges each locally verified manifest in bounded TB4Net frames, checks the sending rank, and validates all four manifests together before creating the distributed backend. A validation error after connection enters coordinated abort. Each declared replica must match its owner, and an extra copy on a rank the owner did not declare fails validation. The package test bundle passed all 22 tests on node1, including the undeclared-copy regression.

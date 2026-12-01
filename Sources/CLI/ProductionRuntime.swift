@@ -35,12 +35,14 @@ final class ProductionRuntime {
                 timeoutSeconds: timeoutSeconds
             )
         }
+        let ring = try connect()
         let transport = DistributedCoordinatedTransport(
-            transport: try connect(),
+            transport: ring,
             reconnect: connect
         )
         let backend: DistributedBackend = try initializeBackend(transport: transport) {
-            try DistributedBackend(package: package, cacheCapacity: cacheCapacity)
+            try exchangeAndValidateClusterManifests(localManifest: package.manifest, ring: ring)
+            return try DistributedBackend(package: package, cacheCapacity: cacheCapacity)
         }
         let executor = DistributedLayerExecutor(
             rank: rank,
@@ -102,7 +104,62 @@ final class ProductionRuntime {
                 previousEnd = range.end
             }
         }
-        // Remote authoritative extents and declared replicas still require four-manifest validation.
+    }
+
+    static func exchangeAndValidateClusterManifests(
+        localManifest: NodePackageManifest,
+        ring: BidirectionalRingTransport
+    ) throws {
+        let maxManifestBytes = 32 * 1024 * 1024
+        let localData = try JSONEncoder().encode(localManifest)
+        guard localData.count > 0, localData.count <= maxManifestBytes else {
+            throw DistributedBackendError.invalidPlacement("local manifest size out of bounds")
+        }
+
+        let allRanks: [Rank] = (0..<4).compactMap { Rank(rawValue: UInt8($0)) }
+        let decoder = JSONDecoder()
+        var clusterManifests: [NodePackageManifest] = []
+        clusterManifests.reserveCapacity(allRanks.count)
+
+        for sourceRank in allRanks {
+            var lengthLE = sourceRank == localManifest.rank
+                ? UInt32(localData.count).littleEndian
+                : UInt32(0)
+            try withUnsafeMutableBytes(of: &lengthLE) { buf in
+                guard let base = buf.baseAddress else {
+                    throw DistributedBackendError.invalidPlacement("nil manifest length buffer")
+                }
+                try ring.broadcast(root: sourceRank, buffer: base, byteCount: 4)
+            }
+            let byteCount = Int(UInt32(littleEndian: lengthLE))
+            guard byteCount > 0, byteCount <= maxManifestBytes else {
+                throw DistributedBackendError.invalidPlacement(
+                    "remote manifest size \(byteCount) out of bounds for rank \(sourceRank.rawValue)"
+                )
+            }
+            var payload = sourceRank == localManifest.rank
+                ? localData
+                : Data(count: byteCount)
+            let chunkSize = ring.maxPayloadBytes
+            try payload.withUnsafeMutableBytes { buf in
+                guard let base = buf.baseAddress else {
+                    throw DistributedBackendError.invalidPlacement("nil manifest payload buffer")
+                }
+                var offset = 0
+                while offset < byteCount {
+                    let count = min(chunkSize, byteCount - offset)
+                    try ring.broadcast(root: sourceRank, buffer: base.advanced(by: offset), byteCount: count)
+                    offset += count
+                }
+            }
+            let manifest = try decoder.decode(NodePackageManifest.self, from: payload)
+            guard manifest.rank == sourceRank else {
+                throw DistributedBackendError.rankMismatch
+            }
+            clusterManifests.append(manifest)
+        }
+
+        try NodePackageManifest.validateCluster(clusterManifests)
     }
 
     private init(

@@ -148,6 +148,18 @@ public struct NodePackageManifest: Equatable, Sendable {
                 )
             }
 
+            // A non-owner cannot add a slice by declaring itself a replica.
+            let byRange = Dictionary(grouping: authoritative, by: { $0.placement.logicalRange })
+            for entry in entries where entry.manifest.rank != entry.placement.authoritativeOwner {
+                let owner = byRange[entry.placement.logicalRange]?.first?.placement
+                guard owner?.authoritativeOwner == entry.placement.authoritativeOwner,
+                      owner?.physicalReplicas.contains(entry.manifest.rank) == true else {
+                    throw PackageError.mismatchedPhysicalReplica(
+                        tensor: tensor.rawValue, rank: entry.manifest.rank.rawValue
+                    )
+                }
+            }
+
             // Verify every declared physical replica exists on its target node with matching metadata.
             for authEntry in authoritative {
                 let auth = authEntry.placement

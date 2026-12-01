@@ -199,6 +199,15 @@ final class PackageTests: XCTestCase {
         let manifests = try makeClusterManifests(placements: [[authoritative], [replica], [], []])
         XCTAssertNoThrow(try NodePackageManifest.validateCluster(manifests))
 
+        let undeclared = try makePlacement(
+            tensor: "replicated", logicalRange: sharedRange,
+            owner: rank(0), replicas: [rank(2)]
+        )
+        let extraReplica = try makeClusterManifests(placements: [[authoritative], [replica], [undeclared], []])
+        XCTAssertThrowsError(try NodePackageManifest.validateCluster(extraReplica)) { error in
+            XCTAssertEqual(error as? PackageError, .mismatchedPhysicalReplica(tensor: "replicated", rank: 2))
+        }
+
         // Missing replica on declared rank 1 must fail.
         let missingReplica = try makeClusterManifests(placements: [[authoritative], [], [], []])
         XCTAssertThrowsError(try NodePackageManifest.validateCluster(missingReplica))
