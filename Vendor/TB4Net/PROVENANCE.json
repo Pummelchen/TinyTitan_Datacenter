@@ -3,7 +3,7 @@
   "upstreamRevision": "b85ac48165b07978aee1e362dd3f27f766e8cedf",
   "sourcePath": "TB4Net",
   "license": "MIT",
-  "licensePath": "LICENSE",
+  "licensePath": "../../LICENSE",
   "excluded": [
     "build/"
   ],
@@ -15,10 +15,6 @@
     {
       "path": "Dependencies/webtransport/tb4_bulk.h",
       "sha256": "2df68493e1682429f3d166b3cec2a57523703b1ce1c0c2ce60a61c43f0bd9cd6"
-    },
-    {
-      "path": "LICENSE",
-      "sha256": "350f6adb823253ab247b9d51aca09be931af73785c3e7ee9bd01927cc8b5b6fe"
     },
     {
       "path": "Makefile",

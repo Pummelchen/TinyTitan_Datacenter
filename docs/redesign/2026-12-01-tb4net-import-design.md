@@ -8,7 +8,7 @@ Import the complete TB4Net snapshot and make its lossless Thunderbolt transport 
 
 - Source snapshot: `/Users/andreborchert/Downloads/Webtransport/TB4Net`.
 - Supporting headers/sources exist in the enclosing WebTransport checkout, including `C99/include/webtransport/status.h` and `C99/include/webtransport/tb4_bulk.h`.
-- WebTransport is MIT licensed; its copyright and license must accompany vendored code.
+- Retain the WebTransport source URL and revision. At the owner's direction, the imported code is covered by TTDD's root `LICENSE` and carries no separate TB4Net license file.
 - TB4Net includes permanent ring topology, persistent TCP, UDP XOR FEC + selective NACK/ARQ, CRC32C/SHA-256, and Layer-2 benchmark code.
 - Do not commit generated binaries, credentials, or local runtime state.
 - Native production code remains arm64/M2; C/C++ production baseline is `-O2 -mcpu=apple-m2`.

@@ -42,18 +42,18 @@
 - Modify: `Package.swift`, `THIRD_PARTY_NOTICES.md`
 
 **Interfaces:**
-- Consumes: the source layout and MIT license in the design.
+- Consumes: the source layout, TTDD root licensing, and source reference in the design.
 - Produces: native `TB4Net` and `TB4NetC` targets; deterministic imported-source inventory; no generated build products.
 
 - [ ] **Step 1: Write failing inventory/build tests**
-  Verify required topology, router, UDP shim, C source, license, and provenance files exist; reject `*.o` and executable artifacts; assert SwiftPM exposes both targets.
+  Verify required topology, router, UDP shim, C source, source reference, and provenance files exist; reject `*.o` and executable artifacts; assert SwiftPM exposes both targets.
 
 - [ ] **Step 2: Run the tests and inventory check**
   Run: `swift test --no-parallel --filter TB4NetImportTests`
   Expected: RED because the imported targets/files are absent.
 
 - [ ] **Step 3: Import the source snapshot**
-  Copy all TB4Net source/config/documentation files, excluding `build/` products. Record the enclosing WebTransport git revision, source hashes, MIT license, and required header/source mappings. Add native C/Swift target definitions with M2 production flags available through the M2 release builder, without imposing CPU flags on portable debug tests.
+  Copy all TB4Net source/config/documentation files, excluding `build/` products. Record the enclosing WebTransport git revision, source hashes, TTDD root licensing, and required header/source mappings. Add native C/Swift target definitions with M2 production flags available through the M2 release builder, without imposing CPU flags on portable debug tests.
 
 - [ ] **Step 4: Verify import**
   Run the focused tests and `swift build --target TB4Net`; require zero warnings/errors and exact inventory coverage.

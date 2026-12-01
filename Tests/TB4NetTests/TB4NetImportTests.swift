@@ -22,7 +22,7 @@ final class TB4NetImportTests: XCTestCase {
     func testImportedSourceInventoryIsCompleteAndChecksummed() throws {
         let vendor = repositoryRoot.appending(path: "Vendor/TB4Net", directoryHint: .isDirectory)
         let required = [
-            "README.md", "LICENSE", "c99/tb4_ring_router.h", "c99/tb4_bulk.c",
+            "README.md", "c99/tb4_ring_router.h", "c99/tb4_bulk.c",
             "c99/wt-tb4-collective.c", "swift/WebTransportTB4BulkShim.c",
             "swift/WebTransportTB4RingTopology.swift", "PROVENANCE.json",
         ]
@@ -65,6 +65,6 @@ final class TB4NetImportTests: XCTestCase {
         )
         XCTAssertTrue(manifest.contains(#".target(name: "TB4NetC""#))
         XCTAssertTrue(manifest.contains(#".target(name: "TB4Net""#))
-        XCTAssertTrue(manifest.contains(#"dependencies: ["TB4NetC"]"#))
+        XCTAssertTrue(manifest.contains(#"dependencies: ["TB4NetC", "Transport"]"#))
     }
 }
