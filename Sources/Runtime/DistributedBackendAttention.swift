@@ -544,30 +544,49 @@ extension DistributedBackend: DistributedQSAObserving {
         let globalQHeads = configuration.qsaLocalQHeads * 4
         let globalQ = globalQHeads * 2 * configuration.qsaHeadDim
         let globalKV = 2 * configuration.qsaHeadDim
-        let q = try q8Project(
-            name: prefix + ".q_proj.weight", rows: globalQ, columns: configuration.hiddenDim,
-            input: input,
-            logicalRange: (UInt64(Int(rank.rawValue) * localQ), UInt64(localQ)), logicalDimension: 0
-        )
         let kvHead = rank.rawValue / 2
         let kvOffset = UInt64(Int(kvHead) * configuration.qsaHeadDim)
-        let k = try q8Project(
-            name: prefix + ".k_proj.weight", rows: globalKV, columns: configuration.hiddenDim,
-            input: input, logicalRange: (kvOffset, UInt64(localKV)), logicalDimension: 0
+        let rowStride = (configuration.hiddenDim / 64) * 68
+        let qBuf = try q8WeightBuffer(
+            named: prefix + ".q_proj.weight", shape: [UInt64(globalQ), UInt64(configuration.hiddenDim)],
+            logicalRange: (UInt64(Int(rank.rawValue) * localQ), UInt64(localQ)), logicalDimension: 0,
+            expectedBytes: localQ * rowStride
         )
-        let v = try q8Project(
-            name: prefix + ".v_proj.weight", rows: globalKV, columns: configuration.hiddenDim,
-            input: input, logicalRange: (kvOffset, UInt64(localKV)), logicalDimension: 0
+        let kBuf = try q8WeightBuffer(
+            named: prefix + ".k_proj.weight", shape: [UInt64(globalKV), UInt64(configuration.hiddenDim)],
+            logicalRange: (kvOffset, UInt64(localKV)), logicalDimension: 0,
+            expectedBytes: localKV * rowStride
         )
-        let indexQuery = try q8Project(
-            name: prefix + ".indexer.index_q_proj.weight",
-            rows: configuration.indexerHeads * configuration.indexerHeadDim,
-            columns: configuration.hiddenDim, input: input
+        let vBuf = try q8WeightBuffer(
+            named: prefix + ".v_proj.weight", shape: [UInt64(globalKV), UInt64(configuration.hiddenDim)],
+            logicalRange: (kvOffset, UInt64(localKV)), logicalDimension: 0,
+            expectedBytes: localKV * rowStride
         )
-        let indexKey = try q8Project(
-            name: prefix + ".indexer.index_k_proj.weight",
-            rows: configuration.indexerHeadDim, columns: configuration.hiddenDim, input: input
+        let iqRows = configuration.indexerHeads * configuration.indexerHeadDim
+        let iqBuf = try q8WeightBuffer(
+            named: prefix + ".indexer.index_q_proj.weight",
+            shape: [UInt64(iqRows), UInt64(configuration.hiddenDim)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: iqRows * rowStride
         )
+        let ikRows = configuration.indexerHeadDim
+        let ikBuf = try q8WeightBuffer(
+            named: prefix + ".indexer.index_k_proj.weight",
+            shape: [UInt64(ikRows), UInt64(configuration.hiddenDim)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: ikRows * rowStride
+        )
+        let qsaBatched = try q8ProjectBatch(
+            input: input,
+            projections: [(qBuf, localQ), (kBuf, localKV), (vBuf, localKV), (iqBuf, iqRows), (ikBuf, ikRows)],
+            columns: configuration.hiddenDim,
+            operation: prefix + ".qkv_idx_batch"
+        )
+        let q = qsaBatched[0]
+        let k = qsaBatched[1]
+        let v = qsaBatched[2]
+        let indexQuery = qsaBatched[3]
+        let indexKey = qsaBatched[4]
         let qNorm = try bf16Buffer(named: prefix + ".q_norm", shape: [UInt64(configuration.qsaHeadDim)], label: "q_norm")
         let kNorm = try bf16Buffer(named: prefix + ".k_norm", shape: [UInt64(configuration.qsaHeadDim)], label: "k_norm")
         let iqNorm = try bf16Buffer(
