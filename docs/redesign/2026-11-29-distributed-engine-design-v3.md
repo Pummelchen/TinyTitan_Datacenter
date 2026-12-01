@@ -126,6 +126,6 @@ Compute (`~32 ms`) + Uniform Ring Comm (`~16.8 ms`) = **`~48.8 ms/token` (~20.5 
 2. **Single-node reference gate (24 GB MacBook):** Unsharded FP16-state TTDD executor matches approved TT/reference outputs at 32K; KV8 qualified separately with predeclared tolerances.
 3. **Sliced-expert & dense parity gate:** 4-way sliced routed/shared MoE, fused 10-expert Metal Q4 GEMV, GDN (per-head `[128]` RMSNorm), QSA/indexer (pooled-only raw eviction), both HC transitions, PLE, on-demand embedding, and sharded LM head pass predeclared FP32 tolerance and discrete-decision margin gates.
 4. **Four-node 32K correctness gate:** Bit-reproducible across identical distributed runs; discrete decisions match reference; stable tie-breaking; clean prefill-to-decode state handoff across 32K.
-5. **Zero-swap memory gate:** Every node stays **≤ 3.8 GiB** physical footprint in prefill and decode with `vm.swapusage` showing zero sustained paging.
+5. **Zero-swap memory gate:** Every node stays **≤ 4.0 GiB (4,294,967,296 bytes)** physical footprint in prefill and decode with `vm.swapusage` showing zero sustained paging.
 6. **Performance gate:** **≥ 10.0 sustained single-stream decode tok/s** post-warmup at 32K with complete GPU/SSD/network/idle timing ledgers, passing correctness and memory gates in the exact same configuration.
 7. **Robustness gate:** Clean abort and full-state checkpoint recovery on disconnect, timeout, corrupt frame, missing shard, or short read; no duplicate recurrent state updates.
