@@ -40,15 +40,10 @@ struct CLI {
         case "compare":
             do {
                 let options = try parseCompareOptions(Array(args.dropFirst()))
-                let decoder = JSONDecoder()
-                let expected = try decoder.decode(
-                    ReferenceCapture.self,
-                    from: Data(contentsOf: URL(fileURLWithPath: options.expected))
-                )
-                let actual = try decoder.decode(
-                    ReferenceCapture.self,
-                    from: Data(contentsOf: URL(fileURLWithPath: options.actual))
-                )
+                let expected = try ReferenceCaptureInput.load(
+                    URL(fileURLWithPath: options.expected))
+                let actual = try ReferenceCaptureInput.load(
+                    URL(fileURLWithPath: options.actual))
                 if let difference = try ReferenceParityComparator.firstDivergence(
                     expected: expected, actual: actual
                 ) {

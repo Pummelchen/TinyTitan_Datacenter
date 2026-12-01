@@ -1,0 +1,38 @@
+# Real TT ↔ TTDD FP16 parity status — 2026-12-01
+
+## Status
+
+The real gate is **not passing yet**. A one-prompt-token smoke capture now produces exact matching generated token IDs `3709,5513`, but continuous residuals still exceed the predeclared FP16 budget at layers 37 and 38. No 32K parity result exists.
+
+## Frozen inputs and execution
+
+- Verified SSDAI install manifest SHA-256: `061fbb54ee96024265a5aa820b08add10ff3e0f1281c861ef77258cd7cb5828b`.
+- TT source revision: `178ed97afb3f2ff899e5d7e4408fd0b8a470bd10` (clean).
+- Rebuilt TT release binary SHA-256: `10cbb2f5dc0ae6123f9e4dddab99799041c21d3ee2a56547a470dc6368beabe2`. The earlier binary was stale and rejected raw-ID capture flags; it was not used for valid evidence.
+- Raw prompt IDs: `[100]`; maximum two generated tokens; greedy, FP16 KV, 32K context, no sampling or MTP.
+- TT probe positions `0,1`, layer detail limit 3, QSA budget 2048, 256 MiB capture budget.
+- TTDD uses chunk size 1 and the same probe positions and 256 MiB budget. A 64 MiB initial attempt failed closed with `byteLimitExceeded` and was discarded.
+
+## Confirmed fixes
+
+1. **GDN output normalization:** TTDD incorrectly divided the gated output by an additional `sqrt(Dv)`. The first mismatch was layer-0 attention output index 0: TT `0.12384033`, TTDD `0.010948181`, approximately the erroneous `sqrt(128)` factor. Removing the division passed the corrected independent operator oracle and the full synthetic 48-layer forward regression.
+2. **Q8 GEMV structure:** TTDD now matches TT's `dequant_int8_gemv_simd` structure: two codes per lane, group-factored scale/bias, ordered FMA, and 32-lane reduction. A focused synthetic oracle passes. This resolved the earlier layer-2 HC-read outliers and preserved exact generated IDs after the GDN correction.
+3. **Capture semantics:** numeric position ordering, complete executed-token coverage, artifact hashes, exact PLE IDs in bounded mode, per-position bounded logits, common layer retention, TT prefill-head relocation, and direct-logit deduplication are covered by synthetic tests. `ttdd compare` accepts either normalized JSON or a frozen TT directory and names missing/unexpected tensors.
+
+## Rejected experiment
+
+A reconstructed TT Q4 full-block/remainder implementation was tested against the real capture. It moved the first mismatch earlier and changed the second token incorrectly. The experiment was fully reverted, including its helper and test. No Q4 performance or correctness claim is made.
+
+## Remaining mismatch and reference gap
+
+With exact generated IDs `3709,5513`, the first remaining failure in the captured common surface is layer-37 entry index 403: TT `-0.41186523`, TTDD `-0.40820312` (difference `0.00366211`). At index 2311 the difference is `0.00488281`. Three of 10,240 layer-37 values exceed the frozen budget. A diagnostic-only correction of those values advances the comparison to layer-38 entry index 403: TT `-0.38330078`, TTDD `-0.3798828`. These diagnostic copies are not evidence of a pass and are not committed.
+
+TT's real decode capture also lacks `L3_mlp_out.f16`; its pending-MoE drain at the next layer does not emit that QSA-layer record. Comparisons used a diagnostic copy without TTDD's corresponding `layer3.mlp.output` to reach numerical mismatches. A complete parity pass cannot hide this coverage gap.
+
+## Verification
+
+The complete serial suite on the corrected capture/GDN/Q8 implementation passed **298 tests, 4 skipped, 0 failures, 0 warnings** across six XCTest bundles. This verifies the implementation and synthetic gates; it does not override the real continuous-parity failures above.
+
+## Next gate
+
+Investigate the remaining accumulation drift without widening tolerances, then capture both engines twice and require deterministic exact discrete decisions/tokens plus continuous budgets. Add row-aligned TT prefill probes before attempting the full 32K prompt case; TT rejects prefill chunk size 1 and multi-row chunk probes are not directly comparable to TTDD's per-position records.

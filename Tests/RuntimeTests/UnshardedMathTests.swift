@@ -42,4 +42,27 @@ final class UnshardedMathTests: XCTestCase {
         let expected = [1 + 3 * sharedGate, 2 + 4 * sharedGate].map { Float(Float16($0)) }
         XCTAssertEqual(actual, expected)
     }
+
+    func testQ8GEMVUsesGroupFactoringAndLaneReduction() throws {
+        var tile = Data(repeating: 0, count: 68)
+        for lane in 0..<64 { tile[lane] = UInt8(lane) }
+        let scaleBits = UInt16(Float(0.03125).bitPattern >> 16)
+        let biasBits = UInt16(Float(-0.125).bitPattern >> 16)
+        tile[64] = UInt8(scaleBits & 0xff); tile[65] = UInt8(scaleBits >> 8)
+        tile[66] = UInt8(biasBits & 0xff); tile[67] = UInt8(biasBits >> 8)
+        let input = (0..<64).map { Float(Float16(Float($0 % 9) * 0.125 - 0.5)) }
+        var lanes: [Float] = []
+        for lane in 0..<32 {
+            let x0 = input[lane * 2], x1 = input[lane * 2 + 1]
+            let dot = Float(lane * 2) * x0 + Float(lane * 2 + 1) * x1
+            lanes.append(0.03125 * dot - 0.125 * (x0 + x1))
+        }
+        var stride = 16
+        while stride > 0 {
+            for lane in 0..<stride { lanes[lane] += lanes[lane + stride] }
+            stride /= 2
+        }
+        let result = try UnshardedMath.q8GEMV(tiles: tile, rows: 1, columns: 64, input: input)
+        XCTAssertEqual(result, [Float(Float16(lanes[0]))])
+    }
 }

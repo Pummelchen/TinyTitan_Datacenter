@@ -47,7 +47,17 @@ final class ReferenceParityComparatorTests: XCTestCase {
         XCTAssertEqual(try ReferenceParityComparator.firstDivergence(expected: expected, actual: actual), "position coverage differs")
         actual = expected
         actual.positions[0].tensors.removeFirst()
-        XCTAssertEqual(try ReferenceParityComparator.firstDivergence(expected: expected, actual: actual), "position 1 tensor coverage differs")
+        XCTAssertTrue(try ReferenceParityComparator.firstDivergence(expected: expected, actual: actual)?.hasPrefix("position 1 tensor coverage differs") == true)
+    }
+
+    func testCoverageDiagnosticNamesMissingAndUnexpectedTensors() throws {
+        let expected = Self.capture()
+        var actual = Self.capture()
+        actual.positions[0].tensors[0] = ReferenceTensor(
+            name: "unexpected", quantity: .fp16, values: [1, 2])
+        let difference = try ReferenceParityComparator.firstDivergence(expected: expected, actual: actual)
+        XCTAssertTrue(difference?.contains("missing=[activation]") == true)
+        XCTAssertTrue(difference?.contains("unexpected=[unexpected]") == true)
     }
 
     func testWrongShapeAndNonFiniteValuesFail() throws {

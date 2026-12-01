@@ -113,7 +113,7 @@ private struct PositionBuilder {
             })
             return
         }
-        if entry.valuesOmitted { return }
+        if entry.valuesOmitted || !isCommonTensor(entry.name) { return }
         let name = normalizedName(entry)
         guard !names.contains(name), entry.values.allSatisfy(\.isFinite) else {
             throw ReferenceCaptureBuilderError.duplicateEntry(position: position, name: name)
@@ -127,6 +127,16 @@ private struct PositionBuilder {
         ReferencePosition(
             position: position, inputTokenID: inputTokenID, tensors: tensors,
             routes: routes, qsa: qsa, ple: ple)
+    }
+
+    private func isCommonTensor(_ name: String) -> Bool {
+        let exact: Set<String> = [
+            "embedding.repeated", "entry", "attention.hc_read", "attention.output",
+            "attention.residual", "mlp.hc_read", "mlp.output", "router.top10",
+            "router.logits", "qsa.selection", "ple.gather", "ple.key", "ple.value",
+            "ple.gated", "ple.convolution", "final.mixer",
+        ]
+        return exact.contains(name)
     }
 
     private func normalizedName(_ entry: ReferenceTrace.LayerEntry) -> String {

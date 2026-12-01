@@ -59,7 +59,7 @@ Implement/test comparator on the MacBook, capture both real references twice on 
 
 ## Frozen capture provenance
 
-The pending real TT capture uses clean TT revision `178ed97afb3f2ff899e5d7e4408fd0b8a470bd10`. Its existing release binary has SHA-256 `fa474d1f307d3447951ed374bec6b321a557bb5584163b58150969b72ffb9f44`; the toolchain is Swift 6.4.2 on `arm64-apple-macosx27.2.0`, running on the 24 GB MacBook Pro M3. These values identify the reference artifact; they are not a real capture or parity result.
+The pending real TT capture uses clean TT revision `178ed97afb3f2ff899e5d7e4408fd0b8a470bd10`. Its existing release binary has SHA-256 `10cbb2f5dc0ae6123f9e4dddab99799041c21d3ee2a56547a470dc6368beabe2`; the toolchain is Swift 6.4.2 on `arm64-apple-macosx27.2.0`, running on the 24 GB MacBook Pro M3. These values identify the reference artifact; they are not a real capture or parity result.
 
 ## Current implementation evidence
 
@@ -74,4 +74,4 @@ The capture path now also includes:
 - `ttdd reference --capture <capture.json> [--max-new <count>]`, using the existing trace output unchanged. Greedy generation feeds each output into the next position, includes terminal `248044`/`248046`, validates token range and context bounds, and writes the normalized capture atomically under the TTDD root.
 - Layer-entry residual records for the common tensor surface.
 
-Fourteen fast capture/decode/option tests and the real synthetic 48-layer forward regression pass. The final complete serial suite on this capture implementation passed **292 tests, 4 skipped, 0 failures, 0 warnings** across all six XCTest bundles. No real TT capture, real TTDD model capture, or real FP16 parity result exists yet.
+Fourteen fast capture/decode/option tests and the real synthetic 48-layer forward regression pass. The final complete serial suite on this capture implementation passed **292 tests, 4 skipped, 0 failures, 0 warnings** across all six XCTest bundles. Real one-token TT/TTDD smoke captures now exist and match generated IDs `3709,5513` after the GDN/Q8 corrections, but continuous residual tolerances still fail at layers 37/38 and TT lacks one layer-3 MLP probe. See `2026-12-01-real-fp16-parity.md`; neither smoke nor 32K parity is passing.

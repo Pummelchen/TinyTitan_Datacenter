@@ -77,22 +77,7 @@ public final class UnshardedWeightStore: UnshardedWeightProviding {
             throw UnshardedWeightStoreError.invalidTensor(name)
         }
         let tiles = try inlineQ8(named: name)
-        let groups = columns / 64
-        var output = [Float](repeating: 0, count: rows)
-        for row in 0..<rows {
-            var total: Float = 0
-            for group in 0..<groups {
-                let tile = (row * groups + group) * 68
-                let scale = Self.bf16(tiles, at: tile + 64), bias = Self.bf16(tiles, at: tile + 66)
-                if scale == 0 && bias == 0 { continue }
-                for lane in 0..<64 {
-                    let column = group * 64 + lane
-                    total += (Float(tiles[tile + lane]) * scale + bias) * input[column]
-                }
-            }
-            output[row] = Float(Float16(total))
-        }
-        return output
+        return try UnshardedMath.q8GEMV(tiles: tiles, rows: rows, columns: columns, input: input)
     }
 
     public func pleGather(token: Int, previousTokens: [Int]) throws -> UnshardedPLEGather {

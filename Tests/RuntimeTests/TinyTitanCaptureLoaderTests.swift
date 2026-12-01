@@ -30,6 +30,57 @@ final class TinyTitanCaptureLoaderTests: XCTestCase {
         ])
     }
 
+    func testReferenceCaptureInputLoadsTTDirectoryOrNormalizedJSON() throws {
+        let root = try makeValidCapture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let expected = try TinyTitanCaptureLoader.load(root: root)
+        let json = root.deletingLastPathComponent().appendingPathComponent("normalized.json")
+        try JSONEncoder().encode(expected).write(to: json)
+        XCTAssertEqual(try ReferenceCaptureInput.load(json), expected)
+        XCTAssertEqual(try ReferenceCaptureInput.load(root), expected)
+    }
+
+    func testPrefillHeadProbesBelongToFinalPromptPosition() throws {
+        let root = try makeValidCapture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("pos1")
+        let target = root.appendingPathComponent("pos0")
+        for name in ["embed.f16", "router_layer2.u32", "router_layer2.f16", "router_layer2.f32"] {
+            try FileManager.default.copyItem(
+                at: source.appendingPathComponent(name), to: target.appendingPathComponent(name))
+        }
+        try writeJSON([
+            "layer": 3, "position": 0, "mask": [1, 0, 1],
+            "compact_indices": [0, 2], "compact_count": 2,
+            "scores": [3.5, -1], "cut_margin": 4.5, "tied_blocks": [],
+        ], to: target.appendingPathComponent("qsa_layer3.json"))
+        try Data("10\n".utf8).write(to: target.appendingPathComponent("token.txt"))
+        try writeJSON(
+            ["input_token_id": 10, "row_ids": [17, 4]],
+            to: target.appendingPathComponent("ple.json"))
+        try writeFloat16([3, -4], to: target.appendingPathComponent("prefill_logits.f16"))
+        try FileManager.default.removeItem(at: source.appendingPathComponent("logits.f16"))
+        try rewriteManifest(root: root, activationPositions: [0, 1])
+        let capture = try TinyTitanCaptureLoader.load(root: root)
+        XCTAssertFalse(capture.positions[0].tensors.contains(where: {
+            $0.name == "final.logits" || $0.name == "final.mixer"
+        }))
+        XCTAssertEqual(capture.positions[1].tensors.first(where: {
+            $0.name == "final.logits"
+        })?.values, [3, -4])
+    }
+
+    func testPrefillHeadDoesNotDuplicateDirectLogits() throws {
+        let root = try makeValidCapture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeFloat16([3, -4], to: root.appendingPathComponent("pos0/prefill_logits.f16"))
+        try rewriteManifest(root: root)
+        let capture = try TinyTitanCaptureLoader.load(root: root)
+        let logits = capture.positions[1].tensors.filter { $0.name == "final.logits" }
+        XCTAssertEqual(logits.count, 1)
+        XCTAssertEqual(logits[0].values, [1, -2])
+    }
+
     func testRejectsIncompleteExecutedTokenCoverage() throws {
         let root = try makeValidCapture()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -147,7 +198,8 @@ final class TinyTitanCaptureLoaderTests: XCTestCase {
     }
 
     private func rewriteManifest(
-        root: URL, promptTokenIDs: [Int32] = [10, 11], generatedTokenIDs: [Int32] = [12]
+        root: URL, promptTokenIDs: [Int32] = [10, 11], generatedTokenIDs: [Int32] = [12],
+        activationPositions: [Int] = [1]
     ) throws {
         let stopPosition = generatedTokenIDs.isEmpty
             ? NSNull() : NSNumber(value: promptTokenIDs.count + generatedTokenIDs.count - 1)
@@ -156,7 +208,7 @@ final class TinyTitanCaptureLoaderTests: XCTestCase {
             "prompt_token_ids": promptTokenIDs, "generated_token_ids": generatedTokenIDs,
             "generated_token_count": generatedTokenIDs.count,
             "stop_reason": "maxTokens", "stop_position": stopPosition,
-            "activation_positions": [1],
+            "activation_positions": activationPositions,
             "configuration": [
                 "max_new_tokens": 1, "temperature": 0, "top_k": NSNull(), "top_p": 1,
                 "repetition_penalty": 1, "presence_penalty": 0, "seed": 7, "stop_strings": [],

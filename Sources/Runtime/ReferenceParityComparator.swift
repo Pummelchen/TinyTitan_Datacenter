@@ -134,7 +134,11 @@ public enum ReferenceParityComparator {
         guard expectedNames.count == expected.tensors.count,
               actualNames.count == actual.tensors.count
         else { return "\(prefix) duplicate tensor name" }
-        if expectedNames != actualNames { return "\(prefix) tensor coverage differs" }
+        if expectedNames != actualNames {
+            let missing = expectedNames.subtracting(actualNames).sorted().joined(separator: ",")
+            let unexpected = actualNames.subtracting(expectedNames).sorted().joined(separator: ",")
+            return "\(prefix) tensor coverage differs; missing=[\(missing)]; unexpected=[\(unexpected)]"
+        }
         let actualByName = Dictionary(uniqueKeysWithValues: actual.tensors.map { ($0.name, $0) })
         for tensor in expected.tensors {
             guard let other = actualByName[tensor.name] else { return "\(prefix) tensor coverage differs" }

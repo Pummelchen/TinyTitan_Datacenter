@@ -46,10 +46,10 @@ final class UnshardedComposedOperatorTests: XCTestCase {
             for column in 0..<dim {
                 let index = stream * dim + column
                 let mix = Float(Float16(1 / (1 + exp(-dot(up, index, low)))))
-                expected[column] += mix * expectedNorm[index] / 4
+                expected[column] += mix * expectedNorm[index]
             }
         }
-        let expectedInput = expected.map { Float(Float16($0)) }
+        let expectedInput = expected.map { Float(Float16($0 / 4)) }
         assertClose(result.input, expectedInput)
         assertClose(result.normalized, expectedNorm)
         for value in result.input + result.normalized { XCTAssertEqual(value, Float(Float16(value))) }
@@ -138,7 +138,7 @@ final class UnshardedComposedOperatorTests: XCTestCase {
                 let value = Float(Float16(result.recurrenceOutput[head * 128 + $1]))
                 return $0 + value * value
             }
-            let expected = output / sqrt(sum / 128 + 1e-6) * norm[0] / sqrt(128) / (1 + exp(-z[head * 128]))
+            let expected = output / sqrt(sum / 128 + 1e-6) * norm[0] / (1 + exp(-z[head * 128]))
             XCTAssertEqual(result.output[head * 128], Float(Float16(expected)), accuracy: 2e-6)
         }
         XCTAssertEqual(state.convolution[2], Float16(qkv[0]))

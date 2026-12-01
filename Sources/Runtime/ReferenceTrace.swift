@@ -220,7 +220,7 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
     }
 
     func shouldRecordDetail(layer: Int, position: Int?, name: String) -> Bool {
-        if case .full = policy, layer > 3 { return false }
+        if layer > 3, !["entry", "router.logits", "qsa.selection"].contains(name) { return false }
         return shouldRecord(layer: layer, position: position, name: name)
     }
 

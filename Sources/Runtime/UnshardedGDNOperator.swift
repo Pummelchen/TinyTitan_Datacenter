@@ -84,7 +84,7 @@ extension UnshardedOperators {
                 let value = readout[head * dv + column]
                 sum += value * value
             }
-            let scale = 1 / sqrt(sum / Float(dv) + 1e-6) / sqrt(Float(dv))
+            let scale = 1 / sqrt(sum / Float(dv) + 1e-6)
             for column in 0..<dv {
                 let index = head * dv + column
                 let value = readout[index] * scale * normWeight[column] / (1 + exp(-z[index]))

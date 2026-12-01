@@ -12,6 +12,10 @@ final class ReferenceCaptureBuilderTests: XCTestCase {
         try trace.record(layer: 2, position: 0, name: "router.logits", values: [0.5, -2, 3.25])
         try trace.record(
             layer: 3, position: 0, name: "qsa.selection", values: [3.5, -1], qsaSelections: [0, 2])
+        try trace.record(layer: 0, position: 0, name: "gdn.qkv", values: [9])
+        try trace.record(layer: 2, position: 0, name: "mlp.routed", values: [9])
+        try trace.record(layer: 3, position: 0, name: "qsa.gated", values: [9])
+        try trace.record(layer: 1, position: 0, name: "ple.residual", values: [9])
         try trace.record(layer: 48, position: 0, name: "final.mixer", values: [1, 2])
         try trace.setFinalLogits([1, -2] + [Float](repeating: 0, count: ReferenceTrace.requiredVocabSize - 2))
 
@@ -57,6 +61,15 @@ final class ReferenceCaptureBuilderTests: XCTestCase {
         XCTAssertEqual(capture.positions[0].tensors.last?.values[0], 1)
         XCTAssertFalse(capture.positions[1].tensors.contains(where: { $0.name == "final.logits" }))
         XCTAssertEqual(capture.positions[2].tensors.last?.values[0], 2)
+    }
+
+    func testBoundedTraceLimitsDetailsToLayersZeroThroughThree() throws {
+        let trace = try ReferenceTrace(policy: .bounded(selectedPositions: [0]))
+        XCTAssertTrue(trace.shouldRecordDetail(layer: 3, position: 0, name: "attention.output"))
+        XCTAssertFalse(trace.shouldRecordDetail(layer: 4, position: 0, name: "attention.output"))
+        XCTAssertTrue(trace.shouldRecordDetail(layer: 47, position: 0, name: "entry"))
+        XCTAssertTrue(trace.shouldRecordDetail(layer: 47, position: 0, name: "router.logits"))
+        XCTAssertTrue(trace.shouldRecordDetail(layer: 47, position: 0, name: "qsa.selection"))
     }
 
     func testRejectsNonIntegralAndNegativeDiscreteValues() throws {

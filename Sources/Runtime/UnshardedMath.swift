@@ -47,6 +47,42 @@ public enum UnshardedMath {
         return best
     }
 
+    static func q8GEMV(tiles: Data, rows: Int, columns: Int, input: [Float]) throws -> [Float] {
+        let groups = columns / 64
+        guard rows >= 0, columns > 0, columns % 64 == 0, input.count == columns,
+              tiles.count == rows * groups * 68
+        else { throw UnshardedMathError.invalidShape }
+        let rounded = input.map { Float(Float16($0)) }
+        return try (0..<rows).map { row in
+            var lanes = [Float](repeating: 0, count: 32)
+            for group in 0..<groups {
+                let base = (row * groups + group) * 68
+                let scale = try bf16(tiles, at: base + 64)
+                let bias = try bf16(tiles, at: base + 66)
+                if scale == 0 && bias == 0 { continue }
+                for lane in 0..<32 {
+                    let column = group * 64 + lane * 2
+                    let x0 = rounded[column], x1 = rounded[column + 1]
+                    let dot = Float(tiles[base + lane * 2]) * x0
+                        + Float(tiles[base + lane * 2 + 1]) * x1
+                    lanes[lane] = fma(bias, x0 + x1, fma(scale, dot, lanes[lane]))
+                }
+            }
+            var stride = 16
+            while stride > 0 {
+                for lane in 0..<stride { lanes[lane] += lanes[lane + stride] }
+                stride /= 2
+            }
+            return Float(Float16(lanes[0]))
+        }
+    }
+
+    private static func bf16(_ data: Data, at offset: Int) throws -> Float {
+        guard offset >= 0, offset + 2 <= data.count else { throw UnshardedMathError.invalidShape }
+        let bits = UInt16(data[offset]) | UInt16(data[offset + 1]) << 8
+        return Float(bitPattern: UInt32(bits) << 16)
+    }
+
     public static func addShared(routed: [Float], shared: [Float], gateLogit: Float) -> [Float] {
         precondition(routed.count == shared.count)
         let gate = 1 / (1 + exp(-gateLogit))

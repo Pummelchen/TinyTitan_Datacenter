@@ -150,6 +150,25 @@ public enum TinyTitanCaptureLoader {
               positions.map(\.inputTokenID) == expectedTokens,
               Set(manifest.activationPositions).isSubset(of: Set(positions.map(\.position)))
         else { throw TinyTitanCaptureLoaderError.invalidDecision("executed token coverage") }
+        let finalPrompt = manifest.promptTokenIDs.count - 1
+        let prefillMixer = artifacts["pos0/final_normed.f16"]
+        let prefillLogits = artifacts["pos0/prefill_logits.f16"]
+        if manifest.activationPositions.contains(finalPrompt) {
+            if let prefillMixer,
+               !positions[finalPrompt].tensors.contains(where: { $0.name == "final.mixer" })
+            {
+                let mixer = try floats16(prefillMixer, path: "pos0/final_normed.f16")
+                positions[finalPrompt].tensors.append(ReferenceTensor(
+                    name: "final.mixer", quantity: .fp16, values: mixer))
+            }
+            if let prefillLogits,
+               !positions[finalPrompt].tensors.contains(where: { $0.name == "final.logits" })
+            {
+                let logits = try floats16(prefillLogits, path: "pos0/prefill_logits.f16")
+                positions[finalPrompt].tensors.append(ReferenceTensor(
+                    name: "final.logits", quantity: .logits, values: logits))
+            }
+        }
         return ReferenceCapture(
             promptTokenIDs: manifest.promptTokenIDs,
             generatedTokenIDs: manifest.generatedTokenIDs, positions: positions)
@@ -261,7 +280,7 @@ public enum TinyTitanCaptureLoader {
 
     private static func tensorName(_ stage: String) -> String? {
         if stage == "embed" { return "embedding.repeated" }
-        if stage == "mixer_out" || stage == "final_normed" { return "final.mixer" }
+        if stage == "mixer_out" { return "final.mixer" }
         if stage == "logits" { return "final.logits" }
         if stage == "ple_embedding" { return "layer1.ple.gather" }
         let pleNames = ["ple_key": "key", "ple_value": "value", "ple_gated": "gated", "ple_conv": "convolution"]
@@ -283,7 +302,7 @@ public enum TinyTitanCaptureLoader {
 
     private static func isTTOnlyDiagnostic(_ stage: String) -> Bool {
         let exact: Set<String> = [
-            "stack_out", "prefill_logits", "verify_logits", "ple_key_normed", "ple_query",
+            "stack_out", "prefill_logits", "final_normed", "verify_logits", "ple_key_normed", "ple_query",
             "ple_score", "ple_gate",
         ]
         if exact.contains(stage) { return true }
