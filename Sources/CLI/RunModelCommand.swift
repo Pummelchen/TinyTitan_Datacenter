@@ -159,6 +159,11 @@ public enum RunModelCommand {
                 transport: runtime.coordinatedTransport,
                 configuration: config
             )
+            runner.batchExecutor = DistributedBatchExecutor(
+                backend: runtime.backend,
+                allReduce: runtime.coordinatedTransport,
+                cache: runtime.executor.cache
+            )
             var peakFootprint = SessionState.currentPhysicalFootprintBytes()
 
             let tPrefillStart = DispatchTime.now().uptimeNanoseconds

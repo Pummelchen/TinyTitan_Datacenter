@@ -187,6 +187,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
 
     private let layerExecutor: any DistributedModelLayerExecuting
     private let backend: Backend
+    public var batchExecutor: DistributedBatchExecutor?
 
     public init(
         configuration: DistributedModelRunConfiguration = DistributedModelRunConfiguration(),
@@ -224,12 +225,68 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             results.reserveCapacity(tokens.count)
             for start in stride(from: 0, to: tokens.count, by: configuration.prefillChunkSize) {
                 let end = min(start + configuration.prefillChunkSize, tokens.count)
-                for index in start..<end {
-                    let result = try performForward(
-                        token: tokens[index], isDecode: false,
-                        isFinalPrefillToken: index == tokens.count - 1
-                    )
-                    results.append(result)
+                if let batch = batchExecutor, end - start > 1 {
+                    var cursor = start
+                    while cursor < end {
+                        let chunkEnd = min(cursor + 8, end)
+                        let chunkTokens = Array(tokens[cursor..<chunkEnd])
+                        let startPos = nextPosition
+                        var residuals: [[Float16]] = []
+                        residuals.reserveCapacity(chunkTokens.count)
+                        for tok in chunkTokens {
+                            let r = try backend.embedding(token: tok)
+                            try validateResidual(r)
+                            residuals.append(r)
+                        }
+                        for layer in Self.all48LayerOrder {
+                            if layer == 1 {
+                                for i in 0..<chunkTokens.count {
+                                    residuals[i] = try backend.applyPLE(
+                                        token: chunkTokens[i], position: startPos + i, residual: residuals[i]
+                                    )
+                                    try validateResidual(residuals[i])
+                                }
+                            }
+                            residuals = try batch.executeLayerBatch(
+                                layer: layer,
+                                startPosition: startPos,
+                                kind: Self.all48LayerKinds[layer],
+                                residuals: residuals
+                            )
+                        }
+                        residual = residuals[residuals.count - 1]
+                        try validateResidual(residual)
+                        for i in 0..<chunkTokens.count {
+                            let isLast = (cursor + i) == tokens.count - 1
+                            if isLast {
+                                let decision = try backend.finalDecision(residual: residual)
+                                guard decision.logit.isFinite else { throw DistributedModelRunnerError.nonFiniteLogits }
+                                let outputToken = decision.token
+                                try validateToken(outputToken)
+                                nextPosition += 1
+                                lastOutputToken = outputToken
+                                let shouldStop = configuration.stoppingTokenIDs.contains(outputToken)
+                                if shouldStop { phase = .finished }
+                                results.append(DistributedModelStepResult(
+                                    outputToken: outputToken, position: startPos + i, shouldStop: shouldStop
+                                ))
+                            } else {
+                                nextPosition += 1
+                                results.append(DistributedModelStepResult(
+                                    outputToken: 0, position: startPos + i, shouldStop: false
+                                ))
+                            }
+                        }
+                        cursor = chunkEnd
+                    }
+                } else {
+                    for index in start..<end {
+                        let result = try performForward(
+                            token: tokens[index], isDecode: false,
+                            isFinalPrefillToken: index == tokens.count - 1
+                        )
+                        results.append(result)
+                    }
                 }
             }
             return results
