@@ -2,6 +2,7 @@ import Foundation
 import Core
 import Package
 import Transport
+import TB4Net
 import MetalBackend
 import Packer
 import Runtime
@@ -227,6 +228,28 @@ struct CLI {
                 fputs("verify-mtp-overlay failed: \(error)\n", stderr)
                 exit(1)
             }
+        case "bench-ring":
+            do {
+                let options = try parseRingBenchmarkOptions(Array(args.dropFirst()))
+                let report = try TB4NetRingBenchmark.run(
+                    configuration: TB4NetRingBenchmarkConfiguration(
+                        rank: options.rank,
+                        topology: .productionThunderbolt(),
+                        clusterDigest: Digest.sha256(Data("TTDD-TB4Net-ring-benchmark-v1".utf8)),
+                        rounds: options.rounds,
+                        payloadSizeBytes: options.payloadBytes,
+                        warmupRounds: options.warmup,
+                        timeoutSeconds: options.timeout
+                    )
+                )
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                let output = try encoder.encode(report)
+                print(String(decoding: output, as: UTF8.self))
+            } catch {
+                fputs("bench-ring failed: \(error)\n", stderr)
+                exit(1)
+            }
         case "metal-check":
             do {
                 let ctx = try MetalContext()
@@ -389,11 +412,62 @@ struct CLI {
         return (basePackages, mtp, output)
     }
 
+    static func parseRingBenchmarkOptions(
+        _ arguments: [String]
+    ) throws -> (rank: Rank, rounds: Int, payloadBytes: Int, warmup: Int, timeout: Int) {
+        var rank: Rank?
+        var rounds = 20
+        var payloadBytes = 10_240
+        var warmup = 3
+        var timeout = 10
+        var index = 0
+        while index < arguments.count {
+            guard index + 1 < arguments.count else {
+                throw V3PackerError.ioFailed("missing bench-ring option value")
+            }
+            let value = arguments[index + 1]
+            switch arguments[index] {
+            case "--rank":
+                guard let raw = UInt8(value) else {
+                    throw TransportError.invalidRank(255)
+                }
+                rank = Rank(rawValue: raw)
+                guard rank != nil else { throw TransportError.invalidRank(raw) }
+            case "--rounds":
+                guard let parsed = Int(value), parsed > 0 else {
+                    throw TB4NetRingBenchmarkError.invalidConfiguration("invalid rounds")
+                }
+                rounds = parsed
+            case "--payload-bytes":
+                guard let parsed = Int(value), parsed > 0, parsed % 4 == 0 else {
+                    throw TB4NetRingBenchmarkError.invalidConfiguration("invalid payload")
+                }
+                payloadBytes = parsed
+            case "--warmup":
+                guard let parsed = Int(value), parsed >= 0 else {
+                    throw TB4NetRingBenchmarkError.invalidConfiguration("invalid warmup")
+                }
+                warmup = parsed
+            case "--timeout":
+                guard let parsed = Int(value), parsed > 0 else {
+                    throw TB4NetRingBenchmarkError.invalidConfiguration("invalid timeout")
+                }
+                timeout = parsed
+            default:
+                throw V3PackerError.ioFailed("unknown bench-ring option \(arguments[index])")
+            }
+            index += 2
+        }
+        guard let rank else { throw TransportError.invalidRank(255) }
+        return (rank, rounds, payloadBytes, warmup, timeout)
+    }
+
     static func printUsage() {
         print("""
         Usage: ttdd <command>
           info          Print Plan V3 geometry, format, and protocol versions
           tb4-check     Validate direct Thunderbolt links for --rank <0...3>
+          bench-ring    Verify/benchmark TB4Net with --rank and optional rounds/payload/warmup/timeout
           compare       Compare normalized --expected and --actual capture JSON
           pack          Pack --source <verified-ssdai> into --output <local-root>
           verify        Verify four packages under --packages <local-root>

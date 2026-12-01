@@ -19,6 +19,12 @@ public extension BidirectionalRingTransport {
     }
 }
 
+struct TB4NetBenchmarkConnection {
+    let transport: BidirectionalRingTransport
+    let next: TB4NetFrameChannel
+    let previous: TB4NetFrameChannel
+}
+
 public enum TB4NetRingConnector {
     public static func connect(
         rank: Rank,
@@ -27,6 +33,22 @@ public enum TB4NetRingConnector {
         maxPayloadBytes: Int = 128 * 1024,
         timeoutSeconds: Int = 10
     ) throws -> BidirectionalRingTransport {
+        try connectForBenchmark(
+            rank: rank,
+            topology: topology,
+            clusterDigest: clusterDigest,
+            maxPayloadBytes: maxPayloadBytes,
+            timeoutSeconds: timeoutSeconds
+        ).transport
+    }
+
+    static func connectForBenchmark(
+        rank: Rank,
+        topology: RingTopology,
+        clusterDigest: Digest,
+        maxPayloadBytes: Int,
+        timeoutSeconds: Int
+    ) throws -> TB4NetBenchmarkConnection {
         guard maxPayloadBytes >= 0,
               maxPayloadBytes <= Int(WireFrameHeader.maxPayloadBytes),
               timeoutSeconds > 0,
@@ -43,7 +65,7 @@ public enum TB4NetRingConnector {
         let previousRank = Rank(rawValue: (rank.rawValue + 3) & 3)!
         let previous = topology.endpoints(for: previousRank)
         let timeoutMilliseconds = UInt32(timeoutSeconds) * 1_000
-        let maxMessageBytes = UInt32(maxPayloadBytes) + UInt32(WireFrameHeader.byteCount)
+        let maxMessageBytes = UInt32(max(maxPayloadBytes, 32)) + UInt32(WireFrameHeader.byteCount)
         let next = try TB4NetFrameChannel(
             localHost: endpoint.bindNextIP,
             localPort: endpoint.bindNextPort,
@@ -79,6 +101,10 @@ public enum TB4NetRingConnector {
             transport.close()
             throw error
         }
-        return transport
+        return TB4NetBenchmarkConnection(
+            transport: transport,
+            next: next,
+            previous: previousChannel
+        )
     }
 }

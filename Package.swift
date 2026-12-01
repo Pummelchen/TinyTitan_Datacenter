@@ -44,7 +44,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "CLI",
-            dependencies: ["Core", "Package", "Transport", "MetalBackend", "Packer", "Runtime"],
+            dependencies: ["Core", "Package", "Transport", "TB4Net", "MetalBackend", "Packer", "Runtime"],
             swiftSettings: swiftSettings
         ),
         .testTarget(
