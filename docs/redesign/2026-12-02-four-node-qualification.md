@@ -1,0 +1,16 @@
+# Four-node qualification, 2026-12-02
+
+## Startup and short greedy decode
+
+A candidate built from `f6299a60` with the four-manifest startup exchange passed package loading and completed a physical 48-layer run over TB4Net. The executable on all four M2 nodes had SHA-256 `cc3bbf3cfe35bf59840776306dc36ac741df5fdd574cc0a43882de5fb369ff9a`. Each node had its own base package and started at the login window. All four ring addresses responded from each node. Fans were in manual mode with a 4,000 rpm target, and Wi-Fi and Tailscale were available.
+
+Each rank ran `ttdd run --rank R --prompt-tokens 100 --max-tokens 12 --cache-capacity 1536 --timeout 120` with its corresponding zero-based rank. All ranks emitted **3709, 1, 248046**. The second token differs from the frozen TT smoke reference **5513**. EOS ended the run after two timed decode steps.
+
+| Rank | Prefill (s) | Decode (s) | Decode (tokens/s) | Sampled peak physical footprint (bytes) | End-of-run system swap used (bytes) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 3.788 | 1.169 | 1.711 | 3,544,648,656 | 163,381,248 |
+| 1 | 3.775 | 1.169 | 1.711 | 3,547,450,296 | 158,400,512 |
+| 2 | 3.512 | 1.169 | 1.711 | 3,550,055,376 | 132,644,864 |
+| 3 | 3.775 | 1.169 | 1.711 | 3,548,433,336 | 155,844,608 |
+
+The candidate sampled physical footprint at step boundaries. Swap was already in use before launch. The reference mismatch, short context, early EOS and nonzero swap leave the correctness, memory and sustained-throughput qualification gates open. The acceptance ceiling is 4,294,967,296 bytes per node.
