@@ -1,0 +1,13 @@
+{
+  "protocol": "rsync",
+  "source": "node1",
+  "destination": "node2",
+  "network": "lan",
+  "endpoint": "node2@node2.local",
+  "bytes": 1073741824,
+  "seconds": 31.6087975,
+  "mib_per_second": 32.39604417093057,
+  "gbit_per_second": 0.2717577153006216,
+  "status": "ok",
+  "diagnostic": ""
+}

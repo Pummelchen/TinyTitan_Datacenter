@@ -1,0 +1,13 @@
+{
+  "protocol": "sftp",
+  "source": "node1",
+  "destination": "node4",
+  "network": "lan",
+  "endpoint": "node4@node4.local",
+  "bytes": 1073741824,
+  "seconds": 27.515761166999997,
+  "mib_per_second": 37.21503445916285,
+  "gbit_per_second": 0.3121823357844092,
+  "status": "ok",
+  "diagnostic": "sftp> put /Users/node1/Downloads/TTDD/benchmarks/transfer-source-1g.bin /Users/node4/Downloads/TTDD/benchmarks/transfer-destination-1g.bin\n"
+}

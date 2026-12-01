@@ -1,0 +1,13 @@
+{
+  "protocol": "sftp",
+  "source": "node1",
+  "destination": "node4",
+  "network": "ring",
+  "endpoint": "node4@10.44.0.4",
+  "bytes": 1073741824,
+  "seconds": 10.323681333,
+  "mib_per_second": 99.18942351763117,
+  "gbit_per_second": 0.8320611916353889,
+  "status": "failed",
+  "diagnostic": "Connection timed out during banner exchange\nConnection to 10.44.0.4 port 22 timed out\nConnection closed\n"
+}

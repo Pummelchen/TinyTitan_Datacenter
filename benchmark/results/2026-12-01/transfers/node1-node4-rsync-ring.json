@@ -1,0 +1,13 @@
+{
+  "protocol": "rsync",
+  "source": "node1",
+  "destination": "node4",
+  "network": "ring",
+  "endpoint": "node4@10.44.0.4",
+  "bytes": 1073741824,
+  "seconds": 10.364291041,
+  "mib_per_second": 98.80077623729093,
+  "gbit_per_second": 0.8288009819503486,
+  "status": "failed",
+  "diagnostic": "Connection timed out during banner exchange\nConnection to 10.44.0.4 port 22 timed out\nrsync(56904): error: unexpected end of file\n"
+}

@@ -1,0 +1,13 @@
+{
+  "protocol": "rsync",
+  "source": "node4",
+  "destination": "node1",
+  "network": "direct",
+  "endpoint": "node1@10.44.41.1",
+  "bytes": 1073741824,
+  "seconds": 7.516455791,
+  "mib_per_second": 136.23442064624524,
+  "gbit_per_second": 1.142817150908458,
+  "status": "ok",
+  "diagnostic": ""
+}
