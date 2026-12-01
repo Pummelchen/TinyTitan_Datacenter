@@ -7,8 +7,8 @@ The real gate is **not passing yet**. A one-prompt-token smoke capture now produ
 ## Frozen inputs and execution
 
 - Verified SSDAI install manifest SHA-256: `061fbb54ee96024265a5aa820b08add10ff3e0f1281c861ef77258cd7cb5828b`.
-- Initial TT source revision: `178ed97afb3f2ff899e5d7e4408fd0b8a470bd10` (clean). The current capture reference is TT `545b80ca0c89f9c085b281bc5c5bb5fcfc8dc699`, which fixes completed-layer/final-layer drain instrumentation without changing inference arithmetic.
-- Current TT release binary SHA-256: `1d25f29a679aef8eadd34a972e18df4567aeabf34cb516f98702757ccd19ccba`. The original stale binary rejected raw-ID capture flags and was not used for valid evidence.
+- Initial TT source revision: `178ed97afb3f2ff899e5d7e4408fd0b8a470bd10` (clean). The decode drain reference is TT `545b80ca0c89f9c085b281bc5c5bb5fcfc8dc699`; the row-aligned prefill reference is TT `b416572f982259314f009e3daf781d845095a4c5`. Both change capture instrumentation only, not inference arithmetic.
+- Current row-aligned TT release binary SHA-256: `ede5e8ea41c661ccbe570984f36ef51bc5b9185c70609380ebce62883904963b`. The original stale binary rejected raw-ID capture flags and was not used for valid evidence.
 - Raw prompt IDs: `[100]`; maximum two generated tokens; greedy, FP16 KV, 32K context, no sampling or MTP.
 - TT probe positions `0,1`, layer detail limit 3, QSA budget 2048, 256 MiB capture budget.
 - TTDD uses chunk size 1 and the same probe positions and 256 MiB budget. A 64 MiB initial attempt failed closed with `byteLimitExceeded` and was discarded.
@@ -37,4 +37,4 @@ The complete serial suite on the corrected capture/GDN/Q8 implementation passed 
 
 ## Next gate
 
-Investigate the remaining accumulation drift without widening tolerances, then capture both engines twice and require deterministic exact discrete decisions/tokens plus continuous budgets. Add row-aligned TT prefill probes before attempting the full 32K prompt case; TT rejects prefill chunk size 1 and multi-row chunk probes are not directly comparable to TTDD's per-position records.
+Investigate the remaining accumulation drift without widening tolerances, then capture both engines twice and require deterministic exact discrete decisions/tokens plus continuous budgets. TT `b416572f` now supplies selected-row prefill probes with canonical decode names. A four-prompt-token pair using TT chunk 32 and TTDD per-position records reaches the same layer-37 residual mismatch with complete coverage. TTDD's head-position policy now excludes final mixer/logits from early prompt probes; its focused tests pass. Before the full 32K case, implement bounded streaming decisions rather than retaining every route/QSA/PLE record in memory. TT rejects prefill chunk size 1; production TT uses chunk 32.
