@@ -168,6 +168,16 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     let state: SessionState
     let configuration: DistributedBackendConfiguration
     let additionalState: DistributedBackendAdditionalState
+    private let scratchHCDown: MTLBuffer
+    private let scratchHCMixed: MTLBuffer
+    private let scratchHCOut: MTLBuffer
+    private let scratchHCLogits: MTLBuffer
+    private let scratchSharedIn: MTLBuffer
+    private let scratchSharedGate: MTLBuffer
+    private let scratchSharedUp: MTLBuffer
+    private let scratchSharedScalar: MTLBuffer
+    private let scratchSharedHidden: MTLBuffer
+    private let scratchSharedDown: MTLBuffer
     private let manifest: NodePackageManifest
     private let packageRoot: URL
     private let resolvedPayloads: [PackagePath: URL]
@@ -227,6 +237,17 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         self.cacheCapacity = cacheCapacity
         self.expertSlotKeys = Array(repeating: nil, count: cacheCapacity)
         self.additionalState = try DistributedBackendAdditionalState(context: context, configuration: configuration)
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        self.scratchHCDown = try context.makeSharedBuffer(byteCount: configuration.hcLowRank * 4)
+        self.scratchHCMixed = try context.makeSharedBuffer(byteCount: wide * 4)
+        self.scratchHCOut = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
+        self.scratchHCLogits = try context.makeSharedBuffer(byteCount: configuration.hcStreams * 4)
+        self.scratchSharedIn = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
+        self.scratchSharedGate = try context.makeSharedBuffer(byteCount: 2048 * 4)
+        self.scratchSharedUp = try context.makeSharedBuffer(byteCount: 2048 * 4)
+        self.scratchSharedScalar = try context.makeSharedBuffer(byteCount: 16)
+        self.scratchSharedHidden = try context.makeSharedBuffer(byteCount: 2048 * 4)
+        self.scratchSharedDown = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
         let maximumChannels = 192
         let rawMaximum = maximumChannels * 2 * (configuration.hiddenDim / 64) * 36
             + configuration.hiddenDim * (maximumChannels / 64) * 36
@@ -262,10 +283,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             logicalRange: nil, logicalDimension: 0,
             expectedBytes: wide * (configuration.hcLowRank / 64) * 68
         )
-        try copy(residual.map(Float.init), to: state.wideResidual)
-        let downBuf = try context.makeSharedBuffer(byteCount: configuration.hcLowRank * 4)
-        let mixedBuf = try context.makeSharedBuffer(byteCount: wide * 4)
-        let outBuf = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
+        let wideDst = state.wideResidual.contents().bindMemory(to: Float.self, capacity: wide)
+        for i in 0..<wide { wideDst[i] = Float(residual[i]) }
         try gpu("hc.read_fused") { command in
             try MetalOps.encodeHCGroupedRMSNorm(
                 context: context, commandBuffer: command,
@@ -274,26 +293,30 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             )
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,
-                tiles: downWeight, x: state.normedWide, y: downBuf,
+                tiles: downWeight, x: state.normedWide, y: scratchHCDown,
                 rows: configuration.hcLowRank, cols: wide
             )
             try MetalOps.encodeHCSiLUScaleFP16(
                 context: context, commandBuffer: command,
-                data: downBuf, count: configuration.hcLowRank, streams: configuration.hcStreams
+                data: scratchHCDown, count: configuration.hcLowRank, streams: configuration.hcStreams
             )
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,
-                tiles: upWeight, x: downBuf, y: mixedBuf,
+                tiles: upWeight, x: scratchHCDown, y: scratchHCMixed,
                 rows: wide, cols: configuration.hcLowRank
             )
             try MetalOps.encodeHCReadMixFP16(
                 context: context, commandBuffer: command,
-                normalized: state.normedWide, mixed: mixedBuf, out: outBuf,
+                normalized: state.normedWide, mixed: scratchHCMixed, out: scratchHCOut,
                 hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
             )
         }
-        let normalized = floats(state.normedWide, count: wide).map { Float(Float16($0)) }
-        let input = floats(outBuf, count: configuration.hiddenDim)
+        let normSrc = state.normedWide.contents().bindMemory(to: Float.self, capacity: wide)
+        let normalized = [Float](unsafeUninitializedCapacity: wide) { buf, count in
+            for i in 0..<wide { buf[i] = Float(Float16(normSrc[i])) }
+            count = wide
+        }
+        let input = floats(scratchHCOut, count: configuration.hiddenDim)
         return DistributedHCRead(input: input, normalized: normalized)
     }
 
@@ -312,24 +335,31 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             logicalRange: nil, logicalDimension: 0,
             expectedBytes: configuration.hcStreams * (wide / 64) * 68
         )
-        try copy(residual.map(Float.init), to: state.wideResidual)
+        let wideDst = state.wideResidual.contents().bindMemory(to: Float.self, capacity: wide)
+        let normDst = state.normedWide.contents().bindMemory(to: Float.self, capacity: wide)
+        for i in 0..<wide {
+            wideDst[i] = Float(residual[i])
+            normDst[i] = Float(Float16(normalized[i]))
+        }
         try copy(blockOutput, to: state.blockOut)
-        try copy(normalized.map { Float(Float16($0)) }, to: state.normedWide)
-        let logitsBuf = try context.makeSharedBuffer(byteCount: configuration.hcStreams * 4)
         try gpu("hc.write_fused") { command in
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,
-                tiles: injectWeight, x: state.normedWide, y: logitsBuf,
+                tiles: injectWeight, x: state.normedWide, y: scratchHCLogits,
                 rows: configuration.hcStreams, cols: wide
             )
             try MetalOps.encodeHCWriteInjectLogits(
                 context: context, commandBuffer: command,
                 wide: state.wideResidual, blockOut: state.blockOut,
-                logits: logitsBuf, hiddenDim: configuration.hiddenDim,
+                logits: scratchHCLogits, hiddenDim: configuration.hiddenDim,
                 streams: configuration.hcStreams
             )
         }
-        return floats(state.wideResidual, count: wide).map { Float16($0) }
+        let wideSrc = state.wideResidual.contents().bindMemory(to: Float.self, capacity: wide)
+        return [Float16](unsafeUninitializedCapacity: wide) { buf, count in
+            for i in 0..<wide { buf[i] = Float16(wideSrc[i]) }
+            count = wide
+        }
     }
 
     public func routerLogits(layer: Int, input: [Float]) throws -> [Float] {
@@ -489,50 +519,45 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             throw DistributedBackendError.invalidShape("shared input")
         }
         let weights = try loadShared(layer: layer, slice: slice)
-        let rounded = input.map { Float(Float16($0)) }
         let sharedGateBuf = try q8WeightBuffer(
             named: "model.language_model.layers.\(layer).mlp.shared_expert_gate.weight",
             shape: [1, UInt64(configuration.hiddenDim)],
             logicalRange: nil, logicalDimension: 0,
             expectedBytes: (configuration.hiddenDim / 64) * 68
         )
-        let inputBuffer = try buffer(rounded)
-        let gateBuf = try context.makeSharedBuffer(byteCount: weights.channels * 4)
-        let upBuf = try context.makeSharedBuffer(byteCount: weights.channels * 4)
-        let scalarBuf = try context.makeSharedBuffer(byteCount: 4)
-        let hiddenBuf = try context.makeSharedBuffer(byteCount: weights.channels * 4)
-        let downBuf = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
+        let inDst = scratchSharedIn.contents().bindMemory(to: Float.self, capacity: configuration.hiddenDim)
+        for i in 0..<configuration.hiddenDim { inDst[i] = Float(Float16(input[i])) }
         try gpu("shared.fused") { command in
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,
-                tiles: weights.gate, x: inputBuffer, y: gateBuf,
+                tiles: weights.gate, x: scratchSharedIn, y: scratchSharedGate,
                 rows: weights.channels, cols: configuration.hiddenDim
             )
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,
-                tiles: weights.up, x: inputBuffer, y: upBuf,
+                tiles: weights.up, x: scratchSharedIn, y: scratchSharedUp,
                 rows: weights.channels, cols: configuration.hiddenDim
             )
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,
-                tiles: sharedGateBuf, x: inputBuffer, y: scalarBuf,
+                tiles: sharedGateBuf, x: scratchSharedIn, y: scratchSharedScalar,
                 rows: 1, cols: configuration.hiddenDim
             )
             try MetalOps.encodeSharedSwiGLUFP16(
                 context: context, commandBuffer: command,
-                gate: gateBuf, up: upBuf, out: hiddenBuf, count: weights.channels
+                gate: scratchSharedGate, up: scratchSharedUp, out: scratchSharedHidden, count: weights.channels
             )
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,
-                tiles: weights.down, x: hiddenBuf, y: downBuf,
+                tiles: weights.down, x: scratchSharedHidden, y: scratchSharedDown,
                 rows: configuration.hiddenDim, cols: weights.channels
             )
             try MetalOps.encodeSharedScalarScale(
                 context: context, commandBuffer: command,
-                data: downBuf, logit: scalarBuf, count: configuration.hiddenDim
+                data: scratchSharedDown, logit: scratchSharedScalar, count: configuration.hiddenDim
             )
         }
-        return floats(downBuf, count: configuration.hiddenDim)
+        return floats(scratchSharedDown, count: configuration.hiddenDim)
     }
 
     public func execute(
