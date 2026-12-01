@@ -71,10 +71,11 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
         public let routes: [UnshardedRoute]
         public let qsaSelections: [Int]
         public let pleRows: Int?
+        public let pleRowIDs: [UInt32]?
 
         init(
             layer: Int, position: Int?, name: String, shape: [Int], values: [Float], valuesOmitted: Bool,
-            routes: [UnshardedRoute], qsaSelections: [Int], pleRows: Int?
+            routes: [UnshardedRoute], qsaSelections: [Int], pleRows: Int?, pleRowIDs: [UInt32]?
         ) {
             self.layer = layer
             self.position = position
@@ -85,10 +86,11 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
             self.routes = routes
             self.qsaSelections = qsaSelections
             self.pleRows = pleRows
+            self.pleRowIDs = pleRowIDs
         }
 
         private enum CodingKeys: String, CodingKey {
-            case layer, position, name, shape, values, valuesOmitted, routes, qsaSelections, pleRows
+            case layer, position, name, shape, values, valuesOmitted, routes, qsaSelections, pleRows, pleRowIDs
         }
 
         public init(from decoder: any Decoder) throws {
@@ -102,6 +104,25 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
             routes = try container.decode([UnshardedRoute].self, forKey: .routes)
             qsaSelections = try container.decodeIfPresent([Int].self, forKey: .qsaSelections) ?? []
             pleRows = try container.decodeIfPresent(Int.self, forKey: .pleRows)
+            pleRowIDs = try container.decodeIfPresent([UInt32].self, forKey: .pleRowIDs)
+            if let pleRowIDs {
+                guard name == "ple.rows", !valuesOmitted, pleRows == pleRowIDs.count,
+                      shape == [pleRowIDs.count], values == pleRowIDs.map({ Float($0) })
+                else { throw ReferenceTraceError.invalidEntryShape(layer: layer, name: name) }
+            }
+        }
+
+        func exactPLERowIDs() throws -> [UInt32] {
+            if let pleRowIDs { return pleRowIDs }
+            // Legacy traces stored IDs in binary32. At 2^24 and above
+            // different source integers can yield the same recorded value.
+            return try values.map { value in
+                guard value < 16_777_216, let row = UInt32(exactly: value) else {
+                    throw ReferenceCaptureBuilderError.invalidDiscreteValue(
+                        position: position ?? -1, name: name)
+                }
+                return row
+            }
         }
     }
 
@@ -164,6 +185,25 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
         qsaSelections: [Int] = [],
         pleRows: Int? = nil
     ) throws {
+        try append(layer: layer, position: position, name: name, values: values,
+                   routes: routes, qsaSelections: qsaSelections, pleRows: pleRows, pleRowIDs: nil)
+    }
+
+    public mutating func recordPLERows(layer: Int, position: Int, rows: [Int]) throws {
+        let ids = try rows.map {
+            guard let id = UInt32(exactly: $0) else {
+                throw ReferenceCaptureBuilderError.invalidDiscreteValue(position: position, name: "ple.rows")
+            }
+            return id
+        }
+        try append(layer: layer, position: position, name: "ple.rows", values: ids.map { Float($0) },
+                   routes: [], qsaSelections: [], pleRows: ids.count, pleRowIDs: ids)
+    }
+
+    private mutating func append(
+        layer: Int, position: Int?, name: String, values: [Float],
+        routes: [UnshardedRoute], qsaSelections: [Int], pleRows: Int?, pleRowIDs: [UInt32]?
+    ) throws {
         let key = EntryKey(layer: layer, position: position, name: name)
         if let existingIndex = entryIndex[key] {
             let existing = layers[existingIndex]
@@ -177,18 +217,18 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
         guard shouldRecord(layer: layer, position: position, name: name) else { return }
         let omitted = isDiscreteOnly(position: position, name: name)
         let storedValues = omitted ? [] : values
-        let selections = routes.count + qsaSelections.count
+        let selections = routes.count + qsaSelections.count + (pleRowIDs?.count ?? 0)
         let bytes = Self.entryBytes(
             name: name, shapeCount: 1, valueCount: storedValues.count,
             routeCount: routes.count, qsaSelectionCount: qsaSelections.count,
             hasPosition: position != nil, hasPLERows: pleRows != nil
-        )
+        ) + (pleRowIDs?.count ?? 0) * MemoryLayout<UInt32>.stride
         try validateAppend(bytes: bytes, selections: selections)
         entryIndex[key] = layers.count
         layers.append(LayerEntry(
             layer: layer, position: position, name: name, shape: [values.count],
             values: storedValues, valuesOmitted: omitted,
-            routes: routes, qsaSelections: qsaSelections, pleRows: pleRows
+            routes: routes, qsaSelections: qsaSelections, pleRows: pleRows, pleRowIDs: pleRowIDs
         ))
         usage = Usage(
             entryCount: usage.entryCount + 1, estimatedBytes: usage.estimatedBytes + bytes,
@@ -300,7 +340,8 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
                 routeCount: entry.routes.count, qsaSelectionCount: entry.qsaSelections.count,
                 hasPosition: entry.position != nil, hasPLERows: entry.pleRows != nil
             )
-            selections += entry.routes.count + entry.qsaSelections.count
+            bytes += (entry.pleRowIDs?.count ?? 0) * MemoryLayout<UInt32>.stride
+            selections += entry.routes.count + entry.qsaSelections.count + (entry.pleRowIDs?.count ?? 0)
         }
         usage = Usage(entryCount: layers.count, estimatedBytes: bytes, selectionCount: selections)
     }
@@ -323,6 +364,9 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
                   left.position == right.position, left.shape == right.shape,
                   left.valuesOmitted == right.valuesOmitted else {
                 return "\(prefix): entry identity or shape differs"
+            }
+            if left.name == "ple.rows", try left.exactPLERowIDs() != right.exactPLERowIDs() {
+                return "\(prefix): PLE row IDs differ"
             }
             for index in left.values.indices {
                 let a = left.values[index]

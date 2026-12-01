@@ -14,6 +14,7 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
     public let tracePolicy: ReferenceTrace.RetentionPolicy
     public let traceOutput: URL
     public let captureOutput: URL?
+    public let streamsCapture: Bool
     public let maxNewTokens: Int
 
     public static func parse(_ arguments: [String], ttddRoot: URL) throws -> ReferenceCommandOptions {
@@ -21,6 +22,7 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
         var prompt: String?
         var tokenText: String?
         var trace: String?
+        var streamsCapture = false
         var capture: String?
         var maxNewTokens = 0
         var chunkSize = 128
@@ -34,7 +36,7 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
         var index = 0
         while index < arguments.count {
             let flag = arguments[index]
-            guard ["--source", "--prompt", "--token-ids", "--trace", "--capture", "--max-new", "--chunk-size", "--trace-mode", "--trace-positions", "--trace-max-entries", "--trace-max-bytes", "--trace-max-selections", "--trace-max-selected-positions"].contains(flag), index + 1 < arguments.count else {
+            guard ["--source", "--prompt", "--token-ids", "--trace", "--capture-stream", "--capture", "--max-new", "--chunk-size", "--trace-mode", "--trace-positions", "--trace-max-entries", "--trace-max-bytes", "--trace-max-selections", "--trace-max-selected-positions"].contains(flag), index + 1 < arguments.count else {
                 throw ReferenceCommandError.invalidArguments("unknown or incomplete option")
             }
             let value = arguments[index + 1]
@@ -44,6 +46,9 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
             case "--prompt" where prompt == nil: prompt = value
             case "--token-ids" where tokenText == nil: tokenText = value
             case "--trace" where trace == nil: trace = value
+            case "--capture-stream" where trace == nil:
+                trace = value
+                streamsCapture = true
             case "--capture" where capture == nil: capture = value
             case "--max-new" where maxNewTokens == 0:
                 guard let parsed = Int(value), parsed > 0 else {
@@ -81,14 +86,14 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
                 }
                 guard !positions.isEmpty else { throw ReferenceCommandError.invalidArguments("empty trace positions") }
                 selectedPositions = Set(positions)
-            case "--source", "--prompt", "--token-ids", "--trace", "--capture", "--max-new", "--trace-positions":
+            case "--source", "--prompt", "--token-ids", "--trace", "--capture-stream", "--capture", "--max-new", "--trace-positions":
                 throw ReferenceCommandError.invalidArguments("duplicate \(flag)")
             default: throw ReferenceCommandError.invalidArguments("invalid option")
             }
             index += 2
         }
         guard let source, let trace, (prompt == nil) != (tokenText == nil) else {
-            throw ReferenceCommandError.invalidArguments("require --source, --trace, and exactly one of --prompt or --token-ids")
+            throw ReferenceCommandError.invalidArguments("require --source, --trace or --capture-stream, and exactly one of --prompt or --token-ids")
         }
         let tokenIDs: [Int]?
         if let tokenText {
@@ -100,6 +105,9 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
             }
             guard tokenIDs?.isEmpty == false else { throw ReferenceCommandError.invalidArguments("empty token IDs") }
         } else { tokenIDs = nil }
+        if streamsCapture, traceMode != "bounded" || capture != nil {
+            throw ReferenceCommandError.invalidArguments("--capture-stream requires bounded tracing and is the sole output")
+        }
         if traceMode == "full" {
             guard selectedPositions == nil, !traceBudgetSpecified else {
                 throw ReferenceCommandError.invalidArguments("trace positions and budgets require bounded mode")
@@ -117,6 +125,9 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
         let root = ttddRoot.standardizedFileURL
         let traceURL = URL(fileURLWithPath: trace, relativeTo: root).standardizedFileURL
         guard traceURL.path.hasPrefix(root.path + "/") else { throw ReferenceCommandError.traceOutsideTTDD }
+        if streamsCapture, traceURL.pathExtension.lowercased() != "jsonl" {
+            throw ReferenceCommandError.invalidArguments("--capture-stream requires a .jsonl output")
+        }
         let containedTrace = try PathContainment.resolveContainedOutputFile(traceURL, under: root)
         let containedCapture = try capture.map {
             let url = URL(fileURLWithPath: $0, relativeTo: root).standardizedFileURL
@@ -125,7 +136,7 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
         }
         return ReferenceCommandOptions(
             source: source, prompt: prompt, tokenIDs: tokenIDs, chunkSize: chunkSize,
-            tracePolicy: tracePolicy, traceOutput: containedTrace, captureOutput: containedCapture,
+            tracePolicy: tracePolicy, traceOutput: containedTrace, captureOutput: containedCapture, streamsCapture: streamsCapture,
             maxNewTokens: maxNewTokens
         )
     }

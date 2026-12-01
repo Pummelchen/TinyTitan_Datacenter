@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-public final class TinyTitanCaptureStreamReader {
+public final class TinyTitanCaptureStreamReader: ReferencePositionReading {
     public var header: ReferenceCaptureStreamHeader { reader.header }
     public var summary: ReferenceCaptureStreamSummary? { reader.summary }
 
@@ -77,38 +77,7 @@ public enum TinyTitanCaptureStreamLoader {
         enum CodingKeys: String, CodingKey { case runID = "run_id" }
     }
 
-    private struct Decision: Decodable {
-        struct Route: Decodable {
-            let layer: Int
-            let expertIDs: [UInt32]
-            enum CodingKeys: String, CodingKey { case layer, expertIDs = "expert_ids" }
-        }
-        struct QSA: Decodable {
-            let layer: Int
-            let selectedCellIDs: [UInt32]
-            enum CodingKeys: String, CodingKey { case layer, selectedCellIDs = "selected_cell_ids" }
-        }
-        struct PLE: Decodable {
-            let inputTokenID: Int32
-            let rowIDs: [UInt32]
-            enum CodingKeys: String, CodingKey {
-                case inputTokenID = "input_token_id", rowIDs = "row_ids"
-            }
-            var normalized: PLEParityDecision {
-                PLEParityDecision(inputTokenID: inputTokenID, rowIDs: rowIDs)
-            }
-        }
-        let runID: String
-        let position: Int
-        let inputTokenID: Int32
-        let routes: [Route]
-        let qsa: [QSA]
-        let ple: PLE?
-
-        enum CodingKeys: String, CodingKey {
-            case runID = "run_id", position, inputTokenID = "input_token_id", routes, qsa, ple
-        }
-    }
+    private typealias Decision = TinyTitanCaptureLoader.Decision
 
     private struct QSAProbe: Decodable {
         let layer: Int
@@ -125,16 +94,23 @@ public enum TinyTitanCaptureStreamLoader {
         }
     }
 
-    public static func open(root: URL) throws -> TinyTitanCaptureStreamReader {
+    public static func open(
+        root: URL, scratchDirectory: URL = FileManager.default.temporaryDirectory,
+        limits: ReferenceCaptureStreamLimits = .default
+    ) throws -> TinyTitanCaptureStreamReader {
         let root = root.standardizedFileURL
         let manifest = try JSONDecoder().decode(
             Manifest.self,
             from: readBounded(root.appendingPathComponent("manifest.json"), limit: 64 * 1024 * 1024))
         try validate(manifest)
         let artifacts = try verifiedArtifacts(manifest.artifacts, root: root)
-        guard manifest.activationPositions.isEmpty else {
-            throw TinyTitanCaptureLoaderError.unsupportedTensor(
-                "streaming tensor probes are not supported")
+        let probes = Set(manifest.activationPositions)
+        let tokenCount = manifest.promptTokenIDs.count + max(0, manifest.generatedTokenIDs.count - 1)
+        guard probes.allSatisfy({ (0..<tokenCount).contains($0) }) else {
+            throw TinyTitanCaptureLoaderError.invalidDecision("executed token coverage")
+        }
+        let pathsByDirectory = Dictionary(grouping: artifacts.keys) {
+            $0.prefix { $0 != "/" }
         }
         let identity = try JSONDecoder().decode(
             RunIdentity.self, from: try required("capture-run.json", artifacts: artifacts, root: root))
@@ -151,13 +127,13 @@ public enum TinyTitanCaptureStreamLoader {
             throw TinyTitanCaptureLoaderError.invalidDecision("no decisions")
         }
 
-        let temporaryDirectory = FileManager.default.temporaryDirectory
+        let temporaryDirectory = scratchDirectory
             .appendingPathComponent("ttdd-capture-stream-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
         do {
             let streamURL = temporaryDirectory.appendingPathComponent("capture.jsonl")
             let writer = try ReferenceCaptureStreamWriter(
-                url: streamURL, promptTokenIDs: manifest.promptTokenIDs, probePlan: .full)
+                url: streamURL, promptTokenIDs: manifest.promptTokenIDs, probePlan: .full, limits: limits)
             for (position, path) in numberedPaths {
                 let decision = try JSONDecoder().decode(
                     Decision.self, from: try required(path, artifacts: artifacts, root: root))
@@ -172,14 +148,37 @@ public enum TinyTitanCaptureStreamLoader {
                     guard ple.inputTokenID == decision.inputTokenID, !ple.rowIDs.isEmpty
                     else { throw TinyTitanCaptureLoaderError.invalidDecision("\(path) PLE") }
                 }
-                try validateProbes(
-                    position: position, decision: decision, artifacts: artifacts, root: root)
+                var tensors: [ReferenceTensor] = []
+                if probes.contains(position) {
+                    var payloads: [String: Data] = [:]
+                    let directory = path.prefix { $0 != "/" }
+                    var paths = Set(pathsByDirectory[directory] ?? [])
+                    let finalPrompt = position == manifest.promptTokenIDs.count - 1
+                    if finalPrompt {
+                        for head in ["pos0/final_normed.f16", "pos0/prefill_logits.f16"] where artifacts[head] != nil {
+                            paths.insert(head)
+                        }
+                    }
+                    var remainingBytes = UInt64(limits.maxLineBytes)
+                    for path in paths {
+                        guard let artifact = artifacts[path], artifact.byteCount <= remainingBytes else {
+                            throw ReferenceCaptureStreamError.oversizedRecord(limit: limits.maxLineBytes)
+                        }
+                        remainingBytes -= artifact.byteCount
+                        payloads[path] = try required(path, artifacts: artifacts, root: root)
+                    }
+                    tensors = try TinyTitanCaptureLoader.loadTensors(
+                        position: position, decision: decision, artifacts: payloads)
+                    if finalPrompt { try TinyTitanCaptureLoader.appendPrefillHead(to: &tensors, artifacts: payloads) }
+                } else {
+                    try validateProbes(position: position, decision: decision, artifacts: artifacts, root: root)
+                }
                 try writer.append(ReferencePosition(
-                    position: position, inputTokenID: decision.inputTokenID, tensors: [],
+                    position: position, inputTokenID: decision.inputTokenID, tensors: tensors,
                     routes: routes, qsa: qsa, ple: decision.ple?.normalized))
             }
             _ = try writer.finish(generatedTokenIDs: manifest.generatedTokenIDs)
-            let reader = try ReferenceCaptureStreamReader(url: streamURL)
+            let reader = try ReferenceCaptureStreamReader(url: streamURL, limits: limits)
             return TinyTitanCaptureStreamReader(
                 reader: reader, temporaryDirectory: temporaryDirectory)
         } catch {
@@ -251,12 +250,14 @@ public enum TinyTitanCaptureStreamLoader {
         let prefix = "pos\(position)/"
         for route in decision.routes {
             let path = "\(prefix)router_layer\(route.layer).u32"
+            guard artifacts[path] != nil else { continue }
             let ids = try uint32(try required(path, artifacts: artifacts, root: root), path: path)
             guard ids == route.expertIDs
             else { throw TinyTitanCaptureLoaderError.invalidDecision(path) }
         }
         for selection in decision.qsa {
             let path = "\(prefix)qsa_layer\(selection.layer).json"
+            guard artifacts[path] != nil else { continue }
             let probe = try JSONDecoder().decode(
                 QSAProbe.self, from: try required(path, artifacts: artifacts, root: root))
             let expected = probe.mask.enumerated().compactMap { $1 == 1 ? UInt32($0) : nil }
@@ -270,6 +271,7 @@ public enum TinyTitanCaptureStreamLoader {
         }
         if let ple = decision.ple {
             let path = prefix + "ple.json"
+            guard artifacts[path] != nil else { return }
             let probe = try JSONDecoder().decode(
                 Decision.PLE.self, from: try required(path, artifacts: artifacts, root: root))
             guard probe.normalized == ple.normalized
@@ -297,10 +299,12 @@ public enum TinyTitanCaptureStreamLoader {
     private static func required(
         _ path: String, artifacts: [String: Artifact], root: URL
     ) throws -> Data {
-        guard artifacts[path] != nil else {
-            throw TinyTitanCaptureLoaderError.invalidArtifact(path)
-        }
-        return try readBounded(root.appendingPathComponent(path), limit: 64 * 1024 * 1024)
+        guard let artifact = artifacts[path] else { throw TinyTitanCaptureLoaderError.invalidArtifact(path) }
+        let data = try readBounded(root.appendingPathComponent(path), limit: 64 * 1024 * 1024)
+        guard data.count == artifact.byteCount,
+              SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == artifact.sha256.lowercased()
+        else { throw TinyTitanCaptureLoaderError.invalidArtifact(path) }
+        return data
     }
 
     private static func uint32(_ data: Data, path: String) throws -> [UInt32] {

@@ -75,17 +75,28 @@ final class TinyTitanCaptureStreamLoaderTests: XCTestCase {
         }
     }
 
-    func testTensorProbeCaptureReturnsExplicitUnsupportedError() throws {
+    func testRejectsIncompleteTensorProbeCapture() throws {
         let root = try makeValidCapture()
         defer { try? FileManager.default.removeItem(at: root) }
         try Data([0, 0]).write(to: root.appendingPathComponent("pos1/embed.f16"))
         try rewriteManifest(root: root, activationPositions: [1])
 
         XCTAssertThrowsError(try TinyTitanCaptureStreamLoader.open(root: root)) {
-            XCTAssertEqual(
-                $0 as? TinyTitanCaptureLoaderError,
-                .unsupportedTensor("streaming tensor probes are not supported"))
+            XCTAssertEqual($0 as? TinyTitanCaptureLoaderError, .invalidArtifact("pos1/token.txt"))
         }
+    }
+
+    func testDecisionOnlyPositionsDoNotRequireRedundantProbeFiles() throws {
+        let root = try makeValidCapture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for file in ["router_layer2.u32", "qsa_layer3.json", "ple.json"] {
+            try FileManager.default.removeItem(at: root.appendingPathComponent("pos0/" + file))
+        }
+        try rewriteManifest(root: root)
+        let position = try XCTUnwrap(TinyTitanCaptureStreamLoader.open(root: root).nextPosition())
+        XCTAssertEqual(position.routes, [2: [7, 3]])
+        XCTAssertEqual(position.qsa, [3: [0, 2]])
+        XCTAssertEqual(position.ple?.rowIDs, [17, 4])
     }
 
     private func makeValidCapture() throws -> URL {

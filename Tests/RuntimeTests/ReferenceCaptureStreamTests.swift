@@ -31,6 +31,37 @@ final class ReferenceCaptureStreamTests: XCTestCase {
         XCTAssertEqual(reader.summary?.positionCount, 3)
     }
 
+    func testStreamTotalByteLimitRejectsOtherwiseValidMultiLineCapture() throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("complete.jsonl")
+        let writer = try ReferenceCaptureStreamWriter(url: url, promptTokenIDs: [10])
+        try writer.append(Self.position(0, token: 10))
+        try writer.finish(generatedTokenIDs: [])
+        let limits = ReferenceCaptureStreamLimits(
+            maxLineBytes: 16_384, maxPositions: 1, maxTotalBytes: try Data(contentsOf: url).count - 1)
+        XCTAssertThrowsError(try ReferenceCaptureStreamReader(url: url, limits: limits))
+        let limitedURL = directory.appendingPathComponent("limited.jsonl")
+        let limited = try ReferenceCaptureStreamWriter(url: limitedURL, promptTokenIDs: [10], limits: limits)
+        try limited.append(Self.position(0, token: 10))
+        XCTAssertThrowsError(try limited.finish(generatedTokenIDs: []))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: limitedURL.path))
+    }
+
+    func testBuildsBoundedPositionsWithoutKeepingPreviousTraceEntries() throws {
+        let probes = ReferenceTrace.RetentionPolicy.bounded(selectedPositions: [1])
+        let logits = [Float](repeating: 0, count: ReferenceTrace.requiredVocabSize)
+        for position in 0...1 {
+            var trace = try ReferenceTrace(policy: probes)
+            try trace.recordPLERows(layer: 1, position: position, rows: [50_000_001])
+            try trace.record(layer: 2, position: position, name: "entry", values: [0.25])
+            try trace.setFinalLogits(logits)
+            let capture = try ReferencePosition(trace: trace, position: position, tokenID: 100, finalPromptPosition: 1)
+            XCTAssertEqual(capture.ple?.rowIDs, [50_000_001])
+            XCTAssertEqual(capture.tensors.map(\.name), position == 0 ? [] : ["layer2.entry", "final.logits"])
+        }
+    }
+
     func testWriterRejectsDuplicateAndNoncontiguousPositions() throws {
         let directory = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

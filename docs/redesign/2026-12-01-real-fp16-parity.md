@@ -58,3 +58,8 @@ The distributed observation surface now exposes exact layer entry, both HC reads
 ## Next gate
 
 Investigate the remaining accumulation drift without widening tolerances, then capture both engines twice and require deterministic exact discrete decisions/tokens plus continuous budgets. TT `b416572f` now supplies selected-row prefill probes with canonical decode names. A four-prompt-token pair using TT chunk 32 and TTDD per-position records reaches the same layer-37 residual mismatch with complete coverage. TTDD's head-position policy now excludes final mixer/logits from early prompt probes; its focused tests pass. Before the full 32K case, implement bounded streaming decisions rather than retaining every route/QSA/PLE record in memory. TT rejects prefill chunk size 1; production TT uses chunk 32.
+
+
+## PLE row identity in reference captures
+
+The TTDD unsharded runner now records PLE row IDs as unsigned 32-bit integers before converting their trace display values to FP32. For prompt token 100 with EOS-padded history, 12 of the 16 global row IDs from the verified install change when converted to FP32 and back. For example, 66,434,789 becomes 66,434,788. This affected trace comparisons after the correct row had already been read from the table. The normalized capture retains exact IDs for probes and nonprobes. Historical float-only traces with IDs at or above 16,777,216 require recapture for an exact comparison. Fresh node captures remain required for the model parity gate.

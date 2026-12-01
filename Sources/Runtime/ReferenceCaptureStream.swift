@@ -3,10 +3,12 @@ import Foundation
 public struct ReferenceCaptureStreamLimits: Equatable, Sendable {
     public let maxLineBytes: Int
     public let maxPositions: Int
+    public let maxTotalBytes: Int
 
-    public init(maxLineBytes: Int, maxPositions: Int) {
+    public init(maxLineBytes: Int, maxPositions: Int, maxTotalBytes: Int = .max) {
         self.maxLineBytes = maxLineBytes
         self.maxPositions = maxPositions
+        self.maxTotalBytes = maxTotalBytes
     }
 
     public static let `default` = ReferenceCaptureStreamLimits(
@@ -47,6 +49,7 @@ public enum ReferenceCaptureStreamError: Error, Equatable, Sendable {
     case missingSummary
     case duplicatePosition(Int)
     case nonContiguousPosition(expected: Int, actual: Int)
+    case totalByteLimitExceeded
     case positionLimitExceeded
     case tokenCoverage
     case duplicateTensor(position: Int, name: String)
@@ -64,6 +67,7 @@ public final class ReferenceCaptureStreamWriter {
     private let handle: FileHandle
     private var inputTokenIDs: [Int32] = []
     private var nextExpectedPosition = 0
+    private var bytesWritten = 0
     private var finished = false
     private var closed = false
 
@@ -72,7 +76,7 @@ public final class ReferenceCaptureStreamWriter {
         probePlan: ReferenceTrace.RetentionPolicy = .full,
         limits: ReferenceCaptureStreamLimits = .default
     ) throws {
-        guard limits.maxLineBytes > 0, limits.maxPositions >= 0 else {
+        guard limits.maxLineBytes > 0, limits.maxPositions >= 0, limits.maxTotalBytes > 0 else {
             throw ReferenceCaptureStreamError.invalidLimits
         }
         let header = ReferenceCaptureStreamHeader(
@@ -153,11 +157,21 @@ public final class ReferenceCaptureStreamWriter {
 
     private func write<Value: Encodable>(_ value: Value) throws {
         let line = try ReferenceCaptureStreamCoding.line(value, limit: limits.maxLineBytes)
+        guard line.count <= limits.maxTotalBytes - bytesWritten else {
+            throw ReferenceCaptureStreamError.totalByteLimitExceeded
+        }
         try handle.write(contentsOf: line)
+        bytesWritten += line.count
     }
 }
 
-public final class ReferenceCaptureStreamReader {
+public protocol ReferencePositionReading: AnyObject {
+    var header: ReferenceCaptureStreamHeader { get }
+    var summary: ReferenceCaptureStreamSummary? { get }
+    func nextPosition() throws -> ReferencePosition?
+}
+
+public final class ReferenceCaptureStreamReader: ReferencePositionReading {
     public let header: ReferenceCaptureStreamHeader
     public let limits: ReferenceCaptureStreamLimits
     public private(set) var summary: ReferenceCaptureStreamSummary?
@@ -173,13 +187,17 @@ public final class ReferenceCaptureStreamReader {
     public init(
         url: URL, limits: ReferenceCaptureStreamLimits = .default
     ) throws {
-        guard limits.maxLineBytes > 0, limits.maxPositions >= 0 else {
+        guard limits.maxLineBytes > 0, limits.maxPositions >= 0, limits.maxTotalBytes > 0 else {
             throw ReferenceCaptureStreamError.invalidLimits
         }
         let handle = try FileHandle(forReadingFrom: url)
         var buffer = Data()
         var reachedEOF = false
         do {
+            guard try handle.seekToEnd() <= UInt64(limits.maxTotalBytes) else {
+                throw ReferenceCaptureStreamError.totalByteLimitExceeded
+            }
+            try handle.seek(toOffset: 0)
             guard let line = try Self.readLine(
                 handle: handle, buffer: &buffer, reachedEOF: &reachedEOF, limits: limits)
             else { throw ReferenceCaptureStreamError.malformedRecord(line: 1) }
@@ -318,7 +336,7 @@ public final class ReferenceCaptureStreamReader {
 
 public extension ReferenceParityComparator {
     static func firstDivergence(
-        expected: ReferenceCaptureStreamReader, actual: ReferenceCaptureStreamReader
+        expected: any ReferencePositionReading, actual: any ReferencePositionReading
     ) throws -> String? {
         if expected.header.promptTokenIDs != actual.header.promptTokenIDs {
             return "prompt token IDs differ"

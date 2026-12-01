@@ -48,6 +48,14 @@ Do not widen these budgets to accommodate a mismatch. Exact routes, QSA selectio
 - Run TT FP16 twice; any reference-to-reference discrete drift makes the comparison not measured.
 - Use existing TTDD `UnshardedModelRunner`, `ReferenceTrace`, `UnshardedMath`, and Core SHA-256 primitives rather than duplicating model arithmetic.
 
+### Generating and comparing bounded captures
+
+On a node with the verified source installed, use `ttdd reference --source <verified-source> --token-ids 100 --max-new 2 --chunk-size 1 --trace-mode bounded --trace-positions 0,1 --trace-max-bytes 268435456 --capture-stream captures/short.jsonl`. The output path resolves under `~/Downloads/TTDD`. The writer appends one normalized position at a time and publishes the file after the generation summary passes token-coverage validation. Each position preserves exact PLE, QSA, and router decisions. Selected probes also contain retained tensors and, at eligible head positions, logits. Set the entry, byte, and selection budgets for the intended workload. They apply across the stream. A limit violation fails the capture.
+
+Use `ttdd compare --expected <frozen-TT-directory> --actual <capture.jsonl>` for a position-wise comparison. Normalized JSON remains supported for short captures. A TT directory is verified against its artifact inventory and normalized one position at a time, including selected-row tensors and the final prefill head. The comparison uses the same discrete decisions and numerical tolerances as the existing comparator. Model-level repeatability, long-context parity, and separate KV8 qualification require measured node runs.
+
+On 2026-12-02 node3 passed all 39 focused capture-builder, stream, TT loader and option tests. A process-level comparison of a normalized JSON fixture against its one-position JSONL equivalent also passed. These checks cover serialization, budget failures, probe handling, and exact PLE row identity.
+
 ## Separate KV8 gate
 
 Only after FP16 passes, add an explicit TTDD unsigned affine group-64 KV8 state with FP16 scale and bias, FP32 decode/attention, and unchanged residual/GDN/PLE/indexer state. Require exact discrete decisions and zero generated-token divergence against the frozen TTDD FP16 capture. Record reconstruction error and decision margins; near-tie flips fail qualification.

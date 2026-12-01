@@ -8,6 +8,10 @@ final class TinyTitanCaptureLoaderTests: XCTestCase {
         let root = try makeValidCapture()
         defer { try? FileManager.default.removeItem(at: root) }
         let capture = try TinyTitanCaptureLoader.load(root: root)
+        let stream = try TinyTitanCaptureStreamLoader.open(root: root)
+        for expected in capture.positions { XCTAssertEqual(try stream.nextPosition(), expected) }
+        XCTAssertNil(try stream.nextPosition())
+        XCTAssertEqual(stream.summary?.generatedTokenIDs, capture.generatedTokenIDs)
         XCTAssertEqual(capture.promptTokenIDs, [10, 11])
         XCTAssertEqual(capture.generatedTokenIDs, [12])
         XCTAssertEqual(capture.positions.count, 2)

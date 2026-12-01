@@ -64,7 +64,7 @@ public enum TinyTitanCaptureLoader {
         enum CodingKeys: String, CodingKey { case runID = "run_id" }
     }
 
-    private struct Decision: Decodable {
+    struct Decision: Decodable {
         struct Route: Decodable {
             let layer: Int
             let expertIDs: [UInt32]
@@ -151,27 +151,31 @@ public enum TinyTitanCaptureLoader {
               Set(manifest.activationPositions).isSubset(of: Set(positions.map(\.position)))
         else { throw TinyTitanCaptureLoaderError.invalidDecision("executed token coverage") }
         let finalPrompt = manifest.promptTokenIDs.count - 1
-        let prefillMixer = artifacts["pos0/final_normed.f16"]
-        let prefillLogits = artifacts["pos0/prefill_logits.f16"]
         if manifest.activationPositions.contains(finalPrompt) {
-            if let prefillMixer,
-               !positions[finalPrompt].tensors.contains(where: { $0.name == "final.mixer" })
-            {
-                let mixer = try floats16(prefillMixer, path: "pos0/final_normed.f16")
-                positions[finalPrompt].tensors.append(ReferenceTensor(
-                    name: "final.mixer", quantity: .fp16, values: mixer))
-            }
-            if let prefillLogits,
-               !positions[finalPrompt].tensors.contains(where: { $0.name == "final.logits" })
-            {
-                let logits = try floats16(prefillLogits, path: "pos0/prefill_logits.f16")
-                positions[finalPrompt].tensors.append(ReferenceTensor(
-                    name: "final.logits", quantity: .logits, values: logits))
-            }
+            try appendPrefillHead(to: &positions[finalPrompt].tensors, artifacts: artifacts)
         }
         return ReferenceCapture(
             promptTokenIDs: manifest.promptTokenIDs,
             generatedTokenIDs: manifest.generatedTokenIDs, positions: positions)
+    }
+
+    static func appendPrefillHead(to tensors: inout [ReferenceTensor], artifacts: [String: Data]) throws {
+        let prefillMixer = artifacts["pos0/final_normed.f16"]
+        let prefillLogits = artifacts["pos0/prefill_logits.f16"]
+        if let prefillMixer,
+           !tensors.contains(where: { $0.name == "final.mixer" })
+        {
+            let mixer = try floats16(prefillMixer, path: "pos0/final_normed.f16")
+            tensors.append(ReferenceTensor(
+                name: "final.mixer", quantity: .fp16, values: mixer))
+        }
+        if let prefillLogits,
+           !tensors.contains(where: { $0.name == "final.logits" })
+        {
+            let logits = try floats16(prefillLogits, path: "pos0/prefill_logits.f16")
+            tensors.append(ReferenceTensor(
+                name: "final.logits", quantity: .logits, values: logits))
+        }
     }
 
     private static func validate(_ manifest: Manifest) throws {
@@ -216,7 +220,7 @@ public enum TinyTitanCaptureLoader {
         return result
     }
 
-    private static func loadTensors(
+    static func loadTensors(
         position: Int, decision: Decision, artifacts: [String: Data]
     ) throws -> [ReferenceTensor] {
         let prefix = "pos\(position)/"

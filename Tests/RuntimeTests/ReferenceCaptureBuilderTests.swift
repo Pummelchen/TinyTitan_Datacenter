@@ -80,6 +80,31 @@ final class ReferenceCaptureBuilderTests: XCTestCase {
         XCTAssertTrue(trace.shouldRecordDetail(layer: 47, position: 0, name: "qsa.selection"))
     }
 
+    func testLargePLERowIDsSurviveBoundedTraceRoundTripAndCompareExactly() throws {
+        let policy = ReferenceTrace.RetentionPolicy.bounded(selectedPositions: [])
+        var trace = try ReferenceTrace(policy: policy)
+        let rows = [5_727_835, 66_434_789, 305_180_972]
+        try trace.recordPLERows(layer: 1, position: 0, rows: rows)
+
+        let decoded = try JSONDecoder().decode(ReferenceTrace.self, from: JSONEncoder().encode(trace))
+        XCTAssertEqual(decoded.usage, trace.usage)
+        XCTAssertEqual(decoded.usage.selectionCount, rows.count)
+        let capture = try ReferenceCapture(trace: decoded, promptTokenIDs: [100], generatedTokenIDs: [])
+        XCTAssertEqual(capture.positions.first?.ple?.rowIDs, rows.map(UInt32.init))
+
+        var neighbor = try ReferenceTrace(policy: policy)
+        try neighbor.recordPLERows(layer: 1, position: 0, rows: [5_727_835, 66_434_788, 305_180_972])
+        XCTAssertEqual(trace.layers[0].values, neighbor.layers[0].values)
+        let changed = try ReferenceCapture(trace: neighbor, promptTokenIDs: [100], generatedTokenIDs: [])
+        XCTAssertNotNil(try ReferenceParityComparator.firstDivergence(expected: capture, actual: changed))
+    }
+
+    func testRejectsLegacyPLERowIDsWhereBinary32CouldHaveRoundedAnInteger() throws {
+        var trace = try ReferenceTrace()
+        try trace.record(layer: 1, position: 0, name: "ple.rows", values: [16_777_216], pleRows: 1)
+        XCTAssertThrowsError(try ReferenceCapture(trace: trace, promptTokenIDs: [100], generatedTokenIDs: []))
+    }
+
     func testRejectsNonIntegralAndNegativeDiscreteValues() throws {
         for value in [Float(1.5), -1, Float(UInt32.max) + 1] {
             var trace = try ReferenceTrace()

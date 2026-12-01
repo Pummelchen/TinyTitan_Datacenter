@@ -63,17 +63,19 @@ struct CLI {
         case "compare":
             do {
                 let options = try parseCompareOptions(Array(args.dropFirst()))
-                let expected = try ReferenceCaptureInput.load(
-                    URL(fileURLWithPath: options.expected))
-                let actual = try ReferenceCaptureInput.load(
-                    URL(fileURLWithPath: options.actual))
+                let root = FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent("Downloads/TTDD", isDirectory: true)
+                let expected = try ReferenceCaptureInput.open(
+                    URL(fileURLWithPath: options.expected), scratchDirectory: root)
+                let actual = try ReferenceCaptureInput.open(
+                    URL(fileURLWithPath: options.actual), scratchDirectory: root)
                 if let difference = try ReferenceParityComparator.firstDivergence(
                     expected: expected, actual: actual
                 ) {
                     fputs("compare failed: \(difference)\n", stderr)
                     exit(1)
                 }
-                print("parity passed: \(expected.positions.count) positions")
+                print("parity passed: \(expected.summary?.positionCount ?? 0) positions")
             } catch {
                 fputs("compare failed: \(error)\n", stderr)
                 exit(1)
@@ -149,6 +151,12 @@ struct CLI {
                         tokenizerDirectory: reader.rootURL.appendingPathComponent("tokenizer", isDirectory: true)
                     )
                     tokenIDs = tokenizer.encode(options.prompt ?? "")
+                }
+                if options.streamsCapture {
+                    try ReferenceGeneration.writeStream(
+                        runner: runner, promptTokens: tokenIDs, maxNewTokens: options.maxNewTokens,
+                        chunkSize: options.chunkSize, policy: options.tracePolicy, output: options.traceOutput)
+                    return
                 }
                 let state = UnshardedSessionState(geometry: geometry)
                 var trace = try ReferenceTrace(vocabSize: geometry.vocabSize, policy: options.tracePolicy)
@@ -492,14 +500,14 @@ struct CLI {
           bench-ring    Verify/benchmark TB4Net with --rank and optional rounds/payload/warmup/timeout
           run           Execute full 48-layer distributed inference with --rank and --prompt-tokens
           run-layer     Execute one layer against --expected with --rank and --layer
-          compare       Compare normalized --expected and --actual capture JSON
+          compare       Compare --expected and --actual TT, JSON, or JSONL captures
           pack          Pack --source <verified-ssdai> into --output <local-root>
           verify        Verify four packages under --packages <local-root>
           integrate-mtp Clone --base with --mtp BF16 tensors into new --output source
           pack-mtp-overlay Pack --mtp against --base-packages into --output/node1...node4
           verify-mtp-overlay Verify --output overlays against --base-packages and print exact bytes
           metal-check   Verify Metal device and compile Plan V3 shader pipelines
-          reference     Prefill raw --prompt/--token-ids with --chunk-size and bounded/full trace controls
+          reference     Prefill raw --prompt/--token-ids with --chunk-size and --trace or bounded --capture-stream
         """)
     }
 }

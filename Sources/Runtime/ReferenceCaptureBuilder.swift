@@ -56,13 +56,34 @@ public extension ReferenceCapture {
             })
     }
 
-    private static func shouldCaptureLastLogit(
+    fileprivate static func shouldCaptureLastLogit(
         position: Int, policy: ReferenceTrace.RetentionPolicy
     ) -> Bool {
         switch policy {
         case .full: true
         case .bounded(let selectedPositions, _): selectedPositions.contains(position)
         }
+    }
+}
+
+extension ReferencePosition {
+    init(trace: ReferenceTrace, position: Int, tokenID: Int32, finalPromptPosition: Int) throws {
+        var builder = PositionBuilder(position: position, inputTokenID: tokenID)
+        for entry in trace.layers {
+            guard entry.position == position else { throw ReferenceCaptureBuilderError.positionCoverage }
+            if position < finalPromptPosition, entry.name == "final.mixer" { continue }
+            try builder.add(entry)
+        }
+        guard !trace.layers.isEmpty else { throw ReferenceCaptureBuilderError.positionCoverage }
+        if position >= finalPromptPosition,
+           ReferenceCapture.shouldCaptureLastLogit(position: position, policy: trace.policy)
+        {
+            guard trace.finalLogits.count == trace.vocabSize, trace.finalLogits.allSatisfy(\.isFinite) else {
+                throw ReferenceCaptureBuilderError.missingValues(position: position, name: "final.logits")
+            }
+            builder.tensors.append(ReferenceTensor(name: "final.logits", quantity: .logits, values: trace.finalLogits))
+        }
+        self = builder.capture()
     }
 }
 
@@ -106,13 +127,7 @@ private struct PositionBuilder {
             else {
                 throw ReferenceCaptureBuilderError.missingValues(position: position, name: entry.name)
             }
-            ple = PLEParityDecision(inputTokenID: inputTokenID, rowIDs: try entry.values.map {
-                guard let id = UInt32(exactly: $0) else {
-                    throw ReferenceCaptureBuilderError.invalidDiscreteValue(
-                        position: position, name: entry.name)
-                }
-                return id
-            })
+            ple = PLEParityDecision(inputTokenID: inputTokenID, rowIDs: try entry.exactPLERowIDs())
             return
         }
         if entry.valuesOmitted || !isCommonTensor(entry.name) { return }

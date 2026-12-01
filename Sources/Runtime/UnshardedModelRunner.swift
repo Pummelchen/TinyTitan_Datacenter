@@ -44,6 +44,18 @@ public final class UnshardedModelRunner {
         trace: inout ReferenceTrace,
         consume: ((UnshardedForwardResult) throws -> Void)? = nil
     ) throws -> [Int] {
+        try prefill(tokens: tokens, chunkSize: chunkSize, state: state, trace: &trace,
+                    drainTrace: nil, consume: consume)
+    }
+
+    func prefill(
+        tokens: [Int],
+        chunkSize: Int = 128,
+        state: UnshardedSessionState,
+        trace: inout ReferenceTrace,
+        drainTrace: ((Int, Int, inout ReferenceTrace) throws -> Void)?,
+        consume: ((UnshardedForwardResult) throws -> Void)? = nil
+    ) throws -> [Int] {
         try validatePrefill(tokens: tokens, chunkSize: chunkSize, state: state)
         let savedState = state.snapshot()
         let savedTrace = trace
@@ -56,6 +68,7 @@ public final class UnshardedModelRunner {
                     let result = try performForward(
                         token: token, position: state.nextPosition, state: state, trace: &trace
                     )
+                    try drainTrace?(token, state.nextPosition - 1, &trace)
                     try consume?(result)
                     outputTokens.append(result.outputToken)
                 }
@@ -246,7 +259,7 @@ public final class UnshardedModelRunner {
             ), geometry: geometry
         )
         try detail(&trace, layer: 1, position: position, name: "ple.gather", values: embedding, pleRows: gather.rows.count)
-        try detail(&trace, layer: 1, position: position, name: "ple.rows", values: gather.rows.map(Float.init), pleRows: gather.rows.count)
+        try trace.recordPLERows(layer: 1, position: position, rows: gather.rows)
         try detail(&trace, layer: 1, position: position, name: "ple.key", values: key)
         try detail(&trace, layer: 1, position: position, name: "ple.value", values: value)
         try detail(&trace, layer: 1, position: position, name: "ple.gated", values: result.gated)

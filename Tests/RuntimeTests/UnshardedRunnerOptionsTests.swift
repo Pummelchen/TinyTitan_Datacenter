@@ -57,6 +57,23 @@ final class UnshardedRunnerOptionsTests: XCTestCase {
     }
 
 
+    func testBoundedStreamIsAContainedStandaloneOutput() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let base = ["--source", "source", "--token-ids", "100"]
+        let args = ["--capture-stream", "captures/output.jsonl", "--trace-mode", "bounded", "--trace-positions", "0"]
+        let options = try ReferenceCommandOptions.parse(base + args, ttddRoot: root)
+        XCTAssertTrue(options.streamsCapture)
+        XCTAssertEqual(options.traceOutput.path, Self.canonical(root) + "/captures/output.jsonl")
+        for conflicting in [["--trace", "trace.json"], ["--capture", "capture.json"]] {
+            XCTAssertThrowsError(try ReferenceCommandOptions.parse(base + args + conflicting, ttddRoot: root))
+        }
+        XCTAssertThrowsError(try ReferenceCommandOptions.parse(base + ["--capture-stream", "out.jsonl"], ttddRoot: root))
+        XCTAssertThrowsError(try ReferenceCommandOptions.parse(
+            base + ["--capture-stream", "../out.jsonl", "--trace-mode", "bounded"], ttddRoot: root))
+    }
+
     func testReferenceOptionsParseContainedCaptureSidecar() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("ttdd-capture-options-\(UUID().uuidString)/TTDD", isDirectory: true)
