@@ -49,6 +49,20 @@ final class DistributedBackendAdditionalState {
     let qsaRawIndexKeys: [MTLBuffer]
     let qsaPooledIndexKeys: [MTLBuffer]
     let pleState: PLEConvolutionState
+    let gdnInBuf: MTLBuffer
+    let gdnQKVBuf: MTLBuffer
+    let gdnConvOutBuf: MTLBuffer
+    let gdnZBuf: MTLBuffer
+    let gdnABuf: MTLBuffer
+    let gdnBBuf: MTLBuffer
+    let gdnDecayBuf: MTLBuffer
+    let gdnBetaBuf: MTLBuffer
+    let gdnYBuf: MTLBuffer
+    let gdnGatedBuf: MTLBuffer
+    let gdnOutBuf: MTLBuffer
+    var gdnConvWeights: [Int: MTLBuffer] = [:]
+    var gdnALogBuffers: [Int: MTLBuffer] = [:]
+    var gdnDTBiasBuffers: [Int: MTLBuffer] = [:]
     private let maxSeqLen: Int
     private let qsaKVHeads: Int
     private let qsaHeadDim: Int
@@ -80,6 +94,20 @@ final class DistributedBackendAdditionalState {
         pleState = try PLEConvolutionState(
             context: context, channels: configuration.hcStreams * configuration.hiddenDim
         )
+        let localQ = configuration.gdnLocalKeyHeads * configuration.gdnKeyDim
+        let localV = configuration.gdnLocalValueHeads * configuration.gdnValueDim
+        let qkvCount = localQ * 2 + localV
+        gdnInBuf = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
+        gdnQKVBuf = try context.makeSharedBuffer(byteCount: qkvCount * 4)
+        gdnConvOutBuf = try context.makeSharedBuffer(byteCount: qkvCount * 4)
+        gdnZBuf = try context.makeSharedBuffer(byteCount: localV * 4)
+        gdnABuf = try context.makeSharedBuffer(byteCount: configuration.gdnLocalValueHeads * 4)
+        gdnBBuf = try context.makeSharedBuffer(byteCount: configuration.gdnLocalValueHeads * 4)
+        gdnDecayBuf = try context.makeSharedBuffer(byteCount: configuration.gdnLocalValueHeads * 4)
+        gdnBetaBuf = try context.makeSharedBuffer(byteCount: configuration.gdnLocalValueHeads * 4)
+        gdnYBuf = try context.makeSharedBuffer(byteCount: localV * 4)
+        gdnGatedBuf = try context.makeSharedBuffer(byteCount: localV * 4)
+        gdnOutBuf = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
     }
 
     func checkpoint(
@@ -401,6 +429,7 @@ extension DistributedBackend: DistributedQSAObserving {
         let totalRows = qRows * 2 + vRows
         let localQ = configuration.gdnLocalKeyHeads * configuration.gdnKeyDim
         let localV = configuration.gdnLocalValueHeads * configuration.gdnValueDim
+        let qkvCount = localQ * 2 + localV
         let prefix = "model.language_model.layers.\(layer).linear_attn"
         let ranges = [
             UInt64(Int(rank.rawValue) * localQ),
@@ -408,7 +437,6 @@ extension DistributedBackend: DistributedQSAObserving {
             UInt64(qRows * 2 + Int(rank.rawValue) * localV),
         ]
         var qkvBuffers: [(MTLBuffer, Int)] = []
-        var convBytes: [UInt8] = []
         for (index, offset) in ranges.enumerated() {
             let rows = index == 2 ? localV : localQ
             let w = try q8WeightBuffer(
@@ -418,19 +446,31 @@ extension DistributedBackend: DistributedQSAObserving {
                 expectedBytes: rows * (configuration.hiddenDim / 64) * 68
             )
             qkvBuffers.append((w, rows))
-            let conv: TensorPlacement
-            if let p3d = try? placement(
-                named: prefix + ".conv1d.weight", shape: [UInt64(totalRows), 1, 4],
-                logicalRange: (offset, UInt64(rows)), logicalDimension: 0
-            ) {
-                conv = p3d
-            } else {
-                conv = try placement(
-                    named: prefix + ".conv1d.weight", shape: [UInt64(totalRows), 4],
+        }
+        let convBuffer: MTLBuffer
+        if let cached = additionalState.gdnConvWeights[layer] {
+            convBuffer = cached
+        } else {
+            var convBytes: [UInt8] = []
+            for (index, offset) in ranges.enumerated() {
+                let rows = index == 2 ? localV : localQ
+                let conv: TensorPlacement
+                if let p3d = try? placement(
+                    named: prefix + ".conv1d.weight", shape: [UInt64(totalRows), 1, 4],
                     logicalRange: (offset, UInt64(rows)), logicalDimension: 0
-                )
+                ) {
+                    conv = p3d
+                } else {
+                    conv = try placement(
+                        named: prefix + ".conv1d.weight", shape: [UInt64(totalRows), 4],
+                        logicalRange: (offset, UInt64(rows)), logicalDimension: 0
+                    )
+                }
+                convBytes += try cachedShardData(placement: conv, byteCount: rows * 4 * 2)
             }
-            convBytes += try cachedShardData(placement: conv, byteCount: rows * 4 * 2)
+            let buf = try buffer(convBytes)
+            additionalState.gdnConvWeights[layer] = buf
+            convBuffer = buf
         }
         let zBuf = try q8WeightBuffer(
             named: prefix + ".in_proj_z.weight",
@@ -453,80 +493,35 @@ extension DistributedBackend: DistributedQSAObserving {
             logicalDimension: 0,
             expectedBytes: configuration.gdnLocalValueHeads * (configuration.hiddenDim / 64) * 68
         )
-        let batched = try q8ProjectBatch(
-            input: input,
-            projections: [
-                qkvBuffers[0], qkvBuffers[1], qkvBuffers[2],
-                (zBuf, localV),
-                (aBuf, configuration.gdnLocalValueHeads),
-                (bBuf, configuration.gdnLocalValueHeads),
-            ],
-            columns: configuration.hiddenDim,
-            operation: prefix + ".in_proj_batch"
-        )
-        let qkv = batched[0] + batched[1] + batched[2]
-        let z = batched[3]
-        let a = batched[4]
-        let b = batched[5]
-        let aLog = try bf16Shard(
-            named: prefix + ".A_log", count: valueHeads,
-            offset: Int(rank.rawValue) * configuration.gdnLocalValueHeads,
-            length: configuration.gdnLocalValueHeads
-        )
-        let dtBias = try bf16Shard(
-            named: prefix + ".dt_bias", count: valueHeads,
-            offset: Int(rank.rawValue) * configuration.gdnLocalValueHeads,
-            length: configuration.gdnLocalValueHeads
-        )
+        let aLogBuf: MTLBuffer
+        if let cached = additionalState.gdnALogBuffers[layer] {
+            aLogBuf = cached
+        } else {
+            let p = try placement(
+                named: prefix + ".A_log", shape: [UInt64(valueHeads)],
+                logicalRange: (UInt64(Int(rank.rawValue) * configuration.gdnLocalValueHeads), UInt64(configuration.gdnLocalValueHeads)),
+                logicalDimension: 0
+            )
+            let buf = try weightBuffer(placement: p, expectedBytes: configuration.gdnLocalValueHeads * 2)
+            additionalState.gdnALogBuffers[layer] = buf
+            aLogBuf = buf
+        }
+        let dtBiasBuf: MTLBuffer
+        if let cached = additionalState.gdnDTBiasBuffers[layer] {
+            dtBiasBuf = cached
+        } else {
+            let p = try placement(
+                named: prefix + ".dt_bias", shape: [UInt64(valueHeads)],
+                logicalRange: (UInt64(Int(rank.rawValue) * configuration.gdnLocalValueHeads), UInt64(configuration.gdnLocalValueHeads)),
+                logicalDimension: 0
+            )
+            let buf = try weightBuffer(placement: p, expectedBytes: configuration.gdnLocalValueHeads * 2)
+            additionalState.gdnDTBiasBuffers[layer] = buf
+            dtBiasBuf = buf
+        }
         let norm = try bf16Buffer(
             named: prefix + ".norm.weight", shape: [UInt64(configuration.gdnValueDim)], label: "GDN norm"
         )
-        let index = DistributedBackendAdditionalState.gdnIndex(layer)
-        let xBuffer = try buffer(qkv)
-        let convBuffer = try buffer(convBytes)
-        let convOutput = try context.makeSharedBuffer(byteCount: qkv.count * 4)
-        try gpu("gdn.conv") { command in
-            try MetalOps.encodeGDNConvDecode(
-                context: context, commandBuffer: command,
-                x: xBuffer, state: state.gdnConvStates[index], weightBF16: convBuffer,
-                out: convOutput, channels: qkv.count
-            )
-        }
-        let convolved = floats(convOutput, count: qkv.count).map { Float(Float16($0)) }
-        var q = Array(convolved[0..<localQ])
-        var k = Array(convolved[localQ..<(localQ * 2)])
-        gdnNormalize(&q, heads: configuration.gdnLocalKeyHeads, scale: 1 / Float(configuration.gdnKeyDim))
-        gdnNormalize(&k, heads: configuration.gdnLocalKeyHeads, scale: 1 / sqrt(Float(configuration.gdnKeyDim)))
-        let v = Array(convolved[(localQ * 2)...])
-        let decay = a.indices.map { head -> Float in
-            let x = a[head] + dtBias[head]
-            let softplus = x > 20 ? x : log(1 + exp(x))
-            return exp(-exp(aLog[head]) * softplus)
-        }
-        let beta = b.map { 1 / (1 + exp(-$0)) }
-        let repeatFactor = configuration.gdnLocalValueHeads / configuration.gdnLocalKeyHeads
-        let qExpanded: [Float]
-        let kExpanded: [Float]
-        if repeatFactor > 1 {
-            let dim = configuration.gdnKeyDim
-            var qOut = [Float](repeating: 0, count: configuration.gdnLocalValueHeads * dim)
-            var kOut = [Float](repeating: 0, count: configuration.gdnLocalValueHeads * dim)
-            for kh in 0..<configuration.gdnLocalKeyHeads {
-                let src = kh * dim
-                for r in 0..<repeatFactor {
-                    let dst = (kh * repeatFactor + r) * dim
-                    for d in 0..<dim {
-                        qOut[dst + d] = q[src + d]
-                        kOut[dst + d] = k[src + d]
-                    }
-                }
-            }
-            qExpanded = qOut
-            kExpanded = kOut
-        } else {
-            qExpanded = q
-            kExpanded = k
-        }
         let outProjBuf = try q8WeightBuffer(
             named: prefix + ".out_proj.weight",
             shape: [UInt64(configuration.hiddenDim), UInt64(vRows)],
@@ -534,36 +529,83 @@ extension DistributedBackend: DistributedQSAObserving {
             logicalDimension: 1,
             expectedBytes: configuration.hiddenDim * (localV / 64) * 68
         )
-        let qBuf = try buffer(qExpanded)
-        let kBuf = try buffer(kExpanded)
-        let vBuf = try buffer(v)
-        let decayBuf = try buffer(decay)
-        let betaBuf = try buffer(beta)
-        let zBuffer = try buffer(z)
-        let y = try context.makeSharedBuffer(byteCount: localV * 4)
-        let gated = try context.makeSharedBuffer(byteCount: localV * 4)
-        let outBuffer = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
-        try gpu("gdn.delta_norm_out") { command in
+        let index = DistributedBackendAdditionalState.gdnIndex(layer)
+        let inDst = additionalState.gdnInBuf.contents().bindMemory(to: Float.self, capacity: configuration.hiddenDim)
+        for i in 0..<configuration.hiddenDim { inDst[i] = Float(Float16(input[i])) }
+        let repeatFactor = configuration.gdnLocalValueHeads / configuration.gdnLocalKeyHeads
+        try gpu("gdn.fused") { command in
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: qkvBuffers[0].0, x: additionalState.gdnInBuf,
+                y: additionalState.gdnQKVBuf, yOffset: 0,
+                rows: localQ, cols: configuration.hiddenDim
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: qkvBuffers[1].0, x: additionalState.gdnInBuf,
+                y: additionalState.gdnQKVBuf, yOffset: localQ * 4,
+                rows: localQ, cols: configuration.hiddenDim
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: qkvBuffers[2].0, x: additionalState.gdnInBuf,
+                y: additionalState.gdnQKVBuf, yOffset: localQ * 2 * 4,
+                rows: localV, cols: configuration.hiddenDim
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: zBuf, x: additionalState.gdnInBuf, y: additionalState.gdnZBuf,
+                rows: localV, cols: configuration.hiddenDim
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: aBuf, x: additionalState.gdnInBuf, y: additionalState.gdnABuf,
+                rows: configuration.gdnLocalValueHeads, cols: configuration.hiddenDim
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: bBuf, x: additionalState.gdnInBuf, y: additionalState.gdnBBuf,
+                rows: configuration.gdnLocalValueHeads, cols: configuration.hiddenDim
+            )
+            try MetalOps.encodeGDNConvDecode(
+                context: context, commandBuffer: command,
+                x: additionalState.gdnQKVBuf, state: state.gdnConvStates[index], weightBF16: convBuffer,
+                out: additionalState.gdnConvOutBuf, channels: qkvCount
+            )
+            try MetalOps.encodeGDNPrepQKDecayBeta(
+                context: context, commandBuffer: command,
+                convOut: additionalState.gdnConvOutBuf,
+                a: additionalState.gdnABuf, b: additionalState.gdnBBuf,
+                aLogBF16: aLogBuf, dtBiasBF16: dtBiasBuf,
+                decay: additionalState.gdnDecayBuf, beta: additionalState.gdnBetaBuf,
+                keyHeads: configuration.gdnLocalKeyHeads,
+                valueHeads: configuration.gdnLocalValueHeads,
+                keyDim: configuration.gdnKeyDim
+            )
             try MetalOps.encodeGDNDeltaDecode(
                 context: context, commandBuffer: command,
-                q: qBuf, k: kBuf, v: vBuf,
-                decay: decayBuf, beta: betaBuf,
-                state: state.gdnRecurrentStates[index], y: y,
+                q: additionalState.gdnConvOutBuf, qOffset: 0,
+                k: additionalState.gdnConvOutBuf, kOffset: localQ * 4,
+                v: additionalState.gdnConvOutBuf, vOffset: localQ * 2 * 4,
+                decay: additionalState.gdnDecayBuf, beta: additionalState.gdnBetaBuf,
+                state: state.gdnRecurrentStates[index], y: additionalState.gdnYBuf,
                 localHeads: configuration.gdnLocalValueHeads,
-                keyDim: configuration.gdnKeyDim, valueDim: configuration.gdnValueDim
+                keyDim: configuration.gdnKeyDim, valueDim: configuration.gdnValueDim,
+                qkRepeat: repeatFactor
             )
             try MetalOps.encodeGDNPerHeadNorm(
                 context: context, commandBuffer: command,
-                y: y, z: zBuffer, weightBF16: norm, out: gated,
+                y: additionalState.gdnYBuf, z: additionalState.gdnZBuf,
+                weightBF16: norm, out: additionalState.gdnGatedBuf,
                 vHeads: configuration.gdnLocalValueHeads, headDim: configuration.gdnValueDim
             )
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,
-                tiles: outProjBuf, x: gated, y: outBuffer,
+                tiles: outProjBuf, x: additionalState.gdnGatedBuf, y: additionalState.gdnOutBuf,
                 rows: configuration.hiddenDim, cols: localV
             )
         }
-        return floats(outBuffer, count: configuration.hiddenDim).map { Float(Float16($0)) }
+        return floats(additionalState.gdnOutBuf, count: configuration.hiddenDim).map { Float(Float16($0)) }
     }
 
     private func performQSA(

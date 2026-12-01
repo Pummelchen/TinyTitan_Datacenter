@@ -514,6 +514,7 @@ internal enum MetalShaders {
         constant uint&      H      [[buffer(7)]],
         constant uint&      Dk     [[buffer(8)]],
         constant uint&      Dv     [[buffer(9)]],
+        constant uint&      qkRep  [[buffer(10)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
         uint j = gid.x;
@@ -522,7 +523,7 @@ internal enum MetalShaders {
 
         float g = decay[h];
         float b = beta[h];
-        uint qk_base = h * Dk;
+        uint qk_base = (h / qkRep) * Dk;
         uint s_base = (h * Dk) * Dv + j;
 
         float pred = 0.0f;
@@ -1057,6 +1058,46 @@ internal enum MetalShaders {
         float l = float(half(logit[0]));
         float s = 1.0f / (1.0f + exp(-l));
         data[gid] = float(half(data[gid])) * s;
+    }
+
+    kernel void gdn_prep_qk_decay_beta(
+        device float*        convOut [[buffer(0)]], // [localQ + localQ + localV] in-place Q/K norm
+        device const float*  a       [[buffer(1)]], // [vHeads]
+        device const float*  b       [[buffer(2)]], // [vHeads]
+        device const ushort* aLog    [[buffer(3)]], // BF16 [vHeads]
+        device const ushort* dtBias  [[buffer(4)]], // BF16 [vHeads]
+        device float*        decay   [[buffer(5)]], // [vHeads]
+        device float*        beta    [[buffer(6)]], // [vHeads]
+        constant uint&       kHeads  [[buffer(7)]],
+        constant uint&       vHeads  [[buffer(8)]],
+        constant uint&       Dk      [[buffer(9)]],
+        uint tid [[thread_position_in_grid]]
+    ) {
+        // First 2 * kHeads threads normalize Q (0..<kHeads) and K (kHeads..<2*kHeads)
+        if (tid < 2 * kHeads) {
+            bool isQ = tid < kHeads;
+            uint head = isQ ? tid : (tid - kHeads);
+            uint base = (isQ ? 0 : (kHeads * Dk)) + head * Dk;
+            float sum = 0.0f;
+            for (uint d = 0; d < Dk; ++d) {
+                float v = float(half(convOut[base + d]));
+                convOut[base + d] = v;
+                sum = fma(v, v, sum);
+            }
+            float rms = rsqrt(sum / float(Dk) + 1e-6f);
+            float scale = isQ ? (1.0f / float(Dk)) : rsqrt(float(Dk));
+            for (uint d = 0; d < Dk; ++d) {
+                convOut[base + d] = float(half(convOut[base + d] * rms * scale));
+            }
+        }
+        if (tid < vHeads) {
+            float av = float(half(a[tid]));
+            float bv = float(half(b[tid]));
+            float x = av + bf16_to_float(dtBias[tid]);
+            float sp = x > 20.0f ? x : log(1.0f + exp(x));
+            decay[tid] = exp(-exp(bf16_to_float(aLog[tid])) * sp);
+            beta[tid] = 1.0f / (1.0f + exp(-bv));
+        }
     }
     """
 }

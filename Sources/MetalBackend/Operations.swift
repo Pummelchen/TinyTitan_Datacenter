@@ -233,15 +233,19 @@ public enum MetalOps {
         context: MetalContext,
         commandBuffer: MTLCommandBuffer,
         q: MTLBuffer,
+        qOffset: Int = 0,
         k: MTLBuffer,
+        kOffset: Int = 0,
         v: MTLBuffer,
+        vOffset: Int = 0,
         decay: MTLBuffer,
         beta: MTLBuffer,
         state: MTLBuffer,
         y: MTLBuffer,
         localHeads H: Int,
         keyDim Dk: Int = 128,
-        valueDim Dv: Int = 128
+        valueDim Dv: Int = 128,
+        qkRepeat: Int = 1
     ) throws {
         guard let enc = commandBuffer.makeComputeCommandEncoder() else {
             throw MetalBackendError.encoderCreationFailed
@@ -249,10 +253,11 @@ public enum MetalOps {
         var hU = UInt32(H)
         var dkU = UInt32(Dk)
         var dvU = UInt32(Dv)
+        var repU = UInt32(qkRepeat)
         enc.setComputePipelineState(context.gdnDeltaDecodePSO)
-        enc.setBuffer(q, offset: 0, index: 0)
-        enc.setBuffer(k, offset: 0, index: 1)
-        enc.setBuffer(v, offset: 0, index: 2)
+        enc.setBuffer(q, offset: qOffset, index: 0)
+        enc.setBuffer(k, offset: kOffset, index: 1)
+        enc.setBuffer(v, offset: vOffset, index: 2)
         enc.setBuffer(decay, offset: 0, index: 3)
         enc.setBuffer(beta, offset: 0, index: 4)
         enc.setBuffer(state, offset: 0, index: 5)
@@ -260,9 +265,49 @@ public enum MetalOps {
         enc.setBytes(&hU, length: 4, index: 7)
         enc.setBytes(&dkU, length: 4, index: 8)
         enc.setBytes(&dvU, length: 4, index: 9)
+        enc.setBytes(&repU, length: 4, index: 10)
         enc.dispatchThreads(
             MTLSize(width: Dv, height: H, depth: 1),
             threadsPerThreadgroup: MTLSize(width: min(64, Dv), height: 1, depth: 1)
+        )
+        enc.endEncoding()
+    }
+
+    public static func encodeGDNPrepQKDecayBeta(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        convOut: MTLBuffer,
+        a: MTLBuffer,
+        b: MTLBuffer,
+        aLogBF16: MTLBuffer,
+        dtBiasBF16: MTLBuffer,
+        decay: MTLBuffer,
+        beta: MTLBuffer,
+        keyHeads: Int,
+        valueHeads: Int,
+        keyDim: Int
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var kU = UInt32(keyHeads)
+        var vU = UInt32(valueHeads)
+        var dkU = UInt32(keyDim)
+        let threads = max(2 * keyHeads, valueHeads)
+        enc.setComputePipelineState(context.gdnPrepQKDecayBetaPSO)
+        enc.setBuffer(convOut, offset: 0, index: 0)
+        enc.setBuffer(a, offset: 0, index: 1)
+        enc.setBuffer(b, offset: 0, index: 2)
+        enc.setBuffer(aLogBF16, offset: 0, index: 3)
+        enc.setBuffer(dtBiasBF16, offset: 0, index: 4)
+        enc.setBuffer(decay, offset: 0, index: 5)
+        enc.setBuffer(beta, offset: 0, index: 6)
+        enc.setBytes(&kU, length: 4, index: 7)
+        enc.setBytes(&vU, length: 4, index: 8)
+        enc.setBytes(&dkU, length: 4, index: 9)
+        enc.dispatchThreads(
+            MTLSize(width: threads, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: min(threads, 32), height: 1, depth: 1)
         )
         enc.endEncoding()
     }
