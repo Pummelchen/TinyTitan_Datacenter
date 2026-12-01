@@ -1,10 +1,27 @@
 import XCTest
+import Core
 @testable import Transport
 
 final class ThunderboltDiscoveryTests: XCTestCase {
     func testProductionTopologyRequiresValidationButLoopbackDoesNot() {
         XCTAssertTrue(RingTopology.productionThunderbolt().requiresThunderboltValidation)
         XCTAssertFalse(RingTopology.loopback(basePort: 47000).requiresThunderboltValidation)
+    }
+
+    func testNonLoopbackNextBindingAlsoRequiresThunderboltValidation() {
+        let topology = RingTopology.loopback(basePort: 47000)
+        let endpoint = RankEndpoints(
+            rank: Rank(rawValue: 0)!,
+            bindPrevIP: "127.0.0.1",
+            bindPrevPort: 47000,
+            bindNextIP: "192.0.2.1",
+            bindNextPort: 47004,
+            connectNextIP: "127.0.0.1",
+            connectNextPort: 47001
+        )
+        var endpoints = topology.endpoints
+        endpoints[0] = endpoint
+        XCTAssertTrue(RingTopology(endpoints: endpoints).requiresThunderboltValidation)
     }
 
     func testValidPointToPointThunderboltLinkComputesPeer() throws {

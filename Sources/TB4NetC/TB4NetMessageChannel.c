@@ -91,6 +91,7 @@ typedef struct wt_inbound_message {
   uint32_t transfer_id;
   uint64_t total_bytes;
   uint64_t started_us;
+  uint64_t last_activity_us;
   uint32_t chunk_size;
   uint32_t fec_k;
   uint32_t total_packets;
@@ -432,6 +433,7 @@ static int wt_start_inbound(wt_tb4_message_channel_t *channel, uint32_t transfer
   inbound.transfer_id = transfer_id;
   inbound.total_bytes = start->total_bytes;
   inbound.started_us = wt_now_us();
+  inbound.last_activity_us = inbound.started_us;
   inbound.chunk_size = start->chunk_size;
   inbound.fec_k = start->fec_k;
   memcpy(inbound.expected_sha256, start->sha256, 32U);
@@ -464,6 +466,10 @@ static int wt_start_inbound(wt_tb4_message_channel_t *channel, uint32_t transfer
 
 static void wt_handle_start(wt_tb4_message_channel_t *channel, const wtb4_hdr_t *header,
                             const uint8_t *payload) {
+  if (header->transfer_id == 0U) {
+    channel->stats.malformed_packets++;
+    return;
+  }
   if (header->payload_len != sizeof(wtb4_start_payload_t)) {
     channel->stats.malformed_packets++;
     return;
@@ -472,6 +478,7 @@ static void wt_handle_start(wt_tb4_message_channel_t *channel, const wtb4_hdr_t 
   memcpy(&start, payload, sizeof(start));
   if (channel->inbound.active) {
     if (channel->inbound.transfer_id == header->transfer_id) {
+      channel->inbound.last_activity_us = wt_now_us();
       (void)wt_send_ready(channel, header->transfer_id);
     }
     return;
@@ -499,6 +506,7 @@ static void wt_handle_data(wt_tb4_message_channel_t *channel, const wtb4_hdr_t *
     return;
   }
   uint32_t index = header->packet_index;
+  inbound->last_activity_us = wt_now_us();
   if (inbound->received[index]) {
     channel->stats.duplicate_packets++;
     return;
@@ -523,6 +531,7 @@ static void wt_handle_parity(wt_tb4_message_channel_t *channel, const wtb4_hdr_t
     return;
   }
   uint32_t stripe = header->stripe_id;
+  inbound->last_activity_us = wt_now_us();
   if (inbound->parity_received[stripe]) {
     channel->stats.duplicate_packets++;
     return;
@@ -546,6 +555,7 @@ static void wt_handle_fin(wt_tb4_message_channel_t *channel, const wtb4_hdr_t *h
     }
     return;
   }
+  inbound->last_activity_us = wt_now_us();
   if (inbound->received_count == inbound->total_packets) {
     wt_maybe_finish_inbound(channel, 1);
     return;
@@ -694,10 +704,41 @@ static void wt_handle_packet(wt_tb4_message_channel_t *channel, const uint8_t *p
   }
 }
 
+static int wt_receiver_poll_timeout(wt_tb4_message_channel_t *channel) {
+  int timeout = -1;
+  pthread_mutex_lock(&channel->mutex);
+  wt_inbound_message_t *inbound = &channel->inbound;
+  if (inbound->active && inbound->received_count != inbound->total_packets) {
+    uint64_t timeout_us = (uint64_t)channel->timeout_ms * 1000ULL;
+    uint64_t deadline = inbound->last_activity_us + timeout_us;
+    uint64_t now = wt_now_us();
+    if (now >= deadline) {
+      timeout = 0;
+    } else {
+      uint64_t remaining_ms = (deadline - now + 999ULL) / 1000ULL;
+      if (remaining_ms > 0x7FFFFFFFULL) remaining_ms = 0x7FFFFFFFULL;
+      timeout = (int)remaining_ms;
+    }
+  }
+  pthread_mutex_unlock(&channel->mutex);
+  return timeout;
+}
+
+static void wt_expire_inbound(wt_tb4_message_channel_t *channel) {
+  pthread_mutex_lock(&channel->mutex);
+  wt_inbound_message_t *inbound = &channel->inbound;
+  if (inbound->active && inbound->received_count != inbound->total_packets) {
+    uint64_t timeout_us = (uint64_t)channel->timeout_ms * 1000ULL;
+    if (wt_now_us() >= inbound->last_activity_us + timeout_us) wt_clear_inbound(inbound);
+  }
+  pthread_mutex_unlock(&channel->mutex);
+}
+
 static void *wt_receiver_main(void *argument) {
   wt_tb4_message_channel_t *channel = argument;
   uint8_t packet[WTB4_MAX_PKT];
   while (1) {
+    int timeout = wt_receiver_poll_timeout(channel);
     struct pollfd descriptors[2];
     descriptors[0].fd = channel->fd;
     descriptors[0].events = POLLIN;
@@ -705,7 +746,8 @@ static void *wt_receiver_main(void *argument) {
     descriptors[1].fd = channel->wake_read;
     descriptors[1].events = POLLIN;
     descriptors[1].revents = 0;
-    int result = poll(descriptors, 2, -1);
+    int result = poll(descriptors, 2, timeout);
+    wt_expire_inbound(channel);
     if (result < 0) {
       if (errno == EINTR) continue;
       break;
@@ -722,10 +764,12 @@ static void *wt_receiver_main(void *argument) {
         break;
       }
       pthread_mutex_lock(&channel->mutex);
-      if (!channel->closed && wt_source_is_peer(channel, &source)) {
+      int closed = channel->closed;
+      if (!closed && wt_source_is_peer(channel, &source)) {
         wt_handle_packet(channel, packet, (size_t)length);
       }
       pthread_mutex_unlock(&channel->mutex);
+      if (closed) return NULL;
     }
   }
   return NULL;

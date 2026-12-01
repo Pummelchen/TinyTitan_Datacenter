@@ -1,0 +1,84 @@
+import Core
+import Transport
+
+public extension BidirectionalRingTransport {
+    static func connect(
+        rank: Rank,
+        topology: RingTopology,
+        clusterDigest: Digest,
+        maxPayloadBytes: Int = 128 * 1024,
+        timeoutSeconds: Int = 10
+    ) throws -> BidirectionalRingTransport {
+        try TB4NetRingConnector.connect(
+            rank: rank,
+            topology: topology,
+            clusterDigest: clusterDigest,
+            maxPayloadBytes: maxPayloadBytes,
+            timeoutSeconds: timeoutSeconds
+        )
+    }
+}
+
+public enum TB4NetRingConnector {
+    public static func connect(
+        rank: Rank,
+        topology: RingTopology,
+        clusterDigest: Digest,
+        maxPayloadBytes: Int = 128 * 1024,
+        timeoutSeconds: Int = 10
+    ) throws -> BidirectionalRingTransport {
+        guard maxPayloadBytes >= 0,
+              maxPayloadBytes <= Int(WireFrameHeader.maxPayloadBytes),
+              timeoutSeconds > 0,
+              timeoutSeconds <= Int(UInt32.max) / 1_000
+        else { throw TB4NetFrameChannelError.invalidArgument }
+        if topology.requiresThunderboltValidation {
+            let validated = try RingTopology.validatedProductionThunderbolt(
+                rank: rank,
+                port: topology.endpoints(for: rank).connectNextPort
+            )
+            guard topology == validated else { throw ThunderboltDiscoveryError.topologyMismatch }
+        }
+        let endpoint = topology.endpoints(for: rank)
+        let previousRank = Rank(rawValue: (rank.rawValue + 3) & 3)!
+        let previous = topology.endpoints(for: previousRank)
+        let timeoutMilliseconds = UInt32(timeoutSeconds) * 1_000
+        let maxMessageBytes = UInt32(maxPayloadBytes) + UInt32(WireFrameHeader.byteCount)
+        let next = try TB4NetFrameChannel(
+            localHost: endpoint.bindNextIP,
+            localPort: endpoint.bindNextPort,
+            peerHost: endpoint.connectNextIP,
+            peerPort: endpoint.connectNextPort,
+            timeoutMilliseconds: timeoutMilliseconds,
+            maxMessageBytes: maxMessageBytes
+        )
+        let previousChannel: TB4NetFrameChannel
+        do {
+            previousChannel = try TB4NetFrameChannel(
+                localHost: endpoint.bindPrevIP,
+                localPort: endpoint.bindPrevPort,
+                peerHost: previous.bindNextIP,
+                peerPort: previous.bindNextPort,
+                timeoutMilliseconds: timeoutMilliseconds,
+                maxMessageBytes: maxMessageBytes
+            )
+        } catch {
+            next.close()
+            throw error
+        }
+        let transport = BidirectionalRingTransport(
+            rank: rank,
+            clusterDigest: clusterDigest,
+            sockNext: next,
+            sockPrev: previousChannel,
+            maxPayloadBytes: maxPayloadBytes
+        )
+        do {
+            try transport.performHandshake()
+        } catch {
+            transport.close()
+            throw error
+        }
+        return transport
+    }
+}

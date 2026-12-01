@@ -6,6 +6,8 @@ public struct RankEndpoints: Equatable, Sendable {
     public let rank: Rank
     public let bindPrevIP: String
     public let bindPrevPort: UInt16
+    public let bindNextIP: String
+    public let bindNextPort: UInt16
     public let connectNextIP: String
     public let connectNextPort: UInt16
 
@@ -13,12 +15,16 @@ public struct RankEndpoints: Equatable, Sendable {
         rank: Rank,
         bindPrevIP: String,
         bindPrevPort: UInt16,
+        bindNextIP: String? = nil,
+        bindNextPort: UInt16? = nil,
         connectNextIP: String,
         connectNextPort: UInt16
     ) {
         self.rank = rank
         self.bindPrevIP = bindPrevIP
         self.bindPrevPort = bindPrevPort
+        self.bindNextIP = bindNextIP ?? bindPrevIP
+        self.bindNextPort = bindNextPort ?? connectNextPort
         self.connectNextIP = connectNextIP
         self.connectNextPort = connectNextPort
     }
@@ -38,18 +44,24 @@ public struct RingTopology: Equatable, Sendable {
     }
 
     public var requiresThunderboltValidation: Bool {
-        endpoints.contains { $0.bindPrevIP != "127.0.0.1" || $0.connectNextIP != "127.0.0.1" }
+        endpoints.contains {
+            $0.bindPrevIP != "127.0.0.1" || $0.bindNextIP != "127.0.0.1"
+                || $0.connectNextIP != "127.0.0.1"
+        }
     }
 
     /// Production direct Thunderbolt 4 `/30` ring (`10.44.x.x`, MTU 9000).
     public static func productionThunderbolt(port: UInt16 = 44550) -> RingTopology {
         let prevBindIPs = ["10.44.41.1", "10.44.12.2", "10.44.23.2", "10.44.34.2"]
+        let nextLocalIPs = ["10.44.12.1", "10.44.23.1", "10.44.34.1", "10.44.41.2"]
         let nextPeerIPs = ["10.44.12.2", "10.44.23.2", "10.44.34.2", "10.44.41.1"]
         return RingTopology(endpoints: (0..<4).map { r in
             RankEndpoints(
                 rank: Rank(rawValue: UInt8(r))!,
                 bindPrevIP: prevBindIPs[r],
                 bindPrevPort: port,
+                bindNextIP: nextLocalIPs[r],
+                bindNextPort: port,
                 connectNextIP: nextPeerIPs[r],
                 connectNextPort: port
             )
@@ -78,6 +90,7 @@ public struct RingTopology: Equatable, Sendable {
                 rank: Rank(rawValue: UInt8(r))!,
                 bindPrevIP: "127.0.0.1",
                 bindPrevPort: basePort + UInt16(r),
+                bindNextPort: basePort + 4 + UInt16(r),
                 connectNextIP: "127.0.0.1",
                 connectNextPort: basePort + UInt16(nextR)
             )

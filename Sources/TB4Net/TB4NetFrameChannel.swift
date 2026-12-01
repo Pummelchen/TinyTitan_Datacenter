@@ -195,6 +195,8 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
         expectedType: WireMessageType,
         expectedSequenceID: UInt64,
         expectedDigestPrefix: UInt64,
+        expectedLayer: UInt8,
+        expectedHop: UInt8,
         expectedLength: UInt32,
         payloadBuffer: UnsafeMutableRawPointer,
         expectedSenderRank: UInt8? = nil
@@ -233,6 +235,12 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
             throw TransportError.unexpectedSequenceID(
                 expected: expectedSequenceID, actual: header.sequenceID
             )
+        }
+        guard header.layer == expectedLayer else {
+            throw TransportError.unexpectedLayer(expected: expectedLayer, actual: header.layer)
+        }
+        guard header.hopIndex == expectedHop else {
+            throw TransportError.unexpectedHop(expected: expectedHop, actual: header.hopIndex)
         }
         guard header.payloadLength == expectedLength else {
             throw TransportError.unexpectedPayloadLength(

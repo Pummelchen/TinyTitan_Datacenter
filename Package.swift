@@ -60,7 +60,7 @@ let package = Package(
         ),
         .testTarget(
             name: "TransportTests",
-            dependencies: ["Transport", "Core"],
+            dependencies: ["Transport", "TB4Net", "Core"],
             swiftSettings: swiftSettings
         ),
         .testTarget(
@@ -75,7 +75,7 @@ let package = Package(
         ),
         .testTarget(
             name: "RuntimeTests",
-            dependencies: ["Runtime", "MetalBackend", "Package", "Core"],
+            dependencies: ["Runtime", "TB4Net", "MetalBackend", "Package", "Core"],
             swiftSettings: swiftSettings
         ),
     ]

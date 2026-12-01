@@ -24,7 +24,7 @@ Import the complete TB4Net snapshot and make its lossless Thunderbolt transport 
 
 1. Vendor the complete TB4Net folder under a dedicated vendor directory, with source revision/hash and license provenance. Do not include its generated `build/` outputs.
 2. Add a native target for the supported Swift shim/C implementation, using the enclosing WebTransport include dependencies explicitly rather than pretending TB4Net is self-contained.
-3. Introduce a transport interface that preserves TTDD's existing 32-byte frame identity, sender-rank validation, cluster digest, sequence/layer semantics, abort, and checkpoint barriers.
+3. Introduce a transport interface that preserves TTDD's existing 32-byte frame identity with mandatory sender-rank, cluster digest, sequence, layer, and hop validation, plus abort and checkpoint barriers.
 4. Add a bidirectional message adapter around the UDP/FEC/ARQ implementation. The current buffer/file-only shim is not sufficient for model traffic; a real receive-message API and lifecycle must be added rather than writing each token to a file.
 5. Existing fail-closed TB4 discovery remains authoritative. Production must never silently select Wi-Fi/LAN/USB.
 6. Delete the legacy TCP implementation after the TB4Net replacement passes its tests. There is no alternate backend or mid-session fallback. A failed UDP initialization or transfer fails the workload; it does not degrade into an unadvertised route.

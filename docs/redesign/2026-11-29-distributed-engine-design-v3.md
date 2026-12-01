@@ -8,6 +8,8 @@ This remains a **proposed architecture**, not a completed engine. **TT** means s
 
 The M2-3 semantic corrections now cover per-head QSA package placement, weighted norm/RoPE, affine KV8, raw-key indexer scoring and exact sparse selection, and the complete decode-time PLE composition as independently tested primitives. They do not implement or validate the unsharded 32K runner. The four real packages predate the QSA per-head placement correction and are historical artifacts until regenerated and strictly verified with the corrected packer; they must not be used for a corrected QSA run.
 
+**Transport override (2026-12-01):** production collectives use TB4Net's lossless Thunderbolt UDP/FEC/ARQ transport through the adapter specified in [2026-12-01-tb4net-import-design.md](2026-12-01-tb4net-import-design.md). The original TCP transport is removed and is not a fallback. The 32-byte frame contract, two-hop collective semantics, and fail-closed Thunderbolt validation remain authoritative.
+
 ---
 
 ## Summary of V2 → V3 Changes

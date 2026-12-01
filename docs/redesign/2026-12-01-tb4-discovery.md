@@ -12,8 +12,8 @@ Production TTDD transport must not accidentally use Wi-Fi, USB Ethernet, Tailsca
 - Computes the only valid peer host from the link-local subnet and requires it to match the expected ring neighbor.
 - Checks the peer route through `/sbin/route` and rejects a wrong interface, wrong destination, or indirect gateway.
 - Rejects missing, duplicate, ambiguous, down, malformed, or non-Thunderbolt candidates.
-- Production `BidirectionalRingTransport.connect` invokes validation automatically when endpoints are non-loopback and rejects topology changes during validation.
-- Every received frame additionally validates the expected sender rank, not only the cluster digest.
+- Production `TB4NetRingConnector.connect` and the `BidirectionalRingTransport.connect` compatibility API invoke validation automatically when endpoints are non-loopback and reject topology changes during validation. Both construct TB4Net channels; legacy TCP has been removed.
+- Every received frame additionally validates the expected sender rank, layer, and hop, not only the cluster digest, message type, sequence, and payload length.
 - `ttdd tb4-check --rank <0...3>` exposes the live readiness check without starting a model workload.
 
 ## Evidence

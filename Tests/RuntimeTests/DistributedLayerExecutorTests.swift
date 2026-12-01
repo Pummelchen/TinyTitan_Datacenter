@@ -3,6 +3,7 @@ import XCTest
 import Core
 import Package
 import Transport
+import TB4Net
 @testable import Runtime
 
 final class DistributedLayerExecutorTests: XCTestCase {

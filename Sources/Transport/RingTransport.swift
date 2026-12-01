@@ -23,7 +23,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     private let bOpp: UnsafeMutableRawPointer
     private var sequenceID: UInt64 = 1
 
-    private init(
+    public init(
         rank: Rank,
         clusterDigest: Digest,
         sockNext: any FrameChannel,
@@ -50,59 +50,6 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         bPrev.deallocate()
         bNext.deallocate()
         bOpp.deallocate()
-    }
-
-    /// Connects to neighbors in `topology` and authenticates the full 32-byte `clusterDigest`.
-    public static func connect(
-        rank: Rank,
-        topology: RingTopology,
-        clusterDigest: Digest,
-        maxPayloadBytes: Int = 128 * 1024,
-        timeoutSeconds: Int = 10
-    ) throws -> BidirectionalRingTransport {
-        if topology.requiresThunderboltValidation {
-            let validated = try RingTopology.validatedProductionThunderbolt(
-                rank: rank, port: topology.endpoints(for: rank).connectNextPort
-            )
-            guard topology == validated else { throw ThunderboltDiscoveryError.topologyMismatch }
-        }
-        let ep = topology.endpoints(for: rank)
-        let grp = DispatchGroup()
-        let acceptBox = ResultBox<DirectSocket>()
-
-        grp.enter()
-        DispatchQueue.global(qos: .userInteractive).async {
-            do {
-                let s = try DirectSocket.listenAndAccept(
-                    bindIP: ep.bindPrevIP,
-                    port: ep.bindPrevPort,
-                    timeoutSeconds: timeoutSeconds
-                )
-                acceptBox.set(.success(s))
-            } catch {
-                acceptBox.set(.failure(error))
-            }
-            grp.leave()
-        }
-
-        usleep(20_000)
-        let sockNext = try DirectSocket.connect(
-            remoteIP: ep.connectNextIP,
-            port: ep.connectNextPort,
-            timeoutSeconds: timeoutSeconds
-        )
-        grp.wait()
-        let sockPrev = try acceptBox.get()
-
-        let transport = BidirectionalRingTransport(
-            rank: rank,
-            clusterDigest: clusterDigest,
-            sockNext: sockNext,
-            sockPrev: sockPrev,
-            maxPayloadBytes: maxPayloadBytes
-        )
-        try transport.performHandshake()
-        return transport
     }
 
     public func close() {
@@ -146,7 +93,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         return s
     }
 
-    private func performHandshake() throws {
+    public func performHandshake() throws {
         let seq = nextSeq()
         let hdr = WireFrameHeader(
             messageType: .handshake,
@@ -361,6 +308,8 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                     expectedType: expectedType,
                     expectedSequenceID: seq,
                     expectedDigestPrefix: digestPrefix,
+                    expectedLayer: hdrNext.layer,
+                    expectedHop: hdrNext.hopIndex,
                     expectedLength: expectedLen,
                     payloadBuffer: pRNext.ptr,
                     expectedSenderRank: (self.rank.rawValue + 1) & 3
@@ -374,6 +323,8 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 expectedType: expectedType,
                 expectedSequenceID: seq,
                 expectedDigestPrefix: digestPrefix,
+                expectedLayer: hdrNext.layer,
+                expectedHop: hdrNext.hopIndex,
                 expectedLength: expectedLen,
                 payloadBuffer: rPrev,
                 expectedSenderRank: (self.rank.rawValue + 3) & 3
@@ -405,6 +356,8 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 expectedType: expectedType,
                 expectedSequenceID: seq,
                 expectedDigestPrefix: digestPrefix,
+                expectedLayer: hdrNext.layer,
+                expectedHop: hdrNext.hopIndex,
                 expectedLength: expectedLen,
                 payloadBuffer: rPrev,
                 expectedSenderRank: (self.rank.rawValue + 3) & 3
@@ -425,23 +378,6 @@ private struct SendableRawPtr: @unchecked Sendable {
 private struct SendableMutPtr: @unchecked Sendable {
     let ptr: UnsafeMutableRawPointer
     init(_ ptr: UnsafeMutableRawPointer) { self.ptr = ptr }
-}
-
-private final class ResultBox<T>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var result: Result<T, Error>?
-
-    func set(_ value: Result<T, Error>) {
-        lock.lock()
-        result = value
-        lock.unlock()
-    }
-
-    func get() throws -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        return try result!.get()
-    }
 }
 
 private final class FirstErrorBox: @unchecked Sendable {

@@ -1,6 +1,6 @@
 # TTDD redesign documents
 
-Current state: **Plan V3** is proposed and implementation is authorized. The verified Qwen SSDAI source, routing/cache evidence, and TT M3 baseline are complete. The package contains Core, Package, Transport, Metal, Packer, Runtime, and CLI components with synthetic/unit tests. **Four real V3 node packages have been produced and strictly verified locally** (`41.7092–41.7094 GiB/node`). Node distribution, TTDD unsharded 32K parity, the distributed one-layer gate, and a 48-layer model runner remain open.
+Current state: **Plan V3** is implemented through synthetic/local gates, with real model and four-node execution still open. The verified Qwen SSDAI source, routing/cache evidence, and TT M3 baseline are complete. The package contains Core, Package, Transport, TB4Net, Metal, Packer, Runtime, and CLI components with synthetic/unit tests. **All four real V3 base packages and BF16 MTP overlays are deployed and source-hash verified on their nodes** (`41.7092–41.7094 GiB/node` base). TTDD unsharded 32K parity, the distributed one-layer gate, and a real 48-layer model run remain open.
 
 ## Current (V3 — 2026-11-29)
 
@@ -10,6 +10,7 @@ Current state: **Plan V3** is proposed and implementation is authorized. The ver
 - **[BF16 MTP integration report](2026-11-30-mtp-integration-report.md)** — verified 1,110-tensor source clone, four MTP-bearing packages, bounded-I/O failure/fix, unchanged inputs, and remaining execution gate.
 - **[BF16 MTP-only overlay design and report](2026-11-30-mtp-overlay.md)** — deterministic base-bound overlays, strict cluster validation, CLI usage, exact original-byte coverage, and the unchanged execution gate.
 - **[Fail-closed TB4 discovery](2026-12-01-tb4-discovery.md)** — hardware/interface, direct-route, MTU, topology, and peer-rank validation before production collectives.
+- **[TB4Net integration design](2026-12-01-tb4net-import-design.md)**, **[implementation plan](2026-12-01-tb4net-import-plan.md)**, and **[integration evidence](2026-12-01-tb4net-integration-report.md)** — source provenance, immutable TB4Net core, lossless in-memory message channels, production ring wiring, and four-node qualification gates.
 - **[Four-node weight integrity](2026-12-01-weight-verification.md)** — complete base/overlay source hashes and the node3 range repair.
 - **[FP16 parity comparator gate](2026-12-01-fp16-parity-comparator.md)** — bounded 32K TT↔TTDD comparison surface, fixed tolerances, and separate KV8 qualification.
 - **[Node1 distributed backend review report](2026-11-30-node1-distributed-backend-review.md)** — real-packer Q8 assembly, transactional expert bytes, pooled/ragged QSA checkpoints, fixed-FP16 PLE, and the unchanged real-layer gates. Synthetic tests are not production-ready evidence.

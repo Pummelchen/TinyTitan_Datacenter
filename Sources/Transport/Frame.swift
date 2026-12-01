@@ -1,6 +1,21 @@
 import Foundation
 import Core
 
+public protocol FrameChannel: AnyObject, Sendable {
+    func sendFrame(header: WireFrameHeader, payload: UnsafeRawPointer?) throws
+    func recvFrame(
+        expectedType: WireMessageType,
+        expectedSequenceID: UInt64,
+        expectedDigestPrefix: UInt64,
+        expectedLayer: UInt8,
+        expectedHop: UInt8,
+        expectedLength: UInt32,
+        payloadBuffer: UnsafeMutableRawPointer,
+        expectedSenderRank: UInt8?
+    ) throws -> WireFrameHeader
+    func close()
+}
+
 public enum TransportError: Error, Equatable, Sendable {
     case socketCreationFailed(Int32)
     case bindFailed(ip: String, port: UInt16, errno: Int32)
@@ -15,6 +30,8 @@ public enum TransportError: Error, Equatable, Sendable {
     case clusterDigestMismatch
     case unexpectedMessageType(expected: UInt16, actual: UInt16)
     case unexpectedSequenceID(expected: UInt64, actual: UInt64)
+    case unexpectedLayer(expected: UInt8, actual: UInt8)
+    case unexpectedHop(expected: UInt8, actual: UInt8)
     case unexpectedPayloadLength(expected: UInt32, actual: UInt32)
     case bufferCapacityExceeded(required: Int, capacity: Int)
     case checkpointMismatch(Int)

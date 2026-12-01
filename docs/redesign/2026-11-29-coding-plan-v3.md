@@ -5,6 +5,8 @@
 > **Architecture Spec:** [2026-11-29-distributed-engine-design-v3.md](2026-11-29-distributed-engine-design-v3.md)  
 > **High-Level Plan:** [2026-11-29-implementation-plan-v3.md](2026-11-29-implementation-plan-v3.md)  
 > **Empirical Benchmarks:** [2026-11-29-plan-v2-audit-and-benchmarks.md](2026-11-29-plan-v2-audit-and-benchmarks.md), [2026-11-29-plan-v3-reshaping-benchmarks.md](2026-11-29-plan-v3-reshaping-benchmarks.md)
+>
+> **Transport override (2026-12-01):** TB4Net replaces the original direct-link TCP implementation. Preserve the 32-byte wire header, sender/cluster/sequence validation, ring collectives, and fail-closed discovery; follow [the TB4Net design](2026-12-01-tb4net-import-design.md) for the native UDP/FEC/ARQ adapter. Legacy TCP is not a fallback.
 
 ---
 

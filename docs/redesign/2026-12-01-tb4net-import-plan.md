@@ -125,7 +125,7 @@
 - Produces: a TB4Net implementation of all current ring operations and removal of the legacy TCP implementation.
 
 - [ ] **Step 1: Write failing integration tests**
-  Cover TB4 topology binding, cluster digest/sender/layer/sequence validation, all-reduce/all-gather/argmax/abort/checkpoint behavior, and rejection of ambiguous or non-TB4 routes.
+  Cover TB4 topology binding, cluster digest/sender/layer/hop/sequence validation, all-reduce/all-gather/argmax/abort/checkpoint behavior, inbound recovery and bounded close under input, and rejection of ambiguous or non-TB4 routes.
 
 - [ ] **Step 2: Run integration tests**
   Run: `swift test --no-parallel --filter TB4NetIntegrationTests`

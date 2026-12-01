@@ -59,6 +59,8 @@ final class TB4NetMessageChannelTests: XCTestCase {
             expectedType: expected.wireType,
             expectedSequenceID: expected.sequenceID,
             expectedDigestPrefix: expected.clusterDigestPrefix,
+            expectedLayer: expected.layer,
+            expectedHop: expected.hopIndex,
             expectedLength: expected.payloadLength,
             payloadBuffer: destination,
             expectedSenderRank: 2
@@ -66,6 +68,68 @@ final class TB4NetMessageChannelTests: XCTestCase {
             XCTAssertEqual(error as? TransportError, .unexpectedSenderRank(expected: 2, actual: 1))
         }
         XCTAssertEqual(Array(UnsafeRawBufferPointer(start: destination, count: payload.count)), [UInt8](repeating: 0xCC, count: 4))
+    }
+
+    func testWrongLayerIsRejectedBeforePayloadBufferIsChanged() throws {
+        let pair = try Self.makePair()
+        defer { pair.close() }
+        let payload: [UInt8] = [0x10, 0x20, 0x30, 0x40]
+        let sent = Self.header(sender: 1, sequence: 10, layer: 3, payloadLength: payload.count)
+        try Self.send(pair.first, header: sent, payload: payload)
+        let destination = UnsafeMutableRawPointer.allocate(byteCount: payload.count, alignment: 1)
+        defer { destination.deallocate() }
+        destination.initializeMemory(as: UInt8.self, repeating: 0xCC, count: payload.count)
+        XCTAssertThrowsError(try pair.second.recvFrame(
+            expectedType: .allGather,
+            expectedSequenceID: sent.sequenceID,
+            expectedDigestPrefix: sent.clusterDigestPrefix,
+            expectedLayer: 4,
+            expectedHop: sent.hopIndex,
+            expectedLength: sent.payloadLength,
+            payloadBuffer: destination,
+            expectedSenderRank: 1
+        )) { error in
+            XCTAssertEqual(error as? TransportError, .unexpectedLayer(expected: 4, actual: 3))
+        }
+        XCTAssertEqual(
+            Array(UnsafeRawBufferPointer(start: destination, count: payload.count)),
+            [UInt8](repeating: 0xCC, count: 4)
+        )
+    }
+
+    func testWrongHopIsRejectedBeforePayloadBufferIsChanged() throws {
+        let pair = try Self.makePair()
+        defer { pair.close() }
+        let payload: [UInt8] = [0x10, 0x20, 0x30, 0x40]
+        let sent = WireFrameHeader(
+            messageType: .allGather,
+            senderRank: Rank(rawValue: 1)!,
+            hopIndex: 1,
+            layer: 3,
+            payloadLength: 4,
+            sequenceID: 11,
+            clusterDigestPrefix: 0xF0E0_D0C0_B0A0_9080
+        )
+        try Self.send(pair.first, header: sent, payload: payload)
+        let destination = UnsafeMutableRawPointer.allocate(byteCount: payload.count, alignment: 1)
+        defer { destination.deallocate() }
+        destination.initializeMemory(as: UInt8.self, repeating: 0xCC, count: payload.count)
+        XCTAssertThrowsError(try pair.second.recvFrame(
+            expectedType: .allGather,
+            expectedSequenceID: sent.sequenceID,
+            expectedDigestPrefix: sent.clusterDigestPrefix,
+            expectedLayer: sent.layer,
+            expectedHop: 0,
+            expectedLength: sent.payloadLength,
+            payloadBuffer: destination,
+            expectedSenderRank: 1
+        )) { error in
+            XCTAssertEqual(error as? TransportError, .unexpectedHop(expected: 0, actual: 1))
+        }
+        XCTAssertEqual(
+            Array(UnsafeRawBufferPointer(start: destination, count: payload.count)),
+            [UInt8](repeating: 0xCC, count: 4)
+        )
     }
 
     func testLostDataAndParityCauseOnlySelectiveRetransmission() throws {
@@ -322,6 +386,8 @@ final class TB4NetMessageChannelTests: XCTestCase {
             expectedType: expected.wireType,
             expectedSequenceID: expected.sequenceID,
             expectedDigestPrefix: expected.clusterDigestPrefix,
+            expectedLayer: expected.layer,
+            expectedHop: expected.hopIndex,
             expectedLength: expected.payloadLength,
             payloadBuffer: destination,
             expectedSenderRank: expected.senderRank
