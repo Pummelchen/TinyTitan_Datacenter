@@ -187,9 +187,12 @@ final class TinyTitanCaptureLoaderTests: XCTestCase {
     }
 
     private func makeValidCapture() throws -> URL {
-        let root = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent(".build/ttdd-capture-loader-tests/\(UUID().uuidString)")
+        let base = ProcessInfo.processInfo.environment["TTDD_TEST_ROOT"].map {
+            URL(fileURLWithPath: $0, isDirectory: true)
+        } ?? FileManager.default.temporaryDirectory
+        let root = base.appendingPathComponent(
+            "ttdd-capture-loader-tests/\(UUID().uuidString)", isDirectory: true
+        )
         let first = root.appendingPathComponent("pos0")
         let position = root.appendingPathComponent("pos1")
         try FileManager.default.createDirectory(at: position, withIntermediateDirectories: true)

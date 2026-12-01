@@ -89,9 +89,12 @@ final class TinyTitanCaptureStreamLoaderTests: XCTestCase {
     }
 
     private func makeValidCapture() throws -> URL {
-        let root = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent(".build/ttdd-capture-stream-loader-tests/\(UUID().uuidString)")
+        let base = ProcessInfo.processInfo.environment["TTDD_TEST_ROOT"].map {
+            URL(fileURLWithPath: $0, isDirectory: true)
+        } ?? FileManager.default.temporaryDirectory
+        let root = base.appendingPathComponent(
+            "ttdd-capture-stream-loader-tests/\(UUID().uuidString)", isDirectory: true
+        )
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try writeJSON(["run_id": "run-1"], to: root.appendingPathComponent("capture-run.json"))
         for position in 0...1 {
