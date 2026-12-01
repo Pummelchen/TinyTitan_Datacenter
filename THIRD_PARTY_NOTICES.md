@@ -23,6 +23,16 @@ released under the Apache License 2.0.
 Downloaded weights remain a separate work governed by their source terms. Do
 not redistribute weights as part of TinyTitan releases.
 
+## Vendored TB4Net snapshot
+
+`Vendor/TB4Net/` contains the TB4Net source snapshot from
+[WebTransport](https://github.com/Pummelchen/WebTransport), including its
+MIT license in `Vendor/TB4Net/LICENSE` (copyright 2026 André Borchert).
+`Vendor/TB4Net/PROVENANCE.json` records the upstream revision and SHA-256
+inventory. Generated `build/` outputs are excluded. The native SwiftPM shim
+under `Sources/TB4NetC/` is a tracked build mapping of the corresponding
+vendored source; it is not an independently licensed work.
+
 ## Swift package graph
 
 The following table covers the complete graph reported by

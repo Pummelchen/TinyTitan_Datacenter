@@ -1,0 +1,102 @@
+{
+  "source": "https://github.com/Pummelchen/WebTransport",
+  "upstreamRevision": "b85ac48165b07978aee1e362dd3f27f766e8cedf",
+  "sourcePath": "TB4Net",
+  "license": "MIT",
+  "licensePath": "LICENSE",
+  "excluded": [
+    "build/"
+  ],
+  "files": [
+    {
+      "path": "Dependencies/webtransport/status.h",
+      "sha256": "d0836904361cc19da06fb79d0d1aac0a20315540d61354801c8c0451dd9b4b53"
+    },
+    {
+      "path": "Dependencies/webtransport/tb4_bulk.h",
+      "sha256": "2df68493e1682429f3d166b3cec2a57523703b1ce1c0c2ce60a61c43f0bd9cd6"
+    },
+    {
+      "path": "LICENSE",
+      "sha256": "350f6adb823253ab247b9d51aca09be931af73785c3e7ee9bd01927cc8b5b6fe"
+    },
+    {
+      "path": "Makefile",
+      "sha256": "ce0395e9271dda873576f12fdf2c545d7744b9500c4d92c1d32bce3507d476fb"
+    },
+    {
+      "path": "README.md",
+      "sha256": "66421998ce4c4fa109e3a5c098a1780bc994673f00ee03f57b30716afe287ac8"
+    },
+    {
+      "path": "c99/tb4_bulk.c",
+      "sha256": "0494f52d9d4b0a4084658fbe05240610f38e7b4a2b3e38b1c70d2224d582521a"
+    },
+    {
+      "path": "c99/tb4_bulk.h",
+      "sha256": "2df68493e1682429f3d166b3cec2a57523703b1ce1c0c2ce60a61c43f0bd9cd6"
+    },
+    {
+      "path": "c99/tb4_ring_router.h",
+      "sha256": "f704600a0f07532be37b8993458cb7684be580279d23148c51560856ae450484"
+    },
+    {
+      "path": "c99/tb4_ring_topology.h",
+      "sha256": "370d0dfc80f6b6f49dbd238036fd543519efd3c691f25a5f21b2136b3a3cea33"
+    },
+    {
+      "path": "c99/wt-tb4-collective.c",
+      "sha256": "91db73ef678ddb179a454cedd093046a349ce2fc1bc1db34646de7d6f17d810f"
+    },
+    {
+      "path": "c99/wt-tb4-l2.c",
+      "sha256": "d0a1806c34dde67aba6c2e2eade58fc760c985d0033128557b062a85b9c31bad"
+    },
+    {
+      "path": "c99/wt-tb4-router.c",
+      "sha256": "d20abd6fbecb2653a2bbb4d192fb2742b03cd2d83ad99de500e8c220e17393d5"
+    },
+    {
+      "path": "c99/wt-tb4-turbo.c",
+      "sha256": "7895b5871d06956bc4fd08c1a82b392e9763eeb9f3cd3bacf0b4710c3ab28f7e"
+    },
+    {
+      "path": "swift/WebTransportTB4Bulk.swift",
+      "sha256": "927a0ee94c61323f986701362d0cef060e0ca37350505d43e1e94122c6a24413"
+    },
+    {
+      "path": "swift/WebTransportTB4BulkShim.c",
+      "sha256": "2322a5bb086a254aac359e0b974b2ce3ce882cf2018d603f9cdd8e1f0a412b0a"
+    },
+    {
+      "path": "swift/WebTransportTB4BulkShim.h",
+      "sha256": "f478918b4320673b84ea7a91e0ef3e2a1d4e7f9e8ec264d9a8eadd62fec749ca"
+    },
+    {
+      "path": "swift/WebTransportTB4RingTopology.swift",
+      "sha256": "5a4f8f43f06cf4da152620eedbb13bda9c0f864eab7b5d106153abd1f380edae"
+    },
+    {
+      "path": "tune-tb4-macos.sh",
+      "sha256": "6b6ad8fa3723007234b624f50b8df92098d43a6523118cdc4d9d9c1d82bb5f1f"
+    }
+  ],
+  "buildMapping": [
+    {
+      "source": "swift/WebTransportTB4BulkShim.c",
+      "target": "Sources/TB4NetC/WebTransportTB4BulkShim.c"
+    },
+    {
+      "source": "swift/WebTransportTB4BulkShim.h",
+      "target": "Sources/TB4NetC/include/WebTransportTB4BulkShim.h"
+    },
+    {
+      "source": "swift/WebTransportTB4Bulk.swift",
+      "target": "Sources/TB4Net/WebTransportTB4Bulk.swift"
+    },
+    {
+      "source": "swift/WebTransportTB4RingTopology.swift",
+      "target": "Sources/TB4Net/WebTransportTB4RingTopology.swift"
+    }
+  ]
+}
