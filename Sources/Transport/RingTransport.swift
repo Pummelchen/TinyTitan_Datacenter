@@ -60,6 +60,12 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         maxPayloadBytes: Int = 128 * 1024,
         timeoutSeconds: Int = 10
     ) throws -> BidirectionalRingTransport {
+        if topology.requiresThunderboltValidation {
+            let validated = try RingTopology.validatedProductionThunderbolt(
+                rank: rank, port: topology.endpoints(for: rank).connectNextPort
+            )
+            guard topology == validated else { throw ThunderboltDiscoveryError.topologyMismatch }
+        }
         let ep = topology.endpoints(for: rank)
         let grp = DispatchGroup()
         let acceptBox = ResultBox<DirectSocket>()
@@ -356,7 +362,8 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                     expectedSequenceID: seq,
                     expectedDigestPrefix: digestPrefix,
                     expectedLength: expectedLen,
-                    payloadBuffer: pRNext.ptr
+                    payloadBuffer: pRNext.ptr,
+                    expectedSenderRank: (self.rank.rawValue + 1) & 3
                 )
             } catch { errBox.record(error) }
             grp.leave()
@@ -368,7 +375,8 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 expectedSequenceID: seq,
                 expectedDigestPrefix: digestPrefix,
                 expectedLength: expectedLen,
-                payloadBuffer: rPrev
+                payloadBuffer: rPrev,
+                expectedSenderRank: (self.rank.rawValue + 3) & 3
             )
         } catch {
             errBox.record(error)
@@ -398,7 +406,8 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 expectedSequenceID: seq,
                 expectedDigestPrefix: digestPrefix,
                 expectedLength: expectedLen,
-                payloadBuffer: rPrev
+                payloadBuffer: rPrev,
+                expectedSenderRank: (self.rank.rawValue + 3) & 3
             )
         } catch {
             errBox.record(error)

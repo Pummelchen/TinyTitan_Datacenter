@@ -145,7 +145,8 @@ public final class DirectSocket: @unchecked Sendable {
         expectedSequenceID: UInt64,
         expectedDigestPrefix: UInt64,
         expectedLength: UInt32,
-        payloadBuffer: UnsafeMutableRawPointer
+        payloadBuffer: UnsafeMutableRawPointer,
+        expectedSenderRank: UInt8? = nil
     ) throws -> WireFrameHeader {
         var hdrBuf = [UInt8](repeating: 0, count: WireFrameHeader.byteCount)
         try hdrBuf.withUnsafeMutableBytes { raw in
@@ -153,6 +154,9 @@ public final class DirectSocket: @unchecked Sendable {
         }
         let header = try hdrBuf.withUnsafeBytes { raw in
             try WireFrameHeader.decode(from: raw.baseAddress!)
+        }
+        if let expectedSenderRank, header.senderRank != expectedSenderRank {
+            throw TransportError.unexpectedSenderRank(expected: expectedSenderRank, actual: header.senderRank)
         }
         guard header.clusterDigestPrefix == expectedDigestPrefix else {
             throw TransportError.clusterDigestMismatch

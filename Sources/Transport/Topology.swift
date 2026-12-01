@@ -37,6 +37,10 @@ public struct RingTopology: Equatable, Sendable {
         endpoints[Int(rank.rawValue)]
     }
 
+    public var requiresThunderboltValidation: Bool {
+        endpoints.contains { $0.bindPrevIP != "127.0.0.1" || $0.connectNextIP != "127.0.0.1" }
+    }
+
     /// Production direct Thunderbolt 4 `/30` ring (`10.44.x.x`, MTU 9000).
     public static func productionThunderbolt(port: UInt16 = 44550) -> RingTopology {
         let prevBindIPs = ["10.44.41.1", "10.44.12.2", "10.44.23.2", "10.44.34.2"]
@@ -50,6 +54,20 @@ public struct RingTopology: Equatable, Sendable {
                 connectNextPort: port
             )
         })
+    }
+
+    /// Validates the current rank's two physical links before any production connection.
+    public static func validatedProductionThunderbolt(rank: Rank, port: UInt16 = 44550) throws -> RingTopology {
+        let topology = productionThunderbolt(port: port)
+        let endpoints = topology.endpoints(for: rank)
+        let nextLocalIPs = ["10.44.12.1", "10.44.23.1", "10.44.34.1", "10.44.41.2"]
+        let previousPeerIPs = ["10.44.41.2", "10.44.12.1", "10.44.23.1", "10.44.34.1"]
+        let index = Int(rank.rawValue)
+        let previous = try ThunderboltLinkDiscoverer.discover(localAddress: endpoints.bindPrevIP)
+        let next = try ThunderboltLinkDiscoverer.discover(localAddress: nextLocalIPs[index])
+        try previous.requirePeer(previousPeerIPs[index])
+        try next.requirePeer(endpoints.connectNextIP)
+        return topology
     }
 
     /// Local 4-rank `127.0.0.1` loopback ring for deterministic unit & integration testing.

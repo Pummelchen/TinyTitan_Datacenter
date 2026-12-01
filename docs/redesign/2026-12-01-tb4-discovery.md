@@ -26,4 +26,4 @@ Production TTDD transport must not accidentally use Wi-Fi, USB Ethernet, Tailsca
 
 ## Verification boundary
 
-The complete serial suite for the final automatic-validation integration is running separately. No model execution, numerical correctness, or throughput claim follows from interface validation. Direct-link transfer measurements remain workload-specific and must not be represented as 40 Gbit/s achieved throughput.
+The final complete serial suite passed at `06:18:13` local time: **268 tests, 4 skipped, 0 failures, 0 warnings** across all six XCTest bundles. No model execution, numerical correctness, or throughput claim follows from interface validation. Direct-link transfer measurements remain workload-specific and must not be represented as 40 Gbit/s achieved throughput.

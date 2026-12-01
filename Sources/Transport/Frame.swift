@@ -19,6 +19,8 @@ public enum TransportError: Error, Equatable, Sendable {
     case bufferCapacityExceeded(required: Int, capacity: Int)
     case checkpointMismatch(Int)
     case abortFailed(String)
+    case invalidRank(UInt8)
+    case unexpectedSenderRank(expected: UInt8, actual: UInt8)
 }
 
 public enum WireMessageType: UInt16, Sendable {

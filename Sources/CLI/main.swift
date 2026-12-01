@@ -24,6 +24,19 @@ struct CLI {
             print("  Wire protocol version  : \(WireFrameHeader.protocolVersion)")
             print("  Expert slice channels  : \(sample.map(\.channelCount))")
             print("  Aligned slice bytes    : \(SlicedExpertLayout.aligned128ChannelBytes) B (128 ch) / \(SlicedExpertLayout.aligned192ChannelBytes) B (192 ch)")
+        case "tb4-check":
+            do {
+                let arguments = Array(args.dropFirst())
+                guard arguments.count == 2, arguments[0] == "--rank",
+                      let rawRank = UInt8(arguments[1]), let rank = Rank(rawValue: rawRank)
+                else { throw TransportError.invalidRank(UInt8(arguments[1]) ?? 255) }
+                let topology = try RingTopology.validatedProductionThunderbolt(rank: rank)
+                let endpoint = topology.endpoints(for: rank)
+                print("TB4 validated rank=\(rank.rawValue) bind=\(endpoint.bindPrevIP) next=\(endpoint.connectNextIP)")
+            } catch {
+                fputs("tb4-check failed: \(error)\n", stderr)
+                exit(1)
+            }
         case "pack":
             do {
                 let options = try parsePackOptions(Array(args.dropFirst()))
@@ -290,6 +303,7 @@ struct CLI {
         print("""
         Usage: ttdd <command>
           info          Print Plan V3 geometry, format, and protocol versions
+          tb4-check     Validate direct Thunderbolt links for --rank <0...3>
           pack          Pack --source <verified-ssdai> into --output <local-root>
           verify        Verify four packages under --packages <local-root>
           integrate-mtp Clone --base with --mtp BF16 tensors into new --output source

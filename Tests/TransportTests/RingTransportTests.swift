@@ -137,6 +137,29 @@ final class RingTransportTests: XCTestCase {
         XCTAssertThrowsError(try connectLoopbackCluster(topology: topology, digests: [good, good, bad, good]))
     }
 
+    func testFrameRejectsUnexpectedPeerRank() throws {
+        var descriptors = [Int32](repeating: -1, count: 2)
+        XCTAssertEqual(descriptors.withUnsafeMutableBufferPointer {
+            socketpair(AF_UNIX, SOCK_STREAM, 0, $0.baseAddress!)
+        }, 0)
+        let sender = DirectSocket(fd: descriptors[0])
+        let receiver = DirectSocket(fd: descriptors[1])
+        defer { sender.close(); receiver.close() }
+        let digest = Digest.sha256(Data("peer-rank".utf8))
+        let header = WireFrameHeader(
+            messageType: .handshake, senderRank: Rank(rawValue: 2)!, hopIndex: 0,
+            layer: 0xFF, payloadLength: 0, sequenceID: 1,
+            clusterDigestPrefix: WireFrameHeader.digestPrefix(from: digest)
+        )
+        try sender.sendFrame(header: header, payload: nil)
+        var byte: UInt8 = 0
+        XCTAssertThrowsError(try receiver.recvFrame(
+            expectedType: .handshake, expectedSequenceID: 1,
+            expectedDigestPrefix: WireFrameHeader.digestPrefix(from: digest),
+            expectedLength: 0, payloadBuffer: &byte, expectedSenderRank: 1
+        )) { XCTAssertEqual($0 as? TransportError, .unexpectedSenderRank(expected: 1, actual: 2)) }
+    }
+
     private func connectLoopbackCluster(
         topology: RingTopology,
         digests: [Digest]

@@ -1,0 +1,191 @@
+import Darwin
+import Foundation
+import SystemConfiguration
+
+public enum ThunderboltDiscoveryError: Error, Equatable, Sendable {
+    case systemConfigurationUnavailable
+    case notThunderbolt(String)
+    case invalidAddress(String)
+    case invalidNetwork(String)
+    case invalidMTU(String, Int)
+    case interfaceDown(String)
+    case ambiguousLink(String)
+    case linkNotFound(String)
+    case routeFailed(String)
+    case peerMismatch(expected: String, actual: String)
+    case topologyMismatch
+}
+
+public struct ThunderboltLink: Equatable, Sendable {
+    public let interface: String
+    public let localAddress: String
+    public let peerAddress: String
+    public let mtu: Int
+
+    public init(
+        interface: String,
+        displayName: String,
+        localAddress: String,
+        prefixLength: Int,
+        mtu: Int,
+        isUp: Bool,
+        isRunning: Bool
+    ) throws {
+        guard displayName.lowercased().contains("thunderbolt") else {
+            throw ThunderboltDiscoveryError.notThunderbolt(interface)
+        }
+        guard let address = Self.ipv4(localAddress) else {
+            throw ThunderboltDiscoveryError.invalidAddress(localAddress)
+        }
+        guard isUp, isRunning else { throw ThunderboltDiscoveryError.interfaceDown(interface) }
+        guard prefixLength == 30 else {
+            throw ThunderboltDiscoveryError.invalidNetwork(localAddress)
+        }
+        guard mtu == 9000 else { throw ThunderboltDiscoveryError.invalidMTU(interface, mtu) }
+        let network = address & 0xffff_fffc
+        let first = network + 1
+        let second = network + 2
+        let peer = address == first ? second : address == second ? first : nil
+        guard let peer else { throw ThunderboltDiscoveryError.invalidNetwork(localAddress) }
+        self.interface = interface
+        self.localAddress = localAddress
+        self.peerAddress = try Self.addressString(peer)
+        self.mtu = mtu
+    }
+
+    public func requirePeer(_ expected: String) throws {
+        guard peerAddress == expected else {
+            throw ThunderboltDiscoveryError.peerMismatch(expected: expected, actual: peerAddress)
+        }
+    }
+
+    public static func select(from links: [ThunderboltLink], localAddress: String) throws -> ThunderboltLink {
+        let matches = links.filter { $0.localAddress == localAddress }
+        if matches.isEmpty { throw ThunderboltDiscoveryError.linkNotFound(localAddress) }
+        guard matches.count == 1 else {
+            throw ThunderboltDiscoveryError.ambiguousLink(localAddress)
+        }
+        return matches[0]
+    }
+
+    public static func validateRoute(_ output: String, link: ThunderboltLink) throws {
+        var fields: [String: String] = [:]
+        for line in output.split(separator: "\n") {
+            guard let separator = line.firstIndex(of: ":") else { continue }
+            fields[line[..<separator].trimmingCharacters(in: .whitespaces)] =
+                line[line.index(after: separator)...].trimmingCharacters(in: .whitespaces)
+        }
+        guard fields["destination"] == nil || fields["destination"] == link.peerAddress,
+              fields["interface"] == link.interface
+        else { throw ThunderboltDiscoveryError.routeFailed(link.peerAddress) }
+        if let gateway = fields["gateway"], !gateway.isEmpty,
+           gateway != link.peerAddress, !gateway.hasPrefix("link#") {
+            throw ThunderboltDiscoveryError.routeFailed(link.peerAddress)
+        }
+    }
+
+    fileprivate static func ipv4(_ text: String) -> UInt32? {
+        var address = in_addr()
+        guard inet_pton(AF_INET, text, &address) == 1 else { return nil }
+        return UInt32(bigEndian: address.s_addr)
+    }
+
+    fileprivate static func addressString(_ address: UInt32) throws -> String {
+        var network = in_addr(s_addr: address.bigEndian)
+        var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard inet_ntop(AF_INET, &network, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
+            throw ThunderboltDiscoveryError.invalidAddress(String(address))
+        }
+        let end = buffer.firstIndex(of: 0) ?? buffer.endIndex
+        return String(decoding: buffer[..<end].map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+}
+
+public enum ThunderboltLinkDiscoverer {
+    public static func discover(localAddress: String) throws -> ThunderboltLink {
+        let link = try ThunderboltLink.select(from: try discoverAll(), localAddress: localAddress)
+        try validateDirectRoute(link)
+        return link
+    }
+
+    public static func discoverAll() throws -> [ThunderboltLink] {
+        let rawInterfaces = SCNetworkInterfaceCopyAll()
+        var names: [String: String] = [:]
+        for case let interface as SCNetworkInterface in rawInterfaces as NSArray {
+            guard let rawName = SCNetworkInterfaceGetBSDName(interface),
+                  let rawDisplay = SCNetworkInterfaceGetLocalizedDisplayName(interface)
+            else { continue }
+            names[rawName as String] = rawDisplay as String
+        }
+        var links: [ThunderboltLink] = []
+        var entries: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&entries) == 0 else {
+            throw ThunderboltDiscoveryError.systemConfigurationUnavailable
+        }
+        defer { freeifaddrs(entries) }
+        var cursor = entries
+        while let entry = cursor {
+            defer { cursor = entry.pointee.ifa_next }
+            let name = String(cString: entry.pointee.ifa_name)
+            guard let display = names[name], display.lowercased().contains("thunderbolt"),
+                  let addressPointer = entry.pointee.ifa_addr,
+                  let netmaskPointer = entry.pointee.ifa_netmask,
+                  addressPointer.pointee.sa_family == sa_family_t(AF_INET),
+                  netmaskPointer.pointee.sa_family == sa_family_t(AF_INET)
+            else { continue }
+            let address = addressPointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
+            }
+            let netmask = netmaskPointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
+            }
+            let flags = Int32(entry.pointee.ifa_flags)
+            links.append(try ThunderboltLink(
+                interface: name,
+                displayName: display,
+                localAddress: try ThunderboltLink.addressString(address),
+                prefixLength: Int(netmask.nonzeroBitCount),
+                mtu: try interfaceMTU(name),
+                isUp: flags & IFF_UP != 0,
+                isRunning: flags & IFF_RUNNING != 0
+            ))
+        }
+        return links
+    }
+
+    public static func validateDirectRoute(_ link: ThunderboltLink) throws {
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/sbin/route")
+        process.arguments = ["-n", "get", "-inet", link.peerAddress]
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw ThunderboltDiscoveryError.routeFailed(link.peerAddress)
+        }
+        try ThunderboltLink.validateRoute(String(decoding: data, as: UTF8.self), link: link)
+    }
+
+    private static func interfaceMTU(_ name: String) throws -> Int {
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/sbin/ifconfig")
+        process.arguments = [name]
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw ThunderboltDiscoveryError.routeFailed(name)
+        }
+        let text = String(decoding: data, as: UTF8.self)
+        guard let range = text.range(of: #"mtu ([0-9]+)"#, options: .regularExpression),
+              let mtu = Int(text[range].split(separator: " ").last ?? "")
+        else { throw ThunderboltDiscoveryError.routeFailed(name) }
+        return mtu
+    }
+}

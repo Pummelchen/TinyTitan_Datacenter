@@ -46,6 +46,13 @@ final class CLIPackTests: XCTestCase {
         XCTAssertTrue(duplicate.stderr.contains("duplicate --base-packages"), duplicate.stderr)
     }
 
+    func testTB4CheckRejectsInvalidRankBeforeDiscovery() throws {
+        let result = try runCLI(["tb4-check", "--rank", "invalid"])
+        XCTAssertNotEqual(result.status, 0)
+        XCTAssertTrue(result.stdout.isEmpty, result.stdout)
+        XCTAssertTrue(result.stderr.lowercased().contains("rank"), result.stderr)
+    }
+
     private func runCLI(_ arguments: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
         let binary = Bundle(for: Self.self).bundleURL
             .deletingLastPathComponent()
