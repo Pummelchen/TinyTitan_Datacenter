@@ -38,6 +38,17 @@ struct CLI {
                 fputs("tb4-check failed: \(error)\n", stderr)
                 exit(1)
             }
+        case "run-layer":
+            do {
+                let options = try RunLayerOptions.parse(Array(args.dropFirst()))
+                let report = try RunLayerCapture.run(options: options)
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                print(String(decoding: try encoder.encode(report), as: UTF8.self))
+            } catch {
+                fputs("run-layer failed: \(error)\n", stderr)
+                exit(1)
+            }
         case "compare":
             do {
                 let options = try parseCompareOptions(Array(args.dropFirst()))
@@ -468,6 +479,7 @@ struct CLI {
           info          Print Plan V3 geometry, format, and protocol versions
           tb4-check     Validate direct Thunderbolt links for --rank <0...3>
           bench-ring    Verify/benchmark TB4Net with --rank and optional rounds/payload/warmup/timeout
+          run-layer     Execute one layer against --expected with --rank and --layer
           compare       Compare normalized --expected and --actual capture JSON
           pack          Pack --source <verified-ssdai> into --output <local-root>
           verify        Verify four packages under --packages <local-root>
