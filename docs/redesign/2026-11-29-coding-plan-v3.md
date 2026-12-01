@@ -26,7 +26,7 @@
 - **TRAP 3 — Hot-path Swift actors:** Do **NOT** run Thunderbolt TCP ring sends/receives inside Swift `actor`s on the cooperative pool. Use dedicated POSIX/GCD threads with `qos: .userInteractive` and preallocated aligned buffers.
 - **TRAP 4 — Cold NVMe benchmarks:** Always open test files with `fcntl(fd, F_NOCACHE, 1)` for **BOTH writing and reading**; otherwise macOS UBC caches the file and invalidates the measurement.
 - **TRAP 5 — Task 3 host:** Unsharded FP16 reference requires `~6 GiB` before expert slots. Run Task 3 on the **24 GB MacBook**, never on an 8 GB Mac mini node.
-- **TRAP 6 — Memory ceiling:** Keep per-node physical footprint **≤ 4.0 GiB** with `vm.swapusage` = 0 sustained swap.
+- **TRAP 6 — Memory ceiling:** Keep per-node physical footprint **≤ 4.0 GB** with `vm.swapusage` = 0 sustained swap.
 
 ---
 
@@ -195,7 +195,7 @@ public struct WireFrameHeader: Sendable {
 #### M4-1: Synchronized Global Expert Cache & 4-Reader NVMe Streamer (`Runtime`)
 - **Files:** `Sources/Runtime/{GlobalExpertCache,NVMeSliceReader,SessionState}.swift`.
 - **Spec:** Deterministic synchronized LRU/S3-FIFO cache (`2,035–2,345` global slots = `1.31–1.51 GiB/node`, preallocated `835,584 B` 16 KiB-aligned `MTLBuffer`s), 4-worker `F_NOCACHE` `pread` pool reading directly into cache slot pointers, and demand-grown 32K `SessionState` (`≤ 256 MiB/node`).
-- **Gate:** Unit tests verify zero cache drift across 4 ranks and zero-swap `phys_footprint ≤ 4.0 GiB`.
+- **Gate:** Unit tests verify zero cache drift across 4 ranks and zero-swap `phys_footprint ≤ 4.0 GB`.
 
 #### M4-2: One-Layer Hybrid Gate (GDN + QSA + 4-Way Sliced MoE) (`Runtime`)
 - **Files:** `Sources/Runtime/LayerExecutor.swift`, `Tests/RuntimeTests/LayerExecutorTests.swift`.
@@ -205,7 +205,7 @@ public struct WireFrameHeader: Sendable {
 #### M4-3: Full 48-Layer Phase A Runtime, 32K Prefill & Checkpointing (`Runtime`)
 - **Files:** `Sources/Runtime/{ModelRunner,Checkpoint}.swift`.
 - **Spec:** Compose all 48 layers (layer-1 PLE `5 KiB` gather, on-demand SSD `embed_tokens` + `10 KiB` broadcast, final HC mix, sharded `lm_head`, `globalArgmax` / sampled decode), chunked 32K prefill, full-state checkpoint/restore (KV8 + pooled indexer + GDN + HC + PLE), and clean abort on link/disk error.
-- **Gate:** 4-node 32K prefill+decode matches reference, `phys_footprint ≤ 4.0 GiB`, `vm.swapusage = 0`, Phase A ledger published (`~8.1–8.3 tok/s`).
+- **Gate:** 4-node 32K prefill+decode matches reference, `phys_footprint ≤ 4.0 GB`, `vm.swapusage = 0`, Phase A ledger published (`~8.1–8.3 tok/s`).
 
 ---
 
@@ -219,17 +219,17 @@ public struct WireFrameHeader: Sendable {
 #### M5-2: Phase B1 — Cross-Layer Predictive SSD Prefetch (`Runtime`)
 - **Files:** `Sources/Runtime/PredictivePrefetcher.swift`.
 - **Spec:** Predict layer `l+1` top-k misses after layer `l`'s `attn_hc` write and prefetch `544/816 KiB` slices on idle NVMe queues during layer `l`'s MoE + comm window.
-- **Gate:** Bit-identical outputs, `phys_footprint ≤ 4.0 GiB`, measurable net drop in exposed SSD (target ≥ 35% hidden → ≥ `10.4 tok/s`).
+- **Gate:** Bit-identical outputs, `phys_footprint ≤ 4.0 GB`, measurable net drop in exposed SSD (target ≥ 35% hidden → ≥ `10.4 tok/s`).
 
 #### M5-3: Phase B2 — Qwen 3.8 MTP Speculative Decoding (Blocked) & 10+ tok/s Gate (`Runtime`)
 - **Files:** Future `Sources/Runtime/MTPSpeculativeDecoder.swift`, release qualification report.
 - **Spec:** BF16 MTP conversion and four-package packing are complete (`present_packed`; `phaseB2Ready = false`). Implement the official draft dataflow and separate draft state, starting with `K = 1` correctness before `K = 2..3` and lossless rejection sampling. Run the full qualification matrix only after execution exists. No MTP throughput claim is allowed.
-- **Gate:** Sustained post-warmup **≥ 10.0 decode tok/s** at 32K with all correctness and ≤ 4.0 GiB zero-swap memory gates green in the same configuration.
+- **Gate:** Sustained post-warmup **≥ 10.0 decode tok/s** at 32K with all correctness and ≤ 4.0 GB zero-swap memory gates green in the same configuration.
 
 #### M5-4: ANE Distributed Prefill (Required)
 - **Files:** Future ANE prefill graph/partition runtime under `Sources/Runtime/`, fixed-shape model artifacts generated on the MacBook, and node runtime metadata under `~/Downloads/TTDD`.
 - **Requirement:** Distributed prefill computation must execute on the Apple Neural Engine, including the Qwen GDN/QSA/HC/PLE and streamed-MoE layer schedules. Existing Metal prefill primitives are intermediate infrastructure, not satisfaction of this gate.
-- **Implementation constraints:** Use fixed-shape ANE graph partitions and chunked execution up to 32K without retaining the full 32K activation trace. Preserve BF16/FP16 source numerics, quantized weight layouts, exact QSA selections/routes/PLE rows, checkpoint semantics, and the ≤ 4.0 GiB/node zero-swap ceiling. Compile/package artifacts on the MacBook; deploy only binaries and required runtime artifacts to M2 nodes. Any C/C++ support code uses `-O2`; Swift products target `apple-m2`.
+- **Implementation constraints:** Use fixed-shape ANE graph partitions and chunked execution up to 32K without retaining the full 32K activation trace. Preserve BF16/FP16 source numerics, quantized weight layouts, exact QSA selections/routes/PLE rows, checkpoint semantics, and the ≤ 4.0 GB/node zero-swap ceiling. Compile/package artifacts on the MacBook; deploy only binaries and required runtime artifacts to M2 nodes. Any C/C++ support code uses `-O2`; Swift products target `apple-m2`.
 - **Gate:** Prove ANE assignment for every prefill graph rather than inferring it from CoreML use. Compare against the approved unsharded FP16 reference with predeclared tolerances and exact discrete decisions, repeat for determinism, and measure loaded 32K prefill latency/memory on all four nodes. A CPU/GPU fallback is a failed gate, not an ANE result.
 
 ---
