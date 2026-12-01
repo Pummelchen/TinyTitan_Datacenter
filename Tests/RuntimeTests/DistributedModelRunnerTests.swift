@@ -249,6 +249,34 @@ final class DistributedModelRunnerTests: XCTestCase {
         }
     }
 
+    func testImplicitAbortFailureIsFatalDuringPrefillDecodeAndRestore() throws {
+        for operation in ["prefill", "decode", "restore"] {
+            let fixture = SyntheticRunnerFixture()
+            let runner = try fixture.makeRunner()
+            _ = try runner.prefill(tokens: [1])
+            let target = try runner.checkpoint()
+            fixture.layer.failure = SyntheticLayerCall(layer: 1, position: 1, kind: .gdn)
+            fixture.backend.barrierFailureAtCall = 1
+            fixture.backend.abortFailure = SyntheticRunnerFailure.injected
+
+            XCTAssertThrowsError(try {
+                switch operation {
+                case "prefill": _ = try runner.prefill(tokens: [2])
+                case "decode": _ = try runner.decode()
+                default: try runner.restore(target)
+                }
+            }()) {
+                guard case DistributedModelRunnerError.abortFailed(let message) = $0 else {
+                    return XCTFail("Missing fatal abort failure for \(operation): \($0)")
+                }
+                XCTAssertTrue(message.contains("original="))
+                XCTAssertTrue(message.contains("backend="))
+            }
+            XCTAssertEqual(runner.phase, .aborted)
+            XCTAssertEqual(fixture.backend.abortCalls, 1)
+        }
+    }
+
     func testAbortBlocksFurtherWorkUntilFullStateRestore() throws {
         let fixture = SyntheticRunnerFixture()
         let runner = try fixture.makeRunner()

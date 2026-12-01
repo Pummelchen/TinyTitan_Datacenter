@@ -843,13 +843,4 @@ extension DistributedBackend: DistributedQSAObserving {
             Float16(bitPattern: UInt16(bytes[$0 * 2]) | UInt16(bytes[$0 * 2 + 1]) << 8)
         }
     }
-
-    private func manifestPlacements(named name: String) -> [TensorPlacement] {
-        var result: [TensorPlacement] = []
-        for placement in packagePlacements where placement.tensor.rawValue == name {
-            result.append(placement)
-        }
-        return result
-    }
-
 }

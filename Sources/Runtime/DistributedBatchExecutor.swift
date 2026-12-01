@@ -16,7 +16,7 @@ public final class DistributedBatchExecutor {
 
     private let backend: DistributedBackend
     private let allReduce: any DistributedFP32AllReducing
-    private let cache: SynchronizedGlobalExpertCache
+    let cache: SynchronizedGlobalExpertCache
     private let layout = SlicedExpertLayout()
     private let prefetcher = PredictivePrefetcher()
 

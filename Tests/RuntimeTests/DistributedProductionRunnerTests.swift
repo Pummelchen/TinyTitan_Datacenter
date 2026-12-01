@@ -2,6 +2,7 @@ import Foundation
 import XCTest
 import Core
 import Packer
+import Package
 import MetalBackend
 @testable import Runtime
 
@@ -22,6 +23,89 @@ final class DistributedProductionRunnerTests: XCTestCase {
 
         print("FULL_SCALE_RUNNER_CHECKPOINT_BYTES \(total)")
         XCTAssertLessThanOrEqual(total, 512 * 1024 * 1024)
+    }
+
+    func testCheckpointCacheDirectoryIsCanonicalAcrossProcesses() throws {
+        let cache = SynchronizedGlobalExpertCache(capacity: 4)
+        for expert: UInt16 in [17, 3, 5] {
+            _ = cache.access(ExpertKey(layer: 2, expert: expert))
+        }
+        let bytes = try CanonicalJSON.encode(cache.captureFullState())
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        let entries = try XCTUnwrap(object["keyToSlot"] as? [[String: Any]])
+        let ordered = try entries.map { entry in
+            try XCTUnwrap((entry["key"] as? [String: Any])?["expert"] as? Int)
+        }
+        XCTAssertEqual(ordered, [3, 5, 17])
+        print("TTDD_CACHE_DIRECTORY_SHA256 \(Core.Digest.sha256(bytes).hex)")
+    }
+
+    func testBatchAndScalarPrefillUseTheCheckpointedExpertCache() throws {
+        let fixture = DistributedBackendFixture(configuration: .parity)
+        let slice = try SlicedExpertLayout().routedSlice(layer: 0, expert: 0, rank: Rank(rawValue: 0)!)
+        let record = DistributedBackendFixture.q4Record(slice: slice, hiddenDim: 64, seed: 33)
+        try fixture.addExpert(layer: 0, expert: 0, slice: slice, record: record)
+        let backend = try fixture.makeBackend(cacheCapacity: 32)
+        let transport = SyntheticRunnerTransport()
+        let executor = DistributedLayerExecutor(rank: backend.rank, backend: backend, allReduce: transport, cacheCapacity: 32)
+        let runner = try DistributedModelRunner(backend: backend, transport: transport, layerExecutor: executor)
+        let batch = try XCTUnwrap(runner.batchExecutor)
+        XCTAssertTrue(batch.cache === executor.cache)
+
+        let original = try runner.checkpoint()
+        let plan = try RoutePlan(layer: 0, expertIDs: [0])
+        let reservation = batch.cache.reserve(plan: plan)
+        let loaded = DistributedRoutedSlice(
+            route: UnshardedRoute(expertID: 0, weight: 1), cache: reservation.lookups[0], slice: slice
+        )
+        try backend.loadExpertSlices([loaded])
+        backend.commitExpertSlices()
+        batch.cache.commit(reservation)
+        XCTAssertTrue(executor.cache.reserve(plan: plan).lookups[0].isHit)
+        XCTAssertNotEqual(try runner.checkpoint().layerExecutorState, original.layerExecutorState)
+        try runner.restore(original)
+        XCTAssertFalse(batch.cache.reserve(plan: plan).lookups[0].isHit)
+    }
+
+    func testCheckpointRejectsForeignRankSetAtSamePositionAndMissingCertificate() throws {
+        let backend = try DistributedBackendFixture(configuration: .parity).makeBackend()
+        let transport = SyntheticRunnerTransport()
+        let runnerBackend = DistributedProductionRunnerBackend(backend: backend, transport: transport)
+        let executor = DistributedLayerExecutor(rank: backend.rank, backend: backend, allReduce: transport, cacheCapacity: 32)
+        let runner = try DistributedModelRunner(layerExecutor: executor, backend: runnerBackend)
+        var saved = try runner.checkpoint()
+        XCTAssertNotNil(saved.clusterCheckpointID)
+        XCTAssertEqual(try runnerBackend.agreeCheckpoint(saved, restoring: true), saved.clusterCheckpointID)
+
+        // Another rank supplies different state bytes from the same position.
+        var calls = 0
+        transport.modifyGather = { digests in
+            calls += 1
+            var result = digests
+            if calls == 1 { result[2] = .sha256(Data([42])) }
+            return result
+        }
+        XCTAssertThrowsError(try runnerBackend.agreeCheckpoint(saved, restoring: true)) {
+            XCTAssertEqual($0 as? DistributedModelRunnerError, .checkpointSetMismatch)
+        }
+        XCTAssertEqual(calls, 2)
+        calls = 0
+        transport.modifyGather = { digests in
+            calls += 1
+            var result = digests
+            if calls == 2 { result[1] = .sha256(Data([17])) }
+            return result
+        }
+        XCTAssertThrowsError(try runner.restore(saved)) {
+            XCTAssertEqual($0 as? DistributedModelRunnerError, .checkpointSetMismatch)
+        }
+        XCTAssertEqual(runner.phase, .aborted)
+        XCTAssertEqual(transport.abortCount, 1)
+        transport.modifyGather = nil
+        saved.clusterCheckpointID = nil
+        XCTAssertThrowsError(try runnerBackend.agreeCheckpoint(saved, restoring: true)) {
+            XCTAssertEqual($0 as? DistributedModelRunnerError, .checkpointSetMismatch)
+        }
     }
 
     func testCheckpointRejectsBackendPositionHistoryMismatch() throws {
@@ -190,6 +274,13 @@ private final class SyntheticRunnerTransport: DistributedRunnerTransporting, Dis
         _ values: inout [Float], layer: UInt8, phase: DistributedReductionPhase
     ) throws {}
 
-    func abort() throws {}
+    var modifyGather: (([Core.Digest]) -> [Core.Digest])?
+    func gatherCheckpointDigests(_ digest: Core.Digest) throws -> [Core.Digest] {
+        let peers = Array(repeating: digest, count: 4)
+        return modifyGather?(peers) ?? peers
+    }
+
+    var abortCount = 0
+    func abort() throws { abortCount += 1 }
     func checkpointBarrier(position: Int) throws {}
 }

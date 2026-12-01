@@ -198,7 +198,12 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private var activeExpertLayer: Int?
     public var enableExpertRollbackBackups: Bool = true
 
-    var packagePlacements: [TensorPlacement] { manifest.placements }
+    private let placementsByTensor: [String: [TensorPlacement]]
+    private let lmHeadBlocks: [TensorPlacement]
+
+    func manifestPlacements(named name: String) -> [TensorPlacement] {
+        placementsByTensor[name] ?? []
+    }
 
     public convenience init(package: VerifiedNodePackage, cacheCapacity: Int = 2240) throws {
         guard package.manifest.verificationState == .verified else {
@@ -232,6 +237,11 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         self.context = context
         self.state = state
         self.manifest = manifest
+        let indexed = Dictionary(grouping: manifest.placements, by: \.tensor.rawValue)
+        self.placementsByTensor = indexed
+        self.lmHeadBlocks = (indexed["lm_head.weight"] ?? [])
+            .filter { $0.logicalRange != nil }
+            .sorted { $0.logicalRange!.offset < $1.logicalRange!.offset }
         self.rank = manifest.rank
         self.packageRoot = packageRoot
         self.resolvedPayloads = resolvedPayloads
@@ -566,8 +576,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         var reqs: [(key: ExpertKey, reader: NVMeSliceReader, fileOffset: UInt64, byteCount: Int)] = []
         for key in keys where !resident.contains(key) {
             guard let slice = try? layout.routedSlice(layer: key.layer, expert: key.expert, rank: rank) else { continue }
-            let name = "model.language_model.layers.\(key.layer).mlp.experts.\(key.expert).fused_q4"
-            guard let placement = manifest.placements.first(where: { $0.tensor.rawValue == name }),
+            guard let placement = try? routedExpertPlacement(layer: Int(key.layer), expert: Int(key.expert), slice: slice),
                   let url = resolvedPayloads[placement.payloadPath],
                   let r = try? reader(path: placement.payloadPath, url: url)
             else { continue }
@@ -922,8 +931,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         logicalRange: (offset: UInt64, length: UInt64)?,
         logicalDimension: Int
     ) throws -> TensorPlacement {
-        let matches = manifest.placements.filter {
-            $0.tensor.rawValue == name && $0.logicalDimension == logicalDimension &&
+        let matches = manifestPlacements(named: name).filter {
+            $0.logicalDimension == logicalDimension &&
             $0.logicalRange?.offset == logicalRange?.offset &&
             $0.logicalRange?.length == logicalRange?.length
         }
@@ -945,8 +954,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             name: name, offset: logicalRange?.offset ?? 0, length: logicalRange?.length ?? 0
         )
         if let cached = buffers[key] { return cached }
-        let matches = manifest.placements.filter {
-            $0.tensor.rawValue == name && $0.logicalDimension == logicalDimension &&
+        let matches = manifestPlacements(named: name).filter {
+            $0.logicalDimension == logicalDimension &&
             $0.physicalRanks.contains(rank)
         }
         guard !matches.isEmpty, expectedBytes > 0 else {
@@ -1118,11 +1127,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private func expertPlacement(routed: DistributedRoutedSlice) throws -> TensorPlacement {
         let range = (UInt64(routed.slice.channelStart), UInt64(routed.slice.channelCount))
         if let layer = activeExpertLayer {
-            return try placement(
-                named: "routed.layer.\(layer).expert.\(routed.route.expertID)",
-                shape: [640, UInt64(configuration.hiddenDim)],
-                logicalRange: range, logicalDimension: 0
-            )
+            return try routedExpertPlacement(layer: layer, expert: routed.route.expertID, slice: routed.slice)
         }
         let suffix = ".expert.\(routed.route.expertID)"
         let matches = manifest.placements.filter {
@@ -1133,6 +1138,15 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             throw DistributedBackendError.missingPlacement(suffix)
         }
         return match
+    }
+
+    private func routedExpertPlacement(layer: Int, expert: Int, slice: ExpertSlice) throws -> TensorPlacement {
+        try placement(
+            named: "routed.layer.\(layer).expert.\(expert)",
+            shape: [640, UInt64(configuration.hiddenDim)],
+            logicalRange: (UInt64(slice.channelStart), UInt64(slice.channelCount)),
+            logicalDimension: 0
+        )
     }
 
     private static func expertLayer(placement: TensorPlacement) throws -> Int {
@@ -1204,8 +1218,8 @@ extension DistributedBackend {
         let rowBytes = (configuration.hiddenDim / 64) * 68
         let name = "model.language_model.embed_tokens.weight"
         let data: Data
-        if let block = manifest.placements.first(where: { p in
-            guard p.tensor.rawValue == name, let lr = p.logicalRange else { return false }
+        if let block = manifestPlacements(named: name).first(where: { p in
+            guard let lr = p.logicalRange else { return false }
             return UInt64(token) >= lr.offset && UInt64(token) < lr.end
         }), let url = resolvedPayloads[block.payloadPath] {
             let rowInBlock = token - Int(block.logicalRange!.offset)
@@ -1258,9 +1272,6 @@ extension DistributedBackend {
         let shardSize = vocabularySize / 4
         let offset = Int(rank.rawValue) * shardSize
         let logits: [Float]
-        let lmHeadBlocks = manifest.placements
-            .filter { $0.tensor.rawValue == "lm_head.weight" && $0.logicalRange != nil }
-            .sorted { $0.logicalRange!.offset < $1.logicalRange!.offset }
         if lmHeadBlocks.count > 1 {
             let rowBytes = (configuration.hiddenDim / 64) * 68
             let totalBytes = shardSize * rowBytes

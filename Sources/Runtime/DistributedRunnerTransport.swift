@@ -7,6 +7,7 @@ public protocol DistributedRunnerTransporting: AnyObject, DistributedPLEAllGathe
     func allGatherPLEFP16(_ local: [Float16]) throws -> [Float16]
     func globalArgmax(localLogit: Float, localToken: Int) throws -> (logit: Float, token: Int)
     func abort() throws
+    func gatherCheckpointDigests(_ digest: Core.Digest) throws -> [Core.Digest]
     func checkpointBarrier(position: Int) throws
 }
 
@@ -19,6 +20,27 @@ extension BidirectionalRingTransport: DistributedAborting {
 }
 
 extension BidirectionalRingTransport: DistributedRunnerTransporting {
+    public func gatherCheckpointDigests(_ digest: Core.Digest) throws -> [Core.Digest] {
+        let width = digest.bytes.count
+        let members = try gatherBytes(digest.bytes)
+        return try (0..<4).map { rank in
+            try Core.Digest(bytes: members.subdata(in: rank * width..<(rank + 1) * width))
+        }
+    }
+
+    fileprivate func gatherBytes(_ local: Data) throws -> Data {
+        guard !local.isEmpty, local.count <= maxPayloadBytes else {
+            throw DistributedBackendError.invalidShape("invalid all-gather payload size")
+        }
+        var members = Data(count: 4 * local.count)
+        try local.withUnsafeBytes { source in
+            try members.withUnsafeMutableBytes { destination in
+                try allGather(local: source.baseAddress!, output: destination.baseAddress!, chunkBytes: local.count)
+            }
+        }
+        return members
+    }
+
     public func broadcastFP32(_ values: inout [Float], root: Rank) throws {
         guard !values.isEmpty else {
             throw DistributedBackendError.invalidShape("empty broadcastFP32 payload")
@@ -103,6 +125,14 @@ public final class DistributedCoordinatedTransport: DistributedRunnerTransportin
             throw error
         }
         transport.close()
+    }
+
+    func gatherBytes(_ local: Data) throws -> Data {
+        try current().gatherBytes(local)
+    }
+
+    public func gatherCheckpointDigests(_ digest: Core.Digest) throws -> [Core.Digest] {
+        try current().gatherCheckpointDigests(digest)
     }
 
     public func checkpointBarrier(position: Int) throws {

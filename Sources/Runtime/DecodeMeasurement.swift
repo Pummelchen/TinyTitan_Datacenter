@@ -1,0 +1,105 @@
+import Foundation
+import Core
+import Transport
+
+public enum DecodeMeasurementError: Error, Equatable {
+    case unavailableCounter(String)
+    case invalidCounter(String)
+    case rankDisagreement
+    case oversizedReport
+}
+
+/// Measures one contiguous sequence of completed target decode steps. The first token produced by prefill is excluded.
+public struct DecodeMeasurementWindow {
+    public let warmup: Int
+    public let limit: Int?
+    public private(set) var count = 0
+    public private(set) var firstPosition: Int?
+    public private(set) var nanoseconds: UInt64 = 0
+    private var start: UInt64?
+
+    public init(warmup: Int, limit: Int?) {
+        self.warmup = warmup
+        self.limit = limit
+    }
+
+    public mutating func record(step: Int, position: Int, startedAt: UInt64, finishedAt: UInt64) {
+        guard step > warmup, limit.map({ count < $0 }) ?? true else { return }
+        if start == nil {
+            start = startedAt
+            firstPosition = position
+        }
+        count += 1
+        nanoseconds = finishedAt - (start ?? startedAt)
+    }
+}
+
+public struct RankDecodeMeasurement: Codable, Equatable, Sendable {
+    public let rank: UInt8
+    public let runDigest: Core.Digest
+    public let measuredSteps: Int
+    public let firstMeasuredPosition: Int?
+    public let measuredNanoseconds: UInt64
+    public let prefillLifetimePeakBytes: UInt64
+    public let lifetimePeakBytes: UInt64
+    public let initialSwapUsedBytes: UInt64
+    public let finalSwapUsedBytes: UInt64
+    public let hostPagesSwappedOut: UInt64
+
+    public init(rank: UInt8, runDigest: Core.Digest, window: DecodeMeasurementWindow,
+                prefillLifetimePeakBytes: UInt64, lifetimePeakBytes: UInt64,
+                initialSwapUsedBytes: UInt64, finalSwapUsedBytes: UInt64, hostPagesSwappedOut: UInt64) {
+        self.rank = rank
+        self.runDigest = runDigest
+        self.measuredSteps = window.count
+        self.firstMeasuredPosition = window.firstPosition
+        self.measuredNanoseconds = window.nanoseconds
+        self.prefillLifetimePeakBytes = prefillLifetimePeakBytes
+        self.lifetimePeakBytes = lifetimePeakBytes
+        self.initialSwapUsedBytes = initialSwapUsedBytes
+        self.finalSwapUsedBytes = finalSwapUsedBytes
+        self.hostPagesSwappedOut = hostPagesSwappedOut
+    }
+}
+
+public struct ClusterDecodeMeasurement: Codable, Equatable, Sendable {
+    public let warmupStepsRequested: Int
+    public let windowStepsRequested: Int?
+    public let ranks: [RankDecodeMeasurement]
+    public let slowestRankTokensPerSecond: Double
+    public let windowComplete: Bool
+    public let allRanksWithinMemoryAndSwapLimits: Bool
+
+    public init(warmup: Int, limit: Int?, ranks: [RankDecodeMeasurement]) throws {
+        guard ranks.count == 4, let first = ranks.first,
+              ranks.enumerated().allSatisfy({ index, rank in
+                  Int(rank.rank) == index && rank.runDigest == first.runDigest
+                      && rank.measuredSteps == first.measuredSteps && rank.firstMeasuredPosition == first.firstMeasuredPosition
+              })
+        else { throw DecodeMeasurementError.rankDisagreement }
+        self.ranks = ranks
+        self.warmupStepsRequested = warmup
+        self.windowStepsRequested = limit
+        self.windowComplete = limit.map { first.measuredSteps == $0 } ?? false
+        let elapsed = ranks.map(\.measuredNanoseconds).max() ?? 0
+        self.slowestRankTokensPerSecond = elapsed > 0 ? Double(first.measuredSteps) * 1e9 / Double(elapsed) : 0
+        self.allRanksWithinMemoryAndSwapLimits = ranks.allSatisfy {
+            $0.lifetimePeakBytes > 0 && $0.lifetimePeakBytes <= 4_294_967_296
+                && $0.initialSwapUsedBytes == 0 && $0.finalSwapUsedBytes == 0 && $0.hostPagesSwappedOut == 0
+        }
+    }
+}
+
+extension DistributedCoordinatedTransport {
+    public func gatherRunMeasurements(_ local: RankDecodeMeasurement) throws -> [RankDecodeMeasurement] {
+        let width = 1024
+        var encoded = try CanonicalJSON.encode(local)
+        guard encoded.count <= width else { throw DecodeMeasurementError.oversizedReport }
+        // Fixed-width UTF-8 JSON with legal trailing whitespace permits one rank-ordered ring gather.
+        encoded.append(Data(repeating: 0x20, count: width - encoded.count))
+        let all = try gatherBytes(encoded)
+        return try (0..<4).map { rank in
+            try JSONDecoder().decode(RankDecodeMeasurement.self, from: all.subdata(in: rank * width..<(rank + 1) * width))
+        }
+    }
+}

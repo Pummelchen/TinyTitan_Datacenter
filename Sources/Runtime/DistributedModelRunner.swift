@@ -1,4 +1,5 @@
 import Foundation
+import Core
 
 public enum DistributedModelRunnerError: Error, Equatable, Sendable {
     case emptyPrefill
@@ -15,6 +16,7 @@ public enum DistributedModelRunnerError: Error, Equatable, Sendable {
     case nonFiniteLogits
     case runFinished
     case runAborted
+    case checkpointSetMismatch
     case incompatibleCheckpoint
     case rollbackFailed(String)
     case abortFailed(String)
@@ -100,6 +102,7 @@ public struct DistributedModelCheckpoint: Equatable, Codable, Sendable {
     public let phase: DistributedModelRunnerPhase
     public let backendState: Data
     public let layerExecutorState: Data
+    public internal(set) var clusterCheckpointID: Core.Digest?
     public let schemaVersion: Int
     public let backendDescriptor: DistributedCheckpointDescriptor
     public let layerDescriptor: DistributedCheckpointDescriptor
@@ -164,12 +167,17 @@ public protocol DistributedModelRunnerBackend: AnyObject {
     func validateFullState(_ data: Data) throws
     func restoreFullState(from data: Data) throws
     func checkpointDescriptor() throws -> DistributedCheckpointDescriptor
+    func agreeCheckpoint(_ checkpoint: DistributedModelCheckpoint, restoring: Bool) throws -> Core.Digest?
     func checkpointBarrier(position: Int) throws
     func abort() throws
 }
 
 extension DistributedModelRunnerBackend {
     public func checkpointDescriptor() throws -> DistributedCheckpointDescriptor { .unspecified }
+    public func agreeCheckpoint(_ checkpoint: DistributedModelCheckpoint, restoring: Bool) throws -> Core.Digest? {
+        guard checkpoint.clusterCheckpointID == nil else { throw DistributedModelRunnerError.checkpointSetMismatch }
+        return nil
+    }
     public func checkpointBarrier(position: Int) throws {}
 }
 
@@ -291,13 +299,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             }
             return results
         } catch {
-            try? abort()
-            if let saved {
-                try rollback(to: saved, originalError: error)
-            } else {
-                phase = .aborted
-            }
-            throw error
+            try failOperation(error, rollbackTo: saved)
         }
     }
 
@@ -312,17 +314,17 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         do {
             return try performForward(token: token, isDecode: true)
         } catch {
-            try? abort()
-            if let saved {
-                try rollback(to: saved, originalError: error)
-            } else {
-                phase = .aborted
-            }
-            throw error
+            try failOperation(error, rollbackTo: saved)
         }
     }
 
     public func checkpoint() throws -> DistributedModelCheckpoint {
+        var checkpoint = try captureLocalCheckpoint()
+        checkpoint.clusterCheckpointID = try backend.agreeCheckpoint(checkpoint, restoring: false)
+        return checkpoint
+    }
+
+    private func captureLocalCheckpoint() throws -> DistributedModelCheckpoint {
         DistributedModelCheckpoint(
             configuration: configuration,
             residual: residual,
@@ -337,24 +339,29 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
     }
 
     public func restore(_ checkpoint: DistributedModelCheckpoint) throws {
-        let current = try self.checkpoint()
+        let current = try captureLocalCheckpoint()
+        var installed = false
         do {
+            _ = try backend.agreeCheckpoint(checkpoint, restoring: true)
             try backend.checkpointBarrier(position: checkpoint.nextPosition)
             try applyRestore(checkpoint)
+            installed = true
             try backend.checkpointBarrier(position: checkpoint.nextPosition)
         } catch {
             let originalError = error
-            do { try applyRestore(current) } catch {
-                phase = .aborted
-                throw DistributedModelRunnerError.rollbackFailed(
-                    "original=\(originalError); rollback=\(error)"
-                )
+            // applyRestore is transactional. Only a failed final barrier needs a second restore.
+            if installed {
+                do { try applyRestore(current) } catch {
+                    try failOperation(DistributedModelRunnerError.rollbackFailed(
+                        "original=\(originalError); rollback=\(error)"
+                    ), rollbackTo: nil)
+                }
             }
-            if case DistributedModelRunnerError.incompatibleCheckpoint = originalError {
+            if checkpoint.clusterCheckpointID == nil,
+               case DistributedModelRunnerError.incompatibleCheckpoint = originalError {
                 throw originalError
             }
-            try? abort()
-            throw originalError
+            try failOperation(originalError, rollbackTo: nil)
         }
     }
 
@@ -529,6 +536,14 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         guard values.allSatisfy(\.isFinite) else {
             throw DistributedModelRunnerError.nonFiniteResidual
         }
+    }
+
+    private func failOperation(_ original: any Error, rollbackTo saved: DistributedModelCheckpoint?) throws -> Never {
+        do { try abort() } catch {
+            throw DistributedModelRunnerError.abortFailed("original=\(original); abort=\(error)")
+        }
+        if let saved { try rollback(to: saved, originalError: original) }
+        throw original
     }
 
     private func rollback(to saved: DistributedModelCheckpoint, originalError: any Error) throws {

@@ -12,6 +12,8 @@ public enum RunModelCLIError: Error, Equatable, Sendable {
 public struct RunModelOptions: Equatable, Sendable {
     public let rank: Rank
     public let promptTokens: [Int]
+    public let decodeWarmup: Int
+    public let decodeWindow: Int?
     public let maxTokens: Int
     public let packagesRoot: URL
     public let cacheCapacity: Int
@@ -29,6 +31,8 @@ public struct RunModelOptions: Equatable, Sendable {
     public static func parse(_ args: [String]) throws -> RunModelOptions {
         var rank: Rank?
         var promptTokens: [Int]?
+        var decodeWarmup = 0
+        var decodeWindow: Int?
         var maxTokens = 32
         var packagesRoot = defaultPackagesRoot()
         var cacheCapacity = 2_240
@@ -68,6 +72,14 @@ public struct RunModelOptions: Equatable, Sendable {
                 let raw = try nextValue(flag)
                 guard let v = Int(raw), v > 0 else { throw RunModelCLIError.invalidOptionValue(flag, raw) }
                 maxTokens = v
+            case "--decode-warmup":
+                let raw = try nextValue(flag)
+                guard let v = Int(raw), v >= 0 else { throw RunModelCLIError.invalidOptionValue(flag, raw) }
+                decodeWarmup = v
+            case "--decode-window":
+                let raw = try nextValue(flag)
+                guard let v = Int(raw), v > 0 else { throw RunModelCLIError.invalidOptionValue(flag, raw) }
+                decodeWindow = v
             case "--packages":
                 let raw = try nextValue(flag)
                 packagesRoot = URL(fileURLWithPath: raw, isDirectory: true)
@@ -103,9 +115,15 @@ public struct RunModelOptions: Equatable, Sendable {
         guard let resolvedRank = rank else { throw RunModelCLIError.missingRequiredOption("--rank") }
         guard let resolvedTokens = promptTokens else { throw RunModelCLIError.missingRequiredOption("--prompt-tokens") }
 
+        guard decodeWarmup <= maxTokens - 1, (decodeWindow ?? 0) <= maxTokens - 1 - decodeWarmup else {
+            throw RunModelCLIError.invalidOptionValue("--max-tokens", "must include the prefill token, warmup and measurement window")
+        }
+
         return RunModelOptions(
             rank: resolvedRank,
             promptTokens: resolvedTokens,
+            decodeWarmup: decodeWarmup,
+            decodeWindow: decodeWindow,
             maxTokens: maxTokens,
             packagesRoot: packagesRoot,
             cacheCapacity: cacheCapacity,
@@ -133,10 +151,12 @@ public struct RunModelReport: Codable, Equatable, Sendable {
     public let lastLayerGPUSeconds: Double
     public let lastLayerNVMeSeconds: Double
     public let lastLayerOtherSeconds: Double
+    public let decodeMeasurement: ClusterDecodeMeasurement?
 }
 
 public enum RunModelCommand {
     public static func run(options: RunModelOptions) throws -> RunModelReport {
+        let initialSwap = try SessionState.swapObservation()
         let runtime = try ProductionRuntime.loadAndConnect(
             rank: options.rank,
             packagesRoot: options.packagesRoot,
@@ -157,19 +177,15 @@ public enum RunModelCommand {
             let runner = try DistributedModelRunner(
                 backend: runtime.backend,
                 transport: runtime.coordinatedTransport,
+                layerExecutor: runtime.executor,
                 configuration: config
             )
-            runner.batchExecutor = DistributedBatchExecutor(
-                backend: runtime.backend,
-                allReduce: runtime.coordinatedTransport,
-                cache: runtime.executor.cache
-            )
-            var peakFootprint = SessionState.currentPhysicalFootprintBytes()
+            var window = DecodeMeasurementWindow(warmup: options.decodeWarmup, limit: options.decodeWindow)
 
             let tPrefillStart = DispatchTime.now().uptimeNanoseconds
             let prefillResults = try runner.prefill(tokens: options.promptTokens)
             let prefillSeconds = Double(DispatchTime.now().uptimeNanoseconds - tPrefillStart) / 1_000_000_000.0
-            peakFootprint = max(peakFootprint, SessionState.currentPhysicalFootprintBytes())
+            let prefillPeak = try SessionState.lifetimePhysicalFootprintPeakBytes()
 
             var generated: [Int] = []
             if let last = prefillResults.last {
@@ -180,20 +196,47 @@ public enum RunModelCommand {
             var decodeSteps = 0
             if let last = prefillResults.last, !last.shouldStop {
                 while generated.count < options.maxTokens {
+                    let stepStart = DispatchTime.now().uptimeNanoseconds
                     let step = try runner.decode()
                     generated.append(step.outputToken)
                     decodeSteps += 1
-                    peakFootprint = max(peakFootprint, SessionState.currentPhysicalFootprintBytes())
                     if options.checkpointInterval > 0 && decodeSteps % options.checkpointInterval == 0 {
                         let cp = try runner.checkpoint()
                         _ = try journal.record(cp)
                     }
+                    window.record(step: decodeSteps, position: step.position, startedAt: stepStart,
+                                  finishedAt: DispatchTime.now().uptimeNanoseconds)
                     if step.shouldStop { break }
                 }
             }
             let decodeSeconds = Double(DispatchTime.now().uptimeNanoseconds - tDecodeStart) / 1_000_000_000.0
             let decodeTokPerSec = decodeSeconds > 0 ? Double(decodeSteps) / decodeSeconds : 0.0
-            let swapUsed = SessionState.currentSwapUsedBytes()
+            let peakFootprint = try SessionState.lifetimePhysicalFootprintPeakBytes()
+            let finalSwap = try SessionState.swapObservation()
+            guard finalSwap.pagesOut >= initialSwap.pagesOut else {
+                throw DecodeMeasurementError.invalidCounter("vm.swapouts")
+            }
+            struct RunIdentity: Encodable {
+                let prompt: [Int]
+                let generated: [Int]
+                let maxTokens: Int
+                let warmup: Int
+                let window: Int?
+                let cacheCapacity: Int
+                let checkpointInterval: Int
+            }
+            let identity = RunIdentity(prompt: options.promptTokens, generated: generated, maxTokens: options.maxTokens,
+                                       warmup: options.decodeWarmup, window: options.decodeWindow,
+                                       cacheCapacity: options.cacheCapacity, checkpointInterval: options.checkpointInterval)
+            let local = RankDecodeMeasurement(
+                rank: options.rank.rawValue, runDigest: .sha256(domain: "ttdd.decode.measurement.v1",
+                                                               content: try CanonicalJSON.encode(identity)),
+                window: window, prefillLifetimePeakBytes: prefillPeak, lifetimePeakBytes: peakFootprint,
+                initialSwapUsedBytes: initialSwap.usedBytes, finalSwapUsedBytes: finalSwap.usedBytes,
+                hostPagesSwappedOut: finalSwap.pagesOut - initialSwap.pagesOut
+            )
+            let measurement = try ClusterDecodeMeasurement(warmup: options.decodeWarmup, limit: options.decodeWindow,
+                                                            ranks: runtime.coordinatedTransport.gatherRunMeasurements(local))
 
             let ledger = runtime.backend.timingLedger
             let gpuSec = Double(ledger.filter { $0.resource == .gpu }.reduce(UInt64(0)) { $0 + $1.durationNanoseconds }) / 1_000_000_000.0
@@ -208,13 +251,14 @@ public enum RunModelCommand {
                 decodeSeconds: decodeSeconds,
                 decodeTokensPerSecond: decodeTokPerSec,
                 peakPhysicalFootprintBytes: peakFootprint,
-                swapUsedBytes: swapUsed,
+                swapUsedBytes: finalSwap.usedBytes,
                 journalEntryCount: journal.count,
                 journalEvictedCount: journal.evictedCount,
                 latestCheckpointID: journal.latest()?.checkpointID.hex,
                 lastLayerGPUSeconds: gpuSec,
                 lastLayerNVMeSeconds: nvmeSec,
-                lastLayerOtherSeconds: otherSec
+                lastLayerOtherSeconds: otherSec,
+                decodeMeasurement: measurement
             )
 
             if let outputURL = options.outputPath {

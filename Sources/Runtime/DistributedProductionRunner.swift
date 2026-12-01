@@ -91,6 +91,57 @@ public final class DistributedProductionRunnerBackend: DistributedModelRunnerBac
         return descriptor
     }
 
+    public func agreeCheckpoint(_ checkpoint: DistributedModelCheckpoint, restoring: Bool) throws -> Core.Digest? {
+        // Sharded KV/GDN state differs by rank. Bind the four member hashes in ring rank order.
+        struct Member: Encodable {
+            let backend: Core.Digest
+            let executor: Core.Digest
+            let backendDescriptor: DistributedCheckpointDescriptor
+            let layerDescriptor: DistributedCheckpointDescriptor
+        }
+        let member = Member(
+            backend: .sha256(checkpoint.backendState), executor: .sha256(checkpoint.layerExecutorState),
+            backendDescriptor: checkpoint.backendDescriptor, layerDescriptor: checkpoint.layerDescriptor
+        )
+        let local = Core.Digest.sha256(domain: "ttdd.checkpoint.member.v1", content: try CanonicalJSON.encode(member))
+        let members = try transport.gatherCheckpointDigests(local)
+
+        // The ranks must also agree on shared token history, residual, and synchronized cache.
+        struct History: Decodable { let previousTokens: [Int] }
+        struct Cache: Decodable { let cacheState: SynchronizedGlobalExpertCacheState }
+        struct Shared: Encodable {
+            let schema: Int
+            let configuration: DistributedModelRunConfiguration
+            let position: Int
+            let token: Int?
+            let phase: DistributedModelRunnerPhase
+            let residual: Core.Digest
+            let history: [Int]
+            let cache: SynchronizedGlobalExpertCacheState
+        }
+        let shared = Shared(
+            schema: checkpoint.schemaVersion, configuration: checkpoint.configuration,
+            position: checkpoint.nextPosition, token: checkpoint.lastOutputToken, phase: checkpoint.phase,
+            residual: checkpoint.residual.withUnsafeBytes { .sha256(Data($0)) },
+            history: try PropertyListDecoder().decode(History.self, from: checkpoint.backendState).previousTokens,
+            cache: try JSONDecoder().decode(Cache.self, from: checkpoint.layerExecutorState).cacheState
+        )
+        var setBytes = try CanonicalJSON.encode(shared)
+        for digest in members { setBytes.append(digest.bytes) }
+        let identity = Core.Digest.sha256(domain: "ttdd.checkpoint.set.v1", content: setBytes)
+
+        // The same collective sequence runs even when a peer presents the wrong set.
+        var voteBytes = identity.bytes
+        voteBytes.append(restoring ? 1 : 0)
+        if let certificate = checkpoint.clusterCheckpointID { voteBytes.append(certificate.bytes) }
+        let vote = Core.Digest.sha256(domain: "ttdd.checkpoint.vote.v1", content: voteBytes)
+        let votes = try transport.gatherCheckpointDigests(vote)
+        guard members.count == 4, votes.count == 4, votes.allSatisfy({ $0 == vote }),
+              !restoring || checkpoint.clusterCheckpointID == identity
+        else { throw DistributedModelRunnerError.checkpointSetMismatch }
+        return identity
+    }
+
     public func checkpointBarrier(position: Int) throws {
         try transport.checkpointBarrier(position: position)
     }
@@ -99,6 +150,19 @@ public final class DistributedProductionRunnerBackend: DistributedModelRunnerBac
 }
 
 extension DistributedModelRunner where Backend == DistributedProductionRunnerBackend {
+    public convenience init(
+        backend: DistributedBackend,
+        transport: any DistributedRunnerTransporting & DistributedFP32AllReducing,
+        layerExecutor: DistributedLayerExecutor,
+        configuration: DistributedModelRunConfiguration = DistributedModelRunConfiguration()
+    ) throws {
+        let runnerBackend = DistributedProductionRunnerBackend(
+            backend: backend, transport: transport, configuration: configuration
+        )
+        try self.init(configuration: configuration, layerExecutor: layerExecutor, backend: runnerBackend)
+        batchExecutor = DistributedBatchExecutor(backend: backend, allReduce: transport, cache: layerExecutor.cache)
+    }
+
     public convenience init(
         backend: DistributedBackend, transport: DistributedCoordinatedTransport,
         configuration: DistributedModelRunConfiguration = DistributedModelRunConfiguration()

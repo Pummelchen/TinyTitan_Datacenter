@@ -115,6 +115,50 @@ public final class SessionState: @unchecked Sendable {
         return kr == KERN_SUCCESS ? info.phys_footprint : 0
     }
 
+    /// Absolute high-water mark since process launch, including transient Metal allocations.
+    public static func lifetimePhysicalFootprintPeakBytes() throws -> UInt64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout.size(ofValue: info) / MemoryLayout<natural_t>.stride)
+        let capacity = Int(count)
+        let status = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        let offset = MemoryLayout<task_vm_info_data_t>.offset(of: \.ledger_phys_footprint_peak)
+        guard status == KERN_SUCCESS, let offset,
+              Int(count) * MemoryLayout<natural_t>.stride >= offset + MemoryLayout<Int64>.size,
+              info.ledger_phys_footprint_peak > 0 else {
+            throw DecodeMeasurementError.unavailableCounter("ledger_phys_footprint_peak")
+        }
+        return UInt64(info.ledger_phys_footprint_peak)
+    }
+
+    /// Host lifetime swap-out pages detect transient paging between the endpoint samples.
+    public static func swapObservation() throws -> (usedBytes: UInt64, pagesOut: UInt64) {
+        var swap = xsw_usage()
+        var size = MemoryLayout.size(ofValue: swap)
+        guard sysctlbyname("vm.swapusage", &swap, &size, nil, 0) == 0,
+              size == MemoryLayout.size(ofValue: swap)
+        else { throw DecodeMeasurementError.unavailableCounter("vm.swapusage") }
+
+        var info = vm_statistics64_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout.size(ofValue: info) / MemoryLayout<integer_t>.stride)
+        let host = mach_host_self()
+        defer { _ = mach_port_deallocate(mach_task_self_, host) }
+        let capacity = Int(count)
+        let status = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                host_statistics64(host, HOST_VM_INFO64, $0, &count)
+            }
+        }
+        let offset = MemoryLayout<vm_statistics64_data_t>.offset(of: \.swapouts)
+        guard status == KERN_SUCCESS, let offset,
+              Int(count) * MemoryLayout<integer_t>.stride >= offset + MemoryLayout<UInt64>.size
+        else { throw DecodeMeasurementError.unavailableCounter("vm.swapouts") }
+        return (swap.xsu_used, info.swapouts)
+    }
+
     /// Returns system-wide swap used in bytes (`vm.swapusage.xsu_used`).
     public static func currentSwapUsedBytes() -> UInt64 {
         var swap = xsw_usage()
