@@ -1,0 +1,58 @@
+# TT ↔ TTDD FP16 parity comparator gate — 2026-12-01
+
+## Purpose
+
+Define the next implementation gate after TB4 integration: compare real same-source TinyTitan and TTDD captures without relying on text-level output alone. This is a design for pending code, not a parity result.
+
+## Frozen execution inputs
+
+- Verified SSDAI manifest SHA-256 `061fbb54ee96024265a5aa820b08add10ff3e0f1281c861ef77258cd7cb5828b`.
+- Raw token IDs are authoritative; no independently applied chat template, BOS, or special-token insertion.
+- Greedy decoding, no sampling, MTP, prompt cache, continuation, or wide verify.
+- Record both source revisions, tokenizer/artifact hashes, hardware, complete flags, and capture-run identity.
+- Probe positions include 0...5, visible-key boundaries 2050/2051/2052/2053, final prompt, first decode, penultimate, and final positions.
+- Main context case uses 32,752 prompt tokens plus 16 generated tokens, reaching position 32767 without overflow. Stop tokens are 248044 and 248046.
+
+## Common comparison surface
+
+- One TT embedding stream against TTDD `embedding.repeated`, after proving all four TT streams are identical.
+- Layer-entry, attention input/output, residual, and MLP boundaries for layers 0–3.
+- PLE gather/key/value/gated/convolution records and exact row/token IDs.
+- FP32 router logits, FP16 weights, and exact ordered top-10 expert IDs.
+- QSA FP32 scores and exact ascending selected cell IDs for every QSA layer.
+- Final mixer output and complete 248,320-value logits at probe positions.
+- Exact generated token IDs and stop behavior.
+
+Missing files, wrong shapes, non-finite values, stale run IDs, or exhausted capture budgets fail the comparison. There is no partial pass.
+
+## Predeclared numerical budgets
+
+For each element, `s = max(abs(expected), abs(actual))` and the accepted error is `abs(expected-actual) <= atol + rtol*s`.
+
+| Quantity | atol | rtol |
+| --- | ---: | ---: |
+| FP16 activations/residuals/route weights and FP16-produced router logits | 0.000977 (`2^-10`) | 0.003906 (`2^-8`) |
+| FP32 QSA block scores | 0.000244 (`2^-12`) | 0.0000153 (`2^-16`) |
+| Final vocabulary logits | 0.015625 (`2^-6`) | 0.0078125 (`2^-7`) |
+
+Do not widen these budgets to accommodate a mismatch. Exact routes, QSA selections, PLE rows, and generated tokens never receive a numerical exception. Record router/QSA/top-2 margins for diagnosis, not as exemptions.
+
+## Bounded 32K implementation
+
+- Add a TTDD comparator/parity driver with synthetic tests and a model-free CLI comparison command.
+- Process one position at a time; do not retain full logits for every position.
+- Probes retain the common tensor set and complete logits. Nonprobes retain only discrete decisions, argmax/top-2 margins, and running hashes.
+- Maintain separate running hashes for routes, QSA selections, PLE rows, and generated tokens.
+- Impose fail-closed per-position and total capture byte/entry limits.
+- Run TT FP16 twice; any reference-to-reference discrete drift makes the comparison not measured.
+- Use existing TTDD `UnshardedModelRunner`, `ReferenceTrace`, `UnshardedMath`, and Core SHA-256 primitives rather than duplicating model arithmetic.
+
+## Separate KV8 gate
+
+Only after FP16 passes, add an explicit TTDD unsigned affine group-64 KV8 state with FP16 scale and bias, FP32 decode/attention, and unchanged residual/GDN/PLE/indexer state. Require exact discrete decisions and zero generated-token divergence against the frozen TTDD FP16 capture. Record reconstruction error and decision margins; near-tie flips fail qualification.
+
+At 32K, expected K/V codes/scales/biases total 408 MiB versus 768 MiB FP16; report all other state separately. No KV8 speed target is invented here.
+
+## Execution order
+
+Implement/test comparator on the MacBook, capture both real references twice on the 24 GB MacBook, then run the real distributed one-layer GDN/QSA gate only after FP16 and KV8 pass. Full-model correctness and throughput remain unclaimed until those real gates complete.
