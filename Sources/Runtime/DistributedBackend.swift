@@ -177,6 +177,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private let slotByteStride: Int
     private var readers: [PackagePath: NVMeSliceReader] = [:]
     private var buffers: [DistributedWeightKey: MTLBuffer] = [:]
+    private var cachedLMHeadBuffer: MTLBuffer?
     private var shardData: [DistributedWeightKey: [UInt8]] = [:]
     private var sharedWeights: [Int: DistributedSharedWeights] = [:]
     private var expertLoadBackups: [Int: [UInt8]] = [:]
@@ -916,35 +917,50 @@ extension DistributedBackend {
         if lmHeadBlocks.count > 1 {
             let rowBytes = (configuration.hiddenDim / 64) * 68
             let totalBytes = shardSize * rowBytes
-            let tilesBuffer = try context.makeSharedBuffer(byteCount: totalBytes)
-            let dst = tilesBuffer.contents()
-            for block in lmHeadBlocks {
-                guard let lr = block.logicalRange, let url = resolvedPayloads[block.payloadPath] else {
-                    throw DistributedBackendError.missingPlacement("lm_head.weight")
-                }
-                let localRow = Int(lr.offset) - offset
-                let blockBytes = Int(lr.length) * rowBytes
-                guard localRow >= 0, localRow + Int(lr.length) <= shardSize else {
-                    throw DistributedBackendError.invalidPlacement("lm_head.weight range out of shard")
-                }
-                let fd = open(url.path, O_RDONLY)
-                guard fd >= 0 else {
-                    throw DistributedBackendError.invalidPlacement("failed to open \(url.path): errno \(errno)")
-                }
-                defer { close(fd) }
-                var readSoFar = 0
-                while readSoFar < blockBytes {
-                    let n = pread(
-                        fd,
-                        dst.advanced(by: localRow * rowBytes + readSoFar),
-                        blockBytes - readSoFar,
-                        off_t(block.payloadRange.offset) + off_t(readSoFar)
-                    )
-                    if n <= 0 {
-                        throw DistributedBackendError.invalidPlacement("short read on lm_head.weight: errno \(errno)")
+            let tilesBuffer: MTLBuffer
+            if let existing = cachedLMHeadBuffer {
+                tilesBuffer = existing
+            } else {
+                let buf = try context.makeSharedBuffer(byteCount: totalBytes)
+                let dst = buf.contents()
+                var openFds: [URL: Int32] = [:]
+                defer { for fd in openFds.values { close(fd) } }
+                for block in lmHeadBlocks {
+                    guard let lr = block.logicalRange, let url = resolvedPayloads[block.payloadPath] else {
+                        throw DistributedBackendError.missingPlacement("lm_head.weight")
                     }
-                    readSoFar += n
+                    let localRow = Int(lr.offset) - offset
+                    let blockBytes = Int(lr.length) * rowBytes
+                    guard localRow >= 0, localRow + Int(lr.length) <= shardSize else {
+                        throw DistributedBackendError.invalidPlacement("lm_head.weight range out of shard")
+                    }
+                    let fd: Int32
+                    if let existingFd = openFds[url] {
+                        fd = existingFd
+                    } else {
+                        let opened = open(url.path, O_RDONLY)
+                        guard opened >= 0 else {
+                            throw DistributedBackendError.invalidPlacement("failed to open \(url.path): errno \(errno)")
+                        }
+                        openFds[url] = opened
+                        fd = opened
+                    }
+                    var readSoFar = 0
+                    while readSoFar < blockBytes {
+                        let n = pread(
+                            fd,
+                            dst.advanced(by: localRow * rowBytes + readSoFar),
+                            blockBytes - readSoFar,
+                            off_t(block.payloadRange.offset) + off_t(readSoFar)
+                        )
+                        if n <= 0 {
+                            throw DistributedBackendError.invalidPlacement("short read on lm_head.weight: errno \(errno)")
+                        }
+                        readSoFar += n
+                    }
                 }
+                cachedLMHeadBuffer = buf
+                tilesBuffer = buf
             }
             let xBuf = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
             let yBuf = try context.makeSharedBuffer(byteCount: shardSize * 4)
