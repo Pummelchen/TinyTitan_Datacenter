@@ -141,6 +141,7 @@ public enum RunModelCommand {
             timeoutSeconds: options.timeoutSeconds,
             observeRoutedActivations: false
         )
+        runtime.backend.enableExpertRollbackBackups = false
         let config = DistributedModelRunConfiguration(
             perTokenRollbackCheckpoint: false
         )

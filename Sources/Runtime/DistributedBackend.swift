@@ -184,6 +184,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private var expertKeyBackups: [Int: ExpertKey?] = [:]
     private var expertSlotKeys: [ExpertKey?]
     private var activeExpertLayer: Int?
+    public var enableExpertRollbackBackups: Bool = true
 
     var packagePlacements: [TensorPlacement] { manifest.placements }
 
@@ -321,6 +322,42 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     }
 
     public func loadExpertSlices(_ slices: [DistributedRoutedSlice]) throws {
+        if !enableExpertRollbackBackups {
+            let directRequests = try slices.map { routed -> (NVMeSliceReader, SliceReadRequest, Int, ExpertKey) in
+                let slot = routed.cache.slotIndex
+                guard slot >= 0, slot < cacheCapacity else {
+                    throw DistributedBackendError.invalidCacheSlot(slot)
+                }
+                let placement = try expertPlacement(routed: routed)
+                let expected = alignedExpertBytes(channels: Int(routed.slice.channelCount), tileBytes: 36)
+                guard placement.payloadRange.length == UInt64(expected) else {
+                    throw DistributedBackendError.invalidPlacement(placement.tensor.rawValue)
+                }
+                guard let url = resolvedPayloads[placement.payloadPath] else {
+                    throw DistributedBackendError.missingPlacement(placement.payloadPath.rawValue)
+                }
+                let reader = try reader(path: placement.payloadPath, url: url)
+                let dest = expertSlab.contents().advanced(by: slot * slotByteStride)
+                return (reader, SliceReadRequest(
+                    fileOffset: placement.payloadRange.offset,
+                    byteCount: expected, destination: dest
+                ), slot, ExpertKey(
+                    layer: UInt8(try activeExpertLayer ?? Self.expertLayer(placement: placement)),
+                    expert: UInt16(routed.route.expertID)
+                ))
+            }
+            let grouped = Dictionary(grouping: directRequests, by: { ObjectIdentifier($0.0) })
+            for group in grouped.values {
+                let reader = group[0].0
+                try measure(.nvme, operation: "experts.load") {
+                    try reader.readBatch(group.map(\.1))
+                }
+            }
+            for (_, _, slot, key) in directRequests {
+                expertSlotKeys[slot] = key
+            }
+            return
+        }
         rollbackExpertSlices()
         let requests = try slices.map { routed -> (NVMeSliceReader, SliceReadRequest, Int, MTLBuffer, Int, ExpertKey) in
             let slot = routed.cache.slotIndex
