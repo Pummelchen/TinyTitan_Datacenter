@@ -4,7 +4,7 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 
 ## Current snapshot
 
-- Published implementation source: `main` at `8ef54970`; subsequent documentation and diagnostic-tool commits do not change the tested production runtime.
+- Published implementation source: `main` at `3938148e`; subsequent documentation-only commits do not change the tested implementation.
 - Deployed node executable: `~/Downloads/TTDD/bin/ttdd` from `c27ce796` on all four nodes.
 - Milestones **M0, M1, M2, M3, and M4 are 100% complete** under their recorded Phase A gates. M5 is active.
 - All base packages, BF16 MTP overlays, and Q4 MTP expert overlays are deployed and verified on `node1`–`node4`.
