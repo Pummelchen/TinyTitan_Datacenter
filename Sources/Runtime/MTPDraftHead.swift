@@ -72,6 +72,22 @@ public final class MTPDraftHead {
 
     public var tensorCount: Int { placements.count }
 
+    public func placementInfo(named name: String) -> (offset: UInt64, length: UInt64, shape: [Int])? {
+        placements[name]
+    }
+
+    public func readTensorSlice(named name: String, offset: UInt64, length: UInt64) throws -> Data {
+        guard let p = placements[name] else {
+            throw MTPDraftHeadError.missingTensor(name)
+        }
+        let byteCount = Int(length)
+        var data = Data(count: byteCount)
+        try data.withUnsafeMutableBytes { ptr in
+            try readExact(offset: p.offset + offset, byteCount: byteCount, destination: ptr.baseAddress!)
+        }
+        return data
+    }
+
     public func denseWeightBuffer(named name: String) throws -> MTLBuffer {
         if let cached = denseBuffers[name] { return cached }
         guard let p = placements[name] else {

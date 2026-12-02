@@ -372,7 +372,7 @@ public final class MTPDraftState {
         revision += 1
     }
 
-    func restore(_ snapshot: MTPDraftStateSnapshot, advanceRevision: Bool = true) {
+    public func restore(_ snapshot: MTPDraftStateSnapshot, advanceRevision: Bool = true) {
         residual = snapshot.residual
         multiHidden = snapshot.multiHidden
         sampleHidden = snapshot.sampleHidden
@@ -383,7 +383,7 @@ public final class MTPDraftState {
     }
 }
 
-struct MTPDraftStateSnapshot {
+public struct MTPDraftStateSnapshot {
     let residual: [Float]
     let multiHidden: [Float]
     let sampleHidden: [Float]
@@ -392,7 +392,7 @@ struct MTPDraftStateSnapshot {
     let revision: Int
     let qsa: MTPDraftQSAState
 
-    init(state: MTPDraftState) {
+    public init(state: MTPDraftState) {
         residual = state.residual
         multiHidden = state.multiHidden
         sampleHidden = state.sampleHidden

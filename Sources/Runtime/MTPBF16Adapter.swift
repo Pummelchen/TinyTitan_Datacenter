@@ -104,6 +104,34 @@ public final class MTPBF16TensorAdapter {
         )
     }
 
+    public convenience init(overlayRoot: URL) throws {
+        let head = try MTPDraftHead(context: try MetalContext(), overlayDirectory: overlayRoot)
+        try self.init(overlayHead: head, expectedShapes: MTPBF16TensorInventory.production)
+    }
+
+    init(
+        overlayHead: MTPDraftHead,
+        expectedShapes: [String: [Int]],
+        maximumReadBytes: Int = MTPBF16TensorAdapter.defaultMaximumReadBytes
+    ) throws {
+        var map: [String: MTPBF16TensorDescriptor] = [:]
+        for (name, shape) in expectedShapes {
+            guard let info = overlayHead.placementInfo(named: name) else {
+                throw MTPBF16AdapterError.missingTensor(name)
+            }
+            guard info.shape == shape else {
+                throw MTPBF16AdapterError.invalidDescriptor(name)
+            }
+            let byteLength = UInt64(shape.reduce(1, *) * 2)
+            map[name] = MTPBF16TensorDescriptor(name: name, shape: shape, byteLength: byteLength)
+        }
+        self.descriptors = map
+        self.maximumReadBytes = maximumReadBytes
+        self.readBody = { name, offset, length in
+            try overlayHead.readTensorSlice(named: name, offset: offset, length: length)
+        }
+    }
+
     init(
         packageRoot: URL,
         clusterManifests: [NodePackageManifest]? = nil,

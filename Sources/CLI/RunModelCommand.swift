@@ -282,12 +282,19 @@ public enum RunModelCommand {
                 }
             }
 
-            let mtpHead: MTPDraftHead? = options.mtpK > 0
-                ? try MTPDraftHead(
-                    context: runtime.backend.metalContext,
-                    overlayDirectory: MTPDraftHead.defaultOverlayDirectory(rank: options.rank)
+            let mtpAdapter: MTPDraftPrimitiveAdapter?
+            let mtpState: MTPDraftState?
+            if options.mtpK > 0 {
+                let tensors = try MTPBF16TensorAdapter(
+                    overlayRoot: MTPDraftHead.defaultOverlayDirectory(rank: options.rank)
                 )
-                : nil
+                tensors.metalContext = runtime.backend.metalContext
+                mtpAdapter = MTPDraftPrimitiveAdapter(tensors: tensors)
+                mtpState = MTPDraftState()
+            } else {
+                mtpAdapter = nil
+                mtpState = nil
+            }
 
             let tDecodeStart = DispatchTime.now().uptimeNanoseconds
             var decodeSteps = 0
@@ -295,35 +302,34 @@ public enum RunModelCommand {
                 while generated.count < options.maxTokens {
                     let stepStart = DispatchTime.now().uptimeNanoseconds
                     let emitted: [DistributedModelStepResult]
-                    if let mtpHead, options.mtpK > 0, let lastTok = runner.lastOutputToken,
+                    if let mtpAdapter, let mtpState, options.mtpK > 0, let lastTok = runner.lastOutputToken,
                        options.maxTokens - generated.count > 1
                     {
                         let k = min(options.mtpK, options.maxTokens - generated.count - 1)
                         var drafts: [Int] = []
                         drafts.reserveCapacity(k)
-                        var draftResidual = runner.residual
+                        let mtpSnapshot = MTPDraftStateSnapshot(state: mtpState)
+                        var draftHidden = runner.residual.map(Float.init)
                         var draftTok = lastTok
                         for _ in 0..<k {
                             let emb = try runtime.backend.embeddingRow(
                                 token: draftTok, vocabularySize: config.vocabularySize
                             )
-                            let fullEmb: [Float]
-                            if emb.isEmpty {
-                                fullEmb = [Float](repeating: 0, count: 2_560)
-                            } else {
-                                fullEmb = emb
-                            }
-                            var broadcastEmb = fullEmb
+                            var broadcastEmb = emb.isEmpty ? [Float](repeating: 0, count: 2_560) : emb
                             let shardSize = config.vocabularySize / 4
                             guard let root = Rank(rawValue: UInt8(draftTok / shardSize)) else {
                                 throw DistributedModelRunnerError.invalidToken(draftTok)
                             }
                             try runtime.coordinatedTransport.broadcastFP32(&broadcastEmb, root: root)
-                            draftResidual = try mtpHead.draftPreFCResidual(
-                                residual: draftResidual, tokenEmbedding: broadcastEmb
+                            let draftResult = try mtpAdapter.draft(
+                                hidden: draftHidden,
+                                embedding: broadcastEmb,
+                                state: mtpState,
+                                lmHead: { _ in [0] }
                             )
+                            draftHidden = draftResult.residual
                             let decision = try runtime.backend.finalDecision(
-                                residual: draftResidual,
+                                residual: draftHidden.map(Float16.init),
                                 vocabularySize: config.vocabularySize,
                                 transport: runtime.coordinatedTransport
                             )
@@ -331,6 +337,9 @@ public enum RunModelCommand {
                             draftTok = decision.token
                         }
                         emitted = try runner.verifySpeculative(draftTokens: drafts)
+                        if emitted.count <= k {
+                            mtpState.restore(mtpSnapshot)
+                        }
                     } else {
                         emitted = [try runner.decode()]
                     }
