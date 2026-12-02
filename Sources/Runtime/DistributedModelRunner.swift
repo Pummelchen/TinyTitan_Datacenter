@@ -210,6 +210,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
 
     public let configuration: DistributedModelRunConfiguration
     public private(set) var residual: [Float16]
+    public private(set) var speculativeCommitResidual: [Float16]?
     public private(set) var nextPosition = 0
     public private(set) var lastOutputToken: Int?
     public private(set) var phase: DistributedModelRunnerPhase = .ready
@@ -248,6 +249,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         tokens: [Int],
         onPromptHidden: ((_ tokenIndex: Int, _ residual: [Float16]) throws -> Void)? = nil
     ) throws -> [DistributedModelStepResult] {
+        speculativeCommitResidual = nil
         try validateAvailable()
         guard !tokens.isEmpty else { throw DistributedModelRunnerError.emptyPrefill }
         try validateCapacity(tokenCount: tokens.count)
@@ -329,6 +331,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
     }
 
     public func decode() throws -> DistributedModelStepResult {
+        speculativeCommitResidual = nil
         try validateAvailable()
         guard let token = lastOutputToken else {
             throw DistributedModelRunnerError.missingGeneratedToken
@@ -347,6 +350,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
     /// Lossless greedy verification: emits all matching draft tokens plus the next target token
     /// (up to `K + 1` tokens), rolling back to the exact accepted prefix on any mismatch.
     public func verifySpeculative(draftTokens: [Int]) throws -> [DistributedModelStepResult] {
+        speculativeCommitResidual = nil
         try validateAvailable()
         guard !draftTokens.isEmpty else { return [try decode()] }
         guard let currentToken = lastOutputToken else {
@@ -461,6 +465,9 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                 )
                 residual = residuals[mismatch]
             } else {
+                speculativeCommitResidual = Self.acceptedSpeculativeResidual(
+                    residuals: residuals, acceptedResultCount: acceptedResults.count
+                )
                 residual = residuals[residuals.count - 1]
             }
 
@@ -472,6 +479,13 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             batch.backend.restoreSpeculativeSnapshot(lightSnapshot)
             try failOperation(error, rollbackTo: nil)
         }
+    }
+
+    static func acceptedSpeculativeResidual(
+        residuals: [[Float16]], acceptedResultCount: Int
+    ) -> [Float16]? {
+        guard residuals.count >= 2, acceptedResultCount == residuals.count else { return nil }
+        return residuals[residuals.count - 2]
     }
 
     public func checkpoint() throws -> DistributedModelCheckpoint {
@@ -548,6 +562,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             throw error
         }
         residual = checkpoint.residual
+        speculativeCommitResidual = nil
         nextPosition = checkpoint.nextPosition
         lastOutputToken = checkpoint.lastOutputToken
         phase = checkpoint.phase

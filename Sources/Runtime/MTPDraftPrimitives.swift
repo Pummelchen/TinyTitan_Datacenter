@@ -419,10 +419,14 @@ public final class MTPDraftState {
     public init() {}
 
     fileprivate func apply(result: MTPDraftResult) {
-        residual = result.residual
-        multiHidden = result.multiHidden
+        apply(residual: result.residual, multiHidden: result.multiHidden)
         sampleHidden = result.sampleHidden
         vocabularySize = result.logits.count
+    }
+
+    fileprivate func apply(residual: [Float], multiHidden: [Float]) {
+        self.residual = residual
+        self.multiHidden = multiHidden
         nextPosition += 1
         revision += 1
     }
@@ -498,6 +502,11 @@ public struct MTPDraftResult: Equatable, Sendable {
 }
 
 public enum MTPDraftExecutor {
+    private struct LayerResult {
+        let residual: [Float]
+        let multiHidden: [Float]
+    }
+
     public static func run(
         hidden: [Float], embedding: [Float], hiddenNorm: [Float], embeddingNorm: [Float],
         fcHidden: ([Float]) throws -> [Float], fcEmbedding: ([Float]) throws -> [Float],
@@ -505,32 +514,11 @@ public enum MTPDraftExecutor {
     ) throws -> MTPDraftResult {
         let snapshot = MTPDraftStateSnapshot(state: state)
         do {
-            let combined = try MTPPreFC.combine(
+            let layer = try executeLayer(
                 hidden: hidden, embedding: embedding, hiddenNorm: hiddenNorm, embeddingNorm: embeddingNorm,
-                fcHidden: fcHidden, fcEmbedding: fcEmbedding
+                fcHidden: fcHidden, fcEmbedding: fcEmbedding, operations: operations, state: state
             )
-            let attention = try operations.attentionRead(combined.residual)
-            try require(attention.input.count == MTPPreFC.hiddenDim, "MTP attention HC input")
-            try require(attention.normalized.count == MTPPreFC.hiddenWidth, "MTP attention HC norm")
-            let qsa = try MTPBF16.rounded(
-                operations.qsa(attention.input, state.nextPosition, state.qsa),
-                count: MTPPreFC.hiddenDim, "MTP QSA"
-            )
-            let attentionResidual = try MTPBF16.rounded(
-                operations.attentionWrite(combined.residual, attention.normalized, qsa),
-                count: MTPPreFC.hiddenWidth, "MTP attention HC write"
-            )
-            let mlp = try operations.mlpRead(attentionResidual)
-            try require(mlp.input.count == MTPPreFC.hiddenDim, "MTP MLP HC input")
-            try require(mlp.normalized.count == MTPPreFC.hiddenWidth, "MTP MLP HC norm")
-            let multiHidden = try MTPBF16.rounded(
-                operations.moe(mlp.input), count: MTPPreFC.hiddenDim, "MTP MoE"
-            )
-            let residual = try MTPBF16.rounded(
-                operations.mlpWrite(attentionResidual, mlp.normalized, multiHidden),
-                count: MTPPreFC.hiddenWidth, "MTP MLP HC write"
-            )
-            let mixed = try operations.mixerRead(residual)
+            let mixed = try operations.mixerRead(layer.residual)
             try require(mixed.normalized.count == MTPPreFC.hiddenWidth, "MTP mixer HC norm")
             let sampleHidden = try MTPBF16.rounded(
                 mixed.input, count: MTPPreFC.hiddenDim, "MTP mixer HC input"
@@ -538,7 +526,7 @@ public enum MTPDraftExecutor {
             let logits = try operations.lmHead(sampleHidden)
             let token = try MTPBF16.greedyArgmax(logits)
             let result = MTPDraftResult(
-                residual: residual, multiHidden: multiHidden, sampleHidden: sampleHidden,
+                residual: layer.residual, multiHidden: layer.multiHidden, sampleHidden: sampleHidden,
                 logits: logits, token: token
             )
             state.apply(result: result)
@@ -547,6 +535,57 @@ public enum MTPDraftExecutor {
             state.restore(snapshot)
             throw error
         }
+    }
+
+    public static func commit(
+        hidden: [Float], embedding: [Float], hiddenNorm: [Float], embeddingNorm: [Float],
+        fcHidden: ([Float]) throws -> [Float], fcEmbedding: ([Float]) throws -> [Float],
+        operations: MTPDraftLayerOperations, state: MTPDraftState
+    ) throws {
+        let snapshot = MTPDraftStateSnapshot(state: state)
+        do {
+            let layer = try executeLayer(
+                hidden: hidden, embedding: embedding, hiddenNorm: hiddenNorm, embeddingNorm: embeddingNorm,
+                fcHidden: fcHidden, fcEmbedding: fcEmbedding, operations: operations, state: state
+            )
+            state.apply(residual: layer.residual, multiHidden: layer.multiHidden)
+        } catch {
+            state.restore(snapshot)
+            throw error
+        }
+    }
+
+    private static func executeLayer(
+        hidden: [Float], embedding: [Float], hiddenNorm: [Float], embeddingNorm: [Float],
+        fcHidden: ([Float]) throws -> [Float], fcEmbedding: ([Float]) throws -> [Float],
+        operations: MTPDraftLayerOperations, state: MTPDraftState
+    ) throws -> LayerResult {
+        let combined = try MTPPreFC.combine(
+            hidden: hidden, embedding: embedding, hiddenNorm: hiddenNorm, embeddingNorm: embeddingNorm,
+            fcHidden: fcHidden, fcEmbedding: fcEmbedding
+        )
+        let attention = try operations.attentionRead(combined.residual)
+        try require(attention.input.count == MTPPreFC.hiddenDim, "MTP attention HC input")
+        try require(attention.normalized.count == MTPPreFC.hiddenWidth, "MTP attention HC norm")
+        let qsa = try MTPBF16.rounded(
+            operations.qsa(attention.input, state.nextPosition, state.qsa),
+            count: MTPPreFC.hiddenDim, "MTP QSA"
+        )
+        let attentionResidual = try MTPBF16.rounded(
+            operations.attentionWrite(combined.residual, attention.normalized, qsa),
+            count: MTPPreFC.hiddenWidth, "MTP attention HC write"
+        )
+        let mlp = try operations.mlpRead(attentionResidual)
+        try require(mlp.input.count == MTPPreFC.hiddenDim, "MTP MLP HC input")
+        try require(mlp.normalized.count == MTPPreFC.hiddenWidth, "MTP MLP HC norm")
+        let multiHidden = try MTPBF16.rounded(
+            operations.moe(mlp.input), count: MTPPreFC.hiddenDim, "MTP MoE"
+        )
+        let residual = try MTPBF16.rounded(
+            operations.mlpWrite(attentionResidual, mlp.normalized, multiHidden),
+            count: MTPPreFC.hiddenWidth, "MTP MLP HC write"
+        )
+        return LayerResult(residual: residual, multiHidden: multiHidden)
     }
 
     private static func require(_ condition: Bool, _ name: String) throws {

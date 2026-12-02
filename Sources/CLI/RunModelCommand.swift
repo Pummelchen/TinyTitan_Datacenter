@@ -194,6 +194,7 @@ public struct RunModelReport: Codable, Equatable, Sendable {
     public let mtpProposed: Int?
     public let mtpAccepted: Int?
     public let mtpDraftSeconds: Double?
+    public let mtpDraftedTokens: [Int]?
     public let decodeMeasurement: ClusterDecodeMeasurement?
 }
 
@@ -217,6 +218,36 @@ public enum RunModelCommand {
         guard measurement.allRanksWithinMemoryAndSwapLimits else {
             throw RunModelGateError.resourceOrSwapLimitsExceeded
         }
+    }
+
+    static func acceptedMTPDraftCount(
+        drafts: [Int], emitted: [DistributedModelStepResult]
+    ) -> Int {
+        var accepted = 0
+        while accepted < drafts.count, accepted < emitted.count,
+              emitted[accepted].outputToken == drafts[accepted] {
+            accepted += 1
+        }
+        return accepted
+    }
+
+    static func restoreMTPStateAfterVerification(
+        state: MTPDraftState,
+        preProposal: MTPDraftStateSnapshot,
+        proposals: [MTPDraftStateSnapshot],
+        accepted: Int
+    ) {
+        guard accepted < proposals.count else { return }
+        state.restore(accepted == 0 ? preProposal : proposals[accepted - 1])
+    }
+
+    static func acceptedK1Commit(
+        emitted: [DistributedModelStepResult],
+        proposalCount: Int,
+        residual: [Float16]?
+    ) -> (token: Int, hidden: [Float])? {
+        guard proposalCount == 1, emitted.count == 2, let residual else { return nil }
+        return (emitted[0].outputToken, residual.map(Float.init))
     }
 
     private static func execute(
@@ -323,6 +354,7 @@ public enum RunModelCommand {
 
             var mtpProposedTotal = 0
             var mtpAcceptedTotal = 0
+            var mtpDraftedTokens: [Int] = []
             var mtpDraftNs: UInt64 = 0
             let tDecodeStart = DispatchTime.now().uptimeNanoseconds
             var decodeSteps = 0
@@ -336,6 +368,7 @@ public enum RunModelCommand {
                         let k = min(options.mtpK, options.maxTokens - generated.count - 1)
                         var drafts: [Int] = []
                         drafts.reserveCapacity(k)
+                        let mtpPreProposal = MTPDraftStateSnapshot(state: mtpState)
                         var mtpSnapshots: [MTPDraftStateSnapshot] = []
                         mtpSnapshots.reserveCapacity(k)
                         var draftHidden = runner.residual.map(Float.init)
@@ -370,14 +403,38 @@ public enum RunModelCommand {
                             mtpSnapshots.append(MTPDraftStateSnapshot(state: mtpState))
                             draftHidden = draftResult.residual
                             drafts.append(draftedToken)
+                            mtpDraftedTokens.append(draftedToken)
                             draftTok = draftedToken
                         }
                         mtpProposedTotal += drafts.count
                         emitted = try runner.verifySpeculative(draftTokens: drafts)
-                        let accepted = max(0, emitted.count - 1)
+                        let accepted = acceptedMTPDraftCount(drafts: drafts, emitted: emitted)
                         mtpAcceptedTotal += accepted
-                        if accepted < k {
-                            mtpState.restore(mtpSnapshots[accepted])
+                        restoreMTPStateAfterVerification(
+                            state: mtpState,
+                            preProposal: mtpPreProposal,
+                            proposals: mtpSnapshots,
+                            accepted: accepted
+                        )
+                        if let commit = acceptedK1Commit(
+                            emitted: emitted,
+                            proposalCount: drafts.count,
+                            residual: runner.speculativeCommitResidual
+                        ) {
+                            let emb = try runtime.backend.embeddingRow(
+                                token: commit.token, vocabularySize: config.vocabularySize
+                            )
+                            var broadcastEmb = emb.isEmpty ? [Float](repeating: 0, count: 2_560) : emb
+                            let shardSize = config.vocabularySize / 4
+                            guard let root = Rank(rawValue: UInt8(commit.token / shardSize)) else {
+                                throw DistributedModelRunnerError.invalidToken(commit.token)
+                            }
+                            try runtime.coordinatedTransport.broadcastFP32(&broadcastEmb, root: root)
+                            try mtpAdapter.commit(
+                                hidden: commit.hidden,
+                                embedding: broadcastEmb,
+                                state: mtpState
+                            )
                         }
                     } else {
                         emitted = [try runner.decode()]
@@ -465,6 +522,7 @@ public enum RunModelCommand {
                 mtpProposed: mtpProposedTotal > 0 ? mtpProposedTotal : nil,
                 mtpAccepted: mtpProposedTotal > 0 ? mtpAcceptedTotal : nil,
                 mtpDraftSeconds: mtpProposedTotal > 0 ? Double(mtpDraftNs) / 1_000_000_000.0 : nil,
+                mtpDraftedTokens: mtpDraftedTokens.isEmpty ? nil : mtpDraftedTokens,
                 decodeMeasurement: measurement
             )
 

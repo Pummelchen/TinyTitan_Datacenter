@@ -1000,7 +1000,34 @@ public final class MTPDraftPrimitiveAdapter {
         hidden: [Float], embedding: [Float], state: MTPDraftState,
         lmHead: @escaping ([Float]) throws -> [Float]
     ) throws -> MTPDraftResult {
-        let operations = MTPDraftLayerOperations(
+        try MTPDraftExecutor.run(
+            hidden: hidden, embedding: embedding,
+            hiddenNorm: tensors.bf16Values(named: "mtp.pre_fc_norm_hidden.weight"),
+            embeddingNorm: tensors.bf16Values(named: "mtp.pre_fc_norm_embedding.weight"),
+            fcHidden: { try tensors.gemv(named: "mtp.fc_hidden.weight", input: $0) },
+            fcEmbedding: { try tensors.gemv(named: "mtp.fc_embedding.weight", input: $0) },
+            operations: operations(lmHead: lmHead), state: state
+        )
+    }
+
+    public func commit(hidden: [Float], embedding: [Float], state: MTPDraftState) throws {
+        try MTPDraftExecutor.commit(
+            hidden: hidden, embedding: embedding,
+            hiddenNorm: tensors.bf16Values(named: "mtp.pre_fc_norm_hidden.weight"),
+            embeddingNorm: tensors.bf16Values(named: "mtp.pre_fc_norm_embedding.weight"),
+            fcHidden: { try tensors.gemv(named: "mtp.fc_hidden.weight", input: $0) },
+            fcEmbedding: { try tensors.gemv(named: "mtp.fc_embedding.weight", input: $0) },
+            operations: operations(lmHead: { _ in
+                throw MTPError.invalidTransaction("no-head commit invoked LM head")
+            }),
+            state: state
+        )
+    }
+
+    private func operations(
+        lmHead: @escaping ([Float]) throws -> [Float]
+    ) -> MTPDraftLayerOperations {
+        MTPDraftLayerOperations(
             mixerRead: { try self.hyperConnectionRead(.mixer, residual: $0) },
             attentionRead: { try self.hyperConnectionRead(.attention, residual: $0) },
             qsa: { try self.qsa(input: $0, position: $1, state: $2) },
@@ -1013,14 +1040,6 @@ public final class MTPDraftPrimitiveAdapter {
                 try self.hyperConnectionWrite(.mlp, residual: $0, normalized: $1, blockOutput: $2)
             },
             lmHead: lmHead
-        )
-        return try MTPDraftExecutor.run(
-            hidden: hidden, embedding: embedding,
-            hiddenNorm: tensors.bf16Values(named: "mtp.pre_fc_norm_hidden.weight"),
-            embeddingNorm: tensors.bf16Values(named: "mtp.pre_fc_norm_embedding.weight"),
-            fcHidden: { try tensors.gemv(named: "mtp.fc_hidden.weight", input: $0) },
-            fcEmbedding: { try tensors.gemv(named: "mtp.fc_embedding.weight", input: $0) },
-            operations: operations, state: state
         )
     }
 
