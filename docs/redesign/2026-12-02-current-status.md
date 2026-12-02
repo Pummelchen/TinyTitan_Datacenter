@@ -70,6 +70,11 @@ Only the rank-local layer-3 QSA query/gate projection has a real compiled-model 
 - Before every distributed run, verify all four consoles, ring peers, fans, Tailscale, Wi-Fi/default route, memory/swap, and live processes. Never run degraded on three nodes.
 - Commit completed, reviewed, tested scopes to `main`, then synchronize the wiki tracker and status pages.
 
+## Open diagnostics
+
+- A K=0 profiling attempt on the current arithmetic build failed without a performance result. One rank received a secondary abort frame while expecting broadcast, another reported `ioFailed(49)`, and two reached the whole-run timeout. The ring was healthy afterward and no process survived. The initiating fault is under investigation; this is not a valid performance measurement.
+- Source-only MTP comparison is exhausted. Localizing the remaining low acceptance requires one pinned-TT first-draft capture with the target hidden and ordered intermediate tensors. No such artifact exists yet; do not infer correctness from proposal acceptance alone or generate unrelated tensor substitutions.
+
 ## Historical evidence
 
 The original token regression, GDN arithmetic correction, and early short-run resource failures are preserved in [four-node qualification](2026-12-02-four-node-qualification.md) and [GDN arithmetic evidence](2026-12-02-gdn-arithmetic.md). Those documents explain the debugging history; their old open-status banners are superseded by this page.
