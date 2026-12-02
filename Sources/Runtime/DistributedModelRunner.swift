@@ -173,6 +173,7 @@ extension DistributedBatchExecutor: DistributedModelBatchExecuting {}
 public protocol DistributedModelRunnerBackend: AnyObject {
     func embedding(token: Int) throws -> [Float16]
     func applyPLE(token: Int, position: Int, residual: [Float16]) throws -> [Float16]
+    func rewindPLEPreviousTokens(to count: Int)
     func finalDecision(residual: [Float16]) throws -> (logit: Float, token: Int)
     func captureFullState() throws -> Data
     func validateFullState(_ data: Data) throws
@@ -188,6 +189,7 @@ public protocol DistributedModelRunnerBackend: AnyObject {
 }
 
 extension DistributedModelRunnerBackend {
+    public func rewindPLEPreviousTokens(to count: Int) {}
     public func checkpointDescriptor() throws -> DistributedCheckpointDescriptor { .unspecified }
     public var requiresCompleteCheckpointIdentity: Bool { true }
     public func normalizingLayerCheckpointDescriptor(
@@ -453,6 +455,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                     batch.backend.restorePLEHistory(pleStepSnapshots[mismatch])
                 }
                 let acceptedEnd = startPos + mismatch + 1
+                backend.rewindPLEPreviousTokens(to: acceptedEnd)
                 batch.backend.setSpeculativePositions(
                     currentPosition: acceptedEnd, qsaPosition: acceptedEnd
                 )

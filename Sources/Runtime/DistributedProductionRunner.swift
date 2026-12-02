@@ -49,6 +49,12 @@ public final class DistributedProductionRunnerBackend: DistributedModelRunnerBac
         return output
     }
 
+    public func rewindPLEPreviousTokens(to count: Int) {
+        if previousTokens.count > count {
+            previousTokens.removeLast(previousTokens.count - count)
+        }
+    }
+
     public func finalDecision(residual: [Float16]) throws -> (logit: Float, token: Int) {
         try backend.finalDecision(
             residual: residual, vocabularySize: configuration.vocabularySize, transport: transport
