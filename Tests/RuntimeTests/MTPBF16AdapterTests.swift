@@ -139,8 +139,11 @@ final class MTPBF16AdapterTests: XCTestCase {
 
         let embeddingScale = 1 / sqrt(Float(4) / 2_560 + 1e-6)
         let expectedEmbedding = independentAdapterBF16(2 * embeddingScale)
-        XCTAssertEqual(result.residual[0], independentAdapterBF16(result.normalizedHidden[0] + expectedEmbedding))
-        XCTAssertEqual(result.residual[2_560], expectedEmbedding)
+        let collapsed = independentAdapterBF16(result.normalizedHidden[0] / 4)
+        let fused = independentAdapterBF16(collapsed + expectedEmbedding)
+        for stream in 0..<4 {
+            XCTAssertEqual(result.residual[stream * 2_560], fused)
+        }
         XCTAssertEqual(result.residual.count, 10_240)
     }
 
@@ -160,11 +163,124 @@ final class MTPBF16AdapterTests: XCTestCase {
             XCTAssertEqual(result.normalized.count, 10_240)
         }
     }
+
+    func testPrimitiveAdapterWritesBothLayerHyperConnectionsWithRealBF16Injection() throws {
+        let shapes = [
+            "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight": [4, 10_240],
+            "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight": [4, 10_240],
+        ]
+        let fixture = try MTPAdapterFixture.source(shapes: shapes)
+        defer { fixture.cleanup() }
+        let adapter = try MTPBF16TensorAdapter(sourceRoot: fixture.root, expectedShapes: shapes)
+        let primitives = MTPDraftPrimitiveAdapter(tensors: adapter)
+        var residual = [Float](repeating: 1, count: 10_240)
+        var block = [Float](repeating: 0, count: 2_560)
+        residual[2_560] = 2
+        block[0] = 0.5
+
+        for part in [MTPHyperConnectionPart.attention, .mlp] {
+            let result = try primitives.hyperConnectionWrite(
+                part, residual: residual,
+                normalized: [Float](repeating: 1, count: 10_240), blockOutput: block
+            )
+            XCTAssertEqual(result.count, 10_240)
+            for stream in 0..<4 {
+                XCTAssertEqual(result[stream * 2_560], stream == 1 ? 2.5 : 1.5)
+            }
+        }
+    }
+
+    func testPrimitiveAdapterQSAUsesFusedIndexProjectionAndDraftKVState() throws {
+        let shapes = [
+            "mtp.layers.0.self_attn.q_proj.weight": [16, 2],
+            "mtp.layers.0.self_attn.k_proj.weight": [8, 2],
+            "mtp.layers.0.self_attn.v_proj.weight": [8, 2],
+            "mtp.layers.0.self_attn.o_proj.weight": [2, 8],
+            "mtp.layers.0.self_attn.q_norm.weight": [8],
+            "mtp.layers.0.self_attn.k_norm.weight": [8],
+            "mtp.layers.0.self_attn.indexer.index_qk_proj.weight": [8, 2],
+            "mtp.layers.0.self_attn.indexer.q_layernorm.weight": [4],
+            "mtp.layers.0.self_attn.indexer.k_layernorm.weight": [4],
+        ]
+        let overrides = [
+            "mtp.layers.0.self_attn.q_proj.weight": Data(count: 16 * 2 * 2),
+            "mtp.layers.0.self_attn.k_proj.weight": Data(count: 8 * 2 * 2),
+            "mtp.layers.0.self_attn.indexer.index_qk_proj.weight": Data(count: 8 * 2 * 2),
+            "mtp.layers.0.self_attn.v_proj.weight": adapterMatrix(rows: 8, columns: 2, entries: [
+                (0, 0, 1), (1, 1, 1), (2, 0, 0.5),
+            ]),
+            "mtp.layers.0.self_attn.o_proj.weight": adapterMatrix(rows: 2, columns: 8, entries: [
+                (0, 0, 1), (1, 1, 1),
+            ]),
+        ]
+        let fixture = try MTPAdapterFixture.source(shapes: shapes, overrides: overrides)
+        defer { fixture.cleanup() }
+        let adapter = try MTPBF16TensorAdapter(sourceRoot: fixture.root, expectedShapes: shapes)
+        let primitives = MTPDraftPrimitiveAdapter(tensors: adapter)
+        let state = MTPDraftQSAState()
+
+        let output = try primitives.qsa(input: [1, 1], position: 0, state: state)
+
+        XCTAssertEqual(output, [0.5, 0.5])
+        XCTAssertEqual(state.keys.count, 8)
+        XCTAssertEqual(state.values, [1, 1, 0.5, 0, 0, 0, 0, 0])
+        XCTAssertEqual(state.indexerKeys.count, 4)
+        XCTAssertThrowsError(try primitives.qsa(input: [1], position: 0, state: state))
+        XCTAssertEqual(state.keys.count, 8)
+    }
+
+    func testPrimitiveAdapterMoEReadsRoutedExpertAndSharedBF16Tensors() throws {
+        let shapes = [
+            "mtp.layers.0.mlp.gate.weight": [2, 2],
+            "mtp.layers.0.mlp.experts.gate_up_proj": [2, 4, 2],
+            "mtp.layers.0.mlp.experts.down_proj": [2, 2, 2],
+            "mtp.layers.0.mlp.shared_expert.gate_proj.weight": [2, 2],
+            "mtp.layers.0.mlp.shared_expert.up_proj.weight": [2, 2],
+            "mtp.layers.0.mlp.shared_expert.down_proj.weight": [2, 2],
+            "mtp.layers.0.mlp.shared_expert_gate.weight": [1, 2],
+        ]
+        let gateUp = adapterMatrix(rows: 8, columns: 2, entries: [
+            (0, 0, 1), (2, 0, 2),
+        ])
+        let down = adapterMatrix(rows: 4, columns: 2, entries: [(0, 0, 1)])
+        let router = adapterMatrix(rows: 2, columns: 2, entries: [(1, 0, -100)])
+        let fixture = try MTPAdapterFixture.source(
+            shapes: shapes,
+            overrides: [
+                "mtp.layers.0.mlp.experts.gate_up_proj": gateUp,
+                "mtp.layers.0.mlp.experts.down_proj": down,
+                "mtp.layers.0.mlp.gate.weight": router,
+                "mtp.layers.0.mlp.shared_expert.gate_proj.weight": Data(count: 2 * 2 * 2),
+                "mtp.layers.0.mlp.shared_expert.up_proj.weight": Data(count: 2 * 2 * 2),
+                "mtp.layers.0.mlp.shared_expert.down_proj.weight": Data(count: 2 * 2 * 2),
+                "mtp.layers.0.mlp.shared_expert_gate.weight": Data(count: 1 * 2 * 2),
+            ]
+        )
+        defer { fixture.cleanup() }
+        let adapter = try MTPBF16TensorAdapter(sourceRoot: fixture.root, expectedShapes: shapes)
+        let primitives = MTPDraftPrimitiveAdapter(tensors: adapter)
+
+        XCTAssertEqual(try primitives.moe(input: [1, 0]), [1.4609375, 0])
+        XCTAssertThrowsError(try primitives.moe(input: [1, .nan]))
+    }
 }
 
 private func independentAdapterBF16(_ value: Float) -> Float {
     let bits = value.bitPattern
     return Float(bitPattern: (bits &+ 0x7FFF &+ ((bits >> 16) & 1)) & 0xFFFF_0000)
+}
+
+private func adapterMatrix(
+    rows: Int, columns: Int, entries: [(row: Int, column: Int, value: Float)]
+) -> Data {
+    var data = Data(count: rows * columns * 2)
+    for entry in entries {
+        let bits = UInt16(independentAdapterBF16(entry.value).bitPattern >> 16)
+        let offset = (entry.row * columns + entry.column) * 2
+        data[offset] = UInt8(truncatingIfNeeded: bits)
+        data[offset + 1] = UInt8(truncatingIfNeeded: bits >> 8)
+    }
+    return data
 }
 
 private struct MTPAdapterFixture {
@@ -203,7 +319,8 @@ private struct MTPAdapterFixture {
     func cleanup() { try? FileManager.default.removeItem(at: root) }
 
     static func source(
-        shapes: [String: [Int]], nonBF16Name: String? = nil, identityMatrices: Bool = false
+        shapes: [String: [Int]], nonBF16Name: String? = nil, identityMatrices: Bool = false,
+        overrides: [String: Data] = [:]
     ) throws -> MTPAdapterFixture {
         let root = temporaryRoot("source")
         let fm = FileManager.default
@@ -217,8 +334,12 @@ private struct MTPAdapterFixture {
                 identity: identityMatrices && (name == "mtp.fc_hidden.weight" || name == "mtp.fc_embedding.weight"),
                 norm: name.hasSuffix("norm.weight") || name.contains("norm_hidden") || name.contains("norm_embedding")
             )
-            if name.contains("input_mix_weight") {
+            if name.contains("input_mix_weight") || name.contains("block_inject_weight") {
                 payloads[name] = Data(count: shape.reduce(1, *) * 2)
+            }
+            if let override = overrides[name] {
+                precondition(override.count == shape.reduce(1, *) * 2)
+                payloads[name] = override
             }
         }
         let model = try residentFile(shapes: shapes, payloads: payloads, nonBF16Name: nonBF16Name)

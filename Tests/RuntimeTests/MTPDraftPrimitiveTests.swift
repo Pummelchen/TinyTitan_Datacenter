@@ -2,12 +2,13 @@ import XCTest
 @testable import Runtime
 
 final class MTPDraftPrimitiveTests: XCTestCase {
-    func testPreFCNormalizesFullHiddenAndAddsEmbeddingOnEveryStream() throws {
+    func testPreFCMeanCollapsesHiddenBeforeOneProjectionAndExpandsFusedResidual() throws {
         let hidden = (0..<10_240).map { Float($0 % 23) * 0.1 - 1 }
         let embedding = (0..<2_560).map { Float($0 % 7) * 0.25 - 0.5 }
         let hiddenNorm = [Float](repeating: 1, count: 10_240)
         let embeddingNorm = [Float](repeating: 1, count: 2_560)
         var hiddenCalls: [[Float]] = []
+        var embeddingCalls = 0
 
         let result = try MTPPreFC.combine(
             hidden: hidden, embedding: embedding,
@@ -16,28 +17,31 @@ final class MTPDraftPrimitiveTests: XCTestCase {
                 hiddenCalls.append($0)
                 return $0
             },
-            fcEmbedding: { $0.map { $0 * 0.5 } }
+            fcEmbedding: {
+                embeddingCalls += 1
+                return $0.map { $0 * 0.5 }
+            }
         )
 
         let scale = 1 / sqrt(hidden.reduce(Float.zero) { $0 + $1 * $1 } / 10_240 + 1e-6)
         let embeddingScale = 1 / sqrt(embedding.reduce(Float.zero) { $0 + $1 * $1 } / 2_560 + 1e-6)
-        XCTAssertEqual(hiddenCalls.count, 4)
-        for stream in 0..<4 {
-            XCTAssertEqual(hiddenCalls[stream].count, 2_560)
-            XCTAssertEqual(hiddenCalls[stream][0], independentBF16(hidden[stream * 2_560] * scale), accuracy: 0)
-            for column in [0, 1, 17, 2_559] {
+        XCTAssertEqual(hiddenCalls.count, 1)
+        XCTAssertEqual(embeddingCalls, 1)
+        XCTAssertEqual(hiddenCalls[0].count, 2_560)
+        for column in [0, 1, 17, 2_559] {
+            let normalized = (0..<4).map { stream in
+                independentBF16(hidden[stream * 2_560 + column] * scale)
+            }
+            let collapsed = independentBF16(normalized.reduce(0, +) / 4)
+            let normalizedEmbedding = independentBF16(independentBF16(embedding[column] * embeddingScale) * 0.5)
+            let fused = independentBF16(collapsed + normalizedEmbedding)
+            XCTAssertEqual(hiddenCalls[0][column], collapsed, accuracy: 0)
+            for stream in 0..<4 {
                 let index = stream * 2_560 + column
-                let normalizedHidden = independentBF16(hidden[index] * scale)
-                let normalizedEmbedding = independentBF16(independentBF16(embedding[column] * embeddingScale) * 0.5)
-                XCTAssertEqual(result.normalizedHidden[index], normalizedHidden, accuracy: 2e-7)
-                XCTAssertEqual(
-                    result.residual[index],
-                    independentBF16(normalizedHidden + normalizedEmbedding),
-                    accuracy: 0
-                )
+                XCTAssertEqual(result.normalizedHidden[index], normalized[stream], accuracy: 0)
+                XCTAssertEqual(result.residual[index], fused, accuracy: 0)
             }
         }
-        XCTAssertNotEqual(result.residual[0], result.residual[2_560])
     }
 
     func testHyperConnectionMixerMatchesIndependentBF16NumericalOracle() throws {
@@ -66,6 +70,30 @@ final class MTPDraftPrimitiveTests: XCTestCase {
         XCTAssertEqual(result.input, [0.279296875, 1.0390625])
     }
 
+    func testHyperConnectionWriteMatchesIndependentBF16Oracle() throws {
+        let result = try MTPHyperConnectionMixer.write(
+            residual: [1, 2, 3, 4], normalized: [1, 2, 3, 4], blockOutput: [0.5, -1],
+            hiddenDim: 2, streams: 2, inject: { _ in [0, 2] }
+        )
+
+        let secondGate = independentBF16(2 / (1 + exp(-1)))
+        XCTAssertEqual(result, [
+            1.5, 1,
+            independentBF16(3 + 0.5 * secondGate), independentBF16(4 - secondGate),
+        ])
+    }
+
+    func testHyperConnectionWriteRejectsMalformedAndNonfiniteValues() throws {
+        XCTAssertThrowsError(try MTPHyperConnectionMixer.write(
+            residual: [1], normalized: [1], blockOutput: [1], hiddenDim: 2, streams: 2,
+            inject: { _ in [0, 0] }
+        ))
+        XCTAssertThrowsError(try MTPHyperConnectionMixer.write(
+            residual: [1, 2, 3, 4], normalized: [1, 2, 3, .infinity], blockOutput: [0.5, -1],
+            hiddenDim: 2, streams: 2, inject: { _ in [0, 0] }
+        ))
+    }
+
     func testDraftRunsFullQSAMoEWithBothHCAndSeparateHiddenStates() throws {
         let state = MTPDraftState()
         var events: [String] = []
@@ -73,12 +101,13 @@ final class MTPDraftPrimitiveTests: XCTestCase {
         let operations = MTPDraftLayerOperations(
             mixerRead: { residual in
                 events.append("mixerHCRead")
-                XCTAssertEqual(residual, [Float](repeating: 1.5, count: 10_240))
-                return MTPHCRead(input: [Float](repeating: 3, count: 2_560), normalized: residual)
+                XCTAssertEqual(residual, [Float](repeating: 16.5, count: 10_240))
+                return MTPHCRead(input: [Float](repeating: 27.5, count: 2_560), normalized: residual)
             },
             attentionRead: { residual in
                 events.append("attentionHCRead")
-                return MTPHCRead(input: residual, normalized: [Float](repeating: 1.5, count: 10_240))
+                XCTAssertEqual(residual, [Float](repeating: 1.5, count: 10_240))
+                return MTPHCRead(input: [Float](repeating: 3, count: 2_560), normalized: residual)
             },
             qsa: { input, position, qsaState in
                 events.append("qsa")
@@ -102,10 +131,6 @@ final class MTPDraftPrimitiveTests: XCTestCase {
                 events.append("mlpHCWrite")
                 return (0..<4).flatMap { _ in output.map { $0 + residual[0] } }
             },
-            sampleNorm: { multiHidden, residual in
-                events.append("sampleNorm")
-                return multiHidden.map { $0 + residual[0] }
-            },
             lmHead: { sampleHidden in
                 events.append("lmHead")
                 return [0, sampleHidden[0]]
@@ -115,8 +140,8 @@ final class MTPDraftPrimitiveTests: XCTestCase {
         let result = try Self.runDraft(state: state, token: 1, operations: operations)
 
         XCTAssertEqual(events, [
-            "mixerHCRead", "attentionHCRead", "qsa", "attentionHCWrite", "mlpHCRead",
-            "moe", "mlpHCWrite", "sampleNorm", "lmHead",
+            "attentionHCRead", "qsa", "attentionHCWrite", "mlpHCRead",
+            "moe", "mlpHCWrite", "mixerHCRead", "lmHead",
         ])
         XCTAssertEqual(observedDraftPosition, 0)
         XCTAssertEqual(result.token, 1)
@@ -146,7 +171,6 @@ final class MTPDraftPrimitiveTests: XCTestCase {
             mlpRead: { MTPHCRead(input: Array($0.prefix(2_560)), normalized: $0) },
             moe: { _ in throw Failure.forced },
             mlpWrite: { _, _, _ in [Float](repeating: 3, count: 10_240) },
-            sampleNorm: { _, _ in [Float](repeating: 4, count: 2_560) },
             lmHead: { _ in [1] }
         )
 

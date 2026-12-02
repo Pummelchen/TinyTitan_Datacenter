@@ -156,7 +156,9 @@ public final class MTPBF16TensorAdapter {
         guard descriptor.shape.count == 1 else {
             throw MTPBF16AdapterError.invalidDescriptor(name)
         }
-        return Self.decode(try tensor(named: name).bytes)
+        return try MTPBF16.rounded(
+            Self.decode(try tensor(named: name).bytes), count: descriptor.shape[0], name
+        )
     }
 
     public func gemv(named name: String, input: [Float]) throws -> [Float] {
@@ -164,6 +166,7 @@ public final class MTPBF16TensorAdapter {
         guard descriptor.shape.count == 2, input.count == descriptor.shape[1] else {
             throw MTPBF16AdapterError.invalidDescriptor(name)
         }
+        guard input.allSatisfy(\.isFinite) else { throw MTPError.nonFiniteInput(name) }
         let rows = descriptor.shape[0]
         let columns = descriptor.shape[1]
         let rowBytes = UInt64(columns * 2)
@@ -178,7 +181,33 @@ public final class MTPBF16TensorAdapter {
             for column in 0..<columns { total += weights[column] * input[column] }
             output[row] = MTPBF16.round(total)
         }
-        return output
+        return try MTPBF16.rounded(output, count: rows, name)
+    }
+
+    func expertGEMV(
+        named name: String, expert: Int, rowRange: Range<Int>? = nil, input: [Float]
+    ) throws -> [Float] {
+        let descriptor = try descriptor(named: name)
+        guard descriptor.shape.count == 3, expert >= 0, expert < descriptor.shape[0],
+              input.count == descriptor.shape[2], input.allSatisfy(\.isFinite)
+        else { throw MTPBF16AdapterError.invalidDescriptor(name) }
+        let rows = descriptor.shape[1], columns = descriptor.shape[2]
+        let requested = rowRange ?? 0..<rows
+        guard requested.lowerBound >= 0, requested.upperBound <= rows else {
+            throw MTPBF16AdapterError.invalidRange(name)
+        }
+        let rowBytes = UInt64(columns * 2)
+        var output = [Float](repeating: 0, count: requested.count)
+        for row in requested {
+            let data = try readExpert(
+                named: name, expert: expert, offset: UInt64(row) * rowBytes, length: rowBytes
+            )
+            let weights = Self.decode(data)
+            var total = Float.zero
+            for column in 0..<columns { total += weights[column] * input[column] }
+            output[row - requested.lowerBound] = total
+        }
+        return try MTPBF16.rounded(output, count: requested.count, name)
     }
 
     public func readExpert(
@@ -333,12 +362,7 @@ public final class MTPDraftPrimitiveAdapter {
     public func hyperConnectionRead(
         _ part: MTPHyperConnectionPart, residual: [Float]
     ) throws -> MTPHCRead {
-        let prefix: String
-        switch part {
-        case .mixer: prefix = "mtp.hyper_connection_mixer"
-        case .attention: prefix = "mtp.layers.0.attn_hyper_connection"
-        case .mlp: prefix = "mtp.layers.0.mlp_hyper_connection"
-        }
+        let prefix = Self.prefix(part)
         return try MTPHyperConnectionMixer.read(
             residual: residual,
             norm: tensors.bf16Values(named: "\(prefix).hc_norm.weight"),
@@ -348,5 +372,171 @@ public final class MTPDraftPrimitiveAdapter {
             down: { try tensors.gemv(named: "\(prefix).input_mix_weight_down.weight", input: $0) },
             up: { try tensors.gemv(named: "\(prefix).input_mix_weight_up.weight", input: $0) }
         )
+    }
+
+    public func hyperConnectionWrite(
+        _ part: MTPHyperConnectionPart,
+        residual: [Float], normalized: [Float], blockOutput: [Float]
+    ) throws -> [Float] {
+        let prefix = Self.prefix(part)
+        return try MTPHyperConnectionMixer.write(
+            residual: residual, normalized: normalized, blockOutput: blockOutput,
+            hiddenDim: MTPPreFC.hiddenDim, streams: MTPPreFC.streams,
+            inject: { try tensors.gemv(named: "\(prefix).block_inject_weight.weight", input: $0) }
+        )
+    }
+
+    public func qsa(input: [Float], position: Int, state: MTPDraftQSAState) throws -> [Float] {
+        let prefix = "mtp.layers.0.self_attn"
+        let queryNorm = try tensors.bf16Values(named: "\(prefix).q_norm.weight")
+        let keyNorm = try tensors.bf16Values(named: "\(prefix).k_norm.weight")
+        let indexQueryNorm = try tensors.bf16Values(named: "\(prefix).indexer.q_layernorm.weight")
+        let indexKeyNorm = try tensors.bf16Values(named: "\(prefix).indexer.k_layernorm.weight")
+        let dim = queryNorm.count, idim = indexQueryNorm.count
+        let queryDescriptor = try tensors.descriptor(named: "\(prefix).q_proj.weight")
+        let keyDescriptor = try tensors.descriptor(named: "\(prefix).k_proj.weight")
+        let valueDescriptor = try tensors.descriptor(named: "\(prefix).v_proj.weight")
+        let outputDescriptor = try tensors.descriptor(named: "\(prefix).o_proj.weight")
+        let indexDescriptor = try tensors.descriptor(named: "\(prefix).indexer.index_qk_proj.weight")
+        guard dim > 0, dim % 4 == 0, idim > 0, idim % 2 == 0,
+              keyNorm.count == dim, indexKeyNorm.count == idim,
+              queryDescriptor.shape.count == 2, queryDescriptor.shape[1] == input.count,
+              queryDescriptor.shape[0] % (2 * dim) == 0,
+              keyDescriptor.shape.count == 2, keyDescriptor.shape[1] == input.count,
+              keyDescriptor.shape[0] % dim == 0,
+              valueDescriptor.shape.count == 2, outputDescriptor.shape.count == 2,
+              indexDescriptor.shape.count == 2
+        else { throw MTPError.invalidShape("MTP QSA descriptors") }
+        let heads = queryDescriptor.shape[0] / (2 * dim)
+        let kvHeads = keyDescriptor.shape[0] / dim
+        guard heads > 0, kvHeads > 0, heads % kvHeads == 0,
+              keyDescriptor.shape == [kvHeads * dim, input.count],
+              valueDescriptor.shape == keyDescriptor.shape,
+              outputDescriptor.shape == [input.count, heads * dim],
+              indexDescriptor.shape.count == 2, indexDescriptor.shape[1] == input.count,
+              (indexDescriptor.shape[0] - idim) % idim == 0
+        else { throw MTPError.invalidShape("MTP QSA descriptors") }
+        let indexerHeads = (indexDescriptor.shape[0] - idim) / idim
+        guard indexerHeads > 0, indexDescriptor.shape[0] == (indexerHeads + 1) * idim else {
+            throw MTPError.invalidShape("MTP QSA indexer descriptors")
+        }
+        let queryGate = try tensors.gemv(named: "\(prefix).q_proj.weight", input: input)
+        let keys = try tensors.gemv(named: "\(prefix).k_proj.weight", input: input)
+        let values = try tensors.gemv(named: "\(prefix).v_proj.weight", input: input)
+        let fusedIndex = try tensors.gemv(named: "\(prefix).indexer.index_qk_proj.weight", input: input)
+        let indexQuery = Array(fusedIndex.prefix(indexerHeads * idim))
+        let indexKey = Array(fusedIndex.suffix(idim))
+        let attention = try MTPDraftQSA.run(
+            queryGate: queryGate, keys: keys, values: values,
+            indexQuery: indexQuery, indexKey: indexKey,
+            queryNorm: queryNorm, keyNorm: keyNorm,
+            indexQueryNorm: indexQueryNorm, indexKeyNorm: indexKeyNorm,
+            position: position, state: state,
+            geometry: MTPQSAGeometry(
+                heads: heads, kvHeads: kvHeads, headDim: dim,
+                indexerHeads: indexerHeads, indexerDim: idim,
+                rotaryDim: dim / 4, budget: 2_048, compressRatio: 4, theta: 10_000_000
+            )
+        )
+        return try tensors.gemv(named: "\(prefix).o_proj.weight", input: attention)
+    }
+
+    public func moe(input: [Float]) throws -> [Float] {
+        let prefix = "mtp.layers.0.mlp"
+        let routerDescriptor = try tensors.descriptor(named: "\(prefix).gate.weight")
+        guard routerDescriptor.shape.count == 2, routerDescriptor.shape[1] == input.count,
+              routerDescriptor.shape[0] > 0
+        else { throw MTPError.invalidShape("MTP router") }
+        let logits = try tensors.gemv(named: "\(prefix).gate.weight", input: input)
+        let topK = min(10, logits.count)
+        let selected = logits.indices.sorted {
+            if logits[$0] != logits[$1] { return logits[$0] > logits[$1] }
+            return $0 < $1
+        }.prefix(topK)
+        let maximum = logits[selected[selected.startIndex]]
+        var denominator = Float.zero
+        var weights: [Float] = []
+        for index in selected {
+            let weight = exp(logits[index] - maximum)
+            weights.append(weight)
+            denominator += weight
+        }
+        guard denominator.isFinite, denominator > 0 else {
+            throw MTPError.nonFiniteInput("MTP router")
+        }
+        let routes = zip(selected, weights).map {
+            (expert: $0, weight: MTPBF16.round($1 / denominator))
+        }
+        var routed = [Float](repeating: 0, count: input.count)
+        for route in routes {
+            let gateUp = try tensors.expertGEMV(
+                named: "\(prefix).experts.gate_up_proj", expert: route.expert, input: input
+            )
+            guard gateUp.count % 2 == 0 else { throw MTPError.invalidShape("MTP expert gate/up") }
+            let intermediate = gateUp.count / 2
+            let activated = try MTPBF16.rounded((0..<intermediate).map { index in
+                let gate = gateUp[index]
+                return gate / (1 + exp(-gate)) * gateUp[intermediate + index]
+            }, "MTP routed activation")
+            let down = try tensors.expertGEMV(
+                named: "\(prefix).experts.down_proj", expert: route.expert, input: activated
+            )
+            guard down.count == routed.count else { throw MTPError.invalidShape("MTP expert down") }
+            for column in routed.indices {
+                routed[column] = MTPBF16.round(routed[column] + down[column] * route.weight)
+            }
+        }
+        let sharedGate = try tensors.gemv(named: "\(prefix).shared_expert.gate_proj.weight", input: input)
+        let sharedUp = try tensors.gemv(named: "\(prefix).shared_expert.up_proj.weight", input: input)
+        guard sharedGate.count == sharedUp.count else { throw MTPError.invalidShape("MTP shared expert") }
+        let sharedHidden = try MTPBF16.rounded(sharedGate.indices.map { index in
+            let gate = sharedGate[index]
+            return gate / (1 + exp(-gate)) * sharedUp[index]
+        }, "MTP shared activation")
+        let shared = try tensors.gemv(named: "\(prefix).shared_expert.down_proj.weight", input: sharedHidden)
+        let gateLogit = try tensors.gemv(named: "\(prefix).shared_expert_gate.weight", input: input)
+        guard shared.count == routed.count, gateLogit.count == 1 else {
+            throw MTPError.invalidShape("MTP shared output")
+        }
+        let gate = 1 / (1 + exp(-gateLogit[0]))
+        return try MTPBF16.rounded(routed.indices.map {
+            routed[$0] + shared[$0] * gate
+        }, count: routed.count, "MTP MoE")
+    }
+
+    public func draft(
+        hidden: [Float], embedding: [Float], state: MTPDraftState,
+        lmHead: @escaping ([Float]) throws -> [Float]
+    ) throws -> MTPDraftResult {
+        let operations = MTPDraftLayerOperations(
+            mixerRead: { try self.hyperConnectionRead(.mixer, residual: $0) },
+            attentionRead: { try self.hyperConnectionRead(.attention, residual: $0) },
+            qsa: { try self.qsa(input: $0, position: $1, state: $2) },
+            attentionWrite: {
+                try self.hyperConnectionWrite(.attention, residual: $0, normalized: $1, blockOutput: $2)
+            },
+            mlpRead: { try self.hyperConnectionRead(.mlp, residual: $0) },
+            moe: { try self.moe(input: $0) },
+            mlpWrite: {
+                try self.hyperConnectionWrite(.mlp, residual: $0, normalized: $1, blockOutput: $2)
+            },
+            lmHead: lmHead
+        )
+        return try MTPDraftExecutor.run(
+            hidden: hidden, embedding: embedding,
+            hiddenNorm: tensors.bf16Values(named: "mtp.pre_fc_norm_hidden.weight"),
+            embeddingNorm: tensors.bf16Values(named: "mtp.pre_fc_norm_embedding.weight"),
+            fcHidden: { try tensors.gemv(named: "mtp.fc_hidden.weight", input: $0) },
+            fcEmbedding: { try tensors.gemv(named: "mtp.fc_embedding.weight", input: $0) },
+            operations: operations, state: state
+        )
+    }
+
+    private static func prefix(_ part: MTPHyperConnectionPart) -> String {
+        switch part {
+        case .mixer: return "mtp.hyper_connection_mixer"
+        case .attention: return "mtp.layers.0.attn_hyper_connection"
+        case .mlp: return "mtp.layers.0.mlp_hyper_connection"
+        }
     }
 }
