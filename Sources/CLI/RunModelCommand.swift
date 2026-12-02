@@ -262,6 +262,20 @@ public enum RunModelCommand {
             )
             var window = DecodeMeasurementWindow(warmup: options.decodeWarmup, limit: options.decodeWindow)
 
+            let mtpAdapter: MTPDraftPrimitiveAdapter?
+            let mtpState: MTPDraftState?
+            if options.mtpK > 0 {
+                let tensors = try MTPBF16TensorAdapter(
+                    overlayRoot: MTPDraftHead.defaultOverlayDirectory(rank: options.rank)
+                )
+                tensors.metalContext = runtime.backend.metalContext
+                mtpAdapter = MTPDraftPrimitiveAdapter(tensors: tensors)
+                mtpState = MTPDraftState()
+            } else {
+                mtpAdapter = nil
+                mtpState = nil
+            }
+
             let prefillSeconds: Double
             let prefillPeak: UInt64
             var generated: [Int] = []
@@ -275,7 +289,28 @@ public enum RunModelCommand {
                 }
             } else {
                 let tPrefillStart = DispatchTime.now().uptimeNanoseconds
-                let prefillResults = try runner.prefill(tokens: options.promptTokens)
+                let prefillResults = try runner.prefill(
+                    tokens: options.promptTokens,
+                    onPromptHidden: { tokenIdx, hiddenRes in
+                        guard let mtpAdapter, let mtpState else { return }
+                        let nextTok = options.promptTokens[tokenIdx + 1]
+                        let emb = try runtime.backend.embeddingRow(
+                            token: nextTok, vocabularySize: config.vocabularySize
+                        )
+                        var broadcastEmb = emb.isEmpty ? [Float](repeating: 0, count: 2_560) : emb
+                        let shardSize = config.vocabularySize / 4
+                        guard let root = Rank(rawValue: UInt8(nextTok / shardSize)) else {
+                            throw DistributedModelRunnerError.invalidToken(nextTok)
+                        }
+                        try runtime.coordinatedTransport.broadcastFP32(&broadcastEmb, root: root)
+                        _ = try mtpAdapter.draft(
+                            hidden: hiddenRes.map(Float.init),
+                            embedding: broadcastEmb,
+                            state: mtpState,
+                            lmHead: { _ in [0] }
+                        )
+                    }
+                )
                 prefillSeconds = Double(DispatchTime.now().uptimeNanoseconds - tPrefillStart) / 1_000_000_000.0
                 prefillPeak = try SessionState.lifetimePhysicalFootprintPeakBytes()
                 if let last = prefillResults.last {
@@ -284,20 +319,6 @@ public enum RunModelCommand {
                 } else {
                     canDecode = false
                 }
-            }
-
-            let mtpAdapter: MTPDraftPrimitiveAdapter?
-            let mtpState: MTPDraftState?
-            if options.mtpK > 0 {
-                let tensors = try MTPBF16TensorAdapter(
-                    overlayRoot: MTPDraftHead.defaultOverlayDirectory(rank: options.rank)
-                )
-                tensors.metalContext = runtime.backend.metalContext
-                mtpAdapter = MTPDraftPrimitiveAdapter(tensors: tensors)
-                mtpState = MTPDraftState()
-            } else {
-                mtpAdapter = nil
-                mtpState = nil
             }
 
             var mtpProposedTotal = 0

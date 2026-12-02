@@ -242,7 +242,10 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         residual = [Float16](repeating: 0, count: 4 * 2560)
     }
 
-    public func prefill(tokens: [Int]) throws -> [DistributedModelStepResult] {
+    public func prefill(
+        tokens: [Int],
+        onPromptHidden: ((_ tokenIndex: Int, _ residual: [Float16]) throws -> Void)? = nil
+    ) throws -> [DistributedModelStepResult] {
         try validateAvailable()
         guard !tokens.isEmpty else { throw DistributedModelRunnerError.emptyPrefill }
         try validateCapacity(tokenCount: tokens.count)
@@ -293,6 +296,9 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                             nextPosition += 1
                             lastOutputToken = outputToken
                             let isLast = (cursor + i) == tokens.count - 1
+                            if !isLast {
+                                try onPromptHidden?(cursor + i, residuals[i])
+                            }
                             let shouldStop = isLast && configuration.stoppingTokenIDs.contains(outputToken)
                             if shouldStop { phase = .finished }
                             results.append(DistributedModelStepResult(
@@ -307,6 +313,9 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                             token: tokens[index], isDecode: false,
                             isFinalPrefillToken: index == tokens.count - 1
                         )
+                        if index < tokens.count - 1 {
+                            try onPromptHidden?(index, residual)
+                        }
                         results.append(result)
                     }
                 }
