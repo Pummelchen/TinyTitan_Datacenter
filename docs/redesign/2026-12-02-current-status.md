@@ -4,7 +4,7 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 
 ## Current snapshot
 
-- Published source: `main` at `30e0b451`.
+- Published implementation source: `main` at `02d28e34`; subsequent documentation-only commits do not change the tested implementation.
 - Deployed node executable: `~/Downloads/TTDD/bin/ttdd` from `c27ce796` on all four nodes.
 - Milestones **M0, M1, M2, M3, and M4 are 100% complete** under their recorded Phase A gates. M5 is active.
 - All base packages, BF16 MTP overlays, and Q4 MTP expert overlays are deployed and verified on `node1`–`node4`.
@@ -47,7 +47,7 @@ Reaching 20 tok/s requires both useful MTP acceptance and further reduction/over
 
 `ANEPrefillEngine` provides generalized fixed-shape projection descriptors, strict `MLComputePlan` neural-engine placement checks, package binding, and a registry across QSA/GDN/HC/MoE stage names. Its focused tests pass 3/3.
 
-The rank-local layer-3 QSA Q/K/V projections now have real compiled-model ANE qualifications on node4. The generalized exporter and qualification driver cover Q/K/V, including declared pairwise KV replicas; K/V each pass 2,048 outputs with zero mismatches and `ios16.linear` on ANE. Complete `.mlmodelc` generation for all remaining stages, registry integration, every-graph ANE placement, and distributed 32K prefill parity/performance remain open. **Production prefill is not yet ANE-only; CPU/GPU fallback does not satisfy M5-4.**
+The rank-local layer-3 QSA Q/K/V/O projections now have real compiled-model ANE qualifications on node4. The generalized exporter and qualification driver cover row-sharded Q/K/V and column-sharded O, including declared pairwise KV replicas. All four stages pass with zero mismatches and `ios16.linear` on ANE; O compares 40,960 outputs at batch 16 with maximum absolute error 0.0010230541. Node3 placement tests pass 4/4. Complete `.mlmodelc` generation for all remaining stages, registry integration, every-graph ANE placement, and distributed 32K prefill parity/performance remain open. **Production prefill is not yet ANE-only; CPU/GPU fallback does not satisfy M5-4.**
 
 ### OpenAI-compatible service
 

@@ -1,6 +1,6 @@
 # TinyTitan Datacenter
 
-TinyTitan Datacenter (**TTDD**) implements the clean-sheet Plan V3 proposal in `docs/redesign/2026-11-29-distributed-engine-design-v3.md` (superseding V1/V2). The previous implementation is preserved only as a reference under `legacy/pre-redesign/`. M0–M4 are complete under their recorded Phase A gates. The qualified K=0 baseline is 2.789 tok/s at 3,391 MiB/node with zero swap and exact five-token reference parity through EOS. M5 remains active: MTP acceptance is 0%, complete ANE-only prefill and the sustained 32K ≥20 tok/s gate are open. Read `docs/redesign/2026-12-02-current-status.md` for the authoritative current state.
+TinyTitan Datacenter (**TTDD**) implements the clean-sheet Plan V3 proposal in `docs/redesign/2026-11-29-distributed-engine-design-v3.md` (superseding V1/V2). The previous implementation is preserved only as a reference under `legacy/pre-redesign/`. M0–M4 are complete under their recorded Phase A gates. The qualified K=0 baseline is 2.789 tok/s at 3,391 MiB/node with zero swap and exact five-token reference parity through EOS. M5 remains active: MTP acceptance is unqualified at 1/9, complete ANE-only prefill and the sustained 32K ≥20 tok/s gate are open. Read `docs/redesign/2026-12-02-current-status.md` for the authoritative current state.
 
 ## Naming
 
