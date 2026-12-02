@@ -1,6 +1,6 @@
 # Four-node qualification, 2026-12-02
 
-> **A/B update:** `0d99dd7b` twice reproduced `[3709, 5513, 4961, 328, 248044]`, matching the stored TT reference at token 2. B1 failed during execution; B2 and both HEAD runs reproduced `[3709, 1, 248045, 1, 11069, 328, 248044]`. Do not treat the focused HC fix as restored token parity. The fresh HEAD release and test builds completed; the integrated suite is being run from source-free node bundles. See [current status](2026-12-02-current-status.md).
+> **Current-main update:** `1016cf74` restored the frozen TT prefix `3709,5513` on every physical rank after the GDN decay/beta correction; binary SHA-256 is `e3ac57ee6309442f519a1ee83fb8d2bae7ea29177540dabc9612377507499823`. Its 12-token sequence and resource limits are recorded in [GDN arithmetic evidence](2026-12-02-gdn-arithmetic.md). This is not longer-reference, zero-swap, complete-window, 32K, or 10+ tok/s qualification. Earlier A/B evidence remains below for history. See [current status](2026-12-02-current-status.md).
 
 ## Startup and short greedy decode
 

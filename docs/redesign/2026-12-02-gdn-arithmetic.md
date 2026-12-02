@@ -28,4 +28,14 @@ The same corrected source-free RuntimeTests bundle on node2 reported:
 - Q/K oracle: 1,024/1,024 bit-identical.
 - Existing production local-GDN oracle: passing.
 
-The test and correction were observed RED before implementation and GREEN afterward. No MacBook test/binary ran. No tolerance was changed. No performance improvement, physical token-parity result, or full-suite result is claimed from this focused evidence; the correction requires an integrated test run and physical four-node regression.
+The test and correction were observed RED before implementation and GREEN afterward. No MacBook test/binary ran and no tolerance was changed.
+
+## Physical four-node regression
+
+A clean archive build of `1016cf74`, with native arm64/M2 release flags and binary SHA-256 `e3ac57ee6309442f519a1ee83fb8d2bae7ea29177540dabc9612377507499823`, completed the prompt-`[100]` regression over TB4Net. All four ranks emitted:
+
+```text
+[3709, 5513, 4876, 198, 285, 1992, 3360, 4497, 36016, 1174, 198, 285]
+```
+
+The frozen TT prefix **`3709,5513`** therefore passes after the decay/beta correction. The slowest-rank whole-decode rate was **1.426529 tok/s** over 11 steps; this is diagnostic short-run evidence, not a sustained performance result. Tokens after the frozen two-token reference are not independently validated. Peaks were 3,567,488,216; 3,558,280,456; 3,565,407,496; and 3,558,165,744 bytes by rank, all below 4,096 MiB. Every host began and ended with nonzero swap, and the measurement report says `windowComplete=false`, so zero-swap and full-window qualification still fail.

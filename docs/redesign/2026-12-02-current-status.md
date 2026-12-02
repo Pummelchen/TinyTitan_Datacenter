@@ -35,8 +35,11 @@ The resumed physical A/B evidence is:
 | B2 `c797802e` | `[3709, 1, 248045, 1, 11069, 328, 248044]` | 1.318593 |
 | HEAD1 `beca7973` | Same sequence as B2 | 1.559995 |
 | HEAD2 `beca7973` | Same sequence as B2 | 1.508426 |
+| Current `1016cf74` | `[3709, 5513, 4876, 198, 285, 1992, 3360, 4497, 36016, 1174, 198, 285]` | 1.426529 |
 
-Thus current physical token parity **fails**, reproducibly across B2 and both HEAD arms. The regression is after the matching `0d99dd7b` baseline. Read-only numerical audit identified GDN Q/K preparation in `3e73ea5b` (FMA + `rsqrt` versus the baseline scalar sum + `1/sqrt`) as the first discriminator. A direct test on node2 then matched all 1,024 Q/K outputs bit-for-bit against the baseline, including mixed magnitudes and FP16 midpoint cases. That change is therefore exonerated and no production edit was made. Decay/beta evaluation remains the next focused discriminator, not a proven root cause. No current 10+ tok/s result exists.
+B2 and both HEAD arms reproduced the token-2 regression after the matching `0d99dd7b` baseline. Read-only numerical audit identified GDN Q/K preparation in `3e73ea5b` (FMA + `rsqrt` versus the baseline scalar sum + `1/sqrt`) as the first discriminator. A direct test on node2 then matched all 1,024 Q/K outputs bit-for-bit against the baseline, including mixed magnitudes and FP16 midpoint cases. That change is therefore exonerated and no production edit was made.
+
+The corrected current-main run restores the frozen two-token TT prefix **`3709,5513`**. Its binary SHA-256 is `e3ac57ee6309442f519a1ee83fb8d2bae7ea29177540dabc9612377507499823`; every rank emitted the same 12 tokens. Later tokens differ from the old baseline, but no independent TT reference beyond token 2 exists, so those differences are not classified as correctness failures or passes. This short run has an incomplete measurement window, pre-existing nonzero host swap, and no 32K or 10+ tok/s qualification.
 
 ## Integrated build and test state
 
@@ -48,7 +51,7 @@ The nodes' ordinary `bin/ttdd` and receipt remain the older attested `1fae3777` 
 
 ## GDN arithmetic correction
 
-The direct Q/K test exonerated the FMA/`rsqrt` normalization change. A separate decay/beta comparison did find real mismatch: 10/12 decay and 3/12 beta cases differed, and the two-position probe changed 15,738/16,384 recurrent FP32 state values. The production path now computes only those two values using the baseline Swift formulas before recurrence, with the original FP16/BF16 boundaries and no shader diff. Node2's direct, recurrence, Q/K, and existing GDN tests pass. This is a focused correction, not yet a physical token-parity result or performance claim. See [GDN arithmetic evidence](2026-12-02-gdn-arithmetic.md).
+The direct Q/K test exonerated the FMA/`rsqrt` normalization change. A separate decay/beta comparison did find real mismatch: 10/12 decay and 3/12 beta cases differed, and the two-position probe changed 15,738/16,384 recurrent FP32 state values. The production path now computes only those two values using the baseline Swift formulas before recurrence, with the original FP16/BF16 boundaries and no shader diff. Node2's direct, recurrence, Q/K, and existing GDN tests pass. The physical `1016cf74` four-node regression then restored frozen token 2 to `5513` on every rank. This validates the decisive reference prefix, not longer-token parity, sustained performance, or 32K qualification. See [GDN arithmetic evidence](2026-12-02-gdn-arithmetic.md).
 
 ## Batch and checkpoint corrections
 
@@ -64,11 +67,10 @@ No valid longer TT reference exists. In particular, token sequences beyond the t
 
 ## Next qualification order
 
-1. Build current `main` and rerun the physical prompt-`[100]` regression to test the corrected GDN decay/beta arithmetic. If token 2 is not `5513`, resume fusion-range bisection or add identical opt-in layer-observation dumps to both revisions. Do not change tolerances.
-2. Run the complete integrated suite from fresh source-free bundles for the same current revision.
-3. Complete real GDN/QSA/PLE and repeated FP16 parity, then separately qualify KV8. Sparse inputs still require a sequential-state design; skipping stateful positions is invalid.
-4. Qualify complete 32K prefill/decode windows with correct outputs, checkpoint/recovery, ≤4,096 MiB physical footprint, and zero swap on every node.
-5. Complete all required ANE prefill partitions, then qualify predictive prefetch and real MTP K=1 before K=2–3. Accept 10+ tok/s only with all gates green in the same configuration.
-6. Add the OpenAI-compatible endpoint only after the underlying runner is qualified: tokenizer/detokenization, readiness, serialized sessions, request distribution, bounded errors, and SSE streaming.
+1. Complete the fresh integrated suite for current `main`. The physical prompt-`[100]` regression has restored frozen token 2 to `5513`; do not extrapolate it beyond the two-token reference.
+2. Complete real GDN/QSA/PLE and repeated FP16 parity using a permitted node-only reference method, then separately qualify KV8. Sparse inputs still require a sequential-state design; skipping stateful positions is invalid.
+3. Qualify complete 32K prefill/decode windows with correct outputs, checkpoint/recovery, ≤4,096 MiB physical footprint, and zero swap on every node.
+4. Complete all required ANE prefill partitions, then qualify predictive prefetch and real MTP K=1 before K=2–3. Accept 10+ tok/s only with all gates green in the same configuration.
+5. Add the OpenAI-compatible endpoint only after the underlying runner is qualified: tokenizer/detokenization, readiness, serialized sessions, request distribution, bounded errors, and SSE streaming.
 
 Before every distributed run, verify console/login state, all ring peers, fans, Tailscale, Wi-Fi/default route, memory/swap, and live processes on every node. Never run a degraded three-node cluster.
