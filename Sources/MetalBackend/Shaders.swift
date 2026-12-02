@@ -1041,6 +1041,47 @@ internal enum MetalShaders {
         }
     }
 
+    kernel void gemv_q4_g64_inline(
+        device const uchar*  tiles  [[buffer(0)]],
+        device const float*  X      [[buffer(1)]],
+        device float*        Y      [[buffer(2)]],
+        constant uint&       M      [[buffer(3)]],
+        constant uint&       K      [[buffer(4)]],
+        uint tg_id     [[threadgroup_position_in_grid]],
+        uint simd_lane [[thread_index_in_simdgroup]],
+        uint simd_id   [[simdgroup_index_in_threadgroup]]
+    ) {
+        uint row = tg_id * 4 + simd_id;
+        if (row >= M) return;
+        uint groups = K >> 6;
+        ulong row_base = ulong(row) * ulong(groups) * 36ul;
+
+        float acc = 0.0f;
+        for (uint g = 0; g < groups; g += 4) {
+            uint g_idx = g + (simd_lane >> 3);
+            if (g_idx < groups) {
+                uint lane_in_g = simd_lane & 7;
+                uint x_off = g_idx * 64 + lane_in_g * 8;
+                device const uchar* tile = tiles + row_base + ulong(g_idx) * 36ul;
+                uint w = *(device const uint*)(tile + lane_in_g * 4);
+                float sc = bf16_to_float(*(device const ushort*)(tile + 32));
+                float bi = bf16_to_float(*(device const ushort*)(tile + 34));
+                float dot = 0.0f;
+                float xsum = 0.0f;
+                for (uint j = 0; j < 8; ++j) {
+                    float xv = X[x_off + j];
+                    dot = fma(float((w >> (j * 4)) & 0xFu), xv, dot);
+                    xsum += xv;
+                }
+                acc = fma(dot, sc, fma(xsum, bi, acc));
+            }
+        }
+        acc = simd_sum(acc);
+        if (simd_lane == 0) {
+            Y[row] = acc;
+        }
+    }
+
     kernel void round_fp16_inplace(
         device float*  buf [[buffer(0)]],
         constant uint& N   [[buffer(1)]],

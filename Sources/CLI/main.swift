@@ -57,6 +57,19 @@ struct CLI {
                 fputs("serve failed: \(error)\n", stderr)
                 exit(1)
             }
+        case "quantize-mtp-q4":
+            do {
+                let arguments = Array(args.dropFirst())
+                guard arguments.count == 2, arguments[0] == "--overlay" else {
+                    throw RunModelCLIError.invalidOptionValue("--overlay", "usage: ttdd quantize-mtp-q4 --overlay <dir>")
+                }
+                let dir = URL(fileURLWithPath: arguments[1])
+                let manifest = try MTPQ4ExpertStore.quantizeOverlay(overlayDirectory: dir)
+                print("Quantized \(manifest.expertCount) MTP experts to Q4 inline: gate_up=\(manifest.gateUpExpertBytes)B/exp down=\(manifest.downExpertBytes)B/exp")
+            } catch {
+                fputs("quantize-mtp-q4 failed: \(error)\n", stderr)
+                exit(1)
+            }
         case "run-layer":
             do {
                 let options = try RunLayerOptions.parse(Array(args.dropFirst()))

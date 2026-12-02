@@ -78,6 +78,10 @@ public final class MTPBF16TensorAdapter {
     private var expertWeightCache: [String: MTLBuffer] = [:]
     private var expertWeightLRU: [String] = []
     private let maxCachedExpertTensors = 32
+    private var q4ExpertStore: MTPQ4ExpertStore?
+    private var q4ExpertCache: [String: MTLBuffer] = [:]
+    private var q4ExpertLRU: [String] = []
+    private let maxCachedQ4ExpertTensors = 128
     private var scratchXBuf: MTLBuffer?
     private var scratchYBuf: MTLBuffer?
     private var scratchExpertWeightBuf: MTLBuffer?
@@ -125,6 +129,7 @@ public final class MTPBF16TensorAdapter {
     public convenience init(overlayRoot: URL) throws {
         let head = try MTPDraftHead(context: try MetalContext(), overlayDirectory: overlayRoot)
         try self.init(overlayHead: head, expectedShapes: MTPBF16TensorInventory.production)
+        self.q4ExpertStore = MTPQ4ExpertStore(overlayDirectory: overlayRoot)
     }
 
     init(
@@ -404,6 +409,75 @@ public final class MTPBF16TensorAdapter {
             throw MTPBF16AdapterError.invalidDescriptor(name)
         }
         let rows = descriptor.shape[1], columns = descriptor.shape[2]
+        if let store = q4ExpertStore, let q4Bytes = store.expertByteCount(for: name), columns % 64 == 0 {
+            var q4Bufs: [MTLBuffer] = []
+            q4Bufs.reserveCapacity(experts.count)
+            for (e, inp) in zip(experts, inputs) {
+                guard e >= 0, e < descriptor.shape[0], inp.count == columns, inp.allSatisfy(\.isFinite) else {
+                    throw MTPBF16AdapterError.invalidDescriptor(name)
+                }
+                let key = "\(name)#q4#\(e)"
+                if let cached = q4ExpertCache[key] {
+                    if let idx = q4ExpertLRU.firstIndex(of: key) {
+                        q4ExpertLRU.remove(at: idx)
+                        q4ExpertLRU.append(key)
+                    }
+                    q4Bufs.append(cached)
+                } else {
+                    let buf: MTLBuffer
+                    if q4ExpertLRU.count >= maxCachedQ4ExpertTensors,
+                       let evictKey = q4ExpertLRU.first,
+                       let evicted = q4ExpertCache.removeValue(forKey: evictKey),
+                       evicted.length >= q4Bytes
+                    {
+                        q4ExpertLRU.removeFirst()
+                        buf = evicted
+                    } else {
+                        if q4ExpertLRU.count >= maxCachedQ4ExpertTensors {
+                            let evictKey = q4ExpertLRU.removeFirst()
+                            q4ExpertCache.removeValue(forKey: evictKey)
+                        }
+                        buf = try context.makeSharedBuffer(byteCount: q4Bytes)
+                    }
+                    try store.readExpert(named: name, expert: e, into: buf.contents())
+                    q4ExpertCache[key] = buf
+                    q4ExpertLRU.append(key)
+                    q4Bufs.append(buf)
+                }
+            }
+            let xBuf = try ensureScratchBuffer(&scratchXBuf, context: context, byteCount: experts.count * columns * 4)
+            let yBuf = try ensureScratchBuffer(&scratchYBuf, context: context, byteCount: experts.count * rows * 4)
+            for (i, inp) in inputs.enumerated() {
+                _ = inp.withUnsafeBytes { raw in
+                    memcpy(xBuf.contents().advanced(by: i * columns * 4), raw.baseAddress!, columns * 4)
+                }
+            }
+            try autoreleasepool {
+                guard let cb = context.commandQueue.makeCommandBuffer() else {
+                    throw MetalBackendError.encoderCreationFailed
+                }
+                for i in 0..<experts.count {
+                    try MetalOps.encodeInlineQ4GEMV(
+                        context: context, commandBuffer: cb,
+                        tiles: q4Bufs[i],
+                        x: xBuf, xOffset: i * columns * 4,
+                        y: yBuf, yOffset: i * rows * 4,
+                        rows: rows, cols: columns
+                    )
+                }
+                cb.commit()
+                cb.waitUntilCompleted()
+            }
+            let ptr = yBuf.contents().bindMemory(to: Float.self, capacity: experts.count * rows)
+            var results: [[Float]] = []
+            results.reserveCapacity(experts.count)
+            for i in 0..<experts.count {
+                let base = i * rows
+                let out = (0..<rows).map { ptr[base + $0] }
+                results.append(try MTPBF16.rounded(out, count: rows, name))
+            }
+            return results
+        }
         var weightBufs = [MTLBuffer?](repeating: nil, count: experts.count)
         var misses: [(index: Int, expert: Int, buf: MTLBuffer, key: String)] = []
         let totalBytes = rows * columns * 2

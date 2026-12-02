@@ -690,6 +690,37 @@ public enum MetalOps {
         enc.endEncoding()
     }
 
+    public static func encodeInlineQ4GEMV(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        tiles: MTLBuffer,
+        tilesOffset: Int = 0,
+        x: MTLBuffer,
+        xOffset: Int = 0,
+        y: MTLBuffer,
+        yOffset: Int = 0,
+        rows M: Int,
+        cols K: Int
+    ) throws {
+        precondition(K % 64 == 0, "K must be a multiple of 64")
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var mU = UInt32(M)
+        var kU = UInt32(K)
+        enc.setComputePipelineState(context.gemvQ4InlinePSO)
+        enc.setBuffer(tiles, offset: tilesOffset, index: 0)
+        enc.setBuffer(x, offset: xOffset, index: 1)
+        enc.setBuffer(y, offset: yOffset, index: 2)
+        enc.setBytes(&mU, length: 4, index: 3)
+        enc.setBytes(&kU, length: 4, index: 4)
+        enc.dispatchThreadgroups(
+            MTLSize(width: (M + 3) / 4, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+        )
+        enc.endEncoding()
+    }
+
     public static func encodeBF16GEMV(
         context: MetalContext,
         commandBuffer: MTLCommandBuffer,

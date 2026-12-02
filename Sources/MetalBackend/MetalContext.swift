@@ -43,6 +43,7 @@ public final class MetalContext: @unchecked Sendable {
     public let sharedScalarScalePSO: MTLComputePipelineState
     public let gdnPrepQKDecayBetaPSO: MTLComputePipelineState
     public let gemvBF16PSO: MTLComputePipelineState
+    public let gemvQ4InlinePSO: MTLComputePipelineState
     public let roundFP16InplacePSO: MTLComputePipelineState
 
     public init() throws {
@@ -87,6 +88,7 @@ public final class MetalContext: @unchecked Sendable {
         self.sharedScalarScalePSO = try Self.makePSO(dev: dev, lib: lib, name: "shared_scalar_scale")
         self.gdnPrepQKDecayBetaPSO = try Self.makePSO(dev: dev, lib: lib, name: "gdn_prep_qk_decay_beta")
         self.gemvBF16PSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_bf16")
+        self.gemvQ4InlinePSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_q4_g64_inline")
         self.roundFP16InplacePSO = try Self.makePSO(dev: dev, lib: lib, name: "round_fp16_inplace")
     }
 
