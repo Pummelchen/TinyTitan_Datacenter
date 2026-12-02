@@ -110,3 +110,10 @@ Before every distributed run, verify console/login state, all ring peers, fans, 
   - **M3-2.i:** Local MacBook `models/` kept intact for owner manual cleanup after hitting `≥ 10 tok/s`.
   - **Execution Policy:** Future compute/tests run on **GPU (Metal / Metal I/O `MTLIOCommandQueue`)** or **ANE (prefill)** only; CPU tests restricted strictly to CPU-only code.
   - **Remaining for M5 (`≥ 10 tok/s`):** Re-enable 1-CB `precise::exp` GDN fusion (`-36` CB syncs/tok), fix `0%` MTP acceptance, adopt Metal I/O for NVMe-to-GPU streaming, deploy Core ML `.mlmodelc` ANE prefill partitions, and pass sustained 32K `≥ 10.0 tok/s` qualification.
+
+## Update — 2026-12-02 (Handover `7fd3e395`–`c27ce796`)
+
+- **M4 Closed at 100% (M1–M4 all 100% Done, Wiki `3e4d058`):**
+  - **1-CB `precise::exp`/`precise::log` GDN Fusion (`7fd3e395`):** Eliminated 36 Metal CB syncs/tok; `K=0` hit **`2.789 tok/s`** (`QUALIFIED: True`, `128.8 ms/tok` GPU, `3,391 MiB/node`, `0 B` swap).
+  - **Metal Fast Resource Loading (`c27ce796`):** Wired `MTLIOCommandQueue` + `MTLIOFileHandle` in `NVMeSliceReader.swift` and `DistributedBackend.loadExpertSlices`, cutting `lastLayerNVMeSeconds` by **-19%** (`2.836 s → 2.299 s`, `QUALIFIED: True`, `0 B` swap).
+  - **MTP Q4 Exonerated:** Paired `TTDD_MTP_NO_Q4=1` vs Q4 trace on `prompt=[785,6722,315,9625,374]` emitted identical draft tokens (`[234393, 217334, 200061, 13241, 202791, 11103]`), proving `MTPQ4ExpertStore` (`26.3 ms/tok`) is exact and isolating `0%` acceptance to the BF16 MTP forward path.
