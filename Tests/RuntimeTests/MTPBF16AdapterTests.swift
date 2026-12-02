@@ -267,6 +267,23 @@ final class MTPBF16AdapterTests: XCTestCase {
         )
         XCTAssertThrowsError(try primitives.moe(input: [1, .nan]))
     }
+    func testRouterProjectionRetainsFP32ResultWhenRequested() throws {
+        let name = "mtp.layers.0.mlp.gate.weight"
+        let fixture = try MTPAdapterFixture.source(
+            shapes: [name: [2, 2]],
+            overrides: [name: adapterMatrix(rows: 2, columns: 2, entries: [(0, 0, 1)])]
+        )
+        defer { fixture.cleanup() }
+        let adapter = try MTPBF16TensorAdapter(sourceRoot: fixture.root, expectedShapes: [name: [2, 2]])
+
+        let result = try adapter.gemv(
+            named: name, input: [1.0005, 0], precision: .fp32
+        )
+
+        XCTAssertEqual(result[0].bitPattern, Float(1.0005).bitPattern)
+        XCTAssertNotEqual(result[0], Float(Float16(result[0])))
+    }
+
     func testBF16NormWeightPreservedWhenFP16WouldOverflow() throws {
         let name = "mtp.pre_fc_norm_hidden.weight"
         let fixture = try MTPAdapterFixture.source(

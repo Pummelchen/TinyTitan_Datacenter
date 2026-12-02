@@ -220,10 +220,12 @@ public final class MTPBF16TensorAdapter {
         return values
     }
 
-    public func gemvBatch(names: [String], input: [Float]) throws -> [[Float]] {
+    public func gemvBatch(
+        names: [String], input: [Float], precision: MTPProjectionPrecision = .fp16
+    ) throws -> [[Float]] {
         guard !names.isEmpty else { return [] }
         guard let context = metalContext else {
-            return try names.map { try gemv(named: $0, input: input) }
+            return try names.map { try gemv(named: $0, input: input, precision: precision) }
         }
         guard input.allSatisfy(\.isFinite) else { throw MTPError.nonFiniteInput(names[0]) }
         let columns = input.count
@@ -281,13 +283,17 @@ public final class MTPBF16TensorAdapter {
         var results: [[Float]] = []
         results.reserveCapacity(names.count)
         for (idx, (_, rows, rowOffset)) in weightBufs.enumerated() {
-            let out = (0..<rows).map { MTPBF16.round(ptr[rowOffset + $0]) }
-            results.append(try MTPBF16.rounded(out, count: rows, names[idx]))
+            let out = (0..<rows).map { ptr[rowOffset + $0] }
+            results.append(try MTPBF16.projected(
+                out, count: rows, names[idx], precision: precision
+            ))
         }
         return results
     }
 
-    public func gemv(named name: String, input: [Float]) throws -> [Float] {
+    public func gemv(
+        named name: String, input: [Float], precision: MTPProjectionPrecision = .fp16
+    ) throws -> [Float] {
         let descriptor = try descriptor(named: name)
         guard descriptor.shape.count == 2, input.count == descriptor.shape[1] else {
             throw MTPBF16AdapterError.invalidDescriptor(name)
@@ -332,8 +338,8 @@ public final class MTPBF16TensorAdapter {
                 cb.waitUntilCompleted()
             }
             let ptr = yBuf.contents().bindMemory(to: Float.self, capacity: rows)
-            let out = (0..<rows).map { MTPBF16.round(ptr[$0]) }
-            return try MTPBF16.rounded(out, count: rows, name)
+            let out = (0..<rows).map { ptr[$0] }
+            return try MTPBF16.projected(out, count: rows, name, precision: precision)
         }
         let rowBytes = UInt64(columns * 2)
         guard rowBytes <= UInt64(maximumReadBytes) else {
@@ -345,9 +351,9 @@ public final class MTPBF16TensorAdapter {
             let weights = Self.decode(data)
             var total = Float.zero
             for column in 0..<columns { total += weights[column] * input[column] }
-            output[row] = MTPBF16.round(total)
+            output[row] = total
         }
-        return try MTPBF16.rounded(output, count: rows, name)
+        return try MTPBF16.projected(output, count: rows, name, precision: precision)
     }
 
     private func cachedExpertBuffer(
@@ -926,28 +932,12 @@ public final class MTPDraftPrimitiveAdapter {
         guard routerDescriptor.shape.count == 2, routerDescriptor.shape[1] == input.count,
               routerDescriptor.shape[0] > 0
         else { throw MTPError.invalidShape("MTP router") }
-        let logits = try tensors.gemv(named: "\(prefix).gate.weight", input: input)
-        let topK = min(10, logits.count)
-        let selected = logits.indices.sorted {
-            if logits[$0] != logits[$1] { return logits[$0] > logits[$1] }
-            return $0 < $1
-        }.prefix(topK)
-        let maximum = logits[selected[selected.startIndex]]
-        var denominator = Float.zero
-        var weights: [Float] = []
-        for index in selected {
-            let weight = exp(logits[index] - maximum)
-            weights.append(weight)
-            denominator += weight
-        }
-        guard denominator.isFinite, denominator > 0 else {
-            throw MTPError.nonFiniteInput("MTP router")
-        }
-        let routes = zip(selected, weights).map {
-            (expert: $0, weight: MTPBF16.round($1 / denominator))
-        }
+        let logits = try tensors.gemv(
+            named: "\(prefix).gate.weight", input: input, precision: .fp32
+        )
+        let routes = try MTPRouter.select(logits: logits, topK: min(10, logits.count))
         var routed = [Float](repeating: 0, count: input.count)
-        let expertIDs = routes.map(\.expert)
+        let expertIDs = routes.map(\.expertID)
         let gateUps = try tensors.expertGEMVBatch(
             named: "\(prefix).experts.gate_up_proj",
             experts: expertIDs,

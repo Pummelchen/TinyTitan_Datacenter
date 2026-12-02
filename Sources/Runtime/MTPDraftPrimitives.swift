@@ -40,6 +40,54 @@ enum MTPBF16 {
         for index in logits.indices.dropFirst() where logits[index] > logits[best] { best = index }
         return best
     }
+
+    static func projected(
+        _ values: [Float], count: Int? = nil, _ name: String,
+        precision: MTPProjectionPrecision
+    ) throws -> [Float] {
+        if precision == .fp16 { return try rounded(values, count: count, name) }
+        if let count, values.count != count { throw MTPError.invalidShape(name) }
+        guard values.allSatisfy(\.isFinite) else { throw MTPError.nonFiniteInput(name) }
+        return values
+    }
+}
+
+public enum MTPProjectionPrecision: Sendable {
+    case fp16
+    case fp32
+}
+
+public struct MTPRoute: Equatable, Sendable {
+    public let expertID: Int
+    public let weight: Float
+
+    public init(expertID: Int, weight: Float) {
+        self.expertID = expertID
+        self.weight = weight
+    }
+}
+
+public enum MTPRouter {
+    public static func select(logits: [Float], topK: Int) throws -> [MTPRoute] {
+        guard !logits.isEmpty, logits.allSatisfy(\.isFinite), topK > 0, topK <= logits.count
+        else { throw MTPError.invalidShape("MTP router logits") }
+        let maximum = logits.max()!
+        let probabilities = logits.map { exp($0 - maximum) }
+        let globalTotal = probabilities.reduce(Float.zero, +)
+        guard globalTotal.isFinite, globalTotal > 0 else {
+            throw MTPError.nonFiniteInput("MTP router")
+        }
+        let normalized = probabilities.map { $0 / globalTotal }
+        let selected = normalized.indices.sorted {
+            if normalized[$0] != normalized[$1] { return normalized[$0] > normalized[$1] }
+            return $0 < $1
+        }.prefix(topK)
+        let selectedTotal = selected.reduce(Float.zero) { $0 + normalized[$1] }
+        guard selectedTotal.isFinite, selectedTotal > 0 else {
+            throw MTPError.nonFiniteInput("MTP router selection")
+        }
+        return selected.map { MTPRoute(expertID: $0, weight: normalized[$0] / selectedTotal) }
+    }
 }
 
 public struct MTPPreFCOutput: Equatable, Sendable {

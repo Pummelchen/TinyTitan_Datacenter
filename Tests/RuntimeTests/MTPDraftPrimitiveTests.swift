@@ -226,6 +226,24 @@ final class MTPDraftPrimitiveTests: XCTestCase {
         }
     }
 
+    func testMTPRouterUsesReferenceFP32SoftmaxAndUnroundedRouteWeights() throws {
+        let logits: [Float] = [1.0001, 1, -100]
+        let maximum = logits.max()!
+        let probabilities = logits.map { exp($0 - maximum) }
+        let globalSum = probabilities.reduce(Float.zero, +)
+        let normalized = probabilities.map { $0 / globalSum }
+        let selectedSum = normalized[0] + normalized[1]
+        let expected = [normalized[0] / selectedSum, normalized[1] / selectedSum]
+
+        let routes = try MTPRouter.select(logits: logits, topK: 2)
+
+        XCTAssertEqual(routes.map(\.expertID), [0, 1])
+        for index in 0..<2 {
+            XCTAssertEqual(routes[index].weight.bitPattern, expected[index].bitPattern)
+            XCTAssertNotEqual(routes[index].weight, Float(Float16(expected[index])))
+        }
+    }
+
     static func runDraft(
         state: MTPDraftState, token: Int, operations: MTPDraftLayerOperations
     ) throws -> MTPDraftResult {
