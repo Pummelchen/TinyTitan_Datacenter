@@ -210,3 +210,124 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         return encoded
     }
 }
+
+/// Minimal POSIX HTTP/1.1 listener wrapping `OpenAIClusterRouter` (M5-1.f1).
+public final class OpenAIHTTPServer: @unchecked Sendable {
+    private let router: OpenAIClusterRouter
+    private let listenFD: Int32
+    public let port: UInt16
+    private let lock = NSLock()
+    private var stopped = false
+
+    public init(host: String = "127.0.0.1", port: UInt16 = 0, router: OpenAIClusterRouter) throws {
+        self.router = router
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw OpenAIServerError.socketFailed("socket", errno) }
+        var yes: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else {
+            Darwin.close(fd)
+            throw OpenAIServerError.invalidRequest("invalid bind host \(host)")
+        }
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw OpenAIServerError.socketFailed("bind", err)
+        }
+        guard Darwin.listen(fd, 16) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw OpenAIServerError.socketFailed("listen", err)
+        }
+        var bound = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &bound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &boundLen)
+            }
+        }
+        self.listenFD = fd
+        self.port = UInt16(bigEndian: bound.sin_port)
+    }
+
+    deinit {
+        stop()
+    }
+
+    public func stop() {
+        lock.lock()
+        let shouldClose = !stopped
+        stopped = true
+        lock.unlock()
+        if shouldClose {
+            _ = Darwin.shutdown(listenFD, SHUT_RDWR)
+            _ = Darwin.close(listenFD)
+        }
+    }
+
+    public func acceptOne() throws {
+        let client = Darwin.accept(listenFD, nil, nil)
+        guard client >= 0 else { throw OpenAIServerError.socketFailed("accept", errno) }
+        defer { _ = Darwin.close(client) }
+        var raw = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        let maxTotal = OpenAIClusterRouter.maxRequestBytes + 16_384
+        var headerEnd: Range<Data.Index>?
+        var contentLength = 0
+        while raw.count < maxTotal {
+            let n = Darwin.read(client, &buf, buf.count)
+            if n <= 0 { break }
+            raw.append(buf, count: n)
+            if headerEnd == nil, let range = raw.range(of: Data("\r\n\r\n".utf8)) {
+                headerEnd = range
+                if let headerStr = String(data: raw[..<range.lowerBound], encoding: .utf8) {
+                    for line in headerStr.split(separator: "\r\n") {
+                        if line.lowercased().hasPrefix("content-length:") {
+                            contentLength = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0
+                        }
+                    }
+                }
+            }
+            if let range = headerEnd, raw.count - range.upperBound >= contentLength {
+                break
+            }
+        }
+        let response: OpenAIHTTPResponse
+        if let range = headerEnd,
+           let headerStr = String(data: raw[..<range.lowerBound], encoding: .utf8),
+           let firstLine = headerStr.split(separator: "\r\n").first
+        {
+            let parts = firstLine.split(separator: " ")
+            if parts.count >= 2 {
+                let method = String(parts[0])
+                let path = String(parts[1])
+                let body = raw[range.upperBound..<min(raw.count, range.upperBound + max(0, contentLength))]
+                response = router.handle(method: method, path: path, body: Data(body))
+            } else {
+                response = OpenAIHTTPResponse(statusCode: 400, statusText: "Bad Request", body: Data("{\"error\":\"malformed request line\"}".utf8))
+            }
+        } else {
+            response = OpenAIHTTPResponse(statusCode: 400, statusText: "Bad Request", body: Data("{\"error\":\"malformed HTTP request\"}".utf8))
+        }
+        let wire = response.serialize()
+        wire.withUnsafeBytes { ptr in
+            guard let base = ptr.baseAddress else { return }
+            var sent = 0
+            while sent < wire.count {
+                let w = Darwin.write(client, base.advanced(by: sent), wire.count - sent)
+                if w <= 0 { break }
+                sent += w
+            }
+        }
+    }
+}

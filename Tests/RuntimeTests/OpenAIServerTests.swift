@@ -61,4 +61,23 @@ final class OpenAIServerTests: XCTestCase {
         XCTAssertEqual(router.handle(method: "POST", path: "/v1/completions", body: big).statusCode, 413)
         XCTAssertEqual(router.handle(method: "POST", path: "/v1/completions", body: Data("{}".utf8)).statusCode, 503)
     }
+
+    func testHTTPServerLoopbackHealthAndModels() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("ok", 1, 1) }
+        )
+        let server = try OpenAIHTTPServer(host: "127.0.0.1", port: 0, router: router)
+        defer { server.stop() }
+        let exp = expectation(description: "accept")
+        DispatchQueue.global(qos: .userInitiated).async {
+            try? server.acceptOne()
+            exp.fulfill()
+        }
+        let url = URL(string: "http://127.0.0.1:\(server.port)/v1/models")!
+        let data = try Data(contentsOf: url)
+        wait(for: [exp], timeout: 5.0)
+        let decoded = try JSONDecoder().decode(OpenAIModelList.self, from: data)
+        XCTAssertEqual(decoded.data.first?.id, "qwen3.8-flash-next-hybrid")
+    }
 }
