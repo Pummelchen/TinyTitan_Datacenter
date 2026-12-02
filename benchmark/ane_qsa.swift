@@ -35,7 +35,7 @@ enum ANEQSAQualification {
 
     static func qualify() async throws {
         let args = CommandLine.arguments
-        guard (4...5).contains(args.count), let layer = Int(args[3]), (3..<48).contains(layer), layer % 4 == 3
+        guard (4...5).contains(args.count), let layer = Int(args[3]), (0..<48).contains(layer)
         else { throw Failure.usage }
         let stageName = args.count == 5 ? args[4] : "qsaQProj"
         let stage: ANEPrefillStage
@@ -46,8 +46,14 @@ enum ANEQSAQualification {
         case "qsaOProj": stage = .qsaOProj
         case "qsaIndexQ": stage = .qsaIndexQ
         case "qsaIndexK": stage = .qsaIndexK
+        case "gdnInProjQKV": stage = .gdnInProjQKV
+        case "gdnInProjZ": stage = .gdnInProjZ
+        case "gdnOutProj": stage = .gdnOutProj
         default: throw Failure.usage
         }
+        guard (stageName.hasPrefix("qsa") && layer % 4 == 3)
+                || (stageName.hasPrefix("gdn") && layer % 4 == 0)
+        else { throw Failure.usage }
         let root = URL(fileURLWithPath: args[2], isDirectory: true)
         let manifest = try JSONDecoder().decode(NodePackageManifest.self, from: Data(contentsOf: root.appending(path: "manifest.json")))
         guard let digest = manifest.clusterIdentity.nodePackageDigests[manifest.node]?.hex
@@ -60,21 +66,28 @@ enum ANEQSAQualification {
         let logicalDimension: Int
         let pairwise: Bool
         let fullReplica: Bool
+        let contiguous: Bool
         switch stage {
         case .qsaQProj:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica) = (12_288, 2_560, 3_072, 2_560, 0, false, false)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (12_288, 2_560, 3_072, 2_560, 0, false, false, true)
         case .qsaKProj, .qsaVProj:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica) = (512, 2_560, 256, 2_560, 0, true, false)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (512, 2_560, 256, 2_560, 0, true, false, true)
         case .qsaOProj:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica) = (2_560, 6_144, 2_560, 1_536, 1, false, false)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (2_560, 6_144, 2_560, 1_536, 1, false, false, true)
         case .qsaIndexQ:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica) = (512, 2_560, 512, 2_560, 0, false, true)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (512, 2_560, 512, 2_560, 0, false, true, true)
         case .qsaIndexK:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica) = (128, 2_560, 128, 2_560, 0, false, true)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (128, 2_560, 128, 2_560, 0, false, true, true)
+        case .gdnInProjQKV:
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (10_240, 2_560, 2_560, 2_560, 0, false, false, false)
+        case .gdnInProjZ:
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (6_144, 2_560, 1_536, 2_560, 0, false, false, false)
+        case .gdnOutProj:
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (2_560, 6_144, 2_560, 1_536, 1, false, false, true)
         default:
             throw Failure.usage
         }
-        let batch = stage == .qsaOProj ? 16 : 8
+        let batch = stage == .qsaOProj || stage == .gdnOutProj ? 16 : 8
         let descriptor = ANEPrefillPartitionDescriptor(
             layer: layer, stage: stage, rank: rank, batchSize: batch,
             inputCols: inputCols, outputRows: rows, packageDigest: digest
@@ -102,7 +115,7 @@ enum ANEQSAQualification {
         let placements = manifest.placements.filter { $0.tensor.rawValue == name }.sorted {
             ($0.logicalRange?.offset ?? 0) < ($1.logicalRange?.offset ?? 0)
         }
-        var covered = 0, mismatches = 0
+        var covered = 0, mismatches = 0, previousEnd = 0
         var largest: Float = 0
         let groups = width / 64
         let tolerance = ReferenceTolerance.fp16
@@ -111,9 +124,18 @@ enum ANEQSAQualification {
         for p in placements {
             let range = p.logicalRange
             let logicalCount = fullReplica ? rows : Int(range?.length ?? 0)
-            let validRange = fullReplica
-                ? range == nil && covered == 0
-                : range?.offset == UInt64(logicalBase + covered) && logicalCount > 0
+            let globalLength = logicalDimension == 0 ? globalRows : globalColumns
+            let validRange: Bool
+            if fullReplica {
+                validRange = range == nil && covered == 0
+            } else if contiguous {
+                validRange = range?.offset == UInt64(logicalBase + covered) && logicalCount > 0
+            } else if let range {
+                validRange = previousEnd <= Int(range.offset)
+                    && Int(range.offset) + logicalCount <= globalLength
+            } else {
+                validRange = false
+            }
             guard (p.authoritativeOwner == manifest.rank || p.physicalReplicas.contains(manifest.rank)),
                   p.logicalDimension == logicalDimension,
                   p.shape.dimensions == [UInt64(globalRows), UInt64(globalColumns)],
@@ -161,6 +183,7 @@ enum ANEQSAQualification {
                 }
             }
             covered += logicalCount
+            if !fullReplica { previousEnd = Int(range?.offset ?? 0) + logicalCount }
         }
         guard covered == localLength else { throw Failure.sourceExtent }
         let report = Report(rank: rank, layer: layer, stage: stage.rawValue, packageDigest: digest,

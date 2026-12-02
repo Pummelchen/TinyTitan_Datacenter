@@ -64,9 +64,23 @@ class ANEProjectionPlacementTests(unittest.TestCase):
                 self.assertEqual(tiles.shape, (rows, 40, 68))
                 self.assertTrue(tensor.endswith(suffix))
 
-    def test_projection_stage_is_rejected_for_gdn_layer(self) -> None:
+    def test_gdn_projections_use_rank_shards(self) -> None:
+        for stage, suffix, rows, groups in (
+            ("gdnInProjQKV", "in_proj_qkv.weight", 2560, 40),
+            ("gdnInProjZ", "in_proj_z.weight", 1536, 40),
+            ("gdnOutProj", "out_proj.weight", 2560, 24),
+        ):
+            with self.subTest(stage=stage):
+                tiles, rank, tensor, _ = exporter.load_shard(ROOT, 0, stage)
+                self.assertEqual(rank, 2)
+                self.assertEqual(tiles.shape, (rows, groups, 68))
+                self.assertTrue(tensor.endswith(suffix))
+
+    def test_projection_stage_is_rejected_for_wrong_layer_family(self) -> None:
         with self.assertRaises(ValueError):
             exporter.load_shard(ROOT, 0, "qsaKProj")
+        with self.assertRaises(ValueError):
+            exporter.load_shard(ROOT, 3, "gdnInProjQKV")
 
 
 if __name__ == "__main__":

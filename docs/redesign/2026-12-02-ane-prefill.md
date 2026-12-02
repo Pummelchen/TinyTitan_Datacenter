@@ -4,11 +4,11 @@
 
 `7f62f723` adds `ANEPrefillStage`, `ANEPrefillPartition`, and `ANEPrefillRegistry`, covering named QSA/GDN/HC/MoE projection stages with strict per-operation `MLComputePlan` neural-engine placement checks. The focused engine tests pass 3/3 on node1. This is generalized runtime scaffolding, not production prefill integration.
 
-All six layer-3 QSA projections—Q/K/V/O and index Q/K—now have real compiled-model ANE evidence. Complete `.mlmodelc` generation/deployment for all remaining stages, registry wiring into distributed prefill, every-graph ANE placement, and 32K parity/memory/latency remain open. Production prefill is therefore not yet ANE-only.
+All six layer-3 QSA projections—Q/K/V/O and index Q/K—and all three layer-0 GDN projections—QKV/Z/output—now have real compiled-model ANE evidence. Complete `.mlmodelc` generation/deployment for HC/MoE and nonlinear/state stages, registry wiring into distributed prefill, every-graph ANE placement, and 32K parity/memory/latency remain open. Production prefill is therefore not yet ANE-only.
 
-## Layer-3 QSA projection expansion
+## Real QSA and GDN projection evidence
 
-The generalized exporter supports row-sharded Q/K/V, column-sharded O, and complete-replica index Q/K, including declared pairwise KV replicas. `ANEPrefillStage` now names the split `index_q_proj`/`index_k_proj` tensors that actually exist in the V3 package; the former combined `index_qk_proj` name was invalid for target layers. Node3's real-package placement tests pass 5/5, and the focused engine tests pass 3/3 on node4. The generic `ANEPrefillPartition` qualification driver proves that each model uses one `ios16.linear` operation on ANE.
+The generalized exporter supports contiguous row shards, sparse ordered GDN rows, column shards, pairwise KV replicas, and complete index replicas. `ANEPrefillStage` names the split `index_q_proj`/`index_k_proj` tensors that actually exist in the V3 package; the former combined `index_qk_proj` name was invalid for target layers. Node3's real-package placement tests pass 6/6, and the focused engine tests pass 3/3 on node4. The generic `ANEPrefillPartition` qualification driver proves that each model uses one `ios16.linear` operation on ANE.
 
 | Projection | Batch | Compared outputs | Mismatches | Maximum absolute error |
 | --- | ---: | ---: | ---: | ---: |
@@ -18,8 +18,13 @@ The generalized exporter supports row-sharded Q/K/V, column-sharded O, and compl
 | Layer-3 O | 16 | 40,960 | 0 | 0.0010230541 |
 | Layer-3 index Q | 8 | 4,096 | 0 | 0.0014090538 |
 | Layer-3 index K | 8 | 1,024 | 0 | 0.001144886 |
+| Layer-0 GDN QKV | 8 | 20,480 | 0 | 0.0011453629 |
+| Layer-0 GDN Z | 8 | 12,288 | 0 | 0.0015375614 |
+| Layer-0 GDN output | 16 | 40,960 | 0 | 0.0008996725 |
 
 All models use package digest `1d19675b12555bd3da76549cde0a27d760d2673bcfe6f3f51397e8ab84f25490` on rank 3. The driver compares against original Q8 payload values using FP64 accumulation and checks repeated and padded-partial determinism.
+
+GDN QKV/Z rows are head-interleaved rather than contiguous rank ranges. The loader and comparator preserve sorted placement order, reject overlap and out-of-global-bounds ranges, and verify exact local coverage; the real source-Q8 comparisons above validate that order. GDN output reuses the column-shard layout and batch-16 ANE placement. Machine-readable results: [QKV](../../benchmark/results/2026-12-02/ane-prefill/node4-layer0-gdn-qkv.json), [Z](../../benchmark/results/2026-12-02/ane-prefill/node4-layer0-gdn-z.json), and [output](../../benchmark/results/2026-12-02/ane-prefill/node4-layer0-gdn-out.json).
 
 Index Q/K each read one complete nil-range replica owned by rank 0 and physically replicated to every rank. The loader requires exact full-row coverage and preserves every original Q8 byte before one FP16 materialization. Machine-readable results: [index Q](../../benchmark/results/2026-12-02/ane-prefill/node4-layer3-index-q.json) and [index K](../../benchmark/results/2026-12-02/ane-prefill/node4-layer3-index-k.json).
 

@@ -1,0 +1,17 @@
+{
+  "rank": 3,
+  "node": "node4",
+  "layer": 0,
+  "stage": "gdnInProjZ",
+  "tensor": "model.language_model.layers.0.linear_attn.in_proj_z.weight",
+  "packageDigest": "1d19675b12555bd3da76549cde0a27d760d2673bcfe6f3f51397e8ab84f25490",
+  "batchSize": 8,
+  "inputColumns": 2560,
+  "outputRows": 1536,
+  "placement": "sparseOrderedRows",
+  "neuralEngineOperations": ["ios16.linear"],
+  "comparedElements": 12288,
+  "mismatches": 0,
+  "maxAbsoluteError": 0.0015375614,
+  "deterministicRepeatedAndPaddedPartial": true
+}

@@ -9,14 +9,17 @@ from coremltools.converters.mil.mil import Builder as mb, types
 import numpy as np
 
 # stage -> (suffix, global rows, global columns, local rows, local groups,
-#           logical dimension, pairwise KV sharing, complete replica)
+#           logical dimension, pairwise KV sharing, complete replica, contiguous)
 PROJECTION_SPECS = {
-    "qsaQProj": ("self_attn.q_proj.weight", 12288, 2560, 3072, 40, 0, False, False),
-    "qsaKProj": ("self_attn.k_proj.weight", 512, 2560, 256, 40, 0, True, False),
-    "qsaVProj": ("self_attn.v_proj.weight", 512, 2560, 256, 40, 0, True, False),
-    "qsaOProj": ("self_attn.o_proj.weight", 2560, 6144, 2560, 24, 1, False, False),
-    "qsaIndexQ": ("self_attn.indexer.index_q_proj.weight", 512, 2560, 512, 40, 0, False, True),
-    "qsaIndexK": ("self_attn.indexer.index_k_proj.weight", 128, 2560, 128, 40, 0, False, True),
+    "qsaQProj": ("self_attn.q_proj.weight", 12288, 2560, 3072, 40, 0, False, False, True),
+    "qsaKProj": ("self_attn.k_proj.weight", 512, 2560, 256, 40, 0, True, False, True),
+    "qsaVProj": ("self_attn.v_proj.weight", 512, 2560, 256, 40, 0, True, False, True),
+    "qsaOProj": ("self_attn.o_proj.weight", 2560, 6144, 2560, 24, 1, False, False, True),
+    "qsaIndexQ": ("self_attn.indexer.index_q_proj.weight", 512, 2560, 512, 40, 0, False, True, True),
+    "qsaIndexK": ("self_attn.indexer.index_k_proj.weight", 128, 2560, 128, 40, 0, False, True, True),
+    "gdnInProjQKV": ("linear_attn.in_proj_qkv.weight", 10240, 2560, 2560, 40, 0, False, False, False),
+    "gdnInProjZ": ("linear_attn.in_proj_z.weight", 6144, 2560, 1536, 40, 0, False, False, False),
+    "gdnOutProj": ("linear_attn.out_proj.weight", 2560, 6144, 2560, 24, 1, False, False, True),
 }
 
 
@@ -30,11 +33,14 @@ def load_shard(root, layer, stage="qsaQProj"):
     rank = manifest["rank"]
     if rank not in range(4) or manifest["node"] != f"node{rank + 1}":
         raise ValueError("invalid rank identity")
-    if manifest["formatVersion"] != 2 or layer not in range(3, 48, 4):
-        raise ValueError("requires a V3 Qwen 3.8 QSA layer")
+    if manifest["formatVersion"] != 2:
+        raise ValueError("requires a V3 package")
     if stage not in PROJECTION_SPECS:
         raise ValueError(f"unsupported ANE projection stage {stage}")
-    suffix, global_rows, global_columns, rows, groups, dimension, pairwise, full_replica = PROJECTION_SPECS[stage]
+    valid_layer = layer in range(3, 48, 4) if stage.startswith("qsa") else layer in range(0, 48, 4)
+    if not valid_layer:
+        raise ValueError(f"layer {layer} is incompatible with {stage}")
+    suffix, global_rows, global_columns, rows, groups, dimension, pairwise, full_replica, contiguous = PROJECTION_SPECS[stage]
     tensor = f"model.language_model.layers.{layer}.{suffix}"
     placements = sorted((p for p in manifest["placements"] if p["tensor"] == tensor),
                         key=lambda p: (p.get("logicalRange") or {"offset": 0})["offset"])
@@ -47,16 +53,21 @@ def load_shard(root, layer, stage="qsaQProj"):
     local_length = rows if dimension == 0 else groups * 64
     logical_base = (rank // 2) * rows if pairwise else 0 if full_replica else rank * local_length
     consumed = 0
+    previous_end = 0
     for p in placements:
         span = p["logicalRange"]
         count = span["length"]
         replica = p.get("physicalReplicas", [])
+        global_length = global_rows if dimension == 0 else global_columns
+        valid_range = (span["offset"] == logical_base + consumed if contiguous
+                       else previous_end <= span["offset"] and span["offset"] + count <= global_length)
         if (p["shape"]["dimensions"] != [global_rows, global_columns] or p["logicalDimension"] != dimension
                 or (rank != p["authoritativeOwner"] and rank not in replica)
-                or span["offset"] != logical_base + consumed
+                or not valid_range
                 or not 0 < count <= local_length - consumed
                 or (dimension == 1 and count % 64 != 0)):
             raise ValueError(f"invalid ownership, shape or logical coverage in {tensor}")
+        previous_end = span["offset"] + count
         relative = Path(p["payloadPath"])
         if relative.is_absolute() or ".." in relative.parts:
             raise ValueError("payload path escapes rank package")
@@ -95,7 +106,7 @@ def export(root, layer, output, stage="qsaQProj"):
     tiles, rank, tensor, identity = load_shard(root.resolve(), layer, stage)
     rows, groups = tiles.shape[:2]
     columns = groups * 64
-    batch = 16 if stage == "qsaOProj" else 8
+    batch = 16 if stage in ("qsaOProj", "gdnOutProj") else 8
     q8 = tiles[:, :, :64].reshape((rows, columns)).copy()
     scale = bf16(tiles[:, :, 64:66])
     bias = bf16(tiles[:, :, 66:68])

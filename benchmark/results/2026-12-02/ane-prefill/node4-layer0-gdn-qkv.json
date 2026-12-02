@@ -1,0 +1,17 @@
+{
+  "rank": 3,
+  "node": "node4",
+  "layer": 0,
+  "stage": "gdnInProjQKV",
+  "tensor": "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+  "packageDigest": "1d19675b12555bd3da76549cde0a27d760d2673bcfe6f3f51397e8ab84f25490",
+  "batchSize": 8,
+  "inputColumns": 2560,
+  "outputRows": 2560,
+  "placement": "sparseOrderedRows",
+  "neuralEngineOperations": ["ios16.linear"],
+  "comparedElements": 20480,
+  "mismatches": 0,
+  "maxAbsoluteError": 0.0011453629,
+  "deterministicRepeatedAndPaddedPartial": true
+}
