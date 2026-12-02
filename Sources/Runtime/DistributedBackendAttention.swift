@@ -421,7 +421,54 @@ extension DistributedBackend: DistributedQSAObserving {
 
     private static let gdnLayerMask = Array(repeating: [2, 2, 2, 1], count: 12).flatMap { $0 }
 
-    private func performGDN(layer: Int, position: Int, input: [Float]) throws -> [Float] {
+    public func hcReadAndGDN(
+        layer: Int, position: Int, residual: [Float16]
+    ) throws -> (read: DistributedHCRead, localOutput: [Float]) {
+        guard layer >= 0, layer < 48, (layer + 1) % 4 != 0 else {
+            throw DistributedBackendError.invalidShape("GDN layer")
+        }
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        guard residual.count == wide else { throw DistributedBackendError.invalidShape("HC residual") }
+        guard position == additionalState.gdnPositions[layer] else {
+            throw DistributedBackendError.invalidPosition(
+                layer: layer, expected: additionalState.gdnPositions[layer], actual: position
+            )
+        }
+        let hcPref = try hcPrefix(layer: layer, phase: .attention)
+        let hcNorm = try bf16Buffer(named: hcPref + ".hc_norm", shape: [UInt64(wide)], label: "hc_norm")
+        let hcDown = try q8WeightBuffer(
+            named: hcPref + ".input_mix_weight_down.weight",
+            shape: [UInt64(configuration.hcLowRank), UInt64(wide)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: configuration.hcLowRank * (wide / 64) * 68
+        )
+        let hcUp = try q8WeightBuffer(
+            named: hcPref + ".input_mix_weight_up.weight",
+            shape: [UInt64(wide), UInt64(configuration.hcLowRank)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: wide * (configuration.hcLowRank / 64) * 68
+        )
+        let wideDst = state.wideResidual.contents().bindMemory(to: Float.self, capacity: wide)
+        for i in 0..<wide { wideDst[i] = Float(residual[i]) }
+        let output = try performGDN(
+            layer: layer, position: position, input: [],
+            fusedHC: (norm: hcNorm, down: hcDown, up: hcUp)
+        )
+        additionalState.gdnPositions[layer] += 1
+        state.currentPosition = max(state.currentPosition, position + 1)
+        let normSrc = state.normedWide.contents().bindMemory(to: Float.self, capacity: wide)
+        let normalized = [Float](unsafeUninitializedCapacity: wide) { buf, count in
+            for i in 0..<wide { buf[i] = Float(Float16(normSrc[i])) }
+            count = wide
+        }
+        let hcInput = floats(scratchHCOut, count: configuration.hiddenDim)
+        return (DistributedHCRead(input: hcInput, normalized: normalized), output)
+    }
+
+    private func performGDN(
+        layer: Int, position: Int, input: [Float],
+        fusedHC: (norm: MTLBuffer, down: MTLBuffer, up: MTLBuffer)? = nil
+    ) throws -> [Float] {
         let keyHeads = configuration.gdnLocalKeyHeads * 4
         let valueHeads = configuration.gdnLocalValueHeads * 4
         let qRows = keyHeads * configuration.gdnKeyDim
@@ -530,41 +577,74 @@ extension DistributedBackend: DistributedQSAObserving {
             expectedBytes: configuration.hiddenDim * (localV / 64) * 68
         )
         let index = DistributedBackendAdditionalState.gdnIndex(layer)
-        let inDst = additionalState.gdnInBuf.contents().bindMemory(to: Float.self, capacity: configuration.hiddenDim)
-        for i in 0..<configuration.hiddenDim { inDst[i] = Float(Float16(input[i])) }
+        let gdnX: MTLBuffer
+        if fusedHC != nil {
+            gdnX = scratchHCOut
+        } else {
+            let inDst = additionalState.gdnInBuf.contents().bindMemory(to: Float.self, capacity: configuration.hiddenDim)
+            for i in 0..<configuration.hiddenDim { inDst[i] = Float(Float16(input[i])) }
+            gdnX = additionalState.gdnInBuf
+        }
         let repeatFactor = configuration.gdnLocalValueHeads / configuration.gdnLocalKeyHeads
+        let wide = configuration.hcStreams * configuration.hiddenDim
         try gpu("gdn.fused") { command in
+            if let hc = fusedHC {
+                try MetalOps.encodeHCGroupedRMSNorm(
+                    context: context, commandBuffer: command,
+                    wide: state.wideResidual, gammaBF16: hc.norm, out: state.normedWide,
+                    hiddenDim: configuration.hiddenDim, roundToFP16: true
+                )
+                try MetalOps.encodeInlineQ8GEMV(
+                    context: context, commandBuffer: command,
+                    tiles: hc.down, x: state.normedWide, y: scratchHCDown,
+                    rows: configuration.hcLowRank, cols: wide
+                )
+                try MetalOps.encodeHCSiLUScaleFP16(
+                    context: context, commandBuffer: command,
+                    data: scratchHCDown, count: configuration.hcLowRank, streams: configuration.hcStreams
+                )
+                try MetalOps.encodeInlineQ8GEMV(
+                    context: context, commandBuffer: command,
+                    tiles: hc.up, x: scratchHCDown, y: scratchHCMixed,
+                    rows: wide, cols: configuration.hcLowRank
+                )
+                try MetalOps.encodeHCReadMixFP16(
+                    context: context, commandBuffer: command,
+                    normalized: state.normedWide, mixed: scratchHCMixed, out: scratchHCOut,
+                    hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
+                )
+            }
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,
-                tiles: qkvBuffers[0].0, x: additionalState.gdnInBuf,
+                tiles: qkvBuffers[0].0, x: gdnX,
                 y: additionalState.gdnQKVBuf, yOffset: 0,
                 rows: localQ, cols: configuration.hiddenDim
             )
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,
-                tiles: qkvBuffers[1].0, x: additionalState.gdnInBuf,
+                tiles: qkvBuffers[1].0, x: gdnX,
                 y: additionalState.gdnQKVBuf, yOffset: localQ * 4,
                 rows: localQ, cols: configuration.hiddenDim
             )
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,
-                tiles: qkvBuffers[2].0, x: additionalState.gdnInBuf,
+                tiles: qkvBuffers[2].0, x: gdnX,
                 y: additionalState.gdnQKVBuf, yOffset: localQ * 2 * 4,
                 rows: localV, cols: configuration.hiddenDim
             )
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,
-                tiles: zBuf, x: additionalState.gdnInBuf, y: additionalState.gdnZBuf,
+                tiles: zBuf, x: gdnX, y: additionalState.gdnZBuf,
                 rows: localV, cols: configuration.hiddenDim
             )
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,
-                tiles: aBuf, x: additionalState.gdnInBuf, y: additionalState.gdnABuf,
+                tiles: aBuf, x: gdnX, y: additionalState.gdnABuf,
                 rows: configuration.gdnLocalValueHeads, cols: configuration.hiddenDim
             )
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,
-                tiles: bBuf, x: additionalState.gdnInBuf, y: additionalState.gdnBBuf,
+                tiles: bBuf, x: gdnX, y: additionalState.gdnBBuf,
                 rows: configuration.gdnLocalValueHeads, cols: configuration.hiddenDim
             )
             try MetalOps.encodeGDNConvDecode(

@@ -168,10 +168,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     let state: SessionState
     let configuration: DistributedBackendConfiguration
     let additionalState: DistributedBackendAdditionalState
-    private let scratchHCDown: MTLBuffer
-    private let scratchHCMixed: MTLBuffer
-    private let scratchHCOut: MTLBuffer
-    private let scratchHCLogits: MTLBuffer
+    let scratchHCDown: MTLBuffer
+    let scratchHCMixed: MTLBuffer
+    let scratchHCOut: MTLBuffer
+    let scratchHCLogits: MTLBuffer
     private let scratchSharedIn: MTLBuffer
     private let scratchSharedGate: MTLBuffer
     private let scratchSharedUp: MTLBuffer

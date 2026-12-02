@@ -317,25 +317,39 @@ public final class DistributedLayerExecutor {
             }
         }
 
-        let attentionRead = try perform(.attentionHCRead, trace: &trace) {
-            try requireShape(residual, Self.hcStreams * Self.hiddenDim, step: .attentionHCRead)
-            let read = try backend.hcRead(layer: layer, phase: .attention, residual: residual)
-            try requireHCRead(read, step: .attentionHCRead)
-            return read
-        }
+        let attentionRead: DistributedHCRead
         var qsaObservation: DistributedQSAObservation?
-        let localAttention = try perform(kind == .gdn ? .gdn : .qsa, trace: &trace) {
-            let output = switch kind {
-            case .gdn:
-                try backend.localGDN(layer: layer, position: position, input: attentionRead.input)
-            case .qsa:
-                try backend.localQSA(layer: layer, position: position, input: attentionRead.input)
+        let localAttention: [Float]
+        if kind == .gdn, let concrete = backend as? DistributedBackend {
+            let fused = try perform(.gdn, trace: &trace) {
+                try requireShape(residual, Self.hcStreams * Self.hiddenDim, step: .attentionHCRead)
+                let res = try concrete.hcReadAndGDN(layer: layer, position: position, residual: residual)
+                try requireHCRead(res.read, step: .attentionHCRead)
+                try requireBlock(res.localOutput, step: .gdn)
+                return res
             }
-            try requireBlock(output, step: kind == .gdn ? .gdn : .qsa)
-            return output
-        }
-        if kind == .qsa {
-            qsaObservation = (backend as? DistributedQSAObserving)?.lastQSAObservation
+            attentionRead = fused.read
+            localAttention = fused.localOutput
+        } else {
+            attentionRead = try perform(.attentionHCRead, trace: &trace) {
+                try requireShape(residual, Self.hcStreams * Self.hiddenDim, step: .attentionHCRead)
+                let read = try backend.hcRead(layer: layer, phase: .attention, residual: residual)
+                try requireHCRead(read, step: .attentionHCRead)
+                return read
+            }
+            localAttention = try perform(kind == .gdn ? .gdn : .qsa, trace: &trace) {
+                let output = switch kind {
+                case .gdn:
+                    try backend.localGDN(layer: layer, position: position, input: attentionRead.input)
+                case .qsa:
+                    try backend.localQSA(layer: layer, position: position, input: attentionRead.input)
+                }
+                try requireBlock(output, step: kind == .gdn ? .gdn : .qsa)
+                return output
+            }
+            if kind == .qsa {
+                qsaObservation = (backend as? DistributedQSAObserving)?.lastQSAObservation
+            }
         }
         let attentionOutput = try reduce(
             localAttention, layer: layerID, phase: .attention, trace: &trace
