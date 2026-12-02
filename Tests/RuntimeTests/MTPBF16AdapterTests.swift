@@ -138,7 +138,7 @@ final class MTPBF16AdapterTests: XCTestCase {
         let result = try primitives.preFC(hidden: hidden, embedding: embedding)
 
         let embeddingScale = 1 / sqrt(Float(4) / 2_560 + 1e-6)
-        let expectedEmbedding = independentAdapterFP16(2 * embeddingScale)
+        let expectedEmbedding = independentAdapterFP16(4 * embeddingScale)
         let collapsed = independentAdapterFP16(result.normalizedHidden[0] / 4)
         let fused = independentAdapterFP16(collapsed + expectedEmbedding)
         for stream in 0..<4 {
@@ -284,6 +284,20 @@ final class MTPBF16AdapterTests: XCTestCase {
         XCTAssertNotEqual(result[0], Float(Float16(result[0])))
     }
 
+    func testZeroCentredNormWeightUsesTTPlusOneFold() throws {
+        let name = "mtp.pre_fc_norm_hidden.weight"
+        let fixture = try MTPAdapterFixture.source(
+            shapes: [name: [1]], overrides: [name: Data([0x00, 0xBF])]
+        )
+        defer { fixture.cleanup() }
+        let adapter = try MTPBF16TensorAdapter(sourceRoot: fixture.root, expectedShapes: [name: [1]])
+
+        let value = try adapter.bf16Values(named: name)[0]
+
+        XCTAssertEqual(value, 0.5)
+        XCTAssertEqual(value.bitPattern, Float(0.5).bitPattern)
+    }
+
     func testBF16NormWeightPreservedWhenFP16WouldOverflow() throws {
         let name = "mtp.pre_fc_norm_hidden.weight"
         let fixture = try MTPAdapterFixture.source(
@@ -302,7 +316,9 @@ final class MTPBF16AdapterTests: XCTestCase {
 
 private func expectedAdapterHCRead(fixture: MTPAdapterFixture, residual: [Float]) -> Float {
     let prefix = "mtp.hyper_connection_mixer"
-    let norms = adapterDecodedBF16(fixture.payload(name: "\(prefix).hc_norm.weight"))
+    let norms = adapterDecodedBF16(fixture.payload(name: "\(prefix).hc_norm.weight")).map {
+        independentAdapterBF16($0 + 1)
+    }
     let down = adapterDecodedBF16(fixture.payload(name: "\(prefix).input_mix_weight_down.weight"))
     let up = adapterDecodedBF16(fixture.payload(name: "\(prefix).input_mix_weight_up.weight"))
     var normalized = [Float](repeating: 0, count: 10_240)

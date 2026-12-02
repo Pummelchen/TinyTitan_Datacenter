@@ -212,7 +212,12 @@ public final class MTPBF16TensorAdapter {
         guard descriptor.shape.count == 1 else {
             throw MTPBF16AdapterError.invalidDescriptor(name)
         }
-        let values = Self.decode(try tensor(named: name).bytes)
+        let values = Self.decode(try tensor(named: name).bytes).map { value in
+            let centered = value + 1
+            let bits = centered.bitPattern
+            let rounded = (bits &+ 0x7FFF &+ ((bits >> 16) & 1)) & 0xFFFF_0000
+            return Float(bitPattern: rounded)
+        }
         guard values.count == descriptor.shape[0], values.allSatisfy(\.isFinite) else {
             throw MTPError.nonFiniteInput(name)
         }
