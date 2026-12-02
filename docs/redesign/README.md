@@ -1,6 +1,6 @@
 # TTDD redesign documents
 
-Current state: read **[the authoritative 2026-12-02 status](2026-12-02-current-status.md)** first. Plan V3 has a physical 48-layer TB4Net runner, deployed/hash-verified packages and overlays, bounded capture streaming, exact distributed observations, checkpoint/decode telemetry, and one qualified rank-local ANE QSA projection. Correct token parity, complete real layer gates, zero swap, and sustained 32K ≥10 tok/s remain unqualified. The latest integrated test bundles built but were not run as a complete suite.
+Current state: read **[the authoritative 2026-12-02 status](2026-12-02-current-status.md)** first. M0–M4 are complete under their Phase A gates. The qualified K=0 baseline is 2.789 tok/s at 3,391 MiB/node with zero swap and exact five-token reference parity through EOS. Checkpoint/resume, KV8 qualification, persistent OpenAI serving, GPU MTP execution, and Metal I/O are implemented. M5 remains open for useful MTP acceptance, complete ANE-only prefill, live service smoke testing, a fresh current-main suite, and sustained 32K ≥10 tok/s qualification.
 
 ## Current (V3 — 2026-11-29)
 
@@ -38,4 +38,4 @@ Current state: read **[the authoritative 2026-12-02 status](2026-12-02-current-s
 11. [Architecture audit (V1)](2026-11-28-architecture-audit.md) — V1 review corrections (`AUD-011` reverted in V2/V3).
 12. [Pre-redesign retirement note](2026-11-28-pre-redesign-retirement.md) — archival record of `legacy/pre-redesign/`.
 
-The V3 architecture and 10+ tok/s target remain proposals to validate, not achieved distributed results. The source install is verified, but TTDD model-dependent correctness still requires its own reference and distributed gates. Microbenchmark sources and accepted raw results are under `benchmark/`.
+The qualified K=0 result is 2.789 tok/s; the sustained 32K 10+ tok/s target remains unachieved. Exact short-reference parity is complete, while final 32K correctness/performance and complete ANE prefill remain gated. Microbenchmark sources and accepted raw results are under `benchmark/`.

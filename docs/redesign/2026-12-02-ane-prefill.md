@@ -1,5 +1,11 @@
 # M5-4 distributed ANE prefill
 
+## Current implementation state
+
+`7f62f723` adds `ANEPrefillStage`, `ANEPrefillPartition`, and `ANEPrefillRegistry`, covering named QSA/GDN/HC/MoE projection stages with strict per-operation `MLComputePlan` neural-engine placement checks. The focused engine tests pass 3/3 on node1. This is generalized runtime scaffolding, not production prefill integration.
+
+Only the layer-3 QSA query/gate projection below has real compiled-model ANE evidence. Complete `.mlmodelc` generation/deployment, registry wiring into distributed prefill, every-graph ANE placement, and 32K parity/memory/latency remain open. Production prefill is therefore not yet ANE-only.
+
 ## Qualified rank-local QSA projection
 
 On December 2, node4 executed the real layer-3 query and gate projection from its installed V3 Qwen 3.8 package on the M2 Neural Engine. The fixed graph takes eight FP16 vectors of width 2,560 and produces eight rank-local vectors of width 3,072. The exporter reads the 192 sorted 16-row placements, applies their original unsigned Q8 weights and group-64 BF16 scales and biases in FP32, then rounds the effective weights once to FP16. Each compiled rank/layer constant matrix occupies 15 MiB. The model metadata binds it to the rank, tensor and package identity.

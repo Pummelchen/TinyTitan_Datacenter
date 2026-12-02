@@ -1,6 +1,6 @@
 # Four-node qualification, 2026-12-02
 
-> **Current-main update:** `1016cf74` restored the frozen TT prefix `3709,5513` on every physical rank after the GDN decay/beta correction; binary SHA-256 is `e3ac57ee6309442f519a1ee83fb8d2bae7ea29177540dabc9612377507499823`. Its 12-token sequence and resource limits are recorded in [GDN arithmetic evidence](2026-12-02-gdn-arithmetic.md). This is not longer-reference, zero-swap, complete-window, 32K, or 10+ tok/s qualification. Earlier A/B evidence remains below for history. See [current status](2026-12-02-current-status.md).
+> **Current status:** M0–M4 are complete under their Phase A gates. The qualified K=0 baseline is **2.789 tok/s** at **3,391 MiB/node** with zero swap; unsharded reference and distributed execution match **5/5 tokens through EOS**. Live four-rank checkpoint/resume also passes. The sustained 32K ≥10 tok/s release gate remains open in M5. The regression runs below are historical evidence, not current failures. Read [current status](2026-12-02-current-status.md).
 
 ## Startup and short greedy decode
 
