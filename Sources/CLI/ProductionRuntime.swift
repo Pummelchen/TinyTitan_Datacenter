@@ -83,7 +83,7 @@ final class ProductionRuntime {
     ) throws -> Value {
         let completed = DispatchSemaphore(value: 0)
         let result = ExecutionResultBox<Value>()
-        DispatchQueue.global(qos: .userInitiated).async {
+        Thread.detachNewThread {
             result.set(Result(catching: operation))
             completed.signal()
         }
@@ -91,7 +91,7 @@ final class ProductionRuntime {
         let boundedAbort: () throws -> Void = {
             let abortDone = DispatchSemaphore(value: 0)
             let abortResult = ExecutionResultBox<Void>()
-            DispatchQueue.global(qos: .userInitiated).async {
+            Thread.detachNewThread {
                 abortResult.set(Result(catching: abort))
                 abortDone.signal()
             }
