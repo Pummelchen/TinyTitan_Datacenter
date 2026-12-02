@@ -472,6 +472,56 @@ final class DistributedModelRunnerTests: XCTestCase {
         XCTAssertEqual(configuration.stoppingTokenIDs, [248046, 248044])
         XCTAssertEqual(DistributedModelRunner<SyntheticRunnerBackend>.all48LayerOrder, Array(0..<48))
     }
+
+    func testBatchedPrefillMatchesScalarDecisionsAcrossMultipleChunks() throws {
+        let configuration = DistributedModelRunConfiguration(
+            maxContextLength: 32, prefillChunkSize: 10, vocabularySize: 128,
+            stoppingTokenIDs: [127]
+        )
+        let tokens = Array(1...20)
+        let scalarFixture = SyntheticRunnerFixture()
+        let batchFixture = SyntheticRunnerFixture()
+        for token in tokens {
+            scalarFixture.state.outputByInput[token] = token + 20
+            batchFixture.state.outputByInput[token] = token + 20
+        }
+        scalarFixture.state.outputByInput[40] = 60
+        batchFixture.state.outputByInput[40] = 60
+        let scalar = try scalarFixture.makeRunner(configuration: configuration)
+        let batched = try batchFixture.makeRunner(configuration: configuration)
+        batched.batchExecutorOverride = SyntheticBatchExecutor(layer: batchFixture.layer)
+
+        let scalarResults = try scalar.prefill(tokens: tokens)
+        let batchResults = try batched.prefill(tokens: tokens)
+
+        XCTAssertEqual(scalarResults.map(\.outputToken), Array(21...40))
+        XCTAssertEqual(batchResults, scalarResults)
+        XCTAssertEqual(batchResults.map(\.position), Array(0..<20))
+        XCTAssertEqual(batchFixture.state.events.filter { $0 == "logits" }.count, 20)
+        XCTAssertEqual(batched.lastOutputToken, scalar.lastOutputToken)
+        XCTAssertEqual(try batched.decode(), try scalar.decode())
+    }
+
+    func testBatchedPrefillRollbackRestoresStateAndRetryReturnsActualTokens() throws {
+        let fixture = SyntheticRunnerFixture()
+        fixture.state.outputByInput = [1: 11, 2: 22, 3: 23, 4: 24]
+        let runner = try fixture.makeRunner(configuration: DistributedModelRunConfiguration(
+            maxContextLength: 8, prefillChunkSize: 3, vocabularySize: 128,
+            stoppingTokenIDs: [127]
+        ))
+        runner.batchExecutorOverride = SyntheticBatchExecutor(layer: fixture.layer)
+        _ = try runner.prefill(tokens: [1])
+        let saved = try runner.checkpoint()
+        fixture.layer.failure = SyntheticLayerCall(layer: 47, position: 3, kind: .qsa)
+
+        XCTAssertThrowsError(try runner.prefill(tokens: [2, 3, 4]))
+        XCTAssertEqual(try runner.checkpoint(), saved)
+
+        let retried = try runner.prefill(tokens: [2, 3, 4])
+        XCTAssertEqual(retried.map(\.position), [1, 2, 3])
+        XCTAssertEqual(retried.map(\.outputToken), [22, 23, 24])
+        XCTAssertEqual(runner.nextPosition, 4)
+    }
 }
 
 private struct SyntheticLayerCall: Equatable {
@@ -595,6 +645,27 @@ private final class SyntheticLayerExecutor: DistributedModelLayerExecuting {
     }
 }
 
+private final class SyntheticBatchExecutor: DistributedModelBatchExecuting {
+    private let layer: SyntheticLayerExecutor
+
+    init(layer: SyntheticLayerExecutor) {
+        self.layer = layer
+    }
+
+    func executeLayerBatch(
+        layer layerID: Int,
+        startPosition: Int,
+        kind: Qwen38Geometry.LayerKind,
+        residuals: [[Float16]]
+    ) throws -> [[Float16]] {
+        try residuals.enumerated().map { offset, residual in
+            try layer.execute(
+                layer: layerID, position: startPosition + offset, kind: kind, residual: residual
+            ).residual
+        }
+    }
+}
+
 private final class SyntheticRunnerBackend: DistributedModelRunnerBackend {
     let state: SyntheticRunnerState
     var vocabularySize = 248320
@@ -630,7 +701,7 @@ private final class SyntheticRunnerBackend: DistributedModelRunnerBackend {
         if let logitsOverride {
             logits = logitsOverride
         } else {
-            let input = state.pleTokens.last ?? 0
+            let input = Int(residual[0])
             let output = state.forcedOutputToken ?? state.outputByInput[input] ?? 1
             logits = [Float](repeating: 0, count: vocabularySize)
             logits[output] = 1
@@ -649,6 +720,8 @@ private final class SyntheticRunnerBackend: DistributedModelRunnerBackend {
     func checkpointDescriptor() throws -> DistributedCheckpointDescriptor {
         descriptor ?? .unspecified
     }
+
+    var requiresCompleteCheckpointIdentity: Bool { false }
 
     func checkpointBarrier(position: Int) throws {
         barrierPositions.append(position)

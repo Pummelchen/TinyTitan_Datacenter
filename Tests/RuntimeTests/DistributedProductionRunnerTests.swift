@@ -108,6 +108,59 @@ final class DistributedProductionRunnerTests: XCTestCase {
         }
     }
 
+    func testProductionRestoreRejectsEveryMissingDescriptorField() throws {
+        let fields = ["rank", "cluster", "model", "package", "position", "cache"]
+        for component in ["backend", "layer"] {
+            for missingField in fields {
+                let backend = try DistributedBackendFixture(configuration: .parity).makeBackend()
+                let transport = SyntheticRunnerTransport()
+                let runnerBackend = DistributedProductionRunnerBackend(backend: backend, transport: transport)
+                let executor = DistributedLayerExecutor(
+                    rank: backend.rank, backend: backend, allReduce: transport, cacheCapacity: 32
+                )
+                let runner = try DistributedModelRunner(
+                    layerExecutor: executor, backend: runnerBackend
+                )
+                let saved = try runner.checkpoint()
+                let descriptor = component == "backend"
+                    ? saved.backendDescriptor : saved.layerDescriptor
+                let incomplete = DistributedCheckpointDescriptor(
+                    rank: missingField == "rank" ? nil : descriptor.rank,
+                    clusterIdentity: missingField == "cluster" ? nil : descriptor.clusterIdentity,
+                    modelIdentity: missingField == "model" ? nil : descriptor.modelIdentity,
+                    packageIdentity: missingField == "package" ? nil : descriptor.packageIdentity,
+                    position: missingField == "position" ? nil : descriptor.position,
+                    cacheCapacity: missingField == "cache" ? nil : descriptor.cacheCapacity
+                )
+                var imported = DistributedModelCheckpoint(
+                    configuration: saved.configuration,
+                    residual: saved.residual,
+                    nextPosition: saved.nextPosition,
+                    lastOutputToken: saved.lastOutputToken,
+                    phase: saved.phase,
+                    backendState: saved.backendState,
+                    layerExecutorState: saved.layerExecutorState,
+                    schemaVersion: saved.schemaVersion,
+                    backendDescriptor: component == "backend" ? incomplete : saved.backendDescriptor,
+                    layerDescriptor: component == "layer" ? incomplete : saved.layerDescriptor
+                )
+                imported.clusterCheckpointID = try runnerBackend.agreeCheckpoint(
+                    imported, restoring: false
+                )
+
+                XCTAssertThrowsError(
+                    try runner.restore(imported),
+                    "\(component) \(missingField)"
+                ) { error in
+                    XCTAssertEqual(
+                        error as? DistributedModelRunnerError, .incompatibleCheckpoint,
+                        "\(component) \(missingField)"
+                    )
+                }
+            }
+        }
+    }
+
     func testCheckpointRejectsBackendPositionHistoryMismatch() throws {
         let backend = try DistributedBackendFixture(configuration: .parity).makeBackend()
         let runnerBackend = DistributedProductionRunnerBackend(

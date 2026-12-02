@@ -36,7 +36,7 @@ The resumed physical A/B evidence is:
 | HEAD1 `beca7973` | Same sequence as B2 | 1.559995 |
 | HEAD2 `beca7973` | Same sequence as B2 | 1.508426 |
 
-Thus current physical token parity **fails**, reproducibly across B2 and both HEAD arms. The regression is after the matching `0d99dd7b` baseline. Read-only numerical audit identifies GDN Q/K preparation in `3e73ea5b` (FMA + `rsqrt` versus the baseline scalar sum + `1/sqrt`) as the strongest first discriminator, not yet a proven root cause. No current 10+ tok/s result exists.
+Thus current physical token parity **fails**, reproducibly across B2 and both HEAD arms. The regression is after the matching `0d99dd7b` baseline. Read-only numerical audit identified GDN Q/K preparation in `3e73ea5b` (FMA + `rsqrt` versus the baseline scalar sum + `1/sqrt`) as the first discriminator. A direct test on node2 then matched all 1,024 Q/K outputs bit-for-bit against the baseline, including mixed magnitudes and FP16 midpoint cases. That change is therefore exonerated and no production edit was made. Decay/beta evaluation remains the next focused discriminator, not a proven root cause. No current 10+ tok/s result exists.
 
 ## Integrated build and test state
 
@@ -45,6 +45,10 @@ The fresh archive release build of `beca7973` completed with native arm64/M2 fla
 The published checkpoint snapshot was reconstructed entirely from tested code. Ten of 15 published files were byte-identical to the tested snapshot, and the other two runtime files differed only by the tested HC/GDN fix hunks. The combined checkpoint+HC binary still requires the full integrated suite and physical regression run.
 
 The nodes' ordinary `bin/ttdd` and receipt remain the older attested `1fae3777` build. Rebuild, attest, and redeploy final `main` only after parity and integrated tests pass.
+
+## Batch and checkpoint corrections
+
+The integrated audit's placeholder-decision and checkpoint-identity defects are corrected. Batched prefill now computes actual per-position decisions without changing final-token stop semantics; imported production checkpoints require complete matching identities; journal IDs canonically cover configuration, schema, descriptors, state, residual, and cluster certificate. Node3 passed 27 runner + 9 production-runner + 4 journal tests (40 total). Fresh review found no critical/important issues. These are synthetic/source-free bundle results, not real distributed numerical parity or physical recovery evidence.
 
 ## Reference tooling boundary
 

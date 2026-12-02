@@ -53,4 +53,102 @@ final class BoundedStateJournalTests: XCTestCase {
         }
         XCTAssertEqual(journal.count, 0)
     }
+
+    func testIdentityCoversConfigurationSchemaDescriptorsAndClusterCertificate() throws {
+        let original = makeCheckpoint(position: 1, payloadSize: 512)
+        let originalID = try BoundedStateJournalEntry.computeIdentity(for: original)
+        let backend = original.backendDescriptor
+        let variants: [(String, DistributedModelCheckpoint)] = [
+            ("configuration", replacing(
+                original,
+                configuration: DistributedModelRunConfiguration(
+                    stoppingTokenIDs: [], perTokenRollbackCheckpoint: false
+                )
+            )),
+            ("schema", replacing(original, schemaVersion: 2)),
+            ("backend position", replacing(
+                original,
+                backendDescriptor: DistributedCheckpointDescriptor(
+                    rank: backend.rank, clusterIdentity: backend.clusterIdentity,
+                    modelIdentity: backend.modelIdentity, packageIdentity: backend.packageIdentity,
+                    position: 2, cacheCapacity: backend.cacheCapacity
+                )
+            )),
+            ("backend cache capacity", replacing(
+                original,
+                backendDescriptor: DistributedCheckpointDescriptor(
+                    rank: backend.rank, clusterIdentity: backend.clusterIdentity,
+                    modelIdentity: backend.modelIdentity, packageIdentity: backend.packageIdentity,
+                    position: backend.position, cacheCapacity: 17
+                )
+            )),
+            ("layer descriptor", replacing(
+                original,
+                layerDescriptor: DistributedCheckpointDescriptor(
+                    rank: 0, clusterIdentity: "cluster-a", modelIdentity: "qwen3.8",
+                    packageIdentity: "pkg-0", position: 1, cacheCapacity: 16
+                )
+            )),
+            ("cluster certificate", replacing(
+                original, clusterCheckpointID: .sha256(Data([42]))
+            )),
+        ]
+
+        for (name, checkpoint) in variants {
+            XCTAssertNotEqual(
+                try BoundedStateJournalEntry.computeIdentity(for: checkpoint), originalID, name
+            )
+        }
+    }
+
+    func testIdentityCannotCollideAcrossStateBoundariesOrMissingAndEmptyIdentifiers() throws {
+        let original = makeCheckpoint(position: 1, payloadSize: 512)
+        let splitA = replacing(original, backendState: Data([1]), layerState: Data([2, 3]))
+        let splitB = replacing(original, backendState: Data([1, 2]), layerState: Data([3]))
+        XCTAssertNotEqual(
+            try BoundedStateJournalEntry.computeIdentity(for: splitA),
+            try BoundedStateJournalEntry.computeIdentity(for: splitB)
+        )
+
+        let backend = original.backendDescriptor
+        func descriptor(cluster: String?) -> DistributedCheckpointDescriptor {
+            DistributedCheckpointDescriptor(
+                rank: backend.rank, clusterIdentity: cluster, modelIdentity: backend.modelIdentity,
+                packageIdentity: backend.packageIdentity, position: backend.position,
+                cacheCapacity: backend.cacheCapacity
+            )
+        }
+        let missingCluster = replacing(original, backendDescriptor: descriptor(cluster: nil))
+        let emptyCluster = replacing(original, backendDescriptor: descriptor(cluster: ""))
+        XCTAssertNotEqual(
+            try BoundedStateJournalEntry.computeIdentity(for: missingCluster),
+            try BoundedStateJournalEntry.computeIdentity(for: emptyCluster)
+        )
+    }
+
+    private func replacing(
+        _ checkpoint: DistributedModelCheckpoint,
+        configuration: DistributedModelRunConfiguration? = nil,
+        schemaVersion: Int? = nil,
+        backendDescriptor: DistributedCheckpointDescriptor? = nil,
+        layerDescriptor: DistributedCheckpointDescriptor? = nil,
+        backendState: Data? = nil,
+        layerState: Data? = nil,
+        clusterCheckpointID: Core.Digest? = nil
+    ) -> DistributedModelCheckpoint {
+        var copy = DistributedModelCheckpoint(
+            configuration: configuration ?? checkpoint.configuration,
+            residual: checkpoint.residual,
+            nextPosition: checkpoint.nextPosition,
+            lastOutputToken: checkpoint.lastOutputToken,
+            phase: checkpoint.phase,
+            backendState: backendState ?? checkpoint.backendState,
+            layerExecutorState: layerState ?? checkpoint.layerExecutorState,
+            schemaVersion: schemaVersion ?? checkpoint.schemaVersion,
+            backendDescriptor: backendDescriptor ?? checkpoint.backendDescriptor,
+            layerDescriptor: layerDescriptor ?? checkpoint.layerDescriptor
+        )
+        copy.clusterCheckpointID = clusterCheckpointID ?? checkpoint.clusterCheckpointID
+        return copy
+    }
 }

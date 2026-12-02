@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import Core
 
 public enum BoundedStateJournalError: Error, Equatable, Sendable {
@@ -28,33 +27,10 @@ public struct BoundedStateJournalEntry: Equatable, Sendable {
     }
 
     public static func computeIdentity(for checkpoint: DistributedModelCheckpoint) throws -> Core.Digest {
-        var hasher = SHA256()
-        hasher.update(data: Data("ttdd.checkpoint.v1\0".utf8))
-        if let rank = checkpoint.backendDescriptor.rank {
-            hasher.update(data: Data([rank]))
-        }
-        if let cluster = checkpoint.backendDescriptor.clusterIdentity {
-            hasher.update(data: Data(cluster.utf8))
-        }
-        hasher.update(data: Data([0]))
-        if let model = checkpoint.backendDescriptor.modelIdentity {
-            hasher.update(data: Data(model.utf8))
-        }
-        hasher.update(data: Data([0]))
-        if let pkg = checkpoint.backendDescriptor.packageIdentity {
-            hasher.update(data: Data(pkg.utf8))
-        }
-        hasher.update(data: Data([0]))
-        var posLE = Int64(checkpoint.nextPosition).littleEndian
-        withUnsafeBytes(of: &posLE) { hasher.update(bufferPointer: $0) }
-        var tokLE = Int64(checkpoint.lastOutputToken ?? -1).littleEndian
-        withUnsafeBytes(of: &tokLE) { hasher.update(bufferPointer: $0) }
-        hasher.update(data: Data(checkpoint.phase.rawValue.utf8))
-        hasher.update(data: checkpoint.backendState)
-        hasher.update(data: checkpoint.layerExecutorState)
-        checkpoint.residual.withUnsafeBytes { hasher.update(bufferPointer: $0) }
-        let bytes = Data(hasher.finalize())
-        return try Core.Digest(bytes: bytes)
+        .sha256(
+            domain: "ttdd.checkpoint.v2",
+            content: try CanonicalJSON.encode(checkpoint)
+        )
     }
 
     public func verifyIdentity() throws {

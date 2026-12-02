@@ -91,6 +91,19 @@ public final class DistributedProductionRunnerBackend: DistributedModelRunnerBac
         return descriptor
     }
 
+    public var requiresCompleteCheckpointIdentity: Bool { true }
+
+    public func normalizingLayerCheckpointDescriptor(
+        _ descriptor: DistributedCheckpointDescriptor
+    ) throws -> DistributedCheckpointDescriptor {
+        let identity = try checkpointDescriptor()
+        return DistributedCheckpointDescriptor(
+            rank: descriptor.rank, clusterIdentity: identity.clusterIdentity,
+            modelIdentity: identity.modelIdentity, packageIdentity: identity.packageIdentity,
+            position: identity.position, cacheCapacity: descriptor.cacheCapacity
+        )
+    }
+
     public func agreeCheckpoint(_ checkpoint: DistributedModelCheckpoint, restoring: Bool) throws -> Core.Digest? {
         // Sharded KV/GDN state differs by rank. Bind the four member hashes in ring rank order.
         struct Member: Encodable {
