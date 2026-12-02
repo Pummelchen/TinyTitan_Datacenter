@@ -224,6 +224,18 @@ public struct ServeControlAssembler: Sendable {
     }
 }
 
+private final class ServeRequestOperation: @unchecked Sendable {
+    private let operation: () throws -> (tokens: [Int], finishReason: OpenAIFinishReason)
+
+    init(operation: @escaping () throws -> (tokens: [Int], finishReason: OpenAIFinishReason)) {
+        self.operation = operation
+    }
+
+    func run() throws -> (tokens: [Int], finishReason: OpenAIFinishReason) {
+        try operation()
+    }
+}
+
 final class ServeClusterLifecycle: @unchecked Sendable {
     private let lock = NSLock()
     private let abortOperation: () throws -> Void
@@ -245,6 +257,10 @@ final class ServeClusterLifecycle: @unchecked Sendable {
         } catch {
             try fail(error)
         }
+    }
+
+    func abort() throws {
+        try abortOperation()
     }
 
     func fail(_ error: any Error) throws -> Never {
@@ -325,6 +341,19 @@ public enum ServeCommand {
                 "prompt tokens plus max_tokens exceed the \(maxContextLength)-token context"
             )
         }
+    }
+
+    private static func withRequestWatchdog(
+        lifecycle: ServeClusterLifecycle,
+        timeoutSeconds: Double,
+        operation: @escaping () throws -> (tokens: [Int], finishReason: OpenAIFinishReason)
+    ) throws -> (tokens: [Int], finishReason: OpenAIFinishReason) {
+        let boxed = ServeRequestOperation(operation: operation)
+        return try ProductionRuntime.withWholeExecutionWatchdog(
+            timeoutSeconds: Int(timeoutSeconds),
+            abort: { try lifecycle.abort() },
+            operation: { try boxed.run() }
+        )
     }
 
     private static func executeRequest(
@@ -463,6 +492,7 @@ public enum ServeCommand {
             packagesRoot: options.packagesDirectory,
             cacheCapacity: options.cacheCapacity,
             timeoutSeconds: Int(options.timeoutSeconds),
+            persistentChannels: true,
             observeRoutedActivations: false
         )
         runtime.backend.enableExpertRollbackBackups = false
@@ -495,15 +525,19 @@ public enum ServeCommand {
                     case .incomplete:
                         continue
                     case .request(let request):
-                        _ = try executeRequest(
-                            runtime: runtime,
-                            config: config,
-                            promptIDs: request.promptIDs,
-                            maxTokens: request.maxTokens,
-                            mtpDraftK: options.mtpDraftK,
-                            mtpAdapter: mtpAdapter,
-                            onToken: { _ in }
-                        )
+                        _ = try withRequestWatchdog(
+                            lifecycle: lifecycle, timeoutSeconds: options.timeoutSeconds
+                        ) {
+                            try executeRequest(
+                                runtime: runtime,
+                                config: config,
+                                promptIDs: request.promptIDs,
+                                maxTokens: request.maxTokens,
+                                mtpDraftK: options.mtpDraftK,
+                                mtpAdapter: mtpAdapter,
+                                onToken: { _ in }
+                            )
+                        }
                     }
                 }
             }
@@ -532,22 +566,26 @@ public enum ServeCommand {
                     promptIDs: promptIDs, maxTokens: maxTokens, requestID: requestID
                 )
                 do {
-                    for var frame in frames {
-                        try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
-                    }
                     var detokenizer = QwenIncrementalDetokenizer(tokenizer: tokenizer)
-                    let execution = try executeRequest(
-                        runtime: runtime,
-                        config: config,
-                        promptIDs: promptIDs,
-                        maxTokens: maxTokens,
-                        mtpDraftK: options.mtpDraftK,
-                        mtpAdapter: mtpAdapter,
-                        onToken: { token in
-                            let delta = try detokenizer.append(token)
-                            if !delta.isEmpty { try emit(delta) }
+                    let execution = try withRequestWatchdog(
+                        lifecycle: lifecycle, timeoutSeconds: options.timeoutSeconds
+                    ) {
+                        for var frame in frames {
+                            try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
                         }
-                    )
+                        return try executeRequest(
+                            runtime: runtime,
+                            config: config,
+                            promptIDs: promptIDs,
+                            maxTokens: maxTokens,
+                            mtpDraftK: options.mtpDraftK,
+                            mtpAdapter: mtpAdapter,
+                            onToken: { token in
+                                let delta = try detokenizer.append(token)
+                                if !delta.isEmpty { try emit(delta) }
+                            }
+                        )
+                    }
                     return OpenAIGenerationResult(
                         text: detokenizer.text,
                         promptTokens: promptIDs.count,

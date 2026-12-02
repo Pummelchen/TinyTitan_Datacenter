@@ -20,6 +20,7 @@ final class ProductionRuntime {
         packagesRoot: URL,
         cacheCapacity: Int = 2_240,
         timeoutSeconds: Int = 10,
+        persistentChannels: Bool = false,
         observeRoutedActivations: Bool = true
     ) throws -> ProductionRuntime {
         let packageRoot = packagesRoot.appending(path: "node\(rank.rawValue + 1)", directoryHint: .isDirectory)
@@ -27,12 +28,15 @@ final class ProductionRuntime {
         guard package.manifest.rank == rank else { throw DistributedBackendError.rankMismatch }
         try validateLocalManifestCoverage(package.manifest)
         let digest = try package.manifest.clusterIdentity.canonicalDigest()
+        let channelTimeout = resolvedChannelTimeoutSeconds(
+            configuredSeconds: timeoutSeconds, persistentChannels: persistentChannels
+        )
         func connect() throws -> BidirectionalRingTransport {
             try BidirectionalRingTransport.connect(
                 rank: rank,
                 topology: .productionThunderbolt(),
                 clusterDigest: digest,
-                timeoutSeconds: timeoutSeconds
+                timeoutSeconds: channelTimeout
             )
         }
         let ring = try connect()
@@ -58,6 +62,10 @@ final class ProductionRuntime {
             transport: transport,
             executor: executor
         )
+    }
+
+    static func resolvedChannelTimeoutSeconds(configuredSeconds: Int, persistentChannels: Bool) -> Int {
+        persistentChannels ? Int(UInt32.max) / 1_000 : configuredSeconds
     }
 
     static func initializeBackend<Backend>(

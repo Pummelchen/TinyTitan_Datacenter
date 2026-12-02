@@ -43,6 +43,15 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertThrowsError(try ServeOptions.parse(["--rank", "0", "--packages", "/tmp/pkg", "--timeout", "inf"]))
     }
 
+    func testPersistentServeSeparatesIdleChannelsFromActiveRequestTimeout() {
+        XCTAssertEqual(ProductionRuntime.resolvedChannelTimeoutSeconds(
+            configuredSeconds: 10, persistentChannels: false
+        ), 10)
+        XCTAssertEqual(ProductionRuntime.resolvedChannelTimeoutSeconds(
+            configuredSeconds: 10, persistentChannels: true
+        ), Int(UInt32.max) / 1_000)
+    }
+
     func testControlTransportPreservesMoreThan512PromptTokens() throws {
         let prompt = Array(0..<1_025)
         let frames = try ServeCommand.encodeControlFrames(promptIDs: prompt, maxTokens: 17, requestID: 42)
