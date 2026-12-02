@@ -61,7 +61,16 @@ public enum MTPPreFC {
         guard hidden.count == hiddenWidth, hiddenNorm.count == hiddenWidth,
               embedding.count == hiddenDim, embeddingNorm.count == hiddenDim
         else { throw MTPError.invalidShape("MTP pre-FC") }
-        let normalizedHidden = try MTPBF16.normalize(hidden, weight: hiddenNorm)
+        var normalizedHidden = [Float](repeating: 0, count: hiddenWidth)
+        for stream in 0..<streams {
+            let base = stream * hiddenDim
+            let slice = Array(hidden[base..<(base + hiddenDim)])
+            let weight = Array(hiddenNorm[base..<(base + hiddenDim)])
+            normalizedHidden.replaceSubrange(
+                base..<(base + hiddenDim),
+                with: try MTPBF16.normalize(slice, weight: weight)
+            )
+        }
         let normalizedEmbedding = try MTPBF16.normalize(embedding, weight: embeddingNorm)
         let projectedEmbedding = try MTPBF16.rounded(
             fcEmbedding(normalizedEmbedding), count: hiddenDim, "MTP fc_embedding"

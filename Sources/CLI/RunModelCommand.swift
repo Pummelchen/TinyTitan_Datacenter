@@ -336,7 +336,8 @@ public enum RunModelCommand {
                         let k = min(options.mtpK, options.maxTokens - generated.count - 1)
                         var drafts: [Int] = []
                         drafts.reserveCapacity(k)
-                        let mtpSnapshot = MTPDraftStateSnapshot(state: mtpState)
+                        var mtpSnapshots: [MTPDraftStateSnapshot] = []
+                        mtpSnapshots.reserveCapacity(k)
                         var draftHidden = runner.residual.map(Float.init)
                         var draftTok = lastTok
                         for _ in 0..<k {
@@ -366,15 +367,17 @@ public enum RunModelCommand {
                                 }
                             )
                             mtpDraftNs += DispatchTime.now().uptimeNanoseconds - tDraft0
+                            mtpSnapshots.append(MTPDraftStateSnapshot(state: mtpState))
                             draftHidden = draftResult.residual
                             drafts.append(draftedToken)
                             draftTok = draftedToken
                         }
                         mtpProposedTotal += drafts.count
                         emitted = try runner.verifySpeculative(draftTokens: drafts)
-                        mtpAcceptedTotal += max(0, emitted.count - 1)
-                        if emitted.count <= k {
-                            mtpState.restore(mtpSnapshot)
+                        let accepted = max(0, emitted.count - 1)
+                        mtpAcceptedTotal += accepted
+                        if accepted < k {
+                            mtpState.restore(mtpSnapshots[accepted])
                         }
                     } else {
                         emitted = [try runner.decode()]
