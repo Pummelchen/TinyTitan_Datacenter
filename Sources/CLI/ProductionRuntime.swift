@@ -67,6 +67,39 @@ final class ProductionRuntime {
         try CoordinatedAbort.run(abort: { try transport.abort() }, operation: operation)
     }
 
+    static func withWholeExecutionWatchdog<Value: Sendable>(
+        timeoutSeconds: Int,
+        abortGraceSeconds: Int? = nil,
+        abort: @escaping @Sendable () throws -> Void,
+        operation: @escaping @Sendable () throws -> Value
+    ) throws -> Value {
+        let completed = DispatchSemaphore(value: 0)
+        let result = ExecutionResultBox<Value>()
+        DispatchQueue.global(qos: .userInitiated).async {
+            result.set(Result(catching: operation))
+            completed.signal()
+        }
+        let grace = abortGraceSeconds ?? min(5, max(1, timeoutSeconds))
+        let boundedAbort: () throws -> Void = {
+            let abortDone = DispatchSemaphore(value: 0)
+            let abortResult = ExecutionResultBox<Void>()
+            DispatchQueue.global(qos: .userInitiated).async {
+                abortResult.set(Result(catching: abort))
+                abortDone.signal()
+            }
+            guard abortDone.wait(timeout: .now() + .seconds(grace)) == .success else {
+                throw RunModelGateError.executionTimedOut(seconds: timeoutSeconds)
+            }
+            try abortResult.get()
+        }
+        return try CoordinatedAbort.run(abort: boundedAbort) {
+            guard completed.wait(timeout: .now() + .seconds(timeoutSeconds)) == .success else {
+                throw RunModelGateError.executionTimedOut(seconds: timeoutSeconds)
+            }
+            return try result.get()
+        }
+    }
+
     static func validateLocalManifestCoverage(_ manifest: NodePackageManifest) throws {
         let groups = Dictionary(grouping: manifest.placements, by: \.tensor)
         for (tensor, placements) in groups {
@@ -174,6 +207,61 @@ final class ProductionRuntime {
         self.coordinatedTransport = coordinatedTransport
         self.transport = transport
         self.executor = executor
+    }
+}
+
+private final class ExecutionResultBox<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<Value, any Error>?
+
+    func set(_ result: Result<Value, any Error>) {
+        lock.lock()
+        self.result = result
+        lock.unlock()
+    }
+
+    func get() throws -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        return try result!.get()
+    }
+}
+
+final class ProductionRuntimeAbortBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var abortOperation: (() throws -> Void)?
+    private var abortRequested = false
+    private var abortExecuted = false
+
+    var isAborted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return abortRequested
+    }
+
+    func set(_ abortOperation: @escaping () throws -> Void) throws {
+        lock.lock()
+        self.abortOperation = abortOperation
+        let shouldRunNow = abortRequested && !abortExecuted
+        if shouldRunNow {
+            abortExecuted = true
+        }
+        lock.unlock()
+        if shouldRunNow {
+            try abortOperation()
+        }
+    }
+
+    func abort() throws {
+        lock.lock()
+        abortRequested = true
+        guard !abortExecuted, let abortOperation else {
+            lock.unlock()
+            return
+        }
+        abortExecuted = true
+        lock.unlock()
+        try abortOperation()
     }
 }
 

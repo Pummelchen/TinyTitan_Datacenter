@@ -62,7 +62,8 @@ extension BidirectionalRingTransport: DistributedRunnerTransporting {
     }
 }
 
-public final class DistributedCoordinatedTransport: DistributedRunnerTransporting, DistributedFP32AllReducing, DistributedRoutedActivationAllGathering {
+public final class DistributedCoordinatedTransport: DistributedRunnerTransporting, DistributedFP32AllReducing, DistributedRoutedActivationAllGathering, @unchecked Sendable {
+    private let lock = NSLock()
     private var transport: BidirectionalRingTransport?
     private let reconnect: () throws -> BidirectionalRingTransport
 
@@ -75,9 +76,21 @@ public final class DistributedCoordinatedTransport: DistributedRunnerTransportin
     }
 
     private func current() throws -> BidirectionalRingTransport {
-        if let transport { return transport }
+        lock.lock()
+        if let transport {
+            lock.unlock()
+            return transport
+        }
+        lock.unlock()
         let connected = try reconnect()
+        lock.lock()
+        if let existing = transport {
+            lock.unlock()
+            connected.close()
+            return existing
+        }
         transport = connected
+        lock.unlock()
         return connected
     }
 
@@ -118,13 +131,16 @@ public final class DistributedCoordinatedTransport: DistributedRunnerTransportin
     public func abortDistributed() throws { try abort() }
 
     public func abort() throws {
-        guard let transport else { return }
+        lock.lock()
+        let active = self.transport
         self.transport = nil
-        do { try transport.abort() } catch {
-            transport.close()
+        lock.unlock()
+        guard let active else { return }
+        do { try active.abort() } catch {
+            active.close()
             throw error
         }
-        transport.close()
+        active.close()
     }
 
     func gatherBytes(_ local: Data) throws -> Data {

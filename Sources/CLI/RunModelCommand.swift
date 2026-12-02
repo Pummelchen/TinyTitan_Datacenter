@@ -9,6 +9,23 @@ public enum RunModelCLIError: Error, Equatable, Sendable {
     case unknownOption(String)
 }
 
+public enum RunModelGateError: Error, Equatable, Sendable, CustomStringConvertible {
+    case executionTimedOut(seconds: Int)
+    case incompleteMeasurementWindow
+    case resourceOrSwapLimitsExceeded
+
+    public var description: String {
+        switch self {
+        case .executionTimedOut(let seconds):
+            "whole execution timed out after \(seconds) seconds"
+        case .incompleteMeasurementWindow:
+            "qualification failed: decode measurement window is incomplete"
+        case .resourceOrSwapLimitsExceeded:
+            "qualification failed: one or more ranks exceeded memory or zero-swap limits"
+        }
+    }
+}
+
 public struct RunModelOptions: Equatable, Sendable {
     public let rank: Rank
     public let promptTokens: [Int]
@@ -21,6 +38,7 @@ public struct RunModelOptions: Equatable, Sendable {
     public let maxJournalEntries: Int
     public let maxJournalBytes: Int
     public let timeoutSeconds: Int
+    public let requireQualification: Bool
     public let outputPath: URL?
 
     public static func defaultPackagesRoot() -> URL {
@@ -40,6 +58,7 @@ public struct RunModelOptions: Equatable, Sendable {
         var maxJournalEntries = 4
         var maxJournalBytes = 512 * 1024 * 1024
         var timeoutSeconds = 10
+        var requireQualification = false
         var outputPath: URL?
 
         var i = 0
@@ -103,6 +122,8 @@ public struct RunModelOptions: Equatable, Sendable {
                 let raw = try nextValue(flag)
                 guard let v = Int(raw), v > 0 else { throw RunModelCLIError.invalidOptionValue(flag, raw) }
                 timeoutSeconds = v
+            case "--require-qualification":
+                requireQualification = true
             case "--output":
                 let raw = try nextValue(flag)
                 outputPath = URL(fileURLWithPath: raw)
@@ -131,6 +152,7 @@ public struct RunModelOptions: Equatable, Sendable {
             maxJournalEntries: maxJournalEntries,
             maxJournalBytes: maxJournalBytes,
             timeoutSeconds: timeoutSeconds,
+            requireQualification: requireQualification,
             outputPath: outputPath
         )
     }
@@ -156,6 +178,29 @@ public struct RunModelReport: Codable, Equatable, Sendable {
 
 public enum RunModelCommand {
     public static func run(options: RunModelOptions) throws -> RunModelReport {
+        let runtime = ProductionRuntimeAbortBox()
+        return try ProductionRuntime.withWholeExecutionWatchdog(
+            timeoutSeconds: options.timeoutSeconds,
+            abort: { try runtime.abort() },
+            operation: { try execute(options: options, runtime: runtime) }
+        )
+    }
+
+    static func validateQualification(
+        measurement: ClusterDecodeMeasurement?, required: Bool
+    ) throws {
+        guard required else { return }
+        guard let measurement, measurement.windowComplete else {
+            throw RunModelGateError.incompleteMeasurementWindow
+        }
+        guard measurement.allRanksWithinMemoryAndSwapLimits else {
+            throw RunModelGateError.resourceOrSwapLimitsExceeded
+        }
+    }
+
+    private static func execute(
+        options: RunModelOptions, runtime runtimeBox: ProductionRuntimeAbortBox
+    ) throws -> RunModelReport {
         let initialSwap = try SessionState.swapObservation()
         let runtime = try ProductionRuntime.loadAndConnect(
             rank: options.rank,
@@ -164,6 +209,10 @@ public enum RunModelCommand {
             timeoutSeconds: options.timeoutSeconds,
             observeRoutedActivations: false
         )
+        try runtimeBox.set { try runtime.abort() }
+        guard !runtimeBox.isAborted else {
+            throw RunModelGateError.executionTimedOut(seconds: options.timeoutSeconds)
+        }
         runtime.backend.enableExpertRollbackBackups = false
         let config = DistributedModelRunConfiguration(
             perTokenRollbackCheckpoint: false
@@ -173,7 +222,7 @@ public enum RunModelCommand {
             maxTotalBytes: options.maxJournalBytes
         )
 
-        return try CoordinatedAbort.run(abort: { try runtime.abort() }) {
+        return try CoordinatedAbort.run(abort: { try runtimeBox.abort() }) {
             let runner = try DistributedModelRunner(
                 backend: runtime.backend,
                 transport: runtime.coordinatedTransport,
@@ -237,6 +286,7 @@ public enum RunModelCommand {
             )
             let measurement = try ClusterDecodeMeasurement(warmup: options.decodeWarmup, limit: options.decodeWindow,
                                                             ranks: runtime.coordinatedTransport.gatherRunMeasurements(local))
+            try validateQualification(measurement: measurement, required: options.requireQualification)
 
             let ledger = runtime.backend.timingLedger
             let gpuSec = Double(ledger.filter { $0.resource == .gpu }.reduce(UInt64(0)) { $0 + $1.durationNanoseconds }) / 1_000_000_000.0
@@ -262,6 +312,9 @@ public enum RunModelCommand {
             )
 
             if let outputURL = options.outputPath {
+                guard !runtimeBox.isAborted else {
+                    throw RunModelGateError.executionTimedOut(seconds: options.timeoutSeconds)
+                }
                 let ttddRoot = FileManager.default.homeDirectoryForCurrentUser
                     .appending(path: "Downloads/TTDD", directoryHint: .isDirectory)
                 let safeURL = try PathContainment.resolveContainedOutputFile(outputURL, under: ttddRoot)

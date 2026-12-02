@@ -75,7 +75,7 @@ let package = Package(
         ),
         .testTarget(
             name: "RuntimeTests",
-            dependencies: ["Runtime", "TB4Net", "MetalBackend", "Package", "Core"],
+            dependencies: ["Runtime", "TB4Net", "MetalBackend", "Package", "Core", "CLI"],
             swiftSettings: swiftSettings
         ),
     ]
