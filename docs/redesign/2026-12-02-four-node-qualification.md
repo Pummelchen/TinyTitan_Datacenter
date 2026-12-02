@@ -1,6 +1,6 @@
 # Four-node qualification, 2026-12-02
 
-> **A/B update:** `0d99dd7b` twice reproduced `[3709, 5513, 4961, 328, 248044]`, matching the stored TT reference at token 2. The chain stopped after starting B1; `c797802e` and `beca7973` have no physical A/B result. Do not treat the focused HC fix as restored token parity. The fresh HEAD release and test builds completed, but the integrated full suite was not run. See [current status](2026-12-02-current-status.md).
+> **A/B update:** `0d99dd7b` twice reproduced `[3709, 5513, 4961, 328, 248044]`, matching the stored TT reference at token 2. B1 failed during execution; B2 and both HEAD runs reproduced `[3709, 1, 248045, 1, 11069, 328, 248044]`. Do not treat the focused HC fix as restored token parity. The fresh HEAD release and test builds completed; the integrated suite is being run from source-free node bundles. See [current status](2026-12-02-current-status.md).
 
 ## Startup and short greedy decode
 

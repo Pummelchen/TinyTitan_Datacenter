@@ -27,7 +27,16 @@ Two fresh, reproducibly built runs of `0d99dd7b` used binary SHA-256 `bc0e473be7
 
 The recorded legacy whole-decode rates were 0.981415 and 1.068686 tok/s. Token 2 matches the frozen TT reference; later tokens establish build repeatability only, not an independent TT reference.
 
-The A/B chain stopped after starting B1. It produced **no result** for `c797802e` or `beca7973`. Therefore the fused-kernel FP16 fix is focused-test verified, but physical token parity after that fix is **not established**. No current 10+ tok/s result exists.
+The resumed physical A/B evidence is:
+
+| Arm | Result | Legacy whole-decode tok/s |
+| --- | --- | ---: |
+| B1 `c797802e` | Failed during distributed execution; visible peer abort/UDP errors do not identify the initiating error | — |
+| B2 `c797802e` | `[3709, 1, 248045, 1, 11069, 328, 248044]` | 1.318593 |
+| HEAD1 `beca7973` | Same sequence as B2 | 1.559995 |
+| HEAD2 `beca7973` | Same sequence as B2 | 1.508426 |
+
+Thus current physical token parity **fails**, reproducibly across B2 and both HEAD arms. The regression is after the matching `0d99dd7b` baseline. Read-only numerical audit identifies GDN Q/K preparation in `3e73ea5b` (FMA + `rsqrt` versus the baseline scalar sum + `1/sqrt`) as the strongest first discriminator, not yet a proven root cause. No current 10+ tok/s result exists.
 
 ## Integrated build and test state
 
@@ -45,7 +54,7 @@ No valid longer TT reference exists. In particular, token sequences beyond the t
 
 ## Next qualification order
 
-1. Finish the A/B chain or reproduce its exact arms, then bisect the fusion range if `c797802e` still diverges. Do not change tolerances.
+1. Bisect the fusion range from the matching baseline, starting with direct GDN Q/K arithmetic tests and the `3e73ea5b` discriminator. Do not change tolerances.
 2. Run the complete integrated suite from source-free bundles on a node, then rerun the physical prompt regression on the same reviewed binary.
 3. Complete real GDN/QSA/PLE and repeated FP16 parity, then separately qualify KV8. Sparse inputs still require a sequential-state design; skipping stateful positions is invalid.
 4. Qualify complete 32K prefill/decode windows with correct outputs, checkpoint/recovery, ≤4,096 MiB physical footprint, and zero swap on every node.

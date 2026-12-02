@@ -1,6 +1,6 @@
 # Distributed one-layer CLI and parity gate — 2026-12-01
 
-> **Current status:** the observation/capture implementation below is published, but no real one-layer parity pass exists. A later physical 48-layer run diverged from the frozen TT second token. Baseline `0d99dd7b` matched that token twice; the chain stopped before `c797802e` or `beca7973` produced a result. See [the current status](2026-12-02-current-status.md).
+> **Current status:** the observation/capture implementation below is published, but no real one-layer parity pass exists. A later physical 48-layer run diverged from the frozen TT second token. Baseline `0d99dd7b` matched that token twice; B2 and both HEAD arms subsequently reproduced the divergence `[3709, 1, 248045, 1, 11069, 328, 248044]`. See [the current status](2026-12-02-current-status.md).
 
 ## Implemented
 
