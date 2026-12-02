@@ -55,8 +55,9 @@ public final class DistributedBatchExecutor {
                 read = fused.read
                 local = fused.localOutput
             case .qsa:
-                read = try backend.hcRead(layer: layer, phase: .attention, residual: residuals[t])
-                local = try backend.localQSA(layer: layer, position: startPosition + t, input: read.input)
+                let fused = try backend.hcReadAndQSA(layer: layer, position: startPosition + t, residual: residuals[t])
+                read = fused.read
+                local = fused.localOutput
             }
             attnReads.append(read)
             flatLocalAttn.replaceSubrange((t * Self.hiddenDim)..<((t + 1) * Self.hiddenDim), with: local)

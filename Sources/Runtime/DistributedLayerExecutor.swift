@@ -320,16 +320,22 @@ public final class DistributedLayerExecutor {
         let attentionRead: DistributedHCRead
         var qsaObservation: DistributedQSAObservation?
         let localAttention: [Float]
-        if kind == .gdn, let concrete = backend as? DistributedBackend {
-            let fused = try perform(.gdn, trace: &trace) {
+        if let concrete = backend as? DistributedBackend {
+            let step: DistributedLayerStep = kind == .gdn ? .gdn : .qsa
+            let fused = try perform(step, trace: &trace) {
                 try requireShape(residual, Self.hcStreams * Self.hiddenDim, step: .attentionHCRead)
-                let res = try concrete.hcReadAndGDN(layer: layer, position: position, residual: residual)
+                let res = kind == .gdn
+                    ? try concrete.hcReadAndGDN(layer: layer, position: position, residual: residual)
+                    : try concrete.hcReadAndQSA(layer: layer, position: position, residual: residual)
                 try requireHCRead(res.read, step: .attentionHCRead)
-                try requireBlock(res.localOutput, step: .gdn)
+                try requireBlock(res.localOutput, step: step)
                 return res
             }
             attentionRead = fused.read
             localAttention = fused.localOutput
+            if kind == .qsa {
+                qsaObservation = concrete.lastQSAObservation
+            }
         } else {
             attentionRead = try perform(.attentionHCRead, trace: &trace) {
                 try requireShape(residual, Self.hcStreams * Self.hiddenDim, step: .attentionHCRead)

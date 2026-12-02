@@ -696,8 +696,54 @@ extension DistributedBackend: DistributedQSAObserving {
         return floats(additionalState.gdnOutBuf, count: configuration.hiddenDim).map { Float(Float16($0)) }
     }
 
+    public func hcReadAndQSA(
+        layer: Int, position: Int, residual: [Float16]
+    ) throws -> (read: DistributedHCRead, localOutput: [Float]) {
+        guard layer >= 0, layer < 48, (layer + 1) % 4 == 0 else {
+            throw DistributedBackendError.invalidShape("QSA layer")
+        }
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        guard residual.count == wide else { throw DistributedBackendError.invalidShape("HC residual") }
+        guard position == additionalState.qsaPositions[layer] else {
+            throw DistributedBackendError.invalidPosition(
+                layer: layer, expected: additionalState.qsaPositions[layer], actual: position
+            )
+        }
+        let hcPref = try hcPrefix(layer: layer, phase: .attention)
+        let hcNorm = try bf16Buffer(named: hcPref + ".hc_norm", shape: [UInt64(wide)], label: "hc_norm")
+        let hcDown = try q8WeightBuffer(
+            named: hcPref + ".input_mix_weight_down.weight",
+            shape: [UInt64(configuration.hcLowRank), UInt64(wide)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: configuration.hcLowRank * (wide / 64) * 68
+        )
+        let hcUp = try q8WeightBuffer(
+            named: hcPref + ".input_mix_weight_up.weight",
+            shape: [UInt64(wide), UInt64(configuration.hcLowRank)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: wide * (configuration.hcLowRank / 64) * 68
+        )
+        let wideDst = state.wideResidual.contents().bindMemory(to: Float.self, capacity: wide)
+        for i in 0..<wide { wideDst[i] = Float(residual[i]) }
+        let (output, observation) = try performQSA(
+            layer: layer, position: position, input: [],
+            fusedHC: (norm: hcNorm, down: hcDown, up: hcUp)
+        )
+        additionalState.qsaPositions[layer] += 1
+        state.currentPosition = max(state.currentPosition, position + 1)
+        additionalState.lastQSAObservation = observation
+        let normSrc = state.normedWide.contents().bindMemory(to: Float.self, capacity: wide)
+        let normalized = [Float](unsafeUninitializedCapacity: wide) { buf, count in
+            for i in 0..<wide { buf[i] = Float(Float16(normSrc[i])) }
+            count = wide
+        }
+        let hcInput = floats(scratchHCOut, count: configuration.hiddenDim)
+        return (DistributedHCRead(input: hcInput, normalized: normalized), output)
+    }
+
     private func performQSA(
-        layer: Int, position: Int, input: [Float]
+        layer: Int, position: Int, input: [Float],
+        fusedHC: (norm: MTLBuffer, down: MTLBuffer, up: MTLBuffer)? = nil
     ) throws -> (output: [Float], observation: DistributedQSAObservation) {
         let prefix = "model.language_model.layers.\(layer).self_attn"
         let localQ = configuration.qsaLocalQHeads * 2 * configuration.qsaHeadDim
@@ -737,17 +783,6 @@ extension DistributedBackend: DistributedQSAObserving {
             logicalRange: nil, logicalDimension: 0,
             expectedBytes: ikRows * rowStride
         )
-        let qsaBatched = try q8ProjectBatch(
-            input: input,
-            projections: [(qBuf, localQ), (kBuf, localKV), (vBuf, localKV), (iqBuf, iqRows), (ikBuf, ikRows)],
-            columns: configuration.hiddenDim,
-            operation: prefix + ".qkv_idx_batch"
-        )
-        let q = qsaBatched[0]
-        let k = qsaBatched[1]
-        let v = qsaBatched[2]
-        let indexQuery = qsaBatched[3]
-        let indexKey = qsaBatched[4]
         let qNorm = try bf16Buffer(named: prefix + ".q_norm", shape: [UInt64(configuration.qsaHeadDim)], label: "q_norm")
         let kNorm = try bf16Buffer(named: prefix + ".k_norm", shape: [UInt64(configuration.qsaHeadDim)], label: "k_norm")
         let iqNorm = try bf16Buffer(
@@ -757,7 +792,72 @@ extension DistributedBackend: DistributedQSAObserving {
             named: prefix + ".indexer.k_layernorm", shape: [UInt64(configuration.indexerHeadDim)], label: "index k norm"
         )
         let index = DistributedBackendAdditionalState.qsaIndex(layer)
-        let qBuffer = try buffer(q), kBuffer = try buffer(k), vBuffer = try buffer(v)
+        let qBuffer = try context.makeSharedBuffer(byteCount: localQ * 4)
+        let kBuffer = try context.makeSharedBuffer(byteCount: localKV * 4)
+        let vBuffer = try context.makeSharedBuffer(byteCount: localKV * 4)
+        let iqOutBuf = try context.makeSharedBuffer(byteCount: iqRows * 4)
+        let ikOutBuf = try context.makeSharedBuffer(byteCount: ikRows * 4)
+        let qsaX: MTLBuffer
+        if fusedHC != nil {
+            qsaX = scratchHCOut
+        } else {
+            qsaX = try buffer(input.map { Float(Float16($0)) })
+        }
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        try gpu("qsa.hc_qkv_kv8") { command in
+            if let hc = fusedHC {
+                try MetalOps.encodeHCGroupedRMSNorm(
+                    context: context, commandBuffer: command,
+                    wide: state.wideResidual, gammaBF16: hc.norm, out: state.normedWide,
+                    hiddenDim: configuration.hiddenDim, roundToFP16: true
+                )
+                try MetalOps.encodeInlineQ8GEMV(
+                    context: context, commandBuffer: command,
+                    tiles: hc.down, x: state.normedWide, y: scratchHCDown,
+                    rows: configuration.hcLowRank, cols: wide
+                )
+                try MetalOps.encodeHCSiLUScaleFP16(
+                    context: context, commandBuffer: command,
+                    data: scratchHCDown, count: configuration.hcLowRank, streams: configuration.hcStreams
+                )
+                try MetalOps.encodeInlineQ8GEMV(
+                    context: context, commandBuffer: command,
+                    tiles: hc.up, x: scratchHCDown, y: scratchHCMixed,
+                    rows: wide, cols: configuration.hcLowRank
+                )
+                try MetalOps.encodeHCReadMixFP16(
+                    context: context, commandBuffer: command,
+                    normalized: state.normedWide, mixed: scratchHCMixed, out: scratchHCOut,
+                    hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
+                )
+            }
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: qBuf, x: qsaX, y: qBuffer, rows: localQ, cols: configuration.hiddenDim
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: kBuf, x: qsaX, y: kBuffer, rows: localKV, cols: configuration.hiddenDim
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: vBuf, x: qsaX, y: vBuffer, rows: localKV, cols: configuration.hiddenDim
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: iqBuf, x: qsaX, y: iqOutBuf, rows: iqRows, cols: configuration.hiddenDim
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: ikBuf, x: qsaX, y: ikOutBuf, rows: ikRows, cols: configuration.hiddenDim
+            )
+        }
+        let qPtr = qBuffer.contents().bindMemory(to: Float.self, capacity: localQ)
+        for i in 0..<localQ { qPtr[i] = Float(Float16(qPtr[i])) }
+        let kPtr = kBuffer.contents().bindMemory(to: Float.self, capacity: localKV)
+        for i in 0..<localKV { kPtr[i] = Float(Float16(kPtr[i])) }
+        let vPtr = vBuffer.contents().bindMemory(to: Float.self, capacity: localKV)
+        for i in 0..<localKV { vPtr[i] = Float(Float16(vPtr[i])) }
         try gpu("qsa.kv_write") { command in
             try MetalOps.encodeQSANormRoPEAndKV8Write(
                 context: context, commandBuffer: command,
@@ -773,6 +873,8 @@ extension DistributedBackend: DistributedQSAObserving {
                 rotaryDim: configuration.qsaRotaryDim, position: position
             )
         }
+        let indexQuery = floats(iqOutBuf, count: iqRows).map { Float(Float16($0)) }
+        let indexKey = floats(ikOutBuf, count: ikRows).map { Float(Float16($0)) }
         let rawBuffer = additionalState.qsaRawIndexKeys[index]
         let rawValues = indexKey.map { Float16($0) }
         _ = rawValues.withUnsafeBytes {
