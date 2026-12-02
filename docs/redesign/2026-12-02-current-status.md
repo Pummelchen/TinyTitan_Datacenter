@@ -1,6 +1,6 @@
 # TTDD current implementation and qualification status — 2026-12-02
 
-This is the current status summary for the clean published tree at `beca7973`. Dated design and benchmark documents remain historical evidence; where their status banners conflict with this page, this page describes the later implementation.
+This is the current status summary. Dated design and benchmark documents remain historical evidence; where their status banners conflict with this page, this page describes the later implementation. Revision identifiers below pin the evidence for each result.
 
 ## Implemented and published
 
@@ -40,9 +40,9 @@ Thus current physical token parity **fails**, reproducibly across B2 and both HE
 
 ## Integrated build and test state
 
-The fresh archive release build of `beca7973` completed with native arm64/M2 flags and produced binary SHA-256 `c8cb9764fde6ad7ba233858588cde41e79501bc7b1e0a389470304516329a0e2`. The integrated test bundles also built successfully, but the complete integrated node suite was not run. The checkpoint/cache/measurement scope has 37 focused passing tests on node1; individual component evidence must not be presented as a complete current suite result.
+The fresh archive release build of `beca7973` completed with native arm64/M2 flags and produced binary SHA-256 `c8cb9764fde6ad7ba233858588cde41e79501bc7b1e0a389470304516329a0e2`. Its source-free node4 bundles passed Core 13, Package 22, Transport 15, MetalBackend 25 with 2 skips, Packer 82 with 2 skips, Runtime 196, and TB4Net behavioral 21. The source-inventory TB4Net tests require the MacBook source tree and are not node-runtime failures. The checkpoint/cache/measurement scope also has 37 focused passing tests on node1.
 
-The published checkpoint snapshot was reconstructed entirely from tested code. Ten of 15 published files were byte-identical to the tested snapshot, and the other two runtime files differed only by the tested HC/GDN fix hunks. The combined checkpoint+HC binary still requires the full integrated suite and physical regression run.
+These results qualify the integrated `beca7973` checkpoint, not the later batch, checkpoint-identity, and GDN corrections. A fresh complete suite and physical regression remain required for current `main`.
 
 The nodes' ordinary `bin/ttdd` and receipt remain the older attested `1fae3777` build. Rebuild, attest, and redeploy final `main` only after parity and integrated tests pass.
 
@@ -56,14 +56,16 @@ The integrated audit's placeholder-decision and checkpoint-identity defects are 
 
 ## Reference tooling boundary
 
-`tools/tt-node-reference` pins TT `f8c996d8`. Read-only review found its windowed tensor reads arithmetic-faithful, but operational issues remain: per-read mmap/Metal-buffer creation, missing memoization and `POSIX_MADV_RANDOM`, containment/network/reverification issues in its build script, and substantial node-local storage requirements. It has not supplied a new valid reference capture.
+`tools/tt-node-reference` pins TT `f8c996d8`. The builder now keys prepared source by the pinned revision and every overlay/helper hash, reconstructs and recursively compares the expected tree on every invocation, rejects modified source and prepared-source symlink escapes, requires containment under `~/Downloads/TTDD`, and disables remote Git transport and automatic dependency resolution. Memoized page-aligned tensor windows retain one mapping/Metal buffer per distinct window and use `POSIX_MADV_RANDOM`; arithmetic and kernel selection are unchanged.
+
+Node1 passed all 6 builder/overlay tests, including a RED/GREEN prepared-source symlink regression, plus the focused TensorWindow and real mmap/Metal ResidentBuffer tests. A real pinned TT checkout and dependency cache are not yet present on the node, so actual overlay application, release compilation, and capture remain unverified. Prepared-source/build directories still persist per input key without eviction, memoized mappings live for the buffer lifetime, and substantial node-local storage is required. No new valid reference capture exists.
 
 No valid longer TT reference exists. In particular, token sequences beyond the two stored TT tokens are build-vs-build evidence only. New local MacBook captures/tests/inference are prohibited; reference production must run on nodes with all project paths under `~/Downloads/TTDD`.
 
 ## Next qualification order
 
-1. Bisect the fusion range from the matching baseline, starting with direct GDN Q/K arithmetic tests and the `3e73ea5b` discriminator. Do not change tolerances.
-2. Run the complete integrated suite from source-free bundles on a node, then rerun the physical prompt regression on the same reviewed binary.
+1. Build current `main` and rerun the physical prompt-`[100]` regression to test the corrected GDN decay/beta arithmetic. If token 2 is not `5513`, resume fusion-range bisection or add identical opt-in layer-observation dumps to both revisions. Do not change tolerances.
+2. Run the complete integrated suite from fresh source-free bundles for the same current revision.
 3. Complete real GDN/QSA/PLE and repeated FP16 parity, then separately qualify KV8. Sparse inputs still require a sequential-state design; skipping stateful positions is invalid.
 4. Qualify complete 32K prefill/decode windows with correct outputs, checkpoint/recovery, ≤4,096 MiB physical footprint, and zero swap on every node.
 5. Complete all required ANE prefill partitions, then qualify predictive prefetch and real MTP K=1 before K=2–3. Accept 10+ tok/s only with all gates green in the same configuration.

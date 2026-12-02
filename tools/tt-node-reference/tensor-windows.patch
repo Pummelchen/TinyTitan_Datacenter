@@ -1,6 +1,6 @@
 --- a/sources/Engines/Qwen38FlashNext/ModelIO/ResidentBuffer.swift
 +++ b/sources/Engines/Qwen38FlashNext/ModelIO/ResidentBuffer.swift
-@@ -3,104 +3,67 @@
+@@ -3,100 +3,69 @@
  import Metal
  import TinyTitanCore
  
@@ -13,13 +13,14 @@
 -/// from any thread, so concurrent holders of one `ResidentBuffer` are safe.
 -/// Needed so `Model` can witness the Sendable-bounded TT-097 engine contract.
 +/// Read-only, page-aligned tensor windows for the 8 GiB M2 reference nodes.
-+/// Each Metal buffer owns its mapping until all command buffers release it.
++/// Each distinct Metal buffer owns its mapping until all command buffers release it.
  final class ResidentBuffer: @unchecked Sendable {
 -    let buffer: MTLBuffer
 +    private let fd: Int32
 +    private let device: MTLDevice
 +    private let regionStart: UInt64
 +    let size: UInt64
++    private let windows = ResidentTensorWindowCache<MTLBuffer>()
  
 -    /// `mmap` the page-aligned window covering `[fileOffset, fileOffset + residentSize)`
 -    /// inside the file at `fileURL`. The wrapped `MTLBuffer` starts at the
@@ -54,47 +55,37 @@
 -        let fd =
 -            fileDescriptor.map { fcntl($0, F_DUPFD_CLOEXEC, 0) }
 -            ?? open(fileURL.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
--        guard fd >= 0 else {
--            throw ModelError.posixFailed(call: "open(\(fileURL.path))", errno: errno)
-+    deinit { close(fd) }
-+
-+    func view(_ entry: ResidentIndexEntry) throws -> TensorView {
-+        guard entry.sizeBytes > 0 else { throw ModelError.indexCorrupt(detail: "empty resident tensor") }
-+        var start = entry.fileOffset
-+        var end = start
-+        for (offset, count) in [(entry.fileOffset, entry.sizeBytes), (entry.scaleOffset, entry.scaleSize),
-+                                (entry.biasOffset, entry.biasSize)] where count > 0 {
-+            let (last, overflow) = offset.addingReportingOverflow(count)
-+            guard !overflow, offset >= regionStart, last <= regionStart + size else {
-+                throw ModelError.indexCorrupt(detail: "tensor span exceeds resident region")
-+            }
-+            start = min(start, offset)
-+            end = max(end, last)
-         }
+-        guard fd >= 0 else { throw ModelError.posixFailed(call: "open(\(fileURL.path))", errno: errno) }
 -        defer { close(fd) }
 -
 -        var info = stat()
 -        guard fstat(fd, &info) == 0 else {
 -            throw ModelError.posixFailed(call: "fstat(\(fileURL.path))", errno: errno)
-+        let page = UInt64(getpagesize())
-+        let aligned = start - start % page
-+        let span = end - aligned
-+        let length = ((span - 1) / page + 1) * page
-+        guard length <= UInt64(device.maxBufferLength), let byteCount = Int(exactly: length) else {
-+            throw ModelError.indexCorrupt(detail: "tensor window exceeds Metal buffer limit")
++    deinit { close(fd) }
++
++    func view(_ entry: ResidentIndexEntry) throws -> TensorView {
++        let window: ResidentTensorWindow
++        do {
++            window = try ResidentTensorWindow.make(
++                fileOffset: entry.fileOffset, sizeBytes: entry.sizeBytes,
++                scaleOffset: entry.scaleOffset, scaleSize: entry.scaleSize,
++                biasOffset: entry.biasOffset, biasSize: entry.biasSize,
++                regionStart: regionStart, regionSize: size,
++                pageSize: UInt64(getpagesize()),
++                maxBufferLength: UInt64(device.maxBufferLength)
++            )
++        } catch {
++            throw ModelError.indexCorrupt(detail: "invalid resident tensor window: \(error)")
          }
 -        guard (info.st_mode & S_IFMT) == S_IFREG, info.st_size >= 0 else {
 -            throw ModelError.indexCorrupt(detail: "resident weights are not a regular file")
-+        let mapping = mmap(nil, byteCount, PROT_READ, MAP_PRIVATE, fd, off_t(aligned))
-+        guard mapping != MAP_FAILED, let address = mapping else {
-+            throw ModelError.posixFailed(call: "mmap resident tensor", errno: errno)
++        guard let byteCount = Int(exactly: window.key.length) else {
++            throw ModelError.indexCorrupt(detail: "tensor window exceeds addressable memory")
          }
 -        let (fileEnd, endOverflow) = fileOffset.addingReportingOverflow(residentSize)
 -        guard residentSize > 0, !endOverflow, fileEnd <= UInt64(info.st_size),
 -            fileOffset <= UInt64(Int64.max)
--        else {
--            throw ModelError.indexCorrupt(detail: "resident mapping exceeds the weights file")
--        }
+-        else { throw ModelError.indexCorrupt(detail: "resident mapping exceeds the weights file") }
 -
 -        let alignedOffset = (fileOffset / UInt64(pageSize)) * UInt64(pageSize)
 -        let sliceShift = Int(fileOffset - alignedOffset)
@@ -145,16 +136,24 @@
 -            )
 -        else {
 -            munmap(base, mappedLen)
-+        guard let buffer = device.makeBuffer(
-+            bytesNoCopy: address, length: byteCount, options: .storageModeShared,
-+            deallocator: { pointer, count in munmap(pointer, count) }
-+        ) else {
-+            munmap(address, byteCount)
-             throw ModelError.residentBufferWrapFailed
-         }
++        let buffer = try windows.value(for: window) {
++            let mapping = mmap(nil, byteCount, PROT_READ, MAP_PRIVATE, fd, off_t(window.key.fileOffset))
++            guard mapping != MAP_FAILED, let address = mapping else {
++                throw ModelError.posixFailed(call: "mmap resident tensor", errno: errno)
++            }
++            _ = posix_madvise(address, byteCount, POSIX_MADV_RANDOM)
++            guard let buffer = device.makeBuffer(
++                bytesNoCopy: address, length: byteCount, options: .storageModeShared,
++                deallocator: { pointer, count in munmap(pointer, count) }
++            ) else {
++                munmap(address, byteCount)
+                 throw ModelError.residentBufferWrapFailed
+             }
 -
 -        self.buffer = buf
-+        return Model.residentView(entry: entry, indexSize: aligned, buffer: buffer)
++            return buffer
++        }
++        return Model.residentView(entry: entry, indexSize: window.key.fileOffset, buffer: buffer)
      }
  }
 --- a/sources/Engines/Qwen38FlashNext/Runtime/Inference/Model.swift
@@ -190,9 +189,9 @@
 -            indexSize: residentIndex.header.indexSize,
 -            buffer: residentBuffer.buffer)
 +        return try residentBuffer.view(entry)
-     }
  
      /// The `TensorView` a resident index entry describes. Shared with the
+     /// promotion step, which builds views over buffers it allocates itself and
 @@ -321,7 +318,7 @@
          schema: TensorSchema,
          config: ArchConfig,
