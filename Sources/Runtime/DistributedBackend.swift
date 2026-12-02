@@ -1857,6 +1857,16 @@ extension DistributedBackend {
         Self.restore(data, to: additionalState.pleState.history)
     }
 
+    public func captureQSARawIndexKeys(layer: Int) -> Data {
+        let qsaIndex = layer / 4
+        return Self.stateData(additionalState.qsaRawIndexKeys[qsaIndex])
+    }
+
+    public func restoreQSARawIndexKeys(layer: Int, data: Data) {
+        let qsaIndex = layer / 4
+        Self.restore(data, to: additionalState.qsaRawIndexKeys[qsaIndex])
+    }
+
     public func setSpeculativePositions(currentPosition: Int, qsaPosition: Int) {
         state.currentPosition = currentPosition
         for layer in 0..<additionalState.qsaPositions.count where layer % 4 == 3 {

@@ -360,10 +360,13 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                 try validateResidual(r)
                 residuals.append(r)
             }
-            // Capture per-token GDN and PLE states for indices 0..<(inputTokens.count - 1)
+            // Capture per-token GDN, QSA raw index key, and PLE states for indices 0..<(inputTokens.count - 1)
             // so a mismatch at index m rolls back in O(1) memcpy with zero 48-layer replay.
             let snapshotSlots = inputTokens.count - 1
             var gdnStepSnapshots: [[(Int, DistributedBackend.GDNLayerSnapshot)]] = Array(
+                repeating: [], count: snapshotSlots
+            )
+            var qsaRawSnapshots: [[(Int, Data)]] = Array(
                 repeating: [], count: snapshotSlots
             )
             var pleStepSnapshots: [Data] = []
@@ -390,6 +393,13 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                         if tokenIdx < snapshotSlots {
                             gdnStepSnapshots[tokenIdx].append(
                                 (layer, batch.backend.captureGDNLayerState(layer: layer))
+                            )
+                        }
+                    },
+                    onQSAStepComplete: { tokenIdx in
+                        if tokenIdx < snapshotSlots {
+                            qsaRawSnapshots[tokenIdx].append(
+                                (layer, batch.backend.captureQSARawIndexKeys(layer: layer))
                             )
                         }
                     }
@@ -422,10 +432,13 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             }
 
             if let mismatch = mismatchIndex {
-                // O(1) zero-replay rollback: restore GDN + PLE state from token `mismatch`
+                // O(1) zero-replay rollback: restore GDN + QSA raw index keys + PLE state from token `mismatch`
                 // and rewind QSA/current position (rejected tail KV entries are overwritten).
                 for (layer, snap) in gdnStepSnapshots[mismatch] {
                     batch.backend.restoreGDNLayerState(layer: layer, snapshot: snap)
+                }
+                for (layer, rawData) in qsaRawSnapshots[mismatch] {
+                    batch.backend.restoreQSARawIndexKeys(layer: layer, data: rawData)
                 }
                 if mismatch < pleStepSnapshots.count {
                     batch.backend.restorePLEHistory(pleStepSnapshots[mismatch])

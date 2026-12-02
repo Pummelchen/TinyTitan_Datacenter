@@ -47,7 +47,8 @@ public final class DistributedBatchExecutor {
         startPosition: Int,
         kind: Qwen38Geometry.LayerKind,
         residuals: [[Float16]],
-        onGDNStepComplete: ((_ tokenIndex: Int) -> Void)?
+        onGDNStepComplete: ((_ tokenIndex: Int) -> Void)?,
+        onQSAStepComplete: ((_ tokenIndex: Int) -> Void)? = nil
     ) throws -> [[Float16]] {
         let batchSize = residuals.count
         guard batchSize > 0, batchSize <= 12 else {
@@ -72,6 +73,7 @@ public final class DistributedBatchExecutor {
                 let fused = try backend.hcReadAndQSA(layer: layer, position: startPosition + t, residual: residuals[t])
                 read = fused.read
                 local = fused.localOutput
+                onQSAStepComplete?(t)
             }
             attnReads.append(read)
             flatLocalAttn.replaceSubrange((t * Self.hiddenDim)..<((t + 1) * Self.hiddenDim), with: local)
