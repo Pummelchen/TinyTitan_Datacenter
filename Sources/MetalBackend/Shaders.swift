@@ -1041,6 +1041,14 @@ internal enum MetalShaders {
         }
     }
 
+    kernel void round_fp16_inplace(
+        device float*  buf [[buffer(0)]],
+        constant uint& N   [[buffer(1)]],
+        uint gid [[thread_position_in_grid]]
+    ) {
+        if (gid < N) { buf[gid] = float(half(buf[gid])); }
+    }
+
     kernel void shared_swiglu_fp16(
         device const float* gate [[buffer(0)]],
         device const float* up   [[buffer(1)]],

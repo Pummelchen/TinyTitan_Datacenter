@@ -669,6 +669,27 @@ public enum MetalOps {
         enc.endEncoding()
     }
 
+    public static func encodeRoundFP16Inplace(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        buffer: MTLBuffer,
+        count: Int
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var nU = UInt32(count)
+        enc.setComputePipelineState(context.roundFP16InplacePSO)
+        enc.setBuffer(buffer, offset: 0, index: 0)
+        enc.setBytes(&nU, length: 4, index: 1)
+        let tg = min(256, max(1, count))
+        enc.dispatchThreads(
+            MTLSize(width: count, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tg, height: 1, depth: 1)
+        )
+        enc.endEncoding()
+    }
+
     public static func encodeBF16GEMV(
         context: MetalContext,
         commandBuffer: MTLCommandBuffer,

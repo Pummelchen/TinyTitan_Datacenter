@@ -871,14 +871,15 @@ extension DistributedBackend: DistributedQSAObserving {
                 context: context, commandBuffer: command,
                 tiles: ikBuf, x: qsaX, y: ikOutBuf, rows: ikRows, cols: configuration.hiddenDim
             )
-        }
-        let qPtr = qBuffer.contents().bindMemory(to: Float.self, capacity: localQ)
-        for i in 0..<localQ { qPtr[i] = Float(Float16(qPtr[i])) }
-        let kPtr = kBuffer.contents().bindMemory(to: Float.self, capacity: localKV)
-        for i in 0..<localKV { kPtr[i] = Float(Float16(kPtr[i])) }
-        let vPtr = vBuffer.contents().bindMemory(to: Float.self, capacity: localKV)
-        for i in 0..<localKV { vPtr[i] = Float(Float16(vPtr[i])) }
-        try gpu("qsa.kv_write") { command in
+            try MetalOps.encodeRoundFP16Inplace(
+                context: context, commandBuffer: command, buffer: qBuffer, count: localQ
+            )
+            try MetalOps.encodeRoundFP16Inplace(
+                context: context, commandBuffer: command, buffer: kBuffer, count: localKV
+            )
+            try MetalOps.encodeRoundFP16Inplace(
+                context: context, commandBuffer: command, buffer: vBuffer, count: localKV
+            )
             try MetalOps.encodeQSANormRoPEAndKV8Write(
                 context: context, commandBuffer: command,
                 queryGate: qBuffer, k: kBuffer, v: vBuffer,
