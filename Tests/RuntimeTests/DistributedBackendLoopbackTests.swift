@@ -29,7 +29,7 @@ final class DistributedBackendLoopbackTests: XCTestCase {
             XCTAssertEqual(execution.result.moeOutput, [Float](repeating: 0, count: 2560))
             XCTAssertEqual(execution.result.routes.map(\.expertID), Array(0..<10))
             XCTAssertEqual(execution.result.trace.map(\.step), [
-                .attentionHCRead, .gdn, .attentionAllReduce, .routerTop10, .cacheResolve,
+                .gdn, .attentionAllReduce, .routerTop10, .cacheResolve,
                 .cacheLoad, .routedQ4Partial, .moeAllReduce, .mlpHCWrite,
             ])
             XCTAssertEqual(execution.ledger.filter { $0.resource == .network }.count, 2)
@@ -74,7 +74,7 @@ final class DistributedBackendLoopbackTests: XCTestCase {
         let results = DistributedTransportResults()
         for rank in 0..<4 {
             group.enter()
-            DispatchQueue.global(qos: .userInteractive).async {
+            Thread.detachNewThread {
                 results.set(rank, Result {
                     try BidirectionalRingTransport.connect(
                         rank: Rank(rawValue: UInt8(rank))!,
@@ -86,7 +86,9 @@ final class DistributedBackendLoopbackTests: XCTestCase {
                 group.leave()
             }
         }
-        group.wait()
+        guard group.wait(timeout: .now() + 15) == .success else {
+            throw POSIXError(.ETIMEDOUT)
+        }
         return try results.get()
     }
 
@@ -98,7 +100,7 @@ final class DistributedBackendLoopbackTests: XCTestCase {
         for rank in 0..<4 {
             let box = DistributedExecutionInput(backend: backends[rank], executor: executors[rank], position: position)
             group.enter()
-            DispatchQueue.global(qos: .userInteractive).async {
+            Thread.detachNewThread {
                 results.set(rank, Result {
                     try box.backend.execute(
                         layer: 0, position: box.position, kind: .gdn,
@@ -108,7 +110,10 @@ final class DistributedBackendLoopbackTests: XCTestCase {
                 group.leave()
             }
         }
-        group.wait()
+        guard group.wait(timeout: .now() + 15) == .success else {
+            XCTFail("distributed backend execution timed out")
+            return []
+        }
         return results.get()
     }
 }

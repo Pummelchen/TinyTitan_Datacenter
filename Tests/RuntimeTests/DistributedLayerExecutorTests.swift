@@ -550,7 +550,7 @@ private func connectDistributedLoopbackCluster(
     let results = SyncTransportResultArray(count: 4)
     for rank in 0..<4 {
         group.enter()
-        DispatchQueue.global(qos: .userInteractive).async {
+        Thread.detachNewThread {
             results.set(rank, Result {
                 try BidirectionalRingTransport.connect(
                     rank: Rank(rawValue: UInt8(rank))!, topology: topology,
@@ -560,7 +560,9 @@ private func connectDistributedLoopbackCluster(
             group.leave()
         }
     }
-    group.wait()
+    guard group.wait(timeout: .now() + 15) == .success else {
+        throw POSIXError(.ETIMEDOUT)
+    }
     return try results.getAll()
 }
 
@@ -597,7 +599,7 @@ private func runDistributedLayer(
     for (rank, executor) in executors.enumerated() {
         let box = DistributedExecutorBox(executor: executor)
         group.enter()
-        DispatchQueue.global(qos: .userInteractive).async {
+        Thread.detachNewThread {
             results.set(rank, Result {
                 try box.executor.execute(
                     layer: 0, position: 0, kind: .gdn,
@@ -607,7 +609,10 @@ private func runDistributedLayer(
             group.leave()
         }
     }
-    group.wait()
+    guard group.wait(timeout: .now() + 15) == .success else {
+        XCTFail("distributed layer execution timed out")
+        return []
+    }
     return results.getAll()
 }
 
