@@ -85,3 +85,16 @@ Before every distributed run, verify console/login state, all ring peers, fans, 
   - Added `timingBreakdownSeconds` to `RunModelReport`.
   - Replaced 48 `mlpHCWrite` GPU CB syncs/tok with exact vDSP CPU path (BF16 scale/bias `InlineQ8` decode) and fused `qsa.kv_write` into `qsa.hc_qkv_kv8` via `round_fp16_inplace` (-60 Metal CB syncs/tok total).
   - Verified on `node1`–`node4` (`prompt=[100]`, `--decode-warmup 4 --decode-window 16`, `--cache-capacity 1536`): exact prefix `[3709, 5513, 4876, 198, 285, 1992]`, bit-identical `runDigest` (`cac1b95f03a3`), **`1.701 tok/s`** slowest-rank (`3,399 MiB/node`, `0` pages swapped out).
+
+## Update — 2026-12-02 (Session Continuation `c9958843`–`2decffde`)
+
+- **OS Page-Cached NVMe (`05cf10d2`) — First `QUALIFIED: True` `2.432 tok/s` `K=0`:**
+  - Switching `NVMeSliceReader` to default OS page cache (`useNoCache: false`) jumped `K=0` **+41%** (`1.706 → 2.432 tok/s` warm, `decode_s: 11.344 → 9.005 s`) on `node1`–`node4` after reboot (`0.00M` host swap), passing `--require-qualification` (`QUALIFIED: True`, `3,400 MiB/node`, `0 B` swap, `0` swapOut, bit-identical `runDigest` `cac1b95f03a3`).
+- **Group-64 Inline Q4 MTP Overlay (`d9126610`, `12fe7f9d`, `4940f5c1`, `8933c708`):**
+  - Added `gemv_q4_g64_inline` Metal kernel, `MTPQ4ExpertStore` (`3.56×` smaller than BF16, `1.32 GiB`), `ttdd quantize-mtp-q4`, `mtp.hyper_connection_mixer` projection fix, and `mtpState` prompt prefill (`onPromptHidden`).
+  - Quantized all 512 MTP experts on `node1`–`node4`; Q4 MTP draft latency dropped **25×** from `~660 ms/tok` → **`26.3 ms/tok`**. Verified `MTPQ4ExpertStoreTests` (`1/1`) on `node1` (**46/46** focused node-side tests green).
+- **First `QUALIFIED: True` MTP `K=1` (`6146d5b4`, `09ca92f3`, `2decffde`):**
+  - Wrapped `DistributedBatchExecutor.executeLayerBatch` and `DistributedBackend.gpu` in `autoreleasepool`, cutting `K=1` peak RAM by **-810 MiB** (`4,166 → 3,355.9 MiB`, `QUALIFIED: True`, `0 B` swap), and fixed `PLE previousTokens` rollback (`rewindPLEPreviousTokens`).
+- **Micro-Benchmark Attribution (`node1`–`node4`, `0.00M` swap):**
+  - `bench-ring` (`96 × 10,240 B`): `80.9 ms/tok` (`p50 = 842.6 µs`, `0` errors/retransmits); cold `F_NOCACHE` NVMe (`480 × 320 KB`, 4–8 workers): `95.4 ms/tok` (`1,572 MB/s`); remaining `K=0` GPU CB time: `~173 ms/tok`.
+  - Reaching `≥ 10.0 tok/s` remains gated on resolving the `0.0%` MTP acceptance mismatch (vs `Pummelchen/TinyTitan`'s `86.9%`) and collapsing remaining `K=0` GPU CB overhead.
