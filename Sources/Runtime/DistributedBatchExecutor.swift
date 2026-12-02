@@ -36,6 +36,19 @@ public final class DistributedBatchExecutor {
         kind: Qwen38Geometry.LayerKind,
         residuals: [[Float16]]
     ) throws -> [[Float16]] {
+        try executeLayerBatch(
+            layer: layer, startPosition: startPosition, kind: kind,
+            residuals: residuals, onGDNStepComplete: nil
+        )
+    }
+
+    public func executeLayerBatch(
+        layer: Int,
+        startPosition: Int,
+        kind: Qwen38Geometry.LayerKind,
+        residuals: [[Float16]],
+        onGDNStepComplete: ((_ tokenIndex: Int) -> Void)?
+    ) throws -> [[Float16]] {
         let batchSize = residuals.count
         guard batchSize > 0, batchSize <= 12 else {
             throw DistributedBackendError.invalidShape("batchSize \(batchSize) must be 1...12")
@@ -54,6 +67,7 @@ public final class DistributedBatchExecutor {
                 let fused = try backend.hcReadAndGDN(layer: layer, position: startPosition + t, residual: residuals[t])
                 read = fused.read
                 local = fused.localOutput
+                onGDNStepComplete?(t)
             case .qsa:
                 let fused = try backend.hcReadAndQSA(layer: layer, position: startPosition + t, residual: residuals[t])
                 read = fused.read

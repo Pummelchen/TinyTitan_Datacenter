@@ -360,6 +360,15 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                 try validateResidual(r)
                 residuals.append(r)
             }
+            // Capture per-token GDN and PLE states for indices 0..<(inputTokens.count - 1)
+            // so a mismatch at index m rolls back in O(1) memcpy with zero 48-layer replay.
+            let snapshotSlots = inputTokens.count - 1
+            var gdnStepSnapshots: [[(Int, DistributedBackend.GDNLayerSnapshot)]] = Array(
+                repeating: [], count: snapshotSlots
+            )
+            var pleStepSnapshots: [Data] = []
+            pleStepSnapshots.reserveCapacity(snapshotSlots)
+
             for layer in Self.all48LayerOrder {
                 if layer == 1 {
                     for i in 0..<inputTokens.count {
@@ -367,13 +376,23 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                             token: inputTokens[i], position: startPos + i, residual: residuals[i]
                         )
                         try validateResidual(residuals[i])
+                        if i < snapshotSlots {
+                            pleStepSnapshots.append(batch.backend.capturePLEHistory())
+                        }
                     }
                 }
                 residuals = try batch.executeLayerBatch(
                     layer: layer,
                     startPosition: startPos,
                     kind: Self.all48LayerKinds[layer],
-                    residuals: residuals
+                    residuals: residuals,
+                    onGDNStepComplete: { tokenIdx in
+                        if tokenIdx < snapshotSlots {
+                            gdnStepSnapshots[tokenIdx].append(
+                                (layer, batch.backend.captureGDNLayerState(layer: layer))
+                            )
+                        }
+                    }
                 )
             }
 
@@ -403,34 +422,19 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             }
 
             if let mismatch = mismatchIndex {
-                // Roll back to pre-verification GDN/PLE snapshot and replay only the accepted input prefix
-                // (indices 0...mismatch) so GDN/QSA/PLE state matches the emitted tokens exactly.
-                batch.backend.restoreSpeculativeSnapshot(lightSnapshot)
-                let replayInputs = Array(inputTokens[0...mismatch])
-                var replayResiduals: [[Float16]] = []
-                replayResiduals.reserveCapacity(replayInputs.count)
-                for tok in replayInputs {
-                    let r = try backend.embedding(token: tok)
-                    try validateResidual(r)
-                    replayResiduals.append(r)
+                // O(1) zero-replay rollback: restore GDN + PLE state from token `mismatch`
+                // and rewind QSA/current position (rejected tail KV entries are overwritten).
+                for (layer, snap) in gdnStepSnapshots[mismatch] {
+                    batch.backend.restoreGDNLayerState(layer: layer, snapshot: snap)
                 }
-                for layer in Self.all48LayerOrder {
-                    if layer == 1 {
-                        for i in 0..<replayInputs.count {
-                            replayResiduals[i] = try backend.applyPLE(
-                                token: replayInputs[i], position: startPos + i, residual: replayResiduals[i]
-                            )
-                            try validateResidual(replayResiduals[i])
-                        }
-                    }
-                    replayResiduals = try batch.executeLayerBatch(
-                        layer: layer,
-                        startPosition: startPos,
-                        kind: Self.all48LayerKinds[layer],
-                        residuals: replayResiduals
-                    )
+                if mismatch < pleStepSnapshots.count {
+                    batch.backend.restorePLEHistory(pleStepSnapshots[mismatch])
                 }
-                residual = replayResiduals[replayResiduals.count - 1]
+                let acceptedEnd = startPos + mismatch + 1
+                batch.backend.setSpeculativePositions(
+                    currentPosition: acceptedEnd, qsaPosition: acceptedEnd
+                )
+                residual = residuals[mismatch]
             } else {
                 residual = residuals[residuals.count - 1]
             }

@@ -1694,6 +1694,44 @@ extension DistributedBackend {
         ))
     }
 
+    public struct GDNLayerSnapshot: Sendable {
+        let gdnPosition: Int
+        let recurrentState: Data
+        let convState: Data
+    }
+
+    public func captureGDNLayerState(layer: Int) -> GDNLayerSnapshot {
+        let gdnIndex = layer - (layer + 1) / 4
+        return GDNLayerSnapshot(
+            gdnPosition: additionalState.gdnPositions[layer],
+            recurrentState: Self.stateData(state.gdnRecurrentStates[gdnIndex]),
+            convState: Self.stateData(state.gdnConvStates[gdnIndex])
+        )
+    }
+
+    public func restoreGDNLayerState(layer: Int, snapshot: GDNLayerSnapshot) {
+        let gdnIndex = layer - (layer + 1) / 4
+        additionalState.gdnPositions[layer] = snapshot.gdnPosition
+        Self.restore(snapshot.recurrentState, to: state.gdnRecurrentStates[gdnIndex])
+        Self.restore(snapshot.convState, to: state.gdnConvStates[gdnIndex])
+    }
+
+    public func capturePLEHistory() -> Data {
+        Self.stateData(additionalState.pleState.history)
+    }
+
+    public func restorePLEHistory(_ data: Data) {
+        additionalState.pleState.reset()
+        Self.restore(data, to: additionalState.pleState.history)
+    }
+
+    public func setSpeculativePositions(currentPosition: Int, qsaPosition: Int) {
+        state.currentPosition = currentPosition
+        for layer in 0..<additionalState.qsaPositions.count where layer % 4 == 3 {
+            additionalState.qsaPositions[layer] = qsaPosition
+        }
+    }
+
     public struct SpeculativeSnapshot: Sendable {
         let currentPosition: Int
         let gdnPositions: [Int]
