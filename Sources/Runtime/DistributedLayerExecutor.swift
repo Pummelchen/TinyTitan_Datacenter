@@ -446,7 +446,7 @@ public final class DistributedLayerExecutor {
         }
         if let concrete = backend as? DistributedBackend {
             let predicted = prefetcher.recordAndPredictNext(
-                layer: layer, routedExperts: routes.map(\.expertID), maxPrefetch: 6
+                layer: layer, routedExperts: routes.map(\.expertID), maxPrefetch: 0
             )
             concrete.prefetchExpertKeys(predicted)
         }
