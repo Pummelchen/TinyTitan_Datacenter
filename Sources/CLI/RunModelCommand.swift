@@ -190,6 +190,7 @@ public struct RunModelReport: Codable, Equatable, Sendable {
     public let lastLayerGPUSeconds: Double
     public let lastLayerNVMeSeconds: Double
     public let lastLayerOtherSeconds: Double
+    public let timingBreakdownSeconds: [String: Double]?
     public let decodeMeasurement: ClusterDecodeMeasurement?
 }
 
@@ -401,6 +402,11 @@ public enum RunModelCommand {
             let gpuSec = Double(ledger.filter { $0.resource == .gpu }.reduce(UInt64(0)) { $0 + $1.durationNanoseconds }) / 1_000_000_000.0
             let nvmeSec = Double(ledger.filter { $0.resource == .nvme }.reduce(UInt64(0)) { $0 + $1.durationNanoseconds }) / 1_000_000_000.0
             let otherSec = Double(ledger.filter { $0.resource != .gpu && $0.resource != .nvme }.reduce(UInt64(0)) { $0 + $1.durationNanoseconds }) / 1_000_000_000.0
+            var breakdownNs: [String: UInt64] = [:]
+            for entry in ledger {
+                breakdownNs[entry.operation, default: 0] += entry.durationNanoseconds
+            }
+            let breakdownSec = breakdownNs.mapValues { Double($0) / 1_000_000_000.0 }
 
             let report = RunModelReport(
                 rank: options.rank.rawValue,
@@ -417,6 +423,7 @@ public enum RunModelCommand {
                 lastLayerGPUSeconds: gpuSec,
                 lastLayerNVMeSeconds: nvmeSec,
                 lastLayerOtherSeconds: otherSec,
+                timingBreakdownSeconds: breakdownSec,
                 decodeMeasurement: measurement
             )
 
