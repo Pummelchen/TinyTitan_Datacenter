@@ -87,9 +87,12 @@ public final class DistributedBatchExecutor {
             allRoutes.append(routes)
         }
 
-        // 4. Batched MoE: reserve/load/compute per token (reusing cached experts across tokens in batch)
+        // 4. Batched MoE: 1 batched Q8 GEMM for shared expert + routed Q4 per token
         var flatMoEPartial = [Float](repeating: 0, count: batchSize * Self.hiddenDim)
         let sharedSlice = try layout.sharedSlice(layer: layerID, rank: backend.rank)
+        let sharedOutputs = try backend.sharedBatchPartial(
+            layer: layer, inputs: mlpReads.map(\.input), sharedSlice: sharedSlice
+        )
         for t in 0..<batchSize {
             let routes = allRoutes[t]
             let plan = try RoutePlan(layer: layerID, expertIDs: routes.map { UInt16($0.expertID) })
@@ -102,10 +105,12 @@ public final class DistributedBatchExecutor {
             }
             let misses = slices.filter { !$0.cache.isHit }
             if !misses.isEmpty { try backend.loadExpertSlices(misses) }
-            let partial = try backend.routedAndSharedPartial(
-                layer: layer, input: mlpReads[t].input, slices: slices, sharedSlice: sharedSlice
-            )
-            flatMoEPartial.replaceSubrange((t * Self.hiddenDim)..<((t + 1) * Self.hiddenDim), with: partial)
+            let routed = try backend.routedQ4Partial(layer: layer, input: mlpReads[t].input, slices: slices)
+            let shared = sharedOutputs[t]
+            let base = t * Self.hiddenDim
+            for i in 0..<Self.hiddenDim {
+                flatMoEPartial[base + i] = routed[i] + shared[i]
+            }
             backend.commitExpertSlices()
             cache.commit(reservation)
         }

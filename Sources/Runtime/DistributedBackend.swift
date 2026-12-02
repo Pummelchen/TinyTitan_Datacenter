@@ -571,6 +571,72 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
     }
 
+    public func sharedBatchPartial(
+        layer: Int, inputs: [[Float]], sharedSlice: ExpertSlice
+    ) throws -> [[Float]] {
+        let batchSize = inputs.count
+        guard batchSize > 0 else { return [] }
+        let weights = try loadShared(layer: layer, slice: sharedSlice)
+        let sharedGateBuf = try q8WeightBuffer(
+            named: "model.language_model.layers.\(layer).mlp.shared_expert_gate.weight",
+            shape: [1, UInt64(configuration.hiddenDim)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: (configuration.hiddenDim / 64) * 68
+        )
+        let xBuf = try context.makeSharedBuffer(byteCount: batchSize * configuration.hiddenDim * 4)
+        let xPtr = xBuf.contents().bindMemory(to: Float.self, capacity: batchSize * configuration.hiddenDim)
+        for t in 0..<batchSize {
+            let base = t * configuration.hiddenDim
+            for i in 0..<configuration.hiddenDim {
+                xPtr[base + i] = Float(Float16(inputs[t][i]))
+            }
+        }
+        let gateBuf = try context.makeSharedBuffer(byteCount: batchSize * weights.channels * 4)
+        let upBuf = try context.makeSharedBuffer(byteCount: batchSize * weights.channels * 4)
+        let scalarBuf = try context.makeSharedBuffer(byteCount: batchSize * 4)
+        let hiddenBuf = try context.makeSharedBuffer(byteCount: batchSize * weights.channels * 4)
+        let downBuf = try context.makeSharedBuffer(byteCount: batchSize * configuration.hiddenDim * 4)
+        try gpu("shared.batch_gemm") { command in
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: command,
+                tiles: weights.gate, x: xBuf, y: gateBuf,
+                rows: weights.channels, cols: configuration.hiddenDim, tokenCount: batchSize
+            )
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: command,
+                tiles: weights.up, x: xBuf, y: upBuf,
+                rows: weights.channels, cols: configuration.hiddenDim, tokenCount: batchSize
+            )
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: command,
+                tiles: sharedGateBuf, x: xBuf, y: scalarBuf,
+                rows: 1, cols: configuration.hiddenDim, tokenCount: batchSize
+            )
+            try MetalOps.encodeSharedSwiGLUFP16(
+                context: context, commandBuffer: command,
+                gate: gateBuf, up: upBuf, out: hiddenBuf, count: batchSize * weights.channels
+            )
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: command,
+                tiles: weights.down, x: hiddenBuf, y: downBuf,
+                rows: configuration.hiddenDim, cols: weights.channels, tokenCount: batchSize
+            )
+        }
+        let dPtr = downBuf.contents().bindMemory(to: Float.self, capacity: batchSize * configuration.hiddenDim)
+        let lPtr = scalarBuf.contents().bindMemory(to: Float.self, capacity: batchSize)
+        return (0..<batchSize).map { t in
+            let l = Float(Float16(lPtr[t]))
+            let s = 1.0 / (1.0 + exp(-l))
+            let base = t * configuration.hiddenDim
+            return [Float](unsafeUninitializedCapacity: configuration.hiddenDim) { buf, count in
+                for i in 0..<configuration.hiddenDim {
+                    buf[i] = Float(Float16(dPtr[base + i])) * s
+                }
+                count = configuration.hiddenDim
+            }
+        }
+    }
+
     public func prefetchExpertKeys(_ keys: [ExpertKey]) {
         guard !enableExpertRollbackBackups, !keys.isEmpty else { return }
         let resident = Set(expertSlotKeys.compactMap { $0 })
