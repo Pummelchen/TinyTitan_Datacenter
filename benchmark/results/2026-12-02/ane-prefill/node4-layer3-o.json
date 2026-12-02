@@ -1,0 +1,17 @@
+{
+  "rank": 3,
+  "node": "node4",
+  "layer": 3,
+  "stage": "qsaOProj",
+  "tensor": "model.language_model.layers.3.self_attn.o_proj.weight",
+  "packageDigest": "1d19675b12555bd3da76549cde0a27d760d2673bcfe6f3f51397e8ab84f25490",
+  "batchSize": 16,
+  "inputColumns": 1536,
+  "outputRows": 2560,
+  "logicalDimension": 1,
+  "neuralEngineOperations": ["ios16.linear"],
+  "comparedElements": 40960,
+  "mismatches": 0,
+  "maxAbsoluteError": 0.0010230541,
+  "deterministicRepeatedAndPaddedPartial": true
+}

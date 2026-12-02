@@ -3,7 +3,7 @@ import Foundation
 import Package
 
 /// Node-only placement, determinism and numerical check against original Q8
-/// rank payloads. Compares every projected value of eight distinct dense rows.
+/// rank payloads. Compares every projected value of fixed batches of distinct dense rows.
 @main
 enum ANEQSAQualification {
     enum Failure: Error {
@@ -43,6 +43,7 @@ enum ANEQSAQualification {
         case "qsaQProj": stage = .qsaQProj
         case "qsaKProj": stage = .qsaKProj
         case "qsaVProj": stage = .qsaVProj
+        case "qsaOProj": stage = .qsaOProj
         default: throw Failure.usage
         }
         let root = URL(fileURLWithPath: args[2], isDirectory: true)
@@ -52,24 +53,30 @@ enum ANEQSAQualification {
         let rank = Int(manifest.rank.rawValue)
         let rows: Int
         let globalRows: Int
+        let globalColumns: Int
+        let inputCols: Int
+        let logicalDimension: Int
         let pairwise: Bool
         switch stage {
         case .qsaQProj:
-            (globalRows, rows, pairwise) = (12_288, 3_072, false)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise) = (12_288, 2_560, 3_072, 2_560, 0, false)
         case .qsaKProj, .qsaVProj:
-            (globalRows, rows, pairwise) = (512, 256, true)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise) = (512, 2_560, 256, 2_560, 0, true)
+        case .qsaOProj:
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise) = (2_560, 6_144, 2_560, 1_536, 1, false)
         default:
             throw Failure.usage
         }
+        let batch = stage == .qsaOProj ? 16 : 8
         let descriptor = ANEPrefillPartitionDescriptor(
-            layer: layer, stage: stage, rank: rank, batchSize: 8,
-            inputCols: 2_560, outputRows: rows, packageDigest: digest
+            layer: layer, stage: stage, rank: rank, batchSize: batch,
+            inputCols: inputCols, outputRows: rows, packageDigest: digest
         )
         let projection = try await ANEPrefillPartition(
             compiledModel: URL(fileURLWithPath: args[1], isDirectory: true),
             descriptor: descriptor, outputFeatureName: "query_gate"
         )
-        let width = 2_560, batch = 8
+        let width = inputCols
         var state: UInt64 = 0x515341
         let input: [[Float16]] = (0..<batch).map { _ in
             (0..<width).map { _ in
@@ -92,15 +99,19 @@ enum ANEQSAQualification {
         var largest: Float = 0
         let groups = width / 64
         let tolerance = ReferenceTolerance.fp16
-        let rowBase = pairwise ? (rank / 2) * rows : rank * rows
+        let localLength = logicalDimension == 0 ? rows : width
+        let logicalBase = pairwise ? (rank / 2) * rows : rank * localLength
         for p in placements {
             guard (p.authoritativeOwner == manifest.rank || p.physicalReplicas.contains(manifest.rank)),
-                  p.logicalDimension == 0,
-                  p.shape.dimensions == [UInt64(globalRows), UInt64(width)],
-                  let range = p.logicalRange, range.offset == UInt64(rowBase + covered),
-                  range.length > 0, range.length <= UInt64(rows - covered)
+                  p.logicalDimension == logicalDimension,
+                  p.shape.dimensions == [UInt64(globalRows), UInt64(globalColumns)],
+                  let range = p.logicalRange, range.offset == UInt64(logicalBase + covered),
+                  range.length > 0, range.length <= UInt64(localLength - covered),
+                  logicalDimension == 0 || range.length % 64 == 0
             else { throw Failure.sourceExtent }
-            let count = Int(range.length) * groups * 68
+            let outputCount = logicalDimension == 0 ? Int(range.length) : rows
+            let groupsPerRow = logicalDimension == 0 ? groups : Int(range.length) / 64
+            let count = outputCount * groupsPerRow * 68
             guard count <= p.payloadRange.length else { throw Failure.sourceExtent }
             let url = try PathContainment.resolveContainedFile(relativePath: p.payloadPath, under: root)
             let file = try FileHandle(forReadingFrom: url)
@@ -110,10 +121,10 @@ enum ANEQSAQualification {
             else { throw Failure.sourceExtent }
             data.withUnsafeBytes { bytes in
                 let tiles = bytes.bindMemory(to: UInt8.self)
-                for local in 0..<Int(range.length) {
+                for local in 0..<outputCount {
                     var dot = [Double](repeating: 0, count: batch)
-                    for group in 0..<groups {
-                        let base = (local * groups + group) * 68
+                    for group in 0..<groupsPerRow {
+                        let base = (local * groupsPerRow + group) * 68
                         func bf16(_ offset: Int) -> Float {
                             Float(bitPattern: UInt32(tiles[offset]) << 16 | UInt32(tiles[offset + 1]) << 24)
                         }
@@ -121,12 +132,14 @@ enum ANEQSAQualification {
                         for d in 0..<64 {
                             let weight = Double(Float(tiles[base + d]) * scale + bias)
                             for token in 0..<batch {
-                                dot[token] += Double(input[token][group * 64 + d]) * weight
+                                let inputColumn = logicalDimension == 0 ? group * 64 + d : covered + group * 64 + d
+                                dot[token] += Double(input[token][inputColumn]) * weight
                             }
                         }
                     }
                     for token in 0..<batch {
-                        let expected = Float(dot[token]), observed = Float(actual[token][covered + local])
+                        let outputRow = logicalDimension == 0 ? covered + local : local
+                        let expected = Float(dot[token]), observed = Float(actual[token][outputRow])
                         let delta = abs(expected - observed)
                         largest = max(largest, delta)
                         if !delta.isFinite || delta > tolerance.absolute + tolerance.relative * max(abs(expected), abs(observed)) {
@@ -137,9 +150,9 @@ enum ANEQSAQualification {
             }
             covered += Int(range.length)
         }
-        guard covered == rows else { throw Failure.sourceExtent }
+        guard covered == localLength else { throw Failure.sourceExtent }
         let report = Report(rank: rank, layer: layer, stage: stage.rawValue, packageDigest: digest,
-                            neuralEngineOperations: projection.operationNames, comparedElements: covered * batch,
+                            neuralEngineOperations: projection.operationNames, comparedElements: rows * batch,
                             mismatches: mismatches, maxAbsoluteError: largest)
         print(String(decoding: try JSONEncoder().encode(report), as: UTF8.self))
         guard mismatches == 0 else { throw Failure.parity(mismatches) }
