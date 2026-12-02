@@ -2,6 +2,8 @@
 
 ## Status
 
+**2026-12-02 update:** the distributed candidate produced `[3709, 1, 248046]`, diverging from the frozen TT second token. Two runs of baseline `0d99dd7b` reproduced `[3709, 5513, 4961, 328, 248044]`; tokens after token 2 are build-repeatability evidence only. The A/B chain stopped before B (`c797802e`) and HEAD (`beca7973`), so current physical parity is unknown. The complete integrated test bundles built but were not run. See [the current status](2026-12-02-current-status.md).
+
 The real gate is **not passing yet**. A one-prompt-token smoke capture now produces exact matching generated token IDs `3709,5513`, but continuous residuals still exceed the predeclared FP16 budget at layers 37 and 38. No 32K parity result exists.
 
 ## Frozen inputs and execution

@@ -4,9 +4,9 @@
 
 **Version 3 (2026-11-29).** Supersedes V2 ([2026-11-29-distributed-engine-design-v2.md](2026-11-29-distributed-engine-design-v2.md)) and V1 ([2026-11-28-distributed-engine-design.md](2026-11-28-distributed-engine-design.md)) by incorporating **lossless 4-way group-64 tensor-sliced experts** and **Metal-native weight packing**, validated empirically in [2026-11-29-plan-v3-reshaping-benchmarks.md](2026-11-29-plan-v3-reshaping-benchmarks.md) and [2026-11-29-plan-v2-audit-and-benchmarks.md](2026-11-29-plan-v2-audit-and-benchmarks.md).
 
-This remains a **proposed architecture**, not a completed engine. **TT** means single-Mac TinyTitan; **TTDD** means TinyTitan Datacenter. Implementation is authorized. The repository contains `Core`, `Package`, `Transport`, `MetalBackend`, `Packer`, `Runtime`, and the `ttdd` CLI with synthetic/unit coverage. The verified SSDAI source receipt and TT single-Mac baseline are complete. **Four real V3 packages have been produced and strictly verified locally**; their measured size is `41.7092–41.7094 GiB/node`. TTDD unsharded 32K reference parity, node distribution, the real distributed one-layer gate, and a 48-layer model runner remain open.
+This is the architectural specification, not proof of a qualified engine. **TT** means single-Mac TinyTitan; **TTDD** means TinyTitan Datacenter. The repository contains `Core`, `Package`, `Transport`, `TB4NetC`, `TB4Net`, `MetalBackend`, `Packer`, `Runtime`, and the `ttdd` CLI. All four base packages and BF16 overlays are deployed and source-hash verified (`41.7092–41.7094 GiB/node` base). A physical 48-layer TB4Net runner exists, but its prompt regression diverges from the frozen TT second token. Real layer/32K parity, zero swap, and sustained ≥10 tok/s remain open. Read [the current status](2026-12-02-current-status.md) for later implementation and A/B evidence.
 
-The M2-3 semantic corrections now cover per-head QSA package placement, weighted norm/RoPE, affine KV8, raw-key indexer scoring and exact sparse selection, and the complete decode-time PLE composition as independently tested primitives. They do not implement or validate the unsharded 32K runner. The four real packages predate the QSA per-head placement correction and are historical artifacts until regenerated and strictly verified with the corrected packer; they must not be used for a corrected QSA run.
+The M2-3 semantic corrections cover per-head QSA package placement, weighted norm/RoPE, affine KV8, raw-key indexer scoring and exact sparse selection, and complete decode-time PLE composition as independently tested primitives. They do not establish unsharded 32K or distributed model parity. The deployed packages have completed physical startup and execution, but numerical correctness remains separately gated.
 
 **Transport override (2026-12-01):** production collectives use TB4Net's lossless Thunderbolt UDP/FEC/ARQ transport through the adapter specified in [2026-12-01-tb4net-import-design.md](2026-12-01-tb4net-import-design.md). The original TCP transport is removed and is not a fallback. The 32-byte frame contract, two-hop collective semantics, and fail-closed Thunderbolt validation remain authoritative.
 
@@ -82,8 +82,8 @@ All node-side packages live strictly under:
 
 ## Communication Architecture (Uniform `10 KiB` BI 2-Hop Ring)
 
-- **Physical fabric:** Persistent TCP over the four direct `10.44.x.x` `/30` Thunderbolt 4 links (MTU 9000, 35.2 Gb/s). Tailscale is administration/control only.
-- **Socket & threading discipline:** `TCP_NODELAY`, `SO_NOSIGPIPE`, 4 MiB buffers, preallocated 64-byte-aligned frame pools, length-bounded framing with `ClusterIdentity` hash handshake, dedicated high-priority POSIX/GCD I/O threads.
+- **Physical fabric:** TB4Net over the four direct `10.44.x.x` `/30` Thunderbolt 4 links (MTU 9000; isolated historical TCP baseline 35.2 Gb/s). Tailscale is administration/control only; no TCP/Wi-Fi/LAN/USB model-transport fallback.
+- **Channel & threading discipline:** Explicitly bound TB4Net UDP channels, bounded message/queue buffers, CRC32C/FEC/selective ARQ/SHA-256, exact frame identity and cluster handshake, and dedicated high-priority POSIX/GCD I/O threads.
 - **Single Core Collective — Bidirectional 2-Hop Ring All-Reduce:**
   - Hop 1 (simultaneous full-duplex): send local buffer to `next` and `prev`; receive `prev` and `next`.
   - Hop 2 (simultaneous): forward `prev` to `next`; receive opposite rank `(rank + 2) % 4` from `prev`.
@@ -123,7 +123,7 @@ Compute (`~32 ms`) + Uniform Ring Comm (`~16.8 ms`) = **`~48.8 ms/token` (~20.5 
 ## Correctness and Acceptance Gates
 
 1. **Package gate:** Verified SSDAI source + all 4 node manifests validate bit-identical group-64 slicing (`192/192/128/128` rotated), complete global coverage of all 10 groups/expert, replica agreement, non-overlapping non-zero 16 KiB-aligned payload ranges, unique top-k route plans, and symlink-safe root containment under `~/Downloads/TTDD`.
-2. **Single-node reference gate (24 GB MacBook):** Unsharded FP16-state TTDD executor matches approved TT/reference outputs at 32K; KV8 qualified separately with predeclared tolerances.
+2. **Single-reference gate (node-only execution):** TTDD matches approved TT/reference outputs at 32K; KV8 is qualified separately with predeclared tolerances. The MacBook builds reference tools but does not execute capture/inference/test binaries.
 3. **Sliced-expert & dense parity gate:** 4-way sliced routed/shared MoE, fused 10-expert Metal Q4 GEMV, GDN (per-head `[128]` RMSNorm), QSA/indexer (pooled-only raw eviction), both HC transitions, PLE, on-demand embedding, and sharded LM head pass predeclared FP32 tolerance and discrete-decision margin gates.
 4. **Four-node 32K correctness gate:** Bit-reproducible across identical distributed runs; discrete decisions match reference; stable tie-breaking; clean prefill-to-decode state handoff across 32K.
 5. **Zero-swap memory gate:** Every node stays **≤ 4 GiB (4,096 MiB or 4,294,967,296 bytes)** physical footprint in prefill and decode with `vm.swapusage` showing zero sustained paging.

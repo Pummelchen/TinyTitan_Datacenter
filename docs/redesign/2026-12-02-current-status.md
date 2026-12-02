@@ -1,0 +1,55 @@
+# TTDD current implementation and qualification status — 2026-12-02
+
+This is the current status summary for the clean published tree at `beca7973`. Dated design and benchmark documents remain historical evidence; where their status banners conflict with this page, this page describes the later implementation.
+
+## Implemented and published
+
+- Four verified V3 base packages and BF16 MTP-only overlays are deployed on their respective nodes. Every source-file SHA-256 matched after distribution.
+- TB4Net is the only production transport. The legacy TCP ring was removed. Exact physical all-reduce/all-gather behavior and latency/throughput ledgers are published; no Wi-Fi/LAN/USB fallback is permitted.
+- A full 48-layer `ttdd run` CLI exists. It uses one shared production backend/executor/transport, validates all four manifests over the authenticated ring before backend startup, supports raw prompt tokens, bounded generation, stop tokens, explicit bounded checkpoints, and coordinated abort.
+- The runner includes cached LM-head storage, direct NVMe expert reads, fused/batched Metal work, predictive prefetch, batched prefill, MTP draft-head loading/primitives, checkpoint identity agreement, and cross-rank decode-window/resource reports.
+- The parity pipeline supports normalized JSON, frozen TT directories, bounded JSONL streams with tensors, and exact UInt32 PLE row IDs. Distributed observations cover HC stages, raw router logits, routes, QSA scores/selections, PLE IDs, and exact rotated-slice routed activations.
+- One rank-local layer-3 QSA query/gate projection has been exported to Core ML and qualified on node4's ANE. All other distributed ANE prefill partitions remain unqualified.
+
+## Physical four-node result and reference mismatch
+
+A candidate with four-manifest startup exchange completed the physical 48-layer model over TB4Net. Prompt `[100]`, `--max-tokens 12`, cache capacity 1536 produced `[3709, 1, 248046]` on every rank, ending after two timed decode steps at **1.711 tok/s**. The frozen TT second token is `5513`; correctness therefore fails.
+
+The sampled physical peaks were 3,544,648,656–3,550,055,376 bytes/node, below the current **4,096 MiB / 4,294,967,296-byte** limit. However, every node already had nonzero host swap before launch. Neither zero-swap nor sustained 32K qualification passes. Do not weaken the zero-swap requirement or attribute pre-existing daemon swap to TTDD without evidence.
+
+## Decisive A/B evidence
+
+Two fresh, reproducibly built runs of `0d99dd7b` used binary SHA-256 `bc0e473be7065981bb432f12082469c35bec935f83853b34dadd066a40b0a8f0` and produced exactly:
+
+```text
+[3709, 5513, 4961, 328, 248044]
+```
+
+The recorded legacy whole-decode rates were 0.981415 and 1.068686 tok/s. Token 2 matches the frozen TT reference; later tokens establish build repeatability only, not an independent TT reference.
+
+The A/B chain stopped after starting B1. It produced **no result** for `c797802e` or `beca7973`. Therefore the fused-kernel FP16 fix is focused-test verified, but physical token parity after that fix is **not established**. No current 10+ tok/s result exists.
+
+## Integrated build and test state
+
+The fresh archive release build of `beca7973` completed with native arm64/M2 flags and produced binary SHA-256 `c8cb9764fde6ad7ba233858588cde41e79501bc7b1e0a389470304516329a0e2`. The integrated test bundles also built successfully, but the complete integrated node suite was not run. The checkpoint/cache/measurement scope has 37 focused passing tests on node1; individual component evidence must not be presented as a complete current suite result.
+
+The published checkpoint snapshot was reconstructed entirely from tested code. Ten of 15 published files were byte-identical to the tested snapshot, and the other two runtime files differed only by the tested HC/GDN fix hunks. The combined checkpoint+HC binary still requires the full integrated suite and physical regression run.
+
+The nodes' ordinary `bin/ttdd` and receipt remain the older attested `1fae3777` build. Rebuild, attest, and redeploy final `main` only after parity and integrated tests pass.
+
+## Reference tooling boundary
+
+`tools/tt-node-reference` pins TT `f8c996d8`. Read-only review found its windowed tensor reads arithmetic-faithful, but operational issues remain: per-read mmap/Metal-buffer creation, missing memoization and `POSIX_MADV_RANDOM`, containment/network/reverification issues in its build script, and substantial node-local storage requirements. It has not supplied a new valid reference capture.
+
+No valid longer TT reference exists. In particular, token sequences beyond the two stored TT tokens are build-vs-build evidence only. New local MacBook captures/tests/inference are prohibited; reference production must run on nodes with all project paths under `~/Downloads/TTDD`.
+
+## Next qualification order
+
+1. Finish the A/B chain or reproduce its exact arms, then bisect the fusion range if `c797802e` still diverges. Do not change tolerances.
+2. Run the complete integrated suite from source-free bundles on a node, then rerun the physical prompt regression on the same reviewed binary.
+3. Complete real GDN/QSA/PLE and repeated FP16 parity, then separately qualify KV8. Sparse inputs still require a sequential-state design; skipping stateful positions is invalid.
+4. Qualify complete 32K prefill/decode windows with correct outputs, checkpoint/recovery, ≤4,096 MiB physical footprint, and zero swap on every node.
+5. Complete all required ANE prefill partitions, then qualify predictive prefetch and real MTP K=1 before K=2–3. Accept 10+ tok/s only with all gates green in the same configuration.
+6. Add the OpenAI-compatible endpoint only after the underlying runner is qualified: tokenizer/detokenization, readiness, serialized sessions, request distribution, bounded errors, and SSE streaming.
+
+Before every distributed run, verify console/login state, all ring peers, fans, Tailscale, Wi-Fi/default route, memory/swap, and live processes on every node. Never run a degraded three-node cluster.

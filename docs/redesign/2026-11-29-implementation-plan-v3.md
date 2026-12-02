@@ -1,6 +1,6 @@
 # TTDD Distributed Engine Implementation Plan (V3)
 
-> **Status:** Version 3 (2026-11-29), superseding V1/V2. M0 foundations and M1 containment/transport/NVMe benchmarks are complete. M2 kernels, M4-1 runtime components, and M5 CLI/prefetch foundations exist with synthetic tests. M3-1 source verification and the TT M3 baseline are complete. **M3-2 local real four-package packing and verification is complete** (`41.7092–41.7094 GiB/node`); distribution remains blocked by maintenance mode. TTDD unsharded 32K parity, the distributed one-layer gate, full 48-layer execution, and Phase B qualification remain open.
+> **Status:** Version 3 (2026-11-29), superseding V1/V2. For the later implementation state, read [2026-12-02-current-status.md](2026-12-02-current-status.md). M0, M1/TB4Net transport, package distribution, four-manifest startup validation, and a physical 48-layer `ttdd run` are implemented. Correct token parity, real layer gates, complete integrated node tests, zero swap, and Phase B/32K qualification remain open.
 
 **Goal:** Build, verify, and qualify a clean-sheet four-node Qwen 3.8 Flash Next runtime on 4× Mac mini M2 8 GB using **lossless 4-way group-64 tensor-sliced experts**, **uniform `10 KiB` bidirectional 2-hop Thunderbolt ring collectives**, and **fused 10-expert Metal Q4 GEMV**, achieving **≥ 10.0 correct single-stream decode tok/s** within **≤ 4.0 GiB/node zero-swap RAM** and **`41.48 GiB/node` disk**.
 
@@ -8,7 +8,7 @@
 
 **Delivered Source Format:** Verified SSDAI (`4-bit` group-64 routed experts, `16-bit` FP16 PLE n-gram table, `8-bit` group-64 all other quantized matrices, `BF16` norms/convs). The base has no `mtp.*` tensors. A separate 31-tensor BF16 MTP artifact is now present and hashed at `models/qwen3.8-flash-next_mtp/`; conversion into a new verified SSDAI clone and actual execution remain open.
 
-**Tech Stack:** Swift 6.4 (strict concurrency, `-warnings-as-errors`), Metal, Darwin/POSIX TCP (`TCP_NODELAY`, uniform `10 KiB` BI 2-hop ring), 4-reader `F_NOCACHE` NVMe streaming.
+**Tech Stack:** Swift 6.4 (strict concurrency, `-warnings-as-errors`), Metal, TB4Net UDP/FEC/ARQ (uniform `10 KiB` BI 2-hop ring, no TCP fallback), `F_NOCACHE` NVMe streaming with measured reader-count selection, and Core ML for explicitly qualified ANE partitions.
 
 ## Global Constraints
 
@@ -59,20 +59,20 @@
   - [x] Preserve source constants bit-for-bit and apply `1/HC`, `1/√DV`, and `exp(A_log)` in kernels rather than rewriting values during packing. `embed_tokens` vocabulary shards are implemented for on-demand SSD lookup (`0 MiB` RAM).
   - [x] Partition the 16 prime-sized PLE heads (`4/node`, `23.84 GiB/node`) and pack any present `mtp.*` tensors without claiming Phase B readiness. The verified Phase A source has no MTP tensors; packages record `absent_unavailable` and `phaseB2Ready = false`.
 - [x] Verify exact bit-level reconstructibility of every synthetic source tensor (round-trip tests reconstruct original SSDAI matrices from the 4 node packages!), interruption/staging safety, canonical SHA-256 payload receipts, and strict loader rejection of `synthetic`/`unverified`/corrupted packages.
-- [ ] Measure ingestion speed (MacBook → `node1` via Tailscale/Ethernet → Thunderbolt ring redistribution) and verify actual per-node disk footprints.
+- [x] Distribute the base packages and BF16 overlays, measure ingestion paths, and verify actual per-node disk footprints and source hashes.
 
-**Local M3-2 status:** **complete**. The real pack passed strict and post-publication verification for all four packages, with common identity, source digest, inventory, capabilities, physical sizes, and no staging residue recorded in `2026-11-29-m3-2-local-pack-report.md`. Node ingestion and distribution remain open until maintenance mode explicitly ends. Real numerical/operator correctness remains Task 3.
+**M3-2 status:** packing and distribution are complete. Every node matched all eight base files and four overlay files against source SHA-256. Functional model correctness is not established by those integrity checks; the physical runner currently diverges from the frozen TT second token.
 
 ---
 
-### Task 3: Build the Unsharded TTDD Correctness Reference & Fused Metal Kernels (24 GB MacBook)
+### Task 3: Build the Unsharded TTDD Correctness Reference & Fused Metal Kernels (Node-Only Execution)
 
 **Node1 reference update (2026-11-30):** BLOCKED. Under the explicit node1 task authorization, strict geometry, direct SSDAI streaming, FP16/FP32 state containers, routing/argmax, trace support, pinned raw tokenization, CLI parsing, and a fail-closed runner skeleton are implemented and tested. Composed model operators and `forward` remain blocked; no model correctness or 32K parity is claimed. See `.superpowers/sdd/2026-11-28-implementation-plan/task-unsharded-reference-report.md`.
 
 **Files:**
 - Create: future `MetalBackend` and `TTDDReference` targets + tests
 
-- [ ] Target the **24 GB MacBook** explicitly (unsharded 8-bit dense `4.90 GiB` + 32K FP16 state `1.07 GiB` = `5.97 GiB` exceeds an 8 GB node's zero-swap envelope).
+- [ ] Produce and execute reference captures only on nodes under `~/Downloads/TTDD`; use the MacBook for editing/building only. The previous local 24 GB reference path is historical and may not be extended.
 - [ ] Implement Qwen 3.8 geometry, V3 Metal-native weight reader, and Metal kernels:
   - Affine group-64 Q8/Q4 decode GEMV and prefill GEMM (including inline tile layout).
   - **Fused 10-expert-in-one-grid Metal Q4 GEMV** (`gate+up` register SwiGLU + weighted `down` accumulation) validated against un-sliced single-expert reference for both `192`-channel and `128`-channel slices.
@@ -88,7 +88,7 @@
 **Files:**
 - Create: future `Transport` target + tests + loaded cluster microbenchmark
 
-- [ ] Implement persistent TCP connections over the four direct `10.44.x.x` Thunderbolt 4 links (`TCP_NODELAY`, `SO_NOSIGPIPE`, 4 MiB buffers, preallocated 64-byte-aligned frame pools, length-bounded framing, `ClusterIdentity` hash handshake, dedicated high-priority POSIX/GCD I/O threads).
+- [x] Implement TB4Net channels over the four direct `10.44.x.x` Thunderbolt 4 links with bounded frames, cluster handshake, fail-closed direct-route validation, and dedicated high-priority POSIX/GCD I/O. TCP is removed and is not a fallback.
 - [ ] Implement the **Uniform Bidirectional 2-Hop Ring Collective** (the only core collective primitive needed in V3):
   - `10 KiB` FP32 dense & MoE block-output all-reduce (fixed rank `0, 1, 2, 3` order).
   - `10 KiB` embedding broadcast, `5 KiB` PLE row all-gather, `8 B` greedy `(logit, token_index)` argmax, and separately tested sampled-decode logits/token broadcast.

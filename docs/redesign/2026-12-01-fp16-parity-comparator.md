@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Define the next implementation gate after TB4 integration: compare real same-source TinyTitan and TTDD captures without relying on text-level output alone. This is a design for pending code, not a parity result.
+Compare real same-source TinyTitan and TTDD captures without relying on text-level output alone. The comparator, strict TT adapter, normalized capture output, and bounded JSONL streaming are now implemented; real repeated 32K parity is still not established. Read [the current status](2026-12-02-current-status.md) for the latest A/B and reference-artifact state.
 
 ## Frozen execution inputs
 
@@ -64,7 +64,7 @@ At 32K, expected K/V codes/scales/biases total 408 MiB versus 768 MiB FP16; repo
 
 ## Execution order
 
-Implement/test comparator on the MacBook, capture both real references twice on the 24 GB MacBook, then run the real distributed one-layer GDN/QSA gate only after FP16 and KV8 pass. Full-model correctness and throughput remain unclaimed until those real gates complete.
+Build the comparator on the MacBook but execute captures/tests only on nodes under `~/Downloads/TTDD`, then run the real distributed one-layer GDN/QSA gate only after FP16 and KV8 pass. Full-model correctness and throughput remain unclaimed until those real gates complete.
 
 ## Frozen capture provenance
 

@@ -1,5 +1,7 @@
 # Four-node qualification, 2026-12-02
 
+> **A/B update:** `0d99dd7b` twice reproduced `[3709, 5513, 4961, 328, 248044]`, matching the stored TT reference at token 2. The chain stopped after starting B1; `c797802e` and `beca7973` have no physical A/B result. Do not treat the focused HC fix as restored token parity. The fresh HEAD release and test builds completed, but the integrated full suite was not run. See [current status](2026-12-02-current-status.md).
+
 ## Startup and short greedy decode
 
 A candidate built from `f6299a60` with the four-manifest startup exchange passed package loading and completed a physical 48-layer run over TB4Net. The executable on all four M2 nodes had SHA-256 `cc3bbf3cfe35bf59840776306dc36ac741df5fdd574cc0a43882de5fb369ff9a`. Each node had its own base package and started at the login window. All four ring addresses responded from each node. Fans were in manual mode with a 4,000 rpm target, and Wi-Fi and Tailscale were available.

@@ -25,7 +25,7 @@
 - **TRAP 2 — Naive per-expert Metal dispatches:** Do **NOT** dispatch 10 sliced experts as 10 separate Metal dispatches (`11.1 ms/tok`). Always use the **fused 10-expert-in-one-grid** kernel (`~4.6 ms/tok`).
 - **TRAP 3 — Hot-path Swift actors:** Do **NOT** run Thunderbolt TCP ring sends/receives inside Swift `actor`s on the cooperative pool. Use dedicated POSIX/GCD threads with `qos: .userInteractive` and preallocated aligned buffers.
 - **TRAP 4 — Cold NVMe benchmarks:** Always open test files with `fcntl(fd, F_NOCACHE, 1)` for **BOTH writing and reading**; otherwise macOS UBC caches the file and invalidates the measurement.
-- **TRAP 5 — Task 3 host:** Unsharded FP16 reference requires `~6 GiB` before expert slots. Run Task 3 on the **24 GB MacBook**, never on an 8 GB Mac mini node.
+- **TRAP 5 — Reference execution:** The MacBook is for editing/building only. Produce/run reference captures and tests only on nodes under `~/Downloads/TTDD`; do not recreate the historical local 24 GB execution path.
 - **TRAP 6 — Memory ceiling:** Keep per-node physical footprint **≤ 4.0 GiB** with `vm.swapusage` = 0 sustained swap.
 
 ---
@@ -90,7 +90,7 @@ For each `(layer, expert, rank)` with `C = slice.channelCount` (`128` or `192` f
 
 ### 2.3 `Transport` Wire Frame Header (32 Bytes, Little-Endian)
 
-Every message on the direct `10.44.x.x` TCP links starts with this exact 32-byte header followed by `payloadLength` raw bytes:
+Every TTDD message on the direct `10.44.x.x` TB4Net links starts with this exact 32-byte header followed by `payloadLength` raw bytes, encapsulated inside the lossless TB4Net message channel:
 
 ```swift
 public struct WireFrameHeader: Sendable {
@@ -110,8 +110,8 @@ public struct WireFrameHeader: Sendable {
 }
 ```
 
-- **Handshake rule:** On connection open, both peers exchange a `messageType = 1` frame carrying the full 32-byte `ClusterIdentity.canonicalDigest()`. Any mismatch immediately closes the socket and aborts the run.
-- **Validation rule:** Every received frame must match `magic`, `protocolVersion`, `clusterDigestPrefix`, expected `sequenceID`, and `payloadLength <= 4_194_304`. Any violation throws `TransportError.protocolViolation` and aborts cleanly (never silent retry).
+- **Handshake rule:** On connection open, both peers exchange a `messageType = 1` frame carrying the full 32-byte `ClusterIdentity.canonicalDigest()`. Any mismatch immediately closes the channel and aborts the run.
+- **Validation rule:** Every received frame must match magic, protocol version, expected sender, cluster digest prefix, message type, sequence, layer, hop, and exact payload length before its payload is copied to the caller. Any violation throws the corresponding `TransportError` and aborts cleanly (never silent fallback).
 
 ---
 
@@ -138,9 +138,10 @@ public struct WireFrameHeader: Sendable {
 - **Spec:** Implement `PathContainment.resolveContainedFile(relativePath: PackagePath, under root: URL) throws -> URL`. Walk every path component under `root`, call `lstat` on each prefix, reject any symlink (`S_ISLNK`), resolve `realpath`, and assert `resolved.hasPrefix(canonicalRoot + "/")`.
 - **Gate:** Unit tests prove normal nested files pass and symlinks inside or escaping `root` throw.
 
-#### M1-2: Direct-Link TCP Socket & Wire Framing (`Transport`)
-- **Files:** `Sources/Transport/{Topology,Frame,DirectSocket}.swift`.
-- **Spec:** Implement `RingTopology` (both `10.44.x.x` production ring and `127.0.0.1` 4-rank loopback), 32-byte little-endian `WireFrameHeader` (`magic = 0x54544433`, `protocolVersion = 2`, `clusterDigestPrefix`), and `DirectSocket` (`TCP_NODELAY = 1`, `SO_NOSIGPIPE = 1`, `4 MiB` `SO_SNDBUF`/`SO_RCVBUF`, explicit `SO_RCVTIMEO`/`SO_SNDTIMEO`, `sendAll`/`recvAll`, full 32-byte `ClusterIdentity` handshake).
+#### M1-2: TB4Net Direct-Link Channel & Wire Framing (`Transport`, `TB4Net`)
+- **Status:** Complete (`ab8d25e3`); legacy TCP is removed.
+- **Files:** `Sources/Transport/{Topology,Frame,RingTransport}.swift`, `Sources/TB4Net/`, `Sources/TB4NetC/`.
+- **Spec:** `RingTopology` supplies both production `/30` links and four-rank loopback; `TB4NetRingConnector` validates production discovery before binding explicit addresses and performs the full 32-byte cluster-identity handshake. The adapter supplies bounded bidirectional messages with CRC32C, XOR FEC, selective NACK/ARQ, SHA-256, timeout/close, inbound recovery, and exact sender/digest/type/sequence/layer/hop/length validation. Do not modify the vendored core under `Vendor/TB4Net/`.
 - **Required transport gate:** Before production connection, enumerate SystemConfiguration/getifaddrs interfaces and accept only active Thunderbolt `/30` IPv4 links with MTU 9000, expected direct peer, and direct route. Reject Wi-Fi, USB Ethernet, Tailscale, hostname-selected, ambiguous, indirect, down, or changed-topology paths. Validate the expected sender rank on every received frame. See `2026-12-01-tb4-discovery.md`.
 - **Gate:** Rejects corrupt magic, wrong digest, truncated payload, wrong sender rank, and peer disconnect with clean abort.
 
@@ -156,7 +157,7 @@ public struct WireFrameHeader: Sendable {
 
 ---
 
-### Milestone 2 — Metal Kernels & Unsharded Reference (`MetalBackend`, 24 GB MacBook)
+### Milestone 2 — Metal Kernels & Unsharded Reference (`MetalBackend`; build on MacBook, execute only on nodes)
 
 #### M2-1: Metal Context & Inline Group-64 Q8 Dense GEMV (`MetalBackend`)
 - **Files:** `Sources/MetalBackend/MetalContext.swift`, `Sources/MetalBackend/Shaders/gemv_q8.metal`, `Sources/MetalBackend/DenseOps.swift`.
