@@ -1882,6 +1882,19 @@ extension DistributedBackend {
         }
     }
 
+    /// Resets transient sequence state (GDN, QSA cursors/indexer, PLE) for a fresh
+    /// serving request while keeping all dense weights and the expert cache warm in RAM.
+    public func resetForNewRequest() {
+        state.currentPosition = 0
+        for i in 0..<additionalState.gdnPositions.count { additionalState.gdnPositions[i] = 0 }
+        for i in 0..<additionalState.qsaPositions.count { additionalState.qsaPositions[i] = 0 }
+        for buf in state.gdnRecurrentStates { memset(buf.contents(), 0, buf.length) }
+        for buf in state.gdnConvStates { memset(buf.contents(), 0, buf.length) }
+        for buf in additionalState.qsaRawIndexKeys { memset(buf.contents(), 0, buf.length) }
+        for buf in additionalState.qsaPooledIndexKeys { memset(buf.contents(), 0, buf.length) }
+        additionalState.pleState.reset()
+    }
+
     public struct SpeculativeSnapshot: Sendable {
         let currentPosition: Int
         let gdnPositions: [Int]

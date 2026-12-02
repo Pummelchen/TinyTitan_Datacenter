@@ -91,42 +91,115 @@ public struct ServeOptions: Equatable, Sendable {
 }
 
 public enum ServeCommand {
-    public static func run(options: ServeOptions) async throws {
-        guard options.rank.rawValue == 0 else {
-            throw RunModelCLIError.invalidOptionValue(
-                "--rank", "HTTP ingress server runs on rank 0; worker ranks join via cluster transport"
-            )
+    public static let maxPromptTokens = 512
+    public static let controlFrameLength = 3 + maxPromptTokens
+
+    public static func encodeControlFrame(promptIDs: [Int], maxTokens: Int) -> [Float] {
+        let clamped = Array(promptIDs.prefix(maxPromptTokens))
+        var frame = [Float](repeating: 0, count: controlFrameLength)
+        frame[0] = 1.0
+        frame[1] = Float(clamped.count)
+        frame[2] = Float(maxTokens)
+        for (i, tok) in clamped.enumerated() {
+            frame[3 + i] = Float(tok)
         }
+        return frame
+    }
+
+    public static func decodeControlFrame(_ frame: [Float]) -> (active: Bool, promptIDs: [Int], maxTokens: Int) {
+        guard frame.count >= 3, frame[0] >= 0.5 else {
+            return (false, [], 0)
+        }
+        let count = max(0, min(maxPromptTokens, Int(frame[1])))
+        let maxTokens = max(1, Int(frame[2]))
+        let ids = (0..<count).map { Int(frame[3 + $0]) }
+        return (true, ids, maxTokens)
+    }
+
+    private static func executeRequest(
+        runtime: ProductionRuntime,
+        config: DistributedModelRunConfiguration,
+        promptIDs: [Int],
+        maxTokens: Int
+    ) throws -> [Int] {
+        runtime.backend.resetForNewRequest()
+        let runner = try DistributedModelRunner(
+            backend: runtime.backend,
+            transport: runtime.coordinatedTransport,
+            layerExecutor: runtime.executor,
+            configuration: config
+        )
+        var generated: [Int] = []
+        let prefillResults = try runner.prefill(tokens: promptIDs)
+        var canDecode = true
+        if let last = prefillResults.last {
+            generated.append(last.outputToken)
+            canDecode = !last.shouldStop
+        } else {
+            canDecode = false
+        }
+        if canDecode {
+            while generated.count < maxTokens {
+                let step = try runner.decode()
+                generated.append(step.outputToken)
+                if step.shouldStop { break }
+            }
+        }
+        return generated
+    }
+
+    public static func run(options: ServeOptions) async throws {
+        let runtime = try ProductionRuntime.loadAndConnect(
+            rank: options.rank,
+            packagesRoot: options.packagesDirectory,
+            cacheCapacity: options.cacheCapacity,
+            timeoutSeconds: Int(options.timeoutSeconds),
+            observeRoutedActivations: false
+        )
+        runtime.backend.enableExpertRollbackBackups = false
+        let config = DistributedModelRunConfiguration(
+            perTokenRollbackCheckpoint: false
+        )
+        guard let rootRank = Rank(rawValue: 0) else {
+            throw RunModelCLIError.invalidOptionValue("--rank", "invalid root rank")
+        }
+
+        if options.rank.rawValue != 0 {
+            print("TTDD worker rank \(options.rank.rawValue) ready and awaiting cluster requests...")
+            var frame = [Float](repeating: 0, count: controlFrameLength)
+            while true {
+                try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
+                let decoded = decodeControlFrame(frame)
+                if !decoded.active { break }
+                guard !decoded.promptIDs.isEmpty else { continue }
+                _ = try executeRequest(
+                    runtime: runtime, config: config,
+                    promptIDs: decoded.promptIDs, maxTokens: decoded.maxTokens
+                )
+            }
+            return
+        }
+
         let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: options.tokenizerPath)
         let router = OpenAIClusterRouter(
             readinessCheck: { true },
             generateText: { prompt, maxTokens in
                 let promptIDs = tokenizer.encode(prompt)
-                let runOpts = RunModelOptions(
-                    rank: options.rank,
-                    promptTokens: promptIDs,
-                    decodeWarmup: 0,
-                    decodeWindow: nil,
-                    maxTokens: maxTokens,
-                    packagesRoot: options.packagesDirectory,
-                    cacheCapacity: options.cacheCapacity,
-                    checkpointInterval: 0,
-                    maxJournalEntries: 8,
-                    maxJournalBytes: 256 * 1024 * 1024,
-                    journalPath: nil,
-                    resumeFromJournal: false,
-                    mtpK: options.mtpDraftK,
-                    timeoutSeconds: Int(options.timeoutSeconds),
-                    requireQualification: false,
-                    outputPath: nil
+                guard !promptIDs.isEmpty else {
+                    return (text: "", promptTokens: 0, completionTokens: 0)
+                }
+                var frame = encodeControlFrame(promptIDs: promptIDs, maxTokens: maxTokens)
+                try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
+                let generated = try executeRequest(
+                    runtime: runtime, config: config,
+                    promptIDs: promptIDs, maxTokens: maxTokens
                 )
-                let report = try RunModelCommand.run(options: runOpts)
-                let decoded = tokenizer.decode(report.generatedTokens, skipSpecialTokens: true)
-                return (text: decoded, promptTokens: promptIDs.count, completionTokens: report.generatedTokens.count)
+                let decoded = tokenizer.decode(generated, skipSpecialTokens: true)
+                return (text: decoded, promptTokens: promptIDs.count, completionTokens: generated.count)
             }
         )
         let server = try OpenAIHTTPServer(host: options.host, port: options.port, router: router)
-        print("TTDD OpenAI server listening on http://\(options.host):\(server.port)")
+        print("TTDD OpenAI cluster server listening on http://\(options.host):\(server.port)")
         while true {
             try server.acceptOne()
         }
