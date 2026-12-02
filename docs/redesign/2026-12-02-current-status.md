@@ -4,7 +4,7 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 
 ## Current snapshot
 
-- Published implementation source: `main` at `02d28e34`; subsequent documentation-only commits do not change the tested implementation.
+- Published implementation source: `main` at `8ef54970`; subsequent documentation and diagnostic-tool commits do not change the tested production runtime.
 - Deployed node executable: `~/Downloads/TTDD/bin/ttdd` from `c27ce796` on all four nodes.
 - Milestones **M0, M1, M2, M3, and M4 are 100% complete** under their recorded Phase A gates. M5 is active.
 - All base packages, BF16 MTP overlays, and Q4 MTP expert overlays are deployed and verified on `node1`–`node4`.
@@ -73,7 +73,7 @@ The rank-local layer-3 QSA Q/K/V/O projections now have real compiled-model ANE 
 ## Open diagnostics
 
 - A K=0 profiling attempt on the current arithmetic build failed without a performance result. One rank received a secondary abort frame while expecting broadcast, another reported `ioFailed(49)`, and two reached the whole-run timeout. The ring was healthy afterward and no process survived. The TTDD message-channel adapter previously read ambient `errno` after C cleanup; it now captures the calling thread's actual I/O error and preserves open-time errors across destroy. Node2 passes all 23 behavioral TB4Net tests, including captured-error and duplicate-bind regressions; two source-inventory cases remain MacBook-only. The initiating K=0 fault still requires a fresh instrumented run; the failed attempt is not a valid performance measurement.
-- Source-only MTP comparison is exhausted. Localizing the remaining low acceptance requires one pinned-TT first-draft capture with the target hidden and ordered intermediate tensors. No such artifact exists yet; do not infer correctness from proposal acceptance alone or generate unrelated tensor substitutions.
+- Source-only MTP comparison is exhausted. `tools/tt-mtp-capture/` now provides the pinned-TT reduced converter, diagnostic overlay, capture executable, and strict artifact validator. Final local sources pass 12/12 tests on node4; both release products build for arm64, and the verified 2.82 GB reduced install preserves both full target Q8 tensors byte-for-byte. A real first-draft artifact still does not exist: the required 10,240-wide FP16 target residual for prompt `[100]` at boundary token `3709` must come from a qualified target run. Do not substitute zeros or unrelated activations, and do not infer correctness from proposal acceptance alone.
 
 ## Historical evidence
 

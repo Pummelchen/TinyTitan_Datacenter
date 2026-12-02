@@ -1,0 +1,129 @@
+--- a/Package.swift
++++ b/Package.swift
+@@ -64,6 +64,7 @@
+         // Product 2 of 2: the engine, embedding the library above.
+         .executable(name: "TinyTitanRepack", targets: ["TinyTitanRepack"]),
+         .executable(name: "TinyTitanCLI", targets: ["TinyTitanCLI"]),
++        .executable(name: "TTMTPCapture", targets: ["TTMTPCapture"]),
+         .executable(name: "TinyTitanServer", targets: ["TinyTitanServer"]),
+         .executable(name: "TinyTitanBench", targets: ["TinyTitanBench"]),
+         .executable(name: "ContinuityDemo", targets: ["ContinuityDemo"]),
+@@ -253,6 +254,12 @@
+             path: "sources/TinyTitanCLI/Command",
+             swiftSettings: tinytitanLanguageStandard
+         ),
++        .executableTarget(
++            name: "TTMTPCapture",
++            dependencies: ["Qwen38FlashNext", "TinyTitanCore"],
++            path: "sources/TTMTPCapture",
++            swiftSettings: tinytitanLanguageStandard
++        ),
+         // Continuity: sessions, task memory and context assembly, in this
+         // process. Depends on nothing at all, not even NIO, so it cannot
+         // reach the network and cannot be reached from one.
+--- a/sources/Engines/Qwen38FlashNext/Runtime/Inference/Model+Loading.swift
++++ b/sources/Engines/Qwen38FlashNext/Runtime/Inference/Model+Loading.swift
+@@ -43,7 +43,7 @@
+
+         // Resolve the declared Qwen geometry only after the exact family gate.
+         let loadFamily = try ManifestReader.peekFamily(directoryURL: directoryURL)
+-        guard loadFamily == .qwen38flash else {
++        guard loadFamily == .qwen38flash || loadFamily == .qwen38flashMTP else {
+             throw ArchResolutionError.unsupportedFamily(loadFamily.rawValue)
+         }
+         let resolvedExpecting =
+--- a/sources/Engines/Qwen38FlashNext/Runtime/Inference/RealForwardRunner+MTP38.swift
++++ b/sources/Engines/Qwen38FlashNext/Runtime/Inference/RealForwardRunner+MTP38.swift
+@@ -92,6 +92,11 @@
+             guard let base = bytes.baseAddress else { return }
+             tokenBuffer.contents().copyMemory(from: base, byteCount: bytes.count)
+         }
++        if activationDumpActive(position: startPosition) {
++            try dumpActivationPrivate(
++                "target_hidden", targetHidden,
++                count: tokens.count * wide, position: startPosition)
++        }
+         guard let cb = ctx.queue.makeCommandBuffer() else {
+             throw ModelError.residentBufferWrapFailed
+         }
+@@ -105,6 +110,11 @@
+             projected: projected, elementwise: elementwise)
+         cb.commit()
+         try waitForCompletion(cb)
++        if activationDumpActive(position: startPosition) {
++            try dumpActivationPrivate(
++                "prefc_fused", projected,
++                count: tokens.count * cfg.hiddenSize, position: startPosition)
++        }
+         return try await runDraftLayer(
+             tokens: tokens,
+             startPosition: startPosition,
+@@ -205,4 +215,27 @@
+         }
+         return Int32(best)
+     }
++
++    public func captureFirstDraftMTP38(
++        tokens: ArraySlice<Int32>,
++        targetHiddenRows: Data,
++        startPosition: Int,
++        predictNext: Bool
++    ) async throws -> Int32? {
++        let draft = try await advanceMTP38(
++            tokens: tokens,
++            targetHiddenRows: targetHiddenRows,
++            startPosition: startPosition,
++            predictNext: predictNext)
++        if let draft {
++            if let activationCapture {
++                try activationCapture.recordDraftToken(draft, position: startPosition)
++            } else if let directory = try activationDumpDirectory(position: startPosition) {
++                try "\(draft)\n".write(
++                    to: directory.appendingPathComponent("draft_token.txt"),
++                    atomically: true, encoding: .utf8)
++            }
++        }
++        return draft
++    }
+ }
+--- a/sources/Engines/Qwen38FlashNext/Runtime/Inference/RealForwardRunner+PrefillProjection.swift
++++ b/sources/Engines/Qwen38FlashNext/Runtime/Inference/RealForwardRunner+PrefillProjection.swift
+@@ -284,6 +284,8 @@
+             try waitForCompletion(finalCB)
+             recordKernelGPU(role: "prefill_head", finalCB)
+             if activationDumpDirectory != nil {
++                try dumpActivationPrivate(
++                    "mixer_output", scratch.normed, count: D, position: 0)
+                 try dumpActivation(
+                     "prefill_logits", logits, count: cfg.vocabSize,
+                     position: 0)
+--- a/sources/Engines/Qwen38FlashNext/Runtime/Inference/GoldenCaptureStore.swift
++++ b/sources/Engines/Qwen38FlashNext/Runtime/Inference/GoldenCaptureStore.swift
+@@ -130,6 +130,15 @@
+         }
+     }
+
++    func recordDraftToken(_ token: Int32, position: Int) throws {
++        guard token >= 0, position >= 0, positions.contains(position) else {
++            throw GoldenCaptureError.missingCaptureData("invalid draft token capture")
++        }
++        try write(
++            Data("\(token)\n".utf8),
++            relativePath: "pos\(position)/draft_token.txt")
++    }
++
+     func captureRawGateUp(
+         layer: Int,
+         position: Int,
+--- a/sources/TinyTitanRepack/Core/Planning/RepackPlanner.swift
++++ b/sources/TinyTitanRepack/Core/Planning/RepackPlanner.swift
+@@ -101,6 +101,9 @@
+             // `mtp.*` namespace, and everything else belongs to the model it
+             // drafts for. The prefix is stripped so the sidecar reads as the
+             // one-layer model it is.
++            if name == "model.language_model.embed_tokens.weight" || name == "lm_head.weight" {
++                return .lmResident
++            }
+             guard name.hasPrefix("mtp.") else { return .excludedSidecar }
+             let stripped = String(name.dropFirst("mtp.".count))
+             if let role = routedExpertRole(in: stripped),
