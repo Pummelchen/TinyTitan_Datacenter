@@ -38,4 +38,4 @@ Current state: read **[the authoritative 2026-12-02 status](2026-12-02-current-s
 11. [Architecture audit (V1)](2026-11-28-architecture-audit.md) — V1 review corrections (`AUD-011` reverted in V2/V3).
 12. [Pre-redesign retirement note](2026-11-28-pre-redesign-retirement.md) — archival record of `legacy/pre-redesign/`.
 
-The qualified K=0 result is 2.789 tok/s; the sustained 32K 10+ tok/s target remains unachieved. Exact short-reference parity is complete, while final 32K correctness/performance and complete ANE prefill remain gated. Microbenchmark sources and accepted raw results are under `benchmark/`.
+The qualified K=0 result is 2.789 tok/s; the sustained 32K 20+ tok/s target remains unachieved. Exact short-reference parity is complete, while final 32K correctness/performance and complete ANE prefill remain gated. Microbenchmark sources and accepted raw results are under `benchmark/`.

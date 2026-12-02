@@ -1,6 +1,6 @@
 # Four-node qualification, 2026-12-02
 
-> **Current status:** M0–M4 are complete under their Phase A gates. The qualified K=0 baseline is **2.789 tok/s** at **3,391 MiB/node** with zero swap; unsharded reference and distributed execution match **5/5 tokens through EOS**. Live four-rank checkpoint/resume also passes. The sustained 32K ≥10 tok/s release gate remains open in M5. The regression runs below are historical evidence, not current failures. Read [current status](2026-12-02-current-status.md).
+> **Current status:** M0–M4 are complete under their Phase A gates. The qualified K=0 baseline is **2.789 tok/s** at **3,391 MiB/node** with zero swap; unsharded reference and distributed execution match **5/5 tokens through EOS**. Live four-rank checkpoint/resume also passes. The sustained 32K ≥20 tok/s release gate remains open in M5. The regression runs below are historical evidence, not current failures. Read [current status](2026-12-02-current-status.md).
 
 ## Startup and short greedy decode
 

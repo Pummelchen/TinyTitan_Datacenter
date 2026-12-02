@@ -71,7 +71,7 @@ final class RunModelCommandGateTests: XCTestCase {
 
     func testStrictQualificationRejectsMemoryAndSwapFailures() throws {
         let rejectedRanks = [
-            record(rank: 3, peak: 4_294_967_297),
+            record(rank: 3, peak: 5_368_709_121),
             record(rank: 3, initialSwap: 1),
             record(rank: 3, finalSwap: 1),
             record(rank: 3, pagesOut: 1),
@@ -153,7 +153,7 @@ final class RunModelCommandGateTests: XCTestCase {
 
     private func record(
         rank: Int,
-        peak: UInt64 = 4_294_967_296,
+        peak: UInt64 = 5_368_709_120,
         initialSwap: UInt64 = 0,
         finalSwap: UInt64 = 0,
         pagesOut: UInt64 = 0

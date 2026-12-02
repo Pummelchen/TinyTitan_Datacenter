@@ -63,6 +63,8 @@ public struct RankDecodeMeasurement: Codable, Equatable, Sendable {
 }
 
 public struct ClusterDecodeMeasurement: Codable, Equatable, Sendable {
+    public static let maximumPhysicalFootprintBytes: UInt64 = 5_368_709_120
+
     public let warmupStepsRequested: Int
     public let windowStepsRequested: Int?
     public let ranks: [RankDecodeMeasurement]
@@ -84,7 +86,8 @@ public struct ClusterDecodeMeasurement: Codable, Equatable, Sendable {
         let elapsed = ranks.map(\.measuredNanoseconds).max() ?? 0
         self.slowestRankTokensPerSecond = elapsed > 0 ? Double(first.measuredSteps) * 1e9 / Double(elapsed) : 0
         self.allRanksWithinMemoryAndSwapLimits = ranks.allSatisfy {
-            $0.lifetimePeakBytes > 0 && $0.lifetimePeakBytes <= 4_294_967_296
+            $0.lifetimePeakBytes > 0
+                && $0.lifetimePeakBytes <= Self.maximumPhysicalFootprintBytes
                 && $0.initialSwapUsedBytes == 0 && $0.finalSwapUsedBytes == 0 && $0.hostPagesSwappedOut == 0
         }
     }

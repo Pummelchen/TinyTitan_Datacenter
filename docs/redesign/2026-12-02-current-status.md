@@ -9,7 +9,7 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 - Milestones **M0, M1, M2, M3, and M4 are 100% complete** under their recorded Phase A gates. M5 is active.
 - All base packages, BF16 MTP overlays, and Q4 MTP expert overlays are deployed and verified on `node1`–`node4`.
 - The cluster has a validated TB4Net ring, zero host swap, and no stray workloads in the latest qualification snapshot.
-- The remaining product gate is sustained **≥10.0 decode tok/s at 32K**, with verified correctness, zero swap, and ≤4,096 MiB (4,294,967,296 bytes) physical footprint on every node in the same configuration. This gate is not met.
+- The remaining product gate is sustained **≥20.0 decode tok/s at 32K**, with verified correctness, zero swap, and ≤5,120 MiB (5,368,709,120 bytes) physical footprint on every node in the same configuration. This gate is not met.
 
 ## Qualified production evidence
 
@@ -25,7 +25,7 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 | Checkpoint/recovery | Live four-rank `--checkpoint-interval` and `--resume-from-journal`; bit-identical continuation, `prefillSeconds: 0`, `0 B` swap |
 | Integrated tests | `1016cf74` source-free node4 suite: **382 behavioral tests passed, 4 skipped, 0 behavioral failures**; source-inventory cases are MacBook-only |
 
-These results close the Phase A correctness/resource/runtime scopes tracked by M1–M4. They do not constitute the final sustained 32K ≥10 tok/s release qualification.
+These results close the Phase A correctness/resource/runtime scopes tracked by M1–M4. They do not constitute the final sustained 32K ≥20 tok/s release qualification.
 
 ## M5 implementation state
 
@@ -35,13 +35,13 @@ The full 31-tensor BF16 MTP layer executes on GPU, with transactional K=1 rollba
 
 The Q4 MTP expert store reduces expert I/O by 3.56× and produces approximately **26.3 ms/draft token**. Paired Q4 and `TTDD_MTP_NO_Q4=1` BF16 runs emitted identical draft tokens, so Q4 quantization is exonerated.
 
-**MTP acceptance remains 0%.** A precision cleanup now keeps BF16 source weights exact while using FP16 activation boundaries matching TT; 27 focused node-side tests pass and the physical control/output sequence is unchanged. Acceptance is still 0/10, so the root cause remains in the MTP forward/state path. No useful K=2/K=3 speed multiplier or ≥10 tok/s result is claimed.
+**MTP acceptance remains 0%.** A precision cleanup now keeps BF16 source weights exact while using FP16 activation boundaries matching TT; 28 focused node-side tests pass and the physical control/output sequence is unchanged. Acceptance is still 0/10, so the root cause remains in the MTP forward/state path. No useful K=2/K=3 speed multiplier or ≥20 tok/s result is claimed.
 
 ### GPU, NVMe, and scheduling
 
 Completed work includes one-CB GDN fusion, fused QSA/HC operations, batched Q8/Q4 MoE, shared-expert/NVMe overlap, preallocated scratch buffers, Metal I/O expert streaming, and autoreleasepool memory control. Speculative SSD prefetch was disabled in the current profile after measured contention; its earlier gains are historical evidence, not the current configuration.
 
-Reaching 10 tok/s requires both useful MTP acceptance and further reduction/overlap of GPU, NVMe, ring, and host overhead. Isolated hardware ceilings are not end-to-end results.
+Reaching 20 tok/s requires both useful MTP acceptance and further reduction/overlap of GPU, NVMe, ring, and host overhead. Isolated hardware ceilings are not end-to-end results.
 
 ### ANE-only prefill
 
@@ -59,14 +59,14 @@ Only the rank-local layer-3 QSA query/gate projection has a real compiled-model 
 2. Reduce remaining synchronous Metal/host overhead and overlap Metal I/O with shared-expert GPU execution; retain only paired, output-invariant release wins.
 3. Generate, compile, deploy, and integrate every required ANE prefill partition; fail on any non-ANE executable operation.
 4. Run the live four-rank OpenAI completion smoke test.
-5. Build/attest/deploy final current `main`, run the fresh complete integrated suite, and pass sustained 32K qualification at ≥10.0 tok/s with zero swap and ≤4,096 MiB/node in that same configuration.
+5. Build/attest/deploy final current `main`, run the fresh complete integrated suite, and pass sustained 32K qualification at ≥20.0 tok/s with zero swap and ≤5,120 MiB/node in that same configuration.
 
 ## Operational boundaries
 
 - The MacBook is for editing, conversion/packing, and building only. New tests, inference, capture, and benchmarks run only on nodes under `~/Downloads/TTDD`.
 - Production inference and compute tests use GPU/Metal, Metal I/O, or ANE as appropriate. CPU-only tests are restricted to CPU-only manifest, protocol, transport, CLI, and similar code.
 - TB4Net is the sole production transport. Do not modify `Vendor/TB4Net/`; no TCP/Wi-Fi/LAN/USB fallback is permitted.
-- Do not edit the human-owned root `README.md` or remove the MacBook `models/` directory. Owner-managed model cleanup follows the ≥10 tok/s result.
+- Do not edit the human-owned root `README.md` or remove the MacBook `models/` directory. Owner-managed model cleanup follows the ≥20 tok/s result.
 - Before every distributed run, verify all four consoles, ring peers, fans, Tailscale, Wi-Fi/default route, memory/swap, and live processes. Never run degraded on three nodes.
 - Commit completed, reviewed, tested scopes to `main`, then synchronize the wiki tracker and status pages.
 
