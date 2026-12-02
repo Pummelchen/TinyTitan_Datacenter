@@ -104,6 +104,42 @@ public final class MTPDraftHead {
         return Array(UnsafeBufferPointer(start: ptr, count: rows))
     }
 
+    public func bf16Vector(named name: String) throws -> [Float] {
+        guard let p = placements[name] else {
+            throw MTPDraftHeadError.missingTensor(name)
+        }
+        let count = p.shape.reduce(1, *)
+        let byteCount = count * 2
+        var raw = Data(count: byteCount)
+        try raw.withUnsafeMutableBytes { ptr in
+            try readExact(offset: p.offset, byteCount: byteCount, destination: ptr.baseAddress!)
+        }
+        return raw.withUnsafeBytes { ptr -> [Float] in
+            let u16 = ptr.bindMemory(to: UInt16.self)
+            return (0..<count).map { Float(bitPattern: UInt32(u16[$0]) << 16) }
+        }
+    }
+
+    /// Runs the BF16 MTP pre-FC fusion (hidden + token embedding) on GPU and returns
+    /// the projected 4-stream residual ready for `finalDecision(residual:)`.
+    public func draftPreFCResidual(
+        residual: [Float16],
+        tokenEmbedding: [Float]
+    ) throws -> [Float16] {
+        let hiddenNorm = try bf16Vector(named: "mtp.pre_fc_norm_hidden.weight")
+        let embNorm = try bf16Vector(named: "mtp.pre_fc_norm_embedding.weight")
+        let hidden = residual.map(Float.init)
+        let preFC = try MTPPreFC.combine(
+            hidden: hidden,
+            embedding: tokenEmbedding,
+            hiddenNorm: hiddenNorm,
+            embeddingNorm: embNorm,
+            fcHidden: { try self.bf16Projection(weightName: "mtp.fc_hidden.weight", rows: 2_560, cols: 2_560, input: $0) },
+            fcEmbedding: { try self.bf16Projection(weightName: "mtp.fc_embedding.weight", rows: 2_560, cols: 2_560, input: $0) }
+        )
+        return preFC.residual.map(Float16.init)
+    }
+
     private func readExact(offset: UInt64, byteCount: Int, destination: UnsafeMutableRawPointer) throws {
         var done = 0
         while done < byteCount {
