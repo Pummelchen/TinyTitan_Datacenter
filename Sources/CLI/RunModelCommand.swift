@@ -37,6 +37,8 @@ public struct RunModelOptions: Equatable, Sendable {
     public let checkpointInterval: Int
     public let maxJournalEntries: Int
     public let maxJournalBytes: Int
+    public let journalPath: String?
+    public let resumeFromJournal: Bool
     public let timeoutSeconds: Int
     public let requireQualification: Bool
     public let outputPath: URL?
@@ -57,6 +59,8 @@ public struct RunModelOptions: Equatable, Sendable {
         var checkpointInterval = 0
         var maxJournalEntries = 4
         var maxJournalBytes = 512 * 1024 * 1024
+        var journalPath: String?
+        var resumeFromJournal = false
         var timeoutSeconds = 10
         var requireQualification = false
         var outputPath: URL?
@@ -118,6 +122,10 @@ public struct RunModelOptions: Equatable, Sendable {
                 let raw = try nextValue(flag)
                 guard let v = Int(raw), v > 0 else { throw RunModelCLIError.invalidOptionValue(flag, raw) }
                 maxJournalBytes = v
+            case "--journal-path":
+                journalPath = try nextValue(flag)
+            case "--resume-from-journal":
+                resumeFromJournal = true
             case "--timeout":
                 let raw = try nextValue(flag)
                 guard let v = Int(raw), v > 0 else { throw RunModelCLIError.invalidOptionValue(flag, raw) }
@@ -151,6 +159,8 @@ public struct RunModelOptions: Equatable, Sendable {
             checkpointInterval: checkpointInterval,
             maxJournalEntries: maxJournalEntries,
             maxJournalBytes: maxJournalBytes,
+            journalPath: journalPath,
+            resumeFromJournal: resumeFromJournal,
             timeoutSeconds: timeoutSeconds,
             requireQualification: requireQualification,
             outputPath: outputPath
@@ -217,6 +227,16 @@ public enum RunModelCommand {
         let config = DistributedModelRunConfiguration(
             perTokenRollbackCheckpoint: false
         )
+        let ttddRoot = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "Downloads/TTDD", directoryHint: .isDirectory)
+        let persistentJournal: PersistentStateJournal? = try options.journalPath.map { rel in
+            try PersistentStateJournal(
+                nodeRoot: ttddRoot,
+                relativePath: rel,
+                maxEntries: options.maxJournalEntries,
+                maxTotalBytes: options.maxJournalBytes
+            )
+        }
         let journal = try BoundedStateJournal(
             maxEntries: options.maxJournalEntries,
             maxTotalBytes: options.maxJournalBytes
@@ -231,19 +251,33 @@ public enum RunModelCommand {
             )
             var window = DecodeMeasurementWindow(warmup: options.decodeWarmup, limit: options.decodeWindow)
 
-            let tPrefillStart = DispatchTime.now().uptimeNanoseconds
-            let prefillResults = try runner.prefill(tokens: options.promptTokens)
-            let prefillSeconds = Double(DispatchTime.now().uptimeNanoseconds - tPrefillStart) / 1_000_000_000.0
-            let prefillPeak = try SessionState.lifetimePhysicalFootprintPeakBytes()
-
+            let prefillSeconds: Double
+            let prefillPeak: UInt64
             var generated: [Int] = []
-            if let last = prefillResults.last {
-                generated.append(last.outputToken)
+            var canDecode = true
+            if options.resumeFromJournal, let persistentJournal, let restored = try persistentJournal.restore() {
+                try runner.restore(restored.checkpoint)
+                prefillSeconds = 0
+                prefillPeak = try SessionState.lifetimePhysicalFootprintPeakBytes()
+                if let tok = restored.checkpoint.lastOutputToken {
+                    generated.append(tok)
+                }
+            } else {
+                let tPrefillStart = DispatchTime.now().uptimeNanoseconds
+                let prefillResults = try runner.prefill(tokens: options.promptTokens)
+                prefillSeconds = Double(DispatchTime.now().uptimeNanoseconds - tPrefillStart) / 1_000_000_000.0
+                prefillPeak = try SessionState.lifetimePhysicalFootprintPeakBytes()
+                if let last = prefillResults.last {
+                    generated.append(last.outputToken)
+                    canDecode = !last.shouldStop
+                } else {
+                    canDecode = false
+                }
             }
 
             let tDecodeStart = DispatchTime.now().uptimeNanoseconds
             var decodeSteps = 0
-            if let last = prefillResults.last, !last.shouldStop {
+            if canDecode {
                 while generated.count < options.maxTokens {
                     let stepStart = DispatchTime.now().uptimeNanoseconds
                     let step = try runner.decode()
@@ -251,7 +285,11 @@ public enum RunModelCommand {
                     decodeSteps += 1
                     if options.checkpointInterval > 0 && decodeSteps % options.checkpointInterval == 0 {
                         let cp = try runner.checkpoint()
-                        _ = try journal.record(cp)
+                        if let persistentJournal {
+                            _ = try persistentJournal.record(cp)
+                        } else {
+                            _ = try journal.record(cp)
+                        }
                     }
                     window.record(step: decodeSteps, position: step.position, startedAt: stepStart,
                                   finishedAt: DispatchTime.now().uptimeNanoseconds)
@@ -302,9 +340,9 @@ public enum RunModelCommand {
                 decodeTokensPerSecond: decodeTokPerSec,
                 peakPhysicalFootprintBytes: peakFootprint,
                 swapUsedBytes: finalSwap.usedBytes,
-                journalEntryCount: journal.count,
-                journalEvictedCount: journal.evictedCount,
-                latestCheckpointID: journal.latest()?.checkpointID.hex,
+                journalEntryCount: persistentJournal?.count ?? journal.count,
+                journalEvictedCount: persistentJournal?.evictedCount ?? journal.evictedCount,
+                latestCheckpointID: (persistentJournal?.latest() ?? journal.latest())?.checkpointID.hex,
                 lastLayerGPUSeconds: gpuSec,
                 lastLayerNVMeSeconds: nvmeSec,
                 lastLayerOtherSeconds: otherSec,
@@ -315,8 +353,6 @@ public enum RunModelCommand {
                 guard !runtimeBox.isAborted else {
                     throw RunModelGateError.executionTimedOut(seconds: options.timeoutSeconds)
                 }
-                let ttddRoot = FileManager.default.homeDirectoryForCurrentUser
-                    .appending(path: "Downloads/TTDD", directoryHint: .isDirectory)
                 let safeURL = try PathContainment.resolveContainedOutputFile(outputURL, under: ttddRoot)
                 try FileManager.default.createDirectory(
                     at: safeURL.deletingLastPathComponent(),
