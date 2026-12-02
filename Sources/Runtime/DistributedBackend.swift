@@ -181,6 +181,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private let scratchSharedHidden: MTLBuffer
     private let scratchSharedDown: MTLBuffer
     private let scratchRouterOut: MTLBuffer
+    private let scratchMoEDescriptors: MTLBuffer
     private let manifest: NodePackageManifest
     private let packageRoot: URL
     private let resolvedPayloads: [PackagePath: URL]
@@ -264,6 +265,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         self.scratchSharedHidden = try context.makeSharedBuffer(byteCount: 2048 * 4)
         self.scratchSharedDown = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
         self.scratchRouterOut = try context.makeSharedBuffer(byteCount: 512 * 4)
+        self.scratchMoEDescriptors = try context.makeSharedBuffer(byteCount: 16 * MemoryLayout<FusedSliceDescriptor>.stride)
         let maximumChannels = 192
         let rawMaximum = maximumChannels * 2 * (configuration.hiddenDim / 64) * 36
             + configuration.hiddenDim * (maximumChannels / 64) * 36
@@ -698,11 +700,13 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         )
         let inDst = state.blockIn.contents().bindMemory(to: Float.self, capacity: configuration.hiddenDim)
         for i in 0..<configuration.hiddenDim { inDst[i] = Float(Float16(input[i])) }
-        let descriptorBuffer = try buffer(descriptors)
+        _ = descriptors.withUnsafeBytes { raw in
+            memcpy(scratchMoEDescriptors.contents(), raw.baseAddress!, raw.count)
+        }
         try gpu("moe.routed_and_shared") { command in
             try MetalOps.encodeFusedSlicedMoE(
                 context: context, commandBuffer: command,
-                slab: expertSlab, descriptors: descriptorBuffer,
+                slab: expertSlab, descriptors: scratchMoEDescriptors,
                 numSlots: slices.count, maxChannelCount: maximumChannels,
                 x: state.blockIn, hidden: state.moeHidden,
                 outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim
@@ -819,11 +823,13 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             hiddenOffset += UInt32(channels)
             maximumChannels = max(maximumChannels, channels)
         }
-        let descriptorBuffer = try buffer(descriptors)
+        _ = descriptors.withUnsafeBytes { raw in
+            memcpy(scratchMoEDescriptors.contents(), raw.baseAddress!, raw.count)
+        }
         try gpu("moe.routed_overlapped") { command in
             try MetalOps.encodeFusedSlicedMoE(
                 context: context, commandBuffer: command,
-                slab: expertSlab, descriptors: descriptorBuffer,
+                slab: expertSlab, descriptors: scratchMoEDescriptors,
                 numSlots: slices.count, maxChannelCount: maximumChannels,
                 x: state.blockIn, hidden: state.moeHidden,
                 outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim
