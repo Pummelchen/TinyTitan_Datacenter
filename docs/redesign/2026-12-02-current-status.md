@@ -72,3 +72,16 @@ No valid longer TT reference exists. In particular, token sequences beyond the t
 5. Add the OpenAI-compatible endpoint only after the underlying runner is qualified: tokenizer/detokenization, readiness, serialized sessions, request distribution, bounded errors, and SSE streaming.
 
 Before every distributed run, verify console/login state, all ring peers, fans, Tailscale, Wi-Fi/default route, memory/swap, and live processes on every node. Never run a degraded three-node cluster.
+
+## Update — 2026-12-02 (Session Continuation `3481733d`–`c01d9a69`)
+
+- **MTP Memory & Rollback (`7d7d61af`, `c11eeef5`, `a45d4340`):**
+  - Fixed per-call `MTLBuffer` leak in `MTPBF16TensorAdapter` (reusable scratch buffers + `autoreleasepool`), cutting `K=1` peak from `5,116 MiB` → `4,129 MiB` and `K=2` peak from `7,944 MiB` (`168,996` swap-out pages) → `4,346 MiB` (`0` swap-out pages).
+  - Replaced 48-layer mismatch replay in `DistributedModelRunner.verifySpeculative` with O(1) per-token GDN/PLE state rollback.
+  - Added 1D norm caching and a bounded 32-slot LRU GPU expert cache in `MTPBF16TensorAdapter` (`K=1` improved from `0.645` → `0.829 tok/s`).
+- **OpenAI HTTP Ingress (`398b65ed`, M5-1.f):** Wired `ttdd serve` (`ServeCommand.swift`) connecting `OpenAIHTTPServer`, `OpenAIClusterRouter`, and `QwenRawTokenizer`.
+- **ANE Prefill Engine (`7f62f723`, M5-4):** Added generalized `ANEPrefillStage`, `ANEPrefillPartition`, and `ANEPrefillRegistry` with strict `MLComputePlan` `.neuralEngine` verification across QSA/GDN/HC/MoE prefill projections.
+- **GPU CB Elimination (`617f262a`, `0f4095dc`, `c01d9a69`):**
+  - Added `timingBreakdownSeconds` to `RunModelReport`.
+  - Replaced 48 `mlpHCWrite` GPU CB syncs/tok with exact vDSP CPU path (BF16 scale/bias `InlineQ8` decode) and fused `qsa.kv_write` into `qsa.hc_qkv_kv8` via `round_fp16_inplace` (-60 Metal CB syncs/tok total).
+  - Verified on `node1`–`node4` (`prompt=[100]`, `--decode-warmup 4 --decode-window 16`, `--cache-capacity 1536`): exact prefix `[3709, 5513, 4876, 198, 285, 1992]`, bit-identical `runDigest` (`cac1b95f03a3`), **`1.701 tok/s`** slowest-rank (`3,399 MiB/node`, `0` pages swapped out).
