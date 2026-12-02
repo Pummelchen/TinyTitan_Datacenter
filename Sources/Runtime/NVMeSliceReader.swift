@@ -28,16 +28,18 @@ public final class NVMeSliceReader: @unchecked Sendable {
     private var closed = false
     private let closeLock = NSLock()
 
-    public init(fileURL: URL, workerCount: Int = 4) throws {
+    public init(fileURL: URL, workerCount: Int = 4, useNoCache: Bool = false) throws {
         precondition(workerCount >= 1 && workerCount <= 8)
         let descriptor = Darwin.open(fileURL.path, O_RDONLY)
         guard descriptor >= 0 else {
             throw NVMeReaderError.openFailed(path: fileURL.path, errno: errno)
         }
-        guard Darwin.fcntl(descriptor, F_NOCACHE, 1) == 0 else {
-            let err = errno
-            Darwin.close(descriptor)
-            throw NVMeReaderError.fcntlNoCacheFailed(errno: err)
+        if useNoCache {
+            guard Darwin.fcntl(descriptor, F_NOCACHE, 1) == 0 else {
+                let err = errno
+                Darwin.close(descriptor)
+                throw NVMeReaderError.fcntlNoCacheFailed(errno: err)
+            }
         }
         self.fd = descriptor
         self.workers = (0..<workerCount).map {
