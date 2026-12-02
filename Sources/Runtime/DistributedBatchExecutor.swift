@@ -47,15 +47,18 @@ public final class DistributedBatchExecutor {
         attnReads.reserveCapacity(batchSize)
         var flatLocalAttn = [Float](repeating: 0, count: batchSize * Self.hiddenDim)
         for t in 0..<batchSize {
-            let read = try backend.hcRead(layer: layer, phase: .attention, residual: residuals[t])
-            attnReads.append(read)
+            let read: DistributedHCRead
             let local: [Float]
             switch kind {
             case .gdn:
-                local = try backend.localGDN(layer: layer, position: startPosition + t, input: read.input)
+                let fused = try backend.hcReadAndGDN(layer: layer, position: startPosition + t, residual: residuals[t])
+                read = fused.read
+                local = fused.localOutput
             case .qsa:
+                read = try backend.hcRead(layer: layer, phase: .attention, residual: residuals[t])
                 local = try backend.localQSA(layer: layer, position: startPosition + t, input: read.input)
             }
+            attnReads.append(read)
             flatLocalAttn.replaceSubrange((t * Self.hiddenDim)..<((t + 1) * Self.hiddenDim), with: local)
         }
 
