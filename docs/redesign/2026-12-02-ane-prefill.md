@@ -4,7 +4,18 @@
 
 `7f62f723` adds `ANEPrefillStage`, `ANEPrefillPartition`, and `ANEPrefillRegistry`, covering named QSA/GDN/HC/MoE projection stages with strict per-operation `MLComputePlan` neural-engine placement checks. The focused engine tests pass 3/3 on node1. This is generalized runtime scaffolding, not production prefill integration.
 
-Only the layer-3 QSA query/gate projection below has real compiled-model ANE evidence. Complete `.mlmodelc` generation/deployment, registry wiring into distributed prefill, every-graph ANE placement, and 32K parity/memory/latency remain open. Production prefill is therefore not yet ANE-only.
+The layer-3 QSA Q/K/V projections now have real compiled-model ANE evidence. Complete `.mlmodelc` generation/deployment for all remaining stages, registry wiring into distributed prefill, every-graph ANE placement, and 32K parity/memory/latency remain open. Production prefill is therefore not yet ANE-only.
+
+## Layer-3 K/V projection expansion
+
+The generalized exporter supports `qsaQProj`, `qsaKProj`, and `qsaVProj`, including declared pairwise KV replicas. Node3's real-package placement tests pass 3/3. On node4, the generic `ANEPrefillPartition` qualification driver proved the K and V models each use one `ios16.linear` operation on ANE.
+
+| Projection | Compared outputs | Mismatches | Maximum absolute error |
+| --- | ---: | ---: | ---: |
+| Layer-3 K | 2,048 | 0 | 0.0010061264 |
+| Layer-3 V | 2,048 | 0 | 0.0008780211 |
+
+Both models use package digest `1d19675b12555bd3da76549cde0a27d760d2673bcfe6f3f51397e8ab84f25490` on rank 3. The driver compares against original Q8 payload values using FP64 accumulation and checks repeated and padded-partial determinism.
 
 ## Qualified rank-local QSA projection
 

@@ -17,6 +17,7 @@ enum ANEQSAQualification {
     struct Report: Encodable {
         let rank: Int
         let layer: Int
+        let stage: String
         let packageDigest: String
         let neuralEngineOperations: [String]
         let comparedElements: Int
@@ -34,18 +35,41 @@ enum ANEQSAQualification {
 
     static func qualify() async throws {
         let args = CommandLine.arguments
-        guard args.count == 4, let layer = Int(args[3]), (3..<48).contains(layer), layer % 4 == 3
+        guard (4...5).contains(args.count), let layer = Int(args[3]), (3..<48).contains(layer), layer % 4 == 3
         else { throw Failure.usage }
+        let stageName = args.count == 5 ? args[4] : "qsaQProj"
+        let stage: ANEPrefillStage
+        switch stageName {
+        case "qsaQProj": stage = .qsaQProj
+        case "qsaKProj": stage = .qsaKProj
+        case "qsaVProj": stage = .qsaVProj
+        default: throw Failure.usage
+        }
         let root = URL(fileURLWithPath: args[2], isDirectory: true)
         let manifest = try JSONDecoder().decode(NodePackageManifest.self, from: Data(contentsOf: root.appending(path: "manifest.json")))
         guard let digest = manifest.clusterIdentity.nodePackageDigests[manifest.node]?.hex
         else { throw Failure.packageIdentity }
         let rank = Int(manifest.rank.rawValue)
-        let projection = try await ANEPrefillQSA(
-            compiledModel: URL(fileURLWithPath: args[1], isDirectory: true),
-            rank: rank, layer: layer, packageDigest: digest
+        let rows: Int
+        let globalRows: Int
+        let pairwise: Bool
+        switch stage {
+        case .qsaQProj:
+            (globalRows, rows, pairwise) = (12_288, 3_072, false)
+        case .qsaKProj, .qsaVProj:
+            (globalRows, rows, pairwise) = (512, 256, true)
+        default:
+            throw Failure.usage
+        }
+        let descriptor = ANEPrefillPartitionDescriptor(
+            layer: layer, stage: stage, rank: rank, batchSize: 8,
+            inputCols: 2_560, outputRows: rows, packageDigest: digest
         )
-        let width = ANEPrefillQSA.columns, rows = ANEPrefillQSA.rows, batch = ANEPrefillQSA.batchSize
+        let projection = try await ANEPrefillPartition(
+            compiledModel: URL(fileURLWithPath: args[1], isDirectory: true),
+            descriptor: descriptor, outputFeatureName: "query_gate"
+        )
+        let width = 2_560, batch = 8
         var state: UInt64 = 0x515341
         let input: [[Float16]] = (0..<batch).map { _ in
             (0..<width).map { _ in
@@ -60,7 +84,7 @@ enum ANEQSAQualification {
               zip(actual[0], partial[0]).allSatisfy({ $0.bitPattern == $1.bitPattern })
         else { throw Failure.nonDeterministic }
 
-        let name = "model.language_model.layers.\(layer).self_attn.q_proj.weight"
+        let name = stage.tensorName(layer: layer)
         let placements = manifest.placements.filter { $0.tensor.rawValue == name }.sorted {
             ($0.logicalRange?.offset ?? 0) < ($1.logicalRange?.offset ?? 0)
         }
@@ -68,9 +92,12 @@ enum ANEQSAQualification {
         var largest: Float = 0
         let groups = width / 64
         let tolerance = ReferenceTolerance.fp16
+        let rowBase = pairwise ? (rank / 2) * rows : rank * rows
         for p in placements {
-            guard p.authoritativeOwner == manifest.rank, p.logicalDimension == 0,
-                  let range = p.logicalRange, range.offset == UInt64(rank * rows + covered),
+            guard (p.authoritativeOwner == manifest.rank || p.physicalReplicas.contains(manifest.rank)),
+                  p.logicalDimension == 0,
+                  p.shape.dimensions == [UInt64(globalRows), UInt64(width)],
+                  let range = p.logicalRange, range.offset == UInt64(rowBase + covered),
                   range.length > 0, range.length <= UInt64(rows - covered)
             else { throw Failure.sourceExtent }
             let count = Int(range.length) * groups * 68
@@ -111,7 +138,7 @@ enum ANEQSAQualification {
             covered += Int(range.length)
         }
         guard covered == rows else { throw Failure.sourceExtent }
-        let report = Report(rank: rank, layer: layer, packageDigest: digest,
+        let report = Report(rank: rank, layer: layer, stage: stage.rawValue, packageDigest: digest,
                             neuralEngineOperations: projection.operationNames, comparedElements: covered * batch,
                             mismatches: mismatches, maxAbsoluteError: largest)
         print(String(decoding: try JSONEncoder().encode(report), as: UTF8.self))

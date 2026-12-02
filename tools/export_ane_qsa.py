@@ -8,30 +8,42 @@ import coremltools as ct
 from coremltools.converters.mil.mil import Builder as mb, types
 import numpy as np
 
+# stage -> (tensor suffix, global rows, rank-local rows, pairwise KV sharing)
+PROJECTION_SPECS = {
+    "qsaQProj": ("self_attn.q_proj.weight", 12288, 3072, False),
+    "qsaKProj": ("self_attn.k_proj.weight", 512, 256, True),
+    "qsaVProj": ("self_attn.v_proj.weight", 512, 256, True),
+}
+
 
 def bf16(parts):
     words = parts.copy().view("<u2").astype(np.uint32)
     return (words << 16).view(np.float32).reshape(parts.shape[:-1])
 
 
-def load_shard(root, layer):
+def load_shard(root, layer, stage="qsaQProj"):
     manifest = json.loads((root / "manifest.json").read_bytes())
     rank = manifest["rank"]
     if rank not in range(4) or manifest["node"] != f"node{rank + 1}":
         raise ValueError("invalid rank identity")
     if manifest["formatVersion"] != 2 or layer not in range(3, 48, 4):
         raise ValueError("requires a V3 Qwen 3.8 QSA layer")
-    tensor = f"model.language_model.layers.{layer}.self_attn.q_proj.weight"
+    if stage not in PROJECTION_SPECS:
+        raise ValueError(f"unsupported ANE projection stage {stage}")
+    suffix, global_rows, rows, pairwise = PROJECTION_SPECS[stage]
+    tensor = f"model.language_model.layers.{layer}.{suffix}"
     placements = sorted((p for p in manifest["placements"] if p["tensor"] == tensor),
                         key=lambda p: p["logicalRange"]["offset"])
-    rows = 3072
     tiles = np.empty((rows, 40, 68), dtype=np.uint8)
+    row_base = (rank // 2) * rows if pairwise else rank * rows
     consumed = 0
     for p in placements:
         span = p["logicalRange"]
         count = span["length"]
-        if (p["shape"]["dimensions"] != [12288, 2560] or p["logicalDimension"] != 0
-                or rank != p["authoritativeOwner"] or span["offset"] != rank * rows + consumed
+        replica = p.get("physicalReplicas", [])
+        if (p["shape"]["dimensions"] != [global_rows, 2560] or p["logicalDimension"] != 0
+                or (rank != p["authoritativeOwner"] and rank not in replica)
+                or span["offset"] != row_base + consumed
                 or not 0 < count <= rows - consumed):
             raise ValueError(f"invalid ownership, shape or row coverage in {tensor}")
         relative = Path(p["payloadPath"])
@@ -59,11 +71,12 @@ def load_shard(root, layer):
     return tiles, rank, tensor, manifest["clusterIdentity"]
 
 
-def export(root, layer, output):
+def export(root, layer, output, stage="qsaQProj"):
     if output.suffix != ".mlpackage" or output.exists():
         raise ValueError("choose a new .mlpackage output")
-    tiles, rank, tensor, identity = load_shard(root.resolve(), layer)
-    q8 = tiles[:, :, :64].reshape((3072, 2560)).copy()
+    tiles, rank, tensor, identity = load_shard(root.resolve(), layer, stage)
+    rows = tiles.shape[0]
+    q8 = tiles[:, :, :64].reshape((rows, 2560)).copy()
     scale = bf16(tiles[:, :, 64:66])
     bias = bf16(tiles[:, :, 66:68])
     if not np.isfinite(scale).all() or not np.isfinite(bias).all():
@@ -71,8 +84,8 @@ def export(root, layer, output):
     # TT v6.3 materializes affine weights into FP16 constants for Core ML.
     # Perform the original unsigned group-64 affine transform in FP32, then
     # round each effective weight once. The V3 files remain the source.
-    weight = (q8.reshape(3072, 40, 64).astype(np.float32) * scale[:, :, None]
-              + bias[:, :, None]).astype(np.float16).reshape(3072, 2560)
+    weight = (q8.reshape(rows, 40, 64).astype(np.float32) * scale[:, :, None]
+              + bias[:, :, None]).astype(np.float16).reshape(rows, 2560)
     if not np.isfinite(weight).all():
         raise ValueError("projection weights exceed the ANE FP16 range")
 
@@ -90,7 +103,7 @@ def export(root, layer, output):
     model.user_defined_metadata.update({
         "ttdd.tensor": tensor, "ttdd.rank": str(rank), "ttdd.packageDigest": digests[0],
     })
-    model.short_description = "TTDD Qwen 3.8 rank-local QSA query/gate projection"
+    model.short_description = f"TTDD Qwen 3.8 rank-local {stage} projection"
     model.save(str(output))
 
 
@@ -99,5 +112,6 @@ if __name__ == "__main__":
     parser.add_argument("rank_package", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--layer", type=int, required=True)
+    parser.add_argument("--stage", choices=sorted(PROJECTION_SPECS), default="qsaQProj")
     args = parser.parse_args()
-    export(args.rank_package, args.layer, args.output)
+    export(args.rank_package, args.layer, args.output, args.stage)

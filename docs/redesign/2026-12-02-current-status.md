@@ -47,7 +47,7 @@ Reaching 20 tok/s requires both useful MTP acceptance and further reduction/over
 
 `ANEPrefillEngine` provides generalized fixed-shape projection descriptors, strict `MLComputePlan` neural-engine placement checks, package binding, and a registry across QSA/GDN/HC/MoE stage names. Its focused tests pass 3/3.
 
-Only the rank-local layer-3 QSA query/gate projection has a real compiled-model ANE qualification on node4. Complete `.mlmodelc` generation, deployment, registry integration, every-graph ANE placement, and distributed 32K prefill parity/performance remain open. **Production prefill is not yet ANE-only; CPU/GPU fallback does not satisfy M5-4.**
+The rank-local layer-3 QSA Q/K/V projections now have real compiled-model ANE qualifications on node4. The generalized exporter and qualification driver cover Q/K/V, including declared pairwise KV replicas; K/V each pass 2,048 outputs with zero mismatches and `ios16.linear` on ANE. Complete `.mlmodelc` generation for all remaining stages, registry integration, every-graph ANE placement, and distributed 32K prefill parity/performance remain open. **Production prefill is not yet ANE-only; CPU/GPU fallback does not satisfy M5-4.**
 
 ### OpenAI-compatible service
 
