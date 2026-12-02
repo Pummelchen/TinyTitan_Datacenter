@@ -51,7 +51,7 @@ All six rank-local layer-3 QSA projections—Q/K/V/O and index Q/K—and all thr
 
 ### OpenAI-compatible service
 
-`ttdd serve` includes the POSIX HTTP listener, serialized cluster router, tokenizer/detokenization, SSE support, and persistent four-rank request distribution. The remaining service gate is a live four-rank `/v1/completions` smoke test on the qualified runner, including readiness and failure behavior.
+`ttdd serve` now validates model and context bounds, preserves prompts up to 32K without silent truncation, renders the installed Qwen ChatML template, streams incremental detokenized SSE deltas, emits unique IDs/usage/finish reasons, propagates root/worker failures, and terminates midstream errors with one error event and `[DONE]`. HTTP parsing enforces Content-Length, read deadlines, complete writes, and bounded errors. Source-free node1 bundles pass all **30 focused service tests** (14 server, 7 transport/tokenizer, 9 serve/control). The remaining service gate is a live four-rank `/v1/completions` smoke test on the qualified runner, including readiness, failure, and clean recovery behavior.
 
 ## Remaining execution order
 

@@ -63,7 +63,7 @@ public struct ServeOptions: Equatable, Sendable {
                 mtpDraftK = k
             case "--timeout":
                 let v = try nextValue()
-                guard let t = Double(v), t > 0 else {
+                guard let t = Double(v), t.isFinite, t > 0, t < Double(Int.max) else {
                     throw RunModelCLIError.invalidOptionValue(arg, "expected positive seconds")
                 }
                 timeoutSeconds = t
@@ -76,7 +76,7 @@ public struct ServeOptions: Equatable, Sendable {
         guard let packages else { throw RunModelCLIError.missingRequiredOption("--packages") }
         let pkgURL = URL(fileURLWithPath: packages)
         let tokURL = tokenizer.map(URL.init(fileURLWithPath:))
-            ?? pkgURL.appendingPathComponent("tokenizer.json")
+            ?? pkgURL.appendingPathComponent("tokenizer", isDirectory: true)
         return ServeOptions(
             rank: rank,
             packagesDirectory: pkgURL,
@@ -90,38 +90,253 @@ public struct ServeOptions: Equatable, Sendable {
     }
 }
 
-public enum ServeCommand {
-    public static let maxPromptTokens = 512
-    public static let controlFrameLength = 3 + maxPromptTokens
+public enum ServeControlError: Error, Equatable, Sendable {
+    case emptyPrompt
+    case promptTooLarge(Int)
+    case invalidTokenLimit(Int)
+    case invalidRequestID(Int)
+    case invalidToken(Int)
+    case invalidFrame(String)
+}
 
-    public static func encodeControlFrame(promptIDs: [Int], maxTokens: Int) -> [Float] {
-        let clamped = Array(promptIDs.prefix(maxPromptTokens))
-        var frame = [Float](repeating: 0, count: controlFrameLength)
-        frame[0] = 1.0
-        frame[1] = Float(clamped.count)
-        frame[2] = Float(maxTokens)
-        for (i, tok) in clamped.enumerated() {
-            frame[3 + i] = Float(tok)
+public struct ServeControlRequest: Equatable, Sendable {
+    public let requestID: Int
+    public let promptIDs: [Int]
+    public let maxTokens: Int
+
+    public init(requestID: Int, promptIDs: [Int], maxTokens: Int) {
+        self.requestID = requestID
+        self.promptIDs = promptIDs
+        self.maxTokens = maxTokens
+    }
+}
+
+public enum ServeControlInput: Equatable, Sendable {
+    case shutdown
+    case incomplete
+    case request(ServeControlRequest)
+}
+
+public struct ServeControlAssembler: Sendable {
+    private var requestID = 0
+    private var chunkCount = 0
+    private var promptCount = 0
+    private var maxTokens = 0
+    private var promptIDs: [Int] = []
+    private var active = false
+
+    public init() {}
+
+    public mutating func accept(_ frame: [Float]) throws -> ServeControlInput {
+        guard frame.count == ServeCommand.controlFrameLength else {
+            throw ServeControlError.invalidFrame("frame length \(frame.count)")
         }
-        return frame
+        guard let kind = Self.integer(frame[0]) else {
+            throw ServeControlError.invalidFrame("non-integer frame kind")
+        }
+        if kind == 0 {
+            guard frame.allSatisfy({ $0 == 0 }) else {
+                throw ServeControlError.invalidFrame("nonzero shutdown payload")
+            }
+            reset()
+            return .shutdown
+        }
+        guard kind == 1 else { throw ServeControlError.invalidFrame("unknown frame kind \(kind)") }
+        let values = try (1...6).map { index -> Int in
+            guard let value = Self.integer(frame[index]) else {
+                throw ServeControlError.invalidFrame("non-integer header field \(index)")
+            }
+            return value
+        }
+        let incomingRequest = values[0]
+        let chunkIndex = values[1]
+        let incomingChunks = values[2]
+        let incomingPromptCount = values[3]
+        let incomingMaxTokens = values[4]
+        let payloadCount = values[5]
+        if !active {
+            guard chunkIndex == 0 else { throw ServeControlError.invalidFrame("request does not start at chunk zero") }
+            guard incomingRequest >= 0, incomingRequest <= ServeCommand.maxControlRequestID,
+                  incomingChunks == (incomingPromptCount + ServeCommand.controlTokensPerFrame - 1)
+                    / ServeCommand.controlTokensPerFrame,
+                  incomingPromptCount > 0,
+                  incomingPromptCount <= ServeCommand.maxPromptTokens,
+                  incomingMaxTokens > 0,
+                  incomingMaxTokens <= OpenAIClusterRouter.maxGenerationTokens
+            else { throw ServeControlError.invalidFrame("invalid request bounds") }
+            requestID = incomingRequest
+            chunkCount = incomingChunks
+            promptCount = incomingPromptCount
+            maxTokens = incomingMaxTokens
+            promptIDs = []
+            promptIDs.reserveCapacity(incomingPromptCount)
+            active = true
+        } else {
+            guard incomingRequest == requestID,
+                  incomingChunks == chunkCount,
+                  incomingPromptCount == promptCount,
+                  incomingMaxTokens == maxTokens
+            else { throw ServeControlError.invalidFrame("request identity changed between chunks") }
+        }
+        let expectedIndex = promptIDs.count / ServeCommand.controlTokensPerFrame
+        guard chunkIndex == expectedIndex, chunkIndex < chunkCount else {
+            throw ServeControlError.invalidFrame("out-of-order chunk \(chunkIndex)")
+        }
+        let expectedPayload = min(
+            ServeCommand.controlTokensPerFrame,
+            promptCount - chunkIndex * ServeCommand.controlTokensPerFrame
+        )
+        guard payloadCount == expectedPayload else {
+            throw ServeControlError.invalidFrame("invalid chunk payload count \(payloadCount)")
+        }
+        for index in 0..<payloadCount {
+            let raw = frame[ServeCommand.controlHeaderLength + index]
+            guard let token = Self.integer(raw), token <= ServeCommand.maxControlRequestID else {
+                throw ServeControlError.invalidFrame("invalid prompt token")
+            }
+            promptIDs.append(token)
+        }
+        guard promptIDs.count <= promptCount else {
+            throw ServeControlError.invalidFrame("chunk payload exceeds request")
+        }
+        if promptIDs.count == promptCount {
+            let request = ServeControlRequest(requestID: requestID, promptIDs: promptIDs, maxTokens: maxTokens)
+            reset()
+            return .request(request)
+        }
+        return .incomplete
     }
 
-    public static func decodeControlFrame(_ frame: [Float]) -> (active: Bool, promptIDs: [Int], maxTokens: Int) {
-        guard frame.count >= 3, frame[0] >= 0.5 else {
-            return (false, [], 0)
+    private static func integer(_ value: Float) -> Int? {
+        guard value.isFinite, value >= 0, value.rounded() == value, value <= Float(Int32.max) else {
+            return nil
         }
-        let count = max(0, min(maxPromptTokens, Int(frame[1])))
-        let maxTokens = max(1, Int(frame[2]))
-        let ids = (0..<count).map { Int(frame[3 + $0]) }
-        return (true, ids, maxTokens)
+        return Int(value)
+    }
+
+    private mutating func reset() {
+        requestID = 0
+        chunkCount = 0
+        promptCount = 0
+        maxTokens = 0
+        promptIDs = []
+        active = false
+    }
+}
+
+final class ServeClusterLifecycle: @unchecked Sendable {
+    private let lock = NSLock()
+    private let abortOperation: () throws -> Void
+    private var failed = false
+
+    init(abort: @escaping () throws -> Void) {
+        abortOperation = abort
+    }
+
+    var isReady: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !failed
+    }
+
+    func run(_ operation: () throws -> Void) throws {
+        do {
+            try operation()
+        } catch {
+            try fail(error)
+        }
+    }
+
+    func fail(_ error: any Error) throws -> Never {
+        lock.lock()
+        let shouldAbort = !failed
+        failed = true
+        lock.unlock()
+        if shouldAbort {
+            do {
+                try abortOperation()
+            } catch let abortError {
+                throw RunLayerCaptureError.abortFailed(
+                    original: String(describing: error), abort: String(describing: abortError)
+                )
+            }
+        }
+        throw error
+    }
+}
+
+public enum ServeCommand {
+    public static let maxPromptTokens = 32_768
+    public static let controlHeaderLength = 7
+    public static let controlFrameLength = 515
+    public static let controlTokensPerFrame = controlFrameLength - controlHeaderLength
+    static let maxControlRequestID = 16_777_215
+
+    public static func encodeControlFrames(
+        promptIDs: [Int],
+        maxTokens: Int,
+        requestID: Int
+    ) throws -> [[Float]] {
+        guard !promptIDs.isEmpty else { throw ServeControlError.emptyPrompt }
+        guard promptIDs.count <= maxPromptTokens else {
+            throw ServeControlError.promptTooLarge(promptIDs.count)
+        }
+        guard (1...OpenAIClusterRouter.maxGenerationTokens).contains(maxTokens) else {
+            throw ServeControlError.invalidTokenLimit(maxTokens)
+        }
+        guard (0...maxControlRequestID).contains(requestID) else {
+            throw ServeControlError.invalidRequestID(requestID)
+        }
+        for token in promptIDs where token < 0 || token > maxControlRequestID {
+            throw ServeControlError.invalidToken(token)
+        }
+        let chunkCount = (promptIDs.count + controlTokensPerFrame - 1) / controlTokensPerFrame
+        return (0..<chunkCount).map { chunkIndex in
+            var frame = [Float](repeating: 0, count: controlFrameLength)
+            let start = chunkIndex * controlTokensPerFrame
+            let count = min(controlTokensPerFrame, promptIDs.count - start)
+            frame[0] = 1
+            frame[1] = Float(requestID)
+            frame[2] = Float(chunkIndex)
+            frame[3] = Float(chunkCount)
+            frame[4] = Float(promptIDs.count)
+            frame[5] = Float(maxTokens)
+            frame[6] = Float(count)
+            for index in 0..<count {
+                frame[controlHeaderLength + index] = Float(promptIDs[start + index])
+            }
+            return frame
+        }
+    }
+
+    static func mtpDraftCount(mtpDraftK: Int, remainingTokens: Int) -> Int {
+        guard mtpDraftK > 0, remainingTokens > 1 else { return 0 }
+        return min(mtpDraftK, remainingTokens - 1)
+    }
+
+    static func validateContext(promptCount: Int, maxTokens: Int, maxContextLength: Int) throws {
+        guard promptCount > 0 else { throw OpenAIServerError.invalidRequest("prompt produced no tokens") }
+        guard promptCount <= maxPromptTokens else { throw OpenAIServerError.payloadTooLarge(promptCount) }
+        guard promptCount <= maxContextLength,
+              maxTokens > 0,
+              maxTokens <= maxContextLength - promptCount
+        else {
+            throw OpenAIServerError.invalidRequest(
+                "prompt tokens plus max_tokens exceed the \(maxContextLength)-token context"
+            )
+        }
     }
 
     private static func executeRequest(
         runtime: ProductionRuntime,
         config: DistributedModelRunConfiguration,
         promptIDs: [Int],
-        maxTokens: Int
-    ) throws -> [Int] {
+        maxTokens: Int,
+        mtpDraftK: Int,
+        mtpAdapter: MTPDraftPrimitiveAdapter?,
+        onToken: (Int) throws -> Void
+    ) throws -> (tokens: [Int], finishReason: OpenAIFinishReason) {
+        try validateContext(promptCount: promptIDs.count, maxTokens: maxTokens, maxContextLength: config.maxContextLength)
         runtime.backend.resetForNewRequest()
         let runner = try DistributedModelRunner(
             backend: runtime.backend,
@@ -129,23 +344,117 @@ public enum ServeCommand {
             layerExecutor: runtime.executor,
             configuration: config
         )
+        let mtpState = mtpDraftK > 0 ? MTPDraftState() : nil
         var generated: [Int] = []
-        let prefillResults = try runner.prefill(tokens: promptIDs)
-        var canDecode = true
-        if let last = prefillResults.last {
-            generated.append(last.outputToken)
-            canDecode = !last.shouldStop
-        } else {
-            canDecode = false
+        generated.reserveCapacity(maxTokens)
+        var stopped = false
+
+        func append(_ step: DistributedModelStepResult) throws {
+            guard generated.count < maxTokens else { return }
+            generated.append(step.outputToken)
+            try onToken(step.outputToken)
+            if step.shouldStop { stopped = true }
         }
-        if canDecode {
-            while generated.count < maxTokens {
-                let step = try runner.decode()
-                generated.append(step.outputToken)
-                if step.shouldStop { break }
+
+        let prefillResults = try runner.prefill(
+            tokens: promptIDs,
+            onPromptHidden: { tokenIndex, hiddenResidual in
+                guard let mtpAdapter, let mtpState else { return }
+                let nextToken = promptIDs[tokenIndex + 1]
+                let embedding = try runtime.backend.embeddingRow(
+                    token: nextToken, vocabularySize: config.vocabularySize
+                )
+                var broadcastEmbedding = embedding.isEmpty ? [Float](repeating: 0, count: 2_560) : embedding
+                let shardSize = config.vocabularySize / 4
+                guard let root = Rank(rawValue: UInt8(nextToken / shardSize)) else {
+                    throw DistributedModelRunnerError.invalidToken(nextToken)
+                }
+                try runtime.coordinatedTransport.broadcastFP32(&broadcastEmbedding, root: root)
+                _ = try mtpAdapter.draft(
+                    hidden: hiddenResidual.map(Float.init),
+                    embedding: broadcastEmbedding,
+                    state: mtpState,
+                    lmHead: { _ in [0] }
+                )
+            }
+        )
+        guard let last = prefillResults.last else { throw DistributedModelRunnerError.missingGeneratedToken }
+        try append(last)
+        while !stopped, generated.count < maxTokens {
+            let emitted: [DistributedModelStepResult]
+            let draftCount = mtpDraftCount(
+                mtpDraftK: mtpDraftK, remainingTokens: maxTokens - generated.count
+            )
+            if let mtpAdapter, let mtpState, draftCount > 0, let lastToken = runner.lastOutputToken {
+                var drafts: [Int] = []
+                drafts.reserveCapacity(draftCount)
+                let preProposal = MTPDraftStateSnapshot(state: mtpState)
+                var proposals: [MTPDraftStateSnapshot] = []
+                proposals.reserveCapacity(draftCount)
+                var draftHidden = runner.residual.map(Float.init)
+                var draftToken = lastToken
+                for _ in 0..<draftCount {
+                    let embedding = try runtime.backend.embeddingRow(
+                        token: draftToken, vocabularySize: config.vocabularySize
+                    )
+                    var broadcastEmbedding = embedding.isEmpty ? [Float](repeating: 0, count: 2_560) : embedding
+                    let shardSize = config.vocabularySize / 4
+                    guard let root = Rank(rawValue: UInt8(draftToken / shardSize)) else {
+                        throw DistributedModelRunnerError.invalidToken(draftToken)
+                    }
+                    try runtime.coordinatedTransport.broadcastFP32(&broadcastEmbedding, root: root)
+                    var proposedToken = 0
+                    let result = try mtpAdapter.draft(
+                        hidden: draftHidden,
+                        embedding: broadcastEmbedding,
+                        state: mtpState,
+                        lmHead: { hidden in
+                            let decision = try runtime.backend.finalDecisionFromHidden(
+                                hidden: hidden,
+                                vocabularySize: config.vocabularySize,
+                                transport: runtime.coordinatedTransport
+                            )
+                            proposedToken = decision.token
+                            return [decision.logit]
+                        }
+                    )
+                    proposals.append(MTPDraftStateSnapshot(state: mtpState))
+                    draftHidden = result.residual
+                    drafts.append(proposedToken)
+                    draftToken = proposedToken
+                }
+                emitted = try runner.verifySpeculative(draftTokens: drafts)
+                let accepted = RunModelCommand.acceptedMTPDraftCount(drafts: drafts, emitted: emitted)
+                RunModelCommand.restoreMTPStateAfterVerification(
+                    state: mtpState, preProposal: preProposal, proposals: proposals, accepted: accepted
+                )
+                if let commit = RunModelCommand.acceptedK1Commit(
+                    emitted: emitted,
+                    proposalCount: drafts.count,
+                    residual: runner.speculativeCommitResidual
+                ) {
+                    let embedding = try runtime.backend.embeddingRow(
+                        token: commit.token, vocabularySize: config.vocabularySize
+                    )
+                    var broadcastEmbedding = embedding.isEmpty ? [Float](repeating: 0, count: 2_560) : embedding
+                    let shardSize = config.vocabularySize / 4
+                    guard let root = Rank(rawValue: UInt8(commit.token / shardSize)) else {
+                        throw DistributedModelRunnerError.invalidToken(commit.token)
+                    }
+                    try runtime.coordinatedTransport.broadcastFP32(&broadcastEmbedding, root: root)
+                    try mtpAdapter.commit(
+                        hidden: commit.hidden, embedding: broadcastEmbedding, state: mtpState
+                    )
+                }
+            } else {
+                emitted = [try runner.decode()]
+            }
+            for step in emitted {
+                if generated.count >= maxTokens || stopped { break }
+                try append(step)
             }
         }
-        return generated
+        return (generated, stopped ? .stop : .length)
     }
 
     public static func run(options: ServeOptions) async throws {
@@ -157,51 +466,105 @@ public enum ServeCommand {
             observeRoutedActivations: false
         )
         runtime.backend.enableExpertRollbackBackups = false
-        let config = DistributedModelRunConfiguration(
-            perTokenRollbackCheckpoint: false
-        )
+        let lifecycle = ServeClusterLifecycle(abort: { try runtime.coordinatedTransport.abort() })
+        let config = DistributedModelRunConfiguration(perTokenRollbackCheckpoint: false)
         guard let rootRank = Rank(rawValue: 0) else {
             throw RunModelCLIError.invalidOptionValue("--rank", "invalid root rank")
+        }
+        let mtpAdapter: MTPDraftPrimitiveAdapter?
+        if options.mtpDraftK > 0 {
+            let tensors = try MTPBF16TensorAdapter(
+                overlayRoot: MTPDraftHead.defaultOverlayDirectory(rank: options.rank)
+            )
+            tensors.metalContext = runtime.backend.metalContext
+            mtpAdapter = MTPDraftPrimitiveAdapter(tensors: tensors)
+        } else {
+            mtpAdapter = nil
         }
 
         if options.rank.rawValue != 0 {
             print("TTDD worker rank \(options.rank.rawValue) ready and awaiting cluster requests...")
-            var frame = [Float](repeating: 0, count: controlFrameLength)
-            while true {
-                try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
-                let decoded = decodeControlFrame(frame)
-                if !decoded.active { break }
-                guard !decoded.promptIDs.isEmpty else { continue }
-                _ = try executeRequest(
-                    runtime: runtime, config: config,
-                    promptIDs: decoded.promptIDs, maxTokens: decoded.maxTokens
-                )
+            try lifecycle.run {
+                var assembler = ServeControlAssembler()
+                while true {
+                    var frame = [Float](repeating: 0, count: controlFrameLength)
+                    try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
+                    switch try assembler.accept(frame) {
+                    case .shutdown:
+                        return
+                    case .incomplete:
+                        continue
+                    case .request(let request):
+                        _ = try executeRequest(
+                            runtime: runtime,
+                            config: config,
+                            promptIDs: request.promptIDs,
+                            maxTokens: request.maxTokens,
+                            mtpDraftK: options.mtpDraftK,
+                            mtpAdapter: mtpAdapter,
+                            onToken: { _ in }
+                        )
+                    }
+                }
             }
             return
         }
 
         let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: options.tokenizerPath)
+        var nextRequestID = 1
         let router = OpenAIClusterRouter(
-            readinessCheck: { true },
-            generateText: { prompt, maxTokens in
+            readinessCheck: { lifecycle.isReady },
+            chatPromptFormatter: { messages in
+                try tokenizer.formatChatPrompt(messages: messages.map {
+                    QwenChatMessage(role: $0.role, content: $0.content)
+                })
+            },
+            generateText: { prompt, maxTokens, emit in
                 let promptIDs = tokenizer.encode(prompt)
-                guard !promptIDs.isEmpty else {
-                    return (text: "", promptTokens: 0, completionTokens: 0)
-                }
-                var frame = encodeControlFrame(promptIDs: promptIDs, maxTokens: maxTokens)
-                try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
-                let generated = try executeRequest(
-                    runtime: runtime, config: config,
-                    promptIDs: promptIDs, maxTokens: maxTokens
+                try validateContext(
+                    promptCount: promptIDs.count,
+                    maxTokens: maxTokens,
+                    maxContextLength: config.maxContextLength
                 )
-                let decoded = tokenizer.decode(generated, skipSpecialTokens: true)
-                return (text: decoded, promptTokens: promptIDs.count, completionTokens: generated.count)
+                let requestID = nextRequestID
+                nextRequestID = nextRequestID == maxControlRequestID ? 1 : nextRequestID + 1
+                let frames = try encodeControlFrames(
+                    promptIDs: promptIDs, maxTokens: maxTokens, requestID: requestID
+                )
+                do {
+                    for var frame in frames {
+                        try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
+                    }
+                    var detokenizer = QwenIncrementalDetokenizer(tokenizer: tokenizer)
+                    let execution = try executeRequest(
+                        runtime: runtime,
+                        config: config,
+                        promptIDs: promptIDs,
+                        maxTokens: maxTokens,
+                        mtpDraftK: options.mtpDraftK,
+                        mtpAdapter: mtpAdapter,
+                        onToken: { token in
+                            let delta = try detokenizer.append(token)
+                            if !delta.isEmpty { try emit(delta) }
+                        }
+                    )
+                    return OpenAIGenerationResult(
+                        text: detokenizer.text,
+                        promptTokens: promptIDs.count,
+                        completionTokens: execution.tokens.count,
+                        finishReason: execution.finishReason
+                    )
+                } catch {
+                    try lifecycle.fail(error)
+                }
             }
         )
         let server = try OpenAIHTTPServer(host: options.host, port: options.port, router: router)
         print("TTDD OpenAI cluster server listening on http://\(options.host):\(server.port)")
-        while true {
-            try server.acceptOne()
+        try lifecycle.run {
+            while true {
+                try server.acceptOne()
+            }
         }
     }
 }

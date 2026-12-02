@@ -10,7 +10,7 @@ final class ServeCommandTests: XCTestCase {
         ])
         XCTAssertEqual(defaults.rank.rawValue, 0)
         XCTAssertEqual(defaults.packagesDirectory.path, "/tmp/pkg")
-        XCTAssertEqual(defaults.tokenizerPath.path, "/tmp/pkg/tokenizer.json")
+        XCTAssertEqual(defaults.tokenizerPath.path, "/tmp/pkg/tokenizer")
         XCTAssertEqual(defaults.host, "127.0.0.1")
         XCTAssertEqual(defaults.port, 8080)
         XCTAssertEqual(defaults.cacheCapacity, 1536)
@@ -40,5 +40,105 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertThrowsError(try ServeOptions.parse(["--rank", "5", "--packages", "/tmp/pkg"]))
         XCTAssertThrowsError(try ServeOptions.parse(["--rank", "0", "--packages", "/tmp/pkg", "--mtp-k", "4"]))
         XCTAssertThrowsError(try ServeOptions.parse(["--rank", "0", "--packages", "/tmp/pkg", "--port", "99999"]))
+        XCTAssertThrowsError(try ServeOptions.parse(["--rank", "0", "--packages", "/tmp/pkg", "--timeout", "inf"]))
+    }
+
+    func testControlTransportPreservesMoreThan512PromptTokens() throws {
+        let prompt = Array(0..<1_025)
+        let frames = try ServeCommand.encodeControlFrames(promptIDs: prompt, maxTokens: 17, requestID: 42)
+        XCTAssertGreaterThan(frames.count, 1)
+        XCTAssertTrue(frames.allSatisfy { $0.count == ServeCommand.controlFrameLength })
+        var assembler = ServeControlAssembler()
+        var decoded: ServeControlRequest?
+        for frame in frames {
+            if case .request(let request) = try assembler.accept(frame) {
+                decoded = request
+            }
+        }
+        XCTAssertEqual(decoded?.requestID, 42)
+        XCTAssertEqual(decoded?.maxTokens, 17)
+        XCTAssertEqual(decoded?.promptIDs, prompt)
+    }
+
+    func testControlTransportSupports32KWithinTB4NetFrameBudget() throws {
+        let prompt = (0..<32_768).map { $0 % 248_320 }
+        let frames = try ServeCommand.encodeControlFrames(promptIDs: prompt, maxTokens: 1, requestID: 16_777_215)
+        XCTAssertEqual(frames.count, 65)
+        XCTAssertTrue(frames.allSatisfy { $0.count * MemoryLayout<Float>.size <= 128 * 1024 })
+        var assembler = ServeControlAssembler()
+        for frame in frames.dropLast() {
+            XCTAssertEqual(try assembler.accept(frame), .incomplete)
+        }
+        guard case .request(let request) = try assembler.accept(frames[frames.count - 1]) else {
+            return XCTFail("last frame did not complete request")
+        }
+        XCTAssertEqual(request.promptIDs, prompt)
+        XCTAssertEqual(request.requestID, 16_777_215)
+    }
+
+    func testControlTransportRejectsReorderingIdentityChangesAndOversize() throws {
+        let frames = try ServeCommand.encodeControlFrames(
+            promptIDs: Array(0..<1_025), maxTokens: 17, requestID: 42
+        )
+        var reordered = ServeControlAssembler()
+        _ = try reordered.accept(frames[0])
+        XCTAssertThrowsError(try reordered.accept(frames[2]))
+
+        var changedIdentity = ServeControlAssembler()
+        _ = try changedIdentity.accept(frames[0])
+        var wrong = frames[1]
+        wrong[1] += 1
+        XCTAssertThrowsError(try changedIdentity.accept(wrong))
+
+        var invalidIdentity = frames[0]
+        invalidIdentity[1] = 16_777_216
+        var invalidAssembler = ServeControlAssembler()
+        XCTAssertThrowsError(try invalidAssembler.accept(invalidIdentity))
+        var invalidToken = frames[0]
+        invalidToken[ServeCommand.controlHeaderLength] = 16_777_216
+        var invalidTokenAssembler = ServeControlAssembler()
+        XCTAssertThrowsError(try invalidTokenAssembler.accept(invalidToken))
+        XCTAssertThrowsError(try ServeCommand.encodeControlFrames(
+            promptIDs: Array(repeating: 0, count: 32_769), maxTokens: 1, requestID: 1
+        ))
+        XCTAssertThrowsError(try ServeCommand.encodeControlFrames(promptIDs: [], maxTokens: 1, requestID: 1))
+    }
+
+    func testControlShutdownIsExplicit() throws {
+        var assembler = ServeControlAssembler()
+        let frame = [Float](repeating: 0, count: ServeCommand.controlFrameLength)
+        XCTAssertEqual(try assembler.accept(frame), .shutdown)
+    }
+
+    func testMTPDraftBudgetHonorsZeroAndRequestedK() {
+        XCTAssertEqual(ServeCommand.mtpDraftCount(mtpDraftK: 0, remainingTokens: 10), 0)
+        XCTAssertEqual(ServeCommand.mtpDraftCount(mtpDraftK: 2, remainingTokens: 10), 2)
+        XCTAssertEqual(ServeCommand.mtpDraftCount(mtpDraftK: 3, remainingTokens: 3), 2)
+        XCTAssertEqual(ServeCommand.mtpDraftCount(mtpDraftK: 3, remainingTokens: 1), 0)
+    }
+
+    func testContextValidationRejectsOver32KAsPayloadTooLarge() {
+        XCTAssertThrowsError(try ServeCommand.validateContext(
+            promptCount: 32_769, maxTokens: 1, maxContextLength: 32_768
+        )) {
+            XCTAssertEqual($0 as? OpenAIServerError, .payloadTooLarge(32_769))
+        }
+        XCTAssertThrowsError(try ServeCommand.validateContext(
+            promptCount: 32_768, maxTokens: 1, maxContextLength: 32_768
+        ))
+        XCTAssertNoThrow(try ServeCommand.validateContext(
+            promptCount: 32_767, maxTokens: 1, maxContextLength: 32_768
+        ))
+    }
+
+    func testCollectiveFailureMarksNotReadyAndAbortsOnlyOnce() {
+        var abortCount = 0
+        let lifecycle = ServeClusterLifecycle(abort: { abortCount += 1 })
+        XCTAssertTrue(lifecycle.isReady)
+        XCTAssertThrowsError(try lifecycle.run { throw RunModelCLIError.invalidOptionValue("test", "failure") })
+        XCTAssertFalse(lifecycle.isReady)
+        XCTAssertEqual(abortCount, 1)
+        XCTAssertThrowsError(try lifecycle.run { throw RunModelCLIError.invalidOptionValue("test", "again") })
+        XCTAssertEqual(abortCount, 1)
     }
 }

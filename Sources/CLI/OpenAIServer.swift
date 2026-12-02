@@ -8,21 +8,54 @@ public enum OpenAIServerError: Error, Equatable, Sendable {
     case payloadTooLarge(Int)
     case notReady
     case socketFailed(String, Int32)
+    case readTimeout
+    case stopped
+}
+
+public enum OpenAIFinishReason: String, Codable, Equatable, Sendable {
+    case stop
+    case length
+}
+
+public struct OpenAIGenerationResult: Equatable, Sendable {
+    public let text: String
+    public let promptTokens: Int
+    public let completionTokens: Int
+    public let finishReason: OpenAIFinishReason
+
+    public init(
+        text: String,
+        promptTokens: Int,
+        completionTokens: Int,
+        finishReason: OpenAIFinishReason
+    ) {
+        self.text = text
+        self.promptTokens = promptTokens
+        self.completionTokens = completionTokens
+        self.finishReason = finishReason
+    }
 }
 
 public struct OpenAIModelInfo: Codable, Equatable, Sendable {
     public let id: String
     public let object: String
+    public let created: Int
     public let ownedBy: String
 
     enum CodingKeys: String, CodingKey {
-        case id, object
+        case id, object, created
         case ownedBy = "owned_by"
     }
 
-    public init(id: String = "qwen3.8-flash-next-hybrid", object: String = "model", ownedBy: String = "ttdd") {
+    public init(
+        id: String = "qwen3.8-flash-next-hybrid",
+        object: String = "model",
+        created: Int = Int(Date().timeIntervalSince1970),
+        ownedBy: String = "ttdd"
+    ) {
         self.id = id
         self.object = object
+        self.created = created
         self.ownedBy = ownedBy
     }
 }
@@ -57,6 +90,13 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         case model, messages, stream
         case maxTokens = "max_tokens"
     }
+
+    public init(model: String, messages: [OpenAIChatMessage], maxTokens: Int?, stream: Bool?) {
+        self.model = model
+        self.messages = messages
+        self.maxTokens = maxTokens
+        self.stream = stream
+    }
 }
 
 public struct OpenAICompletionRequest: Codable, Equatable, Sendable {
@@ -68,6 +108,13 @@ public struct OpenAICompletionRequest: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case model, prompt, stream
         case maxTokens = "max_tokens"
+    }
+
+    public init(model: String, prompt: String, maxTokens: Int?, stream: Bool?) {
+        self.model = model
+        self.prompt = prompt
+        self.maxTokens = maxTokens
+        self.stream = stream
     }
 }
 
@@ -85,38 +132,84 @@ public struct OpenAIHTTPResponse: Equatable, Sendable {
     }
 
     public func serialize() -> Data {
-        let header = "HTTP/1.1 \(statusCode) \(statusText)\r\n" +
-            "Content-Type: \(contentType)\r\n" +
-            "Content-Length: \(body.count)\r\n" +
-            "Connection: close\r\n\r\n"
-        var out = Data(header.utf8)
+        var out = serializeHeaders(contentLength: body.count)
         out.append(body)
         return out
     }
+
+    public func serializeStreamingHeaders() -> Data {
+        serializeHeaders(contentLength: nil)
+    }
+
+    private func serializeHeaders(contentLength: Int?) -> Data {
+        var header = "HTTP/1.1 \(statusCode) \(statusText)\r\n" +
+            "Content-Type: \(contentType)\r\n"
+        if let contentLength {
+            header += "Content-Length: \(contentLength)\r\n"
+        } else {
+            header += "Cache-Control: no-cache\r\n"
+        }
+        header += "Connection: close\r\n\r\n"
+        return Data(header.utf8)
+    }
 }
 
-/// Serialized OpenAI-compatible HTTP router for TTDD (M5-1.f).
-/// Enforces readiness gating, bounded payloads, and serialized session access.
 public final class OpenAIClusterRouter: @unchecked Sendable {
-    public static let maxRequestBytes = 256 * 1024
+    public static let maxRequestBytes = 1024 * 1024
     public static let maxGenerationTokens = 4096
 
     private let sessionLock = NSLock()
     private let readinessCheck: () -> Bool
-    private let generateText: (String, Int) throws -> (text: String, promptTokens: Int, completionTokens: Int)
+    private let generateText: (
+        String, Int, @escaping (String) throws -> Void
+    ) throws -> OpenAIGenerationResult
+    private let chatPromptFormatter: ([OpenAIChatMessage]) throws -> String
     private let modelID: String
+    private let modelCreated: Int
 
     public init(
         modelID: String = "qwen3.8-flash-next-hybrid",
         readinessCheck: @escaping () -> Bool,
+        chatPromptFormatter: (([OpenAIChatMessage]) throws -> String)? = nil,
         generateText: @escaping (String, Int) throws -> (text: String, promptTokens: Int, completionTokens: Int)
     ) {
         self.modelID = modelID
+        self.modelCreated = Int(Date().timeIntervalSince1970)
         self.readinessCheck = readinessCheck
+        self.chatPromptFormatter = chatPromptFormatter ?? Self.defaultChatPrompt
+        self.generateText = { prompt, maxTokens, emit in
+            let result = try generateText(prompt, maxTokens)
+            try emit(result.text)
+            return OpenAIGenerationResult(
+                text: result.text,
+                promptTokens: result.promptTokens,
+                completionTokens: result.completionTokens,
+                finishReason: result.completionTokens >= maxTokens ? .length : .stop
+            )
+        }
+    }
+
+    public init(
+        modelID: String = "qwen3.8-flash-next-hybrid",
+        readinessCheck: @escaping () -> Bool,
+        chatPromptFormatter: (([OpenAIChatMessage]) throws -> String)? = nil,
+        generateText: @escaping (
+            String, Int, @escaping (String) throws -> Void
+        ) throws -> OpenAIGenerationResult
+    ) {
+        self.modelID = modelID
+        self.modelCreated = Int(Date().timeIntervalSince1970)
+        self.readinessCheck = readinessCheck
+        self.chatPromptFormatter = chatPromptFormatter ?? Self.defaultChatPrompt
         self.generateText = generateText
     }
 
-    public func handle(method: String, path: String, body: Data) -> OpenAIHTTPResponse {
+    public func handle(
+        method: String,
+        path: String,
+        body: Data,
+        streamEventWriter: ((Data) throws -> Void)? = nil
+    ) -> OpenAIHTTPResponse {
         if body.count > Self.maxRequestBytes {
             return errorResponse(413, "Payload Too Large", "request body exceeds \(Self.maxRequestBytes) bytes")
         }
@@ -127,70 +220,258 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             if readinessCheck() {
                 return jsonResponse(200, "OK", ["status": "ready", "model": modelID])
             }
-            return errorResponse(503, "Service Unavailable", "cluster not ready")
+            return errorResponse(503, "Service Unavailable", "cluster not ready", type: "service_unavailable")
         case ("GET", "/v1/models"):
-            guard let data = try? JSONEncoder().encode(OpenAIModelList(models: [OpenAIModelInfo(id: modelID)])) else {
-                return errorResponse(500, "Internal Server Error", "failed to encode model list")
+            let model = OpenAIModelInfo(id: modelID, created: modelCreated)
+            guard let data = try? JSONEncoder().encode(OpenAIModelList(models: [model])) else {
+                return errorResponse(500, "Internal Server Error", "failed to encode model list", type: "server_error")
             }
             return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: data)
         case ("POST", "/v1/completions"):
-            return handleCompletion(body: body)
+            return handleCompletion(body: body, streamEventWriter: streamEventWriter)
         case ("POST", "/v1/chat/completions"):
-            return handleChatCompletion(body: body)
+            return handleChatCompletion(body: body, streamEventWriter: streamEventWriter)
         default:
             return errorResponse(404, "Not Found", "unknown route \(method) \(path)")
         }
     }
 
-    private func handleCompletion(body: Data) -> OpenAIHTTPResponse {
+    private func handleCompletion(
+        body: Data,
+        streamEventWriter: ((Data) throws -> Void)?
+    ) -> OpenAIHTTPResponse {
         guard readinessCheck() else {
-            return errorResponse(503, "Service Unavailable", "cluster not ready")
+            return errorResponse(503, "Service Unavailable", "cluster not ready", type: "service_unavailable")
         }
         guard let req = try? JSONDecoder().decode(OpenAICompletionRequest.self, from: body) else {
             return errorResponse(400, "Bad Request", "invalid completion request JSON")
         }
-        let maxTok = min(max(1, req.maxTokens ?? 64), Self.maxGenerationTokens)
-        sessionLock.lock()
-        defer { sessionLock.unlock() }
-        do {
-            let res = try generateText(req.prompt, maxTok)
-            if req.stream == true {
-                let chunk = "{\"id\":\"cmpl-ttdd\",\"object\":\"text_completion\",\"model\":\"\(modelID)\",\"choices\":[{\"text\":\(jsonString(res.text)),\"index\":0,\"finish_reason\":\"stop\"}]}"
-                let sse = "data: \(chunk)\n\ndata: [DONE]\n\n"
-                return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", contentType: "text/event-stream", body: Data(sse.utf8))
-            }
-            let payload = "{\"id\":\"cmpl-ttdd\",\"object\":\"text_completion\",\"model\":\"\(modelID)\",\"choices\":[{\"text\":\(jsonString(res.text)),\"index\":0,\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":\(res.promptTokens),\"completion_tokens\":\(res.completionTokens),\"total_tokens\":\(res.promptTokens + res.completionTokens)}}"
-            return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: Data(payload.utf8))
-        } catch {
-            return errorResponse(500, "Internal Server Error", "\(error)")
+        guard req.model == modelID else {
+            return errorResponse(404, "Not Found", "model '\(req.model)' does not exist", code: "model_not_found")
         }
+        guard !req.prompt.isEmpty else {
+            return errorResponse(400, "Bad Request", "prompt must not be empty")
+        }
+        guard let maxTokens = validatedMaxTokens(req.maxTokens) else {
+            return errorResponse(
+                400, "Bad Request", "max_tokens must be in 1...\(Self.maxGenerationTokens)"
+            )
+        }
+        return performGeneration(
+            prompt: req.prompt,
+            maxTokens: maxTokens,
+            stream: req.stream == true,
+            isChat: false,
+            streamEventWriter: streamEventWriter
+        )
     }
 
-    private func handleChatCompletion(body: Data) -> OpenAIHTTPResponse {
+    private func handleChatCompletion(
+        body: Data,
+        streamEventWriter: ((Data) throws -> Void)?
+    ) -> OpenAIHTTPResponse {
         guard readinessCheck() else {
-            return errorResponse(503, "Service Unavailable", "cluster not ready")
+            return errorResponse(503, "Service Unavailable", "cluster not ready", type: "service_unavailable")
         }
         guard let req = try? JSONDecoder().decode(OpenAIChatCompletionRequest.self, from: body),
               !req.messages.isEmpty
         else {
             return errorResponse(400, "Bad Request", "invalid chat completion request JSON")
         }
-        let prompt = req.messages.map { "\($0.role): \($0.content)" }.joined(separator: "\n") + "\nassistant:"
-        let maxTok = min(max(1, req.maxTokens ?? 64), Self.maxGenerationTokens)
+        guard req.model == modelID else {
+            return errorResponse(404, "Not Found", "model '\(req.model)' does not exist", code: "model_not_found")
+        }
+        guard req.messages.allSatisfy({ ["system", "user", "assistant"].contains($0.role) }),
+              req.messages.enumerated().allSatisfy({ $0.offset == 0 || $0.element.role != "system" })
+        else {
+            return errorResponse(400, "Bad Request", "roles must be system, user, or assistant; system must be first")
+        }
+        guard let maxTokens = validatedMaxTokens(req.maxTokens) else {
+            return errorResponse(
+                400, "Bad Request", "max_tokens must be in 1...\(Self.maxGenerationTokens)"
+            )
+        }
+        let prompt: String
+        do {
+            prompt = try chatPromptFormatter(req.messages)
+        } catch {
+            return errorResponse(400, "Bad Request", "unable to render chat prompt: \(bounded(error))")
+        }
+        return performGeneration(
+            prompt: prompt,
+            maxTokens: maxTokens,
+            stream: req.stream == true,
+            isChat: true,
+            streamEventWriter: streamEventWriter
+        )
+    }
+
+    private func performGeneration(
+        prompt: String,
+        maxTokens: Int,
+        stream: Bool,
+        isChat: Bool,
+        streamEventWriter: ((Data) throws -> Void)?
+    ) -> OpenAIHTTPResponse {
+        let id = "\(isChat ? "chatcmpl" : "cmpl")-\(UUID().uuidString.lowercased())"
+        let created = Int(Date().timeIntervalSince1970)
+        var streamBody = Data()
+        var streamStarted = false
+
+        func send(_ event: String) throws {
+            let data = Data(event.utf8)
+            streamBody.append(data)
+            try streamEventWriter?(data)
+        }
+
+        func sendObject(_ object: String) throws {
+            try send("data: \(object)\n\n")
+        }
+
         sessionLock.lock()
         defer { sessionLock.unlock() }
         do {
-            let res = try generateText(prompt, maxTok)
-            if req.stream == true {
-                let chunk = "{\"id\":\"chatcmpl-ttdd\",\"object\":\"chat.completion.chunk\",\"model\":\"\(modelID)\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\(jsonString(res.text))},\"finish_reason\":\"stop\"}]}"
-                let sse = "data: \(chunk)\n\ndata: [DONE]\n\n"
-                return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", contentType: "text/event-stream", body: Data(sse.utf8))
+            if stream, isChat {
+                streamStarted = true
+                try sendObject(chatChunk(
+                    id: id, created: created, delta: "\"role\":\"assistant\",\"content\":\"\"",
+                    finishReason: nil, usage: nil
+                ))
             }
-            let payload = "{\"id\":\"chatcmpl-ttdd\",\"object\":\"chat.completion\",\"model\":\"\(modelID)\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\(jsonString(res.text))},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":\(res.promptTokens),\"completion_tokens\":\(res.completionTokens),\"total_tokens\":\(res.promptTokens + res.completionTokens)}}"
+            let result = try generateText(prompt, maxTokens) { delta in
+                guard stream, !delta.isEmpty else { return }
+                streamStarted = true
+                if isChat {
+                    try sendObject(self.chatChunk(
+                        id: id, created: created,
+                        delta: "\"content\":\(self.jsonString(delta))", finishReason: nil, usage: nil
+                    ))
+                } else {
+                    try sendObject(self.completionChunk(
+                        id: id, created: created, text: delta, finishReason: nil, usage: nil
+                    ))
+                }
+            }
+            let usage = usageJSON(result)
+            if stream {
+                streamStarted = true
+                if isChat {
+                    try sendObject(chatChunk(
+                        id: id, created: created, delta: "",
+                        finishReason: result.finishReason.rawValue, usage: usage
+                    ))
+                } else {
+                    try sendObject(completionChunk(
+                        id: id, created: created, text: "",
+                        finishReason: result.finishReason.rawValue, usage: usage
+                    ))
+                }
+                try send("data: [DONE]\n\n")
+                return OpenAIHTTPResponse(
+                    statusCode: 200, statusText: "OK", contentType: "text/event-stream", body: streamBody
+                )
+            }
+            let payload: String
+            if isChat {
+                payload = "{\"id\":\(jsonString(id)),\"object\":\"chat.completion\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\(jsonString(result.text))},\"finish_reason\":\(jsonString(result.finishReason.rawValue))}],\"usage\":\(usage)}"
+            } else {
+                payload = "{\"id\":\(jsonString(id)),\"object\":\"text_completion\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"text\":\(jsonString(result.text)),\"index\":0,\"finish_reason\":\(jsonString(result.finishReason.rawValue))}],\"usage\":\(usage)}"
+            }
             return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: Data(payload.utf8))
+        } catch let error as OpenAIServerError {
+            if stream, streamStarted {
+                return streamFailure(error, body: streamBody, send: send)
+            }
+            return generationError(error)
         } catch {
-            return errorResponse(500, "Internal Server Error", "\(error)")
+            if stream, streamStarted {
+                return streamFailure(error, body: streamBody, send: send)
+            }
+            return errorResponse(500, "Internal Server Error", "generation failed", type: "server_error")
         }
+    }
+
+    private func streamFailure(
+        _ error: any Error,
+        body: Data,
+        send: (String) throws -> Void
+    ) -> OpenAIHTTPResponse {
+        var streamBody = body
+        let payload = "{\"error\":{\"message\":\(jsonString(streamErrorMessage(error))),\"type\":\"server_error\"}}"
+        streamBody.append(Data("data: \(payload)\n\ndata: [DONE]\n\n".utf8))
+        try? send("data: \(payload)\n\n")
+        try? send("data: [DONE]\n\n")
+        return OpenAIHTTPResponse(
+            statusCode: 200, statusText: "OK", contentType: "text/event-stream", body: streamBody
+        )
+    }
+
+    private func generationError(_ error: OpenAIServerError) -> OpenAIHTTPResponse {
+        switch error {
+        case .invalidRequest(let message):
+            return errorResponse(400, "Bad Request", bounded(message))
+        case .payloadTooLarge:
+            return errorResponse(413, "Payload Too Large", "prompt exceeds the 32K context budget")
+        case .notReady:
+            return errorResponse(503, "Service Unavailable", "cluster not ready", type: "service_unavailable")
+        case .readTimeout:
+            return errorResponse(408, "Request Timeout", "request read timed out")
+        case .stopped:
+            return errorResponse(503, "Service Unavailable", "server stopped", type: "service_unavailable")
+        case .socketFailed:
+            return errorResponse(500, "Internal Server Error", "generation failed", type: "server_error")
+        }
+    }
+
+    private func streamErrorMessage(_ error: any Error) -> String {
+        if case .invalidRequest(let message) = error as? OpenAIServerError {
+            return bounded(message)
+        }
+        return "generation failed"
+    }
+
+    private func validatedMaxTokens(_ value: Int?) -> Int? {
+        let maxTokens = value ?? 64
+        guard (1...Self.maxGenerationTokens).contains(maxTokens) else { return nil }
+        return maxTokens
+    }
+
+    private func usageJSON(_ result: OpenAIGenerationResult) -> String {
+        "{\"prompt_tokens\":\(result.promptTokens),\"completion_tokens\":\(result.completionTokens),\"total_tokens\":\(result.promptTokens + result.completionTokens)}"
+    }
+
+    private func completionChunk(
+        id: String,
+        created: Int,
+        text: String,
+        finishReason: String?,
+        usage: String?
+    ) -> String {
+        let finish = finishReason.map(jsonString) ?? "null"
+        let usage = usage ?? "null"
+        return "{\"id\":\(jsonString(id)),\"object\":\"text_completion\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"text\":\(jsonString(text)),\"index\":0,\"finish_reason\":\(finish)}],\"usage\":\(usage)}"
+    }
+
+    private func chatChunk(
+        id: String,
+        created: Int,
+        delta: String,
+        finishReason: String?,
+        usage: String?
+    ) -> String {
+        let finish = finishReason.map(jsonString) ?? "null"
+        let usage = usage ?? "null"
+        return "{\"id\":\(jsonString(id)),\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"index\":0,\"delta\":{\(delta)},\"finish_reason\":\(finish)}],\"usage\":\(usage)}"
+    }
+
+    private static func defaultChatPrompt(messages: [OpenAIChatMessage]) throws -> String {
+        var prompt = ""
+        for message in messages {
+            let content = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            prompt += "<|im_start|>\(message.role)\n\(content)<|im_end|>\n"
+        }
+        prompt += "<|im_start|>assistant\n"
+        return prompt
     }
 
     private func jsonResponse(_ code: Int, _ text: String, _ dict: [String: String]) -> OpenAIHTTPResponse {
@@ -198,9 +479,24 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         return OpenAIHTTPResponse(statusCode: code, statusText: text, body: data)
     }
 
-    private func errorResponse(_ code: Int, _ text: String, _ message: String) -> OpenAIHTTPResponse {
-        let payload = "{\"error\":{\"message\":\(jsonString(message)),\"type\":\"invalid_request_error\"}}"
+    private func errorResponse(
+        _ code: Int,
+        _ text: String,
+        _ message: String,
+        type: String = "invalid_request_error",
+        code errorCode: String? = nil
+    ) -> OpenAIHTTPResponse {
+        let codeField = errorCode.map { ",\"code\":\(jsonString($0))" } ?? ""
+        let payload = "{\"error\":{\"message\":\(jsonString(bounded(message))),\"type\":\(jsonString(type))\(codeField)}}"
         return OpenAIHTTPResponse(statusCode: code, statusText: text, body: Data(payload.utf8))
+    }
+
+    private func bounded(_ error: any Error) -> String {
+        bounded(String(describing: error))
+    }
+
+    private func bounded(_ value: String) -> String {
+        String(value.prefix(512))
     }
 
     private func jsonString(_ value: String) -> String {
@@ -211,20 +507,113 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     }
 }
 
-/// Minimal POSIX HTTP/1.1 listener wrapping `OpenAIClusterRouter` (M5-1.f1).
+enum OpenAIHTTPRequestError: Error, Equatable {
+    case malformedRequest
+    case invalidContentLength
+    case incompleteBody
+    case payloadTooLarge
+    case unsupportedTransferEncoding
+    case headerTooLarge
+}
+
+struct OpenAIHTTPRequest: Equatable {
+    let method: String
+    let path: String
+    let body: Data
+
+    static func parse(_ raw: Data) throws -> OpenAIHTTPRequest {
+        guard let headerEnd = raw.range(of: Data("\r\n\r\n".utf8)) else {
+            throw OpenAIHTTPRequestError.malformedRequest
+        }
+        let header = Data(raw[..<headerEnd.lowerBound])
+        let contentLength = try parseHeader(header)
+        let available = raw.count - headerEnd.upperBound
+        guard available >= contentLength else { throw OpenAIHTTPRequestError.incompleteBody }
+        guard available == contentLength else { throw OpenAIHTTPRequestError.malformedRequest }
+        let parts = try requestLine(header)
+        return OpenAIHTTPRequest(
+            method: parts.method,
+            path: parts.path,
+            body: Data(raw[headerEnd.upperBound..<raw.count])
+        )
+    }
+
+    static func bodyLength(header: Data) throws -> Int {
+        try parseHeader(header)
+    }
+
+    private static func parseHeader(_ header: Data) throws -> Int {
+        let request = try requestLine(header)
+        guard let text = String(data: header, encoding: .utf8) else {
+            throw OpenAIHTTPRequestError.malformedRequest
+        }
+        let lines = text.split(separator: "\r\n", omittingEmptySubsequences: false).dropFirst()
+        var contentLengths: [String] = []
+        for line in lines {
+            guard let colon = line.firstIndex(of: ":"), colon != line.startIndex else {
+                throw OpenAIHTTPRequestError.malformedRequest
+            }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if name == "content-length" {
+                contentLengths.append(value)
+            }
+            if name == "transfer-encoding", value.lowercased() != "identity" {
+                throw OpenAIHTTPRequestError.unsupportedTransferEncoding
+            }
+        }
+        guard contentLengths.count <= 1, let value = contentLengths.first else {
+            if contentLengths.count > 1 || request.method.uppercased() == "POST" {
+                throw OpenAIHTTPRequestError.invalidContentLength
+            }
+            return 0
+        }
+        guard !value.isEmpty, value.allSatisfy({ $0.isASCII && $0.isNumber }), let length = Int(value) else {
+            throw OpenAIHTTPRequestError.invalidContentLength
+        }
+        guard length <= OpenAIClusterRouter.maxRequestBytes else {
+            throw OpenAIHTTPRequestError.payloadTooLarge
+        }
+        return length
+    }
+
+    private static func requestLine(_ header: Data) throws -> (method: String, path: String) {
+        guard let text = String(data: header, encoding: .utf8),
+              let line = text.split(separator: "\r\n", omittingEmptySubsequences: false).first
+        else { throw OpenAIHTTPRequestError.malformedRequest }
+        let parts = line.split(separator: " ", omittingEmptySubsequences: false)
+        guard parts.count == 3, !parts[0].isEmpty, parts[1].hasPrefix("/"),
+              parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0"
+        else { throw OpenAIHTTPRequestError.malformedRequest }
+        return (String(parts[0]), String(parts[1]))
+    }
+}
+
 public final class OpenAIHTTPServer: @unchecked Sendable {
+    private static let maxHeaderBytes = 16 * 1024
     private let router: OpenAIClusterRouter
     private let listenFD: Int32
+    private let readTimeoutSeconds: Double
     public let port: UInt16
     private let lock = NSLock()
     private var stopped = false
 
-    public init(host: String = "127.0.0.1", port: UInt16 = 0, router: OpenAIClusterRouter) throws {
+    public init(
+        host: String = "127.0.0.1",
+        port: UInt16 = 0,
+        router: OpenAIClusterRouter,
+        readTimeoutSeconds: Double = 30
+    ) throws {
+        guard readTimeoutSeconds.isFinite, readTimeoutSeconds > 0, readTimeoutSeconds <= 3_600 else {
+            throw OpenAIServerError.invalidRequest("read timeout must be in (0...3600] seconds")
+        }
         self.router = router
+        self.readTimeoutSeconds = readTimeoutSeconds
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw OpenAIServerError.socketFailed("socket", errno) }
         var yes: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -276,58 +665,153 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
     }
 
     public func acceptOne() throws {
-        let client = Darwin.accept(listenFD, nil, nil)
-        guard client >= 0 else { throw OpenAIServerError.socketFailed("accept", errno) }
-        defer { _ = Darwin.close(client) }
-        var raw = Data()
-        var buf = [UInt8](repeating: 0, count: 4096)
-        let maxTotal = OpenAIClusterRouter.maxRequestBytes + 16_384
-        var headerEnd: Range<Data.Index>?
-        var contentLength = 0
-        while raw.count < maxTotal {
-            let n = Darwin.read(client, &buf, buf.count)
-            if n <= 0 { break }
-            raw.append(buf, count: n)
-            if headerEnd == nil, let range = raw.range(of: Data("\r\n\r\n".utf8)) {
-                headerEnd = range
-                if let headerStr = String(data: raw[..<range.lowerBound], encoding: .utf8) {
-                    for line in headerStr.split(separator: "\r\n") {
-                        if line.lowercased().hasPrefix("content-length:") {
-                            contentLength = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0
-                        }
-                    }
-                }
-            }
-            if let range = headerEnd, raw.count - range.upperBound >= contentLength {
+        let client: Int32
+        while true {
+            let accepted = Darwin.accept(listenFD, nil, nil)
+            if accepted >= 0 {
+                client = accepted
                 break
             }
+            if errno == EINTR { continue }
+            lock.lock()
+            let wasStopped = stopped
+            lock.unlock()
+            if wasStopped { throw OpenAIServerError.stopped }
+            throw OpenAIServerError.socketFailed("accept", errno)
         }
-        let response: OpenAIHTTPResponse
-        if let range = headerEnd,
-           let headerStr = String(data: raw[..<range.lowerBound], encoding: .utf8),
-           let firstLine = headerStr.split(separator: "\r\n").first
-        {
-            let parts = firstLine.split(separator: " ")
-            if parts.count >= 2 {
-                let method = String(parts[0])
-                let path = String(parts[1])
-                let body = raw[range.upperBound..<min(raw.count, range.upperBound + max(0, contentLength))]
-                response = router.handle(method: method, path: path, body: Data(body))
-            } else {
-                response = OpenAIHTTPResponse(statusCode: 400, statusText: "Bad Request", body: Data("{\"error\":\"malformed request line\"}".utf8))
+        defer { _ = Darwin.close(client) }
+        var yes: Int32 = 1
+        _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        let request: OpenAIHTTPRequest
+        do {
+            request = try readRequest(client)
+        } catch let error as OpenAIHTTPRequestError {
+            try Self.writeAll(to: client, data: response(for: error).serialize())
+            return
+        } catch OpenAIServerError.readTimeout {
+            let body = Data("{\"error\":{\"message\":\"request read timed out\",\"type\":\"invalid_request_error\"}}".utf8)
+            let response = OpenAIHTTPResponse(statusCode: 408, statusText: "Request Timeout", body: body)
+            try Self.writeAll(to: client, data: response.serialize())
+            return
+        }
+        var streamStarted = false
+        let response = router.handle(
+            method: request.method,
+            path: request.path,
+            body: request.body,
+            streamEventWriter: { event in
+                if !streamStarted {
+                    let header = OpenAIHTTPResponse(
+                        statusCode: 200, statusText: "OK", contentType: "text/event-stream", body: Data()
+                    ).serializeStreamingHeaders()
+                    try Self.writeAll(to: client, data: header)
+                    streamStarted = true
+                }
+                try Self.writeAll(to: client, data: event)
             }
-        } else {
-            response = OpenAIHTTPResponse(statusCode: 400, statusText: "Bad Request", body: Data("{\"error\":\"malformed HTTP request\"}".utf8))
+        )
+        if !streamStarted {
+            try Self.writeAll(to: client, data: response.serialize())
         }
-        let wire = response.serialize()
-        wire.withUnsafeBytes { ptr in
-            guard let base = ptr.baseAddress else { return }
+    }
+
+    private func readRequest(_ client: Int32) throws -> OpenAIHTTPRequest {
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(readTimeoutSeconds * 1_000_000_000)
+        var raw = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        var expectedCount: Int?
+        while true {
+            if let expectedCount, raw.count >= expectedCount { break }
+            try waitReadable(client, deadline: deadline)
+            let count = Darwin.read(client, &buffer, buffer.count)
+            if count < 0 {
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK { throw OpenAIServerError.readTimeout }
+                throw OpenAIServerError.socketFailed("read", errno)
+            }
+            if count == 0 { throw OpenAIHTTPRequestError.incompleteBody }
+            raw.append(buffer, count: count)
+            if raw.count > OpenAIClusterRouter.maxRequestBytes + Self.maxHeaderBytes {
+                throw OpenAIHTTPRequestError.payloadTooLarge
+            }
+            if expectedCount == nil, let headerEnd = raw.range(of: Data("\r\n\r\n".utf8)) {
+                guard headerEnd.lowerBound <= Self.maxHeaderBytes else {
+                    throw OpenAIHTTPRequestError.headerTooLarge
+                }
+                let length = try OpenAIHTTPRequest.bodyLength(header: Data(raw[..<headerEnd.lowerBound]))
+                expectedCount = headerEnd.upperBound + length
+            } else if raw.count > Self.maxHeaderBytes {
+                throw OpenAIHTTPRequestError.headerTooLarge
+            }
+        }
+        return try OpenAIHTTPRequest.parse(raw)
+    }
+
+    private func waitReadable(_ client: Int32, deadline: UInt64) throws {
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else { throw OpenAIServerError.readTimeout }
+            let remainingMilliseconds = Int32(min(
+                UInt64(Int32.max), (deadline - now + 999_999) / 1_000_000
+            ))
+            var descriptor = pollfd(fd: client, events: Int16(POLLIN), revents: 0)
+            let result = Darwin.poll(&descriptor, 1, remainingMilliseconds)
+            if result > 0 { return }
+            if result == 0 { throw OpenAIServerError.readTimeout }
+            if errno != EINTR { throw OpenAIServerError.socketFailed("poll", errno) }
+        }
+    }
+
+    private func response(for error: OpenAIHTTPRequestError) -> OpenAIHTTPResponse {
+        let message: String
+        let status: Int
+        switch error {
+        case .invalidContentLength:
+            message = "invalid Content-Length"
+            status = 400
+        case .incompleteBody:
+            message = "incomplete request body"
+            status = 400
+        case .payloadTooLarge:
+            message = "request body exceeds \(OpenAIClusterRouter.maxRequestBytes) bytes"
+            status = 413
+        case .unsupportedTransferEncoding:
+            message = "Transfer-Encoding is not supported"
+            status = 400
+        case .headerTooLarge:
+            message = "request headers exceed \(Self.maxHeaderBytes) bytes"
+            status = 431
+        case .malformedRequest:
+            message = "malformed HTTP request"
+            status = 400
+        }
+        let text = status == 413 ? "Payload Too Large" : status == 431 ? "Request Header Fields Too Large" : "Bad Request"
+        let payload = "{\"error\":{\"message\":\(jsonString(message)),\"type\":\"invalid_request_error\"}}"
+        return OpenAIHTTPResponse(statusCode: status, statusText: text, body: Data(payload.utf8))
+    }
+
+    static func writeAll(to client: Int32, data: Data) throws {
+        try data.withUnsafeBytes { pointer in
+            guard let base = pointer.baseAddress else { return }
             var sent = 0
-            while sent < wire.count {
-                let w = Darwin.write(client, base.advanced(by: sent), wire.count - sent)
-                if w <= 0 { break }
-                sent += w
+            while sent < data.count {
+                let written = Darwin.write(client, base.advanced(by: sent), data.count - sent)
+                if written > 0 {
+                    sent += written
+                } else if written < 0, errno == EINTR {
+                    continue
+                } else {
+                    throw OpenAIServerError.socketFailed("write", written == 0 ? EPIPE : errno)
+                }
             }
         }
+    }
+
+    private func jsonString(_ value: String) -> String {
+        guard let data = try? JSONEncoder().encode(value),
+              let encoded = String(data: data, encoding: .utf8)
+        else { return "\"\"" }
+        return encoded
     }
 }

@@ -1,11 +1,32 @@
 import Foundation
 import Tokenizers
 
-public struct QwenRawTokenizer {
+public struct QwenChatMessage: Equatable, Sendable {
+    public let role: String
+    public let content: String
+
+    public init(role: String, content: String) {
+        self.role = role
+        self.content = content
+    }
+}
+
+public enum QwenRawTokenizerError: Error, Equatable, Sendable {
+    case nonMonotonicDetokenization
+}
+
+public struct QwenRawTokenizer: Sendable {
     private let tokenizer: any Tokenizer
+    private let chatTemplate: String?
 
     public init(tokenizerDirectory: URL) async throws {
         tokenizer = try await AutoTokenizer.from(modelFolder: tokenizerDirectory)
+        let templateURL = tokenizerDirectory.appendingPathComponent("chat_template.jinja")
+        if FileManager.default.fileExists(atPath: templateURL.path) {
+            chatTemplate = try String(contentsOf: templateURL, encoding: .utf8)
+        } else {
+            chatTemplate = nil
+        }
     }
 
     public func encode(_ text: String) -> [Int] {
@@ -14,5 +35,41 @@ public struct QwenRawTokenizer {
 
     public func decode(_ tokens: [Int], skipSpecialTokens: Bool = true) -> String {
         tokenizer.decode(tokens: tokens, skipSpecialTokens: skipSpecialTokens)
+    }
+
+    public func formatChatPrompt(messages: [QwenChatMessage]) throws -> String {
+        let templateMessages: [Tokenizers.Message] = messages.map {
+            ["role": $0.role, "content": $0.content]
+        }
+        let ids = try tokenizer.applyChatTemplate(
+            messages: templateMessages,
+            chatTemplate: chatTemplate.map(ChatTemplateArgument.literal),
+            addGenerationPrompt: true,
+            truncation: false,
+            maxLength: nil,
+            tools: nil
+        )
+        return decode(ids, skipSpecialTokens: false)
+    }
+}
+
+public struct QwenIncrementalDetokenizer: Sendable {
+    private let tokenizer: QwenRawTokenizer
+    private var tokens: [Int] = []
+    public private(set) var text = ""
+
+    public init(tokenizer: QwenRawTokenizer) {
+        self.tokenizer = tokenizer
+    }
+
+    public mutating func append(_ token: Int) throws -> String {
+        tokens.append(token)
+        let decoded = tokenizer.decode(tokens, skipSpecialTokens: true)
+        guard decoded.hasPrefix(text) else {
+            throw QwenRawTokenizerError.nonMonotonicDetokenization
+        }
+        let delta = String(decoded.dropFirst(text.count))
+        text = decoded
+        return delta
     }
 }

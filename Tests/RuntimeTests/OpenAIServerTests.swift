@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import CLI
@@ -17,39 +18,247 @@ final class OpenAIServerTests: XCTestCase {
         XCTAssertEqual(models.statusCode, 200)
         let decoded = try JSONDecoder().decode(OpenAIModelList.self, from: models.body)
         XCTAssertEqual(decoded.data.first?.id, "qwen3.8-flash-next-hybrid")
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: models.body) as? [String: Any])
+        let model = try XCTUnwrap((object["data"] as? [[String: Any]])?.first)
+        XCTAssertGreaterThan(try XCTUnwrap(model["created"] as? Int), 0)
     }
 
-    func testChatCompletionJSONAndSSEStreaming() throws {
+    func testChatPromptUsesExactChatMLForSystemUserAndAssistantTurns() throws {
+        var capturedPrompt = ""
         let router = OpenAIClusterRouter(
             readinessCheck: { true },
             generateText: { prompt, maxTok in
-                XCTAssertTrue(prompt.contains("user: hi"))
+                capturedPrompt = prompt
                 XCTAssertEqual(maxTok, 16)
                 return ("hello", 2, 1)
             }
         )
         let req = OpenAIChatCompletionRequest(
             model: "qwen3.8-flash-next-hybrid",
-            messages: [OpenAIChatMessage(role: "user", content: "hi")],
+            messages: [
+                OpenAIChatMessage(role: "system", content: " Be precise. \n"),
+                OpenAIChatMessage(role: "user", content: "hi"),
+                OpenAIChatMessage(role: "assistant", content: "hello"),
+                OpenAIChatMessage(role: "user", content: "again"),
+            ],
             maxTokens: 16,
             stream: false
         )
         let res = router.handle(method: "POST", path: "/v1/chat/completions", body: try JSONEncoder().encode(req))
         XCTAssertEqual(res.statusCode, 200)
-        XCTAssertEqual(res.contentType, "application/json")
-        XCTAssertTrue(String(data: res.body, encoding: .utf8)?.contains("\"content\":\"hello\"") == true)
+        XCTAssertEqual(capturedPrompt, "<|im_start|>system\nBe precise.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nhello<|im_end|>\n<|im_start|>user\nagain<|im_end|>\n<|im_start|>assistant\n")
+    }
 
-        let streamReq = OpenAIChatCompletionRequest(
+    func testResponsesHaveUniqueIDsCreatedUsageAndCorrectFinishReason() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, maxTok in ("hello", 3, maxTok) }
+        )
+        let req = OpenAICompletionRequest(
+            model: "qwen3.8-flash-next-hybrid", prompt: "hello", maxTokens: 2, stream: false
+        )
+        let body = try JSONEncoder().encode(req)
+        let first = try jsonObject(router.handle(method: "POST", path: "/v1/completions", body: body))
+        let second = try jsonObject(router.handle(method: "POST", path: "/v1/completions", body: body))
+        let firstID = try XCTUnwrap(first["id"] as? String)
+        XCTAssertNotEqual(firstID, second["id"] as? String)
+        XCTAssertTrue(firstID.hasPrefix("cmpl-"))
+        XCTAssertGreaterThan(try XCTUnwrap(first["created"] as? Int), 0)
+        let choice = try XCTUnwrap((first["choices"] as? [[String: Any]])?.first)
+        XCTAssertEqual(choice["finish_reason"] as? String, "length")
+        let usage = try XCTUnwrap(first["usage"] as? [String: Any])
+        XCTAssertEqual(usage["prompt_tokens"] as? Int, 3)
+        XCTAssertEqual(usage["completion_tokens"] as? Int, 2)
+        XCTAssertEqual(usage["total_tokens"] as? Int, 5)
+    }
+
+    func testStopFinishReasonWhenGenerationEndsBeforeTokenLimit() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("done", 4, 1) }
+        )
+        let req = OpenAICompletionRequest(
+            model: "qwen3.8-flash-next-hybrid", prompt: "hello", maxTokens: 8, stream: false
+        )
+        let object = try jsonObject(router.handle(
+            method: "POST", path: "/v1/completions", body: JSONEncoder().encode(req)
+        ))
+        let choice = try XCTUnwrap((object["choices"] as? [[String: Any]])?.first)
+        XCTAssertEqual(choice["finish_reason"] as? String, "stop")
+    }
+
+    func testUnknownModelIsRejectedBeforeGeneration() throws {
+        var generated = false
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in
+                generated = true
+                return ("bad", 0, 0)
+            }
+        )
+        let req = OpenAICompletionRequest(model: "other", prompt: "hello", maxTokens: 4, stream: false)
+        let response = router.handle(
+            method: "POST", path: "/v1/completions", body: try JSONEncoder().encode(req)
+        )
+        XCTAssertEqual(response.statusCode, 404)
+        XCTAssertFalse(generated)
+    }
+
+    func testChatSSEHasSeparateRoleContentFinishAndDoneEvents() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("hello", 2, 1) }
+        )
+        let req = OpenAIChatCompletionRequest(
             model: "qwen3.8-flash-next-hybrid",
             messages: [OpenAIChatMessage(role: "user", content: "hi")],
             maxTokens: 16,
             stream: true
         )
-        let streamRes = router.handle(method: "POST", path: "/v1/chat/completions", body: try JSONEncoder().encode(streamReq))
-        XCTAssertEqual(streamRes.statusCode, 200)
-        XCTAssertEqual(streamRes.contentType, "text/event-stream")
-        let sse = String(data: streamRes.body, encoding: .utf8) ?? ""
-        XCTAssertTrue(sse.contains("data: [DONE]"))
+        let response = router.handle(method: "POST", path: "/v1/chat/completions", body: try JSONEncoder().encode(req))
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(response.contentType, "text/event-stream")
+        let sse = String(decoding: response.body, as: UTF8.self)
+        let events = sse.components(separatedBy: "\n\n").filter { !$0.isEmpty }
+        guard events.count == 4 else {
+            XCTFail("expected 4 SSE events, got \(events.count): \(events)")
+            return
+        }
+        XCTAssertTrue(events[0].contains("\"role\":\"assistant\""))
+        XCTAssertTrue(events[1].contains("\"content\":\"hello\""))
+        XCTAssertTrue(events[2].contains("\"finish_reason\":\"stop\""))
+        XCTAssertEqual(events[3], "data: [DONE]")
+    }
+
+    func testIncrementalGeneratorWritesEachSSEEventAsItArrives() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _, emit in
+                try emit("hel")
+                try emit("lo")
+                return OpenAIGenerationResult(
+                    text: "hello", promptTokens: 2, completionTokens: 2, finishReason: .stop
+                )
+            }
+        )
+        let req = OpenAIChatCompletionRequest(
+            model: "qwen3.8-flash-next-hybrid",
+            messages: [OpenAIChatMessage(role: "user", content: "hi")],
+            maxTokens: 16,
+            stream: true
+        )
+        var written: [String] = []
+        let response = router.handle(
+            method: "POST", path: "/v1/chat/completions", body: try JSONEncoder().encode(req),
+            streamEventWriter: { written.append(String(decoding: $0, as: UTF8.self)) }
+        )
+        XCTAssertEqual(written.count, 5)
+        XCTAssertTrue(written[0].contains("\"role\":\"assistant\""))
+        XCTAssertTrue(written[1].contains("\"content\":\"hel\""))
+        XCTAssertTrue(written[2].contains("\"content\":\"lo\""))
+        XCTAssertTrue(written[3].contains("\"finish_reason\":\"stop\""))
+        XCTAssertTrue(written[3].contains("\"completion_tokens\":2"))
+        let finalData = try XCTUnwrap(written[3].dropFirst(6).data(using: .utf8))
+        let finalObject = try XCTUnwrap(JSONSerialization.jsonObject(with: finalData) as? [String: Any])
+        let finalChoice = try XCTUnwrap((finalObject["choices"] as? [[String: Any]])?.first)
+        XCTAssertEqual((finalChoice["delta"] as? [String: Any])?.isEmpty, true)
+        XCTAssertEqual(written[4], "data: [DONE]\n\n")
+        XCTAssertEqual(String(decoding: response.body, as: UTF8.self), written.joined())
+        let ids = written.dropLast().compactMap { event -> String? in
+            guard let data = event.dropFirst(6).data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { return nil }
+            return object["id"] as? String
+        }
+        XCTAssertEqual(Set(ids).count, 1)
+    }
+
+    func testInvalidTokenLimitsAndEmptyPromptsAreBoundedErrors() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("unused", 0, 0) }
+        )
+        for maxTokens in [0, -1, OpenAIClusterRouter.maxGenerationTokens + 1] {
+            let req = OpenAICompletionRequest(
+                model: "qwen3.8-flash-next-hybrid", prompt: "hello", maxTokens: maxTokens, stream: false
+            )
+            XCTAssertEqual(router.handle(
+                method: "POST", path: "/v1/completions", body: try JSONEncoder().encode(req)
+            ).statusCode, 400)
+        }
+        let empty = OpenAICompletionRequest(
+            model: "qwen3.8-flash-next-hybrid", prompt: "", maxTokens: 1, stream: false
+        )
+        XCTAssertEqual(router.handle(
+            method: "POST", path: "/v1/completions", body: try JSONEncoder().encode(empty)
+        ).statusCode, 400)
+    }
+
+    func testCompletionStreamDeltaThenFailureTerminatesWithOneErrorAndDone() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _, emit in
+                try emit("partial")
+                throw OpenAIServerError.invalidRequest(String(repeating: "x", count: 10_000))
+            }
+        )
+        let req = OpenAICompletionRequest(
+            model: "qwen3.8-flash-next-hybrid", prompt: "hello", maxTokens: 4, stream: true
+        )
+        var written: [String] = []
+        let response = router.handle(
+            method: "POST", path: "/v1/completions", body: try JSONEncoder().encode(req),
+            streamEventWriter: { written.append(String(decoding: $0, as: UTF8.self)) }
+        )
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(response.contentType, "text/event-stream")
+        XCTAssertEqual(written.count, 3)
+        guard written.count == 3 else { return }
+        XCTAssertTrue(written[0].contains("\"text\":\"partial\""))
+        XCTAssertTrue(written[1].contains("\"error\""))
+        XCTAssertTrue(written[1].contains("\"type\":\"server_error\""))
+        XCTAssertLessThan(written[1].count, 2_048)
+        XCTAssertEqual(written.filter { $0.contains("\"error\"") }.count, 1)
+        XCTAssertEqual(written[2], "data: [DONE]\n\n")
+        XCTAssertEqual(String(decoding: response.body, as: UTF8.self), written.joined())
+    }
+
+    func testCompletionStreamFailureBeforeDeltaRemainsNormalHTTPError() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _, _ in
+                throw OpenAIServerError.invalidRequest("preflight failed")
+            }
+        )
+        let req = OpenAICompletionRequest(
+            model: "qwen3.8-flash-next-hybrid", prompt: "hello", maxTokens: 4, stream: true
+        )
+        var written: [String] = []
+        let response = router.handle(
+            method: "POST", path: "/v1/completions", body: try JSONEncoder().encode(req),
+            streamEventWriter: { written.append(String(decoding: $0, as: UTF8.self)) }
+        )
+        XCTAssertTrue(written.isEmpty)
+        XCTAssertEqual(response.statusCode, 400)
+        XCTAssertEqual(response.contentType, "application/json")
+        XCTAssertTrue(String(decoding: response.body, as: UTF8.self).contains("preflight failed"))
+    }
+
+    func testGenerationFailuresReturnBoundedServerError() throws {
+        let message = String(repeating: "x", count: 10_000)
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in throw OpenAIServerError.socketFailed(message, 1) }
+        )
+        let req = OpenAICompletionRequest(
+            model: "qwen3.8-flash-next-hybrid", prompt: "hello", maxTokens: 1, stream: false
+        )
+        let response = router.handle(
+            method: "POST", path: "/v1/completions", body: try JSONEncoder().encode(req)
+        )
+        XCTAssertEqual(response.statusCode, 500)
+        XCTAssertLessThan(response.body.count, 2_048)
+        XCTAssertFalse(String(decoding: response.body, as: UTF8.self).contains(message))
     }
 
     func testOversizedPayloadAndNotReadyAreRejected() {
@@ -79,5 +288,60 @@ final class OpenAIServerTests: XCTestCase {
         wait(for: [exp], timeout: 5.0)
         let decoded = try JSONDecoder().decode(OpenAIModelList.self, from: data)
         XCTAssertEqual(decoded.data.first?.id, "qwen3.8-flash-next-hybrid")
+    }
+
+    func testMalformedContentLengthReturnsExplicit400() throws {
+        let response = try serveRaw("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: nope\r\n\r\n{}")
+        let header = String(decoding: response, as: UTF8.self)
+        XCTAssertTrue(header.contains("HTTP/1.1 400"))
+        XCTAssertTrue(header.contains("invalid Content-Length"))
+    }
+
+    private func jsonObject(_ response: OpenAIHTTPResponse) throws -> [String: Any] {
+        XCTAssertEqual(response.statusCode, 200, String(decoding: response.body, as: UTF8.self))
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+    }
+
+    private func serveRaw(_ request: String) throws -> Data {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("ok", 1, 1) }
+        )
+        let server = try OpenAIHTTPServer(host: "127.0.0.1", port: 0, router: router)
+        defer { server.stop() }
+        let exp = expectation(description: "raw request")
+        DispatchQueue.global(qos: .userInitiated).async {
+            try? server.acceptOne()
+            exp.fulfill()
+        }
+        let client = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(client, 0)
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = server.port.bigEndian
+        XCTAssertEqual(inet_pton(AF_INET, "127.0.0.1", &address.sin_addr), 1)
+        let connected = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(client, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(connected, 0)
+        defer { Darwin.close(client) }
+        let bytes = Array(request.utf8)
+        let written = bytes.withUnsafeBytes { pointer in
+            Darwin.write(client, pointer.baseAddress, bytes.count)
+        }
+        XCTAssertEqual(written, bytes.count)
+        Darwin.shutdown(client, SHUT_WR)
+        var response = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let count = Darwin.read(client, &buffer, buffer.count)
+            if count <= 0 { break }
+            response.append(buffer, count: count)
+        }
+        wait(for: [exp], timeout: 5.0)
+        return response
     }
 }
