@@ -149,7 +149,7 @@ public final class DistributedBatchExecutor {
 
         if let lastRoutes = allRoutes.last {
             let predicted = prefetcher.recordAndPredictNext(
-                layer: layer, routedExperts: lastRoutes.map(\.expertID), maxPrefetch: 6
+                layer: layer, routedExperts: lastRoutes.map(\.expertID), maxPrefetch: 0
             )
             backend.prefetchExpertKeys(predicted)
         }
