@@ -191,6 +191,9 @@ public struct RunModelReport: Codable, Equatable, Sendable {
     public let lastLayerNVMeSeconds: Double
     public let lastLayerOtherSeconds: Double
     public let timingBreakdownSeconds: [String: Double]?
+    public let mtpProposed: Int?
+    public let mtpAccepted: Int?
+    public let mtpDraftSeconds: Double?
     public let decodeMeasurement: ClusterDecodeMeasurement?
 }
 
@@ -297,6 +300,9 @@ public enum RunModelCommand {
                 mtpState = nil
             }
 
+            var mtpProposedTotal = 0
+            var mtpAcceptedTotal = 0
+            var mtpDraftNs: UInt64 = 0
             let tDecodeStart = DispatchTime.now().uptimeNanoseconds
             var decodeSteps = 0
             if canDecode {
@@ -322,22 +328,30 @@ public enum RunModelCommand {
                                 throw DistributedModelRunnerError.invalidToken(draftTok)
                             }
                             try runtime.coordinatedTransport.broadcastFP32(&broadcastEmb, root: root)
+                            let tDraft0 = DispatchTime.now().uptimeNanoseconds
+                            var draftedToken = 0
                             let draftResult = try mtpAdapter.draft(
                                 hidden: draftHidden,
                                 embedding: broadcastEmb,
                                 state: mtpState,
-                                lmHead: { _ in [0] }
+                                lmHead: { mixedHidden in
+                                    let decision = try runtime.backend.finalDecisionFromHidden(
+                                        hidden: mixedHidden,
+                                        vocabularySize: config.vocabularySize,
+                                        transport: runtime.coordinatedTransport
+                                    )
+                                    draftedToken = decision.token
+                                    return [decision.logit]
+                                }
                             )
+                            mtpDraftNs += DispatchTime.now().uptimeNanoseconds - tDraft0
                             draftHidden = draftResult.residual
-                            let decision = try runtime.backend.finalDecision(
-                                residual: draftHidden.map(Float16.init),
-                                vocabularySize: config.vocabularySize,
-                                transport: runtime.coordinatedTransport
-                            )
-                            drafts.append(decision.token)
-                            draftTok = decision.token
+                            drafts.append(draftedToken)
+                            draftTok = draftedToken
                         }
+                        mtpProposedTotal += drafts.count
                         emitted = try runner.verifySpeculative(draftTokens: drafts)
+                        mtpAcceptedTotal += max(0, emitted.count - 1)
                         if emitted.count <= k {
                             mtpState.restore(mtpSnapshot)
                         }
@@ -424,6 +438,9 @@ public enum RunModelCommand {
                 lastLayerNVMeSeconds: nvmeSec,
                 lastLayerOtherSeconds: otherSec,
                 timingBreakdownSeconds: breakdownSec,
+                mtpProposed: mtpProposedTotal > 0 ? mtpProposedTotal : nil,
+                mtpAccepted: mtpProposedTotal > 0 ? mtpAcceptedTotal : nil,
+                mtpDraftSeconds: mtpProposedTotal > 0 ? Double(mtpDraftNs) / 1_000_000_000.0 : nil,
                 decodeMeasurement: measurement
             )
 

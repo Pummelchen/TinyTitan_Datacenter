@@ -1660,12 +1660,20 @@ extension DistributedBackend {
     public func finalDecision(
         residual: [Float16], vocabularySize: Int, transport: any DistributedRunnerTransporting
     ) throws -> (logit: Float, token: Int) {
-        guard vocabularySize > 0, vocabularySize % 4 == 0 else {
-            throw DistributedBackendError.invalidShape("vocabulary")
-        }
         let hidden = try hcRead(
             prefix: "model.language_model.hyper_connection_mixer", residual: residual
         ).input
+        return try finalDecisionFromHidden(
+            hidden: hidden, vocabularySize: vocabularySize, transport: transport
+        )
+    }
+
+    public func finalDecisionFromHidden(
+        hidden: [Float], vocabularySize: Int, transport: any DistributedRunnerTransporting
+    ) throws -> (logit: Float, token: Int) {
+        guard vocabularySize > 0, vocabularySize % 4 == 0 else {
+            throw DistributedBackendError.invalidShape("vocabulary")
+        }
         let shardSize = vocabularySize / 4
         let offset = Int(rank.rawValue) * shardSize
         let logits: [Float]
