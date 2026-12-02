@@ -571,6 +571,68 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
     }
 
+    public func routedQ4BatchPartial(
+        layer: Int,
+        inputs: [[Float]],
+        allRoutes: [[UnshardedRoute]],
+        uniqueSlices: [DistributedRoutedSlice]
+    ) throws -> [[Float]] {
+        let batchSize = inputs.count
+        guard batchSize > 0, batchSize == allRoutes.count else {
+            throw DistributedBackendError.invalidShape("routedQ4BatchPartial")
+        }
+        var descriptors: [PrefillExpertSliceDescriptor] = []
+        descriptors.reserveCapacity(uniqueSlices.count)
+        for routed in uniqueSlices {
+            let channels = Int(routed.slice.channelCount)
+            let slot = routed.cache.slotIndex
+            guard slot >= 0, slot < cacheCapacity else {
+                throw DistributedBackendError.invalidCacheSlot(slot)
+            }
+            let base = slot * slotByteStride
+            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * 36
+            descriptors.append(PrefillExpertSliceDescriptor(
+                gateUpByteOffset: UInt64(base),
+                downByteOffset: UInt64(base + gateUp),
+                expertID: UInt32(routed.route.expertID),
+                channelCount: UInt32(channels)
+            ))
+        }
+        let plan = try PrefillExpertBatchPlan(
+            tokenRoutes: allRoutes.map { tokenRoutes in
+                tokenRoutes.map {
+                    PrefillExpertRoute(expertID: UInt32($0.expertID), routingWeight: $0.weight)
+                }
+            },
+            availableSlices: descriptors
+        )
+        let batchBuffers = try PrefillExpertBatchBuffers(context: context, plan: plan)
+        let xBuf = try context.makeSharedBuffer(byteCount: batchSize * configuration.hiddenDim * 4)
+        let xPtr = xBuf.contents().bindMemory(to: Float.self, capacity: batchSize * configuration.hiddenDim)
+        for t in 0..<batchSize {
+            let base = t * configuration.hiddenDim
+            for i in 0..<configuration.hiddenDim {
+                xPtr[base + i] = Float(Float16(inputs[t][i]))
+            }
+        }
+        let outBuf = try context.makeSharedBuffer(byteCount: batchSize * configuration.hiddenDim * 4)
+        try gpu("moe.routed_q4_batch") { command in
+            try MetalOps.encodeSlicedQ4ExpertBatch(
+                context: context, commandBuffer: command,
+                slab: expertSlab, batch: batchBuffers,
+                x: xBuf, out: outBuf, hiddenDim: configuration.hiddenDim
+            )
+        }
+        let outPtr = outBuf.contents().bindMemory(to: Float.self, capacity: batchSize * configuration.hiddenDim)
+        return (0..<batchSize).map { t in
+            let base = t * configuration.hiddenDim
+            return [Float](unsafeUninitializedCapacity: configuration.hiddenDim) { buf, count in
+                for i in 0..<configuration.hiddenDim { buf[i] = outPtr[base + i] }
+                count = configuration.hiddenDim
+            }
+        }
+    }
+
     public func sharedBatchPartial(
         layer: Int, inputs: [[Float]], sharedSlice: ExpertSlice
     ) throws -> [[Float]] {

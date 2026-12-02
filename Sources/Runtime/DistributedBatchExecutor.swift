@@ -87,33 +87,49 @@ public final class DistributedBatchExecutor {
             allRoutes.append(routes)
         }
 
-        // 4. Batched MoE: 1 batched Q8 GEMM for shared expert + routed Q4 per token
+        // 4. Batched MoE: 1 batched Q8 GEMM for shared expert + 1 batched Q4 MoE for unique routed experts
         var flatMoEPartial = [Float](repeating: 0, count: batchSize * Self.hiddenDim)
         let sharedSlice = try layout.sharedSlice(layer: layerID, rank: backend.rank)
         let sharedOutputs = try backend.sharedBatchPartial(
             layer: layer, inputs: mlpReads.map(\.input), sharedSlice: sharedSlice
         )
-        for t in 0..<batchSize {
-            let routes = allRoutes[t]
-            let plan = try RoutePlan(layer: layerID, expertIDs: routes.map { UInt16($0.expertID) })
-            let reservation = cache.reserve(plan: plan)
-            let slices = try zip(routes, reservation.lookups).map { route, lookup in
-                DistributedRoutedSlice(
-                    route: route, cache: lookup,
-                    slice: try layout.routedSlice(layer: layerID, expert: UInt16(route.expertID), rank: backend.rank)
-                )
+        var uniqueExpertIDs: [UInt16] = []
+        var seenExperts: Set<UInt16> = []
+        for routes in allRoutes {
+            for r in routes {
+                let eid = UInt16(r.expertID)
+                if seenExperts.insert(eid).inserted {
+                    uniqueExpertIDs.append(eid)
+                }
             }
-            let misses = slices.filter { !$0.cache.isHit }
-            if !misses.isEmpty { try backend.loadExpertSlices(misses) }
-            let routed = try backend.routedQ4Partial(layer: layer, input: mlpReads[t].input, slices: slices)
+        }
+        let batchPlan = try RoutePlan(layer: layerID, expertIDs: uniqueExpertIDs)
+        let reservation = cache.reserve(plan: batchPlan)
+        let uniqueSlices = try zip(uniqueExpertIDs, reservation.lookups).map { eid, lookup in
+            DistributedRoutedSlice(
+                route: UnshardedRoute(expertID: Int(eid), weight: 1.0),
+                cache: lookup,
+                slice: try layout.routedSlice(layer: layerID, expert: eid, rank: backend.rank)
+            )
+        }
+        let misses = uniqueSlices.filter { !$0.cache.isHit }
+        if !misses.isEmpty { try backend.loadExpertSlices(misses) }
+        let routedOutputs = try backend.routedQ4BatchPartial(
+            layer: layer,
+            inputs: mlpReads.map(\.input),
+            allRoutes: allRoutes,
+            uniqueSlices: uniqueSlices
+        )
+        for t in 0..<batchSize {
+            let routed = routedOutputs[t]
             let shared = sharedOutputs[t]
             let base = t * Self.hiddenDim
             for i in 0..<Self.hiddenDim {
                 flatMoEPartial[base + i] = routed[i] + shared[i]
             }
-            backend.commitExpertSlices()
-            cache.commit(reservation)
         }
+        backend.commitExpertSlices()
+        cache.commit(reservation)
 
         if let lastRoutes = allRoutes.last {
             let predicted = prefetcher.recordAndPredictNext(
