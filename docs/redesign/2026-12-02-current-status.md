@@ -65,11 +65,11 @@ No valid longer TT reference exists. In particular, token sequences beyond the t
 
 ## Next qualification order
 
-1. Complete the fresh integrated suite for current `main`. The physical prompt-`[100]` regression has restored frozen token 2 to `5513`; do not extrapolate it beyond the two-token reference.
+1. Repeat the integrated node suite for the next candidate. The 382 passing behavioral tests above qualify `1016cf74` only. The physical prompt-`[100]` regression restored frozen token 2 to `5513`; longer TT parity still needs an independent reference.
 2. Complete real GDN/QSA/PLE and repeated FP16 parity using a permitted node-only reference method, then separately qualify KV8. Sparse inputs still require a sequential-state design; skipping stateful positions is invalid.
 3. Qualify complete 32K prefill/decode windows with correct outputs, checkpoint/recovery, ≤4,096 MiB physical footprint, and zero swap on every node.
 4. Complete all required ANE prefill partitions, then qualify predictive prefetch and real MTP K=1 before K=2–3. Accept 10+ tok/s only with all gates green in the same configuration.
-5. Add the OpenAI-compatible endpoint only after the underlying runner is qualified: tokenizer/detokenization, readiness, serialized sessions, request distribution, bounded errors, and SSE streaming.
+5. Qualify the implemented `ttdd serve` path on the nodes after the underlying runner passes its gates. Check tokenizer/detokenization, readiness, serialized sessions, request distribution, bounded errors, and SSE streaming.
 
 Before every distributed run, verify console/login state, all ring peers, fans, Tailscale, Wi-Fi/default route, memory/swap, and live processes on every node. Never run a degraded three-node cluster.
 
