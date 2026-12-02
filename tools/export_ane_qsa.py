@@ -20,6 +20,12 @@ PROJECTION_SPECS = {
     "gdnInProjQKV": ("linear_attn.in_proj_qkv.weight", 10240, 2560, 2560, 40, 0, False, False, False),
     "gdnInProjZ": ("linear_attn.in_proj_z.weight", 6144, 2560, 1536, 40, 0, False, False, False),
     "gdnOutProj": ("linear_attn.out_proj.weight", 2560, 6144, 2560, 24, 1, False, False, True),
+    "hcAttnDown": ("attn_hyper_connection.input_mix_weight_down.weight", 320, 10240, 320, 160, 0, False, True, True),
+    "hcAttnUp": ("attn_hyper_connection.input_mix_weight_up.weight", 10240, 320, 10240, 5, 0, False, True, True),
+    "hcMLPDown": ("mlp_hyper_connection.input_mix_weight_down.weight", 320, 10240, 320, 160, 0, False, True, True),
+    "hcMLPUp": ("mlp_hyper_connection.input_mix_weight_up.weight", 10240, 320, 10240, 5, 0, False, True, True),
+    "moeRouterGate": ("mlp.gate.weight", 512, 2560, 512, 40, 0, False, True, True),
+    "moeSharedGate": ("mlp.shared_expert_gate.weight", 1, 2560, 1, 40, 0, False, True, True),
 }
 
 
@@ -37,7 +43,12 @@ def load_shard(root, layer, stage="qsaQProj"):
         raise ValueError("requires a V3 package")
     if stage not in PROJECTION_SPECS:
         raise ValueError(f"unsupported ANE projection stage {stage}")
-    valid_layer = layer in range(3, 48, 4) if stage.startswith("qsa") else layer in range(0, 48, 4)
+    if stage.startswith("qsa"):
+        valid_layer = layer in range(3, 48, 4)
+    elif stage.startswith("gdn"):
+        valid_layer = layer in range(0, 48, 4)
+    else:
+        valid_layer = layer in range(48)
     if not valid_layer:
         raise ValueError(f"layer {layer} is incompatible with {stage}")
     suffix, global_rows, global_columns, rows, groups, dimension, pairwise, full_replica, contiguous = PROJECTION_SPECS[stage]
@@ -106,24 +117,37 @@ def export(root, layer, output, stage="qsaQProj"):
     tiles, rank, tensor, identity = load_shard(root.resolve(), layer, stage)
     rows, groups = tiles.shape[:2]
     columns = groups * 64
+    model_columns = 2048 if stage in ("hcAttnUp", "hcMLPUp") else columns
     batch = 16 if stage in ("qsaOProj", "gdnOutProj") else 8
     q8 = tiles[:, :, :64].reshape((rows, columns)).copy()
     scale = bf16(tiles[:, :, 64:66])
     bias = bf16(tiles[:, :, 66:68])
     if not np.isfinite(scale).all() or not np.isfinite(bias).all():
         raise ValueError("nonfinite affine metadata")
-    # TT v6.3 materializes affine weights into FP16 constants for Core ML.
-    # Perform the original unsigned group-64 affine transform in FP32, then
-    # round each effective weight once. The V3 files remain the source.
-    weight = (q8.reshape(rows, groups, 64).astype(np.float32) * scale[:, :, None]
-              + bias[:, :, None]).astype(np.float16).reshape(rows, columns)
-    if not np.isfinite(weight).all():
+    effective = (q8.reshape(rows, groups, 64).astype(np.float32) * scale[:, :, None]
+                 + bias[:, :, None]).reshape(rows, columns)
+    weight = effective.astype(np.float16)
+    residual = ((effective - weight.astype(np.float32)).astype(np.float16)
+                if stage.startswith("hc") else None)
+    if model_columns != columns:
+        def pad(value):
+            padded = np.zeros((rows, model_columns), dtype=np.float16)
+            padded[:, :columns] = value
+            return padded
+        weight = pad(weight)
+        residual = pad(residual)
+    if (not np.isfinite(weight).all()
+            or (residual is not None and not np.isfinite(residual).all())):
         raise ValueError("projection weights exceed the ANE FP16 range")
+    combined_weight = np.concatenate((weight, residual), axis=1) if residual is not None else weight
+    input_columns = 2 * model_columns if residual is not None else model_columns
 
-    @mb.program(input_specs=[mb.TensorSpec(shape=(batch, columns), dtype=types.fp16)],
+    @mb.program(input_specs=[mb.TensorSpec(shape=(batch, input_columns), dtype=types.fp16)],
                 opset_version=ct.target.macOS13)
     def projection(hidden):
-        return mb.linear(x=hidden, weight=weight, name="query_gate")
+        if residual is not None:
+            return mb.linear(x=hidden, weight=combined_weight, name="query_gate")
+        return mb.linear(x=hidden, weight=combined_weight, name="query_gate")
 
     model = ct.convert(projection, convert_to="mlprogram", minimum_deployment_target=ct.target.macOS13,
                        compute_precision=ct.precision.FLOAT16, skip_model_load=True)

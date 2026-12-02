@@ -76,6 +76,22 @@ class ANEProjectionPlacementTests(unittest.TestCase):
                 self.assertEqual(tiles.shape, (rows, groups, 68))
                 self.assertTrue(tensor.endswith(suffix))
 
+    def test_hc_and_router_projections_use_complete_replicas(self) -> None:
+        cases = (
+            ("hcAttnDown", 3, "input_mix_weight_down.weight", 320, 160),
+            ("hcAttnUp", 3, "input_mix_weight_up.weight", 10240, 5),
+            ("hcMLPDown", 3, "input_mix_weight_down.weight", 320, 160),
+            ("hcMLPUp", 3, "input_mix_weight_up.weight", 10240, 5),
+            ("moeRouterGate", 0, "gate.weight", 512, 40),
+            ("moeSharedGate", 0, "shared_expert_gate.weight", 1, 40),
+        )
+        for stage, layer, suffix, rows, groups in cases:
+            with self.subTest(stage=stage):
+                tiles, rank, tensor, _ = exporter.load_shard(ROOT, layer, stage)
+                self.assertEqual(rank, 2)
+                self.assertEqual(tiles.shape, (rows, groups, 68))
+                self.assertTrue(tensor.endswith(suffix))
+
     def test_projection_stage_is_rejected_for_wrong_layer_family(self) -> None:
         with self.assertRaises(ValueError):
             exporter.load_shard(ROOT, 0, "qsaKProj")

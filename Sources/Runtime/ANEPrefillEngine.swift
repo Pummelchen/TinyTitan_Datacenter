@@ -16,7 +16,7 @@ public enum ANEPrefillStage: String, CaseIterable, Codable, Sendable {
     case hcMLPDown = "mlp_hyper_connection.input_mix_weight_down.weight"
     case hcMLPUp = "mlp_hyper_connection.input_mix_weight_up.weight"
     case moeRouterGate = "mlp.gate.weight"
-    case moeSharedGate = "mlp.shared_expert.gate_proj.weight"
+    case moeSharedGate = "mlp.shared_expert_gate.weight"
     case moeSharedUp = "mlp.shared_expert.up_proj.weight"
     case moeSharedDown = "mlp.shared_expert.down_proj.weight"
 

@@ -1,0 +1,83 @@
+{
+  "rank": 3,
+  "node": "node4",
+  "packageDigest": "1d19675b12555bd3da76549cde0a27d760d2673bcfe6f3f51397e8ab84f25490",
+  "tolerance": "unchanged ReferenceTolerance.fp16",
+  "qualified": [
+    {
+      "stage": "moeRouterGate",
+      "layer": 0,
+      "batchSize": 8,
+      "inputColumns": 2560,
+      "outputRows": 512,
+      "comparedElements": 4096,
+      "mismatches": 0,
+      "maxAbsoluteError": 0.0014572144,
+      "neuralEngineOperations": ["ios16.linear"]
+    },
+    {
+      "stage": "moeSharedGate",
+      "layer": 0,
+      "batchSize": 8,
+      "inputColumns": 2560,
+      "outputRows": 1,
+      "comparedElements": 8,
+      "mismatches": 0,
+      "maxAbsoluteError": 0.0006156266,
+      "neuralEngineOperations": ["ios16.linear"]
+    },
+    {
+      "stage": "hcAttnUp",
+      "layer": 3,
+      "batchSize": 8,
+      "sourceInputColumns": 320,
+      "physicalInputColumns": 4096,
+      "outputRows": 10240,
+      "comparedElements": 81920,
+      "mismatches": 0,
+      "maxAbsoluteError": 0.0033273697,
+      "neuralEngineOperations": ["ios16.linear"]
+    },
+    {
+      "stage": "hcMLPUp",
+      "layer": 3,
+      "batchSize": 8,
+      "sourceInputColumns": 320,
+      "physicalInputColumns": 4096,
+      "outputRows": 10240,
+      "comparedElements": 81920,
+      "mismatches": 0,
+      "maxAbsoluteError": 0.0038261414,
+      "neuralEngineOperations": ["ios16.linear"]
+    }
+  ],
+  "unqualified": [
+    {
+      "stage": "hcAttnDown",
+      "layer": 3,
+      "batchSize": 8,
+      "sourceInputColumns": 10240,
+      "physicalInputColumns": 20480,
+      "comparedElements": 2560,
+      "mismatches": 3,
+      "maxAbsoluteError": 0.0046606064,
+      "neuralEngineOperations": ["ios16.linear"]
+    },
+    {
+      "stage": "hcMLPDown",
+      "layer": 3,
+      "batchSize": 8,
+      "sourceInputColumns": 10240,
+      "physicalInputColumns": 20480,
+      "comparedElements": 2560,
+      "mismatches": 1,
+      "maxAbsoluteError": 0.0048446655,
+      "neuralEngineOperations": ["ios16.linear"]
+    }
+  ],
+  "notes": [
+    "HC uses duplicated inputs and concatenated high+residual FP16 weights in one linear operation.",
+    "HC-up uses zero-weight padding to the measured ANE placement width before duplication.",
+    "HC-down remains unqualified; no tolerance or fallback was changed."
+  ]
+}

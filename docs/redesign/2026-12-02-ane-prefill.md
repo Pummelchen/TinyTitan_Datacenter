@@ -4,7 +4,7 @@
 
 `7f62f723` adds `ANEPrefillStage`, `ANEPrefillPartition`, and `ANEPrefillRegistry`, covering named QSA/GDN/HC/MoE projection stages with strict per-operation `MLComputePlan` neural-engine placement checks. The focused engine tests pass 3/3 on node1. This is generalized runtime scaffolding, not production prefill integration.
 
-All six layer-3 QSA projections—Q/K/V/O and index Q/K—and all three layer-0 GDN projections—QKV/Z/output—now have real compiled-model ANE evidence. Complete `.mlmodelc` generation/deployment for HC/MoE and nonlinear/state stages, registry wiring into distributed prefill, every-graph ANE placement, and 32K parity/memory/latency remain open. Production prefill is therefore not yet ANE-only.
+Thirteen linear stages now have real compiled-model ANE evidence: six layer-3 QSA projections, three layer-0 GDN projections, two HC-up projections, and two router/gate projections. Two HC-down projections remain unqualified. Packed-expert access, nonlinear/state stages, registry wiring into distributed prefill, every-graph ANE placement, and 32K parity/memory/latency remain open. Production prefill is therefore not yet ANE-only.
 
 ## Real QSA and GDN projection evidence
 
@@ -21,8 +21,16 @@ The generalized exporter supports contiguous row shards, sparse ordered GDN rows
 | Layer-0 GDN QKV | 8 | 20,480 | 0 | 0.0011453629 |
 | Layer-0 GDN Z | 8 | 12,288 | 0 | 0.0015375614 |
 | Layer-0 GDN output | 16 | 40,960 | 0 | 0.0008996725 |
+| Layer-0 MoE router | 8 | 4,096 | 0 | 0.0014572144 |
+| Layer-0 shared-expert gate | 8 | 8 | 0 | 0.0006156266 |
+| Layer-3 HC attention-up | 8 | 81,920 | 0 | 0.0033273697 |
+| Layer-3 HC MLP-up | 8 | 81,920 | 0 | 0.0038261414 |
 
 All models use package digest `1d19675b12555bd3da76549cde0a27d760d2673bcfe6f3f51397e8ab84f25490` on rank 3. The driver compares against original Q8 payload values using FP64 accumulation and checks repeated and padded-partial determinism.
+
+The four HC mixing matrices and two router/gate matrices are complete replicas. The shared-gate stage was corrected from the nonexistent `mlp.shared_expert.gate_proj.weight` to the packaged `mlp.shared_expert_gate.weight`. HC-up requires zero-weight padding from 320 source columns to 2,048 physical columns for ANE placement; high+residual FP16 weights and duplicated inputs are combined into one linear, producing 4,096 physical inputs. HC-down uses the same high+residual formulation at 20,480 physical inputs without padding.
+
+**HC-down remains unqualified.** Attention-down has 3/2,560 mismatches (maximum absolute error 0.0046606064) and MLP-down has 1/2,560 (0.0048446655), despite ANE placement and the best tested residual formulation. The frozen FP16 tolerance was not changed and no fallback was enabled. The [combined HC/MoE result](../../benchmark/results/2026-12-02/ane-prefill/node4-hc-moe-replicas.json) records both qualified and failed stages.
 
 GDN QKV/Z rows are head-interleaved rather than contiguous rank ranges. The loader and comparator preserve sorted placement order, reject overlap and out-of-global-bounds ranges, and verify exact local coverage; the real source-Q8 comparisons above validate that order. GDN output reuses the column-shard layout and batch-16 ANE placement. Machine-readable results: [QKV](../../benchmark/results/2026-12-02/ane-prefill/node4-layer0-gdn-qkv.json), [Z](../../benchmark/results/2026-12-02/ane-prefill/node4-layer0-gdn-z.json), and [output](../../benchmark/results/2026-12-02/ane-prefill/node4-layer0-gdn-out.json).
 

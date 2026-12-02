@@ -49,10 +49,17 @@ enum ANEQSAQualification {
         case "gdnInProjQKV": stage = .gdnInProjQKV
         case "gdnInProjZ": stage = .gdnInProjZ
         case "gdnOutProj": stage = .gdnOutProj
+        case "hcAttnDown": stage = .hcAttnDown
+        case "hcAttnUp": stage = .hcAttnUp
+        case "hcMLPDown": stage = .hcMLPDown
+        case "hcMLPUp": stage = .hcMLPUp
+        case "moeRouterGate": stage = .moeRouterGate
+        case "moeSharedGate": stage = .moeSharedGate
         default: throw Failure.usage
         }
         guard (stageName.hasPrefix("qsa") && layer % 4 == 3)
                 || (stageName.hasPrefix("gdn") && layer % 4 == 0)
+                || stageName.hasPrefix("hc") || stageName.hasPrefix("moe")
         else { throw Failure.usage }
         let root = URL(fileURLWithPath: args[2], isDirectory: true)
         let manifest = try JSONDecoder().decode(NodePackageManifest.self, from: Data(contentsOf: root.appending(path: "manifest.json")))
@@ -84,10 +91,24 @@ enum ANEQSAQualification {
             (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (6_144, 2_560, 1_536, 2_560, 0, false, false, false)
         case .gdnOutProj:
             (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (2_560, 6_144, 2_560, 1_536, 1, false, false, true)
+        case .hcAttnDown, .hcMLPDown:
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (320, 10_240, 320, 20_480, 0, false, true, true)
+        case .hcAttnUp, .hcMLPUp:
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (10_240, 320, 10_240, 4_096, 0, false, true, true)
+        case .moeRouterGate:
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (512, 2_560, 512, 2_560, 0, false, true, true)
+        case .moeSharedGate:
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (1, 2_560, 1, 2_560, 0, false, true, true)
         default:
             throw Failure.usage
         }
-        let batch = stage == .qsaOProj || stage == .gdnOutProj ? 16 : 8
+        let batch: Int
+        switch stage {
+        case .qsaOProj, .gdnOutProj:
+            batch = 16
+        default:
+            batch = 8
+        }
         let descriptor = ANEPrefillPartitionDescriptor(
             layer: layer, stage: stage, rank: rank, batchSize: batch,
             inputCols: inputCols, outputRows: rows, packageDigest: digest
@@ -97,12 +118,15 @@ enum ANEQSAQualification {
             descriptor: descriptor, outputFeatureName: "query_gate"
         )
         let width = inputCols
+        let isHC = stage == .hcAttnDown || stage == .hcAttnUp || stage == .hcMLPDown || stage == .hcMLPUp
+        let generatedWidth = isHC ? width / 2 : width
         var state: UInt64 = 0x515341
         let input: [[Float16]] = (0..<batch).map { _ in
-            (0..<width).map { _ in
+            let row = (0..<generatedWidth).map { _ in
                 state = state &* 6364136223846793005 &+ 1442695040888963407
                 return Float16(Int(state >> 55) - 256) / 256
             }
+            return isHC ? row + row : row
         }
         let actual = try projection.project(input)
         let repeated = try projection.project(input)
@@ -117,7 +141,10 @@ enum ANEQSAQualification {
         }
         var covered = 0, mismatches = 0, previousEnd = 0
         var largest: Float = 0
-        let groups = width / 64
+        let sourceWidth = stage == .hcAttnUp || stage == .hcMLPUp
+            ? 320
+            : stage == .hcAttnDown || stage == .hcMLPDown ? 10_240 : width
+        let groups = sourceWidth / 64
         let tolerance = ReferenceTolerance.fp16
         let localLength = logicalDimension == 0 ? rows : width
         let logicalBase = fullReplica ? 0 : pairwise ? (rank / 2) * rows : rank * localLength
@@ -178,6 +205,9 @@ enum ANEQSAQualification {
                         largest = max(largest, delta)
                         if !delta.isFinite || delta > tolerance.absolute + tolerance.relative * max(abs(expected), abs(observed)) {
                             mismatches += 1
+                            if mismatches <= 16 {
+                                FileHandle.standardError.write(Data("mismatch token=\(token) row=\(outputRow) expected=\(expected) observed=\(observed) delta=\(delta)\n".utf8))
+                            }
                         }
                     }
                 }

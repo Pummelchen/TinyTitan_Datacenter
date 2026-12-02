@@ -17,7 +17,7 @@ final class ANEPrefillEngineTests: XCTestCase {
         )
         XCTAssertEqual(
             ANEPrefillStage.moeSharedGate.tensorName(layer: 47),
-            "model.language_model.layers.47.mlp.shared_expert.gate_proj.weight"
+            "model.language_model.layers.47.mlp.shared_expert_gate.weight"
         )
         XCTAssertEqual(
             ANEPrefillStage.qsaIndexQ.tensorName(layer: 3),
