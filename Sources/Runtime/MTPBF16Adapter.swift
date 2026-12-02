@@ -37,6 +37,8 @@ public enum MTPBF16TensorInventory {
 }
 
 import Darwin
+import Metal
+import MetalBackend
 import Package
 import Packer
 
@@ -70,6 +72,8 @@ public final class MTPBF16TensorAdapter {
     public static let defaultMaximumReadBytes = 4 * 1024 * 1024
 
     public let descriptors: [String: MTPBF16TensorDescriptor]
+    public var metalContext: MetalContext?
+    private var gpuWeightBuffers: [String: MTLBuffer] = [:]
     private let maximumReadBytes: Int
     private let readBody: (String, UInt64, UInt64) throws -> Data
 
@@ -169,6 +173,44 @@ public final class MTPBF16TensorAdapter {
         guard input.allSatisfy(\.isFinite) else { throw MTPError.nonFiniteInput(name) }
         let rows = descriptor.shape[0]
         let columns = descriptor.shape[1]
+        if let context = metalContext {
+            let weightBuf: MTLBuffer
+            if let cached = gpuWeightBuffers[name] {
+                weightBuf = cached
+            } else {
+                let totalBytes = rows * columns * 2
+                let buf = try context.makeSharedBuffer(byteCount: totalBytes)
+                let chunkSize = max(columns * 2, min(maximumReadBytes, totalBytes))
+                var copied = 0
+                while copied < totalBytes {
+                    let len = min(chunkSize, totalBytes - copied)
+                    let data = try read(named: name, offset: UInt64(copied), length: UInt64(len))
+                    _ = data.withUnsafeBytes { raw in
+                        memcpy(buf.contents().advanced(by: copied), raw.baseAddress!, len)
+                    }
+                    copied += len
+                }
+                gpuWeightBuffers[name] = buf
+                weightBuf = buf
+            }
+            let xBuf = try context.makeSharedBuffer(byteCount: columns * 4)
+            let yBuf = try context.makeSharedBuffer(byteCount: rows * 4)
+            _ = input.withUnsafeBytes { raw in
+                memcpy(xBuf.contents(), raw.baseAddress!, columns * 4)
+            }
+            guard let cb = context.commandQueue.makeCommandBuffer() else {
+                throw MetalBackendError.encoderCreationFailed
+            }
+            try MetalOps.encodeBF16GEMV(
+                context: context, commandBuffer: cb,
+                weights: weightBuf, x: xBuf, y: yBuf, rows: rows, cols: columns
+            )
+            cb.commit()
+            cb.waitUntilCompleted()
+            let ptr = yBuf.contents().bindMemory(to: Float.self, capacity: rows)
+            let out = (0..<rows).map { MTPBF16.round(ptr[$0]) }
+            return try MTPBF16.rounded(out, count: rows, name)
+        }
         let rowBytes = UInt64(columns * 2)
         guard rowBytes <= UInt64(maximumReadBytes) else {
             throw MTPBF16AdapterError.readTooLarge(name)
