@@ -214,6 +214,73 @@ public final class MTPBF16TensorAdapter {
         return values
     }
 
+    public func gemvBatch(names: [String], input: [Float]) throws -> [[Float]] {
+        guard !names.isEmpty else { return [] }
+        guard let context = metalContext else {
+            return try names.map { try gemv(named: $0, input: input) }
+        }
+        guard input.allSatisfy(\.isFinite) else { throw MTPError.nonFiniteInput(names[0]) }
+        let columns = input.count
+        var weightBufs: [(MTLBuffer, Int, Int)] = []
+        weightBufs.reserveCapacity(names.count)
+        var totalRows = 0
+        for name in names {
+            let desc = try descriptor(named: name)
+            guard desc.shape.count == 2, desc.shape[1] == columns else {
+                throw MTPBF16AdapterError.invalidDescriptor(name)
+            }
+            let rows = desc.shape[0]
+            let wBuf: MTLBuffer
+            if let cached = gpuWeightBuffers[name] {
+                wBuf = cached
+            } else {
+                let totalBytes = rows * columns * 2
+                let buf = try context.makeSharedBuffer(byteCount: totalBytes)
+                let chunkSize = max(columns * 2, min(maximumReadBytes, totalBytes))
+                var copied = 0
+                while copied < totalBytes {
+                    let len = min(chunkSize, totalBytes - copied)
+                    let data = try read(named: name, offset: UInt64(copied), length: UInt64(len))
+                    _ = data.withUnsafeBytes { raw in
+                        memcpy(buf.contents().advanced(by: copied), raw.baseAddress!, len)
+                    }
+                    copied += len
+                }
+                gpuWeightBuffers[name] = buf
+                wBuf = buf
+            }
+            weightBufs.append((wBuf, rows, totalRows))
+            totalRows += rows
+        }
+        let xBuf = try ensureScratchBuffer(&scratchXBuf, context: context, byteCount: columns * 4)
+        let yBuf = try ensureScratchBuffer(&scratchYBuf, context: context, byteCount: totalRows * 4)
+        _ = input.withUnsafeBytes { raw in
+            memcpy(xBuf.contents(), raw.baseAddress!, columns * 4)
+        }
+        try autoreleasepool {
+            guard let cb = context.commandQueue.makeCommandBuffer() else {
+                throw MetalBackendError.encoderCreationFailed
+            }
+            for (wBuf, rows, rowOffset) in weightBufs {
+                try MetalOps.encodeBF16GEMV(
+                    context: context, commandBuffer: cb,
+                    weights: wBuf, x: xBuf, y: yBuf, yOffset: rowOffset * 4,
+                    rows: rows, cols: columns
+                )
+            }
+            cb.commit()
+            cb.waitUntilCompleted()
+        }
+        let ptr = yBuf.contents().bindMemory(to: Float.self, capacity: totalRows)
+        var results: [[Float]] = []
+        results.reserveCapacity(names.count)
+        for (idx, (_, rows, rowOffset)) in weightBufs.enumerated() {
+            let out = (0..<rows).map { MTPBF16.round(ptr[rowOffset + $0]) }
+            results.append(try MTPBF16.rounded(out, count: rows, names[idx]))
+        }
+        return results
+    }
+
     public func gemv(named name: String, input: [Float]) throws -> [Float] {
         let descriptor = try descriptor(named: name)
         guard descriptor.shape.count == 2, input.count == descriptor.shape[1] else {
@@ -578,10 +645,19 @@ public final class MTPDraftPrimitiveAdapter {
         guard indexerHeads > 0, indexDescriptor.shape[0] == (indexerHeads + 1) * idim else {
             throw MTPError.invalidShape("MTP QSA indexer descriptors")
         }
-        let queryGate = try tensors.gemv(named: "\(prefix).q_proj.weight", input: input)
-        let keys = try tensors.gemv(named: "\(prefix).k_proj.weight", input: input)
-        let values = try tensors.gemv(named: "\(prefix).v_proj.weight", input: input)
-        let fusedIndex = try tensors.gemv(named: "\(prefix).indexer.index_qk_proj.weight", input: input)
+        let qkvIdx = try tensors.gemvBatch(
+            names: [
+                "\(prefix).q_proj.weight",
+                "\(prefix).k_proj.weight",
+                "\(prefix).v_proj.weight",
+                "\(prefix).indexer.index_qk_proj.weight",
+            ],
+            input: input
+        )
+        let queryGate = qkvIdx[0]
+        let keys = qkvIdx[1]
+        let values = qkvIdx[2]
+        let fusedIndex = qkvIdx[3]
         let indexQuery = Array(fusedIndex.prefix(indexerHeads * idim))
         let indexKey = Array(fusedIndex.suffix(idim))
         let attention = try MTPDraftQSA.run(
@@ -644,15 +720,23 @@ public final class MTPDraftPrimitiveAdapter {
                 routed[column] = MTPBF16.round(routed[column] + down[column] * route.weight)
             }
         }
-        let sharedGate = try tensors.gemv(named: "\(prefix).shared_expert.gate_proj.weight", input: input)
-        let sharedUp = try tensors.gemv(named: "\(prefix).shared_expert.up_proj.weight", input: input)
+        let sharedProj = try tensors.gemvBatch(
+            names: [
+                "\(prefix).shared_expert.gate_proj.weight",
+                "\(prefix).shared_expert.up_proj.weight",
+                "\(prefix).shared_expert_gate.weight",
+            ],
+            input: input
+        )
+        let sharedGate = sharedProj[0]
+        let sharedUp = sharedProj[1]
+        let gateLogit = sharedProj[2]
         guard sharedGate.count == sharedUp.count else { throw MTPError.invalidShape("MTP shared expert") }
         let sharedHidden = try MTPBF16.rounded(sharedGate.indices.map { index in
             let gate = sharedGate[index]
             return gate / (1 + exp(-gate)) * sharedUp[index]
         }, "MTP shared activation")
         let shared = try tensors.gemv(named: "\(prefix).shared_expert.down_proj.weight", input: sharedHidden)
-        let gateLogit = try tensors.gemv(named: "\(prefix).shared_expert_gate.weight", input: input)
         guard shared.count == routed.count, gateLogit.count == 1 else {
             throw MTPError.invalidShape("MTP shared output")
         }
