@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import Core
 import Package
 import Transport
@@ -430,8 +431,17 @@ public final class DistributedLayerExecutor {
         let cacheHits = routedSlices.reduce(0) { $0 + ($1.cache.isHit ? 1 : 0) }
         trace[trace.count - 1].cacheHits = cacheHits
         trace[trace.count - 1].cacheMisses = routedSlices.count - cacheHits
+        let misses = routedSlices.filter { !$0.cache.isHit }
+        let pendingSharedCB: MTLCommandBuffer?
+        if !misses.isEmpty, let concrete = backend as? DistributedBackend, !observeRoutedActivations {
+            pendingSharedCB = try concrete.beginSharedPartial(
+                layer: layer, input: mlpRead.input,
+                sharedSlice: try layout.sharedSlice(layer: layerID, rank: rank)
+            )
+        } else {
+            pendingSharedCB = nil
+        }
         try perform(.cacheLoad, trace: &trace) {
-            let misses = routedSlices.filter { !$0.cache.isHit }
             if !misses.isEmpty { try backend.loadExpertSlices(misses) }
         }
         if let concrete = backend as? DistributedBackend {
@@ -444,10 +454,17 @@ public final class DistributedLayerExecutor {
         let routedActivations: [Float16]?
         if let concrete = backend as? DistributedBackend, !observeRoutedActivations {
             moePartial = try perform(.routedQ4Partial, trace: &trace) {
-                let output = try concrete.routedAndSharedPartial(
-                    layer: layer, input: mlpRead.input, slices: routedSlices,
-                    sharedSlice: try layout.sharedSlice(layer: layerID, rank: rank)
-                )
+                let output: [Float]
+                if let pending = pendingSharedCB {
+                    output = try concrete.finishRoutedWithPendingShared(
+                        layer: layer, slices: routedSlices, pendingShared: pending
+                    )
+                } else {
+                    output = try concrete.routedAndSharedPartial(
+                        layer: layer, input: mlpRead.input, slices: routedSlices,
+                        sharedSlice: try layout.sharedSlice(layer: layerID, rank: rank)
+                    )
+                }
                 try requireBlock(output, step: .routedQ4Partial)
                 return output
             }

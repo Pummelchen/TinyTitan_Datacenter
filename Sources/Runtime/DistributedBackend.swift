@@ -744,6 +744,101 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
     }
 
+    public func beginSharedPartial(
+        layer: Int, input: [Float], sharedSlice: ExpertSlice
+    ) throws -> MTLCommandBuffer {
+        guard input.count == configuration.hiddenDim else {
+            throw DistributedBackendError.invalidShape("beginSharedPartial")
+        }
+        let weights = try loadShared(layer: layer, slice: sharedSlice)
+        let sharedGateBuf = try q8WeightBuffer(
+            named: "model.language_model.layers.\(layer).mlp.shared_expert_gate.weight",
+            shape: [1, UInt64(configuration.hiddenDim)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: (configuration.hiddenDim / 64) * 68
+        )
+        let inDst = state.blockIn.contents().bindMemory(to: Float.self, capacity: configuration.hiddenDim)
+        for i in 0..<configuration.hiddenDim { inDst[i] = Float(Float16(input[i])) }
+        guard let command = context.commandQueue.makeCommandBuffer() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        try MetalOps.encodeInlineQ8GEMV(
+            context: context, commandBuffer: command,
+            tiles: weights.gate, x: state.blockIn, y: scratchSharedGate,
+            rows: weights.channels, cols: configuration.hiddenDim
+        )
+        try MetalOps.encodeInlineQ8GEMV(
+            context: context, commandBuffer: command,
+            tiles: weights.up, x: state.blockIn, y: scratchSharedUp,
+            rows: weights.channels, cols: configuration.hiddenDim
+        )
+        try MetalOps.encodeInlineQ8GEMV(
+            context: context, commandBuffer: command,
+            tiles: sharedGateBuf, x: state.blockIn, y: scratchSharedScalar,
+            rows: 1, cols: configuration.hiddenDim
+        )
+        try MetalOps.encodeSharedSwiGLUFP16(
+            context: context, commandBuffer: command,
+            gate: scratchSharedGate, up: scratchSharedUp, out: scratchSharedHidden, count: weights.channels
+        )
+        try MetalOps.encodeInlineQ8GEMV(
+            context: context, commandBuffer: command,
+            tiles: weights.down, x: scratchSharedHidden, y: scratchSharedDown,
+            rows: configuration.hiddenDim, cols: weights.channels
+        )
+        try MetalOps.encodeSharedScalarScale(
+            context: context, commandBuffer: command,
+            data: scratchSharedDown, logit: scratchSharedScalar, count: configuration.hiddenDim
+        )
+        command.commit()
+        return command
+    }
+
+    public func finishRoutedWithPendingShared(
+        layer: Int, slices: [DistributedRoutedSlice], pendingShared: MTLCommandBuffer
+    ) throws -> [Float] {
+        guard !slices.isEmpty, slices.count <= 10 else {
+            throw DistributedBackendError.invalidShape("finishRoutedWithPendingShared")
+        }
+        var descriptors: [FusedSliceDescriptor] = []
+        var hiddenOffset: UInt32 = 0
+        var maximumChannels = 0
+        for routed in slices {
+            let channels = Int(routed.slice.channelCount)
+            let slot = routed.cache.slotIndex
+            guard slot >= 0, slot < cacheCapacity else {
+                throw DistributedBackendError.invalidCacheSlot(slot)
+            }
+            let base = slot * slotByteStride
+            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * 36
+            descriptors.append(FusedSliceDescriptor(
+                gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
+                channelCount: UInt32(channels), hiddenOffset: hiddenOffset,
+                routingWeight: routed.route.weight
+            ))
+            hiddenOffset += UInt32(channels)
+            maximumChannels = max(maximumChannels, channels)
+        }
+        let descriptorBuffer = try buffer(descriptors)
+        try gpu("moe.routed_overlapped") { command in
+            try MetalOps.encodeFusedSlicedMoE(
+                context: context, commandBuffer: command,
+                slab: expertSlab, descriptors: descriptorBuffer,
+                numSlots: slices.count, maxChannelCount: maximumChannels,
+                x: state.blockIn, hidden: state.moeHidden,
+                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim
+            )
+        }
+        pendingShared.waitUntilCompleted()
+        if let error = pendingShared.error { throw error }
+        let rPtr = state.moePartialOut.contents().bindMemory(to: Float.self, capacity: configuration.hiddenDim)
+        let sPtr = scratchSharedDown.contents().bindMemory(to: Float.self, capacity: configuration.hiddenDim)
+        return [Float](unsafeUninitializedCapacity: configuration.hiddenDim) { buf, count in
+            for i in 0..<configuration.hiddenDim { buf[i] = rPtr[i] + sPtr[i] }
+            count = configuration.hiddenDim
+        }
+    }
+
     public func routedQ4BatchPartial(
         layer: Int,
         inputs: [[Float]],
