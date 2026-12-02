@@ -1,11 +1,25 @@
 import Darwin
 import Foundation
+import Metal
 import MetalBackend
 
 public enum NVMeReaderError: Error, Equatable, Sendable {
     case openFailed(path: String, errno: Int32)
     case fcntlNoCacheFailed(errno: Int32)
     case shortRead(offset: UInt64, expected: Int, actual: Int)
+    case metalIOFailed(String)
+}
+
+public struct MetalBufferReadRequest: @unchecked Sendable {
+    public let fileOffset: Int
+    public let byteCount: Int
+    public let bufferOffset: Int
+
+    public init(fileOffset: Int, byteCount: Int, bufferOffset: Int) {
+        self.fileOffset = fileOffset
+        self.byteCount = byteCount
+        self.bufferOffset = bufferOffset
+    }
 }
 
 public struct SliceReadRequest: @unchecked Sendable {
@@ -27,8 +41,15 @@ public final class NVMeSliceReader: @unchecked Sendable {
     private let workers: [DispatchQueue]
     private var closed = false
     private let closeLock = NSLock()
+    private let ioQueue: (any MTLIOCommandQueue)?
+    private let ioHandle: (any MTLIOFileHandle)?
 
-    public init(fileURL: URL, workerCount: Int = 4, useNoCache: Bool = false) throws {
+    public init(
+        fileURL: URL,
+        workerCount: Int = 4,
+        useNoCache: Bool = false,
+        metalDevice: (any MTLDevice)? = nil
+    ) throws {
         precondition(workerCount >= 1 && workerCount <= 8)
         let descriptor = Darwin.open(fileURL.path, O_RDONLY)
         guard descriptor >= 0 else {
@@ -44,6 +65,60 @@ public final class NVMeSliceReader: @unchecked Sendable {
         self.fd = descriptor
         self.workers = (0..<workerCount).map {
             DispatchQueue(label: "ttdd.nvme.worker.\($0)", qos: .userInteractive)
+        }
+        if let device = metalDevice {
+            let ioDesc = MTLIOCommandQueueDescriptor()
+            ioDesc.type = .concurrent
+            ioDesc.priority = .high
+            if let q = try? device.makeIOCommandQueue(descriptor: ioDesc),
+               let h = try? device.makeIOFileHandle(url: fileURL)
+            {
+                self.ioQueue = q
+                self.ioHandle = h
+            } else {
+                self.ioQueue = nil
+                self.ioHandle = nil
+            }
+        } else {
+            self.ioQueue = nil
+            self.ioHandle = nil
+        }
+    }
+
+    public var supportsMetalIO: Bool {
+        ioQueue != nil && ioHandle != nil
+    }
+
+    /// Streams slices directly from NVMe into a Metal buffer via Metal Fast Resource Loading (`MTLIOCommandQueue`).
+    public func readIntoMetalBuffer(_ buffer: MTLBuffer, requests: [MetalBufferReadRequest]) throws {
+        if requests.isEmpty { return }
+        guard let ioQueue, let ioHandle else {
+            let ptr = buffer.contents()
+            try readBatch(requests.map {
+                SliceReadRequest(
+                    fileOffset: UInt64($0.fileOffset),
+                    byteCount: $0.byteCount,
+                    destination: ptr.advanced(by: $0.bufferOffset)
+                )
+            })
+            return
+        }
+        try autoreleasepool {
+            let cmd = ioQueue.makeCommandBuffer()
+            for req in requests {
+                cmd.load(
+                    buffer,
+                    offset: req.bufferOffset,
+                    size: req.byteCount,
+                    sourceHandle: ioHandle,
+                    sourceHandleOffset: req.fileOffset
+                )
+            }
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            if cmd.status != .complete {
+                throw NVMeReaderError.metalIOFailed(cmd.error?.localizedDescription ?? "status=\(cmd.status.rawValue)")
+            }
         }
     }
 

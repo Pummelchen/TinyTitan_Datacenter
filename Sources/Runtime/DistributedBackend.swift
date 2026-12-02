@@ -1028,7 +1028,16 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 for group in grouped.values {
                     let reader = group[0].0
                     try measure(.nvme, operation: "experts.load") {
-                        try reader.readBatch(group.map(\.1))
+                        try reader.readIntoMetalBuffer(
+                            expertSlab,
+                            requests: group.map {
+                                MetalBufferReadRequest(
+                                    fileOffset: Int($0.1.fileOffset),
+                                    byteCount: $0.1.byteCount,
+                                    bufferOffset: $0.2 * slotByteStride
+                                )
+                            }
+                        )
                     }
                 }
             }
@@ -1606,7 +1615,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         if let cached = readers[path] { return cached }
         let resolved = try PathContainment.resolveContainedFile(relativePath: path, under: packageRoot)
         guard resolved == url else { throw DistributedBackendError.invalidPlacement(path.rawValue) }
-        let created = try NVMeSliceReader(fileURL: resolved)
+        let created = try NVMeSliceReader(fileURL: resolved, metalDevice: context.device)
         readers[path] = created
         return created
     }
