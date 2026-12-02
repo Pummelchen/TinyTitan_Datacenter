@@ -9,9 +9,7 @@ public enum MTPError: Error, Equatable, Sendable {
 
 enum MTPBF16 {
     static func round(_ value: Float) -> Float {
-        let bits = value.bitPattern
-        let rounded = (bits &+ 0x7FFF &+ ((bits >> 16) & 1)) & 0xFFFF_0000
-        return Float(bitPattern: rounded)
+        Float(Float16(value))
     }
 
     static func rounded(_ values: [Float], count: Int? = nil, _ name: String) throws -> [Float] {

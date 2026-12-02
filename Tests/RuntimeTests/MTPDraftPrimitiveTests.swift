@@ -23,18 +23,21 @@ final class MTPDraftPrimitiveTests: XCTestCase {
             }
         )
 
-        let scale = 1 / sqrt(hidden.reduce(Float.zero) { $0 + $1 * $1 } / 10_240 + 1e-6)
+        let scales = (0..<4).map { stream in
+            let slice = Array(hidden[(stream * 2_560)..<((stream + 1) * 2_560)])
+            return 1 / sqrt(slice.reduce(Float.zero) { $0 + $1 * $1 } / 2_560 + 1e-6)
+        }
         let embeddingScale = 1 / sqrt(embedding.reduce(Float.zero) { $0 + $1 * $1 } / 2_560 + 1e-6)
         XCTAssertEqual(hiddenCalls.count, 1)
         XCTAssertEqual(embeddingCalls, 1)
         XCTAssertEqual(hiddenCalls[0].count, 2_560)
         for column in [0, 1, 17, 2_559] {
             let normalized = (0..<4).map { stream in
-                independentBF16(hidden[stream * 2_560 + column] * scale)
+                independentFP16(hidden[stream * 2_560 + column] * scales[stream])
             }
-            let collapsed = independentBF16(normalized.reduce(0, +) / 4)
-            let normalizedEmbedding = independentBF16(independentBF16(embedding[column] * embeddingScale) * 0.5)
-            let fused = independentBF16(collapsed + normalizedEmbedding)
+            let collapsed = independentFP16(normalized.reduce(0, +) / 4)
+            let normalizedEmbedding = independentFP16(independentFP16(embedding[column] * embeddingScale) * 0.5)
+            let fused = independentFP16(collapsed + normalizedEmbedding)
             XCTAssertEqual(hiddenCalls[0][column], collapsed, accuracy: 0)
             for stream in 0..<4 {
                 let index = stream * 2_560 + column
@@ -44,7 +47,7 @@ final class MTPDraftPrimitiveTests: XCTestCase {
         }
     }
 
-    func testHyperConnectionMixerMatchesIndependentBF16NumericalOracle() throws {
+    func testHyperConnectionMixerMatchesIndependentFP16NumericalOracle() throws {
         let residual: [Float] = [1, -2, 0.5, 4]
         let norm: [Float] = [1, 0.5, 1.5, 2]
         let down: [[Float]] = [[0.25, -0.5, 1, 0.75], [-1, 0.5, 0.25, -0.25]]
@@ -64,22 +67,46 @@ final class MTPDraftPrimitiveTests: XCTestCase {
             }
         )
 
-        XCTAssertEqual(observedDown, [0.6328125, -0.6328125, 0.263671875, 2.8125])
-        XCTAssertEqual(observedUp, [1.1484375, -0.2470703125])
-        XCTAssertEqual(result.normalized, observedDown)
-        XCTAssertEqual(result.input, [0.279296875, 1.0390625])
+        let normalized = (0..<2).flatMap { stream in
+            let slice = Array(residual[(stream * 2)..<(stream * 2 + 2)])
+            let scale = 1 / sqrt(slice.reduce(Float.zero) { $0 + $1 * $1 } / 2 + 1e-6)
+            return (0..<2).map { column in
+                independentFP16(slice[column] * scale * norm[stream * 2 + column])
+            }
+        }
+        let downValues = down.map { row in
+            independentFP16(row.indices.reduce(Float.zero) { $0 + row[$1] * normalized[$1] })
+        }
+        let activated = downValues.map { value in
+            let scaled = value / 2
+            return independentFP16(scaled / (1 + exp(-scaled)))
+        }
+        let mixed = up.map { row in
+            independentFP16(row.indices.reduce(Float.zero) { $0 + row[$1] * activated[$1] })
+        }
+        let expectedInput = (0..<2).map { column in
+            independentFP16((0..<2).reduce(Float.zero) { sum, stream in
+                let index = stream * 2 + column
+                let gate = independentFP16(1 / (1 + exp(-mixed[index])))
+                return sum + gate * normalized[index] / 2
+            })
+        }
+        XCTAssertEqual(observedDown, normalized)
+        XCTAssertEqual(observedUp, activated)
+        XCTAssertEqual(result.normalized, normalized)
+        XCTAssertEqual(result.input, expectedInput)
     }
 
-    func testHyperConnectionWriteMatchesIndependentBF16Oracle() throws {
+    func testHyperConnectionWriteMatchesIndependentFP16Oracle() throws {
         let result = try MTPHyperConnectionMixer.write(
             residual: [1, 2, 3, 4], normalized: [1, 2, 3, 4], blockOutput: [0.5, -1],
             hiddenDim: 2, streams: 2, inject: { _ in [0, 2] }
         )
 
-        let secondGate = independentBF16(2 / (1 + exp(-1)))
+        let secondGate = independentFP16(2 / (1 + exp(-1)))
         XCTAssertEqual(result, [
             1.5, 1,
-            independentBF16(3 + 0.5 * secondGate), independentBF16(4 - secondGate),
+            independentFP16(3 + 0.5 * secondGate), independentFP16(4 - secondGate),
         ])
     }
 
@@ -185,6 +212,20 @@ final class MTPDraftPrimitiveTests: XCTestCase {
         XCTAssertEqual(state.qsa.indexerKeys, [])
     }
 
+    func testMTPNormUsesFP16ActivationBoundariesWithBF16Weights() throws {
+        let input = [Float(1.0005), -0.50025, 0.250125, -2.00075]
+        let weight = [Float](repeating: 1, count: input.count)
+        let scale = 1 / sqrt(input.reduce(Float.zero) { $0 + $1 * $1 } / Float(input.count) + 1e-6)
+
+        let result = try MTPBF16.normalize(input, weight: weight)
+
+        for index in input.indices {
+            let expected = Float16(input[index] * scale)
+            XCTAssertEqual(Float16(result[index]).bitPattern, expected.bitPattern, "index \(index)")
+            XCTAssertEqual(result[index], Float(expected), "index \(index)")
+        }
+    }
+
     static func runDraft(
         state: MTPDraftState, token: Int, operations: MTPDraftLayerOperations
     ) throws -> MTPDraftResult {
@@ -203,8 +244,6 @@ final class MTPDraftPrimitiveTests: XCTestCase {
 
 }
 
-private func independentBF16(_ value: Float) -> Float {
-    let bits = value.bitPattern
-    let rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF_0000
-    return Float(bitPattern: rounded)
+private func independentFP16(_ value: Float) -> Float {
+    Float(Float16(value))
 }

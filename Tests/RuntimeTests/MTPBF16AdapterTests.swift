@@ -138,9 +138,9 @@ final class MTPBF16AdapterTests: XCTestCase {
         let result = try primitives.preFC(hidden: hidden, embedding: embedding)
 
         let embeddingScale = 1 / sqrt(Float(4) / 2_560 + 1e-6)
-        let expectedEmbedding = independentAdapterBF16(2 * embeddingScale)
-        let collapsed = independentAdapterBF16(result.normalizedHidden[0] / 4)
-        let fused = independentAdapterBF16(collapsed + expectedEmbedding)
+        let expectedEmbedding = independentAdapterFP16(2 * embeddingScale)
+        let collapsed = independentAdapterFP16(result.normalizedHidden[0] / 4)
+        let fused = independentAdapterFP16(collapsed + expectedEmbedding)
         for stream in 0..<4 {
             XCTAssertEqual(result.residual[stream * 2_560], fused)
         }
@@ -156,9 +156,10 @@ final class MTPBF16AdapterTests: XCTestCase {
         var residual = [Float](repeating: 0, count: 10_240)
         for stream in 0..<4 { residual[stream * 2_560] = Float(stream + 1) }
 
+        let expected = expectedAdapterHCRead(fixture: fixture, residual: residual)
         for part in [MTPHyperConnectionPart.mixer, .attention, .mlp] {
             let result = try primitives.hyperConnectionRead(part, residual: residual)
-            XCTAssertEqual(result.input[0], 25.25)
+            XCTAssertEqual(result.input[0], expected)
             XCTAssertEqual(result.input.count, 2_560)
             XCTAssertEqual(result.normalized.count, 10_240)
         }
@@ -260,9 +261,75 @@ final class MTPBF16AdapterTests: XCTestCase {
         let adapter = try MTPBF16TensorAdapter(sourceRoot: fixture.root, expectedShapes: shapes)
         let primitives = MTPDraftPrimitiveAdapter(tensors: adapter)
 
-        XCTAssertEqual(try primitives.moe(input: [1, 0]), [1.4609375, 0])
+        XCTAssertEqual(
+            try primitives.moe(input: [1, 0]),
+            [independentAdapterFP16(2 / (1 + exp(-1))), 0]
+        )
         XCTAssertThrowsError(try primitives.moe(input: [1, .nan]))
     }
+    func testBF16NormWeightPreservedWhenFP16WouldOverflow() throws {
+        let name = "mtp.pre_fc_norm_hidden.weight"
+        let fixture = try MTPAdapterFixture.source(
+            shapes: [name: [1]], overrides: [name: Data([0x80, 0x47])]
+        )
+        defer { fixture.cleanup() }
+        let adapter = try MTPBF16TensorAdapter(sourceRoot: fixture.root, expectedShapes: [name: [1]])
+
+        let value = try adapter.bf16Values(named: name)[0]
+
+        XCTAssertEqual(value, 65_536)
+        XCTAssertEqual(value.bitPattern, Float(65_536).bitPattern)
+        XCTAssertEqual(Float16(value), .infinity)
+    }
+}
+
+private func expectedAdapterHCRead(fixture: MTPAdapterFixture, residual: [Float]) -> Float {
+    let prefix = "mtp.hyper_connection_mixer"
+    let norms = adapterDecodedBF16(fixture.payload(name: "\(prefix).hc_norm.weight"))
+    let down = adapterDecodedBF16(fixture.payload(name: "\(prefix).input_mix_weight_down.weight"))
+    let up = adapterDecodedBF16(fixture.payload(name: "\(prefix).input_mix_weight_up.weight"))
+    var normalized = [Float](repeating: 0, count: 10_240)
+    for stream in 0..<4 {
+        let base = stream * 2_560
+        let slice = Array(residual[base..<(base + 2_560)])
+        let scale = 1 / sqrt(slice.reduce(Float.zero) { $0 + $1 * $1 } / 2_560 + 1e-6)
+        for column in 0..<2_560 {
+            normalized[base + column] = independentAdapterFP16(
+                slice[column] * scale * norms[base + column]
+            )
+        }
+    }
+    let low = (0..<320).map { row in
+        independentAdapterFP16(
+            (0..<10_240).reduce(Float.zero) { $0 + down[row * 10_240 + $1] * normalized[$1] }
+        )
+    }
+    let activated = low.map { value in
+        let scaled = value / 4
+        return independentAdapterFP16(scaled / (1 + exp(-scaled)))
+    }
+    let mixed = (0..<10_240).map { row in
+        independentAdapterFP16(
+            (0..<320).reduce(Float.zero) { $0 + up[row * 320 + $1] * activated[$1] }
+        )
+    }
+    let column = 0
+    return independentAdapterFP16((0..<4).reduce(Float.zero) { sum, stream in
+        let index = stream * 2_560 + column
+        let gate = independentAdapterFP16(1 / (1 + exp(-mixed[index])))
+        return sum + gate * normalized[index] / 4
+    })
+}
+
+private func adapterDecodedBF16(_ data: Data) -> [Float] {
+    (0..<(data.count / 2)).map { index in
+        let bits = UInt16(data[index * 2]) | UInt16(data[index * 2 + 1]) << 8
+        return Float(bitPattern: UInt32(bits) << 16)
+    }
+}
+
+private func independentAdapterFP16(_ value: Float) -> Float {
+    Float(Float16(value))
 }
 
 private func independentAdapterBF16(_ value: Float) -> Float {

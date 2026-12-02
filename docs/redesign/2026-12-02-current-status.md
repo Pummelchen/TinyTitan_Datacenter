@@ -35,7 +35,7 @@ The full 31-tensor BF16 MTP layer executes on GPU, with transactional K=1 rollba
 
 The Q4 MTP expert store reduces expert I/O by 3.56× and produces approximately **26.3 ms/draft token**. Paired Q4 and `TTDD_MTP_NO_Q4=1` BF16 runs emitted identical draft tokens, so Q4 quantization is exonerated.
 
-**MTP acceptance remains 0%.** The current discriminator is the BF16 MTP forward-path/tensor convention, not Q4 storage. No useful K=2/K=3 speed multiplier or ≥10 tok/s result is claimed.
+**MTP acceptance remains 0%.** A precision cleanup now keeps BF16 source weights exact while using FP16 activation boundaries matching TT; 27 focused node-side tests pass and the physical control/output sequence is unchanged. Acceptance is still 0/10, so the root cause remains in the MTP forward/state path. No useful K=2/K=3 speed multiplier or ≥10 tok/s result is claimed.
 
 ### GPU, NVMe, and scheduling
 
