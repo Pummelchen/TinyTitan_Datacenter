@@ -239,6 +239,42 @@ public final class MTPBF16TensorAdapter {
             throw MTPBF16AdapterError.invalidRange(name)
         }
         let rowBytes = UInt64(columns * 2)
+        if let context = metalContext {
+            let totalRows = requested.count
+            let totalBytes = totalRows * columns * 2
+            let weightBuf = try context.makeSharedBuffer(byteCount: totalBytes)
+            let startOffset = UInt64(requested.lowerBound) * rowBytes
+            let chunkSize = max(columns * 2, min(maximumReadBytes, totalBytes))
+            var copied = 0
+            while copied < totalBytes {
+                let len = min(chunkSize, totalBytes - copied)
+                let data = try readExpert(
+                    named: name, expert: expert,
+                    offset: startOffset + UInt64(copied), length: UInt64(len)
+                )
+                _ = data.withUnsafeBytes { raw in
+                    memcpy(weightBuf.contents().advanced(by: copied), raw.baseAddress!, len)
+                }
+                copied += len
+            }
+            let xBuf = try context.makeSharedBuffer(byteCount: columns * 4)
+            let yBuf = try context.makeSharedBuffer(byteCount: totalRows * 4)
+            _ = input.withUnsafeBytes { raw in
+                memcpy(xBuf.contents(), raw.baseAddress!, columns * 4)
+            }
+            guard let cb = context.commandQueue.makeCommandBuffer() else {
+                throw MetalBackendError.encoderCreationFailed
+            }
+            try MetalOps.encodeBF16GEMV(
+                context: context, commandBuffer: cb,
+                weights: weightBuf, x: xBuf, y: yBuf, rows: totalRows, cols: columns
+            )
+            cb.commit()
+            cb.waitUntilCompleted()
+            let ptr = yBuf.contents().bindMemory(to: Float.self, capacity: totalRows)
+            let out = (0..<totalRows).map { ptr[$0] }
+            return try MTPBF16.rounded(out, count: totalRows, name)
+        }
         var output = [Float](repeating: 0, count: requested.count)
         for row in requested {
             let data = try readExpert(
