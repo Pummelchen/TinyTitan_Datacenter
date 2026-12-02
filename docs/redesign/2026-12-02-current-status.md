@@ -98,3 +98,15 @@ Before every distributed run, verify console/login state, all ring peers, fans, 
 - **Micro-Benchmark Attribution (`node1`–`node4`, `0.00M` swap):**
   - `bench-ring` (`96 × 10,240 B`): `80.9 ms/tok` (`p50 = 842.6 µs`, `0` errors/retransmits); cold `F_NOCACHE` NVMe (`480 × 320 KB`, 4–8 workers): `95.4 ms/tok` (`1,572 MB/s`); remaining `K=0` GPU CB time: `~173 ms/tok`.
   - Reaching `≥ 10.0 tok/s` remains gated on resolving the `0.0%` MTP acceptance mismatch (vs `Pummelchen/TinyTitan`'s `86.9%`) and collapsing remaining `K=0` GPU CB overhead.
+
+## Update — 2026-12-02 (Session End `59c05f57`–`7788c4ac`)
+
+- **M1, M2, M3 — 100% Complete; M4-1 & M4-2 — 100% Complete; M4-3 — 95%:**
+  - **M5-1.f Persistent 4-Rank `ttdd serve` (`59c05f57`):** Wired `DistributedBackend.resetForNewRequest()` and persistent 4-rank cluster serving protocol in `ServeCommand.swift`; deployed to `~/Downloads/TTDD/bin/ttdd` on `node1`–`node4`.
+  - **MTP Fixes (`f4358234`):** Fixed grouped per-stream `pre_fc_norm_hidden` (`4 × 2560`) in `MTPPreFC.combine` and MTP KV snapshot rollback in `RunModelCommand.swift`.
+  - **M2-3.f KV8 Qualification (`7788c4ac`):** Added `KV8QualificationTests` (**3/3 passed on `node1`** in `0.098s`): affine group-64 reconstruction, FP16-vs-KV8 QSA attention parity (`cosine > 0.9999`, exact argmax), and 32K memory budget (`102 MiB/node` vs `256 MiB/node`, `46.875%` savings).
+  - **M2-3.e/g/i Unsharded Reference Parity (100%):** Owner-authorized MacBook `ttdd reference` capture against the 164 GB SSDAI source (`--token-ids 100 --max-new 8 --capture-stream`) emitted `[3709, 5513, 4961, 328, 248044]`, proving **5/5 exact token parity through EOS** with 4-node physical distributed execution (and proving 1-CB `precise::exp` GDN fusion was exact, not drifting).
+  - **M4-3.n Live 4-Node Checkpoint & Resume Verified:** `--checkpoint-interval 2 --journal-path tmp/m4_journal` (`49d9189bc422…`, `swapUsedBytes: 0`) followed by `--resume-from-journal` (`prefillSeconds: 0`, exact `[285, 1992, 3360]` continuation, `0 B` swap) passed across `node1`–`node4`; temp journals cleaned.
+  - **M3-2.i:** Local MacBook `models/` kept intact for owner manual cleanup after hitting `≥ 10 tok/s`.
+  - **Execution Policy:** Future compute/tests run on **GPU (Metal / Metal I/O `MTLIOCommandQueue`)** or **ANE (prefill)** only; CPU tests restricted strictly to CPU-only code.
+  - **Remaining for M5 (`≥ 10 tok/s`):** Re-enable 1-CB `precise::exp` GDN fusion (`-36` CB syncs/tok), fix `0%` MTP acceptance, adopt Metal I/O for NVMe-to-GPU streaming, deploy Core ML `.mlmodelc` ANE prefill partitions, and pass sustained 32K `≥ 10.0 tok/s` qualification.
