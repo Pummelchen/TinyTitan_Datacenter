@@ -332,6 +332,118 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         }
     }
 
+    /// Verifies `draftTokens` (`K >= 1`) in a single batched 48-layer pass via `batchExecutor`.
+    /// Lossless greedy verification: emits all matching draft tokens plus the next target token
+    /// (up to `K + 1` tokens), rolling back to the exact accepted prefix on any mismatch.
+    public func verifySpeculative(draftTokens: [Int]) throws -> [DistributedModelStepResult] {
+        try validateAvailable()
+        guard !draftTokens.isEmpty else { return [try decode()] }
+        guard let currentToken = lastOutputToken else {
+            throw DistributedModelRunnerError.missingGeneratedToken
+        }
+        guard let batch = batchExecutor else {
+            return [try decode()]
+        }
+        let maxRemaining = configuration.maxContextLength - nextPosition
+        let clampedDraft = Array(draftTokens.prefix(max(0, min(draftTokens.count, maxRemaining - 1))))
+        guard !clampedDraft.isEmpty else { return [try decode()] }
+        for tok in clampedDraft { try validateToken(tok) }
+
+        let inputTokens = [currentToken] + clampedDraft
+        let saved = try checkpoint()
+        do {
+            let startPos = nextPosition
+            var residuals: [[Float16]] = []
+            residuals.reserveCapacity(inputTokens.count)
+            for tok in inputTokens {
+                let r = try backend.embedding(token: tok)
+                try validateResidual(r)
+                residuals.append(r)
+            }
+            for layer in Self.all48LayerOrder {
+                if layer == 1 {
+                    for i in 0..<inputTokens.count {
+                        residuals[i] = try backend.applyPLE(
+                            token: inputTokens[i], position: startPos + i, residual: residuals[i]
+                        )
+                        try validateResidual(residuals[i])
+                    }
+                }
+                residuals = try batch.executeLayerBatch(
+                    layer: layer,
+                    startPosition: startPos,
+                    kind: Self.all48LayerKinds[layer],
+                    residuals: residuals
+                )
+            }
+
+            var acceptedResults: [DistributedModelStepResult] = []
+            acceptedResults.reserveCapacity(inputTokens.count)
+            var mismatchIndex: Int?
+            var hitStop = false
+            for i in 0..<inputTokens.count {
+                try validateResidual(residuals[i])
+                let decision = try backend.finalDecision(residual: residuals[i])
+                guard decision.logit.isFinite else { throw DistributedModelRunnerError.nonFiniteLogits }
+                let targetToken = decision.token
+                try validateToken(targetToken)
+                let shouldStop = configuration.stoppingTokenIDs.contains(targetToken)
+                acceptedResults.append(DistributedModelStepResult(
+                    outputToken: targetToken, position: startPos + i, shouldStop: shouldStop
+                ))
+                if shouldStop {
+                    hitStop = true
+                    if i < inputTokens.count - 1 { mismatchIndex = i }
+                    break
+                }
+                if i < clampedDraft.count && targetToken != clampedDraft[i] {
+                    mismatchIndex = i
+                    break
+                }
+            }
+
+            if let mismatch = mismatchIndex {
+                // Roll back to pre-verification checkpoint and replay only the accepted input prefix
+                // (indices 0...mismatch) so GDN/QSA/PLE state matches the emitted tokens exactly.
+                try restore(saved)
+                let replayInputs = Array(inputTokens[0...mismatch])
+                var replayResiduals: [[Float16]] = []
+                replayResiduals.reserveCapacity(replayInputs.count)
+                for tok in replayInputs {
+                    let r = try backend.embedding(token: tok)
+                    try validateResidual(r)
+                    replayResiduals.append(r)
+                }
+                for layer in Self.all48LayerOrder {
+                    if layer == 1 {
+                        for i in 0..<replayInputs.count {
+                            replayResiduals[i] = try backend.applyPLE(
+                                token: replayInputs[i], position: startPos + i, residual: replayResiduals[i]
+                            )
+                            try validateResidual(replayResiduals[i])
+                        }
+                    }
+                    replayResiduals = try batch.executeLayerBatch(
+                        layer: layer,
+                        startPosition: startPos,
+                        kind: Self.all48LayerKinds[layer],
+                        residuals: replayResiduals
+                    )
+                }
+                residual = replayResiduals[replayResiduals.count - 1]
+            } else {
+                residual = residuals[residuals.count - 1]
+            }
+
+            nextPosition = startPos + acceptedResults.count
+            lastOutputToken = acceptedResults.last?.outputToken
+            if hitStop { phase = .finished }
+            return acceptedResults
+        } catch {
+            try failOperation(error, rollbackTo: saved)
+        }
+    }
+
     public func checkpoint() throws -> DistributedModelCheckpoint {
         var checkpoint = try captureLocalCheckpoint()
         checkpoint.clusterCheckpointID = try backend.agreeCheckpoint(checkpoint, restoring: false)
