@@ -1149,9 +1149,9 @@ internal enum MetalShaders {
             float av = float(half(a[tid]));
             float bv = float(half(b[tid]));
             float x = av + bf16_to_float(dtBias[tid]);
-            float sp = x > 20.0f ? x : log(1.0f + exp(x));
-            decay[tid] = exp(-exp(bf16_to_float(aLog[tid])) * sp);
-            beta[tid] = 1.0f / (1.0f + exp(-bv));
+            float sp = x > 20.0f ? x : precise::log(1.0f + precise::exp(x));
+            decay[tid] = precise::exp(-precise::exp(bf16_to_float(aLog[tid])) * sp);
+            beta[tid] = 1.0f / (1.0f + precise::exp(-bv));
         }
     }
 

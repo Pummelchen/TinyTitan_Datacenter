@@ -682,14 +682,6 @@ extension DistributedBackend: DistributedQSAObserving {
                 valueHeads: configuration.gdnLocalValueHeads,
                 keyDim: configuration.gdnKeyDim
             )
-        }
-        Self.computeBaselineGDNDecayBeta(
-            a: additionalState.gdnABuf, b: additionalState.gdnBBuf,
-            aLogBF16: aLogBuf, dtBiasBF16: dtBiasBuf,
-            decay: additionalState.gdnDecayBuf, beta: additionalState.gdnBetaBuf,
-            valueHeads: configuration.gdnLocalValueHeads
-        )
-        try gpu("gdn.recurrence_out") { command in
             try MetalOps.encodeGDNDeltaDecode(
                 context: context, commandBuffer: command,
                 q: additionalState.gdnConvOutBuf, qOffset: 0,
