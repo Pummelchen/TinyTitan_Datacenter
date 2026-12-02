@@ -39,6 +39,7 @@ public struct RunModelOptions: Equatable, Sendable {
     public let maxJournalBytes: Int
     public let journalPath: String?
     public let resumeFromJournal: Bool
+    public let mtpK: Int
     public let timeoutSeconds: Int
     public let requireQualification: Bool
     public let outputPath: URL?
@@ -61,6 +62,7 @@ public struct RunModelOptions: Equatable, Sendable {
         var maxJournalBytes = 512 * 1024 * 1024
         var journalPath: String?
         var resumeFromJournal = false
+        var mtpK = 0
         var timeoutSeconds = 10
         var requireQualification = false
         var outputPath: URL?
@@ -126,6 +128,10 @@ public struct RunModelOptions: Equatable, Sendable {
                 journalPath = try nextValue(flag)
             case "--resume-from-journal":
                 resumeFromJournal = true
+            case "--mtp-k":
+                let raw = try nextValue(flag)
+                guard let v = Int(raw), v >= 0, v <= 3 else { throw RunModelCLIError.invalidOptionValue(flag, raw) }
+                mtpK = v
             case "--timeout":
                 let raw = try nextValue(flag)
                 guard let v = Int(raw), v > 0 else { throw RunModelCLIError.invalidOptionValue(flag, raw) }
@@ -161,6 +167,7 @@ public struct RunModelOptions: Equatable, Sendable {
             maxJournalBytes: maxJournalBytes,
             journalPath: journalPath,
             resumeFromJournal: resumeFromJournal,
+            mtpK: mtpK,
             timeoutSeconds: timeoutSeconds,
             requireQualification: requireQualification,
             outputPath: outputPath
@@ -275,25 +282,80 @@ public enum RunModelCommand {
                 }
             }
 
+            let mtpHead: MTPDraftHead? = options.mtpK > 0
+                ? try MTPDraftHead(
+                    context: runtime.backend.metalContext,
+                    overlayDirectory: MTPDraftHead.defaultOverlayDirectory(rank: options.rank)
+                )
+                : nil
+
             let tDecodeStart = DispatchTime.now().uptimeNanoseconds
             var decodeSteps = 0
             if canDecode {
                 while generated.count < options.maxTokens {
                     let stepStart = DispatchTime.now().uptimeNanoseconds
-                    let step = try runner.decode()
-                    generated.append(step.outputToken)
-                    decodeSteps += 1
-                    if options.checkpointInterval > 0 && decodeSteps % options.checkpointInterval == 0 {
-                        let cp = try runner.checkpoint()
-                        if let persistentJournal {
-                            _ = try persistentJournal.record(cp)
-                        } else {
-                            _ = try journal.record(cp)
+                    let emitted: [DistributedModelStepResult]
+                    if let mtpHead, options.mtpK > 0, let lastTok = runner.lastOutputToken,
+                       options.maxTokens - generated.count > 1
+                    {
+                        let k = min(options.mtpK, options.maxTokens - generated.count - 1)
+                        var drafts: [Int] = []
+                        drafts.reserveCapacity(k)
+                        var draftResidual = runner.residual
+                        var draftTok = lastTok
+                        for _ in 0..<k {
+                            let emb = try runtime.backend.embeddingRow(
+                                token: draftTok, vocabularySize: config.vocabularySize
+                            )
+                            let fullEmb: [Float]
+                            if emb.isEmpty {
+                                fullEmb = [Float](repeating: 0, count: 2_560)
+                            } else {
+                                fullEmb = emb
+                            }
+                            var broadcastEmb = fullEmb
+                            let shardSize = config.vocabularySize / 4
+                            guard let root = Rank(rawValue: UInt8(draftTok / shardSize)) else {
+                                throw DistributedModelRunnerError.invalidToken(draftTok)
+                            }
+                            try runtime.coordinatedTransport.broadcastFP32(&broadcastEmb, root: root)
+                            draftResidual = try mtpHead.draftPreFCResidual(
+                                residual: draftResidual, tokenEmbedding: broadcastEmb
+                            )
+                            let decision = try runtime.backend.finalDecision(
+                                residual: draftResidual,
+                                vocabularySize: config.vocabularySize,
+                                transport: runtime.coordinatedTransport
+                            )
+                            drafts.append(decision.token)
+                            draftTok = decision.token
+                        }
+                        emitted = try runner.verifySpeculative(draftTokens: drafts)
+                    } else {
+                        emitted = [try runner.decode()]
+                    }
+                    let stepEnd = DispatchTime.now().uptimeNanoseconds
+                    var stopped = false
+                    for step in emitted {
+                        if generated.count >= options.maxTokens { break }
+                        generated.append(step.outputToken)
+                        decodeSteps += 1
+                        if options.checkpointInterval > 0 && decodeSteps % options.checkpointInterval == 0 {
+                            let cp = try runner.checkpoint()
+                            if let persistentJournal {
+                                _ = try persistentJournal.record(cp)
+                            } else {
+                                _ = try journal.record(cp)
+                            }
+                        }
+                        window.record(step: decodeSteps, position: step.position, startedAt: stepStart,
+                                      finishedAt: stepEnd)
+                        if step.shouldStop {
+                            stopped = true
+                            break
                         }
                     }
-                    window.record(step: decodeSteps, position: step.position, startedAt: stepStart,
-                                  finishedAt: DispatchTime.now().uptimeNanoseconds)
-                    if step.shouldStop { break }
+                    if stopped { break }
                 }
             }
             let decodeSeconds = Double(DispatchTime.now().uptimeNanoseconds - tDecodeStart) / 1_000_000_000.0

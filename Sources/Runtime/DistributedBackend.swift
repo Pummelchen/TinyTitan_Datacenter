@@ -165,6 +165,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     public private(set) var timingLedger: [DistributedBackendLedgerEntry] = []
 
     let context: MetalContext
+    public var metalContext: MetalContext { context }
     let state: SessionState
     let configuration: DistributedBackendConfiguration
     let additionalState: DistributedBackendAdditionalState
