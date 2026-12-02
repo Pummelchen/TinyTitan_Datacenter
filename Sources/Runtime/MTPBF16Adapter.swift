@@ -344,6 +344,113 @@ public final class MTPBF16TensorAdapter {
         return try MTPBF16.rounded(output, count: rows, name)
     }
 
+    private func cachedExpertBuffer(
+        named name: String, expert: Int, rowRange: Range<Int>,
+        columns: Int, rowBytes: UInt64, context: MetalContext
+    ) throws -> MTLBuffer {
+        let totalRows = rowRange.count
+        let totalBytes = totalRows * columns * 2
+        let cacheKey = "\(name)#\(expert)#\(rowRange.lowerBound)#\(rowRange.upperBound)"
+        if let cached = expertWeightCache[cacheKey] {
+            if let idx = expertWeightLRU.firstIndex(of: cacheKey) {
+                expertWeightLRU.remove(at: idx)
+                expertWeightLRU.append(cacheKey)
+            }
+            return cached
+        }
+        let buf: MTLBuffer
+        if expertWeightLRU.count >= maxCachedExpertTensors,
+           let evictKey = expertWeightLRU.first,
+           let evicted = expertWeightCache.removeValue(forKey: evictKey),
+           evicted.length >= totalBytes
+        {
+            expertWeightLRU.removeFirst()
+            buf = evicted
+        } else {
+            if expertWeightLRU.count >= maxCachedExpertTensors {
+                let evictKey = expertWeightLRU.removeFirst()
+                expertWeightCache.removeValue(forKey: evictKey)
+            }
+            buf = try context.makeSharedBuffer(byteCount: totalBytes)
+        }
+        let startOffset = UInt64(rowRange.lowerBound) * rowBytes
+        let chunkSize = max(columns * 2, min(maximumReadBytes, totalBytes))
+        var copied = 0
+        while copied < totalBytes {
+            let len = min(chunkSize, totalBytes - copied)
+            let data = try readExpert(
+                named: name, expert: expert,
+                offset: startOffset + UInt64(copied), length: UInt64(len)
+            )
+            _ = data.withUnsafeBytes { raw in
+                memcpy(buf.contents().advanced(by: copied), raw.baseAddress!, len)
+            }
+            copied += len
+        }
+        expertWeightCache[cacheKey] = buf
+        expertWeightLRU.append(cacheKey)
+        return buf
+    }
+
+    func expertGEMVBatch(
+        named name: String, experts: [Int], inputs: [[Float]]
+    ) throws -> [[Float]] {
+        guard experts.count == inputs.count, !experts.isEmpty else { return [] }
+        guard let context = metalContext else {
+            return try zip(experts, inputs).map { try expertGEMV(named: name, expert: $0, input: $1) }
+        }
+        let descriptor = try descriptor(named: name)
+        guard descriptor.shape.count == 3 else {
+            throw MTPBF16AdapterError.invalidDescriptor(name)
+        }
+        let rows = descriptor.shape[1], columns = descriptor.shape[2]
+        let rowBytes = UInt64(columns * 2)
+        let rowRange = 0..<rows
+        var weightBufs: [MTLBuffer] = []
+        weightBufs.reserveCapacity(experts.count)
+        for (e, inp) in zip(experts, inputs) {
+            guard e >= 0, e < descriptor.shape[0], inp.count == columns, inp.allSatisfy(\.isFinite) else {
+                throw MTPBF16AdapterError.invalidDescriptor(name)
+            }
+            weightBufs.append(try cachedExpertBuffer(
+                named: name, expert: e, rowRange: rowRange,
+                columns: columns, rowBytes: rowBytes, context: context
+            ))
+        }
+        let xBuf = try ensureScratchBuffer(&scratchXBuf, context: context, byteCount: experts.count * columns * 4)
+        let yBuf = try ensureScratchBuffer(&scratchYBuf, context: context, byteCount: experts.count * rows * 4)
+        for (i, inp) in inputs.enumerated() {
+            _ = inp.withUnsafeBytes { raw in
+                memcpy(xBuf.contents().advanced(by: i * columns * 4), raw.baseAddress!, columns * 4)
+            }
+        }
+        try autoreleasepool {
+            guard let cb = context.commandQueue.makeCommandBuffer() else {
+                throw MetalBackendError.encoderCreationFailed
+            }
+            for i in 0..<experts.count {
+                try MetalOps.encodeBF16GEMV(
+                    context: context, commandBuffer: cb,
+                    weights: weightBufs[i],
+                    x: xBuf, xOffset: i * columns * 4,
+                    y: yBuf, yOffset: i * rows * 4,
+                    rows: rows, cols: columns
+                )
+            }
+            cb.commit()
+            cb.waitUntilCompleted()
+        }
+        let ptr = yBuf.contents().bindMemory(to: Float.self, capacity: experts.count * rows)
+        var results: [[Float]] = []
+        results.reserveCapacity(experts.count)
+        for i in 0..<experts.count {
+            let base = i * rows
+            let out = (0..<rows).map { ptr[base + $0] }
+            results.append(try MTPBF16.rounded(out, count: rows, name))
+        }
+        return results
+    }
+
     func expertGEMV(
         named name: String, expert: Int, rowRange: Range<Int>? = nil, input: [Float]
     ) throws -> [Float] {
@@ -702,19 +809,29 @@ public final class MTPDraftPrimitiveAdapter {
             (expert: $0, weight: MTPBF16.round($1 / denominator))
         }
         var routed = [Float](repeating: 0, count: input.count)
-        for route in routes {
-            let gateUp = try tensors.expertGEMV(
-                named: "\(prefix).experts.gate_up_proj", expert: route.expert, input: input
-            )
+        let expertIDs = routes.map(\.expert)
+        let gateUps = try tensors.expertGEMVBatch(
+            named: "\(prefix).experts.gate_up_proj",
+            experts: expertIDs,
+            inputs: Array(repeating: input, count: expertIDs.count)
+        )
+        var activatedList: [[Float]] = []
+        activatedList.reserveCapacity(routes.count)
+        for gateUp in gateUps {
             guard gateUp.count % 2 == 0 else { throw MTPError.invalidShape("MTP expert gate/up") }
             let intermediate = gateUp.count / 2
             let activated = try MTPBF16.rounded((0..<intermediate).map { index in
                 let gate = gateUp[index]
                 return gate / (1 + exp(-gate)) * gateUp[intermediate + index]
             }, "MTP routed activation")
-            let down = try tensors.expertGEMV(
-                named: "\(prefix).experts.down_proj", expert: route.expert, input: activated
-            )
+            activatedList.append(activated)
+        }
+        let downs = try tensors.expertGEMVBatch(
+            named: "\(prefix).experts.down_proj",
+            experts: expertIDs,
+            inputs: activatedList
+        )
+        for (route, down) in zip(routes, downs) {
             guard down.count == routed.count else { throw MTPError.invalidShape("MTP expert down") }
             for column in routed.indices {
                 routed[column] = MTPBF16.round(routed[column] + down[column] * route.weight)
