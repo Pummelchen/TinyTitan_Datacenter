@@ -1,6 +1,6 @@
 {
-  "sourceCommit": "eecb863f",
-  "binarySHA256": "57a57b0f33b0cda5f53e081e67d18cba37c6bd2b099df4739025c510003ebb6e",
+  "sourceCommit": "684a3401",
+  "binarySHA256": "1de487836f7ac0080382b707b422675bf0a50dc894724c5f715b8af2365e86c1",
   "architecture": "arm64",
   "model": "qwen3.8-flash-next-hybrid",
   "ranks": 4,

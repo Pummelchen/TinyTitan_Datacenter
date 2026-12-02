@@ -4,7 +4,7 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 
 ## Current snapshot
 
-- Published implementation source: `main` at `a5cc8ff2`; subsequent documentation-only commits do not change the tested implementation.
+- Published implementation source: `main` at `684a3401`; subsequent documentation-only commits do not change the tested implementation.
 - Deployed node executable: `~/Downloads/TTDD/bin/ttdd` from `c27ce796` on all four nodes.
 - Milestones **M0, M1, M2, M3, and M4 are 100% complete** under their recorded Phase A gates. M5 is active.
 - All base packages, BF16 MTP overlays, and Q4 MTP expert overlays are deployed and verified on `node1`–`node4`.
@@ -23,8 +23,8 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 | Reference correctness | Unsharded 48-layer capture and four-node execution match **5/5 tokens through EOS**: `[3709, 5513, 4961, 328, 248044]` |
 | KV8 | 3/3 qualification tests on node1; cosine >0.9999, exact tested argmax, 102 MiB/node at 32K versus 256 MiB FP16 |
 | Checkpoint/recovery | Live four-rank `--checkpoint-interval` and `--resume-from-journal`; bit-identical continuation, `prefillSeconds: 0`, `0 B` swap |
-| OpenAI service | 41 focused service/watchdog tests; live non-stream/SSE/chat, idle survival, worker-failure 500/503, restart HTTP 200, zero swap (`eecb863f`) |
-| Integrated tests | `1016cf74` source-free node4 suite: **382 behavioral tests passed, 4 skipped, 0 behavioral failures**; source-inventory cases are MacBook-only |
+| OpenAI service | 41 focused service/watchdog tests; live non-stream/SSE/chat, idle survival, worker-failure 500/503, restart HTTP 200, zero swap (`684a3401`) |
+| Integrated tests | `684a3401` source-free node4 suite: **445 behavioral tests passed, 4 skipped, 0 behavioral failures**; source-inventory cases are MacBook-only |
 
 These results close the Phase A correctness/resource/runtime scopes tracked by M1–M4. They do not constitute the final sustained 32K ≥20 tok/s release qualification.
 
@@ -65,7 +65,7 @@ Thirteen linear stages now have real compiled-model ANE qualifications on node4:
 ## Operational boundaries
 
 - The MacBook is for editing, conversion/packing, and building only. New tests, inference, capture, and benchmarks run only on nodes under `~/Downloads/TTDD`.
-- Production inference and compute tests use GPU/Metal, Metal I/O, or ANE as appropriate. CPU-only tests are restricted to CPU-only manifest, protocol, transport, CLI, and similar code.
+- Production inference and compute tests use GPU/Metal, Metal I/O, or ANE as appropriate. CPU-only tests are restricted to CPU-only manifest, protocol, transport, CLI, state, and tokenizer code. The 445-pass runtime selection explicitly excludes `UnshardedComposedOperatorTests`, `UnshardedFP16ReviewTests`, `UnshardedMathTests`, and `UnshardedPrefillTests` because they execute the CPU reference engine. An earlier unfiltered debug run entered those classes and was stopped; it is not counted as a valid integrated pass.
 - TB4Net is the sole production transport. Do not modify `Vendor/TB4Net/`; no TCP/Wi-Fi/LAN/USB fallback is permitted.
 - Do not edit the human-owned root `README.md` or remove the MacBook `models/` directory. Owner-managed model cleanup follows the ≥20 tok/s result.
 - Before every distributed run, verify all four consoles, ring peers, fans, Tailscale, Wi-Fi/default route, memory/swap, and live processes. Never run degraded on three nodes.
