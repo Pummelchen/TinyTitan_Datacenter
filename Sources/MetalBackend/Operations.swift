@@ -159,8 +159,10 @@ public enum MetalOps {
         context: MetalContext,
         commandBuffer: MTLCommandBuffer,
         wide: MTLBuffer,
+        wideOffset: Int = 0,
         gammaBF16: MTLBuffer,
         out: MTLBuffer,
+        outOffset: Int = 0,
         hiddenDim D: Int = 2560,
         eps: Float = 1e-6,
         roundToFP16: Bool = false
@@ -172,9 +174,9 @@ public enum MetalOps {
         var roundFlag: UInt32 = roundToFP16 ? 1 : 0
         var epsF = eps
         enc.setComputePipelineState(context.hcGroupedRMSNormPSO)
-        enc.setBuffer(wide, offset: 0, index: 0)
+        enc.setBuffer(wide, offset: wideOffset, index: 0)
         enc.setBuffer(gammaBF16, offset: 0, index: 1)
-        enc.setBuffer(out, offset: 0, index: 2)
+        enc.setBuffer(out, offset: outOffset, index: 2)
         enc.setBytes(&dU, length: 4, index: 3)
         enc.setBytes(&epsF, length: 4, index: 4)
         enc.setBytes(&roundFlag, length: 4, index: 5)
@@ -576,8 +578,11 @@ public enum MetalOps {
         context: MetalContext,
         commandBuffer: MTLCommandBuffer,
         normalized: MTLBuffer,
+        normalizedOffset: Int = 0,
         mixed: MTLBuffer,
+        mixedOffset: Int = 0,
         out: MTLBuffer,
+        outOffset: Int = 0,
         hiddenDim D: Int,
         streams: Int
     ) throws {
@@ -587,9 +592,9 @@ public enum MetalOps {
         var dU = UInt32(D)
         var sU = UInt32(streams)
         enc.setComputePipelineState(context.hcReadMixFP16PSO)
-        enc.setBuffer(normalized, offset: 0, index: 0)
-        enc.setBuffer(mixed, offset: 0, index: 1)
-        enc.setBuffer(out, offset: 0, index: 2)
+        enc.setBuffer(normalized, offset: normalizedOffset, index: 0)
+        enc.setBuffer(mixed, offset: mixedOffset, index: 1)
+        enc.setBuffer(out, offset: outOffset, index: 2)
         enc.setBytes(&dU, length: 4, index: 3)
         enc.setBytes(&sU, length: 4, index: 4)
         enc.dispatchThreads(MTLSize(width: D, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(D, 256), height: 1, depth: 1))
@@ -600,8 +605,11 @@ public enum MetalOps {
         context: MetalContext,
         commandBuffer: MTLCommandBuffer,
         wide: MTLBuffer,
+        wideOffset: Int = 0,
         blockOut: MTLBuffer,
+        blockOutOffset: Int = 0,
         logits: MTLBuffer,
+        logitsOffset: Int = 0,
         hiddenDim D: Int,
         streams: Int
     ) throws {
@@ -612,9 +620,9 @@ public enum MetalOps {
         var sU = UInt32(streams)
         let total = D * streams
         enc.setComputePipelineState(context.hcWriteInjectLogitsPSO)
-        enc.setBuffer(wide, offset: 0, index: 0)
-        enc.setBuffer(blockOut, offset: 0, index: 1)
-        enc.setBuffer(logits, offset: 0, index: 2)
+        enc.setBuffer(wide, offset: wideOffset, index: 0)
+        enc.setBuffer(blockOut, offset: blockOutOffset, index: 1)
+        enc.setBuffer(logits, offset: logitsOffset, index: 2)
         enc.setBytes(&dU, length: 4, index: 3)
         enc.setBytes(&sU, length: 4, index: 4)
         enc.dispatchThreads(MTLSize(width: total, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(total, 256), height: 1, depth: 1))

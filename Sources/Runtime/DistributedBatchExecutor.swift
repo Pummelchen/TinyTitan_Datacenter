@@ -66,21 +66,23 @@ public final class DistributedBatchExecutor {
         // 2. Single batched TB4Net ring AllReduce for all B tokens' attention outputs
         try allReduce.allReduceFP32(&flatLocalAttn, layer: layerID, phase: .attention)
 
-        // 3. Fused attnHCWrite + mlpHCRead + routerLogits per token
+        // 3. Single batched Q8 GEMM for attnHCWrite + mlpHCRead + routerLogits across all B tokens
+        let attnOuts = (0..<batchSize).map { t in
+            Array(flatLocalAttn[(t * Self.hiddenDim)..<((t + 1) * Self.hiddenDim)])
+        }
+        let fusedBatch = try backend.hcWriteReadRouterBatch(
+            layer: layer,
+            residuals: residuals,
+            attnNormalized: attnReads.map(\.normalized),
+            attnBlockOutputs: attnOuts
+        )
         var attnResiduals: [[Float16]] = []
         var mlpReads: [DistributedHCRead] = []
         var allRoutes: [[UnshardedRoute]] = []
         attnResiduals.reserveCapacity(batchSize)
         mlpReads.reserveCapacity(batchSize)
         allRoutes.reserveCapacity(batchSize)
-        for t in 0..<batchSize {
-            let attnOut = Array(flatLocalAttn[(t * Self.hiddenDim)..<((t + 1) * Self.hiddenDim)])
-            let fused = try backend.hcWriteReadRouter(
-                layer: layer,
-                residual: residuals[t],
-                attnNormalized: attnReads[t].normalized,
-                attnBlockOutput: attnOut
-            )
+        for fused in fusedBatch {
             attnResiduals.append(fused.attentionResidual)
             mlpReads.append(fused.mlpRead)
             let routes = try UnshardedMath.route(logits: fused.routerLogits, topK: Self.topK)

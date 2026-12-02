@@ -491,6 +491,150 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         return (attnRes, DistributedHCRead(input: mlpInput, normalized: mlpNormed), logits)
     }
 
+    public func hcWriteReadRouterBatch(
+        layer: Int,
+        residuals: [[Float16]],
+        attnNormalized: [[Float]],
+        attnBlockOutputs: [[Float]]
+    ) throws -> [(attentionResidual: [Float16], mlpRead: DistributedHCRead, routerLogits: [Float])] {
+        let batchSize = residuals.count
+        guard batchSize > 0, attnNormalized.count == batchSize, attnBlockOutputs.count == batchSize else {
+            throw DistributedBackendError.invalidShape("hcWriteReadRouterBatch")
+        }
+        activeExpertLayer = layer
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        let attnPrefix = try hcPrefix(layer: layer, phase: .attention)
+        let mlpPrefix = try hcPrefix(layer: layer, phase: .mlp)
+        let injectWeight = try q8WeightBuffer(
+            named: attnPrefix + ".block_inject_weight.weight",
+            shape: [UInt64(configuration.hcStreams), UInt64(wide)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: configuration.hcStreams * (wide / 64) * 68
+        )
+        let mlpNorm = try bf16Buffer(named: mlpPrefix + ".hc_norm", shape: [UInt64(wide)], label: "hc_norm")
+        let downWeight = try q8WeightBuffer(
+            named: mlpPrefix + ".input_mix_weight_down.weight",
+            shape: [UInt64(configuration.hcLowRank), UInt64(wide)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: configuration.hcLowRank * (wide / 64) * 68
+        )
+        let upWeight = try q8WeightBuffer(
+            named: mlpPrefix + ".input_mix_weight_up.weight",
+            shape: [UInt64(wide), UInt64(configuration.hcLowRank)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: wide * (configuration.hcLowRank / 64) * 68
+        )
+        let routerWeight = try q8WeightBuffer(
+            named: "model.language_model.layers.\(layer).mlp.gate.weight",
+            shape: [512, UInt64(configuration.hiddenDim)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: 512 * (configuration.hiddenDim / 64) * 68
+        )
+
+        let wideBuf = try context.makeSharedBuffer(byteCount: batchSize * wide * 4)
+        let attnNormBuf = try context.makeSharedBuffer(byteCount: batchSize * wide * 4)
+        let blockOutBuf = try context.makeSharedBuffer(byteCount: batchSize * configuration.hiddenDim * 4)
+        let logitsBuf = try context.makeSharedBuffer(byteCount: batchSize * configuration.hcStreams * 4)
+        let mlpNormBuf = try context.makeSharedBuffer(byteCount: batchSize * wide * 4)
+        let downBuf = try context.makeSharedBuffer(byteCount: batchSize * configuration.hcLowRank * 4)
+        let mixedBuf = try context.makeSharedBuffer(byteCount: batchSize * wide * 4)
+        let hcOutBuf = try context.makeSharedBuffer(byteCount: batchSize * configuration.hiddenDim * 4)
+        let routerOutBuf = try context.makeSharedBuffer(byteCount: batchSize * 512 * 4)
+
+        let widePtr = wideBuf.contents().bindMemory(to: Float.self, capacity: batchSize * wide)
+        let anPtr = attnNormBuf.contents().bindMemory(to: Float.self, capacity: batchSize * wide)
+        let boPtr = blockOutBuf.contents().bindMemory(to: Float.self, capacity: batchSize * configuration.hiddenDim)
+        for t in 0..<batchSize {
+            let wBase = t * wide
+            for i in 0..<wide {
+                widePtr[wBase + i] = Float(residuals[t][i])
+                anPtr[wBase + i] = Float(Float16(attnNormalized[t][i]))
+            }
+            let dBase = t * configuration.hiddenDim
+            for i in 0..<configuration.hiddenDim {
+                boPtr[dBase + i] = attnBlockOutputs[t][i]
+            }
+        }
+
+        try gpu("hc.write_read_router_batch") { command in
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: command,
+                tiles: injectWeight, x: attnNormBuf, y: logitsBuf,
+                rows: configuration.hcStreams, cols: wide, tokenCount: batchSize
+            )
+            for t in 0..<batchSize {
+                try MetalOps.encodeHCWriteInjectLogits(
+                    context: context, commandBuffer: command,
+                    wide: wideBuf, wideOffset: t * wide * 4,
+                    blockOut: blockOutBuf, blockOutOffset: t * configuration.hiddenDim * 4,
+                    logits: logitsBuf, logitsOffset: t * configuration.hcStreams * 4,
+                    hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
+                )
+                try MetalOps.encodeHCGroupedRMSNorm(
+                    context: context, commandBuffer: command,
+                    wide: wideBuf, wideOffset: t * wide * 4,
+                    gammaBF16: mlpNorm,
+                    out: mlpNormBuf, outOffset: t * wide * 4,
+                    hiddenDim: configuration.hiddenDim, roundToFP16: true
+                )
+            }
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: command,
+                tiles: downWeight, x: mlpNormBuf, y: downBuf,
+                rows: configuration.hcLowRank, cols: wide, tokenCount: batchSize
+            )
+            try MetalOps.encodeHCSiLUScaleFP16(
+                context: context, commandBuffer: command,
+                data: downBuf, count: batchSize * configuration.hcLowRank, streams: configuration.hcStreams
+            )
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: command,
+                tiles: upWeight, x: downBuf, y: mixedBuf,
+                rows: wide, cols: configuration.hcLowRank, tokenCount: batchSize
+            )
+            for t in 0..<batchSize {
+                try MetalOps.encodeHCReadMixFP16(
+                    context: context, commandBuffer: command,
+                    normalized: mlpNormBuf, normalizedOffset: t * wide * 4,
+                    mixed: mixedBuf, mixedOffset: t * wide * 4,
+                    out: hcOutBuf, outOffset: t * configuration.hiddenDim * 4,
+                    hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
+                )
+            }
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: command,
+                tiles: routerWeight, x: hcOutBuf, y: routerOutBuf,
+                rows: 512, cols: configuration.hiddenDim, tokenCount: batchSize
+            )
+        }
+
+        let mnPtr = mlpNormBuf.contents().bindMemory(to: Float.self, capacity: batchSize * wide)
+        let hoPtr = hcOutBuf.contents().bindMemory(to: Float.self, capacity: batchSize * configuration.hiddenDim)
+        let roPtr = routerOutBuf.contents().bindMemory(to: Float.self, capacity: batchSize * 512)
+        return (0..<batchSize).map { t in
+            let wBase = t * wide
+            let attnRes = [Float16](unsafeUninitializedCapacity: wide) { buf, count in
+                for i in 0..<wide { buf[i] = Float16(widePtr[wBase + i]) }
+                count = wide
+            }
+            let mlpNormed = [Float](unsafeUninitializedCapacity: wide) { buf, count in
+                for i in 0..<wide { buf[i] = Float(Float16(mnPtr[wBase + i])) }
+                count = wide
+            }
+            let dBase = t * configuration.hiddenDim
+            let mlpInput = [Float](unsafeUninitializedCapacity: configuration.hiddenDim) { buf, count in
+                for i in 0..<configuration.hiddenDim { buf[i] = hoPtr[dBase + i] }
+                count = configuration.hiddenDim
+            }
+            let rBase = t * 512
+            let rLogits = [Float](unsafeUninitializedCapacity: 512) { buf, count in
+                for i in 0..<512 { buf[i] = roPtr[rBase + i] }
+                count = 512
+            }
+            return (attnRes, DistributedHCRead(input: mlpInput, normalized: mlpNormed), rLogits)
+        }
+    }
+
     public func routedAndSharedPartial(
         layer: Int, input: [Float], slices: [DistributedRoutedSlice], sharedSlice: ExpertSlice
     ) throws -> [Float] {
