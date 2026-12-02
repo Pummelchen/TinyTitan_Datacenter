@@ -159,6 +159,13 @@ struct wt_tb4_message_channel {
   wt_tb4_message_channel_stats_t stats;
 };
 
+static _Thread_local int32_t wt_last_error;
+
+static int wt_io_failure(int error) {
+  wt_last_error = error != 0 ? error : EIO;
+  return WT_ERR_IO;
+}
+
 static uint64_t wt_now_us(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -261,8 +268,11 @@ static int wt_send_datagram(wt_tb4_message_channel_t *channel, const uint8_t *pa
     written = sendto(channel->fd, packet, length, 0, (struct sockaddr *)&channel->peer,
                      sizeof(channel->peer));
   } while (written < 0 && errno == EINTR && !channel->closed);
-  if (written < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? WT_ERR_TIMEOUT : WT_ERR_IO;
-  return (size_t)written == length ? WT_OK : WT_ERR_IO;
+  if (written < 0) {
+    int error = errno;
+    return error == EAGAIN || error == EWOULDBLOCK ? WT_ERR_TIMEOUT : wt_io_failure(error);
+  }
+  return (size_t)written == length ? WT_OK : wt_io_failure(EIO);
 }
 
 static int wt_send_control(wt_tb4_message_channel_t *channel, uint32_t transfer_id, uint32_t flags,
@@ -784,6 +794,11 @@ static int wt_wait(wt_tb4_message_channel_t *channel, uint32_t milliseconds) {
   return pthread_cond_timedwait(&channel->condition, &channel->mutex, &deadline);
 }
 
+static int wt_open_io_failure(wt_tb4_message_channel_t *channel, int error) {
+  wt_tb4_message_channel_destroy(channel);
+  return wt_io_failure(error);
+}
+
 int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
                                     const char *peer_host, uint16_t peer_port,
                                     uint32_t chunk_size, uint32_t fec_k,
@@ -803,7 +818,7 @@ int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
     return WT_ERR_INVALID_ARGUMENT;
   }
   wt_tb4_message_channel_t *channel = calloc(1U, sizeof(*channel));
-  if (channel == NULL) return WT_ERR_IO;
+  if (channel == NULL) return wt_io_failure(ENOMEM);
   channel->fd = -1;
   channel->wake_read = -1;
   channel->wake_write = -1;
@@ -819,16 +834,14 @@ int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
   pthread_mutex_init(&channel->send_mutex, NULL);
   int descriptors[2];
   if (pipe(descriptors) != 0) {
-    wt_tb4_message_channel_destroy(channel);
-    return WT_ERR_IO;
+    return wt_open_io_failure(channel, errno);
   }
   channel->wake_read = descriptors[0];
   channel->wake_write = descriptors[1];
   channel->fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (channel->fd < 0 || !wt_set_nonblocking(channel->fd) ||
       !wt_set_nonblocking(channel->wake_read) || !wt_set_nonblocking(channel->wake_write)) {
-    wt_tb4_message_channel_destroy(channel);
-    return WT_ERR_IO;
+    return wt_open_io_failure(channel, errno);
   }
   int sizes[] = {16 * 1024 * 1024, 8 * 1024 * 1024, 4 * 1024 * 1024, 2 * 1024 * 1024};
   for (size_t index = 0U; index < sizeof(sizes) / sizeof(sizes[0]); index++) {
@@ -843,22 +856,20 @@ int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
   local.sin_port = htons(local_port);
   local.sin_addr = local_address;
   if (bind(channel->fd, (struct sockaddr *)&local, sizeof(local)) != 0) {
-    wt_tb4_message_channel_destroy(channel);
-    return WT_ERR_IO;
+    return wt_open_io_failure(channel, errno);
   }
   socklen_t local_length = sizeof(local);
   if (getsockname(channel->fd, (struct sockaddr *)&local, &local_length) != 0) {
-    wt_tb4_message_channel_destroy(channel);
-    return WT_ERR_IO;
+    return wt_open_io_failure(channel, errno);
   }
   channel->local_port = ntohs(local.sin_port);
   memset(&channel->peer, 0, sizeof(channel->peer));
   channel->peer.sin_family = AF_INET;
   channel->peer.sin_port = htons(peer_port);
   channel->peer.sin_addr = peer_address;
-  if (pthread_create(&channel->receiver_thread, NULL, wt_receiver_main, channel) != 0) {
-    wt_tb4_message_channel_destroy(channel);
-    return WT_ERR_IO;
+  int receiver_error = pthread_create(&channel->receiver_thread, NULL, wt_receiver_main, channel);
+  if (receiver_error != 0) {
+    return wt_open_io_failure(channel, receiver_error);
   }
   channel->receiver_started = 1;
   *out_channel = channel;
@@ -900,7 +911,7 @@ int32_t wt_tb4_message_channel_send(wt_tb4_message_channel_t *channel, uint32_t 
     outbound->active = 0;
     pthread_mutex_unlock(&channel->mutex);
     pthread_mutex_unlock(&channel->send_mutex);
-    return WT_ERR_IO;
+    return wt_io_failure(EIO);
   }
   wtb4_start_payload_t start;
   memset(&start, 0, sizeof(start));
@@ -1041,6 +1052,10 @@ int32_t wt_tb4_message_channel_recv(wt_tb4_message_channel_t *channel, uint8_t *
   pthread_cond_broadcast(&channel->condition);
   pthread_mutex_unlock(&channel->mutex);
   return WT_OK;
+}
+
+int32_t wt_tb4_message_channel_last_error(void) {
+  return wt_last_error;
 }
 
 uint16_t wt_tb4_message_channel_local_port(const wt_tb4_message_channel_t *channel) {

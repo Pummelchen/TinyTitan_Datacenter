@@ -247,6 +247,26 @@ final class TB4NetMessageChannelTests: XCTestCase {
         }
     }
 
+    func testIOErrorMappingUsesCapturedSyscallErrorInsteadOfAmbientErrno() {
+        errno = EOWNERDEAD
+        XCTAssertEqual(
+            TB4NetFrameChannel.mapError(-2, systemError: EADDRINUSE, requiredLength: nil),
+            .ioFailed(EADDRINUSE)
+        )
+    }
+
+    func testDuplicateBindReportsCapturedSyscallError() throws {
+        let pair = try Self.makePair()
+        defer { pair.close() }
+        errno = EOWNERDEAD
+        XCTAssertThrowsError(try TB4NetFrameChannel(
+            localHost: Self.host, localPort: pair.first.localPort,
+            peerHost: Self.host, peerPort: pair.second.localPort
+        )) {
+            XCTAssertEqual($0 as? TB4NetFrameChannelError, .ioFailed(EADDRINUSE))
+        }
+    }
+
     func testReceiveTimeoutReturnsWithoutAMessage() throws {
         let pair = try Self.makePair(timeoutMilliseconds: 60)
         defer { pair.close() }

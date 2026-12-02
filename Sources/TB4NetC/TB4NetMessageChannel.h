@@ -53,6 +53,9 @@ int32_t wt_tb4_message_channel_inject_fault(wt_tb4_message_channel_t *channel, i
 int32_t wt_tb4_message_channel_get_stats(wt_tb4_message_channel_t *channel,
                                          wt_tb4_message_channel_stats_t *out_stats);
 
+/* Calling thread's captured errno for the most recent WT_ERR_IO result. */
+int32_t wt_tb4_message_channel_last_error(void);
+
 void wt_tb4_message_channel_close(wt_tb4_message_channel_t *channel);
 void wt_tb4_message_channel_destroy(wt_tb4_message_channel_t *channel);
 

@@ -58,6 +58,9 @@ private func wtGetStats(
     _ outStats: UnsafeMutablePointer<RawTB4NetMessageChannelStats>
 ) -> Int32
 
+@_silgen_name("wt_tb4_message_channel_last_error")
+private func wtLastError() -> Int32
+
 @_silgen_name("wt_tb4_message_channel_close")
 private func wtClose(_ channel: OpaquePointer)
 
@@ -148,7 +151,7 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
             }
         }
         guard status == 0, let handle else {
-            throw Self.mapError(status, requiredLength: nil)
+            throw Self.mapError(status, systemError: wtLastError(), requiredLength: nil)
         }
         channel = handle
         self.maxMessageBytes = maxMessageBytes
@@ -161,7 +164,7 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
 
     public func injectPacketFault(_ fault: TB4NetPacketFault, packetIndex: UInt32) throws {
         let status = wtInjectFault(channel, fault.rawValue, packetIndex)
-        guard status == 0 else { throw Self.mapError(status, requiredLength: nil) }
+        guard status == 0 else { throw Self.mapError(status, systemError: wtLastError(), requiredLength: nil) }
     }
 
     public func sendFrame(header: WireFrameHeader, payload: UnsafeRawPointer?) throws {
@@ -188,7 +191,7 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
                 buffer.bindMemory(to: UInt8.self).baseAddress, messageLength
             )
         }
-        guard status == 0 else { throw Self.mapError(status, requiredLength: nil) }
+        guard status == 0 else { throw Self.mapError(status, systemError: wtLastError(), requiredLength: nil) }
     }
 
     public func recvFrame(
@@ -210,7 +213,7 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
                 Int(maxMessageBytes), &messageLength
             )
         }
-        guard status == 0 else { throw Self.mapError(status, requiredLength: messageLength) }
+        guard status == 0 else { throw Self.mapError(status, systemError: wtLastError(), requiredLength: messageLength) }
         guard messageLength >= WireFrameHeader.byteCount else {
             throw TB4NetFrameChannelError.protocolFailure
         }
@@ -276,10 +279,10 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
         return result
     }
 
-    private static func mapError(_ status: Int32, requiredLength: Int?) -> TB4NetFrameChannelError {
+    static func mapError(_ status: Int32, systemError: Int32, requiredLength: Int?) -> TB4NetFrameChannelError {
         switch status {
         case -1: return .invalidArgument
-        case -2: return .ioFailed(errno)
+        case -2: return .ioFailed(systemError)
         case -3: return .timeout
         case -4: return .protocolFailure
         case -5: return .closed

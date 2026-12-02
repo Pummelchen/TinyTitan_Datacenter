@@ -72,7 +72,7 @@ The rank-local layer-3 QSA Q/K/V/O projections now have real compiled-model ANE 
 
 ## Open diagnostics
 
-- A K=0 profiling attempt on the current arithmetic build failed without a performance result. One rank received a secondary abort frame while expecting broadcast, another reported `ioFailed(49)`, and two reached the whole-run timeout. The ring was healthy afterward and no process survived. The initiating fault is under investigation; this is not a valid performance measurement.
+- A K=0 profiling attempt on the current arithmetic build failed without a performance result. One rank received a secondary abort frame while expecting broadcast, another reported `ioFailed(49)`, and two reached the whole-run timeout. The ring was healthy afterward and no process survived. The TTDD message-channel adapter previously read ambient `errno` after C cleanup; it now captures the calling thread's actual I/O error and preserves open-time errors across destroy. Node2 passes all 23 behavioral TB4Net tests, including captured-error and duplicate-bind regressions; two source-inventory cases remain MacBook-only. The initiating K=0 fault still requires a fresh instrumented run; the failed attempt is not a valid performance measurement.
 - Source-only MTP comparison is exhausted. Localizing the remaining low acceptance requires one pinned-TT first-draft capture with the target hidden and ordered intermediate tensors. No such artifact exists yet; do not infer correctness from proposal acceptance alone or generate unrelated tensor substitutions.
 
 ## Historical evidence
