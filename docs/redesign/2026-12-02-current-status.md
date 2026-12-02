@@ -46,6 +46,10 @@ The published checkpoint snapshot was reconstructed entirely from tested code. T
 
 The nodes' ordinary `bin/ttdd` and receipt remain the older attested `1fae3777` build. Rebuild, attest, and redeploy final `main` only after parity and integrated tests pass.
 
+## GDN arithmetic correction
+
+The direct Q/K test exonerated the FMA/`rsqrt` normalization change. A separate decay/beta comparison did find real mismatch: 10/12 decay and 3/12 beta cases differed, and the two-position probe changed 15,738/16,384 recurrent FP32 state values. The production path now computes only those two values using the baseline Swift formulas before recurrence, with the original FP16/BF16 boundaries and no shader diff. Node2's direct, recurrence, Q/K, and existing GDN tests pass. This is a focused correction, not yet a physical token-parity result or performance claim. See [GDN arithmetic evidence](2026-12-02-gdn-arithmetic.md).
+
 ## Batch and checkpoint corrections
 
 The integrated audit's placeholder-decision and checkpoint-identity defects are corrected. Batched prefill now computes actual per-position decisions without changing final-token stop semantics; imported production checkpoints require complete matching identities; journal IDs canonically cover configuration, schema, descriptors, state, residual, and cluster certificate. Node3 passed 27 runner + 9 production-runner + 4 journal tests (40 total). Fresh review found no critical/important issues. These are synthetic/source-free bundle results, not real distributed numerical parity or physical recovery evidence.

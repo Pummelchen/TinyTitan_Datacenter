@@ -6,6 +6,7 @@ Current state: read **[the authoritative 2026-12-02 status](2026-12-02-current-s
 
 - **[Authoritative current status](2026-12-02-current-status.md)** — published runner, physical A/B evidence, integrated test state, and ordered qualification gates.
 - **[Four-node qualification](2026-12-02-four-node-qualification.md)**, **[decode measurement](2026-12-02-decode-measurement.md)**, and **[ANE prefill](2026-12-02-ane-prefill.md)** — physical prompt regression, 32K measurement contract, and the first rank-local ANE projection.
+- **[GDN arithmetic evidence](2026-12-02-gdn-arithmetic.md)** — Q/K exoneration and the RED/GREEN baseline-compatible decay/beta correction.
 
 - **[Current four-node performance report](2026-11-29-current-node-performance.md)** — fresh CPU/RAM/GPU/ANE/SSD/TB4 measurements with repeated rounds, qualified ANE device plans, loaded ring contention, full-duplex throughput, thermals, memory, and accepted raw results.
 - **[M3-2 packaging audit](2026-11-29-m3-2-audit.md)** — delivered-SSDAI parsing, lossless slicing, canonical identities, atomic publication, review findings, and real-pack evidence gate.

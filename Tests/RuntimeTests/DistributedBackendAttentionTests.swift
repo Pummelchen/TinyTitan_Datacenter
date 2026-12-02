@@ -20,7 +20,11 @@ final class DistributedBackendAttentionTests: XCTestCase {
             )
         }
         let z = DistributedBackendFixture.q8(rows: 64, columns: 64, seed: 34)
-        let a = DistributedBackendFixture.q8(rows: 1, columns: 64, seed: 35)
+        var a = [UInt8](repeating: 0, count: 68)
+        a[0] = 1
+        let unitScale = BF16.fromFloat(1)
+        a[64] = UInt8(unitScale & 0xFF)
+        a[65] = UInt8(unitScale >> 8)
         let b = DistributedBackendFixture.q8(rows: 1, columns: 64, seed: 36)
         try fixture.addRaw(named: prefix + ".in_proj_z.weight", shape: [256, 64], data: Data(z), logicalRange: (0, 64))
         try fixture.addRaw(named: prefix + ".in_proj_a.weight", shape: [4, 64], data: Data(a), logicalRange: (0, 1))
@@ -33,7 +37,7 @@ final class DistributedBackendAttentionTests: XCTestCase {
                 data: shard.withUnsafeBytes { Data($0) }, logicalRange: (UInt64(offset), UInt64(rows))
             )
         }
-        let aLog = [BF16.fromFloat(-0.25)], dt = [BF16.fromFloat(0.125)]
+        let aLog = [BF16.fromFloat(0.75)], dt = [BF16.fromFloat(0.125)]
         let norm = (0..<64).map { BF16.fromFloat(0.8 + Float($0 % 4) * 0.05) }
         try fixture.addRaw(named: prefix + ".A_log", shape: [4], data: aLog.withUnsafeBytes { Data($0) }, logicalRange: (0, 1))
         try fixture.addRaw(named: prefix + ".dt_bias", shape: [4], data: dt.withUnsafeBytes { Data($0) }, logicalRange: (0, 1))
@@ -44,7 +48,8 @@ final class DistributedBackendAttentionTests: XCTestCase {
             logicalRange: (0, 64), logicalDimension: 1
         )
         let backend = try fixture.makeBackend()
-        let input = (0..<64).map { Float($0 % 13) * 0.03 - 0.2 }
+        var input = (0..<64).map { Float($0 % 13) * 0.03 - 0.2 }
+        input[0] = 19.890625
 
         let actual = try backend.localGDN(layer: 0, position: 0, input: input)
 
@@ -60,6 +65,15 @@ final class DistributedBackendAttentionTests: XCTestCase {
         let x = projectedA + BF16.toFloat(dt[0])
         let decay = exp(-exp(BF16.toFloat(aLog[0])) * (x > 20 ? x : log(1 + exp(x))))
         let beta = 1 / (1 + exp(-projectedB))
+        XCTAssertEqual(x, 20.015625)
+        XCTAssertEqual(
+            backend.additionalState.gdnDecayBuf.contents().load(as: Float.self).bitPattern,
+            decay.bitPattern
+        )
+        XCTAssertEqual(
+            backend.additionalState.gdnBetaBuf.contents().load(as: Float.self).bitPattern,
+            beta.bitPattern
+        )
         var readout = [Float](repeating: 0, count: 64)
         var recurrence = [Float](repeating: 0, count: 64 * 64)
         for column in 0..<64 {
@@ -82,11 +96,357 @@ final class DistributedBackendAttentionTests: XCTestCase {
         for index in 0..<64 {
             XCTAssertEqual(Double(actual[index]), Double(expected[index]), accuracy: 0.002, "column \(index)")
         }
-        XCTAssertEqual(backend.position(layer: 0, kind: .gdn), 1)
-        XCTAssertThrowsError(try backend.localGDN(layer: 0, position: 0, input: input)) { error in
-            XCTAssertEqual(error as? DistributedBackendError, .invalidPosition(layer: 0, expected: 1, actual: 0))
+        let recurrent = backend.state.gdnRecurrentStates[0].contents().bindMemory(
+            to: Float.self, capacity: 64 * 64
+        )
+        XCTAssertTrue((0..<(64 * 64)).contains { recurrent[$0] != 0 })
+
+        var secondInput = (0..<64).map { Float($0 % 11) * -0.025 + 0.15 }
+        secondInput[0] = 19.859375
+        let actualSecond = try backend.localGDN(layer: 0, position: 1, input: secondInput)
+        let projectedQ2 = DistributedBackendFixture.q8Project(q, rows: 64, columns: 64, input: secondInput)
+        let projectedK2 = DistributedBackendFixture.q8Project(k, rows: 64, columns: 64, input: secondInput)
+        let projectedV2 = DistributedBackendFixture.q8Project(v, rows: 64, columns: 64, input: secondInput)
+        let convolved2 = (projectedQ2 + projectedK2 + projectedV2).map {
+            Float(Float16($0 * 0.5 / (1 + exp(-$0 * 0.5))))
         }
-        XCTAssertEqual(backend.position(layer: 0, kind: .gdn), 1)
+        let normalizedQ2 = Self.gdnNormalize(convolved2, offset: 0, scale: 1.0 / 64)
+        let normalizedK2 = Self.gdnNormalize(convolved2, offset: 64, scale: 1.0 / 8)
+        let projectedZ2 = DistributedBackendFixture.q8Project(z, rows: 64, columns: 64, input: secondInput)
+        let projectedA2 = DistributedBackendFixture.q8Project(a, rows: 1, columns: 64, input: secondInput)[0]
+        let projectedB2 = DistributedBackendFixture.q8Project(b, rows: 1, columns: 64, input: secondInput)[0]
+        let x2 = projectedA2 + BF16.toFloat(dt[0])
+        let decay2 = exp(-exp(BF16.toFloat(aLog[0])) * (x2 > 20 ? x2 : log(1 + exp(x2))))
+        let beta2 = 1 / (1 + exp(-projectedB2))
+        XCTAssertEqual(x2, 19.984375)
+        XCTAssertEqual(
+            backend.additionalState.gdnDecayBuf.contents().load(as: Float.self).bitPattern,
+            decay2.bitPattern
+        )
+        XCTAssertEqual(
+            backend.additionalState.gdnBetaBuf.contents().load(as: Float.self).bitPattern,
+            beta2.bitPattern
+        )
+        var readout2 = [Float](repeating: 0, count: 64)
+        for column in 0..<64 {
+            var prediction: Float = 0
+            for key in 0..<64 {
+                let index = key * 64 + column
+                recurrence[index] *= decay2
+                prediction += recurrence[index] * normalizedK2[key]
+            }
+            let delta = (convolved2[128 + column] - prediction) * beta2
+            var value: Float = 0
+            for key in 0..<64 {
+                let index = key * 64 + column
+                recurrence[index] += normalizedK2[key] * delta
+                value += recurrence[index] * normalizedQ2[key]
+            }
+            readout2[column] = Float(Float16(value))
+        }
+        let rms2 = 1 / sqrt(readout2.reduce(Float(0)) { $0 + $1 * $1 } / 64 + 1e-6)
+        let gated2 = (0..<64).map {
+            Float(Float16(readout2[$0] * rms2 * BF16.toFloat(norm[$0]) / (1 + exp(-projectedZ2[$0]))))
+        }
+        let expectedSecond = DistributedBackendFixture.q8Project(out, rows: 64, columns: 64, input: gated2)
+        for index in 0..<64 {
+            XCTAssertEqual(Double(actualSecond[index]), Double(expectedSecond[index]), accuracy: 0.002, "column \(index)")
+        }
+        XCTAssertEqual(backend.position(layer: 0, kind: .gdn), 2)
+        XCTAssertThrowsError(try backend.localGDN(layer: 0, position: 0, input: input)) { error in
+            XCTAssertEqual(error as? DistributedBackendError, .invalidPosition(layer: 0, expected: 2, actual: 0))
+        }
+        XCTAssertEqual(backend.position(layer: 0, kind: .gdn), 2)
+    }
+
+    func testGDNPrepQKMatchesBaselineNormalizationBitForBit() throws {
+        let keyHeads = 4, valueHeads = 12, dim = 128
+        var convolution = [Float](repeating: 0, count: 2 * keyHeads * dim)
+        let magnitudes: [Float] = [0.0001, 0.001, 0.01, 0.125, 0.5, 2, 8]
+        for head in 0..<(2 * keyHeads) {
+            for column in 0..<dim {
+                let value: Float
+                switch head % 3 {
+                case 0:
+                    let magnitude = magnitudes[(column + head) % magnitudes.count]
+                    value = Float(Float16(column.isMultiple(of: 2) ? -magnitude : magnitude))
+                case 1:
+                    let lower = Float16(bitPattern: UInt16(0x3C00 + column % 8))
+                    let midpoint = (Float(lower) + Float(lower.nextUp)) / 2
+                    value = column.isMultiple(of: 2) ? -midpoint : midpoint
+                default:
+                    let sample = Float((column * 29 + head * 17) % 63) - 31
+                    value = Float(Float16(sample * 0.03125))
+                }
+                convolution[head * dim + column] = value
+            }
+        }
+
+        let referenceInput = convolution.map { Float(Float16($0)) }
+        var expected = [Float]()
+        for head in 0..<keyHeads {
+            let start = head * dim
+            expected += Self.gdnNormalize(
+                Array(referenceInput[start..<(start + dim)]), offset: 0, scale: 1 / Float(dim), dim: dim
+            )
+        }
+        for head in 0..<keyHeads {
+            let start = (keyHeads + head) * dim
+            expected += Self.gdnNormalize(
+                Array(referenceInput[start..<(start + dim)]), offset: 0, scale: 1 / sqrt(Float(dim)), dim: dim
+            )
+        }
+
+        let context = try MetalContext()
+        func buffer<T>(_ values: [T]) throws -> MTLBuffer {
+            let result = try context.makeSharedBuffer(byteCount: values.count * MemoryLayout<T>.stride)
+            values.withUnsafeBytes { bytes in
+                guard let base = bytes.baseAddress else { return }
+                memcpy(result.contents(), base, bytes.count)
+            }
+            return result
+        }
+        let convolutionBuffer = try buffer(convolution)
+        let a = try buffer([Float](repeating: 0, count: valueHeads))
+        let b = try buffer([Float](repeating: 0, count: valueHeads))
+        let aLog = try buffer([UInt16](repeating: 0, count: valueHeads))
+        let dtBias = try buffer([UInt16](repeating: 0, count: valueHeads))
+        let decay = try context.makeSharedBuffer(byteCount: valueHeads * 4)
+        let beta = try context.makeSharedBuffer(byteCount: valueHeads * 4)
+        let command = try XCTUnwrap(context.commandQueue.makeCommandBuffer())
+        try MetalOps.encodeGDNPrepQKDecayBeta(
+            context: context, commandBuffer: command,
+            convOut: convolutionBuffer, a: a, b: b, aLogBF16: aLog, dtBiasBF16: dtBias,
+            decay: decay, beta: beta, keyHeads: keyHeads, valueHeads: valueHeads, keyDim: dim
+        )
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertEqual(command.status, .completed)
+
+        let pointer = convolutionBuffer.contents().bindMemory(to: Float.self, capacity: expected.count)
+        let actual = Array(UnsafeBufferPointer(start: pointer, count: expected.count))
+        var differences = [(index: Int, actual: Float, expected: Float)]()
+        var differenceCount = 0
+        for index in expected.indices where actual[index].bitPattern != expected[index].bitPattern {
+            differenceCount += 1
+            if differences.count < 12 {
+                differences.append((index, actual[index], expected[index]))
+            }
+        }
+        let detail = differences.map {
+            let kind = $0.index < keyHeads * dim ? "Q" : "K"
+            let local = $0.index % (keyHeads * dim)
+            return "\(kind)[head \(local / dim), column \(local % dim)] "
+                + "actual=\($0.actual) (0x\(String($0.actual.bitPattern, radix: 16))) "
+                + "expected=\($0.expected) (0x\(String($0.expected.bitPattern, radix: 16)))"
+        }.joined(separator: "\n")
+        XCTAssertEqual(differenceCount, 0, "Baseline normalization differences:\n\(detail)")
+    }
+
+    func testGDNPrepDecayBetaMatchesBaselineSwiftBitForBit() throws {
+        let keyHeads = 4, valueHeads = 12, dim = 128
+        let twenty = Float16(20)
+        let targetX: [Float] = [
+            -32, -4, -1, 0, 1, 4, 19,
+            Float(twenty.nextDown), 20, Float(twenty.nextUp), 24, 32,
+        ]
+        let dtValues: [Float] = [0.125, -0.25, 0.5, -0.5, 0.25, -0.125, 0.125, 0, 0, 0, -0.25, 0.5]
+        let dt = dtValues.map(BF16.fromFloat)
+        var aValues = targetX.indices.map { Float(Float16(targetX[$0] - BF16.toFloat(dt[$0]))) }
+        aValues[0] = -31.99999
+        XCTAssertNotEqual(aValues[0].bitPattern, Float(Float16(aValues[0])).bitPattern)
+        let bValues: [Float] = [-8, -2, -1, -0.5, 0, 0.5, 1, 2, 8, -0.001, 0.001, 4]
+        let aLogValues: [Float] = [-2, -1, -0.5, 0, 0.5, 1, -1.5, 0.25, -0.25, 0.75, 2, -0.75]
+        let aLog = aLogValues.map(BF16.fromFloat)
+        var expectedDecay = [Float](), expectedBeta = [Float](), actualX = [Float]()
+        for head in 0..<valueHeads {
+            let av = Float(Float16(aValues[head]))
+            let bv = Float(Float16(bValues[head]))
+            let x = av + BF16.toFloat(dt[head])
+            let softplus = x > 20 ? x : log(1 + exp(x))
+            expectedDecay.append(exp(-exp(BF16.toFloat(aLog[head])) * softplus))
+            expectedBeta.append(1 / (1 + exp(-bv)))
+            actualX.append(x)
+        }
+
+        let context = try MetalContext()
+        func buffer<T>(_ values: [T]) throws -> MTLBuffer {
+            let result = try context.makeSharedBuffer(byteCount: values.count * MemoryLayout<T>.stride)
+            values.withUnsafeBytes { bytes in
+                guard let base = bytes.baseAddress else { return }
+                memcpy(result.contents(), base, bytes.count)
+            }
+            return result
+        }
+        let convolution = try buffer([Float](repeating: 0, count: 2 * keyHeads * dim))
+        let aBuffer = try buffer(aValues), bBuffer = try buffer(bValues)
+        let aLogBuffer = try buffer(aLog), dtBuffer = try buffer(dt)
+        let decay = try context.makeSharedBuffer(byteCount: valueHeads * 4)
+        let beta = try context.makeSharedBuffer(byteCount: valueHeads * 4)
+        let command = try XCTUnwrap(context.commandQueue.makeCommandBuffer())
+        try MetalOps.encodeGDNPrepQKDecayBeta(
+            context: context, commandBuffer: command,
+            convOut: convolution, a: aBuffer, b: bBuffer,
+            aLogBF16: aLogBuffer, dtBiasBF16: dtBuffer,
+            decay: decay, beta: beta, keyHeads: keyHeads, valueHeads: valueHeads, keyDim: dim
+        )
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertEqual(command.status, .completed)
+        DistributedBackend.computeBaselineGDNDecayBeta(
+            a: aBuffer, b: bBuffer, aLogBF16: aLogBuffer, dtBiasBF16: dtBuffer,
+            decay: decay, beta: beta, valueHeads: valueHeads
+        )
+
+        func values(_ buffer: MTLBuffer) -> [Float] {
+            let pointer = buffer.contents().bindMemory(to: Float.self, capacity: valueHeads)
+            return Array(UnsafeBufferPointer(start: pointer, count: valueHeads))
+        }
+        let actualDecay = values(decay), actualBeta = values(beta)
+        for (name, actual, expected) in [
+            ("decay", actualDecay, expectedDecay), ("beta", actualBeta, expectedBeta),
+        ] {
+            var details = [String]()
+            var differenceCount = 0
+            for head in 0..<valueHeads where actual[head].bitPattern != expected[head].bitPattern {
+                differenceCount += 1
+                let ulp = abs(Int(actual[head].bitPattern) - Int(expected[head].bitPattern))
+                details.append(
+                    "\(name)[\(head)] x=\(actualX[head]) actual=\(actual[head]) "
+                    + "(0x\(String(actual[head].bitPattern, radix: 16))) expected=\(expected[head]) "
+                    + "(0x\(String(expected[head].bitPattern, radix: 16))) ULP=\(ulp)"
+                )
+            }
+            XCTAssertEqual(differenceCount, 0, details.joined(separator: "\n"))
+        }
+    }
+
+    func testGDNPrepDecayBetaMatchesBaselineThroughTwoPositionRecurrence() throws {
+        let dim = 128
+        let context = try MetalContext()
+        func buffer<T>(_ values: [T]) throws -> MTLBuffer {
+            let result = try context.makeSharedBuffer(byteCount: values.count * MemoryLayout<T>.stride)
+            values.withUnsafeBytes { bytes in
+                guard let base = bytes.baseAddress else { return }
+                memcpy(result.contents(), base, bytes.count)
+            }
+            return result
+        }
+        func floats(_ buffer: MTLBuffer, count: Int) -> [Float] {
+            let pointer = buffer.contents().bindMemory(to: Float.self, capacity: count)
+            return Array(UnsafeBufferPointer(start: pointer, count: count))
+        }
+        func prepare(_ a: Float, _ b: Float, _ aLogValue: Float, _ dtValue: Float) throws
+            -> (decay: Float, beta: Float, expectedDecay: Float, expectedBeta: Float)
+        {
+            let aLog = BF16.fromFloat(aLogValue), dt = BF16.fromFloat(dtValue)
+            let av = Float(Float16(a)), bv = Float(Float16(b))
+            let x = av + BF16.toFloat(dt)
+            let softplus = x > 20 ? x : log(1 + exp(x))
+            let expectedDecay = exp(-exp(BF16.toFloat(aLog)) * softplus)
+            let expectedBeta = 1 / (1 + exp(-bv))
+            let aBuffer = try buffer([a]), bBuffer = try buffer([b])
+            let aLogBuffer = try buffer([aLog]), dtBuffer = try buffer([dt])
+            let decay = try context.makeSharedBuffer(byteCount: 4)
+            let beta = try context.makeSharedBuffer(byteCount: 4)
+            let command = try XCTUnwrap(context.commandQueue.makeCommandBuffer())
+            try MetalOps.encodeGDNPrepQKDecayBeta(
+                context: context, commandBuffer: command,
+                convOut: try buffer([Float](repeating: 0, count: 2 * dim)),
+                a: aBuffer, b: bBuffer, aLogBF16: aLogBuffer, dtBiasBF16: dtBuffer,
+                decay: decay, beta: beta, keyHeads: 1, valueHeads: 1, keyDim: dim
+            )
+            command.commit()
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed)
+            DistributedBackend.computeBaselineGDNDecayBeta(
+                a: aBuffer, b: bBuffer, aLogBF16: aLogBuffer, dtBiasBF16: dtBuffer,
+                decay: decay, beta: beta, valueHeads: 1
+            )
+            return (floats(decay, count: 1)[0], floats(beta, count: 1)[0], expectedDecay, expectedBeta)
+        }
+        func delta(
+            q: [Float], k: [Float], v: [Float], decay: Float, beta: Float, state: MTLBuffer
+        ) throws -> [Float] {
+            let output = try context.makeSharedBuffer(byteCount: dim * 4)
+            let command = try XCTUnwrap(context.commandQueue.makeCommandBuffer())
+            try MetalOps.encodeGDNDeltaDecode(
+                context: context, commandBuffer: command,
+                q: try buffer(q), k: try buffer(k), v: try buffer(v),
+                decay: try buffer([decay]), beta: try buffer([beta]),
+                state: state, y: output, localHeads: 1, keyDim: dim, valueDim: dim
+            )
+            command.commit()
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed)
+            return floats(output, count: dim)
+        }
+
+        let inputs: [(a: Float, b: Float, aLog: Float, dt: Float)] = [
+            (Float(Float16(20).nextUp), 2, 0.25, 0),
+            (-1, -2, -0.5, 0),
+        ]
+        var initial = [Float](repeating: 0, count: dim * dim)
+        for row in 0..<dim {
+            for column in 0..<dim where (row + column).isMultiple(of: 29) {
+                initial[row * dim + column] = Float((row * 3 + column * 5) % 11 - 5) * 0.03125
+            }
+        }
+        let actualState = try buffer(initial), expectedState = try buffer(initial)
+        var rawOutputDifferences = 0, fp16OutputDifferences = 0
+        var maximumOutputDifference: Float = 0
+        var positionDetails = [String]()
+        for position in inputs.indices {
+            let input = inputs[position]
+            let prepared = try prepare(input.a, input.b, input.aLog, input.dt)
+            let q = (0..<dim).map {
+                Float(Float16((Float(($0 * 5 + position * 3) % 17) - 8) * 0.03125))
+            }
+            let k = (0..<dim).map {
+                Float(Float16((Float(($0 * 7 + position * 5) % 19) - 9) * 0.03125))
+            }
+            let v = (0..<dim).map {
+                Float(Float16((Float(($0 * 11 + position * 7) % 23) - 11) * 0.03125))
+            }
+            let actual = try delta(
+                q: q, k: k, v: v, decay: prepared.decay, beta: prepared.beta, state: actualState
+            )
+            let expected = try delta(
+                q: q, k: k, v: v, decay: prepared.expectedDecay, beta: prepared.expectedBeta,
+                state: expectedState
+            )
+            var rawAtPosition = 0, fp16AtPosition = 0
+            for column in 0..<dim {
+                maximumOutputDifference = max(maximumOutputDifference, abs(actual[column] - expected[column]))
+                if actual[column].bitPattern != expected[column].bitPattern {
+                    rawOutputDifferences += 1
+                    rawAtPosition += 1
+                }
+                if Float16(actual[column]).bitPattern != Float16(expected[column]).bitPattern {
+                    fp16OutputDifferences += 1
+                    fp16AtPosition += 1
+                }
+            }
+            positionDetails.append("position \(position): raw=\(rawAtPosition) FP16=\(fp16AtPosition)")
+        }
+        var stateDifferences = 0
+        var maximumStateDifference: Float = 0
+        let actualStateValues = floats(actualState, count: dim * dim)
+        let expectedStateValues = floats(expectedState, count: dim * dim)
+        for index in initial.indices {
+            maximumStateDifference = max(
+                maximumStateDifference, abs(actualStateValues[index] - expectedStateValues[index])
+            )
+            if actualStateValues[index].bitPattern != expectedStateValues[index].bitPattern {
+                stateDifferences += 1
+            }
+        }
+        XCTAssertEqual(
+            rawOutputDifferences + stateDifferences, 0,
+            "\(positionDetails.joined(separator: "; ")); state differences=\(stateDifferences)/\(dim * dim); "
+                + "max output delta=\(maximumOutputDifference); max state delta=\(maximumStateDifference)"
+        )
+        XCTAssertEqual(fp16OutputDifferences, 0, positionDetails.joined(separator: "; "))
     }
 
     func testQSATwoPositionsMatchIndependentAffineKV8AttentionOracle() throws {
@@ -311,10 +671,10 @@ final class DistributedBackendAttentionTests: XCTestCase {
             }
         }
     }
-    private static func gdnNormalize(_ values: [Float], offset: Int, scale: Float) -> [Float] {
-        let sum = (0..<64).reduce(Float(0)) { $0 + values[offset + $1] * values[offset + $1] }
-        let rms = 1 / sqrt(sum / 64 + 1e-6)
-        return (0..<64).map { Float(Float16(values[offset + $0] * rms * scale)) }
+    private static func gdnNormalize(_ values: [Float], offset: Int, scale: Float, dim: Int = 64) -> [Float] {
+        let sum = (0..<dim).reduce(Float(0)) { $0 + values[offset + $1] * values[offset + $1] }
+        let rms = 1 / sqrt(sum / Float(dim) + 1e-6)
+        return (0..<dim).map { Float(Float16(values[offset + $0] * rms * scale)) }
     }
 
     private static func normRoPE(_ input: [Float], gamma: [UInt16], position: Int, rotary: Int) -> [Float] {

@@ -582,6 +582,14 @@ extension DistributedBackend: DistributedQSAObserving {
                 valueHeads: configuration.gdnLocalValueHeads,
                 keyDim: configuration.gdnKeyDim
             )
+        }
+        Self.computeBaselineGDNDecayBeta(
+            a: additionalState.gdnABuf, b: additionalState.gdnBBuf,
+            aLogBF16: aLogBuf, dtBiasBF16: dtBiasBuf,
+            decay: additionalState.gdnDecayBuf, beta: additionalState.gdnBetaBuf,
+            valueHeads: configuration.gdnLocalValueHeads
+        )
+        try gpu("gdn.recurrence_out") { command in
             try MetalOps.encodeGDNDeltaDecode(
                 context: context, commandBuffer: command,
                 q: additionalState.gdnConvOutBuf, qOffset: 0,
@@ -768,6 +776,26 @@ extension DistributedBackend: DistributedQSAObserving {
         }
         let destination = additionalState.qsaPooledIndexKeys[index].contents().advanced(by: block * dim * 2)
         _ = pooled.withUnsafeBytes { memcpy(destination, $0.baseAddress, $0.count) }
+    }
+
+    static func computeBaselineGDNDecayBeta(
+        a: MTLBuffer, b: MTLBuffer, aLogBF16: MTLBuffer, dtBiasBF16: MTLBuffer,
+        decay: MTLBuffer, beta: MTLBuffer, valueHeads: Int
+    ) {
+        let aValues = a.contents().bindMemory(to: Float.self, capacity: valueHeads)
+        let bValues = b.contents().bindMemory(to: Float.self, capacity: valueHeads)
+        let aLog = aLogBF16.contents().bindMemory(to: UInt16.self, capacity: valueHeads)
+        let dtBias = dtBiasBF16.contents().bindMemory(to: UInt16.self, capacity: valueHeads)
+        let decayOut = decay.contents().bindMemory(to: Float.self, capacity: valueHeads)
+        let betaOut = beta.contents().bindMemory(to: Float.self, capacity: valueHeads)
+        for head in 0..<valueHeads {
+            let av = Float(Float16(aValues[head]))
+            let bv = Float(Float16(bValues[head]))
+            let x = av + BF16.toFloat(dtBias[head])
+            let softplus = x > 20 ? x : log(1 + exp(x))
+            decayOut[head] = exp(-exp(BF16.toFloat(aLog[head])) * softplus)
+            betaOut[head] = 1 / (1 + exp(-bv))
+        }
     }
 
     private func gdnNormalize(_ values: inout [Float], heads: Int, scale: Float) {
