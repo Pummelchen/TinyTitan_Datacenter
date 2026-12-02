@@ -80,6 +80,14 @@ Before every distributed run, verify console/login state, all ring peers, fans, 
   - Replaced 48-layer mismatch replay in `DistributedModelRunner.verifySpeculative` with O(1) per-token GDN/PLE state rollback.
   - Added 1D norm caching and a bounded 32-slot LRU GPU expert cache in `MTPBF16TensorAdapter` (`K=1` improved from `0.645` → `0.829 tok/s`).
 - **OpenAI HTTP Ingress (`398b65ed`, M5-1.f):** Wired `ttdd serve` (`ServeCommand.swift`) connecting `OpenAIHTTPServer`, `OpenAIClusterRouter`, and `QwenRawTokenizer`.
+  During node qualification, start the HTTP listener on rank 0. Supply
+  `--packages` with the node's package root and explicitly set `--tokenizer`
+  to the local model tokenizer folder. The pinned loader expects a
+  [model folder](https://github.com/huggingface/swift-transformers/blob/2fa33e1f5e7131a7fc64c28e6d161dcec0d24820/Sources/Tokenizers/Tokenizer.swift#L908-L925);
+  the current default builds a `tokenizer.json` file path. The listener binds
+  to `127.0.0.1:8080` by default. Treat a successful `/ready` as local
+  ingress readiness: the current serve command supplies a constant readiness
+  callback, so the physical ring still needs its own qualification.
 - **ANE Prefill Engine (`7f62f723`, M5-4):** Added generalized `ANEPrefillStage`, `ANEPrefillPartition`, and `ANEPrefillRegistry` with strict `MLComputePlan` `.neuralEngine` verification across QSA/GDN/HC/MoE prefill projections.
 - **GPU CB Elimination (`617f262a`, `0f4095dc`, `c01d9a69`):**
   - Added `timingBreakdownSeconds` to `RunModelReport`.
