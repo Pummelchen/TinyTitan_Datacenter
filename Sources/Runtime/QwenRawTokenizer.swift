@@ -11,4 +11,8 @@ public struct QwenRawTokenizer {
     public func encode(_ text: String) -> [Int] {
         tokenizer.encode(text: text, addSpecialTokens: false)
     }
+
+    public func decode(_ tokens: [Int], skipSpecialTokens: Bool = true) -> String {
+        tokenizer.decode(tokens: tokens, skipSpecialTokens: skipSpecialTokens)
+    }
 }
