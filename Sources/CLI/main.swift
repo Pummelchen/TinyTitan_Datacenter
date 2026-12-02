@@ -49,6 +49,14 @@ struct CLI {
                 fputs("run failed: \(error)\n", stderr)
                 exit(1)
             }
+        case "serve":
+            do {
+                let options = try ServeOptions.parse(Array(args.dropFirst()))
+                try await ServeCommand.run(options: options)
+            } catch {
+                fputs("serve failed: \(error)\n", stderr)
+                exit(1)
+            }
         case "run-layer":
             do {
                 let options = try RunLayerOptions.parse(Array(args.dropFirst()))
