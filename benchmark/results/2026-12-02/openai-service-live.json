@@ -1,0 +1,27 @@
+{
+  "sourceCommit": "eecb863f",
+  "binarySHA256": "57a57b0f33b0cda5f53e081e67d18cba37c6bd2b099df4739025c510003ebb6e",
+  "architecture": "arm64",
+  "model": "qwen3.8-flash-next-hybrid",
+  "ranks": 4,
+  "transport": "TB4Net",
+  "mtpK": 0,
+  "activeRequestTimeoutSeconds": 10,
+  "checks": {
+    "readiness": 200,
+    "completionHTTP200": true,
+    "completionText": ", I'm a",
+    "completionSSE": "four tokens, incremental deltas, one finish event, one [DONE]",
+    "chatSSE": "role/content/finish events, four tokens, one [DONE]",
+    "invalidModel": 404,
+    "emptyPrompt": 400,
+    "idleBeyondActiveTimeout": "all four ranks alive; subsequent completion HTTP 200",
+    "terminatedWorkerCompletion": 500,
+    "terminatedWorkerReadiness": 503,
+    "cleanRestartReadiness": 200,
+    "cleanRestartCompletion": 200
+  },
+  "swapBytesPerNode": [0, 0, 0, 0],
+  "testProcessesRetained": false,
+  "note": "Live service qualification only; no token-rate or full integrated-suite claim."
+}

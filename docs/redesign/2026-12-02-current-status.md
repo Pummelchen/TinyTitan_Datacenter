@@ -4,7 +4,7 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 
 ## Current snapshot
 
-- Published implementation source: `main` at `d5d64699`; subsequent documentation-only commits do not change the tested implementation.
+- Published implementation source: `main` at `eecb863f`; subsequent documentation-only commits do not change the tested implementation.
 - Deployed node executable: `~/Downloads/TTDD/bin/ttdd` from `c27ce796` on all four nodes.
 - Milestones **M0, M1, M2, M3, and M4 are 100% complete** under their recorded Phase A gates. M5 is active.
 - All base packages, BF16 MTP overlays, and Q4 MTP expert overlays are deployed and verified on `node1`–`node4`.
@@ -23,6 +23,7 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 | Reference correctness | Unsharded 48-layer capture and four-node execution match **5/5 tokens through EOS**: `[3709, 5513, 4961, 328, 248044]` |
 | KV8 | 3/3 qualification tests on node1; cosine >0.9999, exact tested argmax, 102 MiB/node at 32K versus 256 MiB FP16 |
 | Checkpoint/recovery | Live four-rank `--checkpoint-interval` and `--resume-from-journal`; bit-identical continuation, `prefillSeconds: 0`, `0 B` swap |
+| OpenAI service | 41 focused service/watchdog tests; live non-stream/SSE/chat, idle survival, worker-failure 500/503, restart HTTP 200, zero swap (`eecb863f`) |
 | Integrated tests | `1016cf74` source-free node4 suite: **382 behavioral tests passed, 4 skipped, 0 behavioral failures**; source-inventory cases are MacBook-only |
 
 These results close the Phase A correctness/resource/runtime scopes tracked by M1–M4. They do not constitute the final sustained 32K ≥20 tok/s release qualification.
@@ -51,15 +52,15 @@ All six rank-local layer-3 QSA projections—Q/K/V/O and index Q/K—and all thr
 
 ### OpenAI-compatible service
 
-`ttdd serve` now validates model and context bounds, preserves prompts up to 32K without silent truncation, renders the installed Qwen ChatML template, streams incremental detokenized SSE deltas, emits unique IDs/usage/finish reasons, propagates root/worker failures, and terminates midstream errors with one error event and `[DONE]`. HTTP parsing enforces Content-Length, read deadlines, complete writes, and bounded errors. Source-free node1 bundles pass all **30 focused service tests** (14 server, 7 transport/tokenizer, 9 serve/control). The remaining service gate is a live four-rank `/v1/completions` smoke test on the qualified runner, including readiness, failure, and clean recovery behavior.
+`ttdd serve` now validates model and context bounds, preserves prompts up to 32K without silent truncation, renders the installed Qwen ChatML template, streams incremental detokenized SSE deltas, emits unique IDs/usage/finish reasons, propagates root/worker failures, and terminates midstream errors with one error event and `[DONE]`. HTTP parsing enforces Content-Length, read deadlines, complete writes, and bounded errors. Source-free node1 bundles pass **41 focused tests**: 14 server, 7 transport/tokenizer, 10 serve/control, and 10 existing watchdog tests. The pinned `eecb863f` four-rank service passes live non-stream completions, incremental completion/chat SSE, bounded invalid requests, idle survival beyond the active timeout, controlled worker-failure HTTP 500/readiness 503, and a clean restart with HTTP 200. Zero swap remained on every node. Evidence is in `benchmark/results/2026-12-02/openai-service-live.json`; test processes were removed after qualification.
 
 ## Remaining execution order
 
-1. Compare the BF16 MTP draft path layer-by-layer with TT's 86.9%-acceptance implementation, identify the exact tensor/math convention mismatch, and prove lossless K=1 before qualifying K=2/K=3.
-2. Reduce remaining synchronous Metal/host overhead and overlap Metal I/O with shared-expert GPU execution; retain only paired, output-invariant release wins.
-3. Generate, compile, deploy, and integrate every required ANE prefill partition; fail on any non-ANE executable operation.
-4. Run the live four-rank OpenAI completion smoke test.
-5. Build/attest/deploy final current `main`, run the fresh complete integrated suite, and pass sustained 32K qualification at ≥20.0 tok/s with zero swap and ≤5,120 MiB/node in that same configuration.
+1. Generate, compile, deploy, and integrate every required ANE prefill partition; fail on any non-ANE executable operation.
+2. Run a fresh current-main integrated suite, including the now-qualified live OpenAI service scope.
+3. Produce the reduced TT first-draft capture, fix the remaining MTP convention mismatch, and prove useful lossless K=1 before K=2/K=3.
+4. After product completion, reduce synchronous Metal/host overhead and retain only paired, output-invariant release wins.
+5. Build/attest/deploy final current `main`, then pass sustained 32K qualification at ≥20.0 tok/s with zero swap and ≤5,120 MiB/node in that same configuration.
 
 ## Operational boundaries
 
