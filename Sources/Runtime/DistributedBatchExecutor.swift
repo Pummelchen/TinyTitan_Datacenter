@@ -50,6 +50,26 @@ public final class DistributedBatchExecutor {
         onGDNStepComplete: ((_ tokenIndex: Int) -> Void)?,
         onQSAStepComplete: ((_ tokenIndex: Int) -> Void)? = nil
     ) throws -> [[Float16]] {
+        try autoreleasepool {
+            try executeLayerBatchImpl(
+                layer: layer,
+                startPosition: startPosition,
+                kind: kind,
+                residuals: residuals,
+                onGDNStepComplete: onGDNStepComplete,
+                onQSAStepComplete: onQSAStepComplete
+            )
+        }
+    }
+
+    private func executeLayerBatchImpl(
+        layer: Int,
+        startPosition: Int,
+        kind: Qwen38Geometry.LayerKind,
+        residuals: [[Float16]],
+        onGDNStepComplete: ((_ tokenIndex: Int) -> Void)?,
+        onQSAStepComplete: ((_ tokenIndex: Int) -> Void)?
+    ) throws -> [[Float16]] {
         let batchSize = residuals.count
         guard batchSize > 0, batchSize <= 12 else {
             throw DistributedBackendError.invalidShape("batchSize \(batchSize) must be 1...12")
