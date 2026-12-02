@@ -404,19 +404,82 @@ public final class MTPBF16TensorAdapter {
             throw MTPBF16AdapterError.invalidDescriptor(name)
         }
         let rows = descriptor.shape[1], columns = descriptor.shape[2]
-        let rowBytes = UInt64(columns * 2)
-        let rowRange = 0..<rows
-        var weightBufs: [MTLBuffer] = []
-        weightBufs.reserveCapacity(experts.count)
-        for (e, inp) in zip(experts, inputs) {
+        var weightBufs = [MTLBuffer?](repeating: nil, count: experts.count)
+        var misses: [(index: Int, expert: Int, buf: MTLBuffer, key: String)] = []
+        let totalBytes = rows * columns * 2
+        for (i, (e, inp)) in zip(experts, inputs).enumerated() {
             guard e >= 0, e < descriptor.shape[0], inp.count == columns, inp.allSatisfy(\.isFinite) else {
                 throw MTPBF16AdapterError.invalidDescriptor(name)
             }
-            weightBufs.append(try cachedExpertBuffer(
-                named: name, expert: e, rowRange: rowRange,
-                columns: columns, rowBytes: rowBytes, context: context
-            ))
+            let cacheKey = "\(name)#\(e)#0#\(rows)"
+            if let cached = expertWeightCache[cacheKey] {
+                if let idx = expertWeightLRU.firstIndex(of: cacheKey) {
+                    expertWeightLRU.remove(at: idx)
+                    expertWeightLRU.append(cacheKey)
+                }
+                weightBufs[i] = cached
+            } else {
+                let buf: MTLBuffer
+                if expertWeightLRU.count >= maxCachedExpertTensors,
+                   let evictKey = expertWeightLRU.first,
+                   let evicted = expertWeightCache.removeValue(forKey: evictKey),
+                   evicted.length >= totalBytes
+                {
+                    expertWeightLRU.removeFirst()
+                    buf = evicted
+                } else {
+                    if expertWeightLRU.count >= maxCachedExpertTensors {
+                        let evictKey = expertWeightLRU.removeFirst()
+                        expertWeightCache.removeValue(forKey: evictKey)
+                    }
+                    buf = try context.makeSharedBuffer(byteCount: totalBytes)
+                }
+                expertWeightCache[cacheKey] = buf
+                expertWeightLRU.append(cacheKey)
+                weightBufs[i] = buf
+                misses.append((index: i, expert: e, buf: buf, key: cacheKey))
+            }
         }
+        if !misses.isEmpty {
+            final class ParallelLoadBox: @unchecked Sendable {
+                let misses: [(index: Int, expert: Int, buf: MTLBuffer, key: String)]
+                let readBody: (String, UInt64, UInt64) throws -> Data
+                let lock = NSLock()
+                var firstError: Error?
+                init(
+                    misses: [(index: Int, expert: Int, buf: MTLBuffer, key: String)],
+                    readBody: @escaping (String, UInt64, UInt64) throws -> Data
+                ) {
+                    self.misses = misses
+                    self.readBody = readBody
+                }
+            }
+            let box = ParallelLoadBox(misses: misses, readBody: self.readBody)
+            let chunkSize = max(columns * 2, min(maximumReadBytes, totalBytes))
+            let expertBytes = UInt64(rows * columns * 2)
+            DispatchQueue.concurrentPerform(iterations: misses.count) { mIdx in
+                let miss = box.misses[mIdx]
+                let expertOffset = UInt64(miss.expert) * expertBytes
+                var copied = 0
+                while copied < totalBytes {
+                    let len = min(chunkSize, totalBytes - copied)
+                    do {
+                        let data = try box.readBody(name, expertOffset + UInt64(copied), UInt64(len))
+                        _ = data.withUnsafeBytes { raw in
+                            memcpy(miss.buf.contents().advanced(by: copied), raw.baseAddress!, len)
+                        }
+                    } catch {
+                        box.lock.lock()
+                        if box.firstError == nil { box.firstError = error }
+                        box.lock.unlock()
+                        return
+                    }
+                    copied += len
+                }
+            }
+            if let err = box.firstError { throw err }
+        }
+        let resolvedWeightBufs = weightBufs.compactMap { $0 }
         let xBuf = try ensureScratchBuffer(&scratchXBuf, context: context, byteCount: experts.count * columns * 4)
         let yBuf = try ensureScratchBuffer(&scratchYBuf, context: context, byteCount: experts.count * rows * 4)
         for (i, inp) in inputs.enumerated() {
@@ -431,7 +494,7 @@ public final class MTPBF16TensorAdapter {
             for i in 0..<experts.count {
                 try MetalOps.encodeBF16GEMV(
                     context: context, commandBuffer: cb,
-                    weights: weightBufs[i],
+                    weights: resolvedWeightBufs[i],
                     x: xBuf, xOffset: i * columns * 4,
                     y: yBuf, yOffset: i * rows * 4,
                     rows: rows, cols: columns
