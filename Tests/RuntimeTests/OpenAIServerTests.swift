@@ -279,7 +279,7 @@ final class OpenAIServerTests: XCTestCase {
         let server = try OpenAIHTTPServer(host: "127.0.0.1", port: 0, router: router)
         defer { server.stop() }
         let exp = expectation(description: "accept")
-        DispatchQueue.global(qos: .userInitiated).async {
+        Thread.detachNewThread {
             try? server.acceptOne()
             exp.fulfill()
         }
@@ -310,7 +310,7 @@ final class OpenAIServerTests: XCTestCase {
         let server = try OpenAIHTTPServer(host: "127.0.0.1", port: 0, router: router)
         defer { server.stop() }
         let exp = expectation(description: "raw request")
-        DispatchQueue.global(qos: .userInitiated).async {
+        Thread.detachNewThread {
             try? server.acceptOne()
             exp.fulfill()
         }

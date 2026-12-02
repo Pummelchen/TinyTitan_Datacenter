@@ -120,7 +120,7 @@ final class OpenAIServiceTransportTests: XCTestCase {
         )
         defer { server.stop() }
         let accepted = expectation(description: "accept timed out request")
-        DispatchQueue.global(qos: .userInitiated).async {
+        Thread.detachNewThread {
             try? server.acceptOne()
             accepted.fulfill()
         }
@@ -147,7 +147,7 @@ final class OpenAIServiceTransportTests: XCTestCase {
         let payload = Data((0..<1_000_000).map { UInt8($0 % 251) })
         let read = expectation(description: "complete read")
         let received = ReceivedDataBox()
-        DispatchQueue.global(qos: .userInitiated).async {
+        Thread.detachNewThread {
             var buffer = [UInt8](repeating: 0, count: 8192)
             while received.count < payload.count {
                 let count = Darwin.read(reader, &buffer, buffer.count)
