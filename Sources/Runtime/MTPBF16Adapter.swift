@@ -69,11 +69,15 @@ public struct MTPBF16Tensor: Equatable, Sendable {
 }
 
 public final class MTPBF16TensorAdapter {
-    public static let defaultMaximumReadBytes = 4 * 1024 * 1024
+    public static let defaultMaximumReadBytes = 8 * 1024 * 1024
 
     public let descriptors: [String: MTPBF16TensorDescriptor]
     public var metalContext: MetalContext?
     private var gpuWeightBuffers: [String: MTLBuffer] = [:]
+    private var cached1DValues: [String: [Float]] = [:]
+    private var expertWeightCache: [String: MTLBuffer] = [:]
+    private var expertWeightLRU: [String] = []
+    private let maxCachedExpertTensors = 32
     private var scratchXBuf: MTLBuffer?
     private var scratchYBuf: MTLBuffer?
     private var scratchExpertWeightBuf: MTLBuffer?
@@ -198,13 +202,16 @@ public final class MTPBF16TensorAdapter {
     }
 
     public func bf16Values(named name: String) throws -> [Float] {
+        if let cached = cached1DValues[name] { return cached }
         let descriptor = try descriptor(named: name)
         guard descriptor.shape.count == 1 else {
             throw MTPBF16AdapterError.invalidDescriptor(name)
         }
-        return try MTPBF16.rounded(
+        let values = try MTPBF16.rounded(
             Self.decode(try tensor(named: name).bytes), count: descriptor.shape[0], name
         )
+        cached1DValues[name] = values
+        return values
     }
 
     public func gemv(named name: String, input: [Float]) throws -> [Float] {
@@ -286,20 +293,47 @@ public final class MTPBF16TensorAdapter {
         if let context = metalContext {
             let totalRows = requested.count
             let totalBytes = totalRows * columns * 2
-            let weightBuf = try ensureScratchBuffer(&scratchExpertWeightBuf, context: context, byteCount: totalBytes)
-            let startOffset = UInt64(requested.lowerBound) * rowBytes
-            let chunkSize = max(columns * 2, min(maximumReadBytes, totalBytes))
-            var copied = 0
-            while copied < totalBytes {
-                let len = min(chunkSize, totalBytes - copied)
-                let data = try readExpert(
-                    named: name, expert: expert,
-                    offset: startOffset + UInt64(copied), length: UInt64(len)
-                )
-                _ = data.withUnsafeBytes { raw in
-                    memcpy(weightBuf.contents().advanced(by: copied), raw.baseAddress!, len)
+            let cacheKey = "\(name)#\(expert)#\(requested.lowerBound)#\(requested.upperBound)"
+            let weightBuf: MTLBuffer
+            if let cached = expertWeightCache[cacheKey] {
+                weightBuf = cached
+                if let idx = expertWeightLRU.firstIndex(of: cacheKey) {
+                    expertWeightLRU.remove(at: idx)
+                    expertWeightLRU.append(cacheKey)
                 }
-                copied += len
+            } else {
+                let buf: MTLBuffer
+                if expertWeightLRU.count >= maxCachedExpertTensors,
+                   let evictKey = expertWeightLRU.first,
+                   let evicted = expertWeightCache.removeValue(forKey: evictKey),
+                   evicted.length >= totalBytes
+                {
+                    expertWeightLRU.removeFirst()
+                    buf = evicted
+                } else {
+                    if expertWeightLRU.count >= maxCachedExpertTensors {
+                        let evictKey = expertWeightLRU.removeFirst()
+                        expertWeightCache.removeValue(forKey: evictKey)
+                    }
+                    buf = try context.makeSharedBuffer(byteCount: totalBytes)
+                }
+                let startOffset = UInt64(requested.lowerBound) * rowBytes
+                let chunkSize = max(columns * 2, min(maximumReadBytes, totalBytes))
+                var copied = 0
+                while copied < totalBytes {
+                    let len = min(chunkSize, totalBytes - copied)
+                    let data = try readExpert(
+                        named: name, expert: expert,
+                        offset: startOffset + UInt64(copied), length: UInt64(len)
+                    )
+                    _ = data.withUnsafeBytes { raw in
+                        memcpy(buf.contents().advanced(by: copied), raw.baseAddress!, len)
+                    }
+                    copied += len
+                }
+                expertWeightCache[cacheKey] = buf
+                expertWeightLRU.append(cacheKey)
+                weightBuf = buf
             }
             let xBuf = try ensureScratchBuffer(&scratchXBuf, context: context, byteCount: columns * 4)
             let yBuf = try ensureScratchBuffer(&scratchYBuf, context: context, byteCount: totalRows * 4)
