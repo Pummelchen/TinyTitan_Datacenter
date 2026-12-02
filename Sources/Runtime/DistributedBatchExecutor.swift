@@ -14,7 +14,7 @@ public final class DistributedBatchExecutor {
     public static let expertCount = DistributedLayerExecutor.expertCount
     public static let topK = DistributedLayerExecutor.topK
 
-    private let backend: DistributedBackend
+    public let backend: DistributedBackend
     private let allReduce: any DistributedFP32AllReducing
     let cache: SynchronizedGlobalExpertCache
     private let layout = SlicedExpertLayout()

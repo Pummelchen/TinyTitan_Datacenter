@@ -1422,6 +1422,36 @@ extension DistributedBackend {
         ))
     }
 
+    public struct SpeculativeSnapshot: Sendable {
+        let currentPosition: Int
+        let gdnPositions: [Int]
+        let qsaPositions: [Int]
+        let gdnRecurrentStates: [Data]
+        let gdnConvStates: [Data]
+        let pleHistory: Data
+    }
+
+    public func captureSpeculativeSnapshot() -> SpeculativeSnapshot {
+        SpeculativeSnapshot(
+            currentPosition: state.currentPosition,
+            gdnPositions: additionalState.gdnPositions,
+            qsaPositions: additionalState.qsaPositions,
+            gdnRecurrentStates: state.gdnRecurrentStates.map(Self.stateData),
+            gdnConvStates: state.gdnConvStates.map(Self.stateData),
+            pleHistory: Self.stateData(additionalState.pleState.history)
+        )
+    }
+
+    public func restoreSpeculativeSnapshot(_ snapshot: SpeculativeSnapshot) {
+        state.currentPosition = snapshot.currentPosition
+        additionalState.gdnPositions = snapshot.gdnPositions
+        additionalState.qsaPositions = snapshot.qsaPositions
+        Self.restore(snapshot.gdnRecurrentStates, to: state.gdnRecurrentStates)
+        Self.restore(snapshot.gdnConvStates, to: state.gdnConvStates)
+        additionalState.pleState.reset()
+        Self.restore(snapshot.pleHistory, to: additionalState.pleState.history)
+    }
+
     public func validateFullState(_ data: Data) throws {
         let saved = try PropertyListDecoder().decode(DistributedBackendFullState.self, from: data)
         let validPosition = { (position: Int) in (0...self.configuration.maxSeqLen).contains(position) }

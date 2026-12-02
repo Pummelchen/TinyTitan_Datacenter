@@ -350,7 +350,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         for tok in clampedDraft { try validateToken(tok) }
 
         let inputTokens = [currentToken] + clampedDraft
-        let saved = try checkpoint()
+        let lightSnapshot = batch.backend.captureSpeculativeSnapshot()
         do {
             let startPos = nextPosition
             var residuals: [[Float16]] = []
@@ -403,9 +403,9 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             }
 
             if let mismatch = mismatchIndex {
-                // Roll back to pre-verification checkpoint and replay only the accepted input prefix
+                // Roll back to pre-verification GDN/PLE snapshot and replay only the accepted input prefix
                 // (indices 0...mismatch) so GDN/QSA/PLE state matches the emitted tokens exactly.
-                try restore(saved)
+                batch.backend.restoreSpeculativeSnapshot(lightSnapshot)
                 let replayInputs = Array(inputTokens[0...mismatch])
                 var replayResiduals: [[Float16]] = []
                 replayResiduals.reserveCapacity(replayInputs.count)
@@ -440,7 +440,8 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             if hitStop { phase = .finished }
             return acceptedResults
         } catch {
-            try failOperation(error, rollbackTo: saved)
+            batch.backend.restoreSpeculativeSnapshot(lightSnapshot)
+            try failOperation(error, rollbackTo: nil)
         }
     }
 
