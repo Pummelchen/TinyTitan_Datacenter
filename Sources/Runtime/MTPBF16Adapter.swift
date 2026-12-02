@@ -74,8 +74,22 @@ public final class MTPBF16TensorAdapter {
     public let descriptors: [String: MTPBF16TensorDescriptor]
     public var metalContext: MetalContext?
     private var gpuWeightBuffers: [String: MTLBuffer] = [:]
+    private var scratchXBuf: MTLBuffer?
+    private var scratchYBuf: MTLBuffer?
+    private var scratchExpertWeightBuf: MTLBuffer?
     private let maximumReadBytes: Int
     private let readBody: (String, UInt64, UInt64) throws -> Data
+
+    private func ensureScratchBuffer(
+        _ slot: inout MTLBuffer?, context: MetalContext, byteCount: Int
+    ) throws -> MTLBuffer {
+        if let existing = slot, existing.length >= byteCount {
+            return existing
+        }
+        let fresh = try context.makeSharedBuffer(byteCount: byteCount)
+        slot = fresh
+        return fresh
+    }
 
     public convenience init(sourceRoot: URL) throws {
         try self.init(sourceRoot: sourceRoot, expectedShapes: MTPBF16TensorInventory.production)
@@ -221,20 +235,22 @@ public final class MTPBF16TensorAdapter {
                 gpuWeightBuffers[name] = buf
                 weightBuf = buf
             }
-            let xBuf = try context.makeSharedBuffer(byteCount: columns * 4)
-            let yBuf = try context.makeSharedBuffer(byteCount: rows * 4)
+            let xBuf = try ensureScratchBuffer(&scratchXBuf, context: context, byteCount: columns * 4)
+            let yBuf = try ensureScratchBuffer(&scratchYBuf, context: context, byteCount: rows * 4)
             _ = input.withUnsafeBytes { raw in
                 memcpy(xBuf.contents(), raw.baseAddress!, columns * 4)
             }
-            guard let cb = context.commandQueue.makeCommandBuffer() else {
-                throw MetalBackendError.encoderCreationFailed
+            try autoreleasepool {
+                guard let cb = context.commandQueue.makeCommandBuffer() else {
+                    throw MetalBackendError.encoderCreationFailed
+                }
+                try MetalOps.encodeBF16GEMV(
+                    context: context, commandBuffer: cb,
+                    weights: weightBuf, x: xBuf, y: yBuf, rows: rows, cols: columns
+                )
+                cb.commit()
+                cb.waitUntilCompleted()
             }
-            try MetalOps.encodeBF16GEMV(
-                context: context, commandBuffer: cb,
-                weights: weightBuf, x: xBuf, y: yBuf, rows: rows, cols: columns
-            )
-            cb.commit()
-            cb.waitUntilCompleted()
             let ptr = yBuf.contents().bindMemory(to: Float.self, capacity: rows)
             let out = (0..<rows).map { MTPBF16.round(ptr[$0]) }
             return try MTPBF16.rounded(out, count: rows, name)
@@ -270,7 +286,7 @@ public final class MTPBF16TensorAdapter {
         if let context = metalContext {
             let totalRows = requested.count
             let totalBytes = totalRows * columns * 2
-            let weightBuf = try context.makeSharedBuffer(byteCount: totalBytes)
+            let weightBuf = try ensureScratchBuffer(&scratchExpertWeightBuf, context: context, byteCount: totalBytes)
             let startOffset = UInt64(requested.lowerBound) * rowBytes
             let chunkSize = max(columns * 2, min(maximumReadBytes, totalBytes))
             var copied = 0
@@ -285,20 +301,22 @@ public final class MTPBF16TensorAdapter {
                 }
                 copied += len
             }
-            let xBuf = try context.makeSharedBuffer(byteCount: columns * 4)
-            let yBuf = try context.makeSharedBuffer(byteCount: totalRows * 4)
+            let xBuf = try ensureScratchBuffer(&scratchXBuf, context: context, byteCount: columns * 4)
+            let yBuf = try ensureScratchBuffer(&scratchYBuf, context: context, byteCount: totalRows * 4)
             _ = input.withUnsafeBytes { raw in
                 memcpy(xBuf.contents(), raw.baseAddress!, columns * 4)
             }
-            guard let cb = context.commandQueue.makeCommandBuffer() else {
-                throw MetalBackendError.encoderCreationFailed
+            try autoreleasepool {
+                guard let cb = context.commandQueue.makeCommandBuffer() else {
+                    throw MetalBackendError.encoderCreationFailed
+                }
+                try MetalOps.encodeBF16GEMV(
+                    context: context, commandBuffer: cb,
+                    weights: weightBuf, x: xBuf, y: yBuf, rows: totalRows, cols: columns
+                )
+                cb.commit()
+                cb.waitUntilCompleted()
             }
-            try MetalOps.encodeBF16GEMV(
-                context: context, commandBuffer: cb,
-                weights: weightBuf, x: xBuf, y: yBuf, rows: totalRows, cols: columns
-            )
-            cb.commit()
-            cb.waitUntilCompleted()
             let ptr = yBuf.contents().bindMemory(to: Float.self, capacity: totalRows)
             let out = (0..<totalRows).map { ptr[$0] }
             return try MTPBF16.rounded(out, count: totalRows, name)
