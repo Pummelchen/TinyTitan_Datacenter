@@ -1481,14 +1481,16 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
 
     func gpu(_ operation: String, encode: (MTLCommandBuffer) throws -> Void) throws {
         try measure(.gpu, operation: operation) {
-            guard let command = context.commandQueue.makeCommandBuffer() else {
-                throw DistributedBackendError.commandBufferCreationFailed
-            }
-            try encode(command)
-            command.commit()
-            command.waitUntilCompleted()
-            guard command.status == .completed else {
-                throw DistributedBackendError.gpuExecutionFailed(command.error.map(String.init(describing:)) ?? "unknown")
+            try autoreleasepool {
+                guard let command = context.commandQueue.makeCommandBuffer() else {
+                    throw DistributedBackendError.commandBufferCreationFailed
+                }
+                try encode(command)
+                command.commit()
+                command.waitUntilCompleted()
+                guard command.status == .completed else {
+                    throw DistributedBackendError.gpuExecutionFailed(command.error.map(String.init(describing:)) ?? "unknown")
+                }
             }
         }
     }
