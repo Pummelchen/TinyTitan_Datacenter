@@ -353,8 +353,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         for r in 0..<rows {
             for t in 0..<tilesPerRow {
                 let tilePtr = raw.advanced(by: (r * tilesPerRow + t) * 68)
-                let scale = Float(tilePtr.load(fromByteOffset: 64, as: Float16.self))
-                let bias = Float(tilePtr.load(fromByteOffset: 66, as: Float16.self))
+                let scale = Float(bitPattern: UInt32(tilePtr.load(fromByteOffset: 64, as: UInt16.self)) << 16)
+                let bias = Float(bitPattern: UInt32(tilePtr.load(fromByteOffset: 66, as: UInt16.self)) << 16)
                 let base = r * cols + t * 64
                 for j in 0..<64 {
                     let q = Float(tilePtr.load(fromByteOffset: j, as: UInt8.self))
