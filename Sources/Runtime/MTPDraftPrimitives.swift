@@ -71,22 +71,39 @@ public enum MTPRouter {
     public static func select(logits: [Float], topK: Int) throws -> [MTPRoute] {
         guard !logits.isEmpty, logits.allSatisfy(\.isFinite), topK > 0, topK <= logits.count
         else { throw MTPError.invalidShape("MTP router logits") }
-        let maximum = logits.max()!
-        let probabilities = logits.map { exp($0 - maximum) }
-        let globalTotal = probabilities.reduce(Float.zero, +)
-        guard globalTotal.isFinite, globalTotal > 0 else {
-            throw MTPError.nonFiniteInput("MTP router")
-        }
-        let normalized = probabilities.map { $0 / globalTotal }
-        let selected = normalized.indices.sorted {
-            if normalized[$0] != normalized[$1] { return normalized[$0] > normalized[$1] }
+        let selected = logits.indices.sorted {
+            if logits[$0] != logits[$1] { return logits[$0] > logits[$1] }
             return $0 < $1
         }.prefix(topK)
-        let selectedTotal = selected.reduce(Float.zero) { $0 + normalized[$1] }
+        let maximum = logits[selected[selected.startIndex]]
+        let probabilities = selected.map { exp(logits[$0] - maximum) }
+        let selectedTotal = probabilities.reduce(Float.zero, +)
         guard selectedTotal.isFinite, selectedTotal > 0 else {
             throw MTPError.nonFiniteInput("MTP router selection")
         }
-        return selected.map { MTPRoute(expertID: $0, weight: normalized[$0] / selectedTotal) }
+        return selected.indices.map { index in
+            MTPRoute(
+                expertID: selected[index],
+                weight: Float(Float16(probabilities[index] / selectedTotal))
+            )
+        }
+    }
+}
+
+public enum MTPMoE {
+    public static func activate(gate: Float, up: Float) -> Float {
+        Float(Float16(gate / (1 + exp(-gate)) * up))
+    }
+
+    public static func reduce(downs: [[Float]], weights: [Float], column: Int) throws -> Float {
+        guard downs.count == weights.count, column >= 0,
+              downs.allSatisfy({ column < $0.count }), weights.allSatisfy(\.isFinite)
+        else { throw MTPError.invalidShape("MTP routed reduction") }
+        var total = Float.zero
+        for (down, weight) in zip(downs, weights) {
+            total = fma(down[column], Float(Float16(weight)), total)
+        }
+        return Float(Float16(total))
     }
 }
 
@@ -107,6 +124,7 @@ public enum MTPPreFC {
         guard hidden.count == hiddenWidth, hiddenNorm.count == hiddenWidth,
               embedding.count == hiddenDim, embeddingNorm.count == hiddenDim
         else { throw MTPError.invalidShape("MTP pre-FC") }
+        let embedding = embedding.map { Float(Float16($0)) }
         var normalizedHidden = [Float](repeating: 0, count: hiddenWidth)
         for stream in 0..<streams {
             let base = stream * hiddenDim
@@ -177,9 +195,10 @@ enum MTPHyperConnectionMixer {
             for column in 0..<hiddenDim {
                 let index = stream * hiddenDim + column
                 let gate = MTPBF16.round(1 / (1 + exp(-mixed[index])))
-                input[column] += gate * normalized[index] / Float(streams)
+                input[column] += gate * normalized[index]
             }
         }
+        input = input.map { $0 / Float(streams) }
         return MTPHCRead(input: try MTPBF16.rounded(input, count: hiddenDim, "MTP HC read"), normalized: normalized)
     }
 

@@ -267,6 +267,23 @@ final class MTPBF16AdapterTests: XCTestCase {
         )
         XCTAssertThrowsError(try primitives.moe(input: [1, .nan]))
     }
+    func testCPUExpertBatchRetainsFP32WhenRequested() throws {
+        let name = "mtp.layers.0.mlp.experts.gate_up_proj"
+        let fixture = try MTPAdapterFixture.source(
+            shapes: [name: [1, 1, 2]],
+            overrides: [name: adapterMatrix(rows: 1, columns: 2, entries: [(0, 0, 1)])]
+        )
+        defer { fixture.cleanup() }
+        let adapter = try MTPBF16TensorAdapter(sourceRoot: fixture.root, expectedShapes: [name: [1, 1, 2]])
+
+        let result = try adapter.expertGEMVBatch(
+            named: name, experts: [0], inputs: [[1.0005, 0]], precision: .fp32
+        )
+
+        XCTAssertEqual(result[0][0].bitPattern, Float(1.0005).bitPattern)
+        XCTAssertNotEqual(result[0][0], Float(Float16(result[0][0])))
+    }
+
     func testRouterProjectionRetainsFP32ResultWhenRequested() throws {
         let name = "mtp.layers.0.mlp.gate.weight"
         let fixture = try MTPAdapterFixture.source(
@@ -350,8 +367,8 @@ private func expectedAdapterHCRead(fixture: MTPAdapterFixture, residual: [Float]
     return independentAdapterFP16((0..<4).reduce(Float.zero) { sum, stream in
         let index = stream * 2_560 + column
         let gate = independentAdapterFP16(1 / (1 + exp(-mixed[index])))
-        return sum + gate * normalized[index] / 4
-    })
+        return sum + gate * normalized[index]
+    } / 4)
 }
 
 private func adapterDecodedBF16(_ data: Data) -> [Float] {

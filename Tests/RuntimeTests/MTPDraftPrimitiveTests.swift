@@ -88,8 +88,8 @@ final class MTPDraftPrimitiveTests: XCTestCase {
             independentFP16((0..<2).reduce(Float.zero) { sum, stream in
                 let index = stream * 2 + column
                 let gate = independentFP16(1 / (1 + exp(-mixed[index])))
-                return sum + gate * normalized[index] / 2
-            })
+                return sum + gate * normalized[index]
+            } / 2)
         }
         XCTAssertEqual(observedDown, normalized)
         XCTAssertEqual(observedUp, activated)
@@ -226,22 +226,50 @@ final class MTPDraftPrimitiveTests: XCTestCase {
         }
     }
 
-    func testMTPRouterUsesReferenceFP32SoftmaxAndUnroundedRouteWeights() throws {
+    func testMTPRouterUsesFP32SoftmaxAndFP16RouteWeights() throws {
         let logits: [Float] = [1.0001, 1, -100]
         let maximum = logits.max()!
         let probabilities = logits.map { exp($0 - maximum) }
-        let globalSum = probabilities.reduce(Float.zero, +)
-        let normalized = probabilities.map { $0 / globalSum }
-        let selectedSum = normalized[0] + normalized[1]
-        let expected = [normalized[0] / selectedSum, normalized[1] / selectedSum]
+        let selectedSum = probabilities[0] + probabilities[1]
+        let expected = [probabilities[0] / selectedSum, probabilities[1] / selectedSum]
 
         let routes = try MTPRouter.select(logits: logits, topK: 2)
 
         XCTAssertEqual(routes.map(\.expertID), [0, 1])
         for index in 0..<2 {
-            XCTAssertEqual(routes[index].weight.bitPattern, expected[index].bitPattern)
-            XCTAssertNotEqual(routes[index].weight, Float(Float16(expected[index])))
+            XCTAssertEqual(routes[index].weight, Float(Float16(expected[index])))
         }
+    }
+
+    func testMTPPreFCNormalizesFP16EmbeddingRows() throws {
+        var embedding = [Float](repeating: 0, count: 2_560)
+        embedding[0] = 1.0005
+        let roundedEmbedding = embedding.map { Float(Float16($0)) }
+        let scale = 1 / sqrt(
+            roundedEmbedding.reduce(Float.zero) { $0 + $1 * $1 } / 2_560 + 1e-6
+        )
+        let expected = Float(Float16(roundedEmbedding[0] * scale))
+
+        let result = try MTPPreFC.combine(
+            hidden: [Float](repeating: 0, count: 10_240),
+            embedding: embedding,
+            hiddenNorm: [Float](repeating: 1, count: 10_240),
+            embeddingNorm: [Float](repeating: 1, count: 2_560),
+            fcHidden: { $0 }, fcEmbedding: { $0 }
+        )
+
+        XCTAssertEqual(result.residual[0], expected)
+    }
+
+    func testMTPMoEUsesRawGateUpAndSingleRoundedReduction() throws {
+        let activated = MTPMoE.activate(gate: 1.0005, up: 0.50025)
+        XCTAssertEqual(Float16(activated).bitPattern, 13_787)
+
+        let reduced = try MTPMoE.reduce(
+            downs: [[Float(1.0958242)], [Float(-0.24448624)]],
+            weights: [0.8600119, 0.7003943], column: 0
+        )
+        XCTAssertEqual(Float16(reduced).bitPattern, 0x3A2B)
     }
 
     static func runDraft(

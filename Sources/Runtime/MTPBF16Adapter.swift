@@ -410,11 +410,14 @@ public final class MTPBF16TensorAdapter {
     }
 
     func expertGEMVBatch(
-        named name: String, experts: [Int], inputs: [[Float]]
+        named name: String, experts: [Int], inputs: [[Float]],
+        precision: MTPProjectionPrecision = .fp16
     ) throws -> [[Float]] {
         guard experts.count == inputs.count, !experts.isEmpty else { return [] }
         guard let context = metalContext else {
-            return try zip(experts, inputs).map { try expertGEMV(named: name, expert: $0, input: $1) }
+            return try zip(experts, inputs).map {
+                try expertGEMV(named: name, expert: $0, input: $1, precision: precision)
+            }
         }
         let descriptor = try descriptor(named: name)
         guard descriptor.shape.count == 3 else {
@@ -486,7 +489,7 @@ public final class MTPBF16TensorAdapter {
             for i in 0..<experts.count {
                 let base = i * rows
                 let out = (0..<rows).map { ptr[base + $0] }
-                results.append(try MTPBF16.rounded(out, count: rows, name))
+                results.append(try MTPBF16.projected(out, count: rows, name, precision: precision))
             }
             return results
         }
@@ -595,13 +598,14 @@ public final class MTPBF16TensorAdapter {
         for i in 0..<experts.count {
             let base = i * rows
             let out = (0..<rows).map { ptr[base + $0] }
-            results.append(try MTPBF16.rounded(out, count: rows, name))
+            results.append(try MTPBF16.projected(out, count: rows, name, precision: precision))
         }
         return results
     }
 
     func expertGEMV(
-        named name: String, expert: Int, rowRange: Range<Int>? = nil, input: [Float]
+        named name: String, expert: Int, rowRange: Range<Int>? = nil, input: [Float],
+        precision: MTPProjectionPrecision = .fp16
     ) throws -> [Float] {
         let descriptor = try descriptor(named: name)
         guard descriptor.shape.count == 3, expert >= 0, expert < descriptor.shape[0],
@@ -676,7 +680,7 @@ public final class MTPBF16TensorAdapter {
             }
             let ptr = yBuf.contents().bindMemory(to: Float.self, capacity: totalRows)
             let out = (0..<totalRows).map { ptr[$0] }
-            return try MTPBF16.rounded(out, count: totalRows, name)
+            return try MTPBF16.projected(out, count: totalRows, name, precision: precision)
         }
         var output = [Float](repeating: 0, count: requested.count)
         for row in requested {
@@ -688,7 +692,7 @@ public final class MTPBF16TensorAdapter {
             for column in 0..<columns { total += weights[column] * input[column] }
             output[row - requested.lowerBound] = total
         }
-        return try MTPBF16.rounded(output, count: requested.count, name)
+        return try MTPBF16.projected(output, count: requested.count, name, precision: precision)
     }
 
     public func readExpert(
@@ -946,7 +950,8 @@ public final class MTPDraftPrimitiveAdapter {
         let gateUps = try tensors.expertGEMVBatch(
             named: "\(prefix).experts.gate_up_proj",
             experts: expertIDs,
-            inputs: Array(repeating: input, count: expertIDs.count)
+            inputs: Array(repeating: input, count: expertIDs.count),
+            precision: .fp32
         )
         var activatedList: [[Float]] = []
         activatedList.reserveCapacity(routes.count)
@@ -954,8 +959,7 @@ public final class MTPDraftPrimitiveAdapter {
             guard gateUp.count % 2 == 0 else { throw MTPError.invalidShape("MTP expert gate/up") }
             let intermediate = gateUp.count / 2
             let activated = try MTPBF16.rounded((0..<intermediate).map { index in
-                let gate = gateUp[index]
-                return gate / (1 + exp(-gate)) * gateUp[intermediate + index]
+                MTPMoE.activate(gate: gateUp[index], up: gateUp[intermediate + index])
             }, "MTP routed activation")
             activatedList.append(activated)
         }
@@ -964,27 +968,23 @@ public final class MTPDraftPrimitiveAdapter {
             experts: expertIDs,
             inputs: activatedList
         )
-        for (route, down) in zip(routes, downs) {
-            guard down.count == routed.count else { throw MTPError.invalidShape("MTP expert down") }
-            for column in routed.indices {
-                routed[column] = MTPBF16.round(routed[column] + down[column] * route.weight)
-            }
+        let routeWeights = routes.map(\.weight)
+        for column in routed.indices {
+            routed[column] = try MTPMoE.reduce(downs: downs, weights: routeWeights, column: column)
         }
         let sharedProj = try tensors.gemvBatch(
             names: [
                 "\(prefix).shared_expert.gate_proj.weight",
                 "\(prefix).shared_expert.up_proj.weight",
-                "\(prefix).shared_expert_gate.weight",
             ],
-            input: input
+            input: input, precision: .fp32
         )
         let sharedGate = sharedProj[0]
         let sharedUp = sharedProj[1]
-        let gateLogit = sharedProj[2]
+        let gateLogit = try tensors.gemv(named: "\(prefix).shared_expert_gate.weight", input: input)
         guard sharedGate.count == sharedUp.count else { throw MTPError.invalidShape("MTP shared expert") }
         let sharedHidden = try MTPBF16.rounded(sharedGate.indices.map { index in
-            let gate = sharedGate[index]
-            return gate / (1 + exp(-gate)) * sharedUp[index]
+            MTPMoE.activate(gate: sharedGate[index], up: sharedUp[index])
         }, "MTP shared activation")
         let shared = try tensors.gemv(named: "\(prefix).shared_expert.down_proj.weight", input: sharedHidden)
         guard shared.count == routed.count, gateLogit.count == 1 else {
