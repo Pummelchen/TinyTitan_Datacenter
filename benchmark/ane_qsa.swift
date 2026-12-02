@@ -44,6 +44,8 @@ enum ANEQSAQualification {
         case "qsaKProj": stage = .qsaKProj
         case "qsaVProj": stage = .qsaVProj
         case "qsaOProj": stage = .qsaOProj
+        case "qsaIndexQ": stage = .qsaIndexQ
+        case "qsaIndexK": stage = .qsaIndexK
         default: throw Failure.usage
         }
         let root = URL(fileURLWithPath: args[2], isDirectory: true)
@@ -57,13 +59,18 @@ enum ANEQSAQualification {
         let inputCols: Int
         let logicalDimension: Int
         let pairwise: Bool
+        let fullReplica: Bool
         switch stage {
         case .qsaQProj:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise) = (12_288, 2_560, 3_072, 2_560, 0, false)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica) = (12_288, 2_560, 3_072, 2_560, 0, false, false)
         case .qsaKProj, .qsaVProj:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise) = (512, 2_560, 256, 2_560, 0, true)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica) = (512, 2_560, 256, 2_560, 0, true, false)
         case .qsaOProj:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise) = (2_560, 6_144, 2_560, 1_536, 1, false)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica) = (2_560, 6_144, 2_560, 1_536, 1, false, false)
+        case .qsaIndexQ:
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica) = (512, 2_560, 512, 2_560, 0, false, true)
+        case .qsaIndexK:
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica) = (128, 2_560, 128, 2_560, 0, false, true)
         default:
             throw Failure.usage
         }
@@ -100,17 +107,22 @@ enum ANEQSAQualification {
         let groups = width / 64
         let tolerance = ReferenceTolerance.fp16
         let localLength = logicalDimension == 0 ? rows : width
-        let logicalBase = pairwise ? (rank / 2) * rows : rank * localLength
+        let logicalBase = fullReplica ? 0 : pairwise ? (rank / 2) * rows : rank * localLength
         for p in placements {
+            let range = p.logicalRange
+            let logicalCount = fullReplica ? rows : Int(range?.length ?? 0)
+            let validRange = fullReplica
+                ? range == nil && covered == 0
+                : range?.offset == UInt64(logicalBase + covered) && logicalCount > 0
             guard (p.authoritativeOwner == manifest.rank || p.physicalReplicas.contains(manifest.rank)),
                   p.logicalDimension == logicalDimension,
                   p.shape.dimensions == [UInt64(globalRows), UInt64(globalColumns)],
-                  let range = p.logicalRange, range.offset == UInt64(logicalBase + covered),
-                  range.length > 0, range.length <= UInt64(localLength - covered),
-                  logicalDimension == 0 || range.length % 64 == 0
+                  validRange, logicalCount > 0, logicalCount <= localLength - covered,
+                  logicalDimension == 0 || logicalCount % 64 == 0,
+                  !fullReplica || logicalDimension == 0
             else { throw Failure.sourceExtent }
-            let outputCount = logicalDimension == 0 ? Int(range.length) : rows
-            let groupsPerRow = logicalDimension == 0 ? groups : Int(range.length) / 64
+            let outputCount = logicalDimension == 0 ? logicalCount : rows
+            let groupsPerRow = logicalDimension == 0 ? groups : logicalCount / 64
             let count = outputCount * groupsPerRow * 68
             guard count <= p.payloadRange.length else { throw Failure.sourceExtent }
             let url = try PathContainment.resolveContainedFile(relativePath: p.payloadPath, under: root)
@@ -148,7 +160,7 @@ enum ANEQSAQualification {
                     }
                 }
             }
-            covered += Int(range.length)
+            covered += logicalCount
         }
         guard covered == localLength else { throw Failure.sourceExtent }
         let report = Report(rank: rank, layer: layer, stage: stage.rawValue, packageDigest: digest,

@@ -4,11 +4,11 @@
 
 `7f62f723` adds `ANEPrefillStage`, `ANEPrefillPartition`, and `ANEPrefillRegistry`, covering named QSA/GDN/HC/MoE projection stages with strict per-operation `MLComputePlan` neural-engine placement checks. The focused engine tests pass 3/3 on node1. This is generalized runtime scaffolding, not production prefill integration.
 
-The layer-3 QSA Q/K/V/O projections now have real compiled-model ANE evidence. Complete `.mlmodelc` generation/deployment for all remaining stages, registry wiring into distributed prefill, every-graph ANE placement, and 32K parity/memory/latency remain open. Production prefill is therefore not yet ANE-only.
+All six layer-3 QSA projections—Q/K/V/O and index Q/K—now have real compiled-model ANE evidence. Complete `.mlmodelc` generation/deployment for all remaining stages, registry wiring into distributed prefill, every-graph ANE placement, and 32K parity/memory/latency remain open. Production prefill is therefore not yet ANE-only.
 
-## Layer-3 Q/K/V/O projection expansion
+## Layer-3 QSA projection expansion
 
-The generalized exporter supports `qsaQProj`, `qsaKProj`, `qsaVProj`, and the column-sharded `qsaOProj`, including declared pairwise KV replicas. Node3's real-package placement tests pass 4/4. On node4, the generic `ANEPrefillPartition` qualification driver proved that each model uses one `ios16.linear` operation on ANE.
+The generalized exporter supports row-sharded Q/K/V, column-sharded O, and complete-replica index Q/K, including declared pairwise KV replicas. `ANEPrefillStage` now names the split `index_q_proj`/`index_k_proj` tensors that actually exist in the V3 package; the former combined `index_qk_proj` name was invalid for target layers. Node3's real-package placement tests pass 5/5, and the focused engine tests pass 3/3 on node4. The generic `ANEPrefillPartition` qualification driver proves that each model uses one `ios16.linear` operation on ANE.
 
 | Projection | Batch | Compared outputs | Mismatches | Maximum absolute error |
 | --- | ---: | ---: | ---: | ---: |
@@ -16,8 +16,12 @@ The generalized exporter supports `qsaQProj`, `qsaKProj`, `qsaVProj`, and the co
 | Layer-3 K | 8 | 2,048 | 0 | 0.0010061264 |
 | Layer-3 V | 8 | 2,048 | 0 | 0.0008780211 |
 | Layer-3 O | 16 | 40,960 | 0 | 0.0010230541 |
+| Layer-3 index Q | 8 | 4,096 | 0 | 0.0014090538 |
+| Layer-3 index K | 8 | 1,024 | 0 | 0.001144886 |
 
 All models use package digest `1d19675b12555bd3da76549cde0a27d760d2673bcfe6f3f51397e8ab84f25490` on rank 3. The driver compares against original Q8 payload values using FP64 accumulation and checks repeated and padded-partial determinism.
+
+Index Q/K each read one complete nil-range replica owned by rank 0 and physically replicated to every rank. The loader requires exact full-row coverage and preserves every original Q8 byte before one FP16 materialization. Machine-readable results: [index Q](../../benchmark/results/2026-12-02/ane-prefill/node4-layer3-index-q.json) and [index K](../../benchmark/results/2026-12-02/ane-prefill/node4-layer3-index-k.json).
 
 O owns a 2,560-row by 1,536-column rank-local shard of the global 2,560 by 6,144 tensor. Its unpadded batch-8 `linear` and `matmul` variants preferred CPU on node4 and were rejected. The unpadded batch-16 `linear` graph preferred ANE and passed numerical qualification; batch 32 and zero-padded input widths 2,048/2,560 also placed on ANE in the isolated shape probe. Batch 16 avoids the extra padded-column arithmetic. The [machine-readable O result](../../benchmark/results/2026-12-02/ane-prefill/node4-layer3-o.json) records the binding and shape.
 

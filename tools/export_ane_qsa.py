@@ -9,12 +9,14 @@ from coremltools.converters.mil.mil import Builder as mb, types
 import numpy as np
 
 # stage -> (suffix, global rows, global columns, local rows, local groups,
-#           logical dimension, pairwise KV sharing)
+#           logical dimension, pairwise KV sharing, complete replica)
 PROJECTION_SPECS = {
-    "qsaQProj": ("self_attn.q_proj.weight", 12288, 2560, 3072, 40, 0, False),
-    "qsaKProj": ("self_attn.k_proj.weight", 512, 2560, 256, 40, 0, True),
-    "qsaVProj": ("self_attn.v_proj.weight", 512, 2560, 256, 40, 0, True),
-    "qsaOProj": ("self_attn.o_proj.weight", 2560, 6144, 2560, 24, 1, False),
+    "qsaQProj": ("self_attn.q_proj.weight", 12288, 2560, 3072, 40, 0, False, False),
+    "qsaKProj": ("self_attn.k_proj.weight", 512, 2560, 256, 40, 0, True, False),
+    "qsaVProj": ("self_attn.v_proj.weight", 512, 2560, 256, 40, 0, True, False),
+    "qsaOProj": ("self_attn.o_proj.weight", 2560, 6144, 2560, 24, 1, False, False),
+    "qsaIndexQ": ("self_attn.indexer.index_q_proj.weight", 512, 2560, 512, 40, 0, False, True),
+    "qsaIndexK": ("self_attn.indexer.index_k_proj.weight", 128, 2560, 128, 40, 0, False, True),
 }
 
 
@@ -32,13 +34,18 @@ def load_shard(root, layer, stage="qsaQProj"):
         raise ValueError("requires a V3 Qwen 3.8 QSA layer")
     if stage not in PROJECTION_SPECS:
         raise ValueError(f"unsupported ANE projection stage {stage}")
-    suffix, global_rows, global_columns, rows, groups, dimension, pairwise = PROJECTION_SPECS[stage]
+    suffix, global_rows, global_columns, rows, groups, dimension, pairwise, full_replica = PROJECTION_SPECS[stage]
     tensor = f"model.language_model.layers.{layer}.{suffix}"
     placements = sorted((p for p in manifest["placements"] if p["tensor"] == tensor),
-                        key=lambda p: p["logicalRange"]["offset"])
+                        key=lambda p: (p.get("logicalRange") or {"offset": 0})["offset"])
+    if full_replica:
+        if len(placements) != 1 or placements[0].get("logicalRange") is not None:
+            raise ValueError(f"expected one complete replica in {tensor}")
+        placements = [dict(placements[0])]
+        placements[0]["logicalRange"] = {"offset": 0, "length": rows}
     tiles = np.empty((rows, groups, 68), dtype=np.uint8)
     local_length = rows if dimension == 0 else groups * 64
-    logical_base = (rank // 2) * rows if pairwise else rank * local_length
+    logical_base = (rank // 2) * rows if pairwise else 0 if full_replica else rank * local_length
     consumed = 0
     for p in placements:
         span = p["logicalRange"]

@@ -1,0 +1,17 @@
+{
+  "rank": 3,
+  "node": "node4",
+  "layer": 3,
+  "stage": "qsaIndexK",
+  "tensor": "model.language_model.layers.3.self_attn.indexer.index_k_proj.weight",
+  "packageDigest": "1d19675b12555bd3da76549cde0a27d760d2673bcfe6f3f51397e8ab84f25490",
+  "batchSize": 8,
+  "inputColumns": 2560,
+  "outputRows": 128,
+  "placement": "completeReplica",
+  "neuralEngineOperations": ["ios16.linear"],
+  "comparedElements": 1024,
+  "mismatches": 0,
+  "maxAbsoluteError": 0.001144886,
+  "deterministicRepeatedAndPaddedPartial": true
+}

@@ -19,7 +19,15 @@ final class ANEPrefillEngineTests: XCTestCase {
             ANEPrefillStage.moeSharedGate.tensorName(layer: 47),
             "model.language_model.layers.47.mlp.shared_expert.gate_proj.weight"
         )
-        XCTAssertEqual(ANEPrefillStage.allCases.count, 16)
+        XCTAssertEqual(
+            ANEPrefillStage.qsaIndexQ.tensorName(layer: 3),
+            "model.language_model.layers.3.self_attn.indexer.index_q_proj.weight"
+        )
+        XCTAssertEqual(
+            ANEPrefillStage.qsaIndexK.tensorName(layer: 3),
+            "model.language_model.layers.3.self_attn.indexer.index_k_proj.weight"
+        )
+        XCTAssertEqual(ANEPrefillStage.allCases.count, 17)
     }
 
     func testEmptyRegistryReturnsNilAndZeroCount() {
