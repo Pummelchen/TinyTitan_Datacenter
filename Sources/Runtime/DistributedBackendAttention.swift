@@ -60,6 +60,14 @@ final class DistributedBackendAdditionalState {
     let gdnYBuf: MTLBuffer
     let gdnGatedBuf: MTLBuffer
     let gdnOutBuf: MTLBuffer
+    let qsaQBuf: MTLBuffer
+    let qsaKBuf: MTLBuffer
+    let qsaVBuf: MTLBuffer
+    let qsaIQBuf: MTLBuffer
+    let qsaIKBuf: MTLBuffer
+    let qsaQIdxFP16Buf: MTLBuffer
+    let qsaAttentionBuf: MTLBuffer
+    let qsaOutBuf: MTLBuffer
     var gdnConvWeights: [Int: MTLBuffer] = [:]
     var gdnALogBuffers: [Int: MTLBuffer] = [:]
     var gdnDTBiasBuffers: [Int: MTLBuffer] = [:]
@@ -108,6 +116,18 @@ final class DistributedBackendAdditionalState {
         gdnYBuf = try context.makeSharedBuffer(byteCount: localV * 4)
         gdnGatedBuf = try context.makeSharedBuffer(byteCount: localV * 4)
         gdnOutBuf = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
+        let qsaLocalQ = configuration.qsaLocalQHeads * 2 * configuration.qsaHeadDim
+        let qsaLocalKV = configuration.qsaLocalKVHeads * configuration.qsaHeadDim
+        let qsaIQRows = configuration.indexerHeads * configuration.indexerHeadDim
+        let qsaIKRows = configuration.indexerHeadDim
+        qsaQBuf = try context.makeSharedBuffer(byteCount: qsaLocalQ * 4)
+        qsaKBuf = try context.makeSharedBuffer(byteCount: qsaLocalKV * 4)
+        qsaVBuf = try context.makeSharedBuffer(byteCount: qsaLocalKV * 4)
+        qsaIQBuf = try context.makeSharedBuffer(byteCount: qsaIQRows * 4)
+        qsaIKBuf = try context.makeSharedBuffer(byteCount: qsaIKRows * 4)
+        qsaQIdxFP16Buf = try context.makeSharedBuffer(byteCount: qsaIQRows * 2)
+        qsaAttentionBuf = try context.makeSharedBuffer(byteCount: configuration.qsaLocalQHeads * configuration.qsaHeadDim * 4)
+        qsaOutBuf = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
     }
 
     func checkpoint(
@@ -792,11 +812,11 @@ extension DistributedBackend: DistributedQSAObserving {
             named: prefix + ".indexer.k_layernorm", shape: [UInt64(configuration.indexerHeadDim)], label: "index k norm"
         )
         let index = DistributedBackendAdditionalState.qsaIndex(layer)
-        let qBuffer = try context.makeSharedBuffer(byteCount: localQ * 4)
-        let kBuffer = try context.makeSharedBuffer(byteCount: localKV * 4)
-        let vBuffer = try context.makeSharedBuffer(byteCount: localKV * 4)
-        let iqOutBuf = try context.makeSharedBuffer(byteCount: iqRows * 4)
-        let ikOutBuf = try context.makeSharedBuffer(byteCount: ikRows * 4)
+        let qBuffer = additionalState.qsaQBuf
+        let kBuffer = additionalState.qsaKBuf
+        let vBuffer = additionalState.qsaVBuf
+        let iqOutBuf = additionalState.qsaIQBuf
+        let ikOutBuf = additionalState.qsaIKBuf
         let qsaX: MTLBuffer
         if fusedHC != nil {
             qsaX = scratchHCOut
@@ -899,11 +919,13 @@ extension DistributedBackend: DistributedQSAObserving {
             ), logicalDimension: 1,
             expectedBytes: configuration.hiddenDim * (localOCols / 64) * 68
         )
-        let qIdxBuf = try buffer(indexQuery.map { Float16($0) })
+        let qIdxBuf = additionalState.qsaQIdxFP16Buf
+        let qIdxDst = qIdxBuf.contents().bindMemory(to: Float16.self, capacity: iqRows)
+        for i in 0..<iqRows { qIdxDst[i] = Float16(indexQuery[i]) }
         let scores = try context.makeSharedBuffer(byteCount: (finalized + (rawCount > 0 ? 1 : 0)) * 4)
         let keep = try context.makeSharedBuffer(byteCount: visible)
-        let attention = try context.makeSharedBuffer(byteCount: localOCols * 4)
-        let outBuffer = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
+        let attention = additionalState.qsaAttentionBuf
+        let outBuffer = additionalState.qsaOutBuf
         try gpu("qsa.score_select_attn_out") { command in
             try MetalOps.encodeQSAIndexerPooledScore(
                 context: context, commandBuffer: command,
