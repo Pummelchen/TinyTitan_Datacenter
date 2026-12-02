@@ -61,6 +61,8 @@
       "comparedElements": 2560,
       "mismatches": 3,
       "maxAbsoluteError": 0.0046606064,
+      "gpuOracleMismatches": 3,
+      "gpuOracleMaxAbsoluteError": 0.00466156,
       "neuralEngineOperations": ["ios16.linear"]
     },
     {
@@ -72,6 +74,8 @@
       "comparedElements": 2560,
       "mismatches": 1,
       "maxAbsoluteError": 0.0048446655,
+      "gpuOracleMismatches": 1,
+      "gpuOracleMaxAbsoluteError": 0.0048446655,
       "neuralEngineOperations": ["ios16.linear"]
     }
   ],

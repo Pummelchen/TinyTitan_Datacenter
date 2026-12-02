@@ -1,5 +1,7 @@
 import Core
 import Foundation
+import Metal
+import MetalBackend
 import Package
 
 /// Node-only placement, determinism and numerical check against original Q8
@@ -12,6 +14,7 @@ enum ANEQSAQualification {
         case sourceExtent
         case nonDeterministic
         case parity(Int)
+        case gpuParity(Int)
     }
 
     struct Report: Encodable {
@@ -23,6 +26,8 @@ enum ANEQSAQualification {
         let comparedElements: Int
         let mismatches: Int
         let maxAbsoluteError: Float
+        let gpuOracleMismatches: Int?
+        let gpuOracleMaxAbsoluteError: Float?
     }
 
     static func main() async {
@@ -35,9 +40,11 @@ enum ANEQSAQualification {
 
     static func qualify() async throws {
         let args = CommandLine.arguments
-        guard (4...5).contains(args.count), let layer = Int(args[3]), (0..<48).contains(layer)
+        guard (4...6).contains(args.count), let layer = Int(args[3]), (0..<48).contains(layer),
+              args.count < 6 || args[5] == "--gpu-oracle"
         else { throw Failure.usage }
-        let stageName = args.count == 5 ? args[4] : "qsaQProj"
+        let useGPUOracle = args.count == 6 && args[5] == "--gpu-oracle"
+        let stageName = args.count >= 5 ? args[4] : "qsaQProj"
         let stage: ANEPrefillStage
         switch stageName {
         case "qsaQProj": stage = .qsaQProj
@@ -109,6 +116,7 @@ enum ANEQSAQualification {
         default:
             batch = 8
         }
+        if useGPUOracle && stage != .hcAttnDown && stage != .hcMLPDown { throw Failure.usage }
         let descriptor = ANEPrefillPartitionDescriptor(
             layer: layer, stage: stage, rank: rank, batchSize: batch,
             inputCols: inputCols, outputRows: rows, packageDigest: digest
@@ -141,6 +149,9 @@ enum ANEQSAQualification {
         }
         var covered = 0, mismatches = 0, previousEnd = 0
         var largest: Float = 0
+        var gpuMismatches = 0
+        var gpuLargest: Float = 0
+        let gpuContext = useGPUOracle ? try MetalContext() : nil
         let sourceWidth = stage == .hcAttnUp || stage == .hcMLPUp
             ? 320
             : stage == .hcAttnDown || stage == .hcMLPDown ? 10_240 : width
@@ -180,6 +191,40 @@ enum ANEQSAQualification {
             try file.seek(toOffset: p.payloadRange.offset)
             guard let data = try file.read(upToCount: count), data.count == count
             else { throw Failure.sourceExtent }
+            var gpuOutput: [Float]?
+            if let gpuContext {
+                let tileBuffer = try gpuContext.makeSharedBuffer(byteCount: data.count)
+                data.copyBytes(
+                    to: tileBuffer.contents().bindMemory(to: UInt8.self, capacity: data.count),
+                    count: data.count
+                )
+                let inputBuffer = try gpuContext.makeSharedBuffer(
+                    byteCount: batch * sourceWidth * MemoryLayout<Float>.stride
+                )
+                let inputPointer = inputBuffer.contents().bindMemory(to: Float.self, capacity: batch * sourceWidth)
+                for token in 0..<batch {
+                    for column in 0..<sourceWidth {
+                        inputPointer[token * sourceWidth + column] = Float(input[token][column])
+                    }
+                }
+                let outputBuffer = try gpuContext.makeSharedBuffer(
+                    byteCount: batch * outputCount * MemoryLayout<Float>.stride
+                )
+                guard let command = gpuContext.commandQueue.makeCommandBuffer()
+                else { throw Failure.gpuParity(-1) }
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: gpuContext, commandBuffer: command,
+                    tiles: tileBuffer, x: inputBuffer, y: outputBuffer,
+                    rows: outputCount, cols: sourceWidth, tokenCount: batch
+                )
+                command.commit()
+                await command.completed()
+                guard command.status == .completed else { throw Failure.gpuParity(-1) }
+                let outputPointer = outputBuffer.contents().bindMemory(
+                    to: Float.self, capacity: batch * outputCount
+                )
+                gpuOutput = Array(UnsafeBufferPointer(start: outputPointer, count: batch * outputCount))
+            }
             data.withUnsafeBytes { bytes in
                 let tiles = bytes.bindMemory(to: UInt8.self)
                 for local in 0..<outputCount {
@@ -209,6 +254,14 @@ enum ANEQSAQualification {
                                 FileHandle.standardError.write(Data("mismatch token=\(token) row=\(outputRow) expected=\(expected) observed=\(observed) delta=\(delta)\n".utf8))
                             }
                         }
+                        if let gpuOutput {
+                            let gpuExpected = gpuOutput[token * outputCount + local]
+                            let gpuDelta = abs(gpuExpected - observed)
+                            gpuLargest = max(gpuLargest, gpuDelta)
+                            if !gpuDelta.isFinite || gpuDelta > tolerance.absolute + tolerance.relative * max(abs(gpuExpected), abs(observed)) {
+                                gpuMismatches += 1
+                            }
+                        }
                     }
                 }
             }
@@ -218,8 +271,14 @@ enum ANEQSAQualification {
         guard covered == localLength else { throw Failure.sourceExtent }
         let report = Report(rank: rank, layer: layer, stage: stage.rawValue, packageDigest: digest,
                             neuralEngineOperations: projection.operationNames, comparedElements: rows * batch,
-                            mismatches: mismatches, maxAbsoluteError: largest)
+                            mismatches: mismatches, maxAbsoluteError: largest,
+                            gpuOracleMismatches: useGPUOracle ? gpuMismatches : nil,
+                            gpuOracleMaxAbsoluteError: useGPUOracle ? gpuLargest : nil)
         print(String(decoding: try JSONEncoder().encode(report), as: UTF8.self))
-        guard mismatches == 0 else { throw Failure.parity(mismatches) }
+        if useGPUOracle {
+            guard gpuMismatches == 0 else { throw Failure.gpuParity(gpuMismatches) }
+        } else {
+            guard mismatches == 0 else { throw Failure.parity(mismatches) }
+        }
     }
 }

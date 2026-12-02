@@ -145,8 +145,6 @@ def export(root, layer, output, stage="qsaQProj"):
     @mb.program(input_specs=[mb.TensorSpec(shape=(batch, input_columns), dtype=types.fp16)],
                 opset_version=ct.target.macOS13)
     def projection(hidden):
-        if residual is not None:
-            return mb.linear(x=hidden, weight=combined_weight, name="query_gate")
         return mb.linear(x=hidden, weight=combined_weight, name="query_gate")
 
     model = ct.convert(projection, convert_to="mlprogram", minimum_deployment_target=ct.target.macOS13,
