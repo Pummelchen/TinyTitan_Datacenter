@@ -43,9 +43,7 @@ The corrected current-main run restores the frozen two-token TT prefix **`3709,5
 
 ## Integrated build and test state
 
-The fresh archive release build of `beca7973` completed with native arm64/M2 flags and produced binary SHA-256 `c8cb9764fde6ad7ba233858588cde41e79501bc7b1e0a389470304516329a0e2`. Its source-free node4 bundles passed Core 13, Package 22, Transport 15, MetalBackend 25 with 2 skips, Packer 82 with 2 skips, Runtime 196, and TB4Net behavioral 21. The source-inventory TB4Net tests require the MacBook source tree and are not node-runtime failures. The checkpoint/cache/measurement scope also has 37 focused passing tests on node1.
-
-These results qualify the integrated `beca7973` checkpoint, not the later batch, checkpoint-identity, and GDN corrections. A fresh complete suite and physical regression remain required for current `main`.
+The fresh source-free `current-1016` test bundles for `1016cf74` completed on `node4` (`2026-12-02 09:55:30 WIB`): Core 13, Package 22, Transport 15, MetalBackend 25 with 2 skips, Packer 82 with 2 skips, Runtime 204 (`2716 s`), and TB4Net behavioral 21 (**382 behavioral tests passed, 4 skipped, 0 behavioral failures**). The two `TB4NetImportTests` source-inventory cases require the MacBook source tree and are not node-runtime failures.
 
 The nodes' ordinary `bin/ttdd` and receipt remain the older attested `1fae3777` build. Rebuild, attest, and redeploy final `main` only after parity and integrated tests pass.
 
