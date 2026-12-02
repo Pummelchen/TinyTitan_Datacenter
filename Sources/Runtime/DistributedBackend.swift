@@ -1,4 +1,5 @@
 import Foundation
+import Accelerate
 import Metal
 import Core
 import Package
@@ -191,6 +192,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private var readers: [PackagePath: NVMeSliceReader] = [:]
     private var buffers: [DistributedWeightKey: MTLBuffer] = [:]
     private var cachedLMHeadBuffer: MTLBuffer?
+    private var cachedHCInjectWeights: [String: [Float]] = [:]
     private var shardData: [DistributedWeightKey: [UInt8]] = [:]
     private var sharedWeights: [Int: DistributedSharedWeights] = [:]
     private var expertLoadBackups: [Int: [UInt8]] = [:]
@@ -335,6 +337,35 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         return DistributedHCRead(input: input, normalized: normalized)
     }
 
+    private func dequantizedHCInjectWeight(
+        name: String, rows: Int, cols: Int
+    ) throws -> [Float] {
+        if let cached = cachedHCInjectWeights[name] { return cached }
+        let tilesBuf = try q8WeightBuffer(
+            named: name,
+            shape: [UInt64(rows), UInt64(cols)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: rows * (cols / 64) * 68
+        )
+        let tilesPerRow = cols / 64
+        let raw = tilesBuf.contents()
+        var out = [Float](repeating: 0, count: rows * cols)
+        for r in 0..<rows {
+            for t in 0..<tilesPerRow {
+                let tilePtr = raw.advanced(by: (r * tilesPerRow + t) * 68)
+                let scale = Float(tilePtr.load(fromByteOffset: 0, as: Float16.self))
+                let bias = Float(tilePtr.load(fromByteOffset: 2, as: Float16.self))
+                let base = r * cols + t * 64
+                for j in 0..<64 {
+                    let q = Float(tilePtr.load(fromByteOffset: 4 + j, as: UInt8.self))
+                    out[base + j] = q * scale + bias
+                }
+            }
+        }
+        cachedHCInjectWeights[name] = out
+        return out
+    }
+
     public func hcWrite(
         layer: Int, phase: DistributedHCPhase, residual: [Float16],
         normalized: [Float], blockOutput: [Float]
@@ -344,35 +375,33 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
               blockOutput.count == configuration.hiddenDim
         else { throw DistributedBackendError.invalidShape("HC write") }
         let prefix = try hcPrefix(layer: layer, phase: phase)
-        let injectWeight = try q8WeightBuffer(
-            named: prefix + ".block_inject_weight.weight",
-            shape: [UInt64(configuration.hcStreams), UInt64(wide)],
-            logicalRange: nil, logicalDimension: 0,
-            expectedBytes: configuration.hcStreams * (wide / 64) * 68
+        let weights = try dequantizedHCInjectWeight(
+            name: prefix + ".block_inject_weight.weight",
+            rows: configuration.hcStreams, cols: wide
         )
-        let wideDst = state.wideResidual.contents().bindMemory(to: Float.self, capacity: wide)
-        let normDst = state.normedWide.contents().bindMemory(to: Float.self, capacity: wide)
-        for i in 0..<wide {
-            wideDst[i] = Float(residual[i])
-            normDst[i] = Float(Float16(normalized[i]))
+        var normRounded = [Float](repeating: 0, count: wide)
+        for i in 0..<wide { normRounded[i] = Float(Float16(normalized[i])) }
+        let streams = configuration.hcStreams
+        let hiddenDim = configuration.hiddenDim
+        var injects = [Float](repeating: 0, count: streams)
+        weights.withUnsafeBufferPointer { wPtr in
+            normRounded.withUnsafeBufferPointer { xPtr in
+                for s in 0..<streams {
+                    var dot: Float = 0
+                    vDSP_dotpr(wPtr.baseAddress! + s * wide, 1, xPtr.baseAddress!, 1, &dot, vDSP_Length(wide))
+                    let v = Float(Float16(dot)) / Float(streams)
+                    injects[s] = Float(Float16(2.0 / (1.0 + exp(-v))))
+                }
+            }
         }
-        try copy(blockOutput, to: state.blockOut)
-        try gpu("hc.write_fused") { command in
-            try MetalOps.encodeInlineQ8GEMV(
-                context: context, commandBuffer: command,
-                tiles: injectWeight, x: state.normedWide, y: scratchHCLogits,
-                rows: configuration.hcStreams, cols: wide
-            )
-            try MetalOps.encodeHCWriteInjectLogits(
-                context: context, commandBuffer: command,
-                wide: state.wideResidual, blockOut: state.blockOut,
-                logits: scratchHCLogits, hiddenDim: configuration.hiddenDim,
-                streams: configuration.hcStreams
-            )
-        }
-        let wideSrc = state.wideResidual.contents().bindMemory(to: Float.self, capacity: wide)
         return [Float16](unsafeUninitializedCapacity: wide) { buf, count in
-            for i in 0..<wide { buf[i] = Float16(wideSrc[i]) }
+            for s in 0..<streams {
+                let inj = injects[s]
+                let base = s * hiddenDim
+                for col in 0..<hiddenDim {
+                    buf[base + col] = Float16(fma(blockOutput[col], inj, Float(residual[base + col])))
+                }
+            }
             count = wide
         }
     }
