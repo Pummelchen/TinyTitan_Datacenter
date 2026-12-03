@@ -117,3 +117,37 @@ Diagnostic build commands: the qualifier accepts the `hcAttnDownSP`,
 `tools/export_ane_qsa.py` and `benchmark/ane_qsa.swift`; the partition engine
 now supports multi-input feature splits). These are experiment tooling only and
 are **not** integrated into the production prefill registry.
+
+## Owner decision and integration-precondition audit (2026-12-03)
+
+Owner decision (`c9ef0455`, recorded in the current-status doc):
+`hcAttnDown`/`hcMLPDown` execute on the existing Metal inline-Q8 path with
+exact parity; every other ANE prefill projection stays ANE-only with the
+strict `MLComputePlan` `.neuralEngine` gate. The HC-down ANE graphs remain
+qualified as characterization evidence but are not production-planned.
+
+Integration-precondition audit of the deployed rank packages (node4 manifests,
+read-only inspection):
+
+- The hybrid base package (`models/qwen38-flash-next-hybrid/node4`) carries
+  dense placements for 15 qualified stages' tensors **but none for
+  `mlp.shared_expert.up_proj/gate_proj/down_proj` of the 48 model layers**; its
+  only MLP-family placements are `mlp.gate.weight` and
+  `mlp.shared_expert_gate.weight`.
+- The Q4 shared/routed expert weights live in the packed expert payloads, not
+  in the manifest `placements` list, so `ANEPrefillStage.moeSharedUp` /
+  `moeSharedDown` (enum cases without exporter or qualifier support) cannot be
+  exported with the current `tools/export_ane_qsa.py` placement-driven loader.
+- The only placement-visible shared-expert tensors are the MTP-head ones in
+  `models/qwen3.8-flash-next-v3-mtp1-overlay/node4` (`mtp.layers.0.…`,
+  [640, 2560]/[2560, 640], complete replicas, `payloads/mtp.bin`).
+
+Consequence for the M5-4 sequence: **packed-expert access is a hard
+prerequisite** for ANE shared-expert (and streamed routed-expert) partitions.
+The integration order is therefore: packed-expert extraction tool → per-stage
+ANE export/qualify for shared up/down → nonlinear/state-graph qualification
+(RMSNorm/SiLU/softmax and GDN/QSA state, which the probe showed Core ML tends
+to place on CPU) → registry wiring into `DistributedModelRunner.prefill` →
+artifact pipeline → the distributed 32K parity/perf/zero-swap gate. Dead code
+`Sources/Runtime/ANEPrefillQSA.swift` (no call sites) is slated for removal in
+the integration change.
