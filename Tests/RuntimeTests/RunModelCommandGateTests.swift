@@ -5,6 +5,39 @@ import Runtime
 @testable import CLI
 
 final class RunModelCommandGateTests: XCTestCase {
+    func testTargetHiddenDumpOptionParsesRequiresValueAndDefaultsToNil() throws {
+        let plain = try RunModelOptions.parse(["--rank", "0", "--prompt-tokens", "100"])
+        XCTAssertNil(plain.targetHiddenDump)
+        let withDump = try RunModelOptions.parse([
+            "--rank", "0", "--prompt-tokens", "100", "--dump-target-hidden", "tmp/target.f16",
+        ])
+        XCTAssertEqual(withDump.targetHiddenDump?.path.hasSuffix("tmp/target.f16"), true)
+        XCTAssertThrowsError(try RunModelOptions.parse([
+            "--rank", "0", "--prompt-tokens", "100", "--dump-target-hidden", "",
+        ])) { error in
+            guard case RunModelCLIError.invalidOptionValue(let flag, _) = error else {
+                return XCTFail("unexpected \(error)")
+            }
+            XCTAssertEqual(flag, "--dump-target-hidden")
+        }
+    }
+
+    func testEncodedTargetHiddenIsLittleEndianFP16AndFailsClosedOnWidth() throws {
+        let width = DistributedLayerExecutor.hcStreams * DistributedLayerExecutor.hiddenDim
+        XCTAssertEqual(width, 10_240)
+        let residual = (0..<width).map { Float16(Float($0 % 7) * 0.25 - 0.5) }
+        let encoded = try RunModelCommand.encodedTargetHidden(residual)
+        XCTAssertEqual(encoded.count, width * MemoryLayout<UInt16>.stride)
+        let expected = residual.map { $0.bitPattern.littleEndian }
+        XCTAssertEqual([UInt8](encoded), expected.withUnsafeBytes { [UInt8]($0) })
+        XCTAssertThrowsError(try RunModelCommand.encodedTargetHidden(Array(residual.dropFirst()))) { error in
+            guard case RunModelGateError.targetHiddenWidth(let count) = error else {
+                return XCTFail("unexpected \(error)")
+            }
+            XCTAssertEqual(count, width - 1)
+        }
+    }
+
     func testWholeExecutionWatchdogAbortsAndTimesOutWhileOperationIsBlocked() {
         let abort = AbortRecorder()
         let operationStarted = DispatchSemaphore(value: 0)

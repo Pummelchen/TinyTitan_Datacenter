@@ -13,6 +13,7 @@ public enum RunModelGateError: Error, Equatable, Sendable, CustomStringConvertib
     case executionTimedOut(seconds: Int)
     case incompleteMeasurementWindow
     case resourceOrSwapLimitsExceeded
+    case targetHiddenWidth(Int)
 
     public var description: String {
         switch self {
@@ -22,6 +23,8 @@ public enum RunModelGateError: Error, Equatable, Sendable, CustomStringConvertib
             "qualification failed: decode measurement window is incomplete"
         case .resourceOrSwapLimitsExceeded:
             "qualification failed: one or more ranks exceeded memory or zero-swap limits"
+        case .targetHiddenWidth(let count):
+            "target-hidden dump refused: residual width \(count) is not 10240"
         }
     }
 }
@@ -43,6 +46,7 @@ public struct RunModelOptions: Equatable, Sendable {
     public let timeoutSeconds: Int
     public let requireQualification: Bool
     public let outputPath: URL?
+    public let targetHiddenDump: URL?
 
     public static func defaultPackagesRoot() -> URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -66,6 +70,7 @@ public struct RunModelOptions: Equatable, Sendable {
         var timeoutSeconds = 10
         var requireQualification = false
         var outputPath: URL?
+        var targetHiddenDump: URL?
 
         var i = 0
         func nextValue(_ flag: String) throws -> String {
@@ -141,6 +146,10 @@ public struct RunModelOptions: Equatable, Sendable {
             case "--output":
                 let raw = try nextValue(flag)
                 outputPath = URL(fileURLWithPath: raw)
+            case "--dump-target-hidden":
+                let raw = try nextValue(flag)
+                guard !raw.isEmpty else { throw RunModelCLIError.invalidOptionValue(flag, raw) }
+                targetHiddenDump = URL(fileURLWithPath: raw)
             default:
                 throw RunModelCLIError.unknownOption(flag)
             }
@@ -170,7 +179,8 @@ public struct RunModelOptions: Equatable, Sendable {
             mtpK: mtpK,
             timeoutSeconds: timeoutSeconds,
             requireQualification: requireQualification,
-            outputPath: outputPath
+            outputPath: outputPath,
+            targetHiddenDump: targetHiddenDump
         )
     }
 }
@@ -248,6 +258,15 @@ public enum RunModelCommand {
     ) -> (token: Int, hidden: [Float])? {
         guard proposalCount == 1, emitted.count == 2, let residual else { return nil }
         return (emitted[0].outputToken, residual.map(Float.init))
+    }
+
+    static func encodedTargetHidden(_ residual: [Float16]) throws -> Data {
+        let expected = DistributedLayerExecutor.hcStreams * DistributedLayerExecutor.hiddenDim
+        guard residual.count == expected else {
+            throw RunModelGateError.targetHiddenWidth(residual.count)
+        }
+        var bits = residual.map { $0.bitPattern.littleEndian }
+        return Data(bytes: &bits, count: bits.count * MemoryLayout<UInt16>.stride)
     }
 
     private static func execute(
@@ -350,6 +369,15 @@ public enum RunModelCommand {
                 } else {
                     canDecode = false
                 }
+            }
+
+            if let dumpURL = options.targetHiddenDump {
+                let safeDump = try PathContainment.resolveContainedOutputFile(dumpURL, under: ttddRoot)
+                try FileManager.default.createDirectory(
+                    at: safeDump.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try Self.encodedTargetHidden(runner.residual).write(to: safeDump, options: .atomic)
             }
 
             var mtpProposedTotal = 0
