@@ -134,8 +134,6 @@ enum ANEQSAQualification {
             (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (640, 2_560, sharedChannels, 2_560, 0, false, false, false)
         case .moeSharedDown:
             (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (640, 2_560, 2_560, sharedChannels, 1, false, false, false)
-        default:
-            throw Failure.usage
         }
         let batch: Int
         switch stage {
