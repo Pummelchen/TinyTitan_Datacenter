@@ -4,7 +4,7 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 
 ## Current snapshot
 
-- Published implementation source: `main` at `eba753fa` (decode-parity fix over the `684a3401` tested implementation; intervening commits were test/docs-only).
+- Published source: `main`; production code includes the decode fix (`eba753fa`), capture instrumentation (`9676ca14`), ANE artifact-index/backend registry hook (`14fe46c7`/`988d3483`), and ring tracing (`e1c36c10`). Results below retain the exact revision that produced each measurement.
 - Deployed node executable: `~/Downloads/TTDD/bin/ttdd` from `9676ca14`, SHA-256 `128f0f2e26a7419e495c31b7326ee81486fd12e1632c6b4843eb2c4f2b87495d`, on all four nodes with matching receipt. It is the `eba753fa` decode plus the `--dump-target-hidden`/`--dump-mtp-draft-fields` capture flags (with pre-FC branch split) and reproduces the exact frozen 5/5 reference gate (`gate-final-9676`); the `eba753fa` build is retained as `bin/ttdd-eba753fa`.
 - Milestones **M0, M1, M2, M3, and M4 are 100% complete** under their recorded Phase A gates. M5 is active.
 - All base packages, BF16 MTP overlays, and Q4 MTP expert overlays are deployed and verified on `node1`–`node4`.
@@ -46,16 +46,9 @@ Reaching 20 tok/s requires both useful MTP acceptance and further reduction/over
 
 ### ANE-only prefill
 
-`ANEPrefillEngine` provides generalized fixed-shape projection descriptors, strict `MLComputePlan` neural-engine placement checks, package binding, and a registry across QSA/GDN/HC/MoE stage names. Its focused tests pass 3/3.
+`ANEPrefillEngine` provides strict `MLComputePlan` ANE placement checks, package binding, and stage registry support. Artifact-index loading and the fail-closed backend hook are implemented (`14fe46c7`/`988d3483`), but production hot-path interception is not yet integrated.
 
-Thirteen linear stages now have real compiled-model ANE qualifications on node4: six layer-3 QSA, three layer-0 GDN, two HC-up, and two router/gate projections. The exporter covers contiguous/sparse rows, columns, pairwise replicas, and complete replicas; every qualified stage has zero mismatches and ANE-only `ios16.linear`. HC-up uses measured padding plus high+residual FP16 weights. **HC attention-down (3/2,560) and MLP-down (1/2,560) remain unqualified under the unchanged tolerance, with the same failures against the production Metal oracle.** A follow-up placement probe on node4 (`tools/ane_add_probe.py`, evidence `benchmark/results/2026-12-03/ane-prefill/node4-add-tree-placement.json`) shows elementwise **`add` and multiple `ios16.linear` ops all place on the Neural Engine**, so the stream-partitioned reformulation (four shorter per-stream dots summed by an ANE add tree, avoiding the previously CPU-assigned `slice_by_index`) is planner-viable and is the next experiment; its numerical parity against both oracles is still unmeasured. Node3 placement tests pass 7/7 and focused engine tests pass 3/3. A numpy
-FP16-tree accumulation study (`.runtime` prototype) for the stream-partition
-idea overestimated the device error ~4× (predicted 12/2560 vs the measured
-3/2560) and did not reduce the violation count, confirming the real `ios16.linear`
-accumulates above FP16 and that **any HC-down reformulation's parity must be
-measured on the physical ANE, not predicted off-device**. Packed-expert access,
-nonlinear/state graphs, registry integration, and distributed 32K prefill
-parity/performance remain open. **Production prefill is not yet ANE-only; CPU/GPU fallback does not satisfy M5-4.**
+Fourteen linear stages have zero-mismatch ANE evidence on node4: six QSA, three GDN, two HC-up, two router/gate, and shared-expert UP. Shared-expert DOWN still fails placement and needs whole-expert assembly or an owner exemption. Nonlinear placement probes are exported but have not run on a node. The two HC-down ANE graphs failed against both source and production Metal oracles; **the owner has assigned `hcAttnDown`/`hcMLPDown` to the exact Metal inline-Q8 path (`c9ef0455`), while every other prefill projection remains ANE-only.** This is the only current GPU exemption. Distributed 32K prefill parity, performance, memory, and zero-swap gates remain open. Production ANE integration is not complete.
 
 ### OpenAI-compatible service
 
@@ -79,10 +72,10 @@ decision governs that integration.
 
 ## Remaining execution order
 
-1. Generate, compile, deploy, and integrate every required ANE prefill partition; fail on any non-ANE executable operation.
-2. Run a fresh current-main integrated suite, including the now-qualified live OpenAI service scope.
-3. Produce the reduced TT first-draft capture and diagnose the MTP draft convention against TT's acceptance reference; prove useful lossless K=1 on the fixed decode (`eba753fa`: K=1 preserves the exact target sequence, 0/4 accepted in the short gate), then K=2/K=3.
-4. After product completion, reduce synchronous Metal/host overhead and retain only paired, output-invariant release wins.
+1. Run `tools/throughput_ledger.sh bin/ttdd <tag> 64` on the fixed nodes and publish the warmup-excluded decode rate, per-node memory, and zero-swap ledger. The interim 1.886 tok/s at 256-token context is not a replacement baseline; the 2.789 tok/s pre-fix figure remains historical.
+2. Measure warm 256-token K=1 MTP acceptance using `mtpProposed`, `mtpAccepted`, and `decodeTokensPerSecond`; investigate only with the existing field-dump tools if acceptance remains near zero. Do not reopen the resolved pre-FC sidecar investigation.
+3. Run paired, output-invariant optimization A/Bs for the measured GPU, NVMe, ring, and host overheads, retaining only reproducible zero-swap wins toward ≥20 tok/s.
+4. Execute the M5-4 plan: shared-expert mapping and DOWN placement, nonlinear/state qualification, fail-closed hot-path interception, artifact deployment, and distributed 32K parity/performance/resource gates.
 5. Build/attest/deploy final current `main`, then pass sustained 32K qualification at ≥20.0 tok/s with zero swap and ≤5,120 MiB/node in that same configuration.
 
 ## Operational boundaries
@@ -96,8 +89,8 @@ decision governs that integration.
 
 ## Open diagnostics
 
-- A K=0 profiling attempt on the pre-fix arithmetic build failed without a performance result: one rank received a secondary abort frame while expecting broadcast, another reported `ioFailed(49)`, and two reached the whole-run timeout. The ring was healthy afterward and no process survived. The TTDD message-channel adapter previously read ambient `errno` after C cleanup; it now captures the calling thread's actual I/O error and preserves open-time errors across destroy. Node2 passes all 23 behavioral TB4Net tests, including captured-error and duplicate-bind regressions; two source-inventory cases remain MacBook-only. The **instrumented retry on `684a3401` did not reproduce the fault** — the run completed with correct capture-path diagnostics (its token sequence was wrong for the now-fixed third-token regression). The initiating fault therefore has no reproduced trigger; this diagnostic stays open at reduced priority pending a fresh failure on the captured-errno path.
-- Source-only MTP comparison is exhausted. `tools/tt-mtp-capture/` now provides the pinned-TT reduced converter, diagnostic overlay, capture executable, and strict artifact validator. Final local sources pass 12/12 tests on node4; both release products build for arm64, and the verified 2.82 GB reduced install preserves both full target Q8 tensors byte-for-byte. A real first-draft artifact still does not exist: the required 10,240-wide FP16 target residual for prompt `[100]` at boundary token `3709` must come from a qualified target run. Do not substitute zeros or unrelated activations, and do not infer correctness from proposal acceptance alone.
+- **Transport/ring diagnostics are resolved.** The earlier `ioFailed(49)` attempt did not reproduce, and the later batched-prefill stalls were traced to stale ring state after hard-killing ranks, not a collective-protocol defect (`d0144e9d`/`77fb842e`). Never terminate ranks mid-run; let the watchdog complete coordinated abort and run preflight before distributed work. `TTDD_RING_TRACE=1` remains available for future incidents.
+- **The real reduced-TT first-draft capture exists and its attribution is closed.** The qualified fixed-decode target residual was fed through the validated reduced install. Branch decomposition showed TTDD's pre-FC fusion faithful to the original BF16 weights; the divergence belongs to the reduced TT sidecar and is not a TTDD convention bug (`3a81a5e8`). Both isolated draft tokens still miss target `5513`, so this golden validates plumbing only and is not an acceptance oracle. Useful warm-context K=1 acceptance remains pending.
 
 ## Historical evidence
 

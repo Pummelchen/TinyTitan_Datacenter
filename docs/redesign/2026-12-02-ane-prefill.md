@@ -4,11 +4,11 @@
 
 `7f62f723` adds `ANEPrefillStage`, `ANEPrefillPartition`, and `ANEPrefillRegistry`, covering named QSA/GDN/HC/MoE projection stages with strict per-operation `MLComputePlan` neural-engine placement checks. The focused engine tests pass 3/3 on node1. This is generalized runtime scaffolding, not production prefill integration.
 
-Thirteen linear stages now have real compiled-model ANE evidence: six layer-3 QSA projections, three layer-0 GDN projections, two HC-up projections, and two router/gate projections. Two HC-down projections remain unqualified. Packed-expert access, nonlinear/state stages, registry wiring into distributed prefill, every-graph ANE placement, and 32K parity/memory/latency remain open. Production prefill is therefore not yet ANE-only.
+Fourteen linear stages now have real zero-mismatch compiled-model ANE evidence: six layer-3 QSA projections, three layer-0 GDN projections, two HC-up projections, two router/gate projections, and shared-expert UP. Shared-expert DOWN remains unqualified on placement. The owner has assigned HC-down to the exact Metal inline-Q8 path (`c9ef0455`); all other prefill projections remain ANE-only. Nonlinear/state qualification, production hot-path registry wiring, artifact deployment, and 32K parity/memory/latency remain open. Production ANE integration is not complete.
 
 ## Real QSA and GDN projection evidence
 
-The generalized exporter supports contiguous row shards, sparse ordered GDN rows, column shards, pairwise KV replicas, and complete index replicas. `ANEPrefillStage` names the split `index_q_proj`/`index_k_proj` tensors that actually exist in the V3 package; the former combined `index_qk_proj` name was invalid for target layers. Node3's real-package placement tests pass 6/6, and the focused engine tests pass 3/3 on node4. The generic `ANEPrefillPartition` qualification driver proves that each model uses one `ios16.linear` operation on ANE.
+The generalized exporter supports contiguous row shards, sparse ordered GDN rows, column shards, pairwise KV replicas, and complete index replicas. `ANEPrefillStage` names the split `index_q_proj`/`index_k_proj` tensors that actually exist in the V3 package; the former combined `index_qk_proj` name was invalid for target layers. Node3's real-package placement tests pass 7/7, and the focused engine tests pass 3/3 on node4. The generic `ANEPrefillPartition` qualification driver proves that each model uses one `ios16.linear` operation on ANE.
 
 | Projection | Batch | Compared outputs | Mismatches | Maximum absolute error |
 | --- | ---: | ---: | ---: | ---: |
@@ -106,11 +106,9 @@ Findings:
   representation error — they come from the ANE `ios16.linear` internal
   accumulation across the ~10,240-term dot product, on outputs that sit at a
   low-magnitude tie boundary.
-- Neither variant reaches zero mismatches without touching the frozen tolerance,
-  so M5-4 HC-down remains **open**. Resolving it is a design decision (accept a
-  GPU fallback for these two graphs, pursue a numerically different ANE
-  formulation, or a separately justified tolerance), escalated to the owner
-  rather than resolved by lowering the bar.
+- Neither variant reaches zero mismatches without touching the frozen tolerance.
+  This characterization was escalated to the owner without lowering the bar; the
+  resulting Metal-path decision is recorded below.
 
 Diagnostic build commands: the qualifier accepts the `hcAttnDownSP`,
 `hcMLPDownSP`, `hcAttnDown3`, `hcMLPDown3` stage variants (see
@@ -123,14 +121,14 @@ are **not** integrated into the production prefill registry.
 Owner decision (`c9ef0455`, recorded in the current-status doc):
 `hcAttnDown`/`hcMLPDown` execute on the existing Metal inline-Q8 path with
 exact parity; every other ANE prefill projection stays ANE-only with the
-strict `MLComputePlan` `.neuralEngine` gate. The HC-down ANE graphs remain
-qualified as characterization evidence but are not production-planned.
+strict `MLComputePlan` `.neuralEngine` gate. The failed HC-down ANE graphs remain
+available as characterization evidence but are neither qualified nor production-planned.
 
 Integration-precondition audit of the deployed rank packages (node4 manifests,
 read-only inspection):
 
 - The hybrid base package (`models/qwen38-flash-next-hybrid/node4`) carries
-  dense placements for 15 qualified stages' tensors. The MLP expert weights
+  dense placements for the 14 qualified stages' tensors. The MLP expert weights
   **are** manifest-placed, but under distinct tensor namespaces rather than
   HF-style names: 48 `shared.layer.N` placements (shape [640, 2560], Q8
   68-byte tiles in `payloads/dense.bin`, rank-local channel slices such as
@@ -161,3 +159,16 @@ to place on CPU) → registry wiring into `DistributedModelRunner.prefill` →
 artifact pipeline → the distributed 32K parity/perf/zero-swap gate. Dead code
 `Sources/Runtime/ANEPrefillQSA.swift` (no call sites) is slated for removal in
 the integration change.
+
+
+## Shared-expert qualification and runtime hooks (2026-12-03)
+
+- `moeSharedUp` layer 0, rank-local `[128,2560]`, qualified on node4 with zero
+  mismatches and maximum absolute error approximately 0.00079 (`e7b861e7`).
+- `moeSharedDown` rank-local slices still fail `MLComputePlan` placement, including
+  padded variants. It needs either whole-expert assembly from the four rank mirrors
+  or a separate owner exemption; it is not qualified.
+- The shared-record exporter/qualifier (`67de2fab`), artifact index (`14fe46c7`),
+  and fail-closed backend registry hook (`988d3483`) are implemented. Nonlinear
+  probe graphs exist (`ad76b370`) but have not run on a node. These capabilities
+  do not constitute production prefill integration or a 32K gate result.
