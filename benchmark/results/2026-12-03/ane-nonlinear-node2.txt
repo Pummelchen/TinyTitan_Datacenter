@@ -1,0 +1,39 @@
+=== rmsnorm ===
+{
+  "compute_units": "cpuAndNeuralEngine",
+  "width": 128,
+  "layers": 4,
+  "iterations": 200,
+  "prediction_ms_median": 0.035750000,
+  "prediction_ms_p95": 0.044416000,
+  "prediction_ms_p99": 0.051333000,
+  "matmul_tops_median": 0.469292755,
+  "operation_devices": {"ios16.add:eps":"<MLCPUComputeDevice: 0x102bf3750>","ios16.mul:sq":"<MLCPUComputeDevice: 0x102bf3750>","ios16.mul:xn":"<MLCPUComputeDevice: 0x102bf3750>","ios16.mul:y":"<MLCPUComputeDevice: 0x102bf3750>","ios16.reduce_mean:ms":"<MLCPUComputeDevice: 0x102bf3750>","ios16.rsqrt:r":"<MLCPUComputeDevice: 0x102bf3750>"},
+  "output_checksum": 0.009017944
+}
+=== swiglu ===
+{
+  "compute_units": "cpuAndNeuralEngine",
+  "width": 128,
+  "layers": 4,
+  "iterations": 200,
+  "prediction_ms_median": 0.046833000,
+  "prediction_ms_p95": 0.052834000,
+  "prediction_ms_p99": 0.057291000,
+  "matmul_tops_median": 0.358234920,
+  "operation_devices": {"ios16.add:den":"<MLCPUComputeDevice: 0x10364f750>","ios16.exp:exp":"<MLCPUComputeDevice: 0x10364f750>","ios16.linear:u":"<MLCPUComputeDevice: 0x10364f750>","ios16.mul:gated":"<MLCPUComputeDevice: 0x10364f750>","ios16.mul:neg":"<MLCPUComputeDevice: 0x10364f750>","ios16.mul:y":"<MLCPUComputeDevice: 0x10364f750>","ios16.real_div:sig":"<MLCPUComputeDevice: 0x10364f750>"},
+  "output_checksum": -0.000012398
+}
+=== softmax ===
+{
+  "compute_units": "cpuAndNeuralEngine",
+  "width": 128,
+  "layers": 4,
+  "iterations": 200,
+  "prediction_ms_median": 0.042333000,
+  "prediction_ms_p95": 0.045458000,
+  "prediction_ms_p99": 0.051917000,
+  "matmul_tops_median": 0.396315310,
+  "operation_devices": {"ios16.exp:ex":"<MLCPUComputeDevice: 0x104faf660>","ios16.real_div:y":"<MLCPUComputeDevice: 0x104faf660>","ios16.reduce_max:mx":"<MLCPUComputeDevice: 0x104faf660>","ios16.reduce_sum:sm":"<MLCPUComputeDevice: 0x104faf660>","ios16.sub:sh":"<MLCPUComputeDevice: 0x104faf660>"},
+  "output_checksum": 0.007781982
+}
