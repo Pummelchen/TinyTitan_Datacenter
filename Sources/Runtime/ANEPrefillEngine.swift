@@ -166,6 +166,10 @@ public final class ANEPrefillPartition {
 /// (`models/ane-prefill-<digest>/<rank>/<layer>-<rawValue>.mlmodelc`) plus the
 /// owner-exempted Metal stages that must never be loaded as ANE partitions.
 public struct ANEPrefillLoadConfig: Sendable {
+    public enum ConfigError: Error, Equatable {
+        case rootPrefix, traversal, rankRange, digestLength
+    }
+
     public static let metalExemptStages: Set<ANEPrefillStage> = [.hcAttnDown, .hcMLPDown]
 
     public let artifactsRoot: URL
@@ -173,11 +177,14 @@ public struct ANEPrefillLoadConfig: Sendable {
     public let packageDigest: String
 
     public init(artifactsRoot: URL, rank: Int, packageDigest: String) throws {
-        guard artifactsRoot.lastPathComponent.hasPrefix("ane-prefill-"),
-              !artifactsRoot.standardizedFileURL.path.contains(".."),
-              (0..<4).contains(rank),
-              packageDigest.count == 64
-        else { throw ANEPrefillError.invalidModel("artifacts root") }
+        guard artifactsRoot.lastPathComponent.hasPrefix("ane-prefill-") else {
+            throw ConfigError.rootPrefix
+        }
+        guard !artifactsRoot.standardizedFileURL.path.contains("..") else {
+            throw ConfigError.traversal
+        }
+        guard (0..<4).contains(rank) else { throw ConfigError.rankRange }
+        guard packageDigest.count == 64 else { throw ConfigError.digestLength }
         self.artifactsRoot = artifactsRoot
         self.rank = rank
         self.packageDigest = packageDigest

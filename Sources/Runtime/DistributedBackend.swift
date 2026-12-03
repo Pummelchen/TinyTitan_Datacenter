@@ -18,6 +18,7 @@ public enum DistributedBackendError: Error, Equatable, Sendable {
     case unsupported(String)
     case commandBufferCreationFailed
     case gpuExecutionFailed(String)
+    case anePartitionMissing(layer: Int, stage: String)
 }
 
 public enum DistributedBackendResource: String, Codable, Sendable {
@@ -201,6 +202,27 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private var expertSlotKeys: [ExpertKey?]
     private var activeExpertLayer: Int?
     public var enableExpertRollbackBackups: Bool = true
+    /// Verified ANE prefill partitions (M5-4). Nil means the all-Metal path;
+    /// once installed, every non-exempt projection stage must be present or
+    /// prefill fails closed (owner decision `c9ef0455`).
+    public var anePrefillRegistry: ANEPrefillRegistry?
+
+    /// Fail-closed ANE partition lookup for the batched prefill path.
+    /// Returns nil only when no registry is installed or the stage is on the
+    /// Metal-exempt list (HC-down); a missing partition for a required stage
+    /// is a hard error, not a silent GPU fallback.
+    public func anePartition(
+        layer: Int, stage: ANEPrefillStage, chunkWidth: Int
+    ) throws -> ANEPrefillPartition? {
+        guard let registry = anePrefillRegistry else { return nil }
+        if ANEPrefillLoadConfig.metalExemptStages.contains(stage) { return nil }
+        guard let partition = registry.partition(layer: layer, stage: stage),
+              partition.descriptor.batchSize >= chunkWidth
+        else {
+            throw DistributedBackendError.anePartitionMissing(layer: layer, stage: stage.rawValue)
+        }
+        return partition
+    }
 
     private let placementsByTensor: [String: [TensorPlacement]]
     private let lmHeadBlocks: [TensorPlacement]

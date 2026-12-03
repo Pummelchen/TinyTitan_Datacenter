@@ -49,4 +49,43 @@ final class ANEPrefillEngineTests: XCTestCase {
         XCTAssertEqual(a, b)
         XCTAssertEqual(a.stage.tensorName(layer: a.layer), "model.language_model.layers.3.self_attn.q_proj.weight")
     }
+
+    func testLoadConfigValidation() {
+        let digest = String(repeating: "a", count: 64)
+        XCTAssertThrowsError(
+            try ANEPrefillLoadConfig(
+                artifactsRoot: URL(fileURLWithPath: "/x/wrong-name", isDirectory: true),
+                rank: 0, packageDigest: digest
+            )
+        ) { XCTAssertEqual($0 as? ANEPrefillLoadConfig.ConfigError, .rootPrefix) }
+        XCTAssertThrowsError(
+            try ANEPrefillLoadConfig(
+                artifactsRoot: URL(fileURLWithPath: "/x/ane-prefill-\(digest)/..", isDirectory: true),
+                rank: 0, packageDigest: digest
+            )
+        ) { XCTAssertEqual($0 as? ANEPrefillLoadConfig.ConfigError, .traversal) }
+        XCTAssertThrowsError(
+            try ANEPrefillLoadConfig(
+                artifactsRoot: URL(fileURLWithPath: "/x/ane-prefill-\(digest)", isDirectory: true),
+                rank: 4, packageDigest: digest
+            )
+        ) { XCTAssertEqual($0 as? ANEPrefillLoadConfig.ConfigError, .rankRange) }
+        XCTAssertThrowsError(
+            try ANEPrefillLoadConfig(
+                artifactsRoot: URL(fileURLWithPath: "/x/ane-prefill-\(digest)", isDirectory: true),
+                rank: 1, packageDigest: "short"
+            )
+        ) { XCTAssertEqual($0 as? ANEPrefillLoadConfig.ConfigError, .digestLength) }
+    }
+
+    func testLoadConfigArtifactURLLayoutAndExemptions() throws {
+        let digest = String(repeating: "b", count: 64)
+        let config = try ANEPrefillLoadConfig(
+            artifactsRoot: URL(fileURLWithPath: "/m/ane-prefill-\(digest)", isDirectory: true),
+            rank: 2, packageDigest: digest
+        )
+        let url = config.compiledModelURL(layer: 7, stage: .qsaQProj)
+        XCTAssertTrue(url.path.hasSuffix("/ane-prefill-\(digest)/rank2/7-\(ANEPrefillStage.qsaQProj.rawValue).mlmodelc"))
+        XCTAssertEqual(ANEPrefillLoadConfig.metalExemptStages, [.hcAttnDown, .hcMLPDown])
+    }
 }
