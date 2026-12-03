@@ -1,0 +1,19 @@
+{
+  "collapsed": {
+    "count": 2560,
+    "exact": 2555,
+    "maxDiff": 0.00048828125
+  },
+  "date": "2026-12-03",
+  "inputs": "identical target_hidden (bit-exact), original BF16 mtp.safetensors W",
+  "normalized_embedding": {
+    "count": 2560,
+    "exact": 2560,
+    "maxDiff": 0.0
+  },
+  "projected_embedding": {
+    "count": 2560,
+    "exact": 6,
+    "maxDiff": 0.058074951171875
+  }
+}

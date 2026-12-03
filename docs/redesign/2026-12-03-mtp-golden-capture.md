@@ -65,3 +65,29 @@ plumbing and the pre-FC input, not an acceptance reference.
   stage fields + manifest.
 - `benchmark/results/2026-12-03/ttdd-draft-<tag>-rank3.json` — the run report.
 - `benchmark/results/2026-12-03/draft-field-compare.json` — the diff.
+
+## Branch attribution result (2026-12-03, later)
+
+The TT capture was extended (`collapsed`, `normalized_embedding`,
+`projected_embedding` dumps; capture patch hunk `@@ -105,6 +110,20 @@`, validator
+and comparator updated) and rerun on node4 against the same bit-exact
+`target_hidden`. Attribution with the original `mtp.safetensors` BF16 weights:
+
+| Field | Result |
+| --- | --- |
+| collapsed (hidden branch, normalized+mean) | matches TT: 0/2560 over tolerance |
+| normalized_embedding | **bit-identical 2560/2560** — embedding row source is NOT the issue |
+| projected_embedding vs original W·x | **TTDD matches to 0.00048; TT golden differs by 0.058** |
+
+Conclusion: TTDD's pre-FC fusion is faithful to the exact BF16 MTP weights;
+the earlier "first unequal field" is a property of the **reduced TT sidecar**
+(its dense mtp projections are repacked by the pinned TT pipeline and do not
+reproduce the original BF16 matrix-vector exactly). TT's own fusion is, by its
+source comments, an inferred convention whose only evidence is acceptance in
+TT's full context. Therefore:
+
+- The prefc_fused divergence does **not** demonstrate a TTDD convention bug.
+- Draft-acceptance work continues on TTDD's own merits: warm longer-context
+  K=1 acceptance (256-token prompt) on the fixed decode measures whether the
+  short-gate 0/4 was a cold-start artifact; the reduced golden remains a
+  plumbing instrument, not the acceptance oracle.

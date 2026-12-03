@@ -46,7 +46,7 @@
          guard let cb = ctx.queue.makeCommandBuffer() else {
              throw ModelError.residentBufferWrapFailed
          }
-@@ -105,6 +110,11 @@
+@@ -105,6 +110,20 @@
              projected: projected, elementwise: elementwise)
          cb.commit()
          try waitForCompletion(cb)
@@ -54,11 +54,20 @@
 +            try dumpActivationPrivate(
 +                "prefc_fused", projected,
 +                count: tokens.count * cfg.hiddenSize, position: startPosition)
++            try dumpActivationPrivate(
++                "collapsed", collapsed,
++                count: tokens.count * cfg.hiddenSize, position: startPosition)
++            try dumpActivationPrivate(
++                "normalized_embedding", normalizedEmbedding,
++                count: tokens.count * cfg.hiddenSize, position: startPosition)
++            try dumpActivationPrivate(
++                "projected_embedding", embeddingBlock,
++                count: tokens.count * cfg.hiddenSize, position: startPosition)
 +        }
          return try await runDraftLayer(
              tokens: tokens,
              startPosition: startPosition,
-@@ -205,4 +215,27 @@
+@@ -205,4 +224,27 @@
          }
          return Int32(best)
      }

@@ -78,6 +78,9 @@ public enum TTMTPCapture {
         let fields: [(String, String, String, Int)] = [
             ("target_hidden", "target_hidden.f16", "f16", 10_240),
             ("prefc_fused", "prefc_fused.f16", "f16", 2_560),
+            ("collapsed", "collapsed.f16", "f16", 2_560),
+            ("normalized_embedding", "normalized_embedding.f16", "f16", 2_560),
+            ("projected_embedding", "projected_embedding.f16", "f16", 2_560),
             ("attention_input", "L0_in.f16", "f16", 2_560),
             ("qpacked", "L0_qpacked.f16", "f16", 12_288),
             ("vraw", "L0_vraw.f16", "f16", 512),

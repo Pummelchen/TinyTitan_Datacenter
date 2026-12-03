@@ -14,6 +14,9 @@ TT_REVISION = "f8c996d806123af5d8d0b1ca1a09980a3d50571a"
 CAPTURE_FIELDS = {
     "target_hidden": ("f16", 10240),
     "prefc_fused": ("f16", 2560),
+    "collapsed": ("f16", 2560),
+    "normalized_embedding": ("f16", 2560),
+    "projected_embedding": ("f16", 2560),
     "attention_input": ("f16", 2560),
     "qpacked": ("f16", 12288),
     "vraw": ("f16", 512),
