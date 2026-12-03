@@ -15,7 +15,7 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 
 | Gate | Current evidence |
 | --- | --- |
-| K=0 distributed decode | **2.789 tok/s**, `QUALIFIED: True`, 1-CB `precise::exp`/`precise::log` GDN fusion (`7fd3e395`). Ledger measured on the pre-fix decode; not yet re-measured on `eba753fa` |
+| K=0 distributed decode | **2.789 tok/s**, `QUALIFIED: True`, 1-CB `precise::exp`/`precise::log` GDN fusion (`7fd3e395`). Ledger measured on the pre-fix decode. First post-fix data point (`d0144e9d`, trace-rank\*): **1.886 tok/s decode at 256-token context**, prefill 77.5 s/256 tokens, ~4,040 MiB/node, cross-rank identical output; a 64-token warmup-excluded ledger rerun is still required before publishing the new baseline |
 | K=0 memory | **3,391 MiB/node** peak, `0 B` swap, zero new swap-out pages |
 | GPU time | **128.8 ms/tok** in the qualified K=0 ledger |
 | NVMe | Metal Fast Resource Loading with `MTLIOCommandQueue` (`c27ce796`); **92.0 ms/tok**, 19% lower than the prior ledger |
@@ -102,3 +102,17 @@ decision governs that integration.
 ## Historical evidence
 
 The original token regression, GDN arithmetic correction, and early short-run resource failures are preserved in [four-node qualification](2026-12-02-four-node-qualification.md) and [GDN arithmetic evidence](2026-12-02-gdn-arithmetic.md). Those documents explain the debugging history; their old open-status banners are superseded by this page.
+
+## Ring kill-hygiene (2026-12-03, resolved diagnostic)
+
+The "batched-prefill deadlocks" of `mtpwarm-1796297576` and `ledger-ledgerrun1`
+were reproduced away by a traced rerun that completed cleanly (`d0144e9d`):
+both prior attempts ran on a ring whose sequence state had been corrupted by
+**hard-killing ranks of an earlier run** (`pkill` during collectives). After an
+abort, `DistributedCoordinatedTransport.current()` reconnects a fresh ring with
+sequence IDs reset to 1 while peers may retain old numbering, which wedges the
+next distributed run in `recvFrame` waits. Operating rule: never `pkill` ranks
+mid-run; let the whole-execution watchdog fire (it performs the coordinated
+abort), and run the `tools/reference_gate.sh` pre-flight before any batched or
+long-prompt work. `TTDD_RING_TRACE=1` (`e1c36c10`) captures per-collective
+(type, layer, seq) orderings for future incidents.
