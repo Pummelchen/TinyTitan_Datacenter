@@ -1,0 +1,84 @@
+{
+  "decodeMeasurement" : {
+    "allRanksWithinMemoryAndSwapLimits" : true,
+    "ranks" : [
+      {
+        "finalSwapUsedBytes" : 0,
+        "firstMeasuredPosition" : 1,
+        "hostPagesSwappedOut" : 0,
+        "initialSwapUsedBytes" : 0,
+        "lifetimePeakBytes" : 4159147680,
+        "measuredNanoseconds" : 7259738791,
+        "measuredSteps" : 11,
+        "prefillLifetimePeakBytes" : 4142959256,
+        "rank" : 0,
+        "runDigest" : "490cbcd68311e5b03214e7d7275a54a183d2df41520758e47536f9358048d781"
+      },
+      {
+        "finalSwapUsedBytes" : 0,
+        "firstMeasuredPosition" : 1,
+        "hostPagesSwappedOut" : 0,
+        "initialSwapUsedBytes" : 0,
+        "lifetimePeakBytes" : 4154609288,
+        "measuredNanoseconds" : 7259747583,
+        "measuredSteps" : 11,
+        "prefillLifetimePeakBytes" : 4131670656,
+        "rank" : 1,
+        "runDigest" : "490cbcd68311e5b03214e7d7275a54a183d2df41520758e47536f9358048d781"
+      },
+      {
+        "finalSwapUsedBytes" : 0,
+        "firstMeasuredPosition" : 1,
+        "hostPagesSwappedOut" : 0,
+        "initialSwapUsedBytes" : 0,
+        "lifetimePeakBytes" : 4156788408,
+        "measuredNanoseconds" : 7259550125,
+        "measuredSteps" : 11,
+        "prefillLifetimePeakBytes" : 4135439000,
+        "rank" : 2,
+        "runDigest" : "490cbcd68311e5b03214e7d7275a54a183d2df41520758e47536f9358048d781"
+      },
+      {
+        "finalSwapUsedBytes" : 0,
+        "firstMeasuredPosition" : 1,
+        "hostPagesSwappedOut" : 0,
+        "initialSwapUsedBytes" : 0,
+        "lifetimePeakBytes" : 4169109176,
+        "measuredNanoseconds" : 7259632916,
+        "measuredSteps" : 11,
+        "prefillLifetimePeakBytes" : 4150987416,
+        "rank" : 3,
+        "runDigest" : "490cbcd68311e5b03214e7d7275a54a183d2df41520758e47536f9358048d781"
+      }
+    ],
+    "slowestRankTokensPerSecond" : 1.515204196046495,
+    "warmupStepsRequested" : 0,
+    "windowComplete" : false
+  },
+  "decodeSeconds" : 7.259743125,
+  "decodeTokensPerSecond" : 1.5152051264899267,
+  "generatedTokens" : [
+    3709,
+    5513,
+    4876,
+    198,
+    285,
+    1992,
+    3360,
+    4497,
+    36016,
+    1174,
+    198,
+    285
+  ],
+  "journalEntryCount" : 0,
+  "journalEvictedCount" : 0,
+  "lastLayerGPUSeconds" : 3.390495526,
+  "lastLayerNVMeSeconds" : 3.714992281,
+  "lastLayerOtherSeconds" : 0.023408626,
+  "peakPhysicalFootprintBytes" : 4159147680,
+  "prefillSeconds" : 3.516883208,
+  "promptTokenCount" : 1,
+  "rank" : 0,
+  "swapUsedBytes" : 0
+}

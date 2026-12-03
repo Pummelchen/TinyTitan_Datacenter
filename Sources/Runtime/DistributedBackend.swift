@@ -476,10 +476,13 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 logits: scratchHCLogits, hiddenDim: configuration.hiddenDim,
                 streams: configuration.hcStreams
             )
+            // Feeding the raw FP32 grouped norm into the down GEMV here preserves the
+            // frozen TT decode reference. Rounding this boundary to FP16 (unlike the
+            // standalone hcRead) diverges the fused decode path at the third token.
             try MetalOps.encodeHCGroupedRMSNorm(
                 context: context, commandBuffer: command,
                 wide: state.wideResidual, gammaBF16: mlpNorm, out: state.normedWide,
-                hiddenDim: configuration.hiddenDim, roundToFP16: true
+                hiddenDim: configuration.hiddenDim, roundToFP16: false
             )
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,

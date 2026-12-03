@@ -1,0 +1,21 @@
+{
+  "decodeSeconds" : 3.957064625,
+  "decodeTokensPerSecond" : 1.0108503092743903,
+  "generatedTokens" : [
+    3709,
+    5513,
+    4961,
+    328,
+    248044
+  ],
+  "journalEntryCount" : 0,
+  "journalEvictedCount" : 0,
+  "lastLayerGPUSeconds" : 1.63879379,
+  "lastLayerNVMeSeconds" : 2.977730004,
+  "lastLayerOtherSeconds" : 0.008712583,
+  "peakPhysicalFootprintBytes" : 3443346504,
+  "prefillSeconds" : 3.98994875,
+  "promptTokenCount" : 1,
+  "rank" : 2,
+  "swapUsedBytes" : 0
+}
