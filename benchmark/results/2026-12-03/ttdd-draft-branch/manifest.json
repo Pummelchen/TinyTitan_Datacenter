@@ -1,0 +1,94 @@
+{
+  "boundaryToken" : 3709,
+  "draftToken" : 96081,
+  "fields" : [
+    {
+      "count" : 10240,
+      "name" : "target_hidden"
+    },
+    {
+      "count" : 2560,
+      "name" : "draft_embedding"
+    },
+    {
+      "count" : 2560,
+      "name" : "normalized_embedding"
+    },
+    {
+      "count" : 2560,
+      "name" : "projected_embedding"
+    },
+    {
+      "count" : 2560,
+      "name" : "collapsed"
+    },
+    {
+      "count" : 2560,
+      "name" : "projected_hidden"
+    },
+    {
+      "count" : 10240,
+      "name" : "prefc_fused"
+    },
+    {
+      "count" : 2560,
+      "name" : "attention_input"
+    },
+    {
+      "count" : 10240,
+      "name" : "attention_normalized"
+    },
+    {
+      "count" : 12288,
+      "name" : "qsa_q_raw"
+    },
+    {
+      "count" : 512,
+      "name" : "qsa_k_raw"
+    },
+    {
+      "count" : 512,
+      "name" : "qsa_v_raw"
+    },
+    {
+      "count" : 2560,
+      "name" : "attention_output"
+    },
+    {
+      "count" : 2560,
+      "name" : "mlp_input"
+    },
+    {
+      "count" : 10240,
+      "name" : "mlp_normalized"
+    },
+    {
+      "count" : 10,
+      "name" : "route_ids"
+    },
+    {
+      "count" : 10,
+      "name" : "route_weights"
+    },
+    {
+      "count" : 2560,
+      "name" : "moe_output"
+    },
+    {
+      "count" : 10240,
+      "name" : "draft_residual"
+    },
+    {
+      "count" : 2560,
+      "name" : "mixer_input"
+    },
+    {
+      "count" : 10240,
+      "name" : "mixer_normalized"
+    }
+  ],
+  "format" : "ttdd-mtp-draft-fields-v1",
+  "promptTokenIDs" : [
+    100
+  ]
+}

@@ -44,11 +44,18 @@ embedding projection, which is added into `prefc_fused`, matching the observed
 first-unequal position and magnitude.
 
 This is a measured discriminator, not a proven root cause: confirming it
-requires a controlled A/B (feed the exact FP16 embedding row to the TTDD draft
-and re-diff, or feed the Q8 row to the TT capture). That experiment is the next
-step for M5-3; no MTP acceptance claim follows from this document. Both draft
-tokens here are still wrong against the `5513` target, so useful acceptance is
-not yet demonstrated on the fixed decode either.
+requires a controlled A/B. The TTDD side now emits the branch decomposition
+(`collapsed`, `projected_hidden`, `normalized_embedding`, `projected_embedding`
+via `MTPPreFC.combine`'s stage sink, commit `9676ca14`, deployed as
+`bin/ttdd` SHA `128f0f2e…`), so the next step is to have the TT capture split
+the same two branches (its `encodeResidualAdd` folds them in one command
+buffer, so a mid-fusion commit+dump is needed) and re-diff. Whichever branch
+first diverges is the convention to fix. No MTP acceptance claim follows from
+this document. Both draft tokens here are still wrong against the `5513`
+target, so useful acceptance is not yet demonstrated on the fixed decode
+either; TT's 86.9% is measured in its full multi-token target context, not from
+this isolated single-residual capture, so the golden validates the field
+plumbing and the pre-FC input, not an acceptance reference.
 
 ## Artifacts
 

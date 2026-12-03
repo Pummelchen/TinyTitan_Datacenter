@@ -5,7 +5,7 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 ## Current snapshot
 
 - Published implementation source: `main` at `eba753fa` (decode-parity fix over the `684a3401` tested implementation; intervening commits were test/docs-only).
-- Deployed node executable: `~/Downloads/TTDD/bin/ttdd` from `e11ecfc1`, SHA-256 `b331aa3b0df79c9b9277dcc17c89f5b8ec8d0707087350b92702bd77a5f87d97`, on all four nodes with matching receipt. It is the `eba753fa` decode plus the `--dump-target-hidden`/`--dump-mtp-draft-fields` capture flags, and reproduces the exact frozen 5/5 reference gate (`gate-promote-e11`); the `eba753fa` build is retained as `bin/ttdd-eba753fa`.
+- Deployed node executable: `~/Downloads/TTDD/bin/ttdd` from `9676ca14`, SHA-256 `128f0f2e26a7419e495c31b7326ee81486fd12e1632c6b4843eb2c4f2b87495d`, on all four nodes with matching receipt. It is the `eba753fa` decode plus the `--dump-target-hidden`/`--dump-mtp-draft-fields` capture flags (with pre-FC branch split) and reproduces the exact frozen 5/5 reference gate (`gate-final-9676`); the `eba753fa` build is retained as `bin/ttdd-eba753fa`.
 - Milestones **M0, M1, M2, M3, and M4 are 100% complete** under their recorded Phase A gates. M5 is active.
 - All base packages, BF16 MTP overlays, and Q4 MTP expert overlays are deployed and verified on `node1`–`node4`.
 - The cluster has a validated TB4Net ring, zero host swap, and no stray workloads in the latest qualification snapshot.
