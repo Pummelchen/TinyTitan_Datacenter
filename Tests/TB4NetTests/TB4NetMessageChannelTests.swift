@@ -160,6 +160,19 @@ final class TB4NetMessageChannelTests: XCTestCase {
         XCTAssertEqual(Self.stats(pair.second).messagesReceived, 1)
     }
 
+    func testTransientRouteLossIsRetriedWithoutDroppingFrame() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 4096)
+        defer { pair.close() }
+        try pair.first.injectPacketFault(.sendError, packetIndex: 65)
+        let payload = Self.bytes(700, salt: 13)
+        let expected = Self.header(sender: 1, sequence: 52, layer: 1, payloadLength: payload.count)
+        try Self.send(pair.first, header: expected, payload: payload)
+
+        XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
+        XCTAssertEqual(Self.stats(pair.first).messagesSent, 1)
+        XCTAssertEqual(Self.stats(pair.second).messagesReceived, 1)
+    }
+
     func testPersistentSourceAddressLossHonorsSendTimeout() throws {
         let pair = try Self.makePair(timeoutMilliseconds: 20, maxMessageBytes: 4096)
         defer { pair.close() }

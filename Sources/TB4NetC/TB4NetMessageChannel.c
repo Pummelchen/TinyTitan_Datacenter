@@ -316,6 +316,10 @@ static void wt_trace_source_address(wt_tb4_message_channel_t *channel) {
 
 static int wt_wait(wt_tb4_message_channel_t *channel, uint32_t milliseconds);
 
+static int wt_transient_send_error(int error) {
+  return error == EADDRNOTAVAIL || error == EHOSTUNREACH;
+}
+
 static int wt_send_datagram(wt_tb4_message_channel_t *channel, const uint8_t *packet, size_t length) {
   if (channel->closed) return WT_ERR_CLOSED;
   uint64_t retry_deadline = 0;
@@ -338,10 +342,10 @@ static int wt_send_datagram(wt_tb4_message_channel_t *channel, const uint8_t *pa
     }
     if (written >= 0) return (size_t)written == length ? WT_OK : wt_io_failure(EIO);
     int error = errno;
-    if (error == EADDRNOTAVAIL && retry_deadline == 0) {
+    if (wt_transient_send_error(error) && retry_deadline == 0) {
       retry_deadline = wt_now_us() + (uint64_t)channel->timeout_ms * 1000ULL;
     }
-    if (getenv("TTDD_TB4_TRACE_IO") != NULL && (error != EADDRNOTAVAIL || retry_count == 0)) {
+    if (getenv("TTDD_TB4_TRACE_IO") != NULL && (!wt_transient_send_error(error) || retry_count == 0)) {
       char peer_text[INET_ADDRSTRLEN];
       inet_ntop(AF_INET, &channel->peer.sin_addr, peer_text, sizeof(peer_text));
       wtb4_hdr_t header;
@@ -354,7 +358,7 @@ static int wt_send_datagram(wt_tb4_message_channel_t *channel, const uint8_t *pa
               header.packet_index);
       wt_trace_source_address(channel);
     }
-    if (error == EADDRNOTAVAIL && !channel->closed) {
+    if (wt_transient_send_error(error) && !channel->closed) {
       uint64_t now = wt_now_us();
       if (now < retry_deadline) {
         retry_count++;
