@@ -46,6 +46,7 @@ public struct RunModelOptions: Equatable, Sendable {
     public let timeoutSeconds: Int
     public let requireQualification: Bool
     public let outputPath: URL?
+    public let anePrefillRoot: URL?
     public let targetHiddenDump: URL?
     public let mtpDraftFieldsDir: URL?
 
@@ -71,6 +72,7 @@ public struct RunModelOptions: Equatable, Sendable {
         var timeoutSeconds = 10
         var requireQualification = false
         var outputPath: URL?
+        var anePrefillRoot: URL?
         var targetHiddenDump: URL?
         var mtpDraftFieldsDir: URL?
 
@@ -148,6 +150,10 @@ public struct RunModelOptions: Equatable, Sendable {
             case "--output":
                 let raw = try nextValue(flag)
                 outputPath = URL(fileURLWithPath: raw)
+            case "--ane-prefill":
+                let raw = try nextValue(flag)
+                guard !raw.isEmpty else { throw RunModelCLIError.invalidOptionValue(flag, raw) }
+                anePrefillRoot = URL(fileURLWithPath: raw, isDirectory: true)
             case "--dump-target-hidden":
                 let raw = try nextValue(flag)
                 guard !raw.isEmpty else { throw RunModelCLIError.invalidOptionValue(flag, raw) }
@@ -186,6 +192,7 @@ public struct RunModelOptions: Equatable, Sendable {
             timeoutSeconds: timeoutSeconds,
             requireQualification: requireQualification,
             outputPath: outputPath,
+            anePrefillRoot: anePrefillRoot,
             targetHiddenDump: targetHiddenDump,
             mtpDraftFieldsDir: mtpDraftFieldsDir
         )
@@ -329,7 +336,8 @@ public enum RunModelCommand {
             packagesRoot: options.packagesRoot,
             cacheCapacity: options.cacheCapacity,
             timeoutSeconds: options.timeoutSeconds,
-            observeRoutedActivations: false
+            observeRoutedActivations: false,
+            anePrefillRoot: options.anePrefillRoot
         )
         try runtimeBox.set { try runtime.abort() }
         guard !runtimeBox.isAborted else {

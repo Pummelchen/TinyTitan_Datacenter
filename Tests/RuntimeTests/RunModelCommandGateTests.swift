@@ -139,6 +139,15 @@ final class RunModelCommandGateTests: XCTestCase {
         ))
     }
 
+    func testANEPrefillOptionParsesAndDefaultsToNil() throws {
+        let plain = try RunModelOptions.parse(["--rank", "0", "--prompt-tokens", "100"])
+        XCTAssertNil(plain.anePrefillRoot)
+        let withANE = try RunModelOptions.parse([
+            "--rank", "0", "--prompt-tokens", "100", "--ane-prefill", "models/ane-prefill-test",
+        ])
+        XCTAssertEqual(withANE.anePrefillRoot?.path.hasSuffix("models/ane-prefill-test"), true)
+    }
+
     func testStrictQualificationIsExplicitlyOptIn() throws {
         let base = ["--rank", "0", "--prompt-tokens", "100"]
         XCTAssertFalse(try RunModelOptions.parse(base).requireQualification)

@@ -21,7 +21,8 @@ final class ProductionRuntime {
         cacheCapacity: Int = 2_240,
         timeoutSeconds: Int = 10,
         persistentChannels: Bool = false,
-        observeRoutedActivations: Bool = true
+        observeRoutedActivations: Bool = true,
+        anePrefillRoot: URL? = nil
     ) throws -> ProductionRuntime {
         let packageRoot = packagesRoot.appending(path: "node\(rank.rawValue + 1)", directoryHint: .isDirectory)
         let package = try PackageLoader.loadVerifiedNodePackage(root: packageRoot)
@@ -48,6 +49,17 @@ final class ProductionRuntime {
             try exchangeAndValidateClusterManifests(localManifest: package.manifest, ring: ring)
             return try DistributedBackend(package: package, cacheCapacity: cacheCapacity)
         }
+        if let anePrefillRoot {
+            guard let packageDigest = package.manifest.clusterIdentity.nodePackageDigests[package.manifest.node]?.hex else {
+                throw DistributedBackendError.anePartitionMissing(layer: -1, stage: "packageDigest")
+            }
+            let config = try ANEPrefillLoadConfig(
+                artifactsRoot: anePrefillRoot,
+                rank: Int(rank.rawValue),
+                packageDigest: packageDigest
+            )
+            backend.anePrefillRegistry = try loadANERegistry(config: config)
+        }
         let executor = DistributedLayerExecutor(
             rank: rank,
             backend: backend,
@@ -62,6 +74,22 @@ final class ProductionRuntime {
             transport: transport,
             executor: executor
         )
+    }
+
+    private static func loadANERegistry(config: ANEPrefillLoadConfig) throws -> ANEPrefillRegistry {
+        let completed = DispatchSemaphore(value: 0)
+        let result = ExecutionResultBox<ANEPrefillRegistry>()
+        Task.detached {
+            do {
+                let registry = try await ANEPrefillArtifactIndex.load(config, layers: Array(0..<48))
+                result.set(.success(registry))
+            } catch {
+                result.set(.failure(error))
+            }
+            completed.signal()
+        }
+        completed.wait()
+        return try result.get()
     }
 
     static func resolvedChannelTimeoutSeconds(configuredSeconds: Int, persistentChannels: Bool) -> Int {

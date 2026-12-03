@@ -55,7 +55,7 @@ public struct ANEPrefillPartitionDescriptor: Equatable, Sendable {
 
 /// Generalized ANE-only Core ML linear projection partition with strict `MLComputePlan`
 /// `.neuralEngine` placement verification (no CPU/GPU fallback allowed).
-public final class ANEPrefillPartition {
+public final class ANEPrefillPartition: @unchecked Sendable {
     public let descriptor: ANEPrefillPartitionDescriptor
     public let operationNames: [String]
     private let model: MLModel
@@ -247,7 +247,8 @@ public enum ANEPrefillArtifactIndex {
 }
 
 /// Registry of verified ANE prefill partitions keyed by `(layer, stage)`.
-public final class ANEPrefillRegistry {    private var partitions: [String: ANEPrefillPartition] = [:]
+public final class ANEPrefillRegistry: @unchecked Sendable {
+    private var partitions: [String: ANEPrefillPartition] = [:]
 
     public init() {}
 
