@@ -177,11 +177,11 @@ public struct ANEPrefillLoadConfig: Sendable {
     public let packageDigest: String
 
     public init(artifactsRoot: URL, rank: Int, packageDigest: String) throws {
+        guard !artifactsRoot.path.contains("..") else {
+            throw ConfigError.traversal
+        }
         guard artifactsRoot.lastPathComponent.hasPrefix("ane-prefill-") else {
             throw ConfigError.rootPrefix
-        }
-        guard !artifactsRoot.standardizedFileURL.path.contains("..") else {
-            throw ConfigError.traversal
         }
         guard (0..<4).contains(rank) else { throw ConfigError.rankRange }
         guard packageDigest.count == 64 else { throw ConfigError.digestLength }

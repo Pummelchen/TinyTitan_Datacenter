@@ -1,0 +1,53 @@
+{
+  "scope": "Prefill-only HC-MLP-up and MoE-router ANE substitution",
+  "rank": 3,
+  "node": "node4",
+  "packageDigest": "1d19675b12555bd3da76549cde0a27d760d2673bcfe6f3f51397e8ab84f25490",
+  "integrationTest": {
+    "name": "ANEPrefillIntegrationTests.testHCWriteReadRouterBatchMatchesMetalOnQualifiedStages",
+    "status": "passed",
+    "metalDisabledBitIdentical": true,
+    "aneEnabledWithinFrozenFP16Tolerance": true,
+    "registryPartitions": 15,
+    "hcUpInputColumns": 4096,
+    "routerInputColumns": 5120
+  },
+  "routerQualification": [
+    {
+      "layer": 0,
+      "comparedElements": 4096,
+      "mismatches": 0,
+      "maxAbsoluteError": 0.0011606216,
+      "neuralEngineOperations": ["ios16.linear"]
+    },
+    {
+      "layer": 3,
+      "comparedElements": 4096,
+      "mismatches": 0,
+      "maxAbsoluteError": 0.0009535551,
+      "neuralEngineOperations": ["ios16.linear"]
+    }
+  ],
+  "regressionTests": {
+    "suite": "DistributedBackendTests",
+    "executed": 9,
+    "failures": 0
+  },
+  "aneEngineTests": {
+    "executed": 5,
+    "failures": 0,
+    "rawTraversalValidation": "passed"
+  },
+  "policyRuntimeTests": {
+    "executed": 268,
+    "failures": 0,
+    "excludedCPUReferenceClasses": [
+      "UnshardedComposedOperatorTests",
+      "UnshardedFP16ReviewTests",
+      "UnshardedMathTests",
+      "UnshardedPrefillTests"
+    ]
+  },
+  "decodeOrMTPANEEnabled": false,
+  "distributed32KQualified": false
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract only placements required by the 14 qualified ANE projections."""
+"""Extract only placements required by the 15 qualified ANE projections."""
 import argparse
 import json
 from pathlib import Path
@@ -17,6 +17,7 @@ TENSORS = {
     "model.language_model.layers.3.attn_hyper_connection.input_mix_weight_up.weight",
     "model.language_model.layers.3.mlp_hyper_connection.input_mix_weight_up.weight",
     "model.language_model.layers.0.mlp.gate.weight",
+    "model.language_model.layers.3.mlp.gate.weight",
     "model.language_model.layers.0.mlp.shared_expert_gate.weight",
     "shared.layer.0",
 }
@@ -34,7 +35,7 @@ def main():
     for placement in manifest["placements"]:
         if placement["tensor"] in TENSORS:
             selected.append(placement)
-    if len({placement["tensor"] for placement in selected}) != 14:
+    if len({placement["tensor"] for placement in selected}) != 15:
         raise ValueError("incomplete ANE projection tensor coverage")
     args.output_root.mkdir(parents=True)
     for index, placement in enumerate(selected):

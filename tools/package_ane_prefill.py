@@ -19,9 +19,10 @@ SOURCES = {
     ".runtime/ane-qsa-kv/layer3-o-b16.mlmodelc": (3, "self_attn.o_proj.weight"),
     ".runtime/ane-qsa-kv/layer3-index-q.mlmodelc": (3, "self_attn.indexer.index_q_proj.weight"),
     ".runtime/ane-qsa-kv/layer3-index-k.mlmodelc": (3, "self_attn.indexer.index_k_proj.weight"),
-    ".runtime/ane-qsa-kv/hc-attn-up-padded.mlmodelc": (3, "attn_hyper_connection.input_mix_weight_up.weight"),
-    ".runtime/ane-qsa-kv/hc-mlp-up-padded.mlmodelc": (3, "mlp_hyper_connection.input_mix_weight_up.weight"),
-    ".runtime/ane-qsa-kv/moe-router.mlmodelc": (0, "mlp.gate.weight"),
+    ".runtime/ane-qsa-kv/hc-attn-up-combined.mlmodelc": (3, "attn_hyper_connection.input_mix_weight_up.weight"),
+    ".runtime/ane-qsa-kv/hc-mlp-up-combined.mlmodelc": (3, "mlp_hyper_connection.input_mix_weight_up.weight"),
+    ".runtime/ane-qsa-kv/moe-router-residual.mlmodelc": (0, "mlp.gate.weight"),
+    ".runtime/ane-qsa-kv/layer3-moe-router-residual.mlmodelc": (3, "mlp.gate.weight"),
     ".runtime/ane-qsa-kv/moe-shared-gate.mlmodelc": (0, "mlp.shared_expert_gate.weight"),
     ".runtime/ane-prefill/shared-up-l0.mlmodelc": (0, "mlp.shared_expert.up_proj.weight"),
 }

@@ -172,3 +172,29 @@ the integration change.
   and fail-closed backend registry hook (`988d3483`) are implemented. Nonlinear
   probe graphs exist (`ad76b370`) but have not run on a node. These capabilities
   do not constitute production prefill integration or a 32K gate result.
+
+
+## HC/router hot-path integration (2026-12-04)
+
+The first production prefill substitution scope is now qualified on node4. With
+the registry installed but prefill activation disabled, `hcWriteReadRouterBatch`
+is bit-identical to the original Metal path. With activation enabled only for
+prefill, HC-MLP-up and router outputs match Metal within the unchanged frozen
+FP16 tolerance. Decode and MTP do not enable this path. The focused integration
+test, nine `DistributedBackendTests`, five ANE engine tests, and the full
+policy-compliant 268-test RuntimeTests selection pass; see
+`benchmark/results/2026-12-04/ane-hotpath-integration.json`.
+
+Three integration faults were isolated without changing model arithmetic or
+tolerances: HC-up input halves must be padded independently to 2,048 columns
+before duplication; Core ML `Float16` outputs must be converted to `Float`
+before upload to Metal buffers; and the router needs the same high+residual
+weight formulation as HC-up to recover Q8-to-FP16 rounding error. Layer-0 and
+layer-3 residual routers each pass 0/4,096 mismatches with ANE-only
+`ios16.linear` placement.
+
+The packaging/staging pipeline now includes both routers and emits 15 artifacts
+per rank. Rebuilt packages load 15/15 on every node under strict placement,
+schema, tensor, rank, and digest validation (`ane-registry-load-15.json`). This
+is not complete ANE prefill: QSA/GDN/attention-HC/shared-expert interception,
+shared-DOWN and nonlinear owner assignments, and distributed 32K gates remain.

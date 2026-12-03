@@ -187,9 +187,14 @@ public protocol DistributedModelRunnerBackend: AnyObject {
     func agreeCheckpoint(_ checkpoint: DistributedModelCheckpoint, restoring: Bool) throws -> Core.Digest?
     func checkpointBarrier(position: Int) throws
     func abort() throws
+    var anePrefillActive: Bool { get set }
 }
 
 extension DistributedModelRunnerBackend {
+    public var anePrefillActive: Bool {
+        get { false }
+        set {}
+    }
     public func rewindPLEPreviousTokens(to count: Int) {}
     public func checkpointDescriptor() throws -> DistributedCheckpointDescriptor { .unspecified }
     public var requiresCompleteCheckpointIdentity: Bool { true }
@@ -255,6 +260,8 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         guard !tokens.isEmpty else { throw DistributedModelRunnerError.emptyPrefill }
         try validateCapacity(tokenCount: tokens.count)
         for token in tokens { try validateToken(token) }
+        backend.anePrefillActive = true
+        defer { backend.anePrefillActive = false }
         let saved = configuration.perTokenRollbackCheckpoint ? try checkpoint() : nil
         do {
             var results: [DistributedModelStepResult] = []

@@ -248,7 +248,7 @@ def export(root, layer, output, stage="qsaQProj", cluster=False):
                  + bias[:, :, None]).reshape(rows, columns)
     weight = effective.astype(np.float16)
     residual = ((effective - weight.astype(np.float32)).astype(np.float16)
-                if stage.startswith("hc") else None)
+                if stage.startswith("hc") or stage == "moeRouterGate" else None)
     residual2 = None
     if three_way and residual is not None:
         residual2 = (effective - weight.astype(np.float32) - residual.astype(np.float32)

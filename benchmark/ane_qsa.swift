@@ -129,7 +129,7 @@ enum ANEQSAQualification {
         case .hcAttnUp, .hcMLPUp:
             (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (10_240, 320, 10_240, 4_096, 0, false, true, true)
         case .moeRouterGate:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (512, 2_560, 512, 2_560, 0, false, true, true)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (512, 2_560, 512, 5_120, 0, false, true, true)
         case .moeSharedGate:
             (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (1, 2_560, 1, 2_560, 0, false, true, true)
         case .moeSharedUp:
@@ -156,7 +156,8 @@ enum ANEQSAQualification {
         )
         let width = inputCols
         let isHC = stage == .hcAttnDown || stage == .hcAttnUp || stage == .hcMLPDown || stage == .hcMLPUp
-        let generatedWidth = isHC ? width / (threeWay ? 3 : 2) : paddedDown ? sharedChannels : width
+        let residualInput = isHC || stage == .moeRouterGate
+        let generatedWidth = residualInput ? width / (threeWay ? 3 : 2) : paddedDown ? sharedChannels : width
         var state: UInt64 = 0x515341
         // `activation` is the true projection input (x, width generatedWidth) used by
         // the source and GPU oracles. `fed` is what the Core ML partition receives:
@@ -171,7 +172,7 @@ enum ANEQSAQualification {
         }
         let input: [[Float16]] = activation.map { row in
             if paddedDown { return row + [Float16](repeating: 0, count: inputCols - row.count) }
-            guard isHC else { return row }
+            guard residualInput else { return row }
             if streamPartitioned {
                 let streams = 4
                 let per = row.count / streams
@@ -198,7 +199,8 @@ enum ANEQSAQualification {
         let gpuContext = useGPUOracle ? try MetalContext() : nil
         let sourceWidth = stage == .hcAttnUp || stage == .hcMLPUp
             ? 320
-            : stage == .hcAttnDown || stage == .hcMLPDown ? 10_240 : width
+            : stage == .hcAttnDown || stage == .hcMLPDown ? 10_240
+            : stage == .moeRouterGate ? 2_560 : width
         let groups = sourceWidth / 64
         let tolerance = ReferenceTolerance.fp16
         let localLength = logicalDimension == 0 ? rows : width

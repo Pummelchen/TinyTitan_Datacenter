@@ -46,9 +46,9 @@ Reaching 20 tok/s requires both useful MTP acceptance and further reduction/over
 
 ### ANE-only prefill
 
-`ANEPrefillEngine` provides strict `MLComputePlan` ANE placement checks, package binding, and stage registry support. Artifact-index loading and the fail-closed backend hook are implemented (`14fe46c7`/`988d3483`), but production hot-path interception is not yet integrated.
+`ANEPrefillEngine` provides strict `MLComputePlan` ANE placement checks, package binding, and stage registry support. Artifact-index loading and the fail-closed backend hook are implemented (`14fe46c7`/`988d3483`). The batched prefill path now substitutes `hcMLPUp` and `moeRouterGate` when a registry is installed and prefill activation is enabled; activation is scoped to prefill and does not enable ANE in decode or MTP. Registry-present/inactive execution is bit-identical to Metal, while the ANE-enabled HC/router integration test passes within the unchanged FP16 tolerance. QSA, GDN, attention-HC, and shared-expert hot paths remain separate work.
 
-Fourteen linear stages have zero-mismatch ANE evidence on node4: six QSA, three GDN, two HC-up, two router/gate, and shared-expert UP. The artifact pipeline now builds and deploys rank-specific packages on **all four nodes**, and `ANEPrefillArtifactIndex` loads all 14 partitions on every rank with strict placement, schema, and digest validation (`ane-registry-load.json`). The opt-in `ttdd run --ane-prefill <artifactRoot>` CLI also passes on all four ranks with exact `[3709, 5513]`, zero swap, and no ring errors (`ane-cli-cluster-rank*.json`). This is runtime loading only; hot-path ANE substitution remains separate. Shared-expert DOWN now has verified whole-expert assembly from all four real rank records, but the full `[2560,640]` model still fails strict ANE placement with `unqualifiedOperation("ios16.linear")` on node2; the remaining alternative is an owner exemption, which has not been granted. Nonlinear RMSNorm, SwiGLU, and softmax probes have now run on node2 and every operation is CPU-assigned (`ane-nonlinear-node2.txt`), so their production assignment also needs an owner decision before registry wiring. The two HC-down ANE graphs failed against both source and production Metal oracles; **the owner has assigned `hcAttnDown`/`hcMLPDown` to the exact Metal inline-Q8 path (`c9ef0455`), while every other prefill projection remains ANE-only.** This is the only current GPU exemption. Distributed 32K prefill parity, performance, memory, and zero-swap gates remain open. Production ANE integration is not complete.
+Fourteen distinct linear stages have zero-mismatch ANE evidence on node4: six QSA, three GDN, two HC-up, two router/gate, and shared-expert UP. The pipeline now emits **15 artifacts per rank** because both layer-0 and layer-3 routers are packaged; all four nodes load 15/15 with strict placement, schema, and digest validation (`benchmark/results/2026-12-04/ane-registry-load-15.json`). HC-up uses two separately padded 2,048-column halves, and routers use high+residual weights with duplicated 2,560-column inputs; both router layers pass 0/4,096 mismatches. The focused HC/router integration, nine `DistributedBackendTests`, five ANE engine tests, and the full policy-compliant **268-test RuntimeTests selection** pass on node4 (`benchmark/results/2026-12-04/ane-hotpath-integration.json`). The earlier 14-artifact registry and CLI-loading evidence remains historical. Shared-expert DOWN still fails strict ANE placement with `unqualifiedOperation("ios16.linear")`; nonlinear RMSNorm, SwiGLU, and softmax probes remain CPU-assigned, so those production assignments need owner decisions. The owner-approved `hcAttnDown`/`hcMLPDown` Metal inline-Q8 exemption (`c9ef0455`) is unchanged. Distributed 32K prefill parity, performance, memory, and zero-swap gates remain open. Production ANE integration is not complete.
 
 ### OpenAI-compatible service
 
@@ -67,8 +67,8 @@ evidence-backed amendment to the "no GPU fallback" rule, scoped to exactly
 `hcAttnDown`/`hcMLPDown`; all other M5-4 ANE requirements (packed-expert access,
 nonlinear/state graphs, registry integration, 32K parity/limits, and the strict
 `MLComputePlan` `.neuralEngine` placement gate for ANE stages) still stand.
-Production prefill is still not ANE-integrated (this work is future M5-4); the
-decision governs that integration.
+Only the HC-MLP-up/router scope is currently ANE-integrated; the decision
+continues to govern the remaining M5-4 integration.
 
 ## Remaining execution order
 

@@ -19,7 +19,7 @@ enum ANERegistryLoad {
                 let loadedPartitions: Int
             }
             print(String(decoding: try JSONEncoder().encode(Report(rank: rank, loadedPartitions: registry.count)), as: UTF8.self))
-            guard registry.count == 14 else { throw ANEPrefillError.invalidModel("partition count") }
+            guard registry.count == 15 else { throw ANEPrefillError.invalidModel("partition count") }
         } catch {
             FileHandle.standardError.write(Data("ANE registry load failed: \(error)\n".utf8))
             exit(EXIT_FAILURE)

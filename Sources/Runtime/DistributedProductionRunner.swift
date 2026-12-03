@@ -166,6 +166,11 @@ public final class DistributedProductionRunnerBackend: DistributedModelRunnerBac
     }
 
     public func abort() throws { try transport.abort() }
+
+    public var anePrefillActive: Bool {
+        get { backend.anePrefillActive }
+        set { backend.anePrefillActive = newValue }
+    }
 }
 
 extension DistributedModelRunner where Backend == DistributedProductionRunnerBackend {

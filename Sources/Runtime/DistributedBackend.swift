@@ -206,6 +206,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     /// once installed, every non-exempt projection stage must be present or
     /// prefill fails closed (owner decision `c9ef0455`).
     public var anePrefillRegistry: ANEPrefillRegistry?
+    public var anePrefillActive = false
 
     /// Fail-closed ANE partition lookup for the batched prefill path.
     /// Returns nil only when no registry is installed or the stage is on the
@@ -222,6 +223,35 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             throw DistributedBackendError.anePartitionMissing(layer: layer, stage: stage.rawValue)
         }
         return partition
+    }
+
+    private func aneProjectBatch(
+        layer: Int, stage: ANEPrefillStage, inputs: [[Float]]
+    ) throws -> [[Float16]] {
+        guard let partition = try anePartition(layer: layer, stage: stage, chunkWidth: inputs.count) else {
+            throw DistributedBackendError.anePartitionMissing(layer: layer, stage: stage.rawValue)
+        }
+        let projected = inputs.map { row -> [Float16] in
+            let values = row.map(Float16.init)
+            return partition.descriptor.inputCols == 2 * values.count ? values + values : values
+        }
+        return try partition.project(projected)
+    }
+
+    private func aneHCUpBatch(
+        layer: Int, stage: ANEPrefillStage, inputs: [[Float]]
+    ) throws -> [[Float16]] {
+        guard let partition = try anePartition(layer: layer, stage: stage, chunkWidth: inputs.count) else {
+            throw DistributedBackendError.anePartitionMissing(layer: layer, stage: stage.rawValue)
+        }
+        let columns = partition.descriptor.inputCols
+        let modelColumns = columns / 2
+        let padded = inputs.map { row -> [Float16] in
+            var half = row.map(Float16.init)
+            half += [Float16](repeating: 0, count: modelColumns - row.count)
+            return half + half
+        }
+        return try partition.project(padded)
     }
 
     private let placementsByTensor: [String: [TensorPlacement]]
@@ -612,56 +642,120 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             }
         }
 
-        try gpu("hc.write_read_router_batch") { command in
-            try MetalOps.encodeInlineQ8GEMM(
-                context: context, commandBuffer: command,
-                tiles: injectWeight, x: attnNormBuf, y: logitsBuf,
-                rows: configuration.hcStreams, cols: wide, tokenCount: batchSize
-            )
-            for t in 0..<batchSize {
-                try MetalOps.encodeHCWriteInjectLogits(
+        if anePrefillActive && anePrefillRegistry != nil {
+            try gpu("hc.write_read_batch") { command in
+                try MetalOps.encodeInlineQ8GEMM(
                     context: context, commandBuffer: command,
-                    wide: wideBuf, wideOffset: t * wide * 4,
-                    blockOut: blockOutBuf, blockOutOffset: t * configuration.hiddenDim * 4,
-                    logits: logitsBuf, logitsOffset: t * configuration.hcStreams * 4,
-                    hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
+                    tiles: injectWeight, x: attnNormBuf, y: logitsBuf,
+                    rows: configuration.hcStreams, cols: wide, tokenCount: batchSize
                 )
-                try MetalOps.encodeHCGroupedRMSNorm(
+                for t in 0..<batchSize {
+                    try MetalOps.encodeHCWriteInjectLogits(
+                        context: context, commandBuffer: command,
+                        wide: wideBuf, wideOffset: t * wide * 4,
+                        blockOut: blockOutBuf, blockOutOffset: t * configuration.hiddenDim * 4,
+                        logits: logitsBuf, logitsOffset: t * configuration.hcStreams * 4,
+                        hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
+                    )
+                    try MetalOps.encodeHCGroupedRMSNorm(
+                        context: context, commandBuffer: command,
+                        wide: wideBuf, wideOffset: t * wide * 4,
+                        gammaBF16: mlpNorm,
+                        out: mlpNormBuf, outOffset: t * wide * 4,
+                        hiddenDim: configuration.hiddenDim, roundToFP16: true
+                    )
+                }
+                try MetalOps.encodeInlineQ8GEMM(
                     context: context, commandBuffer: command,
-                    wide: wideBuf, wideOffset: t * wide * 4,
-                    gammaBF16: mlpNorm,
-                    out: mlpNormBuf, outOffset: t * wide * 4,
-                    hiddenDim: configuration.hiddenDim, roundToFP16: true
+                    tiles: downWeight, x: mlpNormBuf, y: downBuf,
+                    rows: configuration.hcLowRank, cols: wide, tokenCount: batchSize
                 )
-            }
-            try MetalOps.encodeInlineQ8GEMM(
-                context: context, commandBuffer: command,
-                tiles: downWeight, x: mlpNormBuf, y: downBuf,
-                rows: configuration.hcLowRank, cols: wide, tokenCount: batchSize
-            )
-            try MetalOps.encodeHCSiLUScaleFP16(
-                context: context, commandBuffer: command,
-                data: downBuf, count: batchSize * configuration.hcLowRank, streams: configuration.hcStreams
-            )
-            try MetalOps.encodeInlineQ8GEMM(
-                context: context, commandBuffer: command,
-                tiles: upWeight, x: downBuf, y: mixedBuf,
-                rows: wide, cols: configuration.hcLowRank, tokenCount: batchSize
-            )
-            for t in 0..<batchSize {
-                try MetalOps.encodeHCReadMixFP16(
+                try MetalOps.encodeHCSiLUScaleFP16(
                     context: context, commandBuffer: command,
-                    normalized: mlpNormBuf, normalizedOffset: t * wide * 4,
-                    mixed: mixedBuf, mixedOffset: t * wide * 4,
-                    out: hcOutBuf, outOffset: t * configuration.hiddenDim * 4,
-                    hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
+                    data: downBuf, count: batchSize * configuration.hcLowRank, streams: configuration.hcStreams
                 )
             }
-            try MetalOps.encodeInlineQ8GEMM(
-                context: context, commandBuffer: command,
-                tiles: routerWeight, x: hcOutBuf, y: routerOutBuf,
-                rows: 512, cols: configuration.hiddenDim, tokenCount: batchSize
+            let downValues = floats(downBuf, count: batchSize * configuration.hcLowRank)
+            let downInputs = (0..<batchSize).map { token in
+                Array(downValues[token * configuration.hcLowRank..<(token + 1) * configuration.hcLowRank])
+            }
+            let upOutput = try aneHCUpBatch(
+                layer: layer, stage: .hcMLPUp,
+                inputs: downInputs
             )
+            try copy(upOutput.flatMap { $0 }.map(Float.init), to: mixedBuf)
+            try gpu("hc.read_mix") { command in
+                for t in 0..<batchSize {
+                    try MetalOps.encodeHCReadMixFP16(
+                        context: context, commandBuffer: command,
+                        normalized: mlpNormBuf, normalizedOffset: t * wide * 4,
+                        mixed: mixedBuf, mixedOffset: t * wide * 4,
+                        out: hcOutBuf, outOffset: t * configuration.hiddenDim * 4,
+                        hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
+                    )
+                }
+            }
+            let hcValues = floats(hcOutBuf, count: batchSize * configuration.hiddenDim)
+            let hcInputs = (0..<batchSize).map { token in
+                Array(hcValues[token * configuration.hiddenDim..<(token + 1) * configuration.hiddenDim])
+            }
+            let routerOutput = try aneProjectBatch(
+                layer: layer, stage: .moeRouterGate,
+                inputs: hcInputs
+            )
+            try copy(routerOutput.flatMap { $0 }.map(Float.init), to: routerOutBuf)
+        } else {
+            try gpu("hc.write_read_router_batch") { command in
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: command,
+                    tiles: injectWeight, x: attnNormBuf, y: logitsBuf,
+                    rows: configuration.hcStreams, cols: wide, tokenCount: batchSize
+                )
+                for t in 0..<batchSize {
+                    try MetalOps.encodeHCWriteInjectLogits(
+                        context: context, commandBuffer: command,
+                        wide: wideBuf, wideOffset: t * wide * 4,
+                        blockOut: blockOutBuf, blockOutOffset: t * configuration.hiddenDim * 4,
+                        logits: logitsBuf, logitsOffset: t * configuration.hcStreams * 4,
+                        hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
+                    )
+                    try MetalOps.encodeHCGroupedRMSNorm(
+                        context: context, commandBuffer: command,
+                        wide: wideBuf, wideOffset: t * wide * 4,
+                        gammaBF16: mlpNorm,
+                        out: mlpNormBuf, outOffset: t * wide * 4,
+                        hiddenDim: configuration.hiddenDim, roundToFP16: true
+                    )
+                }
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: command,
+                    tiles: downWeight, x: mlpNormBuf, y: downBuf,
+                    rows: configuration.hcLowRank, cols: wide, tokenCount: batchSize
+                )
+                try MetalOps.encodeHCSiLUScaleFP16(
+                    context: context, commandBuffer: command,
+                    data: downBuf, count: batchSize * configuration.hcLowRank, streams: configuration.hcStreams
+                )
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: command,
+                    tiles: upWeight, x: downBuf, y: mixedBuf,
+                    rows: wide, cols: configuration.hcLowRank, tokenCount: batchSize
+                )
+                for t in 0..<batchSize {
+                    try MetalOps.encodeHCReadMixFP16(
+                        context: context, commandBuffer: command,
+                        normalized: mlpNormBuf, normalizedOffset: t * wide * 4,
+                        mixed: mixedBuf, mixedOffset: t * wide * 4,
+                        out: hcOutBuf, outOffset: t * configuration.hiddenDim * 4,
+                        hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
+                    )
+                }
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: command,
+                    tiles: routerWeight, x: hcOutBuf, y: routerOutBuf,
+                    rows: 512, cols: configuration.hiddenDim, tokenCount: batchSize
+                )
+            }
         }
 
         let mnPtr = mlpNormBuf.contents().bindMemory(to: Float.self, capacity: batchSize * wide)
