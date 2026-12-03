@@ -86,6 +86,8 @@ typedef struct wt_message_faults {
   uint32_t wrong_transfer_data;
   uint32_t corrupt_data;
   uint32_t truncate_data;
+  uint32_t send_error;
+  uint32_t send_error_persistent;
 } wt_message_faults_t;
 
 typedef struct wt_inbound_message {
@@ -261,6 +263,8 @@ static void wt_reset_faults(wt_message_faults_t *faults) {
   faults->wrong_transfer_data = WT_NONE_U32;
   faults->corrupt_data = WT_NONE_U32;
   faults->truncate_data = WT_NONE_U32;
+  faults->send_error = WT_NONE_U32;
+  faults->send_error_persistent = 0U;
 }
 
 const char *wt_tb4_message_channel_trace_kind(uint32_t flags) {
@@ -310,16 +314,34 @@ static void wt_trace_source_address(wt_tb4_message_channel_t *channel) {
           wt_tb4_message_channel_trace_address_present(local_text));
 }
 
+static int wt_wait(wt_tb4_message_channel_t *channel, uint32_t milliseconds);
+
 static int wt_send_datagram(wt_tb4_message_channel_t *channel, const uint8_t *packet, size_t length) {
   if (channel->closed) return WT_ERR_CLOSED;
-  ssize_t written;
-  do {
-    written = sendto(channel->fd, packet, length, 0, (struct sockaddr *)&channel->peer,
-                     sizeof(channel->peer));
-  } while (written < 0 && errno == EINTR && !channel->closed);
-  if (written < 0) {
+  uint64_t retry_deadline = 0;
+  uint32_t retry_count = 0;
+  while (1) {
+    ssize_t written;
+    if (channel->outbound.faults.send_error_persistent != 0U) {
+      written = -1;
+      errno = (int)channel->outbound.faults.send_error_persistent;
+    } else if (channel->outbound.faults.send_error != WT_NONE_U32) {
+      int injected = (int)channel->outbound.faults.send_error;
+      channel->outbound.faults.send_error = WT_NONE_U32;
+      written = -1;
+      errno = injected;
+    } else {
+      do {
+        written = sendto(channel->fd, packet, length, 0, (struct sockaddr *)&channel->peer,
+                         sizeof(channel->peer));
+      } while (written < 0 && errno == EINTR && !channel->closed);
+    }
+    if (written >= 0) return (size_t)written == length ? WT_OK : wt_io_failure(EIO);
     int error = errno;
-    if (getenv("TTDD_TB4_TRACE_IO") != NULL) {
+    if (error == EADDRNOTAVAIL && retry_deadline == 0) {
+      retry_deadline = wt_now_us() + (uint64_t)channel->timeout_ms * 1000ULL;
+    }
+    if (getenv("TTDD_TB4_TRACE_IO") != NULL && (error != EADDRNOTAVAIL || retry_count == 0)) {
       char peer_text[INET_ADDRSTRLEN];
       inet_ntop(AF_INET, &channel->peer.sin_addr, peer_text, sizeof(peer_text));
       wtb4_hdr_t header;
@@ -332,9 +354,17 @@ static int wt_send_datagram(wt_tb4_message_channel_t *channel, const uint8_t *pa
               header.packet_index);
       wt_trace_source_address(channel);
     }
+    if (error == EADDRNOTAVAIL && !channel->closed) {
+      uint64_t now = wt_now_us();
+      if (now < retry_deadline) {
+        retry_count++;
+        if (retry_deadline - now >= 1000ULL) (void)wt_wait(channel, 1U);
+        if (channel->closed) return WT_ERR_CLOSED;
+        if (wt_now_us() < retry_deadline) continue;
+      }
+    }
     return error == EAGAIN || error == EWOULDBLOCK ? WT_ERR_TIMEOUT : wt_io_failure(error);
   }
-  return (size_t)written == length ? WT_OK : wt_io_failure(EIO);
 }
 
 static int wt_send_control(wt_tb4_message_channel_t *channel, uint32_t transfer_id, uint32_t flags,
@@ -1141,6 +1171,8 @@ int32_t wt_tb4_message_channel_inject_fault(wt_tb4_message_channel_t *channel, i
     case WT_TB4_FAULT_WRONG_TRANSFER_DATA: target = &channel->next_faults.wrong_transfer_data; break;
     case WT_TB4_FAULT_CORRUPT_DATA: target = &channel->next_faults.corrupt_data; break;
     case WT_TB4_FAULT_TRUNCATE_DATA: target = &channel->next_faults.truncate_data; break;
+    case WT_TB4_FAULT_SEND_ERROR: target = &channel->next_faults.send_error; break;
+    case WT_TB4_FAULT_SEND_ERROR_PERSISTENT: target = &channel->next_faults.send_error_persistent; break;
     default: break;
   }
   if (target == NULL) {

@@ -147,6 +147,84 @@ final class TB4NetMessageChannelTests: XCTestCase {
         XCTAssertEqual(Self.stats(pair.second).lastSHA256OK, true)
     }
 
+    func testTransientSourceAddressLossIsRetriedWithoutDroppingFrame() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 4096)
+        defer { pair.close() }
+        try pair.first.injectPacketFault(.sendError, packetIndex: UInt32(EADDRNOTAVAIL))
+        let payload = Self.bytes(700, salt: 12)
+        let expected = Self.header(sender: 1, sequence: 51, layer: 1, payloadLength: payload.count)
+        try Self.send(pair.first, header: expected, payload: payload)
+
+        XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
+        XCTAssertEqual(Self.stats(pair.first).messagesSent, 1)
+        XCTAssertEqual(Self.stats(pair.second).messagesReceived, 1)
+    }
+
+    func testPersistentSourceAddressLossHonorsSendTimeout() throws {
+        let pair = try Self.makePair(timeoutMilliseconds: 20, maxMessageBytes: 4096)
+        defer { pair.close() }
+        let persistentLoss = try XCTUnwrap(TB4NetPacketFault(rawValue: 9))
+        try pair.first.injectPacketFault(persistentLoss, packetIndex: UInt32(EADDRNOTAVAIL))
+        let payload = Self.bytes(700, salt: 14)
+        let start = Date()
+        XCTAssertThrowsError(try Self.send(
+            pair.first,
+            header: Self.header(sender: 1, sequence: 52, layer: 1, payloadLength: payload.count),
+            payload: payload
+        )) {
+            XCTAssertEqual($0 as? TB4NetFrameChannelError, .ioFailed(EADDRNOTAVAIL))
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+    }
+
+    func testCloseInterruptsPersistentSourceAddressRetry() throws {
+        let unusedPort = try Self.reservePort()
+        let channel = try TB4NetFrameChannel(
+            localHost: Self.host, localPort: 0,
+            peerHost: Self.host, peerPort: unusedPort,
+            timeoutMilliseconds: 10_000
+        )
+        let persistentLoss = try XCTUnwrap(TB4NetPacketFault(rawValue: 9))
+        try channel.injectPacketFault(persistentLoss, packetIndex: UInt32(EADDRNOTAVAIL))
+        let pending = AsyncResults(count: 1)
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global().async {
+            pending.set(0, Result {
+                try Self.send(
+                    channel,
+                    header: Self.header(sender: 1, sequence: 53, layer: 1, payloadLength: 1),
+                    payload: [0xAA]
+                )
+            })
+            group.leave()
+        }
+        usleep(20_000)
+        channel.close()
+        XCTAssertEqual(group.wait(timeout: .now() + 2), .success)
+        guard case .failure(let error)? = pending.value(at: 0) else {
+            return XCTFail("Persistent source-loss send did not fail on close")
+        }
+        XCTAssertEqual(error as? TB4NetFrameChannelError, .closed)
+        channel.close()
+    }
+
+    func testSendErrorOtherThanSourceLossIsNotRetried() throws {
+        let pair = try Self.makePair(timeoutMilliseconds: 20, maxMessageBytes: 4096)
+        defer { pair.close() }
+        try pair.first.injectPacketFault(.sendError, packetIndex: UInt32(EADDRINUSE))
+        let payload = Self.bytes(700, salt: 15)
+        let start = Date()
+        XCTAssertThrowsError(try Self.send(
+            pair.first,
+            header: Self.header(sender: 1, sequence: 54, layer: 1, payloadLength: payload.count),
+            payload: payload
+        )) {
+            XCTAssertEqual($0 as? TB4NetFrameChannelError, .ioFailed(EADDRINUSE))
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+    }
+
     func testSinglePacketLossIsRecoveredByFECWithoutRetransmission() throws {
         let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 4096)
         defer { pair.close() }

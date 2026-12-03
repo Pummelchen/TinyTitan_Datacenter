@@ -85,6 +85,8 @@ public enum TB4NetPacketFault: Int32, Sendable {
     case wrongTransferData = 5
     case corruptData = 6
     case truncateData = 7
+    case sendError = 8
+    case sendErrorPersistent = 9
 }
 
 public struct TB4NetMessageChannelStats: Equatable, Sendable {

@@ -31,6 +31,8 @@ typedef struct wt_tb4_message_channel_stats {
 #define WT_TB4_FAULT_WRONG_TRANSFER_DATA 5
 #define WT_TB4_FAULT_CORRUPT_DATA 6
 #define WT_TB4_FAULT_TRUNCATE_DATA 7
+#define WT_TB4_FAULT_SEND_ERROR 8
+#define WT_TB4_FAULT_SEND_ERROR_PERSISTENT 9
 
 int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
                                     const char *peer_host, uint16_t peer_port,
