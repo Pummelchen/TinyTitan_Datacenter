@@ -45,8 +45,12 @@ enum ANEQSAQualification {
         else { throw Failure.usage }
         let useGPUOracle = args.count == 6 && args[5] == "--gpu-oracle"
         let stageName = args.count >= 5 ? args[4] : "qsaQProj"
+        let streamPartitioned = stageName.hasSuffix("SP")
+        let threeWay = stageName.hasSuffix("3") && !streamPartitioned
+        let baseStageName = streamPartitioned ? String(stageName.dropLast(2))
+            : threeWay ? String(stageName.dropLast(1)) : stageName
         let stage: ANEPrefillStage
-        switch stageName {
+        switch baseStageName {
         case "qsaQProj": stage = .qsaQProj
         case "qsaKProj": stage = .qsaKProj
         case "qsaVProj": stage = .qsaVProj
@@ -64,10 +68,14 @@ enum ANEQSAQualification {
         case "moeSharedGate": stage = .moeSharedGate
         default: throw Failure.usage
         }
-        guard (stageName.hasPrefix("qsa") && layer % 4 == 3)
-                || (stageName.hasPrefix("gdn") && layer % 4 == 0)
-                || stageName.hasPrefix("hc") || stageName.hasPrefix("moe")
+        guard (baseStageName.hasPrefix("qsa") && layer % 4 == 3)
+                || (baseStageName.hasPrefix("gdn") && layer % 4 == 0)
+                || baseStageName.hasPrefix("hc") || baseStageName.hasPrefix("moe")
+                || streamPartitioned
         else { throw Failure.usage }
+        if streamPartitioned, baseStageName != "hcAttnDown", baseStageName != "hcMLPDown" {
+            throw Failure.usage
+        }
         let root = URL(fileURLWithPath: args[2], isDirectory: true)
         let manifest = try JSONDecoder().decode(NodePackageManifest.self, from: Data(contentsOf: root.appending(path: "manifest.json")))
         guard let digest = manifest.clusterIdentity.nodePackageDigests[manifest.node]?.hex
@@ -99,7 +107,7 @@ enum ANEQSAQualification {
         case .gdnOutProj:
             (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (2_560, 6_144, 2_560, 1_536, 1, false, false, true)
         case .hcAttnDown, .hcMLPDown:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (320, 10_240, 320, 20_480, 0, false, true, true)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (320, 10_240, 320, threeWay ? 30_720 : 20_480, 0, false, true, true)
         case .hcAttnUp, .hcMLPUp:
             (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (10_240, 320, 10_240, 4_096, 0, false, true, true)
         case .moeRouterGate:
@@ -123,18 +131,33 @@ enum ANEQSAQualification {
         )
         let projection = try await ANEPrefillPartition(
             compiledModel: URL(fileURLWithPath: args[1], isDirectory: true),
-            descriptor: descriptor, outputFeatureName: "query_gate"
+            descriptor: descriptor, outputFeatureName: "query_gate",
+            inputFeatureNames: streamPartitioned ? ["h0", "h1", "h2", "h3"] : []
         )
         let width = inputCols
         let isHC = stage == .hcAttnDown || stage == .hcAttnUp || stage == .hcMLPDown || stage == .hcMLPUp
-        let generatedWidth = isHC ? width / 2 : width
+        let generatedWidth = isHC ? width / (threeWay ? 3 : 2) : width
         var state: UInt64 = 0x515341
-        let input: [[Float16]] = (0..<batch).map { _ in
-            let row = (0..<generatedWidth).map { _ in
+        // `activation` is the true projection input (x, width generatedWidth) used by
+        // the source and GPU oracles. `fed` is what the Core ML partition receives:
+        // combined stages duplicate x once ([x|x]); stream-partitioned stages feed each
+        // weight block [W_hi_s|W_res_s] its own duplicated stream ([x_s|x_s]) so the
+        // engine's contiguous column split lines up with the per-stream weights.
+        let activation: [[Float16]] = (0..<batch).map { _ in
+            (0..<generatedWidth).map { _ in
                 state = state &* 6364136223846793005 &+ 1442695040888963407
                 return Float16(Int(state >> 55) - 256) / 256
             }
-            return isHC ? row + row : row
+        }
+        let input: [[Float16]] = activation.map { row in
+            guard isHC else { return row }
+            if streamPartitioned {
+                let streams = 4
+                let per = row.count / streams
+                return (0..<streams).flatMap { s in Array(row[s * per..<(s + 1) * per]) + Array(row[s * per..<(s + 1) * per]) }
+            }
+            if threeWay { return row + row + row }
+            return row + row
         }
         let actual = try projection.project(input)
         let repeated = try projection.project(input)
@@ -204,7 +227,7 @@ enum ANEQSAQualification {
                 let inputPointer = inputBuffer.contents().bindMemory(to: Float.self, capacity: batch * sourceWidth)
                 for token in 0..<batch {
                     for column in 0..<sourceWidth {
-                        inputPointer[token * sourceWidth + column] = Float(input[token][column])
+                        inputPointer[token * sourceWidth + column] = Float(activation[token][column])
                     }
                 }
                 let outputBuffer = try gpuContext.makeSharedBuffer(
@@ -239,7 +262,7 @@ enum ANEQSAQualification {
                             let weight = Double(Float(tiles[base + d]) * scale + bias)
                             for token in 0..<batch {
                                 let inputColumn = logicalDimension == 0 ? group * 64 + d : covered + group * 64 + d
-                                dot[token] += Double(input[token][inputColumn]) * weight
+                                dot[token] += Double(activation[token][inputColumn]) * weight
                             }
                         }
                     }

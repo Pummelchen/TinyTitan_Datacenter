@@ -81,3 +81,39 @@ cd ~/Downloads/TTDD/qualification/ane-prefill
 TT v6.3's full-attention graph provides the fixed-shape sidecar precedent. Its Qwen attention combines the folded sparse mask with score, softmax, value mixing and gating. Its exporter qualifies variants when at least one operation uses the ANE. TTDD checks every executable operation in its partition. [TT v6.3 exporter](https://github.com/Pummelchen/TinyTitan/blob/v6.3/tools/export_ane_prefill.py)
 
 On node4 the dynamic gated attention graph preferred CPU at 8, 64, 512 and 2,048 key positions. Flat matrices, elementwise reductions and arithmetic masking also selected CPU at 64 positions. A compressed projection that chained three Core ML constant affine transforms assigned its linear operation to CPU. The historical matrix benchmark positive control placed all ten operations on ANE in the same environment. Consequently the qualified partition uses a materialized FP16 weight constant. GDN, QSA selection and attention, HC, PLE and streamed MoE still need qualified distributed ANE partitions.
+
+## HC-down residual error: controlled on-device characterization (2026-12-03)
+
+Two principled reformulations were exported (node4 rank, layer 3) and measured
+on the physical ANE against both the FP64 source oracle and the production
+Metal GPU oracle, under the unchanged frozen FP16 tolerance
+(`ReferenceTolerance.fp16`, absolute 2^-10, relative 2^-8):
+
+| Graph | Placement | attn-down mismatches | mlp-down mismatches |
+| --- | --- | --- | --- |
+| Combined [W_hi | W_res], 2×10240 dot (baseline) | 1× ios16.linear on ANE | **3/2560** (max 0.00466) | **1/2560** (max 0.00484) |
+| 3-way mantissa [W_hi | W_res | W_res2], 3×10240 dot | 1× ios16.linear on ANE | 3/2560 (max 0.00466) | 1/2560 (max 0.00484) |
+| Stream-partitioned, 4 per-stream [x_s | x_s] dots + add tree | 4× linear + 3× add, all ANE | 23/2560 (max 0.0108) | 14/2560 (max 0.0088) |
+
+Findings:
+- A placement probe (`tools/ane_add_probe.py`) first confirmed `ios16.add` and
+  multiple `ios16.linear` execute on the Neural Engine (the earlier
+  slice-based chunk was CPU-assigned; the multi-input split avoids that).
+- Stream-partitioning is **worse**: shortening the accumulation chain saves less
+  precision than the FP16 add-tree across four partials costs.
+- The 3-way mantissa split is **identical** to 2-way (same count, same max
+  error), which proves the residual 3/1 mismatches are **not** weight
+  representation error — they come from the ANE `ios16.linear` internal
+  accumulation across the ~10,240-term dot product, on outputs that sit at a
+  low-magnitude tie boundary.
+- Neither variant reaches zero mismatches without touching the frozen tolerance,
+  so M5-4 HC-down remains **open**. Resolving it is a design decision (accept a
+  GPU fallback for these two graphs, pursue a numerically different ANE
+  formulation, or a separately justified tolerance), escalated to the owner
+  rather than resolved by lowering the bar.
+
+Diagnostic build commands: the qualifier accepts the `hcAttnDownSP`,
+`hcMLPDownSP`, `hcAttnDown3`, `hcMLPDown3` stage variants (see
+`tools/export_ane_qsa.py` and `benchmark/ane_qsa.swift`; the partition engine
+now supports multi-input feature splits). These are experiment tooling only and
+are **not** integrated into the production prefill registry.

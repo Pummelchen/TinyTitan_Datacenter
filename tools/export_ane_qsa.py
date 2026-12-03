@@ -114,9 +114,15 @@ def load_shard(root, layer, stage="qsaQProj"):
 def export(root, layer, output, stage="qsaQProj"):
     if output.suffix != ".mlpackage" or output.exists():
         raise ValueError("choose a new .mlpackage output")
-    tiles, rank, tensor, identity = load_shard(root.resolve(), layer, stage)
+    stream_partition = stage.endswith("SP")
+    three_way = stage.endswith("3")
+    base_stage = stage[:-2] if stream_partition else (stage[:-1] if three_way else stage)
+    if base_stage not in ("hcAttnDown", "hcMLPDown"):
+        raise ValueError("HC variants exist only for the HC-down stages")
+    tiles, rank, tensor, identity = load_shard(root.resolve(), layer, base_stage)
     rows, groups = tiles.shape[:2]
     columns = groups * 64
+    stage = base_stage
     model_columns = 2048 if stage in ("hcAttnUp", "hcMLPUp") else columns
     batch = 16 if stage in ("qsaOProj", "gdnOutProj") else 8
     q8 = tiles[:, :, :64].reshape((rows, columns)).copy()
@@ -129,6 +135,10 @@ def export(root, layer, output, stage="qsaQProj"):
     weight = effective.astype(np.float16)
     residual = ((effective - weight.astype(np.float32)).astype(np.float16)
                 if stage.startswith("hc") else None)
+    residual2 = None
+    if three_way and residual is not None:
+        residual2 = (effective - weight.astype(np.float32) - residual.astype(np.float32)
+                     ).astype(np.float16)
     if model_columns != columns:
         def pad(value):
             padded = np.zeros((rows, model_columns), dtype=np.float16)
@@ -137,15 +147,44 @@ def export(root, layer, output, stage="qsaQProj"):
         weight = pad(weight)
         residual = pad(residual)
     if (not np.isfinite(weight).all()
-            or (residual is not None and not np.isfinite(residual).all())):
+            or (residual is not None and not np.isfinite(residual).all())
+            or (residual2 is not None and not np.isfinite(residual2).all())):
         raise ValueError("projection weights exceed the ANE FP16 range")
-    combined_weight = np.concatenate((weight, residual), axis=1) if residual is not None else weight
-    input_columns = 2 * model_columns if residual is not None else model_columns
+    if residual2 is not None:
+        combined_weight = np.concatenate((weight, residual, residual2), axis=1)
+    elif residual is not None:
+        combined_weight = np.concatenate((weight, residual), axis=1)
+    else:
+        combined_weight = weight
+    terms = 3 if residual2 is not None else (2 if residual is not None else 1)
+    input_columns = terms * model_columns
 
-    @mb.program(input_specs=[mb.TensorSpec(shape=(batch, input_columns), dtype=types.fp16)],
-                opset_version=ct.target.macOS13)
-    def projection(hidden):
-        return mb.linear(x=hidden, weight=combined_weight, name="query_gate")
+    if stream_partition:
+        streams = 4
+        stream_cols = model_columns // streams
+        per_stream = [
+            np.concatenate(
+                (weight[:, s * stream_cols:(s + 1) * stream_cols],
+                 residual[:, s * stream_cols:(s + 1) * stream_cols]), axis=1)
+            for s in range(streams)
+        ]
+        specs = [mb.TensorSpec(shape=(batch, 2 * stream_cols), dtype=types.fp16)
+                 for _ in range(streams)]
+
+        @mb.program(input_specs=specs, opset_version=ct.target.macOS13)
+        def projection(h0, h1, h2, h3):
+            l0 = mb.linear(x=h0, weight=per_stream[0], name="sp0")
+            l1 = mb.linear(x=h1, weight=per_stream[1], name="sp1")
+            l2 = mb.linear(x=h2, weight=per_stream[2], name="sp2")
+            l3 = mb.linear(x=h3, weight=per_stream[3], name="sp3")
+            a0 = mb.add(x=l0, y=l1, name="spa0")
+            a1 = mb.add(x=l2, y=l3, name="spa1")
+            return mb.add(x=a0, y=a1, name="query_gate")
+    else:
+        @mb.program(input_specs=[mb.TensorSpec(shape=(batch, input_columns), dtype=types.fp16)],
+                    opset_version=ct.target.macOS13)
+        def projection(hidden):
+            return mb.linear(x=hidden, weight=combined_weight, name="query_gate")
 
     model = ct.convert(projection, convert_to="mlprogram", minimum_deployment_target=ct.target.macOS13,
                        compute_precision=ct.precision.FLOAT16, skip_model_load=True)
@@ -165,6 +204,10 @@ if __name__ == "__main__":
     parser.add_argument("rank_package", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--layer", type=int, required=True)
-    parser.add_argument("--stage", choices=sorted(PROJECTION_SPECS), default="qsaQProj")
+    parser.add_argument("--stage",
+                        choices=sorted(list(PROJECTION_SPECS)
+                                       + ["hcAttnDownSP", "hcMLPDownSP",
+                                          "hcAttnDown3", "hcMLPDown3"]),
+                        default="qsaQProj")
     args = parser.parse_args()
     export(args.rank_package, args.layer, args.output, args.stage)

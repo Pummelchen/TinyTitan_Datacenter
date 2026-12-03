@@ -59,15 +59,19 @@ public final class ANEPrefillPartition {
     public let descriptor: ANEPrefillPartitionDescriptor
     public let operationNames: [String]
     private let model: MLModel
-    private let inputFeatureName: String
+    private let inputFeatureNames: [String]
     private let outputFeatureName: String
 
     public init(
         compiledModel: URL,
         descriptor: ANEPrefillPartitionDescriptor,
         inputFeatureName: String = "hidden",
-        outputFeatureName: String = "output"
+        outputFeatureName: String = "output",
+        inputFeatureNames: [String] = []
     ) async throws {
+        let featureNames = inputFeatureNames.isEmpty ? [inputFeatureName] : inputFeatureNames
+        guard featureNames.count >= 1, descriptor.inputCols % featureNames.count == 0
+        else { throw ANEPrefillError.invalidModel("input feature split") }
         let config = MLModelConfiguration()
         config.computeUnits = .cpuAndNeuralEngine
         let plan = try await MLComputePlan.load(contentsOf: compiledModel, configuration: config)
@@ -99,14 +103,16 @@ public final class ANEPrefillPartition {
             guard let c = feature?.multiArrayConstraint, c.dataType == .float16 else { return nil }
             return c.shape.map(\.intValue)
         }
-        guard dims(desc.inputDescriptionsByName[inputFeatureName]) == [descriptor.batchSize, descriptor.inputCols],
-              dims(desc.outputDescriptionsByName[outputFeatureName]) == [descriptor.batchSize, descriptor.outputRows]
+        let splitCols = descriptor.inputCols / featureNames.count
+        guard featureNames.allSatisfy({ name in
+            dims(desc.inputDescriptionsByName[name]) == [descriptor.batchSize, splitCols]
+        }), dims(desc.outputDescriptionsByName[outputFeatureName]) == [descriptor.batchSize, descriptor.outputRows]
         else { throw ANEPrefillError.invalidModel("projection dimensions") }
 
         self.descriptor = descriptor
         self.operationNames = operations
         self.model = loaded
-        self.inputFeatureName = inputFeatureName
+        self.inputFeatureNames = featureNames
         self.outputFeatureName = outputFeatureName
     }
 
@@ -118,16 +124,24 @@ public final class ANEPrefillPartition {
               hidden.allSatisfy({ $0.count == cols && $0.allSatisfy(\.isFinite) })
         else { throw ANEPrefillError.invalidInput }
 
-        let input = try MLMultiArray(shape: [NSNumber(value: B), NSNumber(value: cols)], dataType: .float16)
-        input.withUnsafeMutableBytes { bytes, strides in
-            let values = bytes.bindMemory(to: Float16.self)
-            for row in 0..<B {
-                for col in 0..<cols {
-                    values[row * strides[0] + col * strides[1]] = row < hidden.count ? hidden[row][col] : 0
+        let splitCols = cols / inputFeatureNames.count
+        var features: [String: MLFeatureValue] = [:]
+        for (part, name) in inputFeatureNames.enumerated() {
+            let input = try MLMultiArray(
+                shape: [NSNumber(value: B), NSNumber(value: splitCols)], dataType: .float16
+            )
+            input.withUnsafeMutableBytes { bytes, strides in
+                let values = bytes.bindMemory(to: Float16.self)
+                for row in 0..<B {
+                    for col in 0..<splitCols {
+                        let source = row < hidden.count ? hidden[row][part * splitCols + col] : Float16(0)
+                        values[row * strides[0] + col * strides[1]] = source
+                    }
                 }
             }
+            features[name] = MLFeatureValue(multiArray: input)
         }
-        let provider = try MLDictionaryFeatureProvider(dictionary: [inputFeatureName: MLFeatureValue(multiArray: input)])
+        let provider = try MLDictionaryFeatureProvider(dictionary: features)
         let result = try model.prediction(from: provider)
         guard let output = result.featureValue(for: outputFeatureName)?.multiArrayValue,
               output.shape.map(\.intValue) == [B, rows],
