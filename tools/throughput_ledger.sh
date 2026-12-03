@@ -41,9 +41,12 @@ for h in $HOSTS; do
   [[ $stray == 0 ]] || { echo "stray ttdd process on $h" >&2; exit 1; }
 done
 
+WARMUP=16
+WINDOW=$(( MAXT - 1 - WARMUP ))
+(( WINDOW > 0 )) || { echo "max-tokens must include prefill, warmup, and a measurement window" >&2; exit 1; }
 TIMEOUT=$(( 600 + MAXT * 10 ))
 for r in 0 1 2 3; do
-  ssh -o BatchMode=yes $HOSTS[$((r+1))] "export $REMOTE_ENV; cd ~/$ROOT && nohup $BIN run --rank $r --prompt-tokens $PROMPT --max-tokens $MAXT --decode-warmup 16 --timeout $TIMEOUT --output $OUT-rank$r.json > $OUT-rank$r.log 2>&1 & echo launched rank$r"
+  ssh -o BatchMode=yes $HOSTS[$((r+1))] "export $REMOTE_ENV; cd ~/$ROOT && nohup $BIN run --rank $r --prompt-tokens $PROMPT --max-tokens $MAXT --decode-warmup $WARMUP --decode-window $WINDOW --timeout $TIMEOUT --output $OUT-rank$r.json > $OUT-rank$r.log 2>&1 & echo launched rank$r"
 done
 
 fail=0
@@ -53,7 +56,7 @@ for r in 0 1 2 3; do
     line=$(ssh -o BatchMode=yes $HOSTS[$((r+1))] "python3 -c 'import json,sys
 try:
     d = json.load(open(sys.argv[1]))
-    print(\"{:.3f} {:.0f} {:.1f} {}\".format(d[\"decodeTokensPerSecond\"], d[\"peakPhysicalFootprintBytes\"]/1048576, d[\"swapUsedBytes\"]/1048576, d[\"generatedTokens\"][:6]))
+    print(\"{:.3f} {:.0f} {:.1f} {} {}\".format(d[\"decodeMeasurement\"][\"slowestRankTokensPerSecond\"], d[\"peakPhysicalFootprintBytes\"]/1048576, d[\"swapUsedBytes\"]/1048576, d[\"decodeMeasurement\"][\"windowComplete\"], d[\"generatedTokens\"][:6]))
 except Exception:
     pass' \"\$HOME/$ROOT/$OUT-rank$r.json\"")
     [[ -n $line ]] && break
@@ -63,8 +66,13 @@ except Exception:
     echo "rank$r: NO RESULT"
     fail=1
   else
-    echo "rank$r tok/s peakMiB swapMiB head6: $line"
+    rate=$(echo "$line" | awk '{print $1}')
+    peakMiB=$(echo "$line" | awk '{print $2}')
     swapMiB=$(echo "$line" | awk '{print $3}')
+    complete=$(echo "$line" | awk '{print $4}')
+    head6=$(echo "$line" | cut -d ' ' -f5-)
+    echo "rank$r warmup-excluded-tok/s=$rate peakMiB=$peakMiB swapMiB=$swapMiB windowComplete=$complete head6=$head6"
+    [[ $complete == "True" ]] || { echo "rank$r has an incomplete measurement window" >&2; fail=1; }
     [[ $swapMiB == "0.0" ]] || { echo "rank$r used swap" >&2; fail=1; }
   fi
 done

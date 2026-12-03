@@ -15,8 +15,8 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 
 | Gate | Current evidence |
 | --- | --- |
-| K=0 distributed decode | **2.789 tok/s**, `QUALIFIED: True`, 1-CB `precise::exp`/`precise::log` GDN fusion (`7fd3e395`). Ledger measured on the pre-fix decode. First post-fix data point (`d0144e9d`, trace-rank\*): **1.886 tok/s decode at 256-token context**, prefill 77.5 s/256 tokens, ~4,040 MiB/node, cross-rank identical output; a 64-token warmup-excluded ledger rerun is still required before publishing the new baseline |
-| K=0 memory | **3,391 MiB/node** peak, `0 B` swap, zero new swap-out pages |
+| K=0 distributed decode | **2.392 warmup-excluded tok/s** on instrumented fixed-main `a65d519f` (SHA-256 `bb9eae5a4daeadbbb3274321ac177bb8ba5695e6484d8c886f0d7e3951bb15ed`), 256-token prompt, 47/47 measured steps on every rank, `windowComplete: true`, 64 identical tokens/rank, no `TB4IO`/runtime errors (`ledger-warm-window-a65d519f-1`). This is the current K=0 baseline, not a 32K/final qualification. The 2.789 tok/s ledger and interim 1.886/2.215 tok/s points are historical/pre-baseline |
+| K=0 memory | **4,070 MiB/node** maximum (4,267,920,960 bytes), `0 B` swap, zero new swap-out pages in the current `a65d519f` ledger. The earlier 3,391 MiB figure is pre-fix history |
 | GPU time | **128.8 ms/tok** in the qualified K=0 ledger |
 | NVMe | Metal Fast Resource Loading with `MTLIOCommandQueue` (`c27ce796`); **92.0 ms/tok**, 19% lower than the prior ledger |
 | TB4Net | Isolated 96 × 10,240-byte ring schedule: **80.9 ms/tok**, zero errors/retransmits |
@@ -72,10 +72,10 @@ decision governs that integration.
 
 ## Remaining execution order
 
-1. Localize the reproduced intermittent `ioFailed(49)` with failed-`sendto` operation tracing, restore a clean four-rank run, then run `tools/throughput_ledger.sh bin/ttdd <tag> 64` and publish the warmup-excluded decode rate, per-node memory, and zero-swap ledger. The interim 1.886 tok/s at 256-token context and the traced 2.215 tok/s diagnostic run are not replacement baselines; the 2.789 tok/s pre-fix figure remains historical.
-2. Measure warm 256-token K=1 MTP acceptance using `mtpProposed`, `mtpAccepted`, and `decodeTokensPerSecond`; investigate only with the existing field-dump tools if acceptance remains near zero. Do not reopen the resolved pre-FC sidecar investigation.
-3. Run paired, output-invariant optimization A/Bs for the measured GPU, NVMe, ring, and host overheads, retaining only reproducible zero-swap wins toward ≥20 tok/s.
-4. Execute the M5-4 plan: shared-expert mapping and DOWN placement, nonlinear/state qualification, fail-closed hot-path interception, artifact deployment, and distributed 32K parity/performance/resource gates.
+1. Measure warm 256-token K=1 MTP acceptance using `mtpProposed`, `mtpAccepted`, and warmup-excluded decode throughput; investigate only with the existing field-dump tools if acceptance remains near zero. Do not reopen the resolved pre-FC sidecar investigation. The fixed K=0 baseline is now **2.392 tok/s** (`ledger-warm-window-a65d519f-1`).
+2. Run paired, output-invariant optimization A/Bs for the measured GPU, NVMe, ring, and host overheads, retaining only reproducible zero-swap wins toward ≥20 tok/s.
+3. Execute the M5-4 plan: shared-expert mapping and DOWN placement, nonlinear/state qualification, fail-closed hot-path interception, artifact deployment, and distributed 32K parity/performance/resource gates.
+4. Keep failed-`sendto` operation tracing enabled for distributed diagnostics and localize any recurrence of intermittent `ioFailed(49)` before changing transport behavior.
 5. Build/attest/deploy final current `main`, then pass sustained 32K qualification at ≥20.0 tok/s with zero swap and ≤5,120 MiB/node in that same configuration.
 
 ## Operational boundaries
@@ -89,7 +89,7 @@ decision governs that integration.
 
 ## Open diagnostics
 
-- **Intermittent `ioFailed(49)` is reopened and under localization.** Short reference runs and one 64-token traced run completed, but other 64-token attempts failed or stalled during prefill/abort. The completing diagnostic run produced approximately 2.215 tok/s, 64 identical tokens per rank, zero swap, and a maximum physical footprint of 4,266,348,072 bytes; it also logged `sendto errno=49`, so it is not a qualified baseline. A separate attempt ended through the whole-run watchdog without JSON reports. The latest trace captured a 64-byte failed send to `10.44.12.1:44550` at gather layer 24, sequence 7716. Packet-kind/transfer/packet tracing is now covered by a red/green node2 test and 24 passing behavioral TB4Net tests; the next traced run must identify whether the failed operation is DATA/PARITY or control traffic before any transport fix. The earlier stale-ring diagnosis remains valid for the hard-kill incidents: never terminate ranks mid-run; let the watchdog complete coordinated abort and run preflight before distributed work.
+- **Intermittent `ioFailed(49)` remains under localization; two latest traced ledgers completed cleanly.** Earlier 64-token attempts failed or stalled during prefill/abort, and one completing diagnostic run logged a 64-byte failed send to `10.44.12.1:44550` at gather layer 24, sequence 7716. The subsequent `trace-kind-a65d519f-1` and `warm-window-a65d519f-1` runs both completed without `TB4IO` errors; the latter is the clean 2.392 tok/s baseline. Packet-kind/transfer/packet tracing is covered by a red/green node2 test and 24 passing behavioral TB4Net tests, so a recurrence will identify DATA/PARITY versus control traffic before any transport fix. No root cause or reliability fix is claimed from clean runs alone. The earlier stale-ring diagnosis remains valid for the hard-kill incidents: never terminate ranks mid-run; let the watchdog complete coordinated abort and run preflight before distributed work.
 - **The real reduced-TT first-draft capture exists and its attribution is closed.** The qualified fixed-decode target residual was fed through the validated reduced install. Branch decomposition showed TTDD's pre-FC fusion faithful to the original BF16 weights; the divergence belongs to the reduced TT sidecar and is not a TTDD convention bug (`3a81a5e8`). Both isolated draft tokens still miss target `5513`, so this golden validates plumbing only and is not an acceptance oracle. Useful warm-context K=1 acceptance remains pending.
 
 ## Historical evidence

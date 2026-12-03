@@ -1,6 +1,6 @@
 # TTDD redesign documents
 
-Current state: read **[the authoritative 2026-12-02 status](2026-12-02-current-status.md)** first. M0–M4 are complete under their Phase A gates. The qualified K=0 baseline is 2.789 tok/s at 3,391 MiB/node with zero swap and exact five-token reference parity through EOS. Checkpoint/resume, KV8 qualification, persistent OpenAI serving, GPU MTP execution, and Metal I/O are implemented. M5 remains open for useful MTP acceptance, complete ANE-only prefill, live service smoke testing, a fresh current-main suite, and sustained 32K ≥10 tok/s qualification.
+Current state: read **[the authoritative 2026-12-02 status](2026-12-02-current-status.md)** first. M0–M4 are complete under their Phase A gates. The current fixed-main K=0 ledger (`a65d519f`, 256-token prompt) measures **2.392 warmup-excluded decode tok/s** at **4,070 MiB/node** with zero swap, a complete 47-step measurement window, and identical 64-token outputs on all ranks; exact five-token reference parity through EOS is separately qualified. Checkpoint/resume, KV8 qualification, persistent OpenAI serving, GPU MTP execution, and Metal I/O are implemented. M5 remains open for intermittent ring I/O localization, useful MTP acceptance, complete ANE-only prefill, and sustained 32K ≥20 tok/s qualification.
 
 ## Current (V3 — 2026-11-29)
 
@@ -38,4 +38,4 @@ Current state: read **[the authoritative 2026-12-02 status](2026-12-02-current-s
 11. [Architecture audit (V1)](2026-11-28-architecture-audit.md) — V1 review corrections (`AUD-011` reverted in V2/V3).
 12. [Pre-redesign retirement note](2026-11-28-pre-redesign-retirement.md) — archival record of `legacy/pre-redesign/`.
 
-The qualified K=0 result is 2.789 tok/s; the sustained 32K 20+ tok/s target remains unachieved. Exact short-reference parity is complete, while final 32K correctness/performance and complete ANE prefill remain gated. Microbenchmark sources and accepted raw results are under `benchmark/`.
+The current K=0 result is 2.392 warmup-excluded tok/s at a 256-token prompt; the sustained 32K 20+ tok/s target remains unachieved. Exact short-reference parity is complete, while final 32K correctness/performance and complete ANE prefill remain gated. Microbenchmark sources and accepted raw results are under `benchmark/`.
