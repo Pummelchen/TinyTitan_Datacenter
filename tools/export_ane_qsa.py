@@ -37,6 +37,15 @@ def bf16(parts):
 SHARED_STAGES = {"moeSharedUp": "up", "moeSharedDown": "down"}
 
 
+def shared_channels(layer, rank):
+    rotation = layer % 4
+    return 192 if (rank - rotation) % 4 in (0, 1) else 128
+
+
+def shared_channel_start(layer, rank):
+    return sum(shared_channels(layer, other) for other in range(rank))
+
+
 def load_shared_stage(root, layer, stage):
     """Rank-local shared-expert slice: `shared.layer.L` placement, Q8 record with
     gate/up rows interleaved per channel (stride 2*40*68) and a down section
@@ -58,12 +67,10 @@ def load_shared_stage(root, layer, stage):
     p = placements[0]
     span = p.get("logicalRange") or {}
     channels, start = span.get("length", 0), span.get("offset", 0)
-    rotation = layer % 4
-    counts = [192 if (r - rotation) % 4 in (0, 1) else 128 for r in range(4)]
-    expected_start = sum(counts[:rank])
+    expected_start = shared_channel_start(layer, rank)
     if (p["shape"]["dimensions"] != [640, 2560] or p["logicalDimension"] != 0
             or (rank != p["authoritativeOwner"] and rank not in p.get("physicalReplicas", []))
-            or channels != counts[rank] or start != expected_start):
+            or channels != shared_channels(layer, rank) or start != expected_start):
         raise ValueError("invalid shared-expert placement or channel slice")
     relative = Path(p["payloadPath"])
     if relative.is_absolute() or ".." in relative.parts:
@@ -92,6 +99,36 @@ def load_shared_stage(root, layer, stage):
     else:
         tiles = chunk[gate_up_bytes:].reshape(2560, channels // 64, 68)
     return tiles.copy(), rank, tensor, manifest["clusterIdentity"]
+
+
+def load_shared_stage_cluster(root, layer, stage, rank=0):
+    if rank not in range(4):
+        raise ValueError("invalid artifact rank")
+    root = root.resolve()
+    if stage == "moeSharedUp":
+        full = np.empty((640, 40, 68), dtype=np.uint8)
+    elif stage == "moeSharedDown":
+        full = np.empty((2560, 10, 68), dtype=np.uint8)
+    else:
+        raise ValueError("not a shared-expert stage")
+    tensor = None
+    identity = None
+    for index in range(4):
+        local, _, local_tensor, local_identity = load_shared_stage(
+            root / f"node{index + 1}", layer, stage
+        )
+        if index == 0:
+            tensor = local_tensor
+            identity = local_identity
+        elif local_identity != identity:
+            raise ValueError("shared-expert cluster identity mismatch")
+        start = shared_channel_start(layer, index)
+        channels = shared_channels(layer, index)
+        if stage == "moeSharedUp":
+            full[start:start + channels] = local
+        else:
+            full[:, start // 64:(start + channels) // 64] = local
+    return full, rank, tensor, identity
 
 
 def load_shard(root, layer, stage="qsaQProj"):
@@ -171,7 +208,7 @@ def load_shard(root, layer, stage="qsaQProj"):
     return tiles, rank, tensor, manifest["clusterIdentity"]
 
 
-def export(root, layer, output, stage="qsaQProj"):
+def export(root, layer, output, stage="qsaQProj", cluster=False):
     if output.suffix != ".mlpackage" or output.exists():
         raise ValueError("choose a new .mlpackage output")
     stream_partition = stage.endswith("SP")
@@ -190,7 +227,10 @@ def export(root, layer, output, stage="qsaQProj"):
     if pad256 and base_stage not in SHARED_STAGES:
         raise ValueError("Pad256 exists only for the shared-expert stages")
     if base_stage in SHARED_STAGES:
-        tiles, rank, tensor, identity = load_shared_stage(root.resolve(), layer, base_stage)
+        if cluster:
+            tiles, rank, tensor, identity = load_shared_stage_cluster(root, layer, base_stage)
+        else:
+            tiles, rank, tensor, identity = load_shared_stage(root.resolve(), layer, base_stage)
     else:
         tiles, rank, tensor, identity = load_shard(root.resolve(), layer, base_stage)
     rows, groups = tiles.shape[:2]
@@ -270,7 +310,7 @@ def export(root, layer, output, stage="qsaQProj"):
     model.user_defined_metadata.update({
         "ttdd.tensor": tensor, "ttdd.rank": str(rank), "ttdd.packageDigest": digests[0],
     })
-    model.short_description = f"TTDD Qwen 3.8 rank-local {stage} projection"
+    model.short_description = f"TTDD Qwen 3.8 {'cluster-wide' if cluster else 'rank-local'} {stage} projection"
     model.save(str(output))
 
 
@@ -285,5 +325,6 @@ if __name__ == "__main__":
                                           "hcAttnDown3", "hcMLPDown3",
                                           "moeSharedUpPad256", "moeSharedDownPad256"]),
                         default="qsaQProj")
+    parser.add_argument("--cluster", action="store_true")
     args = parser.parse_args()
-    export(args.rank_package, args.layer, args.output, args.stage)
+    export(args.rank_package, args.layer, args.output, args.stage, cluster=args.cluster)

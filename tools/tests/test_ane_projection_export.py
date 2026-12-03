@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import pathlib
 import sys
 import types
 import unittest
 
 ROOT = pathlib.Path.home() / "Downloads/TTDD/models/qwen38-flash-next-hybrid/node3"
+CLUSTER_ROOT = pathlib.Path(os.environ.get("TTDD_TEST_CLUSTER_ROOT", str(ROOT.parent)))
 EXPORTER = pathlib.Path(__file__).resolve().parents[1] / "export_ane_qsa.py"
 
 # The placement reader does not use Core ML. Stub only that unused import so the
@@ -91,6 +93,24 @@ class ANEProjectionPlacementTests(unittest.TestCase):
                 self.assertEqual(rank, 2)
                 self.assertEqual(tiles.shape, (rows, groups, 68))
                 self.assertTrue(tensor.endswith(suffix))
+
+    def test_shared_stage_cluster_assembles_full_up_and_down(self) -> None:
+        cluster = CLUSTER_ROOT
+        for stage, shape in (("moeSharedUp", (640, 40, 68)), ("moeSharedDown", (2560, 10, 68))):
+            with self.subTest(stage=stage):
+                full, rank, tensor, _ = exporter.load_shared_stage_cluster(cluster, 0, stage)
+                self.assertEqual(rank, 0)
+                self.assertEqual(full.shape, shape)
+                self.assertTrue(tensor.endswith("shared_expert.up_proj.weight" if stage == "moeSharedUp" else "shared_expert.down_proj.weight"))
+                for rank_index in range(4):
+                    local, _, _, _ = exporter.load_shared_stage(cluster / f"node{rank_index + 1}", 0, stage)
+                    start = exporter.shared_channel_start(0, rank_index)
+                    channels = exporter.shared_channels(0, rank_index)
+                    if stage == "moeSharedUp":
+                        assembled = full[start:start + channels]
+                    else:
+                        assembled = full[:, start // 64:(start + channels) // 64]
+                    self.assertTrue((assembled == local).all(), f"rank {rank_index} shard mismatch")
 
     def test_projection_stage_is_rejected_for_wrong_layer_family(self) -> None:
         with self.assertRaises(ValueError):

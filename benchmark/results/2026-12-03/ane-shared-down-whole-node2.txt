@@ -1,0 +1,1 @@
+ANE shared DOWN qualification failed: unqualifiedOperation("ios16.linear")
