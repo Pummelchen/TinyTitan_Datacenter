@@ -1,0 +1,25 @@
+{
+  "incident": "ledger-ledgerrun1 deadlock (K=0)",
+  "date": "2026-12-03",
+  "binary": "bin/ttdd 9676ca14",
+  "command": "tools/throughput_ledger.sh bin/ttdd ledgerrun1 64 (256-token warm prompt, K=0, --decode-warmup 16)",
+  "outcome": "All four ranks CPU-flat (~1:18 total CPU) by wall ~2:55, blocked; killed at ~3:30 before the 1240 s watchdog. No result JSONs.",
+  "stacks": {
+    "rank0 (node1)": "DistributedModelRunner.prefill -> DistributedBatchExecutor.executeLayerBatchImpl -> allReduceFP32 -> BidirectionalRingTransport.twoHopGather +1908 -> _dispatch_group_wait_slow",
+    "rank2 (node3)": "DistributedLayerExecutor.execute(layer:position:kind:residual:) +10656 -> allReduceFP32 (SINGLE-TOKEN execution path, NOT the batch executor)",
+    "rank3 (node4)": "DistributedLayerExecutor.execute +2988 -> allReduceFP32 (single-token path, different call site)",
+    "rank1 (node2)": "CPU 1:18.18 idle-blocked; stack grep missed, presumed same class"
+  },
+  "key_findings": [
+    "K=0 batched prefill reproduces the deadlock -> NOT MTP-specific; supersedes the mtpwarm incident's MTP framing.",
+    "Path mismatch: rank0 wedged inside the BATCHED executor while rank2/3 were in the SINGLE-TOKEN DistributedLayerExecutor -> ranks entered structurally different collective framings for the same prompt.",
+    "Near-identical CPU time across ranks (~1:18) at wedge time suggests a deterministic, early trigger (same layer/chunk), not a rare race.",
+    "Prior passing 12-token gate prompts (1 token) never exercised multi-chunk batched prefill; historical 128-token K=0 runs were on the LEGACY TCP transport pre-redesign tree."
+  ],
+  "hypotheses_to_discriminate": [
+    "H1: DistributedModelRunner prefill chunking decision diverges per rank because one rank's phase/nextPosition state differs (e.g. validation or PLE branch at layer==1 only in the batch path).",
+    "H2: batchExecutor vs performForward selection differs via checkpoint/journal resume state left from the previously killed mtpwarm run on these nodes (stale journals in ~/Downloads/TTDD).",
+    "H3: a rank-local throw/retry inside the batch path falls back to single-token forwards mid-prefill (retry wrapper), desynchronizing collectives."
+  ],
+  "next": "Check per-node journal state under ~/Downloads/TTDD (stale journals from mtpwarm?), then rerun the ledger with journaling disabled/fresh dirs and a 16-token batched prompt; instrument per-rank path+layer logging if it still wedges."
+}
