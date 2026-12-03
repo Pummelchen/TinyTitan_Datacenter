@@ -1,0 +1,48 @@
+{
+  "arms": [
+    {
+      "allDecodeTokensPerSecond": 2.2302896328049493,
+      "arm": 1,
+      "configuration": "old",
+      "peakPhysicalFootprintBytes": 4262678080,
+      "warmupExcludedTokensPerSecond": 2.2942475382923075
+    },
+    {
+      "allDecodeTokensPerSecond": 2.315564903251264,
+      "arm": 2,
+      "configuration": "new",
+      "peakPhysicalFootprintBytes": 4265872984,
+      "warmupExcludedTokensPerSecond": 2.39782638568665
+    },
+    {
+      "allDecodeTokensPerSecond": 2.3123229319697822,
+      "arm": 3,
+      "configuration": "old",
+      "peakPhysicalFootprintBytes": 4257697368,
+      "warmupExcludedTokensPerSecond": 2.4136615864461612
+    },
+    {
+      "allDecodeTokensPerSecond": 2.2171653548856236,
+      "arm": 4,
+      "configuration": "new",
+      "peakPhysicalFootprintBytes": 4257893952,
+      "warmupExcludedTokensPerSecond": 2.2585767514927824
+    },
+    {
+      "allDecodeTokensPerSecond": 2.255952831723473,
+      "arm": 5,
+      "configuration": "old",
+      "peakPhysicalFootprintBytes": 4262694464,
+      "warmupExcludedTokensPerSecond": 2.393094116006976
+    }
+  ],
+  "cacheCapacity": 2240,
+  "conclusion": "reject: direction reverses across interleaved pairs; no reproducible improvement",
+  "configuration": "cache-ab-r2",
+  "firstPairDeltaPercent": 1.8637497944420378,
+  "meanNewTokensPerSecond": 2.328201568589716,
+  "meanOldTokensPerSecond": 2.3670010802484818,
+  "newRevision": "0dc67096",
+  "oldRevision": "80b84f56",
+  "secondPairDeltaPercent": -6.024899483029134
+}

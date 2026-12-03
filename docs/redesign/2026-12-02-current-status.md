@@ -40,7 +40,7 @@ The Q4 MTP expert store reduces expert I/O by 3.56× and produces approximately 
 
 ### GPU, NVMe, and scheduling
 
-Completed work includes one-CB GDN fusion, fused QSA/HC operations, batched Q8/Q4 MoE, shared-expert/NVMe overlap, preallocated scratch buffers, Metal I/O expert streaming, and autoreleasepool memory control. Speculative SSD prefetch was disabled in the current profile after measured contention; its earlier gains are historical evidence, not the current configuration. A cache-reservation undo-log candidate now replaces full-cache COW snapshots with unique-ID, generation-guarded, strict-LIFO rollback records; all 29 focused cache/executor/runner tests pass and independent lifecycle review is clean, but its physical performance A/B is pending.
+Completed work includes one-CB GDN fusion, fused QSA/HC operations, batched Q8/Q4 MoE, shared-expert/NVMe overlap, preallocated scratch buffers, Metal I/O expert streaming, and autoreleasepool memory control. Speculative SSD prefetch was disabled in the current profile after measured contention; its earlier gains are historical evidence, not the current configuration. The cache-reservation undo-log candidate was rejected and reverted after interleaved A/B: old 2.294/2.414/2.393 tok/s versus new 2.398/2.259 tok/s, with the paired direction reversing (+1.86%, −6.02%). It passed correctness review but produced no reproducible speedup (`cache-ab-r2-summary.json`).
 
 Reaching 20 tok/s requires both useful MTP acceptance and further reduction/overlap of GPU, NVMe, ring, and host overhead. Isolated hardware ceilings are not end-to-end results.
 
@@ -72,7 +72,7 @@ decision governs that integration.
 
 ## Remaining execution order
 
-1. Benchmark the reviewed cache-reservation undo log with paired, output-invariant A/Bs, then address the measured K=0 GPU, NVMe, ring, and host costs. The matched 2,240-slot sweep is complete: K=0 is fastest at 2.273/2.386 tok/s versus K=1 1.083, K=2 1.055, and K=3 0.912. Retain only reproducible zero-swap wins toward ≥20 tok/s and do not reopen the resolved pre-FC sidecar investigation.
+1. Profile and reduce the measured K=0 GPU, NVMe, ring, and host costs with paired, output-invariant A/Bs. The cache-reservation undo log was rejected and reverted after paired directions reversed, so it receives no performance credit. The matched 2,240-slot sweep is complete: K=0 is fastest at 2.273/2.386 tok/s versus K=1 1.083, K=2 1.055, and K=3 0.912. Retain only reproducible zero-swap wins toward ≥20 tok/s and do not reopen the resolved pre-FC sidecar investigation.
 2. Treat MTP as an optimization target only if draft/verification overhead can be reduced enough to beat K=0; useful acceptance alone is not a speedup claim.
 3. Execute the M5-4 plan: shared-expert mapping and DOWN placement, nonlinear/state qualification, fail-closed hot-path interception, artifact deployment, and distributed 32K parity/performance/resource gates.
 4. Build/attest/deploy final current `main`, then pass sustained 32K qualification at ≥20.0 tok/s with zero swap and ≤5,120 MiB/node in that same configuration.
