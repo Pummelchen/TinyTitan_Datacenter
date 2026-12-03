@@ -6,6 +6,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -270,6 +271,12 @@ static int wt_send_datagram(wt_tb4_message_channel_t *channel, const uint8_t *pa
   } while (written < 0 && errno == EINTR && !channel->closed);
   if (written < 0) {
     int error = errno;
+    if (getenv("TTDD_TB4_TRACE_IO") != NULL) {
+      char peer_text[INET_ADDRSTRLEN];
+      inet_ntop(AF_INET, &channel->peer.sin_addr, peer_text, sizeof(peer_text));
+      fprintf(stderr, "TB4IO sendto errno=%d peer=%s:%u bytes=%zu\n",
+              error, peer_text, (unsigned int)ntohs(channel->peer.sin_port), length);
+    }
     return error == EAGAIN || error == EWOULDBLOCK ? WT_ERR_TIMEOUT : wt_io_failure(error);
   }
   return (size_t)written == length ? WT_OK : wt_io_failure(EIO);
