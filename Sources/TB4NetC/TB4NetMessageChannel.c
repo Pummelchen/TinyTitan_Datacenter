@@ -262,6 +262,19 @@ static void wt_reset_faults(wt_message_faults_t *faults) {
   faults->truncate_data = WT_NONE_U32;
 }
 
+const char *wt_tb4_message_channel_trace_kind(uint32_t flags) {
+  switch (flags) {
+    case WTB4_FLAG_DATA: return "DATA";
+    case WTB4_FLAG_PARITY: return "PARITY";
+    case WTB4_FLAG_START: return "START";
+    case WTB4_FLAG_READY: return "READY";
+    case WTB4_FLAG_NACK: return "NACK";
+    case WTB4_FLAG_DONE: return "DONE";
+    case WTB4_FLAG_FIN: return "FIN";
+    default: return "UNKNOWN";
+  }
+}
+
 static int wt_send_datagram(wt_tb4_message_channel_t *channel, const uint8_t *packet, size_t length) {
   if (channel->closed) return WT_ERR_CLOSED;
   ssize_t written;
@@ -274,8 +287,14 @@ static int wt_send_datagram(wt_tb4_message_channel_t *channel, const uint8_t *pa
     if (getenv("TTDD_TB4_TRACE_IO") != NULL) {
       char peer_text[INET_ADDRSTRLEN];
       inet_ntop(AF_INET, &channel->peer.sin_addr, peer_text, sizeof(peer_text));
-      fprintf(stderr, "TB4IO sendto errno=%d peer=%s:%u bytes=%zu\n",
-              error, peer_text, (unsigned int)ntohs(channel->peer.sin_port), length);
+      wtb4_hdr_t header;
+      memset(&header, 0, sizeof(header));
+      if (length >= WTB4_HDR_SIZE) memcpy(&header, packet, WTB4_HDR_SIZE);
+      fprintf(stderr,
+              "TB4IO sendto errno=%d peer=%s:%u bytes=%zu operation=%s transfer=%u packet=%u\n",
+              error, peer_text, (unsigned int)ntohs(channel->peer.sin_port), length,
+              wt_tb4_message_channel_trace_kind(header.flags), header.transfer_id,
+              header.packet_index);
     }
     return error == EAGAIN || error == EWOULDBLOCK ? WT_ERR_TIMEOUT : wt_io_failure(error);
   }

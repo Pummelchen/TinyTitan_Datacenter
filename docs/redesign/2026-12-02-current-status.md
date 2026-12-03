@@ -4,7 +4,7 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 
 ## Current snapshot
 
-- Published source: `main`; production code includes the decode fix (`eba753fa`), capture instrumentation (`9676ca14`), ANE artifact-index/backend registry hook (`14fe46c7`/`988d3483`), and ring tracing (`e1c36c10`). Results below retain the exact revision that produced each measurement.
+- Published source: `main`; production code includes the decode fix (`eba753fa`), capture instrumentation (`9676ca14`), ANE artifact-index/backend registry hook (`14fe46c7`/`988d3483`), ring tracing (`e1c36c10`), and opt-in failed-`sendto` packet-kind tracing (`TTDD_TB4_TRACE_IO=1`). Results below retain the exact revision that produced each measurement.
 - Deployed node executable: `~/Downloads/TTDD/bin/ttdd` from `9676ca14`, SHA-256 `128f0f2e26a7419e495c31b7326ee81486fd12e1632c6b4843eb2c4f2b87495d`, on all four nodes with matching receipt. It is the `eba753fa` decode plus the `--dump-target-hidden`/`--dump-mtp-draft-fields` capture flags (with pre-FC branch split) and reproduces the exact frozen 5/5 reference gate (`gate-final-9676`); the `eba753fa` build is retained as `bin/ttdd-eba753fa`.
 - Milestones **M0, M1, M2, M3, and M4 are 100% complete** under their recorded Phase A gates. M5 is active.
 - All base packages, BF16 MTP overlays, and Q4 MTP expert overlays are deployed and verified on `node1`–`node4`.
@@ -72,7 +72,7 @@ decision governs that integration.
 
 ## Remaining execution order
 
-1. Run `tools/throughput_ledger.sh bin/ttdd <tag> 64` on the fixed nodes and publish the warmup-excluded decode rate, per-node memory, and zero-swap ledger. The interim 1.886 tok/s at 256-token context is not a replacement baseline; the 2.789 tok/s pre-fix figure remains historical.
+1. Localize the reproduced intermittent `ioFailed(49)` with failed-`sendto` operation tracing, restore a clean four-rank run, then run `tools/throughput_ledger.sh bin/ttdd <tag> 64` and publish the warmup-excluded decode rate, per-node memory, and zero-swap ledger. The interim 1.886 tok/s at 256-token context and the traced 2.215 tok/s diagnostic run are not replacement baselines; the 2.789 tok/s pre-fix figure remains historical.
 2. Measure warm 256-token K=1 MTP acceptance using `mtpProposed`, `mtpAccepted`, and `decodeTokensPerSecond`; investigate only with the existing field-dump tools if acceptance remains near zero. Do not reopen the resolved pre-FC sidecar investigation.
 3. Run paired, output-invariant optimization A/Bs for the measured GPU, NVMe, ring, and host overheads, retaining only reproducible zero-swap wins toward ≥20 tok/s.
 4. Execute the M5-4 plan: shared-expert mapping and DOWN placement, nonlinear/state qualification, fail-closed hot-path interception, artifact deployment, and distributed 32K parity/performance/resource gates.
@@ -89,7 +89,7 @@ decision governs that integration.
 
 ## Open diagnostics
 
-- **Transport/ring diagnostics are resolved.** The earlier `ioFailed(49)` attempt did not reproduce, and the later batched-prefill stalls were traced to stale ring state after hard-killing ranks, not a collective-protocol defect (`d0144e9d`/`77fb842e`). Never terminate ranks mid-run; let the watchdog complete coordinated abort and run preflight before distributed work. `TTDD_RING_TRACE=1` remains available for future incidents.
+- **Intermittent `ioFailed(49)` is reopened and under localization.** Short reference runs and one 64-token traced run completed, but other 64-token attempts failed or stalled during prefill/abort. The completing diagnostic run produced approximately 2.215 tok/s, 64 identical tokens per rank, zero swap, and a maximum physical footprint of 4,266,348,072 bytes; it also logged `sendto errno=49`, so it is not a qualified baseline. A separate attempt ended through the whole-run watchdog without JSON reports. The latest trace captured a 64-byte failed send to `10.44.12.1:44550` at gather layer 24, sequence 7716. Packet-kind/transfer/packet tracing is now covered by a red/green node2 test and 24 passing behavioral TB4Net tests; the next traced run must identify whether the failed operation is DATA/PARITY or control traffic before any transport fix. The earlier stale-ring diagnosis remains valid for the hard-kill incidents: never terminate ranks mid-run; let the watchdog complete coordinated abort and run preflight before distributed work.
 - **The real reduced-TT first-draft capture exists and its attribution is closed.** The qualified fixed-decode target residual was fed through the validated reduced install. Branch decomposition showed TTDD's pre-FC fusion faithful to the original BF16 weights; the divergence belongs to the reduced TT sidecar and is not a TTDD convention bug (`3a81a5e8`). Both isolated draft tokens still miss target `5513`, so this golden validates plumbing only and is not an acceptance oracle. Useful warm-context K=1 acceptance remains pending.
 
 ## Historical evidence

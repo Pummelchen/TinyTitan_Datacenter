@@ -247,6 +247,31 @@ final class TB4NetMessageChannelTests: XCTestCase {
         }
     }
 
+    func testTracePacketKindsCoverDataParityAndControlPackets() throws {
+        let symbol = dlsym(dlopen(nil, RTLD_LAZY), "wt_tb4_message_channel_trace_kind")
+        guard let symbol else {
+            return XCTFail("TB4Net trace packet-kind resolver is unavailable")
+        }
+        let traceKind = unsafeBitCast(
+            symbol,
+            to: (@convention(c) (UInt32) -> UnsafePointer<CChar>?).self
+        )
+        let cases: [(flags: UInt32, expected: String)] = [
+            (0x01, "DATA"),
+            (0x02, "PARITY"),
+            (0x04, "START"),
+            (0x08, "READY"),
+            (0x10, "NACK"),
+            (0x20, "DONE"),
+            (0x40, "FIN"),
+            (0x80, "UNKNOWN"),
+        ]
+        for testCase in cases {
+            let actual = try XCTUnwrap(traceKind(testCase.flags))
+            XCTAssertEqual(String(cString: actual), testCase.expected)
+        }
+    }
+
     func testIOErrorMappingUsesCapturedSyscallErrorInsteadOfAmbientErrno() {
         errno = EOWNERDEAD
         XCTAssertEqual(
