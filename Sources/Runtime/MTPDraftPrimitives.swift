@@ -119,7 +119,8 @@ public enum MTPPreFC {
 
     public static func combine(
         hidden: [Float], embedding: [Float], hiddenNorm: [Float], embeddingNorm: [Float],
-        fcHidden: ([Float]) throws -> [Float], fcEmbedding: ([Float]) throws -> [Float]
+        fcHidden: ([Float]) throws -> [Float], fcEmbedding: ([Float]) throws -> [Float],
+        branchSink: ((String, [Float]) -> Void)? = nil
     ) throws -> MTPPreFCOutput {
         guard hidden.count == hiddenWidth, hiddenNorm.count == hiddenWidth,
               embedding.count == hiddenDim, embeddingNorm.count == hiddenDim
@@ -139,6 +140,8 @@ public enum MTPPreFC {
         let projectedEmbedding = try MTPBF16.rounded(
             fcEmbedding(normalizedEmbedding), count: hiddenDim, "MTP fc_embedding"
         )
+        branchSink?("normalized_embedding", normalizedEmbedding)
+        branchSink?("projected_embedding", projectedEmbedding)
         let collapsed = try MTPBF16.rounded((0..<hiddenDim).map { column in
             var sum = Float.zero
             for stream in 0..<streams { sum += normalizedHidden[stream * hiddenDim + column] }
@@ -147,6 +150,8 @@ public enum MTPPreFC {
         let projectedHidden = try MTPBF16.rounded(
             fcHidden(collapsed), count: hiddenDim, "MTP fc_hidden"
         )
+        branchSink?("collapsed", collapsed)
+        branchSink?("projected_hidden", projectedHidden)
         let fused = try MTPBF16.rounded(
             projectedHidden.indices.map { projectedHidden[$0] + projectedEmbedding[$0] },
             count: hiddenDim, "MTP pre-FC fusion"
@@ -590,7 +595,7 @@ public enum MTPDraftExecutor {
         stageSink?("draft_embedding", embedding)
         let combined = try MTPPreFC.combine(
             hidden: hidden, embedding: embedding, hiddenNorm: hiddenNorm, embeddingNorm: embeddingNorm,
-            fcHidden: fcHidden, fcEmbedding: fcEmbedding
+            fcHidden: fcHidden, fcEmbedding: fcEmbedding, branchSink: stageSink
         )
         stageSink?("prefc_fused", combined.residual)
         let attention = try operations.attentionRead(combined.residual)
