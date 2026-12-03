@@ -225,7 +225,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         return partition
     }
 
-    private func aneProjectBatch(
+    func aneProjectBatch(
         layer: Int, stage: ANEPrefillStage, inputs: [[Float]]
     ) throws -> [[Float16]] {
         guard let partition = try anePartition(layer: layer, stage: stage, chunkWidth: inputs.count) else {
@@ -238,7 +238,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         return try partition.project(projected)
     }
 
-    private func aneHCUpBatch(
+    func aneHCUpBatch(
         layer: Int, stage: ANEPrefillStage, inputs: [[Float]]
     ) throws -> [[Float16]] {
         guard let partition = try anePartition(layer: layer, stage: stage, chunkWidth: inputs.count) else {
@@ -1051,22 +1051,35 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let scalarBuf = try context.makeSharedBuffer(byteCount: batchSize * 4)
         let hiddenBuf = try context.makeSharedBuffer(byteCount: batchSize * weights.channels * 4)
         let downBuf = try context.makeSharedBuffer(byteCount: batchSize * configuration.hiddenDim * 4)
+        let useANE = anePrefillActive && anePrefillRegistry != nil
+        if useANE {
+            let sharedGateOutput = try aneProjectBatch(
+                layer: layer, stage: .moeSharedGate, inputs: inputs
+            )
+            let upOutput = try aneProjectBatch(
+                layer: layer, stage: .moeSharedUp, inputs: inputs
+            )
+            try copy(sharedGateOutput.flatMap { $0 }.map(Float.init), to: scalarBuf)
+            try copy(upOutput.flatMap { $0 }.map(Float.init), to: upBuf)
+        }
         try gpu("shared.batch_gemm") { command in
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
                 tiles: weights.gate, x: xBuf, y: gateBuf,
                 rows: weights.channels, cols: configuration.hiddenDim, tokenCount: batchSize
             )
-            try MetalOps.encodeInlineQ8GEMM(
-                context: context, commandBuffer: command,
-                tiles: weights.up, x: xBuf, y: upBuf,
-                rows: weights.channels, cols: configuration.hiddenDim, tokenCount: batchSize
-            )
-            try MetalOps.encodeInlineQ8GEMM(
-                context: context, commandBuffer: command,
-                tiles: sharedGateBuf, x: xBuf, y: scalarBuf,
-                rows: 1, cols: configuration.hiddenDim, tokenCount: batchSize
-            )
+            if !useANE {
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: command,
+                    tiles: weights.up, x: xBuf, y: upBuf,
+                    rows: weights.channels, cols: configuration.hiddenDim, tokenCount: batchSize
+                )
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: command,
+                    tiles: sharedGateBuf, x: xBuf, y: scalarBuf,
+                    rows: 1, cols: configuration.hiddenDim, tokenCount: batchSize
+                )
+            }
             try MetalOps.encodeSharedSwiGLUFP16(
                 context: context, commandBuffer: command,
                 gate: gateBuf, up: upBuf, out: hiddenBuf, count: batchSize * weights.channels

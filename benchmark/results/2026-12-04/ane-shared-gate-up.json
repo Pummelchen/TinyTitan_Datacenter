@@ -1,0 +1,23 @@
+{
+  "scope": "Prefill-only shared-expert gate and up projection ANE substitution",
+  "node": "node1",
+  "rank": 0,
+  "layer": 0,
+  "packageDigest": "76e595d9412b274137dc8d8b6e13d95f21913bc1af5212d3f03a8af2276fe2b4",
+  "test": "ANESharedExpertIntegrationTests.testLayerZeroSharedGateAndUpMatchMetalAndFailClosedWithoutPartitions",
+  "status": "passed",
+  "tokensCompared": 2,
+  "outputsPerToken": 2560,
+  "tolerance": "ReferenceTolerance.fp16",
+  "metalInactivePath": "unchanged",
+  "emptyRegistry": "failed closed at moeSharedGate",
+  "sharedUpOutputRows": 192,
+  "sharedDown": "unqualified and remains Metal",
+  "nonlinearOperations": "remain Metal",
+  "completeSharedExpertANEIntegration": false,
+  "independentVerification": {
+    "executed": 1,
+    "failures": 0,
+    "seconds": 30.703
+  }
+}
