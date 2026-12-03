@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Focused tests for the golden-vs-TTDD first-draft field comparator."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import struct
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tt-mtp-capture"))
+import compare_draft_fields as comparator
+
+
+WIDTHS = comparator.WIDTHS
+
+
+def write_tt_capture(root: pathlib.Path, overrides: dict[str, list[float]] | None = None) -> None:
+    manifest = {
+        "format": "ttdd-tt-mtp-first-draft-v1",
+        "tt_revision": comparator.TT_REVISION if hasattr(comparator, "TT_REVISION") else "x",
+        "prompt_token_ids": [100], "boundary_token_id": 3709,
+        "start_position": 0, "predict_next": True, "draft_token_id": 5513,
+        "tensors": {},
+    }
+    for name, count in WIDTHS.items():
+        values = [0.0] * count
+        if overrides and name in overrides:
+            values[: len(overrides[name])] = overrides[name]
+        payload = (
+            struct.pack("<" + "I" * count, *[int(v) for v in values])
+            if name == "route_ids"
+            else struct.pack("<" + "e" * count, *values)
+        )
+        (root / (name + ("." if name != "route_ids" else ".") + ("u32" if name == "route_ids" else "f16"))).write_bytes(payload)
+    (root / "manifest.json").write_text(json.dumps(manifest))
+
+
+def write_ttdd_capture(root: pathlib.Path, overrides: dict[str, list[float]] | None = None) -> None:
+    manifest = {"format": "ttdd-mtp-draft-fields-v1", "boundaryToken": 3709,
+                "draftToken": 5513, "promptTokenIDs": [100], "fields": []}
+    for name, count in WIDTHS.items():
+        values = [0.0] * count
+        if overrides and name in overrides:
+            values[: len(overrides[name])] = overrides[name]
+        ttdd_name = comparator.TTDD_NAMES.get(name, name)
+        (root / (ttdd_name + ".f32")).write_bytes(struct.pack("<" + "f" * count, *values))
+    (root / "manifest.json").write_text(json.dumps(manifest))
+
+
+class CompareDraftFieldsTests(unittest.TestCase):
+    def test_all_zero_fields_report_all_exact_and_draft_tokens_match(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            tt = pathlib.Path(temp) / "tt"
+            ttdd = pathlib.Path(temp) / "ttdd"
+            tt.mkdir(); ttdd.mkdir()
+            write_tt_capture(tt)
+            write_ttdd_capture(ttdd)
+            report = self._compare(tt, ttdd)
+            self.assertIsNone(report["firstUnequalField"])
+            self.assertEqual({f["status"] for f in report["fields"]}, {"exact"})
+            self.assertEqual(report["ttDraftToken"], report["ttddDraftToken"])
+
+    def test_out_of_tolerance_change_names_first_unequal_field(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            tt = pathlib.Path(temp) / "tt"
+            ttdd = pathlib.Path(temp) / "ttdd"
+            tt.mkdir(); ttdd.mkdir()
+            write_tt_capture(tt)
+            write_ttdd_capture(ttdd, {"attention_input": [1.0]})
+            report = self._compare(tt, ttdd)
+            self.assertEqual(report["firstUnequalField"], "attention_input")
+            entry = next(f for f in report["fields"] if f["field"] == "attention_input")
+            self.assertEqual(entry["status"], "overTolerance")
+            self.assertEqual(entry["firstOverToleranceIndex"], 0)
+
+    def test_route_id_change_is_reported_as_route_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            tt = pathlib.Path(temp) / "tt"
+            ttdd = pathlib.Path(temp) / "ttdd"
+            tt.mkdir(); ttdd.mkdir()
+            write_tt_capture(tt)
+            write_ttdd_capture(ttdd, {"route_ids": [7]})
+            report = self._compare(tt, ttdd)
+            self.assertEqual(report["firstUnequalField"], "route_ids")
+
+    def _compare(self, tt: pathlib.Path, ttdd: pathlib.Path) -> dict:
+        import io
+        from contextlib import redirect_stdout
+        argv = sys.argv
+        sys.argv = ["compare", "--tt", str(tt), "--ttdd", str(ttdd)]
+        buffer = io.StringIO()
+        try:
+            with redirect_stdout(buffer):
+                code = comparator.main()
+        finally:
+            sys.argv = argv
+        self.assertIn(code, (0, 1))
+        return json.loads(buffer.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

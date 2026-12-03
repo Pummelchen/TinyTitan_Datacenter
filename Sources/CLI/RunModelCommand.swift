@@ -47,6 +47,7 @@ public struct RunModelOptions: Equatable, Sendable {
     public let requireQualification: Bool
     public let outputPath: URL?
     public let targetHiddenDump: URL?
+    public let mtpDraftFieldsDir: URL?
 
     public static func defaultPackagesRoot() -> URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -71,6 +72,7 @@ public struct RunModelOptions: Equatable, Sendable {
         var requireQualification = false
         var outputPath: URL?
         var targetHiddenDump: URL?
+        var mtpDraftFieldsDir: URL?
 
         var i = 0
         func nextValue(_ flag: String) throws -> String {
@@ -150,6 +152,10 @@ public struct RunModelOptions: Equatable, Sendable {
                 let raw = try nextValue(flag)
                 guard !raw.isEmpty else { throw RunModelCLIError.invalidOptionValue(flag, raw) }
                 targetHiddenDump = URL(fileURLWithPath: raw)
+            case "--dump-mtp-draft-fields":
+                let raw = try nextValue(flag)
+                guard !raw.isEmpty else { throw RunModelCLIError.invalidOptionValue(flag, raw) }
+                mtpDraftFieldsDir = URL(fileURLWithPath: raw)
             default:
                 throw RunModelCLIError.unknownOption(flag)
             }
@@ -180,7 +186,8 @@ public struct RunModelOptions: Equatable, Sendable {
             timeoutSeconds: timeoutSeconds,
             requireQualification: requireQualification,
             outputPath: outputPath,
-            targetHiddenDump: targetHiddenDump
+            targetHiddenDump: targetHiddenDump,
+            mtpDraftFieldsDir: mtpDraftFieldsDir
         )
     }
 }
@@ -267,6 +274,50 @@ public enum RunModelCommand {
         }
         var bits = residual.map { $0.bitPattern.littleEndian }
         return Data(bytes: &bits, count: bits.count * MemoryLayout<UInt16>.stride)
+    }
+
+    // Writes the captured first-draft stage tensors as flat little-endian fields
+    // under a contained directory, mirroring the TT first-draft golden layout so the
+    // TTDD and TT ordered-field sequences can be diffed element-for-element.
+    static func writeMTPDraftFields(
+        _ fields: [(name: String, values: [Float])],
+        directory: URL, under root: URL,
+        boundaryToken: Int, draftToken: Int, promptTokens: [Int]
+    ) throws {
+        for field in fields {
+            let safeFile = try PathContainment.resolveContainedOutputFile(
+                directory.appending(path: field.name + ".f32"), under: root
+            )
+            try FileManager.default.createDirectory(
+                at: safeFile.deletingLastPathComponent(), withIntermediateDirectories: true
+            )
+            var words = field.values.map { $0.bitPattern.littleEndian }
+            try Data(bytes: &words, count: words.count * MemoryLayout<UInt32>.stride)
+                .write(to: safeFile, options: .atomic)
+        }
+        struct FieldIndex: Encodable {
+            let name: String
+            let count: Int
+        }
+        struct DraftFieldManifest: Encodable {
+            let format: String
+            let boundaryToken: Int
+            let draftToken: Int
+            let promptTokenIDs: [Int]
+            let fields: [FieldIndex]
+        }
+        let manifest = DraftFieldManifest(
+            format: "ttdd-mtp-draft-fields-v1",
+            boundaryToken: boundaryToken, draftToken: draftToken,
+            promptTokenIDs: promptTokens,
+            fields: fields.map { FieldIndex(name: $0.name, count: $0.values.count) }
+        )
+        let manifestURL = try PathContainment.resolveContainedOutputFile(
+            directory.appending(path: "manifest.json"), under: root
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(manifest).write(to: manifestURL, options: .atomic)
     }
 
     private static func execute(
@@ -384,6 +435,11 @@ public enum RunModelCommand {
             var mtpAcceptedTotal = 0
             var mtpDraftedTokens: [Int] = []
             var mtpDraftNs: UInt64 = 0
+            var mtpFirstDraftFields: [(name: String, values: [Float])] = []
+            var mtpDraftFieldSink: ((String, [Float]) -> Void)? =
+                options.mtpDraftFieldsDir == nil ? nil : { name, values in
+                    mtpFirstDraftFields.append((name, values))
+                }
             let tDecodeStart = DispatchTime.now().uptimeNanoseconds
             var decodeSteps = 0
             if canDecode {
@@ -413,6 +469,8 @@ public enum RunModelCommand {
                             try runtime.coordinatedTransport.broadcastFP32(&broadcastEmb, root: root)
                             let tDraft0 = DispatchTime.now().uptimeNanoseconds
                             var draftedToken = 0
+                            let isFirstDraft = mtpDraftedTokens.isEmpty
+                            let boundaryToken = draftTok
                             let draftResult = try mtpAdapter.draft(
                                 hidden: draftHidden,
                                 embedding: broadcastEmb,
@@ -425,13 +483,23 @@ public enum RunModelCommand {
                                     )
                                     draftedToken = decision.token
                                     return [decision.logit]
-                                }
+                                },
+                                stageSink: isFirstDraft ? mtpDraftFieldSink : nil
                             )
                             mtpDraftNs += DispatchTime.now().uptimeNanoseconds - tDraft0
                             mtpSnapshots.append(MTPDraftStateSnapshot(state: mtpState))
                             draftHidden = draftResult.residual
                             drafts.append(draftedToken)
                             mtpDraftedTokens.append(draftedToken)
+                            if isFirstDraft, let fieldsDir = options.mtpDraftFieldsDir {
+                                mtpDraftFieldSink = nil
+                                try Self.writeMTPDraftFields(
+                                    mtpFirstDraftFields,
+                                    directory: fieldsDir, under: ttddRoot,
+                                    boundaryToken: boundaryToken, draftToken: draftedToken,
+                                    promptTokens: options.promptTokens
+                                )
+                            }
                             draftTok = draftedToken
                         }
                         mtpProposedTotal += drafts.count

@@ -828,6 +828,7 @@ public enum MTPHyperConnectionPart: Sendable {
 
 public final class MTPDraftPrimitiveAdapter {
     private let tensors: MTPBF16TensorAdapter
+    private var activeSink: ((String, [Float]) -> Void)?
 
     public init(tensors: MTPBF16TensorAdapter) {
         self.tensors = tensors
@@ -918,6 +919,9 @@ public final class MTPDraftPrimitiveAdapter {
         let keys = qkvIdx[1]
         let values = qkvIdx[2]
         let fusedIndex = qkvIdx[3]
+        activeSink?("qsa_q_raw", queryGate)
+        activeSink?("qsa_k_raw", keys)
+        activeSink?("qsa_v_raw", values)
         let indexQuery = Array(fusedIndex.prefix(indexerHeads * idim))
         let indexKey = Array(fusedIndex.suffix(idim))
         let attention = try MTPDraftQSA.run(
@@ -945,6 +949,8 @@ public final class MTPDraftPrimitiveAdapter {
             named: "\(prefix).gate.weight", input: input, precision: .fp32
         )
         let routes = try MTPRouter.select(logits: logits, topK: min(10, logits.count))
+        activeSink?("route_ids", routes.map { Float($0.expertID) })
+        activeSink?("route_weights", routes.map(\.weight))
         var routed = [Float](repeating: 0, count: input.count)
         let expertIDs = routes.map(\.expertID)
         let gateUps = try tensors.expertGEMVBatch(
@@ -998,19 +1004,27 @@ public final class MTPDraftPrimitiveAdapter {
 
     public func draft(
         hidden: [Float], embedding: [Float], state: MTPDraftState,
-        lmHead: @escaping ([Float]) throws -> [Float]
+        lmHead: @escaping ([Float]) throws -> [Float],
+        stageSink: ((String, [Float]) -> Void)? = nil
     ) throws -> MTPDraftResult {
-        try MTPDraftExecutor.run(
+        activeSink = { [stageSink] name, values in stageSink?(name, values) }
+        defer { activeSink = nil }
+        return try MTPDraftExecutor.run(
             hidden: hidden, embedding: embedding,
             hiddenNorm: tensors.bf16Values(named: "mtp.pre_fc_norm_hidden.weight"),
             embeddingNorm: tensors.bf16Values(named: "mtp.pre_fc_norm_embedding.weight"),
             fcHidden: { try tensors.gemv(named: "mtp.fc_hidden.weight", input: $0) },
             fcEmbedding: { try tensors.gemv(named: "mtp.fc_embedding.weight", input: $0) },
-            operations: operations(lmHead: lmHead), state: state
+            operations: operations(lmHead: lmHead), state: state, stageSink: stageSink
         )
     }
 
-    public func commit(hidden: [Float], embedding: [Float], state: MTPDraftState) throws {
+    public func commit(
+        hidden: [Float], embedding: [Float], state: MTPDraftState,
+        stageSink: ((String, [Float]) -> Void)? = nil
+    ) throws {
+        activeSink = { [stageSink] name, values in stageSink?(name, values) }
+        defer { activeSink = nil }
         try MTPDraftExecutor.commit(
             hidden: hidden, embedding: embedding,
             hiddenNorm: tensors.bf16Values(named: "mtp.pre_fc_norm_hidden.weight"),
@@ -1020,7 +1034,7 @@ public final class MTPDraftPrimitiveAdapter {
             operations: operations(lmHead: { _ in
                 throw MTPError.invalidTransaction("no-head commit invoked LM head")
             }),
-            state: state
+            state: state, stageSink: stageSink
         )
     }
 

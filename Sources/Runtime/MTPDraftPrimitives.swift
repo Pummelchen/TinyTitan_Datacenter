@@ -529,19 +529,23 @@ public enum MTPDraftExecutor {
     public static func run(
         hidden: [Float], embedding: [Float], hiddenNorm: [Float], embeddingNorm: [Float],
         fcHidden: ([Float]) throws -> [Float], fcEmbedding: ([Float]) throws -> [Float],
-        operations: MTPDraftLayerOperations, state: MTPDraftState
+        operations: MTPDraftLayerOperations, state: MTPDraftState,
+        stageSink: ((String, [Float]) -> Void)? = nil
     ) throws -> MTPDraftResult {
         let snapshot = MTPDraftStateSnapshot(state: state)
         do {
             let layer = try executeLayer(
                 hidden: hidden, embedding: embedding, hiddenNorm: hiddenNorm, embeddingNorm: embeddingNorm,
-                fcHidden: fcHidden, fcEmbedding: fcEmbedding, operations: operations, state: state
+                fcHidden: fcHidden, fcEmbedding: fcEmbedding, operations: operations, state: state,
+                stageSink: stageSink
             )
             let mixed = try operations.mixerRead(layer.residual)
             try require(mixed.normalized.count == MTPPreFC.hiddenWidth, "MTP mixer HC norm")
             let sampleHidden = try MTPBF16.rounded(
                 mixed.input, count: MTPPreFC.hiddenDim, "MTP mixer HC input"
             )
+            stageSink?("mixer_input", mixed.input)
+            stageSink?("mixer_normalized", mixed.normalized)
             let logits = try operations.lmHead(sampleHidden)
             let token = try MTPBF16.greedyArgmax(logits)
             let result = MTPDraftResult(
@@ -559,13 +563,15 @@ public enum MTPDraftExecutor {
     public static func commit(
         hidden: [Float], embedding: [Float], hiddenNorm: [Float], embeddingNorm: [Float],
         fcHidden: ([Float]) throws -> [Float], fcEmbedding: ([Float]) throws -> [Float],
-        operations: MTPDraftLayerOperations, state: MTPDraftState
+        operations: MTPDraftLayerOperations, state: MTPDraftState,
+        stageSink: ((String, [Float]) -> Void)? = nil
     ) throws {
         let snapshot = MTPDraftStateSnapshot(state: state)
         do {
             let layer = try executeLayer(
                 hidden: hidden, embedding: embedding, hiddenNorm: hiddenNorm, embeddingNorm: embeddingNorm,
-                fcHidden: fcHidden, fcEmbedding: fcEmbedding, operations: operations, state: state
+                fcHidden: fcHidden, fcEmbedding: fcEmbedding, operations: operations, state: state,
+                stageSink: stageSink
             )
             state.apply(residual: layer.residual, multiHidden: layer.multiHidden)
         } catch {
@@ -577,19 +583,26 @@ public enum MTPDraftExecutor {
     private static func executeLayer(
         hidden: [Float], embedding: [Float], hiddenNorm: [Float], embeddingNorm: [Float],
         fcHidden: ([Float]) throws -> [Float], fcEmbedding: ([Float]) throws -> [Float],
-        operations: MTPDraftLayerOperations, state: MTPDraftState
+        operations: MTPDraftLayerOperations, state: MTPDraftState,
+        stageSink: ((String, [Float]) -> Void)?
     ) throws -> LayerResult {
+        stageSink?("target_hidden", hidden)
+        stageSink?("draft_embedding", embedding)
         let combined = try MTPPreFC.combine(
             hidden: hidden, embedding: embedding, hiddenNorm: hiddenNorm, embeddingNorm: embeddingNorm,
             fcHidden: fcHidden, fcEmbedding: fcEmbedding
         )
+        stageSink?("prefc_fused", combined.residual)
         let attention = try operations.attentionRead(combined.residual)
         try require(attention.input.count == MTPPreFC.hiddenDim, "MTP attention HC input")
         try require(attention.normalized.count == MTPPreFC.hiddenWidth, "MTP attention HC norm")
+        stageSink?("attention_input", attention.input)
+        stageSink?("attention_normalized", attention.normalized)
         let qsa = try MTPBF16.rounded(
             operations.qsa(attention.input, state.nextPosition, state.qsa),
             count: MTPPreFC.hiddenDim, "MTP QSA"
         )
+        stageSink?("attention_output", qsa)
         let attentionResidual = try MTPBF16.rounded(
             operations.attentionWrite(combined.residual, attention.normalized, qsa),
             count: MTPPreFC.hiddenWidth, "MTP attention HC write"
@@ -597,13 +610,17 @@ public enum MTPDraftExecutor {
         let mlp = try operations.mlpRead(attentionResidual)
         try require(mlp.input.count == MTPPreFC.hiddenDim, "MTP MLP HC input")
         try require(mlp.normalized.count == MTPPreFC.hiddenWidth, "MTP MLP HC norm")
+        stageSink?("mlp_input", mlp.input)
+        stageSink?("mlp_normalized", mlp.normalized)
         let multiHidden = try MTPBF16.rounded(
             operations.moe(mlp.input), count: MTPPreFC.hiddenDim, "MTP MoE"
         )
+        stageSink?("moe_output", multiHidden)
         let residual = try MTPBF16.rounded(
             operations.mlpWrite(attentionResidual, mlp.normalized, multiHidden),
             count: MTPPreFC.hiddenWidth, "MTP MLP HC write"
         )
+        stageSink?("draft_residual", residual)
         return LayerResult(residual: residual, multiHidden: multiHidden)
     }
 
