@@ -6,6 +6,11 @@ import Core
 /// Uses dedicated high-priority `DispatchQueue`s (never Swift cooperative-pool actors)
 /// and preallocated 64-byte-aligned scratch buffers for zero per-token allocation.
 public final class BidirectionalRingTransport: @unchecked Sendable {
+    public static let traceEnabled = ProcessInfo.processInfo.environment["TTDD_RING_TRACE"] != nil
+    public static func trace(_ message: String) {
+        FileHandle.standardError.write(Data("RINGTRACE \(message)\n".utf8))
+    }
+
     public let rank: Rank
     public let clusterDigest: Digest
     public let digestPrefix: UInt64
@@ -58,6 +63,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     }
 
     public func abort() throws {
+        if Self.traceEnabled { BidirectionalRingTransport.trace("ABORT injected (seq=\(sequenceID))") }
         let header = WireFrameHeader(
             messageType: .abort, senderRank: rank, hopIndex: 0, layer: 0xFF,
             payloadLength: 0, sequenceID: nextSeq(), clusterDigestPrefix: digestPrefix
@@ -244,6 +250,9 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     ) throws {
         let lenU32 = UInt32(byteCount)
         let seq1 = nextSeq()
+        if Self.traceEnabled {
+            BidirectionalRingTransport.trace("gather type=\(messageType.rawValue) layer=\(layer) seq=\(seq1) bytes=\(byteCount)")
+        }
         let hdr1 = WireFrameHeader(
             messageType: messageType,
             senderRank: rank,

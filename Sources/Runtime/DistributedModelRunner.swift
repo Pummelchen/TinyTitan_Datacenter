@@ -1,5 +1,6 @@
 import Foundation
 import Core
+import Transport
 
 public enum DistributedModelRunnerError: Error, Equatable, Sendable {
     case emptyPrefill
@@ -261,6 +262,9 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             for start in stride(from: 0, to: tokens.count, by: configuration.prefillChunkSize) {
                 let end = min(start + configuration.prefillChunkSize, tokens.count)
                 let batch = batchExecutorOverride ?? batchExecutor
+                if BidirectionalRingTransport.traceEnabled {
+                    BidirectionalRingTransport.trace("prefill chunk \(start)..<\(end) mode=\(batch != nil && end - start > 1 ? "batch" : "single")")
+                }
                 if let batch, end - start > 1 {
                     var cursor = start
                     while cursor < end {
