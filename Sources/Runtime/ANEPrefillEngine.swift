@@ -216,6 +216,7 @@ public enum ANEPrefillArtifactIndex {
             let stage: String
             let inputCols: Int
             let outputRows: Int
+            let batchSize: Int?
         }
         let entries = try JSONDecoder().decode([Entry].self, from: data)
         let known = Dictionary(uniqueKeysWithValues: ANEPrefillStage.allCases.map { ($0.rawValue, $0) })
@@ -224,18 +225,22 @@ public enum ANEPrefillArtifactIndex {
                 throw ANEPrefillError.invalidModel("unmapped artifact stage \(entry.stage) layer \(entry.layer)")
             }
             guard !skipStages.contains(stage) else { continue }
-            let batch = batchSizeByStage[stage] ?? 8
+            let batch = entry.batchSize ?? batchSizeByStage[stage] ?? 8
             let descriptor = ANEPrefillPartitionDescriptor(
                 layer: entry.layer, stage: stage, rank: config.rank,
                 batchSize: batch, inputCols: entry.inputCols, outputRows: entry.outputRows,
                 packageDigest: config.packageDigest
             )
-            let partition = try await ANEPrefillPartition(
-                compiledModel: config.compiledModelURL(layer: entry.layer, stage: stage),
-                descriptor: descriptor,
-                outputFeatureName: "query_gate"
-            )
-            registry.register(partition)
+            do {
+                let partition = try await ANEPrefillPartition(
+                    compiledModel: config.compiledModelURL(layer: entry.layer, stage: stage),
+                    descriptor: descriptor,
+                    outputFeatureName: "query_gate"
+                )
+                registry.register(partition)
+            } catch {
+                throw ANEPrefillError.invalidModel("\(entry.stage) layer \(entry.layer): \(error)")
+            }
         }
         return registry
     }
