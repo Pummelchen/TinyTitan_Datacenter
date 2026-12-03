@@ -1,11 +1,11 @@
 # TTDD current implementation and qualification status — 2026-12-02
 
-This is the authoritative current-state page. Revision identifiers pin each result. Dated A/B, design, and benchmark documents remain historical evidence; this page supersedes their old status banners.
+This is the authoritative current-state page. Revision identifiers pin each result. Dated A/B, design, and benchmark documents remain historical evidence; this page supersedes their old status banners. **2026-12-03 update:** the third-token decode regression was fixed in `eba753fa`; see [token-3 regression localization and fix](2026-12-03-token3-regression-fix.md).
 
 ## Current snapshot
 
-- Published implementation source: `main` at `684a3401`; subsequent documentation-only commits do not change the tested implementation.
-- Deployed node executable: `~/Downloads/TTDD/bin/ttdd` from `c27ce796` on all four nodes.
+- Published implementation source: `main` at `eba753fa` (decode-parity fix over the `684a3401` tested implementation; intervening commits were test/docs-only).
+- Deployed node executable: `~/Downloads/TTDD/bin/ttdd` from `eba753fa` on all four nodes, SHA-256 `24f7a50827d8877b5c807064a4dd4b092bbbde3be213fa082e78aba6de3863a9` with matching receipt (previous `bin/ttdd` files had been overwritten without regenerating the receipt; provenance is repaired).
 - Milestones **M0, M1, M2, M3, and M4 are 100% complete** under their recorded Phase A gates. M5 is active.
 - All base packages, BF16 MTP overlays, and Q4 MTP expert overlays are deployed and verified on `node1`–`node4`.
 - The cluster has a validated TB4Net ring, zero host swap, and no stray workloads in the latest qualification snapshot.
@@ -15,16 +15,16 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 
 | Gate | Current evidence |
 | --- | --- |
-| K=0 distributed decode | **2.789 tok/s**, `QUALIFIED: True`, 1-CB `precise::exp`/`precise::log` GDN fusion (`7fd3e395`) |
+| K=0 distributed decode | **2.789 tok/s**, `QUALIFIED: True`, 1-CB `precise::exp`/`precise::log` GDN fusion (`7fd3e395`). Ledger measured on the pre-fix decode; not yet re-measured on `eba753fa` |
 | K=0 memory | **3,391 MiB/node** peak, `0 B` swap, zero new swap-out pages |
 | GPU time | **128.8 ms/tok** in the qualified K=0 ledger |
 | NVMe | Metal Fast Resource Loading with `MTLIOCommandQueue` (`c27ce796`); **92.0 ms/tok**, 19% lower than the prior ledger |
 | TB4Net | Isolated 96 × 10,240-byte ring schedule: **80.9 ms/tok**, zero errors/retransmits |
-| Reference correctness | Unsharded 48-layer capture and four-node execution match **5/5 tokens through EOS**: `[3709, 5513, 4961, 328, 248044]` |
+| Reference correctness | Unsharded 48-layer capture and four-node execution match **5/5 tokens through EOS**: `[3709, 5513, 4961, 328, 248044]` (`eba753fa`). Historical caveat: between `c797802e` and `eba753fa` the distributed decode diverged at the third token; the earlier passing figures came from pre-fusion binaries (`0d99dd7b`/`c6cb0276`), not the `7fd3e395`/`c27ce796` runtimes. See [token-3 regression fix](2026-12-03-token3-regression-fix.md) |
 | KV8 | 3/3 qualification tests on node1; cosine >0.9999, exact tested argmax, 102 MiB/node at 32K versus 256 MiB FP16 |
 | Checkpoint/recovery | Live four-rank `--checkpoint-interval` and `--resume-from-journal`; bit-identical continuation, `prefillSeconds: 0`, `0 B` swap |
 | OpenAI service | 41 focused service/watchdog tests; live non-stream/SSE/chat, idle survival, worker-failure 500/503, restart HTTP 200, zero swap (`684a3401`) |
-| Integrated tests | `684a3401` source-free node4 suite: **445 behavioral tests passed, 4 skipped, 0 behavioral failures**; source-inventory cases are MacBook-only |
+| Integrated tests | `eba753fa` source-free node4 suite (`test-bundles/hcfix-verify`): **445 behavioral tests executed, 0 behavioral failures** (RuntimeTests 262 with 18 skips, Packer 82, MetalBackend 28, TB4Net behavioral 23, Core 13, Package 22, Transport 15); the four CPU-reference compute classes and two MacBook-only source-inventory cases remain excluded by policy |
 
 These results close the Phase A correctness/resource/runtime scopes tracked by M1–M4. They do not constitute the final sustained 32K ≥20 tok/s release qualification.
 
@@ -36,7 +36,7 @@ The full 31-tensor BF16 MTP layer executes on GPU, with transactional K=1 rollba
 
 The Q4 MTP expert store reduces expert I/O by 3.56× and produces approximately **26.3 ms/draft token**. Paired Q4 and `TTDD_MTP_NO_Q4=1` BF16 runs emitted identical draft tokens, so Q4 quantization is exonerated.
 
-**MTP acceptance has moved from 0/10 to 1/9, but remains unqualified.** Precision cleanups keep BF16 source weights exact, use FP16 activation boundaries, retain FP32 router logits, and apply selected-top-k normalization with FP16 route weights. The zero-centred `BF16(weight + 1)` norm fold was the first confirmed first-forward correction; its focused suites pass 31 tests on node1. Generic-prefill arithmetic now keeps gate/up accumulations raw through SwiGLU, reduces routed outputs in FP32 before one FP16 store, divides HC after summing streams, and converts embedding rows to FP16 before normalization. The state scope restores the correct rejection prefix, performs the accepted K=1 no-head commit, and counts terminal matches directly. The current arithmetic/state scope passes 78/78 tests on node2 and preserves physical outputs with zero swap, but acceptance remains 1/9. K=1/K=2/K=3 produce the same target sequence in the current prompt gate, with K=2/K=3 at 0.682/0.700 tok/s and peaks of 4,099,952,144/4,137,029,136 B respectively, below the 5 GiB cap. These are short-run resource/correctness checks, not useful acceleration or final qualification. No ≥20 tok/s result is claimed.
+**MTP acceptance was 1/9 on the pre-fix decode and is 0/4 re-measured on the fixed `eba753fa` short gate; it remains unqualified.** The prior acceptance figures were taken while the third-token divergence was live, so they do not characterize the corrected decode. Precision cleanups keep BF16 source weights exact, use FP16 activation boundaries, retain FP32 router logits, and apply selected-top-k normalization with FP16 route weights. The zero-centred `BF16(weight + 1)` norm fold was the first confirmed first-forward correction; its focused suites pass 31 tests on node1. Generic-prefill arithmetic now keeps gate/up accumulations raw through SwiGLU, reduces routed outputs in FP32 before one FP16 store, divides HC after summing streams, and converts embedding rows to FP16 before normalization. The state scope restores the correct rejection prefix, performs the accepted K=1 no-head commit, and counts terminal matches directly. The current arithmetic/state scope passes 78/78 tests on node2 and preserves physical outputs with zero swap, but useful acceptance is not yet shown. K=1 preserves the exact reference target sequence on `eba753fa` (`rel-k1-*`); K=2/K=3 resource checks remain from the pre-fix binary pending re-measurement. These are short-run resource/correctness checks, not useful acceleration or final qualification. No ≥20 tok/s result is claimed.
 
 ### GPU, NVMe, and scheduling
 
@@ -58,7 +58,7 @@ Thirteen linear stages now have real compiled-model ANE qualifications on node4:
 
 1. Generate, compile, deploy, and integrate every required ANE prefill partition; fail on any non-ANE executable operation.
 2. Run a fresh current-main integrated suite, including the now-qualified live OpenAI service scope.
-3. Produce the reduced TT first-draft capture, fix the remaining MTP convention mismatch, and prove useful lossless K=1 before K=2/K=3.
+3. Produce the reduced TT first-draft capture and diagnose the MTP draft convention against TT's acceptance reference; prove useful lossless K=1 on the fixed decode (`eba753fa`: K=1 preserves the exact target sequence, 0/4 accepted in the short gate), then K=2/K=3.
 4. After product completion, reduce synchronous Metal/host overhead and retain only paired, output-invariant release wins.
 5. Build/attest/deploy final current `main`, then pass sustained 32K qualification at ≥20.0 tok/s with zero swap and ≤5,120 MiB/node in that same configuration.
 
@@ -73,7 +73,7 @@ Thirteen linear stages now have real compiled-model ANE qualifications on node4:
 
 ## Open diagnostics
 
-- A K=0 profiling attempt on the current arithmetic build failed without a performance result. One rank received a secondary abort frame while expecting broadcast, another reported `ioFailed(49)`, and two reached the whole-run timeout. The ring was healthy afterward and no process survived. The TTDD message-channel adapter previously read ambient `errno` after C cleanup; it now captures the calling thread's actual I/O error and preserves open-time errors across destroy. Node2 passes all 23 behavioral TB4Net tests, including captured-error and duplicate-bind regressions; two source-inventory cases remain MacBook-only. The initiating K=0 fault still requires a fresh instrumented run; the failed attempt is not a valid performance measurement.
+- A K=0 profiling attempt on the pre-fix arithmetic build failed without a performance result: one rank received a secondary abort frame while expecting broadcast, another reported `ioFailed(49)`, and two reached the whole-run timeout. The ring was healthy afterward and no process survived. The TTDD message-channel adapter previously read ambient `errno` after C cleanup; it now captures the calling thread's actual I/O error and preserves open-time errors across destroy. Node2 passes all 23 behavioral TB4Net tests, including captured-error and duplicate-bind regressions; two source-inventory cases remain MacBook-only. The **instrumented retry on `684a3401` did not reproduce the fault** — the run completed with correct capture-path diagnostics (its token sequence was wrong for the now-fixed third-token regression). The initiating fault therefore has no reproduced trigger; this diagnostic stays open at reduced priority pending a fresh failure on the captured-errno path.
 - Source-only MTP comparison is exhausted. `tools/tt-mtp-capture/` now provides the pinned-TT reduced converter, diagnostic overlay, capture executable, and strict artifact validator. Final local sources pass 12/12 tests on node4; both release products build for arm64, and the verified 2.82 GB reduced install preserves both full target Q8 tensors byte-for-byte. A real first-draft artifact still does not exist: the required 10,240-wide FP16 target residual for prompt `[100]` at boundary token `3709` must come from a qualified target run. Do not substitute zeros or unrelated activations, and do not infer correctness from proposal acceptance alone.
 
 ## Historical evidence
