@@ -1,0 +1,57 @@
+{
+  "binarySHA256": "bb9eae5a4daeadbbb3274321ac177bb8ba5695e6484d8c886f0d7e3951bb15ed",
+  "binaryRevision": "a65d519f",
+  "rootCause": "open",
+  "runs": [
+    {
+      "label": "mtp-sweep-a65-r1-1-k0-1796317205063478000",
+      "fatal": {
+        "rank": 3,
+        "peer": "10.44.41.1:44550",
+        "errno": 49,
+        "operation": "START",
+        "bytes": 88,
+        "transferID": 2673,
+        "precedingGather": "layer=23 seq=2672"
+      },
+      "recoverable": {
+        "rank": 2,
+        "peer": "10.44.23.1:44550",
+        "errno": 49,
+        "operation": "DONE",
+        "bytes": 64,
+        "transferID": 1978,
+        "count": 2,
+        "continued": true
+      }
+    },
+    {
+      "label": "ring-net-a65-k0-1796318506891011000",
+      "fatal": {
+        "rank": 2,
+        "peer": "10.44.23.1:44550",
+        "errno": 49,
+        "operation": "START",
+        "bytes": 88,
+        "transferID": 2389,
+        "precedingGather": "layer=9 seq=4776",
+        "logModificationTime": "2026-12-04T00:22:57+0700"
+      },
+      "networkObservation": {
+        "firstSample": "2026-12-04T00:21:48+0700",
+        "lastSample": "2026-12-04T00:22:56+0700",
+        "interfacesStayedUpRunning": true,
+        "boundAddressStayedVisibleAtOneSecondResolution": true,
+        "fatalPeerARPIncompleteWindows": [
+          "2026-12-04T00:21:57+0700",
+          "2026-12-04T00:22:03+0700/2026-12-04T00:22:14+0700"
+        ],
+        "fatalPeerARPValidAtFailureSample": true,
+        "sourcePresenceAtSyscall": "pending error-path probe"
+      }
+    }
+  ],
+  "xnuReference": "https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/netinet/udp_usrreq.c",
+  "xnuRelevantCondition": "UDP output returns EADDRNOTAVAIL when ifa_foraddr(inp_laddr) cannot resolve the socket's bound source address",
+  "nextDiscriminator": "getsockname/getifaddrs probe on the failed sendto path"
+}
