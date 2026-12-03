@@ -17,14 +17,20 @@ public struct CacheLookupResult: Equatable, Sendable {
     public let isHit: Bool
 }
 
+private enum CacheUndo: Sendable {
+    case hit(slot: Int, lruIndex: Int)
+    case missFree(key: ExpertKey, slot: Int)
+    case missEviction(key: ExpertKey, slot: Int, evictedKey: ExpertKey)
+}
+
 public struct CacheReservation: Sendable {
     public let lookups: [CacheLookupResult]
-    fileprivate let keyToSlot: [ExpertKey: Int]
-    fileprivate let slotToKey: [ExpertKey?]
-    fileprivate let lruOrder: [Int]
-    fileprivate let freeSlots: [Int]
+    fileprivate let id: UInt64
+    fileprivate let undo: [CacheUndo]
     fileprivate let hits: UInt64
     fileprivate let misses: UInt64
+    fileprivate let startGeneration: UInt64
+    fileprivate let postGeneration: UInt64
 }
 
 public enum GlobalExpertCacheError: Error, Equatable, Sendable {
@@ -106,6 +112,10 @@ public final class SynchronizedGlobalExpertCache {
     private var slotToKey: [ExpertKey?]
     private var lruOrder: [Int] = [] // oldest at index 0, newest at end
     private var freeSlots: [Int]
+    private var undo: [CacheUndo]?
+    private var generation: UInt64 = 0
+    private var nextReservationID: UInt64 = 0
+    private var reservationStack: [UInt64] = []
 
     public private(set) var hits: UInt64 = 0
     public private(set) var misses: UInt64 = 0
@@ -120,9 +130,11 @@ public final class SynchronizedGlobalExpertCache {
     }
 
     public func access(_ key: ExpertKey) -> CacheLookupResult {
+        generation &+= 1
         if let slot = keyToSlot[key] {
             hits &+= 1
             if let idx = lruOrder.firstIndex(of: slot) {
+                undo?.append(.hit(slot: slot, lruIndex: idx))
                 lruOrder.remove(at: idx)
                 lruOrder.append(slot)
             }
@@ -133,9 +145,11 @@ public final class SynchronizedGlobalExpertCache {
         let slot: Int
         if let free = freeSlots.popLast() {
             slot = free
+            undo?.append(.missFree(key: key, slot: slot))
         } else {
             slot = lruOrder.removeFirst()
             if let evicted = slotToKey[slot] {
+                undo?.append(.missEviction(key: key, slot: slot, evictedKey: evicted))
                 keyToSlot.removeValue(forKey: evicted)
             }
         }
@@ -150,30 +164,60 @@ public final class SynchronizedGlobalExpertCache {
         plan.slots.map { access(ExpertKey(layer: plan.layer, expert: $0.expertID)) }
     }
 
+    /// Reservations must be committed or rolled back in strict LIFO order without intervening access.
     public func reserve(plan: RoutePlan) -> CacheReservation {
-        let reservation = CacheReservation(
-            lookups: [], keyToSlot: keyToSlot, slotToKey: slotToKey,
-            lruOrder: lruOrder, freeSlots: freeSlots, hits: hits, misses: misses
-        )
+        let initialHits = hits
+        let initialMisses = misses
+        let startGeneration = generation
+        nextReservationID &+= 1
+        let id = nextReservationID
+        reservationStack.append(id)
+        undo = []
+        undo?.reserveCapacity(plan.slots.count)
         let lookups = resolve(plan: plan)
+        let changes = undo ?? []
+        undo = nil
         return CacheReservation(
-            lookups: lookups, keyToSlot: reservation.keyToSlot, slotToKey: reservation.slotToKey,
-            lruOrder: reservation.lruOrder, freeSlots: reservation.freeSlots,
-            hits: reservation.hits, misses: reservation.misses
+            lookups: lookups, id: id, undo: changes, hits: initialHits, misses: initialMisses,
+            startGeneration: startGeneration, postGeneration: generation
         )
     }
 
     public func commit(_ reservation: CacheReservation) {
-        _ = reservation
+        precondition(
+            reservationStack.last == reservation.id && generation == reservation.postGeneration,
+            "Cache reservations require strict LIFO commit without intervening access"
+        )
+        reservationStack.removeLast()
     }
 
     public func rollback(_ reservation: CacheReservation) {
-        keyToSlot = reservation.keyToSlot
-        slotToKey = reservation.slotToKey
-        lruOrder = reservation.lruOrder
-        freeSlots = reservation.freeSlots
+        precondition(
+            reservationStack.last == reservation.id && generation == reservation.postGeneration,
+            "Cache reservations require strict LIFO rollback without intervening access"
+        )
+        reservationStack.removeLast()
+        for change in reservation.undo.reversed() {
+            switch change {
+            case .hit(let slot, let lruIndex):
+                lruOrder.removeAll { $0 == slot }
+                lruOrder.insert(slot, at: lruIndex)
+            case .missFree(let key, let slot):
+                keyToSlot.removeValue(forKey: key)
+                slotToKey[slot] = nil
+                lruOrder.removeAll { $0 == slot }
+                freeSlots.append(slot)
+            case .missEviction(let key, let slot, let evictedKey):
+                keyToSlot.removeValue(forKey: key)
+                keyToSlot[evictedKey] = slot
+                slotToKey[slot] = evictedKey
+                lruOrder.removeAll { $0 == slot }
+                lruOrder.insert(slot, at: 0)
+            }
+        }
         hits = reservation.hits
         misses = reservation.misses
+        generation = reservation.startGeneration
     }
 
     public func captureFullState() -> SynchronizedGlobalExpertCacheState {
@@ -222,6 +266,8 @@ public final class SynchronizedGlobalExpertCache {
         freeSlots = saved.freeSlots
         hits = saved.hits
         misses = saved.misses
+        reservationStack.removeAll()
+        generation &+= 1
     }
 
     /// Deterministic snapshot of `(slotIndex, key)` for cross-rank drift verification in tests.

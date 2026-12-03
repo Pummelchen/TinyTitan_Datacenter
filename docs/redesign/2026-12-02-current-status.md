@@ -40,7 +40,7 @@ The Q4 MTP expert store reduces expert I/O by 3.56× and produces approximately 
 
 ### GPU, NVMe, and scheduling
 
-Completed work includes one-CB GDN fusion, fused QSA/HC operations, batched Q8/Q4 MoE, shared-expert/NVMe overlap, preallocated scratch buffers, Metal I/O expert streaming, and autoreleasepool memory control. Speculative SSD prefetch was disabled in the current profile after measured contention; its earlier gains are historical evidence, not the current configuration.
+Completed work includes one-CB GDN fusion, fused QSA/HC operations, batched Q8/Q4 MoE, shared-expert/NVMe overlap, preallocated scratch buffers, Metal I/O expert streaming, and autoreleasepool memory control. Speculative SSD prefetch was disabled in the current profile after measured contention; its earlier gains are historical evidence, not the current configuration. A cache-reservation undo-log candidate now replaces full-cache COW snapshots with unique-ID, generation-guarded, strict-LIFO rollback records; all 29 focused cache/executor/runner tests pass and independent lifecycle review is clean, but its physical performance A/B is pending.
 
 Reaching 20 tok/s requires both useful MTP acceptance and further reduction/overlap of GPU, NVMe, ring, and host overhead. Isolated hardware ceilings are not end-to-end results.
 

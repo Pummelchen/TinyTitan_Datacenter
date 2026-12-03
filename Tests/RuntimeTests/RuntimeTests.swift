@@ -114,6 +114,41 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(entries?.first?["key"] as? [String: Int], ["layer": 1, "expert": 3])
     }
 
+    func testReservationRollbackRestoresCompleteStateForHitFreeAndEviction() throws {
+        let cache = SynchronizedGlobalExpertCache(capacity: 2)
+        let keyA = ExpertKey(layer: 0, expert: 0)
+        let keyB = ExpertKey(layer: 0, expert: 1)
+        let keyC = ExpertKey(layer: 0, expert: 2)
+        let keyD = ExpertKey(layer: 0, expert: 3)
+        _ = cache.access(keyA)
+
+        let beforeFree = cache.captureFullState()
+        let freeReservation = try cache.reserve(
+            plan: RoutePlan(layer: 0, expertIDs: [keyB.expert, keyA.expert])
+        )
+        cache.rollback(freeReservation)
+        XCTAssertEqual(cache.captureFullState(), beforeFree)
+
+        _ = cache.access(keyB)
+        let beforeEviction = cache.captureFullState()
+        let evictionReservation = try cache.reserve(
+            plan: RoutePlan(layer: 0, expertIDs: [keyC.expert, keyB.expert, keyD.expert])
+        )
+        cache.rollback(evictionReservation)
+        XCTAssertEqual(cache.captureFullState(), beforeEviction)
+    }
+
+    func testNestedReservationsRollbackInLIFOOrder() throws {
+        let cache = SynchronizedGlobalExpertCache(capacity: 2)
+        _ = cache.access(ExpertKey(layer: 0, expert: 0))
+        let initial = cache.captureFullState()
+        let outer = try cache.reserve(plan: RoutePlan(layer: 0, expertIDs: [1]))
+        let inner = try cache.reserve(plan: RoutePlan(layer: 0, expertIDs: [2]))
+        cache.rollback(inner)
+        cache.rollback(outer)
+        XCTAssertEqual(cache.captureFullState(), initial)
+    }
+
     func testNVMeSliceReaderReadsAlignedRecordsInParallelIntoMetalBuffers() throws {
         let ctx = try MetalContext()
         let tempURL = FileManager.default.temporaryDirectory
