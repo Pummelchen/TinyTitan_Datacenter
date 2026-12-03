@@ -58,9 +58,11 @@ enum ANEQSAQualification {
         let useGPUOracle = args.count == 6 && args[5] == "--gpu-oracle"
         let stageName = args.count >= 5 ? args[4] : "qsaQProj"
         let streamPartitioned = stageName.hasSuffix("SP")
+        let paddedDown = stageName.hasSuffix("Pad256")
         let threeWay = stageName.hasSuffix("3") && !streamPartitioned
         let baseStageName = streamPartitioned ? String(stageName.dropLast(2))
-            : threeWay ? String(stageName.dropLast(1)) : stageName
+            : threeWay ? String(stageName.dropLast(1))
+            : paddedDown ? String(stageName.dropLast(6)) : stageName
         let stage: ANEPrefillStage
         switch baseStageName {
         case "qsaQProj": stage = .qsaQProj
@@ -133,7 +135,7 @@ enum ANEQSAQualification {
         case .moeSharedUp:
             (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (640, 2_560, sharedChannels, 2_560, 0, false, false, false)
         case .moeSharedDown:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (640, 2_560, 2_560, sharedChannels, 1, false, false, false)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (640, 2_560, 2_560, paddedDown ? 256 : sharedChannels, 1, false, false, false)
         }
         let batch: Int
         switch stage {
@@ -154,7 +156,7 @@ enum ANEQSAQualification {
         )
         let width = inputCols
         let isHC = stage == .hcAttnDown || stage == .hcAttnUp || stage == .hcMLPDown || stage == .hcMLPUp
-        let generatedWidth = isHC ? width / (threeWay ? 3 : 2) : width
+        let generatedWidth = isHC ? width / (threeWay ? 3 : 2) : paddedDown ? sharedChannels : width
         var state: UInt64 = 0x515341
         // `activation` is the true projection input (x, width generatedWidth) used by
         // the source and GPU oracles. `fed` is what the Core ML partition receives:
@@ -168,6 +170,7 @@ enum ANEQSAQualification {
             }
         }
         let input: [[Float16]] = activation.map { row in
+            if paddedDown { return row + [Float16](repeating: 0, count: inputCols - row.count) }
             guard isHC else { return row }
             if streamPartitioned {
                 let streams = 4

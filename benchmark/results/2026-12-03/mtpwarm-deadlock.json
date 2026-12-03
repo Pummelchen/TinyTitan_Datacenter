@@ -1,0 +1,19 @@
+{
+  "incident": "mtpwarm-1796297576 collective deadlock",
+  "date": "2026-12-03",
+  "binary": "bin/ttdd 9676ca14 (SHA-256 128f0f2e26a7419e495c31b7326ee81486fd12e1632c6b4843eb2c4f2b87495d)",
+  "command": "run --rank r --prompt-tokens <256 ids> --max-tokens 128 --mtp-k 1 --timeout 1800 --output benchmark-results/mtpwarm-1796297576-rank<r>.json",
+  "outcome": {
+    "resultJsonsWritten": 0,
+    "watchdog": "all four whole-execution watchdogs fired at the 1800 s bound (~12:03 local); processes gone",
+    "cpuTime": "node1 ttdd total CPU 37 s over 29 min; %CPU 0.0; state SN (blocked, not spinning)"
+  },
+  "stackSamplesAt120124": {
+    "node1": "RunModelCommand.execute -> DistributedModelRunner.prefill -> DistributedBatchExecutor.executeLayerBatchImpl +4356 -> allReduceFP32 -> DistributedCoordinatedTransport -> (deeper frames truncated) [second (MoE) call-site region]",
+    "node3": "same runner path -> executeLayerBatchImpl +764 -> allReduceFP32 -> DistributedCoordinatedTransport.allReduceFP32 +88 [first (attention) call-site region]",
+    "node2": "executeLayerBatchImpl +764 -> allReduceFP32 -> BidirectionalRingTransport.twoHopGather +1828 -> TB4NetFrameChannel.recvFrame -> wt_tb4_message_channel_recv -> _pthread_cond_wait (714/715 samples)",
+    "node4": "sample captured only binary-image list (main-thread stack grep miss); process likewise idle-blocked"
+  },
+  "interpretation": "Phase-mismatched ring all-reduce during 8-token batched PREFILL (before any decode): rank1 advanced past the attention collective of a layer while ranks2/3 wait inside it -> structural collective ordering fault, NOT the historical ioFailed(49) errno class. K=0 five-token gates on the same binary passed repeatedly, so the trigger requires the longer batched prefill and/or --mtp-k 1 configuration.",
+  "next": "Reproduce on now-idle nodes with the identical command; then bisect K=1 vs K=0 and 256-token vs short prompt to isolate the trigger."
+}

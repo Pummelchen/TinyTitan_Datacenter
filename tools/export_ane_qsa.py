@@ -175,10 +175,20 @@ def export(root, layer, output, stage="qsaQProj"):
     if output.suffix != ".mlpackage" or output.exists():
         raise ValueError("choose a new .mlpackage output")
     stream_partition = stage.endswith("SP")
-    three_way = stage.endswith("3")
-    base_stage = stage[:-2] if stream_partition else (stage[:-1] if three_way else stage)
+    three_way = stage.endswith("3") and not stream_partition
+    pad256 = stage.endswith("Pad256")
+    if pad256:
+        base_stage = stage[:-6]
+    elif stream_partition:
+        base_stage = stage[:-2]
+    elif three_way:
+        base_stage = stage[:-1]
+    else:
+        base_stage = stage
     if (stream_partition or three_way) and base_stage not in ("hcAttnDown", "hcMLPDown"):
         raise ValueError("HC variants exist only for the HC-down stages")
+    if pad256 and base_stage not in SHARED_STAGES:
+        raise ValueError("Pad256 exists only for the shared-expert stages")
     if base_stage in SHARED_STAGES:
         tiles, rank, tensor, identity = load_shared_stage(root.resolve(), layer, base_stage)
     else:
@@ -186,7 +196,8 @@ def export(root, layer, output, stage="qsaQProj"):
     rows, groups = tiles.shape[:2]
     columns = groups * 64
     stage = base_stage
-    model_columns = 2048 if stage in ("hcAttnUp", "hcMLPUp") else columns
+    model_columns = (2048 if stage in ("hcAttnUp", "hcMLPUp")
+                     else 512 if pad256 and columns < 512 else columns)
     batch = 16 if stage in ("qsaOProj", "gdnOutProj") else 8
     q8 = tiles[:, :, :64].reshape((rows, columns)).copy()
     scale = bf16(tiles[:, :, 64:66])
@@ -208,7 +219,8 @@ def export(root, layer, output, stage="qsaQProj"):
             padded[:, :columns] = value
             return padded
         weight = pad(weight)
-        residual = pad(residual)
+        if residual is not None:
+            residual = pad(residual)
     if (not np.isfinite(weight).all()
             or (residual is not None and not np.isfinite(residual).all())
             or (residual2 is not None and not np.isfinite(residual2).all())):
@@ -270,7 +282,8 @@ if __name__ == "__main__":
     parser.add_argument("--stage",
                         choices=sorted(list(PROJECTION_SPECS) + list(SHARED_STAGES)
                                        + ["hcAttnDownSP", "hcMLPDownSP",
-                                          "hcAttnDown3", "hcMLPDown3"]),
+                                          "hcAttnDown3", "hcMLPDown3",
+                                          "moeSharedUpPad256", "moeSharedDownPad256"]),
                         default="qsaQProj")
     args = parser.parse_args()
     export(args.rank_package, args.layer, args.output, args.stage)
