@@ -162,9 +162,80 @@ public final class ANEPrefillPartition {
     }
 }
 
+/// Sidecar layout for rank-local compiled ANE prefill artifacts
+/// (`models/ane-prefill-<digest>/<rank>/<layer>-<rawValue>.mlmodelc`) plus the
+/// owner-exempted Metal stages that must never be loaded as ANE partitions.
+public struct ANEPrefillLoadConfig: Sendable {
+    public static let metalExemptStages: Set<ANEPrefillStage> = [.hcAttnDown, .hcMLPDown]
+
+    public let artifactsRoot: URL
+    public let rank: Int
+    public let packageDigest: String
+
+    public init(artifactsRoot: URL, rank: Int, packageDigest: String) throws {
+        guard artifactsRoot.lastPathComponent.hasPrefix("ane-prefill-"),
+              !artifactsRoot.standardizedFileURL.path.contains(".."),
+              (0..<4).contains(rank),
+              packageDigest.count == 64
+        else { throw ANEPrefillError.invalidModel("artifacts root") }
+        self.artifactsRoot = artifactsRoot
+        self.rank = rank
+        self.packageDigest = packageDigest
+    }
+
+    public func compiledModelURL(layer: Int, stage: ANEPrefillStage) -> URL {
+        artifactsRoot
+            .appending(path: "rank\(rank)", directoryHint: .isDirectory)
+            .appending(path: "\(layer)-\(stage.rawValue).mlmodelc", directoryHint: .isDirectory)
+    }
+}
+
+/// Loads and strictly verifies every compiled artifact under a load config.
+/// Unknown stage names in the index are a hard error; missing files are only
+/// tolerated when the caller declares them Metal-exempt via `skipStages`.
+public enum ANEPrefillArtifactIndex {
+    public static func load(
+        _ config: ANEPrefillLoadConfig,
+        layers: [Int],
+        skipStages: Set<ANEPrefillStage> = ANEPrefillLoadConfig.metalExemptStages,
+        batchSizeByStage: [ANEPrefillStage: Int] = [:]
+    ) async throws -> ANEPrefillRegistry {
+        let registry = ANEPrefillRegistry()
+        let indexURL = config.artifactsRoot.appending(path: "rank\(config.rank).json")
+        let data = try Data(contentsOf: indexURL)
+        struct Entry: Decodable {
+            let tensor: String
+            let layer: Int
+            let stage: String
+            let inputCols: Int
+            let outputRows: Int
+        }
+        let entries = try JSONDecoder().decode([Entry].self, from: data)
+        let known = Dictionary(uniqueKeysWithValues: ANEPrefillStage.allCases.map { ($0.rawValue, $0) })
+        for entry in entries {
+            guard let stage = known[entry.stage], layers.contains(entry.layer) else {
+                throw ANEPrefillError.invalidModel("unmapped artifact stage \(entry.stage) layer \(entry.layer)")
+            }
+            guard !skipStages.contains(stage) else { continue }
+            let batch = batchSizeByStage[stage] ?? 8
+            let descriptor = ANEPrefillPartitionDescriptor(
+                layer: entry.layer, stage: stage, rank: config.rank,
+                batchSize: batch, inputCols: entry.inputCols, outputRows: entry.outputRows,
+                packageDigest: config.packageDigest
+            )
+            let partition = try await ANEPrefillPartition(
+                compiledModel: config.compiledModelURL(layer: entry.layer, stage: stage),
+                descriptor: descriptor,
+                outputFeatureName: "query_gate"
+            )
+            registry.register(partition)
+        }
+        return registry
+    }
+}
+
 /// Registry of verified ANE prefill partitions keyed by `(layer, stage)`.
-public final class ANEPrefillRegistry {
-    private var partitions: [String: ANEPrefillPartition] = [:]
+public final class ANEPrefillRegistry {    private var partitions: [String: ANEPrefillPartition] = [:]
 
     public init() {}
 
