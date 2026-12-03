@@ -1,0 +1,13 @@
+{
+  "date": "2026-12-03",
+  "node": "node4",
+  "tool": "ane_bench tmp/ane_add_probe.mlmodelc 128 4 20",
+  "purpose": "Probe whether an elementwise add of two ios16.linear outputs places on the Neural Engine, the key planner risk for the stream-partitioned HC-down reformulation (M5-4). The prior slice-based chunk was CPU-assigned.",
+  "compute_units": "cpuAndNeuralEngine",
+  "operation_devices": {
+    "ios16.linear:l0": "neuralEngine",
+    "ios16.linear:l1": "neuralEngine",
+    "ios16.add:y": "neuralEngine"
+  },
+  "conclusion": "add + multiple linears all place on ANE; stream-partition approach is planner-viable. Numerical parity of the real 4-chunk HC-down (shortened accumulation chains) still to be measured against FP64 source and production Metal before integration."
+}
