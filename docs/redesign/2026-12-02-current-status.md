@@ -61,6 +61,22 @@ parity/performance remain open. **Production prefill is not yet ANE-only; CPU/GP
 
 `ttdd serve` now validates model and context bounds, preserves prompts up to 32K without silent truncation, renders the installed Qwen ChatML template, streams incremental detokenized SSE deltas, emits unique IDs/usage/finish reasons, propagates root/worker failures, and terminates midstream errors with one error event and `[DONE]`. HTTP parsing enforces Content-Length, read deadlines, complete writes, and bounded errors. Source-free node1 bundles pass **41 focused tests**: 14 server, 7 transport/tokenizer, 10 serve/control, and 10 existing watchdog tests. The pinned `eecb863f` four-rank service passes live non-stream completions, incremental completion/chat SSE, bounded invalid requests, idle survival beyond the active timeout, controlled worker-failure HTTP 500/readiness 503, and a clean restart with HTTP 200. Zero swap remained on every node. Evidence is in `benchmark/results/2026-12-02/openai-service-live.json`; test processes were removed after qualification.
 
+## ANE-only prefill design decision (2026-12-03, owner)
+
+The HC attention-down and MLP-down `input_mix_weight_down` projections cannot
+reach zero-mismatch on the M2 ANE under the frozen FP16 tolerance without
+relaxing a rule; on-device study (see [ANE prefill report](2026-12-02-ane-prefill.md),
+commit `268d3800`) pins the residual to ANE `ios16.linear` internal accumulation,
+not weight precision. **The owner decided these two graphs run on the production
+Metal inline-Q8 path (which already matches the oracle exactly), while every
+other prefill linear projection remains ANE-only.** This is a narrow,
+evidence-backed amendment to the "no GPU fallback" rule, scoped to exactly
+`hcAttnDown`/`hcMLPDown`; all other M5-4 ANE requirements (packed-expert access,
+nonlinear/state graphs, registry integration, 32K parity/limits, and the strict
+`MLComputePlan` `.neuralEngine` placement gate for ANE stages) still stand.
+Production prefill is still not ANE-integrated (this work is future M5-4); the
+decision governs that integration.
+
 ## Remaining execution order
 
 1. Generate, compile, deploy, and integrate every required ANE prefill partition; fail on any non-ANE executable operation.
