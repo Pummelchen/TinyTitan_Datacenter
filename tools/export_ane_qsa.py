@@ -34,6 +34,66 @@ def bf16(parts):
     return (words << 16).view(np.float32).reshape(parts.shape[:-1])
 
 
+SHARED_STAGES = {"moeSharedUp": "up", "moeSharedDown": "down"}
+
+
+def load_shared_stage(root, layer, stage):
+    """Rank-local shared-expert slice: `shared.layer.L` placement, Q8 record with
+    gate/up rows interleaved per channel (stride 2*40*68) and a down section
+    [2560, C/64, 68] following C such rows. Channels split 192/192/128/128 by
+    rotation `layer % 4`; only this rank's slice exists in its dense.bin."""
+    manifest = json.loads((root / "manifest.json").read_bytes())
+    rank = manifest["rank"]
+    if rank not in range(4) or manifest["node"] != f"node{rank + 1}":
+        raise ValueError("invalid rank identity")
+    if manifest["formatVersion"] != 2:
+        raise ValueError("requires a V3 package")
+    if stage not in SHARED_STAGES or layer not in range(48):
+        raise ValueError("not a shared-expert stage")
+    hf_suffix = "up_proj" if SHARED_STAGES[stage] == "up" else "down_proj"
+    tensor = f"model.language_model.layers.{layer}.mlp.shared_expert.{hf_suffix}.weight"
+    placements = [p for p in manifest["placements"] if p["tensor"] == f"shared.layer.{layer}"]
+    if len(placements) != 1:
+        raise ValueError(f"expected one shared.layer.{layer} placement")
+    p = placements[0]
+    span = p.get("logicalRange") or {}
+    channels, start = span.get("length", 0), span.get("offset", 0)
+    rotation = layer % 4
+    counts = [192 if (r - rotation) % 4 in (0, 1) else 128 for r in range(4)]
+    expected_start = sum(counts[:rank])
+    if (p["shape"]["dimensions"] != [640, 2560] or p["logicalDimension"] != 0
+            or (rank != p["authoritativeOwner"] and rank not in p.get("physicalReplicas", []))
+            or channels != counts[rank] or start != expected_start):
+        raise ValueError("invalid shared-expert placement or channel slice")
+    relative = Path(p["payloadPath"])
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError("payload path escapes rank package")
+    path = root
+    for part in relative.parts:
+        path = path / part
+        if path.is_symlink():
+            raise ValueError("symlink in rank payload path")
+    groups = 2560 // 64
+    gate_up_bytes = channels * 2 * groups * 68
+    down_bytes = 2560 * (channels // 64) * 68
+    byte_count = gate_up_bytes + down_bytes
+    offset = p["payloadRange"]["offset"]
+    if (not path.is_relative_to(root) or not path.is_file() or offset < 0
+            or byte_count > p["payloadRange"]["length"]):
+        raise ValueError("invalid shared-expert payload extent")
+    with path.open("rb") as handle:
+        handle.seek(offset)
+        data = handle.read(byte_count)
+    if len(data) != byte_count:
+        raise ValueError("truncated shared-expert record")
+    chunk = np.frombuffer(data, np.uint8)
+    if SHARED_STAGES[stage] == "up":
+        tiles = chunk[:gate_up_bytes].reshape(channels, 2, groups, 68)[:, 1]
+    else:
+        tiles = chunk[gate_up_bytes:].reshape(2560, channels // 64, 68)
+    return tiles.copy(), rank, tensor, manifest["clusterIdentity"]
+
+
 def load_shard(root, layer, stage="qsaQProj"):
     manifest = json.loads((root / "manifest.json").read_bytes())
     rank = manifest["rank"]
@@ -117,9 +177,12 @@ def export(root, layer, output, stage="qsaQProj"):
     stream_partition = stage.endswith("SP")
     three_way = stage.endswith("3")
     base_stage = stage[:-2] if stream_partition else (stage[:-1] if three_way else stage)
-    if base_stage not in ("hcAttnDown", "hcMLPDown"):
+    if (stream_partition or three_way) and base_stage not in ("hcAttnDown", "hcMLPDown"):
         raise ValueError("HC variants exist only for the HC-down stages")
-    tiles, rank, tensor, identity = load_shard(root.resolve(), layer, base_stage)
+    if base_stage in SHARED_STAGES:
+        tiles, rank, tensor, identity = load_shared_stage(root.resolve(), layer, base_stage)
+    else:
+        tiles, rank, tensor, identity = load_shard(root.resolve(), layer, base_stage)
     rows, groups = tiles.shape[:2]
     columns = groups * 64
     stage = base_stage
@@ -205,7 +268,7 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--layer", type=int, required=True)
     parser.add_argument("--stage",
-                        choices=sorted(list(PROJECTION_SPECS)
+                        choices=sorted(list(PROJECTION_SPECS) + list(SHARED_STAGES)
                                        + ["hcAttnDownSP", "hcMLPDownSP",
                                           "hcAttnDown3", "hcMLPDown3"]),
                         default="qsaQProj")

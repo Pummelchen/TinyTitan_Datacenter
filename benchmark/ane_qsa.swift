@@ -38,6 +38,18 @@ enum ANEQSAQualification {
         }
     }
 
+    static func sharedChannels(layer: Int, rank: Int) -> Int {
+        let rotation = layer % 4
+        return ((rank - rotation + 4) % 4) < 2 ? 192 : 128
+    }
+
+    static func sharedChannelStart(layer: Int, rank: Int) -> Int {
+        let rotation = layer % 4
+        return (0..<rank).reduce(0) { acc, r in
+            acc + (((r - rotation + 4) % 4) < 2 ? 192 : 128)
+        }
+    }
+
     static func qualify() async throws {
         let args = CommandLine.arguments
         guard (4...6).contains(args.count), let layer = Int(args[3]), (0..<48).contains(layer),
@@ -66,6 +78,8 @@ enum ANEQSAQualification {
         case "hcMLPUp": stage = .hcMLPUp
         case "moeRouterGate": stage = .moeRouterGate
         case "moeSharedGate": stage = .moeSharedGate
+        case "moeSharedUp": stage = .moeSharedUp
+        case "moeSharedDown": stage = .moeSharedDown
         default: throw Failure.usage
         }
         guard (baseStageName.hasPrefix("qsa") && layer % 4 == 3)
@@ -89,6 +103,8 @@ enum ANEQSAQualification {
         let pairwise: Bool
         let fullReplica: Bool
         let contiguous: Bool
+        let isShared = stage == .moeSharedUp || stage == .moeSharedDown
+        let sharedChannels = Self.sharedChannels(layer: layer, rank: rank)
         switch stage {
         case .qsaQProj:
             (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (12_288, 2_560, 3_072, 2_560, 0, false, false, true)
@@ -114,6 +130,10 @@ enum ANEQSAQualification {
             (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (512, 2_560, 512, 2_560, 0, false, true, true)
         case .moeSharedGate:
             (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (1, 2_560, 1, 2_560, 0, false, true, true)
+        case .moeSharedUp:
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (640, 2_560, sharedChannels, 2_560, 0, false, false, false)
+        case .moeSharedDown:
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (640, 2_560, 2_560, sharedChannels, 1, false, false, false)
         default:
             throw Failure.usage
         }
@@ -166,7 +186,7 @@ enum ANEQSAQualification {
               zip(actual[0], partial[0]).allSatisfy({ $0.bitPattern == $1.bitPattern })
         else { throw Failure.nonDeterministic }
 
-        let name = stage.tensorName(layer: layer)
+        let name = isShared ? "shared.layer.\(layer)" : stage.tensorName(layer: layer)
         let placements = manifest.placements.filter { $0.tensor.rawValue == name }.sorted {
             ($0.logicalRange?.offset ?? 0) < ($1.logicalRange?.offset ?? 0)
         }
@@ -198,9 +218,16 @@ enum ANEQSAQualification {
                 validRange = false
             }
             guard (p.authoritativeOwner == manifest.rank || p.physicalReplicas.contains(manifest.rank)),
-                  p.logicalDimension == logicalDimension,
-                  p.shape.dimensions == [UInt64(globalRows), UInt64(globalColumns)],
-                  validRange, logicalCount > 0, logicalCount <= localLength - covered,
+                  isShared
+                    ? p.logicalDimension == 0
+                        && p.shape.dimensions == [UInt64(640), UInt64(2_560)]
+                        && range?.offset == UInt64(Self.sharedChannelStart(layer: layer, rank: rank))
+                        && range?.length == UInt64(sharedChannels)
+                        && logicalCount == sharedChannels
+                    : p.logicalDimension == logicalDimension
+                        && p.shape.dimensions == [UInt64(globalRows), UInt64(globalColumns)]
+                        && validRange,
+                  logicalCount > 0, logicalCount <= localLength - covered,
                   logicalDimension == 0 || logicalCount % 64 == 0,
                   !fullReplica || logicalDimension == 0
             else { throw Failure.sourceExtent }
@@ -211,9 +238,24 @@ enum ANEQSAQualification {
             let url = try PathContainment.resolveContainedFile(relativePath: p.payloadPath, under: root)
             let file = try FileHandle(forReadingFrom: url)
             defer { try? file.close() }
-            try file.seek(toOffset: p.payloadRange.offset)
-            guard let data = try file.read(upToCount: count), data.count == count
+            // Shared records interleave [gate 2720 | up 2720] per channel row,
+            // then the down section [2560, C/64, 68]; other stages read
+            // `count` contiguous tiles from the placement start.
+            let sectionOffset = stage == .moeSharedDown ? UInt64(sharedChannels) * 5_440 : 0
+            let readCount = stage == .moeSharedUp ? sharedChannels * 5_440 : count
+            try file.seek(toOffset: p.payloadRange.offset + sectionOffset)
+            guard let raw = try file.read(upToCount: readCount), raw.count == readCount
             else { throw Failure.sourceExtent }
+            let data: Data
+            if stage == .moeSharedUp {
+                var compact = Data(capacity: count)
+                for r in 0..<sharedChannels {
+                    compact.append(raw.subdata(in: (r * 5_440 + 2_720)..<(r * 5_440 + 5_440)))
+                }
+                data = compact
+            } else {
+                data = raw
+            }
             var gpuOutput: [Float]?
             if let gpuContext {
                 let tileBuffer = try gpuContext.makeSharedBuffer(byteCount: data.count)
