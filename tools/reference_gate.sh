@@ -17,6 +17,9 @@ TAG="${2:-$(cd "$(dirname "$0")/.." && git rev-parse --short HEAD)-$(date +%s)}"
 HOSTS=(node1 node2 node3 node4)
 ROOT="Downloads/TTDD"
 OUT="benchmark-results/gate-$TAG"
+REMOTE_ENV=""
+[[ -n ${TTDD_TB4_TRACE_IO:-} ]] && REMOTE_ENV+="TTDD_TB4_TRACE_IO=1 "
+[[ -n ${TTDD_RING_TRACE:-} ]] && REMOTE_ENV+="TTDD_RING_TRACE=1"
 
 for h in $HOSTS; do
   ssh -o BatchMode=yes -o ConnectTimeout=5 $h true || { echo "node unreachable: $h" >&2; exit 1; }
@@ -34,7 +37,7 @@ for h in $HOSTS; do
 done
 
 for r in 0 1 2 3; do
-  ssh -o BatchMode=yes $HOSTS[$((r+1))] "cd ~/$ROOT && nohup $BIN run --rank $r --prompt-tokens 100 --max-tokens 12 --timeout 600 --output $OUT-rank$r.json > $OUT-rank$r.log 2>&1 & echo launched rank$r"
+  ssh -o BatchMode=yes $HOSTS[$((r+1))] "export $REMOTE_ENV; cd ~/$ROOT && nohup $BIN run --rank $r --prompt-tokens 100 --max-tokens 12 --timeout 600 --output $OUT-rank$r.json > $OUT-rank$r.log 2>&1 & echo launched rank$r"
 done
 
 fail=0
