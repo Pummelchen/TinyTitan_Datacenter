@@ -1,0 +1,85 @@
+{
+  "boundary_token_id" : 3709,
+  "draft_token_id" : 373,
+  "format" : "ttdd-tt-mtp-first-draft-v1",
+  "predict_next" : true,
+  "prompt_token_ids" : [
+    100
+  ],
+  "start_position" : 0,
+  "tensors" : {
+    "attention_input" : {
+      "count" : 2560,
+      "dtype" : "f16",
+      "path" : "attention_input.f16",
+      "sha256" : "14763de6864858acd5d95b01129c18efb269ab8d6a2bbd58583221dfdfe4ec27"
+    },
+    "attention_output" : {
+      "count" : 2560,
+      "dtype" : "f16",
+      "path" : "attention_output.f16",
+      "sha256" : "819a3d883449eaa89e467983fafab8911e5b69a636590810c5bd749a8c5a3fd4"
+    },
+    "draft_residual" : {
+      "count" : 10240,
+      "dtype" : "f16",
+      "path" : "draft_residual.f16",
+      "sha256" : "98ea08a8d0f6ea1b1abc361045832bf025f584e0d98866d8bc976ce5e5fefc2e"
+    },
+    "mixer_output" : {
+      "count" : 2560,
+      "dtype" : "f16",
+      "path" : "mixer_output.f16",
+      "sha256" : "ccf9b618ffd69bddfbc13107cb17c8a27526fa547b69cbec4b9d2dbf8b6b752b"
+    },
+    "mlp_input" : {
+      "count" : 2560,
+      "dtype" : "f16",
+      "path" : "mlp_input.f16",
+      "sha256" : "fa1b1e220ff0c66ac999235cc5ac99798603bed17fe26acaac096c503d31ddfc"
+    },
+    "moe_output" : {
+      "count" : 2560,
+      "dtype" : "f16",
+      "path" : "moe_output.f16",
+      "sha256" : "809585e2af8326a131d2d20c435a9c80983eede796bbeaecdc035f7f774a6210"
+    },
+    "prefc_fused" : {
+      "count" : 2560,
+      "dtype" : "f16",
+      "path" : "prefc_fused.f16",
+      "sha256" : "0b634d9f782aef745fe1508e08bac4ff6475b60b2fc72d1248de7360fd4cb738"
+    },
+    "qpacked" : {
+      "count" : 12288,
+      "dtype" : "f16",
+      "path" : "qpacked.f16",
+      "sha256" : "ed1bffb0ac3201f2a7d6c966ff742bebafec6bc43437b5b7c0978a9dc724055e"
+    },
+    "route_ids" : {
+      "count" : 10,
+      "dtype" : "u32",
+      "path" : "route_ids.u32",
+      "sha256" : "ffcf2b0ba1f9e06288485026d41202afb748dfd1fbaaf79a9869ed2736e38ab5"
+    },
+    "route_weights" : {
+      "count" : 10,
+      "dtype" : "f16",
+      "path" : "route_weights.f16",
+      "sha256" : "6ab2c678db9d41376df9f086d5090501146bcfcd7775898d842134ab75e69b83"
+    },
+    "target_hidden" : {
+      "count" : 10240,
+      "dtype" : "f16",
+      "path" : "target_hidden.f16",
+      "sha256" : "9ee39621cc73a01b83bcdf1133e8928ef4b24ebd2dbce0a52465797a5c1b4430"
+    },
+    "vraw" : {
+      "count" : 512,
+      "dtype" : "f16",
+      "path" : "vraw.f16",
+      "sha256" : "360e4d7ef7de7cfc0d5db18310cd0e03c0e9f2cc8764b3de2e51dae3ca28374b"
+    }
+  },
+  "tt_revision" : "f8c996d806123af5d8d0b1ca1a09980a3d50571a"
+}

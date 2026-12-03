@@ -1,0 +1,113 @@
+{
+  "fields": [
+    {
+      "count": 10240,
+      "exact": 10240,
+      "field": "target_hidden",
+      "firstOverToleranceIndex": -1,
+      "maxAbsError": 0.0,
+      "maxAbsErrorIndex": -1,
+      "status": "exact"
+    },
+    {
+      "count": 2560,
+      "exact": 6,
+      "field": "prefc_fused",
+      "firstOverToleranceIndex": 0,
+      "maxAbsError": 0.26171875,
+      "maxAbsErrorIndex": 337,
+      "status": "overTolerance"
+    },
+    {
+      "count": 2560,
+      "exact": 2,
+      "field": "attention_input",
+      "firstOverToleranceIndex": 0,
+      "maxAbsError": 1.1240234375,
+      "maxAbsErrorIndex": 787,
+      "status": "overTolerance"
+    },
+    {
+      "count": 12288,
+      "exact": 15,
+      "field": "qpacked",
+      "firstOverToleranceIndex": 0,
+      "maxAbsError": 1.015625,
+      "maxAbsErrorIndex": 4626,
+      "status": "overTolerance"
+    },
+    {
+      "count": 512,
+      "exact": 1,
+      "field": "vraw",
+      "firstOverToleranceIndex": 1,
+      "maxAbsError": 0.689453125,
+      "maxAbsErrorIndex": 225,
+      "status": "overTolerance"
+    },
+    {
+      "count": 2560,
+      "exact": 1,
+      "field": "attention_output",
+      "firstOverToleranceIndex": 0,
+      "maxAbsError": 0.57708740234375,
+      "maxAbsErrorIndex": 393,
+      "status": "overTolerance"
+    },
+    {
+      "count": 2560,
+      "exact": 1,
+      "field": "mlp_input",
+      "firstOverToleranceIndex": 0,
+      "maxAbsError": 1.8818359375,
+      "maxAbsErrorIndex": 80,
+      "status": "overTolerance"
+    },
+    {
+      "count": 10,
+      "exact": 4,
+      "field": "route_ids",
+      "firstMismatchIndex": 2,
+      "status": "routeMismatch"
+    },
+    {
+      "count": 10,
+      "exact": 0,
+      "field": "route_weights",
+      "firstOverToleranceIndex": 0,
+      "maxAbsError": 0.02362060546875,
+      "maxAbsErrorIndex": 1,
+      "status": "overTolerance"
+    },
+    {
+      "count": 2560,
+      "exact": 2,
+      "field": "moe_output",
+      "firstOverToleranceIndex": 0,
+      "maxAbsError": 1.2626953125,
+      "maxAbsErrorIndex": 1303,
+      "status": "overTolerance"
+    },
+    {
+      "count": 10240,
+      "exact": 5,
+      "field": "draft_residual",
+      "firstOverToleranceIndex": 0,
+      "maxAbsError": 2.478515625,
+      "maxAbsErrorIndex": 3863,
+      "status": "overTolerance"
+    },
+    {
+      "count": 2560,
+      "exact": 2,
+      "field": "mixer_output",
+      "firstOverToleranceIndex": 0,
+      "maxAbsError": 19.15625,
+      "maxAbsErrorIndex": 1303,
+      "status": "overTolerance"
+    }
+  ],
+  "firstUnequalField": "prefc_fused",
+  "ttDraftToken": 373,
+  "ttddDraftToken": 96081
+}
