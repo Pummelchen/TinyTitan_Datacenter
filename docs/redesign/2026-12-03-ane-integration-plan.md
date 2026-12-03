@@ -15,7 +15,7 @@ audit" (commit `82188eb7`).
 | `gdnInProjQKV` `gdnInProjZ` `gdnOutProj` | ANE-only | qualified 0 mismatches |
 | `hcAttnUp` `hcMLPUp` `moeRouterGate` `moeSharedGate` | ANE-only | qualified 0 mismatches |
 | `hcAttnDown` `hcMLPDown` | **Metal inline-Q8 (exact parity)** | owner decision; ANE variants fail 3/1 frozen tolerance |
-| `moeSharedUp` `moeSharedDown` | ANE-only **after** packed-expert extraction | no manifest placements; Q4 in packed payloads |
+| `moeSharedUp` `moeSharedDown` | ANE-only **after** exporter support for `shared.layer.L` record sections | Q8 tiles under `shared.layer.N` placements (corrected audit, `2026-12-02-ane-prefill.md`) |
 | nonlinears (grouped RMSNorm, SiLU-scale, SwiGLU, routing softmax) and attention state (GDN recurrence, QSA selection, PLE rows) | ANE fixed-shape graphs **after** per-graph `MLComputePlan` proof | probe shows elementwise/reductions tend to CPU-place; each graph must qualify or remain Metal with a documented gate exemption decision by the owner |
 | decode path (K=0 and speculative draft/verify) | unchanged Metal | M5-4 scope is prefill; decode perf is the ≥20 tok/s track |
 
@@ -45,11 +45,12 @@ absent (gate: "a CPU/GPU fallback is a failed gate").
 
 ## Sequenced work items
 
-1. **Packed-expert extraction** (task #12): reader for Q4 expert slices
-   (same 64-column tile family as dense, 36-byte Q4 records per
-   `moe.routed_q4_batch` usage) exposed as a Python tool path so
-   `tools/export_ane_qsa.py` gains `moeSharedUp`/`moeSharedDown` specs;
-   qualify on-node with `benchmark/ane_qsa.swift`.
+1. **Shared-expert export mapping** (task #12): extend
+   `tools/export_ane_qsa.py`/`benchmark/ane_qsa.swift` to read
+   `shared.layer.L` placements (Q8, per-record gate/up interleave stride 5440,
+   down section at `base + C*5440`, rank rotation `layer%4` with C=192/128)
+   and export/qualify `moeSharedUp`/`moeSharedDown`; routed experts use the
+   same mapping with Q4 36-byte tiles from `routed.layer.N.expert.M`.
 2. **Nonlinear/state graph qualification**: export + `MLComputePlan` proof
    for grouped RMSNorm, SiLU-scale, SwiGLU, router softmax/top-k payload
    retention; ANE-eligible graphs become partitions, CPU-assigned ones get an

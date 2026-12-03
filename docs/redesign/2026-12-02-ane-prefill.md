@@ -130,22 +130,32 @@ Integration-precondition audit of the deployed rank packages (node4 manifests,
 read-only inspection):
 
 - The hybrid base package (`models/qwen38-flash-next-hybrid/node4`) carries
-  dense placements for 15 qualified stages' tensors **but none for
-  `mlp.shared_expert.up_proj/gate_proj/down_proj` of the 48 model layers**; its
-  only MLP-family placements are `mlp.gate.weight` and
-  `mlp.shared_expert_gate.weight`.
-- The Q4 shared/routed expert weights live in the packed expert payloads, not
-  in the manifest `placements` list, so `ANEPrefillStage.moeSharedUp` /
-  `moeSharedDown` (enum cases without exporter or qualifier support) cannot be
-  exported with the current `tools/export_ane_qsa.py` placement-driven loader.
-- The only placement-visible shared-expert tensors are the MTP-head ones in
-  `models/qwen3.8-flash-next-v3-mtp1-overlay/node4` (`mtp.layers.0.…`,
+  dense placements for 15 qualified stages' tensors. The MLP expert weights
+  **are** manifest-placed, but under distinct tensor namespaces rather than
+  HF-style names: 48 `shared.layer.N` placements (shape [640, 2560], Q8
+  68-byte tiles in `payloads/dense.bin`, rank-local channel slices such as
+  `{offset: 512, length: 128}` for rank 3) and 24,576
+  `routed.layer.N.expert.M` placements (Q4 36-byte tiles in
+  `payloads/routed_experts.bin`), per `Sources/Package/Ownership.swift:10-84`
+  and `Sources/Packer/TilePacker.swift:17-214`.
+- A `shared.layer.L` record packs, per rank slice of C channels
+  (C=192 for the two rotation ranks, 128 otherwise, rotation `layer%4`):
+  gate rows at `base + i*(2*(hidden/64)*68)` and up rows at `+ (hidden/64)*68`
+  (40 tiles × 68 B each), then down at `base + C*(hidden/64)*68*2` laid out
+  row-major over local column groups
+  (`downBase + k*(C/64)*68 + g*68`, global column `channelStart + g*64 + j`).
+  So ANE export of `moeSharedUp`/`moeSharedDown` needs a placement-name and
+  record-section mapping in the exporter/qualifier, not a new storage reader.
+- The only placement-visible HF-named shared-expert tensors are the MTP-head
+  ones in `models/qwen3.8-flash-next-v3-mtp1-overlay/node4` (`mtp.layers.0.…`,
   [640, 2560]/[2560, 640], complete replicas, `payloads/mtp.bin`).
 
-Consequence for the M5-4 sequence: **packed-expert access is a hard
-prerequisite** for ANE shared-expert (and streamed routed-expert) partitions.
-The integration order is therefore: packed-expert extraction tool → per-stage
-ANE export/qualify for shared up/down → nonlinear/state-graph qualification
+Consequence for the M5-4 sequence: `moeSharedUp`/`moeSharedDown` (and later
+routed experts) need an **exporter mapping** from the `shared.layer.L` /
+`routed.layer.L.expert.M` placements plus the intra-record section math above —
+no new storage reader. The integration order is therefore: exporter/qualifier
+support for the shared-expert sections → ANE qualification of
+up/down partitions → nonlinear/state-graph qualification
 (RMSNorm/SiLU/softmax and GDN/QSA state, which the probe showed Core ML tends
 to place on CPU) → registry wiring into `DistributedModelRunner.prefill` →
 artifact pipeline → the distributed 32K parity/perf/zero-swap gate. Dead code
