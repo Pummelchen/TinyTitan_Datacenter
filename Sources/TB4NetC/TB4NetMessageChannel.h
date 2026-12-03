@@ -57,6 +57,7 @@ int32_t wt_tb4_message_channel_get_stats(wt_tb4_message_channel_t *channel,
 int32_t wt_tb4_message_channel_last_error(void);
 
 const char *wt_tb4_message_channel_trace_kind(uint32_t flags);
+int32_t wt_tb4_message_channel_trace_address_present(const char *host);
 
 void wt_tb4_message_channel_close(wt_tb4_message_channel_t *channel);
 void wt_tb4_message_channel_destroy(wt_tb4_message_channel_t *channel);

@@ -272,6 +272,20 @@ final class TB4NetMessageChannelTests: XCTestCase {
         }
     }
 
+    func testTraceAddressPresenceChecksLiveInterfaceAddresses() throws {
+        let symbol = dlsym(dlopen(nil, RTLD_LAZY), "wt_tb4_message_channel_trace_address_present")
+        guard let symbol else {
+            return XCTFail("TB4Net trace address-presence probe is unavailable")
+        }
+        let addressPresent = unsafeBitCast(
+            symbol,
+            to: (@convention(c) (UnsafePointer<CChar>) -> Int32).self
+        )
+        XCTAssertEqual(addressPresent("127.0.0.1"), 1)
+        XCTAssertEqual(addressPresent("192.0.2.1"), 0)
+        XCTAssertEqual(addressPresent("not-an-ip"), -1)
+    }
+
     func testIOErrorMappingUsesCapturedSyscallErrorInsteadOfAmbientErrno() {
         errno = EOWNERDEAD
         XCTAssertEqual(

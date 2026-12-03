@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -275,6 +276,40 @@ const char *wt_tb4_message_channel_trace_kind(uint32_t flags) {
   }
 }
 
+int32_t wt_tb4_message_channel_trace_address_present(const char *host) {
+  if (host == NULL) return -1;
+  struct in_addr expected;
+  if (inet_pton(AF_INET, host, &expected) != 1) return -1;
+  struct ifaddrs *entries = NULL;
+  if (getifaddrs(&entries) != 0) return -1;
+  int32_t present = 0;
+  for (struct ifaddrs *entry = entries; entry != NULL; entry = entry->ifa_next) {
+    if (entry->ifa_addr == NULL || entry->ifa_addr->sa_family != AF_INET) continue;
+    const struct sockaddr_in *address = (const struct sockaddr_in *)entry->ifa_addr;
+    if (address->sin_addr.s_addr == expected.s_addr) {
+      present = 1;
+      break;
+    }
+  }
+  freeifaddrs(entries);
+  return present;
+}
+
+static void wt_trace_source_address(wt_tb4_message_channel_t *channel) {
+  struct sockaddr_in local;
+  socklen_t local_length = sizeof(local);
+  memset(&local, 0, sizeof(local));
+  if (getsockname(channel->fd, (struct sockaddr *)&local, &local_length) != 0) {
+    int error = errno;
+    fprintf(stderr, "TB4IO source getsockname errno=%d\n", error);
+    return;
+  }
+  char local_text[INET_ADDRSTRLEN];
+  inet_ntop(AF_INET, &local.sin_addr, local_text, sizeof(local_text));
+  fprintf(stderr, "TB4IO source address=%s present=%d\n", local_text,
+          wt_tb4_message_channel_trace_address_present(local_text));
+}
+
 static int wt_send_datagram(wt_tb4_message_channel_t *channel, const uint8_t *packet, size_t length) {
   if (channel->closed) return WT_ERR_CLOSED;
   ssize_t written;
@@ -295,6 +330,7 @@ static int wt_send_datagram(wt_tb4_message_channel_t *channel, const uint8_t *pa
               error, peer_text, (unsigned int)ntohs(channel->peer.sin_port), length,
               wt_tb4_message_channel_trace_kind(header.flags), header.transfer_id,
               header.packet_index);
+      wt_trace_source_address(channel);
     }
     return error == EAGAIN || error == EWOULDBLOCK ? WT_ERR_TIMEOUT : wt_io_failure(error);
   }
