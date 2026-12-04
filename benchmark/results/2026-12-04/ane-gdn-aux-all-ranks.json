@@ -1,0 +1,152 @@
+{
+  "scope": "Direct numerical qualification of rank-local layer0 GDN in_proj_a/in_proj_b Q8 projections",
+  "qualificationType": "direct numerical qualification only",
+  "allRanksDirectNumericalQualified": true,
+  "layer": 0,
+  "tolerance": {
+    "absolute": 0.000977,
+    "relative": 0.003906
+  },
+  "limitations": {
+    "composedGDNQualified": false,
+    "hotPathIntegration": false,
+    "32KGate": false,
+    "statement": "These results are direct numerical qualification only, not composed GDN qualification, hot-path integration, or a 32K gate."
+  },
+  "ranks": [
+    {
+      "rank": 0,
+      "node": "node1",
+      "packageDigest": "76e595d9412b274137dc8d8b6e13d95f21913bc1af5212d3f03a8af2276fe2b4",
+      "stages": {
+        "gdnInProjA": {
+          "exitStatus": 0,
+          "comparedElements": 96,
+          "mismatches": 0,
+          "maxAbsoluteError": 0.00073492527,
+          "repeatedDeterministic": true,
+          "paddedPartialDeterministic": true,
+          "neuralEngineOperations": ["ios16.linear"],
+          "log": ".runtime/agents/gdn-aux/node1-gdnInProjA.log"
+        },
+        "gdnInProjB": {
+          "exitStatus": 0,
+          "comparedElements": 96,
+          "mismatches": 0,
+          "maxAbsoluteError": 0.00070481,
+          "repeatedDeterministic": true,
+          "paddedPartialDeterministic": true,
+          "neuralEngineOperations": ["ios16.linear"],
+          "log": ".runtime/agents/gdn-aux/node1-gdnInProjB.log"
+        }
+      }
+    },
+    {
+      "rank": 1,
+      "node": "node2",
+      "packageDigest": "eafdb9504acddbfbebeab129455671a98c9a539918bf6a13a8ffd48e70ebcc06",
+      "stages": {
+        "gdnInProjA": {
+          "exitStatus": 0,
+          "comparedElements": 96,
+          "mismatches": 0,
+          "maxAbsoluteError": 0.0007495284,
+          "repeatedDeterministic": true,
+          "paddedPartialDeterministic": true,
+          "neuralEngineOperations": ["ios16.linear"],
+          "log": ".runtime/agents/gdn-aux/node2-gdnInProjA.log"
+        },
+        "gdnInProjB": {
+          "exitStatus": 0,
+          "comparedElements": 96,
+          "mismatches": 0,
+          "maxAbsoluteError": 0.00071299076,
+          "repeatedDeterministic": true,
+          "paddedPartialDeterministic": true,
+          "neuralEngineOperations": ["ios16.linear"],
+          "log": ".runtime/agents/gdn-aux/node2-gdnInProjB.log"
+        }
+      }
+    },
+    {
+      "rank": 2,
+      "node": "node3",
+      "packageDigest": "6d8a851a34a6395d8e4f4dd325c2fe016c2f55d4ef00ce9f20bbf9296d72a4d1",
+      "stages": {
+        "gdnInProjA": {
+          "exitStatus": 0,
+          "comparedElements": 96,
+          "mismatches": 0,
+          "maxAbsoluteError": 0.0006586015,
+          "repeatedDeterministic": true,
+          "paddedPartialDeterministic": true,
+          "neuralEngineOperations": ["ios16.linear"],
+          "log": ".runtime/agents/gdn-aux/node3-gdnInProjA.log"
+        },
+        "gdnInProjB": {
+          "exitStatus": 0,
+          "comparedElements": 96,
+          "mismatches": 0,
+          "maxAbsoluteError": 0.0006991625,
+          "repeatedDeterministic": true,
+          "paddedPartialDeterministic": true,
+          "neuralEngineOperations": ["ios16.linear"],
+          "log": ".runtime/agents/gdn-aux/node3-gdnInProjB.log"
+        }
+      }
+    },
+    {
+      "rank": 3,
+      "node": "node4",
+      "packageDigest": "1d19675b12555bd3da76549cde0a27d760d2673bcfe6f3f51397e8ab84f25490",
+      "stages": {
+        "gdnInProjA": {
+          "exitStatus": 0,
+          "comparedElements": 96,
+          "mismatches": 0,
+          "maxAbsoluteError": 0.0006006062,
+          "repeatedDeterministic": true,
+          "paddedPartialDeterministic": true,
+          "neuralEngineOperations": ["ios16.linear"],
+          "log": ".runtime/agents/gdn-aux/node4-gdnInProjA.log"
+        },
+        "gdnInProjB": {
+          "exitStatus": 0,
+          "comparedElements": 96,
+          "mismatches": 0,
+          "maxAbsoluteError": 0.000769645,
+          "repeatedDeterministic": true,
+          "paddedPartialDeterministic": true,
+          "neuralEngineOperations": ["ios16.linear"],
+          "log": ".runtime/agents/gdn-aux/node4-gdnInProjB.log"
+        }
+      }
+    }
+  ],
+  "allRankLoaderEvidence": {
+    "source": "benchmark/results/2026-12-04/ane-gdn-aux-loader.json",
+    "scope": "Strict ANEPrefillArtifactIndex loading for GDN in_proj_a/in_proj_b",
+    "red": {
+      "node": "node4",
+      "error": "invalidModel(\"unmapped artifact stage linear_attn.in_proj_a.weight layer 0\")",
+      "status": "expected failure before stage registration"
+    },
+    "green": {
+      "test": "ANEPrefillIntegrationTests.testGDNAuxiliaryArtifactsLoadStrictly",
+      "ranks": [
+        {"rank": 0, "node": "node1", "loadedPartitions": 2, "failures": 0},
+        {"rank": 1, "node": "node2", "loadedPartitions": 2, "failures": 0},
+        {"rank": 2, "node": "node3", "loadedPartitions": 2, "failures": 0},
+        {"rank": 3, "node": "node4", "loadedPartitions": 2, "failures": 0}
+      ],
+      "descriptor": {
+        "batchSize": 8,
+        "inputCols": 5120,
+        "outputRows": 12,
+        "neuralEngineOperations": ["ios16.linear"]
+      }
+    },
+    "productionHotPathIntegration": false,
+    "composedGDNQualified": false
+  }
+}
