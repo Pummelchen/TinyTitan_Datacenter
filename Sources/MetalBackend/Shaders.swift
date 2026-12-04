@@ -484,6 +484,115 @@ internal enum MetalShaders {
         }
     }
 
+    // Group-64 inline Q3 MoE kernels (28 B / 64 weights: 24 B packed 3-bit quants + 2 B BF16 scale + 2 B BF16 bias).
+    // 8 quantization levels (0..7): avoids Q2 FP16 SwiGLU overflow while cutting expert size 1.29x vs Q4.
+    kernel void moe_fused10_gate_up_swiglu_q3(
+        device const uchar*          slab     [[buffer(0)]],
+        device const FusedSliceDesc* descs    [[buffer(1)]],
+        device const float*          X        [[buffer(2)]],
+        device float*                hidden   [[buffer(3)]],
+        constant uint&               numSlots [[buffer(4)]],
+        constant uint&               K        [[buffer(5)]],
+        uint2 tg_id    [[threadgroup_position_in_grid]],
+        uint simd_lane [[thread_index_in_simdgroup]],
+        uint simd_id   [[simdgroup_index_in_threadgroup]]
+    ) {
+        uint slot = tg_id.y;
+        if (slot >= numSlots) return;
+        FusedSliceDesc d = descs[slot];
+        uint row = tg_id.x * 4 + simd_id;
+        if (row >= d.channelCount) return;
+
+        uint groups = K >> 6;
+        ulong row_bytes = ulong(groups) * 28ul;
+        device const uchar* gate_base = slab + d.gateUpByteOffset + ulong(row) * 2ul * row_bytes;
+        device const uchar* up_base   = gate_base + row_bytes;
+
+        float acc_g = 0.0f;
+        float acc_u = 0.0f;
+        for (uint g = 0; g < groups; g += 4) {
+            uint g_idx = g + (simd_lane >> 3);
+            if (g_idx < groups) {
+                uint lane_in_g = simd_lane & 7;
+                uint x_off = g_idx * 64 + lane_in_g * 8;
+                float4 x0 = *(device const float4*)(X + x_off);
+                float4 x1 = *(device const float4*)(X + x_off + 4);
+
+                device const uchar* gt = gate_base + ulong(g_idx) * 28ul;
+                uint boff = lane_in_g * 3;
+                uint gw = uint(gt[boff]) | (uint(gt[boff + 1]) << 8) | (uint(gt[boff + 2]) << 16);
+                float gsc = bf16_to_float(*(device const ushort*)(gt + 24));
+                float gbi = bf16_to_float(*(device const ushort*)(gt + 26));
+                float4 gw0 = float4(float(gw & 7u), float((gw >> 3) & 7u), float((gw >> 6) & 7u), float((gw >> 9) & 7u)) * gsc + gbi;
+                float4 gw1 = float4(float((gw >> 12) & 7u), float((gw >> 15) & 7u), float((gw >> 18) & 7u), float((gw >> 21) & 7u)) * gsc + gbi;
+                acc_g += dot(gw0, x0) + dot(gw1, x1);
+
+                device const uchar* ut = up_base + ulong(g_idx) * 28ul;
+                uint uw = uint(ut[boff]) | (uint(ut[boff + 1]) << 8) | (uint(ut[boff + 2]) << 16);
+                float usc = bf16_to_float(*(device const ushort*)(ut + 24));
+                float ubi = bf16_to_float(*(device const ushort*)(ut + 26));
+                float4 uw0 = float4(float(uw & 7u), float((uw >> 3) & 7u), float((uw >> 6) & 7u), float((uw >> 9) & 7u)) * usc + ubi;
+                float4 uw1 = float4(float((uw >> 12) & 7u), float((uw >> 15) & 7u), float((uw >> 18) & 7u), float((uw >> 21) & 7u)) * usc + ubi;
+                acc_u += dot(uw0, x0) + dot(uw1, x1);
+            }
+        }
+        acc_g = simd_sum(acc_g);
+        acc_u = simd_sum(acc_u);
+        if (simd_lane == 0) {
+            hidden[d.hiddenOffset + row] = silu_f(acc_g) * acc_u;
+        }
+    }
+
+    kernel void moe_fused10_down_accum_q3(
+        device const uchar*          slab     [[buffer(0)]],
+        device const FusedSliceDesc* descs    [[buffer(1)]],
+        device const float*          hidden   [[buffer(2)]],
+        device float*                outVec   [[buffer(3)]],
+        constant uint&               numSlots [[buffer(4)]],
+        constant uint&               outDim   [[buffer(5)]],
+        uint tg_id     [[threadgroup_position_in_grid]],
+        uint simd_lane [[thread_index_in_simdgroup]],
+        uint simd_id   [[simdgroup_index_in_threadgroup]]
+    ) {
+        uint out_row = tg_id * 4 + simd_id;
+        if (out_row >= outDim) return;
+
+        float total = 0.0f;
+        for (uint slot = 0; slot < numSlots; ++slot) {
+            FusedSliceDesc d = descs[slot];
+            uint groups = d.channelCount >> 6;
+            ulong row_bytes = ulong(groups) * 28ul;
+            device const uchar* row_ptr = slab + d.downByteOffset + ulong(out_row) * row_bytes;
+            device const float* h_ptr = hidden + d.hiddenOffset;
+
+            float dot_s = 0.0f;
+            for (uint g = 0; g < groups; g += 4) {
+                uint g_idx = g + (simd_lane >> 3);
+                if (g_idx < groups) {
+                    uint lane_in_g = simd_lane & 7;
+                    device const uchar* dt = row_ptr + ulong(g_idx) * 28ul;
+                    uint boff = lane_in_g * 3;
+                    uint dw = uint(dt[boff]) | (uint(dt[boff + 1]) << 8) | (uint(dt[boff + 2]) << 16);
+                    float dsc = bf16_to_float(*(device const ushort*)(dt + 24));
+                    float dbi = bf16_to_float(*(device const ushort*)(dt + 26));
+                    uint h_off = g_idx * 64 + lane_in_g * 8;
+                    float4 h0 = *(device const float4*)(h_ptr + h_off);
+                    float4 h1 = *(device const float4*)(h_ptr + h_off + 4);
+                    float4 w0 = float4(float(dw & 7u), float((dw >> 3) & 7u), float((dw >> 6) & 7u), float((dw >> 9) & 7u)) * dsc + dbi;
+                    float4 w1 = float4(float((dw >> 12) & 7u), float((dw >> 15) & 7u), float((dw >> 18) & 7u), float((dw >> 21) & 7u)) * dsc + dbi;
+                    dot_s += dot(w0, h0) + dot(w1, h1);
+                }
+            }
+            dot_s = simd_sum(dot_s);
+            if (simd_lane == 0) {
+                total += d.routingWeight * dot_s;
+            }
+        }
+        if (simd_lane == 0) {
+            outVec[out_row] = total;
+        }
+    }
+
     // -------------------------------------------------------------------------
     // M2-3: GDN Per-Head Gated RMSNorm (STRICTLY per V-head Dv=128, ZERO cross-node comm!)
     // -------------------------------------------------------------------------
