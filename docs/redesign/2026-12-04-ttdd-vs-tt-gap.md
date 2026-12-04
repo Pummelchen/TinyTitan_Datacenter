@@ -40,6 +40,8 @@ Exact decode-only telemetry at 2,880 slots:
 - A lossless lower-byte store was tested on the real Q4 expert payload: zstd-19 **1.080×**, zstd-3 1.078×, lz4 **1.003×**. An 8% byte reduction saves ~6 ms/token before decompression cost — insufficient and CPU-negative.
 - Any stronger reduction (Q2/Q3 experts, fewer top-k, smaller model) changes the arithmetic and cannot pass the exact 64-token parity gate; it requires an owner quality/working-set decision.
 
+A parity-neutral QSA command-buffer merge was implemented and measured: the index FP16/raw-key copy and block pooling moved onto the GPU, the pre-attention buffer committed asynchronously, and the host wait removed. It produced the exact 64-token output but measured **3.259 vs 3.433 tok/s** — the extra GPU copy/finalize dispatches cost more than the one removed wait. Reverted.
+
 **Conclusion:** with 8 GB nodes and the exact Q4 store, the serial expert-I/O term alone cannot fit a 10 tok/s token (50 ms) — it needs ~82% cache hits or >18% fewer bytes, neither reachable within the RAM cap. The 20 tok/s target is further out. The remaining routes are a model/quantization/working-set decision or nodes with more RAM.
 
 ## Ordered path to 10 tok/s (then 20–25)
