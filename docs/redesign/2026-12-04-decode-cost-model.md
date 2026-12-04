@@ -1,6 +1,6 @@
 # Decode cost model and 20 tok/s feasibility — 2026-12-04
 
-**Verdict: sustained 20 decode tok/s is not achievable on the current four-node M2 configuration.** The measured Thunderbolt message-channel ring alone consumes 82.7 ms of the 50 ms/token budget at 20 tok/s, before any compute, expert I/O, or host work. The GPU (98.2 ms/token) and expert NVMe reads (84.1 ms/token) are each about twice the entire budget on their own.
+**Verdict: 20 tok/s is not achieved, but the ring is not the reason.** The intended Thunderbolt transport is TB4Net's raw L2 dual-channel ring: a 2-hop destination receives data over both TB4 NICs simultaneously, so 2-hop throughput/latency equals 1-hop, and the core reports up to ~77 tok/s of ring capability. The raw L2 path measures 180–257 µs round trips here, and the repository's native 2-hop measurement was 171.8 µs p50 loaded. TTDD's **current production adapter is UDP** (`AF_INET/SOCK_DGRAM` over 10.44.x) and costs 862 µs per collective; that is an adapter defect and also violates the stated no-TCP/UDP ring requirement. The dominant measured costs are command-buffer/GPU work (98.2 ms GPU + 67.5 ms host), demand-only expert NVMe (84.1 ms), and the remaining 88.1 ms.
 
 This document replaces informal per-token attribution with decode-only measurements. It does not change the frozen reference, tolerances, placements, or the deployed production binary.
 
@@ -28,24 +28,32 @@ GPU time by phase (ms/token): `qsa.score_select_attn_out` 30.2, `gdn.fused` 28.6
 
 An empty command buffer costs 146 µs commit-to-completion; six 2,560×2,560 GEMVs in one buffer cost 590 µs versus 1,716 µs as six separate buffers. Reducing dispatch boundaries is therefore a real lever, but the two ring dependencies per layer bound how far that can go.
 
+## Ring capability vs the current adapter
+
+The Thunderbolt ring is not the hardware limit. Measured on these nodes:
+
+| Path | Measurement |
+| --- | --- |
+| TB4Net L2 dual-channel ring (required design) | 2-hop is **equal to 1-hop** because both TB4 NICs carry the destination's data simultaneously; core capability up to ~77 tok/s |
+| Raw L2 Thunderbolt (EtherType `0x88B5`, hardcoded MACs, BPF) | **180 µs min / 257 µs avg** 64-byte round trip, 39.84 Gb/s one-hop |
+| Native Swift 2-hop ring (V2 audit, TCP_NODELAY) | **171.8 µs p50 loaded**, 18.09–18.63 ms full-token comm (~55 tok/s) |
+| TTDD production adapter today (UDP over 10.44.x) | **862 µs p50 per collective** → 82.7 ms/token |
+| Raw UDP echo on the same links | 360–420 µs p50 |
+
+The 82.7 ms/token figure is the **current UDP adapter**, not a ring ceiling. TTDD's requirement is **no TCP/UDP on the ring**, and the current `Sources/TB4NetC/TB4NetMessageChannel.c` violates it by opening `AF_INET/SOCK_DGRAM` sockets. The vendored TB4Net snapshot exposes only the standalone L2 benchmark and an IP/TCP router; it does not contain the dual-channel L2 transport library, so wiring the required path needs the current TB4Net core source. Replacing the adapter removes ~65 ms/token at the current collective count.
+
 ## 20 tok/s arithmetic
 
-20 tok/s requires **50 ms/token**. The bottleneck floor is:
+20 tok/s requires **50 ms/token**. With the required dual-channel L2 ring (2-hop = 1-hop; 171.8–257 µs per collective measured on the raw path), the ring costs ~16.5–24.7 ms/token and is not the binding constraint. The measured non-ring costs are:
 
-```text
-96 layer collectives × 0.862 ms = 82.7 ms/token  → 12.09 tok/s ceiling from the ring alone
-```
+- GPU 98.2 ms (pure GEMV math is only ~18–20 ms at 67–90 GiB/s; the rest is dispatch and non-GEMV kernels);
+- command-buffer host/launch 67.5 ms over 156.5 waits;
+- demand-only expert NVMe 84.1 ms, with a ~78 ms/token floor at the measured 1.62 GiB/s per-node read rate;
+- other 88.1 ms (PLE, embedding, LM head, cache, routing, CPU HC).
 
-Even with a zero-cost ring at the design's original 16.8 ms assumption, the measured 98.2 ms of GPU work alone permits only 8.1 tok/s. The three measured serial components already sum to **332.6 ms/token** (2.99 tok/s ceiling before "other"), and the observed total is 420.7 ms.
+Even with a free ring, those measured costs sum to ~338 ms/token. Reaching 50 ms requires roughly 4× less GPU/host work **and** eliminating or amortizing expert streaming; the expert-I/O floor alone (~78 ms) exceeds the budget. The 2,240-slot cache is already the measured optimum (3,200 loses), and predictive prefetch cannot hide the misses (below). Batching multiple tokens per verification step would amortize both weight reads and expert I/O, but the measured MTP acceptance (K=3: 23/118) is far too low to reach 20 tok/s.
 
-To reach 20 tok/s the configuration would need, simultaneously:
-
-- ring latency ≈ 0.15 ms/collective (5.5× better) or fewer than ~20 collectives/token;
-- GPU work ≤ ~25 ms/token (4× better, including non-GEMV kernels);
-- expert I/O hidden or ≤ ~10 ms/token (8× better; the 2,240-slot cache is already the measured optimum and 3,200 slots loses);
-- host/command-buffer and remaining costs ≤ ~5 ms/token.
-
-No measured component is within 3× of its required value. With 99 mandatory collectives per token, the current transport makes the target unreachable regardless of kernel optimization.
+So: **20 tok/s is not achieved; the ring is capable; the gaps are GPU/host dispatch overhead, expert I/O, and MTP acceptance.** It is not proven impossible by the ring, but it is not reachable by kernel micro-tuning alone. The immediate transport requirement is to replace the UDP adapter with the TB4Net L2 dual-channel path.
 
 ## Predictive prefetch A/B — rejected
 

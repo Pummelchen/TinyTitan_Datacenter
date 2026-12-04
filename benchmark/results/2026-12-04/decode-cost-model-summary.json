@@ -47,9 +47,33 @@
     ],
     "meanAllReduceP50Microseconds": 861.573,
     "isolatedRingMillisecondsPerToken": 82.7,
-    "ringOnlyCeilingTokensPerSecond": 12.09,
+    "ringOnlyCeilingTokensPerSecondForCurrentUDPAdapter": 12.09,
     "errors": 0,
-    "retransmissions": 0
+    "retransmissions": 0,
+    "adapterNote": "These figures are the TTDD UDP message channel (AF_INET/SOCK_DGRAM), which violates the stated no-TCP/UDP ring requirement. They are not a hardware ring ceiling."
+  },
+  "ringHardware": {
+    "requiredDesign": {
+      "transport": "TB4Net raw L2 dual-channel ring",
+      "twoHopEqualsOneHop": true,
+      "mechanism": "A 2-hop destination receives data over both TB4 NICs from both sides simultaneously; total speed equals one hop.",
+      "coreCapabilityTokensPerSecond": 77,
+      "currentProductionAdapter": "UDP (AF_INET/SOCK_DGRAM) in Sources/TB4NetC/TB4NetMessageChannel.c; violates the no-TCP/UDP ring requirement and must be replaced"
+    },
+    "rawL2": {
+      "etherType": "0x88B5",
+      "hardcodedMACs": true,
+      "roundTripMicrosecondsMin": 180.0,
+      "roundTripMicrosecondsAvg": 257.4,
+      "oneHopGbps": 39.84
+    },
+    "priorNativeTwoHopRing": {
+      "source": "docs/redesign/2026-11-29-plan-v2-audit-and-benchmarks.md",
+      "p50LoadedMicroseconds": 171.8,
+      "p99LoadedMicroseconds": 248.9,
+      "fullTokenCommMilliseconds": 18.09
+    },
+    "implication": "96 collectives cost ~16.5-24.7 ms/token on the L2 path, so the ring supports roughly 40-60 tok/s. The ring is not the 20 tok/s blocker."
   },
   "prefetchAB": {
     "arms": {"a": "TTDD_PREFETCH_MAX=0", "b": "TTDD_PREFETCH_MAX=6"},
@@ -73,13 +97,14 @@
   "feasibility": {
     "targetTokensPerSecond": 20.0,
     "budgetMillisecondsPerToken": 50.0,
-    "serialComponentSumMilliseconds": 332.6,
+    "serialComponentSumMilliseconds": 338.0,
     "singleComponentMinimumsMilliseconds": {
-      "ring": 82.7,
+      "ringL2": 18.0,
+      "ringCurrentUDPAdapter": 82.7,
       "gpu": 98.2,
       "expertNVMe": 84.1
     },
-    "conclusion": "Not achievable on 4x Mac mini M2 8 GB with this partitioning and message-channel transport. The ring alone (99 collectives at 0.86 ms) exceeds the entire 50 ms/token budget, capping decode at 12.09 tok/s before any compute, I/O, or host cost. Every major component is 1.7-2.0x the whole budget."
+    "conclusion": "Not achieved; the ring is not the cap. The required dual-channel L2 ring does 2-hop at 1-hop speed (~171.8-257 us per collective, up to ~77 tok/s of ring capability). The current UDP adapter costs 0.862 ms per collective and must be replaced. The binding gaps are GPU/host dispatch overhead (98.2 + 67.5 ms), the ~78-84 ms/token expert NVMe floor at 1.62 GiB/s per node, and low MTP acceptance. Reaching 50 ms/token requires amortizing expert I/O and cutting GPU/host work ~4x."
   },
   "evidenceFiles": {
     "baseline": "benchmark/results/2026-12-04/ab-prefetch-r1-a-rank*.json",
