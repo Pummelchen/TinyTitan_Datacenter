@@ -83,7 +83,8 @@ public enum MetalOps {
         x: MTLBuffer,
         hidden: MTLBuffer,
         outVec: MTLBuffer,
-        hiddenDim K: Int = 2560
+        hiddenDim K: Int = 2560,
+        expertBits: Int = 4
     ) throws {
         precondition(K % 64 == 0)
         guard let enc = commandBuffer.makeComputeCommandEncoder() else {
@@ -93,7 +94,12 @@ public enum MetalOps {
         var kU = UInt32(K)
 
         // Pass 1: Fused gate+up+SwiGLU across all active slots in one 2D grid
-        enc.setComputePipelineState(context.moeFusedGateUpSwiGLUPSO)
+        let gateUpPSO: MTLComputePipelineState = switch expertBits {
+        case 2: context.moeFusedGateUpSwiGLUQ2PSO
+        case 3: context.moeFusedGateUpSwiGLUQ3PSO
+        default: context.moeFusedGateUpSwiGLUPSO
+        }
+        enc.setComputePipelineState(gateUpPSO)
         enc.setBuffer(slab, offset: 0, index: 0)
         enc.setBuffer(descriptors, offset: 0, index: 1)
         enc.setBuffer(x, offset: 0, index: 2)
@@ -106,7 +112,12 @@ public enum MetalOps {
         )
 
         // Pass 2: Fused down_proj + canonical top-k weighted accumulation
-        enc.setComputePipelineState(context.moeFusedDownAccumPSO)
+        let downPSO: MTLComputePipelineState = switch expertBits {
+        case 2: context.moeFusedDownAccumQ2PSO
+        case 3: context.moeFusedDownAccumQ3PSO
+        default: context.moeFusedDownAccumPSO
+        }
+        enc.setComputePipelineState(downPSO)
         enc.setBuffer(slab, offset: 0, index: 0)
         enc.setBuffer(descriptors, offset: 0, index: 1)
         enc.setBuffer(hidden, offset: 0, index: 2)

@@ -244,6 +244,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private let cacheCapacity: Int
     private let expertSlab: MTLBuffer
     private let slotByteStride: Int
+    private let expertQ3Store: ExpertQ3Store?
+    private var expertTileBytes: Int { expertQ3Store != nil ? 28 : 36 }
+    private var expertBits: Int { expertQ3Store != nil ? 3 : 4 }
     private let prefetchPool: PrefetchStagingPool
     private var readers: [PackagePath: NVMeSliceReader] = [:]
     private var buffers: [DistributedWeightKey: MTLBuffer] = [:]
@@ -389,10 +392,14 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         self.scratchBatchExpertHidden = try context.makeSharedBuffer(byteCount: batch * 192 * 4)
         self.scratchBatchExpertDown = try context.makeSharedBuffer(byteCount: batch * configuration.hiddenDim * 4)
         self.scratchBatchScalar = try context.makeSharedBuffer(byteCount: batch * 4)
+        let q3Enabled = ProcessInfo.processInfo.environment["TTDD_EXPERT_Q3"] == "1"
+        let q3Store = q3Enabled ? ExpertQ3Store(packageRoot: packageRoot, metalDevice: context.device) : nil
+        self.expertQ3Store = q3Store
+        let tileB = q3Store != nil ? 28 : 36
         let maximumChannels = 192
-        let rawMaximum = maximumChannels * 2 * (configuration.hiddenDim / 64) * 36
-            + configuration.hiddenDim * (maximumChannels / 64) * 36
-        self.slotByteStride = (rawMaximum + 16_383) / 16_384 * 16_384
+        let rawMaximum = maximumChannels * 2 * (configuration.hiddenDim / 64) * tileB
+            + configuration.hiddenDim * (maximumChannels / 64) * tileB
+        self.slotByteStride = q3Store?.slotByteStride ?? ((rawMaximum + 16_383) / 16_384 * 16_384)
         self.expertSlab = try context.makeSharedBuffer(byteCount: cacheCapacity * slotByteStride)
         self.prefetchPool = PrefetchStagingPool(maxSlots: 6, slotByteStride: self.slotByteStride)
     }
@@ -874,7 +881,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 throw DistributedBackendError.invalidCacheSlot(slot)
             }
             let base = slot * slotByteStride
-            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * 36
+            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertTileBytes
             descriptors.append(FusedSliceDescriptor(
                 gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
                 channelCount: UInt32(channels), hiddenOffset: hiddenOffset,
@@ -901,7 +908,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 slab: expertSlab, descriptors: scratchMoEDescriptors,
                 numSlots: slices.count, maxChannelCount: maximumChannels,
                 x: state.blockIn, hidden: state.moeHidden,
-                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim
+                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim, expertBits: expertBits
             )
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,
@@ -1006,7 +1013,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 throw DistributedBackendError.invalidCacheSlot(slot)
             }
             let base = slot * slotByteStride
-            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * 36
+            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertTileBytes
             descriptors.append(FusedSliceDescriptor(
                 gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
                 channelCount: UInt32(channels), hiddenOffset: hiddenOffset,
@@ -1024,7 +1031,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 slab: expertSlab, descriptors: scratchMoEDescriptors,
                 numSlots: slices.count, maxChannelCount: maximumChannels,
                 x: state.blockIn, hidden: state.moeHidden,
-                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim
+                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim, expertBits: expertBits
             )
         }
         pendingShared.waitUntilCompleted()
@@ -1043,6 +1050,19 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         allRoutes: [[UnshardedRoute]],
         uniqueSlices: [DistributedRoutedSlice]
     ) throws -> [[Float]] {
+        if expertQ3Store != nil {
+            var sliceByExpert: [Int: DistributedRoutedSlice] = [:]
+            for s in uniqueSlices { sliceByExpert[s.route.expertID] = s }
+            return try zip(inputs, allRoutes).map { input, routes in
+                let tokenSlices = try routes.map { r -> DistributedRoutedSlice in
+                    guard let base = sliceByExpert[r.expertID] else {
+                        throw DistributedBackendError.missingPlacement("batch_q3_e\(r.expertID)")
+                    }
+                    return DistributedRoutedSlice(route: r, cache: base.cache, slice: base.slice)
+                }
+                return try routedQ4Partial(layer: layer, input: input, slices: tokenSlices)
+            }
+        }
         let batchSize = inputs.count
         guard batchSize > 0, batchSize == allRoutes.count else {
             throw DistributedBackendError.invalidShape("routedQ4BatchPartial")
@@ -1056,7 +1076,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 throw DistributedBackendError.invalidCacheSlot(slot)
             }
             let base = slot * slotByteStride
-            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * 36
+            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertTileBytes
             descriptors.append(PrefillExpertSliceDescriptor(
                 gateUpByteOffset: UInt64(base),
                 downByteOffset: UInt64(base + gateUp),
@@ -1210,6 +1230,33 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
 
     public func loadExpertSlices(_ slices: [DistributedRoutedSlice]) throws {
         if !enableExpertRollbackBackups {
+            if let q3Store = expertQ3Store {
+                var q3Reqs: [(entry: ExpertQ3Entry, bufferOffset: Int)] = []
+                var loadedSlots: [(Int, ExpertKey)] = []
+                for routed in slices {
+                    let slot = routed.cache.slotIndex
+                    guard slot >= 0, slot < cacheCapacity else {
+                        throw DistributedBackendError.invalidCacheSlot(slot)
+                    }
+                    let placement = try expertPlacement(routed: routed)
+                    let layerVal = UInt8(try activeExpertLayer ?? Self.expertLayer(placement: placement))
+                    let expertVal = UInt16(routed.route.expertID)
+                    guard let entry = q3Store.entry(layer: layerVal, expert: expertVal) else {
+                        throw DistributedBackendError.missingPlacement("q3_l\(layerVal)_e\(expertVal)")
+                    }
+                    q3Reqs.append((entry: entry, bufferOffset: slot * slotByteStride))
+                    loadedSlots.append((slot, ExpertKey(layer: layerVal, expert: expertVal)))
+                }
+                if !q3Reqs.isEmpty {
+                    try measure(.nvme, operation: "experts.load") {
+                        try q3Store.loadBatch(into: expertSlab, requests: q3Reqs)
+                    }
+                }
+                for (slot, key) in loadedSlots {
+                    expertSlotKeys[slot] = key
+                }
+                return
+            }
             var diskRequests: [(NVMeSliceReader, SliceReadRequest, Int, ExpertKey)] = []
             var loadedSlots: [(Int, ExpertKey)] = []
             for routed in slices {
@@ -1340,7 +1387,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 throw DistributedBackendError.invalidCacheSlot(slot)
             }
             let base = slot * slotByteStride
-            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * 36
+            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertTileBytes
             descriptors.append(FusedSliceDescriptor(
                 gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
                 channelCount: UInt32(channels), hiddenOffset: hiddenOffset,
@@ -1357,7 +1404,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 slab: expertSlab, descriptors: descriptorBuffer,
                 numSlots: slices.count, maxChannelCount: maximumChannels,
                 x: state.blockIn, hidden: state.moeHidden,
-                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim
+                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim, expertBits: expertBits
             )
         }
         return floats(state.moePartialOut, count: configuration.hiddenDim)

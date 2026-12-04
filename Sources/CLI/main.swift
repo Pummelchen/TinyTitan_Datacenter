@@ -57,6 +57,19 @@ struct CLI {
                 fputs("serve failed: \(error)\n", stderr)
                 exit(1)
             }
+        case "quantize-experts-q3":
+            do {
+                let arguments = Array(args.dropFirst())
+                guard arguments.count == 2, arguments[0] == "--package" else {
+                    throw RunModelCLIError.invalidOptionValue("--package", "usage: ttdd quantize-experts-q3 --package <dir>")
+                }
+                let dir = URL(fileURLWithPath: arguments[1])
+                let manifest = try ExpertQ3Store.quantizePackage(packageRoot: dir)
+                print("Quantized \(manifest.entries.count) routed experts to Q3 inline (rank \(manifest.rank), stride=\(manifest.slotByteStride)B)")
+            } catch {
+                fputs("quantize-experts-q3 failed: \(error)\n", stderr)
+                exit(1)
+            }
         case "quantize-mtp-q4":
             do {
                 let arguments = Array(args.dropFirst())
