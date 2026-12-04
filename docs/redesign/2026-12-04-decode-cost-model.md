@@ -48,6 +48,19 @@ Two attempted kernel optimizations were rejected:
 
 Rule reinforced: the 5-token gate is not sufficient for a kernel change; the 64-token ledger's exact token array is required. Any sparse-attention rewrite must be bit-exact to the existing per-key online recurrence, including compiled arithmetic, not merely mathematically equivalent.
 
+### Remaining ceiling and the 20 tok/s decision
+
+After the L2 transport work, the measured decode is 3.190 tok/s (production release `fc9d218c`; 2.969 on a fresh post-reboot revalidation) with exact output and zero swap. The remaining floor is expert streaming, not the ring or the CPU:
+
+- 20 tok/s = 50 ms/token.
+- Raw L2 ring floor: 96 × 0.18 ms ≈ 17 ms/token.
+- Measured expert NVMe: 84 ms/token; at the measured 1.62 GiB/s per node the floor is ~78 ms for the current ~136 MB/token of expert bytes.
+- Even with a **zero-cost host path and a zero-cost GPU**, the ~78–84 ms expert-I/O floor caps decode at **~11.9–12.8 tok/s**.
+- To fit expert I/O inside 50 ms at 1.62 GiB/s, a token may read at most ~81 MB, i.e. the hit rate must rise from roughly 60% to ~76%, or experts must be RAM-resident (not possible in 8 GB).
+- MTP can amortize expert bytes across a verification batch, but on the pipelined L2 release K=1 still measures **1.395 tok/s** (20/42 accepted, 64 exact tokens, zero swap), slower than K=0.
+
+Consequently, ≥20 tok/s requires a model/hardware/architecture decision (more RAM/bandwidth, a smaller working set, or a different execution scheme), not another kernel micro-optimization. The ring correction remains: the ring itself is capable of ~55–77 tok/s and is not the blocker.
+
 ## Ring capability vs the current adapter
 
 The Thunderbolt ring is not the hardware limit. Measured on these nodes:
