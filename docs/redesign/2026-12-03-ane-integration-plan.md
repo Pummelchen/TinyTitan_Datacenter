@@ -75,3 +75,25 @@ absent (gate: "a CPU/GPU fallback is a failed gate").
 - No tolerance changes; frozen `ReferenceTolerance.fp16` stands.
 - No `--mtp-k` interaction: MTP verify may continue on Metal while the
   prefill-only flag is exercised.
+
+## Routed gate/up feasibility sizing (2026-12-04, design note)
+
+Routed-expert selection is dynamic per token (top-4 of 8 experts per MoE
+layer), so ANE substitution needs per-(layer, expert) gate/up graphs. Sizing
+from `SlicedExpertLayout` (channels 192/128 per rank, rotation `(layer+expert)
+%4`): FP16 gate_up per expert ≈ 2 × C × 2560 × 2 B ≈ 1.97/1.31 MB →
+48 layers × 8 experts ≈ 768 MB/rank of artifacts — disk-feasible. The binding
+constraint is residency: each compiled Core ML program pins an E5RT arena
+(sister-TT evidence: ~1 GB per resident model, load latency 6.7–37.5 s), so
+384 individually resident partitions are impossible. The viable shape is TT's
+**one multifunction program per layer** (8 expert functions sharing a weight
+blob, ~16 MB/layer, one resident model swapped per layer, 48 loads per
+256-token prefill ≈ 5–30 min of load latency at TT's measured rates) — which
+is itself likely a net loss unless load latency drops by an order of
+magnitude. Conclusion: routed gate/up ANE interception is **not currently
+viable on perf grounds**; the owner-approved Metal Q4 path stays, and this
+note documents why rather than leaving the plan item open-ended. The 32K
+prefill gate can still be satisfied with routed experts on Metal because the
+owner explicitly approved routed DOWN on Metal; routed gate/up ANE would need
+a future re-evaluation (e.g., persistent-corecache improvements) with fresh
+measurements.
