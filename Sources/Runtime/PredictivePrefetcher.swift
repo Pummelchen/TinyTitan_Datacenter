@@ -44,6 +44,8 @@ public final class PrefetchStagingPool: @unchecked Sendable {
     private let lock = NSLock()
     private let group = DispatchGroup()
     private var ready: [ExpertKey: (slot: Int, byteCount: Int)] = [:]
+    public private(set) var scheduledCount = 0
+    public private(set) var servedCount = 0
 
     public init(maxSlots: Int = 6, slotByteStride: Int) {
         self.maxSlots = maxSlots
@@ -66,6 +68,9 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         lock.unlock()
         guard !capped.isEmpty else { return }
 
+        lock.lock()
+        scheduledCount += capped.count
+        lock.unlock()
         group.enter()
         queue.async { [self] in
             defer { self.group.leave() }
@@ -102,6 +107,9 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         lock.unlock()
         guard let entry, entry.byteCount == expectedBytes else { return false }
         memcpy(destination, storage.advanced(by: entry.slot * slotByteStride), expectedBytes)
+        lock.lock()
+        servedCount += 1
+        lock.unlock()
         return true
     }
 }

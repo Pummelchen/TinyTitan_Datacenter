@@ -1,0 +1,91 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-04",
+  "binary": {
+    "commit": "3d872d1d66d93104d8d0837126dda77dafa284c3",
+    "sha256": "7f58003852f1c199a908a59bf7e85d9ef3dc733adc77df9820f7f8779a3bb53a",
+    "note": "Diagnostic build of main commit 3d872d1d with TTDD_GPU_PROFILE=1. The cost model and the prefetch A/B use this same binary; the production deployment is unchanged."
+  },
+  "configuration": {
+    "hosts": ["node1", "node2", "node3", "node4"],
+    "promptTokenCount": 256,
+    "generatedTokens": 64,
+    "decodeWarmup": 16,
+    "decodeWindow": 47,
+    "cacheCapacity": 2240,
+    "mtpK": 0,
+    "transport": "TB4Net"
+  },
+  "decodeBaseline": {
+    "source": "benchmark/results/2026-12-04/ab-prefetch-r1-a-rank0.json",
+    "slowestRankTokensPerSecond": 2.427330,
+    "millisecondsPerToken": 420.7,
+    "commandBufferWallMillisecondsPerToken": 165.8,
+    "commandBufferGPUMillisecondsPerToken": 98.2,
+    "commandBufferHostMillisecondsPerToken": 67.5,
+    "commandBufferCallsPerToken": 156.5,
+    "expertsLoadMillisecondsPerToken": 84.1,
+    "otherMillisecondsPerToken": 88.1,
+    "phaseGPUMillisecondsPerToken": {
+      "gdn.fused": 28.6,
+      "qsa.score_select_attn_out": 30.2,
+      "hc.write_read_router": 19.2,
+      "moe.routed_overlapped": 11.3,
+      "qsa.hc_qkv_kv8": 7.1,
+      "other": 1.8
+    }
+  },
+  "ring": {
+    "payloadBytes": 10240,
+    "collectivesPerToken": 99,
+    "layerAllReducesPerToken": 96,
+    "p50MicrosecondsByRank": [
+      {"rank": 0, "allReduce": 864.666, "allGather": 867.750},
+      {"rank": 1, "allReduce": 864.167},
+      {"rank": 2, "allReduce": 846.875},
+      {"rank": 3, "allReduce": 870.584}
+    ],
+    "meanAllReduceP50Microseconds": 861.573,
+    "isolatedRingMillisecondsPerToken": 82.7,
+    "ringOnlyCeilingTokensPerSecond": 12.09,
+    "errors": 0,
+    "retransmissions": 0
+  },
+  "prefetchAB": {
+    "arms": {"a": "TTDD_PREFETCH_MAX=0", "b": "TTDD_PREFETCH_MAX=6"},
+    "aSlowestRankTokensPerSecond": [2.427330, 2.452982],
+    "bSlowestRankTokensPerSecond": [2.278743, 2.386348],
+    "deltasBTokensPerSecond": [-0.148587, -0.066634],
+    "meanDeltaBTokensPerSecond": -0.107610,
+    "aObservedSpanTokensPerSecond": 0.025652,
+    "bObservedSpanTokensPerSecond": 0.107605,
+    "strictDecisionSpanTokensPerSecond": 0.119414,
+    "expertsLoadSeconds": {"a": 5.38, "b": 5.42},
+    "diagnostic": {
+      "prefetchDepth": 6,
+      "predictions": 17484,
+      "scheduled": 0,
+      "served": 0,
+      "explanation": "Predictions are the previous token's routes, which are already cache-resident; the misses are the unpredicted experts, so no prefetch request is issued and no I/O is hidden."
+    },
+    "verdict": "No win. Not adopted; demand-only remains the qualified profile."
+  },
+  "feasibility": {
+    "targetTokensPerSecond": 20.0,
+    "budgetMillisecondsPerToken": 50.0,
+    "serialComponentSumMilliseconds": 332.6,
+    "singleComponentMinimumsMilliseconds": {
+      "ring": 82.7,
+      "gpu": 98.2,
+      "expertNVMe": 84.1
+    },
+    "conclusion": "Not achievable on 4x Mac mini M2 8 GB with this partitioning and message-channel transport. The ring alone (99 collectives at 0.86 ms) exceeds the entire 50 ms/token budget, capping decode at 12.09 tok/s before any compute, I/O, or host cost. Every major component is 1.7-2.0x the whole budget."
+  },
+  "evidenceFiles": {
+    "baseline": "benchmark/results/2026-12-04/ab-prefetch-r1-a-rank*.json",
+    "prefetchArmB": ["benchmark/results/2026-12-04/ab-prefetch-r2-b-rank*.json", "benchmark/results/2026-12-04/ab-prefetch-r4-b-rank*.json"],
+    "decodeTelemetry": "benchmark/results/2026-12-04/decode-telemetry-baseline-rank*.json",
+    "prefetchDiagnostic": "benchmark/results/2026-12-04/decode-telemetry-prefetch6-diag-rank*.json",
+    "ring": "benchmark/results/2026-12-04/ring-10k-rank*.json"
+  }
+}

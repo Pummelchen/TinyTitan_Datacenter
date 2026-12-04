@@ -9,7 +9,7 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 - Milestones **M0, M1, M2, M3, and M4 are 100% complete** under their recorded Phase A gates. M5 is active.
 - All base packages, BF16 MTP overlays, and Q4 MTP expert overlays are deployed and verified on `node1`–`node4`.
 - The cluster has a validated TB4Net ring, zero host swap, and no stray workloads in the latest qualification snapshot.
-- The remaining product gate is sustained **≥20.0 decode tok/s at 32K**, with verified correctness, zero swap, and ≤5,120 MiB (5,368,709,120 bytes) physical footprint on every node in the same configuration. This gate is not met.
+- The remaining product gate is sustained **≥20.0 decode tok/s at 32K**, with verified correctness, zero swap, and ≤5,120 MiB (5,368,709,120 bytes) physical footprint on every node in the same configuration. This gate is not met and is now measured **infeasible on 4×M2 8 GB with the current partitioning** (see the decode cost model below); an owner decision is required.
 
 ## Qualified production evidence
 
@@ -27,6 +27,12 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 | Integrated tests | `eba753fa` source-free node4 suite (`test-bundles/hcfix-verify`): **445 behavioral tests executed, 0 behavioral failures** (RuntimeTests 262 with 18 skips, Packer 82, MetalBackend 28, TB4Net behavioral 23, Core 13, Package 22, Transport 15); the four CPU-reference compute classes and two MacBook-only source-inventory cases remain excluded by policy |
 
 These results close the Phase A correctness/resource/runtime scopes tracked by M1–M4. They do not constitute the final sustained 32K ≥20 tok/s release qualification.
+
+### Decode cost model and 20 tok/s feasibility — 2026-12-04
+
+Decode-only telemetry (reset after prefill, `TTDD_GPU_PROFILE=1`) attributes the 2.427 tok/s baseline (420.7 ms/token, same-configuration diagnostic binary `7f580038…` from `3d872d1d`): command-buffer wall 165.8 ms (GPU 98.2, host/launch 67.5) over 156.5 waits/token; demand-only expert NVMe 84.1 ms; the 96 × 10 KiB ring all-reduces 82.7 ms at a measured **0.862 ms p50 per collective**; remaining 88.1 ms. GPU phases: QSA score 30.2, GDN fused 28.6, HC router 19.2, routed MoE 11.3 ms. Pure GEMV math is only ~18–20 ms/token at 67–90 GiB/s, so dispatch/round-trip latency dominates.
+
+**20 tok/s requires 50 ms/token.** The ring alone consumes 82.7 ms, capping decode at 12.09 tok/s even with zero compute, I/O, and host cost. GPU (98.2 ms) and expert NVMe (84.1 ms) each independently exceed the entire budget. To reach the target, ring latency, GPU work, and expert I/O would each need roughly 4–8× improvement simultaneously. This is an architecture/hardware constraint, not an optimization backlog item; see [the cost model](2026-12-04-decode-cost-model.md) for the full arithmetic and the owner decision required. Predictive prefetch was re-tested and rejected: at depth 6 it produced 17,484 predictions but **0 scheduled reads** because predicted routes are already resident, while the misses are unpredicted; the A/B was slower in both pairs (mean −0.1076 tok/s). Demand-only stays.
 
 ### Cache capacity — 2026-12-04
 
@@ -85,7 +91,7 @@ Qualified HC-MLP-up and layer-0/layer-3 routers, shared-expert gate/up, and rout
 1. Profile and reduce the measured K=0 GPU, NVMe, ring, and host costs with paired, output-invariant A/Bs. The cache-reservation undo log was rejected and reverted after paired directions reversed, so it receives no performance credit. The 3,200-slot capacity was rejected on 2026-12-04 (all three deltas negative, mean −0.1571 tok/s), so 2,240 slots stays. The matched 2,240-slot sweep is complete: K=0 is fastest at 2.273/2.386 tok/s versus K=1 1.083, K=2 1.055, and K=3 0.912. Retain only reproducible zero-swap wins toward ≥20 tok/s and do not reopen the resolved pre-FC sidecar investigation.
 2. Treat MTP as an optimization target only if draft/verification overhead can be reduced enough to beat K=0; useful acceptance alone is not a speedup claim.
 3. Execute the M5-4 plan using the owner's resolved 2026-12-04 placement decisions: implement only the exact approved Metal exemptions, preserve ANE for every non-exempt stage, then complete composed correctness, fail-closed hot-path interception, artifact deployment, and distributed 32K parity/performance/resource gates. Do not activate ANE in decode or MTP.
-4. Build/attest/deploy final current `main`, then pass sustained 32K qualification at ≥20.0 tok/s with zero swap and ≤5,120 MiB/node in that same configuration.
+4. Build/attest/deploy final current `main` with zero swap and ≤5,120 MiB/node. The ≥20.0 tok/s part of this gate is measured infeasible on this configuration: 99 collectives × 0.862 ms already exceed the 50 ms/token budget, and GPU/NVMe each exceed it independently. Do not re-open kernel micro-optimization as if it could close an 8× architectural gap; obtain an owner decision on transport/partitioning, hardware, or a revised speed target first ([cost model](2026-12-04-decode-cost-model.md)).
 
 ## Operational boundaries
 

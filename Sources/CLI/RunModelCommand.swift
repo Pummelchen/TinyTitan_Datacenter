@@ -216,6 +216,10 @@ public struct RunModelReport: Codable, Equatable, Sendable {
     public let lastLayerOtherSeconds: Double
     public let timingBreakdownSeconds: [String: Double]?
     public let gpuProfile: [String: DistributedGPUProfileEntry]?
+    public let prefetchDepth: Int?
+    public let prefetchPredictions: Int?
+    public let prefetchScheduled: Int?
+    public let prefetchServed: Int?
     public let mtpProposed: Int?
     public let mtpAccepted: Int?
     public let mtpDraftSeconds: Double?
@@ -626,6 +630,12 @@ public enum RunModelCommand {
                 lastLayerOtherSeconds: otherSec,
                 timingBreakdownSeconds: breakdownSec,
                 gpuProfile: runtime.backend.gpuProfileSnapshot(),
+                prefetchDepth: runtime.executor.prefetchDepth,
+                prefetchPredictions: runtime.executor.prefetchPredictions,
+                prefetchScheduled: runtime.backend.prefetchTelemetry.scheduled > 0
+                    ? runtime.backend.prefetchTelemetry.scheduled : nil,
+                prefetchServed: runtime.backend.prefetchTelemetry.served > 0
+                    ? runtime.backend.prefetchTelemetry.served : nil,
                 mtpProposed: mtpProposedTotal > 0 ? mtpProposedTotal : nil,
                 mtpAccepted: mtpProposedTotal > 0 ? mtpAcceptedTotal : nil,
                 mtpDraftSeconds: mtpProposedTotal > 0 ? Double(mtpDraftNs) / 1_000_000_000.0 : nil,

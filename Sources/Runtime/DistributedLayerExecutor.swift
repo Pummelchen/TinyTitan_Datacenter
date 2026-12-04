@@ -271,6 +271,8 @@ public final class DistributedLayerExecutor {
     /// opt-in experiment and must be validated by paired A/B.
     private let prefetchMax: Int =
         max(0, Int(ProcessInfo.processInfo.environment["TTDD_PREFETCH_MAX"] ?? "0") ?? 0)
+    public var prefetchDepth: Int { prefetchMax }
+    public var prefetchPredictions: Int { prefetcher.prefetchesIssued }
     private let observeRoutedActivations: Bool
 
     public init(
