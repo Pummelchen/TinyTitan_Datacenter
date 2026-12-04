@@ -48,6 +48,23 @@ Two attempted kernel optimizations were rejected:
 
 Rule reinforced: the 5-token gate is not sufficient for a kernel change; the 64-token ledger's exact token array is required. Any sparse-attention rewrite must be bit-exact to the existing per-key online recurrence, including compiled arithmetic, not merely mathematically equivalent.
 
+### In-situ per-phase wall attribution (2026-12-04, `stepDurationsSeconds`)
+
+Decode-only per-step timings (sum equals the full decode time exactly), 64 tokens, seconds by rank and ms/token:
+
+| Phase | Rank range (s/64) | ms/token |
+| --- | ---: | ---: |
+| `cacheLoad` (expert NVMe) | 5.38–5.63 | **84–88** |
+| `qsa` (host + GPU) | 2.92–2.97 | 46 |
+| `moeAllReduce` (L2 ring) | 2.51–2.81 | 39–44 |
+| `gdn` | 2.69–2.73 | 42 |
+| `attentionAllReduce` (L2 ring) | 2.34–2.41 | 37 |
+| `routerTop10` (HC write/read + router + top-k) | 2.10–2.13 | 33 |
+| `routedQ4Partial` (MoE GPU) | 1.98–2.03 | 31 |
+| `mlpHCWrite` | 0.11 | 1.7 |
+
+The two ring phases total **76–81 ms/token in situ**, versus the 0.44 ms/collective × 96 = 42 ms measured by the back-to-back ring benchmark. The difference is loaded/peer-skew latency and host wakeups during decode. `cacheResolve` is negligible; expert I/O and the in-situ ring are the two largest terms.
+
 ### Remaining ceiling and the 20 tok/s decision
 
 After the L2 transport work, the measured decode is 3.190 tok/s (production release `fc9d218c`; 2.969 on a fresh post-reboot revalidation) with exact output and zero swap. The remaining floor is expert streaming, not the ring or the CPU:

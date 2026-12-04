@@ -216,6 +216,7 @@ public struct RunModelReport: Codable, Equatable, Sendable {
     public let lastLayerOtherSeconds: Double
     public let timingBreakdownSeconds: [String: Double]?
     public let gpuProfile: [String: DistributedGPUProfileEntry]?
+    public let stepDurationsSeconds: [String: Double]?
     public let prefetchDepth: Int?
     public let prefetchPredictions: Int?
     public let prefetchScheduled: Int?
@@ -454,6 +455,7 @@ public enum RunModelCommand {
                     mtpFirstDraftFields.append((name, values))
                 }
             runtime.backend.resetTimingTelemetry()
+            runtime.executor.resetStepDurations()
             let tDecodeStart = DispatchTime.now().uptimeNanoseconds
             var decodeSteps = 0
             if canDecode {
@@ -630,6 +632,7 @@ public enum RunModelCommand {
                 lastLayerOtherSeconds: otherSec,
                 timingBreakdownSeconds: breakdownSec,
                 gpuProfile: runtime.backend.gpuProfileSnapshot(),
+                stepDurationsSeconds: runtime.executor.stepDurationSnapshot(),
                 prefetchDepth: runtime.executor.prefetchDepth,
                 prefetchPredictions: runtime.executor.prefetchPredictions,
                 prefetchScheduled: runtime.backend.prefetchTelemetry.scheduled > 0

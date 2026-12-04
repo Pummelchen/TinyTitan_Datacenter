@@ -274,6 +274,19 @@ public final class DistributedLayerExecutor {
     public var prefetchDepth: Int { prefetchMax }
     public var prefetchPredictions: Int { prefetcher.prefetchesIssued }
     private let observeRoutedActivations: Bool
+    /// Decode-only accumulated time per layer step (host-side attribution:
+    /// cache resolve, router, HC writes, ring phases).
+    private var accumulatedStepNanoseconds: [DistributedLayerStep: UInt64] = [:]
+
+    public func resetStepDurations() {
+        accumulatedStepNanoseconds.removeAll(keepingCapacity: true)
+    }
+
+    public func stepDurationSnapshot() -> [String: Double] {
+        Dictionary(uniqueKeysWithValues: accumulatedStepNanoseconds.map {
+            ($0.key.rawValue, Double($0.value) / 1_000_000_000.0)
+        })
+    }
 
     public init(
         rank: Rank,
@@ -684,16 +697,18 @@ public final class DistributedLayerExecutor {
         let start = DispatchTime.now().uptimeNanoseconds
         do {
             let value = try operation()
+            let duration = DispatchTime.now().uptimeNanoseconds &- start
+            accumulatedStepNanoseconds[step, default: 0] &+= duration
             let entry = DistributedLayerTraceEntry(
-                step: step, outcome: .succeeded,
-                durationNanoseconds: DispatchTime.now().uptimeNanoseconds &- start
+                step: step, outcome: .succeeded, durationNanoseconds: duration
             )
             trace.append(entry)
             return value
         } catch {
+            let duration = DispatchTime.now().uptimeNanoseconds &- start
+            accumulatedStepNanoseconds[step, default: 0] &+= duration
             trace.append(DistributedLayerTraceEntry(
-                step: step, outcome: .failed,
-                durationNanoseconds: DispatchTime.now().uptimeNanoseconds &- start,
+                step: step, outcome: .failed, durationNanoseconds: duration,
                 failure: String(describing: error)
             ))
             if let distributed = error as? DistributedLayerError { throw distributed }
