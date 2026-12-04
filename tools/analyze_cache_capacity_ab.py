@@ -27,9 +27,18 @@ REPEAT_SPAN_TOKENS_PER_SECOND = 0.119414
 PHYSICAL_FOOTPRINT_LIMIT_BYTES = 5_368_709_120
 MEASURED_STEPS = 47
 GENERATED_TOKENS = 64
+FROZEN_TOKENS = [
+    5513, 6, 220, 220, 104980, 109120, 112723, 271, 248068, 198, 760, 1156,
+    369, 9859, 728, 1092, 264, 1248, 886, 314, 7132, 36412, 1414, 3254, 13,
+    6558, 728, 22903, 411, 1414, 15060, 13, 271, 21765, 506, 279, 1414, 11,
+    424, 7701, 310, 381, 264, 6379, 4055, 492, 22026, 314, 5587, 494, 5081,
+    4237, 5757, 321, 15005, 9238, 3658, 440, 15019, 3665, 11, 4055, 4105, 11,
+]
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SUMMARIES = ROOT / ".runtime/agents/cache-capacity-ab/run-summaries.jsonl"
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
+COMMIT_PATTERN = re.compile(r"[0-9a-f]{40}\Z")
+RETRY_REASON_PREFIX = "attempt 1 produced no result JSON; "
 
 
 class AnalysisError(Exception):
@@ -135,7 +144,55 @@ def _validate_run(run, position, errors):
         not isinstance(binary_sha, str) or not SHA256_PATTERN.fullmatch(binary_sha)
     ):
         errors.append(f"{context}: binarySha256 must be 64 lowercase hexadecimal characters")
+    binary_commit = _required(run, "binaryCommit", context, errors)
+    if binary_commit is not None and (
+        not isinstance(binary_commit, str) or not COMMIT_PATTERN.fullmatch(binary_commit)
+    ):
+        errors.append(f"{context}: binaryCommit must be 40 lowercase hexadecimal characters")
 
+    attempt = _required(run, "attempt", context, errors)
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt not in (1, 2):
+        errors.append(f"{context}: attempt must be 1 or 2")
+    retry_reason = run.get("retryReason")
+    if attempt == 2:
+        if retry_reason is None:
+            _required(run, "retryReason", context, errors)
+        elif (
+            not isinstance(retry_reason, str)
+            or not retry_reason.startswith(RETRY_REASON_PREFIX)
+            or any(
+                f"rank {rank}: run failed:" not in retry_reason
+                for rank in range(4)
+            )
+        ):
+            errors.append(f"{context}: attempt 2 requires failed-attempt-1 retryReason evidence")
+    elif "retryReason" in run:
+        errors.append(f"{context}: attempt 1 must not declare retryReason")
+
+    preflight = _required(run, "binaryPreflight", context, errors)
+    if not isinstance(preflight, dict):
+        if preflight is not None:
+            errors.append(f"{context}: binaryPreflight must be an object")
+    else:
+        expected_label = (
+            f"run{run_number}-attempt2" if attempt == 2 else f"run{run_number}"
+        )
+        expected_labels = {expected_label, f"run{run_number}-attempt1"} if attempt == 1 else {expected_label}
+        if preflight.get("label") not in expected_labels:
+            errors.append(f"{context}: binaryPreflight label does not match run and attempt")
+        if preflight.get("passed") is not True:
+            errors.append(f"{context}: binaryPreflight passed must be true")
+        if preflight.get("nodes") != [0, 1, 2, 3]:
+            errors.append(f"{context}: binaryPreflight must prove all four nodes")
+        if not isinstance(preflight.get("source"), str) or not preflight.get("source"):
+            errors.append(f"{context}: binaryPreflight source must be a nonempty string")
+
+    if _required(run, "promptTokenCount", context, errors) != 256:
+        errors.append(f"{context}: promptTokenCount must be 256")
+    if _required(run, "mtpK", context, errors) != 0:
+        errors.append(f"{context}: mtpK must be zero")
+    if _required(run, "warmupStepsRequested", context, errors) != 16:
+        errors.append(f"{context}: warmupStepsRequested must be 16")
     if _required(run, "windowComplete", context, errors) is not True:
         errors.append(f"{context}: windowComplete must be true")
     requested = _required(run, "windowStepsRequested", context, errors)
@@ -189,6 +246,9 @@ def _validate_run(run, position, errors):
         measured_steps = _required(rank, "measuredSteps", rank_context, errors)
         if measured_steps != MEASURED_STEPS or not _integer(measured_steps):
             errors.append(f"{rank_context}: measuredSteps must be {MEASURED_STEPS}")
+        first_position = _required(rank, "firstMeasuredPosition", rank_context, errors)
+        if first_position != 272 or not _integer(first_position):
+            errors.append(f"{rank_context}: firstMeasuredPosition must be 272")
 
         footprint = _required(rank, "peakPhysicalFootprintBytes", rank_context, errors)
         if not _integer(footprint, 1):
@@ -212,8 +272,8 @@ def _validate_run(run, position, errors):
         else:
             expert_values.append(experts)
         digest = _required(rank, "runDigest", rank_context, errors)
-        if not isinstance(digest, str) or not digest:
-            errors.append(f"{rank_context}: runDigest must be a nonempty string")
+        if not isinstance(digest, str) or not SHA256_PATTERN.fullmatch(digest):
+            errors.append(f"{rank_context}: runDigest must be 64 lowercase hexadecimal characters")
         else:
             digests.append(digest)
 
@@ -246,8 +306,6 @@ def _validate_run(run, position, errors):
 
 
 def _validate_tokens(runs, errors):
-    reference = None
-    reference_context = None
     for run in runs:
         ranks = run.get("ranks")
         if not isinstance(ranks, list):
@@ -260,15 +318,28 @@ def _validate_tokens(runs, errors):
                 continue
             if any(not _integer(token, 0) for token in tokens):
                 continue
-            context = f"run {run.get('run')!r} rank {rank_index}"
-            if reference is None:
-                reference = tokens
-                reference_context = context
-            elif tokens != reference:
+            if tokens != FROZEN_TOKENS:
                 errors.append(
-                    f"{context}: generatedTokens differ from {reference_context}; "
-                    "exact within-run and repeated-arm 64-token equality is required"
+                    f"run {run.get('run')!r} rank {rank_index}: generatedTokens differ "
+                    "from the frozen 64-token baseline"
                 )
+
+
+def _validate_repeated_arm_digests(runs, errors):
+    for arm, capacity in (("a", 2240), ("b", 3200)):
+        digests = {
+            rank["runDigest"]
+            for run in runs
+            if run.get("arm") == arm
+            for rank in run.get("ranks", [])
+            if isinstance(rank, dict)
+            and isinstance(rank.get("runDigest"), str)
+            and SHA256_PATTERN.fullmatch(rank["runDigest"])
+        }
+        if len(digests) > 1:
+            errors.append(
+                f"repeated {arm} arm at cacheCapacity {capacity}: runDigest values differ"
+            )
 
 
 def analyze_file(path):
@@ -294,15 +365,18 @@ def analyze_file(path):
             errors.append(f"run {run_number}: missing {arm} arm at cacheCapacity {capacity}")
 
     binaries = {
-        run["binarySha256"]
+        (run["binarySha256"], run["binaryCommit"])
         for run in runs
         if isinstance(run.get("binarySha256"), str)
         and SHA256_PATTERN.fullmatch(run["binarySha256"])
+        and isinstance(run.get("binaryCommit"), str)
+        and COMMIT_PATTERN.fullmatch(run["binaryCommit"])
     }
     if len(binaries) > 1:
-        errors.append(f"same-binary validation failed: found binarySha256 values {sorted(binaries)}")
+        errors.append(f"same-binary validation failed: found binary identities {sorted(binaries)}")
 
     _validate_tokens(runs, errors)
+    _validate_repeated_arm_digests(runs, errors)
     if errors:
         raise AnalysisError(errors)
 
@@ -330,18 +404,34 @@ def analyze_file(path):
     deltas = [pair["deltaBMinusATokensPerSecond"] for pair in pairs]
     expert_deltas = [pair["deltaBMinusAMeanExpertsLoadSeconds"] for pair in pairs]
     mean_delta = statistics.fmean(deltas)
-    if all(delta > 0 for delta in deltas) and mean_delta > REPEAT_SPAN_TOKENS_PER_SECOND:
-        verdict = "wins"
-        reason = "all three interleaved deltas are positive and their mean exceeds the repeat span"
-    elif all(delta < 0 for delta in deltas) and mean_delta < -REPEAT_SPAN_TOKENS_PER_SECOND:
-        verdict = "loses"
-        reason = "all three interleaved deltas are negative and their mean is below the negative repeat span"
-    else:
-        verdict = "inconclusive"
-        reason = "the interleaved effect is not reproducibly beyond the repeat span; do not adopt B"
-
     rates_a = [by_run[index]["slowestRankTokensPerSecond"] for index in (1, 3, 5, 7)]
     rates_b = [by_run[index]["slowestRankTokensPerSecond"] for index in (2, 4, 6)]
+    a_repeat_span = max(rates_a) - min(rates_a)
+    b_repeat_span = max(rates_b) - min(rates_b)
+    decision_span = max(REPEAT_SPAN_TOKENS_PER_SECOND, a_repeat_span, b_repeat_span)
+    all_expert_pairs_improve = all(delta < 0 for delta in expert_deltas)
+    if (
+        all(delta > 0 for delta in deltas)
+        and mean_delta > decision_span
+        and all_expert_pairs_improve
+    ):
+        verdict = "wins"
+        reason = (
+            "all three interleaved deltas are positive, their mean exceeds the historical "
+            "and fresh A/B repeat spans, and experts.load improves in every pair"
+        )
+    elif all(delta < 0 for delta in deltas) and mean_delta < -decision_span:
+        verdict = "loses"
+        reason = "all three interleaved deltas are negative beyond the historical and fresh A/B repeat spans"
+    else:
+        verdict = "inconclusive"
+        if all(delta > 0 for delta in deltas) and mean_delta > decision_span and not all_expert_pairs_improve:
+            reason = "experts.load does not improve in every pair; do not adopt B"
+        else:
+            reason = (
+                "the interleaved effect is not reproducibly beyond the historical and fresh "
+                "A/B repeat spans with experts.load improvement in every pair; do not adopt B"
+            )
     return {
         "schemaVersion": 1,
         "source": str(path),
@@ -350,7 +440,12 @@ def analyze_file(path):
                 {"run": index, "arm": arm, "cacheCapacity": capacity}
                 for index, arm, capacity in EXPECTED
             ],
-            "binarySha256": next(iter(binaries)),
+            "binarySha256": next(iter(binaries))[0],
+            "binaryCommit": next(iter(binaries))[1],
+            "promptTokenCount": 256,
+            "mtpK": 0,
+            "warmupStepsRequested": 16,
+            "firstMeasuredPosition": 272,
             "measuredStepsPerRank": MEASURED_STEPS,
             "generatedTokensPerRank": GENERATED_TOKENS,
             "physicalFootprintLimitBytesPerNode": PHYSICAL_FOOTPRINT_LIMIT_BYTES,
@@ -359,8 +454,12 @@ def analyze_file(path):
             "evidenceValid": True,
             "completeSevenArmOrder": True,
             "sameBinaryAcrossAllRuns": True,
-            "allWindows47Of47": True,
-            "exact64TokenEqualityWithinRunsAndRepeatedArms": True,
+            "binaryIdentityCorroboratedByFourNodePreflightEvidence": True,
+            "allWindows47Of47After16WarmupStepsStartingAtPosition272": True,
+            "exactFrozen64TokenBaselineEqualityWithinRunsAndRepeatedArms": True,
+            "identicalRunDigestWithinEachRepeatedArm": True,
+            "k0Identity": True,
+            "attemptsLimitedToOneOrTwoAndRetriesJustified": True,
             "allInitialAndFinalSwapAndHostPagesSwappedOutZero": True,
             "allPhysicalFootprintsWithinLimit": True,
         },
@@ -369,6 +468,13 @@ def analyze_file(path):
                 "run": run["run"],
                 "arm": run["arm"],
                 "cacheCapacity": run["cacheCapacity"],
+                "attempt": run["attempt"],
+                "binaryCommit": run["binaryCommit"],
+                "binaryPreflight": run["binaryPreflight"],
+                **(
+                    {"retryReason": run["retryReason"]}
+                    if run["attempt"] == 2 else {}
+                ),
                 "slowestRankTokensPerSecond": run["slowestRankTokensPerSecond"],
                 "meanExpertsLoadSeconds": run["meanExpertsLoadSeconds"],
                 "maxPhysicalFootprintBytes": run["maxPhysicalFootprintBytes"],
@@ -377,13 +483,15 @@ def analyze_file(path):
         ],
         "pairedAnalysis": {
             "knownRepeatSpanTokensPerSecond": REPEAT_SPAN_TOKENS_PER_SECOND,
+            "decisionRepeatSpanTokensPerSecond": decision_span,
             "pairs": pairs,
             "meanDeltaBMinusATokensPerSecond": mean_delta,
             "medianDeltaBMinusATokensPerSecond": statistics.median(deltas),
             "meanDeltaBMinusAMeanExpertsLoadSeconds": statistics.fmean(expert_deltas),
+            "allExpertsLoadPairsImprove": all_expert_pairs_improve,
             "baselineLastMinusFirstTokensPerSecond": rates_a[-1] - rates_a[0],
-            "aObservedRepeatSpanTokensPerSecond": max(rates_a) - min(rates_a),
-            "bObservedRepeatSpanTokensPerSecond": max(rates_b) - min(rates_b),
+            "aObservedRepeatSpanTokensPerSecond": a_repeat_span,
+            "bObservedRepeatSpanTokensPerSecond": b_repeat_span,
         },
         "verdict": {
             "b": verdict,
