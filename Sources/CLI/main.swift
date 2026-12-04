@@ -57,6 +57,35 @@ struct CLI {
                 fputs("serve failed: \(error)\n", stderr)
                 exit(1)
             }
+        case "pack-pipeline-q3":
+            do {
+                let arguments = Array(args.dropFirst())
+                var source: String?
+                var output: String?
+                var stage: Int?
+                var idx = 0
+                while idx + 1 < arguments.count {
+                    switch arguments[idx] {
+                    case "--source": source = arguments[idx + 1]
+                    case "--output": output = arguments[idx + 1]
+                    case "--stage": stage = Int(arguments[idx + 1])
+                    default: break
+                    }
+                    idx += 2
+                }
+                guard let s = source, let o = output, let st = stage else {
+                    throw RunModelCLIError.invalidOptionValue("pack-pipeline-q3", "usage: ttdd pack-pipeline-q3 --source <dir> --output <dir> --stage <0..3>")
+                }
+                let manifest = try PipelineQ3Packer.packStage(
+                    sourceDirectory: URL(fileURLWithPath: s),
+                    outputDirectory: URL(fileURLWithPath: o),
+                    stage: st
+                )
+                print("Packed Plan V4 stage \(manifest.stage) (layers \(manifest.layerStart)..<\(manifest.layerEnd)): \(manifest.experts.count) whole Q3 experts, \(manifest.dense.count) dense tensors")
+            } catch {
+                fputs("pack-pipeline-q3 failed: \(error)\n", stderr)
+                exit(1)
+            }
         case "quantize-experts-q3":
             do {
                 let arguments = Array(args.dropFirst())
