@@ -165,6 +165,38 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         }
     }
 
+    /// Plan V4: 1-hop clockwise pipeline shift over TB4Net L2 (`rank -> (rank + 1) % 4`).
+    /// Simultaneously sends `byteCount` bytes from `send` to `next` and receives `byteCount` bytes
+    /// from `prev` into `recv` in a single 1-hop exchange (~250 us for a 20 KiB residual).
+    public func pipelineShift(
+        send: UnsafeRawPointer,
+        recv: UnsafeMutableRawPointer,
+        byteCount: Int,
+        layer: UInt8 = 0xFF
+    ) throws {
+        guard byteCount <= maxPayloadBytes else {
+            throw TransportError.bufferCapacityExceeded(required: byteCount, capacity: maxPayloadBytes)
+        }
+        let seq = nextSeq()
+        let hdr = WireFrameHeader(
+            messageType: .allReduce,
+            senderRank: rank,
+            hopIndex: 0,
+            layer: layer,
+            payloadLength: UInt32(byteCount),
+            sequenceID: seq,
+            clusterDigestPrefix: digestPrefix
+        )
+        try biExchange(
+            hdrNext: hdr, sNext: send,
+            hdrPrev: hdr, sPrev: send,
+            expectedType: .allReduce,
+            seq: seq,
+            expectedLen: UInt32(byteCount),
+            rPrev: recv, rNext: bNext
+        )
+    }
+
     /// Broadcasts `byteCount` bytes from `root` to all 4 ranks using 2-hop BI exchange.
     public func broadcast(
         root: Rank,
