@@ -1183,6 +1183,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
     }
 
+    public var prefetchTelemetry: (scheduled: Int, served: Int) {
+        (prefetchPool.scheduledCount, prefetchPool.servedCount)
+    }
+
     public func prefetchExpertKeys(_ keys: [ExpertKey]) {
         guard !enableExpertRollbackBackups, !keys.isEmpty else { return }
         let resident = Set(expertSlotKeys.compactMap { $0 })
