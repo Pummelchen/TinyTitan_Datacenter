@@ -19,14 +19,14 @@
 
 ## Physical evidence
 
-Production release `44cae8e6…` (receipt commit `bb492e04`, built from the committed L2 source), four nodes, 256-token prompt, 64 generated tokens, 2,240-slot cache, K=0. The pre-release diagnostic `48bae384…` measured 2.819; the production receipt measures 2.804.
+Production release `fc9d218c…` (receipt commit `fe45bca1`, pipelined START+DATA), four nodes, 256-token prompt, 64 generated tokens, 2,240-slot cache, K=0. The pre-release diagnostic measured 3.091; the production receipt measures 3.190. The first non-pipelined L2 release `44cae8e6…` (receipt `bb492e04`) measured 2.804.
 
 | Check | Result |
 | --- | --- |
 | Frozen reference gate | exact `[3709, 5513, 4961, 328, 248044]` on all four ranks |
-| Decode | **2.804 warmup-excluded tok/s production** (diagnostic 2.819), 47/47 window, exact 64 tokens, all ranks |
+| Decode | **3.190 warmup-excluded tok/s production** (diagnostic 3.091), 47/47 window, exact 64 tokens, all ranks |
 | Memory / swap | 4,072 MiB/node peak, **0 B swap** |
-| Previous UDP adapter | 2.427 tok/s → **+15.5% production (+16.2% diagnostic)** |
+| Previous UDP adapter | 2.427 tok/s → **+31.4% production** |
 | L2 channel collective | **0.766 ms p50** (120 rounds, zero errors/retransmits) |
 | Raw L2 link | 0.180 ms min / 0.257 ms avg RTT; 39.84 Gb/s one-hop |
 
