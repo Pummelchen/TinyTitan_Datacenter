@@ -30,7 +30,11 @@ Production release `44cae8e6…` (receipt commit `bb492e04`, built from the comm
 | L2 channel collective | **0.766 ms p50** (120 rounds, zero errors/retransmits) |
 | Raw L2 link | 0.180 ms min / 0.257 ms avg RTT; 39.84 Gb/s one-hop |
 
-The L2 channel is still ~3–4× slower than the raw link because it performs two control round trips (START/READY and FIN/DONE) plus condition-variable wakeups. Removing a round trip and busy-spinning the wait is the next transport optimization; it is not a hardware limit.
+### Control-path optimization (same day)
+
+The channel no longer waits for READY before sending DATA. It sends START and all DATA immediately, then waits only for the receiver's integrity DONE. A peer that is still loading is handled by retrying START for the whole deadline; when READY arrives after a retry, the DATA is replayed once. The FIN/NACK path still recovers lost DATA, and a dropped-DATA test was recovered by FEC. The short waits use the condition variable, so READY/DONE wake immediately.
+
+Result: the 10 KiB all-reduce p50 fell from **0.766 ms to ~0.44 ms** (432–451 µs by rank, p95 ~0.78 ms, zero errors) — about one L2 round trip plus protocol processing. The diagnostic build now measures **3.091 warmup-excluded tok/s**, exact 64-token output, 4,073 MiB/node, zero swap, and passes the frozen 5/5 gate. The remaining gap to the raw 0.18–0.26 ms link is protocol processing, not another round trip.
 
 ## Reproduce
 

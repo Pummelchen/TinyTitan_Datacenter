@@ -829,6 +829,7 @@ static int wt_source_is_peer(const wt_tb4_message_channel_t *channel,
 static void wt_handle_packet(wt_tb4_message_channel_t *channel, const uint8_t *packet,
                              size_t length) {
   wtb4_hdr_t header;
+  const int trace_io = getenv("TTDD_TB4_TRACE_IO") != NULL;
   if (!wt_verify_packet(packet, length, &header)) {
     if (getenv("TTDD_TB4_TRACE_IO") != NULL && length >= WTB4_HDR_SIZE) {
       wtb4_hdr_t raw;
@@ -840,6 +841,11 @@ static void wt_handle_packet(wt_tb4_message_channel_t *channel, const uint8_t *p
     }
     channel->stats.malformed_packets++;
     return;
+  }
+  if (trace_io) {
+    fprintf(stderr, "TB4IO recv ifname=%s flags=%s transfer=%u packet=%u len=%zu\n",
+            channel->ifname, wt_tb4_message_channel_trace_kind(header.flags),
+            header.transfer_id, header.packet_index, length);
   }
   uint32_t flags = header.flags;
   const uint8_t *payload = packet + WTB4_HDR_SIZE;
@@ -1228,6 +1234,55 @@ int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
   return WT_OK;
 }
 
+
+static int wt_transmit_packets(wt_tb4_message_channel_t *channel,
+                               wt_outbound_message_t *outbound, int apply_faults) {
+  uint8_t scratch[WTB4_MAX_PKT];
+  uint8_t held[WTB4_MAX_PKT];
+  size_t held_length = 0U;
+  int status = WT_OK;
+  uint32_t total_stripes = (outbound->total_packets + outbound->fec_k - 1U) / outbound->fec_k;
+  for (uint32_t stripe = 0U; stripe < total_stripes && status == WT_OK; stripe++) {
+    uint8_t parity[WTB4_DEFAULT_CHUNK_SIZE];
+    memset(parity, 0, outbound->chunk_size);
+    uint32_t base = stripe * outbound->fec_k;
+    for (uint32_t index = base;
+         index < base + outbound->fec_k && index < outbound->total_packets; index++) {
+      size_t offset = (size_t)index * outbound->chunk_size;
+      size_t packet_bytes = outbound->length - offset;
+      if (packet_bytes > outbound->chunk_size) packet_bytes = outbound->chunk_size;
+      if (packet_bytes > 0U) wt_xor(parity, outbound->data + offset, packet_bytes);
+      pthread_mutex_lock(&channel->mutex);
+      if (channel->closed) {
+        status = WT_ERR_CLOSED;
+      } else {
+        status = wt_send_data_packet(channel, index, apply_faults, scratch, &held_length);
+        if (status == WT_OK && apply_faults && index == outbound->faults.hold_data &&
+            held_length > 0U) {
+          memcpy(held, scratch, held_length);
+        }
+      }
+      pthread_mutex_unlock(&channel->mutex);
+      if (status != WT_OK) break;
+    }
+    if (status != WT_OK) break;
+    pthread_mutex_lock(&channel->mutex);
+    if (channel->closed) {
+      status = WT_ERR_CLOSED;
+    } else if (!apply_faults || stripe != outbound->faults.drop_parity) {
+      status = wt_send_parity(channel, outbound->transfer_id, stripe, outbound->fec_k, parity,
+                              outbound->chunk_size);
+    }
+    pthread_mutex_unlock(&channel->mutex);
+  }
+  if (status == WT_OK && held_length > 0U) {
+    pthread_mutex_lock(&channel->mutex);
+    status = wt_send_datagram(channel, held, held_length);
+    pthread_mutex_unlock(&channel->mutex);
+  }
+  return status;
+}
+
 int32_t wt_tb4_message_channel_send(wt_tb4_message_channel_t *channel, uint32_t transfer_id,
                                     const uint8_t *data, size_t length) {
   if (channel == NULL || transfer_id == 0U || (data == NULL && length > 0U)) {
@@ -1274,71 +1329,28 @@ int32_t wt_tb4_message_channel_send(wt_tb4_message_channel_t *channel, uint32_t 
   memcpy(start.sha256, start_digest, 32U);
   uint64_t deadline = wt_now_us() + (uint64_t)channel->timeout_ms * 1000ULL;
   int status = WT_OK;
-  int ready = 0;
-  while (wt_now_us() < deadline) {
-    pthread_mutex_lock(&channel->mutex);
-    if (channel->closed) {
-      status = WT_ERR_CLOSED;
-    } else if (outbound->ready) {
-      ready = 1;
-    } else {
-      status = wt_send_control(channel, transfer_id, WTB4_FLAG_START, &start, sizeof(start), 0U);
-      if (status == WT_OK) (void)wt_wait(channel, 100U);
-    }
-    pthread_mutex_unlock(&channel->mutex);
-    if (ready || status != WT_OK) break;
+  pthread_mutex_lock(&channel->mutex);
+  if (channel->closed) {
+    status = WT_ERR_CLOSED;
+  } else {
+    status = wt_send_control(channel, transfer_id, WTB4_FLAG_START, &start, sizeof(start), 0U);
   }
-  if (!ready && status == WT_OK) status = WT_ERR_TIMEOUT;
+  pthread_mutex_unlock(&channel->mutex);
+  if (status == WT_OK) status = wt_transmit_packets(channel, outbound, 1);
 
-  uint8_t scratch[WTB4_MAX_PKT];
-  uint8_t held[WTB4_MAX_PKT];
-  size_t held_length = 0U;
-  if (status == WT_OK) {
-    uint32_t total_stripes = (outbound->total_packets + outbound->fec_k - 1U) / outbound->fec_k;
-    for (uint32_t stripe = 0U; stripe < total_stripes && status == WT_OK; stripe++) {
-      uint8_t parity[WTB4_DEFAULT_CHUNK_SIZE];
-      memset(parity, 0, outbound->chunk_size);
-      uint32_t base = stripe * outbound->fec_k;
-      for (uint32_t index = base;
-           index < base + outbound->fec_k && index < outbound->total_packets; index++) {
-        size_t offset = (size_t)index * outbound->chunk_size;
-        size_t packet_bytes = outbound->length - offset;
-        if (packet_bytes > outbound->chunk_size) packet_bytes = outbound->chunk_size;
-        if (packet_bytes > 0U) wt_xor(parity, outbound->data + offset, packet_bytes);
-        pthread_mutex_lock(&channel->mutex);
-        if (channel->closed) {
-          status = WT_ERR_CLOSED;
-        } else {
-          status = wt_send_data_packet(channel, index, 1, scratch, &held_length);
-          if (status == WT_OK && index == outbound->faults.hold_data && held_length > 0U) {
-            memcpy(held, scratch, held_length);
-          }
-        }
-        pthread_mutex_unlock(&channel->mutex);
-        if (status != WT_OK) break;
-      }
-      if (status != WT_OK) break;
-      pthread_mutex_lock(&channel->mutex);
-      if (channel->closed) {
-        status = WT_ERR_CLOSED;
-      } else if (stripe != outbound->faults.drop_parity) {
-        status = wt_send_parity(channel, transfer_id, stripe, outbound->fec_k, parity,
-                                outbound->chunk_size);
-      }
-      pthread_mutex_unlock(&channel->mutex);
-    }
-    if (status == WT_OK && held_length > 0U) {
-      pthread_mutex_lock(&channel->mutex);
-      status = wt_send_datagram(channel, held, held_length);
-      pthread_mutex_unlock(&channel->mutex);
-    }
-  }
-
+  uint64_t last_start = wt_now_us();
+  int start_retried = 0;
+  int replayed = 0;
   while (status == WT_OK && wt_now_us() < deadline) {
+    int need_start = 0;
+    int need_data = 0;
     pthread_mutex_lock(&channel->mutex);
     if (channel->closed) {
       status = WT_ERR_CLOSED;
-    } else if (outbound->done) {
+      pthread_mutex_unlock(&channel->mutex);
+      break;
+    }
+    if (outbound->done) {
       status = outbound->done_payload.sha256_ok != 0U ? WT_OK : WT_ERR_PROTOCOL;
       if (status == WT_OK) {
         channel->stats.messages_sent++;
@@ -1346,24 +1358,43 @@ int32_t wt_tb4_message_channel_send(wt_tb4_message_channel_t *channel, uint32_t 
       }
       pthread_mutex_unlock(&channel->mutex);
       break;
+    }
+    if (!outbound->ready) {
+      need_start = 1;
+    } else if (start_retried && !replayed) {
+      need_data = 1;
+      replayed = 1;
     } else {
       status = wt_send_control(channel, transfer_id, WTB4_FLAG_FIN, NULL, 0U, 0U);
-      if (status == WT_OK) (void)wt_wait(channel, 5U);
+      if (status == WT_OK) (void)wt_wait(channel, 1U);
     }
     pthread_mutex_unlock(&channel->mutex);
+    uint64_t now = wt_now_us();
+    if (need_start) {
+      if (now - last_start >= 2000U) {
+        pthread_mutex_lock(&channel->mutex);
+        status = channel->closed
+            ? WT_ERR_CLOSED
+            : wt_send_control(channel, transfer_id, WTB4_FLAG_START, &start, sizeof(start), 0U);
+        pthread_mutex_unlock(&channel->mutex);
+        start_retried = 1;
+        last_start = now;
+      }
+      if (status == WT_OK) {
+        pthread_mutex_lock(&channel->mutex);
+        if (!channel->closed && !outbound->done && !outbound->ready) {
+          (void)wt_wait(channel, 1U);
+        }
+        pthread_mutex_unlock(&channel->mutex);
+      }
+    }
+    if (need_data && status == WT_OK) status = wt_transmit_packets(channel, outbound, 0);
   }
-  if (status == WT_OK) {
-    pthread_mutex_lock(&channel->mutex);
-    if (!outbound->done) status = WT_ERR_TIMEOUT;
-    outbound->active = 0;
-    pthread_cond_broadcast(&channel->condition);
-    pthread_mutex_unlock(&channel->mutex);
-  } else {
-    pthread_mutex_lock(&channel->mutex);
-    outbound->active = 0;
-    pthread_cond_broadcast(&channel->condition);
-    pthread_mutex_unlock(&channel->mutex);
-  }
+  pthread_mutex_lock(&channel->mutex);
+  if (status == WT_OK && !outbound->done) status = WT_ERR_TIMEOUT;
+  outbound->active = 0;
+  pthread_cond_broadcast(&channel->condition);
+  pthread_mutex_unlock(&channel->mutex);
   pthread_mutex_unlock(&channel->send_mutex);
   return status;
 }
