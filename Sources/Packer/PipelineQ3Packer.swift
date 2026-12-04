@@ -72,7 +72,8 @@ public enum PipelineQ3Packer {
     public static func packStage(
         sourceDirectory: URL,
         outputDirectory: URL,
-        stage: Int
+        stage: Int,
+        denseOnly: Bool = false
     ) throws -> PipelineStageManifest {
         guard (0..<4).contains(stage) else {
             throw V3PackerError.invalidRankCount(stage)
@@ -95,8 +96,9 @@ public enum PipelineQ3Packer {
         defer { Darwin.close(denseFd) }
 
         var expertEntries: [PipelineStageExpertEntry] = []
-        expertEntries.reserveCapacity(12 * 512)
         var expOffset: UInt64 = 0
+        if !denseOnly {
+        expertEntries.reserveCapacity(12 * 512)
         var q3Record = [UInt8](repeating: 0, count: wholeExpertQ3Stride)
 
         // 1. Pack 12 layers x 512 whole routed experts (640 channels) into 8-level Q3 inline
@@ -175,6 +177,7 @@ public enum PipelineQ3Packer {
                 expOffset += UInt64(wholeExpertQ3Stride)
             }
             print("  stage \(stage): packed layer \(layer) (512 whole Q3 experts)")
+        }
         }
 
         // 2. Pack dense weights for layers in stage (plus embed/PLE on stage 0, mixer/lm_head on stage 3)

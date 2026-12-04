@@ -104,10 +104,12 @@ struct CLI {
                 guard let s = source, let o = output, let st = stage else {
                     throw RunModelCLIError.invalidOptionValue("pack-pipeline-q3", "usage: ttdd pack-pipeline-q3 --source <dir> --output <dir> --stage <0..3>")
                 }
+                let denseOnly = arguments.contains("--dense-only")
                 let manifest = try PipelineQ3Packer.packStage(
                     sourceDirectory: URL(fileURLWithPath: s),
                     outputDirectory: URL(fileURLWithPath: o),
-                    stage: st
+                    stage: st,
+                    denseOnly: denseOnly
                 )
                 print("Packed Plan V4 stage \(manifest.stage) (layers \(manifest.layerStart)..<\(manifest.layerEnd)): \(manifest.experts.count) whole Q3 experts, \(manifest.dense.count) dense tensors")
             } catch {
