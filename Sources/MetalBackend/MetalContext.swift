@@ -23,6 +23,8 @@ public final class MetalContext: @unchecked Sendable {
     public let prefillQ4DownPSO: MTLComputePipelineState
     public let moeFusedGateUpSwiGLUPSO: MTLComputePipelineState
     public let moeFusedDownAccumPSO: MTLComputePipelineState
+    public let moeFusedGateUpSwiGLUQ2PSO: MTLComputePipelineState
+    public let moeFusedDownAccumQ2PSO: MTLComputePipelineState
     public let gdnGatedNormPSO: MTLComputePipelineState
     public let hcGroupedRMSNormPSO: MTLComputePipelineState
     public let hcWriteInjectPSO: MTLComputePipelineState
@@ -68,6 +70,8 @@ public final class MetalContext: @unchecked Sendable {
         self.prefillQ4DownPSO = try Self.makePSO(dev: dev, lib: lib, name: "prefill_q4_down_accum")
         self.moeFusedGateUpSwiGLUPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_gate_up_swiglu_q4")
         self.moeFusedDownAccumPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_down_accum_q4")
+        self.moeFusedGateUpSwiGLUQ2PSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_gate_up_swiglu_q2")
+        self.moeFusedDownAccumQ2PSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_down_accum_q2")
         self.gdnGatedNormPSO = try Self.makePSO(dev: dev, lib: lib, name: "gdn_gated_norm")
         self.hcGroupedRMSNormPSO = try Self.makePSO(dev: dev, lib: lib, name: "hc_grouped_rms_norm")
         self.hcWriteInjectPSO = try Self.makePSO(dev: dev, lib: lib, name: "hc_write_inject")
