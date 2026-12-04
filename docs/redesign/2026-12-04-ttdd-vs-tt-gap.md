@@ -22,6 +22,25 @@ TT (single Mac) reports **5.5 tok/s** for Qwen3.8-Flash-Next 125B-A6B 4-bit on a
 - The 4-way sharding is therefore being consumed by (a) 96 per-layer collectives, (b) 156 command-buffer waits/token, (c) replicated HC/router/PLE work, and (d) serial expert loads. The distributed design adds overhead faster than it removes work.
 - This also explains why 20 tok/s is far away: the cluster must first get its per-token cost below one Mac's 182 ms before the 4× hardware can show up. At 10 tok/s (100 ms/token) the overhead budget is only ~50 ms for ring+host+I/O after ~50 ms of compute.
 
+## Expert-I/O floor measured (2026-12-04)
+
+Exact decode-only telemetry at 2,880 slots:
+
+| Quantity | Rank 0 | Rank 1 | Rank 2 | Rank 3 |
+| --- | ---: | ---: | ---: | ---: |
+| Cache hits | 22,034 | 22,034 | 22,034 | 22,034 |
+| Cache misses | 8,206 | 8,206 | 8,206 | 8,206 |
+| Miss bytes | 5.697 GB | 5.718 GB | 5.731 GB | 5.710 GB |
+| `experts.load` | 4.780 s | 4.788 s | 4.865 s | 4.943 s |
+
+- Hit rate **72.9%** (22,034/30,240), ~128 misses and ~89 MB per node per token, ~74 ms I/O at ~1.19 GB/s loaded.
+- Per-rank I/O skew is only **0.6%** (4.708–4.778 s across runs); the straggler is not cache/SSD imbalance.
+- Fitting 50 ms of I/O at 1.19 GB/s requires ≤59.5 MB/token, i.e. ~85 misses, or **≈82% hit rate**. The 2,880-slot cache is at 4.58 GB of the 5.12 GB cap; reaching 82% would need substantially more RAM.
+- A lossless lower-byte store was tested on the real Q4 expert payload: zstd-19 **1.080×**, zstd-3 1.078×, lz4 **1.003×**. An 8% byte reduction saves ~6 ms/token before decompression cost — insufficient and CPU-negative.
+- Any stronger reduction (Q2/Q3 experts, fewer top-k, smaller model) changes the arithmetic and cannot pass the exact 64-token parity gate; it requires an owner quality/working-set decision.
+
+**Conclusion:** with 8 GB nodes and the exact Q4 store, the serial expert-I/O term alone cannot fit a 10 tok/s token (50 ms) — it needs ~82% cache hits or >18% fewer bytes, neither reachable within the RAM cap. The 20 tok/s target is further out. The remaining routes are a model/quantization/working-set decision or nodes with more RAM.
+
 ## Ordered path to 10 tok/s (then 20–25)
 
 | Step | Target | Estimated saving | Why it is tractable |

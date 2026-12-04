@@ -277,9 +277,19 @@ public final class DistributedLayerExecutor {
     /// Decode-only accumulated time per layer step (host-side attribution:
     /// cache resolve, router, HC writes, ring phases).
     private var accumulatedStepNanoseconds: [DistributedLayerStep: UInt64] = [:]
+    private(set) var cacheHitTotal: UInt64 = 0
+    private(set) var cacheMissTotal: UInt64 = 0
+    private(set) var cacheMissBytesTotal: UInt64 = 0
 
     public func resetStepDurations() {
         accumulatedStepNanoseconds.removeAll(keepingCapacity: true)
+        cacheHitTotal = 0
+        cacheMissTotal = 0
+        cacheMissBytesTotal = 0
+    }
+
+    public var cacheTelemetry: (hits: UInt64, misses: UInt64, missBytes: UInt64) {
+        (cacheHitTotal, cacheMissTotal, cacheMissBytesTotal)
     }
 
     public func stepDurationSnapshot() -> [String: Double] {
@@ -449,6 +459,13 @@ public final class DistributedLayerExecutor {
             return (reservation, slices)
         }
         let cacheHits = routedSlices.reduce(0) { $0 + ($1.cache.isHit ? 1 : 0) }
+        cacheHitTotal &+= UInt64(cacheHits)
+        cacheMissTotal &+= UInt64(routedSlices.count - cacheHits)
+        for slice in routedSlices where !slice.cache.isHit {
+            let channels = Int(slice.slice.channelCount)
+            let raw = channels * 2 * (Self.hiddenDim / 64) * 36 + Self.hiddenDim * (channels / 64) * 36
+            cacheMissBytesTotal &+= UInt64((raw + 16_383) / 16_384 * 16_384)
+        }
         trace[trace.count - 1].cacheHits = cacheHits
         trace[trace.count - 1].cacheMisses = routedSlices.count - cacheHits
         let misses = routedSlices.filter { !$0.cache.isHit }

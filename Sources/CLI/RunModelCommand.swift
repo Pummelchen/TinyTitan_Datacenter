@@ -217,6 +217,9 @@ public struct RunModelReport: Codable, Equatable, Sendable {
     public let timingBreakdownSeconds: [String: Double]?
     public let gpuProfile: [String: DistributedGPUProfileEntry]?
     public let stepDurationsSeconds: [String: Double]?
+    public let cacheHits: UInt64?
+    public let cacheMisses: UInt64?
+    public let cacheMissBytes: UInt64?
     public let prefetchDepth: Int?
     public let prefetchPredictions: Int?
     public let prefetchScheduled: Int?
@@ -633,6 +636,9 @@ public enum RunModelCommand {
                 timingBreakdownSeconds: breakdownSec,
                 gpuProfile: runtime.backend.gpuProfileSnapshot(),
                 stepDurationsSeconds: runtime.executor.stepDurationSnapshot(),
+                cacheHits: runtime.executor.cacheTelemetry.hits,
+                cacheMisses: runtime.executor.cacheTelemetry.misses,
+                cacheMissBytes: runtime.executor.cacheTelemetry.missBytes,
                 prefetchDepth: runtime.executor.prefetchDepth,
                 prefetchPredictions: runtime.executor.prefetchPredictions,
                 prefetchScheduled: runtime.backend.prefetchTelemetry.scheduled > 0
