@@ -28,6 +28,26 @@ GPU time by phase (ms/token): `qsa.score_select_attn_out` 30.2, `gdn.fused` 28.6
 
 An empty command buffer costs 146 µs commit-to-completion; six 2,560×2,560 GEMVs in one buffer cost 590 µs versus 1,716 µs as six separate buffers. Reducing dispatch boundaries is therefore a real lever, but the two ring dependencies per layer bound how far that can go.
 
+### QSA phase attribution (2026-12-04, diagnostic split)
+
+`TTDD_GPU_PROFILE_SPLIT=1` (off by default) splits `qsa.score_select_attn_out` into four command buffers. On the parity-safe kernel, GPU time per token was:
+
+| Sub-phase | GPU ms/token |
+| --- | ---: |
+| `qsa.sub.sparse_attn` | **23.0** |
+| `qsa.sub.pooled_score` | 7.2 |
+| `qsa.sub.out_proj` | 3.1 |
+| `qsa.sub.select` | 0.1 |
+
+The aggregate 30.2 ms is therefore dominated by the sparse-attention decode kernel (one threadgroup per local head, two threadgroup barriers per visible key), not by the indexer score. Raw attribution JSONs are on the nodes as `benchmark-results/qsa-split2-rank*.json`; the nodes were powered down before they could be copied into `benchmark/results/`.
+
+Two attempted kernel optimizations were rejected:
+
+1. **Parallel indexer score (one 128-thread threadgroup per pooled block, exact reduction order).** Passed the 5/5 gate but produced no gain: the aggregate QSA GPU time stayed ~29 ms and the run measured 2.97 tok/s versus 3.190. Reverted.
+2. **Two-pass sparse attention (parallel per-key dots + exact online-softmax recurrence).** Reached 5.0–5.7 tok/s and passed the 12-token gate, but the 64-token ledger diverged at token 2 (`[5513, 12, 4394, …]` instead of `[5513, 6, 220, …]`) because FP32 reassociation in the attention path changes the trajectory. Reverted as a parity failure.
+
+Rule reinforced: the 5-token gate is not sufficient for a kernel change; the 64-token ledger's exact token array is required. Any sparse-attention rewrite must be bit-exact to the existing per-key online recurrence, including compiled arithmetic, not merely mathematically equivalent.
+
 ## Ring capability vs the current adapter
 
 The Thunderbolt ring is not the hardware limit. Measured on these nodes:

@@ -980,7 +980,7 @@ extension DistributedBackend: DistributedQSAObserving {
         let keep = try context.makeSharedBuffer(byteCount: visible)
         let attention = additionalState.qsaAttentionBuf
         let outBuffer = additionalState.qsaOutBuf
-        try gpu("qsa.score_select_attn_out") { command in
+        let encodePooledScore: (MTLCommandBuffer) throws -> Void = { [self] command in
             try MetalOps.encodeQSAIndexerPooledScore(
                 context: context, commandBuffer: command,
                 qIdx: qIdxBuf,
@@ -990,11 +990,15 @@ extension DistributedBackend: DistributedQSAObserving {
                 numHeads: configuration.indexerHeads, headDim: configuration.indexerHeadDim,
                 blockRatio: configuration.indexerCompressRatio
             )
+        }
+        let encodeSelect: (MTLCommandBuffer) throws -> Void = { [self] command in
             try MetalOps.encodeQSAIndexerSelect(
                 context: context, commandBuffer: command,
                 scores: scores, keep: keep, visibleKeys: visible,
                 budget: configuration.indexerBudget, blockRatio: configuration.indexerCompressRatio
             )
+        }
+        let encodeAttention: (MTLCommandBuffer) throws -> Void = { [self] command in
             try MetalOps.encodeQSASparseAttentionDecode(
                 context: context, commandBuffer: command,
                 queryGate: qBuffer,
@@ -1007,11 +1011,26 @@ extension DistributedBackend: DistributedQSAObserving {
                 numKVHeads: configuration.qsaLocalKVHeads,
                 headDim: configuration.qsaHeadDim, visibleKeys: visible
             )
+        }
+        let encodeOutProj: (MTLCommandBuffer) throws -> Void = { [self] command in
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: command,
                 tiles: oProjBuf, x: attention, y: outBuffer,
                 rows: configuration.hiddenDim, cols: localOCols
             )
+        }
+        if Self.splitGPUProfileEnabled {
+            try gpu("qsa.sub.pooled_score") { try encodePooledScore($0) }
+            try gpu("qsa.sub.select") { try encodeSelect($0) }
+            try gpu("qsa.sub.sparse_attn") { try encodeAttention($0) }
+            try gpu("qsa.sub.out_proj") { try encodeOutProj($0) }
+        } else {
+            try gpu("qsa.score_select_attn_out") { command in
+                try encodePooledScore(command)
+                try encodeSelect(command)
+                try encodeAttention(command)
+                try encodeOutProj(command)
+            }
         }
         let output = floats(outBuffer, count: configuration.hiddenDim).map { Float(Float16($0)) }
         let scoreCount = finalized + (rawCount > 0 ? 1 : 0)

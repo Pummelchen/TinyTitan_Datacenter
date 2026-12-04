@@ -183,6 +183,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     public private(set) var timingLedger: [DistributedBackendLedgerEntry] = []
     static let gpuProfilingEnabled =
         ProcessInfo.processInfo.environment["TTDD_GPU_PROFILE"] == "1"
+    /// Diagnostic only: split the fused QSA score/select/attention/out phase
+    /// into separate command buffers so per-kernel GPU time can be attributed.
+    static let splitGPUProfileEnabled =
+        ProcessInfo.processInfo.environment["TTDD_GPU_PROFILE_SPLIT"] == "1"
     private(set) var gpuProfileEntries: [String: DistributedGPUProfileEntry] = [:]
 
     public func gpuProfileSnapshot() -> [String: DistributedGPUProfileEntry]? {
