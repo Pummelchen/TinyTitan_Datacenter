@@ -11,6 +11,8 @@ public enum ANEPrefillStage: String, CaseIterable, Codable, Sendable {
     case gdnInProjQKV = "linear_attn.in_proj_qkv.weight"
     case gdnInProjZ = "linear_attn.in_proj_z.weight"
     case gdnOutProj = "linear_attn.out_proj.weight"
+    case gdnInProjA = "linear_attn.in_proj_a.weight"
+    case gdnInProjB = "linear_attn.in_proj_b.weight"
     case hcAttnDown = "attn_hyper_connection.input_mix_weight_down.weight"
     case hcAttnUp = "attn_hyper_connection.input_mix_weight_up.weight"
     case hcMLPDown = "mlp_hyper_connection.input_mix_weight_down.weight"

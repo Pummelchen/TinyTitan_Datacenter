@@ -55,7 +55,7 @@ The experiment was reverted, was never production-integrated, changed no toleran
 | `gdnInProjA` | 96 | 0 | 0.0007495284 | yes / yes |
 | `gdnInProjB` | 96 | 0 | 0.00071299076 | yes / yes |
 
-Artifacts were converted and schema-validated for ranks 0–3, but **only rank 1 was numerically qualified**. There is no production integration, and `composedGDNQualified` is explicitly false. Thus A/B add two direct-projection passes; they do not repair or qualify composed GDN ([GDN A/B evidence](../../benchmark/results/2026-12-04/ane-gdn-aux.json)). Their packages use raw tensor stage names and filenames, but `ANEPrefillStage` does not yet include A/B on current `main`; strict registry loading must be added and tested before these packages satisfy deployment gates. Schema/tree hashing alone is not runtime-load validation.
+Artifacts were converted and schema-validated for ranks 0–3, but **only rank 1 was numerically qualified**. There is no production integration, and `composedGDNQualified` is explicitly false. Thus A/B add two direct-projection passes; they do not repair or qualify composed GDN ([GDN A/B evidence](../../benchmark/results/2026-12-04/ane-gdn-aux.json)). Their packages use raw tensor stage names and filenames. `ANEPrefillStage` now includes A/B, and the strict registry loader passes 2/2 partitions on every rank with exact descriptors and ANE-only `ios16.linear` placement ([loader evidence](../../benchmark/results/2026-12-04/ane-gdn-aux-loader.json)). This is runtime-load validation only, not composed GDN or hot-path integration.
 
 ### Tested and rejected ANE alternative
 

@@ -27,7 +27,15 @@ final class ANEPrefillEngineTests: XCTestCase {
             ANEPrefillStage.qsaIndexK.tensorName(layer: 3),
             "model.language_model.layers.3.self_attn.indexer.index_k_proj.weight"
         )
-        XCTAssertEqual(ANEPrefillStage.allCases.count, 17)
+        XCTAssertEqual(
+            ANEPrefillStage.gdnInProjA.tensorName(layer: 0),
+            "model.language_model.layers.0.linear_attn.in_proj_a.weight"
+        )
+        XCTAssertEqual(
+            ANEPrefillStage.gdnInProjB.tensorName(layer: 0),
+            "model.language_model.layers.0.linear_attn.in_proj_b.weight"
+        )
+        XCTAssertEqual(ANEPrefillStage.allCases.count, 19)
     }
 
     func testEmptyRegistryReturnsNilAndZeroCount() {

@@ -1,0 +1,25 @@
+{
+  "scope": "Strict ANEPrefillArtifactIndex loading for GDN in_proj_a/in_proj_b",
+  "red": {
+    "node": "node4",
+    "error": "invalidModel(\"unmapped artifact stage linear_attn.in_proj_a.weight layer 0\")",
+    "status": "expected failure before stage registration"
+  },
+  "green": {
+    "test": "ANEPrefillIntegrationTests.testGDNAuxiliaryArtifactsLoadStrictly",
+    "ranks": [
+      {"rank": 0, "node": "node1", "loadedPartitions": 2, "failures": 0},
+      {"rank": 1, "node": "node2", "loadedPartitions": 2, "failures": 0},
+      {"rank": 2, "node": "node3", "loadedPartitions": 2, "failures": 0},
+      {"rank": 3, "node": "node4", "loadedPartitions": 2, "failures": 0}
+    ],
+    "descriptor": {
+      "batchSize": 8,
+      "inputCols": 5120,
+      "outputRows": 12,
+      "neuralEngineOperations": ["ios16.linear"]
+    }
+  },
+  "productionHotPathIntegration": false,
+  "composedGDNQualified": false
+}

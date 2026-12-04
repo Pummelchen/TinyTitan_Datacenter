@@ -89,4 +89,31 @@ final class ANEPrefillIntegrationTests: XCTestCase {
             }
         }
     }
+
+    func testGDNAuxiliaryArtifactsLoadStrictly() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let packagePath = environment["TTDD_ANE_TEST_PACKAGE"],
+              let artifactsPath = environment["TTDD_ANE_TEST_GDN_AUX"]
+        else { throw XCTSkip("GDN auxiliary artifact paths were not supplied") }
+        let package = try PackageLoader.loadVerifiedNodePackage(
+            root: URL(fileURLWithPath: packagePath, isDirectory: true)
+        )
+        let digest = try XCTUnwrap(package.manifest.clusterIdentity.nodePackageDigests[package.manifest.node]?.hex)
+        let registry = try await ANEPrefillArtifactIndex.load(
+            ANEPrefillLoadConfig(
+                artifactsRoot: URL(fileURLWithPath: artifactsPath, isDirectory: true),
+                rank: Int(package.manifest.rank.rawValue),
+                packageDigest: digest
+            ),
+            layers: [0]
+        )
+        XCTAssertEqual(registry.count, 2)
+        for stage in [ANEPrefillStage.gdnInProjA, .gdnInProjB] {
+            let partition = try XCTUnwrap(registry.partition(layer: 0, stage: stage))
+            XCTAssertEqual(partition.descriptor.batchSize, 8)
+            XCTAssertEqual(partition.descriptor.inputCols, 5120)
+            XCTAssertEqual(partition.descriptor.outputRows, 12)
+            XCTAssertEqual(partition.operationNames, ["ios16.linear"])
+        }
+    }
 }
