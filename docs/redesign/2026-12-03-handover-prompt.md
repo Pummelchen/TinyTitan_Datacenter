@@ -106,6 +106,15 @@ chain script `.runtime/agents/cache-capacity-ab/chain_gate_then_ab.sh`
 `.runtime/agents/cache-capacity-ab/run-summaries-b6c8.jsonl`, results under
 `benchmark/results/2026-12-04/`). On completion:
 
+0. STATUS 2026-12-04 ~04:20Z: the hardened-binary rerun is LIVE under
+   `EXP=cache-capacity-ab-b6c8-1796356876` (script
+   `experiment_b6c8_full.sh`, log `orchestration-b6c8-runs27.log`,
+   summaries `run-summaries-b6c8.jsonl`). Runs 1 (A, 2.334 tok/s) and 2
+   (B, 2.292 tok/s) are VALIDATED; runs 3-7 launch automatically from the
+   running background chain (internet probe now retries 4x). If the chain
+   died, rerun `.runtime/agents/cache-capacity-ab/experiment_b6c8_full.sh`
+   (it refuses stale outputs, so remove nothing; completed runs skip via
+   the SPECS list - adjust SPECS to the first incomplete run).
 1. `python3 .runtime/agents/cache-capacity-ab/enrich_summaries.py` — NOTE: it
    currently targets the OLD run-summaries.jsonl; repoint `SUMMARIES` to
    `run-summaries-b6c8.jsonl` (adds attested binarySha256/binaryCommit/
