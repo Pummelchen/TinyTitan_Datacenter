@@ -5,7 +5,7 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 ## Current snapshot
 
 - Published source: `main`; production code includes the decode fix (`eba753fa`), capture instrumentation (`9676ca14`), ANE artifact-index/backend registry hook (`14fe46c7`/`988d3483`), ring tracing (`e1c36c10`), and opt-in failed-`sendto` packet-kind tracing (`TTDD_TB4_TRACE_IO=1`). Results below retain the exact revision that produced each measurement.
-- Deployed node executable: `~/Downloads/TTDD/bin/ttdd` from `9676ca14`, SHA-256 `128f0f2e26a7419e495c31b7326ee81486fd12e1632c6b4843eb2c4f2b87495d`, on all four nodes with matching receipt. It is the `eba753fa` decode plus the `--dump-target-hidden`/`--dump-mtp-draft-fields` capture flags (with pre-FC branch split) and reproduces the exact frozen 5/5 reference gate (`gate-final-9676`); the `eba753fa` build is retained as `bin/ttdd-eba753fa`.
+- Deployed node executable: `~/Downloads/TTDD/bin/ttdd` from receipt commit `404faa53`, SHA-256 `b6c8f12b4ef53a22bcc7bb6fec3dc763e9c7178ed5568d632f172e0d9cfecb74`, on all four nodes with matching receipt. It is the `eba753fa` decode plus capture instrumentation and the `2845feb2`/`80b84f56` transport hardening, and it reproduces the exact frozen 5/5 reference gate (`gate-404faa53`). Earlier builds are retained as `bin/ttdd-9676` (`9676ca14`, SHA-256 `128f0f2e…`) and `bin/ttdd-eba753fa`.
 - Milestones **M0, M1, M2, M3, and M4 are 100% complete** under their recorded Phase A gates. M5 is active.
 - All base packages, BF16 MTP overlays, and Q4 MTP expert overlays are deployed and verified on `node1`–`node4`.
 - The cluster has a validated TB4Net ring, zero host swap, and no stray workloads in the latest qualification snapshot.
@@ -27,6 +27,10 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 | Integrated tests | `eba753fa` source-free node4 suite (`test-bundles/hcfix-verify`): **445 behavioral tests executed, 0 behavioral failures** (RuntimeTests 262 with 18 skips, Packer 82, MetalBackend 28, TB4Net behavioral 23, Core 13, Package 22, Transport 15); the four CPU-reference compute classes and two MacBook-only source-inventory cases remain excluded by policy |
 
 These results close the Phase A correctness/resource/runtime scopes tracked by M1–M4. They do not constitute the final sustained 32K ≥20 tok/s release qualification.
+
+### Cache capacity — 2026-12-04
+
+The seven-run interleaved A/B on the attested hardened binary (`b6c8f12b…`, receipt `404faa53`) is complete: **3,200 slots loses; 2,240 slots remains the production capacity.** All three B−A decode deltas are negative beyond the fresh decision span: −0.0424 (−1.82 %), −0.2287 (−9.30 %), and −0.2003 (−8.52 %) tok/s, mean **−0.1571 tok/s** against a 0.1421 tok/s span. B cuts `experts.load` by 2.26–2.90 s in every pair but adds 765 MiB/node and never improves throughput. Every run has exact frozen 64-token output, 47/47 measured steps, zero swap, and ≤5,120 MiB/node. Evidence: `cache-capacity-ab-b6c8-1796356876-report.md` and `-summary.json`; the earlier `9676ca14` attempt remains incomplete history.
 
 ## M5 implementation state
 
@@ -78,7 +82,7 @@ Qualified HC-MLP-up and layer-0/layer-3 routers, shared-expert gate/up, and rout
 
 ## Remaining execution order
 
-1. Profile and reduce the measured K=0 GPU, NVMe, ring, and host costs with paired, output-invariant A/Bs. The cache-reservation undo log was rejected and reverted after paired directions reversed, so it receives no performance credit. The matched 2,240-slot sweep is complete: K=0 is fastest at 2.273/2.386 tok/s versus K=1 1.083, K=2 1.055, and K=3 0.912. Retain only reproducible zero-swap wins toward ≥20 tok/s and do not reopen the resolved pre-FC sidecar investigation.
+1. Profile and reduce the measured K=0 GPU, NVMe, ring, and host costs with paired, output-invariant A/Bs. The cache-reservation undo log was rejected and reverted after paired directions reversed, so it receives no performance credit. The 3,200-slot capacity was rejected on 2026-12-04 (all three deltas negative, mean −0.1571 tok/s), so 2,240 slots stays. The matched 2,240-slot sweep is complete: K=0 is fastest at 2.273/2.386 tok/s versus K=1 1.083, K=2 1.055, and K=3 0.912. Retain only reproducible zero-swap wins toward ≥20 tok/s and do not reopen the resolved pre-FC sidecar investigation.
 2. Treat MTP as an optimization target only if draft/verification overhead can be reduced enough to beat K=0; useful acceptance alone is not a speedup claim.
 3. Execute the M5-4 plan using the owner's resolved 2026-12-04 placement decisions: implement only the exact approved Metal exemptions, preserve ANE for every non-exempt stage, then complete composed correctness, fail-closed hot-path interception, artifact deployment, and distributed 32K parity/performance/resource gates. Do not activate ANE in decode or MTP.
 4. Build/attest/deploy final current `main`, then pass sustained 32K qualification at ≥20.0 tok/s with zero swap and ≤5,120 MiB/node in that same configuration.
