@@ -40,10 +40,78 @@ public enum PipelineParallelBenchmark {
         )
         defer { ring.close() }
 
+        let withCompute = ProcessInfo.processInfo.environment["TTDD_PIPELINE_COMPUTE"] == "1"
+        let metalCtx: MetalContext? = withCompute ? try MetalContext() : nil
+        let q3Store: ExpertQ3Store?
+        let slabBuf: MTLBuffer?
+        let descBuf: MTLBuffer?
+        let xBuf: MTLBuffer?
+        let hiddenBuf: MTLBuffer?
+        let outBuf: MTLBuffer?
+        if let ctx = metalCtx {
+            let pkgRoot = FileManager.default.homeDirectoryForCurrentUser
+                .appending(path: "Downloads/TTDD/models/qwen38-flash-next-hybrid/node\(rank.rawValue + 1)", directoryHint: .isDirectory)
+            q3Store = ExpertQ3Store(packageRoot: pkgRoot, metalDevice: ctx.device)
+            let stride = q3Store?.slotByteStride ?? 655_360
+            slabBuf = try ctx.makeSharedBuffer(byteCount: 16 * stride)
+            descBuf = try ctx.makeSharedBuffer(byteCount: 10 * MemoryLayout<FusedSliceDescriptor>.stride)
+            xBuf = try ctx.makeSharedBuffer(byteCount: 2560 * 4)
+            hiddenBuf = try ctx.makeSharedBuffer(byteCount: 10 * 192 * 4)
+            outBuf = try ctx.makeSharedBuffer(byteCount: 2560 * 4)
+            var descs: [FusedSliceDescriptor] = []
+            for s in 0..<10 {
+                let base = s * stride
+                let gateUp = 128 * 2 * (2560 / 64) * 28
+                descs.append(FusedSliceDescriptor(
+                    gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
+                    channelCount: 128, hiddenOffset: UInt32(s * 128), routingWeight: 0.1
+                ))
+            }
+            _ = descs.withUnsafeBytes { raw in
+                memcpy(descBuf!.contents(), raw.baseAddress!, raw.count)
+            }
+        } else {
+            q3Store = nil; slabBuf = nil; descBuf = nil; xBuf = nil; hiddenBuf = nil; outBuf = nil
+        }
+
+        func runLocal12LayerStage(step: Int) throws {
+            guard let ctx = metalCtx, let slab = slabBuf, let desc = descBuf,
+                  let x = xBuf, let h = hiddenBuf, let out = outBuf else { return }
+            let stride = q3Store?.slotByteStride ?? 655_360
+            // 12 local layers per stage: ~2.24 misses/layer at 77.6% hit rate -> 27 misses per 12-layer stage
+            for l in 0..<12 {
+                if let store = q3Store {
+                    let missCount = (l % 4 == 0) ? 3 : 2
+                    var reqs: [(entry: ExpertQ3Entry, bufferOffset: Int)] = []
+                    for m in 0..<missCount {
+                        let expID = UInt16((step * 31 + l * 13 + m * 7) % 512)
+                        let layerID = UInt8(Int(rank.rawValue) * 12 + l)
+                        if let e = store.entry(layer: layerID, expert: expID) {
+                            reqs.append((entry: e, bufferOffset: (m % 10) * stride))
+                        }
+                    }
+                    try store.loadBatch(into: slab, requests: reqs)
+                }
+                try autoreleasepool {
+                    guard let cb = ctx.commandQueue.makeCommandBuffer() else { return }
+                    try MetalOps.encodeFusedSlicedMoE(
+                        context: ctx, commandBuffer: cb,
+                        slab: slab, descriptors: desc,
+                        numSlots: 10, maxChannelCount: 128,
+                        x: x, hidden: h, outVec: out,
+                        hiddenDim: 2560, expertBits: 3
+                    )
+                    cb.commit()
+                    cb.waitUntilCompleted()
+                }
+            }
+        }
+
         let sendBuf = [UInt8](repeating: rank.rawValue &+ 1, count: payloadBytes)
         var recvBuf = [UInt8](repeating: 0, count: payloadBytes)
 
         for step in 0..<warmup {
+            try runLocal12LayerStage(step: step)
             try sendBuf.withUnsafeBytes { sRaw in
                 try recvBuf.withUnsafeMutableBytes { rRaw in
                     try ring.pipelineShift(
@@ -60,6 +128,7 @@ public enum PipelineParallelBenchmark {
         shiftUs.reserveCapacity(rounds)
         let t0 = DispatchTime.now().uptimeNanoseconds
         for step in 0..<rounds {
+            try runLocal12LayerStage(step: warmup + step)
             let s0 = DispatchTime.now().uptimeNanoseconds
             try sendBuf.withUnsafeBytes { sRaw in
                 try recvBuf.withUnsafeMutableBytes { rRaw in
