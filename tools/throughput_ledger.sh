@@ -45,7 +45,7 @@ done
 
 WARMUP=16
 WINDOW=$(( MAXT - 1 - WARMUP ))
-CAP="${TTDD_CACHE_CAPACITY:-2560}"
+CAP="${TTDD_CACHE_CAPACITY:-2880}"
 (( WINDOW > 0 )) || { echo "max-tokens must include prefill, warmup, and a measurement window" >&2; exit 1; }
 TIMEOUT=$(( 600 + MAXT * 10 ))
 for r in 0 1 2 3; do

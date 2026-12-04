@@ -62,7 +62,7 @@ public struct RunModelOptions: Equatable, Sendable {
         var decodeWindow: Int?
         var maxTokens = 32
         var packagesRoot = defaultPackagesRoot()
-        var cacheCapacity = 2_560
+        var cacheCapacity = 2_880
         var checkpointInterval = 0
         var maxJournalEntries = 4
         var maxJournalBytes = 512 * 1024 * 1024

@@ -315,7 +315,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         placementsByTensor[name] ?? []
     }
 
-    public convenience init(package: VerifiedNodePackage, cacheCapacity: Int = 2560) throws {
+    public convenience init(package: VerifiedNodePackage, cacheCapacity: Int = 2880) throws {
         guard package.manifest.verificationState == .verified else {
             throw DistributedBackendError.unverifiedPackage
         }
