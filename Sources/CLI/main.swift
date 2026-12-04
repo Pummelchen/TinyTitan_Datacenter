@@ -279,6 +279,24 @@ struct CLI {
                 fputs("verify-mtp-overlay failed: \(error)\n", stderr)
                 exit(1)
             }
+        case "bench-pipeline":
+            do {
+                let options = try parseRingBenchmarkOptions(Array(args.dropFirst()))
+                let report = try PipelineParallelBenchmark.run(
+                    rank: options.rank,
+                    rounds: options.rounds,
+                    warmup: options.warmup,
+                    payloadBytes: options.payloadBytes,
+                    timeoutSeconds: options.timeout
+                )
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                let output = try encoder.encode(report)
+                print(String(decoding: output, as: UTF8.self))
+            } catch {
+                fputs("bench-pipeline failed: \(error)\n", stderr)
+                exit(1)
+            }
         case "bench-ring":
             do {
                 let options = try parseRingBenchmarkOptions(Array(args.dropFirst()))
