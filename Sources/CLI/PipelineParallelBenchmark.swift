@@ -41,53 +41,75 @@ public enum PipelineParallelBenchmark {
         defer { ring.close() }
 
         let withCompute = ProcessInfo.processInfo.environment["TTDD_PIPELINE_COMPUTE"] == "1"
-        let metalCtx: MetalContext? = withCompute ? try MetalContext() : nil
+        let wholeMode = ProcessInfo.processInfo.environment["TTDD_PIPELINE_WHOLE"] == "1"
+        let metalCtx: MetalContext? = (withCompute || wholeMode) ? try MetalContext() : nil
         let q3Store: ExpertQ3Store?
+        let wholeReader: NVMeSliceReader?
         let slabBuf: MTLBuffer?
         let descBuf: MTLBuffer?
         let xBuf: MTLBuffer?
         let hiddenBuf: MTLBuffer?
         let outBuf: MTLBuffer?
+        let channelCount = wholeMode ? 640 : 128
+        let slotStride = wholeMode ? 2_162_688 : 655_360
         if let ctx = metalCtx {
-            let pkgRoot = FileManager.default.homeDirectoryForCurrentUser
-                .appending(path: "Downloads/TTDD/models/qwen38-flash-next-hybrid/node\(rank.rawValue + 1)", directoryHint: .isDirectory)
-            q3Store = ExpertQ3Store(packageRoot: pkgRoot, metalDevice: ctx.device)
-            let stride = q3Store?.slotByteStride ?? 655_360
-            slabBuf = try ctx.makeSharedBuffer(byteCount: 16 * stride)
+            if wholeMode {
+                let stageURL = FileManager.default.homeDirectoryForCurrentUser
+                    .appending(path: "Downloads/TTDD/models/qwen38-v4-pp-q3/stage\(rank.rawValue)/stage_experts_q3.bin")
+                wholeReader = try NVMeSliceReader(fileURL: stageURL, metalDevice: ctx.device)
+                q3Store = nil
+            } else {
+                let pkgRoot = FileManager.default.homeDirectoryForCurrentUser
+                    .appending(path: "Downloads/TTDD/models/qwen38-flash-next-hybrid/node\(rank.rawValue + 1)", directoryHint: .isDirectory)
+                q3Store = ExpertQ3Store(packageRoot: pkgRoot, metalDevice: ctx.device)
+                wholeReader = nil
+            }
+            slabBuf = try ctx.makeSharedBuffer(byteCount: 12 * slotStride)
             descBuf = try ctx.makeSharedBuffer(byteCount: 10 * MemoryLayout<FusedSliceDescriptor>.stride)
             xBuf = try ctx.makeSharedBuffer(byteCount: 2560 * 4)
-            hiddenBuf = try ctx.makeSharedBuffer(byteCount: 10 * 192 * 4)
+            hiddenBuf = try ctx.makeSharedBuffer(byteCount: 10 * channelCount * 4)
             outBuf = try ctx.makeSharedBuffer(byteCount: 2560 * 4)
             var descs: [FusedSliceDescriptor] = []
             for s in 0..<10 {
-                let base = s * stride
-                let gateUp = 128 * 2 * (2560 / 64) * 28
+                let base = s * slotStride
+                let gateUp = channelCount * 2 * (2560 / 64) * 28
                 descs.append(FusedSliceDescriptor(
                     gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
-                    channelCount: 128, hiddenOffset: UInt32(s * 128), routingWeight: 0.1
+                    channelCount: UInt32(channelCount), hiddenOffset: UInt32(s * channelCount), routingWeight: 0.1
                 ))
             }
             _ = descs.withUnsafeBytes { raw in
                 memcpy(descBuf!.contents(), raw.baseAddress!, raw.count)
             }
         } else {
-            q3Store = nil; slabBuf = nil; descBuf = nil; xBuf = nil; hiddenBuf = nil; outBuf = nil
+            q3Store = nil; wholeReader = nil; slabBuf = nil; descBuf = nil; xBuf = nil; hiddenBuf = nil; outBuf = nil
         }
 
         func runLocal12LayerStage(step: Int) throws {
             guard let ctx = metalCtx, let slab = slabBuf, let desc = descBuf,
                   let x = xBuf, let h = hiddenBuf, let out = outBuf else { return }
-            let stride = q3Store?.slotByteStride ?? 655_360
-            // 12 local layers per stage: ~2.24 misses/layer at 77.6% hit rate -> 27 misses per 12-layer stage
             for l in 0..<12 {
-                if let store = q3Store {
+                if let wReader = wholeReader {
+                    // ~1.5 misses/layer at 85% hit rate (125 whole experts/layer in RAM) -> 18 misses/stage
+                    let missCount = (l % 2 == 0) ? 2 : 1
+                    var reqs: [MetalBufferReadRequest] = []
+                    for m in 0..<missCount {
+                        let expIdx = l * 512 + ((step * 31 + l * 13 + m * 7) % 512)
+                        reqs.append(MetalBufferReadRequest(
+                            fileOffset: expIdx * slotStride,
+                            byteCount: slotStride,
+                            bufferOffset: (m % 10) * slotStride
+                        ))
+                    }
+                    try wReader.readIntoMetalBuffer(slab, requests: reqs)
+                } else if let store = q3Store {
                     let missCount = (l % 4 == 0) ? 3 : 2
                     var reqs: [(entry: ExpertQ3Entry, bufferOffset: Int)] = []
                     for m in 0..<missCount {
                         let expID = UInt16((step * 31 + l * 13 + m * 7) % 512)
                         let layerID = UInt8(Int(rank.rawValue) * 12 + l)
                         if let e = store.entry(layer: layerID, expert: expID) {
-                            reqs.append((entry: e, bufferOffset: (m % 10) * stride))
+                            reqs.append((entry: e, bufferOffset: (m % 10) * slotStride))
                         }
                     }
                     try store.loadBatch(into: slab, requests: reqs)
@@ -97,7 +119,7 @@ public enum PipelineParallelBenchmark {
                     try MetalOps.encodeFusedSlicedMoE(
                         context: ctx, commandBuffer: cb,
                         slab: slab, descriptors: desc,
-                        numSlots: 10, maxChannelCount: 128,
+                        numSlots: 10, maxChannelCount: channelCount,
                         x: x, hidden: h, outVec: out,
                         hiddenDim: 2560, expertBits: 3
                     )
