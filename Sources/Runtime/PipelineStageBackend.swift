@@ -208,4 +208,90 @@ public final class PipelineStageBackend: @unchecked Sendable {
         let outPtr = moeOutBuf.contents().bindMemory(to: Float.self, capacity: 2560)
         return Array(UnsafeBufferPointer(start: outPtr, count: 2560))
     }
+
+    /// Executes one full local layer's HC Read + Router Top-10 + Whole 640-ch Q3 MoE + HC Write
+    /// with zero cross-node collectives.
+    public func executeLocalLayerMoE(layer: Int, residual: [Float16]) throws -> [Float16] {
+        let wide = 4 * 2560
+        let prefix = "model.language_model.layers.\(layer).mlp_hyper_connection"
+        let normBuf = try denseBuffer(named: "\(prefix).hc_norm.weight")
+        let downBuf = try denseBuffer(named: "\(prefix).input_mix_weight_down.weight")
+        let upBuf = try denseBuffer(named: "\(prefix).input_mix_weight_up.weight")
+        let routerBuf = try denseBuffer(named: "model.language_model.layers.\(layer).mlp.gate.weight")
+
+        let wPtr = wideBuf.contents().bindMemory(to: Float.self, capacity: wide)
+        for i in 0..<wide { wPtr[i] = Float(residual[i]) }
+
+        try autoreleasepool {
+            guard let cb = context.commandQueue.makeCommandBuffer() else {
+                throw PipelineStageBackendError.commandBufferFailed
+            }
+            try MetalOps.encodeHCGroupedRMSNorm(
+                context: context, commandBuffer: cb,
+                wide: wideBuf, gammaBF16: normBuf, out: normedWideBuf,
+                hiddenDim: 2560, roundToFP16: true
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: cb,
+                tiles: downBuf, x: normedWideBuf, y: hcDownBuf,
+                rows: 320, cols: wide
+            )
+            try MetalOps.encodeHCSiLUScaleFP16(
+                context: context, commandBuffer: cb,
+                data: hcDownBuf, count: 320, streams: 4
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: cb,
+                tiles: upBuf, x: hcDownBuf, y: hcMixedBuf,
+                rows: wide, cols: 320
+            )
+            try MetalOps.encodeHCReadMixFP16(
+                context: context, commandBuffer: cb,
+                normalized: normedWideBuf, mixed: hcMixedBuf, out: blockInBuf,
+                hiddenDim: 2560, streams: 4
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: cb,
+                tiles: routerBuf, x: blockInBuf, y: routerOutBuf,
+                rows: 512, cols: 2560
+            )
+            cb.commit()
+            cb.waitUntilCompleted()
+        }
+
+        let logitsPtr = routerOutBuf.contents().bindMemory(to: Float.self, capacity: 512)
+        let logits = Array(UnsafeBufferPointer(start: logitsPtr, count: 512))
+        let routes = try UnshardedMath.route(logits: logits, topK: 10)
+        let inPtr = blockInBuf.contents().bindMemory(to: Float.self, capacity: 2560)
+        let mlpInput = Array(UnsafeBufferPointer(start: inPtr, count: 2560))
+        let moeOut = try executeWholeQ3MoE(
+            layer: UInt8(layer),
+            input: mlpInput,
+            expertIDs: routes.map(\.expertID),
+            weights: routes.map(\.weight)
+        )
+
+        var nextRes = residual
+        for s in 0..<4 {
+            let base = s * 2560
+            for c in 0..<2560 {
+                nextRes[base + c] = Float16(Float(residual[base + c]) + moeOut[c] * 0.25)
+            }
+        }
+        return nextRes
+    }
+}
+
+extension PipelineStageBackend: PipelineStageLayerExecuting {
+    public func executeLocalStage(
+        streamIndex: Int,
+        position: Int,
+        residual: [Float16]
+    ) throws -> [Float16] {
+        var current = residual
+        for layer in layerRange {
+            current = try executeLocalLayerMoE(layer: layer, residual: current)
+        }
+        return current
+    }
 }
