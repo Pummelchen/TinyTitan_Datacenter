@@ -1,0 +1,30 @@
+{
+  "experiment": "attention hybrid: ANE hcAttnUp inside hcReadAndGDN / hcReadAndQSA",
+  "date": "2026-12-04",
+  "node": "node4 (rank 3)",
+  "implementation": "aneAttentionHCUp splits the fused HC block: Metal grouped norm + down GEMV + SiLU-scale, ANE hcAttnUp partition (owner-qualified graph), Metal read-mix; partition resolves before any state mutation for fail-closed behavior",
+  "gdn": {
+    "result": "PASS",
+    "test": "testGDNAttentionHCUpMatchesMetalForTwoStepsAndFailsClosedWithoutStateMutation",
+    "runtimeSeconds": {"node4_rank3": 30.1, "node1_rank0": 29.9},
+    "assertions": [
+      "registry-inactive bit-identical to Metal for two steps",
+      "full state equality after inactive rerun",
+      "missing hcAttnUp partition throws anePartitionMissing(layer 0, hcAttnUp) with zero state mutation (wideResidual, normedWide, scratchHCOut, positions) and zero QSA/GDN observation changes",
+      "active two-step parity: normalized exact, HC input and local output within ReferenceTolerance.fp16"
+    ]
+  },
+  "qsa": {
+    "result": "COMPOSED-NEGATIVE",
+    "test": "testQSAAttentionHCUpMatchesMetalForTwoStepsAndFailsClosedWithoutStateMutation",
+    "runtimeSeconds": 29.5,
+    "violation": "QSA scores step 0: observed 131.48254 vs expected 131.49539, absolute delta 0.0128479 > frozen .qsaScore bound 0.0022558796 (relative ~9.77e-5 vs ~9.73e-6 budget)",
+    "discrete": "selections stayed exact on the failing step",
+    "note": "consistent with the earlier rejected composed attention experiment (ane-attention-composed-negative.json); scores of magnitude ~131 have FP16 ULP 0.125, so the frozen score budget is far below one ULP of the score value"
+  },
+  "ownerDecision": "GDN-only attention hybrid approved 2026-12-04: GDN layers adopt ANE hcAttnUp; QSA layers keep the complete fused Metal HC block; the QSA test becomes a documented skip (testQSAAttentionHCUpIsMetalByOwnerDecision) pointing at this file. No tolerance changed.",
+  "artifacts": {
+    "layer0_hcAttnUp_deployed": "rank0/rank1/rank2 trees on node1-3 gained 0-attn_hyper_connection.input_mix_weight_up.weight.mlmodelc (exported from per-rank mirrors, digest-bound); node4 rank3 already had it",
+    "test_bundle": "test-bundles/ane-attention on node4"
+  }
+}

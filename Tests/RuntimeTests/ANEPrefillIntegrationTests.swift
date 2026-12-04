@@ -90,6 +90,70 @@ final class ANEPrefillIntegrationTests: XCTestCase {
         }
     }
 
+    func testGDNAttentionHCUpMatchesMetalForTwoStepsAndFailsClosedWithoutStateMutation() async throws {
+        let (backend, registry) = try await makeAttentionBackend()
+        let residuals = Self.residuals(tokenScale: 96)
+        let initial = try backend.captureFullState()
+        backend.anePrefillActive = false
+        let expected = try (0..<2).map { position in
+            try backend.hcReadAndGDN(layer: 0, position: position, residual: residuals[position])
+        }
+        let expectedState = try backend.captureFullState()
+
+        try backend.restoreFullState(from: initial)
+        backend.anePrefillRegistry = registry
+        backend.anePrefillActive = false
+        let inactive = try (0..<2).map { position in
+            try backend.hcReadAndGDN(layer: 0, position: position, residual: residuals[position])
+        }
+        for step in 0..<2 { assertExact(inactive[step], expected[step], step: step) }
+        XCTAssertEqual(try backend.captureFullState(), expectedState)
+
+        try backend.restoreFullState(from: initial)
+        let beforeFailure = try backend.captureFullState()
+        let residualBefore = backend.floats(backend.state.wideResidual, count: 4 * 2560)
+        let normalizedBefore = backend.floats(backend.state.normedWide, count: 4 * 2560)
+        let hcOutBefore = backend.floats(backend.scratchHCOut, count: 2560)
+        backend.anePrefillRegistry = ANEPrefillRegistry()
+        backend.anePrefillActive = true
+        XCTAssertThrowsError(try backend.hcReadAndGDN(layer: 0, position: 0, residual: residuals[0])) { error in
+            XCTAssertEqual(
+                error as? DistributedBackendError,
+                .anePartitionMissing(layer: 0, stage: ANEPrefillStage.hcAttnUp.rawValue)
+            )
+        }
+        XCTAssertEqual(try backend.captureFullState(), beforeFailure)
+        XCTAssertEqual(backend.floats(backend.state.wideResidual, count: 4 * 2560), residualBefore)
+        XCTAssertEqual(backend.floats(backend.state.normedWide, count: 4 * 2560), normalizedBefore)
+        XCTAssertEqual(backend.floats(backend.scratchHCOut, count: 2560), hcOutBefore)
+        XCTAssertEqual(backend.position(layer: 0, kind: .gdn), 0)
+
+        try backend.restoreFullState(from: initial)
+        backend.anePrefillRegistry = registry
+        let actual = try (0..<2).map { position in
+            try backend.hcReadAndGDN(layer: 0, position: position, residual: residuals[position])
+        }
+        for step in 0..<2 {
+            XCTAssertEqual(actual[step].read.normalized, expected[step].read.normalized)
+            assertClose(actual[step].read.input, expected[step].read.input, label: "GDN HC input step \(step)")
+            assertClose(actual[step].localOutput, expected[step].localOutput, label: "GDN output step \(step)")
+        }
+    }
+
+    /// Composed-negative record (2026-12-04, node4): substituting the ANE
+    /// hcAttnUp into the Metal QSA path kept every discrete selection exact but
+    /// drifted scores beyond the frozen `.qsaScore` tolerance (step 0 score
+    /// 131.48254 vs 131.49539; absolute delta 0.0128479 against bound
+    /// 0.0022558796). The owner chose the GDN-only attention hybrid, so QSA
+    /// layers keep the complete fused Metal HC block and no ANE hcUp
+    /// composition exists to qualify on this path.
+    func testQSAAttentionHCUpIsMetalByOwnerDecision() throws {
+        throw XCTSkip(
+            "QSA attention hybrid rejected by owner decision (frozen qsaScore "
+                + "tolerance); evidence: benchmark/results/2026-12-04/ane-attention-hybrid.json"
+        )
+    }
+
     func testGDNAuxiliaryArtifactsLoadStrictly() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let packagePath = environment["TTDD_ANE_TEST_PACKAGE"],
@@ -114,6 +178,81 @@ final class ANEPrefillIntegrationTests: XCTestCase {
             XCTAssertEqual(partition.descriptor.inputCols, 5120)
             XCTAssertEqual(partition.descriptor.outputRows, 12)
             XCTAssertEqual(partition.operationNames, ["ios16.linear"])
+        }
+    }
+
+    private func makeAttentionBackend() async throws -> (DistributedBackend, ANEPrefillRegistry) {
+        let environment = ProcessInfo.processInfo.environment
+        guard let packagePath = environment["TTDD_ANE_TEST_PACKAGE"],
+              let artifactsPath = environment["TTDD_ANE_TEST_ARTIFACTS"]
+        else { throw XCTSkip("real ANE package paths were not supplied") }
+        let package = try PackageLoader.loadVerifiedNodePackage(
+            root: URL(fileURLWithPath: packagePath, isDirectory: true)
+        )
+        let digest = try XCTUnwrap(package.manifest.clusterIdentity.nodePackageDigests[package.manifest.node]?.hex)
+        let rank = Int(package.manifest.rank.rawValue)
+        let config = try ANEPrefillLoadConfig(
+            artifactsRoot: URL(fileURLWithPath: artifactsPath, isDirectory: true),
+            rank: rank,
+            packageDigest: digest
+        )
+        let registry = ANEPrefillRegistry()
+        for layer in [0, 3] {
+            let descriptor = ANEPrefillPartitionDescriptor(
+                layer: layer, stage: .hcAttnUp, rank: rank,
+                batchSize: 8, inputCols: 4096, outputRows: 10240,
+                packageDigest: digest
+            )
+            let partition = try await ANEPrefillPartition(
+                compiledModel: config.compiledModelURL(layer: layer, stage: .hcAttnUp),
+                descriptor: descriptor,
+                outputFeatureName: "query_gate"
+            )
+            registry.register(partition)
+        }
+        XCTAssertEqual(registry.count, 2)
+        XCTAssertNotNil(registry.partition(layer: 0, stage: .hcAttnUp))
+        XCTAssertNotNil(registry.partition(layer: 3, stage: .hcAttnUp))
+        return (try DistributedBackend(package: package), registry)
+    }
+
+    private static func residuals(tokenScale: Float) -> [[Float16]] {
+        (0..<2).map { token in
+            (0..<(4 * 2560)).map { index in
+                Float16((index % 97) - 48) * Float16(token + 1) / Float16(tokenScale)
+            }
+        }
+    }
+
+    private func assertExact(
+        _ actual: (read: DistributedHCRead, localOutput: [Float]),
+        _ expected: (read: DistributedHCRead, localOutput: [Float]),
+        step: Int,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertEqual(actual.read.input, expected.read.input, "inactive HC input step \(step)", file: file, line: line)
+        XCTAssertEqual(
+            actual.read.normalized, expected.read.normalized,
+            "inactive normalized HC step \(step)", file: file, line: line
+        )
+        XCTAssertEqual(actual.localOutput, expected.localOutput, "inactive output step \(step)", file: file, line: line)
+    }
+
+    private func assertClose(
+        _ actual: [Float], _ expected: [Float],
+        tolerance: ReferenceTolerance = .fp16,
+        label: String,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertEqual(actual.count, expected.count, label, file: file, line: line)
+        for (index, (observed, wanted)) in zip(actual, expected).enumerated() {
+            let delta = abs(observed - wanted)
+            XCTAssertLessThanOrEqual(
+                delta,
+                tolerance.absolute + tolerance.relative * max(abs(observed), abs(wanted)),
+                "\(label) mismatch at \(index): observed \(observed), expected \(wanted)",
+                file: file, line: line
+            )
         }
     }
 }

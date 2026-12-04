@@ -441,6 +441,47 @@ extension DistributedBackend: DistributedQSAObserving {
 
     private static let gdnLayerMask = Array(repeating: [2, 2, 2, 1], count: 12).flatMap { $0 }
 
+    /// Owner-approved attention hybrid: HC grouped norm, down, and SiLU-scale
+    /// stay on Metal, the hcUp projection runs on the verified ANE partition,
+    /// and the read-mix stays on Metal. The partition resolves before any GPU
+    /// encode so a missing artifact fails closed without mutating state.
+    func aneAttentionHCUp(
+        layer: Int, hc: (norm: MTLBuffer, down: MTLBuffer, up: MTLBuffer)
+    ) throws {
+        guard try anePartition(layer: layer, stage: .hcAttnUp, chunkWidth: 1) != nil else {
+            throw DistributedBackendError.anePartitionMissing(
+                layer: layer, stage: ANEPrefillStage.hcAttnUp.rawValue
+            )
+        }
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        try gpu("hc.attend_down_silu") { command in
+            try MetalOps.encodeHCGroupedRMSNorm(
+                context: context, commandBuffer: command,
+                wide: state.wideResidual, gammaBF16: hc.norm, out: state.normedWide,
+                hiddenDim: configuration.hiddenDim, roundToFP16: true
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: hc.down, x: state.normedWide, y: scratchHCDown,
+                rows: configuration.hcLowRank, cols: wide
+            )
+            try MetalOps.encodeHCSiLUScaleFP16(
+                context: context, commandBuffer: command,
+                data: scratchHCDown, count: configuration.hcLowRank, streams: configuration.hcStreams
+            )
+        }
+        let downValues = floats(scratchHCDown, count: configuration.hcLowRank)
+        let upOutput = try aneHCUpBatch(layer: layer, stage: .hcAttnUp, inputs: [downValues])
+        try copy(upOutput.flatMap { $0 }.map(Float.init), to: scratchHCMixed)
+        try gpu("hc.attend_read_mix") { command in
+            try MetalOps.encodeHCReadMixFP16(
+                context: context, commandBuffer: command,
+                normalized: state.normedWide, mixed: scratchHCMixed, out: scratchHCOut,
+                hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
+            )
+        }
+    }
+
     public func hcReadAndGDN(
         layer: Int, position: Int, residual: [Float16]
     ) throws -> (read: DistributedHCRead, localOutput: [Float]) {
@@ -455,6 +496,15 @@ extension DistributedBackend: DistributedQSAObserving {
             )
         }
         let hcPref = try hcPrefix(layer: layer, phase: .attention)
+        if anePrefillActive && anePrefillRegistry != nil {
+            // Resolve before any state buffer is written: a missing partition
+            // must fail closed without mutating wideResidual or normedWide.
+            guard try anePartition(layer: layer, stage: .hcAttnUp, chunkWidth: 1) != nil else {
+                throw DistributedBackendError.anePartitionMissing(
+                    layer: layer, stage: ANEPrefillStage.hcAttnUp.rawValue
+                )
+            }
+        }
         let hcNorm = try bf16Buffer(named: hcPref + ".hc_norm", shape: [UInt64(wide)], label: "hc_norm")
         let hcDown = try q8WeightBuffer(
             named: hcPref + ".input_mix_weight_down.weight",
@@ -607,8 +657,12 @@ extension DistributedBackend: DistributedQSAObserving {
         }
         let repeatFactor = configuration.gdnLocalValueHeads / configuration.gdnLocalKeyHeads
         let wide = configuration.hcStreams * configuration.hiddenDim
-        try gpu("gdn.fused") { command in
-            if let hc = fusedHC {
+        let hcANE = fusedHC != nil && anePrefillActive && anePrefillRegistry != nil
+        if hcANE, let hc = fusedHC {
+            try aneAttentionHCUp(layer: layer, hc: hc)
+        }
+        try gpu(hcANE ? "gdn.core" : "gdn.fused") { command in
+            if !hcANE, let hc = fusedHC {
                 try MetalOps.encodeHCGroupedRMSNorm(
                     context: context, commandBuffer: command,
                     wide: state.wideResidual, gammaBF16: hc.norm, out: state.normedWide,
@@ -735,6 +789,9 @@ extension DistributedBackend: DistributedQSAObserving {
             logicalRange: nil, logicalDimension: 0,
             expectedBytes: wide * (configuration.hcLowRank / 64) * 68
         )
+        // QSA stays fully Metal (owner decision, 2026-12-04): the ANE hcAttnUp
+        // composition drifted QSA scores beyond the frozen `.qsaScore`
+        // tolerance, so this path consumes no ANE partition.
         let wideDst = state.wideResidual.contents().bindMemory(to: Float.self, capacity: wide)
         for i in 0..<wide { wideDst[i] = Float(residual[i]) }
         let (output, observation) = try performQSA(
@@ -816,6 +873,10 @@ extension DistributedBackend: DistributedQSAObserving {
             qsaX = try buffer(input.map { Float(Float16($0)) })
         }
         let wide = configuration.hcStreams * configuration.hiddenDim
+        // Owner decision (2026-12-04): the attention hybrid is GDN-only.
+        // Composing the ANE hcAttnUp with the Metal QSA path drifts scores
+        // beyond the frozen `.qsaScore` tolerance (selections stay exact), so
+        // QSA layers keep the complete fused Metal HC block.
         try gpu("qsa.hc_qkv_kv8") { command in
             if let hc = fusedHC {
                 try MetalOps.encodeHCGroupedRMSNorm(
