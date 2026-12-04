@@ -63,7 +63,9 @@ Decode-only per-step timings (sum equals the full decode time exactly), 64 token
 | `routedQ4Partial` (MoE GPU) | 1.98–2.03 | 31 |
 | `mlpHCWrite` | 0.11 | 1.7 |
 
-The two ring phases total **76–81 ms/token in situ**, versus the 0.44 ms/collective × 96 = 42 ms measured by the back-to-back ring benchmark. The difference is loaded/peer-skew latency and host wakeups during decode. `cacheResolve` is negligible; expert I/O and the in-situ ring are the two largest terms.
+The two ring phases total **76–81 ms/token in situ**, versus the 0.44 ms/collective × 96 = 42 ms measured by the back-to-back ring benchmark. The difference matches the benchmark's **p95 (~0.78 ms)**, i.e. loaded tail/peer-skew latency, not local wakeups. `cacheResolve` is negligible; expert I/O and the in-situ ring tail are the two largest terms.
+
+A bounded busy-spin before the condition wait was tried to attack wake latency and **rejected**: it contends with the receiver thread for the channel mutex, and the ring p50 regressed from 432–451 µs to **843–917 µs** (p95 1.9–2.2 ms). The spin was reverted; the protocol is unchanged.
 
 ### Remaining ceiling and the 20 tok/s decision
 
