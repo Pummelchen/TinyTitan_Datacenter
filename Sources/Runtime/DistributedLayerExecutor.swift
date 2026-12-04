@@ -266,6 +266,11 @@ public final class DistributedLayerExecutor {
     private let allReduce: any DistributedFP32AllReducing
     private let layout = SlicedExpertLayout()
     private let prefetcher = PredictivePrefetcher()
+    /// Predictive expert prefetch depth (Phase B1). Zero preserves the
+    /// measurement-qualified demand-only profile; positive values are an
+    /// opt-in experiment and must be validated by paired A/B.
+    private let prefetchMax: Int =
+        max(0, Int(ProcessInfo.processInfo.environment["TTDD_PREFETCH_MAX"] ?? "0") ?? 0)
     private let observeRoutedActivations: Bool
 
     public init(
@@ -446,7 +451,7 @@ public final class DistributedLayerExecutor {
         }
         if let concrete = backend as? DistributedBackend {
             let predicted = prefetcher.recordAndPredictNext(
-                layer: layer, routedExperts: routes.map(\.expertID), maxPrefetch: 0
+                layer: layer, routedExperts: routes.map(\.expertID), maxPrefetch: prefetchMax
             )
             concrete.prefetchExpertKeys(predicted)
         }

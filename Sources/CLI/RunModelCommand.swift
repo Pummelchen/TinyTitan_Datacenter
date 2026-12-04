@@ -215,6 +215,7 @@ public struct RunModelReport: Codable, Equatable, Sendable {
     public let lastLayerNVMeSeconds: Double
     public let lastLayerOtherSeconds: Double
     public let timingBreakdownSeconds: [String: Double]?
+    public let gpuProfile: [String: DistributedGPUProfileEntry]?
     public let mtpProposed: Int?
     public let mtpAccepted: Int?
     public let mtpDraftSeconds: Double?
@@ -448,6 +449,7 @@ public enum RunModelCommand {
                 options.mtpDraftFieldsDir == nil ? nil : { name, values in
                     mtpFirstDraftFields.append((name, values))
                 }
+            runtime.backend.resetTimingTelemetry()
             let tDecodeStart = DispatchTime.now().uptimeNanoseconds
             var decodeSteps = 0
             if canDecode {
@@ -623,6 +625,7 @@ public enum RunModelCommand {
                 lastLayerNVMeSeconds: nvmeSec,
                 lastLayerOtherSeconds: otherSec,
                 timingBreakdownSeconds: breakdownSec,
+                gpuProfile: runtime.backend.gpuProfileSnapshot(),
                 mtpProposed: mtpProposedTotal > 0 ? mtpProposedTotal : nil,
                 mtpAccepted: mtpProposedTotal > 0 ? mtpAcceptedTotal : nil,
                 mtpDraftSeconds: mtpProposedTotal > 0 ? Double(mtpDraftNs) / 1_000_000_000.0 : nil,

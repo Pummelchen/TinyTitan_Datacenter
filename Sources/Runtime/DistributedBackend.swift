@@ -40,6 +40,22 @@ public struct DistributedBackendLedgerEntry: Equatable, Codable, Sendable {
     }
 }
 
+/// Opt-in (`TTDD_GPU_PROFILE=1`) command-buffer attribution. `wallNanoseconds`
+/// is the host-observed commit-to-completion span; `gpuNanoseconds` is Metal's
+/// own `gpuStartTime`/`gpuEndTime` span. The difference is host encoding plus
+/// command-processor latency, which is invisible to the ordinary ledger.
+public struct DistributedGPUProfileEntry: Equatable, Codable, Sendable {
+    public var calls: Int
+    public var wallNanoseconds: UInt64
+    public var gpuNanoseconds: UInt64
+
+    public init(calls: Int = 0, wallNanoseconds: UInt64 = 0, gpuNanoseconds: UInt64 = 0) {
+        self.calls = calls
+        self.wallNanoseconds = wallNanoseconds
+        self.gpuNanoseconds = gpuNanoseconds
+    }
+}
+
 public struct DistributedPLEConstants: Sendable {
     public let eosTokenID: Int
     public let ngramSize: Int
@@ -165,6 +181,21 @@ public struct DistributedBackendExecution: Sendable {
 public final class DistributedBackend: DistributedLayerBackend, DistributedRoutedActivationObserving {
     public let rank: Rank
     public private(set) var timingLedger: [DistributedBackendLedgerEntry] = []
+    static let gpuProfilingEnabled =
+        ProcessInfo.processInfo.environment["TTDD_GPU_PROFILE"] == "1"
+    private(set) var gpuProfileEntries: [String: DistributedGPUProfileEntry] = [:]
+
+    public func gpuProfileSnapshot() -> [String: DistributedGPUProfileEntry]? {
+        Self.gpuProfilingEnabled ? gpuProfileEntries : nil
+    }
+
+    /// Clears the aggregate ledger and profile so reported decode telemetry
+    /// excludes prompt prefill. Prefill runs the same per-token backend path,
+    /// so without this reset the "last layer" fields cover the whole run.
+    public func resetTimingTelemetry() {
+        timingLedger.removeAll(keepingCapacity: true)
+        gpuProfileEntries.removeAll(keepingCapacity: true)
+    }
 
     let context: MetalContext
     public var metalContext: MetalContext { context }
@@ -183,6 +214,25 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private let scratchSharedDown: MTLBuffer
     private let scratchRouterOut: MTLBuffer
     private let scratchMoEDescriptors: MTLBuffer
+    /// Reused across layers for the batched HC/router block. Allocating these
+    /// per call cost ~2 ms of host time at every layer.
+    static let maxBatchTokens = 12
+    private let scratchBatchWide: MTLBuffer
+    private let scratchBatchAttnNorm: MTLBuffer
+    private let scratchBatchBlockOut: MTLBuffer
+    private let scratchBatchLogits: MTLBuffer
+    private let scratchBatchMLPNorm: MTLBuffer
+    private let scratchBatchDown: MTLBuffer
+    private let scratchBatchMixed: MTLBuffer
+    private let scratchBatchHCOut: MTLBuffer
+    private let scratchBatchRouterOut: MTLBuffer
+    private let scratchBatchInput: MTLBuffer
+    private let scratchBatchOutput: MTLBuffer
+    private let scratchBatchExpertGate: MTLBuffer
+    private let scratchBatchExpertUp: MTLBuffer
+    private let scratchBatchExpertHidden: MTLBuffer
+    private let scratchBatchExpertDown: MTLBuffer
+    private let scratchBatchScalar: MTLBuffer
     private let manifest: NodePackageManifest
     private let packageRoot: URL
     private let resolvedPayloads: [PackagePath: URL]
@@ -318,6 +368,23 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         self.scratchSharedDown = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
         self.scratchRouterOut = try context.makeSharedBuffer(byteCount: 512 * 4)
         self.scratchMoEDescriptors = try context.makeSharedBuffer(byteCount: 16 * MemoryLayout<FusedSliceDescriptor>.stride)
+        let batch = Self.maxBatchTokens
+        self.scratchBatchWide = try context.makeSharedBuffer(byteCount: batch * wide * 4)
+        self.scratchBatchAttnNorm = try context.makeSharedBuffer(byteCount: batch * wide * 4)
+        self.scratchBatchBlockOut = try context.makeSharedBuffer(byteCount: batch * configuration.hiddenDim * 4)
+        self.scratchBatchLogits = try context.makeSharedBuffer(byteCount: batch * configuration.hcStreams * 4)
+        self.scratchBatchMLPNorm = try context.makeSharedBuffer(byteCount: batch * wide * 4)
+        self.scratchBatchDown = try context.makeSharedBuffer(byteCount: batch * configuration.hcLowRank * 4)
+        self.scratchBatchMixed = try context.makeSharedBuffer(byteCount: batch * wide * 4)
+        self.scratchBatchHCOut = try context.makeSharedBuffer(byteCount: batch * configuration.hiddenDim * 4)
+        self.scratchBatchRouterOut = try context.makeSharedBuffer(byteCount: batch * 512 * 4)
+        self.scratchBatchInput = try context.makeSharedBuffer(byteCount: batch * configuration.hiddenDim * 4)
+        self.scratchBatchOutput = try context.makeSharedBuffer(byteCount: batch * configuration.hiddenDim * 4)
+        self.scratchBatchExpertGate = try context.makeSharedBuffer(byteCount: batch * 192 * 4)
+        self.scratchBatchExpertUp = try context.makeSharedBuffer(byteCount: batch * 192 * 4)
+        self.scratchBatchExpertHidden = try context.makeSharedBuffer(byteCount: batch * 192 * 4)
+        self.scratchBatchExpertDown = try context.makeSharedBuffer(byteCount: batch * configuration.hiddenDim * 4)
+        self.scratchBatchScalar = try context.makeSharedBuffer(byteCount: batch * 4)
         let maximumChannels = 192
         let rawMaximum = maximumChannels * 2 * (configuration.hiddenDim / 64) * 36
             + configuration.hiddenDim * (maximumChannels / 64) * 36
@@ -584,7 +651,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         attnBlockOutputs: [[Float]]
     ) throws -> [(attentionResidual: [Float16], mlpRead: DistributedHCRead, routerLogits: [Float])] {
         let batchSize = residuals.count
-        guard batchSize > 0, attnNormalized.count == batchSize, attnBlockOutputs.count == batchSize else {
+        guard batchSize > 0, batchSize <= Self.maxBatchTokens,
+              attnNormalized.count == batchSize, attnBlockOutputs.count == batchSize
+        else {
             throw DistributedBackendError.invalidShape("hcWriteReadRouterBatch")
         }
         activeExpertLayer = layer
@@ -617,15 +686,15 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             expectedBytes: 512 * (configuration.hiddenDim / 64) * 68
         )
 
-        let wideBuf = try context.makeSharedBuffer(byteCount: batchSize * wide * 4)
-        let attnNormBuf = try context.makeSharedBuffer(byteCount: batchSize * wide * 4)
-        let blockOutBuf = try context.makeSharedBuffer(byteCount: batchSize * configuration.hiddenDim * 4)
-        let logitsBuf = try context.makeSharedBuffer(byteCount: batchSize * configuration.hcStreams * 4)
-        let mlpNormBuf = try context.makeSharedBuffer(byteCount: batchSize * wide * 4)
-        let downBuf = try context.makeSharedBuffer(byteCount: batchSize * configuration.hcLowRank * 4)
-        let mixedBuf = try context.makeSharedBuffer(byteCount: batchSize * wide * 4)
-        let hcOutBuf = try context.makeSharedBuffer(byteCount: batchSize * configuration.hiddenDim * 4)
-        let routerOutBuf = try context.makeSharedBuffer(byteCount: batchSize * 512 * 4)
+        let wideBuf = scratchBatchWide
+        let attnNormBuf = scratchBatchAttnNorm
+        let blockOutBuf = scratchBatchBlockOut
+        let logitsBuf = scratchBatchLogits
+        let mlpNormBuf = scratchBatchMLPNorm
+        let downBuf = scratchBatchDown
+        let mixedBuf = scratchBatchMixed
+        let hcOutBuf = scratchBatchHCOut
+        let routerOutBuf = scratchBatchRouterOut
 
         let widePtr = wideBuf.contents().bindMemory(to: Float.self, capacity: batchSize * wide)
         let anPtr = attnNormBuf.contents().bindMemory(to: Float.self, capacity: batchSize * wide)
@@ -999,8 +1068,11 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             },
             availableSlices: descriptors
         )
+        guard batchSize <= Self.maxBatchTokens else {
+            throw DistributedBackendError.invalidShape("routedQ4BatchPartial batch")
+        }
         let batchBuffers = try PrefillExpertBatchBuffers(context: context, plan: plan)
-        let xBuf = try context.makeSharedBuffer(byteCount: batchSize * configuration.hiddenDim * 4)
+        let xBuf = scratchBatchInput
         let xPtr = xBuf.contents().bindMemory(to: Float.self, capacity: batchSize * configuration.hiddenDim)
         for t in 0..<batchSize {
             let base = t * configuration.hiddenDim
@@ -1008,7 +1080,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 xPtr[base + i] = Float(Float16(inputs[t][i]))
             }
         }
-        let outBuf = try context.makeSharedBuffer(byteCount: batchSize * configuration.hiddenDim * 4)
+        let outBuf = scratchBatchOutput
         try gpu("moe.routed_q4_batch") { command in
             try MetalOps.encodeSlicedQ4ExpertBatch(
                 context: context, commandBuffer: command,
@@ -1031,14 +1103,20 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     ) throws -> [[Float]] {
         let batchSize = inputs.count
         guard batchSize > 0 else { return [] }
+        guard batchSize <= Self.maxBatchTokens else {
+            throw DistributedBackendError.invalidShape("sharedBatchPartial batch")
+        }
         let weights = try loadShared(layer: layer, slice: sharedSlice)
+        guard weights.channels <= 192 else {
+            throw DistributedBackendError.invalidShape("sharedBatchPartial channels")
+        }
         let sharedGateBuf = try q8WeightBuffer(
             named: "model.language_model.layers.\(layer).mlp.shared_expert_gate.weight",
             shape: [1, UInt64(configuration.hiddenDim)],
             logicalRange: nil, logicalDimension: 0,
             expectedBytes: (configuration.hiddenDim / 64) * 68
         )
-        let xBuf = try context.makeSharedBuffer(byteCount: batchSize * configuration.hiddenDim * 4)
+        let xBuf = scratchBatchInput
         let xPtr = xBuf.contents().bindMemory(to: Float.self, capacity: batchSize * configuration.hiddenDim)
         for t in 0..<batchSize {
             let base = t * configuration.hiddenDim
@@ -1046,11 +1124,11 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 xPtr[base + i] = Float(Float16(inputs[t][i]))
             }
         }
-        let gateBuf = try context.makeSharedBuffer(byteCount: batchSize * weights.channels * 4)
-        let upBuf = try context.makeSharedBuffer(byteCount: batchSize * weights.channels * 4)
-        let scalarBuf = try context.makeSharedBuffer(byteCount: batchSize * 4)
-        let hiddenBuf = try context.makeSharedBuffer(byteCount: batchSize * weights.channels * 4)
-        let downBuf = try context.makeSharedBuffer(byteCount: batchSize * configuration.hiddenDim * 4)
+        let gateBuf = scratchBatchExpertGate
+        let upBuf = scratchBatchExpertUp
+        let scalarBuf = scratchBatchScalar
+        let hiddenBuf = scratchBatchExpertHidden
+        let downBuf = scratchBatchExpertDown
         let useANE = anePrefillActive && anePrefillRegistry != nil
         if useANE {
             let sharedGateOutput = try aneProjectBatch(
@@ -1621,6 +1699,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     }
 
     func gpu(_ operation: String, encode: (MTLCommandBuffer) throws -> Void) throws {
+        let wallStart = DispatchTime.now().uptimeNanoseconds
         try measure(.gpu, operation: operation) {
             try autoreleasepool {
                 guard let command = context.commandQueue.makeCommandBuffer() else {
@@ -1631,6 +1710,17 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 command.waitUntilCompleted()
                 guard command.status == .completed else {
                     throw DistributedBackendError.gpuExecutionFailed(command.error.map(String.init(describing:)) ?? "unknown")
+                }
+                if Self.gpuProfilingEnabled {
+                    let wall = DispatchTime.now().uptimeNanoseconds &- wallStart
+                    let start = command.gpuStartTime, end = command.gpuEndTime
+                    let gpu = start > 0 && end >= start
+                        ? UInt64((end - start) * 1_000_000_000) : 0
+                    var entry = gpuProfileEntries[operation] ?? DistributedGPUProfileEntry()
+                    entry.calls += 1
+                    entry.wallNanoseconds &+= wall
+                    entry.gpuNanoseconds &+= gpu
+                    gpuProfileEntries[operation] = entry
                 }
             }
         }
