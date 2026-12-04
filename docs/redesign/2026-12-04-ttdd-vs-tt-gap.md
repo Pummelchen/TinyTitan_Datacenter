@@ -35,6 +35,7 @@ Exact decode-only telemetry at 2,880 slots:
 
 - Hit rate **72.9%** (22,034/30,240), ~128 misses and ~89 MB per node per token, ~74 ms I/O at ~1.19 GB/s loaded.
 - Per-rank I/O skew is only **0.6%** (4.708–4.778 s across runs); the straggler is not cache/SSD imbalance.
+- Per-rank in-situ ring times are also equal: `attentionAllReduce` 2.316–2.400 s and `moeAllReduce` 2.514–2.658 s per 64 tokens (48 collectives each). The ~0.78–0.87 ms per collective is therefore transport/scheduling-inherent under load, not one slow rank; the back-to-back p50 is 0.44 ms. No load-balancing change can recover it; it needs a leaner transport/wakeup path or fewer collectives.
 - Fitting 50 ms of I/O at 1.19 GB/s requires ≤59.5 MB/token, i.e. ~85 misses, or **≈82% hit rate**. The 2,880-slot cache is at 4.58 GB of the 5.12 GB cap; reaching 82% would need substantially more RAM.
 - A lossless lower-byte store was tested on the real Q4 expert payload: zstd-19 **1.080×**, zstd-3 1.078×, lz4 **1.003×**. An 8% byte reduction saves ~6 ms/token before decompression cost — insufficient and CPU-negative.
 - Any stronger reduction (Q2/Q3 experts, fewer top-k, smaller model) changes the arithmetic and cannot pass the exact 64-token parity gate; it requires an owner quality/working-set decision.
