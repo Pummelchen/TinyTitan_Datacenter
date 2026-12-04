@@ -1,0 +1,2 @@
+l2_rtt_64b min_us=166.0 avg_us=248.7
+l2_client tx_frames=14980 tx_bytes=134220800 tx_us=29661 tx_gbps=36.20

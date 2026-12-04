@@ -37,7 +37,8 @@ The Thunderbolt ring is not the hardware limit. Measured on these nodes:
 | TB4Net L2 dual-channel ring (required design) | 2-hop is **equal to 1-hop** because both TB4 NICs carry the destination's data simultaneously; core capability up to ~77 tok/s |
 | Raw L2 Thunderbolt (EtherType `0x88B5`, hardcoded MACs, BPF) | **180 µs min / 257 µs avg** 64-byte round trip, 39.84 Gb/s one-hop |
 | Native Swift 2-hop ring (V2 audit, TCP_NODELAY) | **171.8 µs p50 loaded**, 18.09–18.63 ms full-token comm (~55 tok/s) |
-| TTDD production adapter today (UDP over 10.44.x) | **862 µs p50 per collective** → 82.7 ms/token |
+| TTDD L2 channel (implemented 2026-12-04) | **766 µs p50 per collective** → 73.5 ms/token |
+| Removed UDP adapter (historical) | 862 µs p50 per collective → 82.7 ms/token |
 | Raw UDP echo on the same links | 360–420 µs p50 |
 
 The 82.7 ms/token figure is the **current UDP adapter**, not a ring ceiling. TTDD's requirement is **no TCP/UDP on the ring**, and the current `Sources/TB4NetC/TB4NetMessageChannel.c` violates it by opening `AF_INET/SOCK_DGRAM` sockets. The vendored TB4Net snapshot exposes only the standalone L2 benchmark and an IP/TCP router; it does not contain the dual-channel L2 transport library, so wiring the required path needs the current TB4Net core source. Replacing the adapter removes ~65 ms/token at the current collective count.

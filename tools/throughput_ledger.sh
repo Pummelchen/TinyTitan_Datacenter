@@ -36,9 +36,11 @@ for h in $HOSTS; do
   route=$(ssh -o BatchMode=yes $h 'route -n get default | awk "/interface:/{print \$2}"')
   swap=$(ssh -o BatchMode=yes $h 'sysctl -n vm.swapusage')
   stray=$(ssh -o BatchMode=yes $h 'pgrep -x ttdd | wc -l | tr -d " "')
-  echo "== $h: console=$console route=$route swap=[$swap] ttdd_procs=$stray"
+  bpf=$(ssh -o BatchMode=yes $h '[ -r /dev/bpf0 ] && [ -w /dev/bpf0 ] && echo ok || echo deny')
+  echo "== $h: console=$console route=$route swap=[$swap] ttdd_procs=$stray bpf=$bpf"
   [[ $route == en1 ]] || { echo "default route is not en1 on $h" >&2; exit 1; }
   [[ $stray == 0 ]] || { echo "stray ttdd process on $h" >&2; exit 1; }
+  [[ $bpf == ok ]] || { echo "L2 BPF access denied on $h; run: sudo chmod 666 /dev/bpf*" >&2; exit 1; }
 done
 
 WARMUP=16

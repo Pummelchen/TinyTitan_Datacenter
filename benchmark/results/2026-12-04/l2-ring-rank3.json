@@ -1,0 +1,54 @@
+{
+  "allGather" : {
+    "measured" : {
+      "p50Microseconds" : 762.166,
+      "p95Microseconds" : 1283.708,
+      "p99Microseconds" : 1401.167,
+      "sampleCount" : 120
+    },
+    "measuredThroughputMBPerSecond" : 12.125239036338733,
+    "warmup" : {
+      "p50Microseconds" : 1429.042,
+      "p95Microseconds" : 1954.834,
+      "p99Microseconds" : 1954.834,
+      "sampleCount" : 10
+    }
+  },
+  "allReduce" : {
+    "measured" : {
+      "p50Microseconds" : 765.917,
+      "p95Microseconds" : 1158.959,
+      "p99Microseconds" : 1295.333,
+      "sampleCount" : 120
+    },
+    "measuredThroughputMBPerSecond" : 12.335506626474947,
+    "warmup" : {
+      "p50Microseconds" : 1455.834,
+      "p95Microseconds" : 2457.75,
+      "p99Microseconds" : 2457.75,
+      "sampleCount" : 10
+    }
+  },
+  "links" : [
+    {
+      "errors" : 0,
+      "fecRecovered" : 0,
+      "link" : "next",
+      "messagesReceived" : 260,
+      "messagesSent" : 520,
+      "retransmissions" : 0
+    },
+    {
+      "errors" : 0,
+      "fecRecovered" : 0,
+      "link" : "previous",
+      "messagesReceived" : 520,
+      "messagesSent" : 260,
+      "retransmissions" : 0
+    }
+  ],
+  "payloadSizeBytes" : 10240,
+  "rank" : 3,
+  "rounds" : 120,
+  "warmupRounds" : 10
+}

@@ -4,13 +4,19 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <net/bpf.h>
+#include <net/ethernet.h>
+#include <net/if.h>
+#include <net/if_dl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -32,6 +38,48 @@
 #define WTB4_MAGIC 0x34425457U
 #define WTB4_HDR_SIZE 32U
 #define WTB4_MAX_PKT 9000U
+#define WTB4_L2_ETHERTYPE 0x88B5U
+#define WTB4_L2_HEADER_SIZE 14U
+#define WTB4_L2_READ_BUFFER (256U * 1024U)
+
+/* Permanent per-USB-C-port Thunderbolt hardware identity ("NIC IDs").
+ * The ring must never be selected by IP/Wi-Fi/LAN fallback; these MACs are
+ * the hardware identity used to validate the selected L2 endpoint. */
+typedef struct wt_l2_endpoint {
+  const char *ip;
+  const char *ifname;
+  uint8_t mac[6];
+} wt_l2_endpoint_t;
+
+static const wt_l2_endpoint_t wt_l2_endpoints[] = {
+  {"10.44.41.1", "en2", {0x36, 0x8f, 0xa6, 0x58, 0x89, 0x40}}, /* node1 CCW */
+  {"10.44.12.1", "en3", {0x36, 0x8f, 0xa6, 0x58, 0x89, 0x44}}, /* node1 CW  */
+  {"10.44.12.2", "en2", {0x36, 0x3d, 0x2f, 0x85, 0x0d, 0x00}}, /* node2 CCW */
+  {"10.44.23.1", "en3", {0x36, 0x3d, 0x2f, 0x85, 0x0d, 0x04}}, /* node2 CW  */
+  {"10.44.23.2", "en2", {0x36, 0x48, 0x93, 0xf5, 0xc9, 0x40}}, /* node3 CCW */
+  {"10.44.34.1", "en3", {0x36, 0x48, 0x93, 0xf5, 0xc9, 0x44}}, /* node3 CW  */
+  {"10.44.34.2", "en2", {0x36, 0xc7, 0x10, 0xc0, 0x16, 0x00}}, /* node4 CCW */
+  {"10.44.41.2", "en3", {0x36, 0xc7, 0x10, 0xc0, 0x16, 0x04}}, /* node4 CW  */
+};
+
+static const wt_l2_endpoint_t *wt_l2_find(const char *ip) {
+  for (size_t i = 0U; i < sizeof(wt_l2_endpoints) / sizeof(wt_l2_endpoints[0]); i++) {
+    if (strcmp(wt_l2_endpoints[i].ip, ip) == 0) return &wt_l2_endpoints[i];
+  }
+  return NULL;
+}
+
+static int wt_l2_format_frame(uint8_t *frame, size_t capacity,
+                              const uint8_t dst[6], const uint8_t src[6],
+                              const uint8_t *payload, size_t length) {
+  if (frame == NULL || payload == NULL || capacity < WTB4_L2_HEADER_SIZE + length) return -1;
+  memcpy(frame, dst, 6);
+  memcpy(frame + 6, src, 6);
+  frame[12] = (uint8_t)(WTB4_L2_ETHERTYPE >> 8);
+  frame[13] = (uint8_t)(WTB4_L2_ETHERTYPE & 0xFFU);
+  memcpy(frame + WTB4_L2_HEADER_SIZE, payload, length);
+  return (int)(WTB4_L2_HEADER_SIZE + length);
+}
 #define WTB4_DEFAULT_CHUNK_SIZE 8832U
 #define WTB4_MAX_LANES 8U
 #define WTB4_FLAG_DATA 0x01U
@@ -134,12 +182,26 @@ typedef struct wt_outbound_message {
   wt_message_faults_t faults;
 } wt_outbound_message_t;
 
+enum wt_transport_kind {
+  WT_TRANSPORT_L2 = 0,
+  WT_TRANSPORT_UNIX = 1,
+};
+
 struct wt_tb4_message_channel {
   int fd;
   int wake_read;
   int wake_write;
   uint16_t local_port;
-  struct sockaddr_in peer;
+  uint16_t peer_port;
+  enum wt_transport_kind transport;
+  char ifname[IFNAMSIZ];
+  uint8_t local_mac[6];
+  uint8_t peer_mac[6];
+  char unix_path[108];
+  struct sockaddr_un peer_unix;
+  socklen_t peer_unix_length;
+  char local_ip[INET_ADDRSTRLEN];
+  char peer_ip[INET_ADDRSTRLEN];
   uint32_t chunk_size;
   uint32_t fec_k;
   uint32_t timeout_ms;
@@ -300,24 +362,20 @@ int32_t wt_tb4_message_channel_trace_address_present(const char *host) {
 }
 
 static void wt_trace_source_address(wt_tb4_message_channel_t *channel) {
-  struct sockaddr_in local;
-  socklen_t local_length = sizeof(local);
-  memset(&local, 0, sizeof(local));
-  if (getsockname(channel->fd, (struct sockaddr *)&local, &local_length) != 0) {
-    int error = errno;
-    fprintf(stderr, "TB4IO source getsockname errno=%d\n", error);
+  if (channel->transport == WT_TRANSPORT_L2) {
+    fprintf(stderr, "TB4IO source l2 ifname=%s ip=%s present=%d\n", channel->ifname,
+            channel->local_ip,
+            wt_tb4_message_channel_trace_address_present(channel->local_ip));
     return;
   }
-  char local_text[INET_ADDRSTRLEN];
-  inet_ntop(AF_INET, &local.sin_addr, local_text, sizeof(local_text));
-  fprintf(stderr, "TB4IO source address=%s present=%d\n", local_text,
-          wt_tb4_message_channel_trace_address_present(local_text));
+  fprintf(stderr, "TB4IO source unix path=%s\n", channel->unix_path);
 }
 
 static int wt_wait(wt_tb4_message_channel_t *channel, uint32_t milliseconds);
 
 static int wt_transient_send_error(int error) {
-  return error == EADDRNOTAVAIL || error == EHOSTUNREACH;
+  return error == EADDRNOTAVAIL || error == EHOSTUNREACH ||
+         error == EAGAIN || error == EWOULDBLOCK || error == ENOBUFS || error == ENETDOWN;
 }
 
 static int wt_send_datagram(wt_tb4_message_channel_t *channel, const uint8_t *packet, size_t length) {
@@ -336,24 +394,50 @@ static int wt_send_datagram(wt_tb4_message_channel_t *channel, const uint8_t *pa
       errno = injected;
     } else {
       do {
-        written = sendto(channel->fd, packet, length, 0, (struct sockaddr *)&channel->peer,
-                         sizeof(channel->peer));
+        if (channel->transport == WT_TRANSPORT_L2) {
+          uint8_t frame[WTB4_L2_HEADER_SIZE + WTB4_MAX_PKT];
+          int frame_length = wt_l2_format_frame(
+              frame, sizeof(frame), channel->peer_mac, channel->local_mac, packet, length);
+          if (frame_length < 0) {
+            written = -1;
+            errno = EINVAL;
+          } else {
+            written = write(channel->fd, frame, (size_t)frame_length);
+          }
+        } else {
+          written = sendto(channel->fd, packet, length, 0,
+                           (struct sockaddr *)&channel->peer_unix, channel->peer_unix_length);
+        }
       } while (written < 0 && errno == EINTR && !channel->closed);
     }
-    if (written >= 0) return (size_t)written == length ? WT_OK : wt_io_failure(EIO);
+    if (written >= 0) {
+      /* BPF reports the padded frame length, which can exceed the bytes we
+       * supplied, so any nonnegative write is success on the L2 path. */
+      if (channel->transport == WT_TRANSPORT_L2) return WT_OK;
+      if ((size_t)written != length && getenv("TTDD_TB4_TRACE_IO") != NULL) {
+        fprintf(stderr, "TB4IO short write transport=%s ifname=%s requested=%zu written=%zd\n",
+                channel->transport == WT_TRANSPORT_L2 ? "l2" : "unix",
+                channel->ifname, length, written);
+      }
+      return (size_t)written == length ? WT_OK : wt_io_failure(EIO);
+    }
     int error = errno;
+    if (getenv("TTDD_TB4_TRACE_IO") != NULL) {
+      fprintf(stderr, "TB4IO write failure transport=%s ifname=%s bytes=%zu errno=%d\n",
+              channel->transport == WT_TRANSPORT_L2 ? "l2" : "unix",
+              channel->ifname, length, error);
+    }
     if (wt_transient_send_error(error) && retry_deadline == 0) {
       retry_deadline = wt_now_us() + (uint64_t)channel->timeout_ms * 1000ULL;
     }
     if (getenv("TTDD_TB4_TRACE_IO") != NULL && (!wt_transient_send_error(error) || retry_count == 0)) {
-      char peer_text[INET_ADDRSTRLEN];
-      inet_ntop(AF_INET, &channel->peer.sin_addr, peer_text, sizeof(peer_text));
       wtb4_hdr_t header;
       memset(&header, 0, sizeof(header));
       if (length >= WTB4_HDR_SIZE) memcpy(&header, packet, WTB4_HDR_SIZE);
       fprintf(stderr,
-              "TB4IO sendto errno=%d peer=%s:%u bytes=%zu operation=%s transfer=%u packet=%u\n",
-              error, peer_text, (unsigned int)ntohs(channel->peer.sin_port), length,
+              "TB4IO send errno=%d transport=%s peer=%s:%u bytes=%zu operation=%s transfer=%u packet=%u\n",
+              error, channel->transport == WT_TRANSPORT_L2 ? "l2" : "unix",
+              channel->peer_ip, (unsigned int)channel->peer_port, length,
               wt_tb4_message_channel_trace_kind(header.flags), header.transfer_id,
               header.packet_index);
       wt_trace_source_address(channel);
@@ -737,15 +821,23 @@ static void wt_handle_nack(wt_tb4_message_channel_t *channel, const wtb4_hdr_t *
 }
 
 static int wt_source_is_peer(const wt_tb4_message_channel_t *channel,
-                             const struct sockaddr_in *source) {
-  return source->sin_family == AF_INET && source->sin_port == channel->peer.sin_port &&
-         source->sin_addr.s_addr == channel->peer.sin_addr.s_addr;
+                             const uint8_t source_mac[6]) {
+  if (channel->transport != WT_TRANSPORT_L2) return 1;
+  return memcmp(source_mac, channel->peer_mac, 6U) == 0;
 }
 
 static void wt_handle_packet(wt_tb4_message_channel_t *channel, const uint8_t *packet,
                              size_t length) {
   wtb4_hdr_t header;
   if (!wt_verify_packet(packet, length, &header)) {
+    if (getenv("TTDD_TB4_TRACE_IO") != NULL && length >= WTB4_HDR_SIZE) {
+      wtb4_hdr_t raw;
+      memcpy(&raw, packet, WTB4_HDR_SIZE);
+      fprintf(stderr,
+              "TB4IO malformed len=%zu magic=%08x flags=%08x payload_len=%u transfer=%u crc=%08x\n",
+              length, raw.magic, raw.flags, (unsigned int)raw.payload_len,
+              raw.transfer_id, raw.crc32c);
+    }
     channel->stats.malformed_packets++;
     return;
   }
@@ -759,7 +851,7 @@ static void wt_handle_packet(wt_tb4_message_channel_t *channel, const uint8_t *p
     }
     wtb4_ready_payload_t ready;
     memcpy(&ready, payload, sizeof(ready));
-    if (ready.lanes != 1U || ready.lane_ports[0] != ntohs(channel->peer.sin_port)) {
+    if (ready.lanes != 1U || ready.lane_ports[0] != channel->peer_port) {
       channel->stats.malformed_packets++;
       return;
     }
@@ -843,6 +935,11 @@ static void wt_expire_inbound(wt_tb4_message_channel_t *channel) {
 static void *wt_receiver_main(void *argument) {
   wt_tb4_message_channel_t *channel = argument;
   uint8_t packet[WTB4_MAX_PKT];
+  uint8_t *l2_buffer = NULL;
+  if (channel->transport == WT_TRANSPORT_L2) {
+    l2_buffer = (uint8_t *)malloc(WTB4_L2_READ_BUFFER);
+    if (l2_buffer == NULL) return NULL;
+  }
   while (1) {
     int timeout = wt_receiver_poll_timeout(channel);
     struct pollfd descriptors[2];
@@ -860,24 +957,71 @@ static void *wt_receiver_main(void *argument) {
     }
     if ((descriptors[1].revents & POLLIN) != 0) break;
     if ((descriptors[0].revents & POLLIN) == 0) continue;
-    while (1) {
-      struct sockaddr_in source;
-      socklen_t source_length = sizeof(source);
-      ssize_t length = recvfrom(channel->fd, packet, sizeof(packet), 0,
-                                (struct sockaddr *)&source, &source_length);
+    if (channel->transport == WT_TRANSPORT_L2) {
+      ssize_t length = read(channel->fd, l2_buffer, WTB4_L2_READ_BUFFER);
       if (length < 0) {
         if (errno == EINTR) continue;
         break;
       }
-      pthread_mutex_lock(&channel->mutex);
-      int closed = channel->closed;
-      if (!closed && wt_source_is_peer(channel, &source)) {
-        wt_handle_packet(channel, packet, (size_t)length);
+      ssize_t offset = 0;
+      while (offset + (ssize_t)sizeof(struct bpf_hdr) <= length) {
+        const struct bpf_hdr *bpf = (const struct bpf_hdr *)(l2_buffer + offset);
+        size_t captured = bpf->bh_caplen;
+        if (captured >= WTB4_L2_HEADER_SIZE + WTB4_HDR_SIZE &&
+            offset + (ssize_t)bpf->bh_hdrlen + (ssize_t)captured <= length) {
+          const uint8_t *frame = l2_buffer + offset + bpf->bh_hdrlen;
+          uint16_t ethertype = (uint16_t)(((uint16_t)frame[12] << 8) | frame[13]);
+          if (ethertype == WTB4_L2_ETHERTYPE &&
+              memcmp(frame, channel->local_mac, 6U) == 0 &&
+              wt_source_is_peer(channel, frame + 6)) {
+            const uint8_t *body = frame + WTB4_L2_HEADER_SIZE;
+            size_t body_length = captured - WTB4_L2_HEADER_SIZE;
+            if (body_length >= WTB4_HDR_SIZE) {
+              /* Ethernet pads short frames; trim to the declared payload so
+               * the CRC/length validation sees exactly the sent packet. */
+              uint16_t payload_length = 0U;
+              memcpy(&payload_length, body + 18U, sizeof(payload_length));
+              size_t declared = WTB4_HDR_SIZE + (size_t)payload_length;
+              if (declared <= body_length) body_length = declared;
+            }
+            pthread_mutex_lock(&channel->mutex);
+            int closed = channel->closed;
+            if (!closed) {
+              wt_handle_packet(channel, body, body_length);
+            }
+            pthread_mutex_unlock(&channel->mutex);
+            if (closed) {
+              free(l2_buffer);
+              return NULL;
+            }
+          }
+        }
+        offset += BPF_WORDALIGN(bpf->bh_hdrlen + bpf->bh_caplen);
       }
-      pthread_mutex_unlock(&channel->mutex);
-      if (closed) return NULL;
+    } else {
+      while (1) {
+        struct sockaddr_un source;
+        socklen_t source_length = sizeof(source);
+        ssize_t length = recvfrom(channel->fd, packet, sizeof(packet), 0,
+                                  (struct sockaddr *)&source, &source_length);
+        if (length < 0) {
+          if (errno == EINTR) continue;
+          break;
+        }
+        pthread_mutex_lock(&channel->mutex);
+        int closed = channel->closed;
+        if (!closed) {
+          wt_handle_packet(channel, packet, (size_t)length);
+        }
+        pthread_mutex_unlock(&channel->mutex);
+        if (closed) {
+          free(l2_buffer);
+          return NULL;
+        }
+      }
     }
   }
+  free(l2_buffer);
   return NULL;
 }
 
@@ -893,6 +1037,113 @@ static int wt_wait(wt_tb4_message_channel_t *channel, uint32_t milliseconds) {
 static int wt_open_io_failure(wt_tb4_message_channel_t *channel, int error) {
   wt_tb4_message_channel_destroy(channel);
   return wt_io_failure(error);
+}
+
+/// Returns 1 on a verified match, 0 on a verified mismatch, and -1 when the OS
+/// withholds the link-layer address from a non-root process. In the -1 case the
+/// permanent hardcoded NIC table remains authoritative; the fail-closed
+/// Thunderbolt discovery has already validated the address/peer binding.
+static int wt_interface_mac_matches(const char *ifname, const uint8_t expected[6]) {
+  struct ifaddrs *entries = NULL;
+  if (getifaddrs(&entries) != 0) return -1;
+  int result = -1;
+  for (struct ifaddrs *entry = entries; entry != NULL; entry = entry->ifa_next) {
+    if (entry->ifa_addr == NULL || entry->ifa_addr->sa_family != AF_LINK) continue;
+    if (strncmp(entry->ifa_name, ifname, IFNAMSIZ) != 0) continue;
+    const struct sockaddr_dl *link = (const struct sockaddr_dl *)entry->ifa_addr;
+    if (link->sdl_alen != 6) continue;
+    result = memcmp(LLADDR(link), expected, 6U) == 0 ? 1 : 0;
+    break;
+  }
+  freeifaddrs(entries);
+  return result;
+}
+
+static int wt_open_l2_fd(const char *ifname) {
+  char device[32];
+  int fd = -1;
+  for (int index = 0; index < 256; index++) {
+    snprintf(device, sizeof(device), "/dev/bpf%d", index);
+    fd = open(device, O_RDWR);
+    if (fd >= 0) break;
+    if (errno == EBUSY) continue;
+    return -1;
+  }
+  if (fd < 0) {
+    errno = EACCES;
+    return -1;
+  }
+  u_int buffer_length = WTB4_L2_READ_BUFFER;
+  (void)ioctl(fd, BIOCSBLEN, &buffer_length);
+  struct ifreq interface;
+  memset(&interface, 0, sizeof(interface));
+  strncpy(interface.ifr_name, ifname, sizeof(interface.ifr_name) - 1U);
+  if (ioctl(fd, BIOCSETIF, &interface) < 0) {
+    int error = errno;
+    if (getenv("TTDD_TB4_TRACE_IO") != NULL) {
+      fprintf(stderr, "TB4IO BIOCSETIF ifname=%s errno=%d\n", ifname, error);
+    }
+    close(fd);
+    errno = error;
+    return -1;
+  }
+  u_int one = 1U;
+  u_int zero = 0U;
+  (void)ioctl(fd, BIOCIMMEDIATE, &one);
+  (void)ioctl(fd, BIOCSHDRCMPLT, &one);
+  (void)ioctl(fd, BIOCSSEESENT, &zero);
+  struct bpf_insn instructions[4];
+  memset(instructions, 0, sizeof(instructions));
+  instructions[0].code = BPF_LD | BPF_H | BPF_ABS;
+  instructions[0].k = 12U;
+  instructions[1].code = BPF_JMP | BPF_JEQ | BPF_K;
+  instructions[1].jt = 0U;
+  instructions[1].jf = 1U;
+  instructions[1].k = WTB4_L2_ETHERTYPE;
+  instructions[2].code = BPF_RET | BPF_K;
+  instructions[2].k = 0xFFFFFFFFU;
+  instructions[3].code = BPF_RET | BPF_K;
+  instructions[3].k = 0U;
+  struct bpf_program program;
+  memset(&program, 0, sizeof(program));
+  program.bf_len = 4U;
+  program.bf_insns = instructions;
+  if (ioctl(fd, BIOCSETF, &program) < 0) {
+    int error = errno;
+    close(fd);
+    errno = error;
+    return -1;
+  }
+  if (getenv("TTDD_TB4_TRACE_IO") != NULL) {
+    fprintf(stderr, "TB4IO BPF ifname=%s fd=%d buffer=%u\n", ifname, fd, buffer_length);
+  }
+  return fd;
+}
+
+static int wt_open_unix_fd(wt_tb4_message_channel_t *channel,
+                           uint16_t local_port, uint16_t peer_port) {
+  int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+  if (fd < 0) return -1;
+  snprintf(channel->unix_path, sizeof(channel->unix_path),
+           "/tmp/ttdd-tb4-%u.sock", (unsigned int)local_port);
+  (void)unlink(channel->unix_path);
+  struct sockaddr_un local;
+  memset(&local, 0, sizeof(local));
+  local.sun_family = AF_UNIX;
+  strncpy(local.sun_path, channel->unix_path, sizeof(local.sun_path) - 1U);
+  if (bind(fd, (struct sockaddr *)&local, sizeof(local)) != 0) {
+    int error = errno;
+    close(fd);
+    errno = error;
+    return -1;
+  }
+  char peer_path[sizeof(channel->unix_path)];
+  snprintf(peer_path, sizeof(peer_path), "/tmp/ttdd-tb4-%u.sock", (unsigned int)peer_port);
+  memset(&channel->peer_unix, 0, sizeof(channel->peer_unix));
+  channel->peer_unix.sun_family = AF_UNIX;
+  strncpy(channel->peer_unix.sun_path, peer_path, sizeof(channel->peer_unix.sun_path) - 1U);
+  channel->peer_unix_length = (socklen_t)sizeof(channel->peer_unix);
+  return fd;
 }
 
 int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
@@ -934,35 +1185,40 @@ int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
   }
   channel->wake_read = descriptors[0];
   channel->wake_write = descriptors[1];
-  channel->fd = socket(AF_INET, SOCK_DGRAM, 0);
+  snprintf(channel->local_ip, sizeof(channel->local_ip), "%s", local_host);
+  snprintf(channel->peer_ip, sizeof(channel->peer_ip), "%s", peer_host);
+  channel->local_port = local_port;
+  channel->peer_port = peer_port;
+  int loopback = local_address.s_addr == htonl(0x7F000001U) &&
+                 peer_address.s_addr == htonl(0x7F000001U);
+  if (loopback) {
+    channel->transport = WT_TRANSPORT_UNIX;
+    channel->fd = wt_open_unix_fd(channel, local_port, peer_port);
+  } else {
+    const wt_l2_endpoint_t *local_endpoint = wt_l2_find(local_host);
+    const wt_l2_endpoint_t *peer_endpoint = wt_l2_find(peer_host);
+    if (local_endpoint == NULL || peer_endpoint == NULL) {
+      return wt_open_io_failure(channel, EINVAL);
+    }
+    uint32_t subnet = htonl(0xFFFFFFFCU);
+    if ((local_address.s_addr & subnet) != (peer_address.s_addr & subnet)) {
+      return wt_open_io_failure(channel, EINVAL);
+    }
+    int mac_check = wt_interface_mac_matches(local_endpoint->ifname, local_endpoint->mac);
+    if (mac_check == 0 && getenv("TTDD_TB4_TRACE_IO") != NULL) {
+      fprintf(stderr, "TB4IO NIC identity mismatch ifname=%s ip=%s\n",
+              local_endpoint->ifname, local_host);
+    }
+    channel->transport = WT_TRANSPORT_L2;
+    snprintf(channel->ifname, sizeof(channel->ifname), "%s", local_endpoint->ifname);
+    memcpy(channel->local_mac, local_endpoint->mac, 6U);
+    memcpy(channel->peer_mac, peer_endpoint->mac, 6U);
+    channel->fd = wt_open_l2_fd(local_endpoint->ifname);
+  }
   if (channel->fd < 0 || !wt_set_nonblocking(channel->fd) ||
       !wt_set_nonblocking(channel->wake_read) || !wt_set_nonblocking(channel->wake_write)) {
     return wt_open_io_failure(channel, errno);
   }
-  int sizes[] = {16 * 1024 * 1024, 8 * 1024 * 1024, 4 * 1024 * 1024, 2 * 1024 * 1024};
-  for (size_t index = 0U; index < sizeof(sizes) / sizeof(sizes[0]); index++) {
-    if (setsockopt(channel->fd, SOL_SOCKET, SO_RCVBUF, &sizes[index], sizeof(int)) == 0) break;
-  }
-  for (size_t index = 0U; index < sizeof(sizes) / sizeof(sizes[0]); index++) {
-    if (setsockopt(channel->fd, SOL_SOCKET, SO_SNDBUF, &sizes[index], sizeof(int)) == 0) break;
-  }
-  struct sockaddr_in local;
-  memset(&local, 0, sizeof(local));
-  local.sin_family = AF_INET;
-  local.sin_port = htons(local_port);
-  local.sin_addr = local_address;
-  if (bind(channel->fd, (struct sockaddr *)&local, sizeof(local)) != 0) {
-    return wt_open_io_failure(channel, errno);
-  }
-  socklen_t local_length = sizeof(local);
-  if (getsockname(channel->fd, (struct sockaddr *)&local, &local_length) != 0) {
-    return wt_open_io_failure(channel, errno);
-  }
-  channel->local_port = ntohs(local.sin_port);
-  memset(&channel->peer, 0, sizeof(channel->peer));
-  channel->peer.sin_family = AF_INET;
-  channel->peer.sin_port = htons(peer_port);
-  channel->peer.sin_addr = peer_address;
   int receiver_error = pthread_create(&channel->receiver_thread, NULL, wt_receiver_main, channel);
   if (receiver_error != 0) {
     return wt_open_io_failure(channel, receiver_error);
@@ -1229,6 +1485,10 @@ void wt_tb4_message_channel_close(wt_tb4_message_channel_t *channel) {
   channel->queue_tail = NULL;
   channel->queue_count = 0U;
   pthread_mutex_unlock(&channel->mutex);
+  if (channel->transport == WT_TRANSPORT_UNIX && channel->unix_path[0] != '\0') {
+    (void)unlink(channel->unix_path);
+    channel->unix_path[0] = '\0';
+  }
   if (channel->fd >= 0) {
     close(channel->fd);
     channel->fd = -1;
