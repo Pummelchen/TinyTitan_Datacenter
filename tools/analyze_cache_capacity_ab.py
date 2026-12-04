@@ -330,8 +330,8 @@ def _validate_repeated_arm_digests(runs, errors):
         digests = {
             rank["runDigest"]
             for run in runs
-            if run.get("arm") == arm
-            for rank in run.get("ranks", [])
+            if run.get("arm") == arm and isinstance(run.get("ranks"), list)
+            for rank in run["ranks"]
             if isinstance(rank, dict)
             and isinstance(rank.get("runDigest"), str)
             and SHA256_PATTERN.fullmatch(rank["runDigest"])
