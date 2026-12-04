@@ -45,10 +45,11 @@ done
 
 WARMUP=16
 WINDOW=$(( MAXT - 1 - WARMUP ))
+CAP="${TTDD_CACHE_CAPACITY:-2560}"
 (( WINDOW > 0 )) || { echo "max-tokens must include prefill, warmup, and a measurement window" >&2; exit 1; }
 TIMEOUT=$(( 600 + MAXT * 10 ))
 for r in 0 1 2 3; do
-  ssh -o BatchMode=yes $HOSTS[$((r+1))] "export $REMOTE_ENV; cd ~/$ROOT && nohup $BIN run --rank $r --prompt-tokens $PROMPT --max-tokens $MAXT --decode-warmup $WARMUP --decode-window $WINDOW --timeout $TIMEOUT --output $OUT-rank$r.json > $OUT-rank$r.log 2>&1 & echo launched rank$r"
+  ssh -o BatchMode=yes $HOSTS[$((r+1))] "export $REMOTE_ENV; cd ~/$ROOT && nohup $BIN run --rank $r --prompt-tokens $PROMPT --max-tokens $MAXT --decode-warmup $WARMUP --decode-window $WINDOW --cache-capacity $CAP --timeout $TIMEOUT --output $OUT-rank$r.json > $OUT-rank$r.log 2>&1 & echo launched rank$r"
 done
 
 fail=0
