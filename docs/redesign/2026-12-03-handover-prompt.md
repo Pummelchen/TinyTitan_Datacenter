@@ -94,3 +94,31 @@ HEAD `77fb842e`, pushed and clean). Sister reference repo cloned at
 The owner's persistent goal is: complete all milestones, then optimize TTDD
 to a sustained ≥20 decode tok/s on the four nodes. Do not declare anything
 complete without on-node evidence.
+
+## Resume addendum (2026-12-04, parked mid-pipeline)
+
+State at park: hardened binary `b6c8f12b…` (receipt commit `404faa53`) deployed
+to all four nodes as `bin/ttdd` (old `9676ca14` kept as `bin/ttdd-9676`); the
+chain script `.runtime/agents/cache-capacity-ab/chain_gate_then_ab.sh`
+(background task) waits for straggler drain → frozen gate
+(`gate-404faa53`) → full 7-run cache-capacity A/B
+(`EXP=cache-capacity-ab-b6c8-1796356876`, summaries
+`.runtime/agents/cache-capacity-ab/run-summaries-b6c8.jsonl`, results under
+`benchmark/results/2026-12-04/`). On completion:
+
+1. `python3 .runtime/agents/cache-capacity-ab/enrich_summaries.py` — NOTE: it
+   currently targets the OLD run-summaries.jsonl; repoint `SUMMARIES` to
+   `run-summaries-b6c8.jsonl` (adds attested binarySha256/binaryCommit/
+   windowStepsRequested to each line).
+2. `python3 tools/analyze_cache_capacity_ab.py
+   .runtime/agents/cache-capacity-ab/run-summaries-b6c8.jsonl` — wins requires
+   all three B−A deltas positive, mean > max(0.119414, fresh spans), and
+   experts.load improving in every pair; else inconclusive/loses.
+3. Write report md + JSON under `benchmark/results/2026-12-04/`, commit, push,
+   update wiki tracker + News.
+4. Then run `.runtime/agents/mtp-k1-trace/run_k1_trace.sh` (staged): K=1
+   ring-trace attribution of the ~1 s/verify-step non-GPU overhead documented
+   in the current-status MTP decomposition section (`4cf0aa42`).
+5. Remaining M5-4: routed gate/up interception, shared composed path, 32K
+   gates; then release qualification (fresh receipt, sustained 32K ≥20 tok/s,
+   ≤5,120 MiB/node, zero swap).
