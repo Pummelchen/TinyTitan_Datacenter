@@ -94,6 +94,6 @@ final class ANEPrefillEngineTests: XCTestCase {
         )
         let url = config.compiledModelURL(layer: 7, stage: .qsaQProj)
         XCTAssertTrue(url.path.hasSuffix("/ane-prefill-\(digest)/rank2/7-\(ANEPrefillStage.qsaQProj.rawValue).mlmodelc"))
-        XCTAssertEqual(ANEPrefillLoadConfig.metalExemptStages, [.hcAttnDown, .hcMLPDown])
+        XCTAssertEqual(ANEPrefillLoadConfig.metalExemptStages, [.hcAttnDown, .hcMLPDown, .moeSharedDown])
     }
 }

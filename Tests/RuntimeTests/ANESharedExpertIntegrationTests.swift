@@ -61,10 +61,23 @@ final class ANESharedExpertIntegrationTests: XCTestCase {
         }
 
         backend.anePrefillRegistry = registry
+        XCTAssertNil(try backend.anePartition(layer: 0, stage: .moeSharedDown, chunkWidth: inputs.count))
         let actual = try backend.sharedBatchPartial(
             layer: 0, inputs: inputs, sharedSlice: sharedSlice
         )
         assertClose(actual, expected)
+
+        let gateOnlyRegistry = ANEPrefillRegistry()
+        gateOnlyRegistry.register(try XCTUnwrap(registry.partition(layer: 0, stage: .moeSharedGate)))
+        backend.anePrefillRegistry = gateOnlyRegistry
+        XCTAssertThrowsError(
+            try backend.sharedBatchPartial(layer: 0, inputs: inputs, sharedSlice: sharedSlice)
+        ) { error in
+            XCTAssertEqual(
+                error as? DistributedBackendError,
+                .anePartitionMissing(layer: 0, stage: ANEPrefillStage.moeSharedUp.rawValue)
+            )
+        }
     }
 
     private func assertClose(

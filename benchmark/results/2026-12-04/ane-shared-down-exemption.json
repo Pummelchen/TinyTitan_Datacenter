@@ -1,0 +1,100 @@
+{
+  "scope": "Owner-approved shared-expert DOWN Metal exemption",
+  "implementationStatus": "complete",
+  "node": "node1",
+  "rank": 0,
+  "layer": 0,
+  "packageDigest": "76e595d9412b274137dc8d8b6e13d95f21913bc1af5212d3f03a8af2276fe2b4",
+  "metalExemptStages": [
+    "hcAttnDown",
+    "hcMLPDown",
+    "moeSharedDown"
+  ],
+  "sharedDown": {
+    "stage": "mlp.shared_expert.down_proj.weight",
+    "placement": "Metal",
+    "aneRegistryPartitionRequired": false,
+    "registryWithoutPartitionValid": true
+  },
+  "strictANERequirements": {
+    "moeSharedGate": {
+      "registryPartitionRequired": true,
+      "failClosedEvidence": "An empty registry throws anePartitionMissing for moeSharedGate."
+    },
+    "moeSharedUp": {
+      "registryPartitionRequired": true,
+      "failClosedEvidence": "A gate-only registry throws anePartitionMissing for moeSharedUp."
+    }
+  },
+  "routedDown": {
+    "placement": "Metal",
+    "aneRegistryStageRequired": false,
+    "registryContractAdded": false
+  },
+  "executionBoundaries": {
+    "nonlinearOperations": "Unchanged on the existing Metal path",
+    "cpuComputeAdded": false,
+    "hotPathArithmeticChanged": false,
+    "tolerancesChanged": false
+  },
+  "redEvidence": [
+    {
+      "test": "ANEPrefillEngineTests.testLoadConfigArtifactURLLayoutAndExemptions",
+      "startedAt": "2026-12-04 09:32:04.641",
+      "executed": 1,
+      "failures": 1,
+      "unexpectedFailures": 0,
+      "seconds": 0.174,
+      "logObservation": "XCTAssertEqual failed: the actual exemption set contained only hcAttnDown and hcMLPDown; moeSharedDown was missing."
+    },
+    {
+      "test": "ANESharedExpertIntegrationTests.testLayerZeroSharedGateAndUpMatchMetalAndFailClosedWithoutPartitions",
+      "startedAt": "2026-12-04 09:32:19.637",
+      "executed": 1,
+      "failures": 1,
+      "unexpectedFailures": 1,
+      "seconds": 27.867,
+      "logObservation": "XCTAssertNil failed at line 64: anePartition for moeSharedDown threw anePartitionMissing(layer: 0, stage: mlp.shared_expert.down_proj.weight)."
+    }
+  ],
+  "greenEvidence": {
+    "macBookBuild": {
+      "command": "swift build --build-tests",
+      "status": "passed",
+      "warnings": 0,
+      "errors": 0
+    },
+    "aneEngineTests": {
+      "suite": "ANEPrefillEngineTests",
+      "startedAt": "2026-12-04 09:34:05.022",
+      "executed": 5,
+      "failures": 0,
+      "unexpectedFailures": 0,
+      "logObservation": "Test Suite ANEPrefillEngineTests passed; all five tests passed."
+    },
+    "sharedExpertIntegration": {
+      "test": "ANESharedExpertIntegrationTests.testLayerZeroSharedGateAndUpMatchMetalAndFailClosedWithoutPartitions",
+      "startedAt": "2026-12-04 09:34:12.981",
+      "executed": 1,
+      "failures": 0,
+      "unexpectedFailures": 0,
+      "seconds": 27.564,
+      "tokensCompared": 2,
+      "outputsPerToken": 2560,
+      "tolerance": "ReferenceTolerance.fp16",
+      "logObservation": "The real rank-0 integration passed with a registry containing no shared-DOWN partition.",
+      "verifiedAssertions": [
+        "Shared gate and UP ANE outputs match the Metal path within the unchanged FP16 tolerance.",
+        "An empty registry fails closed at moeSharedGate.",
+        "A gate-only registry fails closed at moeSharedUp.",
+        "anePartition returns nil for exempt moeSharedDown.",
+        "The loaded registry contains no moeSharedDown partition."
+      ]
+    }
+  },
+  "openGates": {
+    "composedPrefillParity": "open",
+    "distributed32KParityPerformanceMemoryAndZeroSwap": "open",
+    "composedOr32KQualificationClaimed": false
+  }
+}

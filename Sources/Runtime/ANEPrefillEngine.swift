@@ -172,7 +172,7 @@ public struct ANEPrefillLoadConfig: Sendable {
         case rootPrefix, traversal, rankRange, digestLength
     }
 
-    public static let metalExemptStages: Set<ANEPrefillStage> = [.hcAttnDown, .hcMLPDown]
+    public static let metalExemptStages: Set<ANEPrefillStage> = [.hcAttnDown, .hcMLPDown, .moeSharedDown]
 
     public let artifactsRoot: URL
     public let rank: Int
