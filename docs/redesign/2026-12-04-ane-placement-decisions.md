@@ -23,7 +23,7 @@ The owner may choose separately by row; no row implies a choice in another row.
 | Composed GDN `gdnInProjQKV` / `gdnInProjZ` / `gdnOutProj` | Keep this composed path ANE-only and require a corrected implementation, or explicitly exempt only this three-projection composed path to Metal. `gdnInProjA/B` remain a separate ANE-only scope. | ______ |
 | Composed QSA `qsaQProj` / `qsaKProj` / `qsaVProj` / `qsaOProj` / `qsaIndexQ` / `qsaIndexK` | Keep all six composed projections ANE-only and require a corrected implementation, or explicitly exempt only these six projections to Metal. Attention state and softmax are not included. | ______ |
 | `moeSharedDown` | Keep DOWN ANE-only and require a placement-qualified graph, or explicitly exempt only `moeSharedDown` to Metal. Gate/up and nonlinears are not included. | ______ |
-| Routed-expert Q4 gate/up/down projections | Keep the routed-projection path ANE-only pending Q4 export, strict placement, and composed proof, or explicitly exempt only that named path to Metal. Exact routing decisions are not included. | ______ |
+| Routed-expert Q4 DOWN | Keep DOWN ANE-only pending strict placement and composed proof, or explicitly exempt only routed DOWN to Metal. Gate/up have direct ANE evidence; exact routing decisions are not included. | ______ |
 | Grouped RMSNorm; HC SiLU-scale; SwiGLU; routing softmax | For each named graph independently, keep it ANE-only pending a strict-placement qualified graph, or explicitly exempt that named production graph to Metal. No blanket nonlinear exemption is requested. | RMSNorm: ______; SiLU-scale: ______; SwiGLU: ______; softmax: ______ |
 | GDN recurrence; QSA score normalization/softmax, selection, and attention state; PLE-row state | For each named state graph independently, keep it ANE-only pending qualification, or explicitly exempt that named production state graph to Metal. No blanket state exemption is requested. | GDN: ______; QSA score/softmax/selection/state: ______; PLE: ______ |
 
@@ -140,12 +140,12 @@ For ANE DOWN, require strict all-operation `.neuralEngine` placement, frozen-tol
 
 ## 3A. Routed-expert Q4 projections
 
-The production prefill routed-expert path currently executes Q4 gate/up/down projections on Metal. No routed-expert Q4 Core ML export has passed strict ANE placement, numerical parity, composed routing parity, or determinism. The required source mapping is the `routed.layer.N.expert.M` placement family with 36-byte Q4 tiles, not the Q8 `shared.layer.N` records. Existing shared-expert gate/up evidence does not cover routed experts, and the existing HC-down exemption does not apply.
+The production prefill routed-expert path currently executes Q4 gate/up/down projections on Metal. A standalone layer-0/expert-0/rank-0 qualifier now proves direct gate/up ANE execution: each has 0/1,536 mismatches, deterministic repeated and padded-partial outputs, and maximum errors 0.0007945895 (gate) and 0.0009062886 (up). Routed DOWN fails strict placement with `unqualifiedOperation("ios16.linear")` on CPU and has no numerical qualification ([routed evidence](../../benchmark/results/2026-12-04/ane-routed-q4.json)). The required source mapping is the `routed.layer.N.expert.M` placement family with 36-byte Q4 tiles, not Q8 `shared.layer.N` records. Existing shared-expert gate/up evidence does not cover routed experts, and the existing HC-down exemption does not apply. Exact routing and composed routed-expert execution remain unqualified.
 
 ### Narrow owner choices and consequences
 
-- **Keep routed projections ANE-only.** Implement and qualify the Q4 exporter and fixed-shape partitions before hot-path interception. Exact expert IDs, order, weights, and top-k decisions must remain unchanged; no routed speedup is currently measured.
-- **Explicitly exempt only the named routed-projection path to Metal.** This would be a new bounded exemption for gate/up/down, not for routing softmax/top-k, shared experts, or any other projection. Existing Metal arithmetic remains the candidate, but composed exact-route and resource gates are still required.
+- **Keep routed DOWN ANE-only.** Implement and qualify a fixed-shape DOWN partition before hot-path interception. Exact expert IDs, order, weights, and top-k decisions must remain unchanged; no routed speedup is currently measured.
+- **Explicitly exempt only routed DOWN to Metal.** This would be a new bounded exemption for DOWN, not for routing softmax/top-k, gate/up, shared experts, or any other projection. Existing Metal arithmetic remains the candidate, but composed exact-route and resource gates are still required.
 
 ### Required gate after either choice
 
@@ -163,7 +163,7 @@ Fixed-shape FP16 probes used a 128×128 input, width 128, 4 layers, and 200 iter
 | SwiGLU | `linear:u`, `mul:neg`, `exp:exp`, `add:den`, `real_div:sig`, `mul:gated`, `mul:y` | 0.046833 ms | 0.052834 ms | 0.057291 ms |
 | Softmax | `reduce_max:mx`, `sub:sh`, `exp:ex`, `reduce_sum:sm`, `real_div:y` | 0.042333 ms | 0.045458 ms | 0.051917 ms |
 
-These are placement/latency probes, not production numerical-parity results and not Metal-versus-ANE timings. Their checksums do not establish reference correctness, and their latencies do not predict loaded distributed prefill performance. No production RMSNorm, SwiGLU, or routing-softmax graph is currently ANE-qualified ([nonlinear evidence](../../benchmark/results/2026-12-03/ane-nonlinear-node2.txt), [probe definitions](../../tools/ane_nonlinear_probe.py)). HC SiLU-scale (`s=FP16(x)/4`, `y=FP16(s/(1+exp(-s)))`) was omitted from those probes and therefore has no placement or numerical result; its fixed-shape probe is a separate prerequisite, not an assumed CPU placement.
+These are placement/latency probes, not production numerical-parity results and not Metal-versus-ANE timings. Their checksums do not establish reference correctness, and their latencies do not predict loaded distributed prefill performance. No production RMSNorm, SwiGLU, or routing-softmax graph is currently ANE-qualified ([nonlinear evidence](../../benchmark/results/2026-12-03/ane-nonlinear-node2.txt), [probe definitions](../../tools/ane_nonlinear_probe.py)). The fixed-shape `[128,320]` HC SiLU-scale probe now has a strict placement result: the first `ios16.mul` is CPU-assigned, so it is not ANE-qualified and received no exemption ([SiLU evidence](../../benchmark/results/2026-12-04/ane-silu-scale.json)). Its production formula is `s=FP16(x)/4`, `y=FP16(s/(1+exp(-s)))`.
 
 ### Tested and rejected ANE alternative
 

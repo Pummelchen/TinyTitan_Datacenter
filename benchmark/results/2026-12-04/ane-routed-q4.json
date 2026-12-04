@@ -1,0 +1,38 @@
+{
+  "scope": "Standalone routed-expert Q4 direct projection qualification",
+  "node": "node1",
+  "rank": 0,
+  "layer": 0,
+  "expert": 0,
+  "packageDigest": "76e595d9412b274137dc8d8b6e13d95f21913bc1af5212d3f03a8af2276fe2b4",
+  "channelStart": 0,
+  "channelCount": 192,
+  "rawRecordBytes": 829440,
+  "results": {
+    "gate": {
+      "neuralEngineOperations": ["ios16.linear"],
+      "comparedElements": 1536,
+      "mismatches": 0,
+      "maxAbsoluteError": 0.0007945895,
+      "repeatedDeterministic": true,
+      "paddedPartialDeterministic": true
+    },
+    "up": {
+      "neuralEngineOperations": ["ios16.linear"],
+      "comparedElements": 1536,
+      "mismatches": 0,
+      "maxAbsoluteError": 0.0009062886,
+      "repeatedDeterministic": true,
+      "paddedPartialDeterministic": true
+    },
+    "down": {
+      "status": "unqualifiedOperation(\"ios16.linear\")",
+      "placement": "MLCPUComputeDevice",
+      "numericalQualification": false
+    }
+  },
+  "tolerance": "ReferenceTolerance.fp16",
+  "exactRoutingQualified": false,
+  "composedRoutedExpertQualified": false,
+  "productionIntegration": false
+}

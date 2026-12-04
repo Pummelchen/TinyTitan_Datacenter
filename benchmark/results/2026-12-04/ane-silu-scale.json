@@ -1,0 +1,17 @@
+{
+  "scope": "Fixed-shape HC SiLU-scale ANE placement probe",
+  "node": "node2",
+  "shape": [128, 320],
+  "comparedElements": 40960,
+  "graph": [
+    "mul(scale=x*0.25)",
+    "mul(neg=scale*-1)",
+    "exp(neg)",
+    "add(den=exp+1)",
+    "real_div(y=scale/den)"
+  ],
+  "status": "unqualifiedOperation(\"ios16.mul\")",
+  "placement": "MLCPUComputeDevice",
+  "aneQualified": false,
+  "ownerExemptionGranted": false
+}
