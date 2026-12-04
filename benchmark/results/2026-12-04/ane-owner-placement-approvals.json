@@ -1,0 +1,202 @@
+{
+  "schemaVersion": 1,
+  "decisionDate": "2026-12-04",
+  "decisionType": "owner_prefill_placement_approval",
+  "documentationOnly": true,
+  "ownerApproval": {
+    "status": "approved",
+    "allRecommendationsApproved": true,
+    "allPlacementDecisionBlockers": "resolved",
+    "implementationComplete": false
+  },
+  "approvedMetalExemptions": [
+    {
+      "id": "composedGDNQKVZOut",
+      "placement": "Metal",
+      "operations": [
+        "gdnInProjQKV",
+        "gdnInProjZ",
+        "gdnOutProj"
+      ],
+      "boundary": "Only the composed three-projection GDN path; gdnInProjA/B are not exempt."
+    },
+    {
+      "id": "composedQSAProjections",
+      "placement": "Metal",
+      "operations": [
+        "qsaQProj",
+        "qsaKProj",
+        "qsaVProj",
+        "qsaOProj",
+        "qsaIndexQ",
+        "qsaIndexK"
+      ],
+      "boundary": "Only these six composed QSA projections."
+    },
+    {
+      "id": "qsaScoreNormalizationSoftmaxSelectionState",
+      "placement": "Metal",
+      "operations": [
+        "qsaScoreNormalization",
+        "qsaSoftmax",
+        "qsaSelection",
+        "qsaAttentionState"
+      ],
+      "boundary": "Only the named QSA score and state operations; discrete selections must remain exact."
+    },
+    {
+      "id": "sharedExpertDown",
+      "placement": "Metal",
+      "operations": [
+        "moeSharedDown"
+      ],
+      "boundary": "Only shared-expert DOWN; gate/up remain ANE and SwiGLU has a separate exemption."
+    },
+    {
+      "id": "routedExpertQ4Down",
+      "placement": "Metal",
+      "operations": [
+        "routedExpertQ4Down"
+      ],
+      "boundary": "Only routed-expert Q4 DOWN; gate/up remain ANE and routing decisions and weights must remain exact."
+    },
+    {
+      "id": "groupedRMSNorm",
+      "placement": "Metal",
+      "operations": [
+        "groupedRMSNorm"
+      ],
+      "boundary": "Only the named production grouped RMSNorm graph."
+    },
+    {
+      "id": "hcSiLUScale",
+      "placement": "Metal",
+      "operations": [
+        "hcSiLUScale"
+      ],
+      "boundary": "Only the named production HC SiLU-scale graph."
+    },
+    {
+      "id": "swiGLU",
+      "placement": "Metal",
+      "operations": [
+        "SwiGLU"
+      ],
+      "boundary": "Only the nonlinear SwiGLU graph; qualified gate/up projections remain ANE."
+    },
+    {
+      "id": "routingSoftmax",
+      "placement": "Metal",
+      "operations": [
+        "routingSoftmax"
+      ],
+      "boundary": "Only routing softmax; exact routes, top-k payload, and weights remain mandatory."
+    },
+    {
+      "id": "gdnRecurrence",
+      "placement": "Metal",
+      "operations": [
+        "gdnRecurrence"
+      ],
+      "boundary": "Only the named production GDN recurrence/state graph."
+    },
+    {
+      "id": "pleRowState",
+      "placement": "Metal",
+      "operations": [
+        "pleRowState"
+      ],
+      "boundary": "Only the named production PLE-row state graph; rows must remain exact."
+    }
+  ],
+  "retainedANEScopes": [
+    {
+      "id": "hcMLPUp",
+      "operations": [
+        "hcMLPUp"
+      ],
+      "qualification": "qualified_hot_path_integration"
+    },
+    {
+      "id": "layer0AndLayer3Routers",
+      "operations": [
+        "moeRouterGate.layer0",
+        "moeRouterGate.layer3"
+      ],
+      "qualification": "qualified_hot_path_integration"
+    },
+    {
+      "id": "sharedExpertGateUp",
+      "operations": [
+        "moeSharedGate",
+        "moeSharedUp"
+      ],
+      "qualification": "qualified_two_token_gate_up_hot_path_integration",
+      "completeComposedExpertGate": "open"
+    },
+    {
+      "id": "routedExpertGateUp",
+      "operations": [
+        "routedExpertQ4Gate",
+        "routedExpertQ4Up"
+      ],
+      "qualification": "direct_zero_mismatch_evidence",
+      "composedGateRequiredBeforeIntegration": true
+    },
+    {
+      "id": "gdnInProjAB",
+      "operations": [
+        "gdnInProjA",
+        "gdnInProjB"
+      ],
+      "qualification": "direct_zero_mismatch_evidence_not_composed_qualification",
+      "composedGateRequiredBeforeIntegration": true
+    }
+  ],
+  "nonExemptPrefillRule": {
+    "placement": "ANE-only",
+    "strictComputePlan": ".neuralEngine",
+    "allExecutableOperationsMustQualify": true,
+    "missingOrNonANEPlacement": "fail_closed"
+  },
+  "forbidden": {
+    "cpuCompute": true,
+    "toleranceChanges": true,
+    "blanketFallback": true,
+    "decodeANEActivation": true,
+    "mtpANEActivation": true
+  },
+  "tolerance": {
+    "name": "ReferenceTolerance.fp16",
+    "unchanged": true
+  },
+  "openGates": {
+    "composedCorrectness": {
+      "status": "open",
+      "requirements": [
+        "frozen-tolerance numerical parity",
+        "exact routes, selections, PLE rows, and state equivalence",
+        "deterministic repetition"
+      ]
+    },
+    "hotPathIntegration": {
+      "status": "open",
+      "failClosedRequired": true
+    },
+    "distributed32K": {
+      "status": "open",
+      "requirements": [
+        "prefill parity on all four nodes",
+        "exact discrete decisions",
+        "determinism",
+        "loaded latency",
+        "physical memory",
+        "zero swap"
+      ]
+    }
+  },
+  "sourceDocuments": [
+    "docs/redesign/2026-12-04-ane-placement-decisions.md",
+    "docs/redesign/2026-12-02-current-status.md"
+  ]
+}
