@@ -1,0 +1,55 @@
+{
+  "scope": "Rejected GDN/QSA ANE prefill integration experiment",
+  "productionIntegration": false,
+  "toleranceChanged": false,
+  "metalFallbackGranted": false,
+  "gdn": {
+    "node": "node4",
+    "rank": 3,
+    "layer": 0,
+    "directProjectionQualification": {
+      "formulation": "high+residual FP16 weights",
+      "oracle": "production Metal inline-Q8 GEMM",
+      "stages": {
+        "gdnInProjQKV": {"mismatches": 0, "maxAbsoluteError": 0.0010703206},
+        "gdnInProjZ": {"mismatches": 0, "maxAbsoluteError": 0.0011219978},
+        "gdnOutProj": {"mismatches": 0, "maxAbsoluteError": 0.0008996725}
+      }
+    },
+    "composedTwoTokenTest": {
+      "status": "failed",
+      "mismatches": 4,
+      "examples": [
+        {"column": 443, "observed": 0.0075683594, "expected": 0.006515503, "delta": 0.0010528564, "budget": 0.001006562},
+        {"column": 1068, "observed": 0.01574707, "expected": 0.016983032, "delta": 0.0012359619, "budget": 0.0010433358}
+      ]
+    }
+  },
+  "qsa": {
+    "node": "node4",
+    "rank": 3,
+    "layer": 3,
+    "directResidualProjectionQualification": "all six stages zero mismatches with ANE-only ios16.linear",
+    "composedTwoTokenTest": {
+      "status": "failed",
+      "assertionFailures": 22,
+      "maximumScoreError": 0.026382446,
+      "scoreBudgetAtMaximum": 0.0021738869,
+      "selectionArraysMatched": true
+    }
+  },
+  "splitK": {
+    "node": "node2",
+    "rank": 1,
+    "status": "rejected",
+    "placement": "four ANE linear plus three ANE add operations per model",
+    "results": {
+      "qsaQProj": {"defaultMaxError": 0.0011083782, "splitMaxError": 0.0022125244},
+      "qsaOProj": {"defaultMaxError": 0.00087299943, "splitMaxError": 0.0015885830},
+      "qsaIndexQ": {"defaultMaxError": 0.0012683868, "splitMaxError": 0.0027503967, "splitMismatches": 1},
+      "qsaIndexK": {"defaultMaxError": 0.0011897087, "splitMaxError": 0.0021631718}
+    },
+    "conclusion": "split-K worsened maximum error on every stage and was not integrated"
+  },
+  "disposition": "Experimental source was reverted after preserving a patch and logs; an owner placement decision is required before GDN/QSA can proceed under the frozen tolerances"
+}
