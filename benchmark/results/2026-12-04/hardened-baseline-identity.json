@@ -1,0 +1,145 @@
+{
+  "schemaVersion": 1,
+  "comparison": "retry2 run1 versus original run1 at cache capacity 2240",
+  "cacheCapacity": 2240,
+  "rawReports": {
+    "original": [
+      "benchmark/results/2026-12-04/cache-capacity-ab-20261204T000855Z-r1-a-2240-rank0.json",
+      "benchmark/results/2026-12-04/cache-capacity-ab-20261204T000855Z-r1-a-2240-rank1.json",
+      "benchmark/results/2026-12-04/cache-capacity-ab-20261204T000855Z-r1-a-2240-rank2.json",
+      "benchmark/results/2026-12-04/cache-capacity-ab-20261204T000855Z-r1-a-2240-rank3.json"
+    ],
+    "new": [
+      "benchmark/results/2026-12-04/cache-capacity-ab-6d2c786a-retry2-r1-a-2240-rank0.json",
+      "benchmark/results/2026-12-04/cache-capacity-ab-6d2c786a-retry2-r1-a-2240-rank1.json",
+      "benchmark/results/2026-12-04/cache-capacity-ab-6d2c786a-retry2-r1-a-2240-rank2.json",
+      "benchmark/results/2026-12-04/cache-capacity-ab-6d2c786a-retry2-r1-a-2240-rank3.json"
+    ]
+  },
+  "binaryIdentity": {
+    "original": {
+      "binaryCommit": "9676ca14efcf3246d99b39d22357b48c35136edb",
+      "binarySha256": "128f0f2e26a7419e495c31b7326ee81486fd12e1632c6b4843eb2c4f2b87495d",
+      "attestationSource": "benchmark/results/2026-12-04/cache-capacity-ab-20261204T000855Z-summary.json#/configuration/binary"
+    },
+    "new": {
+      "sourceCommit": "6d2c786a3980d8db40f488284b272b9b833af20c",
+      "binaryCommit": null,
+      "binarySha256": null,
+      "attestationStatus": "The raw retry2 JSON reports do not attest a binary commit or SHA-256; sourceCommit is the full commit resolved from the retry2 filename label."
+    }
+  },
+  "exactTokenEquality": {
+    "originalAndNewAllRanksEqual": true,
+    "tokenCount": 64,
+    "generatedTokens": [
+      5513,
+      6,
+      220,
+      220,
+      104980,
+      109120,
+      112723,
+      271,
+      248068,
+      198,
+      760,
+      1156,
+      369,
+      9859,
+      728,
+      1092,
+      264,
+      1248,
+      886,
+      314,
+      7132,
+      36412,
+      1414,
+      3254,
+      13,
+      6558,
+      728,
+      22903,
+      411,
+      1414,
+      15060,
+      13,
+      271,
+      21765,
+      506,
+      279,
+      1414,
+      11,
+      424,
+      7701,
+      310,
+      381,
+      264,
+      6379,
+      4055,
+      492,
+      22026,
+      314,
+      5587,
+      494,
+      5081,
+      4237,
+      5757,
+      321,
+      15005,
+      9238,
+      3658,
+      440,
+      15019,
+      3665,
+      11,
+      4055,
+      4105,
+      11
+    ],
+    "generatedTokensCompactJsonSha256": "c51c8596e894c46210845594a990060e479c5f90df147d332fbe55566e176068"
+  },
+  "measurementWindow": {
+    "warmupStepsRequested": 16,
+    "windowStepsRequested": 47,
+    "measuredStepsByRank": [47, 47, 47, 47],
+    "allWindows47Of47": true,
+    "windowComplete": true,
+    "firstMeasuredPositionByRank": [272, 272, 272, 272],
+    "originalMaxMeasuredNanoseconds": 19424060208,
+    "newMaxMeasuredNanoseconds": 19449955458
+  },
+  "zeroSwap": {
+    "allRanksOriginalAndNew": true,
+    "swapUsedBytesByRank": [0, 0, 0, 0],
+    "initialSwapUsedBytesByRank": [0, 0, 0, 0],
+    "finalSwapUsedBytesByRank": [0, 0, 0, 0],
+    "hostPagesSwappedOutByRank": [0, 0, 0, 0]
+  },
+  "runDigestIdentity": {
+    "original": "333d4c286e2e4b6363b89320ae5b47974439bf5ad7248d30c2eaf871c92d2f15",
+    "new": "333d4c286e2e4b6363b89320ae5b47974439bf5ad7248d30c2eaf871c92d2f15",
+    "identical": true,
+    "sharedByAllRanksWithinEachRun": true
+  },
+  "maxPhysicalFootprint": {
+    "originalBytes": 4269592128,
+    "newBytes": 4266331712,
+    "deltaNewMinusOriginalBytes": -3260416,
+    "deltaNewMinusOriginalMiB": -3.109375,
+    "limitBytesPerNode": 5368709120,
+    "bothWithinLimit": true
+  },
+  "slowestRankTokensPerSecond": {
+    "original": 2.419679484963837,
+    "new": 2.4164579760345073,
+    "deltaNewMinusOriginal": -0.0032215089293297083,
+    "deltaNewMinusOriginalPercent": -0.13313783702959547
+  },
+  "conclusion": {
+    "decodeBehaviorPreserved": true,
+    "capacityVerdict": "pending",
+    "statement": "Decode behavior is preserved for this matched 2240 run; the capacity verdict is still pending."
+  }
+}
