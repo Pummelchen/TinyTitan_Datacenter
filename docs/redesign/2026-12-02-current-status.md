@@ -114,3 +114,16 @@ mid-run; let the whole-execution watchdog fire (it performs the coordinated
 abort), and run the `tools/reference_gate.sh` pre-flight before any batched or
 long-prompt work. `TTDD_RING_TRACE=1` (`e1c36c10`) captures per-collective
 (type, layer, seq) orderings for future incidents.
+
+## MTP K=1 overhead decomposition (2026-12-04, from `matched-2845feb2-*`)
+
+Per-step wall time: K=0 decode ≈ 451 ms/step (28.9 s / 64 single-token steps);
+K=1 verify ≈ 1500 ms/step (63.0 s / 42 two-token steps). GPU-side phase ledgers
+grow only ~31% (token-steps 64→84), e.g. `gdn.fused` 16.6→22.5 s. That leaves
+≈1.0 s/verify-step of non-GPU overhead (ring wait, host marshalling, snapshot/
+rollback, cache churn) that the timing ledger does not attribute. The draft
+itself is small (3.0 s for 42 drafts ≈ 72 ms). This ~1 s/step is the primary
+target for useful MTP acceleration: with 20/42 accepted, K=1 must get under
+~906 ms/step just to match K=0, i.e. cut the non-GPU overhead by ~40%.
+Next discriminator: TTDD_RING_TRACE-instrumented K=1 verify run to attribute
+the unaccounted time per collective vs host.
