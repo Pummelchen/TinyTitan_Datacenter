@@ -1150,34 +1150,30 @@ extension DistributedBackend: DistributedQSAObserving {
                 tiles: bBuf, x: scratchBatchHCOut, y: additionalState.gdnBatchBBuf,
                 rows: vHeads, cols: configuration.hiddenDim, tokenCount: B
             )
-            try encodeTokenGDNStep(command, t: 0)
-        }
-        additionalState.gdnPositions[layer] += 1
-        onStepComplete?(0)
-
-        // Intermediate tokens 1 ..< B-1
-        if B > 2 {
-            for t in 1..<(B - 1) {
-                try gpu("gdn.batch_step") { command in
-                    try encodeTokenGDNStep(command, t: t)
+            // Single-CB fused GDN batch: all B token steps + GPU blit snapshots (when requested) + batched out_proj!
+            let blitSnapshots = (onStepComplete != nil) && (gdnSnapshotRecurrent.count >= B - 1)
+            let gdnIdx = DistributedBackendAdditionalState.gdnIndex(layer)
+            let recBuf = state.gdnRecurrentStates[gdnIdx]
+            let convBuf = state.gdnConvStates[gdnIdx]
+            for t in 0..<B {
+                try encodeTokenGDNStep(command, t: t)
+                if blitSnapshots && t < B - 1 {
+                    if let blit = command.makeBlitCommandEncoder() {
+                        blit.copy(from: recBuf, sourceOffset: 0, to: gdnSnapshotRecurrent[t][gdnIdx], destinationOffset: 0, size: recBuf.length)
+                        blit.copy(from: convBuf, sourceOffset: 0, to: gdnSnapshotConv[t][gdnIdx], destinationOffset: 0, size: convBuf.length)
+                        blit.endEncoding()
+                    }
+                    gdnSnapshotPositions[t][layer] = startPosition + t + 1
                 }
-                additionalState.gdnPositions[layer] += 1
-                onStepComplete?(t)
             }
-        }
-
-        // Final CB: token B-1 GDN state step + Batched out_proj Q8 GEMM (1x weight read!)
-        try gpu("gdn.batch_out_proj") { command in
-            try encodeTokenGDNStep(command, t: B - 1)
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
                 tiles: outProjBuf, x: additionalState.gdnBatchGatedBuf, y: scratchBatchOutput,
                 rows: configuration.hiddenDim, cols: localV, tokenCount: B
             )
         }
-        additionalState.gdnPositions[layer] += 1
+        additionalState.gdnPositions[layer] += B
         state.currentPosition = max(state.currentPosition, startPosition + B)
-        onStepComplete?(B - 1)
 
         let normSrc = scratchBatchAttnNorm.contents().bindMemory(to: Float.self, capacity: B * wide)
         let hcSrc = scratchBatchHCOut.contents().bindMemory(to: Float.self, capacity: B * configuration.hiddenDim)

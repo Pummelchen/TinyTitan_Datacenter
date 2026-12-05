@@ -241,9 +241,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private let scratchLMHeadY: MTLBuffer
     private let scratchLMHeadPairs: MTLBuffer
     private let scratchExpertBatchBuffers: PrefillExpertBatchBuffers
-    private var gdnSnapshotRecurrent: [[UnsafeMutableRawPointer]] = []
-    private var gdnSnapshotConv: [[UnsafeMutableRawPointer]] = []
-    private var gdnSnapshotPositions: [[Int]] = []
+    internal var gdnSnapshotRecurrent: [[MTLBuffer]] = []
+    internal var gdnSnapshotConv: [[MTLBuffer]] = []
+    internal var gdnSnapshotPositions: [[Int]] = []
     private let manifest: NodePackageManifest
     private let packageRoot: URL
     private let resolvedPayloads: [PackagePath: URL]
@@ -420,8 +420,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
 
     deinit {
         for reader in readers.values { reader.close() }
-        for slot in gdnSnapshotRecurrent { for ptr in slot { ptr.deallocate() } }
-        for slot in gdnSnapshotConv { for ptr in slot { ptr.deallocate() } }
+        gdnSnapshotRecurrent.removeAll()
+        gdnSnapshotConv.removeAll()
     }
 
     public func hcRead(
@@ -2633,13 +2633,16 @@ extension DistributedBackend {
     public func ensureGDNSnapshotSlots(_ slotCount: Int) {
         let gdnLayers = state.gdnRecurrentStates.count
         while gdnSnapshotRecurrent.count < slotCount {
-            var recRow: [UnsafeMutableRawPointer] = []
-            var convRow: [UnsafeMutableRawPointer] = []
+            var recRow: [MTLBuffer] = []
+            var convRow: [MTLBuffer] = []
             recRow.reserveCapacity(gdnLayers)
             convRow.reserveCapacity(gdnLayers)
             for i in 0..<gdnLayers {
-                recRow.append(UnsafeMutableRawPointer.allocate(byteCount: state.gdnRecurrentStates[i].length, alignment: 16))
-                convRow.append(UnsafeMutableRawPointer.allocate(byteCount: state.gdnConvStates[i].length, alignment: 16))
+                guard let rb = try? context.makeSharedBuffer(byteCount: state.gdnRecurrentStates[i].length),
+                      let cb = try? context.makeSharedBuffer(byteCount: state.gdnConvStates[i].length)
+                else { fatalError("Failed to allocate GDN snapshot MTLBuffer") }
+                recRow.append(rb)
+                convRow.append(cb)
             }
             gdnSnapshotRecurrent.append(recRow)
             gdnSnapshotConv.append(convRow)
@@ -2651,8 +2654,8 @@ extension DistributedBackend {
         let gdnIndex = layer - (layer + 1) / 4
         let recBuf = state.gdnRecurrentStates[gdnIndex]
         let convBuf = state.gdnConvStates[gdnIndex]
-        memcpy(gdnSnapshotRecurrent[slot][gdnIndex], recBuf.contents(), recBuf.length)
-        memcpy(gdnSnapshotConv[slot][gdnIndex], convBuf.contents(), convBuf.length)
+        memcpy(gdnSnapshotRecurrent[slot][gdnIndex].contents(), recBuf.contents(), recBuf.length)
+        memcpy(gdnSnapshotConv[slot][gdnIndex].contents(), convBuf.contents(), convBuf.length)
         gdnSnapshotPositions[slot][layer] = additionalState.gdnPositions[layer]
     }
 
@@ -2661,8 +2664,8 @@ extension DistributedBackend {
             let gdnIndex = layer - (layer + 1) / 4
             let recBuf = state.gdnRecurrentStates[gdnIndex]
             let convBuf = state.gdnConvStates[gdnIndex]
-            memcpy(recBuf.contents(), gdnSnapshotRecurrent[slot][gdnIndex], recBuf.length)
-            memcpy(convBuf.contents(), gdnSnapshotConv[slot][gdnIndex], convBuf.length)
+            memcpy(recBuf.contents(), gdnSnapshotRecurrent[slot][gdnIndex].contents(), recBuf.length)
+            memcpy(convBuf.contents(), gdnSnapshotConv[slot][gdnIndex].contents(), convBuf.length)
             additionalState.gdnPositions[layer] = gdnSnapshotPositions[slot][layer]
         }
     }

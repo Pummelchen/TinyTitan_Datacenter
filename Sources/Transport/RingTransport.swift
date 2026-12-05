@@ -49,7 +49,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         self.bPrev = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
         self.bNext = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
         self.bOpp = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
-        self.bLocalFP16 = UnsafeMutablePointer<Float16>.allocate(capacity: 2560)
+        self.bLocalFP16 = UnsafeMutablePointer<Float16>.allocate(capacity: 2560 * 32)
     }
 
     deinit {
@@ -146,7 +146,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     ) throws {
         // Fast 1-frame FP16 wire path for hiddenDim=2560 (5,120 B + 32 B hdr <= 8,832 B -> single L2 inline frame!).
         // Attention outputs are already FP16-rounded and MoE outputs are FP16-rounded right after; verified against exact 5/5 gate.
-        if count == 2560 && !Self.useFP32Wire {
+        if count > 0 && count % 2560 == 0 && count <= 2560 * 32 && !Self.useFP32Wire {
             let fp16Bytes = count * MemoryLayout<Float16>.size
             let pSelfMut = bLocalFP16
             for i in 0..<count { pSelfMut[i] = Float16(ptr[i]) }
