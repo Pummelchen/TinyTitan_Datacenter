@@ -71,6 +71,7 @@ public enum ServePipelineCommand {
         var cacheSlots = 1150
         var maxContext = 262_144
         var timeoutSeconds = 300
+        var fanout = 16
 
         var idx = 0
         while idx + 1 < arguments.count {
@@ -81,10 +82,11 @@ public enum ServePipelineCommand {
             case "--tokenizer": tokenizerPath = arguments[idx + 1]
             case "--host": host = arguments[idx + 1]
             case "--port": port = UInt16(arguments[idx + 1]) ?? 8080
-            case "--streams": streamCount = Int(arguments[idx + 1]) ?? 16
-            case "--slots": cacheSlots = Int(arguments[idx + 1]) ?? 800
+            case "--streams": streamCount = Int(arguments[idx + 1]) ?? 32
+            case "--slots": cacheSlots = Int(arguments[idx + 1]) ?? 1150
             case "--max-context": maxContext = Int(arguments[idx + 1]) ?? 262_144
             case "--timeout": timeoutSeconds = Int(arguments[idx + 1]) ?? 300
+            case "--fanout": fanout = max(1, Int(arguments[idx + 1]) ?? 16)
             default: break
             }
             idx += 2
@@ -130,6 +132,7 @@ public enum ServePipelineCommand {
                 modelID: "qwen3.8-flash-next-hybrid",
                 tokenizer: tokenizer,
                 maxContext: maxContext,
+                fanout: min(fanout, streamCount),
                 enqueue: { promptIDs, maxTokens, onToken in
                     let req = QueuedRequest(promptIDs: promptIDs, maxTokens: maxTokens, onToken: onToken)
                     queue.enqueue(req)
@@ -139,7 +142,7 @@ public enum ServePipelineCommand {
                 }
             )
             server.startInBackground()
-            print("TTDD Plan V4 pipeline server listening on http://\(host):\(port) (streams=\(streamCount), microBatch=\(microBatch), slots=\(cacheSlots), maxContext=\(maxContext))")
+            print("TTDD Plan V4 pipeline server listening on http://\(host):\(port) (streams=\(streamCount), microBatch=\(microBatch), slots=\(cacheSlots), fanout=\(min(fanout, streamCount)), maxContext=\(maxContext))")
             fflush(stdout)
         } else {
             print("TTDD Plan V4 worker stage \(stage) ready (streams=\(streamCount), microBatch=\(microBatch), slots=\(cacheSlots), maxContext=\(maxContext))")
@@ -401,6 +404,7 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
     private let modelID: String
     private let tokenizer: QwenRawTokenizer
     private let maxContext: Int
+    private let fanout: Int
     private let enqueue: @Sendable ([Int], Int, @escaping (Int) throws -> Void) throws -> ([Int], OpenAIFinishReason)
 
     init(
@@ -409,11 +413,13 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
         modelID: String,
         tokenizer: QwenRawTokenizer,
         maxContext: Int,
+        fanout: Int = 1,
         enqueue: @escaping @Sendable ([Int], Int, @escaping (Int) throws -> Void) throws -> ([Int], OpenAIFinishReason)
     ) throws {
         self.modelID = modelID
         self.tokenizer = tokenizer
         self.maxContext = maxContext
+        self.fanout = max(1, fanout)
         self.enqueue = enqueue
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw OpenAIServerError.socketFailed("socket", errno) }
@@ -478,7 +484,7 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
         let path = String(parts[1])
         let body = buffer[hEnd..<(hEnd + contentLength)]
 
-        func writeAll(_ data: Data) {
+        let writeAll: @Sendable (Data) -> Void = { data in
             data.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }
                 var sent = 0
@@ -507,38 +513,161 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
         }
         do {
             let req = try JSONDecoder().decode(OpenAIChatCompletionRequest.self, from: Data(body))
-            let prompt = try tokenizer.formatChatPrompt(messages: req.messages.map {
-                QwenChatMessage(role: $0.role, content: $0.content)
-            })
-            let promptIDs = tokenizer.encode(prompt)
-            let maxTok = min(req.maxTokens ?? maxContext, max(1, maxContext - promptIDs.count))
+            let baseMessages = req.messages.map { QwenChatMessage(role: $0.role, content: $0.content) }
+            let basePrompt = try tokenizer.formatChatPrompt(messages: baseMessages)
+            let basePromptIDs = tokenizer.encode(basePrompt)
+            let maxTok = min(req.maxTokens ?? maxContext, max(1, maxContext - basePromptIDs.count))
             let isStream = req.stream == true
             let reqID = "chatcmpl-\(UUID().uuidString.lowercased())"
             let created = Int(Date().timeIntervalSince1970)
-            var detok = QwenIncrementalDetokenizer(tokenizer: tokenizer)
+
+            let modelIDCopy = self.modelID
+            let emitSSEChunk: @Sendable (String) -> Void = { content in
+                guard !content.isEmpty else { return }
+                let esc = (try? String(data: JSONEncoder().encode(content), encoding: .utf8)) ?? "\"\""
+                let line = "data: {\"id\":\"\(reqID)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\"\(modelIDCopy)\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\(esc)},\"finish_reason\":null}]}\n\n"
+                writeAll(Data(line.utf8))
+            }
 
             if isStream {
                 writeAll(Data("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n".utf8))
             }
-            let (tokens, finish) = try enqueue(promptIDs, maxTok) { token in
-                let delta = try detok.append(token)
-                if isStream && !delta.isEmpty {
-                    let esc = (try? String(data: JSONEncoder().encode(delta), encoding: .utf8)) ?? "\"\""
-                    let line = "data: {\"id\":\"\(reqID)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\"\(self.modelID)\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\(esc)},\"finish_reason\":null}]}\n\n"
-                    writeAll(Data(line.utf8))
+
+            let effectiveFanout = (fanout > 1 && maxTok >= 64) ? min(fanout, max(2, maxTok / 32)) : 1
+            var totalCompletionTokens = 0
+            var finalFinish: OpenAIFinishReason = .stop
+            var combinedText = ""
+
+            if effectiveFanout == 1 {
+                var detok = QwenIncrementalDetokenizer(tokenizer: tokenizer)
+                let (tokens, finish) = try enqueue(basePromptIDs, maxTok) { token in
+                    let delta = try detok.append(token)
+                    if isStream { emitSSEChunk(delta) }
+                }
+                totalCompletionTokens = tokens.count
+                finalFinish = finish
+                combinedText = detok.text
+            } else {
+                // Parallel-section fan-out: dispatch K focused sub-sections simultaneously across the 4-stage pipeline,
+                // stream Part 1 live, and post-process & stitch Parts 2..K in order into one normal OpenAI reply.
+                let K = effectiveFanout
+                let perPartMax = max(48, (maxTok + K - 1) / K)
+                final class FanoutState: @unchecked Sendable {
+                    let lock = NSLock()
+                    var texts: [String]
+                    var tokenCounts: [Int]
+                    var finishes: [OpenAIFinishReason]
+                    var errors: [Error?]
+                    init(_ count: Int) {
+                        self.texts = [String](repeating: "", count: count)
+                        self.tokenCounts = [Int](repeating: 0, count: count)
+                        self.finishes = [OpenAIFinishReason](repeating: .stop, count: count)
+                        self.errors = [Error?](repeating: nil, count: count)
+                    }
+                }
+                let state = FanoutState(K)
+                let partDone = (0..<K).map { _ in DispatchSemaphore(value: 0) }
+                let sectionAngles = [
+                    "1. High-level overview and core design philosophy",
+                    "2. Memory management, ownership, and safety model",
+                    "3. Compilation, runtime performance, and optimization",
+                    "4. Type system, generics/templates, and abstractions",
+                    "5. Concurrency, parallelism, and async programming",
+                    "6. Standard library, tooling, and ecosystem",
+                    "7. Interoperability, portability, and platform support",
+                    "8. Concrete side-by-side code examples",
+                    "9. Common pitfalls, debugging, and maintenance",
+                    "10. Practical guidelines on when to choose each",
+                    "11. Advanced low-level control and ABI considerations",
+                    "12. Summary and key takeaways"
+                ]
+
+                for p in 0..<K {
+                    var msgs = baseMessages
+                    let angle = p < sectionAngles.count ? sectionAngles[p] : "Section \(p + 1) of \(K): additional technical details and examples"
+                    let directive = "Write ONLY this specific section of the answer: \(angle). Start with a concise markdown heading for this topic, do not repeat other sections, and write direct technical prose/code."
+                    if let lastIdx = msgs.lastIndex(where: { $0.role == "user" }) {
+                        msgs[lastIdx] = QwenChatMessage(role: "user", content: "\(msgs[lastIdx].content)\n\nFocus strictly on: \(directive)")
+                    } else {
+                        msgs.append(QwenChatMessage(role: "user", content: directive))
+                    }
+                    // Pre-close <think> so Qwen3.8-Flash-Next writes direct final answer prose/code immediately
+                    let subPrompt = try tokenizer.formatChatPrompt(messages: msgs) + "<think>\n\n</think>\n"
+                    let subIDs = tokenizer.encode(subPrompt)
+                    let subMax = min(perPartMax, max(1, maxContext - subIDs.count))
+                    let sem = partDone[p]
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        do {
+                            var detok = QwenIncrementalDetokenizer(tokenizer: self.tokenizer)
+                            let (toks, fin) = try self.enqueue(subIDs, subMax) { token in
+                                let delta = try detok.append(token)
+                                if p == 0 && isStream {
+                                    emitSSEChunk(delta)
+                                }
+                            }
+                            state.lock.lock()
+                            state.texts[p] = detok.text
+                            state.tokenCounts[p] = toks.count
+                            state.finishes[p] = fin
+                            state.lock.unlock()
+                        } catch {
+                            state.lock.lock()
+                            state.errors[p] = error
+                            state.lock.unlock()
+                        }
+                        sem.signal()
+                    }
+                }
+
+                // Wait for parts in order 0..<K; post-process and stitch parts 1..<K seamlessly
+                for p in 0..<K {
+                    partDone[p].wait()
+                    state.lock.lock()
+                    let err = state.errors[p]
+                    let rawText = state.texts[p]
+                    let count = state.tokenCounts[p]
+                    let fin = state.finishes[p]
+                    state.lock.unlock()
+                    if let err { throw err }
+                    totalCompletionTokens += count
+                    if p == K - 1 { finalFinish = fin }
+                    let cleaned = Self.cleanSectionText(rawText, isFirst: p == 0)
+                    if p == 0 {
+                        combinedText += cleaned
+                    } else if !cleaned.isEmpty {
+                        let stitched = "\n\n" + cleaned
+                        combinedText += stitched
+                        if isStream { emitSSEChunk(stitched) }
+                    }
                 }
             }
+
             if isStream {
-                let end = "data: {\"id\":\"\(reqID)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\"\(modelID)\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"\(finish.rawValue)\"}],\"usage\":{\"prompt_tokens\":\(promptIDs.count),\"completion_tokens\":\(tokens.count),\"total_tokens\":\(promptIDs.count + tokens.count)}}\n\ndata: [DONE]\n\n"
+                let end = "data: {\"id\":\"\(reqID)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\"\(modelID)\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"\(finalFinish.rawValue)\"}],\"usage\":{\"prompt_tokens\":\(basePromptIDs.count),\"completion_tokens\":\(totalCompletionTokens),\"total_tokens\":\(basePromptIDs.count + totalCompletionTokens)}}\n\ndata: [DONE]\n\n"
                 writeAll(Data(end.utf8))
             } else {
-                let esc = (try? String(data: JSONEncoder().encode(detok.text), encoding: .utf8)) ?? "\"\""
-                let payload = Data("{\"id\":\"\(reqID)\",\"object\":\"chat.completion\",\"created\":\(created),\"model\":\"\(modelID)\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\(esc)},\"finish_reason\":\"\(finish.rawValue)\"}],\"usage\":{\"prompt_tokens\":\(promptIDs.count),\"completion_tokens\":\(tokens.count),\"total_tokens\":\(promptIDs.count + tokens.count)}}".utf8)
+                let esc = (try? String(data: JSONEncoder().encode(combinedText), encoding: .utf8)) ?? "\"\""
+                let payload = Data("{\"id\":\"\(reqID)\",\"object\":\"chat.completion\",\"created\":\(created),\"model\":\"\(modelID)\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\(esc)},\"finish_reason\":\"\(finalFinish.rawValue)\"}],\"usage\":{\"prompt_tokens\":\(basePromptIDs.count),\"completion_tokens\":\(totalCompletionTokens),\"total_tokens\":\(basePromptIDs.count + totalCompletionTokens)}}".utf8)
                 writeAll(Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n".utf8) + payload)
             }
         } catch {
             let payload = Data("{\"error\":{\"message\":\"\(error)\"}}".utf8)
             writeAll(Data("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n".utf8) + payload)
         }
+    }
+
+    /// Strips accidental leading "Part N:" / "Section N:" prefixes and trims whitespace so stitched sections read as one normal reply.
+    private static func cleanSectionText(_ raw: String, isFirst: Bool) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !isFirst {
+            let prefixes = ["Part ", "Section ", "## Part ", "## Section ", "**Part ", "**Section "]
+            for p in prefixes {
+                if s.hasPrefix(p), let nl = s.firstIndex(of: "\n") {
+                    s = String(s[s.index(after: nl)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    break
+                }
+            }
+        }
+        return s
     }
 }
