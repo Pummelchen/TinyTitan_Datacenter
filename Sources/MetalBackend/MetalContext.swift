@@ -19,8 +19,14 @@ public final class MetalContext: @unchecked Sendable {
 
     public let gemvQ8InlinePSO: MTLComputePipelineState
     public let gemmQ8InlinePSO: MTLComputePipelineState
+    public let gemmQ8InlineB16PSO: MTLComputePipelineState
+    public let addRoundFP16PSO: MTLComputePipelineState
+    public let argmaxRowsPSO: MTLComputePipelineState
+    public let argmaxRowsPairPSO: MTLComputePipelineState
     public let prefillQ4GateUpPSO: MTLComputePipelineState
     public let prefillQ4DownPSO: MTLComputePipelineState
+    public let prefillQ4DownByExpertPSO: MTLComputePipelineState
+    public let prefillQ4DownReducePSO: MTLComputePipelineState
     public let moeFusedGateUpSwiGLUPSO: MTLComputePipelineState
     public let moeFusedDownAccumPSO: MTLComputePipelineState
     public let moeFusedGateUpSwiGLUQ2PSO: MTLComputePipelineState
@@ -68,8 +74,14 @@ public final class MetalContext: @unchecked Sendable {
         self.library = lib
         self.gemvQ8InlinePSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_q8_g64_inline")
         self.gemmQ8InlinePSO = try Self.makePSO(dev: dev, lib: lib, name: "gemm_q8_g64_inline")
+        self.gemmQ8InlineB16PSO = try Self.makePSO(dev: dev, lib: lib, name: "gemm_q8_g64_inline_b8")
+        self.addRoundFP16PSO = try Self.makePSO(dev: dev, lib: lib, name: "add_round_fp16")
+        self.argmaxRowsPSO = try Self.makePSO(dev: dev, lib: lib, name: "argmax_rows")
+        self.argmaxRowsPairPSO = try Self.makePSO(dev: dev, lib: lib, name: "argmax_rows_pair")
         self.prefillQ4GateUpPSO = try Self.makePSO(dev: dev, lib: lib, name: "prefill_q4_gate_up_swiglu")
         self.prefillQ4DownPSO = try Self.makePSO(dev: dev, lib: lib, name: "prefill_q4_down_accum")
+        self.prefillQ4DownByExpertPSO = try Self.makePSO(dev: dev, lib: lib, name: "prefill_q4_down_by_expert")
+        self.prefillQ4DownReducePSO = try Self.makePSO(dev: dev, lib: lib, name: "prefill_q4_down_reduce")
         self.moeFusedGateUpSwiGLUPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_gate_up_swiglu_q4")
         self.moeFusedDownAccumPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_down_accum_q4")
         self.moeFusedGateUpSwiGLUQ2PSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_gate_up_swiglu_q2")

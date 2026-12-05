@@ -40,7 +40,7 @@
 #define WTB4_MAX_PKT 9000U
 #define WTB4_L2_ETHERTYPE 0x88B5U
 #define WTB4_L2_HEADER_SIZE 14U
-#define WTB4_L2_READ_BUFFER (256U * 1024U)
+#define WTB4_L2_READ_BUFFER (512U * 1024U)
 
 /* Permanent per-USB-C-port Thunderbolt hardware identity ("NIC IDs").
  * The ring must never be selected by IP/Wi-Fi/LAN fallback; these MACs are

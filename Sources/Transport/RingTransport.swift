@@ -187,14 +187,82 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             sequenceID: seq,
             clusterDigestPrefix: digestPrefix
         )
-        try biExchange(
-            hdrNext: hdr, sNext: send,
-            hdrPrev: hdr, sPrev: send,
-            expectedType: .allReduce,
-            seq: seq,
-            expectedLen: UInt32(byteCount),
-            rPrev: recv, rNext: bNext
+        let grp = DispatchGroup()
+        let errBox = FirstErrorBox()
+        let pSNext = SendableRawPtr(send)
+        grp.enter()
+        qSendNext.async { [sockNext] in
+            do { try sockNext.sendFrame(header: hdr, payload: pSNext.ptr) }
+            catch { errBox.record(error) }
+            grp.leave()
+        }
+        do {
+            _ = try sockPrev.recvFrame(
+                expectedType: .allReduce,
+                expectedSequenceID: seq,
+                expectedDigestPrefix: digestPrefix,
+                expectedLayer: layer,
+                expectedHop: 0,
+                expectedLength: UInt32(byteCount),
+                payloadBuffer: recv,
+                expectedSenderRank: (self.rank.rawValue + 3) & 3
+            )
+        } catch {
+            errBox.record(error)
+        }
+        grp.wait()
+        try errBox.throwIfPresent()
+    }
+
+    /// Open-chain 1-hop pipeline shift (`0->1`, `1->2`, `2->3` ONLY; skips sending empty zeros from `3->0`!).
+    public func pipelineShiftOpenChain(
+        send: UnsafeRawPointer,
+        recv: UnsafeMutableRawPointer,
+        byteCount: Int,
+        layer: UInt8 = 0xFF
+    ) throws {
+        guard byteCount <= maxPayloadBytes else {
+            throw TransportError.bufferCapacityExceeded(required: byteCount, capacity: maxPayloadBytes)
+        }
+        let seq = nextSeq()
+        let hdr = WireFrameHeader(
+            messageType: .allReduce,
+            senderRank: rank,
+            hopIndex: 0,
+            layer: layer,
+            payloadLength: UInt32(byteCount),
+            sequenceID: seq,
+            clusterDigestPrefix: digestPrefix
         )
+        let grp = DispatchGroup()
+        let errBox = FirstErrorBox()
+        let pSNext = SendableRawPtr(send)
+        if rank.rawValue < 3 {
+            grp.enter()
+            qSendNext.async { [sockNext] in
+                do { try sockNext.sendFrame(header: hdr, payload: pSNext.ptr) }
+                catch { errBox.record(error) }
+                grp.leave()
+            }
+        }
+        if rank.rawValue > 0 {
+            do {
+                _ = try sockPrev.recvFrame(
+                    expectedType: .allReduce,
+                    expectedSequenceID: seq,
+                    expectedDigestPrefix: digestPrefix,
+                    expectedLayer: layer,
+                    expectedHop: 0,
+                    expectedLength: UInt32(byteCount),
+                    payloadBuffer: recv,
+                    expectedSenderRank: (self.rank.rawValue + 3) & 3
+                )
+            } catch {
+                errBox.record(error)
+            }
+        }
+        grp.wait()
+        try errBox.throwIfPresent()
     }
 
     /// Broadcasts `byteCount` bytes from `root` to all 4 ranks using 2-hop BI exchange.
@@ -211,6 +279,102 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         if rank == root { return }
         let src = sourcePointer(forRank: root, selfPtr: buffer)
         memcpy(buffer, src, byteCount)
+    }
+
+    /// Fast unidirectional 2-hop broadcast from `root` (3 messages total instead of 12 in `twoHopGather`,
+    /// zero bidirectional collision on any link):
+    /// - Hop 1: `root` sends to `root+1` (CW) and `root-1` (CCW) in parallel.
+    /// - Hop 2: `root+1` forwards to `root+2` (CW).
+    public func broadcastFast(
+        root: Rank,
+        buffer: UnsafeMutableRawPointer,
+        byteCount: Int,
+        layer: UInt8 = 0xFF
+    ) throws {
+        guard byteCount <= maxPayloadBytes else {
+            throw TransportError.bufferCapacityExceeded(required: byteCount, capacity: maxPayloadBytes)
+        }
+        let dist = (Int(rank.rawValue) - Int(root.rawValue) + 4) & 3
+        let seq1 = nextSeq()
+        let seq2 = nextSeq()
+        let lenU32 = UInt32(byteCount)
+        nonisolated(unsafe) let bufPtr = buffer
+
+        // Hop 1: dist==0 sends CW (to dist==1) & CCW (to dist==3) in parallel
+        if dist == 0 {
+            let hdr = WireFrameHeader(
+                messageType: .broadcast,
+                senderRank: rank,
+                hopIndex: 0,
+                layer: layer,
+                payloadLength: lenU32,
+                sequenceID: seq1,
+                clusterDigestPrefix: digestPrefix
+            )
+            let errBox = FirstErrorBox()
+            let grp = DispatchGroup()
+            let pSend = SendableRawPtr(bufPtr)
+            grp.enter()
+            qSendNext.async { [sockNext] in
+                defer { grp.leave() }
+                do { try sockNext.sendFrame(header: hdr, payload: pSend.ptr) } catch { errBox.record(error) }
+            }
+            grp.enter()
+            qSendPrev.async { [sockPrev] in
+                defer { grp.leave() }
+                do { try sockPrev.sendFrame(header: hdr, payload: pSend.ptr) } catch { errBox.record(error) }
+            }
+            grp.wait()
+            try errBox.throwIfPresent()
+        } else if dist == 1 {
+            _ = try sockPrev.recvFrame(
+                expectedType: .broadcast,
+                expectedSequenceID: seq1,
+                expectedDigestPrefix: digestPrefix,
+                expectedLayer: layer,
+                expectedHop: 0,
+                expectedLength: lenU32,
+                payloadBuffer: bufPtr,
+                expectedSenderRank: root.rawValue
+            )
+        } else if dist == 3 {
+            _ = try sockNext.recvFrame(
+                expectedType: .broadcast,
+                expectedSequenceID: seq1,
+                expectedDigestPrefix: digestPrefix,
+                expectedLayer: layer,
+                expectedHop: 0,
+                expectedLength: lenU32,
+                payloadBuffer: bufPtr,
+                expectedSenderRank: root.rawValue
+            )
+        }
+
+        // Hop 2: dist==1 forwards CW to dist==2
+        if dist == 1 {
+            let hdr2 = WireFrameHeader(
+                messageType: .broadcast,
+                senderRank: rank,
+                hopIndex: 1,
+                layer: layer,
+                payloadLength: lenU32,
+                sequenceID: seq2,
+                clusterDigestPrefix: digestPrefix
+            )
+            try sockNext.sendFrame(header: hdr2, payload: bufPtr)
+        } else if dist == 2 {
+            let sender1 = UInt8((Int(root.rawValue) + 1) & 3)
+            _ = try sockPrev.recvFrame(
+                expectedType: .broadcast,
+                expectedSequenceID: seq2,
+                expectedDigestPrefix: digestPrefix,
+                expectedLayer: layer,
+                expectedHop: 1,
+                expectedLength: lenU32,
+                payloadBuffer: bufPtr,
+                expectedSenderRank: sender1
+            )
+        }
     }
 
     /// All-gathers `chunkBytes` from each rank into `output` ordered by rank `0, 1, 2, 3`.

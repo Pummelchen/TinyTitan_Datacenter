@@ -77,7 +77,7 @@ public struct PrefillExpertBatchPlan: Sendable {
         }
         var available: [UInt32: PrefillExpertSliceDescriptor] = [:]
         for descriptor in availableSlices {
-            guard descriptor.channelCount == 128 || descriptor.channelCount == 192 else {
+            guard descriptor.channelCount == 128 || descriptor.channelCount == 192 || descriptor.channelCount == 640 else {
                 throw MetalBackendError.invalidShape("Q4 expert slice channels")
             }
             guard available.updateValue(descriptor, forKey: descriptor.expertID) == nil else {
@@ -123,7 +123,8 @@ public struct PrefillExpertBatchPlan: Sendable {
                     throw MetalBackendError.invalidShape("Q4 hidden offset overflow")
                 }
                 hitsByExpert[Int(expertIndex)].append(PrefillExpertHit(
-                    tokenIndex: UInt32(token), expertIndex: expertIndex, hiddenOffset: UInt32(hiddenOffset)
+                    tokenIndex: UInt32(token), expertIndex: expertIndex, hiddenOffset: UInt32(hiddenOffset),
+                    pad: UInt32(tokenDescriptors.count)
                 ))
                 tokenDescriptors.append(PrefillTokenRouteDescriptor(
                     expertIndex: expertIndex,
@@ -158,27 +159,57 @@ public struct PrefillExpertBatchPlan: Sendable {
     }
 }
 
-public struct PrefillExpertBatchBuffers {
-    public let plan: PrefillExpertBatchPlan
+public final class PrefillExpertBatchBuffers: @unchecked Sendable {
+    public private(set) var plan: PrefillExpertBatchPlan
     let slices: MTLBuffer
     let expertHitOffsets: MTLBuffer
     let hits: MTLBuffer
     let tokenRouteOffsets: MTLBuffer
     let tokenRoutes: MTLBuffer
     let hidden: MTLBuffer
+    let hitOut: MTLBuffer
 
-    public init(context: MetalContext, plan: PrefillExpertBatchPlan) throws {
+    public init(context: MetalContext, plan: PrefillExpertBatchPlan, hiddenDim: Int = 2560) throws {
         self.plan = plan
         slices = try Self.buffer(plan.slices, context: context)
         expertHitOffsets = try Self.buffer(plan.expertHitOffsets, context: context)
         hits = try Self.buffer(plan.hits, context: context)
         tokenRouteOffsets = try Self.buffer(plan.tokenRouteOffsets, context: context)
         tokenRoutes = try Self.buffer(plan.tokenRoutes, context: context)
-        hidden = try context.makeSharedBuffer(byteCount: plan.hiddenElementCount * 4)
+        hidden = try context.makeSharedBuffer(byteCount: max(4, plan.hiddenElementCount * 4))
+        hitOut = try context.makeSharedBuffer(byteCount: max(4, plan.tokenRoutes.count * hiddenDim * 4))
+    }
+
+    public init(context: MetalContext, maxTokens: Int, maxTopK: Int = 10, maxChannels: Int = 640, hiddenDim: Int = 2560) throws {
+        let maxHits = max(1, maxTokens * maxTopK)
+        let maxExperts = min(512, maxHits)
+        self.plan = try PrefillExpertBatchPlan(tokenRoutes: [[]], availableSlices: [])
+        self.slices = try context.makeSharedBuffer(byteCount: maxExperts * MemoryLayout<PrefillExpertSliceDescriptor>.stride)
+        self.expertHitOffsets = try context.makeSharedBuffer(byteCount: (maxExperts + 1) * 4)
+        self.hits = try context.makeSharedBuffer(byteCount: maxHits * MemoryLayout<PrefillExpertHit>.stride)
+        self.tokenRouteOffsets = try context.makeSharedBuffer(byteCount: (maxTokens + 1) * 4)
+        self.tokenRoutes = try context.makeSharedBuffer(byteCount: maxHits * MemoryLayout<PrefillTokenRouteDescriptor>.stride)
+        self.hidden = try context.makeSharedBuffer(byteCount: maxHits * maxChannels * 4)
+        self.hitOut = try context.makeSharedBuffer(byteCount: maxHits * hiddenDim * 4)
+    }
+
+    public func update(plan: PrefillExpertBatchPlan) {
+        self.plan = plan
+        Self.copy(plan.slices, into: slices)
+        Self.copy(plan.expertHitOffsets, into: expertHitOffsets)
+        Self.copy(plan.hits, into: hits)
+        Self.copy(plan.tokenRouteOffsets, into: tokenRouteOffsets)
+        Self.copy(plan.tokenRoutes, into: tokenRoutes)
+    }
+
+    private static func copy<T>(_ values: [T], into buffer: MTLBuffer) {
+        values.withUnsafeBytes {
+            if !$0.isEmpty { _ = memcpy(buffer.contents(), $0.baseAddress!, $0.count) }
+        }
     }
 
     private static func buffer<T>(_ values: [T], context: MetalContext) throws -> MTLBuffer {
-        let result = try context.makeSharedBuffer(byteCount: values.count * MemoryLayout<T>.stride)
+        let result = try context.makeSharedBuffer(byteCount: max(4, values.count * MemoryLayout<T>.stride))
         values.withUnsafeBytes {
             if !$0.isEmpty { _ = memcpy(result.contents(), $0.baseAddress!, $0.count) }
         }

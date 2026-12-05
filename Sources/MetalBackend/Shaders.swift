@@ -122,6 +122,156 @@ internal enum MetalShaders {
         }
     }
 
+    kernel void gemm_q8_g64_inline_b8(
+        device const uchar*  tiles  [[buffer(0)]],
+        device const float*  X      [[buffer(1)]],
+        device float*        Y      [[buffer(2)]],
+        constant uint&       M      [[buffer(3)]],
+        constant uint&       K      [[buffer(4)]],
+        constant uint&       N      [[buffer(5)]],
+        uint2 tg_id    [[threadgroup_position_in_grid]],
+        uint simd_lane [[thread_index_in_simdgroup]],
+        uint simd_id   [[simdgroup_index_in_threadgroup]]
+    ) {
+        uint row = tg_id.x * 4 + simd_id;
+        uint first_token = tg_id.y * 8;
+        if (row >= M) return;
+        uint groups = K >> 6;
+        ulong row_base = ulong(row) * ulong(groups) * 68ul;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        bool h0 = first_token < N;
+        bool h1 = first_token + 1 < N;
+        bool h2 = first_token + 2 < N;
+        bool h3 = first_token + 3 < N;
+        bool h4 = first_token + 4 < N;
+        bool h5 = first_token + 5 < N;
+        bool h6 = first_token + 6 < N;
+        bool h7 = first_token + 7 < N;
+        for (uint g = 0; g < groups; g += 2) {
+            uint g_idx = g + (simd_lane >> 4);
+            if (g_idx < groups) {
+                uint lane_in_g = simd_lane & 15;
+                device const uchar* tile = tiles + row_base + ulong(g_idx) * 68ul;
+                uint word = *(device const uint*)(tile + lane_in_g * 4);
+                float sc = bf16_to_float(*(device const ushort*)(tile + 64));
+                float bi = bf16_to_float(*(device const ushort*)(tile + 66));
+                float4 wv = float4(
+                    float(word & 0xFFu), float((word >> 8) & 0xFFu),
+                    float((word >> 16) & 0xFFu), float((word >> 24) & 0xFFu)
+                ) * sc + bi;
+                uint x_off = g_idx * 64 + lane_in_g * 4;
+                if (h0) a0 += dot(wv, *(device const float4*)(X + ulong(first_token) * K + x_off));
+                if (h1) a1 += dot(wv, *(device const float4*)(X + ulong(first_token + 1) * K + x_off));
+                if (h2) a2 += dot(wv, *(device const float4*)(X + ulong(first_token + 2) * K + x_off));
+                if (h3) a3 += dot(wv, *(device const float4*)(X + ulong(first_token + 3) * K + x_off));
+                if (h4) a4 += dot(wv, *(device const float4*)(X + ulong(first_token + 4) * K + x_off));
+                if (h5) a5 += dot(wv, *(device const float4*)(X + ulong(first_token + 5) * K + x_off));
+                if (h6) a6 += dot(wv, *(device const float4*)(X + ulong(first_token + 6) * K + x_off));
+                if (h7) a7 += dot(wv, *(device const float4*)(X + ulong(first_token + 7) * K + x_off));
+            }
+        }
+        a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+        a4 = simd_sum(a4); a5 = simd_sum(a5); a6 = simd_sum(a6); a7 = simd_sum(a7);
+        if (simd_lane == 0) {
+            if (h0) Y[ulong(first_token) * M + row] = a0;
+            if (h1) Y[ulong(first_token + 1) * M + row] = a1;
+            if (h2) Y[ulong(first_token + 2) * M + row] = a2;
+            if (h3) Y[ulong(first_token + 3) * M + row] = a3;
+            if (h4) Y[ulong(first_token + 4) * M + row] = a4;
+            if (h5) Y[ulong(first_token + 5) * M + row] = a5;
+            if (h6) Y[ulong(first_token + 6) * M + row] = a6;
+            if (h7) Y[ulong(first_token + 7) * M + row] = a7;
+        }
+    }
+
+    kernel void argmax_rows(
+        device const float* logits  [[buffer(0)]],
+        device uint*        outIds  [[buffer(1)]],
+        constant uint&      V       [[buffer(2)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]]
+    ) {
+        threadgroup float bestVal[256];
+        threadgroup uint  bestIdx[256];
+        device const float* src = logits + ulong(row) * V;
+        float bv = -INFINITY;
+        uint  bi = 0;
+        for (uint i = tid; i < V; i += 256) {
+            float v = src[i];
+            if (v > bv) { bv = v; bi = i; }
+        }
+        bestVal[tid] = bv;
+        bestIdx[tid] = bi;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 128; s > 0; s >>= 1) {
+            if (tid < s) {
+                float ov = bestVal[tid + s];
+                uint  oi = bestIdx[tid + s];
+                if (ov > bestVal[tid] || (ov == bestVal[tid] && oi < bestIdx[tid])) {
+                    bestVal[tid] = ov;
+                    bestIdx[tid] = oi;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0) outIds[row] = bestIdx[0];
+    }
+
+    struct ArgmaxPair {
+        float value;
+        uint  index;
+    };
+
+    kernel void argmax_rows_pair(
+        device const float* logits   [[buffer(0)]],
+        device ArgmaxPair*  outPairs [[buffer(1)]],
+        constant uint&      V        [[buffer(2)]],
+        constant uint&      idOffset [[buffer(3)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]]
+    ) {
+        threadgroup float bestVal[256];
+        threadgroup uint  bestIdx[256];
+        device const float* src = logits + ulong(row) * V;
+        float bv = -INFINITY;
+        uint  bi = 0;
+        for (uint i = tid; i < V; i += 256) {
+            float v = src[i];
+            if (v > bv) { bv = v; bi = i; }
+        }
+        bestVal[tid] = bv;
+        bestIdx[tid] = bi;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 128; s > 0; s >>= 1) {
+            if (tid < s) {
+                float ov = bestVal[tid + s];
+                uint  oi = bestIdx[tid + s];
+                if (ov > bestVal[tid] || (ov == bestVal[tid] && oi < bestIdx[tid])) {
+                    bestVal[tid] = ov;
+                    bestIdx[tid] = oi;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0) {
+            outPairs[row].value = bestVal[0];
+            outPairs[row].index = idOffset + bestIdx[0];
+        }
+    }
+
+    kernel void add_round_fp16(
+        device const float* a [[buffer(0)]],
+        device const float* b [[buffer(1)]],
+        device float*       out [[buffer(2)]],
+        constant uint&      count [[buffer(3)]],
+        uint gid [[thread_position_in_grid]]
+    ) {
+        if (gid < count) {
+            out[gid] = float(half(a[gid] + b[gid]));
+        }
+    }
+
     struct PrefillSliceDesc {
         ulong gateUpByteOffset;
         ulong downByteOffset;
@@ -168,9 +318,10 @@ internal enum MetalShaders {
         uint begin = offsets[expert];
         uint end = offsets[expert + 1];
 
-        for (uint hit_base = begin; hit_base < end; hit_base += 4) {
-            float4 acc_g = float4(0.0f);
-            float4 acc_u = float4(0.0f);
+        for (uint hit_base = begin; hit_base < end; hit_base += 8) {
+            float4 acc_g0 = float4(0.0f), acc_g1 = float4(0.0f);
+            float4 acc_u0 = float4(0.0f), acc_u1 = float4(0.0f);
+            uint hcnt = min(8u, end - hit_base);
             for (uint g = 0; g < groups; g += 4) {
                 uint g_idx = g + (simd_lane >> 3);
                 if (g_idx < groups) {
@@ -188,22 +339,38 @@ internal enum MetalShaders {
                     float ubi = bf16_to_float(*(device const ushort*)(ut + 34));
                     float4 uw0 = float4(float(uw & 0xFu), float((uw >> 4) & 0xFu), float((uw >> 8) & 0xFu), float((uw >> 12) & 0xFu)) * usc + ubi;
                     float4 uw1 = float4(float((uw >> 16) & 0xFu), float((uw >> 20) & 0xFu), float((uw >> 24) & 0xFu), float((uw >> 28) & 0xFu)) * usc + ubi;
-                    for (uint j = 0; j < 4 && hit_base + j < end; ++j) {
+                    for (uint j = 0; j < min(4u, hcnt); ++j) {
                         uint token = hits[hit_base + j].tokenIndex;
                         device const float* x = X + ulong(token) * K + x_off;
                         float4 x0 = *(device const float4*)x;
                         float4 x1 = *(device const float4*)(x + 4);
-                        acc_g[j] += dot(gw0, x0) + dot(gw1, x1);
-                        acc_u[j] += dot(uw0, x0) + dot(uw1, x1);
+                        acc_g0[j] += dot(gw0, x0) + dot(gw1, x1);
+                        acc_u0[j] += dot(uw0, x0) + dot(uw1, x1);
+                    }
+                    for (uint j = 4; j < hcnt; ++j) {
+                        uint token = hits[hit_base + j].tokenIndex;
+                        device const float* x = X + ulong(token) * K + x_off;
+                        float4 x0 = *(device const float4*)x;
+                        float4 x1 = *(device const float4*)(x + 4);
+                        acc_g1[j - 4] += dot(gw0, x0) + dot(gw1, x1);
+                        acc_u1[j - 4] += dot(uw0, x0) + dot(uw1, x1);
                     }
                 }
             }
-            for (uint j = 0; j < 4 && hit_base + j < end; ++j) {
-                acc_g[j] = simd_sum(acc_g[j]);
-                acc_u[j] = simd_sum(acc_u[j]);
+            for (uint j = 0; j < min(4u, hcnt); ++j) {
+                float sg = simd_sum(acc_g0[j]);
+                float su = simd_sum(acc_u0[j]);
                 if (simd_lane == 0) {
                     PrefillHit hit = hits[hit_base + j];
-                    hidden[hit.hiddenOffset + row] = silu_f(acc_g[j]) * acc_u[j];
+                    hidden[hit.hiddenOffset + row] = silu_f(sg) * su;
+                }
+            }
+            for (uint j = 4; j < hcnt; ++j) {
+                float sg = simd_sum(acc_g1[j - 4]);
+                float su = simd_sum(acc_u1[j - 4]);
+                if (simd_lane == 0) {
+                    PrefillHit hit = hits[hit_base + j];
+                    hidden[hit.hiddenOffset + row] = silu_f(sg) * su;
                 }
             }
         }
@@ -255,6 +422,89 @@ internal enum MetalShaders {
             if (simd_lane == 0) total += route.routingWeight * dot_s;
         }
         if (simd_lane == 0) out[ulong(token) * K + out_row] = total;
+    }
+
+    // Expert-grouped 8-token tiled Q4 down projection: reads each expert's down weights ONCE per 8 tokens!
+    kernel void prefill_q4_down_by_expert(
+        device const uchar*              slab       [[buffer(0)]],
+        device const PrefillSliceDesc*   slices     [[buffer(1)]],
+        device const float*              hidden     [[buffer(2)]],
+        device float*                    hitOut     [[buffer(3)]],
+        device const uint*               offsets    [[buffer(4)]],
+        device const PrefillHit*         hits       [[buffer(5)]],
+        constant uint&                   K          [[buffer(6)]],
+        uint2 tg_id    [[threadgroup_position_in_grid]],
+        uint simd_lane [[thread_index_in_simdgroup]],
+        uint simd_id   [[simdgroup_index_in_threadgroup]]
+    ) {
+        uint expert = tg_id.y;
+        PrefillSliceDesc slice = slices[expert];
+        uint out_row = tg_id.x * 4 + simd_id;
+        if (out_row >= K) return;
+        uint groups = slice.channelCount >> 6;
+        ulong row_bytes = ulong(groups) * 36ul;
+        device const uchar* row_ptr = slab + slice.downByteOffset + ulong(out_row) * row_bytes;
+        uint begin = offsets[expert];
+        uint end = offsets[expert + 1];
+
+        for (uint hit_base = begin; hit_base < end; hit_base += 8) {
+            float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+            uint hcnt = min(8u, end - hit_base);
+            for (uint g = 0; g < groups; g += 4) {
+                uint g_idx = g + (simd_lane >> 3);
+                if (g_idx < groups) {
+                    uint lane_in_g = simd_lane & 7;
+                    device const uchar* dt = row_ptr + ulong(g_idx) * 36ul;
+                    uint dw = *(device const uint*)(dt + lane_in_g * 4);
+                    float dsc = bf16_to_float(*(device const ushort*)(dt + 32));
+                    float dbi = bf16_to_float(*(device const ushort*)(dt + 34));
+                    float4 w0 = float4(float(dw & 0xFu), float((dw >> 4) & 0xFu), float((dw >> 8) & 0xFu), float((dw >> 12) & 0xFu)) * dsc + dbi;
+                    float4 w1 = float4(float((dw >> 16) & 0xFu), float((dw >> 20) & 0xFu), float((dw >> 24) & 0xFu), float((dw >> 28) & 0xFu)) * dsc + dbi;
+                    uint h_off = g_idx * 64 + lane_in_g * 8;
+                    for (uint j = 0; j < min(4u, hcnt); ++j) {
+                        device const float* hp = hidden + hits[hit_base + j].hiddenOffset + h_off;
+                        acc0[j] += dot(w0, *(device const float4*)hp) + dot(w1, *(device const float4*)(hp + 4));
+                    }
+                    for (uint j = 4; j < hcnt; ++j) {
+                        device const float* hp = hidden + hits[hit_base + j].hiddenOffset + h_off;
+                        acc1[j - 4] += dot(w0, *(device const float4*)hp) + dot(w1, *(device const float4*)(hp + 4));
+                    }
+                }
+            }
+            for (uint j = 0; j < min(4u, hcnt); ++j) {
+                float s = simd_sum(acc0[j]);
+                if (simd_lane == 0) {
+                    hitOut[ulong(hits[hit_base + j].pad) * K + out_row] = s;
+                }
+            }
+            for (uint j = 4; j < hcnt; ++j) {
+                float s = simd_sum(acc1[j - 4]);
+                if (simd_lane == 0) {
+                    hitOut[ulong(hits[hit_base + j].pad) * K + out_row] = s;
+                }
+            }
+        }
+    }
+
+    // Canonical-order weighted reduction of hitOut into out[token * K + out_row].
+    kernel void prefill_q4_down_reduce(
+        device const float*             hitOut  [[buffer(0)]],
+        device float*                   out     [[buffer(1)]],
+        device const uint*              offsets [[buffer(2)]],
+        device const PrefillTokenRoute* routes  [[buffer(3)]],
+        constant uint&                  K       [[buffer(4)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        uint out_row = gid.x;
+        uint token = gid.y;
+        if (out_row >= K) return;
+        float total = 0.0f;
+        for (uint r = offsets[token]; r < offsets[token + 1]; ++r) {
+            PrefillTokenRoute route = routes[r];
+            if (route.expertIndex == 0xFFFFFFFFu) continue;
+            total += route.routingWeight * hitOut[ulong(r) * K + out_row];
+        }
+        out[ulong(token) * K + out_row] = total;
     }
 
     // -------------------------------------------------------------------------
@@ -748,17 +998,18 @@ internal enum MetalShaders {
         uint qk_base = (h / qkRep) * Dk;
         uint s_base = (h * Dk) * Dv + j;
 
+        // Single-write pass: omit redundant first-pass DRAM write while keeping full 128-thread/head occupancy.
         float pred = 0.0f;
         for (uint i = 0; i < Dk; ++i) {
             float s_ij = state[s_base + i * Dv] * g;
-            state[s_base + i * Dv] = s_ij;
             pred = fma(s_ij, k[qk_base + i], pred);
         }
         float delta = (v[h * Dv + j] - pred) * b;
         float out_j = 0.0f;
         for (uint i = 0; i < Dk; ++i) {
-            float s_ij = fma(k[qk_base + i], delta, state[s_base + i * Dv]);
-            state[s_base + i * Dv] = s_ij;
+            uint idx = s_base + i * Dv;
+            float s_ij = fma(k[qk_base + i], delta, state[idx] * g);
+            state[idx] = s_ij;
             out_j = fma(s_ij, q[qk_base + i], out_j);
         }
         y[h * Dv + j] = out_j;

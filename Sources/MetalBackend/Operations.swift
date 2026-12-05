@@ -135,9 +135,12 @@ public enum MetalOps {
         context: MetalContext,
         commandBuffer: MTLCommandBuffer,
         y: MTLBuffer,
+        yOffset: Int = 0,
         z: MTLBuffer,
+        zOffset: Int = 0,
         weightBF16: MTLBuffer,
         out: MTLBuffer,
+        outOffset: Int = 0,
         vHeads: Int = 12,
         headDim: Int = 128,
         eps: Float = 1e-6,
@@ -152,10 +155,10 @@ public enum MetalOps {
         var roundFlag: UInt32 = roundToFP16 ? 1 : 0
         enc.setBytes(&roundFlag, length: 4, index: 7)
         enc.setComputePipelineState(context.gdnGatedNormPSO)
-        enc.setBuffer(y, offset: 0, index: 0)
-        enc.setBuffer(z, offset: 0, index: 1)
+        enc.setBuffer(y, offset: yOffset, index: 0)
+        enc.setBuffer(z, offset: zOffset, index: 1)
         enc.setBuffer(weightBF16, offset: 0, index: 2)
-        enc.setBuffer(out, offset: 0, index: 3)
+        enc.setBuffer(out, offset: outOffset, index: 3)
         enc.setBytes(&hvU, length: 4, index: 4)
         enc.setBytes(&dvU, length: 4, index: 5)
         enc.setBytes(&epsF, length: 4, index: 6)
@@ -226,9 +229,11 @@ public enum MetalOps {
         context: MetalContext,
         commandBuffer: MTLCommandBuffer,
         x: MTLBuffer,
+        xOffset: Int = 0,
         state: MTLBuffer,
         weightBF16: MTLBuffer,
         out: MTLBuffer,
+        outOffset: Int = 0,
         channels: Int,
         roundToFP16: Bool = false
     ) throws {
@@ -239,10 +244,10 @@ public enum MetalOps {
         var roundFlag: UInt32 = roundToFP16 ? 1 : 0
         enc.setBytes(&roundFlag, length: 4, index: 5)
         enc.setComputePipelineState(context.gdnConvDecodePSO)
-        enc.setBuffer(x, offset: 0, index: 0)
+        enc.setBuffer(x, offset: xOffset, index: 0)
         enc.setBuffer(state, offset: 0, index: 1)
         enc.setBuffer(weightBF16, offset: 0, index: 2)
-        enc.setBuffer(out, offset: 0, index: 3)
+        enc.setBuffer(out, offset: outOffset, index: 3)
         enc.setBytes(&cU, length: 4, index: 4)
         enc.dispatchThreads(
             MTLSize(width: channels, height: 1, depth: 1),
@@ -261,9 +266,12 @@ public enum MetalOps {
         v: MTLBuffer,
         vOffset: Int = 0,
         decay: MTLBuffer,
+        decayOffset: Int = 0,
         beta: MTLBuffer,
+        betaOffset: Int = 0,
         state: MTLBuffer,
         y: MTLBuffer,
+        yOffset: Int = 0,
         localHeads H: Int,
         keyDim Dk: Int = 128,
         valueDim Dv: Int = 128,
@@ -280,10 +288,10 @@ public enum MetalOps {
         enc.setBuffer(q, offset: qOffset, index: 0)
         enc.setBuffer(k, offset: kOffset, index: 1)
         enc.setBuffer(v, offset: vOffset, index: 2)
-        enc.setBuffer(decay, offset: 0, index: 3)
-        enc.setBuffer(beta, offset: 0, index: 4)
+        enc.setBuffer(decay, offset: decayOffset, index: 3)
+        enc.setBuffer(beta, offset: betaOffset, index: 4)
         enc.setBuffer(state, offset: 0, index: 5)
-        enc.setBuffer(y, offset: 0, index: 6)
+        enc.setBuffer(y, offset: yOffset, index: 6)
         enc.setBytes(&hU, length: 4, index: 7)
         enc.setBytes(&dkU, length: 4, index: 8)
         enc.setBytes(&dvU, length: 4, index: 9)
@@ -299,12 +307,17 @@ public enum MetalOps {
         context: MetalContext,
         commandBuffer: MTLCommandBuffer,
         convOut: MTLBuffer,
+        convOutOffset: Int = 0,
         a: MTLBuffer,
+        aOffset: Int = 0,
         b: MTLBuffer,
+        bOffset: Int = 0,
         aLogBF16: MTLBuffer,
         dtBiasBF16: MTLBuffer,
         decay: MTLBuffer,
+        decayOffset: Int = 0,
         beta: MTLBuffer,
+        betaOffset: Int = 0,
         keyHeads: Int,
         valueHeads: Int,
         keyDim: Int
@@ -317,13 +330,13 @@ public enum MetalOps {
         var dkU = UInt32(keyDim)
         let threads = max(2 * keyHeads, valueHeads)
         enc.setComputePipelineState(context.gdnPrepQKDecayBetaPSO)
-        enc.setBuffer(convOut, offset: 0, index: 0)
-        enc.setBuffer(a, offset: 0, index: 1)
-        enc.setBuffer(b, offset: 0, index: 2)
+        enc.setBuffer(convOut, offset: convOutOffset, index: 0)
+        enc.setBuffer(a, offset: aOffset, index: 1)
+        enc.setBuffer(b, offset: bOffset, index: 2)
         enc.setBuffer(aLogBF16, offset: 0, index: 3)
         enc.setBuffer(dtBiasBF16, offset: 0, index: 4)
-        enc.setBuffer(decay, offset: 0, index: 5)
-        enc.setBuffer(beta, offset: 0, index: 6)
+        enc.setBuffer(decay, offset: decayOffset, index: 5)
+        enc.setBuffer(beta, offset: betaOffset, index: 6)
         enc.setBytes(&kU, length: 4, index: 7)
         enc.setBytes(&vU, length: 4, index: 8)
         enc.setBytes(&dkU, length: 4, index: 9)
@@ -338,8 +351,11 @@ public enum MetalOps {
         context: MetalContext,
         commandBuffer: MTLCommandBuffer,
         queryGate: MTLBuffer,
+        queryGateOffset: Int = 0,
         k: MTLBuffer,
+        kOffset: Int = 0,
         v: MTLBuffer,
+        vOffset: Int = 0,
         qNormBF16: MTLBuffer,
         kNormBF16: MTLBuffer,
         kCache: MTLBuffer,
@@ -368,9 +384,9 @@ public enum MetalOps {
         var thetaF = ropeTheta
         var epsF = eps
         enc.setComputePipelineState(context.qsaNormRoPEAndKV8WritePSO)
-        enc.setBuffer(queryGate, offset: 0, index: 0)
-        enc.setBuffer(k, offset: 0, index: 1)
-        enc.setBuffer(v, offset: 0, index: 2)
+        enc.setBuffer(queryGate, offset: queryGateOffset, index: 0)
+        enc.setBuffer(k, offset: kOffset, index: 1)
+        enc.setBuffer(v, offset: vOffset, index: 2)
         enc.setBuffer(qNormBF16, offset: 0, index: 3)
         enc.setBuffer(kNormBF16, offset: 0, index: 4)
         enc.setBuffer(kCache, offset: 0, index: 5)
@@ -445,11 +461,13 @@ public enum MetalOps {
         context: MetalContext,
         commandBuffer: MTLCommandBuffer,
         qIdx: MTLBuffer,
+        qIdxOffset: Int = 0,
         pooledKeys: MTLBuffer,
         rawCurrentKeys: MTLBuffer,
         qNormBF16: MTLBuffer,
         kNormBF16: MTLBuffer,
         scores: MTLBuffer,
+        scoresOffset: Int = 0,
         finalizedBlocks: Int,
         rawCount: Int,
         position: Int,
@@ -469,12 +487,12 @@ public enum MetalOps {
         var headsU = UInt32(H), dimU = UInt32(headDim), ratioU = UInt32(blockRatio)
         var thetaF = ropeTheta, epsF = eps
         enc.setComputePipelineState(context.qsaIndexerPooledScorePSO)
-        enc.setBuffer(qIdx, offset: 0, index: 0)
+        enc.setBuffer(qIdx, offset: qIdxOffset, index: 0)
         enc.setBuffer(pooledKeys, offset: 0, index: 1)
         enc.setBuffer(rawCurrentKeys, offset: 0, index: 2)
         enc.setBuffer(qNormBF16, offset: 0, index: 3)
         enc.setBuffer(kNormBF16, offset: 0, index: 4)
-        enc.setBuffer(scores, offset: 0, index: 5)
+        enc.setBuffer(scores, offset: scoresOffset, index: 5)
         enc.setBytes(&finalizedU, length: 4, index: 6)
         enc.setBytes(&rawU, length: 4, index: 7)
         enc.setBytes(&posU, length: 4, index: 8)
@@ -494,7 +512,9 @@ public enum MetalOps {
         context: MetalContext,
         commandBuffer: MTLCommandBuffer,
         scores: MTLBuffer,
+        scoresOffset: Int = 0,
         keep: MTLBuffer,
+        keepOffset: Int = 0,
         visibleKeys: Int,
         budget: Int = 2048,
         blockRatio: Int = 4
@@ -507,8 +527,8 @@ public enum MetalOps {
         var ratioU = UInt32(blockRatio)
         var widthU = UInt32(budget + blockRatio - 1)
         enc.setComputePipelineState(context.qsaIndexerSelectPSO)
-        enc.setBuffer(scores, offset: 0, index: 0)
-        enc.setBuffer(keep, offset: 0, index: 1)
+        enc.setBuffer(scores, offset: scoresOffset, index: 0)
+        enc.setBuffer(keep, offset: keepOffset, index: 1)
         enc.setBytes(&visibleU, length: 4, index: 2)
         enc.setBytes(&ratioU, length: 4, index: 3)
         enc.setBytes(&widthU, length: 4, index: 4)
@@ -523,6 +543,7 @@ public enum MetalOps {
         context: MetalContext,
         commandBuffer: MTLCommandBuffer,
         queryGate: MTLBuffer,
+        queryGateOffset: Int = 0,
         kCache: MTLBuffer,
         kScales: MTLBuffer,
         kBiases: MTLBuffer,
@@ -530,7 +551,9 @@ public enum MetalOps {
         vScales: MTLBuffer,
         vBiases: MTLBuffer,
         keep: MTLBuffer,
+        keepOffset: Int = 0,
         out: MTLBuffer,
+        outOffset: Int = 0,
         numQHeads Hq: Int,
         numKVHeads Hkv: Int,
         headDim: Int,
@@ -545,15 +568,15 @@ public enum MetalOps {
         var hdU = UInt32(headDim)
         var visibleU = UInt32(visibleKeys)
         enc.setComputePipelineState(context.qsaSparseAttentionDecodePSO)
-        enc.setBuffer(queryGate, offset: 0, index: 0)
+        enc.setBuffer(queryGate, offset: queryGateOffset, index: 0)
         enc.setBuffer(kCache, offset: 0, index: 1)
         enc.setBuffer(kScales, offset: 0, index: 2)
         enc.setBuffer(kBiases, offset: 0, index: 3)
         enc.setBuffer(vCache, offset: 0, index: 4)
         enc.setBuffer(vScales, offset: 0, index: 5)
         enc.setBuffer(vBiases, offset: 0, index: 6)
-        enc.setBuffer(keep, offset: 0, index: 7)
-        enc.setBuffer(out, offset: 0, index: 8)
+        enc.setBuffer(keep, offset: keepOffset, index: 7)
+        enc.setBuffer(out, offset: outOffset, index: 8)
         enc.setBytes(&hqU, length: 4, index: 9)
         enc.setBytes(&hkvU, length: 4, index: 10)
         enc.setBytes(&hdU, length: 4, index: 11)
@@ -665,7 +688,9 @@ public enum MetalOps {
         context: MetalContext,
         commandBuffer: MTLCommandBuffer,
         data: MTLBuffer,
+        dataOffset: Int = 0,
         logit: MTLBuffer,
+        logitOffset: Int = 0,
         count: Int
     ) throws {
         guard let enc = commandBuffer.makeComputeCommandEncoder() else {
@@ -673,8 +698,8 @@ public enum MetalOps {
         }
         var nU = UInt32(count)
         enc.setComputePipelineState(context.sharedScalarScalePSO)
-        enc.setBuffer(data, offset: 0, index: 0)
-        enc.setBuffer(logit, offset: 0, index: 1)
+        enc.setBuffer(data, offset: dataOffset, index: 0)
+        enc.setBuffer(logit, offset: logitOffset, index: 1)
         enc.setBytes(&nU, length: 4, index: 2)
         enc.dispatchThreads(MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(count, 256), height: 1, depth: 1))
         enc.endEncoding()
@@ -693,6 +718,31 @@ public enum MetalOps {
         enc.setComputePipelineState(context.roundFP16InplacePSO)
         enc.setBuffer(buffer, offset: 0, index: 0)
         enc.setBytes(&nU, length: 4, index: 1)
+        let tg = min(256, max(1, count))
+        enc.dispatchThreads(
+            MTLSize(width: count, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tg, height: 1, depth: 1)
+        )
+        enc.endEncoding()
+    }
+
+    public static func encodeAddRoundFP16(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        a: MTLBuffer,
+        b: MTLBuffer,
+        out: MTLBuffer,
+        count: Int
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var nU = UInt32(count)
+        enc.setComputePipelineState(context.addRoundFP16PSO)
+        enc.setBuffer(a, offset: 0, index: 0)
+        enc.setBuffer(b, offset: 0, index: 1)
+        enc.setBuffer(out, offset: 0, index: 2)
+        enc.setBytes(&nU, length: 4, index: 3)
         let tg = min(256, max(1, count))
         enc.dispatchThreads(
             MTLSize(width: count, height: 1, depth: 1),
@@ -759,6 +809,487 @@ public enum MetalOps {
             MTLSize(width: (M + 3) / 4, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
         )
+        enc.endEncoding()
+    }
+
+    // MARK: - Concurrent Single-Encoder Batch Helpers (Plan V4 50+ tok/s)
+
+    public static func encodeHCGroupedRMSNormBatch(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        wide: MTLBuffer,
+        gammaBF16: MTLBuffer,
+        out: MTLBuffer,
+        hiddenDim D: Int = 2560,
+        streams S: Int = 4,
+        batchSize B: Int,
+        eps: Float = 1e-6,
+        roundToFP16: Bool = false
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var dU = UInt32(D)
+        var epsF = eps
+        var roundFlag: UInt32 = roundToFP16 ? 1 : 0
+        let wBytes = D * S * 4
+        enc.setComputePipelineState(context.hcGroupedRMSNormPSO)
+        enc.setBuffer(gammaBF16, offset: 0, index: 1)
+        enc.setBytes(&dU, length: 4, index: 3)
+        enc.setBytes(&epsF, length: 4, index: 4)
+        enc.setBytes(&roundFlag, length: 4, index: 5)
+        for b in 0..<B {
+            enc.setBuffer(wide, offset: b * wBytes, index: 0)
+            enc.setBuffer(out, offset: b * wBytes, index: 2)
+            enc.dispatchThreadgroups(MTLSize(width: S, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        }
+        enc.endEncoding()
+    }
+
+    public static func encodeHCReadMixFP16Batch(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        normalized: MTLBuffer,
+        mixed: MTLBuffer,
+        out: MTLBuffer,
+        hiddenDim D: Int,
+        streams S: Int,
+        batchSize B: Int
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var dU = UInt32(D)
+        var sU = UInt32(S)
+        let wBytes = D * S * 4
+        let dBytes = D * 4
+        enc.setComputePipelineState(context.hcReadMixFP16PSO)
+        enc.setBytes(&dU, length: 4, index: 3)
+        enc.setBytes(&sU, length: 4, index: 4)
+        for b in 0..<B {
+            enc.setBuffer(normalized, offset: b * wBytes, index: 0)
+            enc.setBuffer(mixed, offset: b * wBytes, index: 1)
+            enc.setBuffer(out, offset: b * dBytes, index: 2)
+            enc.dispatchThreads(MTLSize(width: D, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(D, 256), height: 1, depth: 1))
+        }
+        enc.endEncoding()
+    }
+
+    public static func encodeHCWriteInjectLogitsBatch(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        wide: MTLBuffer,
+        blockOut: MTLBuffer,
+        logits: MTLBuffer,
+        hiddenDim D: Int,
+        streams S: Int,
+        batchSize B: Int
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var dU = UInt32(D)
+        var sU = UInt32(S)
+        let total = D * S
+        let wBytes = total * 4
+        let dBytes = D * 4
+        let sBytes = S * 4
+        enc.setComputePipelineState(context.hcWriteInjectLogitsPSO)
+        enc.setBytes(&dU, length: 4, index: 3)
+        enc.setBytes(&sU, length: 4, index: 4)
+        for b in 0..<B {
+            enc.setBuffer(wide, offset: b * wBytes, index: 0)
+            enc.setBuffer(blockOut, offset: b * dBytes, index: 1)
+            enc.setBuffer(logits, offset: b * sBytes, index: 2)
+            enc.dispatchThreads(MTLSize(width: total, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(total, 256), height: 1, depth: 1))
+        }
+        enc.endEncoding()
+    }
+
+    public static func encodeGDNConvDecodeBatch(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        x: MTLBuffer,
+        states: [MTLBuffer],
+        weightBF16: MTLBuffer,
+        out: MTLBuffer,
+        channels: Int,
+        roundToFP16: Bool = true
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var cU = UInt32(channels)
+        var roundFlag: UInt32 = roundToFP16 ? 1 : 0
+        let stride = channels * 4
+        enc.setComputePipelineState(context.gdnConvDecodePSO)
+        enc.setBuffer(weightBF16, offset: 0, index: 2)
+        enc.setBytes(&cU, length: 4, index: 4)
+        enc.setBytes(&roundFlag, length: 4, index: 5)
+        for b in 0..<states.count {
+            enc.setBuffer(x, offset: b * stride, index: 0)
+            enc.setBuffer(states[b], offset: 0, index: 1)
+            enc.setBuffer(out, offset: b * stride, index: 3)
+            enc.dispatchThreads(MTLSize(width: channels, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(256, channels), height: 1, depth: 1))
+        }
+        enc.endEncoding()
+    }
+
+    public static func encodeGDNPrepQKDecayBetaBatch(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        convOut: MTLBuffer,
+        a: MTLBuffer,
+        b: MTLBuffer,
+        aLogBF16: MTLBuffer,
+        dtBiasBF16: MTLBuffer,
+        decay: MTLBuffer,
+        beta: MTLBuffer,
+        qkvCount: Int,
+        keyHeads: Int,
+        valueHeads: Int,
+        keyDim: Int,
+        batchSize B: Int
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var kU = UInt32(keyHeads)
+        var vU = UInt32(valueHeads)
+        var dkU = UInt32(keyDim)
+        let threads = max(2 * keyHeads, valueHeads)
+        enc.setComputePipelineState(context.gdnPrepQKDecayBetaPSO)
+        enc.setBuffer(aLogBF16, offset: 0, index: 3)
+        enc.setBuffer(dtBiasBF16, offset: 0, index: 4)
+        enc.setBytes(&kU, length: 4, index: 7)
+        enc.setBytes(&vU, length: 4, index: 8)
+        enc.setBytes(&dkU, length: 4, index: 9)
+        for idx in 0..<B {
+            enc.setBuffer(convOut, offset: idx * qkvCount * 4, index: 0)
+            enc.setBuffer(a, offset: idx * valueHeads * 4, index: 1)
+            enc.setBuffer(b, offset: idx * valueHeads * 4, index: 2)
+            enc.setBuffer(decay, offset: idx * valueHeads * 4, index: 5)
+            enc.setBuffer(beta, offset: idx * valueHeads * 4, index: 6)
+            enc.dispatchThreads(MTLSize(width: threads, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(threads, 32), height: 1, depth: 1))
+        }
+        enc.endEncoding()
+    }
+
+    public static func encodeGDNDeltaDecodeBatch(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        convOut: MTLBuffer,
+        qkvCount: Int,
+        localQ: Int,
+        decay: MTLBuffer,
+        beta: MTLBuffer,
+        states: [MTLBuffer],
+        y: MTLBuffer,
+        localHeads H: Int,
+        keyDim Dk: Int = 128,
+        valueDim Dv: Int = 128,
+        qkRepeat: Int = 3
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var hU = UInt32(H)
+        var dkU = UInt32(Dk)
+        var dvU = UInt32(Dv)
+        var repU = UInt32(qkRepeat)
+        let localV = H * Dv
+        enc.setComputePipelineState(context.gdnDeltaDecodePSO)
+        enc.setBytes(&hU, length: 4, index: 7)
+        enc.setBytes(&dkU, length: 4, index: 8)
+        enc.setBytes(&dvU, length: 4, index: 9)
+        enc.setBytes(&repU, length: 4, index: 10)
+        for b in 0..<states.count {
+            let qkvOff = b * qkvCount * 4
+            let hOff = b * H * 4
+            let vOff = b * localV * 4
+            enc.setBuffer(convOut, offset: qkvOff, index: 0)
+            enc.setBuffer(convOut, offset: qkvOff + localQ * 4, index: 1)
+            enc.setBuffer(convOut, offset: qkvOff + localQ * 2 * 4, index: 2)
+            enc.setBuffer(decay, offset: hOff, index: 3)
+            enc.setBuffer(beta, offset: hOff, index: 4)
+            enc.setBuffer(states[b], offset: 0, index: 5)
+            enc.setBuffer(y, offset: vOff, index: 6)
+            enc.dispatchThreads(MTLSize(width: Dv, height: H, depth: 1), threadsPerThreadgroup: MTLSize(width: min(64, Dv), height: 1, depth: 1))
+        }
+        enc.endEncoding()
+    }
+
+    public static func encodeGDNPerHeadNormBatch(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        y: MTLBuffer,
+        z: MTLBuffer,
+        weightBF16: MTLBuffer,
+        out: MTLBuffer,
+        vHeads: Int,
+        headDim: Int,
+        batchSize B: Int,
+        eps: Float = 1e-6,
+        roundToFP16: Bool = true
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var hvU = UInt32(vHeads)
+        var dvU = UInt32(headDim)
+        var epsF = eps
+        var roundFlag: UInt32 = roundToFP16 ? 1 : 0
+        let vBytes = vHeads * headDim * 4
+        enc.setComputePipelineState(context.gdnGatedNormPSO)
+        enc.setBuffer(weightBF16, offset: 0, index: 2)
+        enc.setBytes(&hvU, length: 4, index: 4)
+        enc.setBytes(&dvU, length: 4, index: 5)
+        enc.setBytes(&epsF, length: 4, index: 6)
+        enc.setBytes(&roundFlag, length: 4, index: 7)
+        for b in 0..<B {
+            enc.setBuffer(y, offset: b * vBytes, index: 0)
+            enc.setBuffer(z, offset: b * vBytes, index: 1)
+            enc.setBuffer(out, offset: b * vBytes, index: 3)
+            enc.dispatchThreadgroups(MTLSize(width: vHeads, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        }
+        enc.endEncoding()
+    }
+
+    public static func encodeSharedScalarScaleBatch(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        data: MTLBuffer,
+        logit: MTLBuffer,
+        count: Int,
+        batchSize B: Int
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var nU = UInt32(count)
+        let dBytes = count * 4
+        enc.setComputePipelineState(context.sharedScalarScalePSO)
+        enc.setBytes(&nU, length: 4, index: 2)
+        for b in 0..<B {
+            enc.setBuffer(data, offset: b * dBytes, index: 0)
+            enc.setBuffer(logit, offset: b * 4, index: 1)
+            enc.dispatchThreads(MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(count, 256), height: 1, depth: 1))
+        }
+        enc.endEncoding()
+    }
+
+    public static func encodeQSANormRoPEAndKV8WriteBatch(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        queryGate: MTLBuffer,
+        k: MTLBuffer,
+        v: MTLBuffer,
+        qNormBF16: MTLBuffer,
+        kNormBF16: MTLBuffer,
+        kCaches: [MTLBuffer],
+        kScales: [MTLBuffer],
+        kBiases: [MTLBuffer],
+        vCaches: [MTLBuffer],
+        vScales: [MTLBuffer],
+        vBiases: [MTLBuffer],
+        numQHeads Hq: Int,
+        numKVHeads Hkv: Int,
+        headDim: Int,
+        rotaryDim: Int,
+        positions: [Int],
+        ropeTheta: Float = 10_000_000.0,
+        eps: Float = 1e-6
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var hqU = UInt32(Hq)
+        var hkvU = UInt32(Hkv)
+        var hdU = UInt32(headDim)
+        var rdU = UInt32(rotaryDim)
+        var thetaF = ropeTheta
+        var epsF = eps
+        let qBytes = Hq * 2 * headDim * 4
+        let kvBytes = Hkv * headDim * 4
+        enc.setComputePipelineState(context.qsaNormRoPEAndKV8WritePSO)
+        enc.setBuffer(qNormBF16, offset: 0, index: 3)
+        enc.setBuffer(kNormBF16, offset: 0, index: 4)
+        enc.setBytes(&hqU, length: 4, index: 11)
+        enc.setBytes(&hkvU, length: 4, index: 12)
+        enc.setBytes(&hdU, length: 4, index: 13)
+        enc.setBytes(&rdU, length: 4, index: 14)
+        enc.setBytes(&thetaF, length: 4, index: 16)
+        enc.setBytes(&epsF, length: 4, index: 17)
+        for b in 0..<positions.count {
+            var posU = UInt32(positions[b])
+            enc.setBuffer(queryGate, offset: b * qBytes, index: 0)
+            enc.setBuffer(k, offset: b * kvBytes, index: 1)
+            enc.setBuffer(v, offset: b * kvBytes, index: 2)
+            enc.setBuffer(kCaches[b], offset: 0, index: 5)
+            enc.setBuffer(kScales[b], offset: 0, index: 6)
+            enc.setBuffer(kBiases[b], offset: 0, index: 7)
+            enc.setBuffer(vCaches[b], offset: 0, index: 8)
+            enc.setBuffer(vScales[b], offset: 0, index: 9)
+            enc.setBuffer(vBiases[b], offset: 0, index: 10)
+            enc.setBytes(&posU, length: 4, index: 15)
+            enc.dispatchThreadgroups(MTLSize(width: Hq + Hkv, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        }
+        enc.endEncoding()
+    }
+
+    public static func encodeQSAIndexerAndAttentionBatch(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        qIdx: MTLBuffer,
+        iqBytes: Int,
+        pooledKeys: [MTLBuffer],
+        rawCurrentKeys: [MTLBuffer],
+        qNormBF16: MTLBuffer,
+        kNormBF16: MTLBuffer,
+        scores: MTLBuffer,
+        scoreStride: Int,
+        keep: MTLBuffer,
+        keepStride: Int,
+        queryGate: MTLBuffer,
+        qBytes: Int,
+        kCaches: [MTLBuffer],
+        kScales: [MTLBuffer],
+        kBiases: [MTLBuffer],
+        vCaches: [MTLBuffer],
+        vScales: [MTLBuffer],
+        vBiases: [MTLBuffer],
+        out: MTLBuffer,
+        outBytes: Int,
+        positions: [Int],
+        indexerHeads H: Int,
+        indexerHeadDim: Int,
+        blockRatio: Int,
+        budget: Int,
+        numQHeads Hq: Int,
+        numKVHeads Hkv: Int,
+        headDim: Int,
+        ropeTheta: Float = 10_000_000.0,
+        eps: Float = 1e-6
+    ) throws {
+        // 1. Concurrent Indexer Score across all B tokens
+        do {
+            guard let enc = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+                throw MetalBackendError.encoderCreationFailed
+            }
+            var headsU = UInt32(H), dimU = UInt32(indexerHeadDim), ratioU = UInt32(blockRatio)
+            var thetaF = ropeTheta, epsF = eps
+            enc.setComputePipelineState(context.qsaIndexerPooledScorePSO)
+            enc.setBuffer(qNormBF16, offset: 0, index: 3)
+            enc.setBuffer(kNormBF16, offset: 0, index: 4)
+            enc.setBytes(&headsU, length: 4, index: 9)
+            enc.setBytes(&dimU, length: 4, index: 10)
+            enc.setBytes(&ratioU, length: 4, index: 11)
+            enc.setBytes(&thetaF, length: 4, index: 12)
+            enc.setBytes(&epsF, length: 4, index: 13)
+            for b in 0..<positions.count {
+                let pos = positions[b]
+                let visible = pos + 1
+                let finalized = visible / blockRatio
+                let rawCount = visible % blockRatio
+                var finU = UInt32(finalized), rawU = UInt32(rawCount), posU = UInt32(pos)
+                enc.setBuffer(qIdx, offset: b * iqBytes, index: 0)
+                enc.setBuffer(pooledKeys[b], offset: 0, index: 1)
+                enc.setBuffer(rawCurrentKeys[b], offset: 0, index: 2)
+                enc.setBuffer(scores, offset: b * scoreStride, index: 5)
+                enc.setBytes(&finU, length: 4, index: 6)
+                enc.setBytes(&rawU, length: 4, index: 7)
+                enc.setBytes(&posU, length: 4, index: 8)
+                enc.dispatchThreadgroups(MTLSize(width: finalized + (rawCount > 0 ? 1 : 0), height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+            }
+            enc.endEncoding()
+        }
+        // 2. Concurrent Indexer Select across all B tokens
+        do {
+            guard let enc = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+                throw MetalBackendError.encoderCreationFailed
+            }
+            var ratioU = UInt32(blockRatio)
+            var widthU = UInt32(budget + blockRatio - 1)
+            enc.setComputePipelineState(context.qsaIndexerSelectPSO)
+            enc.setBytes(&ratioU, length: 4, index: 3)
+            enc.setBytes(&widthU, length: 4, index: 4)
+            for b in 0..<positions.count {
+                var visibleU = UInt32(positions[b] + 1)
+                enc.setBuffer(scores, offset: b * scoreStride, index: 0)
+                enc.setBuffer(keep, offset: b * keepStride, index: 1)
+                enc.setBytes(&visibleU, length: 4, index: 2)
+                enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            }
+            enc.endEncoding()
+        }
+        // 3. Concurrent Sparse Attention across all B tokens
+        do {
+            guard let enc = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+                throw MetalBackendError.encoderCreationFailed
+            }
+            var hqU = UInt32(Hq), hkvU = UInt32(Hkv), hdU = UInt32(headDim)
+            enc.setComputePipelineState(context.qsaSparseAttentionDecodePSO)
+            enc.setBytes(&hqU, length: 4, index: 9)
+            enc.setBytes(&hkvU, length: 4, index: 10)
+            enc.setBytes(&hdU, length: 4, index: 11)
+            for b in 0..<positions.count {
+                var visibleU = UInt32(positions[b] + 1)
+                enc.setBuffer(queryGate, offset: b * qBytes, index: 0)
+                enc.setBuffer(kCaches[b], offset: 0, index: 1)
+                enc.setBuffer(kScales[b], offset: 0, index: 2)
+                enc.setBuffer(kBiases[b], offset: 0, index: 3)
+                enc.setBuffer(vCaches[b], offset: 0, index: 4)
+                enc.setBuffer(vScales[b], offset: 0, index: 5)
+                enc.setBuffer(vBiases[b], offset: 0, index: 6)
+                enc.setBuffer(keep, offset: b * keepStride, index: 7)
+                enc.setBuffer(out, offset: b * outBytes, index: 8)
+                enc.setBytes(&visibleU, length: 4, index: 12)
+                enc.dispatchThreadgroups(MTLSize(width: Hq, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+            }
+            enc.endEncoding()
+        }
+    }
+
+    public static func encodeArgmaxRows(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        logits: MTLBuffer,
+        outIds: MTLBuffer,
+        vocabSize V: Int,
+        batchSize B: Int
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var vU = UInt32(V)
+        enc.setComputePipelineState(context.argmaxRowsPSO)
+        enc.setBuffer(logits, offset: 0, index: 0)
+        enc.setBuffer(outIds, offset: 0, index: 1)
+        enc.setBytes(&vU, length: 4, index: 2)
+        enc.dispatchThreadgroups(MTLSize(width: B, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        enc.endEncoding()
+    }
+
+    public static func encodeArgmaxRowsPair(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        logits: MTLBuffer,
+        outPairs: MTLBuffer,
+        shardVocabSize V: Int,
+        idOffset: Int,
+        batchSize B: Int
+    ) throws {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var vU = UInt32(V)
+        var offU = UInt32(idOffset)
+        enc.setComputePipelineState(context.argmaxRowsPairPSO)
+        enc.setBuffer(logits, offset: 0, index: 0)
+        enc.setBuffer(outPairs, offset: 0, index: 1)
+        enc.setBytes(&vU, length: 4, index: 2)
+        enc.setBytes(&offU, length: 4, index: 3)
+        enc.dispatchThreadgroups(MTLSize(width: B, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         enc.endEncoding()
     }
 

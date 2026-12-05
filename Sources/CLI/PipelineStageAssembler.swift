@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Core
+import Package
 import Packer
 import Runtime
 import Transport
@@ -93,14 +94,15 @@ public enum PipelineStageAssembler {
                 if ownerStage == stage {
                     // Concatenate the 4 rank slices (128, 128, 192, 192 = 640 channels rotated by (layer+exp)%4)
                     // into wholeRecord [gate_up (1280 * 40 * 28), down (2560 * 10 * 28)]
-                    wholeRecord.withUnsafeMutableBytes { dst in
+                    try wholeRecord.withUnsafeMutableBytes { dst in
                         memset(dst.baseAddress!, 0, PipelineQ3Packer.wholeExpertQ3Stride)
                         let guRowBytes = (2560 / 64) * 28
                         let dnBase = 1280 * guRowBytes
                         let dnFullRowBytes = (640 / 64) * 28
+                        let layout = SlicedExpertLayout()
                         var chanOffset = 0
                         for r in 0..<4 {
-                            let sliceCh = ((layer + exp + r) % 4 < 2) ? 128 : 192
+                            let sliceCh = Int(try layout.routedSlice(layer: UInt8(layer), expert: UInt16(exp), rank: Rank(rawValue: UInt8(r))!).channelCount)
                             let sliceGUBytes = 2 * sliceCh * guRowBytes
                             let sliceDNRowBytes = (sliceCh / 64) * 28
                             allSlices[r].withUnsafeBytes { src in
@@ -150,5 +152,175 @@ public enum PipelineStageAssembler {
         try JSONEncoder().encode(manifest).write(to: manifestURL, options: .atomic)
         let totalSec = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
         print("rank \(stage): assembled \(entries.count) whole Q3 experts (\(outOffset / (1024*1024)) MiB) over TB4Net L2 in \(String(format: "%.1f", totalSec))s")
+    }
+
+    public static let wholeExpertQ4Stride = 2_768_896 // 16 KiB-aligned whole 640-ch exact Q4 expert
+
+    /// Assembles each node's 12-layer whole EXACT Q4 routed experts (`stage_experts_q4.bin` + `stage_experts_q4.json`)
+    /// directly over the 40 Gbps TB4Net L2 ring from the 4 nodes' existing local exact-Q4 1/4 slices.
+    /// Zero quality loss, zero Wi-Fi transfer.
+    public static func assembleQ4(
+        rank: Rank,
+        sourcePackageRoot: URL,
+        outputStageDirectory: URL,
+        timeoutSeconds: Int = 60
+    ) throws {
+        try FileManager.default.createDirectory(at: outputStageDirectory, withIntermediateDirectories: true)
+        let manifestData = try Data(contentsOf: sourcePackageRoot.appendingPathComponent("manifest.json"))
+        let nodeManifest = try JSONDecoder().decode(NodePackageManifest.self, from: manifestData)
+
+        var sliceLookup: [UInt32: (path: String, offset: UInt64, length: Int)] = [:]
+        sliceLookup.reserveCapacity(48 * 512)
+        for p in nodeManifest.placements {
+            let name = p.tensor.rawValue
+            guard name.hasPrefix("routed.layer.") else { continue }
+            let parts = name.split(separator: ".")
+            guard parts.count == 5,
+                  let layer = UInt8(parts[2]),
+                  let expert = UInt16(parts[4])
+            else { continue }
+            let len = Int(p.payloadRange.length)
+            guard len == 557_056 || len == 835_584 else { continue }
+            sliceLookup[(UInt32(layer) << 16) | UInt32(expert)] = (
+                p.payloadPath.rawValue,
+                p.payloadRange.offset,
+                len
+            )
+        }
+
+        var openInFds: [String: Int32] = [:]
+        defer { for fd in openInFds.values { Darwin.close(fd) } }
+
+        let outBinURL = outputStageDirectory.appendingPathComponent("stage_experts_q4.bin")
+        let outFd = Darwin.open(outBinURL.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
+        guard outFd >= 0 else { throw V3PackerError.ioFailed("open \(outBinURL.path)") }
+        defer { Darwin.close(outFd) }
+
+        let digest = Digest.sha256(Data("TTDD-PlanV4-Assemble-Q4-v1".utf8))
+        let ring = try BidirectionalRingTransport.connect(
+            rank: rank,
+            topology: .productionThunderbolt(),
+            clusterDigest: digest,
+            timeoutSeconds: timeoutSeconds
+        )
+        defer { ring.close() }
+
+        let chunkBytes = 128 * 1024 // 128 KiB per allGather chunk
+        let chunksPerSlice = 7      // 7 * 128 KiB = 896 KiB >= 835,584 B
+        let maxSliceBytes = chunksPerSlice * chunkBytes
+        var localSlice = [UInt8](repeating: 0, count: maxSliceBytes)
+        var gatheredChunk = [UInt8](repeating: 0, count: 4 * chunkBytes)
+        var allSlices = [[UInt8]](repeating: [UInt8](repeating: 0, count: maxSliceBytes), count: 4)
+        var wholeRecord = [UInt8](repeating: 0, count: Self.wholeExpertQ4Stride)
+
+        let stage = Int(rank.rawValue)
+        let myLayerStart = stage * 12
+        var entries: [PipelineStageExpertEntry] = []
+        entries.reserveCapacity(12 * 512)
+        var outOffset: UInt64 = 0
+
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        for layer in 0..<48 {
+            let ownerStage = layer / 12
+            for exp in 0..<512 {
+                guard let info = sliceLookup[(UInt32(layer) << 16) | UInt32(exp)] else {
+                    throw V3PackerError.missingExpertTensors(layer: layer, expert: exp)
+                }
+                let inFd: Int32
+                if let existing = openInFds[info.path] {
+                    inFd = existing
+                } else {
+                    let fullPath = sourcePackageRoot.appendingPathComponent(info.path).path
+                    let fd = Darwin.open(fullPath, O_RDONLY)
+                    guard fd >= 0 else { throw V3PackerError.ioFailed("open \(fullPath)") }
+                    openInFds[info.path] = fd
+                    inFd = fd
+                }
+                localSlice.withUnsafeMutableBytes { raw in
+                    memset(raw.baseAddress!, 0, maxSliceBytes)
+                    var done = 0
+                    while done < info.length {
+                        let n = Darwin.pread(inFd, raw.baseAddress!.advanced(by: done), info.length - done, off_t(info.offset) + off_t(done))
+                        if n <= 0 { break }
+                        done += n
+                    }
+                }
+                for c in 0..<chunksPerSlice {
+                    try localSlice.withUnsafeBytes { sRaw in
+                        try gatheredChunk.withUnsafeMutableBytes { gRaw in
+                            try ring.allGather(
+                                local: sRaw.baseAddress!.advanced(by: c * chunkBytes),
+                                output: gRaw.baseAddress!,
+                                chunkBytes: chunkBytes,
+                                layer: UInt8(layer)
+                            )
+                        }
+                    }
+                    if ownerStage == stage {
+                        for r in 0..<4 {
+                            let srcOff = r * chunkBytes
+                            let dstOff = c * chunkBytes
+                            allSlices[r].replaceSubrange(dstOff..<(dstOff + chunkBytes), with: gatheredChunk[srcOff..<(srcOff + chunkBytes)])
+                        }
+                    }
+                }
+
+                if ownerStage == stage {
+                    try wholeRecord.withUnsafeMutableBytes { dst in
+                        memset(dst.baseAddress!, 0, Self.wholeExpertQ4Stride)
+                        let guRowBytes = (2560 / 64) * 36
+                        let dnBase = 1280 * guRowBytes
+                        let dnFullRowBytes = (640 / 64) * 36
+                        let layout = SlicedExpertLayout()
+                        var chanOffset = 0
+                        for r in 0..<4 {
+                            let sliceCh = Int(try layout.routedSlice(layer: UInt8(layer), expert: UInt16(exp), rank: Rank(rawValue: UInt8(r))!).channelCount)
+                            let sliceGUBytes = 2 * sliceCh * guRowBytes
+                            let sliceDNRowBytes = (sliceCh / 64) * 36
+                            allSlices[r].withUnsafeBytes { src in
+                                memcpy(dst.baseAddress!.advanced(by: 2 * chanOffset * guRowBytes), src.baseAddress!, sliceGUBytes)
+                                let srcDN = src.baseAddress!.advanced(by: sliceGUBytes)
+                                let dstDNColOff = (chanOffset / 64) * 36
+                                for row in 0..<2560 {
+                                    memcpy(
+                                        dst.baseAddress!.advanced(by: dnBase + row * dnFullRowBytes + dstDNColOff),
+                                        srcDN.advanced(by: row * sliceDNRowBytes),
+                                        sliceDNRowBytes
+                                    )
+                                }
+                            }
+                            chanOffset += sliceCh
+                        }
+                    }
+                    try wholeRecord.withUnsafeBytes { raw in
+                        var written = 0
+                        while written < Self.wholeExpertQ4Stride {
+                            let n = Darwin.write(outFd, raw.baseAddress!.advanced(by: written), Self.wholeExpertQ4Stride - written)
+                            guard n > 0 else { throw V3PackerError.ioFailed("write failed errno=\(errno)") }
+                            written += n
+                        }
+                    }
+                    entries.append(PipelineStageExpertEntry(
+                        layer: UInt8(layer), expert: UInt16(exp),
+                        byteOffset: outOffset, byteLength: Self.wholeExpertQ4Stride
+                    ))
+                    outOffset += UInt64(Self.wholeExpertQ4Stride)
+                }
+            }
+            if layer % 12 == 11 {
+                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
+                print("rank \(stage): finished Q4 layer \(layer) (\(String(format: "%.1f", elapsed))s)")
+            }
+        }
+
+        let manifest = PipelineStageManifest(
+            stage: stage, layerStart: myLayerStart, layerEnd: myLayerStart + 12,
+            expertSlotStride: Self.wholeExpertQ4Stride,
+            experts: entries, dense: []
+        )
+        let manifestURL = outputStageDirectory.appendingPathComponent("stage_experts_q4.json")
+        try JSONEncoder().encode(manifest).write(to: manifestURL, options: .atomic)
+        let totalSec = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
+        print("rank \(stage): assembled \(entries.count) whole Q4 experts (\(outOffset / (1024*1024)) MiB) over TB4Net L2 in \(String(format: "%.1f", totalSec))s")
     }
 }

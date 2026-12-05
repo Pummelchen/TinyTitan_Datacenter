@@ -42,7 +42,8 @@ public enum PipelineParallelBenchmark {
 
         let withCompute = ProcessInfo.processInfo.environment["TTDD_PIPELINE_COMPUTE"] == "1"
         let wholeMode = ProcessInfo.processInfo.environment["TTDD_PIPELINE_WHOLE"] == "1"
-        let metalCtx: MetalContext? = (withCompute || wholeMode) ? try MetalContext() : nil
+        let exactQ4Batch = Int(ProcessInfo.processInfo.environment["TTDD_PIPELINE_Q4_BATCH"] ?? "0") ?? 0
+        let metalCtx: MetalContext? = (withCompute || wholeMode || exactQ4Batch > 0) ? try MetalContext() : nil
         let q3Store: ExpertQ3Store?
         let wholeReader: NVMeSliceReader?
         let slabBuf: MTLBuffer?
@@ -50,13 +51,22 @@ public enum PipelineParallelBenchmark {
         let xBuf: MTLBuffer?
         let hiddenBuf: MTLBuffer?
         let outBuf: MTLBuffer?
-        let channelCount = wholeMode ? 640 : 128
-        let slotStride = wholeMode ? 2_162_688 : 655_360
+        let channelCount = (wholeMode || exactQ4Batch > 0) ? 640 : 128
+        let tileB = exactQ4Batch > 0 ? 36 : 28
+        let slotStride = exactQ4Batch > 0 ? 2_768_896 : (wholeMode ? 2_162_688 : 655_360)
+        let activeBits = exactQ4Batch > 0 ? 4 : 3
+        let tokensPerTick = max(1, exactQ4Batch)
+        let effectivePayloadBytes = payloadBytes * tokensPerTick
         if let ctx = metalCtx {
             if wholeMode {
                 let stageURL = FileManager.default.homeDirectoryForCurrentUser
                     .appending(path: "Downloads/TTDD/models/qwen38-v4-pp-q3/stage\(rank.rawValue)/stage_experts_q3.bin")
                 wholeReader = try NVMeSliceReader(fileURL: stageURL, metalDevice: ctx.device)
+                q3Store = nil
+            } else if exactQ4Batch > 0 {
+                let q4URL = FileManager.default.homeDirectoryForCurrentUser
+                    .appending(path: "Downloads/TTDD/models/qwen38-flash-next-hybrid/node\(rank.rawValue + 1)/experts_l00_l11.bin")
+                wholeReader = try? NVMeSliceReader(fileURL: q4URL, metalDevice: ctx.device)
                 q3Store = nil
             } else {
                 let pkgRoot = FileManager.default.homeDirectoryForCurrentUser
@@ -72,7 +82,7 @@ public enum PipelineParallelBenchmark {
             var descs: [FusedSliceDescriptor] = []
             for s in 0..<10 {
                 let base = s * slotStride
-                let gateUp = channelCount * 2 * (2560 / 64) * 28
+                let gateUp = channelCount * 2 * (2560 / 64) * tileB
                 descs.append(FusedSliceDescriptor(
                     gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
                     channelCount: UInt32(channelCount), hiddenOffset: UInt32(s * channelCount), routingWeight: 0.1
@@ -90,11 +100,11 @@ public enum PipelineParallelBenchmark {
                   let x = xBuf, let h = hiddenBuf, let out = outBuf else { return }
             for l in 0..<12 {
                 if let wReader = wholeReader {
-                    // ~1.5 misses/layer at 85% hit rate (125 whole experts/layer in RAM) -> 18 misses/stage
+                    // ~1.5 misses/layer at 85% hit rate (exact Q4 or Q3 whole experts)
                     let missCount = (l % 2 == 0) ? 2 : 1
                     var reqs: [MetalBufferReadRequest] = []
                     for m in 0..<missCount {
-                        let expIdx = l * 512 + ((step * 31 + l * 13 + m * 7) % 512)
+                        let expIdx = (l * 512 + ((step * 31 + l * 13 + m * 7) % 512)) % 1024
                         reqs.append(MetalBufferReadRequest(
                             fileOffset: expIdx * slotStride,
                             byteCount: slotStride,
@@ -114,23 +124,26 @@ public enum PipelineParallelBenchmark {
                     }
                     try store.loadBatch(into: slab, requests: reqs)
                 }
+                // Run `tokensPerTick` tokens in ONE single Metal CB (zero extra CB syncs!)
                 try autoreleasepool {
                     guard let cb = ctx.commandQueue.makeCommandBuffer() else { return }
-                    try MetalOps.encodeFusedSlicedMoE(
-                        context: ctx, commandBuffer: cb,
-                        slab: slab, descriptors: desc,
-                        numSlots: 10, maxChannelCount: channelCount,
-                        x: x, hidden: h, outVec: out,
-                        hiddenDim: 2560, expertBits: 3
-                    )
+                    for _ in 0..<tokensPerTick {
+                        try MetalOps.encodeFusedSlicedMoE(
+                            context: ctx, commandBuffer: cb,
+                            slab: slab, descriptors: desc,
+                            numSlots: 10, maxChannelCount: channelCount,
+                            x: x, hidden: h, outVec: out,
+                            hiddenDim: 2560, expertBits: activeBits
+                        )
+                    }
                     cb.commit()
                     cb.waitUntilCompleted()
                 }
             }
         }
 
-        let sendBuf = [UInt8](repeating: rank.rawValue &+ 1, count: payloadBytes)
-        var recvBuf = [UInt8](repeating: 0, count: payloadBytes)
+        let sendBuf = [UInt8](repeating: rank.rawValue &+ 1, count: effectivePayloadBytes)
+        var recvBuf = [UInt8](repeating: 0, count: effectivePayloadBytes)
 
         for step in 0..<warmup {
             try runLocal12LayerStage(step: step)
@@ -139,7 +152,7 @@ public enum PipelineParallelBenchmark {
                     try ring.pipelineShift(
                         send: sRaw.baseAddress!,
                         recv: rRaw.baseAddress!,
-                        byteCount: payloadBytes,
+                        byteCount: effectivePayloadBytes,
                         layer: UInt8(step & 0xFF)
                     )
                 }
@@ -157,7 +170,7 @@ public enum PipelineParallelBenchmark {
                     try ring.pipelineShift(
                         send: sRaw.baseAddress!,
                         recv: rRaw.baseAddress!,
-                        byteCount: payloadBytes,
+                        byteCount: effectivePayloadBytes,
                         layer: UInt8(step & 0xFF)
                     )
                 }
@@ -172,10 +185,8 @@ public enum PipelineParallelBenchmark {
         let p95 = shiftUs[min(shiftUs.count - 1, Int(Double(shiftUs.count) * 0.95))]
         let swap = try SessionState.swapObservation().usedBytes
 
-        // In 4-stage PP: 1 shift completes 1 token across 4 concurrent streams (aggregate),
-        // and 4 shifts complete 1 token per stream.
-        let aggTokPerSec = totalSec > 0 ? Double(rounds) / totalSec : 0
-        let perStreamTokPerSec = aggTokPerSec / Double(max(1, streams))
+        let aggTokPerSec = totalSec > 0 ? Double(rounds * tokensPerTick) / totalSec : 0
+        let perStreamTokPerSec = aggTokPerSec / Double(max(1, streams * tokensPerTick))
 
         return PipelineBenchmarkReport(
             rank: rank.rawValue,

@@ -85,6 +85,41 @@ struct CLI {
                 fputs("assemble-pipeline-q3 failed: \(error)\n", stderr)
                 exit(1)
             }
+        case "assemble-pipeline-q4":
+            do {
+                let arguments = Array(args.dropFirst())
+                var rankVal: UInt8?
+                var source: String?
+                var output: String?
+                var idx = 0
+                while idx + 1 < arguments.count {
+                    switch arguments[idx] {
+                    case "--rank": rankVal = UInt8(arguments[idx + 1])
+                    case "--source": source = arguments[idx + 1]
+                    case "--output": output = arguments[idx + 1]
+                    default: break
+                    }
+                    idx += 2
+                }
+                guard let rv = rankVal, let rank = Rank(rawValue: rv), let s = source, let o = output else {
+                    throw RunModelCLIError.invalidOptionValue("assemble-pipeline-q4", "usage: ttdd assemble-pipeline-q4 --rank <0..3> --source <nodeDir> --output <stageDir>")
+                }
+                try PipelineStageAssembler.assembleQ4(
+                    rank: rank,
+                    sourcePackageRoot: URL(fileURLWithPath: s),
+                    outputStageDirectory: URL(fileURLWithPath: o)
+                )
+            } catch {
+                fputs("assemble-pipeline-q4 failed: \(error)\n", stderr)
+                exit(1)
+            }
+        case "run-pipeline-q4":
+            do {
+                try PipelineFullRunnerCLI.run(arguments: Array(args.dropFirst()))
+            } catch {
+                fputs("run-pipeline-q4 failed: \(error)\n", stderr)
+                exit(1)
+            }
         case "pack-pipeline-q3":
             do {
                 let arguments = Array(args.dropFirst())

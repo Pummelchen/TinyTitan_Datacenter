@@ -31,17 +31,31 @@ extension MetalOps {
         var rows = UInt32(M)
         var columns = UInt32(K)
         var tokens = UInt32(N)
-        encoder.setComputePipelineState(context.gemmQ8InlinePSO)
-        encoder.setBuffer(tiles, offset: tilesOffset, index: 0)
-        encoder.setBuffer(x, offset: xOffset, index: 1)
-        encoder.setBuffer(y, offset: yOffset, index: 2)
-        encoder.setBytes(&rows, length: 4, index: 3)
-        encoder.setBytes(&columns, length: 4, index: 4)
-        encoder.setBytes(&tokens, length: 4, index: 5)
-        encoder.dispatchThreadgroups(
-            MTLSize(width: (M + 3) / 4, height: (N + 3) / 4, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
-        )
+        if N > 4 {
+            encoder.setComputePipelineState(context.gemmQ8InlineB16PSO)
+            encoder.setBuffer(tiles, offset: tilesOffset, index: 0)
+            encoder.setBuffer(x, offset: xOffset, index: 1)
+            encoder.setBuffer(y, offset: yOffset, index: 2)
+            encoder.setBytes(&rows, length: 4, index: 3)
+            encoder.setBytes(&columns, length: 4, index: 4)
+            encoder.setBytes(&tokens, length: 4, index: 5)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (M + 3) / 4, height: (N + 7) / 8, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+        } else {
+            encoder.setComputePipelineState(context.gemmQ8InlinePSO)
+            encoder.setBuffer(tiles, offset: tilesOffset, index: 0)
+            encoder.setBuffer(x, offset: xOffset, index: 1)
+            encoder.setBuffer(y, offset: yOffset, index: 2)
+            encoder.setBytes(&rows, length: 4, index: 3)
+            encoder.setBytes(&columns, length: 4, index: 4)
+            encoder.setBytes(&tokens, length: 4, index: 5)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (M + 3) / 4, height: (N + 3) / 4, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+        }
         encoder.endEncoding()
     }
 }
@@ -108,6 +122,34 @@ extension MetalOps {
                 MTLSize(width: (plan.maxChannelCount + 3) / 4, height: plan.slices.count, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
+        }
+
+        if plan.tokenCount >= 4 && !plan.slices.isEmpty {
+            encoder.setComputePipelineState(context.prefillQ4DownByExpertPSO)
+            encoder.setBuffer(slab, offset: slabOffset, index: 0)
+            encoder.setBuffer(batch.slices, offset: 0, index: 1)
+            encoder.setBuffer(batch.hidden, offset: 0, index: 2)
+            encoder.setBuffer(batch.hitOut, offset: 0, index: 3)
+            encoder.setBuffer(batch.expertHitOffsets, offset: 0, index: 4)
+            encoder.setBuffer(batch.hits, offset: 0, index: 5)
+            encoder.setBytes(&columns, length: 4, index: 6)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (K + 3) / 4, height: plan.slices.count, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+
+            encoder.setComputePipelineState(context.prefillQ4DownReducePSO)
+            encoder.setBuffer(batch.hitOut, offset: 0, index: 0)
+            encoder.setBuffer(out, offset: outOffset, index: 1)
+            encoder.setBuffer(batch.tokenRouteOffsets, offset: 0, index: 2)
+            encoder.setBuffer(batch.tokenRoutes, offset: 0, index: 3)
+            encoder.setBytes(&columns, length: 4, index: 4)
+            encoder.dispatchThreads(
+                MTLSize(width: K, height: plan.tokenCount, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: min(256, K), height: 1, depth: 1)
+            )
+            encoder.endEncoding()
+            return
         }
 
         encoder.setComputePipelineState(context.prefillQ4DownPSO)
