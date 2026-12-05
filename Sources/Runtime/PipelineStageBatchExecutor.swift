@@ -325,38 +325,6 @@ extension PipelineStageFullEngine {
                 try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: bW, x: scratch.hcOutBuf, y: scratch.gdnBBuf, rows: Self.gdnValueHeads, cols: D, tokenCount: B)
                 try MetalOps.encodeGDNConvDecodeBatch(context: context, commandBuffer: cb, x: scratch.gdnQKVBuf, states: convStates, weightBF16: convW, out: scratch.gdnConvOutBuf, channels: qkvCount, roundToFP16: true)
                 try MetalOps.encodeGDNPrepQKDecayBetaBatch(context: context, commandBuffer: cb, convOut: scratch.gdnConvOutBuf, a: scratch.gdnABuf, b: scratch.gdnBBuf, aLogBF16: aLogW, dtBiasBF16: dtBiasW, decay: scratch.gdnDecayBuf, beta: scratch.gdnBetaBuf, qkvCount: qkvCount, keyHeads: Self.gdnKeyHeads, valueHeads: Self.gdnValueHeads, keyDim: Self.gdnKeyDim, batchSize: B)
-                cb.commit()
-                cb.waitUntilCompleted()
-            }
-            cb1Nanoseconds &+= DispatchTime.now().uptimeNanoseconds - tCB1
-
-            // Exact d0180ff9 baseline Swift decay/beta arithmetic for 5/5 exact token parity (~10 µs)
-            do {
-                let H = Self.gdnValueHeads
-                let aVals = scratch.gdnABuf.contents().bindMemory(to: Float.self, capacity: B * H)
-                let bVals = scratch.gdnBBuf.contents().bindMemory(to: Float.self, capacity: B * H)
-                let aLog = aLogW.contents().bindMemory(to: UInt16.self, capacity: H)
-                let dtBias = dtBiasW.contents().bindMemory(to: UInt16.self, capacity: H)
-                let dOut = scratch.gdnDecayBuf.contents().bindMemory(to: Float.self, capacity: B * H)
-                let bOut = scratch.gdnBetaBuf.contents().bindMemory(to: Float.self, capacity: B * H)
-                for b in 0..<B {
-                    let base = b * H
-                    for h in 0..<H {
-                        let av = Float(Float16(aVals[base + h]))
-                        let bv = Float(Float16(bVals[base + h]))
-                        let x = av + BF16.toFloat(dtBias[h])
-                        let sp = x > 20 ? x : log(1 + exp(x))
-                        dOut[base + h] = exp(-exp(BF16.toFloat(aLog[h])) * sp)
-                        bOut[base + h] = 1 / (1 + exp(-bv))
-                    }
-                }
-            }
-
-            let tCB2 = DispatchTime.now().uptimeNanoseconds
-            try autoreleasepool {
-                guard let cb = context.commandQueue.makeCommandBuffer() else {
-                    throw PipelineFullEngineError.commandBufferFailed
-                }
                 try MetalOps.encodeGDNDeltaDecodeBatch(context: context, commandBuffer: cb, convOut: scratch.gdnConvOutBuf, qkvCount: qkvCount, localQ: localQ, decay: scratch.gdnDecayBuf, beta: scratch.gdnBetaBuf, states: recStates, y: scratch.gdnYBuf, localHeads: Self.gdnValueHeads, keyDim: Self.gdnKeyDim, valueDim: Self.gdnValueDim, qkRepeat: repeatFactor)
                 try MetalOps.encodeGDNPerHeadNormBatch(context: context, commandBuffer: cb, y: scratch.gdnYBuf, z: scratch.gdnZBuf, weightBF16: gdnNormW, out: scratch.gdnGatedBuf, vHeads: Self.gdnValueHeads, headDim: Self.gdnValueDim, batchSize: B, roundToFP16: true)
                 try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: outProjW, x: scratch.gdnGatedBuf, y: scratch.blockOutBuf, rows: D, cols: localV, tokenCount: B)
@@ -372,7 +340,7 @@ extension PipelineStageFullEngine {
                 cb.commit()
                 cb.waitUntilCompleted()
             }
-            cb2Nanoseconds &+= DispatchTime.now().uptimeNanoseconds - tCB2
+            cb1Nanoseconds &+= DispatchTime.now().uptimeNanoseconds - tCB1
         } else {
             // QSA Layer Batched
             let p = "model.language_model.layers.\(layer).self_attn"

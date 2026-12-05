@@ -67,8 +67,8 @@ public enum ServePipelineCommand {
         var tokenizerPath: String?
         var host = "0.0.0.0"
         var port: UInt16 = 8080
-        var streamCount = 16
-        var cacheSlots = 800
+        var streamCount = 32
+        var cacheSlots = 1150
         var maxContext = 262_144
         var timeoutSeconds = 300
 
@@ -178,7 +178,7 @@ public enum ServePipelineCommand {
 
         while true {
             // 1. Admit newly arrived HTTP requests into free slots (rank 0 decides, broadcasts to all ranks)
-            var admitFrame = [Float](repeating: 0, count: controlFrameFloats)
+            var admitFrame = [Float](repeating: 0, count: 1 + streamCount * 3)
             var admittedPairs: [(slot: Int, req: QueuedRequest)] = []
             if stage == 0 {
                 let freeSlots = (0..<streamCount).filter { !slots[$0].active }
