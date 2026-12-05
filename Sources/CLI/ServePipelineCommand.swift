@@ -202,20 +202,57 @@ public enum ServePipelineCommand {
         while true {
             // 1. Admit newly arrived HTTP requests into free slots (rank 0 decides, broadcasts to all ranks)
             var admitFrame = [Float](repeating: 0, count: 1 + streamCount * 4)
-            var admittedPairs: [(slot: Int, req: QueuedRequest)] = []
+            var admittedPairs: [(slot: Int, req: QueuedRequest, promptSlice: [Int])] = []
             if stage == 0 {
                 let freeSlots = (0..<streamCount).filter { !slots[$0].active }
                 if !freeSlots.isEmpty {
                     let newlyQueued = queue.dequeueUpTo(freeSlots.count)
                     admitFrame[0] = Float(newlyQueued.count)
+                    var usedFreeSlots = Set<Int>()
                     for (i, req) in newlyQueued.enumerated() {
-                        let s = freeSlots[i]
+                        var effectiveCloneSrc = req.cloneFromSlot
+                        var effectivePrompt = req.promptIDs
+                        // Exact Multi-Turn Prefix Cache: if no explicit cloneFromSlot, find the idle slot
+                        // holding the longest exact token prefix of req.promptIDs and reuse its GDN+QSA KV8 state!
+                        if effectiveCloneSrc < 0 && req.promptIDs.count > 1 {
+                            var bestSlot = -1
+                            var bestLen = 0
+                            for k in 0..<streamCount where !slots[k].active {
+                                let cached = slots[k].previousTokens
+                                let cLen = cached.count
+                                if cLen > bestLen && cLen < req.promptIDs.count {
+                                    var match = true
+                                    for j in 0..<cLen {
+                                        if cached[j] != req.promptIDs[j] { match = false; break }
+                                    }
+                                    if match {
+                                        bestLen = cLen
+                                        bestSlot = k
+                                    }
+                                }
+                            }
+                            if bestSlot >= 0 {
+                                effectiveCloneSrc = bestSlot
+                                effectivePrompt = Array(req.promptIDs[bestLen...])
+                                print("[prefix-cache HIT] reused \(bestLen)/\(req.promptIDs.count) tokens from slot \(bestSlot) (delta=\(effectivePrompt.count) tokens)")
+                                fflush(stdout)
+                            }
+                        }
+                        // Prefer assigning bestSlot itself if it's still available so reuse is zero-copy;
+                        // otherwise pick the first unused free slot.
+                        let s: Int
+                        if effectiveCloneSrc >= 0 && !slots[effectiveCloneSrc].active && !usedFreeSlots.contains(effectiveCloneSrc) {
+                            s = effectiveCloneSrc
+                        } else {
+                            s = freeSlots.first(where: { !usedFreeSlots.contains($0) }) ?? freeSlots[i]
+                        }
+                        usedFreeSlots.insert(s)
                         req.assignedSlot = s
                         admitFrame[1 + i * 4] = Float(s)
-                        admitFrame[1 + i * 4 + 1] = Float(req.promptIDs.count)
+                        admitFrame[1 + i * 4 + 1] = Float(effectivePrompt.count)
                         admitFrame[1 + i * 4 + 2] = Float(req.maxTokens)
-                        admitFrame[1 + i * 4 + 3] = Float(req.cloneFromSlot)
-                        admittedPairs.append((s, req))
+                        admitFrame[1 + i * 4 + 3] = Float(effectiveCloneSrc)
+                        admittedPairs.append((s, req, effectivePrompt))
                     }
                 }
             }
@@ -233,7 +270,7 @@ public enum ServePipelineCommand {
                     var tokFrame = [Float](repeating: 0, count: controlFrameFloats)
                     let chunk = min(pLen - offset, controlFrameFloats)
                     if stage == 0 {
-                        let src = admittedPairs[i].req.promptIDs
+                        let src = admittedPairs[i].promptSlice
                         for j in 0..<chunk { tokFrame[j] = Float(src[offset + j]) }
                     }
                     try ring.broadcastFP32(&tokFrame, root: rootRank)
@@ -398,6 +435,15 @@ public enum ServePipelineCommand {
                     st.previousTokens.append(st.currentToken)
                     st.position += 1
                     if st.promptCursor + 1 < st.promptIDs.count {
+                        // Snapshot just before the trailing assistant-turn header (<|im_start|>assistant\n<think>\n)
+                        // so Turn 2+ (which formats historical assistant turns without <think>) gets a 100% exact prefix hit!
+                        let snapPoint = max(1, st.promptIDs.count - 5)
+                        if st.maxTokens > 0 && st.promptCursor + 1 == snapPoint,
+                           let snapSlot = (0..<streamCount).last(where: { $0 != s && !slots[$0].active }) {
+                            try engine.streams[snapSlot].clone(from: engine.streams[s], context: engine.context)
+                            slots[snapSlot].position = st.position
+                            slots[snapSlot].previousTokens = st.previousTokens
+                        }
                         // Still prefilling prompt
                         st.promptCursor += 1
                         st.currentToken = st.promptIDs[st.promptCursor]
