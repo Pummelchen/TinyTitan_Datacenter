@@ -432,6 +432,17 @@ public enum ServePipelineCommand {
                 }
             }
             stepCounter &+= 1
+            if stage == 0 && stepCounter % 16 == 0 {
+                let totalAcc = engine.cacheHits + engine.cacheMisses
+                let hitPct = totalAcc > 0 ? Double(engine.cacheHits) * 100.0 / Double(totalAcc) : 0.0
+                let nvmeS = Double(engine.nvmeNanoseconds) / 1e9
+                let cb1S = Double(engine.cb1Nanoseconds) / 1e9
+                let cb3S = Double(engine.cb3Nanoseconds) / 1e9
+                let lmS = Double(engine.lmHeadNanoseconds) / 1e9
+                print(String(format: "[step %llu] cache_hit=%.1f%% (%llu/%llu) nvme=%.2fs cb1=%.2fs cb3=%.2fs lm=%.2fs",
+                             stepCounter, hitPct, engine.cacheHits, totalAcc, nvmeS, cb1S, cb3S, lmS))
+                fflush(stdout)
+            }
         }
     }
 }
@@ -594,23 +605,45 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
                 // Prefill the common prompt ONCE, clone GDN+QSA KV8 state into all K slots, then decode K distinct sections in parallel!
                 let K = effectiveFanout
                 let perPartMax = max(48, (maxTok + K - 1) / K)
+                // 4 Expert-Coherent Micro-Batches of 8: grouping related subsections into the same micro-batch
+                // maximizes MoE expert overlap within each 8-token GPU/NVMe pass while producing a cohesive deep-dive!
                 let sectionAngles = [
-                    "1. High-level overview and core design philosophy",
-                    "2. Memory management, ownership, and safety model",
-                    "3. Compilation, runtime performance, and optimization",
-                    "4. Type system, generics/templates, and abstractions",
-                    "5. Concurrency, parallelism, and async programming",
-                    "6. Standard library, tooling, and ecosystem",
-                    "7. Interoperability, portability, and platform support",
-                    "8. Concrete side-by-side code examples",
-                    "9. Common pitfalls, debugging, and maintenance",
-                    "10. Practical guidelines on when to choose each",
-                    "11. Advanced low-level control and ABI considerations",
-                    "12. Error handling, diagnostics, and testing",
-                    "13. Build systems, package managers, and deployment",
-                    "14. Metaprogramming, macros, and compile-time evaluation",
-                    "15. Real-world production use cases and trade-offs",
-                    "16. Summary and key takeaways"
+                    // MB 0 (slots 0..7): Core Philosophy, Syntax & Type System
+                    "1. Overview and core design goals",
+                    "2. Historical origins and evolution",
+                    "3. Syntax readability and expressiveness",
+                    "4. Static typing and type inference",
+                    "5. Value types vs reference types",
+                    "6. Generics vs templates fundamentals",
+                    "7. Protocol-oriented vs object-oriented design",
+                    "8. Algebraic enums, optionals, and pattern matching",
+                    // MB 1 (slots 8..15): Memory Management, Ownership & Safety
+                    "9. Memory management model: ARC vs RAII",
+                    "10. Stack vs heap allocation and object layout",
+                    "11. Pointer safety, bounds checking, and undefined behavior",
+                    "12. Move semantics, copy-on-write, and ownership",
+                    "13. Reference cycles, weak/unowned vs smart pointers",
+                    "14. Null safety: optionals vs nullable pointers",
+                    "15. Memory layout control and unsafe escape hatches",
+                    "16. Security implications of memory safety defaults",
+                    // MB 2 (slots 16..23): Compilation, Performance & Concurrency
+                    "17. LLVM backend, compilation pipeline, and build times",
+                    "18. Runtime performance, inlining, and zero-cost abstractions",
+                    "19. Binary size, ABI stability, and dynamic dispatch",
+                    "20. Structured concurrency: async/await vs coroutines",
+                    "21. Data-race safety: actors/Sendable vs atomics/mutexes",
+                    "22. SIMD, vectorization, and low-level hardware access",
+                    "23. Error handling overhead: throws vs exceptions/expected",
+                    "24. Profiling, sanitizers, and debugging experience",
+                    // MB 3 (slots 24..31): Ecosystem, Interop & Practical Guidance
+                    "25. Standard library ergonomics and collections",
+                    "26. Package management: SwiftPM vs CMake/vcpkg/Conan",
+                    "27. Direct Swift-C++ interoperability",
+                    "28. Cross-platform support: Apple, Linux, Windows, embedded",
+                    "29. Side-by-side code example: data structures and methods",
+                    "30. Side-by-side code example: concurrency and error handling",
+                    "31. When to choose Swift vs when to choose C++",
+                    "32. Summary comparison and key takeaways"
                 ]
 
                 // Step 1: Prefill the shared prompt + <think>\n\n</think>\n ONCE in a single slot!
