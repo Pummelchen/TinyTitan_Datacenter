@@ -16,10 +16,13 @@
           "tool_call": true,
           "reasoning": true,
           "temperature": false,
-          "attachment": false,
+          "attachment": true,
           "modalities": {
             "input": [
-              "text"
+              "text",
+              "image",
+              "pdf",
+              "video"
             ],
             "output": [
               "text"

@@ -369,6 +369,7 @@ public enum ServeCommand {
         runtime: ProductionRuntime,
         config: DistributedModelRunConfiguration,
         promptIDs: [Int],
+        mediaEmbeddings: [Int: [Float16]] = [:],
         maxTokens: Int,
         mtpDraftK: Int,
         mtpAdapter: MTPDraftPrimitiveAdapter?,
@@ -396,6 +397,7 @@ public enum ServeCommand {
 
         let prefillResults = try runner.prefill(
             tokens: promptIDs,
+            mediaEmbeddings: mediaEmbeddings,
             onPromptHidden: { tokenIndex, hiddenResidual in
                 guard let mtpAdapter, let mtpState else { return }
                 let nextToken = promptIDs[tokenIndex + 1]
@@ -538,6 +540,10 @@ public enum ServeCommand {
                     case .incomplete:
                         continue
                     case .request(let request):
+                        let mediaEmbeddings = try broadcastMediaEmbeddings(
+                            positions: [], rows: [],
+                            transport: runtime.coordinatedTransport, root: rootRank
+                        )
                         _ = try withRequestWatchdog(
                             lifecycle: lifecycle, timeoutSeconds: options.timeoutSeconds
                         ) {
@@ -545,6 +551,7 @@ public enum ServeCommand {
                                 runtime: runtime,
                                 config: config,
                                 promptIDs: request.promptIDs,
+                                mediaEmbeddings: mediaEmbeddings,
                                 maxTokens: request.maxTokens,
                                 mtpDraftK: options.mtpDraftK,
                                 mtpAdapter: mtpAdapter,
@@ -566,8 +573,13 @@ public enum ServeCommand {
                     QwenChatMessage(role: $0.role, content: $0.content)
                 })
             },
-            generateText: { prompt, maxTokens, emit in
-                let promptIDs = tokenizer.encode(prompt)
+            generateMultimodal: { prompt, attachments, maxTokens, emit in
+                let (promptIDs, mediaPositions, mediaRows) = try prepareMultimodalPrompt(
+                    prompt: prompt,
+                    attachments: attachments,
+                    tokenizer: tokenizer,
+                    packagesRoot: options.packagesDirectory
+                )
                 guard !promptIDs.isEmpty else {
                     throw OpenAIServerError.invalidRequest("prompt produced no tokens")
                 }
@@ -593,10 +605,15 @@ public enum ServeCommand {
                         for var frame in frames {
                             try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
                         }
+                        let mediaEmbeddings = try broadcastMediaEmbeddings(
+                            positions: mediaPositions, rows: mediaRows,
+                            transport: runtime.coordinatedTransport, root: rootRank
+                        )
                         return try executeRequest(
                             runtime: runtime,
                             config: config,
                             promptIDs: promptIDs,
+                            mediaEmbeddings: mediaEmbeddings,
                             maxTokens: effectiveMaxTokens,
                             mtpDraftK: options.mtpDraftK,
                             mtpAdapter: mtpAdapter,
@@ -624,5 +641,157 @@ public enum ServeCommand {
                 try server.acceptOne()
             }
         }
+    }
+
+    private static func broadcastMediaEmbeddings(
+        positions: [Int],
+        rows: [[Float]],
+        transport: any DistributedRunnerTransporting,
+        root: Rank
+    ) throws -> [Int: [Float16]] {
+        var header = [Float](repeating: 0, count: controlFrameLength)
+        header[0] = Float(positions.count)
+        let inlineCount = min(positions.count, controlFrameLength - 1)
+        for i in 0..<inlineCount { header[1 + i] = Float(positions[i]) }
+        try transport.broadcastFP32(&header, root: root)
+        let total = Int(header[0])
+        guard total > 0 else { return [:] }
+        var allPositions: [Int] = []
+        allPositions.reserveCapacity(total)
+        let firstChunk = min(total, controlFrameLength - 1)
+        for i in 0..<firstChunk { allPositions.append(Int(header[1 + i])) }
+        var offset = firstChunk
+        while offset < total {
+            var posFrame = [Float](repeating: 0, count: controlFrameLength)
+            let chunk = min(total - offset, controlFrameLength)
+            if positions.count == total {
+                for i in 0..<chunk { posFrame[i] = Float(positions[offset + i]) }
+            }
+            try transport.broadcastFP32(&posFrame, root: root)
+            for i in 0..<chunk { allPositions.append(Int(posFrame[i])) }
+            offset += chunk
+        }
+        var result: [Int: [Float16]] = [:]
+        result.reserveCapacity(total)
+        for i in 0..<total {
+            var row = i < rows.count ? rows[i] : [Float](repeating: 0, count: 2_560)
+            try transport.broadcastFP32(&row, root: root)
+            result[allPositions[i]] = row.map(Float16.init)
+        }
+        return result
+    }
+
+    private static func prepareMultimodalPrompt(
+        prompt: String,
+        attachments: [OpenAIMediaAttachment],
+        tokenizer: QwenRawTokenizer,
+        packagesRoot: URL
+    ) throws -> (tokens: [Int], mediaPositions: [Int], mediaRows: [[Float]]) {
+        guard !attachments.isEmpty else {
+            return (tokenizer.encode(prompt), [], [])
+        }
+        guard Qwen38VisionEncoder.isAvailable(in: packagesRoot) else {
+            throw OpenAIServerError.invalidRequest(
+                "vision sidecar not installed at \(Qwen38VisionEncoder.sidecar(in: packagesRoot).path)"
+            )
+        }
+        let visionStartIDs = tokenizer.encode(Qwen38VisionEncoder.visionStartToken)
+        let visionEndIDs = tokenizer.encode(Qwen38VisionEncoder.visionEndToken)
+        let imagePadIDs = tokenizer.encode(Qwen38VisionEncoder.imagePadToken)
+        let videoPadIDs = tokenizer.encode(Qwen38VisionEncoder.videoPadToken)
+        guard let vsID = visionStartIDs.first,
+              let veID = visionEndIDs.first,
+              let imgPadID = imagePadIDs.first,
+              let vidPadID = videoPadIDs.first
+        else {
+            throw OpenAIServerError.invalidRequest("tokenizer missing Qwen vision special tokens")
+        }
+
+        let imageMarker = "<|vision_start|><|image_pad|><|vision_end|>"
+        let videoMarker = "<|vision_start|><|video_pad|><|vision_end|>"
+        var tokens: [Int] = []
+        var mediaPositions: [Int] = []
+        var mediaRows: [[Float]] = []
+        var attachIdx = 0
+        var cursor = prompt.startIndex
+
+        while cursor < prompt.endIndex {
+            let nextImg = prompt.range(of: imageMarker, range: cursor..<prompt.endIndex)
+            let nextVid = prompt.range(of: videoMarker, range: cursor..<prompt.endIndex)
+            let nextRange: Range<String.Index>?
+            switch (nextImg, nextVid) {
+            case (let a?, let b?): nextRange = a.lowerBound <= b.lowerBound ? a : b
+            case (let a?, nil): nextRange = a
+            case (nil, let b?): nextRange = b
+            case (nil, nil): nextRange = nil
+            }
+            guard let range = nextRange else {
+                tokens.append(contentsOf: tokenizer.encode(String(prompt[cursor..<prompt.endIndex])))
+                break
+            }
+            if cursor < range.lowerBound {
+                tokens.append(contentsOf: tokenizer.encode(String(prompt[cursor..<range.lowerBound])))
+            }
+            guard attachIdx < attachments.count else {
+                throw OpenAIServerError.invalidRequest("media marker count exceeds attachments")
+            }
+            let attachment = attachments[attachIdx]
+            attachIdx += 1
+            switch attachment {
+            case .image(let data):
+                let encoded = try Qwen38VisionEncoder.encode(image: data, packagesRoot: packagesRoot)
+                tokens.append(vsID)
+                for r in 0..<encoded.tokenCount {
+                    mediaPositions.append(tokens.count)
+                    let base = r * encoded.hiddenSize
+                    mediaRows.append(Array(encoded.rows[base..<(base + encoded.hiddenSize)]))
+                    tokens.append(imgPadID)
+                }
+                tokens.append(veID)
+            case .pdf(let data):
+                let pages = try Qwen38VisionEncoder.encode(pdf: data, packagesRoot: packagesRoot)
+                for page in pages {
+                    tokens.append(vsID)
+                    for r in 0..<page.tokenCount {
+                        mediaPositions.append(tokens.count)
+                        let base = r * page.hiddenSize
+                        mediaRows.append(Array(page.rows[base..<(base + page.hiddenSize)]))
+                        tokens.append(imgPadID)
+                    }
+                    tokens.append(veID)
+                }
+            case .video(let data):
+                final class Box: @unchecked Sendable {
+                    var result: Result<EncodedVideo, Error>?
+                }
+                let box = Box()
+                let sem = DispatchSemaphore(value: 0)
+                Task.detached {
+                    do {
+                        box.result = .success(try await Qwen38VisionEncoder.encode(video: data, packagesRoot: packagesRoot))
+                    } catch {
+                        box.result = .failure(error)
+                    }
+                    sem.signal()
+                }
+                sem.wait()
+                let video = try box.result!.get()
+                for g in 0..<video.groupCount {
+                    let ts = String(format: "<%.1f seconds>", video.timestamps[g])
+                    tokens.append(contentsOf: tokenizer.encode(ts))
+                    tokens.append(vsID)
+                    let groupBase = g * video.frameTokenCount
+                    for r in 0..<video.frameTokenCount {
+                        mediaPositions.append(tokens.count)
+                        let base = (groupBase + r) * video.hiddenSize
+                        mediaRows.append(Array(video.rows[base..<(base + video.hiddenSize)]))
+                        tokens.append(vidPadID)
+                    }
+                    tokens.append(veID)
+                }
+            }
+            cursor = range.upperBound
+        }
+        return (tokens, mediaPositions, mediaRows)
     }
 }

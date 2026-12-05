@@ -70,13 +70,123 @@ public struct OpenAIModelList: Codable, Equatable, Sendable {
     }
 }
 
+public enum OpenAIMediaAttachment: Equatable, Sendable {
+    case image(Data)
+    case video(Data)
+    case pdf(Data)
+}
+
 public struct OpenAIChatMessage: Codable, Equatable, Sendable {
     public let role: String
     public let content: String
+    public let attachments: [OpenAIMediaAttachment]
 
-    public init(role: String, content: String) {
+    public init(role: String, content: String, attachments: [OpenAIMediaAttachment] = []) {
         self.role = role
         self.content = content
+        self.attachments = attachments
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case role, content
+    }
+
+    private struct ContentPart: Decodable {
+        struct URLBox: Decodable { let url: String }
+        struct FileBox: Decodable {
+            let file_data: String?
+            let data: String?
+            let filename: String?
+            let mime_type: String?
+        }
+        let type: String
+        let text: String?
+        let image_url: URLBox?
+        let video_url: URLBox?
+        let file: FileBox?
+        let file_data: String?
+        let url: String?
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.role = try container.decode(String.self, forKey: .role)
+        if let str = try? container.decode(String.self, forKey: .content) {
+            self.content = str
+            self.attachments = []
+            return
+        }
+        if let parts = try? container.decode([ContentPart].self, forKey: .content) {
+            var pieces: [String] = []
+            var media: [OpenAIMediaAttachment] = []
+            for part in parts {
+                switch part.type {
+                case "text", "input_text":
+                    if let t = part.text { pieces.append(t) }
+                case "image_url", "input_image":
+                    if let raw = part.image_url?.url ?? part.url {
+                        let (mime, data) = try Self.decodeMediaPayload(raw, defaultMime: "image/png")
+                        if mime.contains("pdf") {
+                            media.append(.pdf(data))
+                        } else {
+                            media.append(.image(data))
+                        }
+                        pieces.append("<|vision_start|><|image_pad|><|vision_end|>")
+                    }
+                case "video_url", "input_video":
+                    if let raw = part.video_url?.url ?? part.url {
+                        let (_, data) = try Self.decodeMediaPayload(raw, defaultMime: "video/mp4")
+                        media.append(.video(data))
+                        pieces.append("<|vision_start|><|video_pad|><|vision_end|>")
+                    }
+                case "file", "input_file":
+                    if let raw = part.file?.file_data ?? part.file?.data ?? part.file_data ?? part.url {
+                        let defaultMime = part.file?.mime_type
+                            ?? ((part.file?.filename?.lowercased().hasSuffix(".pdf") == true) ? "application/pdf" : "application/pdf")
+                        let (mime, data) = try Self.decodeMediaPayload(raw, defaultMime: defaultMime)
+                        if mime.contains("video") {
+                            media.append(.video(data))
+                            pieces.append("<|vision_start|><|video_pad|><|vision_end|>")
+                        } else if mime.contains("image") {
+                            media.append(.image(data))
+                            pieces.append("<|vision_start|><|image_pad|><|vision_end|>")
+                        } else {
+                            media.append(.pdf(data))
+                            pieces.append("<|vision_start|><|image_pad|><|vision_end|>")
+                        }
+                    }
+                default:
+                    if let t = part.text { pieces.append(t) }
+                }
+            }
+            self.content = pieces.joined()
+            self.attachments = media
+            return
+        }
+        self.content = ""
+        self.attachments = []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(role, forKey: .role)
+        try container.encode(content, forKey: .content)
+    }
+
+    private static func decodeMediaPayload(_ raw: String, defaultMime: String) throws -> (mime: String, data: Data) {
+        if raw.hasPrefix("data:"), let comma = raw.firstIndex(of: ",") {
+            let meta = String(raw[raw.index(raw.startIndex, offsetBy: 5)..<comma]).lowercased()
+            let mime = meta.split(separator: ";").first.map(String.init) ?? defaultMime
+            let b64 = String(raw[raw.index(after: comma)...])
+            guard let decoded = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else {
+                throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "invalid base64 media data URL"))
+            }
+            return (mime, decoded)
+        }
+        if let decoded = Data(base64Encoded: raw, options: .ignoreUnknownCharacters) {
+            return (defaultMime, decoded)
+        }
+        throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "unsupported media URL (expected data: base64 URL)"))
     }
 }
 
@@ -155,13 +265,13 @@ public struct OpenAIHTTPResponse: Equatable, Sendable {
 }
 
 public final class OpenAIClusterRouter: @unchecked Sendable {
-    public static let maxRequestBytes = 8 * 1024 * 1024
+    public static let maxRequestBytes = 64 * 1024 * 1024
     public static let maxGenerationTokens = 262_144
 
     private let sessionLock = NSLock()
     private let readinessCheck: () -> Bool
     private let generateText: (
-        String, Int, @escaping (String) throws -> Void
+        String, [OpenAIMediaAttachment], Int, @escaping (String) throws -> Void
     ) throws -> OpenAIGenerationResult
     private let chatPromptFormatter: ([OpenAIChatMessage]) throws -> String
     private let modelID: String
@@ -177,7 +287,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         self.modelCreated = Int(Date().timeIntervalSince1970)
         self.readinessCheck = readinessCheck
         self.chatPromptFormatter = chatPromptFormatter ?? Self.defaultChatPrompt
-        self.generateText = { prompt, maxTokens, emit in
+        self.generateText = { prompt, _, maxTokens, emit in
             let result = try generateText(prompt, maxTokens)
             try emit(result.text)
             return OpenAIGenerationResult(
@@ -201,7 +311,24 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         self.modelCreated = Int(Date().timeIntervalSince1970)
         self.readinessCheck = readinessCheck
         self.chatPromptFormatter = chatPromptFormatter ?? Self.defaultChatPrompt
-        self.generateText = generateText
+        self.generateText = { prompt, _, maxTokens, emit in
+            try generateText(prompt, maxTokens, emit)
+        }
+    }
+
+    public init(
+        modelID: String = "qwen3.8-flash-next-hybrid",
+        readinessCheck: @escaping () -> Bool,
+        chatPromptFormatter: (([OpenAIChatMessage]) throws -> String)? = nil,
+        generateMultimodal: @escaping (
+            String, [OpenAIMediaAttachment], Int, @escaping (String) throws -> Void
+        ) throws -> OpenAIGenerationResult
+    ) {
+        self.modelID = modelID
+        self.modelCreated = Int(Date().timeIntervalSince1970)
+        self.readinessCheck = readinessCheck
+        self.chatPromptFormatter = chatPromptFormatter ?? Self.defaultChatPrompt
+        self.generateText = generateMultimodal
     }
 
     public func handle(
@@ -297,8 +424,10 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         } catch {
             return errorResponse(400, "Bad Request", "unable to render chat prompt: \(bounded(error))")
         }
+        let attachments = req.messages.flatMap(\.attachments)
         return performGeneration(
             prompt: prompt,
+            attachments: attachments,
             maxTokens: maxTokens,
             stream: req.stream == true,
             isChat: true,
@@ -308,6 +437,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
 
     private func performGeneration(
         prompt: String,
+        attachments: [OpenAIMediaAttachment] = [],
         maxTokens: Int,
         stream: Bool,
         isChat: Bool,
@@ -338,7 +468,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     finishReason: nil, usage: nil
                 ))
             }
-            let result = try generateText(prompt, maxTokens) { delta in
+            let result = try generateText(prompt, attachments, maxTokens) { delta in
                 guard stream, !delta.isEmpty else { return }
                 streamStarted = true
                 if isChat {

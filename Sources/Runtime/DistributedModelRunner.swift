@@ -253,6 +253,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
 
     public func prefill(
         tokens: [Int],
+        mediaEmbeddings: [Int: [Float16]] = [:],
         onPromptHidden: ((_ tokenIndex: Int, _ residual: [Float16]) throws -> Void)? = nil
     ) throws -> [DistributedModelStepResult] {
         speculativeCommitResidual = nil
@@ -280,8 +281,13 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                         let startPos = nextPosition
                         var residuals: [[Float16]] = []
                         residuals.reserveCapacity(chunkTokens.count)
-                        for tok in chunkTokens {
-                            let r = try backend.embedding(token: tok)
+                        for (i, tok) in chunkTokens.enumerated() {
+                            let r: [Float16]
+                            if let mediaEmb = mediaEmbeddings[cursor + i] {
+                                r = (0..<4).flatMap { _ in mediaEmb }
+                            } else {
+                                r = try backend.embedding(token: tok)
+                            }
                             try validateResidual(r)
                             residuals.append(r)
                         }
@@ -326,7 +332,8 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                     for index in start..<end {
                         let result = try performForward(
                             token: tokens[index], isDecode: false,
-                            isFinalPrefillToken: index == tokens.count - 1
+                            isFinalPrefillToken: index == tokens.count - 1,
+                            overrideEmbedding: mediaEmbeddings[index]
                         )
                         if index < tokens.count - 1 {
                             try onPromptHidden?(index, residual)
@@ -584,10 +591,15 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
     }
 
     private func performForward(
-        token: Int, isDecode: Bool, isFinalPrefillToken: Bool = false
+        token: Int, isDecode: Bool, isFinalPrefillToken: Bool = false,
+        overrideEmbedding: [Float16]? = nil
     ) throws -> DistributedModelStepResult {
         let position = nextPosition
-        residual = try backend.embedding(token: token)
+        if let mediaEmb = overrideEmbedding {
+            residual = (0..<4).flatMap { _ in mediaEmb }
+        } else {
+            residual = try backend.embedding(token: token)
+        }
         try validateResidual(residual)
         let decision: (logit: Float, token: Int)
         if isDecode,
