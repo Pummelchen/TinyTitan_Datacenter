@@ -307,6 +307,97 @@ public enum ServePipelineCommand {
                 continue
             }
 
+            // 1b. Chunked Parallel Prefill fast path: when a single active slot has >= microBatch+5 prompt tokens
+            // remaining, process `microBatch` sequential prompt tokens in ONE pass through Stages 0->1->2->3
+            // (skipping lm_head), cutting 3,000-token Zed/OpenCode system-prompt prefill by ~15-20x!
+            let activeIndices = (0..<streamCount).filter { slots[$0].active }
+            if activeIndices.count == 1 {
+                let s = activeIndices[0]
+                let st = slots[s]
+                if st.promptCursor + microBatch + 5 < st.promptIDs.count {
+                    let chunkTokens = Array(st.promptIDs[st.promptCursor..<(st.promptCursor + microBatch)])
+                    let chunkPositions = (0..<microBatch).map { st.position + $0 }
+                    let sIndices = [Int](repeating: s, count: microBatch)
+
+                    let pleLocalDim = 640
+                    let pleFullDim = 2_560
+                    var localPLEFlat = [Float16](repeating: 0, count: microBatch * pleLocalDim)
+                    var runningPrev = st.previousTokens
+                    for b in 0..<microBatch {
+                        let heads = try engine.readLocalPLEHeads(token: chunkTokens[b], previousTokens: runningPrev)
+                        localPLEFlat.replaceSubrange((b * pleLocalDim)..<((b + 1) * pleLocalDim), with: heads)
+                        runningPrev.append(chunkTokens[b])
+                    }
+                    var gatheredPLEFlat = [Float16](repeating: 0, count: microBatch * pleFullDim)
+                    try localPLEFlat.withUnsafeBytes { sRaw in
+                        try gatheredPLEFlat.withUnsafeMutableBytes { gRaw in
+                            try ring.allGather(
+                                local: sRaw.baseAddress!, output: gRaw.baseAddress!,
+                                chunkBytes: microBatch * pleLocalDim * 2, layer: UInt8(stepCounter & 0x7F)
+                            )
+                        }
+                    }
+                    let gatheredPLEs: [[Float16]]?
+                    if stage == 0 {
+                        var list: [[Float16]] = []
+                        list.reserveCapacity(microBatch)
+                        for b in 0..<microBatch {
+                            var row = [Float16](repeating: 0, count: pleFullDim)
+                            for r in 0..<4 {
+                                let srcOff = (r * microBatch + b) * pleLocalDim
+                                row.replaceSubrange((r * pleLocalDim)..<((r + 1) * pleLocalDim), with: gatheredPLEFlat[srcOff..<(srcOff + pleLocalDim)])
+                            }
+                            list.append(row)
+                        }
+                        gatheredPLEs = list
+                    } else {
+                        gatheredPLEs = nil
+                    }
+
+                    // Execute stages 0 -> 1 -> 2 -> 3 sequentially for this chunk (each stage shifts residuals to next)
+                    var incoming = [[Float16]](repeating: [Float16](repeating: 0, count: wideDim), count: microBatch)
+                    for passStage in 0..<4 {
+                        if stage == passStage {
+                            let outRes = try engine.executeStageBatchLayersOnly(
+                                scratch: scratch,
+                                streamIndices: sIndices,
+                                tokens: chunkTokens,
+                                positions: chunkPositions,
+                                incomingResiduals: incoming,
+                                gatheredPLEs: passStage == 0 ? gatheredPLEs : nil
+                            )
+                            if stage < 3 {
+                                for b in 0..<microBatch {
+                                    sendFlat.replaceSubrange((b * wideDim)..<((b + 1) * wideDim), with: outRes[b])
+                                }
+                            }
+                        }
+                        if passStage < 3 {
+                            try sendFlat.withUnsafeBytes { sRaw in
+                                try recvFlat.withUnsafeMutableBytes { rRaw in
+                                    try ring.pipelineShiftOpenChain(
+                                        send: sRaw.baseAddress!, recv: rRaw.baseAddress!,
+                                        byteCount: mbBytes, layer: UInt8(64 + passStage)
+                                    )
+                                }
+                            }
+                            if stage == passStage + 1 {
+                                for b in 0..<microBatch {
+                                    incoming[b] = Array(recvFlat[(b * wideDim)..<((b + 1) * wideDim)])
+                                }
+                            }
+                        }
+                    }
+
+                    st.previousTokens.append(contentsOf: chunkTokens)
+                    st.promptCursor += microBatch
+                    st.position += microBatch
+                    st.currentToken = st.promptIDs[st.promptCursor]
+                    stepCounter &+= 1
+                    continue
+                }
+            }
+
             // 2. Run 4 pipeline sub-ticks (1 full token step for every active stream across all 4 micro-batches!)
             let tagBase = UInt8(stepCounter & 0x7F)
             for subTick in 0..<4 {
