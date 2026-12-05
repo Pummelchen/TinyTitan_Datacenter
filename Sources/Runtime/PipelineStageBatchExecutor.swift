@@ -259,12 +259,131 @@ extension PipelineStageFullEngine {
         return (outResiduals, nil)
     }
 
+    /// Ping-pong 2-half stage execution: splits `B` tokens into `halfA` (`B/2`) and `halfB` (`B/2`) and overlaps
+    /// GPU `CB1` of one half with `MTLIOCommandQueue` NVMe expert loads of the other half on every layer!
+    public func executeStageBatchLayersOnlyPingPong(
+        scratchFull: PipelineStageBatchScratch,
+        scratchA: PipelineStageBatchScratch,
+        scratchB: PipelineStageBatchScratch,
+        streamIndices: [Int],
+        tokens: [Int],
+        positions: [Int],
+        incomingResiduals: [[Float16]],
+        gatheredPLEs: [[Float16]]?
+    ) throws -> [[Float16]] {
+        let B = streamIndices.count
+        let half = B / 2
+        precondition(B % 2 == 0 && half == scratchA.batchSize && half == scratchB.batchSize)
+        let W = Self.wideDim
+        let sA = Array(streamIndices[0..<half])
+        let sB = Array(streamIndices[half..<B])
+        let pA = Array(positions[0..<half])
+        let pB = Array(positions[half..<B])
+        let pleA: [[Float16]]? = gatheredPLEs.map { Array($0[0..<half]) }
+        let pleB: [[Float16]]? = gatheredPLEs.map { Array($0[half..<B]) }
+
+        let wPtrA = scratchA.wideBuf.contents().bindMemory(to: Float.self, capacity: half * W)
+        let wPtrB = scratchB.wideBuf.contents().bindMemory(to: Float.self, capacity: half * W)
+        if stage == 0 {
+            for b in 0..<half {
+                let rowA = try embed(token: tokens[b])
+                let rowB = try embed(token: tokens[half + b])
+                let base = b * W
+                for i in 0..<W {
+                    wPtrA[base + i] = Float(rowA[i])
+                    wPtrB[base + i] = Float(rowB[i])
+                }
+            }
+        } else {
+            for b in 0..<half {
+                let rowA = incomingResiduals[b]
+                let rowB = incomingResiduals[half + b]
+                let base = b * W
+                for i in 0..<W {
+                    wPtrA[base + i] = Float(rowA[i])
+                    wPtrB[base + i] = Float(rowB[i])
+                }
+            }
+        }
+
+        let firstLayer = layerRange.lowerBound
+        let lastLayer = layerRange.upperBound - 1
+        var waitA = try executeLayerPhase1AndStartIO(scratch: scratchA, streamIndices: sA, layer: firstLayer, positions: pA, resetPin: true)
+        for layer in layerRange {
+            if layer == 1, let pB_ple = pleB {
+                try applyPLEBatchInPlace(scratch: scratchB, streamIndices: sB, gatheredPLEs: pB_ple)
+            }
+            // GPU runs CB1(B, layer) while NVMe streams A's misses for `layer`!
+            let waitB = try executeLayerPhase1AndStartIO(scratch: scratchB, streamIndices: sB, layer: layer, positions: pB, resetPin: false)
+            // GPU runs CB3(A, layer) while NVMe streams B's misses for `layer`!
+            try executeLayerPhase2MoE(scratch: scratchA, batchSize: half, layer: layer, ioWaitVal: waitA, waitForCompletion: (layer == lastLayer || (stage == 0 && layer == 0)))
+            if layer + 1 < layerRange.upperBound {
+                if layer + 1 == 1, let pA_ple = pleA {
+                    try applyPLEBatchInPlace(scratch: scratchA, streamIndices: sA, gatheredPLEs: pA_ple)
+                }
+                // GPU runs CB1(A, layer+1) while NVMe is still streaming/finishing B's misses!
+                waitA = try executeLayerPhase1AndStartIO(scratch: scratchA, streamIndices: sA, layer: layer + 1, positions: pA, resetPin: false)
+            }
+            try executeLayerPhase2MoE(scratch: scratchB, batchSize: half, layer: layer, ioWaitVal: waitB, waitForCompletion: (layer == lastLayer || (stage == 0 && layer == 0)))
+        }
+
+        for b in 0..<B {
+            if stage == 0 {
+                streams[streamIndices[b]].previousTokens.append(tokens[b])
+            }
+            streams[streamIndices[b]].position = positions[b] + 1
+        }
+
+        if stage == 3 {
+            // Assemble full B rows into scratchFull.wideBuf for computeStage3MixerHidden
+            let halfBytes = half * W * 4
+            memcpy(scratchFull.wideBuf.contents(), scratchA.wideBuf.contents(), halfBytes)
+            memcpy(scratchFull.wideBuf.contents().advanced(by: halfBytes), scratchB.wideBuf.contents(), halfBytes)
+            return []
+        }
+
+        var outResiduals: [[Float16]] = []
+        outResiduals.reserveCapacity(B)
+        for b in 0..<half {
+            let base = b * W
+            var row = [Float16](repeating: 0, count: W)
+            for i in 0..<W {
+                let v = Float16(wPtrA[base + i])
+                if !v.isFinite { throw PipelineFullEngineError.nonFiniteResidual(layer: lastLayer) }
+                row[i] = v
+            }
+            outResiduals.append(row)
+        }
+        for b in 0..<half {
+            let base = b * W
+            var row = [Float16](repeating: 0, count: W)
+            for i in 0..<W {
+                let v = Float16(wPtrB[base + i])
+                if !v.isFinite { throw PipelineFullEngineError.nonFiniteResidual(layer: lastLayer) }
+                row[i] = v
+            }
+            outResiduals.append(row)
+        }
+        return outResiduals
+    }
+
     private func executeLayerBatchInPlace(
         scratch: PipelineStageBatchScratch,
         streamIndices: [Int],
         layer: Int,
         positions: [Int]
     ) throws {
+        let ioWaitVal = try executeLayerPhase1AndStartIO(scratch: scratch, streamIndices: streamIndices, layer: layer, positions: positions, resetPin: true)
+        try executeLayerPhase2MoE(scratch: scratch, batchSize: streamIndices.count, layer: layer, ioWaitVal: ioWaitVal, waitForCompletion: (layer == layerRange.upperBound - 1 || (stage == 0 && layer == 0)))
+    }
+
+    private func executeLayerPhase1AndStartIO(
+        scratch: PipelineStageBatchScratch,
+        streamIndices: [Int],
+        layer: Int,
+        positions: [Int],
+        resetPin: Bool
+    ) throws -> UInt64? {
         let B = streamIndices.count
         let D = Self.hiddenDim
         let W = Self.wideDim
@@ -286,7 +405,6 @@ extension PipelineStageFullEngine {
         let mlpNorm = try denseBuffer(named: "\(mlpHCPrefix).hc_norm")
         let mlpDown = try denseBuffer(named: "\(mlpHCPrefix).input_mix_weight_down.weight")
         let mlpUp = try denseBuffer(named: "\(mlpHCPrefix).input_mix_weight_up.weight")
-        let mlpInject = try denseBuffer(named: "\(mlpHCPrefix).block_inject_weight.weight")
         let routerBuf = try denseBuffer(named: "model.language_model.layers.\(layer).mlp.gate.weight")
 
         if !isQSA {
@@ -506,7 +624,7 @@ extension PipelineStageFullEngine {
                 uniqueExperts.append(r.expertID)
             }
         }
-        let (slots, ioWaitVal) = try resolveAndLoadExpertsAsync(layer: UInt8(layer), expertIDs: uniqueExperts)
+        let (slots, ioWaitVal) = try resolveAndLoadExpertsAsync(layer: UInt8(layer), expertIDs: uniqueExperts, resetPin: resetPin)
         let gateUpBytes = UInt64(640 * 2 * (D / 64) * 36)
         var availableSlices: [PrefillExpertSliceDescriptor] = []
         availableSlices.reserveCapacity(uniqueExperts.count)
@@ -521,6 +639,20 @@ extension PipelineStageFullEngine {
         }
         let plan = try PrefillExpertBatchPlan(tokenRoutes: tokenRoutes, availableSlices: availableSlices)
         scratch.expertBatchBuffers.update(plan: plan)
+        return ioWaitVal
+    }
+
+    private func executeLayerPhase2MoE(
+        scratch: PipelineStageBatchScratch,
+        batchSize B: Int,
+        layer: Int,
+        ioWaitVal: UInt64?,
+        waitForCompletion: Bool
+    ) throws {
+        let D = Self.hiddenDim
+        let W = Self.wideDim
+        let S = Self.hcStreams
+        let mlpInject = try denseBuffer(named: "model.language_model.layers.\(layer).mlp_hyper_connection.block_inject_weight.weight")
         let batchBuffers = scratch.expertBatchBuffers
 
         // 3. CB 3: Deduplicated Batched Exact-Q4 MoE + Fused Sum + MLP HC Write (hardware MTLSharedEvent wait on Metal I/O!)
@@ -546,7 +678,7 @@ extension PipelineStageFullEngine {
             try MetalOps.encodeHCWriteInjectLogitsBatch(context: context, commandBuffer: cb, wide: scratch.wideBuf, blockOut: scratch.blockOutBuf, logits: scratch.hcLogitsBuf, hiddenDim: D, streams: S, batchSize: B)
             try MetalOps.encodeRoundFP16Inplace(context: context, commandBuffer: cb, buffer: scratch.wideBuf, count: B * W)
             cb.commit()
-            if layer == layerRange.upperBound - 1 || (stage == 0 && layer == 0) {
+            if waitForCompletion {
                 cb.waitUntilCompleted()
             }
         }

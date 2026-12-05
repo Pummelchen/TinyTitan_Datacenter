@@ -678,19 +678,20 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
 
     /// Non-blocking Metal I/O expert resolver: starts sorted NVMe->MTLBuffer loads in hardware and returns
     /// an `ioEvent` value for the GPU compute command buffer to `encodeWaitForEvent` with zero CPU stall.
-    func resolveAndLoadExpertsAsync(layer: UInt8, expertIDs: [Int]) throws -> (slots: [Int], waitEventValue: UInt64?) {
-        try resolveAndLoadExpertsInternal(layer: layer, expertIDs: expertIDs, async: true)
+    func resolveAndLoadExpertsAsync(layer: UInt8, expertIDs: [Int], resetPin: Bool = true) throws -> (slots: [Int], waitEventValue: UInt64?) {
+        try resolveAndLoadExpertsInternal(layer: layer, expertIDs: expertIDs, async: true, resetPin: resetPin)
     }
 
     private func resolveAndLoadExpertsInternal(
         layer: UInt8,
         expertIDs: [Int],
-        async: Bool
+        async: Bool,
+        resetPin: Bool = true
     ) throws -> (slots: [Int], waitEventValue: UInt64?) {
         var slots: [Int] = []
         slots.reserveCapacity(expertIDs.count)
         var misses: [(entry: PipelineStageExpertEntry, bufferOffset: Int)] = []
-        pinGeneration &+= 1
+        if resetPin { pinGeneration &+= 1 }
         let gen = pinGeneration
 
         var pendingMissIndices: [Int] = []

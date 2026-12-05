@@ -190,6 +190,9 @@ public enum ServePipelineCommand {
         let rootRank = Rank(rawValue: 0)!
         let slots = (0..<streamCount).map { _ in SlotState() }
         let scratch = try PipelineStageBatchScratch(context: engine.context, stage: stage, batchSize: microBatch, maxSeqLen: engine.maxSeqLen)
+        let enablePingPong = (ProcessInfo.processInfo.environment["TTDD_PINGPONG"] != "0") && microBatch >= 2 && microBatch % 2 == 0
+        let scratchA: PipelineStageBatchScratch? = enablePingPong ? try PipelineStageBatchScratch(context: engine.context, stage: stage, batchSize: microBatch / 2, maxSeqLen: engine.maxSeqLen) : nil
+        let scratchB: PipelineStageBatchScratch? = enablePingPong ? try PipelineStageBatchScratch(context: engine.context, stage: stage, batchSize: microBatch / 2, maxSeqLen: engine.maxSeqLen) : nil
         let wideDim = PipelineStageFullEngine.wideDim
         let wideBytes = wideDim * 2
         let mbBytes = microBatch * wideBytes
@@ -354,14 +357,28 @@ public enum ServePipelineCommand {
                 }
 
                 let incoming = sIndices.map { stageRes[$0] }
-                let outResiduals = try engine.executeStageBatchLayersOnly(
-                    scratch: scratch,
-                    streamIndices: sIndices,
-                    tokens: tokens,
-                    positions: positions,
-                    incomingResiduals: incoming,
-                    gatheredPLEs: gatheredPLEs
-                )
+                let outResiduals: [[Float16]]
+                if let sA = scratchA, let sB = scratchB {
+                    outResiduals = try engine.executeStageBatchLayersOnlyPingPong(
+                        scratchFull: scratch,
+                        scratchA: sA,
+                        scratchB: sB,
+                        streamIndices: sIndices,
+                        tokens: tokens,
+                        positions: positions,
+                        incomingResiduals: incoming,
+                        gatheredPLEs: gatheredPLEs
+                    )
+                } else {
+                    outResiduals = try engine.executeStageBatchLayersOnly(
+                        scratch: scratch,
+                        streamIndices: sIndices,
+                        tokens: tokens,
+                        positions: positions,
+                        incomingResiduals: incoming,
+                        gatheredPLEs: gatheredPLEs
+                    )
+                }
                 if stage < 3 {
                     for b in 0..<microBatch {
                         sendFlat.replaceSubrange((b * wideDim)..<((b + 1) * wideDim), with: outResiduals[b])
