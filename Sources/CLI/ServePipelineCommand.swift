@@ -14,15 +14,18 @@ public enum ServePipelineCommand {
     private final class QueuedRequest: @unchecked Sendable {
         let promptIDs: [Int]
         let maxTokens: Int
+        let cloneFromSlot: Int
         let onToken: (Int) throws -> Void
         let done = DispatchSemaphore(value: 0)
+        var assignedSlot: Int = -1
         var generatedTokens: [Int] = []
         var finishReason: OpenAIFinishReason = .stop
         var error: Error?
 
-        init(promptIDs: [Int], maxTokens: Int, onToken: @escaping (Int) throws -> Void) {
+        init(promptIDs: [Int], maxTokens: Int, cloneFromSlot: Int = -1, onToken: @escaping (Int) throws -> Void) {
             self.promptIDs = promptIDs
             self.maxTokens = maxTokens
+            self.cloneFromSlot = cloneFromSlot
             self.onToken = onToken
         }
     }
@@ -133,12 +136,12 @@ public enum ServePipelineCommand {
                 tokenizer: tokenizer,
                 maxContext: maxContext,
                 fanout: min(fanout, streamCount),
-                enqueue: { promptIDs, maxTokens, onToken in
-                    let req = QueuedRequest(promptIDs: promptIDs, maxTokens: maxTokens, onToken: onToken)
+                enqueue: { promptIDs, maxTokens, cloneFromSlot, onToken in
+                    let req = QueuedRequest(promptIDs: promptIDs, maxTokens: maxTokens, cloneFromSlot: cloneFromSlot, onToken: onToken)
                     queue.enqueue(req)
                     req.done.wait()
                     if let err = req.error { throw err }
-                    return (req.generatedTokens, req.finishReason)
+                    return (req.generatedTokens, req.finishReason, req.assignedSlot)
                 }
             )
             server.startInBackground()
@@ -181,7 +184,7 @@ public enum ServePipelineCommand {
 
         while true {
             // 1. Admit newly arrived HTTP requests into free slots (rank 0 decides, broadcasts to all ranks)
-            var admitFrame = [Float](repeating: 0, count: 1 + streamCount * 3)
+            var admitFrame = [Float](repeating: 0, count: 1 + streamCount * 4)
             var admittedPairs: [(slot: Int, req: QueuedRequest)] = []
             if stage == 0 {
                 let freeSlots = (0..<streamCount).filter { !slots[$0].active }
@@ -190,9 +193,11 @@ public enum ServePipelineCommand {
                     admitFrame[0] = Float(newlyQueued.count)
                     for (i, req) in newlyQueued.enumerated() {
                         let s = freeSlots[i]
-                        admitFrame[1 + i * 3] = Float(s)
-                        admitFrame[1 + i * 3 + 1] = Float(req.promptIDs.count)
-                        admitFrame[1 + i * 3 + 2] = Float(req.maxTokens)
+                        req.assignedSlot = s
+                        admitFrame[1 + i * 4] = Float(s)
+                        admitFrame[1 + i * 4 + 1] = Float(req.promptIDs.count)
+                        admitFrame[1 + i * 4 + 2] = Float(req.maxTokens)
+                        admitFrame[1 + i * 4 + 3] = Float(req.cloneFromSlot)
                         admittedPairs.append((s, req))
                     }
                 }
@@ -200,9 +205,10 @@ public enum ServePipelineCommand {
             try ring.broadcastFP32(&admitFrame, root: rootRank)
             let admitCount = Int(admitFrame[0])
             for i in 0..<admitCount {
-                let s = Int(admitFrame[1 + i * 3])
-                let pLen = Int(admitFrame[1 + i * 3 + 1])
-                let maxT = Int(admitFrame[1 + i * 3 + 2])
+                let s = Int(admitFrame[1 + i * 4])
+                let pLen = Int(admitFrame[1 + i * 4 + 1])
+                let maxT = Int(admitFrame[1 + i * 4 + 2])
+                let cloneSrc = Int(admitFrame[1 + i * 4 + 3])
                 var pTokens: [Int] = []
                 pTokens.reserveCapacity(pLen)
                 var offset = 0
@@ -217,16 +223,24 @@ public enum ServePipelineCommand {
                     for j in 0..<chunk { pTokens.append(Int(tokFrame[j])) }
                     offset += chunk
                 }
-                engine.streams[s].reset()
                 let st = slots[s]
+                if cloneSrc >= 0 && cloneSrc < streamCount {
+                    if cloneSrc != s {
+                        try engine.streams[s].clone(from: engine.streams[cloneSrc], context: engine.context)
+                    }
+                    st.position = engine.streams[s].position
+                    st.previousTokens = engine.streams[s].previousTokens
+                } else {
+                    engine.streams[s].reset()
+                    st.position = 0
+                    st.previousTokens.removeAll(keepingCapacity: true)
+                }
                 st.active = true
                 st.promptIDs = pTokens
                 st.promptCursor = 0
                 st.maxTokens = maxT
                 st.generatedCount = 0
                 st.currentToken = pTokens[0]
-                st.position = 0
-                st.previousTokens.removeAll(keepingCapacity: true)
                 st.request = stage == 0 ? admittedPairs[i].req : nil
             }
 
@@ -370,6 +384,14 @@ public enum ServePipelineCommand {
                         // Still prefilling prompt
                         st.promptCursor += 1
                         st.currentToken = st.promptIDs[st.promptCursor]
+                    } else if st.maxTokens == 0 {
+                        // Shared-prefix prefill complete: keep GDN+QSA state in slot `s` for cloning and release slot
+                        if let req = st.request {
+                            req.finishReason = .stop
+                            req.done.signal()
+                        }
+                        st.active = false
+                        st.request = nil
                     } else {
                         // Decode token emitted!
                         st.generatedCount += 1
@@ -405,7 +427,7 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
     private let tokenizer: QwenRawTokenizer
     private let maxContext: Int
     private let fanout: Int
-    private let enqueue: @Sendable ([Int], Int, @escaping (Int) throws -> Void) throws -> ([Int], OpenAIFinishReason)
+    private let enqueue: @Sendable ([Int], Int, Int, @escaping (Int) throws -> Void) throws -> ([Int], OpenAIFinishReason, Int)
 
     init(
         host: String,
@@ -414,7 +436,7 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
         tokenizer: QwenRawTokenizer,
         maxContext: Int,
         fanout: Int = 1,
-        enqueue: @escaping @Sendable ([Int], Int, @escaping (Int) throws -> Void) throws -> ([Int], OpenAIFinishReason)
+        enqueue: @escaping @Sendable ([Int], Int, Int, @escaping (Int) throws -> Void) throws -> ([Int], OpenAIFinishReason, Int)
     ) throws {
         self.modelID = modelID
         self.tokenizer = tokenizer
@@ -540,7 +562,7 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
 
             if effectiveFanout == 1 {
                 var detok = QwenIncrementalDetokenizer(tokenizer: tokenizer)
-                let (tokens, finish) = try enqueue(basePromptIDs, maxTok) { token in
+                let (tokens, finish, _) = try enqueue(basePromptIDs, maxTok, -1) { token in
                     let delta = try detok.append(token)
                     if isStream { emitSSEChunk(delta) }
                 }
@@ -548,8 +570,8 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
                 finalFinish = finish
                 combinedText = detok.text
             } else {
-                // Parallel-section fan-out: dispatch K focused sub-sections simultaneously across the 4-stage pipeline,
-                // stream Part 1 live, and post-process & stitch Parts 2..K in order into one normal OpenAI reply.
+                // 1x Shared-Prefix Prefill + Instant State Clone + K Parallel Section Decodes:
+                // Prefill the common prompt ONCE, clone GDN+QSA KV8 state into all K slots, then decode K distinct sections in parallel!
                 let K = effectiveFanout
                 let perPartMax = max(48, (maxTok + K - 1) / K)
                 final class FanoutState: @unchecked Sendable {
@@ -579,34 +601,40 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
                     "9. Common pitfalls, debugging, and maintenance",
                     "10. Practical guidelines on when to choose each",
                     "11. Advanced low-level control and ABI considerations",
-                    "12. Summary and key takeaways"
+                    "12. Error handling, diagnostics, and testing",
+                    "13. Build systems, package managers, and deployment",
+                    "14. Metaprogramming, macros, and compile-time evaluation",
+                    "15. Real-world production use cases and trade-offs",
+                    "16. Summary and key takeaways"
                 ]
 
+                // Step 1: Prefill the shared prompt + <think>\n\n</think>\n ONCE in a single slot!
+                let sharedPrefixPrompt = basePrompt + "<think>\n\n</think>\n"
+                let sharedPrefixIDs = tokenizer.encode(sharedPrefixPrompt)
+                let (_, _, prefixSlot) = try enqueue(sharedPrefixIDs, 0, -1) { _ in }
+
+                // Step 2: Clone prefixSlot -> K parallel slots, each continuing directly with its own section heading!
                 for p in 0..<K {
-                    var msgs = baseMessages
-                    let angle = p < sectionAngles.count ? sectionAngles[p] : "Section \(p + 1) of \(K): additional technical details and examples"
-                    let directive = "Write ONLY this specific section of the answer: \(angle). Start with a concise markdown heading for this topic, do not repeat other sections, and write direct technical prose/code."
-                    if let lastIdx = msgs.lastIndex(where: { $0.role == "user" }) {
-                        msgs[lastIdx] = QwenChatMessage(role: "user", content: "\(msgs[lastIdx].content)\n\nFocus strictly on: \(directive)")
-                    } else {
-                        msgs.append(QwenChatMessage(role: "user", content: directive))
-                    }
-                    // Pre-close <think> so Qwen3.8-Flash-Next writes direct final answer prose/code immediately
-                    let subPrompt = try tokenizer.formatChatPrompt(messages: msgs) + "<think>\n\n</think>\n"
-                    let subIDs = tokenizer.encode(subPrompt)
-                    let subMax = min(perPartMax, max(1, maxContext - subIDs.count))
+                    let angle = p < sectionAngles.count ? sectionAngles[p] : "\(p + 1). Additional technical details"
+                    let suffixText = "\n## \(angle)\n"
+                    let suffixIDs = tokenizer.encode(suffixText)
+                    let subMax = min(perPartMax, max(1, maxContext - sharedPrefixIDs.count - suffixIDs.count))
                     let sem = partDone[p]
+                    let headingPrefix = "## \(angle)\n"
                     DispatchQueue.global(qos: .userInitiated).async {
                         do {
                             var detok = QwenIncrementalDetokenizer(tokenizer: self.tokenizer)
-                            let (toks, fin) = try self.enqueue(subIDs, subMax) { token in
+                            if p == 0 && isStream {
+                                emitSSEChunk(headingPrefix)
+                            }
+                            let (toks, fin, _) = try self.enqueue(suffixIDs, subMax, prefixSlot) { token in
                                 let delta = try detok.append(token)
                                 if p == 0 && isStream {
                                     emitSSEChunk(delta)
                                 }
                             }
                             state.lock.lock()
-                            state.texts[p] = detok.text
+                            state.texts[p] = headingPrefix + detok.text
                             state.tokenCounts[p] = toks.count
                             state.finishes[p] = fin
                             state.lock.unlock()

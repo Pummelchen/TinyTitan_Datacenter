@@ -110,6 +110,39 @@ public final class PipelineStageStreamState: @unchecked Sendable {
         previousTokens.removeAll(keepingCapacity: true)
         position = 0
     }
+
+    /// Fast unified-memory state clone (GDN + QSA KV8 + PLE history) for 1x shared-prefix prefill fan-out.
+    public func clone(from src: PipelineStageStreamState, context: MetalContext) throws {
+        try ensureSeqCapacity(max(1, src.position), context: context)
+        for i in 0..<gdnRecurrentStates.count {
+            memcpy(gdnRecurrentStates[i].contents(), src.gdnRecurrentStates[i].contents(), gdnRecurrentStates[i].length)
+            memcpy(gdnConvStates[i].contents(), src.gdnConvStates[i].contents(), gdnConvStates[i].length)
+        }
+        let kvBytes = src.position * PipelineStageFullEngine.qsaKVHeads * PipelineStageFullEngine.qsaHeadDim
+        let sbBytes = src.position * PipelineStageFullEngine.qsaKVHeads * 2
+        let pooledBytes = (src.position / PipelineStageFullEngine.indexerCompressRatio + 1) * PipelineStageFullEngine.indexerHeadDim * 2
+        for i in 0..<qsaKCache.count {
+            if kvBytes > 0 {
+                memcpy(qsaKCache[i].contents(), src.qsaKCache[i].contents(), min(kvBytes, qsaKCache[i].length))
+                memcpy(qsaVCache[i].contents(), src.qsaVCache[i].contents(), min(kvBytes, qsaVCache[i].length))
+            }
+            if sbBytes > 0 {
+                memcpy(qsaKScales[i].contents(), src.qsaKScales[i].contents(), min(sbBytes, qsaKScales[i].length))
+                memcpy(qsaKBiases[i].contents(), src.qsaKBiases[i].contents(), min(sbBytes, qsaKBiases[i].length))
+                memcpy(qsaVScales[i].contents(), src.qsaVScales[i].contents(), min(sbBytes, qsaVScales[i].length))
+                memcpy(qsaVBiases[i].contents(), src.qsaVBiases[i].contents(), min(sbBytes, qsaVBiases[i].length))
+            }
+            if pooledBytes > 0 {
+                memcpy(qsaPooledIndexKeys[i].contents(), src.qsaPooledIndexKeys[i].contents(), min(pooledBytes, qsaPooledIndexKeys[i].length))
+            }
+            memcpy(qsaRawIndexKeys[i].contents(), src.qsaRawIndexKeys[i].contents(), qsaRawIndexKeys[i].length)
+        }
+        if let dstPLE = pleHistory, let srcPLE = src.pleHistory {
+            memcpy(dstPLE.history.contents(), srcPLE.history.contents(), dstPLE.history.length)
+        }
+        self.previousTokens = src.previousTokens
+        self.position = src.position
+    }
 }
 
 /// Complete 12-layer Exact-Q4 + Exact-Q8/BF16 Pipeline Stage Engine for Plan V4.
