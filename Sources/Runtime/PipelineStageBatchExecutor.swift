@@ -506,7 +506,7 @@ extension PipelineStageFullEngine {
                 uniqueExperts.append(r.expertID)
             }
         }
-        let slots = try resolveAndLoadExperts(layer: UInt8(layer), expertIDs: uniqueExperts)
+        let (slots, ioWaitVal) = try resolveAndLoadExpertsAsync(layer: UInt8(layer), expertIDs: uniqueExperts)
         let gateUpBytes = UInt64(640 * 2 * (D / 64) * 36)
         var availableSlices: [PrefillExpertSliceDescriptor] = []
         availableSlices.reserveCapacity(uniqueExperts.count)
@@ -523,11 +523,14 @@ extension PipelineStageFullEngine {
         scratch.expertBatchBuffers.update(plan: plan)
         let batchBuffers = scratch.expertBatchBuffers
 
-        // 3. CB 3: Deduplicated Batched Exact-Q4 MoE + Fused Sum + MLP HC Write (sharedCB already completed in-order on same queue!)
+        // 3. CB 3: Deduplicated Batched Exact-Q4 MoE + Fused Sum + MLP HC Write (hardware MTLSharedEvent wait on Metal I/O!)
         let tCB3 = DispatchTime.now().uptimeNanoseconds
         try autoreleasepool {
             guard let cb = context.commandQueue.makeCommandBuffer() else {
                 throw PipelineFullEngineError.commandBufferFailed
+            }
+            if let waitVal = ioWaitVal, let ev = ioEvent {
+                cb.encodeWaitForEvent(ev, value: waitVal)
             }
             try MetalOps.encodeSlicedQ4ExpertBatch(
                 context: context, commandBuffer: cb,

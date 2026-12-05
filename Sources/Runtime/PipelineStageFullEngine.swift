@@ -185,8 +185,12 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
     private var keyToSlot: [UInt32: Int] = [:]
     private var slotFreq: [UInt16]
     private var slotStamp: [UInt64]
+    private var slotPinnedStamp: [UInt64]
+    private var pinGeneration: UInt64 = 0
     private var accessCounter: UInt64 = 0
     private var freeSlotCursor = 0
+    let ioEvent: (any MTLSharedEvent)?
+    private var ioEventValue: UInt64 = 0
 
     // Optional local PLE ngram table reader (from ~/Downloads/TTDD/models/qwen38-flash-next-hybrid/node{stage+1})
     private let pleConstants: DistributedPLEConstants?
@@ -301,6 +305,8 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
         self.slotToKey = [UInt32?](repeating: nil, count: cacheCapacity)
         self.slotFreq = [UInt16](repeating: 0, count: cacheCapacity)
         self.slotStamp = [UInt64](repeating: 0, count: cacheCapacity)
+        self.slotPinnedStamp = [UInt64](repeating: 0, count: cacheCapacity)
+        self.ioEvent = context.device.makeSharedEvent()
 
         // Load PLE ngram_table placements and ple_constants from existing TP node package (0 extra disk)
         let tpManifestURL = tpPackageRoot.appendingPathComponent("manifest.json")
@@ -666,11 +672,26 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
     }
 
     func resolveAndLoadExperts(layer: UInt8, expertIDs: [Int]) throws -> [Int] {
+        let (slots, _) = try resolveAndLoadExpertsInternal(layer: layer, expertIDs: expertIDs, async: false)
+        return slots
+    }
+
+    /// Non-blocking Metal I/O expert resolver: starts sorted NVMe->MTLBuffer loads in hardware and returns
+    /// an `ioEvent` value for the GPU compute command buffer to `encodeWaitForEvent` with zero CPU stall.
+    func resolveAndLoadExpertsAsync(layer: UInt8, expertIDs: [Int]) throws -> (slots: [Int], waitEventValue: UInt64?) {
+        try resolveAndLoadExpertsInternal(layer: layer, expertIDs: expertIDs, async: true)
+    }
+
+    private func resolveAndLoadExpertsInternal(
+        layer: UInt8,
+        expertIDs: [Int],
+        async: Bool
+    ) throws -> (slots: [Int], waitEventValue: UInt64?) {
         var slots: [Int] = []
         slots.reserveCapacity(expertIDs.count)
         var misses: [(entry: PipelineStageExpertEntry, bufferOffset: Int)] = []
-        var pinnedThisBatch: Set<Int> = []
-        pinnedThisBatch.reserveCapacity(expertIDs.count)
+        pinGeneration &+= 1
+        let gen = pinGeneration
 
         var pendingMissIndices: [Int] = []
         for (idx, eid) in expertIDs.enumerated() {
@@ -684,7 +705,7 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
                 if slotFreq[existing] < 1000 { slotFreq[existing] &+= 1 }
                 slotStamp[existing] = accessCounter
                 slots.append(existing)
-                pinnedThisBatch.insert(existing)
+                slotPinnedStamp[existing] = gen
             } else {
                 slots.append(-1)
                 pendingMissIndices.append(idx)
@@ -703,7 +724,7 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
                 var bestSlot = 0
                 var bestFreq = UInt16.max
                 var bestStamp = UInt64.max
-                for s in 0..<cacheCapacity where !pinnedThisBatch.contains(s) {
+                for s in 0..<cacheCapacity where slotPinnedStamp[s] != gen {
                     let f = slotFreq[s]
                     if f < bestFreq || (f == bestFreq && slotStamp[s] < bestStamp) {
                         bestFreq = f
@@ -721,7 +742,7 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
             keyToSlot[key] = slot
             slotFreq[slot] = 1
             slotStamp[slot] = accessCounter
-            pinnedThisBatch.insert(slot)
+            slotPinnedStamp[slot] = gen
             guard let entry = expertLookup[key] else {
                 throw PipelineFullEngineError.missingTensor("expert_l\(layer)_e\(eid)")
             }
@@ -729,21 +750,28 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
             slots[idx] = slot
         }
 
+        var waitVal: UInt64? = nil
         if !misses.isEmpty {
+            let reqs = misses.map {
+                MetalBufferReadRequest(
+                    fileOffset: Int($0.entry.byteOffset),
+                    byteCount: $0.entry.byteLength,
+                    bufferOffset: $0.bufferOffset
+                )
+            }
             let t0 = DispatchTime.now().uptimeNanoseconds
-            try expertReader.readIntoMetalBuffer(
-                expertSlab,
-                requests: misses.map {
-                    MetalBufferReadRequest(
-                        fileOffset: Int($0.entry.byteOffset),
-                        byteCount: $0.entry.byteLength,
-                        bufferOffset: $0.bufferOffset
-                    )
+            if async, let ev = ioEvent {
+                ioEventValue &+= 1
+                let v = ioEventValue
+                if try expertReader.readIntoMetalBufferAsync(expertSlab, requests: reqs, signalEvent: ev, value: v) {
+                    waitVal = v
                 }
-            )
+            } else {
+                try expertReader.readIntoMetalBuffer(expertSlab, requests: reqs)
+            }
             nvmeNanoseconds &+= DispatchTime.now().uptimeNanoseconds - t0
         }
-        return slots
+        return (slots, waitVal)
     }
 
     /// Executes one full local layer (Attention [GDN or QSA] + HC Write + MLP HC Read + Router + Exact-Q4 MoE + Shared Expert + MLP HC Write).

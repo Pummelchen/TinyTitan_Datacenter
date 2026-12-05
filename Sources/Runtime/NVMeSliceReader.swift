@@ -90,11 +90,13 @@ public final class NVMeSliceReader: @unchecked Sendable {
     }
 
     /// Streams slices directly from NVMe into a Metal buffer via Metal Fast Resource Loading (`MTLIOCommandQueue`).
+    /// Requests are sorted by ascending fileOffset for optimal NVMe LBA coalescing.
     public func readIntoMetalBuffer(_ buffer: MTLBuffer, requests: [MetalBufferReadRequest]) throws {
         if requests.isEmpty { return }
+        let sorted = requests.count > 1 ? requests.sorted { $0.fileOffset < $1.fileOffset } : requests
         guard let ioQueue, let ioHandle else {
             let ptr = buffer.contents()
-            try readBatch(requests.map {
+            try readBatch(sorted.map {
                 SliceReadRequest(
                     fileOffset: UInt64($0.fileOffset),
                     byteCount: $0.byteCount,
@@ -105,7 +107,7 @@ public final class NVMeSliceReader: @unchecked Sendable {
         }
         try autoreleasepool {
             let cmd = ioQueue.makeCommandBuffer()
-            for req in requests {
+            for req in sorted {
                 cmd.load(
                     buffer,
                     offset: req.bufferOffset,
@@ -120,6 +122,37 @@ public final class NVMeSliceReader: @unchecked Sendable {
                 throw NVMeReaderError.metalIOFailed(cmd.error?.localizedDescription ?? "status=\(cmd.status.rawValue)")
             }
         }
+    }
+
+    /// Non-blocking Metal I/O: streams sorted slices directly from NVMe into `buffer` and signals `signalEvent`
+    /// in hardware when complete, allowing the GPU compute command buffer to `encodeWaitForEvent` with zero CPU stall.
+    public func readIntoMetalBufferAsync(
+        _ buffer: MTLBuffer,
+        requests: [MetalBufferReadRequest],
+        signalEvent: any MTLSharedEvent,
+        value: UInt64
+    ) throws -> Bool {
+        if requests.isEmpty { return false }
+        let sorted = requests.count > 1 ? requests.sorted { $0.fileOffset < $1.fileOffset } : requests
+        guard let ioQueue, let ioHandle else {
+            try readIntoMetalBuffer(buffer, requests: sorted)
+            return false
+        }
+        autoreleasepool {
+            let cmd = ioQueue.makeCommandBuffer()
+            for req in sorted {
+                cmd.load(
+                    buffer,
+                    offset: req.bufferOffset,
+                    size: req.byteCount,
+                    sourceHandle: ioHandle,
+                    sourceHandleOffset: req.fileOffset
+                )
+            }
+            cmd.signalEvent(signalEvent, value: value)
+            cmd.commit()
+        }
+        return true
     }
 
     deinit {
