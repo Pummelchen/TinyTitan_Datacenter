@@ -386,12 +386,10 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                 try validateResidual(r)
                 residuals.append(r)
             }
-            // Capture per-token GDN, QSA raw index key, and PLE states for indices 0..<(inputTokens.count - 1)
-            // so a mismatch at index m rolls back in O(1) memcpy with zero 48-layer replay.
+            // Capture per-token GDN (zero-alloc preallocated pool), QSA raw index key, and PLE states
+            // for indices 0..<(inputTokens.count - 1) so a mismatch rolls back in O(1) memcpy with zero heap churn.
             let snapshotSlots = inputTokens.count - 1
-            var gdnStepSnapshots: [[(Int, DistributedBackend.GDNLayerSnapshot)]] = Array(
-                repeating: [], count: snapshotSlots
-            )
+            batch.backend.ensureGDNSnapshotSlots(snapshotSlots)
             var qsaRawSnapshots: [[(Int, Data)]] = Array(
                 repeating: [], count: snapshotSlots
             )
@@ -417,9 +415,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                     residuals: residuals,
                     onGDNStepComplete: { tokenIdx in
                         if tokenIdx < snapshotSlots {
-                            gdnStepSnapshots[tokenIdx].append(
-                                (layer, batch.backend.captureGDNLayerState(layer: layer))
-                            )
+                            batch.backend.captureGDNLayerStateInPlace(layer: layer, slot: tokenIdx)
                         }
                     },
                     onQSAStepComplete: { tokenIdx in
@@ -460,9 +456,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             if let mismatch = mismatchIndex {
                 // O(1) zero-replay rollback: restore GDN + QSA raw index keys + PLE state from token `mismatch`
                 // and rewind QSA/current position (rejected tail KV entries are overwritten).
-                for (layer, snap) in gdnStepSnapshots[mismatch] {
-                    batch.backend.restoreGDNLayerState(layer: layer, snapshot: snap)
-                }
+                batch.backend.restoreAllGDNLayerStatesInPlace(slot: mismatch)
                 for (layer, rawData) in qsaRawSnapshots[mismatch] {
                     batch.backend.restoreQSARawIndexKeys(layer: layer, data: rawData)
                 }

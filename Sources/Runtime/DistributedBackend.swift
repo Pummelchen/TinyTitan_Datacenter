@@ -221,22 +221,26 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     /// Reused across layers for the batched HC/router block. Allocating these
     /// per call cost ~2 ms of host time at every layer.
     static let maxBatchTokens = 12
-    private let scratchBatchWide: MTLBuffer
-    private let scratchBatchAttnNorm: MTLBuffer
-    private let scratchBatchBlockOut: MTLBuffer
-    private let scratchBatchLogits: MTLBuffer
-    private let scratchBatchMLPNorm: MTLBuffer
-    private let scratchBatchDown: MTLBuffer
-    private let scratchBatchMixed: MTLBuffer
-    private let scratchBatchHCOut: MTLBuffer
-    private let scratchBatchRouterOut: MTLBuffer
-    private let scratchBatchInput: MTLBuffer
-    private let scratchBatchOutput: MTLBuffer
+    let scratchBatchWide: MTLBuffer
+    let scratchBatchAttnNorm: MTLBuffer
+    let scratchBatchBlockOut: MTLBuffer
+    let scratchBatchLogits: MTLBuffer
+    let scratchBatchMLPNorm: MTLBuffer
+    let scratchBatchDown: MTLBuffer
+    let scratchBatchMixed: MTLBuffer
+    let scratchBatchHCOut: MTLBuffer
+    let scratchBatchRouterOut: MTLBuffer
+    let scratchBatchInput: MTLBuffer
+    let scratchBatchOutput: MTLBuffer
     private let scratchBatchExpertGate: MTLBuffer
     private let scratchBatchExpertUp: MTLBuffer
     private let scratchBatchExpertHidden: MTLBuffer
     private let scratchBatchExpertDown: MTLBuffer
     private let scratchBatchScalar: MTLBuffer
+    private let scratchExpertBatchBuffers: PrefillExpertBatchBuffers
+    private var gdnSnapshotRecurrent: [[UnsafeMutableRawPointer]] = []
+    private var gdnSnapshotConv: [[UnsafeMutableRawPointer]] = []
+    private var gdnSnapshotPositions: [[Int]] = []
     private let manifest: NodePackageManifest
     private let packageRoot: URL
     private let resolvedPayloads: [PackagePath: URL]
@@ -392,6 +396,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         self.scratchBatchExpertHidden = try context.makeSharedBuffer(byteCount: batch * 192 * 4)
         self.scratchBatchExpertDown = try context.makeSharedBuffer(byteCount: batch * configuration.hiddenDim * 4)
         self.scratchBatchScalar = try context.makeSharedBuffer(byteCount: batch * 4)
+        self.scratchExpertBatchBuffers = try PrefillExpertBatchBuffers(
+            context: context, maxTokens: batch, maxTopK: 10, maxChannels: 192, hiddenDim: configuration.hiddenDim
+        )
         let q3Enabled = ProcessInfo.processInfo.environment["TTDD_EXPERT_Q3"] == "1"
         let q3Store = q3Enabled ? ExpertQ3Store(packageRoot: packageRoot, metalDevice: context.device) : nil
         self.expertQ3Store = q3Store
@@ -406,6 +413,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
 
     deinit {
         for reader in readers.values { reader.close() }
+        for slot in gdnSnapshotRecurrent { for ptr in slot { ptr.deallocate() } }
+        for slot in gdnSnapshotConv { for ptr in slot { ptr.deallocate() } }
     }
 
     public func hcRead(
@@ -1048,7 +1057,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         layer: Int,
         inputs: [[Float]],
         allRoutes: [[UnshardedRoute]],
-        uniqueSlices: [DistributedRoutedSlice]
+        uniqueSlices: [DistributedRoutedSlice],
+        skipInputCopy: Bool = false
     ) throws -> [[Float]] {
         if expertQ3Store != nil {
             var sliceByExpert: [Int: DistributedRoutedSlice] = [:]
@@ -1095,13 +1105,16 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         guard batchSize <= Self.maxBatchTokens else {
             throw DistributedBackendError.invalidShape("routedQ4BatchPartial batch")
         }
-        let batchBuffers = try PrefillExpertBatchBuffers(context: context, plan: plan)
+        scratchExpertBatchBuffers.update(plan: plan)
+        let batchBuffers = scratchExpertBatchBuffers
         let xBuf = scratchBatchInput
-        let xPtr = xBuf.contents().bindMemory(to: Float.self, capacity: batchSize * configuration.hiddenDim)
-        for t in 0..<batchSize {
-            let base = t * configuration.hiddenDim
-            for i in 0..<configuration.hiddenDim {
-                xPtr[base + i] = Float(Float16(inputs[t][i]))
+        if !skipInputCopy {
+            let xPtr = xBuf.contents().bindMemory(to: Float.self, capacity: batchSize * configuration.hiddenDim)
+            for t in 0..<batchSize {
+                let base = t * configuration.hiddenDim
+                for i in 0..<configuration.hiddenDim {
+                    xPtr[base + i] = Float(Float16(inputs[t][i]))
+                }
             }
         }
         let outBuf = scratchBatchOutput
@@ -1117,6 +1130,82 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             let base = t * configuration.hiddenDim
             return [Float](unsafeUninitializedCapacity: configuration.hiddenDim) { buf, count in
                 for i in 0..<configuration.hiddenDim { buf[i] = outPtr[base + i] }
+                count = configuration.hiddenDim
+            }
+        }
+    }
+
+    /// Starts the batched shared-expert GPU command buffer asynchronously so NVMe
+    /// expert miss loading can overlap with GPU shared-expert compute.
+    public func beginSharedBatchPartial(
+        layer: Int, inputs: [[Float]], sharedSlice: ExpertSlice
+    ) throws -> MTLCommandBuffer? {
+        guard !anePrefillActive || anePrefillRegistry == nil else { return nil }
+        let batchSize = inputs.count
+        guard batchSize > 0, batchSize <= Self.maxBatchTokens else { return nil }
+        let weights = try loadShared(layer: layer, slice: sharedSlice)
+        guard weights.channels <= 192 else { return nil }
+        let sharedGateBuf = try q8WeightBuffer(
+            named: "model.language_model.layers.\(layer).mlp.shared_expert_gate.weight",
+            shape: [1, UInt64(configuration.hiddenDim)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: (configuration.hiddenDim / 64) * 68
+        )
+        let xBuf = scratchBatchInput
+        let xPtr = xBuf.contents().bindMemory(to: Float.self, capacity: batchSize * configuration.hiddenDim)
+        for t in 0..<batchSize {
+            let base = t * configuration.hiddenDim
+            for i in 0..<configuration.hiddenDim {
+                xPtr[base + i] = Float(Float16(inputs[t][i]))
+            }
+        }
+        guard let command = context.commandQueue.makeCommandBuffer() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        try MetalOps.encodeInlineQ8GEMM(
+            context: context, commandBuffer: command,
+            tiles: weights.gate, x: xBuf, y: scratchBatchExpertGate,
+            rows: weights.channels, cols: configuration.hiddenDim, tokenCount: batchSize
+        )
+        try MetalOps.encodeInlineQ8GEMM(
+            context: context, commandBuffer: command,
+            tiles: weights.up, x: xBuf, y: scratchBatchExpertUp,
+            rows: weights.channels, cols: configuration.hiddenDim, tokenCount: batchSize
+        )
+        try MetalOps.encodeInlineQ8GEMM(
+            context: context, commandBuffer: command,
+            tiles: sharedGateBuf, x: xBuf, y: scratchBatchScalar,
+            rows: 1, cols: configuration.hiddenDim, tokenCount: batchSize
+        )
+        try MetalOps.encodeSharedSwiGLUFP16(
+            context: context, commandBuffer: command,
+            gate: scratchBatchExpertGate, up: scratchBatchExpertUp,
+            out: scratchBatchExpertHidden, count: batchSize * weights.channels
+        )
+        try MetalOps.encodeInlineQ8GEMM(
+            context: context, commandBuffer: command,
+            tiles: weights.down, x: scratchBatchExpertHidden, y: scratchBatchExpertDown,
+            rows: configuration.hiddenDim, cols: weights.channels, tokenCount: batchSize
+        )
+        command.commit()
+        return command
+    }
+
+    /// Reads back the result of a previously committed `beginSharedBatchPartial` command buffer.
+    public func finishSharedBatchPartial(
+        batchSize: Int, pendingShared: MTLCommandBuffer
+    ) -> [[Float]] {
+        pendingShared.waitUntilCompleted()
+        let dPtr = scratchBatchExpertDown.contents().bindMemory(to: Float.self, capacity: batchSize * configuration.hiddenDim)
+        let lPtr = scratchBatchScalar.contents().bindMemory(to: Float.self, capacity: batchSize)
+        return (0..<batchSize).map { t in
+            let l = Float(Float16(lPtr[t]))
+            let s = 1.0 / (1.0 + exp(-l))
+            let base = t * configuration.hiddenDim
+            return [Float](unsafeUninitializedCapacity: configuration.hiddenDim) { buf, count in
+                for i in 0..<configuration.hiddenDim {
+                    buf[i] = Float(Float16(dPtr[base + i])) * s
+                }
                 count = configuration.hiddenDim
             }
         }
@@ -2124,6 +2213,44 @@ extension DistributedBackend {
         let gdnPosition: Int
         let recurrentState: Data
         let convState: Data
+    }
+
+    /// Ensures `slotCount` reusable preallocated GDN snapshot slots exist (zero per-step heap allocs).
+    public func ensureGDNSnapshotSlots(_ slotCount: Int) {
+        let gdnLayers = state.gdnRecurrentStates.count
+        while gdnSnapshotRecurrent.count < slotCount {
+            var recRow: [UnsafeMutableRawPointer] = []
+            var convRow: [UnsafeMutableRawPointer] = []
+            recRow.reserveCapacity(gdnLayers)
+            convRow.reserveCapacity(gdnLayers)
+            for i in 0..<gdnLayers {
+                recRow.append(UnsafeMutableRawPointer.allocate(byteCount: state.gdnRecurrentStates[i].length, alignment: 16))
+                convRow.append(UnsafeMutableRawPointer.allocate(byteCount: state.gdnConvStates[i].length, alignment: 16))
+            }
+            gdnSnapshotRecurrent.append(recRow)
+            gdnSnapshotConv.append(convRow)
+            gdnSnapshotPositions.append([Int](repeating: 0, count: 48))
+        }
+    }
+
+    public func captureGDNLayerStateInPlace(layer: Int, slot: Int) {
+        let gdnIndex = layer - (layer + 1) / 4
+        let recBuf = state.gdnRecurrentStates[gdnIndex]
+        let convBuf = state.gdnConvStates[gdnIndex]
+        memcpy(gdnSnapshotRecurrent[slot][gdnIndex], recBuf.contents(), recBuf.length)
+        memcpy(gdnSnapshotConv[slot][gdnIndex], convBuf.contents(), convBuf.length)
+        gdnSnapshotPositions[slot][layer] = additionalState.gdnPositions[layer]
+    }
+
+    public func restoreAllGDNLayerStatesInPlace(slot: Int) {
+        for layer in 0..<48 where (layer + 1) % 4 != 0 {
+            let gdnIndex = layer - (layer + 1) / 4
+            let recBuf = state.gdnRecurrentStates[gdnIndex]
+            let convBuf = state.gdnConvStates[gdnIndex]
+            memcpy(recBuf.contents(), gdnSnapshotRecurrent[slot][gdnIndex], recBuf.length)
+            memcpy(convBuf.contents(), gdnSnapshotConv[slot][gdnIndex], convBuf.length)
+            additionalState.gdnPositions[layer] = gdnSnapshotPositions[slot][layer]
+        }
     }
 
     public func captureGDNLayerState(layer: Int) -> GDNLayerSnapshot {

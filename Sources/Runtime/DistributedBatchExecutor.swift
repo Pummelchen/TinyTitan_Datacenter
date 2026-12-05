@@ -76,27 +76,31 @@ public final class DistributedBatchExecutor {
         }
         let layerID = UInt8(layer)
 
-        // 1. Attention HC read + local GDN/QSA per token (sequential state update)
-        var attnReads: [DistributedHCRead] = []
-        attnReads.reserveCapacity(batchSize)
-        var flatLocalAttn = [Float](repeating: 0, count: batchSize * Self.hiddenDim)
-        for t in 0..<batchSize {
-            let read: DistributedHCRead
-            let local: [Float]
-            switch kind {
-            case .gdn:
-                let fused = try backend.hcReadAndGDN(layer: layer, position: startPosition + t, residual: residuals[t])
-                read = fused.read
-                local = fused.localOutput
-                onGDNStepComplete?(t)
-            case .qsa:
+        // 1. Attention HC read + local GDN (batched Q8 GEMMs!) / QSA
+        let attnReads: [DistributedHCRead]
+        var flatLocalAttn: [Float]
+        switch kind {
+        case .gdn:
+            let batched = try backend.hcReadAndGDNBatch(
+                layer: layer,
+                startPosition: startPosition,
+                residuals: residuals,
+                onStepComplete: onGDNStepComplete
+            )
+            attnReads = batched.reads
+            flatLocalAttn = batched.flatLocalOutput
+        case .qsa:
+            var reads: [DistributedHCRead] = []
+            reads.reserveCapacity(batchSize)
+            var flat = [Float](repeating: 0, count: batchSize * Self.hiddenDim)
+            for t in 0..<batchSize {
                 let fused = try backend.hcReadAndQSA(layer: layer, position: startPosition + t, residual: residuals[t])
-                read = fused.read
-                local = fused.localOutput
                 onQSAStepComplete?(t)
+                reads.append(fused.read)
+                flat.replaceSubrange((t * Self.hiddenDim)..<((t + 1) * Self.hiddenDim), with: fused.localOutput)
             }
-            attnReads.append(read)
-            flatLocalAttn.replaceSubrange((t * Self.hiddenDim)..<((t + 1) * Self.hiddenDim), with: local)
+            attnReads = reads
+            flatLocalAttn = flat
         }
 
         // 2. Single batched TB4Net ring AllReduce for all B tokens' attention outputs
@@ -125,10 +129,10 @@ public final class DistributedBatchExecutor {
             allRoutes.append(routes)
         }
 
-        // 4. Batched MoE: 1 batched Q8 GEMM for shared expert + 1 batched Q4 MoE for unique routed experts
+        // 4. Batched MoE: overlap async GPU shared expert WITH NVMe expert miss loading!
         var flatMoEPartial = [Float](repeating: 0, count: batchSize * Self.hiddenDim)
         let sharedSlice = try layout.sharedSlice(layer: layerID, rank: backend.rank)
-        let sharedOutputs = try backend.sharedBatchPartial(
+        let pendingSharedCB = try backend.beginSharedBatchPartial(
             layer: layer, inputs: mlpReads.map(\.input), sharedSlice: sharedSlice
         )
         var uniqueExpertIDs: [UInt16] = []
@@ -156,8 +160,17 @@ public final class DistributedBatchExecutor {
             layer: layer,
             inputs: mlpReads.map(\.input),
             allRoutes: allRoutes,
-            uniqueSlices: uniqueSlices
+            uniqueSlices: uniqueSlices,
+            skipInputCopy: pendingSharedCB != nil
         )
+        let sharedOutputs: [[Float]]
+        if let pending = pendingSharedCB {
+            sharedOutputs = backend.finishSharedBatchPartial(batchSize: batchSize, pendingShared: pending)
+        } else {
+            sharedOutputs = try backend.sharedBatchPartial(
+                layer: layer, inputs: mlpReads.map(\.input), sharedSlice: sharedSlice
+            )
+        }
         for t in 0..<batchSize {
             let routed = routedOutputs[t]
             let shared = sharedOutputs[t]
