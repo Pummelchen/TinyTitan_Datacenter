@@ -11,6 +11,9 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <pthread/qos.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -218,6 +221,8 @@ struct wt_tb4_message_channel {
   wt_queued_message_t *queue_head;
   wt_queued_message_t *queue_tail;
   uint32_t queue_count;
+  _Atomic uint32_t rx_queued;
+  _Atomic uint32_t tx_done;
   uint32_t last_completed_id;
   uint64_t last_completed_bytes;
   uint64_t last_completed_fec;
@@ -596,6 +601,7 @@ static void wt_maybe_finish_inbound(wt_tb4_message_channel_t *channel, int count
   }
   channel->queue_tail = message;
   channel->queue_count++;
+  atomic_store_explicit(&channel->rx_queued, channel->queue_count, memory_order_release);
   if (channel->queue_count > channel->stats.queue_high_watermark) {
     channel->stats.queue_high_watermark = channel->queue_count;
   }
@@ -873,6 +879,7 @@ static void wt_handle_packet(wt_tb4_message_channel_t *channel, const uint8_t *p
     }
     memcpy(&channel->outbound.done_payload, payload, sizeof(wtb4_done_payload_t));
     channel->outbound.done = 1;
+    atomic_store_explicit(&channel->tx_done, 1U, memory_order_release);
     pthread_cond_broadcast(&channel->condition);
     return;
   }
@@ -940,6 +947,7 @@ static void wt_expire_inbound(wt_tb4_message_channel_t *channel) {
 
 static void *wt_receiver_main(void *argument) {
   wt_tb4_message_channel_t *channel = argument;
+  (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
   uint8_t packet[WTB4_MAX_PKT];
   uint8_t *l2_buffer = NULL;
   if (channel->transport == WT_TRANSPORT_L2) {
@@ -1266,14 +1274,21 @@ static int wt_transmit_packets(wt_tb4_message_channel_t *channel,
       if (status != WT_OK) break;
     }
     if (status != WT_OK) break;
-    pthread_mutex_lock(&channel->mutex);
-    if (channel->closed) {
-      status = WT_ERR_CLOSED;
-    } else if (!apply_faults || stripe != outbound->faults.drop_parity) {
-      status = wt_send_parity(channel, outbound->transfer_id, stripe, outbound->fec_k, parity,
-                              outbound->chunk_size);
+    /* Skip redundant 8.8 KiB XOR parity frame on tiny <=2-packet fault-free L2 frames
+     * (NACK/timeout replay still recovers any rare drop; fault-injection tests keep parity). */
+    int skip_small_parity = (channel->transport == WT_TRANSPORT_L2 &&
+                             outbound->total_packets <= 2U &&
+                             outbound->faults.drop_data == WT_NONE_U32);
+    if (!skip_small_parity) {
+      pthread_mutex_lock(&channel->mutex);
+      if (channel->closed) {
+        status = WT_ERR_CLOSED;
+      } else if (!apply_faults || stripe != outbound->faults.drop_parity) {
+        status = wt_send_parity(channel, outbound->transfer_id, stripe, outbound->fec_k, parity,
+                                outbound->chunk_size);
+      }
+      pthread_mutex_unlock(&channel->mutex);
     }
-    pthread_mutex_unlock(&channel->mutex);
   }
   if (status == WT_OK && held_length > 0U) {
     pthread_mutex_lock(&channel->mutex);
@@ -1327,6 +1342,7 @@ int32_t wt_tb4_message_channel_send(wt_tb4_message_channel_t *channel, uint32_t 
   start.fec_k = outbound->fec_k;
   start.lanes = 1U;
   memcpy(start.sha256, start_digest, 32U);
+  atomic_store_explicit(&channel->tx_done, 0U, memory_order_release);
   uint64_t deadline = wt_now_us() + (uint64_t)channel->timeout_ms * 1000ULL;
   int status = WT_OK;
   pthread_mutex_lock(&channel->mutex);
@@ -1337,6 +1353,19 @@ int32_t wt_tb4_message_channel_send(wt_tb4_message_channel_t *channel, uint32_t 
   }
   pthread_mutex_unlock(&channel->mutex);
   if (status == WT_OK) status = wt_transmit_packets(channel, outbound, 1);
+
+  /* Fast user-space spin-poll (~300 us) for DONE before kernel condvar sleep. */
+  if (status == WT_OK) {
+    uint64_t spin_until = wt_now_us() + 300ULL;
+    while (wt_now_us() < spin_until) {
+      if (atomic_load_explicit(&channel->tx_done, memory_order_acquire) != 0U) break;
+#if defined(__aarch64__)
+      __asm__ __volatile__("yield");
+#else
+      sched_yield();
+#endif
+    }
+  }
 
   uint64_t last_start = wt_now_us();
   int start_retried = 0;
@@ -1364,9 +1393,11 @@ int32_t wt_tb4_message_channel_send(wt_tb4_message_channel_t *channel, uint32_t 
     } else if (start_retried && !replayed) {
       need_data = 1;
       replayed = 1;
-    } else {
+    } else if (wt_now_us() - last_start >= 500U) {
       status = wt_send_control(channel, transfer_id, WTB4_FLAG_FIN, NULL, 0U, 0U);
       if (status == WT_OK) (void)wt_wait(channel, 1U);
+    } else {
+      (void)wt_wait(channel, 1U);
     }
     pthread_mutex_unlock(&channel->mutex);
     uint64_t now = wt_now_us();
@@ -1403,6 +1434,18 @@ int32_t wt_tb4_message_channel_recv(wt_tb4_message_channel_t *channel, uint8_t *
                                     size_t capacity, size_t *out_length) {
   if (channel == NULL || buffer == NULL || out_length == NULL) return WT_ERR_INVALID_ARGUMENT;
   uint64_t deadline = wt_now_us() + (uint64_t)channel->timeout_ms * 1000ULL;
+  /* Brief user-space spin-poll (~300 us) to avoid kernel condvar wakeup latency on hot ring hops. */
+  if (atomic_load_explicit(&channel->rx_queued, memory_order_acquire) == 0U) {
+    uint64_t spin_until = wt_now_us() + 300ULL;
+    while (wt_now_us() < spin_until) {
+      if (atomic_load_explicit(&channel->rx_queued, memory_order_acquire) != 0U) break;
+#if defined(__aarch64__)
+      __asm__ __volatile__("yield");
+#else
+      sched_yield();
+#endif
+    }
+  }
   pthread_mutex_lock(&channel->mutex);
   while (channel->queue_head == NULL && !channel->closed) {
     uint64_t now = wt_now_us();
@@ -1429,6 +1472,7 @@ int32_t wt_tb4_message_channel_recv(wt_tb4_message_channel_t *channel, uint8_t *
   channel->queue_head = message->next;
   if (channel->queue_head == NULL) channel->queue_tail = NULL;
   channel->queue_count--;
+  atomic_store_explicit(&channel->rx_queued, channel->queue_count, memory_order_release);
   channel->stats.messages_received++;
   free(message->data);
   free(message);

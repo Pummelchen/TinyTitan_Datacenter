@@ -1359,34 +1359,44 @@ internal enum MetalShaders {
         constant uint&      Hkv       [[buffer(10)]],
         constant uint&      headDim   [[buffer(11)]],
         constant uint&      visible   [[buffer(12)]],
-        uint qh  [[threadgroup_position_in_grid]],
-        uint tid [[thread_index_in_threadgroup]]
+        uint qh   [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]],
+        uint sg   [[simdgroup_index_in_threadgroup]]
     ) {
         if (qh >= Hq) return;
         uint kvh = (qh * Hkv) / Hq;
         uint groups = (headDim + 63u) >> 6;
         uint qBase = qh * 2 * headDim;
         float invSqrtD = rsqrt(float(headDim));
-        threadgroup float partial[64];
+        threadgroup float sg_partial[2];
         threadgroup float m_running, l_running, w_cur, rescale_prev;
+        float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        {
+            uint slot = 0;
+            for (uint d = tid; d < headDim; d += 64, ++slot) {
+                q_reg[slot] = queryGate[qBase + d];
+            }
+        }
         if (tid == 0) { m_running = -INFINITY; l_running = 0.0f; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint pos = 0; pos < visible; ++pos) {
             if (keep[pos] == 0u) continue;
             ulong kvBase = (ulong(pos) * ulong(Hkv) + ulong(kvh)) * ulong(headDim);
+            uint affineBase = (pos * Hkv + kvh) * groups;
             float dot_p = 0.0f;
-            for (uint d = tid; d < headDim; d += 64) {
-                uint affine = (pos * Hkv + kvh) * groups + (d >> 6);
+            uint slot = 0;
+            for (uint d = tid; d < headDim; d += 64, ++slot) {
+                uint affine = affineBase + (d >> 6);
                 float key = float(kCache[kvBase + d]) * float(kScales[affine]) + float(kBiases[affine]);
-                dot_p = fma(queryGate[qBase + d], key, dot_p);
+                dot_p = fma(q_reg[slot], key, dot_p);
             }
-            partial[tid] = dot_p;
+            float sg_sum = simd_sum(dot_p);
+            if (lane == 0) sg_partial[sg] = sg_sum;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid == 0) {
-                float sum = 0.0f;
-                for (uint t = 0; t < 64; ++t) sum += partial[t];
-                float score = sum * invSqrtD;
+                float score = (sg_partial[0] + sg_partial[1]) * invSqrtD;
                 float nextM = max(m_running, score);
                 rescale_prev = exp(m_running - nextM);
                 w_cur = exp(score - nextM);
@@ -1394,11 +1404,11 @@ internal enum MetalShaders {
                 m_running = nextM;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint slot = 0;
+            slot = 0;
             for (uint d = tid; d < headDim; d += 64, ++slot) {
-                uint affine = (pos * Hkv + kvh) * groups + (d >> 6);
+                uint affine = affineBase + (d >> 6);
                 float value = float(vCache[kvBase + d]) * float(vScales[affine]) + float(vBiases[affine]);
-                acc[slot] = acc[slot] * rescale_prev + w_cur * value;
+                acc[slot] = fma(acc[slot], rescale_prev, w_cur * value);
             }
         }
         float invL = l_running > 0.0f ? 1.0f / l_running : 0.0f;
