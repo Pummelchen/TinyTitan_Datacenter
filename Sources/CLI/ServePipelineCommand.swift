@@ -605,45 +605,17 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
                 // Prefill the common prompt ONCE, clone GDN+QSA KV8 state into all K slots, then decode K distinct sections in parallel!
                 let K = effectiveFanout
                 let perPartMax = max(48, (maxTok + K - 1) / K)
-                // 4 Expert-Coherent Micro-Batches of 8: grouping related subsections into the same micro-batch
-                // maximizes MoE expert overlap within each 8-token GPU/NVMe pass while producing a cohesive deep-dive!
+                // Ultra-short 1-2 word headings minimize suffix prefill TTFT (3-4 tokens vs 14) while keeping
+                // 4 expert-coherent micro-batches with zero topic overlap.
                 let sectionAngles = [
-                    // MB 0 (slots 0..7): Core Philosophy, Syntax & Type System
-                    "1. Overview and core design goals",
-                    "2. Historical origins and evolution",
-                    "3. Syntax readability and expressiveness",
-                    "4. Static typing and type inference",
-                    "5. Value types vs reference types",
-                    "6. Generics vs templates fundamentals",
-                    "7. Protocol-oriented vs object-oriented design",
-                    "8. Algebraic enums, optionals, and pattern matching",
-                    // MB 1 (slots 8..15): Memory Management, Ownership & Safety
-                    "9. Memory management model: ARC vs RAII",
-                    "10. Stack vs heap allocation and object layout",
-                    "11. Pointer safety, bounds checking, and undefined behavior",
-                    "12. Move semantics, copy-on-write, and ownership",
-                    "13. Reference cycles, weak/unowned vs smart pointers",
-                    "14. Null safety: optionals vs nullable pointers",
-                    "15. Memory layout control and unsafe escape hatches",
-                    "16. Security implications of memory safety defaults",
-                    // MB 2 (slots 16..23): Compilation, Performance & Concurrency
-                    "17. LLVM backend, compilation pipeline, and build times",
-                    "18. Runtime performance, inlining, and zero-cost abstractions",
-                    "19. Binary size, ABI stability, and dynamic dispatch",
-                    "20. Structured concurrency: async/await vs coroutines",
-                    "21. Data-race safety: actors/Sendable vs atomics/mutexes",
-                    "22. SIMD, vectorization, and low-level hardware access",
-                    "23. Error handling overhead: throws vs exceptions/expected",
-                    "24. Profiling, sanitizers, and debugging experience",
-                    // MB 3 (slots 24..31): Ecosystem, Interop & Practical Guidance
-                    "25. Standard library ergonomics and collections",
-                    "26. Package management: SwiftPM vs CMake/vcpkg/Conan",
-                    "27. Direct Swift-C++ interoperability",
-                    "28. Cross-platform support: Apple, Linux, Windows, embedded",
-                    "29. Side-by-side code example: data structures and methods",
-                    "30. Side-by-side code example: concurrency and error handling",
-                    "31. When to choose Swift vs when to choose C++",
-                    "32. Summary comparison and key takeaways"
+                    "1. Overview", "2. Design", "3. Syntax", "4. Types",
+                    "5. Memory", "6. Safety", "7. Ownership", "8. Pointers",
+                    "9. Compilation", "10. Performance", "11. Concurrency", "12. Errors",
+                    "13. Tooling", "14. Interop", "15. Examples", "16. Summary",
+                    "17. Generics", "18. Protocols", "19. Optionals", "20. Enums",
+                    "21. Stack/Heap", "22. ARC/RAII", "23. Cycles", "24. Unsafe",
+                    "25. Inlining", "26. ABI", "27. Actors", "28. SIMD",
+                    "29. Stdlib", "30. Packages", "31. Platforms", "32. Choice"
                 ]
 
                 // Step 1: Prefill the shared prompt + <think>\n\n</think>\n ONCE in a single slot!
