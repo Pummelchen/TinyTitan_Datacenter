@@ -89,8 +89,8 @@ internal enum MetalShaders {
         }
     }
 
-    // Batched Q8 GEMM. Each simdgroup owns one row and up to four tokens;
-    // group order and simd_sum provide a fixed FP32 accumulation policy.
+    // Batched Q8 GEMM (2 rows per simdgroup, 4 tokens): loads X[0..3] ONCE and reuses across 2 rows,
+    // branchless fast path when all 4 tokens are valid, native uchar4->float4 unpack, exact FP32 accumulation.
     kernel void gemm_q8_g64_inline(
         device const uchar*  tiles  [[buffer(0)]],
         device const float*  X      [[buffer(1)]],
@@ -102,51 +102,102 @@ internal enum MetalShaders {
         uint simd_lane [[thread_index_in_simdgroup]],
         uint simd_id   [[simdgroup_index_in_threadgroup]]
     ) {
-        uint row = tg_id.x * 4 + simd_id;
+        uint row0 = (tg_id.x * 4 + simd_id) * 2;
         uint first_token = tg_id.y * 4;
-        if (row >= M) return;
+        if (row0 >= M) return;
+        uint row1 = row0 + 1;
+        bool has_r1 = (row1 < M);
         uint groups = K >> 6;
-        ulong row_base = ulong(row) * ulong(groups) * 68ul;
-        float acc0 = 0.0f;
-        float acc1 = 0.0f;
-        float acc2 = 0.0f;
-        float acc3 = 0.0f;
-        for (uint g = 0; g < groups; g += 2) {
-            uint g_idx = g + (simd_lane >> 4);
-            if (g_idx < groups) {
-                uint lane_in_g = simd_lane & 15;
-                device const uchar* tile = tiles + row_base + ulong(g_idx) * 68ul;
-                uint word = *(device const uint*)(tile + lane_in_g * 4);
-                float sc = bf16_to_float(*(device const ushort*)(tile + 64));
-                float bi = bf16_to_float(*(device const ushort*)(tile + 66));
-                float4 wv = float4(
-                    float(word & 0xFFu), float((word >> 8) & 0xFFu),
-                    float((word >> 16) & 0xFFu), float((word >> 24) & 0xFFu)
-                ) * sc + bi;
-                uint x_off = g_idx * 64 + lane_in_g * 4;
-                if (first_token < N) {
-                    acc0 += dot(wv, *(device const float4*)(X + ulong(first_token) * K + x_off));
+        ulong row_stride = ulong(groups) * 68ul;
+        ulong base0 = ulong(row0) * row_stride;
+        ulong base1 = ulong(row1) * row_stride;
+        uint half_g = simd_lane >> 4;
+        uint lane_in_g = simd_lane & 15;
+        uint lane_off = lane_in_g * 4;
+
+        float a00 = 0.0f, a01 = 0.0f, a02 = 0.0f, a03 = 0.0f;
+        float a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f;
+
+        if (first_token + 3 < N) {
+            device const float* x0p = X + ulong(first_token) * K;
+            device const float* x1p = x0p + K;
+            device const float* x2p = x1p + K;
+            device const float* x3p = x2p + K;
+            for (uint g = 0; g < groups; g += 2) {
+                uint g_idx = g + half_g;
+                if (g_idx < groups) {
+                    uint x_off = g_idx * 64 + lane_off;
+                    float4 xv0 = *(device const float4*)(x0p + x_off);
+                    float4 xv1 = *(device const float4*)(x1p + x_off);
+                    float4 xv2 = *(device const float4*)(x2p + x_off);
+                    float4 xv3 = *(device const float4*)(x3p + x_off);
+
+                    device const uchar* t0 = tiles + base0 + ulong(g_idx) * 68ul;
+                    float4 w0 = float4(*(device const uchar4*)(t0 + lane_off)) * bf16_to_float(*(device const ushort*)(t0 + 64)) + bf16_to_float(*(device const ushort*)(t0 + 66));
+                    a00 += dot(w0, xv0);
+                    a01 += dot(w0, xv1);
+                    a02 += dot(w0, xv2);
+                    a03 += dot(w0, xv3);
+
+                    if (has_r1) {
+                        device const uchar* t1 = tiles + base1 + ulong(g_idx) * 68ul;
+                        float4 w1 = float4(*(device const uchar4*)(t1 + lane_off)) * bf16_to_float(*(device const ushort*)(t1 + 64)) + bf16_to_float(*(device const ushort*)(t1 + 66));
+                        a10 += dot(w1, xv0);
+                        a11 += dot(w1, xv1);
+                        a12 += dot(w1, xv2);
+                        a13 += dot(w1, xv3);
+                    }
                 }
-                if (first_token + 1 < N) {
-                    acc1 += dot(wv, *(device const float4*)(X + ulong(first_token + 1) * K + x_off));
-                }
-                if (first_token + 2 < N) {
-                    acc2 += dot(wv, *(device const float4*)(X + ulong(first_token + 2) * K + x_off));
-                }
-                if (first_token + 3 < N) {
-                    acc3 += dot(wv, *(device const float4*)(X + ulong(first_token + 3) * K + x_off));
+            }
+        } else {
+            for (uint g = 0; g < groups; g += 2) {
+                uint g_idx = g + half_g;
+                if (g_idx < groups) {
+                    uint x_off = g_idx * 64 + lane_off;
+                    float4 xv0 = (first_token < N) ? *(device const float4*)(X + ulong(first_token) * K + x_off) : float4(0.0f);
+                    float4 xv1 = (first_token + 1 < N) ? *(device const float4*)(X + ulong(first_token + 1) * K + x_off) : float4(0.0f);
+                    float4 xv2 = (first_token + 2 < N) ? *(device const float4*)(X + ulong(first_token + 2) * K + x_off) : float4(0.0f);
+                    float4 xv3 = (first_token + 3 < N) ? *(device const float4*)(X + ulong(first_token + 3) * K + x_off) : float4(0.0f);
+
+                    device const uchar* t0 = tiles + base0 + ulong(g_idx) * 68ul;
+                    float4 w0 = float4(*(device const uchar4*)(t0 + lane_off)) * bf16_to_float(*(device const ushort*)(t0 + 64)) + bf16_to_float(*(device const ushort*)(t0 + 66));
+                    a00 += dot(w0, xv0);
+                    a01 += dot(w0, xv1);
+                    a02 += dot(w0, xv2);
+                    a03 += dot(w0, xv3);
+
+                    if (has_r1) {
+                        device const uchar* t1 = tiles + base1 + ulong(g_idx) * 68ul;
+                        float4 w1 = float4(*(device const uchar4*)(t1 + lane_off)) * bf16_to_float(*(device const ushort*)(t1 + 64)) + bf16_to_float(*(device const ushort*)(t1 + 66));
+                        a10 += dot(w1, xv0);
+                        a11 += dot(w1, xv1);
+                        a12 += dot(w1, xv2);
+                        a13 += dot(w1, xv3);
+                    }
                 }
             }
         }
-        acc0 = simd_sum(acc0);
-        acc1 = simd_sum(acc1);
-        acc2 = simd_sum(acc2);
-        acc3 = simd_sum(acc3);
+        a00 = simd_sum(a00); a01 = simd_sum(a01); a02 = simd_sum(a02); a03 = simd_sum(a03);
+        if (has_r1) {
+            a10 = simd_sum(a10); a11 = simd_sum(a11); a12 = simd_sum(a12); a13 = simd_sum(a13);
+        }
         if (simd_lane == 0) {
-            if (first_token < N) Y[ulong(first_token) * M + row] = acc0;
-            if (first_token + 1 < N) Y[ulong(first_token + 1) * M + row] = acc1;
-            if (first_token + 2 < N) Y[ulong(first_token + 2) * M + row] = acc2;
-            if (first_token + 3 < N) Y[ulong(first_token + 3) * M + row] = acc3;
+            if (first_token < N) {
+                Y[ulong(first_token) * M + row0] = a00;
+                if (has_r1) Y[ulong(first_token) * M + row1] = a10;
+            }
+            if (first_token + 1 < N) {
+                Y[ulong(first_token + 1) * M + row0] = a01;
+                if (has_r1) Y[ulong(first_token + 1) * M + row1] = a11;
+            }
+            if (first_token + 2 < N) {
+                Y[ulong(first_token + 2) * M + row0] = a02;
+                if (has_r1) Y[ulong(first_token + 2) * M + row1] = a12;
+            }
+            if (first_token + 3 < N) {
+                Y[ulong(first_token + 3) * M + row0] = a03;
+                if (has_r1) Y[ulong(first_token + 3) * M + row1] = a13;
+            }
         }
     }
 

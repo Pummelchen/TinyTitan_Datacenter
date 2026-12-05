@@ -52,7 +52,7 @@ extension MetalOps {
             encoder.setBytes(&columns, length: 4, index: 4)
             encoder.setBytes(&tokens, length: 4, index: 5)
             encoder.dispatchThreadgroups(
-                MTLSize(width: (M + 3) / 4, height: (N + 3) / 4, depth: 1),
+                MTLSize(width: (M + 7) / 8, height: (N + 3) / 4, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
         }
