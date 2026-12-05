@@ -76,6 +76,7 @@ final class DistributedBackendAdditionalState {
     let qsaQIdxFP16Buf: MTLBuffer
     let qsaAttentionBuf: MTLBuffer
     let qsaOutBuf: MTLBuffer
+    let qsaKeepAllOnesBuf: MTLBuffer
     var gdnConvWeights: [Int: MTLBuffer] = [:]
     var gdnALogBuffers: [Int: MTLBuffer] = [:]
     var gdnDTBiasBuffers: [Int: MTLBuffer] = [:]
@@ -146,6 +147,8 @@ final class DistributedBackendAdditionalState {
         qsaQIdxFP16Buf = try context.makeSharedBuffer(byteCount: qsaIQRows * 2)
         qsaAttentionBuf = try context.makeSharedBuffer(byteCount: configuration.qsaLocalQHeads * configuration.qsaHeadDim * 4)
         qsaOutBuf = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
+        qsaKeepAllOnesBuf = try context.makeSharedBuffer(byteCount: max(1, configuration.indexerBudget))
+        memset(qsaKeepAllOnesBuf.contents(), 1, max(1, configuration.indexerBudget))
     }
 
     func ensureSeqCapacity(_ requiredPositions: Int, context: MetalContext) throws {
@@ -582,9 +585,60 @@ extension DistributedBackend: DistributedQSAObserving {
         return (DistributedHCRead(input: hcInput, normalized: normalized), output)
     }
 
+    public func hcReadAndGDNGPU(
+        layer: Int, position: Int,
+        pendingMLPWriteLayer: Int? = nil, pendingMOEOutput: [Float]? = nil
+    ) throws -> [Float] {
+        guard layer >= 0, layer < 48, (layer + 1) % 4 != 0 else {
+            throw DistributedBackendError.invalidShape("GDN layer")
+        }
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        guard position == additionalState.gdnPositions[layer] else {
+            throw DistributedBackendError.invalidPosition(
+                layer: layer, expected: additionalState.gdnPositions[layer], actual: position
+            )
+        }
+        let hcPref = try hcPrefix(layer: layer, phase: .attention)
+        let hcNorm = try bf16Buffer(named: hcPref + ".hc_norm", shape: [UInt64(wide)], label: "hc_norm")
+        let hcDown = try q8WeightBuffer(
+            named: hcPref + ".input_mix_weight_down.weight",
+            shape: [UInt64(configuration.hcLowRank), UInt64(wide)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: configuration.hcLowRank * (wide / 64) * 68
+        )
+        let hcUp = try q8WeightBuffer(
+            named: hcPref + ".input_mix_weight_up.weight",
+            shape: [UInt64(wide), UInt64(configuration.hcLowRank)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: wide * (configuration.hcLowRank / 64) * 68
+        )
+        let pendingWrite: (injectWeight: MTLBuffer, moeOutput: [Float])?
+        if let prevLayer = pendingMLPWriteLayer, let prevMOE = pendingMOEOutput {
+            let prevPref = try hcPrefix(layer: prevLayer, phase: .mlp)
+            let injectWeight = try q8WeightBuffer(
+                named: prevPref + ".block_inject_weight.weight",
+                shape: [UInt64(configuration.hcStreams), UInt64(wide)],
+                logicalRange: nil, logicalDimension: 0,
+                expectedBytes: configuration.hcStreams * (wide / 64) * 68
+            )
+            pendingWrite = (injectWeight: injectWeight, moeOutput: prevMOE)
+        } else {
+            pendingWrite = nil
+        }
+        let output = try performGDN(
+            layer: layer, position: position, input: [],
+            fusedHC: (norm: hcNorm, down: hcDown, up: hcUp),
+            pendingMLPWrite: pendingWrite
+        )
+        additionalState.gdnPositions[layer] += 1
+        state.currentPosition = max(state.currentPosition, position + 1)
+        return output
+    }
+
     private func performGDN(
         layer: Int, position: Int, input: [Float],
-        fusedHC: (norm: MTLBuffer, down: MTLBuffer, up: MTLBuffer)? = nil
+        fusedHC: (norm: MTLBuffer, down: MTLBuffer, up: MTLBuffer)? = nil,
+        pendingMLPWrite: (injectWeight: MTLBuffer, moeOutput: [Float])? = nil
     ) throws -> [Float] {
         let keyHeads = configuration.gdnLocalKeyHeads * 4
         let valueHeads = configuration.gdnLocalValueHeads * 4
@@ -708,7 +762,23 @@ extension DistributedBackend: DistributedQSAObserving {
         if hcANE, let hc = fusedHC {
             try aneAttentionHCUp(layer: layer, hc: hc)
         }
+        if let pending = pendingMLPWrite {
+            try copy(pending.moeOutput, to: state.blockOut)
+        }
         try gpu(hcANE ? "gdn.core" : "gdn.fused") { command in
+            if let pending = pendingMLPWrite {
+                try MetalOps.encodeInlineQ8GEMV(
+                    context: context, commandBuffer: command,
+                    tiles: pending.injectWeight, x: state.normedWide, y: scratchHCLogits,
+                    rows: configuration.hcStreams, cols: wide
+                )
+                try MetalOps.encodeHCWriteInjectLogits(
+                    context: context, commandBuffer: command,
+                    wide: state.wideResidual, blockOut: state.blockOut,
+                    logits: scratchHCLogits, hiddenDim: configuration.hiddenDim,
+                    streams: configuration.hcStreams
+                )
+            }
             if !hcANE, let hc = fusedHC {
                 try MetalOps.encodeHCGroupedRMSNorm(
                     context: context, commandBuffer: command,
@@ -1182,9 +1252,61 @@ extension DistributedBackend: DistributedQSAObserving {
         return (DistributedHCRead(input: hcInput, normalized: normalized), output)
     }
 
+    public func hcReadAndQSAGPU(
+        layer: Int, position: Int,
+        pendingMLPWriteLayer: Int? = nil, pendingMOEOutput: [Float]? = nil
+    ) throws -> [Float] {
+        guard layer >= 0, layer < 48, (layer + 1) % 4 == 0 else {
+            throw DistributedBackendError.invalidShape("QSA layer")
+        }
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        guard position == additionalState.qsaPositions[layer] else {
+            throw DistributedBackendError.invalidPosition(
+                layer: layer, expected: additionalState.qsaPositions[layer], actual: position
+            )
+        }
+        let hcPref = try hcPrefix(layer: layer, phase: .attention)
+        let hcNorm = try bf16Buffer(named: hcPref + ".hc_norm", shape: [UInt64(wide)], label: "hc_norm")
+        let hcDown = try q8WeightBuffer(
+            named: hcPref + ".input_mix_weight_down.weight",
+            shape: [UInt64(configuration.hcLowRank), UInt64(wide)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: configuration.hcLowRank * (wide / 64) * 68
+        )
+        let hcUp = try q8WeightBuffer(
+            named: hcPref + ".input_mix_weight_up.weight",
+            shape: [UInt64(wide), UInt64(configuration.hcLowRank)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: wide * (configuration.hcLowRank / 64) * 68
+        )
+        let pendingWrite: (injectWeight: MTLBuffer, moeOutput: [Float])?
+        if let prevLayer = pendingMLPWriteLayer, let prevMOE = pendingMOEOutput {
+            let prevPref = try hcPrefix(layer: prevLayer, phase: .mlp)
+            let injectWeight = try q8WeightBuffer(
+                named: prevPref + ".block_inject_weight.weight",
+                shape: [UInt64(configuration.hcStreams), UInt64(wide)],
+                logicalRange: nil, logicalDimension: 0,
+                expectedBytes: configuration.hcStreams * (wide / 64) * 68
+            )
+            pendingWrite = (injectWeight: injectWeight, moeOutput: prevMOE)
+        } else {
+            pendingWrite = nil
+        }
+        let (output, observation) = try performQSA(
+            layer: layer, position: position, input: [],
+            fusedHC: (norm: hcNorm, down: hcDown, up: hcUp),
+            pendingMLPWrite: pendingWrite
+        )
+        additionalState.qsaPositions[layer] += 1
+        state.currentPosition = max(state.currentPosition, position + 1)
+        additionalState.lastQSAObservation = observation
+        return output
+    }
+
     private func performQSA(
         layer: Int, position: Int, input: [Float],
-        fusedHC: (norm: MTLBuffer, down: MTLBuffer, up: MTLBuffer)? = nil
+        fusedHC: (norm: MTLBuffer, down: MTLBuffer, up: MTLBuffer)? = nil,
+        pendingMLPWrite: (injectWeight: MTLBuffer, moeOutput: [Float])? = nil
     ) throws -> (output: [Float], observation: DistributedQSAObservation) {
         try state.ensureSeqCapacity(position + 1, context: context)
         try additionalState.ensureSeqCapacity(position + 1, context: context)
@@ -1247,11 +1369,41 @@ extension DistributedBackend: DistributedQSAObserving {
             qsaX = try buffer(input.map { Float(Float16($0)) })
         }
         let wide = configuration.hcStreams * configuration.hiddenDim
+        let visible = position + 1
+        let singleCBQSA = !Self.splitGPUProfileEnabled && !enableQSAObservation && visible <= configuration.indexerBudget
+        let localOCols = configuration.qsaLocalQHeads * configuration.qsaHeadDim
+        let oProjBuf = try q8WeightBuffer(
+            named: prefix + ".o_proj.weight",
+            shape: [UInt64(configuration.hiddenDim), UInt64(globalQHeads * configuration.qsaHeadDim)],
+            logicalRange: (
+                UInt64(Int(rank.rawValue) * localOCols),
+                UInt64(localOCols)
+            ), logicalDimension: 1,
+            expectedBytes: configuration.hiddenDim * (localOCols / 64) * 68
+        )
+        let attention = additionalState.qsaAttentionBuf
+        let outBuffer = additionalState.qsaOutBuf
+        if let pending = pendingMLPWrite {
+            try copy(pending.moeOutput, to: state.blockOut)
+        }
         // Owner decision (2026-12-04): the attention hybrid is GDN-only.
         // Composing the ANE hcAttnUp with the Metal QSA path drifts scores
         // beyond the frozen `.qsaScore` tolerance (selections stay exact), so
         // QSA layers keep the complete fused Metal HC block.
         try gpu("qsa.hc_qkv_kv8") { command in
+            if let pending = pendingMLPWrite {
+                try MetalOps.encodeInlineQ8GEMV(
+                    context: context, commandBuffer: command,
+                    tiles: pending.injectWeight, x: state.normedWide, y: scratchHCLogits,
+                    rows: configuration.hcStreams, cols: wide
+                )
+                try MetalOps.encodeHCWriteInjectLogits(
+                    context: context, commandBuffer: command,
+                    wide: state.wideResidual, blockOut: state.blockOut,
+                    logits: scratchHCLogits, hiddenDim: configuration.hiddenDim,
+                    streams: configuration.hcStreams
+                )
+            }
             if let hc = fusedHC {
                 try MetalOps.encodeHCGroupedRMSNorm(
                     context: context, commandBuffer: command,
@@ -1320,40 +1472,51 @@ extension DistributedBackend: DistributedQSAObserving {
                 headDim: configuration.qsaHeadDim,
                 rotaryDim: configuration.qsaRotaryDim, position: position
             )
+            if singleCBQSA {
+                try MetalOps.encodeQSASparseAttentionDecode(
+                    context: context, commandBuffer: command,
+                    queryGate: qBuffer,
+                    kCache: state.qsaKCache[index], kScales: additionalState.qsaKScales[index],
+                    kBiases: additionalState.qsaKBiases[index],
+                    vCache: state.qsaVCache[index], vScales: additionalState.qsaVScales[index],
+                    vBiases: additionalState.qsaVBiases[index],
+                    keep: additionalState.qsaKeepAllOnesBuf, out: attention,
+                    numQHeads: configuration.qsaLocalQHeads,
+                    numKVHeads: configuration.qsaLocalKVHeads,
+                    headDim: configuration.qsaHeadDim, visibleKeys: visible
+                )
+                try MetalOps.encodeInlineQ8GEMV(
+                    context: context, commandBuffer: command,
+                    tiles: oProjBuf, x: attention, y: outBuffer,
+                    rows: configuration.hiddenDim, cols: localOCols
+                )
+            }
         }
-        let indexQuery = floats(iqOutBuf, count: iqRows).map { Float(Float16($0)) }
-        let indexKey = floats(ikOutBuf, count: ikRows).map { Float(Float16($0)) }
         let rawBuffer = additionalState.qsaRawIndexKeys[index]
-        let rawValues = indexKey.map { Float16($0) }
-        _ = rawValues.withUnsafeBytes {
-            memcpy(
-                rawBuffer.contents().advanced(by: (position % configuration.indexerCompressRatio) * configuration.indexerHeadDim * 2),
-                $0.baseAddress!, $0.count
-            )
-        }
-        let visible = position + 1
+        let ikPtr = ikOutBuf.contents().bindMemory(to: Float.self, capacity: ikRows)
+        let rawDst = rawBuffer.contents()
+            .advanced(by: (position % configuration.indexerCompressRatio) * configuration.indexerHeadDim * 2)
+            .bindMemory(to: Float16.self, capacity: ikRows)
+        for i in 0..<ikRows { rawDst[i] = Float16(ikPtr[i]) }
         let finalized = visible / configuration.indexerCompressRatio
         let rawCount = visible % configuration.indexerCompressRatio
         if rawCount == 0 {
             finalizeQSAIndexerBlock(index: index, block: finalized - 1)
         }
-        let localOCols = configuration.qsaLocalQHeads * configuration.qsaHeadDim
-        let oProjBuf = try q8WeightBuffer(
-            named: prefix + ".o_proj.weight",
-            shape: [UInt64(configuration.hiddenDim), UInt64(globalQHeads * configuration.qsaHeadDim)],
-            logicalRange: (
-                UInt64(Int(rank.rawValue) * localOCols),
-                UInt64(localOCols)
-            ), logicalDimension: 1,
-            expectedBytes: configuration.hiddenDim * (localOCols / 64) * 68
-        )
+        if singleCBQSA {
+            let outPtr = outBuffer.contents().bindMemory(to: Float.self, capacity: configuration.hiddenDim)
+            let output = [Float](unsafeUninitializedCapacity: configuration.hiddenDim) { buf, count in
+                for i in 0..<configuration.hiddenDim { buf[i] = Float(Float16(outPtr[i])) }
+                count = configuration.hiddenDim
+            }
+            return (output, DistributedQSAObservation(scores: [], selections: []))
+        }
+        let indexQuery = floats(iqOutBuf, count: iqRows).map { Float(Float16($0)) }
         let qIdxBuf = additionalState.qsaQIdxFP16Buf
         let qIdxDst = qIdxBuf.contents().bindMemory(to: Float16.self, capacity: iqRows)
         for i in 0..<iqRows { qIdxDst[i] = Float16(indexQuery[i]) }
         let scores = try context.makeSharedBuffer(byteCount: (finalized + (rawCount > 0 ? 1 : 0)) * 4)
         let keep = try context.makeSharedBuffer(byteCount: visible)
-        let attention = additionalState.qsaAttentionBuf
-        let outBuffer = additionalState.qsaOutBuf
         let encodePooledScore: (MTLCommandBuffer) throws -> Void = { [self] command in
             try MetalOps.encodeQSAIndexerPooledScore(
                 context: context, commandBuffer: command,
@@ -1400,13 +1563,18 @@ extension DistributedBackend: DistributedQSAObserving {
             try gpu("qsa.sub.out_proj") { try encodeOutProj($0) }
         } else {
             try gpu("qsa.score_select_attn_out") { command in
-                try encodePooledScore(command)
+                if enableQSAObservation || visible > configuration.indexerBudget {
+                    try encodePooledScore(command)
+                }
                 try encodeSelect(command)
                 try encodeAttention(command)
                 try encodeOutProj(command)
             }
         }
         let output = floats(outBuffer, count: configuration.hiddenDim).map { Float(Float16($0)) }
+        if !enableQSAObservation {
+            return (output, DistributedQSAObservation(scores: [], selections: []))
+        }
         let scoreCount = finalized + (rawCount > 0 ? 1 : 0)
         let keepBytes = keep.contents().bindMemory(to: UInt8.self, capacity: visible)
         let selections = (0..<visible).filter { keepBytes[$0] != 0 }

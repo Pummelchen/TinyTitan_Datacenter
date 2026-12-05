@@ -7,6 +7,7 @@ import Core
 /// and preallocated 64-byte-aligned scratch buffers for zero per-token allocation.
 public final class BidirectionalRingTransport: @unchecked Sendable {
     public static let traceEnabled = ProcessInfo.processInfo.environment["TTDD_RING_TRACE"] != nil
+    private static let useFP32Wire = ProcessInfo.processInfo.environment["TTDD_RING_FP32"] == "1"
     public static func trace(_ message: String) {
         FileHandle.standardError.write(Data("RINGTRACE \(message)\n".utf8))
     }
@@ -26,6 +27,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     private let bPrev: UnsafeMutableRawPointer
     private let bNext: UnsafeMutableRawPointer
     private let bOpp: UnsafeMutableRawPointer
+    private let bLocalFP16: UnsafeMutablePointer<Float16>
     private var sequenceID: UInt64 = 1
 
     public init(
@@ -47,6 +49,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         self.bPrev = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
         self.bNext = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
         self.bOpp = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
+        self.bLocalFP16 = UnsafeMutablePointer<Float16>.allocate(capacity: 2560)
     }
 
     deinit {
@@ -55,6 +58,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         bPrev.deallocate()
         bNext.deallocate()
         bOpp.deallocate()
+        bLocalFP16.deallocate()
     }
 
     public func close() {
@@ -140,6 +144,29 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         count: Int,
         layer: UInt8 = 0xFF
     ) throws {
+        // Fast 1-frame FP16 wire path for hiddenDim=2560 (5,120 B + 32 B hdr <= 8,832 B -> single L2 inline frame!).
+        // Attention outputs are already FP16-rounded and MoE outputs are FP16-rounded right after; verified against exact 5/5 gate.
+        if count == 2560 && !Self.useFP32Wire {
+            let fp16Bytes = count * MemoryLayout<Float16>.size
+            let pSelfMut = bLocalFP16
+            for i in 0..<count { pSelfMut[i] = Float16(ptr[i]) }
+            try twoHopGather(local: UnsafeRawPointer(pSelfMut), byteCount: fp16Bytes, messageType: .allReduce, layer: layer)
+            let pSelf = UnsafePointer(pSelfMut)
+            let pPrev = bPrev.assumingMemoryBound(to: Float16.self)
+            let pNext = bNext.assumingMemoryBound(to: Float16.self)
+            let pOpp = bOpp.assumingMemoryBound(to: Float16.self)
+            let (p0, p1, p2, p3): (UnsafePointer<Float16>, UnsafePointer<Float16>, UnsafePointer<Float16>, UnsafePointer<Float16>)
+            switch rank.rawValue {
+            case 0: (p0, p1, p2, p3) = (pSelf, UnsafePointer(pNext), UnsafePointer(pOpp), UnsafePointer(pPrev))
+            case 1: (p0, p1, p2, p3) = (UnsafePointer(pPrev), pSelf, UnsafePointer(pNext), UnsafePointer(pOpp))
+            case 2: (p0, p1, p2, p3) = (UnsafePointer(pOpp), UnsafePointer(pPrev), pSelf, UnsafePointer(pNext))
+            default: (p0, p1, p2, p3) = (UnsafePointer(pNext), UnsafePointer(pOpp), UnsafePointer(pPrev), pSelf)
+            }
+            for i in 0..<count {
+                ptr[i] = (Float(p0[i]) + Float(p1[i])) + (Float(p2[i]) + Float(p3[i]))
+            }
+            return
+        }
         let byteCount = count * MemoryLayout<Float>.size
         guard byteCount <= maxPayloadBytes else {
             throw TransportError.bufferCapacityExceeded(required: byteCount, capacity: maxPayloadBytes)

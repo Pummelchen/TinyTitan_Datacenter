@@ -589,21 +589,51 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         let position = nextPosition
         residual = try backend.embedding(token: token)
         try validateResidual(residual)
-        for layer in Self.all48LayerOrder {
-            if layer == 1 {
-                residual = try backend.applyPLE(token: token, position: position, residual: residual)
+        let decision: (logit: Float, token: Int)
+        if isDecode,
+           let prodBackend = backend as? DistributedProductionRunnerBackend,
+           let concreteExec = layerExecutor as? DistributedLayerExecutor,
+           !concreteExec.isObservingRoutedActivations
+        {
+            let gpuBackend = prodBackend.underlyingBackend
+            gpuBackend.loadResidualToGPU(residual)
+            let moe0 = try concreteExec.executeDecodeGPU(
+                layer: 0, position: position, kind: Self.all48LayerKinds[0],
+                pendingMLPWriteLayer: nil, pendingMOEOutput: nil
+            )
+            let resAfterL0 = try gpuBackend.flushMLPWriteToGPU(layer: 0, moeOutput: moe0)
+            residual = try backend.applyPLE(token: token, position: position, residual: resAfterL0)
+            var prevLayer: Int? = nil
+            var prevMOE: [Float]? = nil
+            for layer in 1..<Self.all48LayerOrder.count {
+                let moe = try concreteExec.executeDecodeGPU(
+                    layer: layer, position: position, kind: Self.all48LayerKinds[layer],
+                    pendingMLPWriteLayer: prevLayer, pendingMOEOutput: prevMOE
+                )
+                prevLayer = layer
+                prevMOE = moe
+            }
+            decision = try prodBackend.finalDecisionFromGPU(
+                pendingMLPWriteLayer: 47, pendingMOEOutput: prevMOE!
+            )
+            residual = gpuBackend.readResidualFromGPU()
+        } else {
+            for layer in Self.all48LayerOrder {
+                if layer == 1 {
+                    residual = try backend.applyPLE(token: token, position: position, residual: residual)
+                    try validateResidual(residual)
+                }
+                let result = try layerExecutor.execute(
+                    layer: layer,
+                    position: position,
+                    kind: Self.all48LayerKinds[layer],
+                    residual: residual
+                )
+                residual = result.residual
                 try validateResidual(residual)
             }
-            let result = try layerExecutor.execute(
-                layer: layer,
-                position: position,
-                kind: Self.all48LayerKinds[layer],
-                residual: residual
-            )
-            residual = result.residual
-            try validateResidual(residual)
+            decision = try backend.finalDecision(residual: residual)
         }
-        let decision = try backend.finalDecision(residual: residual)
         guard decision.logit.isFinite else { throw DistributedModelRunnerError.nonFiniteLogits }
         let outputToken = decision.token
         try validateToken(outputToken)

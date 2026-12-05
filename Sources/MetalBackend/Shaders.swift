@@ -1482,7 +1482,7 @@ internal enum MetalShaders {
     }
 
     kernel void hc_read_mix_fp16(
-        device const float* normalized [[buffer(0)]],
+        device float*       normalized [[buffer(0)]],
         device const float* mixed      [[buffer(1)]],
         device float*       out        [[buffer(2)]],
         constant uint&      D          [[buffer(3)]],
@@ -1496,7 +1496,9 @@ internal enum MetalShaders {
             uint idx = s * D + col;
             float m = float(half(mixed[idx]));
             float g = float(half(1.0f / (1.0f + exp(-m))));
-            acc += g * float(half(normalized[idx])) * invS;
+            float n = float(half(normalized[idx]));
+            normalized[idx] = n;
+            acc += g * n * invS;
         }
         out[col] = float(half(acc));
     }

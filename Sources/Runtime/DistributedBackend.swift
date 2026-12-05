@@ -237,6 +237,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private let scratchBatchExpertHidden: MTLBuffer
     private let scratchBatchExpertDown: MTLBuffer
     private let scratchBatchScalar: MTLBuffer
+    private let scratchLMHeadX: MTLBuffer
+    private let scratchLMHeadY: MTLBuffer
+    private let scratchLMHeadPairs: MTLBuffer
     private let scratchExpertBatchBuffers: PrefillExpertBatchBuffers
     private var gdnSnapshotRecurrent: [[UnsafeMutableRawPointer]] = []
     private var gdnSnapshotConv: [[UnsafeMutableRawPointer]] = []
@@ -263,6 +266,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private var expertSlotKeys: [ExpertKey?]
     private var activeExpertLayer: Int?
     public var enableExpertRollbackBackups: Bool = true
+    public var enableQSAObservation: Bool = true
     /// Verified ANE prefill partitions (M5-4). Nil means the all-Metal path;
     /// once installed, every non-exempt projection stage must be present or
     /// prefill fails closed (owner decision `c9ef0455`).
@@ -396,6 +400,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         self.scratchBatchExpertHidden = try context.makeSharedBuffer(byteCount: batch * 192 * 4)
         self.scratchBatchExpertDown = try context.makeSharedBuffer(byteCount: batch * configuration.hiddenDim * 4)
         self.scratchBatchScalar = try context.makeSharedBuffer(byteCount: batch * 4)
+        self.scratchLMHeadX = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
+        self.scratchLMHeadY = try context.makeSharedBuffer(byteCount: (248_320 / 4) * 4)
+        self.scratchLMHeadPairs = try context.makeSharedBuffer(byteCount: 8)
         self.scratchExpertBatchBuffers = try PrefillExpertBatchBuffers(
             context: context, maxTokens: batch, maxTopK: 10, maxChannels: 192, hiddenDim: configuration.hiddenDim
         )
@@ -662,6 +669,125 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let mlpInput = floats(scratchHCOut, count: configuration.hiddenDim)
         let logits = floats(scratchRouterOut, count: 512)
         return (attnRes, DistributedHCRead(input: mlpInput, normalized: mlpNormed), logits)
+    }
+
+    public func loadResidualToGPU(_ residual: [Float16]) {
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        let dst = state.wideResidual.contents().bindMemory(to: Float.self, capacity: wide)
+        for i in 0..<wide { dst[i] = Float(residual[i]) }
+    }
+
+    public func readResidualFromGPU() -> [Float16] {
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        let src = state.wideResidual.contents().bindMemory(to: Float.self, capacity: wide)
+        return [Float16](unsafeUninitializedCapacity: wide) { buf, count in
+            for i in 0..<wide { buf[i] = Float16(src[i]) }
+            count = wide
+        }
+    }
+
+    public func flushMLPWriteToGPU(layer: Int, moeOutput: [Float]) throws -> [Float16] {
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        let mlpPrefix = try hcPrefix(layer: layer, phase: .mlp)
+        let injectWeight = try q8WeightBuffer(
+            named: mlpPrefix + ".block_inject_weight.weight",
+            shape: [UInt64(configuration.hcStreams), UInt64(wide)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: configuration.hcStreams * (wide / 64) * 68
+        )
+        try copy(moeOutput, to: state.blockOut)
+        try gpu("hc.mlp_write_flush") { command in
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: injectWeight, x: state.normedWide, y: scratchHCLogits,
+                rows: configuration.hcStreams, cols: wide
+            )
+            try MetalOps.encodeHCWriteInjectLogits(
+                context: context, commandBuffer: command,
+                wide: state.wideResidual, blockOut: state.blockOut,
+                logits: scratchHCLogits, hiddenDim: configuration.hiddenDim,
+                streams: configuration.hcStreams
+            )
+        }
+        return readResidualFromGPU()
+    }
+
+    public func hcWriteReadRouterGPU(
+        layer: Int, attnBlockOutput: [Float]
+    ) throws -> [Float] {
+        activeExpertLayer = layer
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        let attnPrefix = try hcPrefix(layer: layer, phase: .attention)
+        let mlpPrefix = try hcPrefix(layer: layer, phase: .mlp)
+        let injectWeight = try q8WeightBuffer(
+            named: attnPrefix + ".block_inject_weight.weight",
+            shape: [UInt64(configuration.hcStreams), UInt64(wide)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: configuration.hcStreams * (wide / 64) * 68
+        )
+        let mlpNorm = try bf16Buffer(named: mlpPrefix + ".hc_norm", shape: [UInt64(wide)], label: "hc_norm")
+        let downWeight = try q8WeightBuffer(
+            named: mlpPrefix + ".input_mix_weight_down.weight",
+            shape: [UInt64(configuration.hcLowRank), UInt64(wide)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: configuration.hcLowRank * (wide / 64) * 68
+        )
+        let upWeight = try q8WeightBuffer(
+            named: mlpPrefix + ".input_mix_weight_up.weight",
+            shape: [UInt64(wide), UInt64(configuration.hcLowRank)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: wide * (configuration.hcLowRank / 64) * 68
+        )
+        let routerWeight = try q8WeightBuffer(
+            named: "model.language_model.layers.\(layer).mlp.gate.weight",
+            shape: [512, UInt64(configuration.hiddenDim)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: 512 * (configuration.hiddenDim / 64) * 68
+        )
+        try copy(attnBlockOutput, to: state.blockOut)
+        try gpu("hc.write_read_router") { command in
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: injectWeight, x: state.normedWide, y: scratchHCLogits,
+                rows: configuration.hcStreams, cols: wide
+            )
+            try MetalOps.encodeHCWriteInjectLogits(
+                context: context, commandBuffer: command,
+                wide: state.wideResidual, blockOut: state.blockOut,
+                logits: scratchHCLogits, hiddenDim: configuration.hiddenDim,
+                streams: configuration.hcStreams
+            )
+            try MetalOps.encodeHCGroupedRMSNorm(
+                context: context, commandBuffer: command,
+                wide: state.wideResidual, gammaBF16: mlpNorm, out: state.normedWide,
+                hiddenDim: configuration.hiddenDim, roundToFP16: false
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: downWeight, x: state.normedWide, y: scratchHCDown,
+                rows: configuration.hcLowRank, cols: wide
+            )
+            try MetalOps.encodeHCSiLUScaleFP16(
+                context: context, commandBuffer: command,
+                data: scratchHCDown, count: configuration.hcLowRank, streams: configuration.hcStreams
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: upWeight, x: scratchHCDown, y: scratchHCMixed,
+                rows: wide, cols: configuration.hcLowRank
+            )
+            try MetalOps.encodeHCReadMixFP16(
+                context: context, commandBuffer: command,
+                normalized: state.normedWide, mixed: scratchHCMixed, out: scratchHCOut,
+                hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: routerWeight, x: scratchHCOut, y: scratchRouterOut,
+                rows: 512, cols: configuration.hiddenDim
+            )
+        }
+        return floats(scratchRouterOut, count: 512)
     }
 
     public func hcWriteReadRouterBatch(
@@ -1045,6 +1171,178 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
         pendingShared.waitUntilCompleted()
         if let error = pendingShared.error { throw error }
+        let rPtr = state.moePartialOut.contents().bindMemory(to: Float.self, capacity: configuration.hiddenDim)
+        let sPtr = scratchSharedDown.contents().bindMemory(to: Float.self, capacity: configuration.hiddenDim)
+        return [Float](unsafeUninitializedCapacity: configuration.hiddenDim) { buf, count in
+            for i in 0..<configuration.hiddenDim { buf[i] = rPtr[i] + sPtr[i] }
+            count = configuration.hiddenDim
+        }
+    }
+
+    public func beginSharedPartialGPU(
+        layer: Int, sharedSlice: ExpertSlice
+    ) throws -> MTLCommandBuffer {
+        let weights = try loadShared(layer: layer, slice: sharedSlice)
+        let sharedGateBuf = try q8WeightBuffer(
+            named: "model.language_model.layers.\(layer).mlp.shared_expert_gate.weight",
+            shape: [1, UInt64(configuration.hiddenDim)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: (configuration.hiddenDim / 64) * 68
+        )
+        guard let command = context.commandQueue.makeCommandBuffer() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        try MetalOps.encodeInlineQ8GEMV(
+            context: context, commandBuffer: command,
+            tiles: weights.gate, x: scratchHCOut, y: scratchSharedGate,
+            rows: weights.channels, cols: configuration.hiddenDim
+        )
+        try MetalOps.encodeInlineQ8GEMV(
+            context: context, commandBuffer: command,
+            tiles: weights.up, x: scratchHCOut, y: scratchSharedUp,
+            rows: weights.channels, cols: configuration.hiddenDim
+        )
+        try MetalOps.encodeInlineQ8GEMV(
+            context: context, commandBuffer: command,
+            tiles: sharedGateBuf, x: scratchHCOut, y: scratchSharedScalar,
+            rows: 1, cols: configuration.hiddenDim
+        )
+        try MetalOps.encodeSharedSwiGLUFP16(
+            context: context, commandBuffer: command,
+            gate: scratchSharedGate, up: scratchSharedUp, out: scratchSharedHidden, count: weights.channels
+        )
+        try MetalOps.encodeInlineQ8GEMV(
+            context: context, commandBuffer: command,
+            tiles: weights.down, x: scratchSharedHidden, y: scratchSharedDown,
+            rows: configuration.hiddenDim, cols: weights.channels
+        )
+        try MetalOps.encodeSharedScalarScale(
+            context: context, commandBuffer: command,
+            data: scratchSharedDown, logit: scratchSharedScalar, count: configuration.hiddenDim
+        )
+        command.commit()
+        return command
+    }
+
+    public func finishRoutedWithPendingSharedGPU(
+        layer: Int, slices: [DistributedRoutedSlice], pendingShared: MTLCommandBuffer
+    ) throws -> [Float] {
+        guard !slices.isEmpty, slices.count <= 10 else {
+            throw DistributedBackendError.invalidShape("finishRoutedWithPendingSharedGPU")
+        }
+        var descriptors: [FusedSliceDescriptor] = []
+        var hiddenOffset: UInt32 = 0
+        var maximumChannels = 0
+        for routed in slices {
+            let channels = Int(routed.slice.channelCount)
+            let slot = routed.cache.slotIndex
+            guard slot >= 0, slot < cacheCapacity else {
+                throw DistributedBackendError.invalidCacheSlot(slot)
+            }
+            let base = slot * slotByteStride
+            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertTileBytes
+            descriptors.append(FusedSliceDescriptor(
+                gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
+                channelCount: UInt32(channels), hiddenOffset: hiddenOffset,
+                routingWeight: routed.route.weight
+            ))
+            hiddenOffset += UInt32(channels)
+            maximumChannels = max(maximumChannels, channels)
+        }
+        _ = descriptors.withUnsafeBytes { raw in
+            memcpy(scratchMoEDescriptors.contents(), raw.baseAddress!, raw.count)
+        }
+        try gpu("moe.routed_overlapped") { command in
+            try MetalOps.encodeFusedSlicedMoE(
+                context: context, commandBuffer: command,
+                slab: expertSlab, descriptors: scratchMoEDescriptors,
+                numSlots: slices.count, maxChannelCount: maximumChannels,
+                x: scratchHCOut, hidden: state.moeHidden,
+                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim, expertBits: expertBits
+            )
+        }
+        pendingShared.waitUntilCompleted()
+        if let error = pendingShared.error { throw error }
+        let rPtr = state.moePartialOut.contents().bindMemory(to: Float.self, capacity: configuration.hiddenDim)
+        let sPtr = scratchSharedDown.contents().bindMemory(to: Float.self, capacity: configuration.hiddenDim)
+        return [Float](unsafeUninitializedCapacity: configuration.hiddenDim) { buf, count in
+            for i in 0..<configuration.hiddenDim { buf[i] = rPtr[i] + sPtr[i] }
+            count = configuration.hiddenDim
+        }
+    }
+
+    public func routedAndSharedPartialGPU(
+        layer: Int, slices: [DistributedRoutedSlice], sharedSlice: ExpertSlice
+    ) throws -> [Float] {
+        guard !slices.isEmpty, slices.count <= 10 else {
+            throw DistributedBackendError.invalidShape("routedAndSharedPartialGPU")
+        }
+        var descriptors: [FusedSliceDescriptor] = []
+        var hiddenOffset: UInt32 = 0
+        var maximumChannels = 0
+        for routed in slices {
+            let channels = Int(routed.slice.channelCount)
+            let slot = routed.cache.slotIndex
+            guard slot >= 0, slot < cacheCapacity else {
+                throw DistributedBackendError.invalidCacheSlot(slot)
+            }
+            let base = slot * slotByteStride
+            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertTileBytes
+            descriptors.append(FusedSliceDescriptor(
+                gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
+                channelCount: UInt32(channels), hiddenOffset: hiddenOffset,
+                routingWeight: routed.route.weight
+            ))
+            hiddenOffset += UInt32(channels)
+            maximumChannels = max(maximumChannels, channels)
+        }
+        let weights = try loadShared(layer: layer, slice: sharedSlice)
+        let sharedGateBuf = try q8WeightBuffer(
+            named: "model.language_model.layers.\(layer).mlp.shared_expert_gate.weight",
+            shape: [1, UInt64(configuration.hiddenDim)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: (configuration.hiddenDim / 64) * 68
+        )
+        _ = descriptors.withUnsafeBytes { raw in
+            memcpy(scratchMoEDescriptors.contents(), raw.baseAddress!, raw.count)
+        }
+        try gpu("moe.routed_and_shared") { command in
+            try MetalOps.encodeFusedSlicedMoE(
+                context: context, commandBuffer: command,
+                slab: expertSlab, descriptors: scratchMoEDescriptors,
+                numSlots: slices.count, maxChannelCount: maximumChannels,
+                x: scratchHCOut, hidden: state.moeHidden,
+                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim, expertBits: expertBits
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: weights.gate, x: scratchHCOut, y: scratchSharedGate,
+                rows: weights.channels, cols: configuration.hiddenDim
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: weights.up, x: scratchHCOut, y: scratchSharedUp,
+                rows: weights.channels, cols: configuration.hiddenDim
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: sharedGateBuf, x: scratchHCOut, y: scratchSharedScalar,
+                rows: 1, cols: configuration.hiddenDim
+            )
+            try MetalOps.encodeSharedSwiGLUFP16(
+                context: context, commandBuffer: command,
+                gate: scratchSharedGate, up: scratchSharedUp, out: scratchSharedHidden, count: weights.channels
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: weights.down, x: scratchSharedHidden, y: scratchSharedDown,
+                rows: configuration.hiddenDim, cols: weights.channels
+            )
+            try MetalOps.encodeSharedScalarScale(
+                context: context, commandBuffer: command,
+                data: scratchSharedDown, logit: scratchSharedScalar, count: configuration.hiddenDim
+            )
+        }
         let rPtr = state.moePartialOut.contents().bindMemory(to: Float.self, capacity: configuration.hiddenDim)
         let sPtr = scratchSharedDown.contents().bindMemory(to: Float.self, capacity: configuration.hiddenDim)
         return [Float](unsafeUninitializedCapacity: configuration.hiddenDim) { buf, count in
@@ -2051,6 +2349,110 @@ extension DistributedBackend {
         )
     }
 
+    public func finalDecisionFromGPU(
+        pendingMLPWriteLayer: Int, pendingMOEOutput: [Float],
+        vocabularySize: Int, transport: any DistributedRunnerTransporting
+    ) throws -> (logit: Float, token: Int) {
+        guard vocabularySize > 0, vocabularySize % 4 == 0 else {
+            throw DistributedBackendError.invalidShape("vocabulary")
+        }
+        if lmHeadBlocks.count <= 1 {
+            let residual = try flushMLPWriteToGPU(layer: pendingMLPWriteLayer, moeOutput: pendingMOEOutput)
+            return try finalDecision(residual: residual, vocabularySize: vocabularySize, transport: transport)
+        }
+        let shardSize = vocabularySize / 4
+        let offset = Int(rank.rawValue) * shardSize
+        let rowBytes = (configuration.hiddenDim / 64) * 68
+        let totalBytes = shardSize * rowBytes
+        let tilesBuffer: MTLBuffer
+        if let existing = cachedLMHeadBuffer {
+            tilesBuffer = existing
+        } else {
+            let residual = try flushMLPWriteToGPU(layer: pendingMLPWriteLayer, moeOutput: pendingMOEOutput)
+            return try finalDecision(residual: residual, vocabularySize: vocabularySize, transport: transport)
+        }
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        let prevPref = try hcPrefix(layer: pendingMLPWriteLayer, phase: .mlp)
+        let injectWeight = try q8WeightBuffer(
+            named: prevPref + ".block_inject_weight.weight",
+            shape: [UInt64(configuration.hcStreams), UInt64(wide)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: configuration.hcStreams * (wide / 64) * 68
+        )
+        let mixPref = "model.language_model.hyper_connection_mixer"
+        let mixNorm = try bf16Buffer(named: mixPref + ".hc_norm", shape: [UInt64(wide)], label: "hc_norm")
+        let mixDown = try q8WeightBuffer(
+            named: mixPref + ".input_mix_weight_down.weight",
+            shape: [UInt64(configuration.hcLowRank), UInt64(wide)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: configuration.hcLowRank * (wide / 64) * 68
+        )
+        let mixUp = try q8WeightBuffer(
+            named: mixPref + ".input_mix_weight_up.weight",
+            shape: [UInt64(wide), UInt64(configuration.hcLowRank)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: wide * (configuration.hcLowRank / 64) * 68
+        )
+        _ = totalBytes
+        try copy(pendingMOEOutput, to: state.blockOut)
+        try gpu("final.mlp_mixer_lm_head") { command in
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: injectWeight, x: state.normedWide, y: scratchHCLogits,
+                rows: configuration.hcStreams, cols: wide
+            )
+            try MetalOps.encodeHCWriteInjectLogits(
+                context: context, commandBuffer: command,
+                wide: state.wideResidual, blockOut: state.blockOut,
+                logits: scratchHCLogits, hiddenDim: configuration.hiddenDim,
+                streams: configuration.hcStreams
+            )
+            try MetalOps.encodeHCGroupedRMSNorm(
+                context: context, commandBuffer: command,
+                wide: state.wideResidual, gammaBF16: mixNorm, out: state.normedWide,
+                hiddenDim: configuration.hiddenDim, roundToFP16: true
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: mixDown, x: state.normedWide, y: scratchHCDown,
+                rows: configuration.hcLowRank, cols: wide
+            )
+            try MetalOps.encodeHCSiLUScaleFP16(
+                context: context, commandBuffer: command,
+                data: scratchHCDown, count: configuration.hcLowRank, streams: configuration.hcStreams
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: mixUp, x: scratchHCDown, y: scratchHCMixed,
+                rows: wide, cols: configuration.hcLowRank
+            )
+            try MetalOps.encodeHCReadMixFP16(
+                context: context, commandBuffer: command,
+                normalized: state.normedWide, mixed: scratchHCMixed, out: scratchHCOut,
+                hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
+            )
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: command,
+                tiles: tilesBuffer, x: scratchHCOut, y: scratchLMHeadY,
+                rows: shardSize, cols: configuration.hiddenDim
+            )
+            try MetalOps.encodeArgmaxRowsPair(
+                context: context, commandBuffer: command,
+                logits: scratchLMHeadY, outPairs: scratchLMHeadPairs,
+                shardVocabSize: shardSize, idOffset: offset, batchSize: 1
+            )
+        }
+        let pairRaw = scratchLMHeadPairs.contents()
+        let bestLogit = pairRaw.load(fromByteOffset: 0, as: Float.self)
+        let bestToken = Int(pairRaw.load(fromByteOffset: 4, as: UInt32.self))
+        guard bestLogit.isFinite else {
+            throw DistributedBackendError.invalidShape("local LM head")
+        }
+        return try transport.globalArgmax(
+            localLogit: bestLogit, localToken: bestToken
+        )
+    }
+
     public func finalDecisionFromHidden(
         hidden: [Float], vocabularySize: Int, transport: any DistributedRunnerTransporting
     ) throws -> (logit: Float, token: Int) {
@@ -2108,8 +2510,8 @@ extension DistributedBackend {
                 cachedLMHeadBuffer = buf
                 tilesBuffer = buf
             }
-            let xBuf = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
-            let yBuf = try context.makeSharedBuffer(byteCount: shardSize * 4)
+            let xBuf = scratchLMHeadX
+            let yBuf = scratchLMHeadY
             let xPtr = xBuf.contents().assumingMemoryBound(to: Float.self)
             for i in 0..<configuration.hiddenDim { xPtr[i] = Float(hidden[i]) }
             guard let cb = context.commandQueue.makeCommandBuffer() else {
@@ -2120,10 +2522,22 @@ extension DistributedBackend {
                 tiles: tilesBuffer, x: xBuf, y: yBuf,
                 rows: shardSize, cols: configuration.hiddenDim
             )
+            try MetalOps.encodeArgmaxRowsPair(
+                context: context, commandBuffer: cb,
+                logits: yBuf, outPairs: scratchLMHeadPairs,
+                shardVocabSize: shardSize, idOffset: offset, batchSize: 1
+            )
             cb.commit()
             cb.waitUntilCompleted()
-            let yPtr = yBuf.contents().assumingMemoryBound(to: Float.self)
-            logits = Array(UnsafeBufferPointer(start: yPtr, count: shardSize))
+            let pairRaw = scratchLMHeadPairs.contents()
+            let bestLogit = pairRaw.load(fromByteOffset: 0, as: Float.self)
+            let bestToken = Int(pairRaw.load(fromByteOffset: 4, as: UInt32.self))
+            guard bestLogit.isFinite else {
+                throw DistributedBackendError.invalidShape("local LM head")
+            }
+            return try transport.globalArgmax(
+                localLogit: bestLogit, localToken: bestToken
+            )
         } else {
             logits = try q8Project(
                 name: "lm_head.weight", rows: vocabularySize, columns: configuration.hiddenDim,

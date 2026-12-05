@@ -61,6 +61,19 @@ public final class DistributedProductionRunnerBackend: DistributedModelRunnerBac
         )
     }
 
+    internal var underlyingBackend: DistributedBackend { backend }
+
+    internal func finalDecisionFromGPU(
+        pendingMLPWriteLayer: Int, pendingMOEOutput: [Float]
+    ) throws -> (logit: Float, token: Int) {
+        try backend.finalDecisionFromGPU(
+            pendingMLPWriteLayer: pendingMLPWriteLayer,
+            pendingMOEOutput: pendingMOEOutput,
+            vocabularySize: configuration.vocabularySize,
+            transport: transport
+        )
+    }
+
     public func captureFullState() throws -> Data {
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary

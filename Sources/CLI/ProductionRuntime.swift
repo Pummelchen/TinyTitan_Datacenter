@@ -50,6 +50,7 @@ final class ProductionRuntime {
             try exchangeAndValidateClusterManifests(localManifest: package.manifest, ring: ring)
             return try DistributedBackend(package: package, cacheCapacity: cacheCapacity, maxSeqLen: maxSeqLen)
         }
+        backend.enableQSAObservation = observeRoutedActivations
         if let anePrefillRoot {
             guard let packageDigest = package.manifest.clusterIdentity.nodePackageDigests[package.manifest.node]?.hex else {
                 throw DistributedBackendError.anePartitionMissing(layer: -1, stage: "packageDigest")

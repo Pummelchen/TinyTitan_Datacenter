@@ -274,6 +274,7 @@ public final class DistributedLayerExecutor {
     public var prefetchDepth: Int { prefetchMax }
     public var prefetchPredictions: Int { prefetcher.prefetchesIssued }
     private let observeRoutedActivations: Bool
+    public var isObservingRoutedActivations: Bool { observeRoutedActivations }
     /// Decode-only accumulated time per layer step (host-side attribution:
     /// cache resolve, router, HC writes, ring phases).
     private var accumulatedStepNanoseconds: [DistributedLayerStep: UInt64] = [:]
@@ -561,6 +562,107 @@ public final class DistributedLayerExecutor {
                 routedActivations: routedActivations
             )
         )
+    }
+
+    public func executeDecodeGPU(
+        layer: Int,
+        position: Int,
+        kind: Qwen38Geometry.LayerKind,
+        pendingMLPWriteLayer: Int?,
+        pendingMOEOutput: [Float]?
+    ) throws -> [Float] {
+        guard layer >= 0 && layer < Int(SlicedExpertLayout.layerCount) else {
+            throw DistributedLayerError.invalidLayer(layer)
+        }
+        guard position >= 0 else { throw DistributedLayerError.invalidPosition(position) }
+        guard let concrete = backend as? DistributedBackend else {
+            throw DistributedLayerError.observationUnsupported(.gdn)
+        }
+        let layerID = UInt8(layer)
+        var trace: [DistributedLayerTraceEntry] = []
+        var cacheReservation: CacheReservation?
+        var cacheCommitted = false
+        defer {
+            lastTrace = trace
+            if let cacheReservation, !cacheCommitted {
+                cache.rollback(cacheReservation)
+                backend.rollbackExpertSlices()
+            }
+        }
+        let attnStep: DistributedLayerStep = kind == .gdn ? .gdn : .qsa
+        let localAttention = try perform(attnStep, trace: &trace) {
+            kind == .gdn
+                ? try concrete.hcReadAndGDNGPU(
+                    layer: layer, position: position,
+                    pendingMLPWriteLayer: pendingMLPWriteLayer, pendingMOEOutput: pendingMOEOutput
+                )
+                : try concrete.hcReadAndQSAGPU(
+                    layer: layer, position: position,
+                    pendingMLPWriteLayer: pendingMLPWriteLayer, pendingMOEOutput: pendingMOEOutput
+                )
+        }
+        let attentionOutput = try reduce(localAttention, layer: layerID, phase: .attention, trace: &trace)
+        let routes = try perform(.routerTop10, trace: &trace) {
+            let logits = try concrete.hcWriteReadRouterGPU(layer: layer, attnBlockOutput: attentionOutput)
+            let r = try UnshardedMath.route(logits: logits, topK: Self.topK)
+            guard r.count == Self.topK else { throw DistributedLayerError.invalidRouteCount(r.count) }
+            return r
+        }
+        let (reservation, routedSlices) = try perform(.cacheResolve, trace: &trace) {
+            let plan = try RoutePlan(layer: layerID, expertIDs: routes.map { UInt16($0.expertID) })
+            let reservation = cache.reserve(plan: plan)
+            cacheReservation = reservation
+            let slices = try zip(routes, reservation.lookups).map { route, lookup in
+                DistributedRoutedSlice(
+                    route: route, cache: lookup,
+                    slice: try layout.routedSlice(layer: layerID, expert: UInt16(route.expertID), rank: rank)
+                )
+            }
+            return (reservation, slices)
+        }
+        let cacheHits = routedSlices.reduce(0) { $0 + ($1.cache.isHit ? 1 : 0) }
+        cacheHitTotal &+= UInt64(cacheHits)
+        cacheMissTotal &+= UInt64(routedSlices.count - cacheHits)
+        for slice in routedSlices where !slice.cache.isHit {
+            let channels = Int(slice.slice.channelCount)
+            let raw = channels * 2 * (Self.hiddenDim / 64) * 36 + Self.hiddenDim * (channels / 64) * 36
+            cacheMissBytesTotal &+= UInt64((raw + 16_383) / 16_384 * 16_384)
+        }
+        trace[trace.count - 1].cacheHits = cacheHits
+        trace[trace.count - 1].cacheMisses = routedSlices.count - cacheHits
+        let misses = routedSlices.filter { !$0.cache.isHit }
+        let sharedSlice = try layout.sharedSlice(layer: layerID, rank: rank)
+        let pendingSharedCB: MTLCommandBuffer?
+        if !misses.isEmpty {
+            pendingSharedCB = try concrete.beginSharedPartialGPU(layer: layer, sharedSlice: sharedSlice)
+        } else {
+            pendingSharedCB = nil
+        }
+        try perform(.cacheLoad, trace: &trace) {
+            if !misses.isEmpty { try backend.loadExpertSlices(misses) }
+        }
+        if prefetchMax > 0 {
+            let predicted = prefetcher.recordAndPredictNext(
+                layer: layer, routedExperts: routes.map(\.expertID), maxPrefetch: prefetchMax
+            )
+            concrete.prefetchExpertKeys(predicted)
+        }
+        let moePartial = try perform(.routedQ4Partial, trace: &trace) {
+            if let pending = pendingSharedCB {
+                return try concrete.finishRoutedWithPendingSharedGPU(
+                    layer: layer, slices: routedSlices, pendingShared: pending
+                )
+            } else {
+                return try concrete.routedAndSharedPartialGPU(
+                    layer: layer, slices: routedSlices, sharedSlice: sharedSlice
+                )
+            }
+        }
+        let moeOutput = try reduce(moePartial, layer: layerID, phase: .moe, trace: &trace)
+        backend.commitExpertSlices()
+        cache.commit(reservation)
+        cacheCommitted = true
+        return moeOutput
     }
 
     public func checkpointDescriptor() throws -> DistributedCheckpointDescriptor {
