@@ -96,7 +96,7 @@ struct DistributedBackendConfiguration: Sendable {
     let pleHeadDim: Int
     let pleConstants: DistributedPLEConstants
 
-    static func qwen38(package: VerifiedNodePackage) throws -> DistributedBackendConfiguration {
+    static func qwen38(package: VerifiedNodePackage, maxSeqLen: Int = 32768) throws -> DistributedBackendConfiguration {
         let name = "metadata:ple_constants.json"
         guard let placement = package.manifest.placements.first(where: { $0.tensor.rawValue == name }),
               let url = package.resolvedPayloads[placement.payloadPath]
@@ -129,7 +129,7 @@ struct DistributedBackendConfiguration: Sendable {
             gdnLocalKeyHeads: 4, gdnLocalValueHeads: 12, gdnKeyDim: 128, gdnValueDim: 128,
             qsaLocalQHeads: 6, qsaLocalKVHeads: 1, qsaHeadDim: 256, qsaRotaryDim: 64,
             indexerHeads: 4, indexerHeadDim: 128, indexerBudget: 2048, indexerCompressRatio: 4,
-            maxSeqLen: 32768, pleHeads: 16, pleHeadDim: 160,
+            maxSeqLen: maxSeqLen, pleHeads: 16, pleHeadDim: 160,
             pleConstants: DistributedPLEConstants(
                 eosTokenID: document.eosTokenID, ngramSize: document.ngramSize,
                 offsets: document.ngramHeadsOffsets, vocabularySizes: document.ngramHeadsVocabSizes,
@@ -318,11 +318,11 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         placementsByTensor[name] ?? []
     }
 
-    public convenience init(package: VerifiedNodePackage, cacheCapacity: Int = 2880) throws {
+    public convenience init(package: VerifiedNodePackage, cacheCapacity: Int = 2880, maxSeqLen: Int = 32768) throws {
         guard package.manifest.verificationState == .verified else {
             throw DistributedBackendError.unverifiedPackage
         }
-        let configuration = try DistributedBackendConfiguration.qwen38(package: package)
+        let configuration = try DistributedBackendConfiguration.qwen38(package: package, maxSeqLen: maxSeqLen)
         let context = try MetalContext()
         let state = try SessionState(context: context, config: SessionState.Config(
             hiddenDim: configuration.hiddenDim, hcStreams: configuration.hcStreams,

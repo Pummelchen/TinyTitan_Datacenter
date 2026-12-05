@@ -22,7 +22,8 @@ final class ProductionRuntime {
         timeoutSeconds: Int = 10,
         persistentChannels: Bool = false,
         observeRoutedActivations: Bool = true,
-        anePrefillRoot: URL? = nil
+        anePrefillRoot: URL? = nil,
+        maxSeqLen: Int = 32768
     ) throws -> ProductionRuntime {
         let packageRoot = packagesRoot.appending(path: "node\(rank.rawValue + 1)", directoryHint: .isDirectory)
         let package = try PackageLoader.loadVerifiedNodePackage(root: packageRoot)
@@ -47,7 +48,7 @@ final class ProductionRuntime {
         )
         let backend: DistributedBackend = try initializeBackend(transport: transport) {
             try exchangeAndValidateClusterManifests(localManifest: package.manifest, ring: ring)
-            return try DistributedBackend(package: package, cacheCapacity: cacheCapacity)
+            return try DistributedBackend(package: package, cacheCapacity: cacheCapacity, maxSeqLen: maxSeqLen)
         }
         if let anePrefillRoot {
             guard let packageDigest = package.manifest.clusterIdentity.nodePackageDigests[package.manifest.node]?.hex else {

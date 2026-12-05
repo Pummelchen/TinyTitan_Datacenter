@@ -155,8 +155,8 @@ public struct OpenAIHTTPResponse: Equatable, Sendable {
 }
 
 public final class OpenAIClusterRouter: @unchecked Sendable {
-    public static let maxRequestBytes = 1024 * 1024
-    public static let maxGenerationTokens = 4096
+    public static let maxRequestBytes = 8 * 1024 * 1024
+    public static let maxGenerationTokens = 262_144
 
     private let sessionLock = NSLock()
     private let readinessCheck: () -> Bool
@@ -411,7 +411,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         case .invalidRequest(let message):
             return errorResponse(400, "Bad Request", bounded(message))
         case .payloadTooLarge:
-            return errorResponse(413, "Payload Too Large", "prompt exceeds the 32K context budget")
+            return errorResponse(413, "Payload Too Large", "prompt exceeds the context budget")
         case .notReady:
             return errorResponse(503, "Service Unavailable", "cluster not ready", type: "service_unavailable")
         case .readTimeout:
@@ -431,7 +431,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     }
 
     private func validatedMaxTokens(_ value: Int?) -> Int? {
-        let maxTokens = value ?? 64
+        let maxTokens = value ?? Self.maxGenerationTokens
         guard (1...Self.maxGenerationTokens).contains(maxTokens) else { return nil }
         return maxTokens
     }

@@ -20,8 +20,8 @@ opencode -m ttdd/qwen3.8-flash-next-hybrid
 | `name` | `TinyTitan Datacenter` | Display name in OpenCode's provider picker |
 | `baseURL` | `http://node1.local:8080/v1` | Rank 0 (`node1`) default `--port 8080` (avoids colliding with local TinyTitan on `127.0.0.1:8080`) |
 | Model key | `qwen3.8-flash-next-hybrid` | Exact ID reported by `GET /v1/models` (`OpenAIModelInfo` in `Sources/CLI/OpenAIServer.swift`) |
-| `limit.context` | `32768` | Maximum context window enforced by `DistributedBackend` (`maxSeqLen: 32768`) |
-| `limit.output` | `4096` | Maximum `max_tokens` accepted by `OpenAIClusterRouter.maxGenerationTokens` (`1...4096`) |
+| `limit.context` | `262144` | Full 256K native context window of Qwen 3.8 Flash Next (`ttdd serve --max-context 262144`, default) |
+| `limit.output` | `262144` | No artificial output cap — bounded only by the model's 256K architecture window (`262144 - prompt_tokens`) |
 | `timeout` | `false` | Allows long cold prefills without client-side timeout |
 
 ## Thinking modes

@@ -9,6 +9,7 @@ public struct ServeOptions: Equatable, Sendable {
     public let host: String
     public let port: UInt16
     public let cacheCapacity: Int
+    public let maxContextLength: Int
     public let mtpDraftK: Int
     public let timeoutSeconds: Double
 
@@ -19,6 +20,7 @@ public struct ServeOptions: Equatable, Sendable {
         var host = "127.0.0.1"
         var port: UInt16 = 8080
         var cacheCapacity = 1536
+        var maxContextLength = ServeCommand.maxPromptTokens
         var mtpDraftK = 0
         var timeoutSeconds: Double = 300
 
@@ -55,6 +57,12 @@ public struct ServeOptions: Equatable, Sendable {
                     throw RunModelCLIError.invalidOptionValue(arg, "expected positive integer")
                 }
                 cacheCapacity = c
+            case "--max-context":
+                let v = try nextValue()
+                guard let ctx = Int(v), (1...ServeCommand.maxPromptTokens).contains(ctx) else {
+                    throw RunModelCLIError.invalidOptionValue(arg, "expected 1...\(ServeCommand.maxPromptTokens)")
+                }
+                maxContextLength = ctx
             case "--mtp-k":
                 let v = try nextValue()
                 guard let k = Int(v), (0...3).contains(k) else {
@@ -84,6 +92,7 @@ public struct ServeOptions: Equatable, Sendable {
             host: host,
             port: port,
             cacheCapacity: cacheCapacity,
+            maxContextLength: maxContextLength,
             mtpDraftK: mtpDraftK,
             timeoutSeconds: timeoutSeconds
         )
@@ -282,7 +291,7 @@ final class ServeClusterLifecycle: @unchecked Sendable {
 }
 
 public enum ServeCommand {
-    public static let maxPromptTokens = 32_768
+    public static let maxPromptTokens = 262_144
     public static let controlHeaderLength = 7
     public static let controlFrameLength = 515
     public static let controlTokensPerFrame = controlFrameLength - controlHeaderLength
@@ -493,11 +502,15 @@ public enum ServeCommand {
             cacheCapacity: options.cacheCapacity,
             timeoutSeconds: Int(options.timeoutSeconds),
             persistentChannels: true,
-            observeRoutedActivations: false
+            observeRoutedActivations: false,
+            maxSeqLen: options.maxContextLength
         )
         runtime.backend.enableExpertRollbackBackups = false
         let lifecycle = ServeClusterLifecycle(abort: { try runtime.coordinatedTransport.abort() })
-        let config = DistributedModelRunConfiguration(perTokenRollbackCheckpoint: false)
+        let config = DistributedModelRunConfiguration(
+            maxContextLength: options.maxContextLength,
+            perTokenRollbackCheckpoint: false
+        )
         guard let rootRank = Rank(rawValue: 0) else {
             throw RunModelCLIError.invalidOptionValue("--rank", "invalid root rank")
         }
@@ -555,15 +568,22 @@ public enum ServeCommand {
             },
             generateText: { prompt, maxTokens, emit in
                 let promptIDs = tokenizer.encode(prompt)
+                guard !promptIDs.isEmpty else {
+                    throw OpenAIServerError.invalidRequest("prompt produced no tokens")
+                }
+                guard promptIDs.count < config.maxContextLength else {
+                    throw OpenAIServerError.payloadTooLarge(promptIDs.count)
+                }
+                let effectiveMaxTokens = min(maxTokens, config.maxContextLength - promptIDs.count)
                 try validateContext(
                     promptCount: promptIDs.count,
-                    maxTokens: maxTokens,
+                    maxTokens: effectiveMaxTokens,
                     maxContextLength: config.maxContextLength
                 )
                 let requestID = nextRequestID
                 nextRequestID = nextRequestID == maxControlRequestID ? 1 : nextRequestID + 1
                 let frames = try encodeControlFrames(
-                    promptIDs: promptIDs, maxTokens: maxTokens, requestID: requestID
+                    promptIDs: promptIDs, maxTokens: effectiveMaxTokens, requestID: requestID
                 )
                 do {
                     var detokenizer = QwenIncrementalDetokenizer(tokenizer: tokenizer)
@@ -577,7 +597,7 @@ public enum ServeCommand {
                             runtime: runtime,
                             config: config,
                             promptIDs: promptIDs,
-                            maxTokens: maxTokens,
+                            maxTokens: effectiveMaxTokens,
                             mtpDraftK: options.mtpDraftK,
                             mtpAdapter: mtpAdapter,
                             onToken: { token in
