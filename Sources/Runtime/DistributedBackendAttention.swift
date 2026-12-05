@@ -42,12 +42,13 @@ final class DistributedBackendAdditionalState {
     var qsaPositions: [Int]
     var lastQSAObservation: DistributedQSAObservation?
     var lastPLEObservation: DistributedPLEObservation?
-    let qsaKScales: [MTLBuffer]
-    let qsaKBiases: [MTLBuffer]
-    let qsaVScales: [MTLBuffer]
-    let qsaVBiases: [MTLBuffer]
+    var qsaKScales: [MTLBuffer]
+    var qsaKBiases: [MTLBuffer]
+    var qsaVScales: [MTLBuffer]
+    var qsaVBiases: [MTLBuffer]
     let qsaRawIndexKeys: [MTLBuffer]
-    let qsaPooledIndexKeys: [MTLBuffer]
+    var qsaPooledIndexKeys: [MTLBuffer]
+    var allocatedSeqLen: Int
     let pleState: PLEConvolutionState
     let gdnInBuf: MTLBuffer
     let gdnQKVBuf: MTLBuffer
@@ -92,8 +93,10 @@ final class DistributedBackendAdditionalState {
         qsaHeadDim = configuration.qsaHeadDim
         indexerHeadDim = configuration.indexerHeadDim
         indexerBlockRatio = configuration.indexerCompressRatio
+        let initialSeq = min(configuration.maxSeqLen, 4096)
+        allocatedSeqLen = initialSeq
         let groups = (configuration.qsaHeadDim + 63) / 64
-        let affineBytes = configuration.maxSeqLen * configuration.qsaLocalKVHeads * groups * 2
+        let affineBytes = initialSeq * configuration.qsaLocalKVHeads * groups * 2
         qsaKScales = try (0..<12).map { _ in try context.makeSharedBuffer(byteCount: affineBytes) }
         qsaKBiases = try (0..<12).map { _ in try context.makeSharedBuffer(byteCount: affineBytes) }
         qsaVScales = try (0..<12).map { _ in try context.makeSharedBuffer(byteCount: affineBytes) }
@@ -103,7 +106,7 @@ final class DistributedBackendAdditionalState {
         }
         qsaPooledIndexKeys = try (0..<12).map { _ in
             try context.makeSharedBuffer(
-                byteCount: (configuration.maxSeqLen / configuration.indexerCompressRatio) * configuration.indexerHeadDim * 2
+                byteCount: max(1, initialSeq / configuration.indexerCompressRatio) * configuration.indexerHeadDim * 2
             )
         }
         pleState = try PLEConvolutionState(
@@ -145,6 +148,35 @@ final class DistributedBackendAdditionalState {
         qsaOutBuf = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
     }
 
+    func ensureSeqCapacity(_ requiredPositions: Int, context: MetalContext) throws {
+        guard requiredPositions > allocatedSeqLen else { return }
+        var newLen = max(allocatedSeqLen, 4096)
+        while newLen < requiredPositions && newLen < maxSeqLen {
+            newLen = min(maxSeqLen, newLen * 2)
+        }
+        newLen = min(maxSeqLen, max(newLen, requiredPositions))
+        let groups = (qsaHeadDim + 63) / 64
+        let newAffineBytes = newLen * qsaKVHeads * groups * 2
+        let newPooledBytes = max(1, newLen / indexerBlockRatio) * indexerHeadDim * 2
+        func grow(_ arr: inout [MTLBuffer], newBytes: Int) throws {
+            for i in 0..<arr.count {
+                let old = arr[i]
+                let fresh = try context.makeSharedBuffer(byteCount: newBytes)
+                memcpy(fresh.contents(), old.contents(), min(old.length, newBytes))
+                if newBytes > old.length {
+                    memset(fresh.contents().advanced(by: old.length), 0, newBytes - old.length)
+                }
+                arr[i] = fresh
+            }
+        }
+        try grow(&qsaKScales, newBytes: newAffineBytes)
+        try grow(&qsaKBiases, newBytes: newAffineBytes)
+        try grow(&qsaVScales, newBytes: newAffineBytes)
+        try grow(&qsaVBiases, newBytes: newAffineBytes)
+        try grow(&qsaPooledIndexKeys, newBytes: newPooledBytes)
+        allocatedSeqLen = newLen
+    }
+
     func checkpoint(
         layer: Int, kind: Qwen38Geometry.LayerKind, state: SessionState
     ) -> DistributedBackendCheckpoint {
@@ -165,8 +197,8 @@ final class DistributedBackendAdditionalState {
                 qsaKScales[index], qsaKBiases[index], qsaVScales[index], qsaVBiases[index],
             ]
             rows = cacheBuffers.map { buffer in
-                let rowBytes = buffer.length / maxSeqLen
-                guard position < maxSeqLen else { return [] }
+                let rowBytes = buffer.length / allocatedSeqLen
+                guard position < allocatedSeqLen else { return [] }
                 return bytes(buffer, offset: position * rowBytes, count: rowBytes)
             }
             let rawBytes = indexerHeadDim * 2
@@ -208,7 +240,7 @@ final class DistributedBackendAdditionalState {
                     qsaKScales[index], qsaKBiases[index], qsaVScales[index], qsaVBiases[index],
                 ]
                 for (buffer, row) in zip(buffers, checkpoint.qsaRows) where !row.isEmpty {
-                    restore(row, to: buffer, offset: checkpoint.position * (buffer.length / maxSeqLen))
+                    restore(row, to: buffer, offset: checkpoint.position * (buffer.length / allocatedSeqLen))
                 }
                 if let raw = checkpoint.rawIndexKey {
                     restore(
@@ -1154,6 +1186,8 @@ extension DistributedBackend: DistributedQSAObserving {
         layer: Int, position: Int, input: [Float],
         fusedHC: (norm: MTLBuffer, down: MTLBuffer, up: MTLBuffer)? = nil
     ) throws -> (output: [Float], observation: DistributedQSAObservation) {
+        try state.ensureSeqCapacity(position + 1, context: context)
+        try additionalState.ensureSeqCapacity(position + 1, context: context)
         let prefix = "model.language_model.layers.\(layer).self_attn"
         let localQ = configuration.qsaLocalQHeads * 2 * configuration.qsaHeadDim
         let localKV = configuration.qsaLocalKVHeads * configuration.qsaHeadDim
