@@ -720,7 +720,7 @@ struct OpenAIHTTPRequest: Equatable {
 }
 
 public final class OpenAIHTTPServer: @unchecked Sendable {
-    private static let maxHeaderBytes = 16 * 1024
+    private static let maxHeaderBytes = 128 * 1024
     private let router: OpenAIClusterRouter
     private let listenFD: Int32
     private let readTimeoutSeconds: Double
