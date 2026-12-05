@@ -57,6 +57,13 @@ struct CLI {
                 fputs("serve failed: \(error)\n", stderr)
                 exit(1)
             }
+        case "serve-pipeline":
+            do {
+                try await ServePipelineCommand.run(arguments: Array(args.dropFirst()))
+            } catch {
+                fputs("serve-pipeline failed: \(error)\n", stderr)
+                exit(1)
+            }
         case "assemble-pipeline-q3":
             do {
                 let arguments = Array(args.dropFirst())

@@ -15,23 +15,28 @@ public enum PipelineFullEngineError: Error, Sendable {
     case nonFiniteResidual(layer: Int)
 }
 
-/// Per-stream recurrent + KV + PLE state for a single pipeline stage (12 contiguous layers: 9 GDN + 3 QSA).
+/// Per-stream recurrent + dynamic growable KV8 + PLE state for a single pipeline stage (12 contiguous layers: 9 GDN + 3 QSA).
 public final class PipelineStageStreamState: @unchecked Sendable {
     public let gdnRecurrentStates: [MTLBuffer] // 9 layers
     public let gdnConvStates: [MTLBuffer]      // 9 layers
-    public let qsaKCache: [MTLBuffer]          // 3 layers
-    public let qsaKScales: [MTLBuffer]
-    public let qsaKBiases: [MTLBuffer]
-    public let qsaVCache: [MTLBuffer]
-    public let qsaVScales: [MTLBuffer]
-    public let qsaVBiases: [MTLBuffer]
+    public var qsaKCache: [MTLBuffer]          // 3 layers
+    public var qsaKScales: [MTLBuffer]
+    public var qsaKBiases: [MTLBuffer]
+    public var qsaVCache: [MTLBuffer]
+    public var qsaVScales: [MTLBuffer]
+    public var qsaVBiases: [MTLBuffer]
     public let qsaRawIndexKeys: [MTLBuffer]
-    public let qsaPooledIndexKeys: [MTLBuffer]
+    public var qsaPooledIndexKeys: [MTLBuffer]
     public let pleHistory: PLEConvolutionState?
     public var previousTokens: [Int] = []
     public var position: Int = 0
+    public private(set) var allocatedSeqLen: Int
+    public let maxSeqLen: Int
 
     public init(context: MetalContext, stage: Int, maxSeqLen: Int) throws {
+        self.maxSeqLen = maxSeqLen
+        let initialSeq = min(maxSeqLen, 2048)
+        self.allocatedSeqLen = initialSeq
         let gdnStateBytes = 48 * 128 * 128 * 4
         let gdnConvBytes = 10240 * 3 * 4
         self.gdnRecurrentStates = try (0..<9).map { _ in
@@ -45,8 +50,8 @@ public final class PipelineStageStreamState: @unchecked Sendable {
             return b
         }
 
-        let kvBytes = maxSeqLen * 2 * 256
-        let affineBytes = maxSeqLen * 2 * 4 * 2
+        let kvBytes = initialSeq * 2 * 256
+        let affineBytes = initialSeq * 2 * 4 * 2
         self.qsaKCache = try (0..<3).map { _ in try context.makeSharedBuffer(byteCount: kvBytes) }
         self.qsaKScales = try (0..<3).map { _ in try context.makeSharedBuffer(byteCount: affineBytes) }
         self.qsaKBiases = try (0..<3).map { _ in try context.makeSharedBuffer(byteCount: affineBytes) }
@@ -59,8 +64,8 @@ public final class PipelineStageStreamState: @unchecked Sendable {
             return b
         }
         self.qsaPooledIndexKeys = try (0..<3).map { _ in
-            let b = try context.makeSharedBuffer(byteCount: (maxSeqLen / 4) * 128 * 2)
-            memset(b.contents(), 0, (maxSeqLen / 4) * 128 * 2)
+            let b = try context.makeSharedBuffer(byteCount: max(1, initialSeq / 4) * 128 * 2)
+            memset(b.contents(), 0, max(1, initialSeq / 4) * 128 * 2)
             return b
         }
         if stage == 0 {
@@ -68,6 +73,42 @@ public final class PipelineStageStreamState: @unchecked Sendable {
         } else {
             self.pleHistory = nil
         }
+    }
+
+    public func ensureSeqCapacity(_ requiredPositions: Int, context: MetalContext) throws {
+        guard requiredPositions > allocatedSeqLen else { return }
+        var newLen = max(allocatedSeqLen, 2048)
+        while newLen < requiredPositions && newLen < maxSeqLen {
+            newLen = min(maxSeqLen, newLen * 2)
+        }
+        newLen = min(maxSeqLen, max(newLen, requiredPositions))
+        let newKVBytes = newLen * 2 * 256
+        let newAffineBytes = newLen * 2 * 4 * 2
+        let newPooledBytes = max(1, newLen / 4) * 128 * 2
+        for i in 0..<3 {
+            let grow: (MTLBuffer, Int) throws -> MTLBuffer = { old, targetBytes in
+                let fresh = try context.makeSharedBuffer(byteCount: targetBytes)
+                memcpy(fresh.contents(), old.contents(), min(old.length, targetBytes))
+                return fresh
+            }
+            qsaKCache[i] = try grow(qsaKCache[i], newKVBytes)
+            qsaKScales[i] = try grow(qsaKScales[i], newAffineBytes)
+            qsaKBiases[i] = try grow(qsaKBiases[i], newAffineBytes)
+            qsaVCache[i] = try grow(qsaVCache[i], newKVBytes)
+            qsaVScales[i] = try grow(qsaVScales[i], newAffineBytes)
+            qsaVBiases[i] = try grow(qsaVBiases[i], newAffineBytes)
+            qsaPooledIndexKeys[i] = try grow(qsaPooledIndexKeys[i], newPooledBytes)
+        }
+        allocatedSeqLen = newLen
+    }
+
+    public func reset() {
+        for b in gdnRecurrentStates { memset(b.contents(), 0, b.length) }
+        for b in gdnConvStates { memset(b.contents(), 0, b.length) }
+        for b in qsaRawIndexKeys { memset(b.contents(), 0, b.length) }
+        pleHistory?.reset()
+        previousTokens.removeAll(keepingCapacity: true)
+        position = 0
     }
 }
 
@@ -921,6 +962,7 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
                 try MetalOps.encodeRoundFP16Inplace(context: context, commandBuffer: cb, buffer: qsaQBuf, count: qRows)
                 try MetalOps.encodeRoundFP16Inplace(context: context, commandBuffer: cb, buffer: qsaKBuf, count: kvRows)
                 try MetalOps.encodeRoundFP16Inplace(context: context, commandBuffer: cb, buffer: qsaVBuf, count: kvRows)
+                try st.ensureSeqCapacity(position + 1, context: context)
                 try MetalOps.encodeQSANormRoPEAndKV8Write(
                     context: context, commandBuffer: cb,
                     queryGate: qsaQBuf, k: qsaKBuf, v: qsaVBuf,

@@ -1,0 +1,544 @@
+import Darwin
+import Foundation
+import Core
+import Runtime
+import Transport
+import TB4Net
+
+/// Plan V4 4-Stage Pipeline-Parallel OpenAI-Compatible Continuous-Batching Server (`ttdd serve-pipeline`).
+/// Runs 12 contiguous layers per node (zero intra-stage AllReduces, dynamic 256K KV8, exact Q4/Q8 weights)
+/// and serves up to `streams` concurrent OpenAI SSE/JSON requests simultaneously across all 4 nodes.
+public enum ServePipelineCommand {
+    private static let controlFrameFloats = 2_560
+
+    private final class QueuedRequest: @unchecked Sendable {
+        let promptIDs: [Int]
+        let maxTokens: Int
+        let onToken: (Int) throws -> Void
+        let done = DispatchSemaphore(value: 0)
+        var generatedTokens: [Int] = []
+        var finishReason: OpenAIFinishReason = .stop
+        var error: Error?
+
+        init(promptIDs: [Int], maxTokens: Int, onToken: @escaping (Int) throws -> Void) {
+            self.promptIDs = promptIDs
+            self.maxTokens = maxTokens
+            self.onToken = onToken
+        }
+    }
+
+    private final class RequestQueue: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pending: [QueuedRequest] = []
+
+        func enqueue(_ req: QueuedRequest) {
+            lock.lock()
+            pending.append(req)
+            lock.unlock()
+        }
+
+        func dequeueUpTo(_ limit: Int) -> [QueuedRequest] {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !pending.isEmpty, limit > 0 else { return [] }
+            let n = min(limit, pending.count)
+            let batch = Array(pending.prefix(n))
+            pending.removeFirst(n)
+            return batch
+        }
+    }
+
+    private final class SlotState {
+        var active = false
+        var promptIDs: [Int] = []
+        var promptCursor = 0
+        var maxTokens = 0
+        var generatedCount = 0
+        var currentToken = 0
+        var position = 0
+        var previousTokens: [Int] = []
+        var request: QueuedRequest? = nil
+    }
+
+    public static func run(arguments: [String]) async throws {
+        var rankVal: UInt8?
+        var stageDir: String?
+        var tpDir: String?
+        var tokenizerPath: String?
+        var host = "0.0.0.0"
+        var port: UInt16 = 8080
+        var streamCount = 16
+        var cacheSlots = 800
+        var maxContext = 262_144
+        var timeoutSeconds = 300
+
+        var idx = 0
+        while idx + 1 < arguments.count {
+            switch arguments[idx] {
+            case "--rank": rankVal = UInt8(arguments[idx + 1])
+            case "--stage-dir": stageDir = arguments[idx + 1]
+            case "--tp-dir": tpDir = arguments[idx + 1]
+            case "--tokenizer": tokenizerPath = arguments[idx + 1]
+            case "--host": host = arguments[idx + 1]
+            case "--port": port = UInt16(arguments[idx + 1]) ?? 8080
+            case "--streams": streamCount = Int(arguments[idx + 1]) ?? 16
+            case "--slots": cacheSlots = Int(arguments[idx + 1]) ?? 800
+            case "--max-context": maxContext = Int(arguments[idx + 1]) ?? 262_144
+            case "--timeout": timeoutSeconds = Int(arguments[idx + 1]) ?? 300
+            default: break
+            }
+            idx += 2
+        }
+
+        guard let rv = rankVal, let rank = Rank(rawValue: rv), let sDir = stageDir, let tDir = tpDir else {
+            throw RunModelCLIError.invalidOptionValue(
+                "serve-pipeline",
+                "usage: ttdd serve-pipeline --rank <0..3> --stage-dir <dir> --tp-dir <dir> [--tokenizer <dir>] [--host 0.0.0.0] [--port 8080] [--streams 16] [--slots 800] [--max-context 262144]"
+            )
+        }
+        guard streamCount >= 4 && streamCount % 4 == 0 else {
+            throw RunModelCLIError.invalidOptionValue("--streams", "must be a multiple of 4 (e.g. 4, 8, 16, 32)")
+        }
+
+        let stage = Int(rv)
+        let microBatch = streamCount / 4
+        let engine = try PipelineStageFullEngine(
+            stageDirectory: URL(fileURLWithPath: sDir),
+            tpPackageRoot: URL(fileURLWithPath: tDir),
+            stage: stage,
+            streamCount: streamCount,
+            cacheCapacity: cacheSlots,
+            maxSeqLen: maxContext
+        )
+        let digest = Digest.sha256(Data("TTDD-PlanV4-ServePipeline-v1".utf8))
+        let ring = try BidirectionalRingTransport.connect(
+            rank: rank,
+            topology: .productionThunderbolt(),
+            clusterDigest: digest,
+            maxPayloadBytes: max(512 * 1024, microBatch * PipelineStageFullEngine.wideDim * 2),
+            timeoutSeconds: timeoutSeconds
+        )
+        defer { ring.close() }
+
+        let queue = RequestQueue()
+        if stage == 0 {
+            let tokDir = URL(fileURLWithPath: tokenizerPath ?? "\(tDir)/tokenizer")
+            let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: tokDir)
+            let server = try ConcurrentPipelineHTTPServer(
+                host: host,
+                port: port,
+                modelID: "qwen3.8-flash-next-hybrid",
+                tokenizer: tokenizer,
+                maxContext: maxContext,
+                enqueue: { promptIDs, maxTokens, onToken in
+                    let req = QueuedRequest(promptIDs: promptIDs, maxTokens: maxTokens, onToken: onToken)
+                    queue.enqueue(req)
+                    req.done.wait()
+                    if let err = req.error { throw err }
+                    return (req.generatedTokens, req.finishReason)
+                }
+            )
+            server.startInBackground()
+            print("TTDD Plan V4 pipeline server listening on http://\(host):\(port) (streams=\(streamCount), microBatch=\(microBatch), slots=\(cacheSlots), maxContext=\(maxContext))")
+            fflush(stdout)
+        } else {
+            print("TTDD Plan V4 worker stage \(stage) ready (streams=\(streamCount), microBatch=\(microBatch), slots=\(cacheSlots), maxContext=\(maxContext))")
+            fflush(stdout)
+        }
+
+        try runContinuousBatchLoop(
+            engine: engine,
+            ring: ring,
+            stage: stage,
+            streamCount: streamCount,
+            microBatch: microBatch,
+            queue: queue
+        )
+    }
+
+    private static func runContinuousBatchLoop(
+        engine: PipelineStageFullEngine,
+        ring: BidirectionalRingTransport,
+        stage: Int,
+        streamCount: Int,
+        microBatch: Int,
+        queue: RequestQueue
+    ) throws {
+        let rootRank = Rank(rawValue: 0)!
+        let slots = (0..<streamCount).map { _ in SlotState() }
+        let scratch = try PipelineStageBatchScratch(context: engine.context, stage: stage, batchSize: microBatch, maxSeqLen: engine.maxSeqLen)
+        let wideDim = PipelineStageFullEngine.wideDim
+        let wideBytes = wideDim * 2
+        let mbBytes = microBatch * wideBytes
+        var sendFlat = [Float16](repeating: 0, count: microBatch * wideDim)
+        var recvFlat = [Float16](repeating: 0, count: microBatch * wideDim)
+        var stageRes: [[Float16]] = Array(repeating: [Float16](repeating: 0, count: wideDim), count: streamCount)
+        var mbInFlight = [Bool](repeating: false, count: 4)
+        var stepCounter: UInt64 = 0
+
+        while true {
+            // 1. Admit newly arrived HTTP requests into free slots (rank 0 decides, broadcasts to all ranks)
+            var admitFrame = [Float](repeating: 0, count: controlFrameFloats)
+            var admittedPairs: [(slot: Int, req: QueuedRequest)] = []
+            if stage == 0 {
+                let freeSlots = (0..<streamCount).filter { !slots[$0].active }
+                if !freeSlots.isEmpty {
+                    let newlyQueued = queue.dequeueUpTo(freeSlots.count)
+                    admitFrame[0] = Float(newlyQueued.count)
+                    for (i, req) in newlyQueued.enumerated() {
+                        let s = freeSlots[i]
+                        admitFrame[1 + i * 3] = Float(s)
+                        admitFrame[1 + i * 3 + 1] = Float(req.promptIDs.count)
+                        admitFrame[1 + i * 3 + 2] = Float(req.maxTokens)
+                        admittedPairs.append((s, req))
+                    }
+                }
+            }
+            try ring.broadcastFP32(&admitFrame, root: rootRank)
+            let admitCount = Int(admitFrame[0])
+            for i in 0..<admitCount {
+                let s = Int(admitFrame[1 + i * 3])
+                let pLen = Int(admitFrame[1 + i * 3 + 1])
+                let maxT = Int(admitFrame[1 + i * 3 + 2])
+                var pTokens: [Int] = []
+                pTokens.reserveCapacity(pLen)
+                var offset = 0
+                while offset < pLen {
+                    var tokFrame = [Float](repeating: 0, count: controlFrameFloats)
+                    let chunk = min(pLen - offset, controlFrameFloats)
+                    if stage == 0 {
+                        let src = admittedPairs[i].req.promptIDs
+                        for j in 0..<chunk { tokFrame[j] = Float(src[offset + j]) }
+                    }
+                    try ring.broadcastFP32(&tokFrame, root: rootRank)
+                    for j in 0..<chunk { pTokens.append(Int(tokFrame[j])) }
+                    offset += chunk
+                }
+                engine.streams[s].reset()
+                let st = slots[s]
+                st.active = true
+                st.promptIDs = pTokens
+                st.promptCursor = 0
+                st.maxTokens = maxT
+                st.generatedCount = 0
+                st.currentToken = pTokens[0]
+                st.position = 0
+                st.previousTokens.removeAll(keepingCapacity: true)
+                st.request = stage == 0 ? admittedPairs[i].req : nil
+            }
+
+            let anyActive = slots.contains { $0.active }
+            if !anyActive {
+                usleep(2_000)
+                continue
+            }
+
+            // 2. Run 4 pipeline sub-ticks (1 full token step for every active stream across all 4 micro-batches!)
+            let tagBase = UInt8(stepCounter & 0x7F)
+            for subTick in 0..<4 {
+                mbInFlight[subTick] = true
+                let mb = (subTick - stage + 4) % 4
+                let baseS = mb * microBatch
+                let sIndices = Array(baseS..<(baseS + microBatch))
+                let tokens = sIndices.map { slots[$0].active ? slots[$0].currentToken : 100 }
+                let positions = sIndices.map { slots[$0].active ? slots[$0].position : 0 }
+
+                // Gather PLE for micro-batch `subTick` (which is entering stage 0 on this subTick)
+                // Each rank holds 4 PLE heads × 160 dims = 640 Float16s; all 4 ranks gather to 2,560 Float16s.
+                let pleLocalDim = 640
+                let pleFullDim = 2_560
+                let mb0Base = subTick * microBatch
+                var localPLEFlat = [Float16](repeating: 0, count: microBatch * pleLocalDim)
+                for b in 0..<microBatch {
+                    let s = mb0Base + b
+                    let tok = slots[s].active ? slots[s].currentToken : 100
+                    let prev = slots[s].active ? slots[s].previousTokens : []
+                    let heads = try engine.readLocalPLEHeads(token: tok, previousTokens: prev)
+                    localPLEFlat.replaceSubrange((b * pleLocalDim)..<((b + 1) * pleLocalDim), with: heads)
+                }
+                var gatheredPLEFlat = [Float16](repeating: 0, count: microBatch * pleFullDim)
+                try localPLEFlat.withUnsafeBytes { sRaw in
+                    try gatheredPLEFlat.withUnsafeMutableBytes { gRaw in
+                        try ring.allGather(
+                            local: sRaw.baseAddress!, output: gRaw.baseAddress!,
+                            chunkBytes: microBatch * pleLocalDim * 2, layer: tagBase
+                        )
+                    }
+                }
+                let gatheredPLEs: [[Float16]]?
+                if stage == 0 {
+                    var list: [[Float16]] = []
+                    list.reserveCapacity(microBatch)
+                    for b in 0..<microBatch {
+                        var row = [Float16](repeating: 0, count: pleFullDim)
+                        for r in 0..<4 {
+                            let srcOff = (r * microBatch + b) * pleLocalDim
+                            row.replaceSubrange((r * pleLocalDim)..<((r + 1) * pleLocalDim), with: gatheredPLEFlat[srcOff..<(srcOff + pleLocalDim)])
+                        }
+                        list.append(row)
+                    }
+                    gatheredPLEs = list
+                } else {
+                    gatheredPLEs = nil
+                }
+
+                let incoming = sIndices.map { stageRes[$0] }
+                let outResiduals = try engine.executeStageBatchLayersOnly(
+                    scratch: scratch,
+                    streamIndices: sIndices,
+                    tokens: tokens,
+                    positions: positions,
+                    incomingResiduals: incoming,
+                    gatheredPLEs: gatheredPLEs
+                )
+                if stage < 3 {
+                    for b in 0..<microBatch {
+                        sendFlat.replaceSubrange((b * wideDim)..<((b + 1) * wideDim), with: outResiduals[b])
+                    }
+                }
+                try sendFlat.withUnsafeBytes { sRaw in
+                    try recvFlat.withUnsafeMutableBytes { rRaw in
+                        try ring.pipelineShiftOpenChain(
+                            send: sRaw.baseAddress!, recv: rRaw.baseAddress!,
+                            byteCount: mbBytes, layer: UInt8(subTick)
+                        )
+                    }
+                }
+                if stage > 0 {
+                    let prevMB = (subTick - (stage - 1) + 4) % 4
+                    let prevBase = prevMB * microBatch
+                    for b in 0..<microBatch {
+                        stageRes[prevBase + b] = Array(recvFlat[(b * wideDim)..<((b + 1) * wideDim)])
+                    }
+                }
+
+                // 4-way sharded LM head: stage 3 computes mixer hidden, broadcasts to all 4 stages,
+                // each stage runs its 1/4 lm_head shard + GPU argmax, then allGather 8-byte pairs!
+                let finishedMB = (subTick - 3 + 4) % 4
+                guard mbInFlight[finishedMB] else { continue }
+                let hiddenCount = microBatch * PipelineStageFullEngine.hiddenDim
+                var stage3Hidden = [Float](repeating: 0, count: hiddenCount)
+                if stage == 3 {
+                    let h16 = try engine.computeStage3MixerHidden(scratch: scratch, batchSize: microBatch)
+                    for i in 0..<hiddenCount { stage3Hidden[i] = Float(h16[i]) }
+                }
+                try ring.broadcastFP32(&stage3Hidden, root: Rank(rawValue: 3)!)
+                let hiddenFP16 = stage3Hidden.map(Float16.init)
+                let localPairs = try engine.computeShardedLMHeadArgmax(
+                    scratch: scratch, hiddenFP16: hiddenFP16, batchSize: microBatch
+                )
+                var localBytes = [UInt8](repeating: 0, count: microBatch * 8)
+                localBytes.withUnsafeMutableBytes { raw in
+                    for b in 0..<microBatch {
+                        raw.storeBytes(of: localPairs[b].logit, toByteOffset: b * 8, as: Float.self)
+                        raw.storeBytes(of: localPairs[b].token, toByteOffset: b * 8 + 4, as: UInt32.self)
+                    }
+                }
+                var gatheredBytes = [UInt8](repeating: 0, count: microBatch * 8 * 4)
+                try localBytes.withUnsafeBytes { sRaw in
+                    try gatheredBytes.withUnsafeMutableBytes { gRaw in
+                        try ring.allGather(
+                            local: sRaw.baseAddress!, output: gRaw.baseAddress!,
+                            chunkBytes: microBatch * 8, layer: UInt8(128 + subTick)
+                        )
+                    }
+                }
+                let finBase = finishedMB * microBatch
+                for b in 0..<microBatch {
+                    let s = finBase + b
+                    let st = slots[s]
+                    guard st.active else { continue }
+                    var bestLogit = -Float.infinity
+                    var emitted = 0
+                    gatheredBytes.withUnsafeBytes { raw in
+                        for r in 0..<4 {
+                            let off = (r * microBatch + b) * 8
+                            let l = raw.load(fromByteOffset: off, as: Float.self)
+                            let t = Int(raw.load(fromByteOffset: off + 4, as: UInt32.self))
+                            if l > bestLogit || (l == bestLogit && t < emitted) {
+                                bestLogit = l
+                                emitted = t
+                            }
+                        }
+                    }
+                    st.previousTokens.append(st.currentToken)
+                    st.position += 1
+                    if st.promptCursor + 1 < st.promptIDs.count {
+                        // Still prefilling prompt
+                        st.promptCursor += 1
+                        st.currentToken = st.promptIDs[st.promptCursor]
+                    } else {
+                        // Decode token emitted!
+                        st.generatedCount += 1
+                        st.currentToken = emitted
+                        let isEOS = (emitted == 248044 || emitted == 248045)
+                        if let req = st.request {
+                            req.generatedTokens.append(emitted)
+                            if !isEOS {
+                                do { try req.onToken(emitted) } catch { req.error = error }
+                            }
+                        }
+                        if isEOS || st.generatedCount >= st.maxTokens || st.position >= engine.maxSeqLen - 1 {
+                            if let req = st.request {
+                                req.finishReason = isEOS ? .stop : .length
+                                req.done.signal()
+                            }
+                            st.active = false
+                            st.request = nil
+                        }
+                    }
+                }
+            }
+            stepCounter &+= 1
+        }
+    }
+}
+
+/// Multi-threaded OpenAI-compatible HTTP server for `serve-pipeline` so `streams` concurrent SSE/JSON
+/// connections are served in parallel by the 4-stage continuous-batching pipeline.
+private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
+    private let listenFD: Int32
+    private let modelID: String
+    private let tokenizer: QwenRawTokenizer
+    private let maxContext: Int
+    private let enqueue: @Sendable ([Int], Int, @escaping (Int) throws -> Void) throws -> ([Int], OpenAIFinishReason)
+
+    init(
+        host: String,
+        port: UInt16,
+        modelID: String,
+        tokenizer: QwenRawTokenizer,
+        maxContext: Int,
+        enqueue: @escaping @Sendable ([Int], Int, @escaping (Int) throws -> Void) throws -> ([Int], OpenAIFinishReason)
+    ) throws {
+        self.modelID = modelID
+        self.tokenizer = tokenizer
+        self.maxContext = maxContext
+        self.enqueue = enqueue
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw OpenAIServerError.socketFailed("socket", errno) }
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        _ = host.withCString { inet_pton(AF_INET, $0, &addr.sin_addr) }
+        let bindRC = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRC == 0, Darwin.listen(fd, 64) == 0 else {
+            Darwin.close(fd)
+            throw OpenAIServerError.socketFailed("bind/listen", errno)
+        }
+        self.listenFD = fd
+    }
+
+    func startInBackground() {
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            while true {
+                let clientFD = Darwin.accept(self.listenFD, nil, nil)
+                if clientFD < 0 { continue }
+                DispatchQueue.global(qos: .userInitiated).async { [self] in
+                    self.handleClient(clientFD)
+                }
+            }
+        }
+    }
+
+    private func handleClient(_ fd: Int32) {
+        defer { Darwin.close(fd) }
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 16_384)
+        var headerEnd: Int?
+        var contentLength = 0
+        while true {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n <= 0 { return }
+            buffer.append(chunk, count: n)
+            if headerEnd == nil, let range = buffer.range(of: Data("\r\n\r\n".utf8)) {
+                headerEnd = range.upperBound
+                let hdrStr = String(decoding: buffer[..<range.lowerBound], as: UTF8.self)
+                for line in hdrStr.split(separator: "\r\n") {
+                    if line.lowercased().hasPrefix("content-length:") {
+                        contentLength = Int(line.split(separator: ":", maxSplits: 1)[1].trimmingCharacters(in: .whitespaces)) ?? 0
+                    }
+                }
+            }
+            if let hEnd = headerEnd, buffer.count >= hEnd + contentLength { break }
+        }
+        guard let hEnd = headerEnd else { return }
+        let hdrStr = String(decoding: buffer[..<(hEnd - 4)], as: UTF8.self)
+        let firstLine = hdrStr.split(separator: "\r\n").first.map(String.init) ?? ""
+        let parts = firstLine.split(separator: " ")
+        guard parts.count >= 2 else { return }
+        let method = String(parts[0]).uppercased()
+        let path = String(parts[1])
+        let body = buffer[hEnd..<(hEnd + contentLength)]
+
+        func writeAll(_ data: Data) {
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var sent = 0
+                while sent < data.count {
+                    let w = Darwin.write(fd, base.advanced(by: sent), data.count - sent)
+                    if w <= 0 { break }
+                    sent += w
+                }
+            }
+        }
+
+        if method == "GET" && (path == "/health" || path == "/ready") {
+            let payload = Data("{\"status\":\"ok\"}".utf8)
+            writeAll(Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n".utf8) + payload)
+            return
+        }
+        if method == "GET" && path == "/v1/models" {
+            let payload = Data("{\"object\":\"list\",\"data\":[{\"id\":\"\(modelID)\",\"object\":\"model\",\"owned_by\":\"ttdd\"}]}".utf8)
+            writeAll(Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n".utf8) + payload)
+            return
+        }
+        guard method == "POST" && path == "/v1/chat/completions" else {
+            let payload = Data("{\"error\":{\"message\":\"not found\"}}".utf8)
+            writeAll(Data("HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n".utf8) + payload)
+            return
+        }
+        do {
+            let req = try JSONDecoder().decode(OpenAIChatCompletionRequest.self, from: Data(body))
+            let prompt = try tokenizer.formatChatPrompt(messages: req.messages.map {
+                QwenChatMessage(role: $0.role, content: $0.content)
+            })
+            let promptIDs = tokenizer.encode(prompt)
+            let maxTok = min(req.maxTokens ?? maxContext, max(1, maxContext - promptIDs.count))
+            let isStream = req.stream == true
+            let reqID = "chatcmpl-\(UUID().uuidString.lowercased())"
+            let created = Int(Date().timeIntervalSince1970)
+            var detok = QwenIncrementalDetokenizer(tokenizer: tokenizer)
+
+            if isStream {
+                writeAll(Data("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n".utf8))
+            }
+            let (tokens, finish) = try enqueue(promptIDs, maxTok) { token in
+                let delta = try detok.append(token)
+                if isStream && !delta.isEmpty {
+                    let esc = (try? String(data: JSONEncoder().encode(delta), encoding: .utf8)) ?? "\"\""
+                    let line = "data: {\"id\":\"\(reqID)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\"\(self.modelID)\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\(esc)},\"finish_reason\":null}]}\n\n"
+                    writeAll(Data(line.utf8))
+                }
+            }
+            if isStream {
+                let end = "data: {\"id\":\"\(reqID)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\"\(modelID)\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"\(finish.rawValue)\"}],\"usage\":{\"prompt_tokens\":\(promptIDs.count),\"completion_tokens\":\(tokens.count),\"total_tokens\":\(promptIDs.count + tokens.count)}}\n\ndata: [DONE]\n\n"
+                writeAll(Data(end.utf8))
+            } else {
+                let esc = (try? String(data: JSONEncoder().encode(detok.text), encoding: .utf8)) ?? "\"\""
+                let payload = Data("{\"id\":\"\(reqID)\",\"object\":\"chat.completion\",\"created\":\(created),\"model\":\"\(modelID)\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\(esc)},\"finish_reason\":\"\(finish.rawValue)\"}],\"usage\":{\"prompt_tokens\":\(promptIDs.count),\"completion_tokens\":\(tokens.count),\"total_tokens\":\(promptIDs.count + tokens.count)}}".utf8)
+                writeAll(Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n".utf8) + payload)
+            }
+        } catch {
+            let payload = Data("{\"error\":{\"message\":\"\(error)\"}}".utf8)
+            writeAll(Data("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n".utf8) + payload)
+        }
+    }
+}

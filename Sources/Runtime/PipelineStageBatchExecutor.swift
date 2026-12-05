@@ -411,6 +411,9 @@ extension PipelineStageFullEngine {
                 try MetalOps.encodeRoundFP16Inplace(context: context, commandBuffer: cb, buffer: scratch.qsaQBuf, count: B * qRows)
                 try MetalOps.encodeRoundFP16Inplace(context: context, commandBuffer: cb, buffer: scratch.qsaKBuf, count: B * kvRows)
                 try MetalOps.encodeRoundFP16Inplace(context: context, commandBuffer: cb, buffer: scratch.qsaVBuf, count: B * kvRows)
+                for (idx, sIdx) in streamIndices.enumerated() {
+                    try streams[sIdx].ensureSeqCapacity(positions[idx] + 1, context: context)
+                }
                 let kCaches = streamIndices.map { streams[$0].qsaKCache[qsaIdx] }
                 let kScales = streamIndices.map { streams[$0].qsaKScales[qsaIdx] }
                 let kBiases = streamIndices.map { streams[$0].qsaKBiases[qsaIdx] }
@@ -462,6 +465,9 @@ extension PipelineStageFullEngine {
             try autoreleasepool {
                 guard let cb = context.commandQueue.makeCommandBuffer() else {
                     throw PipelineFullEngineError.commandBufferFailed
+                }
+                for (idx, sIdx) in streamIndices.enumerated() {
+                    try streams[sIdx].ensureSeqCapacity(positions[idx] + 1, context: context)
                 }
                 let kCaches = streamIndices.map { streams[$0].qsaKCache[qsaIdx] }
                 let kScales = streamIndices.map { streams[$0].qsaKScales[qsaIdx] }
