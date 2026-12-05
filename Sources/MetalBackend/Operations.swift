@@ -67,7 +67,7 @@ public enum MetalOps {
         enc.setBytes(&mU, length: 4, index: 3)
         enc.setBytes(&kU, length: 4, index: 4)
         enc.dispatchThreadgroups(
-            MTLSize(width: (M + 3) / 4, height: 1, depth: 1),
+            MTLSize(width: (M + 7) / 8, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
         )
         enc.endEncoding()

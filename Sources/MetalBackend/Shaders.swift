@@ -32,33 +32,61 @@ internal enum MetalShaders {
         uint simd_lane [[thread_index_in_simdgroup]],
         uint simd_id   [[simdgroup_index_in_threadgroup]]
     ) {
-        uint row = tg_id * 4 + simd_id;
-        if (row >= M) return;
+        uint row0 = tg_id * 8 + simd_id * 2;
+        if (row0 >= M) return;
+        uint row1 = row0 + 1;
+        bool has_r1 = (row1 < M);
         uint groups = K >> 6;
-        ulong row_base = ulong(row) * ulong(groups) * 68ul;
+        ulong row_stride = ulong(groups) * 68ul;
+        ulong row0_base = ulong(row0) * row_stride;
+        ulong row1_base = row0_base + row_stride;
 
-        float acc = 0.0f;
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        uint lane_in_g = simd_lane & 15;
+        uint lane_hi = simd_lane >> 4;
         for (uint g = 0; g < groups; g += 2) {
-            uint g_idx = g + (simd_lane >> 4);
+            uint g_idx = g + lane_hi;
             if (g_idx < groups) {
-                uint lane_in_g = simd_lane & 15;
-                device const uchar* tile = tiles + row_base + ulong(g_idx) * 68ul;
-                uint word = *(device const uint*)(tile + lane_in_g * 4);
-                float sc = bf16_to_float(*(device const ushort*)(tile + 64));
-                float bi = bf16_to_float(*(device const ushort*)(tile + 66));
                 uint x_off = g_idx * 64 + lane_in_g * 4;
                 float4 xv = *(device const float4*)(X + x_off);
-                float4 wv = float4(
-                    float(word & 0xFFu),
-                    float((word >> 8) & 0xFFu),
-                    float((word >> 16) & 0xFFu),
-                    float((word >> 24) & 0xFFu)
-                ) * sc + bi;
-                acc += dot(wv, xv);
+                ulong g_off = ulong(g_idx) * 68ul;
+
+                device const uchar* tile0 = tiles + row0_base + g_off;
+                uint word0 = *(device const uint*)(tile0 + lane_in_g * 4);
+                uint sb0 = *(device const uint*)(tile0 + 64);
+                float sc0 = bf16_to_float(ushort(sb0 & 0xFFFFu));
+                float bi0 = bf16_to_float(ushort(sb0 >> 16));
+                float4 wv0 = float4(
+                    float(word0 & 0xFFu),
+                    float((word0 >> 8) & 0xFFu),
+                    float((word0 >> 16) & 0xFFu),
+                    float((word0 >> 24) & 0xFFu)
+                ) * sc0 + bi0;
+                acc0 += dot(wv0, xv);
+
+                if (has_r1) {
+                    device const uchar* tile1 = tiles + row1_base + g_off;
+                    uint word1 = *(device const uint*)(tile1 + lane_in_g * 4);
+                    uint sb1 = *(device const uint*)(tile1 + 64);
+                    float sc1 = bf16_to_float(ushort(sb1 & 0xFFFFu));
+                    float bi1 = bf16_to_float(ushort(sb1 >> 16));
+                    float4 wv1 = float4(
+                        float(word1 & 0xFFu),
+                        float((word1 >> 8) & 0xFFu),
+                        float((word1 >> 16) & 0xFFu),
+                        float((word1 >> 24) & 0xFFu)
+                    ) * sc1 + bi1;
+                    acc1 += dot(wv1, xv);
+                }
             }
         }
-        acc = simd_sum(acc);
-        if (simd_lane == 0) Y[row] = acc;
+        acc0 = simd_sum(acc0);
+        if (has_r1) acc1 = simd_sum(acc1);
+        if (simd_lane == 0) {
+            Y[row0] = acc0;
+            if (has_r1) Y[row1] = acc1;
+        }
     }
 
     // Batched Q8 GEMM. Each simdgroup owns one row and up to four tokens;
