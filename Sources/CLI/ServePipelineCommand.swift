@@ -40,6 +40,12 @@ public enum ServePipelineCommand {
             lock.unlock()
         }
 
+        func enqueueBatch(_ reqs: [QueuedRequest]) {
+            lock.lock()
+            pending.append(contentsOf: reqs)
+            lock.unlock()
+        }
+
         func dequeueUpTo(_ limit: Int) -> [QueuedRequest] {
             lock.lock()
             defer { lock.unlock() }
@@ -142,6 +148,17 @@ public enum ServePipelineCommand {
                     req.done.wait()
                     if let err = req.error { throw err }
                     return (req.generatedTokens, req.finishReason, req.assignedSlot)
+                },
+                enqueueBatch: { items in
+                    let reqs = items.map { QueuedRequest(promptIDs: $0.0, maxTokens: $0.1, cloneFromSlot: $0.2, onToken: $0.3) }
+                    queue.enqueueBatch(reqs)
+                    return reqs.map { req in
+                        {
+                            req.done.wait()
+                            if let err = req.error { throw err }
+                            return (req.generatedTokens, req.finishReason, req.assignedSlot)
+                        }
+                    }
                 }
             )
             server.startInBackground()
@@ -428,6 +445,7 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
     private let maxContext: Int
     private let fanout: Int
     private let enqueue: @Sendable ([Int], Int, Int, @escaping (Int) throws -> Void) throws -> ([Int], OpenAIFinishReason, Int)
+    private let enqueueBatch: @Sendable ([([Int], Int, Int, (Int) throws -> Void)]) -> [() throws -> ([Int], OpenAIFinishReason, Int)]
 
     init(
         host: String,
@@ -436,13 +454,15 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
         tokenizer: QwenRawTokenizer,
         maxContext: Int,
         fanout: Int = 1,
-        enqueue: @escaping @Sendable ([Int], Int, Int, @escaping (Int) throws -> Void) throws -> ([Int], OpenAIFinishReason, Int)
+        enqueue: @escaping @Sendable ([Int], Int, Int, @escaping (Int) throws -> Void) throws -> ([Int], OpenAIFinishReason, Int),
+        enqueueBatch: @escaping @Sendable ([([Int], Int, Int, (Int) throws -> Void)]) -> [() throws -> ([Int], OpenAIFinishReason, Int)]
     ) throws {
         self.modelID = modelID
         self.tokenizer = tokenizer
         self.maxContext = maxContext
         self.fanout = max(1, fanout)
         self.enqueue = enqueue
+        self.enqueueBatch = enqueueBatch
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw OpenAIServerError.socketFailed("socket", errno) }
         var one: Int32 = 1
@@ -574,21 +594,6 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
                 // Prefill the common prompt ONCE, clone GDN+QSA KV8 state into all K slots, then decode K distinct sections in parallel!
                 let K = effectiveFanout
                 let perPartMax = max(48, (maxTok + K - 1) / K)
-                final class FanoutState: @unchecked Sendable {
-                    let lock = NSLock()
-                    var texts: [String]
-                    var tokenCounts: [Int]
-                    var finishes: [OpenAIFinishReason]
-                    var errors: [Error?]
-                    init(_ count: Int) {
-                        self.texts = [String](repeating: "", count: count)
-                        self.tokenCounts = [Int](repeating: 0, count: count)
-                        self.finishes = [OpenAIFinishReason](repeating: .stop, count: count)
-                        self.errors = [Error?](repeating: nil, count: count)
-                    }
-                }
-                let state = FanoutState(K)
-                let partDone = (0..<K).map { _ in DispatchSemaphore(value: 0) }
                 let sectionAngles = [
                     "1. High-level overview and core design philosophy",
                     "2. Memory management, ownership, and safety model",
@@ -613,52 +618,38 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
                 let sharedPrefixIDs = tokenizer.encode(sharedPrefixPrompt)
                 let (_, _, prefixSlot) = try enqueue(sharedPrefixIDs, 0, -1) { _ in }
 
-                // Step 2: Clone prefixSlot -> K parallel slots, each continuing directly with its own section heading!
+                // Step 2: Atomically enqueue all K parallel slots together so 100% of slots start in the exact same tick!
+                var detoks = (0..<K).map { _ in QwenIncrementalDetokenizer(tokenizer: self.tokenizer) }
+                var headings = [String](repeating: "", count: K)
+                var batchItems: [([Int], Int, Int, (Int) throws -> Void)] = []
+                batchItems.reserveCapacity(K)
+                var emittedPart0Heading = false
                 for p in 0..<K {
                     let angle = p < sectionAngles.count ? sectionAngles[p] : "\(p + 1). Additional technical details"
                     let suffixText = "\n## \(angle)\n"
                     let suffixIDs = tokenizer.encode(suffixText)
                     let subMax = min(perPartMax, max(1, maxContext - sharedPrefixIDs.count - suffixIDs.count))
-                    let sem = partDone[p]
                     let headingPrefix = "## \(angle)\n"
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        do {
-                            var detok = QwenIncrementalDetokenizer(tokenizer: self.tokenizer)
-                            if p == 0 && isStream {
+                    headings[p] = headingPrefix
+                    batchItems.append((suffixIDs, subMax, prefixSlot, { token in
+                        let delta = try detoks[p].append(token)
+                        if p == 0 && isStream {
+                            if !emittedPart0Heading {
+                                emittedPart0Heading = true
                                 emitSSEChunk(headingPrefix)
                             }
-                            let (toks, fin, _) = try self.enqueue(suffixIDs, subMax, prefixSlot) { token in
-                                let delta = try detok.append(token)
-                                if p == 0 && isStream {
-                                    emitSSEChunk(delta)
-                                }
-                            }
-                            state.lock.lock()
-                            state.texts[p] = headingPrefix + detok.text
-                            state.tokenCounts[p] = toks.count
-                            state.finishes[p] = fin
-                            state.lock.unlock()
-                        } catch {
-                            state.lock.lock()
-                            state.errors[p] = error
-                            state.lock.unlock()
+                            emitSSEChunk(delta)
                         }
-                        sem.signal()
-                    }
+                    }))
                 }
+                let waiters = self.enqueueBatch(batchItems)
 
                 // Wait for parts in order 0..<K; post-process and stitch parts 1..<K seamlessly
                 for p in 0..<K {
-                    partDone[p].wait()
-                    state.lock.lock()
-                    let err = state.errors[p]
-                    let rawText = state.texts[p]
-                    let count = state.tokenCounts[p]
-                    let fin = state.finishes[p]
-                    state.lock.unlock()
-                    if let err { throw err }
-                    totalCompletionTokens += count
+                    let (toks, fin, _) = try waiters[p]()
+                    totalCompletionTokens += toks.count
                     if p == K - 1 { finalFinish = fin }
+                    let rawText = headings[p] + detoks[p].text
                     let cleaned = Self.cleanSectionText(rawText, isFirst: p == 0)
                     if p == 0 {
                         combinedText += cleaned
