@@ -296,9 +296,13 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                 }
                 if let batch, end - start > 1 {
                     let subBatch = max(1, min(DistributedBackend.maxBatchTokens, Int(ProcessInfo.processInfo.environment["TTDD_PREFILL_BATCH"] ?? "64") ?? 64))
+                    let omcpEnabled = ProcessInfo.processInfo.environment["TTDD_OMCP_PREFILL"] != "0"
+                    let omcpWindow = omcpEnabled
+                        ? max(subBatch, min(1024, Int(ProcessInfo.processInfo.environment["TTDD_OMCP_WINDOW"] ?? "512") ?? 512))
+                        : subBatch
                     var cursor = start
                     while cursor < end {
-                        let chunkEnd = min(cursor + subBatch, end)
+                        let chunkEnd = min(cursor + omcpWindow, end)
                         let chunkTokens = Array(tokens[cursor..<chunkEnd])
                         let startPos = nextPosition
                         var residuals: [[Float16]] = []
@@ -322,12 +326,31 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                                     try validateResidual(residuals[i])
                                 }
                             }
-                            residuals = try batch.executeLayerBatch(
-                                layer: layer,
-                                startPosition: startPos,
-                                kind: Self.all48LayerKinds[layer],
-                                residuals: residuals
-                            )
+                            if chunkTokens.count <= subBatch {
+                                residuals = try batch.executeLayerBatch(
+                                    layer: layer,
+                                    startPosition: startPos,
+                                    kind: Self.all48LayerKinds[layer],
+                                    residuals: residuals
+                                )
+                            } else {
+                                // Norn Operator-Major Chunked Prefill (OMCP): execute all sub-batches for `layer`
+                                // back-to-back while `layer`'s Q4 experts stay hot in `expertSlab`!
+                                var sub = 0
+                                while sub < chunkTokens.count {
+                                    let subEnd = min(sub + subBatch, chunkTokens.count)
+                                    let outSlice = try batch.executeLayerBatch(
+                                        layer: layer,
+                                        startPosition: startPos + sub,
+                                        kind: Self.all48LayerKinds[layer],
+                                        residuals: Array(residuals[sub..<subEnd])
+                                    )
+                                    for j in 0..<outSlice.count {
+                                        residuals[sub + j] = outSlice[j]
+                                    }
+                                    sub = subEnd
+                                }
+                            }
                         }
                         residual = residuals[residuals.count - 1]
                         for i in 0..<chunkTokens.count {
