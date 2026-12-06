@@ -24,13 +24,28 @@ private func wtSend(
     _ length: Int
 ) -> Int32
 
-@_silgen_name("wt_tb4_message_channel_recv")
-private func wtReceive(
+@_silgen_name("wt_tb4_message_channel_send_parts")
+private func wtSendParts(
     _ channel: OpaquePointer,
-    _ buffer: UnsafeMutablePointer<UInt8>,
-    _ capacity: Int,
-    _ outLength: UnsafeMutablePointer<Int>
+    _ transferID: UInt32,
+    _ headerBytes: UnsafePointer<UInt8>,
+    _ headerLength: Int,
+    _ payload: UnsafePointer<UInt8>?,
+    _ payloadLength: Int
 ) -> Int32
+
+@_silgen_name("wt_tb4_message_channel_recv_parts")
+private func wtReceiveParts(
+    _ channel: OpaquePointer,
+    _ outHeader: UnsafeMutablePointer<UInt8>,
+    _ headerLength: Int,
+    _ outPayload: UnsafeMutablePointer<UInt8>,
+    _ payloadCapacity: Int,
+    _ outPayloadLength: UnsafeMutablePointer<Int>
+) -> Int32
+
+@_silgen_name("wt_tb4_message_channel_is_l2_inline_capable")
+private func wtIsL2InlineCapable(_ channel: OpaquePointer) -> Int32
 
 @_silgen_name("wt_tb4_message_channel_local_port")
 private func wtLocalPort(_ channel: OpaquePointer) -> UInt16
@@ -107,15 +122,17 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
     private let channel: OpaquePointer
     private let maxMessageBytes: UInt32
     private let closeLock = NSLock()
-    private let transferLock = NSLock()
     private let sendLock = NSLock()
     private let recvLock = NSLock()
     private let sendScratch: UnsafeMutablePointer<UInt8>
-    private let recvScratch: UnsafeMutablePointer<UInt8>
     private var closed = false
     private var nextTransferID: UInt32 = 0
 
     public var localPort: UInt16 { wtLocalPort(channel) }
+
+    public var supportsNonBlockingInlineSend: Bool {
+        wtIsL2InlineCapable(channel) != 0
+    }
 
     public var statistics: TB4NetMessageChannelStats {
         var raw = RawTB4NetMessageChannelStats()
@@ -163,14 +180,12 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
         self.maxMessageBytes = maxMessageBytes
         let cap = max(64, Int(maxMessageBytes))
         self.sendScratch = UnsafeMutablePointer<UInt8>.allocate(capacity: cap)
-        self.recvScratch = UnsafeMutablePointer<UInt8>.allocate(capacity: cap)
     }
 
     deinit {
         wtClose(channel)
         wtDestroy(channel)
         sendScratch.deallocate()
-        recvScratch.deallocate()
     }
 
     public func injectPacketFault(_ fault: TB4NetPacketFault, packetIndex: UInt32) throws {
@@ -189,13 +204,32 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
             throw TB4NetFrameChannelError.messageTooLarge
         }
         sendLock.lock()
-        let rawSend = UnsafeMutableRawPointer(sendScratch)
-        header.encode(into: rawSend)
-        if payloadLength > 0, let payload {
-            rawSend.advanced(by: WireFrameHeader.byteCount)
-                .copyMemory(from: payload, byteCount: payloadLength)
+        nextTransferID &+= 1
+        if nextTransferID == 0 { nextTransferID = 1 }
+        let tid = nextTransferID
+        let status: Int32
+        if messageLength <= 8_832 && wtIsL2InlineCapable(channel) != 0 {
+            var hdrBuf = (UInt64(0), UInt64(0), UInt64(0), UInt64(0))
+            status = withUnsafeMutableBytes(of: &hdrBuf) { rawHdr in
+                header.encode(into: rawHdr.baseAddress!)
+                return wtSendParts(
+                    channel,
+                    tid,
+                    rawHdr.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                    WireFrameHeader.byteCount,
+                    payload?.assumingMemoryBound(to: UInt8.self),
+                    payloadLength
+                )
+            }
+        } else {
+            let rawSend = UnsafeMutableRawPointer(sendScratch)
+            header.encode(into: rawSend)
+            if payloadLength > 0, let payload {
+                rawSend.advanced(by: WireFrameHeader.byteCount)
+                    .copyMemory(from: payload, byteCount: payloadLength)
+            }
+            status = wtSend(channel, tid, sendScratch, messageLength)
         }
-        let status = wtSend(channel, takeTransferID(), sendScratch, messageLength)
         sendLock.unlock()
         guard status == 0 else { throw Self.mapError(status, systemError: wtLastError(), requiredLength: nil) }
     }
@@ -212,15 +246,28 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
     ) throws -> WireFrameHeader {
         recvLock.lock()
         defer { recvLock.unlock() }
-        var messageLength = 0
-        let status = wtReceive(channel, recvScratch, Int(maxMessageBytes), &messageLength)
-        guard status == 0 else { throw Self.mapError(status, systemError: wtLastError(), requiredLength: messageLength) }
-        guard messageLength >= WireFrameHeader.byteCount else {
-            throw TB4NetFrameChannelError.protocolFailure
+        var hdrTuple = (UInt64(0), UInt64(0), UInt64(0), UInt64(0))
+        var actualPayloadLen = 0
+        let status = withUnsafeMutableBytes(of: &hdrTuple) { rawHdr in
+            wtReceiveParts(
+                channel,
+                rawHdr.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                WireFrameHeader.byteCount,
+                payloadBuffer.assumingMemoryBound(to: UInt8.self),
+                Int(expectedLength),
+                &actualPayloadLen
+            )
         }
-        let rawRecv = UnsafeRawPointer(recvScratch)
-        let header = try WireFrameHeader.decode(from: rawRecv)
-        guard Int(header.payloadLength) + WireFrameHeader.byteCount == messageLength else {
+        if status != 0 && status != -7 {
+            throw Self.mapError(
+                status, systemError: wtLastError(),
+                requiredLength: actualPayloadLen + WireFrameHeader.byteCount
+            )
+        }
+        let header = try withUnsafeBytes(of: &hdrTuple) { rawHdr in
+            try WireFrameHeader.decode(from: rawHdr.baseAddress!)
+        }
+        guard Int(header.payloadLength) == actualPayloadLen else {
             throw TB4NetFrameChannelError.protocolFailure
         }
         if let expectedSenderRank, header.senderRank != expectedSenderRank {
@@ -250,12 +297,6 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
                 expected: expectedLength, actual: header.payloadLength
             )
         }
-        if expectedLength > 0 {
-            payloadBuffer.copyMemory(
-                from: rawRecv.advanced(by: WireFrameHeader.byteCount),
-                byteCount: Int(expectedLength)
-            )
-        }
         return header
     }
 
@@ -266,15 +307,6 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
             closed = true
         }
         closeLock.unlock()
-    }
-
-    private func takeTransferID() -> UInt32 {
-        transferLock.lock()
-        nextTransferID &+= 1
-        if nextTransferID == 0 { nextTransferID = 1 }
-        let result = nextTransferID
-        transferLock.unlock()
-        return result
     }
 
     static func mapError(_ status: Int32, systemError: Int32, requiredLength: Int?) -> TB4NetFrameChannelError {

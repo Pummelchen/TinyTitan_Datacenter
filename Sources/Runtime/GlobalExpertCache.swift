@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Core
 import Package
 
@@ -103,8 +104,9 @@ public struct SynchronizedGlobalExpertCacheState: Codable, Equatable, Sendable {
 ///
 /// Uses a 128 KiB direct-index `Int32` lookup table (layers 0..<64, experts 0..<512), an O(1) intrusive
 /// doubly-linked LRU list, and a bounded per-layer undo log (zero 4,400-element COW copies per layer).
-public final class SynchronizedGlobalExpertCache {
+public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
     public let capacity: Int
+    private var lock = os_unfair_lock()
     private static let directLayers = 64
     private static let directExperts = 512
     private var directLookup: [Int32]
@@ -219,8 +221,19 @@ public final class SynchronizedGlobalExpertCache {
     }
 
     public func access(_ key: ExpertKey) -> CacheLookupResult {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
         var noLog: [CacheUndoOp]? = nil
         return accessInternal(key, undoLog: &noLog)
+    }
+
+    /// Read-only O(1) residency check (never mutates LRU order or hit/miss counters).
+    @inline(__always)
+    public func contains(_ key: ExpertKey) -> Bool {
+        os_unfair_lock_lock(&lock)
+        let ok = lookupSlot(key) >= 0
+        os_unfair_lock_unlock(&lock)
+        return ok
     }
 
     /// Resolves all top-k slots of a `RoutePlan` in canonical order, returning `(slotIndex, isHit)` per slot.
@@ -229,6 +242,8 @@ public final class SynchronizedGlobalExpertCache {
     }
 
     public func reserve(plan: RoutePlan) -> CacheReservation {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
         let oldH = hits
         let oldM = misses
         var log: [CacheUndoOp]? = []
@@ -241,11 +256,84 @@ public final class SynchronizedGlobalExpertCache {
         return CacheReservation(lookups: lookups, undoOps: log ?? [], oldHits: oldH, oldMisses: oldM)
     }
 
+    /// Non-LRU-polluting prefill reservation (PDScope arXiv:2610.39216):
+    /// - Hits return their existing slot WITHOUT promoting cold prefill tail experts ahead of hot decode experts.
+    /// - Misses fill free slots first; once the cache is warm (`freeSlots` empty), misses evict the oldest
+    ///   `lruHead` slot and insert at `lruHead` (LRU tail/oldest) instead of `lruTail` (MRU), ensuring all
+    ///   unique experts for Layer `L` stay simultaneously resident during Layer `L`'s batch GEMM while keeping
+    ///   the top ~3,600 hot decode experts untouched across warm requests!
+    public func reservePrefillTail(plan: RoutePlan) -> CacheReservation {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        let oldH = hits
+        let oldM = misses
+        var log: [CacheUndoOp]? = []
+        log?.reserveCapacity(plan.slots.count)
+        var lookups: [CacheLookupResult] = []
+        lookups.reserveCapacity(plan.slots.count)
+
+        // Collect all hits first so we never evict an expert needed by this same layer's batch!
+        var layerPinnedSlots = Set<Int32>()
+        layerPinnedSlots.reserveCapacity(plan.slots.count)
+        for s in plan.slots {
+            let existing = lookupSlot(ExpertKey(layer: plan.layer, expert: s.expertID))
+            if existing >= 0 {
+                layerPinnedSlots.insert(existing)
+            }
+        }
+
+        var evictCursor = lruHead
+        for s in plan.slots {
+            let key = ExpertKey(layer: plan.layer, expert: s.expertID)
+            let existing = lookupSlot(key)
+            if existing >= 0 {
+                hits &+= 1
+                lookups.append(CacheLookupResult(slotIndex: Int(existing), isHit: true))
+                continue
+            }
+            misses &+= 1
+            if let free = freeSlots.popLast() {
+                slotToKey[Int(free)] = key
+                setLookup(key, slot: free)
+                appendTail(free)
+                layerPinnedSlots.insert(free)
+                log?.append(.missFromFree(slot: free, key: key))
+                lookups.append(CacheLookupResult(slotIndex: Int(free), isHit: false))
+                continue
+            }
+            // Find oldest unpinned slot in LRU
+            while evictCursor >= 0 && layerPinnedSlots.contains(evictCursor) {
+                evictCursor = lruNext[Int(evictCursor)]
+            }
+            let victim = evictCursor >= 0 ? evictCursor : lruHead
+            if evictCursor >= 0 {
+                evictCursor = lruNext[Int(evictCursor)]
+            }
+            unlink(victim)
+            if let evicted = slotToKey[Int(victim)] {
+                setLookup(evicted, slot: -1)
+                log?.append(.missEvicted(slot: victim, newKey: key, evictedKey: evicted))
+            } else {
+                log?.append(.missFromFree(slot: victim, key: key))
+            }
+            slotToKey[Int(victim)] = key
+            setLookup(key, slot: victim)
+            // Insert at LRU head (oldest) so subsequent layers reuse these ~100 victim slots
+            // instead of sweeping through the entire 3,740-slot hot decode working set!
+            insertAt(victim, prev: -1, next: lruHead)
+            layerPinnedSlots.insert(victim)
+            lookups.append(CacheLookupResult(slotIndex: Int(victim), isHit: false))
+        }
+        return CacheReservation(lookups: lookups, undoOps: log ?? [], oldHits: oldH, oldMisses: oldM)
+    }
+
     public func commit(_ reservation: CacheReservation) {
         _ = reservation
     }
 
     public func rollback(_ reservation: CacheReservation) {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
         for op in reservation.undoOps.reversed() {
             switch op {
             case .hit(let s, let oldP, let oldN):

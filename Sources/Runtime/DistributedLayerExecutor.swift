@@ -300,15 +300,44 @@ public final class DistributedLayerExecutor {
     /// Decode-only accumulated time per layer step (host-side attribution:
     /// cache resolve, router, HC writes, ring phases).
     private var accumulatedStepNanoseconds: [DistributedLayerStep: UInt64] = [:]
+    private var scratchRoutedSlices: [DistributedRoutedSlice] = []
+    private var preEncodedNextGDNCB: (layer: Int, position: Int, cb: MTLCommandBuffer)? = nil
+    private var preEncodedNextQSACB: (layer: Int, position: Int, cb: MTLCommandBuffer)? = nil
+    public static let fastAuditEnabled =
+        ProcessInfo.processInfo.environment["TTDD_FAST_AUDIT"] == "1"
+    private(set) var fastGdnNs: UInt64 = 0
+    private(set) var fastQsaNs: UInt64 = 0
+    private(set) var fastAttnARNs: UInt64 = 0
+    private(set) var fastRouterNs: UInt64 = 0
+    private(set) var fastCachePfNs: UInt64 = 0
+    private(set) var fastMoEHitNs: UInt64 = 0
+    private(set) var fastMoEMissNs: UInt64 = 0
+    private(set) var fastMoEARNs: UInt64 = 0
+    private(set) var fastSpecHarvNs: UInt64 = 0
+    private(set) var fastMissLayers: UInt64 = 0
     private(set) var cacheHitTotal: UInt64 = 0
     private(set) var cacheMissTotal: UInt64 = 0
     private(set) var cacheMissBytesTotal: UInt64 = 0
 
     public func resetStepDurations() {
         accumulatedStepNanoseconds.removeAll(keepingCapacity: true)
+        fastGdnNs = 0; fastQsaNs = 0; fastAttnARNs = 0; fastRouterNs = 0; fastCachePfNs = 0
+        fastMoEHitNs = 0; fastMoEMissNs = 0; fastMoEARNs = 0; fastSpecHarvNs = 0; fastMissLayers = 0
         cacheHitTotal = 0
         cacheMissTotal = 0
         cacheMissBytesTotal = 0
+    }
+
+    public func fastAuditSnapshot(decToks: Int) -> String {
+        let d = Double(max(1, decToks)) * 1_000_000.0
+        return String(
+            format: "gdn=%.2f qsa=%.2f attnAR=%.2f router=%.2f cachePf=%.2f moeHit=%.2f moeMiss=%.2f(L=%.1f) moeAR=%.2f specH=%.2f",
+            Double(fastGdnNs) / d, Double(fastQsaNs) / d, Double(fastAttnARNs) / d,
+            Double(fastRouterNs) / d, Double(fastCachePfNs) / d,
+            Double(fastMoEHitNs) / d, Double(fastMoEMissNs) / d,
+            Double(fastMissLayers) / Double(max(1, decToks)),
+            Double(fastMoEARNs) / d, Double(fastSpecHarvNs) / d
+        )
     }
 
     public var cacheTelemetry: (hits: UInt64, misses: UInt64, missBytes: UInt64) {
@@ -601,6 +630,186 @@ public final class DistributedLayerExecutor {
             throw DistributedLayerError.observationUnsupported(.gdn)
         }
         let layerID = UInt8(layer)
+        if !concrete.enableTimingLedger && !DistributedBackend.gpuProfilingEnabled && !concrete.enableExpertRollbackBackups {
+            let fa = Self.fastAuditEnabled
+            let t0 = fa ? DispatchTime.now().uptimeNanoseconds : 0
+            let attnStep: DistributedLayerStep = kind == .gdn ? .gdn : .qsa
+            let targetOutBuf = concrete.attentionOutBuffer(for: kind)
+            var preEncodedRouterCB: MTLCommandBuffer? = nil
+            let attnBuf: MTLBuffer
+            do {
+                if layer == 1, kind == .gdn, let fusedPLEGDN1 = concrete.consumePendingFusedPLEAndGDN1CB() {
+                    preEncodedNextGDNCB = nil
+                    attnBuf = try concrete.commitPreEncodedGDNGPUBuffer(
+                        layer: 1, position: position, preEncodedCB: fusedPLEGDN1,
+                        whileGPUWaiting: {
+                            preEncodedRouterCB = try concrete.makePreEncodedHCWriteReadRouterCB(
+                                layer: 1, attnOutBuf: targetOutBuf
+                            )
+                        }
+                    )
+                } else if kind == .gdn,
+                   let readyGDN = preEncodedNextGDNCB,
+                   readyGDN.layer == layer,
+                   readyGDN.position == position
+                {
+                    preEncodedNextGDNCB = nil
+                    attnBuf = try concrete.commitPreEncodedGDNGPUBuffer(
+                        layer: layer, position: position, preEncodedCB: readyGDN.cb,
+                        whileGPUWaiting: {
+                            preEncodedRouterCB = try concrete.makePreEncodedHCWriteReadRouterCB(
+                                layer: layer, attnOutBuf: targetOutBuf
+                            )
+                        }
+                    )
+                } else if kind == .qsa,
+                          let readyQSA = preEncodedNextQSACB,
+                          readyQSA.layer == layer,
+                          readyQSA.position == position
+                {
+                    preEncodedNextQSACB = nil
+                    attnBuf = try concrete.commitPreEncodedQSAGPUBuffer(
+                        layer: layer, position: position, preEncodedCB: readyQSA.cb,
+                        whileGPUWaiting: {
+                            preEncodedRouterCB = try concrete.makePreEncodedHCWriteReadRouterCB(
+                                layer: layer, attnOutBuf: targetOutBuf
+                            )
+                        }
+                    )
+                } else {
+                    preEncodedNextGDNCB = nil
+                    preEncodedNextQSACB = nil
+                    attnBuf = kind == .gdn
+                        ? try concrete.hcReadAndGDNGPUBuffer(
+                            layer: layer, position: position,
+                            pendingMLPWriteLayer: pendingMLPWriteLayer, pendingMOEBuf: pendingMOEBuf,
+                            whileGPUWaiting: {
+                                preEncodedRouterCB = try concrete.makePreEncodedHCWriteReadRouterCB(
+                                    layer: layer, attnOutBuf: targetOutBuf
+                                )
+                            }
+                        )
+                        : try concrete.hcReadAndQSAGPUBuffer(
+                            layer: layer, position: position,
+                            pendingMLPWriteLayer: pendingMLPWriteLayer, pendingMOEBuf: pendingMOEBuf,
+                            whileGPUWaiting: {
+                                preEncodedRouterCB = try concrete.makePreEncodedHCWriteReadRouterCB(
+                                    layer: layer, attnOutBuf: targetOutBuf
+                                )
+                            }
+                        )
+                }
+            } catch let e as DistributedLayerError {
+                throw e
+            } catch {
+                throw DistributedLayerError.stageFailed(attnStep, String(describing: error))
+            }
+            let t1 = fa ? DispatchTime.now().uptimeNanoseconds : 0
+            if fa {
+                if kind == .gdn { fastGdnNs &+= t1 &- t0 } else { fastQsaNs &+= t1 &- t0 }
+            }
+            let attnPtr = attnBuf.contents().assumingMemoryBound(to: Float.self)
+            let isRingAR = allReduce is BidirectionalRingTransport
+            do {
+                try allReduce.allReduceFP32Buffer(inPlace: attnPtr, count: Self.hiddenDim, layer: layerID, phase: .attention)
+            } catch TransportError.ioFailed(let op, _) where op == "allReduceFP32.nonFinite" {
+                throw DistributedLayerError.nonFiniteOutput(.attentionAllReduce)
+            }
+            if !isRingAR {
+                for i in 0..<Self.hiddenDim where !attnPtr[i].isFinite {
+                    throw DistributedLayerError.nonFiniteOutput(.attentionAllReduce)
+                }
+            }
+            let t2 = fa ? DispatchTime.now().uptimeNanoseconds : 0
+            if fa { fastAttnARNs &+= t2 &- t1 }
+            let (routes, sharedAlreadyDispatched) = try concrete.hcWriteReadRouterAndQueueSharedGPU(
+                layer: layer, attnOutBuf: attnBuf, topK: Self.topK, preEncodedCB: preEncodedRouterCB, queueSharedAsync: true
+            )
+            guard routes.count == Self.topK else { throw DistributedLayerError.invalidRouteCount(routes.count) }
+            let t3 = fa ? DispatchTime.now().uptimeNanoseconds : 0
+            if fa { fastRouterNs &+= t3 &- t2 }
+            scratchRoutedSlices.removeAll(keepingCapacity: true)
+            var cacheHits = 0
+            for route in routes {
+                let expertU16 = UInt16(route.expertID)
+                let lookup = cache.access(ExpertKey(layer: layerID, expert: expertU16))
+                let slice = try layout.routedSlice(layer: layerID, expert: expertU16, rank: rank)
+                if lookup.isHit {
+                    cacheHits += 1
+                } else {
+                    let channels = Int(slice.channelCount)
+                    let raw = channels * 2 * (Self.hiddenDim / 64) * 36 + Self.hiddenDim * (channels / 64) * 36
+                    cacheMissBytesTotal &+= UInt64((raw + 16_383) / 16_384 * 16_384)
+                }
+                scratchRoutedSlices.append(DistributedRoutedSlice(route: route, cache: lookup, slice: slice))
+            }
+            cacheHitTotal &+= UInt64(cacheHits)
+            let missCount = scratchRoutedSlices.count - cacheHits
+            cacheMissTotal &+= UInt64(missCount)
+            let sharedSlice = try layout.sharedSlice(layer: layerID, rank: rank)
+            let remainingMisses = missCount > 0
+                ? concrete.trySatisfyCompletedPrefetches(layer: layer, slices: scratchRoutedSlices)
+                : 0
+            let t4 = fa ? DispatchTime.now().uptimeNanoseconds : 0
+            if fa { fastCachePfNs &+= t4 &- t3 }
+            let moeBuf: MTLBuffer
+            let nextIsGDN = (layer + 2) % 4 != 0
+            let canPreEncodeNext = layer >= 1 && (layer + 1 < 48)
+            let moeOutTarget = concrete.state.moePartialOut
+            var asyncSpecProbe: (cb: MTLCommandBuffer, ticket: UInt64)? = nil
+            let preEncodeNextClosure: (() throws -> Void)? = canPreEncodeNext ? {
+                if nextIsGDN {
+                    let nextCB = try concrete.makePreEncodedGDNCB(
+                        layer: layer + 1, pendingMLPWriteLayer: layer, pendingMOEBuf: moeOutTarget
+                    )
+                    self.preEncodedNextGDNCB = (layer: layer + 1, position: position, cb: nextCB)
+                } else if let nextQSA = try concrete.makePreEncodedQSACB(
+                    layer: layer + 1, position: position, pendingMLPWriteLayer: layer, pendingMOEBuf: moeOutTarget
+                ) {
+                    self.preEncodedNextQSACB = (layer: layer + 1, position: position, cb: nextQSA)
+                }
+            } : nil
+            if remainingMisses > 0 {
+                moeBuf = try concrete.executeDecodeMoEWithAsyncMissesGPUBuffer(
+                    layer: layer, slices: scratchRoutedSlices, sharedSlice: sharedSlice,
+                    sharedAlreadyDispatched: sharedAlreadyDispatched,
+                    specPrefetchCache: cache,
+                    whileGPUWaiting: preEncodeNextClosure
+                )
+                if fa {
+                    fastMoEMissNs &+= DispatchTime.now().uptimeNanoseconds &- t4
+                    fastMissLayers &+= 1
+                }
+            } else {
+                moeBuf = try concrete.routedAndSharedPartialGPUBuffer(
+                    layer: layer, slices: scratchRoutedSlices, sharedSlice: sharedSlice,
+                    sharedAlreadyDispatched: sharedAlreadyDispatched,
+                    specPrefetchCache: cache,
+                    whileGPUWaiting: preEncodeNextClosure,
+                    outAsyncSpecProbe: &asyncSpecProbe
+                )
+                if fa { fastMoEHitNs &+= DispatchTime.now().uptimeNanoseconds &- t4 }
+            }
+            let t5 = fa ? DispatchTime.now().uptimeNanoseconds : 0
+            let moePtr = moeBuf.contents().assumingMemoryBound(to: Float.self)
+            do {
+                try allReduce.allReduceFP32Buffer(inPlace: moePtr, count: Self.hiddenDim, layer: layerID, phase: .moe)
+            } catch TransportError.ioFailed(let op, _) where op == "allReduceFP32.nonFinite" {
+                throw DistributedLayerError.nonFiniteOutput(.moeAllReduce)
+            }
+            if !isRingAR {
+                for i in 0..<Self.hiddenDim where !moePtr[i].isFinite {
+                    throw DistributedLayerError.nonFiniteOutput(.moeAllReduce)
+                }
+            }
+            let t6 = fa ? DispatchTime.now().uptimeNanoseconds : 0
+            if fa { fastMoEARNs &+= t6 &- t5 }
+            if let asyncSpecProbe {
+                concrete.harvestAsyncSpecProbeAndPrefetch(layer: layer, probe: asyncSpecProbe, cache: cache)
+            }
+            if fa { fastSpecHarvNs &+= DispatchTime.now().uptimeNanoseconds &- t6 }
+            return moeBuf
+        }
         var trace: [DistributedLayerTraceEntry] = []
         trace.reserveCapacity(7)
         var cacheReservation: CacheReservation?
@@ -667,20 +876,29 @@ public final class DistributedLayerExecutor {
             concrete.prefetchExpertKeys(predicted)
         }
         let moeBuf: MTLBuffer
-        if missCount > 0 {
+        let remainingMisses = missCount > 0
+            ? concrete.trySatisfyCompletedPrefetches(layer: layer, slices: routedSlices)
+            : 0
+        var asyncSpecProbe: (cb: MTLCommandBuffer, ticket: UInt64)? = nil
+        if remainingMisses > 0 {
             moeBuf = try perform(.cacheLoad, trace: &trace) {
                 try concrete.executeDecodeMoEWithAsyncMissesGPUBuffer(
-                    layer: layer, slices: routedSlices, sharedSlice: sharedSlice
+                    layer: layer, slices: routedSlices, sharedSlice: sharedSlice,
+                    specPrefetchCache: cache
                 )
             }
         } else {
             moeBuf = try perform(.routedQ4Partial, trace: &trace) {
                 try concrete.routedAndSharedPartialGPUBuffer(
-                    layer: layer, slices: routedSlices, sharedSlice: sharedSlice
+                    layer: layer, slices: routedSlices, sharedSlice: sharedSlice,
+                    specPrefetchCache: cache, outAsyncSpecProbe: &asyncSpecProbe
                 )
             }
         }
         try reduceBufferInPlace(moeBuf, count: Self.hiddenDim, layer: layerID, phase: .moe, trace: &trace)
+        if let asyncSpecProbe {
+            concrete.harvestAsyncSpecProbeAndPrefetch(layer: layer, probe: asyncSpecProbe, cache: cache)
+        }
         backend.commitExpertSlices()
         cache.commit(reservation)
         cacheCommitted = true

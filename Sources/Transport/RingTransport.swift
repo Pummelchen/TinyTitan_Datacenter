@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 import Core
 
@@ -8,6 +9,7 @@ import Core
 public final class BidirectionalRingTransport: @unchecked Sendable {
     public static let traceEnabled = ProcessInfo.processInfo.environment["TTDD_RING_TRACE"] != nil
     private static let useFP32Wire = ProcessInfo.processInfo.environment["TTDD_RING_FP32"] == "1"
+    private static let syncInlineEnabled = ProcessInfo.processInfo.environment["TTDD_SYNC_RING"] != "0"
     public static func trace(_ message: String) {
         FileHandle.standardError.write(Data("RINGTRACE \(message)\n".utf8))
     }
@@ -28,6 +30,8 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     private let bNext: UnsafeMutableRawPointer
     private let bOpp: UnsafeMutableRawPointer
     private let bLocalFP16: UnsafeMutablePointer<Float16>
+    private let bAcc0: UnsafeMutablePointer<Float>
+    private let bAcc1: UnsafeMutablePointer<Float>
     private var sequenceID: UInt64 = 1
 
     public init(
@@ -46,10 +50,13 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         self.qSendNext = DispatchQueue(label: "ttdd.ring.r\(rank.rawValue).sendNext", qos: .userInteractive)
         self.qSendPrev = DispatchQueue(label: "ttdd.ring.r\(rank.rawValue).sendPrev", qos: .userInteractive)
         self.qRecvNext = DispatchQueue(label: "ttdd.ring.r\(rank.rawValue).recvNext", qos: .userInteractive)
+        self.qSendPrev.async { AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 4) }
         self.bPrev = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
         self.bNext = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
         self.bOpp = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
-        self.bLocalFP16 = UnsafeMutablePointer<Float16>.allocate(capacity: 2560 * 32)
+        self.bLocalFP16 = UnsafeMutablePointer<Float16>.allocate(capacity: 2560 * 64)
+        self.bAcc0 = UnsafeMutablePointer<Float>.allocate(capacity: 2560 * 64)
+        self.bAcc1 = UnsafeMutablePointer<Float>.allocate(capacity: 2560 * 64)
     }
 
     deinit {
@@ -59,6 +66,8 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         bNext.deallocate()
         bOpp.deallocate()
         bLocalFP16.deallocate()
+        bAcc0.deallocate()
+        bAcc1.deallocate()
     }
 
     public func close() {
@@ -145,25 +154,56 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         layer: UInt8 = 0xFF
     ) throws {
         // Fast 1-frame FP16 wire path for hiddenDim=2560 (5,120 B + 32 B hdr <= 8,832 B -> single L2 inline frame!).
-        // Attention outputs are already FP16-rounded and MoE outputs are FP16-rounded right after; verified against exact 5/5 gate.
-        if count > 0 && count % 2560 == 0 && count <= 2560 * 32 && !Self.useFP32Wire {
+        // Uses Accelerate AMX/NEON vImageConvert + vDSP_vadd + vDSP_sve finiteness check.
+        if count > 0 && count % 2560 == 0 && count <= 2560 * 64 && !Self.useFP32Wire {
+            // Chunk into <=24-token slices so each slice fits inside `maxPayloadBytes` (128 KiB = 65,536 FP16s = 25.6 tokens).
+            let maxSliceCount = min(2560 * 64, (maxPayloadBytes / (2 * 2560)) * 2560)
+            if maxSliceCount >= 2560 && count > maxSliceCount {
+                var offset = 0
+                while offset < count {
+                    let chunk = min(maxSliceCount, count - offset)
+                    try allReduceFP32(inPlace: ptr.advanced(by: offset), count: chunk, layer: layer)
+                    offset += chunk
+                }
+                return
+            }
             let fp16Bytes = count * MemoryLayout<Float16>.size
             let pSelfMut = bLocalFP16
-            for i in 0..<count { pSelfMut[i] = Float16(ptr[i]) }
+            let width = vImagePixelCount(count)
+            var srcBuf = vImage_Buffer(data: ptr, height: 1, width: width, rowBytes: count * 4)
+            var dst16Buf = vImage_Buffer(data: pSelfMut, height: 1, width: width, rowBytes: fp16Bytes)
+            vImageConvert_PlanarFtoPlanar16F(&srcBuf, &dst16Buf, vImage_Flags(kvImageNoFlags))
+
             try twoHopGather(local: UnsafeRawPointer(pSelfMut), byteCount: fp16Bytes, messageType: .allReduce, layer: layer)
-            let pSelf = UnsafePointer(pSelfMut)
-            let pPrev = bPrev.assumingMemoryBound(to: Float16.self)
-            let pNext = bNext.assumingMemoryBound(to: Float16.self)
-            let pOpp = bOpp.assumingMemoryBound(to: Float16.self)
-            let (p0, p1, p2, p3): (UnsafePointer<Float16>, UnsafePointer<Float16>, UnsafePointer<Float16>, UnsafePointer<Float16>)
+            let pSelf = UnsafeMutableRawPointer(pSelfMut)
+            let (p0, p1, p2, p3): (UnsafeMutableRawPointer, UnsafeMutableRawPointer, UnsafeMutableRawPointer, UnsafeMutableRawPointer)
             switch rank.rawValue {
-            case 0: (p0, p1, p2, p3) = (pSelf, UnsafePointer(pNext), UnsafePointer(pOpp), UnsafePointer(pPrev))
-            case 1: (p0, p1, p2, p3) = (UnsafePointer(pPrev), pSelf, UnsafePointer(pNext), UnsafePointer(pOpp))
-            case 2: (p0, p1, p2, p3) = (UnsafePointer(pOpp), UnsafePointer(pPrev), pSelf, UnsafePointer(pNext))
-            default: (p0, p1, p2, p3) = (UnsafePointer(pNext), UnsafePointer(pOpp), UnsafePointer(pPrev), pSelf)
+            case 0: (p0, p1, p2, p3) = (pSelf, bNext, bOpp, bPrev)
+            case 1: (p0, p1, p2, p3) = (bPrev, pSelf, bNext, bOpp)
+            case 2: (p0, p1, p2, p3) = (bOpp, bPrev, pSelf, bNext)
+            default: (p0, p1, p2, p3) = (bNext, bOpp, bPrev, pSelf)
             }
-            for i in 0..<count {
-                ptr[i] = (Float(p0[i]) + Float(p1[i])) + (Float(p2[i]) + Float(p3[i]))
+            let n = vDSP_Length(count)
+            var b0_16 = vImage_Buffer(data: p0, height: 1, width: width, rowBytes: fp16Bytes)
+            var b1_16 = vImage_Buffer(data: p1, height: 1, width: width, rowBytes: fp16Bytes)
+            var b2_16 = vImage_Buffer(data: p2, height: 1, width: width, rowBytes: fp16Bytes)
+            var b3_16 = vImage_Buffer(data: p3, height: 1, width: width, rowBytes: fp16Bytes)
+            var a0_32 = vImage_Buffer(data: bAcc0, height: 1, width: width, rowBytes: count * 4)
+            var a1_32 = vImage_Buffer(data: bAcc1, height: 1, width: width, rowBytes: count * 4)
+            var out_32 = vImage_Buffer(data: ptr, height: 1, width: width, rowBytes: count * 4)
+            vImageConvert_Planar16FtoPlanarF(&b0_16, &a0_32, vImage_Flags(kvImageNoFlags))
+            vImageConvert_Planar16FtoPlanarF(&b1_16, &a1_32, vImage_Flags(kvImageNoFlags))
+            vDSP_vadd(bAcc0, 1, bAcc1, 1, bAcc0, 1, n)
+            vImageConvert_Planar16FtoPlanarF(&b2_16, &a1_32, vImage_Flags(kvImageNoFlags))
+            vImageConvert_Planar16FtoPlanarF(&b3_16, &out_32, vImage_Flags(kvImageNoFlags))
+            vDSP_vadd(bAcc1, 1, ptr, 1, bAcc1, 1, n)
+            vDSP_vadd(bAcc0, 1, bAcc1, 1, ptr, 1, n)
+            var sumCheck: Float = 0
+            vDSP_sve(ptr, 1, &sumCheck, n)
+            if !sumCheck.isFinite {
+                for i in 0..<count where !ptr[i].isFinite {
+                    throw TransportError.ioFailed(operation: "allReduceFP32.nonFinite", errno: EINVAL)
+                }
             }
             return
         }
@@ -187,8 +227,14 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         default: (p0, p1, p2, p3) = (UnsafePointer(pNext), UnsafePointer(pOpp), UnsafePointer(pPrev), pSelf)
         }
 
+        var hasNonFinite = false
         for i in 0..<count {
-            ptr[i] = (p0[i] + p1[i]) + (p2[i] + p3[i])
+            let v = (p0[i] + p1[i]) + (p2[i] + p3[i])
+            ptr[i] = v
+            if !v.isFinite { hasNonFinite = true }
+        }
+        if hasNonFinite {
+            throw TransportError.ioFailed(operation: "allReduceFP32.nonFinite", errno: EINVAL)
         }
     }
 
@@ -327,7 +373,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         let lenU32 = UInt32(byteCount)
         nonisolated(unsafe) let bufPtr = buffer
 
-        // Hop 1: dist==0 sends CW (to dist==1) & CCW (to dist==3) in parallel
+        // Hop 1: dist==0 sends CW (to dist==1) & CCW (to dist==3)
         if dist == 0 {
             let hdr = WireFrameHeader(
                 messageType: .broadcast,
@@ -338,21 +384,30 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 sequenceID: seq1,
                 clusterDigestPrefix: digestPrefix
             )
-            let errBox = FirstErrorBox()
-            let grp = DispatchGroup()
-            let pSend = SendableRawPtr(bufPtr)
-            grp.enter()
-            qSendNext.async { [sockNext] in
-                defer { grp.leave() }
-                do { try sockNext.sendFrame(header: hdr, payload: pSend.ptr) } catch { errBox.record(error) }
+            if Self.syncInlineEnabled,
+               byteCount + WireFrameHeader.byteCount <= 8_832,
+               sockNext.supportsNonBlockingInlineSend,
+               sockPrev.supportsNonBlockingInlineSend
+            {
+                try sockNext.sendFrame(header: hdr, payload: bufPtr)
+                try sockPrev.sendFrame(header: hdr, payload: bufPtr)
+            } else {
+                let errBox = FirstErrorBox()
+                let grp = DispatchGroup()
+                let pSend = SendableRawPtr(bufPtr)
+                grp.enter()
+                qSendNext.async { [sockNext] in
+                    defer { grp.leave() }
+                    do { try sockNext.sendFrame(header: hdr, payload: pSend.ptr) } catch { errBox.record(error) }
+                }
+                grp.enter()
+                qSendPrev.async { [sockPrev] in
+                    defer { grp.leave() }
+                    do { try sockPrev.sendFrame(header: hdr, payload: pSend.ptr) } catch { errBox.record(error) }
+                }
+                grp.wait()
+                try errBox.throwIfPresent()
             }
-            grp.enter()
-            qSendPrev.async { [sockPrev] in
-                defer { grp.leave() }
-                do { try sockPrev.sendFrame(header: hdr, payload: pSend.ptr) } catch { errBox.record(error) }
-            }
-            grp.wait()
-            try errBox.throwIfPresent()
         } else if dist == 1 {
             _ = try sockPrev.recvFrame(
                 expectedType: .broadcast,
@@ -485,13 +540,6 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             sequenceID: seq1,
             clusterDigestPrefix: digestPrefix
         )
-        try biExchange(
-            hdrNext: hdr1, sNext: local,
-            hdrPrev: hdr1, sPrev: local,
-            expectedType: messageType, seq: seq1, expectedLen: lenU32,
-            rPrev: bPrev, rNext: bNext
-        )
-
         let seq2 = nextSeq()
         let hdr2 = WireFrameHeader(
             messageType: messageType,
@@ -501,6 +549,53 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             payloadLength: lenU32,
             sequenceID: seq2,
             clusterDigestPrefix: digestPrefix
+        )
+        if Self.syncInlineEnabled,
+           Int(lenU32) + WireFrameHeader.byteCount <= 8_832,
+           sockNext.supportsNonBlockingInlineSend,
+           sockPrev.supportsNonBlockingInlineSend
+        {
+            try sockNext.sendFrame(header: hdr1, payload: local)
+            try sockPrev.sendFrame(header: hdr1, payload: local)
+            _ = try sockPrev.recvFrame(
+                expectedType: messageType,
+                expectedSequenceID: seq1,
+                expectedDigestPrefix: digestPrefix,
+                expectedLayer: layer,
+                expectedHop: 0,
+                expectedLength: lenU32,
+                payloadBuffer: bPrev,
+                expectedSenderRank: (self.rank.rawValue + 3) & 3
+            )
+            // Pipeline Hop 1 TX immediately once `bPrev` arrives (before waiting on `sockNext` Hop 0 RX)!
+            try sockNext.sendFrame(header: hdr2, payload: bPrev)
+            _ = try sockNext.recvFrame(
+                expectedType: messageType,
+                expectedSequenceID: seq1,
+                expectedDigestPrefix: digestPrefix,
+                expectedLayer: layer,
+                expectedHop: 0,
+                expectedLength: lenU32,
+                payloadBuffer: bNext,
+                expectedSenderRank: (self.rank.rawValue + 1) & 3
+            )
+            _ = try sockPrev.recvFrame(
+                expectedType: messageType,
+                expectedSequenceID: seq2,
+                expectedDigestPrefix: digestPrefix,
+                expectedLayer: layer,
+                expectedHop: 1,
+                expectedLength: lenU32,
+                payloadBuffer: bOpp,
+                expectedSenderRank: (self.rank.rawValue + 3) & 3
+            )
+            return
+        }
+        try biExchange(
+            hdrNext: hdr1, sNext: local,
+            hdrPrev: hdr1, sPrev: local,
+            expectedType: messageType, seq: seq1, expectedLen: lenU32,
+            rPrev: bPrev, rNext: bNext
         )
         try uniExchange(
             hdrNext: hdr2, sNext: bPrev,
@@ -515,6 +610,35 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         expectedType: WireMessageType, seq: UInt64, expectedLen: UInt32,
         rPrev: UnsafeMutableRawPointer, rNext: UnsafeMutableRawPointer
     ) throws {
+        if Self.syncInlineEnabled,
+           Int(expectedLen) + WireFrameHeader.byteCount <= 8_832,
+           sockNext.supportsNonBlockingInlineSend,
+           sockPrev.supportsNonBlockingInlineSend
+        {
+            try sockNext.sendFrame(header: hdrNext, payload: sNext)
+            try sockPrev.sendFrame(header: hdrPrev, payload: sPrev)
+            _ = try sockPrev.recvFrame(
+                expectedType: expectedType,
+                expectedSequenceID: seq,
+                expectedDigestPrefix: digestPrefix,
+                expectedLayer: hdrNext.layer,
+                expectedHop: hdrNext.hopIndex,
+                expectedLength: expectedLen,
+                payloadBuffer: rPrev,
+                expectedSenderRank: (self.rank.rawValue + 3) & 3
+            )
+            _ = try sockNext.recvFrame(
+                expectedType: expectedType,
+                expectedSequenceID: seq,
+                expectedDigestPrefix: digestPrefix,
+                expectedLayer: hdrNext.layer,
+                expectedHop: hdrNext.hopIndex,
+                expectedLength: expectedLen,
+                payloadBuffer: rNext,
+                expectedSenderRank: (self.rank.rawValue + 1) & 3
+            )
+            return
+        }
         let grp = DispatchGroup()
         let errBox = FirstErrorBox()
         let pSNext = SendableRawPtr(sNext)
@@ -573,6 +697,23 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         expectedType: WireMessageType, seq: UInt64, expectedLen: UInt32,
         rPrev: UnsafeMutableRawPointer
     ) throws {
+        if Self.syncInlineEnabled,
+           Int(expectedLen) + WireFrameHeader.byteCount <= 8_832,
+           sockNext.supportsNonBlockingInlineSend
+        {
+            try sockNext.sendFrame(header: hdrNext, payload: sNext)
+            _ = try sockPrev.recvFrame(
+                expectedType: expectedType,
+                expectedSequenceID: seq,
+                expectedDigestPrefix: digestPrefix,
+                expectedLayer: hdrNext.layer,
+                expectedHop: hdrNext.hopIndex,
+                expectedLength: expectedLen,
+                payloadBuffer: rPrev,
+                expectedSenderRank: (self.rank.rawValue + 3) & 3
+            )
+            return
+        }
         let grp = DispatchGroup()
         let errBox = FirstErrorBox()
         let pSNext = SendableRawPtr(sNext)

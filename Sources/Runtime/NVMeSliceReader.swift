@@ -39,6 +39,10 @@ public struct SliceReadRequest: @unchecked Sendable {
 public final class NVMeSliceReader: @unchecked Sendable {
     private let fd: Int32
     private let workers: [DispatchQueue]
+    private let prefetchWorkers: [DispatchQueue]
+    private let cursorLock = NSLock()
+    private var demandWorkerCursor: Int = 0
+    private var prefetchWorkerCursor: Int = 0
     private var closed = false
     private let closeLock = NSLock()
     private let ioQueue: (any MTLIOCommandQueue)?
@@ -65,6 +69,17 @@ public final class NVMeSliceReader: @unchecked Sendable {
         self.fd = descriptor
         self.workers = (0..<workerCount).map {
             DispatchQueue(label: "ttdd.nvme.worker.\($0)", qos: .userInteractive)
+        }
+        let pfQoSName = ProcessInfo.processInfo.environment["TTDD_PREFETCH_QOS"] ?? "utility"
+        let pfQoS: DispatchQoS = switch pfQoSName {
+        case "userInteractive": .userInteractive
+        case "userInitiated": .userInitiated
+        case "default": .default
+        default: .utility
+        }
+        let pfWorkerCount = min(8, max(1, Int(ProcessInfo.processInfo.environment["TTDD_PREFETCH_WORKERS"] ?? "\(workerCount)") ?? workerCount))
+        self.prefetchWorkers = (0..<pfWorkerCount).map {
+            DispatchQueue(label: "ttdd.nvme.prefetch.\($0)", qos: pfQoS)
         }
         if let device = metalDevice {
             let ioDesc = MTLIOCommandQueueDescriptor()
@@ -175,8 +190,12 @@ public final class NVMeSliceReader: @unchecked Sendable {
     public func beginReadBatchAsync(_ requests: [SliceReadRequest], into handle: NVMeAsyncReadHandle) {
         if requests.isEmpty { return }
         let sorted = requests.count > 1 ? requests.sorted { $0.fileOffset < $1.fileOffset } : requests
+        cursorLock.lock()
+        let base = demandWorkerCursor
+        demandWorkerCursor = (demandWorkerCursor &+ sorted.count) % workers.count
+        cursorLock.unlock()
         for (index, req) in sorted.enumerated() {
-            let queue = workers[index % workers.count]
+            let queue = workers[(base + index) % workers.count]
             handle.group.enter()
             queue.async { [self] in
                 do {
@@ -186,6 +205,34 @@ public final class NVMeSliceReader: @unchecked Sendable {
                 }
                 handle.group.leave()
             }
+        }
+    }
+
+    /// Dispatches a speculative prefetch slice read onto the dedicated 4-lane `.userInitiated`
+    /// prefetch worker pool (round-robin QD=4) so prefetches run in parallel across all 4 NVMe
+    /// channels while NEVER head-of-line blocking `.userInteractive` demand misses.
+    public func beginPrefetchSliceAsync(_ req: SliceReadRequest, into handle: NVMeAsyncReadHandle) {
+        handle.enter()
+        beginPrefetchSlicePreEnteredAsync(req, into: handle)
+    }
+
+    /// Dispatches a speculative prefetch slice read whose `handle.enter()` has ALREADY been recorded
+    /// under `PrefetchStagingPool`'s lock (guaranteeing `handle.isCompleted == false` before publication).
+    public func beginPrefetchSlicePreEnteredAsync(_ req: SliceReadRequest, into handle: NVMeAsyncReadHandle) {
+        cursorLock.lock()
+        let lane = prefetchWorkerCursor % prefetchWorkers.count
+        prefetchWorkerCursor = (prefetchWorkerCursor &+ 1) % prefetchWorkers.count
+        cursorLock.unlock()
+        let queue = prefetchWorkers[lane]
+        queue.async { [self] in
+            if handle.tryBeginExecution() {
+                do {
+                    try self.readOne(req)
+                } catch {
+                    handle.record(error)
+                }
+            }
+            handle.group.leave()
         }
     }
 
@@ -244,8 +291,30 @@ public final class NVMeAsyncReadHandle: @unchecked Sendable {
     fileprivate let group = DispatchGroup()
     private let lock = NSLock()
     private var firstError: Error?
+    private var execState: Int32 = 0 // 0 = queued, 1 = started, 2 = cancelled
 
     public init() {}
+
+    /// Marks one pending async I/O operation BEFORE publishing `NVMeAsyncReadHandle` to concurrent readers.
+    public func enter() {
+        group.enter()
+    }
+
+    public func tryBeginExecution() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if execState != 0 { return false }
+        execState = 1
+        return true
+    }
+
+    public func tryCancelBeforeStart() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if execState != 0 { return false }
+        execState = 2
+        return true
+    }
 
     fileprivate func record(_ error: Error) {
         lock.lock()
@@ -253,12 +322,25 @@ public final class NVMeAsyncReadHandle: @unchecked Sendable {
         lock.unlock()
     }
 
+    public var isCompleted: Bool {
+        group.wait(timeout: .now()) == .success
+    }
+
+    public var hasError: Bool {
+        lock.lock()
+        let err = (execState == 2) || (firstError != nil)
+        lock.unlock()
+        return err
+    }
+
     public func wait() throws {
         group.wait()
         lock.lock()
         let err = firstError
+        let cancelled = (execState == 2)
         lock.unlock()
         if let err { throw err }
+        if cancelled { throw NVMeReaderError.shortRead(offset: 0, expected: 1, actual: 0) }
     }
 }
 

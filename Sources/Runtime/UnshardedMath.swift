@@ -118,6 +118,58 @@ public enum UnshardedMath {
         }
     }
 
+    public static func topExpertIDsFromPointer(
+        _ logits: UnsafePointer<Float>, count: Int, topK: Int, into out: inout [Int]
+    ) {
+        out.removeAll(keepingCapacity: true)
+        let k = min(max(0, topK), min(16, count))
+        guard k > 0 else { return }
+        var bestIdx = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        var bestVal = (
+            -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
+            -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
+            -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
+            -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity
+        )
+        var filled = 0
+        withUnsafeMutablePointer(to: &bestIdx) { idxTuplePtr in
+            withUnsafeMutablePointer(to: &bestVal) { valTuplePtr in
+                let idxPtr = UnsafeMutableRawPointer(idxTuplePtr).assumingMemoryBound(to: Int.self)
+                let valPtr = UnsafeMutableRawPointer(valTuplePtr).assumingMemoryBound(to: Float.self)
+                for i in 0..<count {
+                    let v = logits[i]
+                    if !v.isFinite { continue }
+                    if filled < k {
+                        var pos = filled
+                        while pos > 0 && v > valPtr[pos - 1] {
+                            valPtr[pos] = valPtr[pos - 1]
+                            idxPtr[pos] = idxPtr[pos - 1]
+                            pos -= 1
+                        }
+                        valPtr[pos] = v
+                        idxPtr[pos] = i
+                        filled += 1
+                    } else if v > valPtr[k - 1] {
+                        var pos = k - 1
+                        while pos > 0 && v > valPtr[pos - 1] {
+                            valPtr[pos] = valPtr[pos - 1]
+                            idxPtr[pos] = idxPtr[pos - 1]
+                            pos -= 1
+                        }
+                        valPtr[pos] = v
+                        idxPtr[pos] = i
+                    }
+                }
+            }
+        }
+        withUnsafePointer(to: &bestIdx) { idxTuplePtr in
+            let idxPtr = UnsafeRawPointer(idxTuplePtr).assumingMemoryBound(to: Int.self)
+            for j in 0..<filled {
+                out.append(idxPtr[j])
+            }
+        }
+    }
+
     public static func greedyArgmax(_ logits: [Float]) throws -> Int {
         guard !logits.isEmpty else { throw UnshardedMathError.invalidShape }
         guard logits.allSatisfy({ !$0.isNaN }) else { throw UnshardedMathError.nonFiniteInput }

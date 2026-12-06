@@ -44,8 +44,19 @@ int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
 int32_t wt_tb4_message_channel_send(wt_tb4_message_channel_t *channel, uint32_t transfer_id,
                                     const uint8_t *data, size_t length);
 
+int32_t wt_tb4_message_channel_send_parts(wt_tb4_message_channel_t *channel, uint32_t transfer_id,
+                                          const uint8_t *header_bytes, size_t header_length,
+                                          const uint8_t *payload, size_t payload_length);
+
 int32_t wt_tb4_message_channel_recv(wt_tb4_message_channel_t *channel, uint8_t *buffer,
                                     size_t capacity, size_t *out_length);
+
+int32_t wt_tb4_message_channel_recv_parts(wt_tb4_message_channel_t *channel,
+                                          uint8_t *out_header, size_t header_length,
+                                          uint8_t *out_payload, size_t payload_capacity,
+                                          size_t *out_payload_length);
+
+int32_t wt_tb4_message_channel_is_l2_inline_capable(const wt_tb4_message_channel_t *channel);
 
 uint16_t wt_tb4_message_channel_local_port(const wt_tb4_message_channel_t *channel);
 
@@ -60,6 +71,8 @@ int32_t wt_tb4_message_channel_last_error(void);
 
 const char *wt_tb4_message_channel_trace_kind(uint32_t flags);
 int32_t wt_tb4_message_channel_trace_address_present(const char *host);
+
+void wt_tb4_pin_current_thread_to_pcore(int32_t affinity_tag);
 
 void wt_tb4_message_channel_close(wt_tb4_message_channel_t *channel);
 void wt_tb4_message_channel_destroy(wt_tb4_message_channel_t *channel);

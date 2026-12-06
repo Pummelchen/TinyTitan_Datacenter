@@ -56,6 +56,8 @@ public struct QwenRawTokenizer: Sendable {
 public struct QwenIncrementalDetokenizer: Sendable {
     private let tokenizer: QwenRawTokenizer
     private var tokens: [Int] = []
+    private var windowStart: Int = 0
+    private var windowBaseText: String = ""
     public private(set) var text = ""
 
     public init(tokenizer: QwenRawTokenizer) {
@@ -64,12 +66,27 @@ public struct QwenIncrementalDetokenizer: Sendable {
 
     public mutating func append(_ token: Int) throws -> String {
         tokens.append(token)
+        let windowTokens = Array(tokens[windowStart...])
+        let windowDecoded = tokenizer.decode(windowTokens, skipSpecialTokens: true)
+        if windowDecoded.hasPrefix(windowBaseText) {
+            let delta = String(windowDecoded.dropFirst(windowBaseText.count))
+            text.append(delta)
+            if windowTokens.count >= 8 && !windowDecoded.unicodeScalars.contains("\u{FFFD}") {
+                windowStart += windowTokens.count - 4
+                windowBaseText = tokenizer.decode(Array(tokens[windowStart...]), skipSpecialTokens: true)
+            } else {
+                windowBaseText = windowDecoded
+            }
+            return delta
+        }
         let decoded = tokenizer.decode(tokens, skipSpecialTokens: true)
         guard decoded.hasPrefix(text) else {
             throw QwenRawTokenizerError.nonMonotonicDetokenization
         }
         let delta = String(decoded.dropFirst(text.count))
         text = decoded
+        windowStart = max(0, tokens.count - 4)
+        windowBaseText = tokenizer.decode(Array(tokens[windowStart...]), skipSpecialTokens: true)
         return delta
     }
 }

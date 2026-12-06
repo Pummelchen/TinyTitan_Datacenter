@@ -30,19 +30,22 @@ public struct DistributedModelRunConfiguration: Equatable, Codable, Sendable {
     public let vocabularySize: Int
     public let stoppingTokenIDs: [Int]
     public let perTokenRollbackCheckpoint: Bool
+    public let skipNonTerminalPrefillDecisions: Bool
 
     public init(
         maxContextLength: Int = 32768,
         prefillChunkSize: Int = 128,
         vocabularySize: Int = 248320,
         stoppingTokenIDs: [Int] = [248046, 248044],
-        perTokenRollbackCheckpoint: Bool = true
+        perTokenRollbackCheckpoint: Bool = true,
+        skipNonTerminalPrefillDecisions: Bool = false
     ) {
         self.maxContextLength = maxContextLength
         self.prefillChunkSize = prefillChunkSize
         self.vocabularySize = vocabularySize
         self.stoppingTokenIDs = stoppingTokenIDs
         self.perTokenRollbackCheckpoint = perTokenRollbackCheckpoint
+        self.skipNonTerminalPrefillDecisions = skipNonTerminalPrefillDecisions
     }
 
     public init(from decoder: Decoder) throws {
@@ -52,6 +55,7 @@ public struct DistributedModelRunConfiguration: Equatable, Codable, Sendable {
         self.vocabularySize = try c.decode(Int.self, forKey: .vocabularySize)
         self.stoppingTokenIDs = try c.decode([Int].self, forKey: .stoppingTokenIDs)
         self.perTokenRollbackCheckpoint = try c.decodeIfPresent(Bool.self, forKey: .perTokenRollbackCheckpoint) ?? true
+        self.skipNonTerminalPrefillDecisions = try c.decodeIfPresent(Bool.self, forKey: .skipNonTerminalPrefillDecisions) ?? false
     }
 }
 
@@ -291,9 +295,10 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                     BidirectionalRingTransport.trace("prefill chunk \(start)..<\(end) mode=\(batch != nil && end - start > 1 ? "batch" : "single")")
                 }
                 if let batch, end - start > 1 {
+                    let subBatch = max(1, min(DistributedBackend.maxBatchTokens, Int(ProcessInfo.processInfo.environment["TTDD_PREFILL_BATCH"] ?? "64") ?? 64))
                     var cursor = start
                     while cursor < end {
-                        let chunkEnd = min(cursor + 8, end)
+                        let chunkEnd = min(cursor + subBatch, end)
                         let chunkTokens = Array(tokens[cursor..<chunkEnd])
                         let startPos = nextPosition
                         var residuals: [[Float16]] = []
@@ -327,13 +332,18 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                         residual = residuals[residuals.count - 1]
                         for i in 0..<chunkTokens.count {
                             try validateResidual(residuals[i])
-                            let decision = try backend.finalDecision(residual: residuals[i])
-                            guard decision.logit.isFinite else { throw DistributedModelRunnerError.nonFiniteLogits }
-                            let outputToken = decision.token
-                            try validateToken(outputToken)
+                            let isLast = (cursor + i) == tokens.count - 1
+                            let outputToken: Int
+                            if !isLast && configuration.skipNonTerminalPrefillDecisions {
+                                outputToken = 0
+                            } else {
+                                let decision = try backend.finalDecision(residual: residuals[i])
+                                guard decision.logit.isFinite else { throw DistributedModelRunnerError.nonFiniteLogits }
+                                outputToken = decision.token
+                                try validateToken(outputToken)
+                            }
                             nextPosition += 1
                             lastOutputToken = outputToken
-                            let isLast = (cursor + i) == tokens.count - 1
                             if !isLast {
                                 try onPromptHidden?(cursor + i, residuals[i])
                             }

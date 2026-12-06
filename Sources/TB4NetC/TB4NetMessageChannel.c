@@ -19,9 +19,12 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include <mach/mach.h>
+#include <mach/thread_policy.h>
 
 #include <CommonCrypto/CommonDigest.h>
 
@@ -172,7 +175,20 @@ typedef struct wt_queued_message {
   struct wt_queued_message *next;
 } wt_queued_message_t;
 
-#define WT_INLINE_POOL_SLOTS 16U
+#define WT_INLINE_POOL_SLOTS 32U
+#define WT_INLINE_TX_SLOTS 16U
+#define WT_INLINE_DUP_RING 32U
+
+typedef struct wt_inline_tx_slot {
+  int active;
+  _Atomic uint32_t done;
+  uint32_t transfer_id;
+  size_t frame_len;
+  uint64_t sent_us;
+  uint64_t deadline_us;
+  wtb4_done_payload_t done_payload;
+  uint8_t frame[WTB4_L2_HEADER_SIZE + WTB4_HDR_SIZE + WTB4_DEFAULT_CHUNK_SIZE];
+} wt_inline_tx_slot_t;
 
 typedef struct wt_outbound_message {
   int active;
@@ -215,6 +231,7 @@ struct wt_tb4_message_channel {
   uint32_t max_message_bytes;
   uint32_t max_queued_messages;
   pthread_t receiver_thread;
+  int32_t receiver_affinity_tag;
   int receiver_started;
   pthread_mutex_t mutex;
   pthread_cond_t condition;
@@ -229,14 +246,17 @@ struct wt_tb4_message_channel {
   uint32_t inline_pool_cursor;
   wt_queued_message_t inline_nodes[WT_INLINE_POOL_SLOTS];
   uint8_t inline_bufs[WT_INLINE_POOL_SLOTS][WTB4_DEFAULT_CHUNK_SIZE];
-  int inline_tx_inflight;
-  uint32_t inline_tx_id;
-  size_t inline_tx_len;
-  uint64_t inline_tx_sent_us;
-  uint64_t inline_tx_deadline_us;
-  uint8_t inline_tx_copy[WTB4_DEFAULT_CHUNK_SIZE];
+  uint32_t inline_tx_head;
+  uint32_t inline_tx_count;
+  wt_inline_tx_slot_t inline_tx_slots[WT_INLINE_TX_SLOTS];
+  uint32_t inline_dup_cursor;
+  uint32_t inline_dup_ids[WT_INLINE_DUP_RING];
+  uint64_t inline_dup_lens[WT_INLINE_DUP_RING];
   _Atomic uint32_t rx_queued;
   _Atomic uint32_t tx_done;
+  _Atomic uint32_t piggyback_ack_id;
+  _Atomic uint32_t unacked_inline_count;
+  uint32_t last_inline_contig_id;
   uint32_t last_completed_id;
   uint64_t last_completed_bytes;
   uint64_t last_completed_fec;
@@ -792,6 +812,12 @@ static int wt_handle_inline(wt_tb4_message_channel_t *channel,
     *out_done_bytes = channel->last_completed_bytes;
     return 1;
   }
+  for (uint32_t d = 0U; d < WT_INLINE_DUP_RING; d++) {
+    if (header->transfer_id != 0U && channel->inline_dup_ids[d] == header->transfer_id) {
+      *out_done_bytes = channel->inline_dup_lens[d];
+      return 1;
+    }
+  }
   size_t length = (size_t)header->payload_len;
   if (length > channel->max_message_bytes) {
     channel->stats.malformed_packets++;
@@ -841,11 +867,32 @@ static int wt_handle_inline(wt_tb4_message_channel_t *channel,
   channel->last_completed_id = header->transfer_id;
   channel->last_completed_bytes = (uint64_t)length;
   channel->last_completed_fec = 0U;
+  uint32_t dc = channel->inline_dup_cursor & (WT_INLINE_DUP_RING - 1U);
+  channel->inline_dup_ids[dc] = header->transfer_id;
+  channel->inline_dup_lens[dc] = (uint64_t)length;
+  channel->inline_dup_cursor = (dc + 1U) & (WT_INLINE_DUP_RING - 1U);
   channel->stats.last_sha256_ok = 1;
+  static int piggy_cfg = -1;
+  if (piggy_cfg < 0) {
+    const char *pe = getenv("TTDD_INLINE_PIGGY_ACK");
+    piggy_cfg = (pe != NULL && strcmp(pe, "1") == 0) ? 1 : 0;
+  }
+  int emit_standalone_done = 1;
+  if (piggy_cfg && channel->transport == WT_TRANSPORT_L2 &&
+      header->transfer_id == channel->last_inline_contig_id + 1U) {
+    channel->last_inline_contig_id = header->transfer_id;
+    atomic_store_explicit(&channel->piggyback_ack_id, header->transfer_id, memory_order_release);
+    uint32_t pending = atomic_fetch_add_explicit(&channel->unacked_inline_count, 1U, memory_order_acq_rel) + 1U;
+    if (pending < 6U) {
+      emit_standalone_done = 0;
+    } else {
+      atomic_store_explicit(&channel->unacked_inline_count, 0U, memory_order_release);
+    }
+  }
   atomic_store_explicit(&channel->rx_queued, channel->queue_count, memory_order_release);
   wt_notify_waiters(channel);
   *out_done_bytes = (uint64_t)length;
-  return 1;
+  return emit_standalone_done;
 }
 
 static void wt_handle_fin(wt_tb4_message_channel_t *channel, const wtb4_hdr_t *header) {
@@ -974,11 +1021,27 @@ static int wt_handle_packet_verified(wt_tb4_message_channel_t *channel, const wt
     return 0;
   }
   if ((flags & WTB4_FLAG_DONE) != 0U) {
-    if (!channel->outbound.active || channel->outbound.transfer_id != header->transfer_id) return 0;
     if (header->payload_len != sizeof(wtb4_done_payload_t)) {
       channel->stats.malformed_packets++;
       return 0;
     }
+    int matched_inline = 0;
+    for (uint32_t s = 0U; s < WT_INLINE_TX_SLOTS; s++) {
+      wt_inline_tx_slot_t *slot = &channel->inline_tx_slots[s];
+      if (!slot->active) continue;
+      if (slot->transfer_id == header->transfer_id ||
+          (header->reserved == 1U && slot->transfer_id != 0U &&
+           (int32_t)(header->transfer_id - slot->transfer_id) >= 0)) {
+        memcpy(&slot->done_payload, payload, sizeof(wtb4_done_payload_t));
+        atomic_store_explicit(&slot->done, 1U, memory_order_release);
+        matched_inline = 1;
+      }
+    }
+    if (matched_inline) {
+      wt_notify_waiters(channel);
+      return 0;
+    }
+    if (!channel->outbound.active || channel->outbound.transfer_id != header->transfer_id) return 0;
     memcpy(&channel->outbound.done_payload, payload, sizeof(wtb4_done_payload_t));
     channel->outbound.done = 1;
     atomic_store_explicit(&channel->tx_done, 1U, memory_order_release);
@@ -992,6 +1055,20 @@ static int wt_handle_packet_verified(wt_tb4_message_channel_t *channel, const wt
     return 0;
   }
   if ((flags & WTB4_FLAG_INLINE) != 0U) {
+    if (header->reserved != 0U) {
+      uint32_t ack_id = header->reserved;
+      int woke = 0;
+      for (uint32_t s = 0U; s < WT_INLINE_TX_SLOTS; s++) {
+        wt_inline_tx_slot_t *slot = &channel->inline_tx_slots[s];
+        if (slot->active && atomic_load_explicit(&slot->done, memory_order_relaxed) == 0U &&
+            slot->transfer_id != 0U && (int32_t)(ack_id - slot->transfer_id) >= 0) {
+          slot->done_payload.sha256_ok = 1U;
+          atomic_store_explicit(&slot->done, 1U, memory_order_release);
+          woke = 1;
+        }
+      }
+      if (woke) wt_notify_waiters(channel);
+    }
     if (wt_handle_inline(channel, header, payload, out_inline_done_bytes)) {
       *out_inline_done_id = header->transfer_id;
       return 1;
@@ -1027,7 +1104,7 @@ static int wt_handle_packet_verified(wt_tb4_message_channel_t *channel, const wt
 
 static void wt_process_packet_unlocked(wt_tb4_message_channel_t *channel,
                                        const uint8_t *body, size_t body_length,
-                                       int *out_closed) {
+                                       int *out_closed, int *out_was_inbound_data) {
   wtb4_hdr_t header;
   if (!wt_verify_packet(body, body_length, &header)) {
     pthread_mutex_lock(&channel->mutex);
@@ -1035,6 +1112,9 @@ static void wt_process_packet_unlocked(wt_tb4_message_channel_t *channel,
     if (!*out_closed) channel->stats.malformed_packets++;
     pthread_mutex_unlock(&channel->mutex);
     return;
+  }
+  if ((header.flags & (WTB4_FLAG_INLINE | WTB4_FLAG_DATA | WTB4_FLAG_START)) != 0U) {
+    *out_was_inbound_data = 1;
   }
   uint32_t inline_done_id = 0U;
   uint64_t inline_done_bytes = 0ULL;
@@ -1054,7 +1134,28 @@ static void wt_process_packet_unlocked(wt_tb4_message_channel_t *channel,
     done.fec_recovered = 0U;
     done.sha256_ok = 1U;
     done.reserved = 0U;
-    (void)wt_send_control(channel, inline_done_id, WTB4_FLAG_DONE, &done, sizeof(done), 0U);
+    if (channel->transport == WT_TRANSPORT_L2 &&
+        channel->outbound.faults.send_error_persistent == 0U &&
+        channel->outbound.faults.send_error == WT_NONE_U32) {
+      uint8_t done_frame[WTB4_L2_HEADER_SIZE + WTB4_HDR_SIZE + sizeof(wtb4_done_payload_t)];
+      memcpy(done_frame, channel->peer_mac, 6U);
+      memcpy(done_frame + 6U, channel->local_mac, 6U);
+      done_frame[12] = (uint8_t)(WTB4_L2_ETHERTYPE >> 8);
+      done_frame[13] = (uint8_t)(WTB4_L2_ETHERTYPE & 0xFFU);
+      wtb4_hdr_t dhdr;
+      memset(&dhdr, 0, sizeof(dhdr));
+      dhdr.transfer_id = inline_done_id;
+      dhdr.flags = WTB4_FLAG_DONE;
+      dhdr.reserved = (inline_done_id == atomic_load_explicit(&channel->piggyback_ack_id, memory_order_relaxed)) ? 1U : 0U;
+      memcpy(done_frame + WTB4_L2_HEADER_SIZE + WTB4_HDR_SIZE, &done, sizeof(done));
+      wt_seal_packet(done_frame + WTB4_L2_HEADER_SIZE, &dhdr, sizeof(done));
+      ssize_t w;
+      do {
+        w = write(channel->fd, done_frame, sizeof(done_frame));
+      } while (w < 0 && errno == EINTR && !channel->closed);
+    } else {
+      (void)wt_send_control(channel, inline_done_id, WTB4_FLAG_DONE, &done, sizeof(done), 0U);
+    }
   }
 }
 
@@ -1088,9 +1189,27 @@ static void wt_expire_inbound(wt_tb4_message_channel_t *channel) {
   pthread_mutex_unlock(&channel->mutex);
 }
 
+static _Atomic int32_t g_receiver_affinity_seq = 0;
+
+void wt_tb4_pin_current_thread_to_pcore(int32_t affinity_tag) {
+  (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+  const char *pin_env = getenv("TTDD_PCORE_PIN");
+  if (pin_env != NULL && strcmp(pin_env, "0") == 0) return;
+  char cluster = 'P';
+  (void)sysctlbyname("kern.sched_thread_bind_cluster_type", NULL, NULL, &cluster, 1);
+  if (affinity_tag > 0) {
+    thread_affinity_policy_data_t policy;
+    policy.affinity_tag = affinity_tag;
+    mach_port_t thr = mach_thread_self();
+    (void)thread_policy_set(thr, THREAD_AFFINITY_POLICY, (thread_policy_t)&policy,
+                            THREAD_AFFINITY_POLICY_COUNT);
+    (void)mach_port_deallocate(mach_task_self(), thr);
+  }
+}
+
 static void *wt_receiver_main(void *argument) {
   wt_tb4_message_channel_t *channel = argument;
-  (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+  wt_tb4_pin_current_thread_to_pcore(channel->receiver_affinity_tag);
   uint8_t packet[WTB4_MAX_PKT];
   uint8_t *l2_buffer = NULL;
   if (channel->transport == WT_TRANSPORT_L2) {
@@ -1126,12 +1245,41 @@ static void *wt_receiver_main(void *argument) {
         __asm__ __volatile__("yield");
         __asm__ __volatile__("yield");
         __asm__ __volatile__("yield");
+        __asm__ __volatile__("yield");
+        __asm__ __volatile__("yield");
 #else
         sched_yield();
 #endif
         if ((++spin_it & 15U) == 0U && wt_now_us() >= spin_until_us) break;
       }
-      if (result == 0) spin_until_us = 0ULL;
+      if (result == 0) {
+        spin_until_us = 0ULL;
+        if (atomic_exchange_explicit(&channel->unacked_inline_count, 0U, memory_order_acq_rel) > 0U &&
+            !channel->closed) {
+          uint32_t ack_id = atomic_load_explicit(&channel->piggyback_ack_id, memory_order_acquire);
+          if (ack_id != 0U) {
+            wtb4_done_payload_t done;
+            memset(&done, 0, sizeof(done));
+            done.sha256_ok = 1U;
+            uint8_t done_frame[WTB4_L2_HEADER_SIZE + WTB4_HDR_SIZE + sizeof(wtb4_done_payload_t)];
+            memcpy(done_frame, channel->peer_mac, 6U);
+            memcpy(done_frame + 6U, channel->local_mac, 6U);
+            done_frame[12] = (uint8_t)(WTB4_L2_ETHERTYPE >> 8);
+            done_frame[13] = (uint8_t)(WTB4_L2_ETHERTYPE & 0xFFU);
+            wtb4_hdr_t dhdr;
+            memset(&dhdr, 0, sizeof(dhdr));
+            dhdr.transfer_id = ack_id;
+            dhdr.flags = WTB4_FLAG_DONE;
+            dhdr.reserved = 1U;
+            memcpy(done_frame + WTB4_L2_HEADER_SIZE + WTB4_HDR_SIZE, &done, sizeof(done));
+            wt_seal_packet(done_frame + WTB4_L2_HEADER_SIZE, &dhdr, sizeof(done));
+            ssize_t w;
+            do {
+              w = write(channel->fd, done_frame, sizeof(done_frame));
+            } while (w < 0 && errno == EINTR && !channel->closed);
+          }
+        }
+      }
     } else if (spin_until_us != 0ULL) {
       while (wt_now_us() < spin_until_us) {
         result = poll(descriptors, 2, 0);
@@ -1151,7 +1299,7 @@ static void *wt_receiver_main(void *argument) {
     }
     if ((descriptors[1].revents & POLLIN) != 0) break;
     if ((descriptors[0].revents & POLLIN) == 0) continue;
-    spin_until_us = wt_now_us() + 2500ULL;
+    int saw_inbound_data = 0;
     if (channel->transport == WT_TRANSPORT_L2) {
       ssize_t length = pre_read_len > 0 ? pre_read_len : read(channel->fd, l2_buffer, WTB4_L2_READ_BUFFER);
       if (length < 0) {
@@ -1172,15 +1320,13 @@ static void *wt_receiver_main(void *argument) {
             const uint8_t *body = frame + WTB4_L2_HEADER_SIZE;
             size_t body_length = captured - WTB4_L2_HEADER_SIZE;
             if (body_length >= WTB4_HDR_SIZE) {
-              /* Ethernet pads short frames; trim to the declared payload so
-               * the CRC/length validation sees exactly the sent packet. */
               uint16_t payload_length = 0U;
               memcpy(&payload_length, body + 18U, sizeof(payload_length));
               size_t declared = WTB4_HDR_SIZE + (size_t)payload_length;
               if (declared <= body_length) body_length = declared;
             }
             int closed = 0;
-            wt_process_packet_unlocked(channel, body, body_length, &closed);
+            wt_process_packet_unlocked(channel, body, body_length, &closed, &saw_inbound_data);
             if (closed) {
               free(l2_buffer);
               return NULL;
@@ -1188,6 +1334,15 @@ static void *wt_receiver_main(void *argument) {
           }
         }
         offset += BPF_WORDALIGN(bpf->bh_hdrlen + bpf->bh_caplen);
+      }
+      if (saw_inbound_data) {
+        static int64_t cached_spin_us = -1;
+        if (cached_spin_us < 0) {
+          const char *se = getenv("TTDD_BPF_SPIN_US");
+          cached_spin_us = (se != NULL) ? strtoll(se, NULL, 10) : 2500LL;
+          if (cached_spin_us < 0) cached_spin_us = 0;
+        }
+        spin_until_us = cached_spin_us > 0 ? (wt_now_us() + (uint64_t)cached_spin_us) : 0ULL;
       }
     } else {
       while (1) {
@@ -1200,7 +1355,7 @@ static void *wt_receiver_main(void *argument) {
           break;
         }
         int closed = 0;
-        wt_process_packet_unlocked(channel, packet, (size_t)length, &closed);
+        wt_process_packet_unlocked(channel, packet, (size_t)length, &closed, &saw_inbound_data);
         if (closed) {
           free(l2_buffer);
           return NULL;
@@ -1403,13 +1558,25 @@ int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
     snprintf(channel->ifname, sizeof(channel->ifname), "%s", local_endpoint->ifname);
     memcpy(channel->local_mac, local_endpoint->mac, 6U);
     memcpy(channel->peer_mac, peer_endpoint->mac, 6U);
+    for (uint32_t s = 0U; s < WT_INLINE_TX_SLOTS; s++) {
+      uint8_t *frm = channel->inline_tx_slots[s].frame;
+      memcpy(frm, peer_endpoint->mac, 6U);
+      memcpy(frm + 6U, local_endpoint->mac, 6U);
+      frm[12] = (uint8_t)(WTB4_L2_ETHERTYPE >> 8);
+      frm[13] = (uint8_t)(WTB4_L2_ETHERTYPE & 0xFFU);
+    }
     channel->fd = wt_open_l2_fd(local_endpoint->ifname);
   }
   if (channel->fd < 0 || !wt_set_nonblocking(channel->fd) ||
       !wt_set_nonblocking(channel->wake_read) || !wt_set_nonblocking(channel->wake_write)) {
     return wt_open_io_failure(channel, errno);
   }
-  int receiver_error = pthread_create(&channel->receiver_thread, NULL, wt_receiver_main, channel);
+  channel->receiver_affinity_tag = 2 + (atomic_fetch_add(&g_receiver_affinity_seq, 1) & 1);
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+  int receiver_error = pthread_create(&channel->receiver_thread, &attr, wt_receiver_main, channel);
+  pthread_attr_destroy(&attr);
   if (receiver_error != 0) {
     return wt_open_io_failure(channel, receiver_error);
   }
@@ -1474,38 +1641,63 @@ static int wt_transmit_packets(wt_tb4_message_channel_t *channel,
   return status;
 }
 
-/* Completes any previously pipelined inline L2 send (caller MUST hold channel->send_mutex).
- * If max_wait_us > 0, caps waiting to max_wait_us (used on channel close). */
-static int wt_flush_inline_tx(wt_tb4_message_channel_t *channel, uint64_t max_wait_us) {
-  if (!channel->inline_tx_inflight) return WT_OK;
-  wt_outbound_message_t *outbound = &channel->outbound;
-  if (atomic_load_explicit(&channel->tx_done, memory_order_acquire) != 0U) {
+/* Reaps already-completed leading inline TX slots without blocking, and opportunistically
+ * retransmits any in-flight slot older than 2 ms. Caller MUST hold channel->send_mutex. */
+static int wt_reap_inline_tx_nonblocking(wt_tb4_message_channel_t *channel) {
+  if (channel->inline_tx_count == 0U) return WT_OK;
+  uint64_t now = 0ULL;
+  while (channel->inline_tx_count > 0U) {
+    wt_inline_tx_slot_t *slot = &channel->inline_tx_slots[channel->inline_tx_head];
+    if (atomic_load_explicit(&slot->done, memory_order_acquire) == 0U) break;
     pthread_mutex_lock(&channel->mutex);
     int status = WT_OK;
     if (channel->closed) {
       status = WT_ERR_CLOSED;
-    } else if (outbound->done) {
-      status = outbound->done_payload.sha256_ok != 0U ? WT_OK : WT_ERR_PROTOCOL;
+    } else {
+      status = slot->done_payload.sha256_ok != 0U ? WT_OK : WT_ERR_PROTOCOL;
       if (status == WT_OK) {
         channel->stats.messages_sent++;
         channel->stats.last_sha256_ok = 1;
       }
-      outbound->active = 0;
-      channel->inline_tx_inflight = 0;
-      pthread_mutex_unlock(&channel->mutex);
-      return status;
     }
+    slot->active = 0;
     pthread_mutex_unlock(&channel->mutex);
+    channel->inline_tx_head = (channel->inline_tx_head + 1U) & (WT_INLINE_TX_SLOTS - 1U);
+    channel->inline_tx_count--;
+    if (status != WT_OK) return status;
   }
+  if (channel->inline_tx_count > 0U) {
+    now = wt_now_us();
+    for (uint32_t i = 0U; i < channel->inline_tx_count; i++) {
+      uint32_t idx = (channel->inline_tx_head + i) & (WT_INLINE_TX_SLOTS - 1U);
+      wt_inline_tx_slot_t *slot = &channel->inline_tx_slots[idx];
+      if (atomic_load_explicit(&slot->done, memory_order_acquire) == 0U &&
+          now >= slot->sent_us + 2000ULL) {
+        ssize_t w;
+        do {
+          w = write(channel->fd, slot->frame, slot->frame_len);
+        } while (w < 0 && errno == EINTR && !channel->closed);
+        if (w < 0) return wt_io_failure(errno);
+        slot->sent_us = now;
+      }
+    }
+  }
+  return WT_OK;
+}
 
+/* Waits for the oldest in-flight inline TX slot (`inline_tx_head`) to complete.
+ * Caller MUST hold channel->send_mutex. */
+static int wt_wait_oldest_inline_tx(wt_tb4_message_channel_t *channel, uint64_t max_wait_us) {
+  if (channel->inline_tx_count == 0U) return WT_OK;
+  wt_inline_tx_slot_t *slot = &channel->inline_tx_slots[channel->inline_tx_head];
   uint64_t now0 = wt_now_us();
-  uint64_t deadline = channel->inline_tx_deadline_us;
+  uint64_t deadline = slot->deadline_us;
   if (max_wait_us > 0ULL && now0 + max_wait_us < deadline) {
     deadline = now0 + max_wait_us;
   }
   uint64_t spin_until = now0 + (max_wait_us > 0ULL && max_wait_us < 2500ULL ? max_wait_us : 2500ULL);
   uint32_t spin_it = 0U;
-  while (atomic_load_explicit(&channel->tx_done, memory_order_acquire) == 0U) {
+  while (atomic_load_explicit(&slot->done, memory_order_acquire) == 0U) {
 #if defined(__aarch64__)
     __asm__ __volatile__("yield");
 #else
@@ -1515,51 +1707,132 @@ static int wt_flush_inline_tx(wt_tb4_message_channel_t *channel, uint64_t max_wa
   }
 
   int status = WT_OK;
-  uint64_t last_send = channel->inline_tx_sent_us;
   while (status == WT_OK) {
-    pthread_mutex_lock(&channel->mutex);
-    if (channel->closed) {
-      status = WT_ERR_CLOSED;
-      pthread_mutex_unlock(&channel->mutex);
-      break;
-    }
-    if (outbound->done) {
-      status = outbound->done_payload.sha256_ok != 0U ? WT_OK : WT_ERR_PROTOCOL;
-      if (status == WT_OK) {
-        channel->stats.messages_sent++;
-        channel->stats.last_sha256_ok = 1;
+    if (atomic_load_explicit(&slot->done, memory_order_acquire) != 0U) {
+      pthread_mutex_lock(&channel->mutex);
+      if (channel->closed) {
+        status = WT_ERR_CLOSED;
+      } else {
+        status = slot->done_payload.sha256_ok != 0U ? WT_OK : WT_ERR_PROTOCOL;
+        if (status == WT_OK) {
+          channel->stats.messages_sent++;
+          channel->stats.last_sha256_ok = 1;
+        }
       }
+      slot->active = 0;
       pthread_mutex_unlock(&channel->mutex);
-      break;
+      channel->inline_tx_head = (channel->inline_tx_head + 1U) & (WT_INLINE_TX_SLOTS - 1U);
+      channel->inline_tx_count--;
+      return status;
     }
     uint64_t now = wt_now_us();
     if (now >= deadline) {
-      pthread_mutex_unlock(&channel->mutex);
+      status = WT_ERR_TIMEOUT;
       break;
     }
-    int do_resend = (now - last_send >= 2000ULL);
-    pthread_mutex_unlock(&channel->mutex);
-    if (do_resend) {
-      status = wt_send_control(channel, channel->inline_tx_id, WTB4_FLAG_INLINE,
-                               channel->inline_tx_copy, channel->inline_tx_len, 0U);
-      last_send = now;
-      channel->inline_tx_sent_us = now;
+    if (now >= slot->sent_us + 2000ULL) {
+      ssize_t written;
+      do {
+        written = write(channel->fd, slot->frame, slot->frame_len);
+      } while (written < 0 && errno == EINTR && !channel->closed);
+      if (written < 0) {
+        status = wt_io_failure(errno);
+        break;
+      }
+      slot->sent_us = now;
     }
-    if (status == WT_OK && atomic_load_explicit(&channel->tx_done, memory_order_acquire) == 0U) {
+    if (atomic_load_explicit(&slot->done, memory_order_acquire) == 0U) {
       pthread_mutex_lock(&channel->mutex);
-      if (!channel->closed && !outbound->done && wt_now_us() < deadline) {
+      if (channel->closed) {
+        status = WT_ERR_CLOSED;
+      } else if (atomic_load_explicit(&slot->done, memory_order_acquire) == 0U && wt_now_us() < deadline) {
         (void)wt_wait(channel, 1U);
       }
       pthread_mutex_unlock(&channel->mutex);
     }
   }
   pthread_mutex_lock(&channel->mutex);
-  if (status == WT_OK && !outbound->done) status = WT_ERR_TIMEOUT;
-  outbound->active = 0;
-  channel->inline_tx_inflight = 0;
+  slot->active = 0;
   wt_notify_waiters(channel);
   pthread_mutex_unlock(&channel->mutex);
+  channel->inline_tx_head = (channel->inline_tx_head + 1U) & (WT_INLINE_TX_SLOTS - 1U);
+  channel->inline_tx_count--;
   return status;
+}
+
+static int wt_flush_inline_tx(wt_tb4_message_channel_t *channel, uint64_t max_wait_us) {
+  int status = wt_reap_inline_tx_nonblocking(channel);
+  if (status != WT_OK) return status;
+  while (channel->inline_tx_count > 0U) {
+    status = wt_wait_oldest_inline_tx(channel, max_wait_us);
+    if (status != WT_OK) return status;
+  }
+  return WT_OK;
+}
+
+/* Enqueues and immediately transmits a 1-frame L2 inline message using the 8-slot sliding TX window
+ * (caller MUST hold channel->send_mutex). */
+static int wt_enqueue_inline_tx_parts(wt_tb4_message_channel_t *channel, uint32_t transfer_id,
+                                      const uint8_t *header_bytes, size_t header_length,
+                                      const uint8_t *payload, size_t payload_length) {
+  int status = wt_reap_inline_tx_nonblocking(channel);
+  if (status != WT_OK) return status;
+  if (channel->inline_tx_count >= WT_INLINE_TX_SLOTS) {
+    status = wt_wait_oldest_inline_tx(channel, 0ULL);
+    if (status != WT_OK) return status;
+  }
+  uint32_t slot_idx = (channel->inline_tx_head + channel->inline_tx_count) & (WT_INLINE_TX_SLOTS - 1U);
+  wt_inline_tx_slot_t *slot = &channel->inline_tx_slots[slot_idx];
+  size_t total_length = header_length + payload_length;
+  uint8_t *packet = slot->frame + WTB4_L2_HEADER_SIZE;
+  wtb4_hdr_t header;
+  memset(&header, 0, sizeof(header));
+  header.transfer_id = transfer_id;
+  header.flags = WTB4_FLAG_INLINE;
+  uint32_t pig_ack = atomic_load_explicit(&channel->piggyback_ack_id, memory_order_acquire);
+  if (pig_ack != 0U) {
+    header.reserved = pig_ack;
+    atomic_store_explicit(&channel->unacked_inline_count, 0U, memory_order_release);
+  }
+  if (header_length > 0U) memcpy(packet + WTB4_HDR_SIZE, header_bytes, header_length);
+  if (payload_length > 0U) memcpy(packet + WTB4_HDR_SIZE + header_length, payload, payload_length);
+  wt_seal_packet(packet, &header, total_length);
+  size_t frame_len = WTB4_L2_HEADER_SIZE + WTB4_HDR_SIZE + total_length;
+  uint64_t now = wt_now_us();
+
+  pthread_mutex_lock(&channel->mutex);
+  if (channel->closed) {
+    pthread_mutex_unlock(&channel->mutex);
+    return WT_ERR_CLOSED;
+  }
+  memset(&slot->done_payload, 0, sizeof(slot->done_payload));
+  slot->transfer_id = transfer_id;
+  slot->frame_len = frame_len;
+  slot->sent_us = now;
+  slot->deadline_us = now + (uint64_t)channel->timeout_ms * 1000ULL;
+  atomic_store_explicit(&slot->done, 0U, memory_order_relaxed);
+  slot->active = 1;
+  wt_reset_faults(&channel->next_faults);
+  channel->stats.last_packets_total = 1U;
+  channel->stats.last_sha256_ok = 0;
+  pthread_mutex_unlock(&channel->mutex);
+
+  channel->inline_tx_count++;
+  ssize_t written;
+  do {
+    written = write(channel->fd, slot->frame, frame_len);
+  } while (written < 0 && errno == EINTR && !channel->closed);
+  if (written < 0) {
+    status = wt_send_control(channel, transfer_id, WTB4_FLAG_INLINE, packet + WTB4_HDR_SIZE, total_length, 0U);
+    if (status != WT_OK) {
+      pthread_mutex_lock(&channel->mutex);
+      slot->active = 0;
+      pthread_mutex_unlock(&channel->mutex);
+      channel->inline_tx_count--;
+      return status;
+    }
+  }
+  return WT_OK;
 }
 
 int32_t wt_tb4_message_channel_send(wt_tb4_message_channel_t *channel, uint32_t transfer_id,
@@ -1568,6 +1841,12 @@ int32_t wt_tb4_message_channel_send(wt_tb4_message_channel_t *channel, uint32_t 
     return WT_ERR_INVALID_ARGUMENT;
   }
   if (length > channel->max_message_bytes) return WT_ERR_MESSAGE_TOO_LARGE;
+  if (length <= WTB4_DEFAULT_CHUNK_SIZE && wt_tb4_message_channel_is_l2_inline_capable(channel)) {
+    pthread_mutex_lock(&channel->send_mutex);
+    int rc = wt_enqueue_inline_tx_parts(channel, transfer_id, data, length, NULL, 0U);
+    pthread_mutex_unlock(&channel->send_mutex);
+    return rc;
+  }
   pthread_mutex_lock(&channel->send_mutex);
   int prev_status = wt_flush_inline_tx(channel, 0ULL);
   if (prev_status != WT_OK) {
@@ -1596,40 +1875,7 @@ int32_t wt_tb4_message_channel_send(wt_tb4_message_channel_t *channel, uint32_t 
   channel->stats.last_sha256_ok = 0;
   pthread_mutex_unlock(&channel->mutex);
 
-  /* Pipelined 1-frame L2 inline path for <= 8,832 B messages when no faults are injected:
-   * transmits immediately and overlaps the reverse DONE ACK with receive/GPU compute;
-   * verified and retried fail-closed on the next send/stats/close. */
-  int use_inline = (channel->transport == WT_TRANSPORT_L2 &&
-                    length <= WTB4_DEFAULT_CHUNK_SIZE &&
-                    outbound->faults.drop_data == WT_NONE_U32 &&
-                    outbound->faults.drop_parity == WT_NONE_U32 &&
-                    outbound->faults.hold_data == WT_NONE_U32 &&
-                    outbound->faults.duplicate_data == WT_NONE_U32 &&
-                    outbound->faults.wrong_transfer_data == WT_NONE_U32 &&
-                    outbound->faults.corrupt_data == WT_NONE_U32 &&
-                    outbound->faults.truncate_data == WT_NONE_U32);
-  if (use_inline) {
-    if (length > 0U) memcpy(channel->inline_tx_copy, data, length);
-    outbound->data = channel->inline_tx_copy;
-    atomic_store_explicit(&channel->tx_done, 0U, memory_order_release);
-    uint64_t now = wt_now_us();
-    channel->inline_tx_id = transfer_id;
-    channel->inline_tx_len = length;
-    channel->inline_tx_sent_us = now;
-    channel->inline_tx_deadline_us = now + (uint64_t)channel->timeout_ms * 1000ULL;
-    channel->inline_tx_inflight = 1;
-    int status = channel->closed
-        ? WT_ERR_CLOSED
-        : wt_send_control(channel, transfer_id, WTB4_FLAG_INLINE, channel->inline_tx_copy, length, 0U);
-    if (status != WT_OK) {
-      pthread_mutex_lock(&channel->mutex);
-      outbound->active = 0;
-      channel->inline_tx_inflight = 0;
-      pthread_mutex_unlock(&channel->mutex);
-    }
-    pthread_mutex_unlock(&channel->send_mutex);
-    return status;
-  }
+  /* Inline L2 sends were already handled above via wt_enqueue_inline_tx_parts. */
 
   uint8_t start_digest[32];
   if (!wt_sha256(data, length, start_digest)) {
@@ -1745,6 +1991,7 @@ int32_t wt_tb4_message_channel_recv(wt_tb4_message_channel_t *channel, uint8_t *
     while (atomic_load_explicit(&channel->rx_queued, memory_order_acquire) == 0U) {
 #if defined(__aarch64__)
       __asm__ __volatile__("yield");
+      __asm__ __volatile__("yield");
 #else
       sched_yield();
 #endif
@@ -1798,6 +2045,127 @@ int32_t wt_tb4_message_channel_last_error(void) {
 
 uint16_t wt_tb4_message_channel_local_port(const wt_tb4_message_channel_t *channel) {
   return channel != NULL ? channel->local_port : 0U;
+}
+
+int32_t wt_tb4_message_channel_is_l2_inline_capable(const wt_tb4_message_channel_t *channel) {
+  if (channel == NULL || channel->closed || channel->transport != WT_TRANSPORT_L2) return 0;
+  const wt_message_faults_t *f = &channel->next_faults;
+  return (f->drop_data == WT_NONE_U32 &&
+          f->drop_parity == WT_NONE_U32 &&
+          f->hold_data == WT_NONE_U32 &&
+          f->duplicate_data == WT_NONE_U32 &&
+          f->wrong_transfer_data == WT_NONE_U32 &&
+          f->corrupt_data == WT_NONE_U32 &&
+          f->truncate_data == WT_NONE_U32 &&
+          f->send_error == WT_NONE_U32 &&
+          f->send_error_persistent == 0U) ? 1 : 0;
+}
+
+int32_t wt_tb4_message_channel_send_parts(wt_tb4_message_channel_t *channel, uint32_t transfer_id,
+                                          const uint8_t *header_bytes, size_t header_length,
+                                          const uint8_t *payload, size_t payload_length) {
+  if (channel == NULL || transfer_id == 0U || header_bytes == NULL ||
+      (payload == NULL && payload_length > 0U)) {
+    return WT_ERR_INVALID_ARGUMENT;
+  }
+  size_t total_length = header_length + payload_length;
+  if (total_length > channel->max_message_bytes) return WT_ERR_MESSAGE_TOO_LARGE;
+  if (total_length <= WTB4_DEFAULT_CHUNK_SIZE && wt_tb4_message_channel_is_l2_inline_capable(channel)) {
+    pthread_mutex_lock(&channel->send_mutex);
+    int status = wt_enqueue_inline_tx_parts(
+        channel, transfer_id, header_bytes, header_length, payload, payload_length);
+    pthread_mutex_unlock(&channel->send_mutex);
+    return status;
+  }
+  uint8_t *combined = (uint8_t *)malloc(total_length > 0U ? total_length : 1U);
+  if (combined == NULL) return wt_io_failure(ENOMEM);
+  memcpy(combined, header_bytes, header_length);
+  if (payload_length > 0U) memcpy(combined + header_length, payload, payload_length);
+  int32_t rc = wt_tb4_message_channel_send(channel, transfer_id, combined, total_length);
+  free(combined);
+  return rc;
+}
+
+int32_t wt_tb4_message_channel_recv_parts(wt_tb4_message_channel_t *channel,
+                                          uint8_t *out_header, size_t header_length,
+                                          uint8_t *out_payload, size_t payload_capacity,
+                                          size_t *out_payload_length) {
+  if (channel == NULL || out_header == NULL || out_payload == NULL || out_payload_length == NULL) {
+    return WT_ERR_INVALID_ARGUMENT;
+  }
+  uint64_t deadline = wt_now_us() + (uint64_t)channel->timeout_ms * 1000ULL;
+  if (atomic_load_explicit(&channel->rx_queued, memory_order_acquire) == 0U) {
+    uint64_t spin_until = wt_now_us() + 2500ULL;
+    uint32_t spin_it = 0U;
+    while (atomic_load_explicit(&channel->rx_queued, memory_order_acquire) == 0U) {
+#if defined(__aarch64__)
+      __asm__ __volatile__("yield");
+      __asm__ __volatile__("yield");
+#else
+      sched_yield();
+#endif
+      if ((++spin_it & 31U) == 0U && wt_now_us() >= spin_until) break;
+    }
+  }
+  pthread_mutex_lock(&channel->mutex);
+  while (channel->queue_head == NULL && !channel->closed) {
+    uint64_t now = wt_now_us();
+    if (now >= deadline) {
+      pthread_mutex_unlock(&channel->mutex);
+      return WT_ERR_TIMEOUT;
+    }
+    uint64_t remaining_ms = (deadline - now + 999ULL) / 1000ULL;
+    if (remaining_ms > 100U) remaining_ms = 100U;
+    (void)wt_wait(channel, (uint32_t)remaining_ms);
+  }
+  if (channel->closed) {
+    pthread_mutex_unlock(&channel->mutex);
+    return WT_ERR_CLOSED;
+  }
+  wt_queued_message_t *message = channel->queue_head;
+  if (message->length < header_length) {
+    pthread_mutex_unlock(&channel->mutex);
+    return WT_ERR_PROTOCOL;
+  }
+  memcpy(out_header, message->data, header_length);
+  size_t body_len = message->length - header_length;
+  *out_payload_length = body_len;
+  if (body_len > payload_capacity) {
+    channel->queue_head = message->next;
+    if (channel->queue_head == NULL) channel->queue_tail = NULL;
+    channel->queue_count--;
+    atomic_store_explicit(&channel->rx_queued, channel->queue_count, memory_order_release);
+    if (message->from_pool) {
+      message->from_pool = 0;
+    } else {
+      free(message->data);
+      free(message);
+    }
+    if (channel->queue_count >= channel->max_queued_messages - 1U) {
+      wt_notify_waiters(channel);
+    }
+    pthread_mutex_unlock(&channel->mutex);
+    return WT_ERR_BUFFER_TOO_SMALL;
+  }
+  if (body_len > 0U) {
+    memcpy(out_payload, message->data + header_length, body_len);
+  }
+  channel->queue_head = message->next;
+  if (channel->queue_head == NULL) channel->queue_tail = NULL;
+  channel->queue_count--;
+  atomic_store_explicit(&channel->rx_queued, channel->queue_count, memory_order_release);
+  channel->stats.messages_received++;
+  if (message->from_pool) {
+    message->from_pool = 0;
+  } else {
+    free(message->data);
+    free(message);
+  }
+  if (channel->queue_count >= channel->max_queued_messages - 1U) {
+    wt_notify_waiters(channel);
+  }
+  pthread_mutex_unlock(&channel->mutex);
+  return WT_OK;
 }
 
 int32_t wt_tb4_message_channel_inject_fault(wt_tb4_message_channel_t *channel, int32_t fault,

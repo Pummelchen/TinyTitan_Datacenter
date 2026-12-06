@@ -115,7 +115,9 @@ final class ProductionRuntime {
     ) throws -> Value {
         let completed = DispatchSemaphore(value: 0)
         let result = ExecutionResultBox<Value>()
+        AppleSiliconThreading.configureProcessThreading()
         Thread.detachNewThread {
+            AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 1)
             result.set(Result(catching: operation))
             completed.signal()
         }

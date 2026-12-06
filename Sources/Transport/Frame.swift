@@ -2,6 +2,7 @@ import Foundation
 import Core
 
 public protocol FrameChannel: AnyObject, Sendable {
+    var supportsNonBlockingInlineSend: Bool { get }
     func sendFrame(header: WireFrameHeader, payload: UnsafeRawPointer?) throws
     func recvFrame(
         expectedType: WireMessageType,
@@ -14,6 +15,10 @@ public protocol FrameChannel: AnyObject, Sendable {
         expectedSenderRank: UInt8?
     ) throws -> WireFrameHeader
     func close()
+}
+
+extension FrameChannel {
+    public var supportsNonBlockingInlineSend: Bool { false }
 }
 
 public enum TransportError: Error, Equatable, Sendable {

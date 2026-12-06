@@ -375,8 +375,12 @@ public enum ServeCommand {
         mtpAdapter: MTPDraftPrimitiveAdapter?,
         onToken: (Int) throws -> Void
     ) throws -> (tokens: [Int], finishReason: OpenAIFinishReason) {
+        let profileDecode = ProcessInfo.processInfo.environment["TTDD_GPU_PROFILE"] == "1"
+        let fastAudit = DistributedLayerExecutor.fastAuditEnabled
+        runtime.backend.enableTimingLedger = profileDecode
         try validateContext(promptCount: promptIDs.count, maxTokens: maxTokens, maxContextLength: config.maxContextLength)
         runtime.backend.resetForNewRequest()
+        let prefillWallStart = DispatchTime.now().uptimeNanoseconds
         let runner = try DistributedModelRunner(
             backend: runtime.backend,
             transport: runtime.coordinatedTransport,
@@ -419,10 +423,16 @@ public enum ServeCommand {
             }
         )
         guard let last = prefillResults.last else { throw DistributedModelRunnerError.missingGeneratedToken }
+        let prefillWallMs = Double(DispatchTime.now().uptimeNanoseconds &- prefillWallStart) / 1_000_000.0
+        if fastAudit && runtime.rank.rawValue == 0 {
+            print(String(
+                format: "[TP4-TTFT rank=0] prompt_tok=%d prefill_ms=%.2f ane_pf=%llu",
+                promptIDs.count, prefillWallMs, runtime.backend.anePrefillBatchTelemetry
+            ))
+            fflush(stdout)
+        }
         try append(last)
-        let profileDecode = ProcessInfo.processInfo.environment["TTDD_GPU_PROFILE"] == "1"
-        runtime.backend.enableTimingLedger = profileDecode
-        if profileDecode {
+        if profileDecode || fastAudit {
             runtime.backend.resetTimingTelemetry()
             runtime.executor.resetStepDurations()
         }
@@ -547,6 +557,22 @@ public enum ServeCommand {
                 if let lastGen = generated.last { tokenHistory.append(lastGen) }
             }
         }
+        if fastAudit && !profileDecode {
+            let decodeWallNs = DispatchTime.now().uptimeNanoseconds &- decodeWallStart
+            let decToks = max(1, generated.count - 1)
+            let wallMs = Double(decodeWallNs) / 1_000_000.0 / Double(decToks)
+            let cacheTel = runtime.executor.cacheTelemetry
+            let pfTel = runtime.backend.prefetchTelemetry
+            let pfCanc = runtime.backend.prefetchCancelledTelemetry
+            let aneCount = runtime.backend.aneSpecTelemetry
+            let snap = runtime.executor.fastAuditSnapshot(decToks: decToks)
+            print(String(
+                format: "[TP4-FAST rank=%d] wall=%.2f ms/tok (%.2f tok/s) hits=%llu/%llu pf=%d/%d(-%d) ane=%llu | %@",
+                runtime.rank.rawValue, wallMs, 1000.0 / wallMs,
+                cacheTel.hits, max(1, cacheTel.hits + cacheTel.misses), pfTel.served, pfTel.scheduled, pfCanc, aneCount, snap
+            ))
+            fflush(stdout)
+        }
         if profileDecode {
             let decodeWallNs = DispatchTime.now().uptimeNanoseconds &- decodeWallStart
             let decToks = max(1, generated.count - 1)
@@ -561,10 +587,11 @@ public enum ServeCommand {
                 ledgerByOp[e.operation, default: 0] &+= e.durationNanoseconds
             }
             var lines: [String] = []
+            let pfTel = runtime.backend.prefetchTelemetry
             lines.append(String(
-                format: "[TP4-AUDIT rank=%d] dec_tok=%d wall=%.2f ms/tok (%.2f tok/s) cache_hit=%.1f%% (%llu/%llu) miss_mb=%.2f MB/tok",
+                format: "[TP4-AUDIT rank=%d] dec_tok=%d wall=%.2f ms/tok (%.2f tok/s) cache_hit=%.1f%% (%llu/%llu) miss_mb=%.2f MB/tok prefetch=%d/%d",
                 runtime.rank.rawValue, decToks, wallMsPerTok, 1000.0 / wallMsPerTok,
-                hitPct, cacheTel.hits, totalLookups, missMBPerTok
+                hitPct, cacheTel.hits, totalLookups, missMBPerTok, pfTel.served, pfTel.scheduled
             ))
             let stepSummary = steps.sorted { $0.value > $1.value }
                 .map { String(format: "%@=%.2f", $0.key, $0.value * 1000.0 / Double(decToks)) }
@@ -620,8 +647,14 @@ public enum ServeCommand {
         let lifecycle = ServeClusterLifecycle(abort: { try runtime.coordinatedTransport.abort() })
         let config = DistributedModelRunConfiguration(
             maxContextLength: options.maxContextLength,
-            perTokenRollbackCheckpoint: false
+            perTokenRollbackCheckpoint: false,
+            skipNonTerminalPrefillDecisions: options.mtpDraftK == 0
         )
+        let prewarmStart = DispatchTime.now().uptimeNanoseconds
+        try runtime.backend.prewarmDenseWeightsForServing(vocabularySize: config.vocabularySize)
+        let prewarmMs = Double(DispatchTime.now().uptimeNanoseconds &- prewarmStart) / 1_000_000.0
+        print(String(format: "[serve rank=%d] dense weights prewarmed in %.1f ms", options.rank.rawValue, prewarmMs))
+        fflush(stdout)
         guard let rootRank = Rank(rawValue: 0) else {
             throw RunModelCLIError.invalidOptionValue("--rank", "invalid root rank")
         }
@@ -707,7 +740,18 @@ public enum ServeCommand {
                     promptIDs: promptIDs, maxTokens: effectiveMaxTokens, requestID: requestID
                 )
                 do {
-                    var detokenizer = QwenIncrementalDetokenizer(tokenizer: tokenizer)
+                    final class AsyncSSEState: @unchecked Sendable {
+                        var detokenizer: QwenIncrementalDetokenizer
+                        let emitFn: (String) throws -> Void
+                        var firstError: (any Error)?
+                        let lock = NSLock()
+                        init(tokenizer: QwenRawTokenizer, emit: @escaping (String) throws -> Void) {
+                            self.detokenizer = QwenIncrementalDetokenizer(tokenizer: tokenizer)
+                            self.emitFn = emit
+                        }
+                    }
+                    let sseQueue = DispatchQueue(label: "ttdd.serve.sse", qos: .utility)
+                    let sseState = AsyncSSEState(tokenizer: tokenizer, emit: emit)
                     let execution = try withRequestWatchdog(
                         lifecycle: lifecycle, timeoutSeconds: options.timeoutSeconds
                     ) {
@@ -727,13 +771,33 @@ public enum ServeCommand {
                             mtpDraftK: options.mtpDraftK,
                             mtpAdapter: mtpAdapter,
                             onToken: { token in
-                                let delta = try detokenizer.append(token)
-                                if !delta.isEmpty { try emit(delta) }
+                                sseState.lock.lock()
+                                let err = sseState.firstError
+                                sseState.lock.unlock()
+                                if let err { throw err }
+                                sseQueue.async {
+                                    sseState.lock.lock()
+                                    if sseState.firstError != nil {
+                                        sseState.lock.unlock()
+                                        return
+                                    }
+                                    sseState.lock.unlock()
+                                    do {
+                                        let delta = try sseState.detokenizer.append(token)
+                                        if !delta.isEmpty { try sseState.emitFn(delta) }
+                                    } catch {
+                                        sseState.lock.lock()
+                                        if sseState.firstError == nil { sseState.firstError = error }
+                                        sseState.lock.unlock()
+                                    }
+                                }
                             }
                         )
                     }
+                    sseQueue.sync {}
+                    if let err = sseState.firstError { throw err }
                     return OpenAIGenerationResult(
-                        text: detokenizer.text,
+                        text: sseState.detokenizer.text,
                         promptTokens: promptIDs.count,
                         completionTokens: execution.tokens.count,
                         finishReason: execution.finishReason

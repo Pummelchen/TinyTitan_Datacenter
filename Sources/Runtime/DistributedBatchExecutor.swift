@@ -71,8 +71,8 @@ public final class DistributedBatchExecutor {
         onQSAStepComplete: ((_ tokenIndex: Int) -> Void)?
     ) throws -> [[Float16]] {
         let batchSize = residuals.count
-        guard batchSize > 0, batchSize <= 12 else {
-            throw DistributedBackendError.invalidShape("batchSize \(batchSize) must be 1...12")
+        guard batchSize > 0, batchSize <= DistributedBackend.maxBatchTokens else {
+            throw DistributedBackendError.invalidShape("batchSize \(batchSize) must be 1...\(DistributedBackend.maxBatchTokens)")
         }
         let layerID = UInt8(layer)
 
@@ -90,17 +90,28 @@ public final class DistributedBatchExecutor {
             attnReads = batched.reads
             flatLocalAttn = batched.flatLocalOutput
         case .qsa:
-            var reads: [DistributedHCRead] = []
-            reads.reserveCapacity(batchSize)
-            var flat = [Float](repeating: 0, count: batchSize * Self.hiddenDim)
-            for t in 0..<batchSize {
-                let fused = try backend.hcReadAndQSA(layer: layer, position: startPosition + t, residual: residuals[t])
-                onQSAStepComplete?(t)
-                reads.append(fused.read)
-                flat.replaceSubrange((t * Self.hiddenDim)..<((t + 1) * Self.hiddenDim), with: fused.localOutput)
+            if ProcessInfo.processInfo.environment["TTDD_QSA_BATCH"] == "1" {
+                let batched = try backend.hcReadAndQSABatch(
+                    layer: layer,
+                    startPosition: startPosition,
+                    residuals: residuals,
+                    onStepComplete: onQSAStepComplete
+                )
+                attnReads = batched.reads
+                flatLocalAttn = batched.flatLocalOutput
+            } else {
+                var reads: [DistributedHCRead] = []
+                reads.reserveCapacity(batchSize)
+                var flat = [Float](repeating: 0, count: batchSize * Self.hiddenDim)
+                for t in 0..<batchSize {
+                    let fused = try backend.hcReadAndQSA(layer: layer, position: startPosition + t, residual: residuals[t])
+                    onQSAStepComplete?(t)
+                    reads.append(fused.read)
+                    flat.replaceSubrange((t * Self.hiddenDim)..<((t + 1) * Self.hiddenDim), with: fused.localOutput)
+                }
+                attnReads = reads
+                flatLocalAttn = flat
             }
-            attnReads = reads
-            flatLocalAttn = flat
         }
 
         // 2. Single batched TB4Net ring AllReduce for all B tokens' attention outputs
@@ -132,6 +143,9 @@ public final class DistributedBatchExecutor {
         // 4. Batched MoE: overlap async GPU shared expert WITH NVMe expert miss loading!
         var flatMoEPartial = [Float](repeating: 0, count: batchSize * Self.hiddenDim)
         let sharedSlice = try layout.sharedSlice(layer: layerID, rank: backend.rank)
+        if layer == 0 {
+            backend.clearPrefetchPool()
+        }
         let pendingSharedCB = try backend.beginSharedBatchPartial(
             layer: layer, inputs: mlpReads.map(\.input), sharedSlice: sharedSlice
         )
@@ -146,7 +160,10 @@ public final class DistributedBatchExecutor {
             }
         }
         let batchPlan = try RoutePlan(layer: layerID, expertIDs: uniqueExpertIDs)
-        let reservation = cache.reserve(plan: batchPlan)
+        let usePDScopePrefillBypass = ProcessInfo.processInfo.environment["TTDD_PDSCOPE_PREFILL_BYPASS"] != "0"
+        let reservation = usePDScopePrefillBypass
+            ? cache.reservePrefillTail(plan: batchPlan)
+            : cache.reserve(plan: batchPlan)
         let uniqueSlices = try zip(uniqueExpertIDs, reservation.lookups).map { eid, lookup in
             DistributedRoutedSlice(
                 route: UnshardedRoute(expertID: Int(eid), weight: 1.0),
@@ -192,16 +209,28 @@ public final class DistributedBatchExecutor {
         // 5. Single batched TB4Net ring AllReduce for all B tokens' MoE outputs
         try allReduce.allReduceFP32(&flatMoEPartial, layer: layerID, phase: .moe)
 
-        // 6. MLP HC write per token
-        var finalResiduals: [[Float16]] = []
-        finalResiduals.reserveCapacity(batchSize)
-        for t in 0..<batchSize {
-            let moeOut = Array(flatMoEPartial[(t * Self.hiddenDim)..<((t + 1) * Self.hiddenDim)])
-            let out = try backend.hcWrite(
-                layer: layer, phase: .mlp, residual: attnResiduals[t],
-                normalized: mlpReads[t].normalized, blockOutput: moeOut
+        // 6. MLP HC write (default exact vDSP CPU path; GPU batch gated by TTDD_HCWRITE_BATCH=1)
+        let finalResiduals: [[Float16]]
+        if ProcessInfo.processInfo.environment["TTDD_HCWRITE_BATCH"] == "1" {
+            finalResiduals = try backend.hcWriteBatch(
+                layer: layer,
+                phase: .mlp,
+                residuals: attnResiduals,
+                normalized: mlpReads.map(\.normalized),
+                flatBlockOutput: flatMoEPartial
             )
-            finalResiduals.append(out)
+        } else {
+            var outs: [[Float16]] = []
+            outs.reserveCapacity(batchSize)
+            for t in 0..<batchSize {
+                let moeOut = Array(flatMoEPartial[(t * Self.hiddenDim)..<((t + 1) * Self.hiddenDim)])
+                let out = try backend.hcWrite(
+                    layer: layer, phase: .mlp, residual: attnResiduals[t],
+                    normalized: mlpReads[t].normalized, blockOutput: moeOut
+                )
+                outs.append(out)
+            }
+            finalResiduals = outs
         }
         return finalResiduals
     }

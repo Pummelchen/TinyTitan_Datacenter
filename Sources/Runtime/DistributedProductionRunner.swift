@@ -60,7 +60,8 @@ public final class DistributedProductionRunnerBackend: DistributedModelRunnerBac
             throw DistributedModelRunnerError.invalidToken(token)
         }
         try backend.loadBroadcastEmbeddingToGPU(
-            token: token, vocabularySize: configuration.vocabularySize, transport: transport
+            token: token, vocabularySize: configuration.vocabularySize, transport: transport,
+            previousTokensForPLE: previousTokens
         )
     }
 
