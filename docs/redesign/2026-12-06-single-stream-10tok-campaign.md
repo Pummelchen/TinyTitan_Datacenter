@@ -3,9 +3,18 @@
 **Date:** 2026-12-06  
 **Hardware:** 4× Mac mini M2 (8 GB unified memory, 256 GB SSD), TB4Net raw L2 Thunderbolt 4 ring  
 **Model:** Qwen3.8-Flash-Next 125B-A6B (unchanged exact Q4 routed experts, Q8/BF16 dense weights)  
-**Constraints:** `≤ 5,120 MiB/node`, `0 B` new swap, exact 128-token output SHA parity (`e38a48efb216`), no quant/top-k reduction.
+**Constraints:** `≤ 5,120 MiB/node`, `0 B` new swap, exact 128-token output SHA parity, no quant/top-k reduction.
 
-## Phase 0 — Reproducible Single-Stream Baseline (`a78fbab3`)
+## Active Production Baseline (`bcb03afe`, Binary `ac778443…` / `bin/ttdd-dual-bcb0`)
+
+- **Default Command:** `ttdd-pp serve --rank <0..3> --packages ~/Downloads/TTDD/models/qwen38-flash-next-hybrid --host 0.0.0.0 --port 8080` (zero env vars; default `--cache-capacity 3700` → **`4,440` dual-stride `544/816 KiB` slots/node**)
+- **Reference Prompt (`"difference swift vs c++ in detail"`, `59` prompt tok, `128` decode tok):**
+  - **Cold (Fresh Boot, Rep 1, 4-boot mean):** **`5.91 s` TTFT** (`5.82–6.00 s` SSE / `5.78 s` server prefill), **`10.82 tok/s` full decode** (`10.69–10.89`), **`11.14 tok/s` `warm16`** (`11.05–11.20`), `p50 = 90.0 ms`, `sha = 45729eba2a28` (`4/4` exact)
+  - **Warm / 3-Round Interleaved Mean (9 reps):** **`323–362 ms` prefix-hit TTFT** (`294–306 ms` server prefill), **`10.75 tok/s` full decode** (`10.89` peak), **`11.09 tok/s` `warm16`** (`11.22` peak; `11.28` at `cap=3780`), `0` swapouts (`12/12` node-runs), `phys_footprint = 4,989–5,095 MB ≤ 5,120 MiB`, `sha = 45729eba2a28` (`21/21` exact) + frozen 5/5 gate `[3709, 5513, 4961, 328, 248044]`
+
+---
+
+## Historical Phase 0 — Initial Single-Stream Baseline (`a78fbab3`)
 
 - **Command:** `ttdd-pp serve --cache-capacity 4400 --max-context 262144 --timeout 3600` (`K=0`, `fanout=1`)
 - **Prompt:** `"difference swift vs c++ in detail"` (`128` decode tokens, 3 reps)
