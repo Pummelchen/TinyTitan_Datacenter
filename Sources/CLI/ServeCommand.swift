@@ -456,6 +456,9 @@ public enum ServeCommand {
             )
         }
         guard let last = prefillResults.last else { throw DistributedModelRunnerError.missingGeneratedToken }
+        if mtpDraftK == 0 {
+            runtime.backend.releasePrefillBatchScratchBuffers()
+        }
         let prefillWallMs = Double(DispatchTime.now().uptimeNanoseconds &- prefillWallStart) / 1_000_000.0
         if fastAudit && runtime.rank.rawValue == 0 {
             print(String(

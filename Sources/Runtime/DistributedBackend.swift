@@ -301,7 +301,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private let scratchLMHeadX: MTLBuffer
     private let scratchLMHeadY: MTLBuffer
     private let scratchLMHeadPairs: MTLBuffer
-    private let scratchExpertBatchBuffers: PrefillExpertBatchBuffers
+    private var scratchExpertBatchBuffers: PrefillExpertBatchBuffers?
     internal var gdnSnapshotRecurrent: [[MTLBuffer]] = []
     internal var gdnSnapshotConv: [[MTLBuffer]] = []
     internal var gdnSnapshotPositions: [[Int]] = []
@@ -508,9 +508,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         self.scratchLMHeadX = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
         self.scratchLMHeadY = try context.makeSharedBuffer(byteCount: (248_320 / 4) * 4)
         self.scratchLMHeadPairs = try context.makeSharedBuffer(byteCount: 8)
-        self.scratchExpertBatchBuffers = try PrefillExpertBatchBuffers(
-            context: context, maxTokens: batch, maxTopK: 10, maxChannels: 192, hiddenDim: configuration.hiddenDim
-        )
+        self.scratchExpertBatchBuffers = nil
         let q3Enabled = ProcessInfo.processInfo.environment["TTDD_EXPERT_Q3"] == "1"
         let q3Store = q3Enabled ? ExpertQ3Store(packageRoot: packageRoot, metalDevice: context.device) : nil
         self.expertQ3Store = q3Store
@@ -2845,8 +2843,18 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         guard batchSize <= Self.maxBatchTokens else {
             throw DistributedBackendError.invalidShape("routedQ4BatchPartial batch")
         }
-        scratchExpertBatchBuffers.update(plan: plan)
-        let batchBuffers = scratchExpertBatchBuffers
+        let batchBuffers: PrefillExpertBatchBuffers
+        if let existing = scratchExpertBatchBuffers {
+            batchBuffers = existing
+        } else {
+            let created = try PrefillExpertBatchBuffers(
+                context: context, maxTokens: Self.maxBatchTokens, maxTopK: 10,
+                maxChannels: 192, hiddenDim: configuration.hiddenDim
+            )
+            scratchExpertBatchBuffers = created
+            batchBuffers = created
+        }
+        batchBuffers.update(plan: plan)
         let xBuf = scratchBatchInput
         if !skipInputCopy {
             let xPtr = xBuf.contents().bindMemory(to: Float.self, capacity: batchSize * configuration.hiddenDim)
@@ -4132,7 +4140,13 @@ extension DistributedBackend {
                     decodeFinalHandles = DecodeFinalHandles(mixNorm: mixNorm, mixDown: mixDown, mixUp: mixUp, lmHead: lm)
                 }
             }
+            shardData.removeAll(keepingCapacity: false)
         }
+    }
+
+    public func releasePrefillBatchScratchBuffers() {
+        scratchExpertBatchBuffers = nil
+        shardData.removeAll(keepingCapacity: false)
     }
 
     private func ensureCachedLMHeadBuffer(vocabularySize: Int) throws -> MTLBuffer {

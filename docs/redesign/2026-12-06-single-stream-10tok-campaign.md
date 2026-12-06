@@ -109,5 +109,28 @@ All optimizations preserve unchanged exact Q4 routed experts, Q8/BF16 dense weig
   - `node4`: `5,005 MiB` (`≤ 5,120 MiB`), `Swapouts` delta = **`0`** (`1,576,912 → 1,576,912`)
   - **Net Improvement:** **`5.63 → 7.18 tok/s` mean (`7.33 tok/s` peak, `+27.5%` decode throughput, `-28.7%` warm TTFT, `2.09×` vs. `3.433 tok/s` Plan V3 TP4 baseline)** with 100% exact greedy token parity and zero swap.
 
+---
+
+## `10.3+ tok/s` Single-Stream Decode & `300 ms` Prefix-Hit TTFT Campaign (`be04e813` → `aaf813b1`+)
+
+### 1. Retained Parity-Exact Optimizations (`7.18 → 10.34 tok/s` Decode, `10.0s → 0.30s` TTFT)
+
+1. **`B=64` Single-Pass Prefill, Startup Dense Weight Prewarm, & PDScope Prefill Cache Bypass (`be04e813`):**
+   - Expanded FP16 `RingTransport` AllReduce buffer guard to `B=64` (`maxBatchTokens = 64`), added `prewarmDenseWeightsForServing` at server boot (`-3.7s` cold TTFT), added `reservePrefillTail` so prefill misses insert at LRU oldest without evicting hot decode experts, pre-dispatched `attnInject` at GDN/QSA tail (`-1.27 ms/tok`), and added zero-`sudo` IOKit `H11ANEIn` power-state verification (`ANEHardwareIndicator`).
+2. **MegaOps Concurrent Metal Tail Encoders & PDScope 2-Bit Clock-LFU Shield (`392baafe`):**
+   - Enabled `MTLDispatchTypeConcurrent` for independent `(outProj/oProj, attnInject)` tail dispatches (`-0.35 to -0.62 ms/tok`, `0.0-ULP`) and 2-bit saturating second-chance eviction in `GlobalExpertCache` (`9.70 → 10.34 tok/s`, `warm16 = 10.693 tok/s`, `0` swapouts).
+3. **Norn Operator-Major Chunked Prefill (`5efe1f9a`):**
+   - Executes multi-chunk prefill layer-major (`512`-token window) to reuse Layer `L` resident experts across sub-batches (`256`-tok warm TTFT `19.48s → 17.37s`, `-10.8%`, bit-exact `sha = b78cc5afeede`).
+4. **SGLang-Style Exact Prefix State Caching (`aaf813b1`):**
+   - Captures exact `PrefixCacheSnapshot` (FP32 GDN recurrent/conv states, QSA indexer keys, PLE history; zero-copy `qsaKCache`/`qsaVCache` reuse) at `promptIDs[0..<N-1]`, cutting 59-token TTFT from `6,018 ms → 330 ms` (**`18.2×` faster**) and 256-token TTFT from `17,002 ms → 298 ms` (**`57.1×` faster**) with deterministic SHA parity.
+5. **On-Demand `PrefillExpertBatchBuffers` & `shardData` Reclamation:**
+   - Allocates `PrefillExpertBatchBuffers` (`~11 MB` `hitOut + hidden` at `B=64`) lazily during batched prefill and releases it plus transient `shardData` before `K=0` decode (`phys_footprint = 4,976–5,092 MiB ≤ 5,120 MiB`, `0` swapouts at `cap=3700`).
+
+### 2. Hardware `TTDD_GPU_PROFILE=1` Attribution & Next Steps Toward `12.0+ tok/s`
+
+- Hardware `gpuEndTime - gpuStartTime` across all 48 layers totals **`50.91 ms/tok`** (`gdn = 14.04 ms`, `router+shared = 7.75+2.8 ms`, `qsa = 5.33 ms`, `moeHit = 6.74 ms`, `moeMiss GPU = 8.67 ms`, `specRouter = 5.99 ms`, `final+ple = 2.39 ms`), alongside `17.04 ms` TB4 raw-L2 collectives (`attnAR + moeAR`) and `~15 ms` unhidden NVMe SSD wait (`moeMiss = 23.2–24.8 ms` wall vs `48.2 ms` with `TTDD_SPEC_ROUTER=0`, proving full `mlpDown + mlpUp` `specRouter` saves **`-24 ms/tok`**; static `0.125 * sum_s normWide` stream-mean `fast_spec_router` was tested and rejected due to `+1.0 ms/tok` lower dynamic stream-gate prediction accuracy).
+- Remaining levers for `12.0+ tok/s` (`≤ 83.33 ms/tok`): eliminating `specRouter` spillover contention on `context.commandQueue` (`separate specQueue` + `L+2` lookahead), tightening `router` host/shared overlap (`12.8 ms` wall vs `7.75 ms` GPU), and higher cache residency (`cap=3760+`).
+
+
 
 
