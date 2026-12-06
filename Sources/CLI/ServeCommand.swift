@@ -420,12 +420,57 @@ public enum ServeCommand {
         )
         guard let last = prefillResults.last else { throw DistributedModelRunnerError.missingGeneratedToken }
         try append(last)
+        let promptLookupK = max(0, min(4, Int(ProcessInfo.processInfo.environment["TTDD_PROMPT_LOOKUP_K"] ?? "0") ?? 0))
+        var tokenHistory: [Int] = promptIDs + generated
+        var lookupRounds = 0
+        var lookupProposed = 0
+        var lookupAccepted = 0
         while !stopped, generated.count < maxTokens {
             let emitted: [DistributedModelStepResult]
             let draftCount = mtpDraftCount(
                 mtpDraftK: mtpDraftK, remainingTokens: maxTokens - generated.count
             )
-            if let mtpAdapter, let mtpState, draftCount > 0, let lastToken = runner.lastOutputToken {
+            let lookupMax = min(promptLookupK, max(0, maxTokens - generated.count - 1))
+            if promptLookupK > 0 && mtpDraftK == 0 && lookupMax > 0 {
+                // Exact Prompt-Lookup Speculative Decoding (0 MB RAM, 0 MoE MTP overhead, deterministic on all 4 ranks).
+                // Only speculates on a >=3-token exact suffix match; otherwise runs fast K=0 decode!
+                var candidates: [Int] = []
+                let histLen = tokenHistory.count
+                if histLen >= 6 {
+                    outer: for n in stride(from: min(6, histLen - 1), through: 3, by: -1) {
+                        let tailStart = histLen - n
+                        var pos = tailStart - 1
+                        while pos >= 0 {
+                            var match = true
+                            for j in 0..<n {
+                                if tokenHistory[pos + j] != tokenHistory[tailStart + j] {
+                                    match = false
+                                    break
+                                }
+                            }
+                            if match {
+                                let avail = min(lookupMax, tailStart - (pos + n))
+                                if avail > 0 {
+                                    for k in 0..<avail {
+                                        candidates.append(tokenHistory[pos + n + k])
+                                    }
+                                    break outer
+                                }
+                            }
+                            pos -= 1
+                        }
+                    }
+                }
+                if !candidates.isEmpty {
+                    emitted = try runner.verifySpeculative(draftTokens: candidates)
+                    let acc = RunModelCommand.acceptedMTPDraftCount(drafts: candidates, emitted: emitted)
+                    lookupRounds += 1
+                    lookupProposed += candidates.count
+                    lookupAccepted += acc
+                } else {
+                    emitted = [try runner.decode()]
+                }
+            } else if let mtpAdapter, let mtpState, draftCount > 0, let lastToken = runner.lastOutputToken {
                 var drafts: [Int] = []
                 drafts.reserveCapacity(draftCount)
                 let preProposal = MTPDraftStateSnapshot(state: mtpState)
@@ -492,7 +537,14 @@ public enum ServeCommand {
             for step in emitted {
                 if generated.count >= maxTokens || stopped { break }
                 try append(step)
+                if let lastGen = generated.last { tokenHistory.append(lastGen) }
             }
+        }
+        if promptLookupK > 0 && runtime.rank.rawValue == 0 && lookupRounds > 0 {
+            let pct = lookupProposed > 0 ? Double(lookupAccepted) * 100.0 / Double(lookupProposed) : 0.0
+            print(String(format: "[prompt-lookup] rounds=%d accepted=%d/%d (%.1f%%) total_gen=%d",
+                         lookupRounds, lookupAccepted, lookupProposed, pct, generated.count))
+            fflush(stdout)
         }
         return (generated, stopped ? .stop : .length)
     }

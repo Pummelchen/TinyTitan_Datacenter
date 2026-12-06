@@ -322,7 +322,8 @@ extension PipelineStageFullEngine {
                     try applyPLEBatchInPlace(scratch: scratchA, streamIndices: sA, gatheredPLEs: pA_ple)
                 }
                 // GPU runs CB1(A, layer+1) while NVMe is still streaming/finishing B's misses!
-                waitA = try executeLayerPhase1AndStartIO(scratch: scratchA, streamIndices: sA, layer: layer + 1, positions: pA, resetPin: false)
+                // Reset pin generation on layer+1 so pinned slots never accumulate across layers.
+                waitA = try executeLayerPhase1AndStartIO(scratch: scratchA, streamIndices: sA, layer: layer + 1, positions: pA, resetPin: true)
             }
             try executeLayerPhase2MoE(scratch: scratchB, batchSize: half, layer: layer, ioWaitVal: waitB, waitForCompletion: (layer == lastLayer || (stage == 0 && layer == 0)))
         }

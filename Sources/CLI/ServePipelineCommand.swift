@@ -80,7 +80,7 @@ public enum ServePipelineCommand {
         var cacheSlots = 1150
         var maxContext = 262_144
         var timeoutSeconds = 300
-        var fanout = 16
+        var fanout = 1
 
         var idx = 0
         while idx + 1 < arguments.count {
