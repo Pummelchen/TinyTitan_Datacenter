@@ -65,6 +65,8 @@ public final class MetalContext: @unchecked Sendable {
         ProcessInfo.processInfo.environment["TTDD_MOE_DOWN_SRAM"] == "1"
     public static let useSeparateSpecQueue =
         ProcessInfo.processInfo.environment["TTDD_SPEC_QUEUE"] == "1"
+    public static let useConcurrentEncoders =
+        ProcessInfo.processInfo.environment["TTDD_CONCURRENT_ENC"] != "0"
     public let ioSharedEvent: MTLSharedEvent
     public let gpuCompletionEvent: MTLSharedEvent
     public let specCompletionEvent: MTLSharedEvent

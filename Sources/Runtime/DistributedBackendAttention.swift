@@ -1337,20 +1337,40 @@ extension DistributedBackend: DistributedQSAObserving {
             weightBF16: h.norm, out: additionalState.gdnGatedBuf,
             vHeads: localVH, headDim: configuration.gdnValueDim, roundToFP16: true
         )
-        MetalOps.dispatchInlineQ8GEMV(
-            context: context, encoder: enc,
-            tiles: h.outProj, x: additionalState.gdnGatedBuf, y: additionalState.gdnOutBuf,
-            rows: configuration.hiddenDim, cols: localV, roundFP16Rows: configuration.hiddenDim,
-            xIsExactFP16: true
-        )
-        if Self.preAttnInjectEnabled {
+        let concurrentTail = MetalContext.useConcurrentEncoders && Self.preAttnInjectEnabled
+        if concurrentTail {
+            enc.endEncoding()
+            guard let tailEnc = command.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+                throw MetalBackendError.encoderCreationFailed
+            }
             MetalOps.dispatchInlineQ8GEMV(
-                context: context, encoder: enc,
+                context: context, encoder: tailEnc,
+                tiles: h.outProj, x: additionalState.gdnGatedBuf, y: additionalState.gdnOutBuf,
+                rows: configuration.hiddenDim, cols: localV, roundFP16Rows: configuration.hiddenDim,
+                xIsExactFP16: true
+            )
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: tailEnc,
                 tiles: h.attnInject, x: state.normedWide, y: scratchHCLogits,
                 rows: configuration.hcStreams, cols: wide
             )
+            tailEnc.endEncoding()
+        } else {
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: enc,
+                tiles: h.outProj, x: additionalState.gdnGatedBuf, y: additionalState.gdnOutBuf,
+                rows: configuration.hiddenDim, cols: localV, roundFP16Rows: configuration.hiddenDim,
+                xIsExactFP16: true
+            )
+            if Self.preAttnInjectEnabled {
+                MetalOps.dispatchInlineQ8GEMV(
+                    context: context, encoder: enc,
+                    tiles: h.attnInject, x: state.normedWide, y: scratchHCLogits,
+                    rows: configuration.hcStreams, cols: wide
+                )
+            }
+            enc.endEncoding()
         }
-        enc.endEncoding()
         if Self.preAttnInjectEnabled {
             additionalState.attnInjectPrecomputedLayer = layer
         }
@@ -2498,20 +2518,40 @@ extension DistributedBackend: DistributedQSAObserving {
             numKVHeads: configuration.qsaLocalKVHeads,
             headDim: configuration.qsaHeadDim, visibleKeys: visible
         )
-        MetalOps.dispatchInlineQ8GEMV(
-            context: context, encoder: enc,
-            tiles: h.oProj, x: additionalState.qsaAttentionBuf, y: additionalState.qsaOutBuf,
-            rows: configuration.hiddenDim, cols: localOCols,
-            roundFP16Rows: configuration.hiddenDim
-        )
-        if Self.preAttnInjectEnabled {
+        let concurrentTail = MetalContext.useConcurrentEncoders && Self.preAttnInjectEnabled
+        if concurrentTail {
+            enc.endEncoding()
+            guard let tailEnc = command.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+                return nil
+            }
             MetalOps.dispatchInlineQ8GEMV(
-                context: context, encoder: enc,
+                context: context, encoder: tailEnc,
+                tiles: h.oProj, x: additionalState.qsaAttentionBuf, y: additionalState.qsaOutBuf,
+                rows: configuration.hiddenDim, cols: localOCols,
+                roundFP16Rows: configuration.hiddenDim
+            )
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: tailEnc,
                 tiles: h.attnInject, x: state.normedWide, y: scratchHCLogits,
                 rows: configuration.hcStreams, cols: wide
             )
+            tailEnc.endEncoding()
+        } else {
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: enc,
+                tiles: h.oProj, x: additionalState.qsaAttentionBuf, y: additionalState.qsaOutBuf,
+                rows: configuration.hiddenDim, cols: localOCols,
+                roundFP16Rows: configuration.hiddenDim
+            )
+            if Self.preAttnInjectEnabled {
+                MetalOps.dispatchInlineQ8GEMV(
+                    context: context, encoder: enc,
+                    tiles: h.attnInject, x: state.normedWide, y: scratchHCLogits,
+                    rows: configuration.hcStreams, cols: wide
+                )
+            }
+            enc.endEncoding()
         }
-        enc.endEncoding()
         if Self.preAttnInjectEnabled {
             additionalState.attnInjectPrecomputedLayer = layer
         }

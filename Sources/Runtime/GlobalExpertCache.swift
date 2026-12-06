@@ -117,6 +117,9 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
     private var lruHead: Int32 = -1 // oldest
     private var lruTail: Int32 = -1 // newest
     private var freeSlots: [Int32]
+    private var slotHitCount: [UInt8]
+    private static let lfuShieldEnabled =
+        ProcessInfo.processInfo.environment["TTDD_LFU_SHIELD"] != "0"
 
     public private(set) var hits: UInt64 = 0
     public private(set) var misses: UInt64 = 0
@@ -129,6 +132,7 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
         self.lruPrev = [Int32](repeating: -1, count: capacity)
         self.lruNext = [Int32](repeating: -1, count: capacity)
         self.freeSlots = (0..<capacity).reversed().map(Int32.init)
+        self.slotHitCount = [UInt8](repeating: 0, count: capacity)
     }
 
     @inline(__always)
@@ -189,6 +193,9 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
         let existing = lookupSlot(key)
         if existing >= 0 {
             hits &+= 1
+            if Self.lfuShieldEnabled && slotHitCount[Int(existing)] < 3 {
+                slotHitCount[Int(existing)] &+= 1
+            }
             if existing != lruTail {
                 let oldP = lruPrev[Int(existing)]
                 let oldN = lruNext[Int(existing)]
@@ -205,7 +212,21 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             slot = free
             undoLog?.append(.missFromFree(slot: slot, key: key))
         } else {
-            slot = lruHead
+            var victim = lruHead
+            if Self.lfuShieldEnabled {
+                var cur = lruHead
+                var scanned = 0
+                while cur >= 0 && scanned < 16 {
+                    if slotHitCount[Int(cur)] == 0 {
+                        victim = cur
+                        break
+                    }
+                    slotHitCount[Int(cur)] &-= 1
+                    cur = lruNext[Int(cur)]
+                    scanned += 1
+                }
+            }
+            slot = victim
             unlink(slot)
             if let evicted = slotToKey[Int(slot)] {
                 setLookup(evicted, slot: -1)
@@ -214,6 +235,7 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                 undoLog?.append(.missFromFree(slot: slot, key: key))
             }
         }
+        slotHitCount[Int(slot)] = 0
         slotToKey[Int(slot)] = key
         setLookup(key, slot: slot)
         appendTail(slot)
