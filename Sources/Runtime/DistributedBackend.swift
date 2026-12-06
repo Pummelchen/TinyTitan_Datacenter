@@ -305,6 +305,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     internal var gdnSnapshotRecurrent: [[MTLBuffer]] = []
     internal var gdnSnapshotConv: [[MTLBuffer]] = []
     internal var gdnSnapshotPositions: [[Int]] = []
+    internal var cachedPrefix: PrefixCacheSnapshot?
     private let manifest: NodePackageManifest
     private let packageRoot: URL
     internal let resolvedPayloads: [PackagePath: URL]
@@ -4412,6 +4413,59 @@ extension DistributedBackend {
         for buf in additionalState.qsaRawIndexKeys { memset(buf.contents(), 0, buf.length) }
         for buf in additionalState.qsaPooledIndexKeys { memset(buf.contents(), 0, buf.length) }
         additionalState.pleState.reset()
+    }
+
+    public struct PrefixCacheSnapshot: Sendable {
+        public let tokens: [Int]
+        let currentPosition: Int
+        let gdnPositions: [Int]
+        let qsaPositions: [Int]
+        let gdnRecurrentStates: [Data]
+        let gdnConvStates: [Data]
+        let qsaRawIndexKeys: [Data]
+        let qsaPooledIndexKeys: [Data]
+        let pleHistory: Data
+    }
+
+    public func capturePrefixCache(tokens: [Int]) {
+        cachedPrefix = PrefixCacheSnapshot(
+            tokens: tokens,
+            currentPosition: state.currentPosition,
+            gdnPositions: additionalState.gdnPositions,
+            qsaPositions: additionalState.qsaPositions,
+            gdnRecurrentStates: state.gdnRecurrentStates.map(Self.stateData),
+            gdnConvStates: state.gdnConvStates.map(Self.stateData),
+            qsaRawIndexKeys: additionalState.qsaRawIndexKeys.map(Self.stateData),
+            qsaPooledIndexKeys: additionalState.qsaPooledIndexKeys.map(Self.stateData),
+            pleHistory: Self.stateData(additionalState.pleState.history)
+        )
+    }
+
+    /// Restores cached exact prefix state if `promptIDs` starts with `cachedPrefix.tokens`
+    /// and has at least 1 suffix token remaining. Returns the restored prefix length (`0` on miss).
+    public func tryRestorePrefixCache(matching promptIDs: [Int]) -> Int {
+        guard let snap = cachedPrefix,
+              !snap.tokens.isEmpty,
+              promptIDs.count > snap.tokens.count,
+              promptIDs.starts(with: snap.tokens)
+        else {
+            return 0
+        }
+        timingLedger.removeAll(keepingCapacity: true)
+        prefetchPool.clearAll()
+        anePrefillBatchRouter?.resetTelemetry()
+        additionalState.pendingFusedPLEAndGDN1CB = nil
+        additionalState.attnInjectPrecomputedLayer = -1
+        state.currentPosition = snap.currentPosition
+        additionalState.gdnPositions = snap.gdnPositions
+        additionalState.qsaPositions = snap.qsaPositions
+        Self.restore(snap.gdnRecurrentStates, to: state.gdnRecurrentStates)
+        Self.restore(snap.gdnConvStates, to: state.gdnConvStates)
+        Self.restore(snap.qsaRawIndexKeys, to: additionalState.qsaRawIndexKeys)
+        Self.restore(snap.qsaPooledIndexKeys, to: additionalState.qsaPooledIndexKeys)
+        additionalState.pleState.reset()
+        Self.restore(snap.pleHistory, to: additionalState.pleState.history)
+        return snap.tokens.count
     }
 
     public struct SpeculativeSnapshot: Sendable {

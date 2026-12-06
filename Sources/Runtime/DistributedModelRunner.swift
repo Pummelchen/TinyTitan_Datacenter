@@ -272,6 +272,10 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         _residual = [Float16](repeating: 0, count: 4 * 2560)
     }
 
+    public func setPrefixCachePosition(_ position: Int) {
+        self.nextPosition = position
+    }
+
     public func prefill(
         tokens: [Int],
         mediaEmbeddings: [Int: [Float16]] = [:],

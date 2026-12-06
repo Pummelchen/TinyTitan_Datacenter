@@ -379,7 +379,14 @@ public enum ServeCommand {
         let fastAudit = DistributedLayerExecutor.fastAuditEnabled
         runtime.backend.enableTimingLedger = profileDecode
         try validateContext(promptCount: promptIDs.count, maxTokens: maxTokens, maxContextLength: config.maxContextLength)
-        runtime.backend.resetForNewRequest()
+        let prefixCacheEnabled = ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] != "0"
+            && mediaEmbeddings.isEmpty && mtpDraftK == 0 && promptIDs.count >= 2
+        let cachedPrefixLen = prefixCacheEnabled
+            ? runtime.backend.tryRestorePrefixCache(matching: promptIDs)
+            : 0
+        if cachedPrefixLen == 0 {
+            runtime.backend.resetForNewRequest()
+        }
         let prefillWallStart = DispatchTime.now().uptimeNanoseconds
         let runner = try DistributedModelRunner(
             backend: runtime.backend,
@@ -387,6 +394,9 @@ public enum ServeCommand {
             layerExecutor: runtime.executor,
             configuration: config
         )
+        if cachedPrefixLen > 0 {
+            runner.setPrefixCachePosition(cachedPrefixLen)
+        }
         let mtpState = mtpDraftK > 0 ? MTPDraftState() : nil
         var generated: [Int] = []
         generated.reserveCapacity(maxTokens)
@@ -399,29 +409,52 @@ public enum ServeCommand {
             if step.shouldStop { stopped = true }
         }
 
-        let prefillResults = try runner.prefill(
-            tokens: promptIDs,
-            mediaEmbeddings: mediaEmbeddings,
-            onPromptHidden: { tokenIndex, hiddenResidual in
-                guard let mtpAdapter, let mtpState else { return }
-                let nextToken = promptIDs[tokenIndex + 1]
-                let embedding = try runtime.backend.embeddingRow(
-                    token: nextToken, vocabularySize: config.vocabularySize
-                )
-                var broadcastEmbedding = embedding.isEmpty ? [Float](repeating: 0, count: 2_560) : embedding
-                let shardSize = config.vocabularySize / 4
-                guard let root = Rank(rawValue: UInt8(nextToken / shardSize)) else {
-                    throw DistributedModelRunnerError.invalidToken(nextToken)
+        let prefillResults: [DistributedModelStepResult]
+        if cachedPrefixLen > 0 {
+            prefillResults = try runner.prefill(
+                tokens: Array(promptIDs[cachedPrefixLen...]),
+                mediaEmbeddings: mediaEmbeddings
+            )
+        } else if prefixCacheEnabled {
+            let prefixSlice = Array(promptIDs[0..<(promptIDs.count - 1)])
+            let prefixRunner = try DistributedModelRunner(
+                backend: runtime.backend,
+                transport: runtime.coordinatedTransport,
+                layerExecutor: runtime.executor,
+                configuration: config
+            )
+            _ = try prefixRunner.prefill(tokens: prefixSlice, mediaEmbeddings: mediaEmbeddings)
+            runtime.backend.capturePrefixCache(tokens: prefixSlice)
+            runner.setPrefixCachePosition(prefixSlice.count)
+            prefillResults = try runner.prefill(
+                tokens: [promptIDs[promptIDs.count - 1]],
+                mediaEmbeddings: mediaEmbeddings
+            )
+        } else {
+            prefillResults = try runner.prefill(
+                tokens: promptIDs,
+                mediaEmbeddings: mediaEmbeddings,
+                onPromptHidden: { tokenIndex, hiddenResidual in
+                    guard let mtpAdapter, let mtpState else { return }
+                    let nextToken = promptIDs[tokenIndex + 1]
+                    let embedding = try runtime.backend.embeddingRow(
+                        token: nextToken, vocabularySize: config.vocabularySize
+                    )
+                    var broadcastEmbedding = embedding.isEmpty ? [Float](repeating: 0, count: 2_560) : embedding
+                    let shardSize = config.vocabularySize / 4
+                    guard let root = Rank(rawValue: UInt8(nextToken / shardSize)) else {
+                        throw DistributedModelRunnerError.invalidToken(nextToken)
+                    }
+                    try runtime.coordinatedTransport.broadcastFP32(&broadcastEmbedding, root: root)
+                    _ = try mtpAdapter.draft(
+                        hidden: hiddenResidual.map(Float.init),
+                        embedding: broadcastEmbedding,
+                        state: mtpState,
+                        lmHead: { _ in [0] }
+                    )
                 }
-                try runtime.coordinatedTransport.broadcastFP32(&broadcastEmbedding, root: root)
-                _ = try mtpAdapter.draft(
-                    hidden: hiddenResidual.map(Float.init),
-                    embedding: broadcastEmbedding,
-                    state: mtpState,
-                    lmHead: { _ in [0] }
-                )
-            }
-        )
+            )
+        }
         guard let last = prefillResults.last else { throw DistributedModelRunnerError.missingGeneratedToken }
         let prefillWallMs = Double(DispatchTime.now().uptimeNanoseconds &- prefillWallStart) / 1_000_000.0
         if fastAudit && runtime.rank.rawValue == 0 {
