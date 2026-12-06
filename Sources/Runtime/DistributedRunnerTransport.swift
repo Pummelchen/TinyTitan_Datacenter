@@ -4,11 +4,20 @@ import Transport
 
 public protocol DistributedRunnerTransporting: AnyObject, DistributedPLEAllGathering {
     func broadcastFP32(_ values: inout [Float], root: Rank) throws
+    func broadcastFP16Fast(_ values: inout [Float16], root: Rank) throws
     func allGatherPLEFP16(_ local: [Float16]) throws -> [Float16]
     func globalArgmax(localLogit: Float, localToken: Int) throws -> (logit: Float, token: Int)
     func abort() throws
     func gatherCheckpointDigests(_ digest: Core.Digest) throws -> [Core.Digest]
     func checkpointBarrier(position: Int) throws
+}
+
+extension DistributedRunnerTransporting {
+    public func broadcastFP16Fast(_ values: inout [Float16], root: Rank) throws {
+        var fp32 = values.map(Float.init)
+        try broadcastFP32(&fp32, root: root)
+        values = fp32.map(Float16.init)
+    }
 }
 
 public protocol DistributedAborting {
@@ -50,6 +59,18 @@ extension BidirectionalRingTransport: DistributedRunnerTransporting {
                 throw DistributedBackendError.invalidShape("nil broadcastFP32 baseAddress")
             }
             try broadcast(root: root, buffer: base, byteCount: buffer.count)
+        }
+    }
+
+    public func broadcastFP16Fast(_ values: inout [Float16], root: Rank) throws {
+        guard !values.isEmpty else {
+            throw DistributedBackendError.invalidShape("empty broadcastFP16Fast payload")
+        }
+        try values.withUnsafeMutableBytes { buffer in
+            guard let base = buffer.baseAddress else {
+                throw DistributedBackendError.invalidShape("nil broadcastFP16Fast baseAddress")
+            }
+            try broadcastFast(root: root, buffer: base, byteCount: buffer.count)
         }
     }
 
@@ -112,8 +133,22 @@ public final class DistributedCoordinatedTransport: DistributedRunnerTransportin
         }
     }
 
+    public func allReduceFP32Buffer(
+        inPlace ptr: UnsafeMutablePointer<Float>, count: Int,
+        layer: UInt8, phase: DistributedReductionPhase
+    ) throws {
+        guard count > 0 else {
+            throw DistributedBackendError.invalidShape("empty allReduceFP32Buffer payload")
+        }
+        try current().allReduceFP32(inPlace: ptr, count: count, layer: layer)
+    }
+
     public func broadcastFP32(_ values: inout [Float], root: Rank) throws {
         try current().broadcastFP32(&values, root: root)
+    }
+
+    public func broadcastFP16Fast(_ values: inout [Float16], root: Rank) throws {
+        try current().broadcastFP16Fast(&values, root: root)
     }
 
     public func allGatherPLEFP16(_ local: [Float16]) throws -> [Float16] {

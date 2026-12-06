@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import Core
 
 private struct DistributedProductionBackendState: Codable {
@@ -22,10 +23,14 @@ public final class DistributedProductionRunnerBackend: DistributedModelRunnerBac
     }
 
     public func embedding(token: Int) throws -> [Float16] {
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        defer {
+            backend.recordExternalTiming(.network, operation: "runner.embedding_broadcast", since: t0)
+        }
         guard token >= 0, token < configuration.vocabularySize, configuration.vocabularySize % 4 == 0 else {
             throw DistributedModelRunnerError.invalidToken(token)
         }
-        var values = try backend.embeddingRow(
+        let values = try backend.embeddingRow(
             token: token, vocabularySize: configuration.vocabularySize
         )
         let shardSize = configuration.vocabularySize / 4
@@ -33,15 +38,49 @@ public final class DistributedProductionRunnerBackend: DistributedModelRunnerBac
             throw DistributedModelRunnerError.invalidToken(token)
         }
         let hiddenDim = backend.configuration.hiddenDim
-        if values.isEmpty { values = [Float](repeating: 0, count: hiddenDim) }
-        try transport.broadcastFP32(&values, root: root)
-        guard values.count == hiddenDim, values.allSatisfy(\.isFinite) else {
+        var fp16Values: [Float16]
+        if values.isEmpty {
+            fp16Values = [Float16](repeating: 0, count: hiddenDim)
+        } else {
+            fp16Values = values.map(Float16.init)
+        }
+        try transport.broadcastFP16Fast(&fp16Values, root: root)
+        guard fp16Values.count == hiddenDim, fp16Values.allSatisfy(\.isFinite) else {
             throw DistributedBackendError.invalidShape("broadcast embedding")
         }
-        return (0..<backend.configuration.hcStreams).flatMap { _ in values.map(Float16.init) }
+        return (0..<backend.configuration.hcStreams).flatMap { _ in fp16Values }
+    }
+
+    internal func loadEmbeddingToGPU(token: Int) throws {
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        defer {
+            backend.recordExternalTiming(.network, operation: "runner.embedding_broadcast", since: t0)
+        }
+        guard token >= 0, token < configuration.vocabularySize, configuration.vocabularySize % 4 == 0 else {
+            throw DistributedModelRunnerError.invalidToken(token)
+        }
+        try backend.loadBroadcastEmbeddingToGPU(
+            token: token, vocabularySize: configuration.vocabularySize, transport: transport
+        )
+    }
+
+    internal func applyPLEOnGPU(token: Int, layer0MOEBuf: MTLBuffer) throws {
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        defer {
+            backend.recordExternalTiming(.cpu, operation: "runner.ple_total", since: t0)
+        }
+        try backend.executePLEFromGPUDecode(
+            token: token, previousTokens: previousTokens,
+            layer0MOEBuf: layer0MOEBuf, transport: transport
+        )
+        previousTokens.append(token)
     }
 
     public func applyPLE(token: Int, position: Int, residual: [Float16]) throws -> [Float16] {
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        defer {
+            backend.recordExternalTiming(.cpu, operation: "runner.ple_total", since: t0)
+        }
         let output = try backend.executePLE(
             token: token, previousTokens: previousTokens, residual: residual, transport: transport
         )
@@ -63,10 +102,29 @@ public final class DistributedProductionRunnerBackend: DistributedModelRunnerBac
 
     internal var underlyingBackend: DistributedBackend { backend }
 
+    internal func finalDecisionFromGPUBuffer(
+        pendingMLPWriteLayer: Int, pendingMOEBuf: MTLBuffer
+    ) throws -> (logit: Float, token: Int) {
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        defer {
+            backend.recordExternalTiming(.cpu, operation: "runner.final_decision_total", since: t0)
+        }
+        return try backend.finalDecisionFromGPUBuffer(
+            pendingMLPWriteLayer: pendingMLPWriteLayer,
+            pendingMOEBuf: pendingMOEBuf,
+            vocabularySize: configuration.vocabularySize,
+            transport: transport
+        )
+    }
+
     internal func finalDecisionFromGPU(
         pendingMLPWriteLayer: Int, pendingMOEOutput: [Float]
     ) throws -> (logit: Float, token: Int) {
-        try backend.finalDecisionFromGPU(
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        defer {
+            backend.recordExternalTiming(.cpu, operation: "runner.final_decision_total", since: t0)
+        }
+        return try backend.finalDecisionFromGPU(
             pendingMLPWriteLayer: pendingMLPWriteLayer,
             pendingMOEOutput: pendingMOEOutput,
             vocabularySize: configuration.vocabularySize,

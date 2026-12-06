@@ -18,6 +18,7 @@ enum StreamingFileSHA256 {
         guard fd >= 0 else {
             throw V3PackerError.ioFailed("Cannot open \(url.path) for hashing")
         }
+        _ = fcntl(fd, F_NOCACHE, 1)
         defer { close(fd) }
 
         var hasher = SHA256()

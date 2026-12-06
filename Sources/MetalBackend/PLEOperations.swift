@@ -11,7 +11,7 @@ public final class PLEConvolutionState {
     private var index = 0
 
     public var history: MTLBuffer { buffers[index] }
-    var nextHistory: MTLBuffer { buffers[1 - index] }
+    public var nextHistory: MTLBuffer { buffers[1 - index] }
 
     public init(context: MetalContext, channels: Int = 4 * 2560) throws {
         precondition(channels > 0)
@@ -38,7 +38,7 @@ public final class PLEConvolutionState {
         advance()
     }
 
-    func advance() {
+    public func advance() {
         index = 1 - index
     }
 }

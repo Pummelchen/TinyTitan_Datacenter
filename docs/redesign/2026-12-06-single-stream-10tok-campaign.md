@@ -44,6 +44,70 @@
 - **Decision:** **RETAINED** — 3/3 exact 128-token parity (`e38a48efb216`), `5.69 tok/s` peak (`p50 = 168.6 ms`), eliminates all `O(N)` scans and COW copies; confirms remaining `~170 ms/tok` is NVMe + `/dev/bpf*` + GPU bound.
 
 ### Phase 6 — TB4Net Raw L2 Collective Audit (`Sources/TB4NetC/TB4NetMessageChannel.c`)
-- **Audit finding:** `TB4NetMessageChannel.c` already implements `poll(descriptors, 2, 0)` non-blocking fast-poll, pipelined `START+DATA` (no `READY` wait), and 1-frame inline FP16 (`28785cec`). At `~0.44 ms` per 4-node collective (`~150 µs/hop`), it is at the macOS `/dev/bpf*` user-space kernel-I/O floor.
+- **Initial audit note:** `TB4NetMessageChannel.c` already implemented `poll(descriptors, 2, 0)` non-blocking fast-poll, pipelined `START+DATA`, and 1-frame inline FP16 (`28785cec`) at `~0.44 ms` per collective (`~42 ms/token`), motivating a deeper end-to-end millisecond and XNU VM audit across GPU, host waits, NVMe, and L2 ring.
+
+---
+
+## Deep Performance Audit & `7.0+ tok/s` Optimization Campaign (`f6458712` → `7.33 tok/s`)
+
+### 1. Root-Cause Findings from `TTDD_GPU_PROFILE=1` + `vm_stat` Audit
+
+Instrumenting per-token decode telemetry (`[TP4-AUDIT]`, `[TP4-STEPS]`, `[TP4-LEDGER]`, `[TP4-GPU]`) alongside XNU `vm_stat` across all four 8 GB M2 nodes exposed five hidden bottlenecks that explained why `5.63 tok/s` (`177.6 ms/tok`) was losing `~38+ ms/tok` above hardware capability:
+
+1. **`+419 MiB` Duplicate Prefill vs. Decode Weight Buffers (`DistributedBackendAttention.swift`):**
+   - Batched prefill (`hcReadAndGDNBatch`, `executePLE`) allocated separate `in_proj_qkv`/`z`/`a`/`b` (`385 MiB`) and PLE `key_proj`/`value_proj` (`34 MiB`) `MTLBuffer`s in `self.buffers`, while single-token decode allocated a second `419 MiB` copy in `gdnFusedInProjWeights` and `pleFusedProjWeight`.
+2. **`StreamingFileSHA256` & `MTLIOFileHandle` Bypassing `F_NOCACHE` (`5.54 GiB` UBC Page-Cache Thrash):**
+   - `StreamingFileSHA256.digest(ofFile:)` hashed ~20 GB of model shards at startup without `fcntl(fd, F_NOCACHE, 1)`, filling `354,687` pages (`5.54 GiB`) of Unified Buffer Cache before `MTLBuffer` allocation.
+   - During decode, `NVMeSliceReader` opened `device.makeIOFileHandle(url:)` (`MTLIOCommandQueue`), whose internal kernel vnode ignored `F_NOCACHE` on `self.fd`—caching ~50 MB/tok (`6.4 GB` per 128 tokens) of streamed Q4 experts in the OS buffer cache and forcing up to `3.12 GiB` of incompressible Q4/Q8 `MTLBuffer` weights into XNU's WKdm compressor (`1.34M` page decompressions and `+2,780` swapouts).
+3. **`TB4NetFrameChannel.recvFrame` `131 KiB` Per-Frame Kernel VM Allocations (`38.5 MiB/tok`):**
+   - `recvFrame` allocated `[UInt8](repeating: 0, count: 131_104)` (`> 128 KiB` macOS `large_malloc` threshold) **294 times per token**, triggering 294 `mach_vm_allocate` + `bzero(131 KiB)` + `mach_vm_deallocate` syscalls and TLB shootdowns per token.
+4. **Metal Subpass Tears & `MTLCommandBuffer.waitUntilCompleted()` Kernel Sleep/Wake (`~18 ms/tok`):**
+   - Separate `makeComputeCommandEncoder()`/`endEncoding()` calls per operator (~1,400 encoders/tok) and blocking `waitUntilCompleted()` across 146 CBs/tok paid `~120–150 µs` of IOKit/Mach semaphore wakeup latency per wait (`-12.0 ms/tok` measured A/B).
+5. **Synchronous Reverse `DONE` ACK & Mutex Contention on Raw-L2 Ring (`~14 ms/tok`):**
+   - `wt_receiver_main`'s `180 µs` spin window expired between `600–1,500 µs` GPU layers (forcing kernel `poll()` sleep on all 96 collectives/tok), `wt_handle_inline` held `channel->mutex` across `CRC32C`, `malloc`, and `write(bpf_fd)`, and `wt_tb4_message_channel_send` stalled every collective hop waiting for the reverse `WTB4_FLAG_DONE` wire round-trip after `recvFrame` had already delivered the forward payload.
+
+### 2. Retained Parity-Exact Optimizations
+
+All optimizations preserve unchanged exact Q4 routed experts, Q8/BF16 dense weights, `topK = 10`, and 100% bit-exact greedy token parity:
+
+1. **Prefill/Decode Weight Deduplication & O(1) Routed Placement Table (`DistributedBackendAttention.swift`, `DistributedBackend.swift`):**
+   - Shared `ensureGDNFusedInProjWeight` and `ensurePLEFusedProjWeight` via `tilesOffset` across batched prefill and decode (`-419 MiB/node`) and indexed all `48 × 512` routed placements in a flat `routedPlacements` array (`-20 MiB` dictionary heap, zero-allocation miss lookup).
+2. **True `F_NOCACHE` Startup Hashing & Sorted 4-Worker Async `F_NOCACHE` Expert Streaming (`StreamingFileSHA256.swift`, `NVMeSliceReader.swift`, `DistributedBackend.swift`):**
+   - Added `F_NOCACHE` to `StreamingFileSHA256`, `lm_head`, and `embedFdCache`, and replaced `MTLIOFileHandle` in `DistributedBackend` with `beginReadBatchAsync` (`F_NOCACHE` sorted 4-worker `pread` directly into Unified Memory `expertSlab`), overlapped with `cb1` (`shared_expert` + resident routed experts) GPU execution and `cb2` host encoding. Eliminated swapouts (`0` across all 4 nodes) and cut WKdm compressor occupancy from `3,117 MiB` to `< 115 MiB`.
+3. **Canonical Per-Slot Resident/Missing MoE Overlap (`Shaders.swift`, `Operations.swift`, `DistributedBackend.swift`):**
+   - Added `moe_per_slot_down_q4` (4 rows/simdgroup) + `moe_canonical_reduce_shared`, storing per-slot unscaled dot products at `canonicalSlot` (`0..<10`) and reducing `sum_{0..<10} w[slot] * dot[slot] + sharedDown` in exact canonical order—solving the Phase 3 FP32 parity drift while hiding all resident-expert and `shared_expert` GPU compute behind NVMe reads.
+4. **Single-Encoder Command Buffers & Concatenated Multi-Projections (`DistributedBackendAttention.swift`, `DistributedBackend.swift`):**
+   - Concatenated GDN `[q; k; v; z; a; b]` (`4,120 × 2,560`), QSA `[q; k; v; iq; ik]` (`4,224 × 2,560`), shared `[gate; up; scalar]`, and PLE `[key; value]` (`12,800 × 2,560`), and dispatched entire GDN, QSA, HC+Router, PLE, and Final-Mixer+LMHead blocks inside single `MTLComputeCommandEncoder`s.
+5. **Single-DRAM-Read Threadgroup-Cached `gdn_delta_decode` & Vectorized `gemv_q8_g64_inline` (`Shaders.swift`):**
+   - Cached `state * g` in bank-conflict-free `threadgroup float s_scaled[128 * 32]` (`16 KiB` SRAM), halving GDN recurrent state DRAM traffic (`-27.6 MB/tok`), and upgraded `gemv_q8_g64_inline` to branchless `uchar4` vector unpacks and single-op BF16 bias decode.
+6. **User-Space `MTLSharedEvent.signaledValue` Spin-Wait (`MetalContext.swift`, `DistributedBackend.swift`):**
+   - Replaced `MTLCommandBuffer.waitUntilCompleted()` in production decode with `commitAndSpinWait` (`gpuCompletionEvent.signaledValue` user-space spin with 8 ms fail-closed fallback), saving a verified `-12.0 ms/tok` (`6.07 → 6.55 tok/s` paired A/B at 3,456 slots).
+7. **Zero-Allocation Decode Loop (`UnshardedMath.swift`, `DistributedModelRunner.swift`, `DistributedLayerExecutor.swift`, `TB4NetFrameChannel.swift`):**
+   - Added zero-alloc pointer-based `routeFromPointer` (`2.27 → 0.33 ms/tok`), GPU-buffer-resident residual/AllReduce loop, 1-frame `broadcastFP16Fast` embedding broadcast, and preallocated `sendScratch`/`recvScratch` buffers in `TB4NetFrameChannel` (`-38.5 MiB/tok` kernel VM allocations).
+8. **Lock-Free L2 BPF Fast Path & Pipelined Inline `DONE` ACKs (`TB4NetMessageChannel.c`):**
+   - Extended active-burst BPF non-blocking `read()` spin window to `2.5 ms` (`0%` idle CPU after burst), moved CRC32C verification and BPF `write()` outside `channel->mutex`, added a 16-slot preallocated inline receive pool, and pipelined inline `DONE` acknowledgments across hops (verified/retried fail-closed on next send/stats/close).
+
+### 3. Final Qualified Single-Stream Verification (`7.18 tok/s` Mean, `7.33 tok/s` Peak)
+
+- **Frozen 5/5 Reference Gate (`ttdd-pp run --prompt-tokens 100 --max-tokens 5 --cache-capacity 2880`):**
+  - Rank 0–3 tokens: **`[3709, 5513, 4961, 328, 248044]`** (exact 5/5 match on all 4 ranks; `peakMiB = 4,257.5–4,260.6 MiB`).
+- **Production Single-Stream Benchmark (`ttdd-pp serve --cache-capacity 3800 --max-context 262144 --timeout 3600`, `K=0`, `fanout=1`, `"difference swift vs c++ in detail"`, `128` decode tokens × 5 consecutive reps):**
+
+| Rep | TTFT | Wall | Decode tok/s | Mean ITL | ITL p50 | ITL p95 | ITL p99 | 128-Token SHA-256 |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 1 (cold dense) | `10.96s` | `28.53s` | **`7.227`** | `138.4 ms` | `132.5 ms` | `202.7 ms` | `240.9 ms` | `e38a48efb216` |
+| 2 (warm) | `7.05s` | `24.38s` | **`7.331`** | `136.4 ms` | `132.8 ms` | `189.3 ms` | `233.6 ms` | `e38a48efb216` |
+| 3 (warm) | `7.07s` | `25.10s` | **`7.045`** | `141.9 ms` | `138.3 ms` | `208.4 ms` | `238.6 ms` | `e38a48efb216` |
+| 4 (warm) | `7.72s` | `25.40s` | **`7.182`** | `139.2 ms` | `131.5 ms` | `205.1 ms` | `238.7 ms` | `e38a48efb216` |
+| 5 (warm) | `7.10s` | `24.96s` | **`7.112`** | `140.6 ms` | `142.5 ms` | `204.7 ms` | `218.0 ms` | `e38a48efb216` |
+| **5-Rep Mean** | **`7.98s` (`7.24s` warm)** | **`25.67s`** | **`7.179`** | **`139.3 ms`** | **`135.5 ms`** | **`202.0 ms`** | **`234.0 ms`** | **`e38a48efb216` (5/5 exact)** |
+
+- **Cluster Memory & Swap Qualification (Across All 5 Reps / 640 Generated Tokens):**
+  - `node1`: `5,098 MiB` (`≤ 5,120 MiB`), `Swapouts` delta = **`0`** (`1,789,040 → 1,789,040`)
+  - `node2`: `5,002 MiB` (`≤ 5,120 MiB`), `Swapouts` delta = **`0`** (`1,509,104 → 1,509,104`)
+  - `node3`: `5,002 MiB` (`≤ 5,120 MiB`), `Swapouts` delta = **`0`** (`1,794,016 → 1,794,016`)
+  - `node4`: `5,005 MiB` (`≤ 5,120 MiB`), `Swapouts` delta = **`0`** (`1,576,912 → 1,576,912`)
+  - **Net Improvement:** **`5.63 → 7.18 tok/s` mean (`7.33 tok/s` peak, `+27.5%` decode throughput, `-28.7%` warm TTFT, `2.09×` vs. `3.433 tok/s` Plan V3 TP4 baseline)** with 100% exact greedy token parity and zero swap.
+
 
 

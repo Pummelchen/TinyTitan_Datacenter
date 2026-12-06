@@ -19,6 +19,11 @@ public struct UnshardedRoute: Equatable, Codable, Sendable {
 public enum UnshardedMath {
     public static func route(logits: [Float], topK: Int = 10) throws -> [UnshardedRoute] {
         guard logits.count >= topK, topK > 0 else { throw UnshardedMathError.invalidShape }
+        if topK <= 16 {
+            return try logits.withUnsafeBufferPointer { buf in
+                try routeFromPointer(buf.baseAddress!, count: buf.count, topK: topK)
+            }
+        }
         guard logits.allSatisfy(\.isFinite) else { throw UnshardedMathError.nonFiniteInput }
         let selected = logits.indices.sorted {
             if logits[$0] != logits[$1] { return logits[$0] > logits[$1] }
@@ -36,6 +41,80 @@ public enum UnshardedMath {
         guard denominator.isFinite, denominator > 0 else { throw UnshardedMathError.nonFiniteLogits }
         return zip(selected, weights).map {
             UnshardedRoute(expertID: $0, weight: Float(Float16($1 / denominator)))
+        }
+    }
+
+    public static func routeFromPointer(
+        _ logits: UnsafePointer<Float>, count: Int, topK: Int = 10
+    ) throws -> [UnshardedRoute] {
+        guard count >= topK, topK > 0, topK <= 16 else { throw UnshardedMathError.invalidShape }
+        var bestIdx = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        var bestVal = (
+            -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
+            -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
+            -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
+            -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity
+        )
+        try withUnsafeMutablePointer(to: &bestIdx) { idxTuplePtr in
+            try withUnsafeMutablePointer(to: &bestVal) { valTuplePtr in
+                let idxPtr = UnsafeMutableRawPointer(idxTuplePtr).assumingMemoryBound(to: Int.self)
+                let valPtr = UnsafeMutableRawPointer(valTuplePtr).assumingMemoryBound(to: Float.self)
+                var filled = 0
+                for i in 0..<count {
+                    let v = logits[i]
+                    guard v.isFinite else { throw UnshardedMathError.nonFiniteInput }
+                    if filled < topK {
+                        var pos = filled
+                        while pos > 0 && v > valPtr[pos - 1] {
+                            valPtr[pos] = valPtr[pos - 1]
+                            idxPtr[pos] = idxPtr[pos - 1]
+                            pos -= 1
+                        }
+                        valPtr[pos] = v
+                        idxPtr[pos] = i
+                        filled += 1
+                    } else if v > valPtr[topK - 1] {
+                        var pos = topK - 1
+                        while pos > 0 && v > valPtr[pos - 1] {
+                            valPtr[pos] = valPtr[pos - 1]
+                            idxPtr[pos] = idxPtr[pos - 1]
+                            pos -= 1
+                        }
+                        valPtr[pos] = v
+                        idxPtr[pos] = i
+                    }
+                }
+            }
+        }
+        return try withUnsafePointer(to: &bestIdx) { idxTuplePtr in
+            try withUnsafePointer(to: &bestVal) { valTuplePtr in
+                let idxPtr = UnsafeRawPointer(idxTuplePtr).assumingMemoryBound(to: Int.self)
+                let valPtr = UnsafeRawPointer(valTuplePtr).assumingMemoryBound(to: Float.self)
+                let maximum = valPtr[0]
+                var denominator: Float = 0
+                var expWeights = (
+                    Float(0), Float(0), Float(0), Float(0), Float(0), Float(0), Float(0), Float(0),
+                    Float(0), Float(0), Float(0), Float(0), Float(0), Float(0), Float(0), Float(0)
+                )
+                return try withUnsafeMutablePointer(to: &expWeights) { wTuplePtr in
+                    let wPtr = UnsafeMutableRawPointer(wTuplePtr).assumingMemoryBound(to: Float.self)
+                    for k in 0..<topK {
+                        let w = exp(valPtr[k] - maximum)
+                        wPtr[k] = w
+                        denominator += w
+                    }
+                    guard denominator.isFinite, denominator > 0 else { throw UnshardedMathError.nonFiniteLogits }
+                    return [UnshardedRoute](unsafeUninitializedCapacity: topK) { out, outCount in
+                        for k in 0..<topK {
+                            out[k] = UnshardedRoute(
+                                expertID: idxPtr[k],
+                                weight: Float(Float16(wPtr[k] / denominator))
+                            )
+                        }
+                        outCount = topK
+                    }
+                }
+            }
         }
     }
 

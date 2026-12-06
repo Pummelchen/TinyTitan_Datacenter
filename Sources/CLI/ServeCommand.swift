@@ -420,6 +420,13 @@ public enum ServeCommand {
         )
         guard let last = prefillResults.last else { throw DistributedModelRunnerError.missingGeneratedToken }
         try append(last)
+        let profileDecode = ProcessInfo.processInfo.environment["TTDD_GPU_PROFILE"] == "1"
+        runtime.backend.enableTimingLedger = profileDecode
+        if profileDecode {
+            runtime.backend.resetTimingTelemetry()
+            runtime.executor.resetStepDurations()
+        }
+        let decodeWallStart = DispatchTime.now().uptimeNanoseconds
         let promptLookupK = max(0, min(4, Int(ProcessInfo.processInfo.environment["TTDD_PROMPT_LOOKUP_K"] ?? "0") ?? 0))
         var tokenHistory: [Int] = promptIDs + generated
         var lookupRounds = 0
@@ -539,6 +546,56 @@ public enum ServeCommand {
                 try append(step)
                 if let lastGen = generated.last { tokenHistory.append(lastGen) }
             }
+        }
+        if profileDecode {
+            let decodeWallNs = DispatchTime.now().uptimeNanoseconds &- decodeWallStart
+            let decToks = max(1, generated.count - 1)
+            let wallMsPerTok = Double(decodeWallNs) / 1_000_000.0 / Double(decToks)
+            let steps = runtime.executor.stepDurationSnapshot()
+            let cacheTel = runtime.executor.cacheTelemetry
+            let totalLookups = max(1, cacheTel.hits + cacheTel.misses)
+            let hitPct = Double(cacheTel.hits) * 100.0 / Double(totalLookups)
+            let missMBPerTok = Double(cacheTel.missBytes) / (1024.0 * 1024.0) / Double(decToks)
+            var ledgerByOp: [String: UInt64] = [:]
+            for e in runtime.backend.timingLedger {
+                ledgerByOp[e.operation, default: 0] &+= e.durationNanoseconds
+            }
+            var lines: [String] = []
+            lines.append(String(
+                format: "[TP4-AUDIT rank=%d] dec_tok=%d wall=%.2f ms/tok (%.2f tok/s) cache_hit=%.1f%% (%llu/%llu) miss_mb=%.2f MB/tok",
+                runtime.rank.rawValue, decToks, wallMsPerTok, 1000.0 / wallMsPerTok,
+                hitPct, cacheTel.hits, totalLookups, missMBPerTok
+            ))
+            let stepSummary = steps.sorted { $0.value > $1.value }
+                .map { String(format: "%@=%.2f", $0.key, $0.value * 1000.0 / Double(decToks)) }
+                .joined(separator: " ")
+            lines.append("[TP4-STEPS rank=\(runtime.rank.rawValue) ms/tok] \(stepSummary)")
+            let opSummary = ledgerByOp.sorted { $0.value > $1.value }
+                .map { String(format: "%@=%.2f", $0.key, Double($0.value) / 1_000_000.0 / Double(decToks)) }
+                .joined(separator: " ")
+            lines.append("[TP4-LEDGER rank=\(runtime.rank.rawValue) ms/tok] \(opSummary)")
+            if let gp = runtime.backend.gpuProfileSnapshot() {
+                var totalWall: UInt64 = 0
+                var totalGPU: UInt64 = 0
+                var totalCalls = 0
+                let gpuSummary = gp.sorted { $0.value.wallNanoseconds > $1.value.wallNanoseconds }.map { k, v -> String in
+                    totalWall &+= v.wallNanoseconds
+                    totalGPU &+= v.gpuNanoseconds
+                    totalCalls += v.calls
+                    let w = Double(v.wallNanoseconds) / 1_000_000.0 / Double(decToks)
+                    let g = Double(v.gpuNanoseconds) / 1_000_000.0 / Double(decToks)
+                    let c = Double(v.calls) / Double(decToks)
+                    return String(format: "%@(calls=%.1f gpu=%.2f wall=%.2f host=%.2f)", k, c, g, w, w - g)
+                }.joined(separator: " ")
+                let tw = Double(totalWall) / 1_000_000.0 / Double(decToks)
+                let tg = Double(totalGPU) / 1_000_000.0 / Double(decToks)
+                lines.append(String(
+                    format: "[TP4-GPU rank=%d ms/tok] total_calls=%.1f total_gpu=%.2f total_wall=%.2f total_host_ovh=%.2f | %@",
+                    runtime.rank.rawValue, Double(totalCalls) / Double(decToks), tg, tw, tw - tg, gpuSummary
+                ))
+            }
+            print(lines.joined(separator: "\n"))
+            fflush(stdout)
         }
         if promptLookupK > 0 && runtime.rank.rawValue == 0 && lookupRounds > 0 {
             let pct = lookupProposed > 0 ? Double(lookupAccepted) * 100.0 / Double(lookupProposed) : 0.0

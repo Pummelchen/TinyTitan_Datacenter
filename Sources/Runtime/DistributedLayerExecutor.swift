@@ -172,6 +172,21 @@ public protocol DistributedFP32AllReducing {
     func allReduceFP32(
         _ values: inout [Float], layer: UInt8, phase: DistributedReductionPhase
     ) throws
+    func allReduceFP32Buffer(
+        inPlace ptr: UnsafeMutablePointer<Float>, count: Int,
+        layer: UInt8, phase: DistributedReductionPhase
+    ) throws
+}
+
+extension DistributedFP32AllReducing {
+    public func allReduceFP32Buffer(
+        inPlace ptr: UnsafeMutablePointer<Float>, count: Int,
+        layer: UInt8, phase: DistributedReductionPhase
+    ) throws {
+        var copy = Array(UnsafeBufferPointer(start: ptr, count: count))
+        try allReduceFP32(&copy, layer: layer, phase: phase)
+        for i in 0..<count { ptr[i] = copy[i] }
+    }
 }
 
 extension BidirectionalRingTransport: DistributedFP32AllReducing {
@@ -182,6 +197,13 @@ extension BidirectionalRingTransport: DistributedFP32AllReducing {
             guard let base = buffer.baseAddress else { return }
             try allReduceFP32(inPlace: base, count: buffer.count, layer: layer)
         }
+    }
+
+    public func allReduceFP32Buffer(
+        inPlace ptr: UnsafeMutablePointer<Float>, count: Int,
+        layer: UInt8, phase: DistributedReductionPhase
+    ) throws {
+        try allReduceFP32(inPlace: ptr, count: count, layer: layer)
     }
 }
 
@@ -564,6 +586,107 @@ public final class DistributedLayerExecutor {
         )
     }
 
+    public func executeDecodeGPUBuffer(
+        layer: Int,
+        position: Int,
+        kind: Qwen38Geometry.LayerKind,
+        pendingMLPWriteLayer: Int?,
+        pendingMOEBuf: MTLBuffer?
+    ) throws -> MTLBuffer {
+        guard layer >= 0 && layer < Int(SlicedExpertLayout.layerCount) else {
+            throw DistributedLayerError.invalidLayer(layer)
+        }
+        guard position >= 0 else { throw DistributedLayerError.invalidPosition(position) }
+        guard let concrete = backend as? DistributedBackend else {
+            throw DistributedLayerError.observationUnsupported(.gdn)
+        }
+        let layerID = UInt8(layer)
+        var trace: [DistributedLayerTraceEntry] = []
+        trace.reserveCapacity(7)
+        var cacheReservation: CacheReservation?
+        var cacheCommitted = false
+        defer {
+            lastTrace = trace
+            if let cacheReservation, !cacheCommitted {
+                cache.rollback(cacheReservation)
+                backend.rollbackExpertSlices()
+            }
+        }
+        let attnStep: DistributedLayerStep = kind == .gdn ? .gdn : .qsa
+        let attnBuf = try perform(attnStep, trace: &trace) {
+            kind == .gdn
+                ? try concrete.hcReadAndGDNGPUBuffer(
+                    layer: layer, position: position,
+                    pendingMLPWriteLayer: pendingMLPWriteLayer, pendingMOEBuf: pendingMOEBuf
+                )
+                : try concrete.hcReadAndQSAGPUBuffer(
+                    layer: layer, position: position,
+                    pendingMLPWriteLayer: pendingMLPWriteLayer, pendingMOEBuf: pendingMOEBuf
+                )
+        }
+        try reduceBufferInPlace(attnBuf, count: Self.hiddenDim, layer: layerID, phase: .attention, trace: &trace)
+        let routes = try perform(.routerTop10, trace: &trace) {
+            let r = try concrete.hcWriteReadRouterRoutesGPU(
+                layer: layer, attnOutBuf: attnBuf, topK: Self.topK
+            )
+            guard r.count == Self.topK else { throw DistributedLayerError.invalidRouteCount(r.count) }
+            return r
+        }
+        let (reservation, routedSlices) = try perform(.cacheResolve, trace: &trace) {
+            let plan = try RoutePlan(layer: layerID, expertIDs: routes.map { UInt16($0.expertID) })
+            let reservation = cache.reserve(plan: plan)
+            cacheReservation = reservation
+            let slices = try zip(routes, reservation.lookups).map { route, lookup in
+                DistributedRoutedSlice(
+                    route: route, cache: lookup,
+                    slice: try layout.routedSlice(layer: layerID, expert: UInt16(route.expertID), rank: rank)
+                )
+            }
+            return (reservation, slices)
+        }
+        var cacheHits = 0
+        for s in routedSlices {
+            if s.cache.isHit {
+                cacheHits += 1
+            } else {
+                let channels = Int(s.slice.channelCount)
+                let raw = channels * 2 * (Self.hiddenDim / 64) * 36 + Self.hiddenDim * (channels / 64) * 36
+                cacheMissBytesTotal &+= UInt64((raw + 16_383) / 16_384 * 16_384)
+            }
+        }
+        cacheHitTotal &+= UInt64(cacheHits)
+        let missCount = routedSlices.count - cacheHits
+        cacheMissTotal &+= UInt64(missCount)
+        trace[trace.count - 1].cacheHits = cacheHits
+        trace[trace.count - 1].cacheMisses = missCount
+        let sharedSlice = try layout.sharedSlice(layer: layerID, rank: rank)
+        if prefetchMax > 0 {
+            let predicted = prefetcher.recordAndPredictNext(
+                layer: layer, routedExperts: routes.map(\.expertID), maxPrefetch: prefetchMax
+            )
+            concrete.prefetchExpertKeys(predicted)
+        }
+        let moeBuf: MTLBuffer
+        if missCount > 0 {
+            moeBuf = try perform(.cacheLoad, trace: &trace) {
+                try concrete.executeDecodeMoEWithAsyncMissesGPUBuffer(
+                    layer: layer, slices: routedSlices, sharedSlice: sharedSlice
+                )
+            }
+        } else {
+            moeBuf = try perform(.routedQ4Partial, trace: &trace) {
+                try concrete.routedAndSharedPartialGPUBuffer(
+                    layer: layer, slices: routedSlices, sharedSlice: sharedSlice
+                )
+            }
+        }
+        try reduceBufferInPlace(moeBuf, count: Self.hiddenDim, layer: layerID, phase: .moe, trace: &trace)
+        backend.commitExpertSlices()
+        cache.commit(reservation)
+        cacheCommitted = true
+        return moeBuf
+    }
+
     public func executeDecodeGPU(
         layer: Int,
         position: Int,
@@ -792,6 +915,21 @@ public final class DistributedLayerExecutor {
             }
         }
         return output
+    }
+
+    private func reduceBufferInPlace(
+        _ buffer: MTLBuffer, count: Int, layer: UInt8,
+        phase: DistributedReductionPhase,
+        trace: inout [DistributedLayerTraceEntry]
+    ) throws {
+        let step: DistributedLayerStep = phase == .attention ? .attentionAllReduce : .moeAllReduce
+        try perform(step, trace: &trace) {
+            let ptr = buffer.contents().assumingMemoryBound(to: Float.self)
+            try allReduce.allReduceFP32Buffer(inPlace: ptr, count: count, layer: layer, phase: phase)
+            for i in 0..<count where !ptr[i].isFinite {
+                throw DistributedLayerError.nonFiniteOutput(step)
+            }
+        }
     }
 
     private func reduce(

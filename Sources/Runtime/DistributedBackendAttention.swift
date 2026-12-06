@@ -77,6 +77,14 @@ final class DistributedBackendAdditionalState {
     let qsaAttentionBuf: MTLBuffer
     let qsaOutBuf: MTLBuffer
     let qsaKeepAllOnesBuf: MTLBuffer
+    let gdnFusedInProjOutBuf: MTLBuffer
+    let qsaFusedInProjOutBuf: MTLBuffer
+    let pleInBuf: MTLBuffer
+    let pleOutBuf: MTLBuffer
+    var gdnFusedInProjWeights: [Int: MTLBuffer] = [:]
+    var qsaFusedInProjWeights: [Int: MTLBuffer] = [:]
+    var pleFusedProjWeight: MTLBuffer?
+    var pleCachedFloats: [String: [Float]] = [:]
     var gdnConvWeights: [Int: MTLBuffer] = [:]
     var gdnALogBuffers: [Int: MTLBuffer] = [:]
     var gdnDTBiasBuffers: [Int: MTLBuffer] = [:]
@@ -149,6 +157,14 @@ final class DistributedBackendAdditionalState {
         qsaOutBuf = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
         qsaKeepAllOnesBuf = try context.makeSharedBuffer(byteCount: max(1, configuration.indexerBudget))
         memset(qsaKeepAllOnesBuf.contents(), 1, max(1, configuration.indexerBudget))
+        let gdnFusedRows = localQ * 2 + localV * 2 + configuration.gdnLocalValueHeads * 2
+        gdnFusedInProjOutBuf = try context.makeSharedBuffer(byteCount: gdnFusedRows * 4)
+        let qsaFusedRows = qsaLocalQ + qsaLocalKV * 2 + qsaIQRows + qsaIKRows
+        qsaFusedInProjOutBuf = try context.makeSharedBuffer(byteCount: qsaFusedRows * 4)
+        let pleEmbDim = configuration.pleHeads * configuration.pleHeadDim
+        let pleOutRows = configuration.hcStreams * configuration.hiddenDim + configuration.hiddenDim
+        pleInBuf = try context.makeSharedBuffer(byteCount: pleEmbDim * 4)
+        pleOutBuf = try context.makeSharedBuffer(byteCount: pleOutRows * 4)
     }
 
     func ensureSeqCapacity(_ requiredPositions: Int, context: MetalContext) throws {
@@ -370,22 +386,8 @@ extension DistributedBackend: DistributedQSAObserving {
             }
             let prefix = "model.language_model.layers.1.ple"
             let embeddingDim = configuration.pleHeads * configuration.pleHeadDim
-            let keyWeights = try placement(
-                named: prefix + ".key_proj.weight", shape: [UInt64(wide), UInt64(embeddingDim)],
-                logicalRange: nil, logicalDimension: 0
-            )
-            let keyBuffer = try weightBuffer(
-                placement: keyWeights, expectedBytes: wide * (embeddingDim / 64) * 68
-            )
-            let valueWeights = try placement(
-                named: prefix + ".value_proj.weight",
-                shape: [UInt64(configuration.hiddenDim), UInt64(embeddingDim)],
-                logicalRange: nil, logicalDimension: 0
-            )
-            let valueBuffer = try weightBuffer(
-                placement: valueWeights,
-                expectedBytes: configuration.hiddenDim * (embeddingDim / 64) * 68
-            )
+            let rowStride = (embeddingDim / 64) * 68
+            let fusedPLEWeight = try ensurePLEFusedProjWeight()
             let normKey = try bf16Buffer(named: prefix + ".norm_key", shape: [UInt64(wide)], label: "norm_key")
             let normQuery = try bf16Buffer(named: prefix + ".norm_query", shape: [UInt64(wide)], label: "norm_query")
             let normConv = try bf16Buffer(named: prefix + ".norm_conv", shape: [UInt64(wide)], label: "norm_conv")
@@ -395,15 +397,34 @@ extension DistributedBackend: DistributedQSAObserving {
             } else {
                 conv = try bf16Buffer(named: prefix + ".conv1d", shape: [UInt64(wide), 4], label: "conv1d")
             }
-            let gatheredFloat = gathered.map(Float.init)
-            let key = try q8ProjectExisting(
-                buffer: keyBuffer, rows: wide, columns: embeddingDim,
-                input: gatheredFloat, operation: "ple.key_projection"
-            )
-            let value = try q8ProjectExisting(
-                buffer: valueBuffer, rows: configuration.hiddenDim, columns: embeddingDim,
-                input: gatheredFloat, operation: "ple.value_projection"
-            )
+            let inPtr = additionalState.pleInBuf.contents().bindMemory(to: Float.self, capacity: embeddingDim)
+            for i in 0..<embeddingDim { inPtr[i] = Float(gathered[i]) }
+            let outRows = wide + configuration.hiddenDim
+            try gpu("ple.fused_kv") { command in
+                guard let enc = command.makeComputeCommandEncoder() else {
+                    throw MetalBackendError.encoderCreationFailed
+                }
+                MetalOps.dispatchInlineQ8GEMV(
+                    context: context, encoder: enc,
+                    tiles: fusedPLEWeight, tilesOffset: 0,
+                    x: additionalState.pleInBuf, y: additionalState.pleOutBuf, yOffset: 0,
+                    rows: wide, cols: embeddingDim
+                )
+                MetalOps.dispatchInlineQ8GEMV(
+                    context: context, encoder: enc,
+                    tiles: fusedPLEWeight, tilesOffset: wide * rowStride,
+                    x: additionalState.pleInBuf, y: additionalState.pleOutBuf, yOffset: wide * 4,
+                    rows: configuration.hiddenDim, cols: embeddingDim
+                )
+                MetalOps.dispatchRoundFP16Inplace(
+                    context: context, encoder: enc,
+                    buffer: additionalState.pleOutBuf, count: outRows
+                )
+                enc.endEncoding()
+            }
+            let kvPtr = additionalState.pleOutBuf.contents().bindMemory(to: Float.self, capacity: outRows)
+            let key = Array(UnsafeBufferPointer(start: kvPtr, count: wide))
+            let value = Array(UnsafeBufferPointer(start: kvPtr.advanced(by: wide), count: configuration.hiddenDim))
             let result = try fixedFP16PLE(
                 residual: residual, key: key, value: value,
                 normKey: bf16Values(normKey), normQuery: bf16Values(normQuery),
@@ -423,6 +444,200 @@ extension DistributedBackend: DistributedQSAObserving {
         let count = buffer.length / 2
         let pointer = buffer.contents().bindMemory(to: UInt16.self, capacity: count)
         return (0..<count).map { BF16.toFloat(pointer[$0]) }
+    }
+
+    private func cachedPLEBF16Floats(named name: String, buffer: MTLBuffer) -> [Float] {
+        if let cached = additionalState.pleCachedFloats[name] { return cached }
+        let vals = bf16Values(buffer)
+        additionalState.pleCachedFloats[name] = vals
+        return vals
+    }
+
+    private func ensurePLEFusedProjWeight() throws -> MTLBuffer {
+        if let cached = additionalState.pleFusedProjWeight { return cached }
+        let wide = configuration.hiddenDim * configuration.hcStreams
+        let dim = configuration.hiddenDim
+        let embeddingDim = configuration.pleHeads * configuration.pleHeadDim
+        let rowStride = (embeddingDim / 64) * 68
+        let prefix = "model.language_model.layers.1.ple"
+        let totalRows = wide + dim
+        let buf = try context.makeSharedBuffer(byteCount: totalRows * rowStride)
+        let dst = buf.contents()
+        try readQ8SliceIntoBuffer(
+            named: prefix + ".key_proj.weight",
+            shape: [UInt64(wide), UInt64(embeddingDim)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: wide * rowStride,
+            destination: dst
+        )
+        try readQ8SliceIntoBuffer(
+            named: prefix + ".value_proj.weight",
+            shape: [UInt64(dim), UInt64(embeddingDim)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: dim * rowStride,
+            destination: dst.advanced(by: wide * rowStride)
+        )
+        additionalState.pleFusedProjWeight = buf
+        return buf
+    }
+
+    public func executePLEFromGPUDecode(
+        token: Int,
+        previousTokens: [Int],
+        layer0MOEBuf: MTLBuffer,
+        transport: any DistributedPLEAllGathering
+    ) throws {
+        guard configuration.pleHeads == 16 else {
+            throw DistributedBackendError.invalidShape("PLE")
+        }
+        let wide = configuration.hiddenDim * configuration.hcStreams
+        let dim = configuration.hiddenDim
+        let streams = configuration.hcStreams
+        let embeddingDim = configuration.pleHeads * configuration.pleHeadDim
+        let rows = try pleRows(token: token, previousTokens: previousTokens)
+        let localHeads = try PLEAssignment.heads(for: rank)
+        var local = [Float16]()
+        local.reserveCapacity(localHeads.count * configuration.pleHeadDim)
+        for head in localHeads {
+            local.append(contentsOf: try readPLERow(rows[Int(head)]))
+        }
+        let gathered = try measure(.network, operation: "ple.all_gather") {
+            try transport.allGatherPLEFP16(local)
+        }
+        guard gathered.count == embeddingDim else {
+            throw DistributedBackendError.invalidShape("PLE all-gather")
+        }
+        let l0Pref = try hcPrefix(layer: 0, phase: .mlp)
+        let l0InjectWeight = try q8WeightBuffer(
+            named: l0Pref + ".block_inject_weight.weight",
+            shape: [UInt64(streams), UInt64(wide)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: streams * (wide / 64) * 68
+        )
+        let prefix = "model.language_model.layers.1.ple"
+        let fusedPLEWeight = try ensurePLEFusedProjWeight()
+        let normKeyBuf = try bf16Buffer(named: prefix + ".norm_key", shape: [UInt64(wide)], label: "norm_key")
+        let normQueryBuf = try bf16Buffer(named: prefix + ".norm_query", shape: [UInt64(wide)], label: "norm_query")
+        let normConvBuf = try bf16Buffer(named: prefix + ".norm_conv", shape: [UInt64(wide)], label: "norm_conv")
+        let convBuf: MTLBuffer
+        if let c3d = try? bf16Buffer(named: prefix + ".conv1d", shape: [UInt64(wide), 1, 4], label: "conv1d") {
+            convBuf = c3d
+        } else {
+            convBuf = try bf16Buffer(named: prefix + ".conv1d", shape: [UInt64(wide), 4], label: "conv1d")
+        }
+        let normKey = cachedPLEBF16Floats(named: "norm_key", buffer: normKeyBuf)
+        let normQuery = cachedPLEBF16Floats(named: "norm_query", buffer: normQueryBuf)
+        let normConv = cachedPLEBF16Floats(named: "norm_conv", buffer: normConvBuf)
+        let convWeight = cachedPLEBF16Floats(named: "conv1d", buffer: convBuf)
+
+        let inPtr = additionalState.pleInBuf.contents().bindMemory(to: Float.self, capacity: embeddingDim)
+        for i in 0..<embeddingDim { inPtr[i] = Float(gathered[i]) }
+        let outRows = wide + dim
+        try gpu("ple.fused_l0_kv") { command in
+            guard let enc = command.makeComputeCommandEncoder() else {
+                throw MetalBackendError.encoderCreationFailed
+            }
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: enc,
+                tiles: l0InjectWeight, x: state.normedWide, y: scratchHCLogits,
+                rows: streams, cols: wide
+            )
+            MetalOps.dispatchHCWriteInjectLogits(
+                context: context, encoder: enc,
+                wide: state.wideResidual, blockOut: layer0MOEBuf,
+                logits: scratchHCLogits, hiddenDim: dim, streams: streams
+            )
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: enc,
+                tiles: fusedPLEWeight, x: additionalState.pleInBuf, y: additionalState.pleOutBuf,
+                rows: outRows, cols: embeddingDim
+            )
+            MetalOps.dispatchRoundFP16Inplace(
+                context: context, encoder: enc,
+                buffer: additionalState.pleOutBuf, count: outRows
+            )
+            enc.endEncoding()
+        }
+
+        // Zero-allocation in-place exact FP16-matching PLE update directly on wideResidual + pleState.
+        let widePtr = state.wideResidual.contents().bindMemory(to: Float.self, capacity: wide)
+        let kvPtr = additionalState.pleOutBuf.contents().bindMemory(to: Float.self, capacity: outRows)
+        let keyPtr = UnsafePointer(kvPtr)
+        let valPtr = UnsafePointer(kvPtr).advanced(by: wide)
+        let histPtr = additionalState.pleState.history.contents().bindMemory(to: Float.self, capacity: 9 * wide)
+        let nextHistPtr = additionalState.pleState.nextHistory.contents().bindMemory(to: Float.self, capacity: 9 * wide)
+        // Use scratchBatchWide / scratchBatchAttnNorm / scratchBatchMLPNorm (each >= 10,240 floats, unused in B=1 decode) as zero-alloc scratch!
+        let keyNormedPtr = scratchBatchWide.contents().bindMemory(to: Float.self, capacity: wide)
+        let queryNormedPtr = scratchBatchAttnNorm.contents().bindMemory(to: Float.self, capacity: wide)
+        let gatedPtr = scratchBatchMLPNorm.contents().bindMemory(to: Float.self, capacity: wide)
+
+        normKey.withUnsafeBufferPointer { nkBuf in
+            normQuery.withUnsafeBufferPointer { nqBuf in
+                let nk = nkBuf.baseAddress!
+                let nq = nqBuf.baseAddress!
+                for s in 0..<streams {
+                    let base = s * dim
+                    var sumK: Float = 0
+                    var sumQ: Float = 0
+                    for c in 0..<dim {
+                        let kv = keyPtr[base + c]
+                        let qv = Float(Float16(widePtr[base + c]))
+                        sumK += kv * kv
+                        sumQ += qv * qv
+                    }
+                    let scK = 1.0 / sqrt(sumK / Float(dim) + 1e-6)
+                    let scQ = 1.0 / sqrt(sumQ / Float(dim) + 1e-6)
+                    for c in 0..<dim {
+                        let idx = base + c
+                        keyNormedPtr[idx] = Float(Float16(keyPtr[idx] * scK * nk[idx]))
+                        queryNormedPtr[idx] = Float(Float16(Float(Float16(widePtr[idx])) * scQ * nq[idx]))
+                    }
+                    var dot: Float = 0
+                    for c in 0..<dim {
+                        let idx = base + c
+                        dot += keyNormedPtr[idx] * queryNormedPtr[idx]
+                    }
+                    let score = Float(Float16(dot / sqrt(Float(dim))))
+                    let root = sqrt(max(abs(score), 1e-6))
+                    let gate = Float(Float16(1.0 / (1.0 + exp(-(score < 0 ? -root : root)))))
+                    for c in 0..<dim {
+                        gatedPtr[base + c] = Float(Float16(valPtr[c] * gate))
+                    }
+                }
+            }
+        }
+        // Shift rows 1..<9 -> 0..<8 in one C memcpy!
+        memcpy(nextHistPtr, histPtr.advanced(by: wide), 8 * wide * MemoryLayout<Float>.stride)
+        let lastHistRow = nextHistPtr.advanced(by: 8 * wide)
+        normConv.withUnsafeBufferPointer { ncBuf in
+            convWeight.withUnsafeBufferPointer { cwBuf in
+                let nc = ncBuf.baseAddress!
+                let cw = cwBuf.baseAddress!
+                for s in 0..<streams {
+                    let base = s * dim
+                    var sumG: Float = 0
+                    for c in 0..<dim {
+                        let gv = gatedPtr[base + c]
+                        sumG += gv * gv
+                    }
+                    let scG = 1.0 / sqrt(sumG / Float(dim) + 1e-6)
+                    for c in 0..<dim {
+                        let ch = base + c
+                        let normVal = Float(Float16(gatedPtr[ch] * scG * nc[ch]))
+                        lastHistRow[ch] = Float(Float16(normVal))
+                        var v = cw[ch * 4] * Float(Float16(histPtr[ch]))
+                        v += cw[ch * 4 + 1] * Float(Float16(histPtr[3 * wide + ch]))
+                        v += cw[ch * 4 + 2] * Float(Float16(histPtr[6 * wide + ch]))
+                        v += cw[ch * 4 + 3] * normVal
+                        let activated = Float16(v / (1.0 + exp(-v)))
+                        let first = Float16(Float(Float16(widePtr[ch])) + gatedPtr[ch])
+                        widePtr[ch] = Float(Float16(Float(first) + Float(activated)))
+                    }
+                }
+            }
+        }
+        additionalState.pleState.advance()
+        additionalState.lastPLEObservation = DistributedPLEObservation(rowIDs: rows)
     }
 
     private func fixedFP16PLE(
@@ -635,11 +850,77 @@ extension DistributedBackend: DistributedQSAObserving {
         return output
     }
 
+    public func hcReadAndGDNGPUBuffer(
+        layer: Int, position: Int,
+        pendingMLPWriteLayer: Int? = nil, pendingMOEBuf: MTLBuffer? = nil
+    ) throws -> MTLBuffer {
+        guard layer >= 0, layer < 48, (layer + 1) % 4 != 0 else {
+            throw DistributedBackendError.invalidShape("GDN layer")
+        }
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        guard position == additionalState.gdnPositions[layer] else {
+            throw DistributedBackendError.invalidPosition(
+                layer: layer, expected: additionalState.gdnPositions[layer], actual: position
+            )
+        }
+        let hcPref = try hcPrefix(layer: layer, phase: .attention)
+        let hcNorm = try bf16Buffer(named: hcPref + ".hc_norm", shape: [UInt64(wide)], label: "hc_norm")
+        let hcDown = try q8WeightBuffer(
+            named: hcPref + ".input_mix_weight_down.weight",
+            shape: [UInt64(configuration.hcLowRank), UInt64(wide)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: configuration.hcLowRank * (wide / 64) * 68
+        )
+        let hcUp = try q8WeightBuffer(
+            named: hcPref + ".input_mix_weight_up.weight",
+            shape: [UInt64(wide), UInt64(configuration.hcLowRank)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: wide * (configuration.hcLowRank / 64) * 68
+        )
+        let pendingWriteBuf: (injectWeight: MTLBuffer, moeBuf: MTLBuffer)?
+        if let prevLayer = pendingMLPWriteLayer, let prevBuf = pendingMOEBuf {
+            let prevPref = try hcPrefix(layer: prevLayer, phase: .mlp)
+            let injectWeight = try q8WeightBuffer(
+                named: prevPref + ".block_inject_weight.weight",
+                shape: [UInt64(configuration.hcStreams), UInt64(wide)],
+                logicalRange: nil, logicalDimension: 0,
+                expectedBytes: configuration.hcStreams * (wide / 64) * 68
+            )
+            pendingWriteBuf = (injectWeight: injectWeight, moeBuf: prevBuf)
+        } else {
+            pendingWriteBuf = nil
+        }
+        try performGDNToBuffer(
+            layer: layer, position: position, input: [],
+            fusedHC: (norm: hcNorm, down: hcDown, up: hcUp),
+            pendingMLPWriteBuf: pendingWriteBuf
+        )
+        additionalState.gdnPositions[layer] += 1
+        state.currentPosition = max(state.currentPosition, position + 1)
+        return additionalState.gdnOutBuf
+    }
+
     private func performGDN(
         layer: Int, position: Int, input: [Float],
         fusedHC: (norm: MTLBuffer, down: MTLBuffer, up: MTLBuffer)? = nil,
         pendingMLPWrite: (injectWeight: MTLBuffer, moeOutput: [Float])? = nil
     ) throws -> [Float] {
+        let pendingWriteBuf: (injectWeight: MTLBuffer, moeBuf: MTLBuffer)?
+        if let pending = pendingMLPWrite {
+            try copy(pending.moeOutput, to: state.blockOut)
+            pendingWriteBuf = (injectWeight: pending.injectWeight, moeBuf: state.blockOut)
+        } else {
+            pendingWriteBuf = nil
+        }
+        try performGDNToBuffer(
+            layer: layer, position: position, input: input,
+            fusedHC: fusedHC, pendingMLPWriteBuf: pendingWriteBuf
+        )
+        return floats(additionalState.gdnOutBuf, count: configuration.hiddenDim)
+    }
+
+    private func ensureGDNFusedInProjWeight(layer: Int) throws -> MTLBuffer {
+        if let cached = additionalState.gdnFusedInProjWeights[layer] { return cached }
         let keyHeads = configuration.gdnLocalKeyHeads * 4
         let valueHeads = configuration.gdnLocalValueHeads * 4
         let qRows = keyHeads * configuration.gdnKeyDim
@@ -647,24 +928,75 @@ extension DistributedBackend: DistributedQSAObserving {
         let totalRows = qRows * 2 + vRows
         let localQ = configuration.gdnLocalKeyHeads * configuration.gdnKeyDim
         let localV = configuration.gdnLocalValueHeads * configuration.gdnValueDim
+        let localVH = configuration.gdnLocalValueHeads
         let qkvCount = localQ * 2 + localV
+        let fusedRows = qkvCount + localV + localVH * 2
+        let rowStride = (configuration.hiddenDim / 64) * 68
         let prefix = "model.language_model.layers.\(layer).linear_attn"
         let ranges = [
             UInt64(Int(rank.rawValue) * localQ),
             UInt64(qRows + Int(rank.rawValue) * localQ),
             UInt64(qRows * 2 + Int(rank.rawValue) * localV),
         ]
-        var qkvBuffers: [(MTLBuffer, Int)] = []
+        let buf = try context.makeSharedBuffer(byteCount: fusedRows * rowStride)
+        var dstOff = 0
+        let dst = buf.contents()
         for (index, offset) in ranges.enumerated() {
             let rows = index == 2 ? localV : localQ
-            let w = try q8WeightBuffer(
+            try readQ8SliceIntoBuffer(
                 named: prefix + ".in_proj_qkv.weight",
                 shape: [UInt64(totalRows), UInt64(configuration.hiddenDim)],
                 logicalRange: (offset, UInt64(rows)), logicalDimension: 0,
-                expectedBytes: rows * (configuration.hiddenDim / 64) * 68
+                expectedBytes: rows * rowStride, destination: dst.advanced(by: dstOff)
             )
-            qkvBuffers.append((w, rows))
+            dstOff += rows * rowStride
         }
+        try readQ8SliceIntoBuffer(
+            named: prefix + ".in_proj_z.weight",
+            shape: [UInt64(vRows), UInt64(configuration.hiddenDim)],
+            logicalRange: (UInt64(Int(rank.rawValue) * localV), UInt64(localV)), logicalDimension: 0,
+            expectedBytes: localV * rowStride, destination: dst.advanced(by: dstOff)
+        )
+        dstOff += localV * rowStride
+        try readQ8SliceIntoBuffer(
+            named: prefix + ".in_proj_a.weight",
+            shape: [UInt64(valueHeads), UInt64(configuration.hiddenDim)],
+            logicalRange: (UInt64(Int(rank.rawValue) * localVH), UInt64(localVH)), logicalDimension: 0,
+            expectedBytes: localVH * rowStride, destination: dst.advanced(by: dstOff)
+        )
+        dstOff += localVH * rowStride
+        try readQ8SliceIntoBuffer(
+            named: prefix + ".in_proj_b.weight",
+            shape: [UInt64(valueHeads), UInt64(configuration.hiddenDim)],
+            logicalRange: (UInt64(Int(rank.rawValue) * localVH), UInt64(localVH)), logicalDimension: 0,
+            expectedBytes: localVH * rowStride, destination: dst.advanced(by: dstOff)
+        )
+        additionalState.gdnFusedInProjWeights[layer] = buf
+        return buf
+    }
+
+    private func performGDNToBuffer(
+        layer: Int, position: Int, input: [Float],
+        fusedHC: (norm: MTLBuffer, down: MTLBuffer, up: MTLBuffer)? = nil,
+        pendingMLPWriteBuf: (injectWeight: MTLBuffer, moeBuf: MTLBuffer)? = nil
+    ) throws {
+        let keyHeads = configuration.gdnLocalKeyHeads * 4
+        let valueHeads = configuration.gdnLocalValueHeads * 4
+        let qRows = keyHeads * configuration.gdnKeyDim
+        let vRows = valueHeads * configuration.gdnValueDim
+        let totalRows = qRows * 2 + vRows
+        let localQ = configuration.gdnLocalKeyHeads * configuration.gdnKeyDim
+        let localV = configuration.gdnLocalValueHeads * configuration.gdnValueDim
+        let localVH = configuration.gdnLocalValueHeads
+        let qkvCount = localQ * 2 + localV
+        let fusedRows = qkvCount + localV + localVH * 2
+        let prefix = "model.language_model.layers.\(layer).linear_attn"
+        let ranges = [
+            UInt64(Int(rank.rawValue) * localQ),
+            UInt64(qRows + Int(rank.rawValue) * localQ),
+            UInt64(qRows * 2 + Int(rank.rawValue) * localV),
+        ]
+        let fusedInProjBuf = try ensureGDNFusedInProjWeight(layer: layer)
         let convBuffer: MTLBuffer
         if let cached = additionalState.gdnConvWeights[layer] {
             convBuffer = cached
@@ -690,37 +1022,16 @@ extension DistributedBackend: DistributedQSAObserving {
             additionalState.gdnConvWeights[layer] = buf
             convBuffer = buf
         }
-        let zBuf = try q8WeightBuffer(
-            named: prefix + ".in_proj_z.weight",
-            shape: [UInt64(vRows), UInt64(configuration.hiddenDim)],
-            logicalRange: (UInt64(Int(rank.rawValue) * localV), UInt64(localV)),
-            logicalDimension: 0,
-            expectedBytes: localV * (configuration.hiddenDim / 64) * 68
-        )
-        let aBuf = try q8WeightBuffer(
-            named: prefix + ".in_proj_a.weight",
-            shape: [UInt64(valueHeads), UInt64(configuration.hiddenDim)],
-            logicalRange: (UInt64(Int(rank.rawValue) * configuration.gdnLocalValueHeads), UInt64(configuration.gdnLocalValueHeads)),
-            logicalDimension: 0,
-            expectedBytes: configuration.gdnLocalValueHeads * (configuration.hiddenDim / 64) * 68
-        )
-        let bBuf = try q8WeightBuffer(
-            named: prefix + ".in_proj_b.weight",
-            shape: [UInt64(valueHeads), UInt64(configuration.hiddenDim)],
-            logicalRange: (UInt64(Int(rank.rawValue) * configuration.gdnLocalValueHeads), UInt64(configuration.gdnLocalValueHeads)),
-            logicalDimension: 0,
-            expectedBytes: configuration.gdnLocalValueHeads * (configuration.hiddenDim / 64) * 68
-        )
         let aLogBuf: MTLBuffer
         if let cached = additionalState.gdnALogBuffers[layer] {
             aLogBuf = cached
         } else {
             let p = try placement(
                 named: prefix + ".A_log", shape: [UInt64(valueHeads)],
-                logicalRange: (UInt64(Int(rank.rawValue) * configuration.gdnLocalValueHeads), UInt64(configuration.gdnLocalValueHeads)),
+                logicalRange: (UInt64(Int(rank.rawValue) * localVH), UInt64(localVH)),
                 logicalDimension: 0
             )
-            let buf = try weightBuffer(placement: p, expectedBytes: configuration.gdnLocalValueHeads * 2)
+            let buf = try weightBuffer(placement: p, expectedBytes: localVH * 2)
             additionalState.gdnALogBuffers[layer] = buf
             aLogBuf = buf
         }
@@ -730,10 +1041,10 @@ extension DistributedBackend: DistributedQSAObserving {
         } else {
             let p = try placement(
                 named: prefix + ".dt_bias", shape: [UInt64(valueHeads)],
-                logicalRange: (UInt64(Int(rank.rawValue) * configuration.gdnLocalValueHeads), UInt64(configuration.gdnLocalValueHeads)),
+                logicalRange: (UInt64(Int(rank.rawValue) * localVH), UInt64(localVH)),
                 logicalDimension: 0
             )
-            let buf = try weightBuffer(placement: p, expectedBytes: configuration.gdnLocalValueHeads * 2)
+            let buf = try weightBuffer(placement: p, expectedBytes: localVH * 2)
             additionalState.gdnDTBiasBuffers[layer] = buf
             dtBiasBuf = buf
         }
@@ -756,127 +1067,107 @@ extension DistributedBackend: DistributedQSAObserving {
             for i in 0..<configuration.hiddenDim { inDst[i] = Float(Float16(input[i])) }
             gdnX = additionalState.gdnInBuf
         }
-        let repeatFactor = configuration.gdnLocalValueHeads / configuration.gdnLocalKeyHeads
+        let repeatFactor = localVH / configuration.gdnLocalKeyHeads
         let wide = configuration.hcStreams * configuration.hiddenDim
         let hcANE = fusedHC != nil && anePrefillActive && anePrefillRegistry != nil
         if hcANE, let hc = fusedHC {
             try aneAttentionHCUp(layer: layer, hc: hc)
         }
-        if let pending = pendingMLPWrite {
-            try copy(pending.moeOutput, to: state.blockOut)
-        }
+        let fusedOut = additionalState.gdnFusedInProjOutBuf
+        let zOff = qkvCount * 4
+        let aOff = (qkvCount + localV) * 4
+        let bOff = (qkvCount + localV + localVH) * 4
         try gpu(hcANE ? "gdn.core" : "gdn.fused") { command in
-            if let pending = pendingMLPWrite {
-                try MetalOps.encodeInlineQ8GEMV(
-                    context: context, commandBuffer: command,
+            guard let enc = command.makeComputeCommandEncoder() else {
+                throw MetalBackendError.encoderCreationFailed
+            }
+            if let pending = pendingMLPWriteBuf {
+                MetalOps.dispatchInlineQ8GEMV(
+                    context: context, encoder: enc,
                     tiles: pending.injectWeight, x: state.normedWide, y: scratchHCLogits,
                     rows: configuration.hcStreams, cols: wide
                 )
-                try MetalOps.encodeHCWriteInjectLogits(
-                    context: context, commandBuffer: command,
-                    wide: state.wideResidual, blockOut: state.blockOut,
+                MetalOps.dispatchHCWriteInjectLogits(
+                    context: context, encoder: enc,
+                    wide: state.wideResidual, blockOut: pending.moeBuf,
                     logits: scratchHCLogits, hiddenDim: configuration.hiddenDim,
                     streams: configuration.hcStreams
                 )
             }
             if !hcANE, let hc = fusedHC {
-                try MetalOps.encodeHCGroupedRMSNorm(
-                    context: context, commandBuffer: command,
+                MetalOps.dispatchHCGroupedRMSNorm(
+                    context: context, encoder: enc,
                     wide: state.wideResidual, gammaBF16: hc.norm, out: state.normedWide,
                     hiddenDim: configuration.hiddenDim, roundToFP16: true
                 )
-                try MetalOps.encodeInlineQ8GEMV(
-                    context: context, commandBuffer: command,
+                MetalOps.dispatchInlineQ8GEMV(
+                    context: context, encoder: enc,
                     tiles: hc.down, x: state.normedWide, y: scratchHCDown,
                     rows: configuration.hcLowRank, cols: wide
                 )
-                try MetalOps.encodeHCSiLUScaleFP16(
-                    context: context, commandBuffer: command,
+                MetalOps.dispatchHCSiLUScaleFP16(
+                    context: context, encoder: enc,
                     data: scratchHCDown, count: configuration.hcLowRank, streams: configuration.hcStreams
                 )
-                try MetalOps.encodeInlineQ8GEMV(
-                    context: context, commandBuffer: command,
+                MetalOps.dispatchInlineQ8GEMV(
+                    context: context, encoder: enc,
                     tiles: hc.up, x: scratchHCDown, y: scratchHCMixed,
                     rows: wide, cols: configuration.hcLowRank
                 )
-                try MetalOps.encodeHCReadMixFP16(
-                    context: context, commandBuffer: command,
+                MetalOps.dispatchHCReadMixFP16(
+                    context: context, encoder: enc,
                     normalized: state.normedWide, mixed: scratchHCMixed, out: scratchHCOut,
                     hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
                 )
             }
-            try MetalOps.encodeInlineQ8GEMV(
-                context: context, commandBuffer: command,
-                tiles: qkvBuffers[0].0, x: gdnX,
-                y: additionalState.gdnQKVBuf, yOffset: 0,
-                rows: localQ, cols: configuration.hiddenDim
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: enc,
+                tiles: fusedInProjBuf, x: gdnX, y: fusedOut,
+                rows: fusedRows, cols: configuration.hiddenDim
             )
-            try MetalOps.encodeInlineQ8GEMV(
-                context: context, commandBuffer: command,
-                tiles: qkvBuffers[1].0, x: gdnX,
-                y: additionalState.gdnQKVBuf, yOffset: localQ * 4,
-                rows: localQ, cols: configuration.hiddenDim
-            )
-            try MetalOps.encodeInlineQ8GEMV(
-                context: context, commandBuffer: command,
-                tiles: qkvBuffers[2].0, x: gdnX,
-                y: additionalState.gdnQKVBuf, yOffset: localQ * 2 * 4,
-                rows: localV, cols: configuration.hiddenDim
-            )
-            try MetalOps.encodeInlineQ8GEMV(
-                context: context, commandBuffer: command,
-                tiles: zBuf, x: gdnX, y: additionalState.gdnZBuf,
-                rows: localV, cols: configuration.hiddenDim
-            )
-            try MetalOps.encodeInlineQ8GEMV(
-                context: context, commandBuffer: command,
-                tiles: aBuf, x: gdnX, y: additionalState.gdnABuf,
-                rows: configuration.gdnLocalValueHeads, cols: configuration.hiddenDim
-            )
-            try MetalOps.encodeInlineQ8GEMV(
-                context: context, commandBuffer: command,
-                tiles: bBuf, x: gdnX, y: additionalState.gdnBBuf,
-                rows: configuration.gdnLocalValueHeads, cols: configuration.hiddenDim
-            )
-            try MetalOps.encodeGDNConvDecode(
-                context: context, commandBuffer: command,
-                x: additionalState.gdnQKVBuf, state: state.gdnConvStates[index], weightBF16: convBuffer,
+            MetalOps.dispatchGDNConvDecode(
+                context: context, encoder: enc,
+                x: fusedOut, xOffset: 0, state: state.gdnConvStates[index], weightBF16: convBuffer,
                 out: additionalState.gdnConvOutBuf, channels: qkvCount, roundToFP16: true
             )
-            try MetalOps.encodeGDNPrepQKDecayBeta(
-                context: context, commandBuffer: command,
+            MetalOps.dispatchGDNPrepQKDecayBeta(
+                context: context, encoder: enc,
                 convOut: additionalState.gdnConvOutBuf,
-                a: additionalState.gdnABuf, b: additionalState.gdnBBuf,
+                a: fusedOut, aOffset: aOff, b: fusedOut, bOffset: bOff,
                 aLogBF16: aLogBuf, dtBiasBF16: dtBiasBuf,
                 decay: additionalState.gdnDecayBuf, beta: additionalState.gdnBetaBuf,
                 keyHeads: configuration.gdnLocalKeyHeads,
-                valueHeads: configuration.gdnLocalValueHeads,
+                valueHeads: localVH,
                 keyDim: configuration.gdnKeyDim
             )
-            try MetalOps.encodeGDNDeltaDecode(
-                context: context, commandBuffer: command,
+            MetalOps.dispatchGDNDeltaDecode(
+                context: context, encoder: enc,
                 q: additionalState.gdnConvOutBuf, qOffset: 0,
                 k: additionalState.gdnConvOutBuf, kOffset: localQ * 4,
                 v: additionalState.gdnConvOutBuf, vOffset: localQ * 2 * 4,
                 decay: additionalState.gdnDecayBuf, beta: additionalState.gdnBetaBuf,
                 state: state.gdnRecurrentStates[index], y: additionalState.gdnYBuf,
-                localHeads: configuration.gdnLocalValueHeads,
+                localHeads: localVH,
                 keyDim: configuration.gdnKeyDim, valueDim: configuration.gdnValueDim,
                 qkRepeat: repeatFactor
             )
-            try MetalOps.encodeGDNPerHeadNorm(
-                context: context, commandBuffer: command,
-                y: additionalState.gdnYBuf, z: additionalState.gdnZBuf,
+            MetalOps.dispatchGDNPerHeadNorm(
+                context: context, encoder: enc,
+                y: additionalState.gdnYBuf, z: fusedOut, zOffset: zOff,
                 weightBF16: norm, out: additionalState.gdnGatedBuf,
-                vHeads: configuration.gdnLocalValueHeads, headDim: configuration.gdnValueDim, roundToFP16: true
+                vHeads: localVH, headDim: configuration.gdnValueDim, roundToFP16: true
             )
-            try MetalOps.encodeInlineQ8GEMV(
-                context: context, commandBuffer: command,
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: enc,
                 tiles: outProjBuf, x: additionalState.gdnGatedBuf, y: additionalState.gdnOutBuf,
                 rows: configuration.hiddenDim, cols: localV
             )
+            MetalOps.dispatchRoundFP16Inplace(
+                context: context, encoder: enc,
+                buffer: additionalState.gdnOutBuf, count: configuration.hiddenDim
+            )
+            enc.endEncoding()
         }
-        return floats(additionalState.gdnOutBuf, count: configuration.hiddenDim).map { Float(Float16($0)) }
     }
 
     /// True batched Attention HC Read + GDN across `B` tokens:
@@ -936,23 +1227,14 @@ extension DistributedBackend: DistributedQSAObserving {
         let localQ = configuration.gdnLocalKeyHeads * configuration.gdnKeyDim
         let localV = configuration.gdnLocalValueHeads * configuration.gdnValueDim
         let qkvCount = localQ * 2 + localV
+        let rowStride = (configuration.hiddenDim / 64) * 68
         let prefix = "model.language_model.layers.\(layer).linear_attn"
         let ranges = [
             UInt64(Int(rank.rawValue) * localQ),
             UInt64(qRows + Int(rank.rawValue) * localQ),
             UInt64(qRows * 2 + Int(rank.rawValue) * localV),
         ]
-        var qkvBuffers: [(MTLBuffer, Int)] = []
-        for (index, offset) in ranges.enumerated() {
-            let rows = index == 2 ? localV : localQ
-            let w = try q8WeightBuffer(
-                named: prefix + ".in_proj_qkv.weight",
-                shape: [UInt64(totalRows), UInt64(configuration.hiddenDim)],
-                logicalRange: (offset, UInt64(rows)), logicalDimension: 0,
-                expectedBytes: rows * (configuration.hiddenDim / 64) * 68
-            )
-            qkvBuffers.append((w, rows))
-        }
+        let fusedInProjBuf = try ensureGDNFusedInProjWeight(layer: layer)
         let convBuffer: MTLBuffer
         if let cached = additionalState.gdnConvWeights[layer] {
             convBuffer = cached
@@ -978,27 +1260,6 @@ extension DistributedBackend: DistributedQSAObserving {
             additionalState.gdnConvWeights[layer] = buf
             convBuffer = buf
         }
-        let zBuf = try q8WeightBuffer(
-            named: prefix + ".in_proj_z.weight",
-            shape: [UInt64(vRows), UInt64(configuration.hiddenDim)],
-            logicalRange: (UInt64(Int(rank.rawValue) * localV), UInt64(localV)),
-            logicalDimension: 0,
-            expectedBytes: localV * (configuration.hiddenDim / 64) * 68
-        )
-        let aBuf = try q8WeightBuffer(
-            named: prefix + ".in_proj_a.weight",
-            shape: [UInt64(valueHeads), UInt64(configuration.hiddenDim)],
-            logicalRange: (UInt64(Int(rank.rawValue) * configuration.gdnLocalValueHeads), UInt64(configuration.gdnLocalValueHeads)),
-            logicalDimension: 0,
-            expectedBytes: configuration.gdnLocalValueHeads * (configuration.hiddenDim / 64) * 68
-        )
-        let bBuf = try q8WeightBuffer(
-            named: prefix + ".in_proj_b.weight",
-            shape: [UInt64(valueHeads), UInt64(configuration.hiddenDim)],
-            logicalRange: (UInt64(Int(rank.rawValue) * configuration.gdnLocalValueHeads), UInt64(configuration.gdnLocalValueHeads)),
-            logicalDimension: 0,
-            expectedBytes: configuration.gdnLocalValueHeads * (configuration.hiddenDim / 64) * 68
-        )
         let aLogBuf: MTLBuffer
         if let cached = additionalState.gdnALogBuffers[layer] {
             aLogBuf = cached
@@ -1122,32 +1383,32 @@ extension DistributedBackend: DistributedQSAObserving {
             )
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: qkvBuffers[0].0, x: scratchBatchHCOut, y: additionalState.gdnBatchQBuf,
+                tiles: fusedInProjBuf, tilesOffset: 0, x: scratchBatchHCOut, y: additionalState.gdnBatchQBuf,
                 rows: localQ, cols: configuration.hiddenDim, tokenCount: B
             )
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: qkvBuffers[1].0, x: scratchBatchHCOut, y: additionalState.gdnBatchKBuf,
+                tiles: fusedInProjBuf, tilesOffset: localQ * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchKBuf,
                 rows: localQ, cols: configuration.hiddenDim, tokenCount: B
             )
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: qkvBuffers[2].0, x: scratchBatchHCOut, y: additionalState.gdnBatchVBuf,
+                tiles: fusedInProjBuf, tilesOffset: 2 * localQ * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchVBuf,
                 rows: localV, cols: configuration.hiddenDim, tokenCount: B
             )
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: zBuf, x: scratchBatchHCOut, y: additionalState.gdnBatchZBuf,
+                tiles: fusedInProjBuf, tilesOffset: qkvCount * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchZBuf,
                 rows: localV, cols: configuration.hiddenDim, tokenCount: B
             )
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: aBuf, x: scratchBatchHCOut, y: additionalState.gdnBatchABuf,
+                tiles: fusedInProjBuf, tilesOffset: (qkvCount + localV) * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchABuf,
                 rows: vHeads, cols: configuration.hiddenDim, tokenCount: B
             )
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: bBuf, x: scratchBatchHCOut, y: additionalState.gdnBatchBBuf,
+                tiles: fusedInProjBuf, tilesOffset: (qkvCount + localV + vHeads) * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchBBuf,
                 rows: vHeads, cols: configuration.hiddenDim, tokenCount: B
             )
             // Single-CB fused GDN batch: all B token steps + GPU blit snapshots (when requested) + batched out_proj!
@@ -1299,11 +1560,81 @@ extension DistributedBackend: DistributedQSAObserving {
         return output
     }
 
+    public func hcReadAndQSAGPUBuffer(
+        layer: Int, position: Int,
+        pendingMLPWriteLayer: Int? = nil, pendingMOEBuf: MTLBuffer? = nil
+    ) throws -> MTLBuffer {
+        guard layer >= 0, layer < 48, (layer + 1) % 4 == 0 else {
+            throw DistributedBackendError.invalidShape("QSA layer")
+        }
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        guard position == additionalState.qsaPositions[layer] else {
+            throw DistributedBackendError.invalidPosition(
+                layer: layer, expected: additionalState.qsaPositions[layer], actual: position
+            )
+        }
+        let hcPref = try hcPrefix(layer: layer, phase: .attention)
+        let hcNorm = try bf16Buffer(named: hcPref + ".hc_norm", shape: [UInt64(wide)], label: "hc_norm")
+        let hcDown = try q8WeightBuffer(
+            named: hcPref + ".input_mix_weight_down.weight",
+            shape: [UInt64(configuration.hcLowRank), UInt64(wide)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: configuration.hcLowRank * (wide / 64) * 68
+        )
+        let hcUp = try q8WeightBuffer(
+            named: hcPref + ".input_mix_weight_up.weight",
+            shape: [UInt64(wide), UInt64(configuration.hcLowRank)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: wide * (configuration.hcLowRank / 64) * 68
+        )
+        let pendingWriteBuf: (injectWeight: MTLBuffer, moeBuf: MTLBuffer)?
+        if let prevLayer = pendingMLPWriteLayer, let prevBuf = pendingMOEBuf {
+            let prevPref = try hcPrefix(layer: prevLayer, phase: .mlp)
+            let injectWeight = try q8WeightBuffer(
+                named: prevPref + ".block_inject_weight.weight",
+                shape: [UInt64(configuration.hcStreams), UInt64(wide)],
+                logicalRange: nil, logicalDimension: 0,
+                expectedBytes: configuration.hcStreams * (wide / 64) * 68
+            )
+            pendingWriteBuf = (injectWeight: injectWeight, moeBuf: prevBuf)
+        } else {
+            pendingWriteBuf = nil
+        }
+        let observation = try performQSAToBuffer(
+            layer: layer, position: position, input: [],
+            fusedHC: (norm: hcNorm, down: hcDown, up: hcUp),
+            pendingMLPWriteBuf: pendingWriteBuf
+        )
+        additionalState.qsaPositions[layer] += 1
+        state.currentPosition = max(state.currentPosition, position + 1)
+        additionalState.lastQSAObservation = observation
+        return additionalState.qsaOutBuf
+    }
+
     private func performQSA(
         layer: Int, position: Int, input: [Float],
         fusedHC: (norm: MTLBuffer, down: MTLBuffer, up: MTLBuffer)? = nil,
         pendingMLPWrite: (injectWeight: MTLBuffer, moeOutput: [Float])? = nil
     ) throws -> (output: [Float], observation: DistributedQSAObservation) {
+        let pendingWriteBuf: (injectWeight: MTLBuffer, moeBuf: MTLBuffer)?
+        if let pending = pendingMLPWrite {
+            try copy(pending.moeOutput, to: state.blockOut)
+            pendingWriteBuf = (injectWeight: pending.injectWeight, moeBuf: state.blockOut)
+        } else {
+            pendingWriteBuf = nil
+        }
+        let observation = try performQSAToBuffer(
+            layer: layer, position: position, input: input,
+            fusedHC: fusedHC, pendingMLPWriteBuf: pendingWriteBuf
+        )
+        return (floats(additionalState.qsaOutBuf, count: configuration.hiddenDim), observation)
+    }
+
+    private func performQSAToBuffer(
+        layer: Int, position: Int, input: [Float],
+        fusedHC: (norm: MTLBuffer, down: MTLBuffer, up: MTLBuffer)? = nil,
+        pendingMLPWriteBuf: (injectWeight: MTLBuffer, moeBuf: MTLBuffer)? = nil
+    ) throws -> DistributedQSAObservation {
         try state.ensureSeqCapacity(position + 1, context: context)
         try additionalState.ensureSeqCapacity(position + 1, context: context)
         let prefix = "model.language_model.layers.\(layer).self_attn"
@@ -1315,35 +1646,51 @@ extension DistributedBackend: DistributedQSAObserving {
         let kvHead = rank.rawValue / 2
         let kvOffset = UInt64(Int(kvHead) * configuration.qsaHeadDim)
         let rowStride = (configuration.hiddenDim / 64) * 68
-        let qBuf = try q8WeightBuffer(
-            named: prefix + ".q_proj.weight", shape: [UInt64(globalQ), UInt64(configuration.hiddenDim)],
-            logicalRange: (UInt64(Int(rank.rawValue) * localQ), UInt64(localQ)), logicalDimension: 0,
-            expectedBytes: localQ * rowStride
-        )
-        let kBuf = try q8WeightBuffer(
-            named: prefix + ".k_proj.weight", shape: [UInt64(globalKV), UInt64(configuration.hiddenDim)],
-            logicalRange: (kvOffset, UInt64(localKV)), logicalDimension: 0,
-            expectedBytes: localKV * rowStride
-        )
-        let vBuf = try q8WeightBuffer(
-            named: prefix + ".v_proj.weight", shape: [UInt64(globalKV), UInt64(configuration.hiddenDim)],
-            logicalRange: (kvOffset, UInt64(localKV)), logicalDimension: 0,
-            expectedBytes: localKV * rowStride
-        )
         let iqRows = configuration.indexerHeads * configuration.indexerHeadDim
-        let iqBuf = try q8WeightBuffer(
-            named: prefix + ".indexer.index_q_proj.weight",
-            shape: [UInt64(iqRows), UInt64(configuration.hiddenDim)],
-            logicalRange: nil, logicalDimension: 0,
-            expectedBytes: iqRows * rowStride
-        )
         let ikRows = configuration.indexerHeadDim
-        let ikBuf = try q8WeightBuffer(
-            named: prefix + ".indexer.index_k_proj.weight",
-            shape: [UInt64(ikRows), UInt64(configuration.hiddenDim)],
-            logicalRange: nil, logicalDimension: 0,
-            expectedBytes: ikRows * rowStride
-        )
+        let index = DistributedBackendAdditionalState.qsaIndex(layer)
+        let fusedRows = localQ + localKV * 2 + iqRows + ikRows
+        let fusedInProjBuf: MTLBuffer
+        if let cached = additionalState.qsaFusedInProjWeights[index] {
+            fusedInProjBuf = cached
+        } else {
+            let buf = try context.makeSharedBuffer(byteCount: fusedRows * rowStride)
+            let dst = buf.contents()
+            var dstOff = 0
+            try readQ8SliceIntoBuffer(
+                named: prefix + ".q_proj.weight", shape: [UInt64(globalQ), UInt64(configuration.hiddenDim)],
+                logicalRange: (UInt64(Int(rank.rawValue) * localQ), UInt64(localQ)), logicalDimension: 0,
+                expectedBytes: localQ * rowStride, destination: dst.advanced(by: dstOff)
+            )
+            dstOff += localQ * rowStride
+            try readQ8SliceIntoBuffer(
+                named: prefix + ".k_proj.weight", shape: [UInt64(globalKV), UInt64(configuration.hiddenDim)],
+                logicalRange: (kvOffset, UInt64(localKV)), logicalDimension: 0,
+                expectedBytes: localKV * rowStride, destination: dst.advanced(by: dstOff)
+            )
+            dstOff += localKV * rowStride
+            try readQ8SliceIntoBuffer(
+                named: prefix + ".v_proj.weight", shape: [UInt64(globalKV), UInt64(configuration.hiddenDim)],
+                logicalRange: (kvOffset, UInt64(localKV)), logicalDimension: 0,
+                expectedBytes: localKV * rowStride, destination: dst.advanced(by: dstOff)
+            )
+            dstOff += localKV * rowStride
+            try readQ8SliceIntoBuffer(
+                named: prefix + ".indexer.index_q_proj.weight",
+                shape: [UInt64(iqRows), UInt64(configuration.hiddenDim)],
+                logicalRange: nil, logicalDimension: 0,
+                expectedBytes: iqRows * rowStride, destination: dst.advanced(by: dstOff)
+            )
+            dstOff += iqRows * rowStride
+            try readQ8SliceIntoBuffer(
+                named: prefix + ".indexer.index_k_proj.weight",
+                shape: [UInt64(ikRows), UInt64(configuration.hiddenDim)],
+                logicalRange: nil, logicalDimension: 0,
+                expectedBytes: ikRows * rowStride, destination: dst.advanced(by: dstOff)
+            )
+            additionalState.qsaFusedInProjWeights[index] = buf
+            fusedInProjBuf = buf
+        }
         let qNorm = try bf16Buffer(named: prefix + ".q_norm", shape: [UInt64(configuration.qsaHeadDim)], label: "q_norm")
         let kNorm = try bf16Buffer(named: prefix + ".k_norm", shape: [UInt64(configuration.qsaHeadDim)], label: "k_norm")
         let iqNorm = try bf16Buffer(
@@ -1352,12 +1699,11 @@ extension DistributedBackend: DistributedQSAObserving {
         let ikNorm = try bf16Buffer(
             named: prefix + ".indexer.k_layernorm", shape: [UInt64(configuration.indexerHeadDim)], label: "index k norm"
         )
-        let index = DistributedBackendAdditionalState.qsaIndex(layer)
-        let qBuffer = additionalState.qsaQBuf
-        let kBuffer = additionalState.qsaKBuf
-        let vBuffer = additionalState.qsaVBuf
-        let iqOutBuf = additionalState.qsaIQBuf
-        let ikOutBuf = additionalState.qsaIKBuf
+        let fusedOut = additionalState.qsaFusedInProjOutBuf
+        let kOff = localQ * 4
+        let vOff = (localQ + localKV) * 4
+        let iqOff = (localQ + localKV * 2) * 4
+        let ikOff = (localQ + localKV * 2 + iqRows) * 4
         let qsaX: MTLBuffer
         if fusedHC != nil {
             qsaX = scratchHCOut
@@ -1379,85 +1725,63 @@ extension DistributedBackend: DistributedQSAObserving {
         )
         let attention = additionalState.qsaAttentionBuf
         let outBuffer = additionalState.qsaOutBuf
-        if let pending = pendingMLPWrite {
-            try copy(pending.moeOutput, to: state.blockOut)
-        }
-        // Owner decision (2026-12-04): the attention hybrid is GDN-only.
-        // Composing the ANE hcAttnUp with the Metal QSA path drifts scores
-        // beyond the frozen `.qsaScore` tolerance (selections stay exact), so
-        // QSA layers keep the complete fused Metal HC block.
         try gpu("qsa.hc_qkv_kv8") { command in
-            if let pending = pendingMLPWrite {
-                try MetalOps.encodeInlineQ8GEMV(
-                    context: context, commandBuffer: command,
+            guard let enc = command.makeComputeCommandEncoder() else {
+                throw MetalBackendError.encoderCreationFailed
+            }
+            if let pending = pendingMLPWriteBuf {
+                MetalOps.dispatchInlineQ8GEMV(
+                    context: context, encoder: enc,
                     tiles: pending.injectWeight, x: state.normedWide, y: scratchHCLogits,
                     rows: configuration.hcStreams, cols: wide
                 )
-                try MetalOps.encodeHCWriteInjectLogits(
-                    context: context, commandBuffer: command,
-                    wide: state.wideResidual, blockOut: state.blockOut,
+                MetalOps.dispatchHCWriteInjectLogits(
+                    context: context, encoder: enc,
+                    wide: state.wideResidual, blockOut: pending.moeBuf,
                     logits: scratchHCLogits, hiddenDim: configuration.hiddenDim,
                     streams: configuration.hcStreams
                 )
             }
             if let hc = fusedHC {
-                try MetalOps.encodeHCGroupedRMSNorm(
-                    context: context, commandBuffer: command,
+                MetalOps.dispatchHCGroupedRMSNorm(
+                    context: context, encoder: enc,
                     wide: state.wideResidual, gammaBF16: hc.norm, out: state.normedWide,
                     hiddenDim: configuration.hiddenDim, roundToFP16: true
                 )
-                try MetalOps.encodeInlineQ8GEMV(
-                    context: context, commandBuffer: command,
+                MetalOps.dispatchInlineQ8GEMV(
+                    context: context, encoder: enc,
                     tiles: hc.down, x: state.normedWide, y: scratchHCDown,
                     rows: configuration.hcLowRank, cols: wide
                 )
-                try MetalOps.encodeHCSiLUScaleFP16(
-                    context: context, commandBuffer: command,
+                MetalOps.dispatchHCSiLUScaleFP16(
+                    context: context, encoder: enc,
                     data: scratchHCDown, count: configuration.hcLowRank, streams: configuration.hcStreams
                 )
-                try MetalOps.encodeInlineQ8GEMV(
-                    context: context, commandBuffer: command,
+                MetalOps.dispatchInlineQ8GEMV(
+                    context: context, encoder: enc,
                     tiles: hc.up, x: scratchHCDown, y: scratchHCMixed,
                     rows: wide, cols: configuration.hcLowRank
                 )
-                try MetalOps.encodeHCReadMixFP16(
-                    context: context, commandBuffer: command,
+                MetalOps.dispatchHCReadMixFP16(
+                    context: context, encoder: enc,
                     normalized: state.normedWide, mixed: scratchHCMixed, out: scratchHCOut,
                     hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
                 )
             }
-            try MetalOps.encodeInlineQ8GEMV(
-                context: context, commandBuffer: command,
-                tiles: qBuf, x: qsaX, y: qBuffer, rows: localQ, cols: configuration.hiddenDim
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: enc,
+                tiles: fusedInProjBuf, x: qsaX, y: fusedOut,
+                rows: fusedRows, cols: configuration.hiddenDim
             )
-            try MetalOps.encodeInlineQ8GEMV(
-                context: context, commandBuffer: command,
-                tiles: kBuf, x: qsaX, y: kBuffer, rows: localKV, cols: configuration.hiddenDim
+            MetalOps.dispatchRoundFP16Inplace(
+                context: context, encoder: enc,
+                buffer: fusedOut, offset: 0, count: localQ + localKV * 2
             )
-            try MetalOps.encodeInlineQ8GEMV(
-                context: context, commandBuffer: command,
-                tiles: vBuf, x: qsaX, y: vBuffer, rows: localKV, cols: configuration.hiddenDim
-            )
-            try MetalOps.encodeInlineQ8GEMV(
-                context: context, commandBuffer: command,
-                tiles: iqBuf, x: qsaX, y: iqOutBuf, rows: iqRows, cols: configuration.hiddenDim
-            )
-            try MetalOps.encodeInlineQ8GEMV(
-                context: context, commandBuffer: command,
-                tiles: ikBuf, x: qsaX, y: ikOutBuf, rows: ikRows, cols: configuration.hiddenDim
-            )
-            try MetalOps.encodeRoundFP16Inplace(
-                context: context, commandBuffer: command, buffer: qBuffer, count: localQ
-            )
-            try MetalOps.encodeRoundFP16Inplace(
-                context: context, commandBuffer: command, buffer: kBuffer, count: localKV
-            )
-            try MetalOps.encodeRoundFP16Inplace(
-                context: context, commandBuffer: command, buffer: vBuffer, count: localKV
-            )
-            try MetalOps.encodeQSANormRoPEAndKV8Write(
-                context: context, commandBuffer: command,
-                queryGate: qBuffer, k: kBuffer, v: vBuffer,
+            MetalOps.dispatchQSANormRoPEAndKV8Write(
+                context: context, encoder: enc,
+                queryGate: fusedOut, queryGateOffset: 0,
+                k: fusedOut, kOffset: kOff,
+                v: fusedOut, vOffset: vOff,
                 qNormBF16: qNorm, kNormBF16: kNorm,
                 kCache: state.qsaKCache[index], kScales: additionalState.qsaKScales[index],
                 kBiases: additionalState.qsaKBiases[index],
@@ -1469,9 +1793,9 @@ extension DistributedBackend: DistributedQSAObserving {
                 rotaryDim: configuration.qsaRotaryDim, position: position
             )
             if singleCBQSA {
-                try MetalOps.encodeQSASparseAttentionDecode(
-                    context: context, commandBuffer: command,
-                    queryGate: qBuffer,
+                MetalOps.dispatchQSASparseAttentionDecode(
+                    context: context, encoder: enc,
+                    queryGate: fusedOut, queryGateOffset: 0,
                     kCache: state.qsaKCache[index], kScales: additionalState.qsaKScales[index],
                     kBiases: additionalState.qsaKBiases[index],
                     vCache: state.qsaVCache[index], vScales: additionalState.qsaVScales[index],
@@ -1481,15 +1805,20 @@ extension DistributedBackend: DistributedQSAObserving {
                     numKVHeads: configuration.qsaLocalKVHeads,
                     headDim: configuration.qsaHeadDim, visibleKeys: visible
                 )
-                try MetalOps.encodeInlineQ8GEMV(
-                    context: context, commandBuffer: command,
+                MetalOps.dispatchInlineQ8GEMV(
+                    context: context, encoder: enc,
                     tiles: oProjBuf, x: attention, y: outBuffer,
                     rows: configuration.hiddenDim, cols: localOCols
                 )
+                MetalOps.dispatchRoundFP16Inplace(
+                    context: context, encoder: enc,
+                    buffer: outBuffer, offset: 0, count: configuration.hiddenDim
+                )
             }
+            enc.endEncoding()
         }
         let rawBuffer = additionalState.qsaRawIndexKeys[index]
-        let ikPtr = ikOutBuf.contents().bindMemory(to: Float.self, capacity: ikRows)
+        let ikPtr = fusedOut.contents().advanced(by: ikOff).bindMemory(to: Float.self, capacity: ikRows)
         let rawDst = rawBuffer.contents()
             .advanced(by: (position % configuration.indexerCompressRatio) * configuration.indexerHeadDim * 2)
             .bindMemory(to: Float16.self, capacity: ikRows)
@@ -1500,84 +1829,98 @@ extension DistributedBackend: DistributedQSAObserving {
             finalizeQSAIndexerBlock(index: index, block: finalized - 1)
         }
         if singleCBQSA {
-            let outPtr = outBuffer.contents().bindMemory(to: Float.self, capacity: configuration.hiddenDim)
-            let output = [Float](unsafeUninitializedCapacity: configuration.hiddenDim) { buf, count in
-                for i in 0..<configuration.hiddenDim { buf[i] = Float(Float16(outPtr[i])) }
-                count = configuration.hiddenDim
-            }
-            return (output, DistributedQSAObservation(scores: [], selections: []))
+            return DistributedQSAObservation(scores: [], selections: [])
         }
-        let indexQuery = floats(iqOutBuf, count: iqRows).map { Float(Float16($0)) }
+        let iqPtr = fusedOut.contents().advanced(by: iqOff).bindMemory(to: Float.self, capacity: iqRows)
         let qIdxBuf = additionalState.qsaQIdxFP16Buf
         let qIdxDst = qIdxBuf.contents().bindMemory(to: Float16.self, capacity: iqRows)
-        for i in 0..<iqRows { qIdxDst[i] = Float16(indexQuery[i]) }
+        for i in 0..<iqRows { qIdxDst[i] = Float16(iqPtr[i]) }
         let scores = try context.makeSharedBuffer(byteCount: (finalized + (rawCount > 0 ? 1 : 0)) * 4)
         let keep = try context.makeSharedBuffer(byteCount: visible)
-        let encodePooledScore: (MTLCommandBuffer) throws -> Void = { [self] command in
-            try MetalOps.encodeQSAIndexerPooledScore(
-                context: context, commandBuffer: command,
-                qIdx: qIdxBuf,
-                pooledKeys: additionalState.qsaPooledIndexKeys[index], rawCurrentKeys: rawBuffer,
-                qNormBF16: iqNorm, kNormBF16: ikNorm, scores: scores,
-                finalizedBlocks: finalized, rawCount: rawCount, position: position,
-                numHeads: configuration.indexerHeads, headDim: configuration.indexerHeadDim,
-                blockRatio: configuration.indexerCompressRatio
-            )
-        }
-        let encodeSelect: (MTLCommandBuffer) throws -> Void = { [self] command in
-            try MetalOps.encodeQSAIndexerSelect(
-                context: context, commandBuffer: command,
-                scores: scores, keep: keep, visibleKeys: visible,
-                budget: configuration.indexerBudget, blockRatio: configuration.indexerCompressRatio
-            )
-        }
-        let encodeAttention: (MTLCommandBuffer) throws -> Void = { [self] command in
-            try MetalOps.encodeQSASparseAttentionDecode(
-                context: context, commandBuffer: command,
-                queryGate: qBuffer,
-                kCache: state.qsaKCache[index], kScales: additionalState.qsaKScales[index],
-                kBiases: additionalState.qsaKBiases[index],
-                vCache: state.qsaVCache[index], vScales: additionalState.qsaVScales[index],
-                vBiases: additionalState.qsaVBiases[index],
-                keep: keep, out: attention,
-                numQHeads: configuration.qsaLocalQHeads,
-                numKVHeads: configuration.qsaLocalKVHeads,
-                headDim: configuration.qsaHeadDim, visibleKeys: visible
-            )
-        }
-        let encodeOutProj: (MTLCommandBuffer) throws -> Void = { [self] command in
-            try MetalOps.encodeInlineQ8GEMV(
-                context: context, commandBuffer: command,
-                tiles: oProjBuf, x: attention, y: outBuffer,
-                rows: configuration.hiddenDim, cols: localOCols
-            )
-        }
         if Self.splitGPUProfileEnabled {
-            try gpu("qsa.sub.pooled_score") { try encodePooledScore($0) }
-            try gpu("qsa.sub.select") { try encodeSelect($0) }
-            try gpu("qsa.sub.sparse_attn") { try encodeAttention($0) }
-            try gpu("qsa.sub.out_proj") { try encodeOutProj($0) }
+            try gpu("qsa.sub.pooled_score") { cmd in
+                try MetalOps.encodeQSAIndexerPooledScore(
+                    context: context, commandBuffer: cmd, qIdx: qIdxBuf,
+                    pooledKeys: additionalState.qsaPooledIndexKeys[index], rawCurrentKeys: rawBuffer,
+                    qNormBF16: iqNorm, kNormBF16: ikNorm, scores: scores,
+                    finalizedBlocks: finalized, rawCount: rawCount, position: position,
+                    numHeads: configuration.indexerHeads, headDim: configuration.indexerHeadDim,
+                    blockRatio: configuration.indexerCompressRatio
+                )
+            }
+            try gpu("qsa.sub.select") { cmd in
+                try MetalOps.encodeQSAIndexerSelect(
+                    context: context, commandBuffer: cmd, scores: scores, keep: keep,
+                    visibleKeys: visible, budget: configuration.indexerBudget,
+                    blockRatio: configuration.indexerCompressRatio
+                )
+            }
+            try gpu("qsa.sub.sparse_attn") { cmd in
+                try MetalOps.encodeQSASparseAttentionDecode(
+                    context: context, commandBuffer: cmd, queryGate: fusedOut,
+                    kCache: state.qsaKCache[index], kScales: additionalState.qsaKScales[index],
+                    kBiases: additionalState.qsaKBiases[index],
+                    vCache: state.qsaVCache[index], vScales: additionalState.qsaVScales[index],
+                    vBiases: additionalState.qsaVBiases[index], keep: keep, out: attention,
+                    numQHeads: configuration.qsaLocalQHeads, numKVHeads: configuration.qsaLocalKVHeads,
+                    headDim: configuration.qsaHeadDim, visibleKeys: visible
+                )
+            }
+            try gpu("qsa.sub.out_proj") { cmd in
+                guard let enc = cmd.makeComputeCommandEncoder() else { throw MetalBackendError.encoderCreationFailed }
+                MetalOps.dispatchInlineQ8GEMV(
+                    context: context, encoder: enc, tiles: oProjBuf, x: attention, y: outBuffer,
+                    rows: configuration.hiddenDim, cols: localOCols
+                )
+                MetalOps.dispatchRoundFP16Inplace(context: context, encoder: enc, buffer: outBuffer, count: configuration.hiddenDim)
+                enc.endEncoding()
+            }
         } else {
             try gpu("qsa.score_select_attn_out") { command in
-                if enableQSAObservation || visible > configuration.indexerBudget {
-                    try encodePooledScore(command)
+                guard let enc = command.makeComputeCommandEncoder() else {
+                    throw MetalBackendError.encoderCreationFailed
                 }
-                try encodeSelect(command)
-                try encodeAttention(command)
-                try encodeOutProj(command)
+                if enableQSAObservation || visible > configuration.indexerBudget {
+                    MetalOps.dispatchQSAIndexerPooledScore(
+                        context: context, encoder: enc, qIdx: qIdxBuf,
+                        pooledKeys: additionalState.qsaPooledIndexKeys[index], rawCurrentKeys: rawBuffer,
+                        qNormBF16: iqNorm, kNormBF16: ikNorm, scores: scores,
+                        finalizedBlocks: finalized, rawCount: rawCount, position: position,
+                        numHeads: configuration.indexerHeads, headDim: configuration.indexerHeadDim,
+                        blockRatio: configuration.indexerCompressRatio
+                    )
+                }
+                MetalOps.dispatchQSAIndexerSelect(
+                    context: context, encoder: enc, scores: scores, keep: keep,
+                    visibleKeys: visible, budget: configuration.indexerBudget,
+                    blockRatio: configuration.indexerCompressRatio
+                )
+                MetalOps.dispatchQSASparseAttentionDecode(
+                    context: context, encoder: enc, queryGate: fusedOut, queryGateOffset: 0,
+                    kCache: state.qsaKCache[index], kScales: additionalState.qsaKScales[index],
+                    kBiases: additionalState.qsaKBiases[index],
+                    vCache: state.qsaVCache[index], vScales: additionalState.qsaVScales[index],
+                    vBiases: additionalState.qsaVBiases[index], keep: keep, out: attention,
+                    numQHeads: configuration.qsaLocalQHeads, numKVHeads: configuration.qsaLocalKVHeads,
+                    headDim: configuration.qsaHeadDim, visibleKeys: visible
+                )
+                MetalOps.dispatchInlineQ8GEMV(
+                    context: context, encoder: enc, tiles: oProjBuf, x: attention, y: outBuffer,
+                    rows: configuration.hiddenDim, cols: localOCols
+                )
+                MetalOps.dispatchRoundFP16Inplace(
+                    context: context, encoder: enc, buffer: outBuffer, count: configuration.hiddenDim
+                )
+                enc.endEncoding()
             }
         }
-        let output = floats(outBuffer, count: configuration.hiddenDim).map { Float(Float16($0)) }
         if !enableQSAObservation {
-            return (output, DistributedQSAObservation(scores: [], selections: []))
+            return DistributedQSAObservation(scores: [], selections: [])
         }
         let scoreCount = finalized + (rawCount > 0 ? 1 : 0)
         let keepBytes = keep.contents().bindMemory(to: UInt8.self, capacity: visible)
         let selections = (0..<visible).filter { keepBytes[$0] != 0 }
-        return (
-            output,
-            DistributedQSAObservation(scores: floats(scores, count: scoreCount), selections: selections)
-        )
+        return DistributedQSAObservation(scores: floats(scores, count: scoreCount), selections: selections)
     }
 
     private func finalizeQSAIndexerBlock(index: Int, block: Int) {

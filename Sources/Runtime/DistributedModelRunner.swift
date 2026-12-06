@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import Core
 import Transport
 
@@ -215,7 +216,23 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
     }
 
     public let configuration: DistributedModelRunConfiguration
-    public private(set) var residual: [Float16]
+    private var _residual: [Float16]
+    private var gpuResidualDirty = false
+    public var residual: [Float16] {
+        get {
+            if gpuResidualDirty {
+                if let prodBackend = backend as? DistributedProductionRunnerBackend {
+                    _residual = prodBackend.underlyingBackend.readResidualFromGPU()
+                }
+                gpuResidualDirty = false
+            }
+            return _residual
+        }
+        set {
+            _residual = newValue
+            gpuResidualDirty = false
+        }
+    }
     public private(set) var speculativeCommitResidual: [Float16]?
     public private(set) var nextPosition = 0
     public private(set) var lastOutputToken: Int?
@@ -248,7 +265,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         self.configuration = configuration
         self.layerExecutor = layerExecutor
         self.backend = backend
-        residual = [Float16](repeating: 0, count: 4 * 2560)
+        _residual = [Float16](repeating: 0, count: 4 * 2560)
     }
 
     public func prefill(
@@ -595,41 +612,40 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         overrideEmbedding: [Float16]? = nil
     ) throws -> DistributedModelStepResult {
         let position = nextPosition
-        if let mediaEmb = overrideEmbedding {
-            residual = (0..<4).flatMap { _ in mediaEmb }
-        } else {
-            residual = try backend.embedding(token: token)
-        }
-        try validateResidual(residual)
         let decision: (logit: Float, token: Int)
         if isDecode,
+           overrideEmbedding == nil,
            let prodBackend = backend as? DistributedProductionRunnerBackend,
            let concreteExec = layerExecutor as? DistributedLayerExecutor,
            !concreteExec.isObservingRoutedActivations
         {
-            let gpuBackend = prodBackend.underlyingBackend
-            gpuBackend.loadResidualToGPU(residual)
-            let moe0 = try concreteExec.executeDecodeGPU(
+            try prodBackend.loadEmbeddingToGPU(token: token)
+            let moe0Buf = try concreteExec.executeDecodeGPUBuffer(
                 layer: 0, position: position, kind: Self.all48LayerKinds[0],
-                pendingMLPWriteLayer: nil, pendingMOEOutput: nil
+                pendingMLPWriteLayer: nil, pendingMOEBuf: nil
             )
-            let resAfterL0 = try gpuBackend.flushMLPWriteToGPU(layer: 0, moeOutput: moe0)
-            residual = try backend.applyPLE(token: token, position: position, residual: resAfterL0)
+            try prodBackend.applyPLEOnGPU(token: token, layer0MOEBuf: moe0Buf)
             var prevLayer: Int? = nil
-            var prevMOE: [Float]? = nil
+            var prevMOEBuf: MTLBuffer? = nil
             for layer in 1..<Self.all48LayerOrder.count {
-                let moe = try concreteExec.executeDecodeGPU(
+                let moeBuf = try concreteExec.executeDecodeGPUBuffer(
                     layer: layer, position: position, kind: Self.all48LayerKinds[layer],
-                    pendingMLPWriteLayer: prevLayer, pendingMOEOutput: prevMOE
+                    pendingMLPWriteLayer: prevLayer, pendingMOEBuf: prevMOEBuf
                 )
                 prevLayer = layer
-                prevMOE = moe
+                prevMOEBuf = moeBuf
             }
-            decision = try prodBackend.finalDecisionFromGPU(
-                pendingMLPWriteLayer: 47, pendingMOEOutput: prevMOE!
+            decision = try prodBackend.finalDecisionFromGPUBuffer(
+                pendingMLPWriteLayer: 47, pendingMOEBuf: prevMOEBuf!
             )
-            residual = gpuBackend.readResidualFromGPU()
+            gpuResidualDirty = true
         } else {
+            if let mediaEmb = overrideEmbedding {
+                residual = (0..<4).flatMap { _ in mediaEmb }
+            } else {
+                residual = try backend.embedding(token: token)
+            }
+            try validateResidual(residual)
             for layer in Self.all48LayerOrder {
                 if layer == 1 {
                     residual = try backend.applyPLE(token: token, position: position, residual: residual)

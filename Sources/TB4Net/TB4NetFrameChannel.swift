@@ -108,6 +108,10 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
     private let maxMessageBytes: UInt32
     private let closeLock = NSLock()
     private let transferLock = NSLock()
+    private let sendLock = NSLock()
+    private let recvLock = NSLock()
+    private let sendScratch: UnsafeMutablePointer<UInt8>
+    private let recvScratch: UnsafeMutablePointer<UInt8>
     private var closed = false
     private var nextTransferID: UInt32 = 0
 
@@ -157,11 +161,16 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
         }
         channel = handle
         self.maxMessageBytes = maxMessageBytes
+        let cap = max(64, Int(maxMessageBytes))
+        self.sendScratch = UnsafeMutablePointer<UInt8>.allocate(capacity: cap)
+        self.recvScratch = UnsafeMutablePointer<UInt8>.allocate(capacity: cap)
     }
 
     deinit {
         wtClose(channel)
         wtDestroy(channel)
+        sendScratch.deallocate()
+        recvScratch.deallocate()
     }
 
     public func injectPacketFault(_ fault: TB4NetPacketFault, packetIndex: UInt32) throws {
@@ -179,20 +188,15 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
         guard messageLength <= maxMessageBytes else {
             throw TB4NetFrameChannelError.messageTooLarge
         }
-        var message = [UInt8](repeating: 0, count: messageLength)
-        message.withUnsafeMutableBytes { buffer in
-            header.encode(into: buffer.baseAddress!)
-            if payloadLength > 0, let payload {
-                buffer.baseAddress!.advanced(by: WireFrameHeader.byteCount)
-                    .copyMemory(from: payload, byteCount: payloadLength)
-            }
+        sendLock.lock()
+        let rawSend = UnsafeMutableRawPointer(sendScratch)
+        header.encode(into: rawSend)
+        if payloadLength > 0, let payload {
+            rawSend.advanced(by: WireFrameHeader.byteCount)
+                .copyMemory(from: payload, byteCount: payloadLength)
         }
-        let status = message.withUnsafeBytes { buffer in
-            wtSend(
-                channel, takeTransferID(),
-                buffer.bindMemory(to: UInt8.self).baseAddress, messageLength
-            )
-        }
+        let status = wtSend(channel, takeTransferID(), sendScratch, messageLength)
+        sendLock.unlock()
         guard status == 0 else { throw Self.mapError(status, systemError: wtLastError(), requiredLength: nil) }
     }
 
@@ -206,22 +210,16 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
         payloadBuffer: UnsafeMutableRawPointer,
         expectedSenderRank: UInt8? = nil
     ) throws -> WireFrameHeader {
-        var message = [UInt8](repeating: 0, count: Int(maxMessageBytes))
+        recvLock.lock()
+        defer { recvLock.unlock() }
         var messageLength = 0
-        let status = message.withUnsafeMutableBytes { buffer in
-            wtReceive(
-                channel,
-                buffer.bindMemory(to: UInt8.self).baseAddress!,
-                Int(maxMessageBytes), &messageLength
-            )
-        }
+        let status = wtReceive(channel, recvScratch, Int(maxMessageBytes), &messageLength)
         guard status == 0 else { throw Self.mapError(status, systemError: wtLastError(), requiredLength: messageLength) }
         guard messageLength >= WireFrameHeader.byteCount else {
             throw TB4NetFrameChannelError.protocolFailure
         }
-        let header = try message.withUnsafeBytes { buffer in
-            try WireFrameHeader.decode(from: buffer.baseAddress!)
-        }
+        let rawRecv = UnsafeRawPointer(recvScratch)
+        let header = try WireFrameHeader.decode(from: rawRecv)
         guard Int(header.payloadLength) + WireFrameHeader.byteCount == messageLength else {
             throw TB4NetFrameChannelError.protocolFailure
         }
@@ -253,12 +251,10 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
             )
         }
         if expectedLength > 0 {
-            message.withUnsafeBytes { buffer in
-                payloadBuffer.copyMemory(
-                    from: buffer.baseAddress!.advanced(by: WireFrameHeader.byteCount),
-                    byteCount: Int(expectedLength)
-                )
-            }
+            payloadBuffer.copyMemory(
+                from: rawRecv.advanced(by: WireFrameHeader.byteCount),
+                byteCount: Int(expectedLength)
+            )
         }
         return header
     }

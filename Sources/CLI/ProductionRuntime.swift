@@ -26,9 +26,9 @@ final class ProductionRuntime {
         maxSeqLen: Int = 32768
     ) throws -> ProductionRuntime {
         let packageRoot = packagesRoot.appending(path: "node\(rank.rawValue + 1)", directoryHint: .isDirectory)
-        let package = try PackageLoader.loadVerifiedNodePackage(root: packageRoot)
+        let package = try autoreleasepool { try PackageLoader.loadVerifiedNodePackage(root: packageRoot) }
         guard package.manifest.rank == rank else { throw DistributedBackendError.rankMismatch }
-        try validateLocalManifestCoverage(package.manifest)
+        try autoreleasepool { try validateLocalManifestCoverage(package.manifest) }
         let digest = try package.manifest.clusterIdentity.canonicalDigest()
         let channelTimeout = resolvedChannelTimeoutSeconds(
             configuredSeconds: timeoutSeconds, persistentChannels: persistentChannels
@@ -47,7 +47,9 @@ final class ProductionRuntime {
             reconnect: connect
         )
         let backend: DistributedBackend = try initializeBackend(transport: transport) {
-            try exchangeAndValidateClusterManifests(localManifest: package.manifest, ring: ring)
+            try autoreleasepool {
+                try exchangeAndValidateClusterManifests(localManifest: package.manifest, ring: ring)
+            }
             return try DistributedBackend(package: package, cacheCapacity: cacheCapacity, maxSeqLen: maxSeqLen)
         }
         backend.enableQSAObservation = observeRoutedActivations
