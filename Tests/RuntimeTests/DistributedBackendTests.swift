@@ -237,6 +237,99 @@ final class DistributedBackendTests: XCTestCase {
         XCTAssertEqual(actual, expected)
     }
 
+    func testDualStrideExpertSlabPacksNarrowAndWideSlicesWithoutOverlapAndRejectsMismatchedSlot() throws {
+        let fixture = DistributedBackendFixture(configuration: .parity, rank: 0)
+        let layout = SlicedExpertLayout()
+        let rank0 = Rank(rawValue: 0)!
+        // On rank 0 at layer 0: expert 0 -> 192 ch (32 KiB in parity hiddenDim=64), expert 1 -> 128 ch (16 KiB)
+        let wideSlice0 = try layout.routedSlice(layer: 0, expert: 0, rank: rank0)
+        let narrowSlice1 = try layout.routedSlice(layer: 0, expert: 1, rank: rank0)
+        let narrowSlice2 = try layout.routedSlice(layer: 0, expert: 2, rank: rank0)
+        let wideSlice3 = try layout.routedSlice(layer: 0, expert: 3, rank: rank0)
+        XCTAssertEqual(wideSlice0.channelCount, 192)
+        XCTAssertEqual(narrowSlice1.channelCount, 128)
+
+        let rec0 = DistributedBackendFixture.q4Record(slice: wideSlice0, hiddenDim: 64, seed: 201)
+        let rec1 = DistributedBackendFixture.q4Record(slice: narrowSlice1, hiddenDim: 64, seed: 202)
+        let rec2 = DistributedBackendFixture.q4Record(slice: narrowSlice2, hiddenDim: 64, seed: 203)
+        let rec3 = DistributedBackendFixture.q4Record(slice: wideSlice3, hiddenDim: 64, seed: 204)
+        try fixture.addExpert(layer: 0, expert: 0, slice: wideSlice0, record: rec0)
+        try fixture.addExpert(layer: 0, expert: 1, slice: narrowSlice1, record: rec1)
+        try fixture.addExpert(layer: 0, expert: 2, slice: narrowSlice2, record: rec2)
+        try fixture.addExpert(layer: 0, expert: 3, slice: wideSlice3, record: rec3)
+
+        let dualPool = DualPoolCacheConfiguration(narrowCapacity: 2, wideCapacity: 2)
+        let backend = try fixture.makeBackend(cacheCapacity: dualPool.totalCapacity, dualPool: dualPool)
+        backend.enableExpertRollbackBackups = false
+        let cache = SynchronizedGlobalExpertCache(narrowCapacity: 2, wideCapacity: 2, rank: rank0)
+
+        XCTAssertEqual(backend.narrowSlotByteStride, 16_384)
+        XCTAssertEqual(backend.wideSlotByteStride, 32_768)
+
+        // Verify all logical slots map to non-overlapping regions inside expertSlab
+        var ranges: [Range<Int>] = []
+        for s in 0..<dualPool.totalCapacity {
+            let start = backend.slabOffset(forLogicalSlot: s)
+            let cap = backend.slotCapacityBytes(forLogicalSlot: s)
+            XCTAssertEqual(cap, s < 2 ? 16_384 : 32_768)
+            let range = start..<(start + cap)
+            XCTAssertLessThanOrEqual(range.upperBound, backend.expertSlabByteCount)
+            for prev in ranges {
+                XCTAssertFalse(range.overlaps(prev), "Logical slot \(s) overlaps \(prev)")
+            }
+            ranges.append(range)
+        }
+
+        // Fail-closed guard: loading a 192-ch (32 KiB) slice into narrow slot 0 (16 KiB) must throw invalidCacheSlot
+        let mismatched = DistributedRoutedSlice(
+            route: UnshardedRoute(expertID: 0, weight: 1.0),
+            cache: CacheLookupResult(slotIndex: 0, isHit: false),
+            slice: wideSlice0
+        )
+        XCTAssertThrowsError(try backend.loadExpertSlices([mismatched])) { error in
+            XCTAssertEqual(error as? DistributedBackendError, .invalidCacheSlot(0))
+        }
+
+        // Load mixed narrow + wide slices via dual-pool cache and verify exact Q4 MoE output
+        let plan = try RoutePlan(layer: 0, expertIDs: [0, 1])
+        let resv = cache.reserve(plan: plan)
+        let routed = [
+            DistributedRoutedSlice(route: UnshardedRoute(expertID: 0, weight: 0.6), cache: resv.lookups[0], slice: wideSlice0),
+            DistributedRoutedSlice(route: UnshardedRoute(expertID: 1, weight: 0.4), cache: resv.lookups[1], slice: narrowSlice1),
+        ]
+        try backend.loadExpertSlices(routed)
+        cache.commit(resv)
+        let input = (0..<64).map { Float(($0 % 9) - 4) * 0.0625 }
+        let actual = try backend.routedQ4Partial(layer: 0, input: input, slices: routed)
+        let exp0 = DistributedBackendFixture.q4SliceOutput(record: rec0, slice: wideSlice0, hiddenDim: 64, input: input, weight: 0.6)
+        let exp1 = DistributedBackendFixture.q4SliceOutput(record: rec1, slice: narrowSlice1, hiddenDim: 64, input: input, weight: 0.4)
+        for i in 0..<64 {
+            XCTAssertEqual(Double(actual[i]), exp0[i] + exp1[i], accuracy: 3e-4, "col \(i)")
+        }
+
+        // Verify zero-copy prefetch swap keeps narrow physical slots < narrowPhysicalSlotCount
+        // and wide physical slots >= narrowPhysicalSlotCount!
+        backend.prefetchExpertKeys([ExpertKey(layer: 0, expert: 2), ExpertKey(layer: 0, expert: 3)])
+        usleep(25_000)
+        let plan2 = try RoutePlan(layer: 0, expertIDs: [2, 3])
+        let resv2 = cache.reserve(plan: plan2)
+        let routed2 = [
+            DistributedRoutedSlice(route: UnshardedRoute(expertID: 2, weight: 0.5), cache: resv2.lookups[0], slice: narrowSlice2),
+            DistributedRoutedSlice(route: UnshardedRoute(expertID: 3, weight: 0.5), cache: resv2.lookups[1], slice: wideSlice3),
+        ]
+        let remaining = backend.trySatisfyCompletedPrefetches(layer: 0, slices: routed2)
+        if remaining > 0 {
+            try backend.loadExpertSlices(routed2.filter { !$0.cache.isHit })
+        }
+        cache.commit(resv2)
+        for s in 0..<dualPool.narrowCapacity {
+            XCTAssertLessThan(backend.logicalToPhysicalSlot[s], backend.narrowPhysicalSlotCount)
+        }
+        for s in dualPool.narrowCapacity..<dualPool.totalCapacity {
+            XCTAssertGreaterThanOrEqual(backend.logicalToPhysicalSlot[s], backend.narrowPhysicalSlotCount)
+        }
+    }
+
     func testFullScaleCheckpointExcludesExpertPayloadAndFitsBoundedStateBudget() throws {
         let backend = try DistributedBackendFixture(configuration: .fullScale).makeBackend(cacheCapacity: 2240)
 
@@ -324,7 +417,10 @@ final class DistributedBackendFixture {
 
     deinit { try? FileManager.default.removeItem(at: root) }
 
-    func makeBackend(cacheCapacity: Int = 4) throws -> DistributedBackend {
+    func makeBackend(
+        cacheCapacity: Int = 4,
+        dualPool: DualPoolCacheConfiguration? = nil
+    ) throws -> DistributedBackend {
         let context = try MetalContext()
         let state = try SessionState(context: context, config: configuration.sessionState)
         let manifest = try NodePackageManifest(
@@ -335,7 +431,8 @@ final class DistributedBackendFixture {
         return try DistributedBackend(
             context: context, state: state, manifest: manifest,
             packageRoot: root, resolvedPayloads: resolved,
-            configuration: configuration, cacheCapacity: cacheCapacity
+            configuration: configuration, cacheCapacity: cacheCapacity,
+            dualPool: dualPool
         )
     }
 

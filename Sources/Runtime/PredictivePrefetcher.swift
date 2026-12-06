@@ -41,7 +41,13 @@ public final class PredictivePrefetcher: @unchecked Sendable {
 /// or evicted FIFO.
 public final class PrefetchStagingPool: @unchecked Sendable {
     private let maxSlots: Int
-    private let slotByteStride: Int
+    private let isDualStride: Bool
+    private let narrowSlots: Int
+    private let wideSlots: Int
+    private let narrowByteStride: Int
+    private let wideByteStride: Int
+    private let narrowPhysicalSlotCount: Int
+    private let wideRegionByteOffset: Int
     private let externalSlabBase: UnsafeMutableRawPointer?
     private let storage: UnsafeMutableRawPointer?
     private let lock = NSLock()
@@ -53,7 +59,8 @@ public final class PrefetchStagingPool: @unchecked Sendable {
     private var slotClaimed: [Bool]
     private var slotCopying: [Bool]
     private var keyToSlot: [ExpertKey: Int] = [:]
-    private var ringCursor: Int = 0
+    private var narrowRingCursor: Int = 0
+    private var wideRingCursor: Int = 0
     private static let cancelStaleEnabled =
         ProcessInfo.processInfo.environment["TTDD_CANCEL_STALE_PF"] != "0"
     public private(set) var scheduledCount = 0
@@ -67,7 +74,13 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         initialPhysicalSlots: [Int] = []
     ) {
         self.maxSlots = maxSlots
-        self.slotByteStride = slotByteStride
+        self.isDualStride = false
+        self.narrowSlots = maxSlots
+        self.wideSlots = 0
+        self.narrowByteStride = slotByteStride
+        self.wideByteStride = slotByteStride
+        self.narrowPhysicalSlotCount = Int.max
+        self.wideRegionByteOffset = 0
         if let extBase = externalSlabBase, initialPhysicalSlots.count == maxSlots {
             self.externalSlabBase = extBase
             self.storage = nil
@@ -85,6 +98,54 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         self.slotCopying = Array(repeating: false, count: maxSlots)
     }
 
+    /// Initializes a dual-stride (`544 KiB` narrow + `816 KiB` wide) staging/zero-copy prefetch pool.
+    /// Pool slots `0..<narrowSlots` map strictly to narrow physical slots (`< narrowPhysicalSlotCount`),
+    /// and pool slots `narrowSlots..<(narrowSlots + wideSlots)` map strictly to wide physical slots
+    /// (`>= narrowPhysicalSlotCount`), guaranteeing zero cross-stride physical swaps.
+    public init(
+        narrowSlots: Int = 10,
+        wideSlots: Int = 10,
+        narrowByteStride: Int,
+        wideByteStride: Int,
+        externalSlabBase: UnsafeMutableRawPointer? = nil,
+        narrowPhysicalSlotCount: Int = 0,
+        wideRegionByteOffset: Int = 0,
+        initialNarrowPhysicalSlots: [Int] = [],
+        initialWidePhysicalSlots: [Int] = []
+    ) {
+        precondition(narrowSlots > 0 && wideSlots > 0, "Dual-stride prefetch slot counts must be positive")
+        let total = narrowSlots + wideSlots
+        self.maxSlots = total
+        self.isDualStride = true
+        self.narrowSlots = narrowSlots
+        self.wideSlots = wideSlots
+        self.narrowByteStride = narrowByteStride
+        self.wideByteStride = wideByteStride
+        if let extBase = externalSlabBase,
+           initialNarrowPhysicalSlots.count == narrowSlots,
+           initialWidePhysicalSlots.count == wideSlots
+        {
+            self.externalSlabBase = extBase
+            self.storage = nil
+            self.narrowPhysicalSlotCount = narrowPhysicalSlotCount
+            self.wideRegionByteOffset = wideRegionByteOffset
+            self.slotPhysicalIndices = initialNarrowPhysicalSlots + initialWidePhysicalSlots
+        } else {
+            self.externalSlabBase = nil
+            let totalBytes = narrowSlots * narrowByteStride + wideSlots * wideByteStride
+            self.storage = UnsafeMutableRawPointer.allocate(byteCount: totalBytes, alignment: 16_384)
+            self.narrowPhysicalSlotCount = narrowSlots
+            self.wideRegionByteOffset = narrowSlots * narrowByteStride
+            self.slotPhysicalIndices = Array(0..<total)
+        }
+        self.slotKeys = Array(repeating: nil, count: total)
+        self.slotBytes = Array(repeating: 0, count: total)
+        self.slotHandles = Array(repeating: nil, count: total)
+        self.claimedHandles = Array(repeating: nil, count: total)
+        self.slotClaimed = Array(repeating: false, count: total)
+        self.slotCopying = Array(repeating: false, count: total)
+    }
+
     deinit {
         for h in slotHandles { try? h?.wait() }
         for h in claimedHandles { try? h?.wait() }
@@ -94,9 +155,28 @@ public final class PrefetchStagingPool: @unchecked Sendable {
     @inline(__always)
     private func slotPointer(_ slot: Int) -> UnsafeMutableRawPointer {
         if let extBase = externalSlabBase {
-            return extBase.advanced(by: slotPhysicalIndices[slot] * slotByteStride)
+            let phys = slotPhysicalIndices[slot]
+            if phys < narrowPhysicalSlotCount {
+                return extBase.advanced(by: phys * narrowByteStride)
+            } else {
+                return extBase.advanced(by: wideRegionByteOffset + (phys - narrowPhysicalSlotCount) * wideByteStride)
+            }
         }
-        return storage!.advanced(by: slot * slotByteStride)
+        if slot < narrowSlots {
+            return storage!.advanced(by: slot * narrowByteStride)
+        } else {
+            return storage!.advanced(by: narrowSlots * narrowByteStride + (slot - narrowSlots) * wideByteStride)
+        }
+    }
+
+    @inline(__always)
+    private func isPhysicalSlotCompatible(poolSlot: Int, callerPhysicalSlot: Int) -> Bool {
+        guard isDualStride else { return callerPhysicalSlot >= 0 }
+        if poolSlot < narrowSlots {
+            return callerPhysicalSlot >= 0 && callerPhysicalSlot < narrowPhysicalSlotCount
+        } else {
+            return callerPhysicalSlot >= narrowPhysicalSlotCount
+        }
     }
 
     public func resetTelemetry() {
@@ -154,6 +234,14 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         lock.unlock()
     }
 
+    public func resetDualPhysicalSlots(narrow: [Int], wide: [Int]) {
+        clearAll()
+        guard isDualStride, narrow.count == narrowSlots, wide.count == wideSlots else { return }
+        lock.lock()
+        slotPhysicalIndices = narrow + wide
+        lock.unlock()
+    }
+
     public func contains(_ key: ExpertKey) -> Bool {
         lock.lock()
         let present = keyToSlot[key] != nil
@@ -201,20 +289,36 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         }
         for item in requests {
             if currentInFlight >= maxInFlight { break }
-            guard item.byteCount <= slotByteStride, keyToSlot[item.key] == nil else { continue }
+            guard item.byteCount > 0, keyToSlot[item.key] == nil else { continue }
+            let useWideRing: Bool
+            if isDualStride {
+                if item.byteCount <= narrowByteStride {
+                    useWideRing = false
+                } else if item.byteCount <= wideByteStride {
+                    useWideRing = true
+                } else {
+                    continue
+                }
+            } else {
+                guard item.byteCount <= narrowByteStride else { continue }
+                useWideRing = false
+            }
+            let ringStart = useWideRing ? narrowSlots : 0
+            let ringCount = useWideRing ? wideSlots : narrowSlots
+            let cursor = useWideRing ? wideRingCursor : narrowRingCursor
             var chosen: Int? = nil
-            // 1) Prefer an empty, unclaimed slot
-            for probe in 0..<maxSlots {
-                let idx = (ringCursor + probe) % maxSlots
+            // 1) Prefer an empty, unclaimed slot within the matching stride sub-ring
+            for probe in 0..<ringCount {
+                let idx = ringStart + ((cursor + probe) % ringCount)
                 if slotKeys[idx] == nil && !slotClaimed[idx] && claimedHandles[idx] == nil && !slotCopying[idx] {
                     chosen = idx
                     break
                 }
             }
-            // 2) Otherwise evict the oldest completed & unclaimed slot
+            // 2) Otherwise evict the oldest completed & unclaimed slot within the matching stride sub-ring
             if chosen == nil {
-                for probe in 0..<maxSlots {
-                    let idx = (ringCursor + probe) % maxSlots
+                for probe in 0..<ringCount {
+                    let idx = ringStart + ((cursor + probe) % ringCount)
                     if !slotClaimed[idx], claimedHandles[idx] == nil, !slotCopying[idx], (slotHandles[idx]?.isCompleted ?? true) {
                         if let oldKey = slotKeys[idx] {
                             keyToSlot.removeValue(forKey: oldKey)
@@ -226,8 +330,12 @@ public final class PrefetchStagingPool: @unchecked Sendable {
                     }
                 }
             }
-            guard let slot = chosen else { break }
-            ringCursor = (slot + 1) % maxSlots
+            guard let slot = chosen else { continue }
+            if useWideRing {
+                wideRingCursor = ((slot - ringStart) + 1) % ringCount
+            } else {
+                narrowRingCursor = ((slot - ringStart) + 1) % ringCount
+            }
             let handle = NVMeAsyncReadHandle()
             handle.enter()
             let dest = slotPointer(slot)
@@ -293,7 +401,8 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         lock.lock()
         guard externalSlabBase != nil,
               let slot = keyToSlot[key],
-              slotBytes[slot] == expectedBytes
+              slotBytes[slot] == expectedBytes,
+              isPhysicalSlotCompatible(poolSlot: slot, callerPhysicalSlot: callerPhysicalSlot)
         else {
             lock.unlock()
             return nil
@@ -326,7 +435,8 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         defer { lock.unlock() }
         guard externalSlabBase != nil,
               let slot = keyToSlot[key],
-              slotBytes[slot] == expectedBytes
+              slotBytes[slot] == expectedBytes,
+              isPhysicalSlotCompatible(poolSlot: slot, callerPhysicalSlot: callerPhysicalSlot)
         else { return nil }
         keyToSlot.removeValue(forKey: key)
         slotKeys[slot] = nil

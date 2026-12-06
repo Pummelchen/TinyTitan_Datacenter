@@ -705,8 +705,13 @@ public enum ServeCommand {
             mtpAdapter = nil
         }
 
+        // Synchronize all 4 ranks after dense-weight prewarm so Rank 0 never opens HTTP :8080
+        // before worker ranks 1..3 enter their control-frame receive loop.
+        try runtime.coordinatedTransport.checkpointBarrier(position: 0)
+
         if options.rank.rawValue != 0 {
             print("TTDD worker rank \(options.rank.rawValue) ready and awaiting cluster requests...")
+            fflush(stdout)
             try lifecycle.run {
                 var assembler = ServeControlAssembler()
                 while true {

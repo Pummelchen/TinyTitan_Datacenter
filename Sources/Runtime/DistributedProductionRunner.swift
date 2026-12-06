@@ -1,6 +1,7 @@
 import Foundation
 import Metal
 import Core
+import Package
 
 private struct DistributedProductionBackendState: Codable {
     let previousTokens: [Int]
@@ -197,7 +198,10 @@ public final class DistributedProductionRunnerBackend: DistributedModelRunnerBac
         let local = Core.Digest.sha256(domain: "ttdd.checkpoint.member.v1", content: try CanonicalJSON.encode(member))
         let members = try transport.gatherCheckpointDigests(local)
 
-        // The ranks must also agree on shared token history, residual, and synchronized cache.
+        // The ranks must also agree on shared token history, residual, and cache layout.
+        // Under dual-pool partitioning, per-rank slot residency rotates by `(layer + expert) & 3` and is
+        // cryptographically bound per rank via `members` (`Member.executor`); `Shared` binds `dualPool`
+        // (or `cache` when running unpartitioned).
         struct History: Decodable { let previousTokens: [Int] }
         struct Cache: Decodable { let cacheState: SynchronizedGlobalExpertCacheState }
         struct Shared: Encodable {
@@ -208,14 +212,18 @@ public final class DistributedProductionRunnerBackend: DistributedModelRunnerBac
             let phase: DistributedModelRunnerPhase
             let residual: Core.Digest
             let history: [Int]
-            let cache: SynchronizedGlobalExpertCacheState
+            let cache: SynchronizedGlobalExpertCacheState?
+            let dualPool: DualPoolCacheConfiguration?
         }
+        let decodedCache = try JSONDecoder().decode(Cache.self, from: checkpoint.layerExecutorState).cacheState
+        let dpConfig = backend.dualPoolConfiguration
         let shared = Shared(
             schema: checkpoint.schemaVersion, configuration: checkpoint.configuration,
             position: checkpoint.nextPosition, token: checkpoint.lastOutputToken, phase: checkpoint.phase,
             residual: checkpoint.residual.withUnsafeBytes { .sha256(Data($0)) },
             history: try PropertyListDecoder().decode(History.self, from: checkpoint.backendState).previousTokens,
-            cache: try JSONDecoder().decode(Cache.self, from: checkpoint.layerExecutorState).cacheState
+            cache: dpConfig == nil ? decodedCache : nil,
+            dualPool: dpConfig
         )
         var setBytes = try CanonicalJSON.encode(shared)
         for digest in members { setBytes.append(digest.bytes) }
@@ -264,10 +272,17 @@ extension DistributedModelRunner where Backend == DistributedProductionRunnerBac
         configuration: DistributedModelRunConfiguration = DistributedModelRunConfiguration()
     ) throws {
         let descriptor = try backend.checkpointDescriptor()
-        let layerExecutor = DistributedLayerExecutor(
-            rank: backend.rank, backend: backend, allReduce: transport,
-            cacheCapacity: descriptor.cacheCapacity ?? 0
-        )
+        let layerExecutor: DistributedLayerExecutor
+        if let dp = backend.dualPoolConfiguration {
+            layerExecutor = DistributedLayerExecutor(
+                rank: backend.rank, backend: backend, allReduce: transport, dualPool: dp
+            )
+        } else {
+            layerExecutor = DistributedLayerExecutor(
+                rank: backend.rank, backend: backend, allReduce: transport,
+                cacheCapacity: descriptor.cacheCapacity ?? 0
+            )
+        }
         let runnerBackend = DistributedProductionRunnerBackend(
             backend: backend, transport: transport, configuration: configuration
         )

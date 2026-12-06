@@ -123,13 +123,27 @@ All optimizations preserve unchanged exact Q4 routed experts, Q8/BF16 dense weig
    - Executes multi-chunk prefill layer-major (`512`-token window) to reuse Layer `L` resident experts across sub-batches (`256`-tok warm TTFT `19.48s → 17.37s`, `-10.8%`, bit-exact `sha = b78cc5afeede`).
 4. **SGLang-Style Exact Prefix State Caching (`aaf813b1`):**
    - Captures exact `PrefixCacheSnapshot` (FP32 GDN recurrent/conv states, QSA indexer keys, PLE history; zero-copy `qsaKCache`/`qsaVCache` reuse) at `promptIDs[0..<N-1]`, cutting 59-token TTFT from `6,018 ms → 330 ms` (**`18.2×` faster**) and 256-token TTFT from `17,002 ms → 298 ms` (**`57.1×` faster**) with deterministic SHA parity.
-5. **On-Demand `PrefillExpertBatchBuffers` & `shardData` Reclamation:**
+5. **On-Demand `PrefillExpertBatchBuffers` & `shardData` Reclamation (`c7c412a2`):**
    - Allocates `PrefillExpertBatchBuffers` (`~11 MB` `hitOut + hidden` at `B=64`) lazily during batched prefill and releases it plus transient `shardData` before `K=0` decode (`phys_footprint = 4,976–5,092 MiB ≤ 5,120 MiB`, `0` swapouts at `cap=3700`).
+6. **Dual-Stride `544/816 KiB` Uncompressed `GlobalExpertCache` + `expertSlab` + `PrefetchStagingPool` Partitioning (`10.75 tok/s` Mean, `10.89 tok/s` Full Peak, `11.28 tok/s` `warm16` Peak):**
+   - Partitioned `SynchronizedGlobalExpertCache`, `DistributedBackend.expertSlab`, and zero-copy `PrefetchStagingPool` into exact per-rank narrow (`128`-ch, `544 KiB` = `557,056 B`) and wide (`192`-ch, `816 KiB` = `835,584 B`) pools (`TTDD_DUAL_STRIDE_SLAB=1` default), reclaiming **`589.7 MiB/node`** of stranded fixed-stride padding at `--cache-capacity 3700` (`3,700 → 4,440` cached slices/node, **`+20.0%` capacity** in the identical `5,094–5,095 MB` footprint) with zero compression, zero CPU overhead, and 100% bit-exact Q4 parity (`27/27` exact `sha = 45729eba2a28` + exact 5/5 `[3709, 5513, 4961, 328, 248044]` gate with `--checkpoint-interval 2`).
+   - **7-Arm Interleaved Paired A/B + Anchor (`--cache-capacity 3700`, 3 reps × 128 tokens per arm, `"difference swift vs c++ in detail"`):**
+
+| Round / Arm | Slots / Node | Full Decode `tok/s` (3-rep mean / peak) | `warm16` `tok/s` (mean / peak) | Warm Cache Hits (`60,960` lookups) | `moeMiss` (`ms/tok`) | Prefix-Hit Prefill | `node1..4` Swapouts $\Delta$ | 128-Tok SHA |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `R1-A` (Uniform `816 KiB`) | `3,700` | `10.189` / `10.341` | `10.490` / `10.600` | `50,520` (`82.87%`) | `23.61 ms` | `300.4 ms` | `0, 0, 0, 0` | `45729eba2a28` |
+| `R1-B` (Dual `544/816 KiB`) | **`4,440`** | **`10.696` / `10.770`** (`+0.507`) | **`11.056` / `11.134`** (`+0.566`) | **`52,496` (`86.12%`)** | **`19.58 ms`** | `303.4 ms` | **`0, 0, 0, 0`** | `45729eba2a28` |
+| `R2-A` (Uniform `816 KiB`) | `3,700` | `10.186` / `10.255` | `10.516` / `10.578` | `50,520` (`82.87%`) | `22.97 ms` | `301.7 ms` | `0, 0, 896, 0` | `45729eba2a28` |
+| `R2-B` (Dual `544/816 KiB`) | **`4,440`** | **`10.806` / `10.890`** (`+0.620`) | **`11.149` / `11.199`** (`+0.633`) | **`52,496` (`86.12%`)** | **`20.16 ms`** | **`296.5 ms`** | **`0, 0, 0, 0`** | `45729eba2a28` |
+| `R3-A` (Uniform `816 KiB`) | `3,700` | `10.003` / `10.181` | `10.306` / `10.533` | `50,520` (`82.87%`) | `24.81 ms` | `305.6 ms` | `0, 0, 0, 0` | `45729eba2a28` |
+| `R3-B` (Dual `544/816 KiB`) | **`4,440`** | **`10.738` / `10.856`** (`+0.735`) | **`11.077` / `11.219`** (`+0.771`) | **`52,496` (`86.12%`)** | **`19.34 ms`** | **`294.1 ms`** | **`0, 0, 0, 0`** | `45729eba2a28` |
+| `R4-A` (Anchor Uniform) | `3,700` | `10.108` / `10.360` | `10.419` / `10.626` | `50,520` (`82.87%`) | `23.48 ms` | `299.2 ms` | `0, 0, 0, 0` | `45729eba2a28` |
+| **3-Round Paired Delta (`B - A`)** | **`+740` (`+20.0%`)** | **`+0.621 tok/s` (`+6.13%`)** | **`+0.657 tok/s` (`+6.29%`)** | **`-1,976` misses (`-18.93%`)** | **`-4.11 ms/tok`** | **`294–306 ms`** | **`0` in 12/12 B node-runs** | **21/21 exact** |
 
 ### 2. Hardware `TTDD_GPU_PROFILE=1` Attribution & Next Steps Toward `12.0+ tok/s`
 
-- Hardware `gpuEndTime - gpuStartTime` across all 48 layers totals **`50.91 ms/tok`** (`gdn = 14.04 ms`, `router+shared = 7.75+2.8 ms`, `qsa = 5.33 ms`, `moeHit = 6.74 ms`, `moeMiss GPU = 8.67 ms`, `specRouter = 5.99 ms`, `final+ple = 2.39 ms`), alongside `17.04 ms` TB4 raw-L2 collectives (`attnAR + moeAR`) and `~15 ms` unhidden NVMe SSD wait (`moeMiss = 23.2–24.8 ms` wall vs `48.2 ms` with `TTDD_SPEC_ROUTER=0`, proving full `mlpDown + mlpUp` `specRouter` saves **`-24 ms/tok`**; static `0.125 * sum_s normWide` stream-mean `fast_spec_router` was tested and rejected due to `+1.0 ms/tok` lower dynamic stream-gate prediction accuracy).
-- Remaining levers for `12.0+ tok/s` (`≤ 83.33 ms/tok`): eliminating `specRouter` spillover contention on `context.commandQueue` (`separate specQueue` + `L+2` lookahead), tightening `router` host/shared overlap (`12.8 ms` wall vs `7.75 ms` GPU), and higher cache residency (`cap=3760+`).
+- Hardware `gpuEndTime - gpuStartTime` across all 48 layers totals **`50.91 ms/tok`** (`gdn = 14.04 ms`, `router+shared = 7.75+2.8 ms`, `qsa = 5.33 ms`, `moeHit = 6.74 ms`, `moeMiss GPU = 8.67 ms`, `specRouter = 5.99 ms`, `final+ple = 2.39 ms`), alongside `~15.9 ms` TB4 raw-L2 collectives (`attnAR + moeAR`) and **`~11 ms` remaining unhidden NVMe SSD wait** (`moeMiss = 19.3–20.2 ms` wall after dual-stride `544/816 KiB` slab partitioning cut misses by `-18.9%` and `moeMiss` by `-4.11 ms/tok` from `23.8 ms`).
+- Remaining `~8.4 ms/tok` gap from `10.89 tok/s` (`91.8 ms/tok`; `warm16 = 11.22–11.28 tok/s` = `88.7 ms/tok`) to **`12.0+ tok/s` (`≤ 83.33 ms/tok`)**: tightening `router` host/shared overlap (`12.8 ms` wall vs `7.75 ms` GPU), eliminating `specRouter` spillover contention, and overlapping `attnAR` / `moeAR` setup.
 
 
 

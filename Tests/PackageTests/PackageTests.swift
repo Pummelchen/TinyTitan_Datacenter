@@ -302,6 +302,62 @@ final class PackageTests: XCTestCase {
         XCTAssertThrowsError(try RoutePlan(layer: 0, expertIDs: [512]))
         XCTAssertThrowsError(try RoutePlan(layer: 0, expertIDs: [10, 20, 10]))
     }
+
+    func testIsWideRoutedSliceMatchesExactOwnershipAcrossAll98304Triples() throws {
+        let layout = SlicedExpertLayout()
+        var wideCounts = [0, 0, 0, 0]
+        var narrowCounts = [0, 0, 0, 0]
+        for layer in UInt8(0)..<SlicedExpertLayout.layerCount {
+            for expert in UInt16(0)..<SlicedExpertLayout.expertsPerLayer {
+                let slices = try layout.routedSlices(layer: layer, expert: expert)
+                for rawRank in UInt8(0)..<UInt8(4) {
+                    let r = rank(rawRank)
+                    let isWide = SlicedExpertLayout.isWideRoutedSlice(layer: layer, expert: expert, rank: r)
+                    XCTAssertEqual(isWide, slices[Int(rawRank)].channelCount == 192)
+                    if isWide {
+                        wideCounts[Int(rawRank)] += 1
+                    } else {
+                        narrowCounts[Int(rawRank)] += 1
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(wideCounts, [12_288, 12_288, 12_288, 12_288])
+        XCTAssertEqual(narrowCounts, [12_288, 12_288, 12_288, 12_288])
+    }
+
+    func testDualPoolCacheConfigurationReclaimsExactPaddingWithinUniformByteBudget() {
+        let narrowStride = Int(SlicedExpertLayout.aligned128ChannelBytes) // 557,056 B (544 KiB)
+        let wideStride = Int(SlicedExpertLayout.aligned192ChannelBytes)   // 835,584 B (816 KiB)
+
+        let dp3800 = DualPoolCacheConfiguration.forUniformBudgetSlots(3_800)
+        XCTAssertEqual(dp3800.narrowCapacity, 2_280)
+        XCTAssertEqual(dp3800.wideCapacity, 2_280)
+        XCTAssertEqual(dp3800.totalCapacity, 4_560)
+        XCTAssertEqual(
+            dp3800.narrowCapacity * narrowStride + dp3800.wideCapacity * wideStride,
+            3_800 * wideStride
+        )
+
+        let dp3700 = DualPoolCacheConfiguration.forUniformBudgetSlots(3_700)
+        XCTAssertEqual(dp3700.narrowCapacity, 2_220)
+        XCTAssertEqual(dp3700.wideCapacity, 2_220)
+        XCTAssertEqual(dp3700.totalCapacity, 4_440)
+
+        let dp2880 = DualPoolCacheConfiguration.forUniformBudgetSlots(2_880)
+        XCTAssertEqual(dp2880.narrowCapacity, 1_728)
+        XCTAssertEqual(dp2880.wideCapacity, 1_728)
+        XCTAssertEqual(dp2880.totalCapacity, 3_456)
+
+        for budget in stride(from: 10, through: 4_000, by: 17) {
+            let dp = DualPoolCacheConfiguration.forUniformBudgetSlots(budget)
+            let dualBytes = Int64(dp.narrowCapacity) * Int64(narrowStride)
+                + Int64(dp.wideCapacity) * Int64(wideStride)
+            let uniformBytes = Int64(budget) * Int64(wideStride)
+            XCTAssertLessThanOrEqual(dualBytes, uniformBytes)
+            XCTAssertGreaterThan(dp.totalCapacity, budget)
+        }
+    }
 }
 
 private func rank(_ value: UInt8) -> Rank {

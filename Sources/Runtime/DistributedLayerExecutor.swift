@@ -378,6 +378,26 @@ public final class DistributedLayerExecutor {
         )
     }
 
+    public convenience init(
+        rank: Rank,
+        backend: any DistributedLayerBackend,
+        allReduce: any DistributedFP32AllReducing,
+        dualPool: DualPoolCacheConfiguration,
+        observeRoutedActivations: Bool = false
+    ) {
+        self.init(
+            rank: rank,
+            backend: backend,
+            allReduce: allReduce,
+            cache: SynchronizedGlobalExpertCache(
+                narrowCapacity: dualPool.narrowCapacity,
+                wideCapacity: dualPool.wideCapacity,
+                rank: rank
+            ),
+            observeRoutedActivations: observeRoutedActivations
+        )
+    }
+
     public func execute(
         layer: Int,
         position: Int,

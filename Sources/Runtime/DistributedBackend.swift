@@ -233,6 +233,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     static let specPrefetchMaxInFlight =
         max(1, Int(ProcessInfo.processInfo.environment["TTDD_SPEC_MAX_INFLIGHT"] ?? "7") ?? 7)
     private static let prefetchExtraSlots = 16
+    private static let dualPoolPrefetchSlotsPerClass = 10
     private(set) var gpuProfileEntries: [String: DistributedGPUProfileEntry] = [:]
 
     public func gpuProfileSnapshot() -> [String: DistributedGPUProfileEntry]? {
@@ -311,8 +312,14 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     internal let resolvedPayloads: [PackagePath: URL]
     private let layout = SlicedExpertLayout()
     private let cacheCapacity: Int
+    public let dualPoolConfiguration: DualPoolCacheConfiguration?
+    public var expertSlabByteCount: Int { expertSlab.length }
     private let expertSlab: MTLBuffer
     private let slotByteStride: Int
+    internal let narrowSlotByteStride: Int
+    internal let wideSlotByteStride: Int
+    internal let narrowPhysicalSlotCount: Int
+    internal let wideRegionByteOffset: Int
     private let expertQ3Store: ExpertQ3Store?
     private var expertTileBytes: Int { expertQ3Store != nil ? 28 : 36 }
     private var expertBits: Int { expertQ3Store != nil ? 3 : 4 }
@@ -333,12 +340,41 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private var expertLoadBackups: [Int: [UInt8]] = [:]
     private var expertKeyBackups: [Int: ExpertKey?] = [:]
     private var expertSlotKeys: [ExpertKey?]
-    private var logicalToPhysicalSlot: [Int]
+    internal var logicalToPhysicalSlot: [Int]
     private var activeExpertLayer: Int?
 
     @inline(__always)
-    private func slabOffset(forLogicalSlot slot: Int) -> Int {
-        logicalToPhysicalSlot[slot] * slotByteStride
+    internal func slabOffset(forLogicalSlot slot: Int) -> Int {
+        let phys = logicalToPhysicalSlot[slot]
+        if phys < narrowPhysicalSlotCount {
+            return phys * narrowSlotByteStride
+        } else {
+            return wideRegionByteOffset + (phys - narrowPhysicalSlotCount) * wideSlotByteStride
+        }
+    }
+
+    @inline(__always)
+    internal func slotCapacityBytes(forLogicalSlot slot: Int) -> Int {
+        let phys = logicalToPhysicalSlot[slot]
+        return phys < narrowPhysicalSlotCount ? narrowSlotByteStride : wideSlotByteStride
+    }
+
+    private static func makeInitialLogicalToPhysicalSlots(
+        cacheCapacity: Int,
+        dualPool: DualPoolCacheConfiguration?,
+        narrowPhysicalSlotCount: Int
+    ) -> [Int] {
+        guard let dp = dualPool else {
+            return Array(0..<cacheCapacity)
+        }
+        var mapping = [Int](repeating: 0, count: dp.totalCapacity)
+        for s in 0..<dp.narrowCapacity {
+            mapping[s] = s
+        }
+        for w in 0..<dp.wideCapacity {
+            mapping[dp.narrowCapacity + w] = narrowPhysicalSlotCount + w
+        }
+        return mapping
     }
     public var enableExpertRollbackBackups: Bool = true
     public var enableQSAObservation: Bool = true
@@ -402,7 +438,12 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         placementsByTensor[name] ?? []
     }
 
-    public convenience init(package: VerifiedNodePackage, cacheCapacity: Int = 2880, maxSeqLen: Int = 32768) throws {
+    public convenience init(
+        package: VerifiedNodePackage,
+        cacheCapacity: Int = 2880,
+        dualPool: DualPoolCacheConfiguration? = nil,
+        maxSeqLen: Int = 32768
+    ) throws {
         guard package.manifest.verificationState == .verified else {
             throw DistributedBackendError.unverifiedPackage
         }
@@ -421,14 +462,15 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         try self.init(
             context: context, state: state, manifest: package.manifest,
             packageRoot: package.root, resolvedPayloads: package.resolvedPayloads,
-            configuration: configuration, cacheCapacity: cacheCapacity
+            configuration: configuration, cacheCapacity: cacheCapacity, dualPool: dualPool
         )
     }
 
     init(
         context: MetalContext, state: SessionState, manifest: NodePackageManifest,
         packageRoot: URL, resolvedPayloads: [PackagePath: URL],
-        configuration: DistributedBackendConfiguration, cacheCapacity: Int
+        configuration: DistributedBackendConfiguration, cacheCapacity: Int,
+        dualPool: DualPoolCacheConfiguration? = nil
     ) throws {
         guard cacheCapacity > 0 else { throw DistributedBackendError.invalidShape("cache capacity") }
         self.context = context
@@ -471,7 +513,6 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         self.configuration = configuration
         self.cacheCapacity = cacheCapacity
         self.expertSlotKeys = Array(repeating: nil, count: cacheCapacity)
-        self.logicalToPhysicalSlot = Array(0..<cacheCapacity)
         self.additionalState = try DistributedBackendAdditionalState(context: context, configuration: configuration)
         let wide = configuration.hcStreams * configuration.hiddenDim
         self.scratchHCDown = try context.makeSharedBuffer(byteCount: configuration.hcLowRank * 4)
@@ -516,20 +557,73 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let maximumChannels = 192
         let rawMaximum = maximumChannels * 2 * (configuration.hiddenDim / 64) * tileB
             + configuration.hiddenDim * (maximumChannels / 64) * tileB
-        self.slotByteStride = q3Store?.slotByteStride ?? ((rawMaximum + 16_383) / 16_384 * 16_384)
+        let uniformStride = q3Store?.slotByteStride ?? ((rawMaximum + 16_383) / 16_384 * 16_384)
         let useZeroCopySlab = Self.zeroCopyPrefetchEnabled && q3Store == nil
-        let totalSlabSlots = cacheCapacity + (useZeroCopySlab ? Self.prefetchExtraSlots : 0)
-        let slab = try context.makeSharedBuffer(byteCount: totalSlabSlots * slotByteStride)
-        self.expertSlab = slab
-        if useZeroCopySlab {
-            self.prefetchPool = PrefetchStagingPool(
-                maxSlots: Self.prefetchExtraSlots,
-                slotByteStride: self.slotByteStride,
-                externalSlabBase: slab.contents(),
-                initialPhysicalSlots: Array(cacheCapacity..<(cacheCapacity + Self.prefetchExtraSlots))
+        let effectiveDualPool = (q3Store == nil) ? dualPool : nil
+        if let dp = effectiveDualPool {
+            guard cacheCapacity == dp.totalCapacity else {
+                throw DistributedBackendError.invalidShape("dualPool cacheCapacity")
+            }
+            let rawNarrow = 128 * 2 * (configuration.hiddenDim / 64) * tileB
+                + configuration.hiddenDim * (128 / 64) * tileB
+            let narrowStride = (rawNarrow + 16_383) / 16_384 * 16_384
+            let wideStride = uniformStride
+            let pfPerClass = useZeroCopySlab ? Self.dualPoolPrefetchSlotsPerClass : 0
+            let narrowPhysTotal = dp.narrowCapacity + pfPerClass
+            let wideOffset = narrowPhysTotal * narrowStride
+            let totalBytes = wideOffset + (dp.wideCapacity + pfPerClass) * wideStride
+            self.dualPoolConfiguration = dp
+            self.slotByteStride = wideStride
+            self.narrowSlotByteStride = narrowStride
+            self.wideSlotByteStride = wideStride
+            self.narrowPhysicalSlotCount = narrowPhysTotal
+            self.wideRegionByteOffset = wideOffset
+            self.logicalToPhysicalSlot = Self.makeInitialLogicalToPhysicalSlots(
+                cacheCapacity: cacheCapacity, dualPool: dp, narrowPhysicalSlotCount: narrowPhysTotal
             )
+            let slab = try context.makeSharedBuffer(byteCount: totalBytes)
+            self.expertSlab = slab
+            if useZeroCopySlab {
+                self.prefetchPool = PrefetchStagingPool(
+                    narrowSlots: Self.dualPoolPrefetchSlotsPerClass,
+                    wideSlots: Self.dualPoolPrefetchSlotsPerClass,
+                    narrowByteStride: narrowStride,
+                    wideByteStride: wideStride,
+                    externalSlabBase: slab.contents(),
+                    narrowPhysicalSlotCount: narrowPhysTotal,
+                    wideRegionByteOffset: wideOffset,
+                    initialNarrowPhysicalSlots: Array(dp.narrowCapacity..<narrowPhysTotal),
+                    initialWidePhysicalSlots: Array((narrowPhysTotal + dp.wideCapacity)..<(narrowPhysTotal + dp.wideCapacity + pfPerClass))
+                )
+            } else {
+                self.prefetchPool = PrefetchStagingPool(
+                    narrowSlots: Self.dualPoolPrefetchSlotsPerClass,
+                    wideSlots: Self.dualPoolPrefetchSlotsPerClass,
+                    narrowByteStride: narrowStride,
+                    wideByteStride: wideStride
+                )
+            }
         } else {
-            self.prefetchPool = PrefetchStagingPool(maxSlots: Self.prefetchExtraSlots, slotByteStride: self.slotByteStride)
+            self.dualPoolConfiguration = nil
+            self.slotByteStride = uniformStride
+            self.narrowSlotByteStride = uniformStride
+            self.wideSlotByteStride = uniformStride
+            self.narrowPhysicalSlotCount = Int.max
+            self.wideRegionByteOffset = 0
+            self.logicalToPhysicalSlot = Array(0..<cacheCapacity)
+            let totalSlabSlots = cacheCapacity + (useZeroCopySlab ? Self.prefetchExtraSlots : 0)
+            let slab = try context.makeSharedBuffer(byteCount: totalSlabSlots * uniformStride)
+            self.expertSlab = slab
+            if useZeroCopySlab {
+                self.prefetchPool = PrefetchStagingPool(
+                    maxSlots: Self.prefetchExtraSlots,
+                    slotByteStride: uniformStride,
+                    externalSlabBase: slab.contents(),
+                    initialPhysicalSlots: Array(cacheCapacity..<(cacheCapacity + Self.prefetchExtraSlots))
+                )
+            } else {
+                self.prefetchPool = PrefetchStagingPool(maxSlots: Self.prefetchExtraSlots, slotByteStride: uniformStride)
+            }
         }
         if let firstRouted = routedGrid.first(where: { $0 != nil }).flatMap({ $0 }),
            let url = resolvedPayloads[firstRouted.payloadPath],
@@ -1376,11 +1470,11 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         var unresolved: [(slot: Int, key: ExpertKey, expected: Int)] = []
         for routed in slices where !routed.cache.isHit {
             let slot = routed.cache.slotIndex
-            guard slot >= 0, slot < cacheCapacity else {
+            let expected = alignedExpertBytes(channels: Int(routed.slice.channelCount), tileBytes: 36)
+            guard slot >= 0, slot < cacheCapacity, expected <= slotCapacityBytes(forLogicalSlot: slot) else {
                 unresolved.append((slot: slot, key: ExpertKey(layer: layerU8, expert: UInt16(routed.route.expertID)), expected: 0))
                 continue
             }
-            let expected = alignedExpertBytes(channels: Int(routed.slice.channelCount), tileBytes: 36)
             let key = ExpertKey(layer: layerU8, expert: UInt16(routed.route.expertID))
             if Self.zeroCopyPrefetchEnabled {
                 if let newPhys = prefetchPool.trySwapIfCompleted(
@@ -1935,7 +2029,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         for routed in slices {
             let channels = Int(routed.slice.channelCount)
             let slot = routed.cache.slotIndex
-            guard slot >= 0, slot < cacheCapacity else {
+            guard slot >= 0, slot < cacheCapacity,
+                  alignedExpertBytes(channels: channels, tileBytes: expertTileBytes) <= slotCapacityBytes(forLogicalSlot: slot)
+            else {
                 throw DistributedBackendError.invalidCacheSlot(slot)
             }
             let base = slabOffset(forLogicalSlot: slot)
@@ -2047,7 +2143,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         for routed in slices {
             let channels = Int(routed.slice.channelCount)
             let slot = routed.cache.slotIndex
-            guard slot >= 0, slot < cacheCapacity else {
+            guard slot >= 0, slot < cacheCapacity,
+                  alignedExpertBytes(channels: channels, tileBytes: expertTileBytes) <= slotCapacityBytes(forLogicalSlot: slot)
+            else {
                 throw DistributedBackendError.invalidCacheSlot(slot)
             }
             let base = slabOffset(forLogicalSlot: slot)
@@ -2137,7 +2235,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         for routed in slices {
             let channels = Int(routed.slice.channelCount)
             let slot = routed.cache.slotIndex
-            guard slot >= 0, slot < cacheCapacity else {
+            guard slot >= 0, slot < cacheCapacity,
+                  alignedExpertBytes(channels: channels, tileBytes: expertTileBytes) <= slotCapacityBytes(forLogicalSlot: slot)
+            else {
                 throw DistributedBackendError.invalidCacheSlot(slot)
             }
             let base = slabOffset(forLogicalSlot: slot)
@@ -2249,7 +2349,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         for (idx, routed) in slices.enumerated() {
             let channels = Int(routed.slice.channelCount)
             let slot = routed.cache.slotIndex
-            guard slot >= 0, slot < cacheCapacity else {
+            guard slot >= 0, slot < cacheCapacity,
+                  alignedExpertBytes(channels: channels, tileBytes: expertTileBytes) <= slotCapacityBytes(forLogicalSlot: slot)
+            else {
                 throw DistributedBackendError.invalidCacheSlot(slot)
             }
             let base = slabOffset(forLogicalSlot: slot)
@@ -2466,12 +2568,14 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let layerU8 = UInt8(layer)
         for (canonicalSlot, routed) in slices.enumerated() {
             let slot = routed.cache.slotIndex
-            guard slot >= 0, slot < cacheCapacity else {
+            let channels = Int(routed.slice.channelCount)
+            guard slot >= 0, slot < cacheCapacity,
+                  alignedExpertBytes(channels: channels, tileBytes: expertTileBytes) <= slotCapacityBytes(forLogicalSlot: slot)
+            else {
                 throw DistributedBackendError.invalidCacheSlot(slot)
             }
             let key = ExpertKey(layer: layerU8, expert: UInt16(routed.route.expertID))
             guard routed.cache.isHit || expertSlotKeys[slot] == key else { continue }
-            let channels = Int(routed.slice.channelCount)
             let base = slabOffset(forLogicalSlot: slot)
             let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertTileBytes
             descPtr[residentCount] = FusedSliceDescriptor(
@@ -2820,7 +2924,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         for routed in uniqueSlices {
             let channels = Int(routed.slice.channelCount)
             let slot = routed.cache.slotIndex
-            guard slot >= 0, slot < cacheCapacity else {
+            guard slot >= 0, slot < cacheCapacity,
+                  alignedExpertBytes(channels: channels, tileBytes: expertTileBytes) <= slotCapacityBytes(forLogicalSlot: slot)
+            else {
                 throw DistributedBackendError.invalidCacheSlot(slot)
             }
             let base = slabOffset(forLogicalSlot: slot)
@@ -3105,6 +3211,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 }
                 let placement = try expertPlacement(routed: routed)
                 let expected = alignedExpertBytes(channels: Int(routed.slice.channelCount), tileBytes: 36)
+                guard expected <= slotCapacityBytes(forLogicalSlot: slot) else {
+                    throw DistributedBackendError.invalidCacheSlot(slot)
+                }
                 guard placement.payloadRange.length == UInt64(expected) else {
                     throw DistributedBackendError.invalidPlacement(placement.tensor.rawValue)
                 }
@@ -3168,6 +3277,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             }
             let placement = try expertPlacement(routed: routed)
             let expected = alignedExpertBytes(channels: Int(routed.slice.channelCount), tileBytes: 36)
+            guard expected <= slotCapacityBytes(forLogicalSlot: slot) else {
+                throw DistributedBackendError.invalidCacheSlot(slot)
+            }
             guard placement.payloadRange.length == UInt64(expected) else {
                 throw DistributedBackendError.invalidPlacement(placement.tensor.rawValue)
             }
@@ -3232,7 +3344,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         for routed in slices {
             let channels = Int(routed.slice.channelCount)
             let slot = routed.cache.slotIndex
-            guard slot >= 0, slot < cacheCapacity else {
+            guard slot >= 0, slot < cacheCapacity,
+                  alignedExpertBytes(channels: channels, tileBytes: expertTileBytes) <= slotCapacityBytes(forLogicalSlot: slot)
+            else {
                 throw DistributedBackendError.invalidCacheSlot(slot)
             }
             let base = slabOffset(forLogicalSlot: slot)
@@ -4534,9 +4648,16 @@ extension DistributedBackend {
               Self.matches(saved.qsaPooledIndexKeys, additionalState.qsaPooledIndexKeys),
               saved.pleHistory.count == additionalState.pleState.history.length,
               saved.expertSlotKeys.count == cacheCapacity,
-              saved.expertSlotKeys.allSatisfy({ key in
+              saved.expertSlotKeys.enumerated().allSatisfy({ slot, key in
                   guard let key else { return true }
-                  return key.layer < 48 && key.expert < 512
+                  guard key.layer < 48 && key.expert < 512 else { return false }
+                  if let dp = self.dualPoolConfiguration {
+                      let isWide = SlicedExpertLayout.isWideRoutedSlice(
+                          layer: key.layer, expert: key.expert, rank: self.rank
+                      )
+                      return isWide == (slot >= dp.narrowCapacity)
+                  }
+                  return true
               })
         else {
             throw DistributedBackendError.invalidShape("checkpoint state")
@@ -4562,9 +4683,21 @@ extension DistributedBackend {
         additionalState.pleState.reset()
         Self.restore(saved.pleHistory, to: additionalState.pleState.history)
         memset(expertSlab.contents(), 0, expertSlab.length)
-        logicalToPhysicalSlot = Array(0..<cacheCapacity)
+        logicalToPhysicalSlot = Self.makeInitialLogicalToPhysicalSlots(
+            cacheCapacity: cacheCapacity,
+            dualPool: dualPoolConfiguration,
+            narrowPhysicalSlotCount: narrowPhysicalSlotCount
+        )
         if Self.zeroCopyPrefetchEnabled && expertQ3Store == nil {
-            prefetchPool.resetPhysicalSlots(Array(cacheCapacity..<(cacheCapacity + Self.prefetchExtraSlots)))
+            if let dp = dualPoolConfiguration {
+                let pf = Self.dualPoolPrefetchSlotsPerClass
+                prefetchPool.resetDualPhysicalSlots(
+                    narrow: Array(dp.narrowCapacity..<narrowPhysicalSlotCount),
+                    wide: Array((narrowPhysicalSlotCount + dp.wideCapacity)..<(narrowPhysicalSlotCount + dp.wideCapacity + pf))
+                )
+            } else {
+                prefetchPool.resetPhysicalSlots(Array(cacheCapacity..<(cacheCapacity + Self.prefetchExtraSlots)))
+            }
         } else {
             prefetchPool.clearAll()
         }

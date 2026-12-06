@@ -114,6 +114,70 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(entries?.first?["key"] as? [String: Int], ["layer": 1, "expert": 3])
     }
 
+    func testDualPoolGlobalExpertCacheIsolatesNarrowAndWidePoolsAndCheckpoints() throws {
+        let rank0 = Rank(rawValue: 0)!
+        let cache = SynchronizedGlobalExpertCache(narrowCapacity: 2, wideCapacity: 2, rank: rank0)
+        XCTAssertTrue(cache.isDualPoolPartitioned)
+        XCTAssertEqual(cache.capacity, 4)
+
+        // On rank 0 at layer 0:
+        // expert 0 (rot=0) -> wide (192-ch), expert 3 (rot=3 -> wide ranks 3,0) -> wide (192-ch), expert 4 (rot=0) -> wide
+        // expert 1 (rot=1 -> wide ranks 1,2) -> narrow (128-ch), expert 2 (rot=2 -> wide ranks 2,3) -> narrow, expert 5 -> narrow
+        let wideKeys = [ExpertKey(layer: 0, expert: 0), ExpertKey(layer: 0, expert: 3), ExpertKey(layer: 0, expert: 4)]
+        let narrowKeys = [ExpertKey(layer: 0, expert: 1), ExpertKey(layer: 0, expert: 2), ExpertKey(layer: 0, expert: 5)]
+
+        // Flood wide keys beyond wideCapacity=2 while narrow pool has 1 entry -> narrow key MUST NOT be evicted!
+        let n0 = cache.access(narrowKeys[0])
+        XCTAssertFalse(n0.isHit)
+        XCTAssertLessThan(n0.slotIndex, 2)
+
+        for wk in wideKeys {
+            let res = cache.access(wk)
+            XCTAssertFalse(res.isHit)
+            XCTAssertGreaterThanOrEqual(res.slotIndex, 2)
+            XCTAssertLessThan(res.slotIndex, 4)
+        }
+        // narrowKeys[0] is still resident in narrow pool [0..<2]!
+        let n0Hit = cache.access(narrowKeys[0])
+        XCTAssertTrue(n0Hit.isHit)
+        XCTAssertEqual(n0Hit.slotIndex, n0.slotIndex)
+
+        // Test reserve + rollback across mixed narrow & wide plan
+        let beforeRollback = cache.captureFullState()
+        let mixedPlan = try RoutePlan(layer: 0, expertIDs: [2, 5, 0])
+        let resv = cache.reserve(plan: mixedPlan)
+        XCTAssertTrue(resv.lookups[0].slotIndex < 2)
+        XCTAssertTrue(resv.lookups[1].slotIndex < 2)
+        XCTAssertTrue(resv.lookups[2].slotIndex >= 2)
+        cache.rollback(resv)
+        XCTAssertEqual(cache.captureFullState(), beforeRollback)
+
+        // Test reservePrefillTail keeps narrow/wide slots strictly inside their sub-pools
+        let tailResv = cache.reservePrefillTail(plan: mixedPlan)
+        XCTAssertTrue(tailResv.lookups[0].slotIndex < 2)
+        XCTAssertTrue(tailResv.lookups[1].slotIndex < 2)
+        XCTAssertTrue(tailResv.lookups[2].slotIndex >= 2)
+        cache.commit(tailResv)
+
+        // Round-trip valid checkpoint state
+        let saved = cache.captureFullState()
+        let restored = SynchronizedGlobalExpertCache(narrowCapacity: 2, wideCapacity: 2, rank: rank0)
+        try restored.restoreFullState(from: saved)
+        XCTAssertEqual(restored.captureFullState(), saved)
+
+        // Tamper: putting a wide key (0, 0) into narrow slot 0 must fail closed!
+        let invalidCrossPool = try makeCacheState(
+            capacity: 4,
+            keyToSlot: [wideKeys[0]: 0],
+            slotToKey: [wideKeys[0], nil, nil, nil],
+            lruOrder: [0],
+            freeSlots: [3, 2, 1]
+        )
+        XCTAssertThrowsError(try restored.restoreFullState(from: invalidCrossPool)) {
+            XCTAssertEqual($0 as? GlobalExpertCacheError, .incompatibleCheckpoint)
+        }
+    }
+
     func testNVMeSliceReaderReadsAlignedRecordsInParallelIntoMetalBuffers() throws {
         let ctx = try MetalContext()
         let tempURL = FileManager.default.temporaryDirectory

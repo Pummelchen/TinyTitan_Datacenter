@@ -46,11 +46,32 @@ final class ProductionRuntime {
             transport: ring,
             reconnect: connect
         )
+        let useDualStrideSlab = ProcessInfo.processInfo.environment["TTDD_DUAL_STRIDE_SLAB"] != "0"
+            && ProcessInfo.processInfo.environment["TTDD_EXPERT_Q3"] != "1"
+            && cacheCapacity >= 2
+        let dualPool = useDualStrideSlab ? DualPoolCacheConfiguration.forUniformBudgetSlots(cacheCapacity) : nil
+        let resolvedCacheCapacity = dualPool?.totalCapacity ?? cacheCapacity
+        if let dp = dualPool {
+            let narrowMiB = Double(dp.narrowCapacity) * Double(SlicedExpertLayout.aligned128ChannelBytes) / 1_048_576.0
+            let wideMiB = Double(dp.wideCapacity) * Double(SlicedExpertLayout.aligned192ChannelBytes) / 1_048_576.0
+            let savedMiB = Double(dp.narrowCapacity)
+                * Double(SlicedExpertLayout.aligned192ChannelBytes - SlicedExpertLayout.aligned128ChannelBytes) / 1_048_576.0
+            FileHandle.standardError.write(Data(String(
+                format: "[cache rank=%d] dual-stride 544/816 KiB slab enabled: budget=%d -> %d slots (%dx544KiB=%.1fMiB + %dx816KiB=%.1fMiB, %.1fMiB padding reclaimed)\n",
+                rank.rawValue, cacheCapacity, dp.totalCapacity,
+                dp.narrowCapacity, narrowMiB, dp.wideCapacity, wideMiB, savedMiB
+            ).utf8))
+        }
         let backend: DistributedBackend = try initializeBackend(transport: transport) {
             try autoreleasepool {
                 try exchangeAndValidateClusterManifests(localManifest: package.manifest, ring: ring)
             }
-            return try DistributedBackend(package: package, cacheCapacity: cacheCapacity, maxSeqLen: maxSeqLen)
+            return try DistributedBackend(
+                package: package,
+                cacheCapacity: resolvedCacheCapacity,
+                dualPool: dualPool,
+                maxSeqLen: maxSeqLen
+            )
         }
         backend.enableQSAObservation = observeRoutedActivations
         if let anePrefillRoot {
@@ -64,13 +85,24 @@ final class ProductionRuntime {
             )
             backend.anePrefillRegistry = try loadANERegistry(config: config)
         }
-        let executor = DistributedLayerExecutor(
-            rank: rank,
-            backend: backend,
-            allReduce: transport,
-            cacheCapacity: cacheCapacity,
-            observeRoutedActivations: observeRoutedActivations
-        )
+        let executor: DistributedLayerExecutor
+        if let dp = dualPool {
+            executor = DistributedLayerExecutor(
+                rank: rank,
+                backend: backend,
+                allReduce: transport,
+                dualPool: dp,
+                observeRoutedActivations: observeRoutedActivations
+            )
+        } else {
+            executor = DistributedLayerExecutor(
+                rank: rank,
+                backend: backend,
+                allReduce: transport,
+                cacheCapacity: resolvedCacheCapacity,
+                observeRoutedActivations: observeRoutedActivations
+            )
+        }
         return ProductionRuntime(
             package: package,
             backend: backend,

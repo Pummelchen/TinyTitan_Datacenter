@@ -37,6 +37,36 @@ public struct SlicedExpertLayout: Sendable {
 
     public init() {}
 
+    /// Returns `true` when `rank` owns a `192`-channel (`816 KiB`) slice for `(layer, expert)`,
+    /// and `false` when `rank` owns a `128`-channel (`544 KiB`) slice.
+    @inline(__always)
+    public static func isWideRoutedSlice(layer: UInt8, expert: UInt16, rank: Rank) -> Bool {
+        let rot = UInt8((UInt32(layer) &+ UInt32(expert)) & 3)
+        let r = rank.rawValue
+        return r == rot || r == ((rot &+ 1) & 3)
+    }
+
+    /// Computes exact `(narrowCapacity, wideCapacity)` (`128`-ch `544 KiB` + `192`-ch `816 KiB`)
+    /// fitting inside the exact same Metal RAM byte budget as `uniformCapacity * wideStrideBytes`
+    /// (`uniformCapacity * 816 KiB = narrow * 544 KiB + wide * 816 KiB` -> `1.20x` total slots!).
+    /// Example: `uniformCapacity = 3,800` (`3,026.56 MiB`) -> `(2,280, 2,280) = 4,560` slots (`3,026.56 MiB`).
+    public static func dualPoolCapacities(
+        forUniformBudgetSlots uniformCapacity: Int,
+        narrowStrideBytes: Int = Int(aligned128ChannelBytes),
+        wideStrideBytes: Int = Int(aligned192ChannelBytes)
+    ) -> (narrow: Int, wide: Int) {
+        guard uniformCapacity >= 2, narrowStrideBytes > 0, wideStrideBytes >= narrowStrideBytes else {
+            return (narrow: max(0, uniformCapacity / 2), wide: max(0, uniformCapacity - uniformCapacity / 2))
+        }
+        let budgetBytes = Int64(uniformCapacity) * Int64(wideStrideBytes)
+        let pairBytes = Int64(narrowStrideBytes) + Int64(wideStrideBytes)
+        let pairs = Int(budgetBytes / pairBytes)
+        let remBytes = budgetBytes - Int64(pairs) * pairBytes
+        let extraWide = remBytes >= Int64(wideStrideBytes) ? 1 : 0
+        let extraNarrow = (extraWide == 0 && remBytes >= Int64(narrowStrideBytes)) ? 1 : 0
+        return (narrow: max(1, pairs + extraNarrow), wide: max(1, pairs + extraWide))
+    }
+
     /// Returns the 4 disjoint, contiguous slices (ordered by rank `0..3`) for a routed expert.
     public func routedSlices(layer: UInt8, expert: UInt16) throws -> [ExpertSlice] {
         guard layer < Self.layerCount else { throw PackageError.invalidLayer(layer) }
@@ -80,6 +110,41 @@ public struct SlicedExpertLayout: Sendable {
             offset += count
         }
         return slices
+    }
+}
+
+/// Configuration for partitioning the per-rank uncompressed Q4 expert cache and `expertSlab`
+/// into exact narrow (`128`-ch, `544 KiB`) and wide (`192`-ch, `816 KiB`) pools with zero padding waste.
+public struct DualPoolCacheConfiguration: Equatable, Codable, Sendable {
+    public let narrowCapacity: Int
+    public let wideCapacity: Int
+
+    public var totalCapacity: Int {
+        narrowCapacity + wideCapacity
+    }
+
+    public init(narrowCapacity: Int, wideCapacity: Int) {
+        precondition(narrowCapacity > 0 && wideCapacity > 0, "Dual-pool capacities must be positive")
+        self.narrowCapacity = narrowCapacity
+        self.wideCapacity = wideCapacity
+    }
+
+    /// Converts a uniform `816 KiB`-slot budget (`uniformBudgetSlots * wideStrideBytes`) into exact
+    /// `(narrowCapacity, wideCapacity)` fitting inside the exact same Metal RAM byte budget (`1.20x` slots).
+    public static func forUniformBudgetSlots(
+        _ uniformBudgetSlots: Int,
+        narrowStrideBytes: Int = Int(SlicedExpertLayout.aligned128ChannelBytes),
+        wideStrideBytes: Int = Int(SlicedExpertLayout.aligned192ChannelBytes)
+    ) -> DualPoolCacheConfiguration {
+        let caps = SlicedExpertLayout.dualPoolCapacities(
+            forUniformBudgetSlots: uniformBudgetSlots,
+            narrowStrideBytes: narrowStrideBytes,
+            wideStrideBytes: wideStrideBytes
+        )
+        return DualPoolCacheConfiguration(
+            narrowCapacity: max(1, caps.narrow),
+            wideCapacity: max(1, caps.wide)
+        )
     }
 }
 
