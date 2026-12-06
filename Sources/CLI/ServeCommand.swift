@@ -19,7 +19,7 @@ public struct ServeOptions: Equatable, Sendable {
         var tokenizer: String?
         var host = "127.0.0.1"
         var port: UInt16 = 8080
-        var cacheCapacity = 1536
+        var cacheCapacity = 3_700
         var maxContextLength = ServeCommand.maxPromptTokens
         var mtpDraftK = 0
         var timeoutSeconds: Double = 300
