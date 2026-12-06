@@ -35,3 +35,15 @@
   - Swift struct refactor (160 tok): `3.73 tok/s` (`13` rounds, `17/38` = `44.7%` accepted) vs `5.63 tok/s` `K=0`
 - **Decision:** **Kept opt-in (`default 0`)** — `B=4` verify on 8 GB / 1.5 GB/s SSD M2 nodes takes `~600 ms/round` (~3× NVMe expert misses), so even `45–50%` acceptance regresses vs `K=0`.
 
+### Phase 4 — `O(1)` Direct-Index `GlobalExpertCache` (128 KiB Table + Intrusive LRU + Undo Log)
+- **Hypothesis:** Replacing `O(4,400)` `lruOrder.firstIndex(of:)` + `remove(at:)` `memmove` and 48×/token full 4,400-element COW Dictionary/Array snapshots in `reserve(plan:)` with a 128 KiB direct-index `Int32` lookup table, `O(1)` intrusive doubly-linked LRU, and bounded ≤10-op undo log removes cache metadata overhead with bit-identical LRU semantics.
+- **Measured (3 reps × 128 tok, `--cache-capacity 4400`, `K=0`):**
+  - Rep 1: `5.33 tok/s` (`p50 = 182.2 ms`, `p95 = 280.8 ms`, `sha = e38a48efb216`)
+  - Rep 2: `5.69 tok/s` (`p50 = 168.6 ms`, `p95 = 243.2 ms`, `sha = e38a48efb216`)
+  - Rep 3: `5.37 tok/s` (`p50 = 176.3 ms`, `p95 = 257.5 ms`, `sha = e38a48efb216`)
+- **Decision:** **RETAINED** — 3/3 exact 128-token parity (`e38a48efb216`), `5.69 tok/s` peak (`p50 = 168.6 ms`), eliminates all `O(N)` scans and COW copies; confirms remaining `~170 ms/tok` is NVMe + `/dev/bpf*` + GPU bound.
+
+### Phase 6 — TB4Net Raw L2 Collective Audit (`Sources/TB4NetC/TB4NetMessageChannel.c`)
+- **Audit finding:** `TB4NetMessageChannel.c` already implements `poll(descriptors, 2, 0)` non-blocking fast-poll, pipelined `START+DATA` (no `READY` wait), and 1-frame inline FP16 (`28785cec`). At `~0.44 ms` per 4-node collective (`~150 µs/hop`), it is at the macOS `/dev/bpf*` user-space kernel-I/O floor.
+
+

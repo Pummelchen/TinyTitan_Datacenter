@@ -17,14 +17,17 @@ public struct CacheLookupResult: Equatable, Sendable {
     public let isHit: Bool
 }
 
+fileprivate enum CacheUndoOp: Sendable {
+    case hit(slot: Int32, oldPrev: Int32, oldNext: Int32)
+    case missFromFree(slot: Int32, key: ExpertKey)
+    case missEvicted(slot: Int32, newKey: ExpertKey, evictedKey: ExpertKey)
+}
+
 public struct CacheReservation: Sendable {
     public let lookups: [CacheLookupResult]
-    fileprivate let keyToSlot: [ExpertKey: Int]
-    fileprivate let slotToKey: [ExpertKey?]
-    fileprivate let lruOrder: [Int]
-    fileprivate let freeSlots: [Int]
-    fileprivate let hits: UInt64
-    fileprivate let misses: UInt64
+    fileprivate let undoOps: [CacheUndoOp]
+    fileprivate let oldHits: UInt64
+    fileprivate let oldMisses: UInt64
 }
 
 public enum GlobalExpertCacheError: Error, Equatable, Sendable {
@@ -98,14 +101,20 @@ public struct SynchronizedGlobalExpertCacheState: Codable, Equatable, Sendable {
 
 /// Deterministic synchronized global LRU cache for Plan V3 4-way sliced experts (M4-1).
 ///
-/// Because all 4 nodes observe the exact same `RoutePlan` sequence, every node maintains
-/// an identical slot table with zero cache-coherence traffic.
+/// Uses a 128 KiB direct-index `Int32` lookup table (layers 0..<64, experts 0..<512), an O(1) intrusive
+/// doubly-linked LRU list, and a bounded per-layer undo log (zero 4,400-element COW copies per layer).
 public final class SynchronizedGlobalExpertCache {
     public let capacity: Int
-    private var keyToSlot: [ExpertKey: Int] = [:]
+    private static let directLayers = 64
+    private static let directExperts = 512
+    private var directLookup: [Int32]
+    private var overflowKeyToSlot: [ExpertKey: Int] = [:]
     private var slotToKey: [ExpertKey?]
-    private var lruOrder: [Int] = [] // oldest at index 0, newest at end
-    private var freeSlots: [Int]
+    private var lruPrev: [Int32]
+    private var lruNext: [Int32]
+    private var lruHead: Int32 = -1 // oldest
+    private var lruTail: Int32 = -1 // newest
+    private var freeSlots: [Int32]
 
     public private(set) var hits: UInt64 = 0
     public private(set) var misses: UInt64 = 0
@@ -113,36 +122,105 @@ public final class SynchronizedGlobalExpertCache {
     public init(capacity: Int) {
         precondition(capacity > 0, "Cache capacity must be positive")
         self.capacity = capacity
+        self.directLookup = [Int32](repeating: -1, count: Self.directLayers * Self.directExperts)
         self.slotToKey = Array(repeating: nil, count: capacity)
-        self.freeSlots = Array((0..<capacity).reversed())
-        self.keyToSlot.reserveCapacity(capacity)
-        self.lruOrder.reserveCapacity(capacity)
+        self.lruPrev = [Int32](repeating: -1, count: capacity)
+        self.lruNext = [Int32](repeating: -1, count: capacity)
+        self.freeSlots = (0..<capacity).reversed().map(Int32.init)
     }
 
-    public func access(_ key: ExpertKey) -> CacheLookupResult {
-        if let slot = keyToSlot[key] {
+    @inline(__always)
+    private func lookupSlot(_ key: ExpertKey) -> Int32 {
+        let l = Int(key.layer), e = Int(key.expert)
+        if l < Self.directLayers && e < Self.directExperts {
+            return directLookup[l * Self.directExperts + e]
+        }
+        return overflowKeyToSlot[key].map(Int32.init) ?? -1
+    }
+
+    @inline(__always)
+    private func setLookup(_ key: ExpertKey, slot: Int32) {
+        let l = Int(key.layer), e = Int(key.expert)
+        if l < Self.directLayers && e < Self.directExperts {
+            directLookup[l * Self.directExperts + e] = slot
+        } else if slot >= 0 {
+            overflowKeyToSlot[key] = Int(slot)
+        } else {
+            overflowKeyToSlot.removeValue(forKey: key)
+        }
+    }
+
+    @inline(__always)
+    private func unlink(_ s: Int32) {
+        let i = Int(s)
+        let p = lruPrev[i]
+        let n = lruNext[i]
+        if p >= 0 { lruNext[Int(p)] = n } else { lruHead = n }
+        if n >= 0 { lruPrev[Int(n)] = p } else { lruTail = p }
+        lruPrev[i] = -1
+        lruNext[i] = -1
+    }
+
+    @inline(__always)
+    private func appendTail(_ s: Int32) {
+        let i = Int(s)
+        lruPrev[i] = lruTail
+        lruNext[i] = -1
+        if lruTail >= 0 {
+            lruNext[Int(lruTail)] = s
+        } else {
+            lruHead = s
+        }
+        lruTail = s
+    }
+
+    @inline(__always)
+    private func insertAt(_ s: Int32, prev p: Int32, next n: Int32) {
+        let i = Int(s)
+        lruPrev[i] = p
+        lruNext[i] = n
+        if p >= 0 { lruNext[Int(p)] = s } else { lruHead = s }
+        if n >= 0 { lruPrev[Int(n)] = s } else { lruTail = s }
+    }
+
+    private func accessInternal(_ key: ExpertKey, undoLog: inout [CacheUndoOp]?) -> CacheLookupResult {
+        let existing = lookupSlot(key)
+        if existing >= 0 {
             hits &+= 1
-            if let idx = lruOrder.firstIndex(of: slot) {
-                lruOrder.remove(at: idx)
-                lruOrder.append(slot)
+            if existing != lruTail {
+                let oldP = lruPrev[Int(existing)]
+                let oldN = lruNext[Int(existing)]
+                unlink(existing)
+                appendTail(existing)
+                undoLog?.append(.hit(slot: existing, oldPrev: oldP, oldNext: oldN))
             }
-            return CacheLookupResult(slotIndex: slot, isHit: true)
+            return CacheLookupResult(slotIndex: Int(existing), isHit: true)
         }
 
         misses &+= 1
-        let slot: Int
+        let slot: Int32
         if let free = freeSlots.popLast() {
             slot = free
+            undoLog?.append(.missFromFree(slot: slot, key: key))
         } else {
-            slot = lruOrder.removeFirst()
-            if let evicted = slotToKey[slot] {
-                keyToSlot.removeValue(forKey: evicted)
+            slot = lruHead
+            unlink(slot)
+            if let evicted = slotToKey[Int(slot)] {
+                setLookup(evicted, slot: -1)
+                undoLog?.append(.missEvicted(slot: slot, newKey: key, evictedKey: evicted))
+            } else {
+                undoLog?.append(.missFromFree(slot: slot, key: key))
             }
         }
-        slotToKey[slot] = key
-        keyToSlot[key] = slot
-        lruOrder.append(slot)
-        return CacheLookupResult(slotIndex: slot, isHit: false)
+        slotToKey[Int(slot)] = key
+        setLookup(key, slot: slot)
+        appendTail(slot)
+        return CacheLookupResult(slotIndex: Int(slot), isHit: false)
+    }
+
+    public func access(_ key: ExpertKey) -> CacheLookupResult {
+        var noLog: [CacheUndoOp]? = nil
+        return accessInternal(key, undoLog: &noLog)
     }
 
     /// Resolves all top-k slots of a `RoutePlan` in canonical order, returning `(slotIndex, isHit)` per slot.
@@ -151,16 +229,16 @@ public final class SynchronizedGlobalExpertCache {
     }
 
     public func reserve(plan: RoutePlan) -> CacheReservation {
-        let reservation = CacheReservation(
-            lookups: [], keyToSlot: keyToSlot, slotToKey: slotToKey,
-            lruOrder: lruOrder, freeSlots: freeSlots, hits: hits, misses: misses
-        )
-        let lookups = resolve(plan: plan)
-        return CacheReservation(
-            lookups: lookups, keyToSlot: reservation.keyToSlot, slotToKey: reservation.slotToKey,
-            lruOrder: reservation.lruOrder, freeSlots: reservation.freeSlots,
-            hits: reservation.hits, misses: reservation.misses
-        )
+        let oldH = hits
+        let oldM = misses
+        var log: [CacheUndoOp]? = []
+        log?.reserveCapacity(plan.slots.count)
+        var lookups: [CacheLookupResult] = []
+        lookups.reserveCapacity(plan.slots.count)
+        for s in plan.slots {
+            lookups.append(accessInternal(ExpertKey(layer: plan.layer, expert: s.expertID), undoLog: &log))
+        }
+        return CacheReservation(lookups: lookups, undoOps: log ?? [], oldHits: oldH, oldMisses: oldM)
     }
 
     public func commit(_ reservation: CacheReservation) {
@@ -168,18 +246,44 @@ public final class SynchronizedGlobalExpertCache {
     }
 
     public func rollback(_ reservation: CacheReservation) {
-        keyToSlot = reservation.keyToSlot
-        slotToKey = reservation.slotToKey
-        lruOrder = reservation.lruOrder
-        freeSlots = reservation.freeSlots
-        hits = reservation.hits
-        misses = reservation.misses
+        for op in reservation.undoOps.reversed() {
+            switch op {
+            case .hit(let s, let oldP, let oldN):
+                unlink(s)
+                insertAt(s, prev: oldP, next: oldN)
+            case .missFromFree(let s, let key):
+                unlink(s)
+                setLookup(key, slot: -1)
+                slotToKey[Int(s)] = nil
+                freeSlots.append(s)
+            case .missEvicted(let s, let newKey, let evictedKey):
+                unlink(s)
+                setLookup(newKey, slot: -1)
+                slotToKey[Int(s)] = evictedKey
+                setLookup(evictedKey, slot: s)
+                insertAt(s, prev: -1, next: lruHead)
+            }
+        }
+        hits = reservation.oldHits
+        misses = reservation.oldMisses
     }
 
     public func captureFullState() -> SynchronizedGlobalExpertCacheState {
-        SynchronizedGlobalExpertCacheState(
-            capacity: capacity, keyToSlot: keyToSlot, slotToKey: slotToKey,
-            lruOrder: lruOrder, freeSlots: freeSlots, hits: hits, misses: misses
+        var k2s: [ExpertKey: Int] = [:]
+        k2s.reserveCapacity(capacity)
+        for (idx, k) in slotToKey.enumerated() {
+            if let k { k2s[k] = idx }
+        }
+        var order: [Int] = []
+        order.reserveCapacity(capacity)
+        var cur = lruHead
+        while cur >= 0 {
+            order.append(Int(cur))
+            cur = lruNext[Int(cur)]
+        }
+        return SynchronizedGlobalExpertCacheState(
+            capacity: capacity, keyToSlot: k2s, slotToKey: slotToKey,
+            lruOrder: order, freeSlots: freeSlots.map(Int.init), hits: hits, misses: misses
         )
     }
 
@@ -216,10 +320,19 @@ public final class SynchronizedGlobalExpertCache {
 
     public func restoreFullState(from saved: SynchronizedGlobalExpertCacheState) throws {
         try validateFullState(saved)
-        keyToSlot = saved.keyToSlot
+        for i in 0..<directLookup.count { directLookup[i] = -1 }
+        overflowKeyToSlot.removeAll(keepingCapacity: true)
         slotToKey = saved.slotToKey
-        lruOrder = saved.lruOrder
-        freeSlots = saved.freeSlots
+        for (k, s) in saved.keyToSlot {
+            setLookup(k, slot: Int32(s))
+        }
+        for i in 0..<capacity { lruPrev[i] = -1; lruNext[i] = -1 }
+        lruHead = -1
+        lruTail = -1
+        for s in saved.lruOrder {
+            appendTail(Int32(s))
+        }
+        freeSlots = saved.freeSlots.map(Int32.init)
         hits = saved.hits
         misses = saved.misses
     }
