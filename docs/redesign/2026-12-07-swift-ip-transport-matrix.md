@@ -64,3 +64,16 @@ Both final runs reported `SWIFT-IP matrix failures=0` and explicit `client=0 ser
 - The probe has repeatable positive controls for every interface and both protocols.
 - Earlier startup-related failures must not be attributed to hardware; the final implementation requires bounded readiness/retry and verified connection establishment before declaring failure.
 - These results do not qualify or disqualify the separate raw-L2 TB4Net path. They demonstrate that ordinary IP delivery is available while providing an independent comparison for raw-frame failures.
+
+## Small / medium / large payload matrix
+
+`tools/swift_ip_size_matrix.sh` extends the control with configurable payload sizes and rounds. The final matrix uses:
+
+| Protocol | Small | Medium | Big |
+| --- | --- | --- | --- |
+| UDP | 128 B × 100 | 8 KiB × 10 | 8 KiB × 2,048 = 16 MiB streamed per link |
+| TCP | 128 B × 100 | 1 MiB × 5 | 16 MiB × 3 per link |
+
+An initial attempt to send one maximum-size 65,507-byte UDP datagram returned `EMSGSIZE` on every link. Large UDP therefore uses verified 8 KiB chunks rather than relying on IP fragmentation.
+
+The final repeat matrix passed every protocol/profile/link case with explicit `client=0 server=0` status and `SIZE-MATRIX failures=0`. A preceding run had two TCP-big timeouts, so stability should continue to be monitored, but all nodes and links have demonstrated exact 16 MiB TCP transfers and 16 MiB chunked UDP streams. This rules out a general hardware or IP-stack inability to carry the tested traffic.

@@ -3,8 +3,8 @@ import Foundation
 
 private let nextLocal = ["10.44.12.1", "10.44.23.1", "10.44.34.1", "10.44.41.2"]
 private let nextPeer = ["10.44.12.2", "10.44.23.2", "10.44.34.2", "10.44.41.1"]
-private let messageBytes = 128
-private let rounds = 100
+nonisolated(unsafe) private var messageBytes = 128
+nonisolated(unsafe) private var rounds = 100
 private let port: UInt16 = 45678
 
 private enum ProbeError: Error {
@@ -205,7 +205,7 @@ private func runUDPServer(link: Int) throws {
             throw ProbeError.invalidMessage
         }
     }
-    print("SWIFT-IP UDP server link=\(link) verified \(rounds) request/response rounds")
+    print("SWIFT-IP UDP server link=\(link) verified \(rounds) request/response rounds bytes=\(messageBytes)")
 }
 
 private func runUDPClient(link: Int) throws {
@@ -228,7 +228,7 @@ private func runUDPClient(link: Int) throws {
             if nowMilliseconds() >= deadline { throw ProbeError.timeout }
         }
     }
-    print("SWIFT-IP UDP client link=\(link) verified \(rounds) request/response rounds")
+    print("SWIFT-IP UDP client link=\(link) verified \(rounds) request/response rounds bytes=\(messageBytes)")
 }
 
 private func connectionIsEstablished(_ descriptor: Int32) -> Bool {
@@ -316,7 +316,7 @@ private func runTCPServer(link: Int) throws {
         guard verify(request, operation: 1, sequence: UInt32(sequence)) else { throw ProbeError.invalidMessage }
         try sendTCP(connection, makeMessage(operation: 2, sequence: UInt32(sequence)))
     }
-    print("SWIFT-IP TCP server link=\(link) verified \(rounds) request/response rounds")
+    print("SWIFT-IP TCP server link=\(link) verified \(rounds) request/response rounds bytes=\(messageBytes)")
 }
 
 private func runTCPClient(link: Int) throws {
@@ -328,18 +328,46 @@ private func runTCPClient(link: Int) throws {
         let response = try receiveTCP(descriptor)
         guard verify(response, operation: 2, sequence: UInt32(sequence)) else { throw ProbeError.invalidMessage }
     }
-    print("SWIFT-IP TCP client link=\(link) verified \(rounds) request/response rounds")
+    print("SWIFT-IP TCP client link=\(link) verified \(rounds) request/response rounds bytes=\(messageBytes)")
 }
 
 let arguments = Array(CommandLine.arguments.dropFirst())
-guard arguments.count == 3,
+guard arguments.count >= 3,
       arguments[1] == "--link",
       let link = Int(arguments[2]),
       link >= 0,
       link < 4,
       ["udp-server", "udp-client", "tcp-server", "tcp-client"].contains(arguments[0])
 else {
-    fputs("usage: ttdd-swift-ring-ip udp-server|udp-client|tcp-server|tcp-client --link <0..3>\n", stderr)
+    fputs("usage: ttdd-swift-ring-ip udp-server|udp-client|tcp-server|tcp-client --link <0..3> [--bytes N] [--rounds N]\n", stderr)
+    exit(2)
+}
+var optionIndex = 3
+while optionIndex < arguments.count {
+    guard optionIndex + 1 < arguments.count,
+          let value = Int(arguments[optionIndex + 1]),
+          value > 0
+    else {
+        fputs("invalid size option\n", stderr)
+        exit(2)
+    }
+    switch arguments[optionIndex] {
+    case "--bytes" where value <= 16 * 1_024 * 1_024:
+        messageBytes = value
+    case "--rounds" where value <= 100_000:
+        rounds = value
+    default:
+        fputs("invalid or excessive size option\n", stderr)
+        exit(2)
+    }
+    optionIndex += 2
+}
+if messageBytes < 8 {
+    fputs("payload must be at least 8 bytes\n", stderr)
+    exit(2)
+}
+if arguments[0].hasPrefix("udp-"), messageBytes > 65_507 {
+    fputs("UDP payload exceeds 65507 bytes\n", stderr)
     exit(2)
 }
 do {
