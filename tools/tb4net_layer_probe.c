@@ -16,6 +16,9 @@
 typedef struct {
   int rank;
   uint32_t timeout_ms;
+  uint32_t queue_capacity;
+  uint32_t next_transfer_id;
+  uint32_t previous_transfer_id;
   const char *selected_stage;
   int single_link;
   wt_tb4_message_channel_t *next;
@@ -40,7 +43,7 @@ static uint64_t now_us(void) {
 static int selected_stage_is_valid(const char *stage) {
   if (stage == NULL) return 1;
   const char *names[] = {"inline-next", "inline-previous", "multiframe-next",
-                         "multiframe-previous", "duplex-inline"};
+                         "multiframe-previous", "duplex-inline", "inline-burst"};
   for (size_t index = 0; index < sizeof(names) / sizeof(names[0]); index++) {
     if (strcmp(stage, names[index]) == 0) return 1;
   }
@@ -59,7 +62,7 @@ static int parse_long_argument(const char *text, long maximum, long *result) {
 
 static void print_usage(const char *executable) {
   fprintf(stderr,
-          "usage: %s --rank <0..3> [--timeout milliseconds] [--stage name] [--single-link]\n"
+          "usage: %s --rank <0..3> [--timeout milliseconds] [--queue-capacity messages] [--stage name] [--single-link]\n"
           "stages: inline-next inline-previous multiframe-next multiframe-previous duplex-inline\n",
           executable);
 }
@@ -99,9 +102,13 @@ static void print_stats(int rank, const char *stage, const char *channel_name,
 }
 
 static int run_stage(probe_context_t *context, const char *name, int stage,
-                     int reverse, size_t payload_bytes, uint32_t transfer_id) {
+                     int reverse, size_t payload_bytes) {
   wt_tb4_message_channel_t *sender = reverse ? context->previous : context->next;
   wt_tb4_message_channel_t *receiver = reverse ? context->next : context->previous;
+  uint32_t *next_transfer_id = reverse ? &context->previous_transfer_id : &context->next_transfer_id;
+  *next_transfer_id += 1U;
+  if (*next_transfer_id == 0U) *next_transfer_id = 1U;
+  uint32_t transfer_id = *next_transfer_id;
   if (payload_bytes + PROBE_HEADER_BYTES <= 8832U &&
       wt_tb4_message_channel_is_l2_inline_capable(sender) != 1) {
     fprintf(stderr, "TTDD-PROBE rank=%d stage=%s FAILED inline capability is unavailable\n",
@@ -166,12 +173,16 @@ static int run_duplex(probe_context_t *context) {
   fill_bytes(context->send_header, PROBE_HEADER_BYTES, context->rank, stage);
   fill_bytes(context->send_payload, payload_bytes, context->rank, stage + 1);
   uint64_t started = now_us();
+  context->next_transfer_id += 1U;
+  if (context->next_transfer_id == 0U) context->next_transfer_id = 1U;
+  context->previous_transfer_id += 1U;
+  if (context->previous_transfer_id == 0U) context->previous_transfer_id = 1U;
   int32_t status = wt_tb4_message_channel_send_parts(
-      context->next, 5U, context->send_header, PROBE_HEADER_BYTES,
+      context->next, context->next_transfer_id, context->send_header, PROBE_HEADER_BYTES,
       context->send_payload, payload_bytes);
   if (status == 0) {
     status = wt_tb4_message_channel_send_parts(
-        context->previous, 5U, context->send_header, PROBE_HEADER_BYTES,
+        context->previous, context->previous_transfer_id, context->send_header, PROBE_HEADER_BYTES,
         context->send_payload, payload_bytes);
   }
   if (status != 0) {
@@ -211,7 +222,60 @@ static int run_duplex(probe_context_t *context) {
   return 0;
 }
 
+static int run_inline_burst(probe_context_t *context) {
+  const int stage = 7;
+  const size_t payload_bytes = 64U;
+  const uint32_t count = 32U;
+  wt_tb4_message_channel_t *channel = context->rank == 0 ? context->next : context->previous;
+  if (wt_tb4_message_channel_is_l2_inline_capable(channel) != 1) {
+    fprintf(stderr, "TTDD-PROBE rank=%d stage=inline-burst FAILED inline capability is unavailable\n",
+            context->rank);
+    return 1;
+  }
+  if (context->rank == 1) usleep(200000U);
+  for (uint32_t index = 0; index < count; index++) {
+    uint32_t transfer_id = index + 1U;
+    fill_bytes(context->send_header, PROBE_HEADER_BYTES, 0, stage);
+    fill_bytes(context->send_payload, payload_bytes, 0, stage + 1);
+    memcpy(context->send_header, &transfer_id, sizeof(transfer_id));
+    memcpy(context->send_payload, &transfer_id, sizeof(transfer_id));
+    if (context->rank == 0) {
+      int32_t status = wt_tb4_message_channel_send_parts(
+          context->next, transfer_id, context->send_header, PROBE_HEADER_BYTES,
+          context->send_payload, payload_bytes);
+      if (status != 0) {
+        fprintf(stderr,
+                "TTDD-PROBE rank=0 stage=inline-burst operation=send FAILED transfer=%u rc=%d errno=%d\n",
+                transfer_id, status, wt_tb4_message_channel_last_error());
+        return 1;
+      }
+      continue;
+    }
+    size_t received_payload_bytes = 0;
+    int32_t status = wt_tb4_message_channel_recv_parts(
+        context->previous, context->receive_header, PROBE_HEADER_BYTES,
+        context->receive_payload, payload_bytes, &received_payload_bytes);
+    uint32_t received_id = 0U;
+    if (received_payload_bytes >= sizeof(received_id)) {
+      memcpy(&received_id, context->receive_payload, sizeof(received_id));
+    }
+    if (status != 0 || received_payload_bytes != payload_bytes || received_id != transfer_id) {
+      fprintf(stderr,
+              "TTDD-PROBE rank=1 stage=inline-burst operation=receive FAILED expected=%u actual=%u rc=%d errno=%d\n",
+              transfer_id, received_id, status, wt_tb4_message_channel_last_error());
+      print_stats(1, "inline-burst", "previous", context->previous);
+      return 1;
+    }
+  }
+  printf("TTDD-PROBE rank=%d stage=inline-burst status=ok transfers=%u\n", context->rank, count);
+  print_stats(context->rank, "inline-burst", context->rank == 0 ? "next" : "previous", channel);
+  return 0;
+}
+
 static int run_single_link(probe_context_t *context) {
+  if (context->selected_stage != NULL && strcmp(context->selected_stage, "inline-burst") == 0) {
+    return run_inline_burst(context);
+  }
   int stage = context->selected_stage != NULL &&
                       strcmp(context->selected_stage, "multiframe-next") == 0
                   ? 3
@@ -280,6 +344,7 @@ int main(int argc, char **argv) {
   memset(&context, 0, sizeof(context));
   context.rank = -1;
   context.timeout_ms = 3000U;
+  context.queue_capacity = 8U;
   for (int index = 1; index < argc; index++) {
     if (strcmp(argv[index], "--rank") == 0 && index + 1 < argc) {
       long value;
@@ -295,6 +360,13 @@ int main(int argc, char **argv) {
         return 2;
       }
       context.timeout_ms = (uint32_t)value;
+    } else if (strcmp(argv[index], "--queue-capacity") == 0 && index + 1 < argc) {
+      long value;
+      if (!parse_long_argument(argv[++index], 1024, &value)) {
+        print_usage(argv[0]);
+        return 2;
+      }
+      context.queue_capacity = (uint32_t)value;
     } else if (strcmp(argv[index], "--stage") == 0 && index + 1 < argc) {
       context.selected_stage = argv[++index];
     } else if (strcmp(argv[index], "--single-link") == 0) {
@@ -305,11 +377,15 @@ int main(int argc, char **argv) {
     }
   }
   if (context.rank < 0 || context.rank > 3 || context.timeout_ms == 0U ||
+      context.queue_capacity == 0U ||
       !selected_stage_is_valid(context.selected_stage) ||
+      (context.selected_stage != NULL && strcmp(context.selected_stage, "inline-burst") == 0 &&
+       !context.single_link) ||
       (context.single_link && context.rank > 1) ||
       (context.single_link && context.selected_stage != NULL &&
        strcmp(context.selected_stage, "inline-next") != 0 &&
-       strcmp(context.selected_stage, "multiframe-next") != 0)) {
+       strcmp(context.selected_stage, "multiframe-next") != 0 &&
+       strcmp(context.selected_stage, "inline-burst") != 0)) {
     print_usage(argv[0]);
     return 2;
   }
@@ -322,11 +398,11 @@ int main(int argc, char **argv) {
     if (rank == 0) {
       pair_status = wt_tb4_message_channel_open(
           next_local[0], PROBE_PORT, next_peer[0], PROBE_PORT,
-          8832U, 16U, context.timeout_ms, 131104U, 8U, &context.next);
+          8832U, 16U, context.timeout_ms, 131104U, context.queue_capacity, &context.next);
     } else {
       pair_status = wt_tb4_message_channel_open(
           previous_local[1], PROBE_PORT, previous_peer[1], PROBE_PORT,
-          8832U, 16U, context.timeout_ms, 131104U, 8U, &context.previous);
+          8832U, 16U, context.timeout_ms, 131104U, context.queue_capacity, &context.previous);
     }
     if (pair_status != 0) {
       fprintf(stderr, "TTDD-PROBE rank=%d stage=single-link-open FAILED rc=%d errno=%d\n",
@@ -342,7 +418,7 @@ int main(int argc, char **argv) {
 
   int32_t status = wt_tb4_message_channel_open(
       next_local[rank], PROBE_PORT, next_peer[rank], PROBE_PORT,
-      8832U, 16U, context.timeout_ms, 131104U, 8U, &context.next);
+      8832U, 16U, context.timeout_ms, 131104U, context.queue_capacity, &context.next);
   if (status != 0) {
     fprintf(stderr, "TTDD-PROBE rank=%d stage=open-next FAILED rc=%d errno=%d\n",
             rank, status, wt_tb4_message_channel_last_error());
@@ -351,7 +427,7 @@ int main(int argc, char **argv) {
   }
   status = wt_tb4_message_channel_open(
       previous_local[rank], PROBE_PORT, previous_peer[rank], PROBE_PORT,
-      8832U, 16U, context.timeout_ms, 131104U, 8U, &context.previous);
+      8832U, 16U, context.timeout_ms, 131104U, context.queue_capacity, &context.previous);
   if (status != 0) {
     fprintf(stderr, "TTDD-PROBE rank=%d stage=open-previous FAILED rc=%d errno=%d\n",
             rank, status, wt_tb4_message_channel_last_error());
@@ -366,13 +442,13 @@ int main(int argc, char **argv) {
   const char *selected = context.selected_stage;
   int failed = 0;
   if ((selected == NULL || strcmp(selected, "inline-next") == 0) &&
-      run_stage(&context, "inline-next", 1, 0, 64U, 1U)) failed = 1;
+      run_stage(&context, "inline-next", 1, 0, 64U)) failed = 1;
   if (!failed && (selected == NULL || strcmp(selected, "inline-previous") == 0) &&
-      run_stage(&context, "inline-previous", 2, 1, 64U, 2U)) failed = 1;
+      run_stage(&context, "inline-previous", 2, 1, 64U)) failed = 1;
   if (!failed && (selected == NULL || strcmp(selected, "multiframe-next") == 0) &&
-      run_stage(&context, "multiframe-next", 3, 0, 10240U, 3U)) failed = 1;
+      run_stage(&context, "multiframe-next", 3, 0, 10240U)) failed = 1;
   if (!failed && (selected == NULL || strcmp(selected, "multiframe-previous") == 0) &&
-      run_stage(&context, "multiframe-previous", 4, 1, 10240U, 4U)) failed = 1;
+      run_stage(&context, "multiframe-previous", 4, 1, 10240U)) failed = 1;
   if (!failed && (selected == NULL || strcmp(selected, "duplex-inline") == 0) &&
       run_duplex(&context)) failed = 1;
   close_channels(&context);

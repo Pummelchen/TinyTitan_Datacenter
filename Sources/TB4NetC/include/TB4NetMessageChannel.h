@@ -34,6 +34,8 @@ typedef struct wt_tb4_message_channel_stats {
 #define WT_TB4_FAULT_SEND_ERROR 8
 #define WT_TB4_FAULT_SEND_ERROR_PERSISTENT 9
 
+int32_t wt_tb4_message_channel_inline_transfer_is_next(uint32_t last_completed_id, uint32_t candidate_id);
+
 int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
                                     const char *peer_host, uint16_t peer_port,
                                     uint32_t chunk_size, uint32_t fec_k,

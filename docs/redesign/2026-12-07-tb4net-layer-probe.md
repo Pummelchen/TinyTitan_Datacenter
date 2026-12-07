@@ -74,3 +74,16 @@ A further control showed that BPF `tcpdump` on node2 captured **zero frames for 
 A fresh Swift `TB4NetSwift` module now implements the frame codec, CRC32C, Darwin BPF setup, raw frame writes, batch record parsing, address filtering, and bounded receive timeouts. Thirteen focused XCTest cases pass on node4. A new `ttdd-swift-l2` server/client requires 100 verified ping/pong responses plus a verified jumbo payload; it does not count one-sided sends as success.
 
 On the physical node1–node2 link, the Swift client writes a complete 150-byte raw frame and then times out. The server receives no frame and times out. This reproduces the C failure without calling `TB4NetMessageChannel.c`, so a C-specific transport implementation bug is ruled out. A second Swift variant encapsulates the probe in a valid IPv4 header with protocol 253 (no TCP/UDP); its complete 170-byte frame also writes successfully but is not received. Custom-EtherType and invalid-IP-header explanations are therefore excluded too. The Swift diagnostic is not adopted as a production replacement and has not passed the physical gate.
+
+## Inline burst sequence corruption — root cause and software fix
+
+A separate supplied failure report exposed a reproducible application-level defect that explains the exact `unexpectedSequenceID` failures. `broadcastFast` can issue a sustained run of inline messages. The sender permits 16 in-flight inline transfers, while `TB4NetFrameChannel` created receivers with only 8 queued-message slots. When that queue filled, `wt_handle_inline` dropped later transfers without advancing `last_completed_id`. As soon as one queued message was consumed, a much later transfer could then be accepted ahead of the missing ID, producing FIFO failures such as expected 888 versus actual 898/900 and expected 948 versus actual 953.
+
+The software fix now:
+
+- Requires every nonduplicate inline transfer to equal `last_completed_id + 1`, skipping zero on wraparound. Out-of-order frames are rejected without advancing receive state, allowing the sender's existing retransmission to recover the missing frame in order.
+- Raises the default receive queue from 8 to 32, matching `WT_INLINE_POOL_SLOTS` and exceeding the 16-slot sender window.
+- Adds focused red/green tests for initial IDs, gaps, old IDs, wraparound, and the 32-message default. Existing queue backpressure, duplicate/out-of-order DATA, wrong-transfer, and simultaneous bidirectional tests remain green.
+- Extends `tb4net_layer_probe` with an independently selectable 32-frame `inline-burst`, per-direction transfer IDs, and configurable 8/32 queue capacity for future physical qualification.
+
+The physical burst currently cannot receive its first frame because of the separate total raw-L2 outage described above. Therefore this commit verifies the sequence-ordering defect and its unit regressions, but does **not** claim that the total raw-frame outage or production ring is fixed.

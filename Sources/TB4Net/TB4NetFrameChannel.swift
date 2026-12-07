@@ -119,6 +119,7 @@ public struct TB4NetMessageChannelStats: Equatable, Sendable {
 }
 
 public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
+    public static let defaultMaxQueuedMessages: UInt32 = 32
     private let channel: OpaquePointer
     private let maxMessageBytes: UInt32
     private let closeLock = NSLock()
@@ -161,7 +162,7 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
         fecK: UInt32 = 16,
         timeoutMilliseconds: UInt32 = 10_000,
         maxMessageBytes: UInt32 = WireFrameHeader.maxPayloadBytes + UInt32(WireFrameHeader.byteCount),
-        maxQueuedMessages: UInt32 = 8
+        maxQueuedMessages: UInt32 = TB4NetFrameChannel.defaultMaxQueuedMessages
     ) throws {
         var handle: OpaquePointer?
         let status = localHost.withCString { local in

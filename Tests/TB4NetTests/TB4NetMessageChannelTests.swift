@@ -5,7 +5,24 @@ import Core
 import Transport
 @testable import TB4Net
 
+@_silgen_name("wt_tb4_message_channel_inline_transfer_is_next")
+private func inlineTransferIsNext(_ lastCompletedID: UInt32, _ candidateID: UInt32) -> Int32
+
 final class TB4NetMessageChannelTests: XCTestCase {
+    func testInlineTransferRequiresExactNextID() {
+        XCTAssertEqual(inlineTransferIsNext(0, 1), 1)
+        XCTAssertEqual(inlineTransferIsNext(0, 2), 0)
+        XCTAssertEqual(inlineTransferIsNext(41, 42), 1)
+        XCTAssertEqual(inlineTransferIsNext(41, 43), 0)
+        XCTAssertEqual(inlineTransferIsNext(41, 40), 0)
+        XCTAssertEqual(inlineTransferIsNext(UInt32.max, 1), 1)
+        XCTAssertEqual(inlineTransferIsNext(UInt32.max, 0), 0)
+    }
+
+    func testInlineBurstReceiveCapacityMatchesPool() {
+        XCTAssertEqual(TB4NetFrameChannel.defaultMaxQueuedMessages, 32)
+    }
+
     private static let host = "127.0.0.1"
 
     func testSimultaneousOppositeDirectionSendsPreserveExactFrames() throws {

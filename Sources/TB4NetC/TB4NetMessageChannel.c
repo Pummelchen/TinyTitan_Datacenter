@@ -818,6 +818,10 @@ static int wt_handle_inline(wt_tb4_message_channel_t *channel,
       return 1;
     }
   }
+  if (!wt_tb4_message_channel_inline_transfer_is_next(
+          channel->last_completed_id, header->transfer_id)) {
+    return 0;
+  }
   size_t length = (size_t)header->payload_len;
   if (length > channel->max_message_bytes) {
     channel->stats.malformed_packets++;
@@ -1489,6 +1493,12 @@ static int wt_open_unix_fd(wt_tb4_message_channel_t *channel,
   strncpy(channel->peer_unix.sun_path, peer_path, sizeof(channel->peer_unix.sun_path) - 1U);
   channel->peer_unix_length = (socklen_t)sizeof(channel->peer_unix);
   return fd;
+}
+
+int32_t wt_tb4_message_channel_inline_transfer_is_next(uint32_t last_completed_id, uint32_t candidate_id) {
+  uint32_t expected = last_completed_id + 1U;
+  if (expected == 0U) expected = 1U;
+  return candidate_id != 0U && candidate_id == expected;
 }
 
 int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
