@@ -146,6 +146,13 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         }
     }
 
+    private func validatePayloadBytes(_ bytes: Int) throws {
+        let capacity = min(maxPayloadBytes, Int(WireFrameHeader.maxPayloadBytes))
+        guard bytes >= 0, bytes <= capacity else {
+            throw TransportError.bufferCapacityExceeded(required: bytes, capacity: capacity)
+        }
+    }
+
     /// Performs a 2-hop bidirectional all-gather into `(ptr, bPrev, bNext, bOpp)` and reduces
     /// in fixed rank order `((p0 + p1) + (p2 + p3))` so all 4 ranks produce bit-identical FP32.
     public func allReduceFP32(
@@ -153,10 +160,12 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         count: Int,
         layer: UInt8 = 0xFF
     ) throws {
+        let (byteCount, overflow) = count.multipliedReportingOverflow(by: MemoryLayout<Float>.size)
+        guard count >= 0, !overflow else { throw TransportError.invalidElementCount(count) }
         // Fast 1-frame FP16 wire path for hiddenDim=2560 (5,120 B + 32 B hdr <= 8,832 B -> single L2 inline frame!).
         // Uses Accelerate AMX/NEON vImageConvert + vDSP_vadd + vDSP_sve finiteness check.
         if count > 0 && count % 2560 == 0 && count <= 2560 * 64 && !Self.useFP32Wire {
-            // Chunk into <=24-token slices so each slice fits inside `maxPayloadBytes` (128 KiB = 65,536 FP16s = 25.6 tokens).
+            // Split at whole hidden vectors so every FP16 slice fits in the receive buffers.
             let maxSliceCount = min(2560 * 64, (maxPayloadBytes / (2 * 2560)) * 2560)
             if maxSliceCount >= 2560 && count > maxSliceCount {
                 var offset = 0
@@ -168,6 +177,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 return
             }
             let fp16Bytes = count * MemoryLayout<Float16>.size
+            try validatePayloadBytes(fp16Bytes)
             let pSelfMut = bLocalFP16
             let width = vImagePixelCount(count)
             var srcBuf = vImage_Buffer(data: ptr, height: 1, width: width, rowBytes: count * 4)
@@ -207,10 +217,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             }
             return
         }
-        let byteCount = count * MemoryLayout<Float>.size
-        guard byteCount <= maxPayloadBytes else {
-            throw TransportError.bufferCapacityExceeded(required: byteCount, capacity: maxPayloadBytes)
-        }
+        try validatePayloadBytes(byteCount)
         try twoHopGather(local: ptr, byteCount: byteCount, messageType: .allReduce, layer: layer)
 
         // Map (self, prev, next, opp) to canonical rank order 0, 1, 2, 3.
@@ -247,9 +254,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         byteCount: Int,
         layer: UInt8 = 0xFF
     ) throws {
-        guard byteCount <= maxPayloadBytes else {
-            throw TransportError.bufferCapacityExceeded(required: byteCount, capacity: maxPayloadBytes)
-        }
+        try validatePayloadBytes(byteCount)
         let seq = nextSeq()
         let hdr = WireFrameHeader(
             messageType: .allReduce,
@@ -294,9 +299,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         byteCount: Int,
         layer: UInt8 = 0xFF
     ) throws {
-        guard byteCount <= maxPayloadBytes else {
-            throw TransportError.bufferCapacityExceeded(required: byteCount, capacity: maxPayloadBytes)
-        }
+        try validatePayloadBytes(byteCount)
         let seq = nextSeq()
         let hdr = WireFrameHeader(
             messageType: .allReduce,
@@ -345,9 +348,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         byteCount: Int,
         layer: UInt8 = 0xFF
     ) throws {
-        guard byteCount <= maxPayloadBytes else {
-            throw TransportError.bufferCapacityExceeded(required: byteCount, capacity: maxPayloadBytes)
-        }
+        try validatePayloadBytes(byteCount)
         try twoHopGather(local: buffer, byteCount: byteCount, messageType: .broadcast, layer: layer)
         if rank == root { return }
         let src = sourcePointer(forRank: root, selfPtr: buffer)
@@ -364,9 +365,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         byteCount: Int,
         layer: UInt8 = 0xFF
     ) throws {
-        guard byteCount <= maxPayloadBytes else {
-            throw TransportError.bufferCapacityExceeded(required: byteCount, capacity: maxPayloadBytes)
-        }
+        try validatePayloadBytes(byteCount)
         let dist = (Int(rank.rawValue) - Int(root.rawValue) + 4) & 3
         let seq1 = nextSeq()
         let seq2 = nextSeq()
@@ -466,9 +465,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         chunkBytes: Int,
         layer: UInt8 = 0xFF
     ) throws {
-        guard chunkBytes <= maxPayloadBytes else {
-            throw TransportError.bufferCapacityExceeded(required: chunkBytes, capacity: maxPayloadBytes)
-        }
+        try validatePayloadBytes(chunkBytes)
         try twoHopGather(local: local, byteCount: chunkBytes, messageType: .allGather, layer: layer)
         for r in UInt8(0)..<UInt8(4) {
             let src = sourcePointer(forRank: Rank(rawValue: r)!, selfPtr: local)

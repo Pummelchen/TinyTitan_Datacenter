@@ -38,6 +38,7 @@ public enum TransportError: Error, Equatable, Sendable {
     case unexpectedLayer(expected: UInt8, actual: UInt8)
     case unexpectedHop(expected: UInt8, actual: UInt8)
     case unexpectedPayloadLength(expected: UInt32, actual: UInt32)
+    case invalidElementCount(Int)
     case bufferCapacityExceeded(required: Int, capacity: Int)
     case checkpointMismatch(Int)
     case abortFailed(String)
