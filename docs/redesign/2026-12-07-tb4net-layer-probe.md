@@ -85,5 +85,6 @@ The software fix now:
 - Raises the default receive queue from 8 to 32, matching `WT_INLINE_POOL_SLOTS` and exceeding the 16-slot sender window.
 - Adds focused red/green tests for initial IDs, gaps, old IDs, wraparound, and the 32-message default. Existing queue backpressure, duplicate/out-of-order DATA, wrong-transfer, and simultaneous bidirectional tests remain green.
 - Extends `tb4net_layer_probe` with an independently selectable 32-frame `inline-burst`, per-direction transfer IDs, and configurable 8/32 queue capacity for future physical qualification.
+- Ports the same behavior to Swift in `TB4NetSwift/InlineReceiveQueue.swift`: duplicate history, exact next-ID acceptance with wraparound, queue-full rejection without state advancement, FIFO delivery, and a 32-message default. Five focused queue regressions were red before implementation; all 18 Swift tests now pass on node4. The production C99 implementation remains the other fixed target; there is no separate C++ TB4Net source tree.
 
 The physical burst currently cannot receive its first frame because of the separate total raw-L2 outage described above. Therefore this commit verifies the sequence-ordering defect and its unit regressions, but does **not** claim that the total raw-frame outage or production ring is fixed.
