@@ -18,6 +18,7 @@ let package = Package(
         .library(name: "MetalBackend", targets: ["MetalBackend"]),
         .library(name: "Packer", targets: ["Packer"]),
         .library(name: "Runtime", targets: ["Runtime"]),
+        .library(name: "TB4NetSwift", targets: ["TB4NetSwift"]),
         .executable(name: "ttdd", targets: ["CLI"]),
     ],
     dependencies: [
@@ -29,6 +30,7 @@ let package = Package(
     targets: [
         .target(name: "TB4NetC"),
         .target(name: "TB4Net", dependencies: ["TB4NetC", "Transport"], swiftSettings: swiftSettings),
+        .target(name: "TB4NetSwift", swiftSettings: swiftSettings),
         .target(name: "Core", swiftSettings: swiftSettings),
         .target(name: "Package", dependencies: ["Core"], swiftSettings: swiftSettings),
         .target(name: "Transport", dependencies: ["Core"], swiftSettings: swiftSettings),
@@ -50,6 +52,11 @@ let package = Package(
         .testTarget(
             name: "TB4NetTests",
             dependencies: ["TB4Net", "TB4NetC", "Transport", "Core"],
+            swiftSettings: swiftSettings
+        ),
+        .testTarget(
+            name: "TB4NetSwiftTests",
+            dependencies: ["TB4NetSwift"],
             swiftSettings: swiftSettings
         ),
         .testTarget(name: "CoreTests", dependencies: ["Core"], swiftSettings: swiftSettings),
