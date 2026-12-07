@@ -8,7 +8,7 @@ simultaneous-start failures from the original handover. The MacBook only edited
 and built artifacts; all tests, probes, and benchmarks ran on `node1`–`node4`
 under `~/Downloads/TTDD`.
 
-The current change starts at `63bf93c1`. It does not modify `Vendor/TB4Net/`,
+The current change starts at `63bf93c1` and is published as `50f08e01`. It does not modify `Vendor/TB4Net/`,
 use a TCP/UDP fallback, change model tolerances, or run production inference.
 The tested executables are diagnostic artifacts, not a replacement of the
 installed production `bin/ttdd`.
@@ -107,6 +107,20 @@ Their current p50 collective times are approximately 15.0 ms at 1 MiB and
 The 10 KiB pre/post medians stayed in the same range: reduce 154.959–161.916 µs
 before and 155.250–161.083 µs after; gather 359.000–363.458 µs before and
 350.500–356.000 µs after. Window credits remain zero on this path.
+
+Six clean-revision interleaved pairs also compared old `04077be9…` with the new
+`abb5e581…` executable on all four nodes. Every arm was exact with zero recovery
+and errors. Mean new−old p50 deltas were **+2.385 µs reduce** and **+0.802 µs
+gather**, with mixed directions and no material regression:
+
+| Pair | Reduce delta (µs) | Gather delta (µs) |
+| ---: | ---: | ---: |
+| 1 | +11.125 | −3.750 |
+| 2 | +2.865 | +3.948 |
+| 3 | +4.218 | +1.740 |
+| 4 | +5.354 | −1.156 |
+| 5 | −5.896 | −4.864 |
+| 6 | −3.354 | +8.896 |
 
 ## Direct-duplex startup
 

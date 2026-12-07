@@ -1,6 +1,6 @@
 # Handover prompt — residual TB4Net issues
 
-> **Resolved:** the current implementation adds bounded, FEC-stripe-aligned bulk windows with indexed FIN/NACK credit and replaces the duplex sleep with explicit synchronization plus inline DONE barriers. The original handover is retained below as the historical requirement. Current evidence and reproduction commands are in [`2026-12-07-tb4net-verification.md`](2026-12-07-tb4net-verification.md).
+> **Resolved in `50f08e01`:** the current implementation adds bounded, FEC-stripe-aligned bulk windows with indexed FIN/NACK credit and replaces the duplex sleep with explicit synchronization plus inline DONE barriers. The original handover is retained below as the historical requirement. Current evidence and reproduction commands are in [`2026-12-07-tb4net-verification.md`](2026-12-07-tb4net-verification.md).
 
 You are taking over **TinyTitan Datacenter (TTDD)** at
 `/Users/andreborchert/Downloads/TinyTitan_Datacenter`, branch `main`, after
