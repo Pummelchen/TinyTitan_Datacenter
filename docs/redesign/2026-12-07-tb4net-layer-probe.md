@@ -61,10 +61,10 @@ Root authorization was subsequently provided and used only on the Thunderbolt te
 - A controlled reboot of node1 and node2 with no inference or diagnostic workloads running.
 - Continuous concurrent IPv4 ping during the raw-L2 transfer.
 - Running the untouched vendor probe as root.
-- Root AF_NDRV injection with BPF reception; AF_NDRV is not available to the non-root production process and also failed under root.
+- Root AF_NDRV injection with BPF reception, followed by a complete AF_NDRV send/receive probe with explicit `0x88B5` demux registration. Both failed under root; AF_NDRV is not available to the non-root production process.
 
 A further control showed that BPF `tcpdump` on node2 captured **zero frames for successful ordinary ICMP ping**. Thus the current problem is not specific to TTDD, its CRC, EtherType, inline format, or BPF write wrapper. The interface reports Skywalk userspace networking and channel I/O, consistent with the normal packet tap being bypassed.
 
-`debug.bpf_wantpktap=1`, `net.link.generic.system.rxpoll=0`, and fastlane disable were each tested independently without restoring ICMP visibility; all were restored. `skywalkctl enable 0` failed while setting NVRAM under the active system security policy, and a `configd` kickstart was rejected as not permitted while SIP is engaged. No security setting was changed and no SIP bypass was attempted.
+`debug.bpf_wantpktap=1`, `net.link.generic.system.rxpoll=0`, and fastlane disable were each tested independently without restoring ICMP visibility; all were restored. `skywalkctl enable 0` failed while setting NVRAM, and a direct `nvram boot-args=if_attach_nx=0x0` independently returned `not permitted`. A `configd` kickstart was rejected as not permitted while SIP is engaged. No security setting was changed and no SIP bypass was attempted.
 
 **Current blocker:** a safe, supported raw-L2 recovery mechanism has not been found within the project's constraints. The exact trigger that moved the Thunderbolt interfaces into this state remains unproven. The next owner-level options are Apple/macOS-specific recovery without disabling SIP, or an explicitly approved architecture/policy change; an unapproved UDP/TCP fallback is forbidden. No production fix is claimed.
