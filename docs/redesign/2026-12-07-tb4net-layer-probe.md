@@ -68,3 +68,9 @@ A further control showed that BPF `tcpdump` on node2 captured **zero frames for 
 `debug.bpf_wantpktap=1`, `net.link.generic.system.rxpoll=0`, and fastlane disable were each tested independently without restoring ICMP visibility; all were restored. `skywalkctl enable 0` failed while setting NVRAM, and a direct `nvram boot-args=if_attach_nx=0x0` independently returned `not permitted`. A `configd` kickstart was rejected as not permitted while SIP is engaged. No security setting was changed and no SIP bypass was attempted.
 
 **Current blocker:** a safe, supported raw-L2 recovery mechanism has not been found within the project's constraints. The exact trigger that moved the Thunderbolt interfaces into this state remains unproven. The next owner-level options are Apple/macOS-specific recovery without disabling SIP, or an explicitly approved architecture/policy change; an unapproved UDP/TCP fallback is forbidden. No production fix is claimed.
+
+## Independent Swift reproduction
+
+A fresh Swift `TB4NetSwift` module now implements the frame codec, CRC32C, Darwin BPF setup, raw frame writes, batch record parsing, address filtering, and bounded receive timeouts. Thirteen focused XCTest cases pass on node4. A new `ttdd-swift-l2` server/client requires 100 verified ping/pong responses plus a verified jumbo payload; it does not count one-sided sends as success.
+
+On the physical node1–node2 link, the Swift client writes a complete 150-byte raw frame and then times out. The server receives no frame and times out. This reproduces the C failure without calling `TB4NetMessageChannel.c`, so a C-specific transport implementation bug is ruled out. The Swift diagnostic is not adopted as a production replacement and has not passed the physical gate.
