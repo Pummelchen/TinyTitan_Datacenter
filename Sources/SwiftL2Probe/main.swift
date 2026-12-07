@@ -11,9 +11,9 @@ nonisolated(unsafe) private var useIP = false
 private func sealIPv4(_ bytes: inout [UInt8], source: [UInt8]) {
     let sourceIP: [UInt8] = source == clientMAC ? [10, 44, 12, 1] : [10, 44, 12, 2]
     let destinationIP: [UInt8] = source == clientMAC ? [10, 44, 12, 2] : [10, 44, 12, 1]
-    let payloadBytes = bytes.count - 34
+    let totalLength = bytes.count - 14
     var header: [UInt8] = [0x45, 0]
-    header += [UInt8(truncatingIfNeeded: payloadBytes >> 8), UInt8(truncatingIfNeeded: payloadBytes)]
+    header += [UInt8(truncatingIfNeeded: totalLength >> 8), UInt8(truncatingIfNeeded: totalLength)]
     header += [0, 0, 0, 0, 64, 253, 0, 0]
     header += sourceIP + destinationIP
     var sum: UInt32 = 0
@@ -57,9 +57,9 @@ private func verifyPattern(_ frame: Data, operation: UInt32, sequence: UInt32, p
     let operationOffset = useIP ? 34 : 14
     let sequenceOffset = operationOffset + 4
     let patternOffset = operationOffset + 8
-    guard readUInt32(at: operationOffset, in: frame) == operation,
-          readUInt32(at: sequenceOffset, in: frame) == sequence,
-          frame.count == patternOffset + patternBytes
+    guard frame.count == patternOffset + patternBytes,
+          readUInt32(at: operationOffset, in: frame) == operation,
+          readUInt32(at: sequenceOffset, in: frame) == sequence
     else { return false }
     for index in 0..<patternBytes {
         guard frame[patternOffset + index] == UInt8(truncatingIfNeeded: index * 17 + 31) else { return false }
@@ -138,6 +138,7 @@ do {
     )
     defer { channel.close() }
     if isServer {
+        fputs("SWIFT-L2 receiver ready\n", stderr)
         try runServer(channel)
     } else {
         try runClient(channel)

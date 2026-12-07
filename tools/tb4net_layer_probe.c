@@ -43,7 +43,7 @@ static uint64_t now_us(void) {
 static int selected_stage_is_valid(const char *stage) {
   if (stage == NULL) return 1;
   const char *names[] = {"inline-next", "inline-previous", "multiframe-next",
-                         "multiframe-previous", "duplex-inline", "inline-burst"};
+                         "multiframe-previous", "duplex-inline", "inline-burst", "late-inline-peer"};
   for (size_t index = 0; index < sizeof(names) / sizeof(names[0]); index++) {
     if (strcmp(stage, names[index]) == 0) return 1;
   }
@@ -63,7 +63,8 @@ static int parse_long_argument(const char *text, long maximum, long *result) {
 static void print_usage(const char *executable) {
   fprintf(stderr,
           "usage: %s --rank <0..3> [--timeout milliseconds] [--queue-capacity messages] [--stage name] [--single-link]\n"
-          "stages: inline-next inline-previous multiframe-next multiframe-previous duplex-inline\n",
+          "stages: inline-next inline-previous multiframe-next multiframe-previous duplex-inline\n"
+          "single-link stages: inline-next multiframe-next inline-burst late-inline-peer\n",
           executable);
 }
 
@@ -272,7 +273,52 @@ static int run_inline_burst(probe_context_t *context) {
   return 0;
 }
 
+/* Start rank 1 only after rank 0 prints request-written. The reply proves that
+ * the peer received and verified the request before sender stats or close can
+ * flush outstanding inline transfers. */
+static int run_late_inline_peer(probe_context_t *context) {
+  const size_t payload_bytes = 64U;
+  int rank = context->rank;
+  wt_tb4_message_channel_t *channel = rank == 0 ? context->next : context->previous;
+  if (wt_tb4_message_channel_is_l2_inline_capable(channel) != 1) {
+    fprintf(stderr, "TTDD-PROBE rank=%d stage=late-inline-peer FAILED inline unavailable\n", rank);
+    return 1;
+  }
+  for (int sender = 0; sender <= 1; sender++) {
+    int stage = 9 + sender;
+    if (rank == sender) {
+      fill_bytes(context->send_header, PROBE_HEADER_BYTES, sender, stage);
+      fill_bytes(context->send_payload, payload_bytes, sender, stage + 1);
+      int32_t status = wt_tb4_message_channel_send_parts(
+          channel, 1U, context->send_header, PROBE_HEADER_BYTES, context->send_payload, payload_bytes);
+      if (status != 0) {
+        fprintf(stderr, "TTDD-PROBE rank=%d stage=late-inline-peer send FAILED rc=%d errno=%d\n",
+                rank, status, wt_tb4_message_channel_last_error());
+        return 1;
+      }
+      if (rank == 0) printf("TTDD-PROBE rank=0 stage=late-inline-peer request-written\n");
+    } else {
+      size_t received = 0U;
+      int32_t status = wt_tb4_message_channel_recv_parts(
+          channel, context->receive_header, PROBE_HEADER_BYTES,
+          context->receive_payload, payload_bytes, &received);
+      if (status != 0 || received != payload_bytes ||
+          !bytes_match(context->receive_header, PROBE_HEADER_BYTES, sender, stage) ||
+          !bytes_match(context->receive_payload, payload_bytes, sender, stage + 1)) {
+        fprintf(stderr, "TTDD-PROBE rank=%d stage=late-inline-peer receive FAILED rc=%d bytes=%zu\n",
+                rank, status, received);
+        return 1;
+      }
+    }
+  }
+  printf("TTDD-PROBE rank=%d stage=late-inline-peer status=ok\n", rank);
+  return 0;
+}
+
 static int run_single_link(probe_context_t *context) {
+  if (context->selected_stage != NULL && strcmp(context->selected_stage, "late-inline-peer") == 0) {
+    return run_late_inline_peer(context);
+  }
   if (context->selected_stage != NULL && strcmp(context->selected_stage, "inline-burst") == 0) {
     return run_inline_burst(context);
   }
@@ -379,13 +425,15 @@ int main(int argc, char **argv) {
   if (context.rank < 0 || context.rank > 3 || context.timeout_ms == 0U ||
       context.queue_capacity == 0U ||
       !selected_stage_is_valid(context.selected_stage) ||
-      (context.selected_stage != NULL && strcmp(context.selected_stage, "inline-burst") == 0 &&
-       !context.single_link) ||
+      (context.selected_stage != NULL && !context.single_link &&
+       (strcmp(context.selected_stage, "inline-burst") == 0 ||
+        strcmp(context.selected_stage, "late-inline-peer") == 0)) ||
       (context.single_link && context.rank > 1) ||
       (context.single_link && context.selected_stage != NULL &&
        strcmp(context.selected_stage, "inline-next") != 0 &&
        strcmp(context.selected_stage, "multiframe-next") != 0 &&
-       strcmp(context.selected_stage, "inline-burst") != 0)) {
+       strcmp(context.selected_stage, "inline-burst") != 0 &&
+       strcmp(context.selected_stage, "late-inline-peer") != 0)) {
     print_usage(argv[0]);
     return 2;
   }

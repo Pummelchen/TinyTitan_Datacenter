@@ -28,8 +28,10 @@ public final class BPFChannel: @unchecked Sendable {
     private let etherType: UInt16
     private let closeLock = NSLock()
     private var closed = false
+    private let receiveLock = NSLock()
+    private var pendingFrames: ArraySlice<Data> = []
 
-    private init(descriptor: Int32, localMAC: [UInt8], peerMAC: [UInt8], etherType: UInt16) {
+    init(descriptor: Int32, localMAC: [UInt8], peerMAC: [UInt8], etherType: UInt16) {
         self.descriptor = descriptor
         self.localMAC = localMAC
         self.peerMAC = peerMAC
@@ -112,14 +114,20 @@ public final class BPFChannel: @unchecked Sendable {
 
     public func receive(timeoutMilliseconds: UInt32 = 3000) throws -> Data {
         let deadline = Self.deadline(milliseconds: timeoutMilliseconds)
+        if !receiveLock.try() {
+            let lockDeadline = Date(timeIntervalSinceNow: Double(timeoutMilliseconds) / 1000)
+            guard receiveLock.lock(before: lockDeadline) else { throw BPFChannelError.timeout }
+        }
+        defer { receiveLock.unlock() }
+        try ensureOpen()
+        if let frame = pendingFrames.popFirst() { return frame }
         var buffer = [UInt8](repeating: 0, count: 512 * 1024)
         while true {
             try ensureOpen()
-            if Self.deadlineHasExpired(deadline: deadline, now: Self.nowMicroseconds()) {
-                throw BPFChannelError.timeout
-            }
+            let now = Self.nowMicroseconds()
+            if Self.deadlineHasExpired(deadline: deadline, now: now) { throw BPFChannelError.timeout }
             var descriptor = pollfd(fd: self.descriptor, events: Int16(POLLIN), revents: 0)
-            let remaining = max(0, Int(deadline - Self.nowMicroseconds()))
+            let remaining = Int(deadline - now)
             let result = poll(&descriptor, 1, Int32(min(remaining / 1000, Int(Int32.max))))
             if result < 0 {
                 if errno == EINTR { continue }
@@ -135,14 +143,10 @@ public final class BPFChannel: @unchecked Sendable {
             }
             if Self.traceEnabled, count > 0 { print("SWIFT-BPF read bytes=\(count)") }
             let frames = try Self.parseRecords(Data(buffer.prefix(count)))
-            for frame in frames where Self.accepts(
-                frame: frame,
-                localMAC: localMAC,
-                peerMAC: peerMAC,
-                etherType: etherType
-            ) {
-                return frame
-            }
+            pendingFrames = frames.filter {
+                Self.accepts(frame: $0, localMAC: localMAC, peerMAC: peerMAC, etherType: etherType)
+            }[...]
+            if let frame = pendingFrames.popFirst() { return frame }
         }
     }
 

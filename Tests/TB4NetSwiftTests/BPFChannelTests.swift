@@ -4,6 +4,33 @@ import XCTest
 @testable import TB4NetSwift
 
 final class BPFChannelTests: XCTestCase {
+    func testReceiveDrainsAllMatchingRecordsFromOneReadInOrder() throws {
+        let local: [UInt8] = [1, 2, 3, 4, 5, 6]
+        let peer: [UInt8] = [6, 5, 4, 3, 2, 1]
+        let header = local + peer + [0x88, 0xB5]
+        let first = Data(header + Array(repeating: 1, count: 32))
+        let second = Data(header + Array(repeating: 2, count: 32))
+        let foreign = Data(peer + local + [0x88, 0xB5] + Array(repeating: 0, count: 32))
+        let batch = makeRecord(first) + makeRecord(foreign) + makeRecord(second)
+
+        var descriptors: [Int32] = [-1, -1]
+        let opened = socketpair(AF_UNIX, SOCK_DGRAM, 0, &descriptors)
+        XCTAssertEqual(opened, 0)
+        guard opened == 0 else { return }
+        let channel = BPFChannel(descriptor: descriptors[0], localMAC: local, peerMAC: peer, etherType: 0x88B5)
+        defer {
+            channel.close()
+            Darwin.close(descriptors[1])
+        }
+        let written = batch.withUnsafeBytes { Darwin.write(descriptors[1], $0.baseAddress, $0.count) }
+        XCTAssertEqual(written, batch.count)
+        XCTAssertEqual(try channel.receive(timeoutMilliseconds: 100), first)
+        XCTAssertEqual(try channel.receive(timeoutMilliseconds: 0), second)
+        XCTAssertThrowsError(try channel.receive(timeoutMilliseconds: 0)) { error in
+            guard case BPFChannelError.timeout = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+    }
+
     func testParsesMultipleAlignedBPFRecords() throws {
         let first = Data([1, 2, 3, 4])
         let second = Data([5, 6, 7, 8, 9])

@@ -1,6 +1,8 @@
 # TB4Net raw-L2 regression and layered probe — 2026-12-07
 
-## Live symptom
+For the subsequent physical recovery and controlled failure reproduction, see [late-peer qualification](#late-peer-qualification).
+
+## Earlier post-reboot symptom
 
 After all four nodes rebooted together at approximately 08:06–08:07, the current `ac778443…` build and the retained `e0782185…` / first-L2 builds could not complete `bench-ring`. They timed out during the initial ring handshake before the first traced collective. The current macOS 27.2.1 installation dates from 2026-11-28 and predates the successful December qualifications; the new common event is the reboot, not a same-day OS update.
 
@@ -88,3 +90,22 @@ The software fix now:
 - Ports the same behavior to Swift in `TB4NetSwift/InlineReceiveQueue.swift`: duplicate history, exact next-ID acceptance with wraparound, queue-full rejection without state advancement, FIFO delivery, and a 32-message default. Five focused queue regressions were red before implementation; all 18 Swift tests now pass on node4. The production C99 implementation remains the other fixed target; there is no separate C++ TB4Net source tree.
 
 The physical burst currently cannot receive its first frame because of the separate total raw-L2 outage described above. Therefore this commit verifies the sequence-ordering defect and its unit regressions, but does **not** claim that the total raw-frame outage or production ring is fixed.
+
+## Late-peer qualification
+
+At baseline `92fba6f7`, an inline send returned after its first BPF write. Only a subsequent send, statistics read, or close on that channel serviced its retransmit window. During ring startup a rank can send to both neighbours and then wait for a receive. If a neighbour opens BPF after the first write, both endpoints can wait until timeout. The earlier FIFO fix addresses ordering after reception. This defect can strand the first transfer with an empty receive queue.
+
+The receiver thread now services outstanding inline sends at the existing 2 ms retry interval until acknowledgement or the channel deadline. Publishing an earlier deadline wakes a sleeping receiver. An idle channel can still sleep indefinitely. Statistics collection preserves unacknowledged sends when its shorter observation window expires.
+
+### Physical evidence
+
+- All four nodes passed preflight. The eight directed IPv4 checks succeeded, every Thunderbolt port reported MTU 9000, and interface and ARP MACs matched the configured ring. The untouched vendor probe completed 100 ping/pongs and delivered all 112 jumbo data frames on node1 → node2.
+- Build the C layer probe as above. Run rank 0 with `--single-link --stage late-inline-peer --rank 0 --timeout 4000`. After its `request-written` line, start rank 1 with the same arguments and `--rank 1`. Require both exits to succeed. The original C code timed out on rank 0. Cleanup allowed rank 1 to succeed after that deadline. The patched probe (`63e252f9…`) passed three consecutive runs.
+- The patched four-rank layer probe verified inline and 10,240-byte multi-frame payloads in both directions and duplex inline traffic, including a one-second delayed node2 startup. Node1 recorded 391 inline retries on its next link in the delayed run.
+- On node1 → node2 the C burst probe delivered all 32 ascending transfer IDs with an eight-message receiver queue and a 200 ms receiver drain delay. Both processes exited successfully.
+- Two four-rank `bench-ring` runs used the release CLI candidate (`747d86d4224d796b50409d7119da0a54fc607096dcad69d59120750c2c5bdc04`), 3 warmups and 120 measured rounds at 10,240 bytes. Delaying node2 and then node3 by one second yielded eight successful rank reports. Post-handshake link counters reported zero errors and zero retransmissions. The retained serving binary also passed a short ring benchmark in this session.
+- The same CLI candidate reproduced the frozen K=0 output `[3709, 5513, 4961, 328, 248044]` through EOS on each rank, with prompt token `[100]` and `--max-tokens 12`. The tested executable is staged under `~/Downloads/TTDD/.runtime/ttdd-retry-747d86d4`.
+- The independent Swift BPF channel now retains all matching frames from a read. Its previous driver discarded later records when returning the first one. A node4 regression feeds two matching frames separated by a foreign one and checks FIFO delivery and subsequent timeout. All 19 Swift transport tests passed. Starting the rebuilt Swift client after the server's BPF-ready message verified 100 ping/pongs and the 8,960-byte payload on node1 → node2 for both EtherType `0x88B5` and the IPv4 protocol-253 diagnostic. The latter now includes the 20-byte IPv4 header in its total-length field.
+- On node4, the original and patched C adapter passed the same 24 of 32 message-channel, recovery and benchmark XCTest cases. The eight shared failures cover close/error mapping, duplicate local bind, caller-buffer mutation on header rejection, and two loopback flood/benchmark tests. These remain open.
+
+The earlier failures of the independent vendor probe and ICMP capture have no established cause. The controls above establish raw-frame delivery during this session. They do not establish which host state changed between sessions.

@@ -177,6 +177,7 @@ typedef struct wt_queued_message {
 
 #define WT_INLINE_POOL_SLOTS 32U
 #define WT_INLINE_TX_SLOTS 16U
+#define WT_INLINE_RETRY_US 2000ULL
 #define WT_INLINE_DUP_RING 32U
 
 typedef struct wt_inline_tx_slot {
@@ -236,7 +237,11 @@ struct wt_tb4_message_channel {
   pthread_mutex_t mutex;
   pthread_cond_t condition;
   pthread_mutex_t send_mutex;
-  int closed;
+  _Atomic int closed;
+  /* Guarded by mutex. UINT64_MAX denotes an indefinitely sleeping receiver. */
+  uint64_t receiver_poll_deadline;
+  int inline_failure;
+  int inline_errno;
   wt_inbound_message_t inbound;
   wt_outbound_message_t outbound;
   wt_queued_message_t *queue_head;
@@ -1163,24 +1168,64 @@ static void wt_process_packet_unlocked(wt_tb4_message_channel_t *channel,
   }
 }
 
-static int wt_receiver_poll_timeout(wt_tb4_message_channel_t *channel) {
-  int timeout = -1;
+static int wt_inline_status_locked(wt_tb4_message_channel_t *channel) {
+  if (channel->closed) return WT_ERR_CLOSED;
+  return channel->inline_failure == WT_ERR_IO ? wt_io_failure(channel->inline_errno)
+                                              : channel->inline_failure;
+}
+
+/* The receiver owns the retry clock. A sender can be waiting on an entirely
+ * different channel after its first write (in particular during handshake).
+ * Never take send_mutex here: a window-full sender holds it while waiting. */
+static int wt_service_receiver_timers(wt_tb4_message_channel_t *channel, int will_poll) {
+  uint64_t deadline = UINT64_MAX;
   pthread_mutex_lock(&channel->mutex);
+  uint64_t now = wt_now_us();
   wt_inbound_message_t *inbound = &channel->inbound;
   if (inbound->active && inbound->received_count != inbound->total_packets) {
-    uint64_t timeout_us = (uint64_t)channel->timeout_ms * 1000ULL;
-    uint64_t deadline = inbound->last_activity_us + timeout_us;
-    uint64_t now = wt_now_us();
-    if (now >= deadline) {
-      timeout = 0;
-    } else {
-      uint64_t remaining_ms = (deadline - now + 999ULL) / 1000ULL;
-      if (remaining_ms > 0x7FFFFFFFULL) remaining_ms = 0x7FFFFFFFULL;
-      timeout = (int)remaining_ms;
+    deadline = inbound->last_activity_us + (uint64_t)channel->timeout_ms * 1000ULL;
+  }
+  if (channel->transport == WT_TRANSPORT_L2 && wt_inline_status_locked(channel) == WT_OK) {
+    for (uint32_t i = 0; i < WT_INLINE_TX_SLOTS; i++) {
+      wt_inline_tx_slot_t *slot = &channel->inline_tx_slots[i];
+      if (!slot->active || !slot->sent_us || atomic_load_explicit(&slot->done, memory_order_acquire)) continue;
+      if (now >= slot->deadline_us) {
+        channel->inline_failure = WT_ERR_TIMEOUT;
+      } else if (now >= slot->sent_us + WT_INLINE_RETRY_US) {
+        ssize_t written = write(channel->fd, slot->frame, slot->frame_len);
+        if (written >= 0) {
+          channel->stats.retransmits++;
+        } else if (errno != EINTR && !wt_transient_send_error(errno)) {
+          channel->inline_errno = errno;
+          channel->inline_failure = WT_ERR_IO;
+        }
+        slot->sent_us = now;
+      }
+      if (channel->inline_failure != WT_OK) {
+        wt_notify_waiters(channel);
+        break;
+      }
+      uint64_t retry = slot->sent_us + WT_INLINE_RETRY_US;
+      if (retry < deadline) deadline = retry;
+      if (slot->deadline_us < deadline) deadline = slot->deadline_us;
     }
   }
+  channel->receiver_poll_deadline = will_poll ? deadline : 0ULL;
   pthread_mutex_unlock(&channel->mutex);
-  return timeout;
+  if (deadline == UINT64_MAX) return -1;
+  if (now >= deadline) return 0;
+  uint64_t ms = (deadline - now + 999ULL) / 1000ULL;
+  return (int)(ms > INT32_MAX ? INT32_MAX : ms);
+}
+
+static void wt_wake_receiver(wt_tb4_message_channel_t *channel) {
+  if (channel->wake_write < 0) return;
+  uint8_t byte = 1U;
+  ssize_t written;
+  do {
+    written = write(channel->wake_write, &byte, sizeof(byte));
+  } while (written < 0 && errno == EINTR);
+  /* EAGAIN means the pipe is already readable. */
 }
 
 static void wt_expire_inbound(wt_tb4_message_channel_t *channel) {
@@ -1293,15 +1338,21 @@ static void *wt_receiver_main(void *argument) {
       if (result == 0) spin_until_us = 0ULL;
     }
     if (result == 0) {
-      int timeout = wt_receiver_poll_timeout(channel);
+      int timeout = wt_service_receiver_timers(channel, 1);
       result = poll(descriptors, 2, timeout);
       wt_expire_inbound(channel);
+    } else {
+      (void)wt_service_receiver_timers(channel, 0);
     }
     if (result < 0) {
       if (errno == EINTR) continue;
       break;
     }
-    if ((descriptors[1].revents & POLLIN) != 0) break;
+    if ((descriptors[1].revents & POLLIN) != 0) {
+      uint8_t wake[64];
+      while (read(channel->wake_read, wake, sizeof(wake)) > 0) {}
+    }
+    if (channel->closed) break;
     if ((descriptors[0].revents & POLLIN) == 0) continue;
     int saw_inbound_data = 0;
     if (channel->transport == WT_TRANSPORT_L2) {
@@ -1651,123 +1702,55 @@ static int wt_transmit_packets(wt_tb4_message_channel_t *channel,
   return status;
 }
 
-/* Reaps already-completed leading inline TX slots without blocking, and opportunistically
- * retransmits any in-flight slot older than 2 ms. Caller MUST hold channel->send_mutex. */
+/* Only the sending side advances the FIFO. Background retries and ACK handling
+ * inspect published slots under mutex and never advance the FIFO. */
 static int wt_reap_inline_tx_nonblocking(wt_tb4_message_channel_t *channel) {
   if (channel->inline_tx_count == 0U) return WT_OK;
-  uint64_t now = 0ULL;
-  while (channel->inline_tx_count > 0U) {
+  pthread_mutex_lock(&channel->mutex);
+  int status = wt_inline_status_locked(channel);
+  while (status == WT_OK && channel->inline_tx_count > 0U) {
     wt_inline_tx_slot_t *slot = &channel->inline_tx_slots[channel->inline_tx_head];
-    if (atomic_load_explicit(&slot->done, memory_order_acquire) == 0U) break;
-    pthread_mutex_lock(&channel->mutex);
-    int status = WT_OK;
-    if (channel->closed) {
-      status = WT_ERR_CLOSED;
-    } else {
-      status = slot->done_payload.sha256_ok != 0U ? WT_OK : WT_ERR_PROTOCOL;
-      if (status == WT_OK) {
-        channel->stats.messages_sent++;
-        channel->stats.last_sha256_ok = 1;
-      }
+    if (!atomic_load_explicit(&slot->done, memory_order_acquire)) break;
+    if (!slot->done_payload.sha256_ok) {
+      channel->inline_failure = status = WT_ERR_PROTOCOL;
+      wt_notify_waiters(channel);
+      break;
     }
+    channel->stats.messages_sent++;
+    channel->stats.last_sha256_ok = 1;
     slot->active = 0;
-    pthread_mutex_unlock(&channel->mutex);
     channel->inline_tx_head = (channel->inline_tx_head + 1U) & (WT_INLINE_TX_SLOTS - 1U);
     channel->inline_tx_count--;
-    if (status != WT_OK) return status;
   }
-  if (channel->inline_tx_count > 0U) {
-    now = wt_now_us();
-    for (uint32_t i = 0U; i < channel->inline_tx_count; i++) {
-      uint32_t idx = (channel->inline_tx_head + i) & (WT_INLINE_TX_SLOTS - 1U);
-      wt_inline_tx_slot_t *slot = &channel->inline_tx_slots[idx];
-      if (atomic_load_explicit(&slot->done, memory_order_acquire) == 0U &&
-          now >= slot->sent_us + 2000ULL) {
-        ssize_t w;
-        do {
-          w = write(channel->fd, slot->frame, slot->frame_len);
-        } while (w < 0 && errno == EINTR && !channel->closed);
-        if (w < 0) return wt_io_failure(errno);
-        slot->sent_us = now;
-      }
-    }
-  }
-  return WT_OK;
+  pthread_mutex_unlock(&channel->mutex);
+  return status;
 }
 
-/* Waits for the oldest in-flight inline TX slot (`inline_tx_head`) to complete.
- * Caller MUST hold channel->send_mutex. */
 static int wt_wait_oldest_inline_tx(wt_tb4_message_channel_t *channel, uint64_t max_wait_us) {
   if (channel->inline_tx_count == 0U) return WT_OK;
   wt_inline_tx_slot_t *slot = &channel->inline_tx_slots[channel->inline_tx_head];
-  uint64_t now0 = wt_now_us();
+  pthread_mutex_lock(&channel->mutex);
   uint64_t deadline = slot->deadline_us;
-  if (max_wait_us > 0ULL && now0 + max_wait_us < deadline) {
-    deadline = now0 + max_wait_us;
+  if (max_wait_us > 0) {
+    uint64_t observation_deadline = wt_now_us() + max_wait_us;
+    if (observation_deadline < deadline) deadline = observation_deadline;
   }
-  uint64_t spin_until = now0 + (max_wait_us > 0ULL && max_wait_us < 2500ULL ? max_wait_us : 2500ULL);
-  uint32_t spin_it = 0U;
-  while (atomic_load_explicit(&slot->done, memory_order_acquire) == 0U) {
-#if defined(__aarch64__)
-    __asm__ __volatile__("yield");
-#else
-    sched_yield();
-#endif
-    if ((++spin_it & 31U) == 0U && wt_now_us() >= spin_until) break;
-  }
-
-  int status = WT_OK;
-  while (status == WT_OK) {
-    if (atomic_load_explicit(&slot->done, memory_order_acquire) != 0U) {
-      pthread_mutex_lock(&channel->mutex);
-      if (channel->closed) {
-        status = WT_ERR_CLOSED;
-      } else {
-        status = slot->done_payload.sha256_ok != 0U ? WT_OK : WT_ERR_PROTOCOL;
-        if (status == WT_OK) {
-          channel->stats.messages_sent++;
-          channel->stats.last_sha256_ok = 1;
-        }
-      }
-      slot->active = 0;
-      pthread_mutex_unlock(&channel->mutex);
-      channel->inline_tx_head = (channel->inline_tx_head + 1U) & (WT_INLINE_TX_SLOTS - 1U);
-      channel->inline_tx_count--;
-      return status;
-    }
+  int status = wt_inline_status_locked(channel);
+  while (status == WT_OK && !atomic_load_explicit(&slot->done, memory_order_acquire)) {
     uint64_t now = wt_now_us();
     if (now >= deadline) {
+      if (now >= slot->deadline_us) {
+        channel->inline_failure = WT_ERR_TIMEOUT;
+        wt_notify_waiters(channel);
+      }
       status = WT_ERR_TIMEOUT;
       break;
     }
-    if (now >= slot->sent_us + 2000ULL) {
-      ssize_t written;
-      do {
-        written = write(channel->fd, slot->frame, slot->frame_len);
-      } while (written < 0 && errno == EINTR && !channel->closed);
-      if (written < 0) {
-        status = wt_io_failure(errno);
-        break;
-      }
-      slot->sent_us = now;
-    }
-    if (atomic_load_explicit(&slot->done, memory_order_acquire) == 0U) {
-      pthread_mutex_lock(&channel->mutex);
-      if (channel->closed) {
-        status = WT_ERR_CLOSED;
-      } else if (atomic_load_explicit(&slot->done, memory_order_acquire) == 0U && wt_now_us() < deadline) {
-        (void)wt_wait(channel, 1U);
-      }
-      pthread_mutex_unlock(&channel->mutex);
-    }
+    (void)wt_wait(channel, (uint32_t)((deadline - now + 999ULL) / 1000ULL));
+    status = wt_inline_status_locked(channel);
   }
-  pthread_mutex_lock(&channel->mutex);
-  slot->active = 0;
-  wt_notify_waiters(channel);
   pthread_mutex_unlock(&channel->mutex);
-  channel->inline_tx_head = (channel->inline_tx_head + 1U) & (WT_INLINE_TX_SLOTS - 1U);
-  channel->inline_tx_count--;
-  return status;
+  return status == WT_OK ? wt_reap_inline_tx_nonblocking(channel) : status;
 }
 
 static int wt_flush_inline_tx(wt_tb4_message_channel_t *channel, uint64_t max_wait_us) {
@@ -1780,7 +1763,7 @@ static int wt_flush_inline_tx(wt_tb4_message_channel_t *channel, uint64_t max_wa
   return WT_OK;
 }
 
-/* Enqueues and immediately transmits a 1-frame L2 inline message using the 8-slot sliding TX window
+/* Enqueues and immediately transmits a 1-frame L2 inline message using the 16-slot sliding TX window
  * (caller MUST hold channel->send_mutex). */
 static int wt_enqueue_inline_tx_parts(wt_tb4_message_channel_t *channel, uint32_t transfer_id,
                                       const uint8_t *header_bytes, size_t header_length,
@@ -1808,40 +1791,44 @@ static int wt_enqueue_inline_tx_parts(wt_tb4_message_channel_t *channel, uint32_
   if (payload_length > 0U) memcpy(packet + WTB4_HDR_SIZE + header_length, payload, payload_length);
   wt_seal_packet(packet, &header, total_length);
   size_t frame_len = WTB4_L2_HEADER_SIZE + WTB4_HDR_SIZE + total_length;
-  uint64_t now = wt_now_us();
-
   pthread_mutex_lock(&channel->mutex);
-  if (channel->closed) {
+  status = wt_inline_status_locked(channel);
+  if (status != WT_OK) {
     pthread_mutex_unlock(&channel->mutex);
-    return WT_ERR_CLOSED;
+    return status;
   }
   memset(&slot->done_payload, 0, sizeof(slot->done_payload));
   slot->transfer_id = transfer_id;
   slot->frame_len = frame_len;
-  slot->sent_us = now;
-  slot->deadline_us = now + (uint64_t)channel->timeout_ms * 1000ULL;
+  slot->sent_us = 0ULL; /* Publish the retry clock after the initial write. */
+  slot->deadline_us = wt_now_us() + (uint64_t)channel->timeout_ms * 1000ULL;
   atomic_store_explicit(&slot->done, 0U, memory_order_relaxed);
   slot->active = 1;
   wt_reset_faults(&channel->next_faults);
   channel->stats.last_packets_total = 1U;
   channel->stats.last_sha256_ok = 0;
-  pthread_mutex_unlock(&channel->mutex);
 
-  channel->inline_tx_count++;
   ssize_t written;
   do {
     written = write(channel->fd, slot->frame, frame_len);
   } while (written < 0 && errno == EINTR && !channel->closed);
   if (written < 0) {
-    status = wt_send_control(channel, transfer_id, WTB4_FLAG_INLINE, packet + WTB4_HDR_SIZE, total_length, 0U);
+    status = wt_send_datagram(channel, packet, WTB4_HDR_SIZE + total_length);
     if (status != WT_OK) {
-      pthread_mutex_lock(&channel->mutex);
       slot->active = 0;
       pthread_mutex_unlock(&channel->mutex);
-      channel->inline_tx_count--;
       return status;
     }
   }
+  channel->inline_tx_count++;
+  slot->sent_us = wt_now_us();
+  uint64_t retry = slot->sent_us + WT_INLINE_RETRY_US;
+  if (slot->deadline_us < retry) retry = slot->deadline_us;
+  if (retry < channel->receiver_poll_deadline) {
+    channel->receiver_poll_deadline = 0ULL;
+    wt_wake_receiver(channel);
+  }
+  pthread_mutex_unlock(&channel->mutex);
   return WT_OK;
 }
 
@@ -2009,7 +1996,7 @@ int32_t wt_tb4_message_channel_recv(wt_tb4_message_channel_t *channel, uint8_t *
     }
   }
   pthread_mutex_lock(&channel->mutex);
-  while (channel->queue_head == NULL && !channel->closed) {
+  while (channel->queue_head == NULL && wt_inline_status_locked(channel) == WT_OK) {
     uint64_t now = wt_now_us();
     if (now >= deadline) {
       pthread_mutex_unlock(&channel->mutex);
@@ -2019,9 +2006,10 @@ int32_t wt_tb4_message_channel_recv(wt_tb4_message_channel_t *channel, uint8_t *
     if (remaining_ms > 100U) remaining_ms = 100U;
     (void)wt_wait(channel, (uint32_t)remaining_ms);
   }
-  if (channel->closed) {
+  int status = wt_inline_status_locked(channel);
+  if (status != WT_OK) {
     pthread_mutex_unlock(&channel->mutex);
-    return WT_ERR_CLOSED;
+    return status;
   }
   wt_queued_message_t *message = channel->queue_head;
   if (message->length > capacity) {
@@ -2118,7 +2106,7 @@ int32_t wt_tb4_message_channel_recv_parts(wt_tb4_message_channel_t *channel,
     }
   }
   pthread_mutex_lock(&channel->mutex);
-  while (channel->queue_head == NULL && !channel->closed) {
+  while (channel->queue_head == NULL && wt_inline_status_locked(channel) == WT_OK) {
     uint64_t now = wt_now_us();
     if (now >= deadline) {
       pthread_mutex_unlock(&channel->mutex);
@@ -2128,9 +2116,10 @@ int32_t wt_tb4_message_channel_recv_parts(wt_tb4_message_channel_t *channel,
     if (remaining_ms > 100U) remaining_ms = 100U;
     (void)wt_wait(channel, (uint32_t)remaining_ms);
   }
-  if (channel->closed) {
+  int status = wt_inline_status_locked(channel);
+  if (status != WT_OK) {
     pthread_mutex_unlock(&channel->mutex);
-    return WT_ERR_CLOSED;
+    return status;
   }
   wt_queued_message_t *message = channel->queue_head;
   if (message->length < header_length) {
@@ -2234,11 +2223,7 @@ void wt_tb4_message_channel_close(wt_tb4_message_channel_t *channel) {
     return;
   }
   channel->closed = 1;
-  if (channel->wake_write >= 0) {
-    uint8_t byte = 1U;
-    ssize_t ignored = write(channel->wake_write, &byte, 1U);
-    (void)ignored;
-  }
+  wt_wake_receiver(channel);
   pthread_cond_broadcast(&channel->condition);
   pthread_mutex_unlock(&channel->mutex);
   if (channel->receiver_started) {
