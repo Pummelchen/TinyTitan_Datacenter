@@ -57,7 +57,26 @@ for direction in forward reverse; do
     output=".runtime/tb4-saturation-received-$implementation-$phase-$link-$direction.bin"
     launch "$direction-link$link-receiver" "$receiver" receiver "$link" "$reverse_flag" "$output"
   done
-  sleep 1
+  ready=0
+  for _ in $(seq 1 600); do
+    python3 - "$result_root" "$direction" <<'PY'
+import pathlib, sys
+root, direction = pathlib.Path(sys.argv[1]), sys.argv[2]
+logs = [root / f"{direction}-link{link}-receiver.log" for link in range(4)]
+if any("failed:" in p.read_text() for p in logs if p.exists()):
+    sys.exit(2)
+sys.exit(0 if all(p.exists() and "status=ready" in p.read_text() for p in logs) else 1)
+PY
+    rc=$?
+    if [ "$rc" -eq 0 ]; then ready=1; break; fi
+    if [ "$rc" -eq 2 ]; then break; fi
+    sleep 0.05
+  done
+  if [ "$ready" -ne 1 ]; then
+    for p in "${pids[@]}"; do wait "$p" || true; done
+    echo "receivers did not become ready" >&2
+    exit 1
+  fi
   for link in 0 1 2 3; do
     client="node$((link + 1))"
     server="node$(((link + 1) % 4 + 1))"

@@ -181,6 +181,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         var advertised: [Bool] = []
         if advertise {
             for neighbor in neighbors { try neighbor.channel.sendFrame(header: hdr, payload: sendBuf) }
+            for neighbor in neighbors { try neighbor.channel.flushInlineTransfers() }
             advertised = try neighbors.indices.map { try receiveFlag($0, expected: hdr) }
         } else {
             try biExchange(
@@ -205,6 +206,9 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         hdr.payloadLength = 0
         for index in neighbors.indices where advertised[index] {
             try neighbors[index].channel.sendFrame(header: hdr, payload: nil)
+        }
+        for index in neighbors.indices where advertised[index] {
+            try neighbors[index].channel.flushInlineTransfers()
         }
         var unanimous = bothAdvertised
         for index in neighbors.indices where advertised[index] {

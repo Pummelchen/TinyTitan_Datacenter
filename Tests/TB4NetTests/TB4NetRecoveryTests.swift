@@ -36,6 +36,67 @@ final class TB4NetRecoveryTests: XCTestCase {
         XCTAssertLessThan(start.duration(to: .now), .seconds(2))
     }
 
+    func testLargeTransferWithoutResponsesHonorsTimeout() throws {
+        let rawPeer = try Self.makeWindowPeer()
+        defer { withExtendedLifetime(rawPeer) {} }
+        let channel = try Self.makeBulkChannel(peerPort: rawPeer.port, timeout: 40)
+        defer { channel.close() }
+        let stopped = expectation(description: "large send timed out")
+        let start = Date()
+        Thread.detachNewThread {
+            do {
+                try Self.sendLargeFrame(
+                    channel,
+                    payload: [UInt8](repeating: 0xA5, count: 3_000),
+                    sequence: 120
+                )
+                XCTFail("Large send unexpectedly completed")
+            } catch {
+                XCTAssertEqual(error as? TB4NetFrameChannelError, .timeout)
+            }
+            stopped.fulfill()
+        }
+        let finCount = try Self.driveWindowPeer(
+            rawPeer,
+            channel: channel,
+            until: Date().addingTimeInterval(0.2),
+            stopAfterFIN: false
+        )
+        wait(for: [stopped], timeout: 1)
+        XCTAssertGreaterThanOrEqual(finCount, 1)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+    }
+
+    func testCloseInterruptsLargeTransferWindowWait() throws {
+        let rawPeer = try Self.makeWindowPeer()
+        defer { withExtendedLifetime(rawPeer) {} }
+        let channel = try Self.makeBulkChannel(peerPort: rawPeer.port, timeout: 10_000)
+        let stopped = expectation(description: "large send cancelled")
+        Thread.detachNewThread {
+            do {
+                try Self.sendLargeFrame(
+                    channel,
+                    payload: [UInt8](repeating: 0x5A, count: 3_000),
+                    sequence: 121
+                )
+                XCTFail("Large send unexpectedly completed")
+            } catch {
+                XCTAssertEqual(error as? TB4NetFrameChannelError, .closed)
+            }
+            stopped.fulfill()
+        }
+        let finCount = try Self.driveWindowPeer(
+            rawPeer,
+            channel: channel,
+            until: Date().addingTimeInterval(1),
+            stopAfterFIN: true
+        )
+        XCTAssertEqual(finCount, 1)
+        channel.close()
+        wait(for: [stopped], timeout: 1)
+        channel.close()
+    }
+
     func testAbandonedInboundTransferExpiresAndLaterValidSendSucceeds() throws {
         let (receiver, peerPort) = try { () -> (TB4NetFrameChannel, UInt16) in
             let rawPeer = try LoopbackTestPeer()
@@ -145,6 +206,100 @@ final class TB4NetRecoveryTests: XCTestCase {
         }
     }
 
+    private static func makeWindowPeer() throws -> LoopbackTestPeer {
+        let peer = try LoopbackTestPeer()
+        var receiveSpace: Int32 = 65_536
+        guard setsockopt(
+            peer.descriptor,
+            SOL_SOCKET,
+            SO_RCVBUF,
+            &receiveSpace,
+            socklen_t(MemoryLayout<Int32>.size)
+        ) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return peer
+    }
+
+    private static func driveWindowPeer(
+        _ peer: LoopbackTestPeer,
+        channel: TB4NetFrameChannel,
+        until deadline: Date,
+        stopAfterFIN: Bool
+    ) throws -> Int {
+        var readySent = false
+        var finCount = 0
+        while Date() < deadline && (!stopAfterFIN || finCount == 0) {
+            var descriptor = pollfd(fd: peer.descriptor, events: Int16(POLLIN), revents: 0)
+            let pollResult = Darwin.poll(&descriptor, 1, 5)
+            if pollResult < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            if pollResult == 0 { continue }
+            while true {
+                var packet = [UInt8](repeating: 0, count: 9_000)
+                let count = recv(peer.descriptor, &packet, packet.count, 0)
+                if count < 0 {
+                    if errno == EINTR { continue }
+                    if errno == EAGAIN || errno == EWOULDBLOCK { break }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                if count < 32 { continue }
+                packet.removeSubrange(Int(count)..<packet.count)
+                let transferID = load(at: 4, in: packet)
+                let flags = load(at: 20, in: packet)
+                if flags == 0x04 && !readySent {
+                    try sendReady(
+                        socket: peer.descriptor,
+                        destinationPort: channel.localPort,
+                        transferID: transferID,
+                        peerPort: peer.port
+                    )
+                    readySent = true
+                } else if flags == 0x40 && transferID == 1 &&
+                            load(at: 8, in: packet) == 0 && load(at: 12, in: packet) == 32 &&
+                            load(at: 28, in: packet) == 1 {
+                    finCount += 1
+                }
+            }
+        }
+        return finCount
+    }
+
+    private static func makeBulkChannel(peerPort: UInt16, timeout: UInt32) throws -> TB4NetFrameChannel {
+        try TB4NetFrameChannel(
+            localHost: host,
+            localPort: 0,
+            peerHost: host,
+            peerPort: peerPort,
+            chunkSize: 64,
+            fecK: 4,
+            timeoutMilliseconds: timeout,
+            maxMessageBytes: 4_096,
+            maxQueuedMessages: 2
+        )
+    }
+
+    private static func sendLargeFrame(
+        _ channel: TB4NetFrameChannel,
+        payload: [UInt8],
+        sequence: UInt64
+    ) throws {
+        let header = WireFrameHeader(
+            messageType: .allGather,
+            senderRank: Rank(rawValue: 1)!,
+            hopIndex: 0,
+            layer: 0,
+            payloadLength: UInt32(payload.count),
+            sequenceID: sequence,
+            clusterDigestPrefix: 0
+        )
+        try payload.withUnsafeBytes { bytes in
+            try channel.sendFrame(header: header, payload: bytes.baseAddress)
+        }
+    }
+
     private static func makeChannel(
         localPort: UInt16,
         peerPort: UInt16,
@@ -161,6 +316,38 @@ final class TB4NetRecoveryTests: XCTestCase {
             maxMessageBytes: 1_024,
             maxQueuedMessages: 2
         )
+    }
+
+    private static func sendReady(
+        socket: Int32,
+        destinationPort: UInt16,
+        transferID: UInt32,
+        peerPort: UInt16
+    ) throws {
+        var packet = [UInt8](repeating: 0, count: 52)
+        store(0x3442_5457 as UInt32, at: 0, in: &packet)
+        store(transferID, at: 4, in: &packet)
+        store(20 as UInt16, at: 18, in: &packet)
+        store(0x08 as UInt32, at: 20, in: &packet)
+        store(1 as UInt32, at: 32, in: &packet)
+        store(peerPort, at: 36, in: &packet)
+        store(crc32c(packet), at: 24, in: &packet)
+        let destination = try LoopbackTestPeer.address(port: destinationPort)
+        let result = packet.withUnsafeBytes { bytes in
+            withUnsafePointer(to: destination) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.sendto(
+                        socket,
+                        bytes.baseAddress,
+                        bytes.count,
+                        0,
+                        $0,
+                        socklen_t(destination.sun_len)
+                    )
+                }
+            }
+        }
+        guard result == packet.count else { throw POSIXError(.EIO) }
     }
 
     private static func sendStart(
@@ -204,6 +391,12 @@ final class TB4NetRecoveryTests: XCTestCase {
         store(0x01 as UInt32, at: 20, in: &packet)
         store(crc32c(packet), at: 24, in: &packet)
         return packet
+    }
+
+    private static func load(at offset: Int, in packet: [UInt8]) -> UInt32 {
+        packet.withUnsafeBytes { bytes in
+            UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+        }
     }
 
     private static func store(_ value: UInt16, at offset: Int, in packet: inout [UInt8]) {

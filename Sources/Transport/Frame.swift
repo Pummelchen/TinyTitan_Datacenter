@@ -4,6 +4,7 @@ import Core
 public protocol FrameChannel: AnyObject, Sendable {
     var supportsNonBlockingInlineSend: Bool { get }
     func sendFrame(header: WireFrameHeader, payload: UnsafeRawPointer?) throws
+    func flushInlineTransfers() throws
     func recvFrame(
         expectedType: WireMessageType,
         expectedSequenceID: UInt64,
@@ -20,6 +21,7 @@ public protocol FrameChannel: AnyObject, Sendable {
 
 extension FrameChannel {
     public var supportsNonBlockingInlineSend: Bool { false }
+    public func flushInlineTransfers() throws {}
 }
 
 public enum TransportError: Error, Equatable, Sendable {

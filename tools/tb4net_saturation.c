@@ -355,11 +355,12 @@ cleanup:
     if (printf("role=%s link=%u direction=%s bytes=%" PRIu64
                " chunks=%" PRIu64 " elapsed=%.6f sha256=%s sent=%" PRIu64
                " received=%" PRIu64 " retransmits=%" PRIu64 " fec=%" PRIu64
-               " malformed=%" PRIu64 " wrong_transfer=%" PRIu64 "\n",
+               " malformed=%" PRIu64 " wrong_transfer=%" PRIu64
+               " window_credits=%" PRIu64 "\n",
                role, config->link, direction, config->bytes, chunks, elapsed, hex,
                stats.messages_sent, stats.messages_received, stats.retransmits,
                stats.fec_recovered, stats.malformed_packets,
-               stats.wrong_transfer_packets) < 0 ||
+               stats.wrong_transfer_packets, stats.window_credits) < 0 ||
         fflush(stdout) == EOF) {
       fprintf(stderr, "cannot write result: %s\n", strerror(errno));
       success = 0;

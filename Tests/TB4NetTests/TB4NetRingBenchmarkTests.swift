@@ -62,6 +62,7 @@ final class TB4NetRingBenchmarkTests: XCTestCase {
             for link in report.links {
                 XCTAssertEqual(link.retransmissions, 0)
                 XCTAssertEqual(link.fecRecovered, 0)
+                XCTAssertEqual(link.windowCredits, 0)
                 XCTAssertEqual(link.errors, 0)
             }
         }

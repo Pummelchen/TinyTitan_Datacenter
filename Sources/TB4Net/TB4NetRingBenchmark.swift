@@ -71,6 +71,7 @@ public struct TB4NetLinkBenchmarkMetrics: Codable, Equatable, Sendable {
     public let messagesReceived: UInt64
     public let retransmissions: UInt64
     public let fecRecovered: UInt64
+    public let windowCredits: UInt64
     /// Malformed-packet and wrong-transfer counters; operation failures are thrown by the benchmark.
     public let errors: UInt64
 
@@ -80,6 +81,7 @@ public struct TB4NetLinkBenchmarkMetrics: Codable, Equatable, Sendable {
         messagesReceived: UInt64,
         retransmissions: UInt64,
         fecRecovered: UInt64,
+        windowCredits: UInt64,
         errors: UInt64
     ) {
         self.link = link
@@ -87,6 +89,7 @@ public struct TB4NetLinkBenchmarkMetrics: Codable, Equatable, Sendable {
         self.messagesReceived = messagesReceived
         self.retransmissions = retransmissions
         self.fecRecovered = fecRecovered
+        self.windowCredits = windowCredits
         self.errors = errors
     }
 }
@@ -339,6 +342,7 @@ public enum TB4NetRingBenchmark {
             messagesReceived: after.messagesReceived - before.messagesReceived,
             retransmissions: after.retransmissions - before.retransmissions,
             fecRecovered: after.fecRecovered - before.fecRecovered,
+            windowCredits: after.windowCredits - before.windowCredits,
             errors: (after.malformedPackets - before.malformedPackets)
                 + (after.wrongTransferPackets - before.wrongTransferPackets)
         )

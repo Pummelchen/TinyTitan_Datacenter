@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +21,7 @@ typedef struct {
   uint32_t next_transfer_id;
   uint32_t previous_transfer_id;
   const char *selected_stage;
+  int start_stdin;
   int single_link;
   wt_tb4_message_channel_t *next;
   wt_tb4_message_channel_t *previous;
@@ -62,7 +64,7 @@ static int parse_long_argument(const char *text, long maximum, long *result) {
 
 static void print_usage(const char *executable) {
   fprintf(stderr,
-          "usage: %s --rank <0..3> [--timeout milliseconds] [--queue-capacity messages] [--stage name] [--single-link]\n"
+          "usage: %s --rank <0..3> [--timeout milliseconds] [--queue-capacity messages] [--stage name] [--single-link] [--start-stdin]\n"
           "stages: inline-next inline-previous multiframe-next multiframe-previous duplex-inline\n"
           "single-link stages: inline-next multiframe-next inline-burst late-inline-peer\n",
           executable);
@@ -91,14 +93,15 @@ static void print_stats(int rank, const char *stage, const char *channel_name,
   wt_tb4_message_channel_stats_t stats;
   memset(&stats, 0, sizeof(stats));
   if (wt_tb4_message_channel_get_stats(channel, &stats) == 0) {
-    printf("TTDD-PROBE rank=%d stage=%s channel=%s sent=%llu received=%llu retransmits=%llu fec=%llu malformed=%llu wrong_transfer=%llu\n",
+    printf("TTDD-PROBE rank=%d stage=%s channel=%s sent=%llu received=%llu retransmits=%llu fec=%llu malformed=%llu wrong_transfer=%llu window_credits=%llu\n",
            rank, stage, channel_name,
            (unsigned long long)stats.messages_sent,
            (unsigned long long)stats.messages_received,
            (unsigned long long)stats.retransmits,
            (unsigned long long)stats.fec_recovered,
            (unsigned long long)stats.malformed_packets,
-           (unsigned long long)stats.wrong_transfer_packets);
+           (unsigned long long)stats.wrong_transfer_packets,
+           (unsigned long long)stats.window_credits);
   }
 }
 
@@ -169,11 +172,6 @@ static int run_duplex(probe_context_t *context) {
             context->rank);
     return 1;
   }
-  const char *settle = getenv("TTDD_PROBE_SETTLE_US");
-  if (settle != NULL) {
-    unsigned long settle_us = strtoul(settle, NULL, 10);
-    if (settle_us > 0UL) usleep((useconds_t)settle_us);
-  }
   const int stage = 5;
   const size_t payload_bytes = 64U;
   fill_bytes(context->send_header, PROBE_HEADER_BYTES, context->rank, stage);
@@ -191,9 +189,13 @@ static int run_duplex(probe_context_t *context) {
         context->previous, context->previous_transfer_id, context->send_header, PROBE_HEADER_BYTES,
         context->send_payload, payload_bytes);
   }
+  if (status == 0) status = wt_tb4_message_channel_flush_inline(context->next);
+  if (status == 0) status = wt_tb4_message_channel_flush_inline(context->previous);
   if (status != 0) {
     fprintf(stderr, "TTDD-PROBE rank=%d stage=duplex-inline operation=send FAILED rc=%d errno=%d\n",
             context->rank, status, wt_tb4_message_channel_last_error());
+    print_stats(context->rank, "duplex-inline", "next", context->next);
+    print_stats(context->rank, "duplex-inline", "previous", context->previous);
     return 1;
   }
 
@@ -390,6 +392,25 @@ static void close_channels(probe_context_t *context) {
   }
 }
 
+static int await_start_stdin(const probe_context_t *context) {
+  if (!context->start_stdin) return 0;
+  printf("TTDD-PROBE rank=%d stage=ready status=waiting\n", context->rank);
+  struct pollfd input = {.fd = STDIN_FILENO, .events = POLLIN, .revents = 0};
+  int ready;
+  do {
+    ready = poll(&input, 1, 30000);
+  } while (ready < 0 && errno == EINTR);
+  uint8_t start = 0U;
+  ssize_t count = ready == 1 ? read(STDIN_FILENO, &start, 1U) : -1;
+  if (ready != 1 || count != 1 || start != (uint8_t)'S') {
+    fprintf(stderr, "TTDD-PROBE rank=%d stage=ready FAILED rc=%d errno=%d\n",
+            context->rank, ready < 0 ? -2 : -3, errno);
+    return 1;
+  }
+  printf("TTDD-PROBE rank=%d stage=ready status=ok\n", context->rank);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   probe_context_t context;
   memset(&context, 0, sizeof(context));
@@ -422,6 +443,8 @@ int main(int argc, char **argv) {
       context.selected_stage = argv[++index];
     } else if (strcmp(argv[index], "--single-link") == 0) {
       context.single_link = 1;
+    } else if (strcmp(argv[index], "--start-stdin") == 0) {
+      context.start_stdin = 1;
     } else {
       print_usage(argv[0]);
       return 2;
@@ -430,6 +453,9 @@ int main(int argc, char **argv) {
   if (context.rank < 0 || context.rank > 3 || context.timeout_ms == 0U ||
       context.queue_capacity == 0U ||
       !selected_stage_is_valid(context.selected_stage) ||
+      (context.start_stdin &&
+       (context.single_link || context.selected_stage == NULL ||
+        strcmp(context.selected_stage, "duplex-inline") != 0)) ||
       (context.selected_stage != NULL && !context.single_link &&
        (strcmp(context.selected_stage, "inline-burst") == 0 ||
         strcmp(context.selected_stage, "late-inline-peer") == 0)) ||
@@ -491,6 +517,10 @@ int main(int argc, char **argv) {
          rank, wt_tb4_message_channel_is_l2_inline_capable(context.next),
          wt_tb4_message_channel_is_l2_inline_capable(context.previous),
          (unsigned long long)(now_us() - started));
+  if (await_start_stdin(&context) != 0) {
+    close_channels(&context);
+    return 1;
+  }
 
   const char *selected = context.selected_stage;
   int failed = 0;

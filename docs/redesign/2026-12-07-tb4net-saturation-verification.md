@@ -26,8 +26,21 @@ Evidence directories:
 
 ## Separate ring-benchmark result
 
-The new binary passes `tb4-check` on all four ranks, including node3 after ARP expiry. However, a 100-round `bench-ring` still timed out on all four ranks. This is a separate handshake/collective failure that remains open; the successful sender/receiver saturation paths do not prove that benchmark path correct.
+The binary documented above passes `tb4-check` on all four ranks, including node3 after ARP expiry. At that earlier revision, a 100-round `bench-ring` timed out on all four ranks. The successful sender/receiver saturation paths did not prove that benchmark path correct.
+
+The subsequent reliability change adds explicit inline DONE barriers and a synchronized duplex probe. Its 100-round four-rank benchmark completes exactly with zero errors and zero retransmissions. See [`2026-12-07-tb4net-verification.md`](2026-12-07-tb4net-verification.md) for the current ring gate and artifact identity.
+
+## Readiness-based current rerun
+
+The Swift receiver now reports `status=ready` only after BPF open, and the
+saturation runner waits for all four receiver markers instead of sleeping for one
+second. A preceding attempt failed transfer 1 on forward link 3 and exposed that
+launch race; the complete rerun then passed all eight directed 1 GiB streams with
+matching SHA-256 and 132 recovered sender retries. The current C rerun also passed
+all eight streams with zero retransmits, FEC, malformed packets, or wrong
+transfers. Current artifact identities and the complete ring matrix are in
+[`2026-12-07-tb4net-verification.md`](2026-12-07-tb4net-verification.md).
 
 ## Verdict
 
-The fixed C and Swift **data-transfer paths are functional, correct, and able to sustain the full 1 GiB bidirectional ring test**. They recover without corrupting output. Nevertheless, a global `0 errors / 0 retries / fully fixed TB4Net` claim is not justified: C's small-message run retransmitted, Swift's 1 GiB run recovered 150 retries, and `bench-ring` still times out. Production inference remains unqualified until the collective handshake path is fixed and the complete ring gate passes.
+The C and Swift **data-transfer paths are functional, correct, and able to sustain the full 1 GiB bidirectional ring test**. The historical C small-message run used 2,416 retransmits and Swift's historical 1 GiB run recovered through 150 retries without corrupting output. Those recovery counts remain properties of the earlier artifacts, not a claim that every implementation and workload is recovery-free. The current bounded-window C ring result and startup gate are recorded separately in the main verification report.

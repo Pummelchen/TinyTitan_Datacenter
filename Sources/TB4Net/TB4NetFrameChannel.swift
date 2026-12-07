@@ -41,6 +41,9 @@ private func wtIsL2InlineCapable(_ channel: OpaquePointer) -> Int32
 @_silgen_name("wt_tb4_message_channel_local_port")
 private func wtLocalPort(_ channel: OpaquePointer) -> UInt16
 
+@_silgen_name("wt_tb4_message_channel_flush_inline")
+private func wtFlushInline(_ channel: OpaquePointer) -> Int32
+
 @_silgen_name("wt_tb4_message_channel_inject_fault")
 private func wtInjectFault(_ channel: OpaquePointer, _ fault: Int32, _ packetIndex: UInt32) -> Int32
 
@@ -53,6 +56,7 @@ private struct RawTB4NetMessageChannelStats {
     var malformedPackets: UInt64 = 0
     var wrongTransferPackets: UInt64 = 0
     var flowControlWaits: UInt64 = 0
+    var windowCredits: UInt64 = 0
     var queueHighWatermark: UInt64 = 0
     var lastPacketsTotal: UInt32 = 0
     var lastSHA256OK: Int32 = 0
@@ -93,6 +97,11 @@ public enum TB4NetPacketFault: Int32, Sendable {
     case truncateData = 7
     case sendError = 8
     case sendErrorPersistent = 9
+    case dropFin = 10
+    case dropNack = 11
+    case duplicateNack = 12
+    case dropReady = 13
+    case dropDone = 14
 }
 
 public struct TB4NetMessageChannelStats: Equatable, Sendable {
@@ -104,6 +113,7 @@ public struct TB4NetMessageChannelStats: Equatable, Sendable {
     public let malformedPackets: UInt64
     public let wrongTransferPackets: UInt64
     public let flowControlWaits: UInt64
+    public let windowCredits: UInt64
     public let queueHighWatermark: UInt64
     public let lastPacketsTotal: UInt32
     public let lastSHA256OK: Bool
@@ -122,6 +132,13 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
 
     public var localPort: UInt16 { wtLocalPort(channel) }
 
+    public func flushInlineTransfers() throws {
+        let status = wtFlushInline(channel)
+        guard status == 0 else {
+            throw Self.mapError(status, systemError: wtLastError(), requiredLength: nil)
+        }
+    }
+
     public var supportsNonBlockingInlineSend: Bool {
         wtIsL2InlineCapable(channel) != 0
     }
@@ -138,6 +155,7 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
             malformedPackets: raw.malformedPackets,
             wrongTransferPackets: raw.wrongTransferPackets,
             flowControlWaits: raw.flowControlWaits,
+            windowCredits: raw.windowCredits,
             queueHighWatermark: raw.queueHighWatermark,
             lastPacketsTotal: raw.lastPacketsTotal,
             lastSHA256OK: raw.lastSHA256OK != 0

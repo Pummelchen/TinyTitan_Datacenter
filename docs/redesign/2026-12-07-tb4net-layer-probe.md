@@ -1,6 +1,6 @@
 # TB4Net raw-L2 regression and layered probe — 2026-12-07
 
-For the subsequent physical recovery and controlled failure reproduction, see [late-peer qualification](#late-peer-qualification).
+For the subsequent physical recovery and controlled failure reproduction, see [late-peer qualification](#late-peer-qualification). For the current bounded-window and synchronized-startup resolution, including the final payload matrix, see [`2026-12-07-tb4net-verification.md`](2026-12-07-tb4net-verification.md); earlier outage and blocker statements below are historical chronology.
 
 ## Earlier post-reboot symptom
 
@@ -17,7 +17,7 @@ The four direct Thunderbolt links were active at MTU 9000. `tb4-check` passed, B
 3. A 10,240-byte multi-frame START/DATA/DONE transfer in each direction.
 4. Duplex inline transfer, matching the ring handshake shape.
 
-Every stage verifies the 32-byte header and payload byte-for-byte, reports cumulative statistics with explicit channel labels, and stops at the first failure. `--stage <name>` selects one of `inline-next`, `inline-previous`, `multiframe-next`, `multiframe-previous`, or `duplex-inline`. `--single-link` restricts the probe to node1 sending to node2 for isolation and accepts `--stage inline-next` (the default) or `--stage multiframe-next`.
+Every stage verifies the 32-byte header and payload byte-for-byte, reports cumulative statistics with explicit channel labels, and stops at the first failure. `--stage <name>` selects one of `inline-next`, `inline-previous`, `multiframe-next`, `multiframe-previous`, `duplex-inline`, `inline-burst`, or `late-inline-peer` (the last two require `--single-link`). `--single-link` restricts the probe to node1 sending to node2 for isolation. For the four-rank duplex stage, `--start-stdin` opens both BPF channels, reports `stage=ready`, and waits for the byte `S` on the existing standard-input stream before sending. This provides an explicit launch barrier without a sleep or a second SSH connection. Duplex sends also wait for inline DONE acknowledgements before entering receive, so a completed write is not mistaken for peer readiness.
 
 Build on the MacBook without executing the binary locally:
 

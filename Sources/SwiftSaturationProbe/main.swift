@@ -458,6 +458,9 @@ private func run(_ configuration: Configuration) throws {
         etherType: 0x88B5
     )
     defer { channel.close() }
+    if configuration.role == .receiver {
+        fputs("SWIFT-SATURATION role=receiver link=\(configuration.link) direction=\(configuration.direction) status=ready\n", stderr)
+    }
 
     switch configuration.role {
     case .sender:

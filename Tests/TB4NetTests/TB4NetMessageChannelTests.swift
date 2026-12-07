@@ -19,6 +19,15 @@ final class TB4NetMessageChannelTests: XCTestCase {
         XCTAssertEqual(inlineTransferIsNext(UInt32.max, 0), 0)
     }
 
+    func testInlineFlushIsSafeOnIdleLoopbackChannel() throws {
+        let pair = try Self.makePair()
+        defer { pair.close() }
+        let first: any FrameChannel = pair.first
+        let second: any FrameChannel = pair.second
+        XCTAssertNoThrow(try first.flushInlineTransfers())
+        XCTAssertNoThrow(try second.flushInlineTransfers())
+    }
+
     func testInlineBurstReceiveCapacityMatchesPool() {
         XCTAssertEqual(TB4NetFrameChannel.defaultMaxQueuedMessages, 32)
     }
@@ -60,6 +69,59 @@ final class TB4NetMessageChannelTests: XCTestCase {
         XCTAssertEqual(Self.stats(pair.first).messagesReceived, 1)
         XCTAssertEqual(Self.stats(pair.second).messagesSent, 1)
         XCTAssertEqual(Self.stats(pair.second).messagesReceived, 1)
+    }
+
+    func testSimultaneousLargeTransfersPreserveExactFrames() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 16 * 1024)
+        defer { pair.close() }
+        let payloadAB = Self.bytes(80 * 128 - WireFrameHeader.byteCount, salt: 61)
+        let payloadBA = Self.bytes(80 * 128 - WireFrameHeader.byteCount, salt: 67)
+        let headerAB = Self.header(sender: 1, sequence: 43, layer: 8, payloadLength: payloadAB.count)
+        let headerBA = Self.header(sender: 2, sequence: 44, layer: 9, payloadLength: payloadBA.count)
+        let sends = AsyncResults(count: 2)
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global().async {
+            sends.set(0, Result { try Self.send(pair.first, header: headerAB, payload: payloadAB) })
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global().async {
+            sends.set(1, Result { try Self.send(pair.second, header: headerBA, payload: payloadBA) })
+            group.leave()
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 3), .success)
+        try sends.get()
+
+        XCTAssertEqual(try Self.receive(pair.second, matching: headerAB).payload, payloadAB)
+        XCTAssertEqual(try Self.receive(pair.first, matching: headerBA).payload, payloadBA)
+        XCTAssertEqual(Self.stats(pair.first).windowCredits, 2)
+        XCTAssertEqual(Self.stats(pair.second).windowCredits, 2)
+    }
+
+    func testLateStartReplaysOnlyCurrentWindow() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 16 * 1024)
+        defer { pair.close() }
+        try pair.second.injectPacketFault(.dropReady, packetIndex: 1)
+        let payload = Self.bytes(80 * 128 - WireFrameHeader.byteCount, salt: 71)
+        let expected = Self.header(sender: 1, sequence: 45, layer: 0, payloadLength: payload.count)
+        try Self.send(pair.first, header: expected, payload: payload)
+
+        XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
+        XCTAssertEqual(Self.stats(pair.first).windowCredits, 2)
+    }
+
+    func testLostFinalDoneIsRetried() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 16 * 1024)
+        defer { pair.close() }
+        try pair.second.injectPacketFault(.dropDone, packetIndex: 1)
+        let payload = Self.bytes(80 * 128 - WireFrameHeader.byteCount, salt: 73)
+        let expected = Self.header(sender: 1, sequence: 46, layer: 0, payloadLength: payload.count)
+        try Self.send(pair.first, header: expected, payload: payload)
+
+        XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
+        XCTAssertEqual(Self.stats(pair.first).windowCredits, 2)
+        XCTAssertEqual(Self.stats(pair.first).retransmissions, 0)
     }
 
     func testWrongFrameSenderIsRejectedBeforePayloadBufferIsChanged() throws {
@@ -147,6 +209,117 @@ final class TB4NetMessageChannelTests: XCTestCase {
             Array(UnsafeRawBufferPointer(start: destination, count: payload.count)),
             [UInt8](repeating: 0xCC, count: 4)
         )
+    }
+
+    func testLargeLosslessTransferAdvancesBoundedWindows() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 16 * 1024)
+        defer { pair.close() }
+        let payload = Self.bytes(80 * 128 + 32, salt: 43)
+        let expected = Self.header(sender: 1, sequence: 49, layer: 0, payloadLength: payload.count)
+        try Self.send(pair.first, header: expected, payload: payload)
+
+        XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
+        XCTAssertEqual(Self.stats(pair.first).windowCredits, 2)
+        XCTAssertEqual(Self.stats(pair.first).retransmissions, 0)
+    }
+
+    func testWindowStartsOnlyAboveThirtyTwoPackets() throws {
+        for packets in [UInt32(32), 33] {
+            let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 16 * 1024)
+            defer { pair.close() }
+            let payload = Self.bytes(Int(packets) * 128 - WireFrameHeader.byteCount, salt: UInt8(packets))
+            let expected = Self.header(
+                sender: 1,
+                sequence: UInt64(200 + packets),
+                layer: 0,
+                payloadLength: payload.count
+            )
+            try Self.send(pair.first, header: expected, payload: payload)
+
+            XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
+            XCTAssertEqual(Self.stats(pair.first).lastPacketsTotal, packets)
+            XCTAssertEqual(Self.stats(pair.first).windowCredits, packets == 32 ? 0 : 1)
+            XCTAssertEqual(Self.stats(pair.first).retransmissions, 0)
+        }
+    }
+
+    func testLossInEachLargeTransferWindowReplaysOnlyMissingPacket() throws {
+        for packetIndex in [UInt32(1), 33, 79] {
+            let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 16 * 1024)
+            defer { pair.close() }
+            try pair.first.injectPacketFault(.dropData, packetIndex: packetIndex)
+            try pair.first.injectPacketFault(.dropParity, packetIndex: packetIndex / 4)
+            let payload = Self.bytes(80 * 128 - WireFrameHeader.byteCount, salt: UInt8(packetIndex))
+            let expected = Self.header(
+                sender: 1,
+                sequence: UInt64(100 + packetIndex),
+                layer: 0,
+                payloadLength: payload.count
+            )
+            try Self.send(pair.first, header: expected, payload: payload)
+
+            XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
+            XCTAssertEqual(Self.stats(pair.first).lastPacketsTotal, 80, "packet \(packetIndex)")
+            XCTAssertEqual(Self.stats(pair.first).retransmissions, 1, "packet \(packetIndex)")
+            XCTAssertEqual(Self.stats(pair.first).windowCredits, 2, "packet \(packetIndex)")
+        }
+    }
+
+    func testWindowBoundariesPreserveNonPowerOfTwoFECStripes() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 5, maxMessageBytes: 16 * 1024)
+        defer { pair.close() }
+        try pair.first.injectPacketFault(.dropData, packetIndex: 30)
+        try pair.first.injectPacketFault(.dropParity, packetIndex: 6)
+        let payload = Self.bytes(80 * 128 - WireFrameHeader.byteCount, salt: 59)
+        let expected = Self.header(sender: 1, sequence: 193, layer: 0, payloadLength: payload.count)
+        try Self.send(pair.first, header: expected, payload: payload)
+
+        XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
+        XCTAssertEqual(Self.stats(pair.first).lastPacketsTotal, 80)
+        XCTAssertEqual(Self.stats(pair.first).retransmissions, 1)
+        XCTAssertEqual(Self.stats(pair.first).windowCredits, 2)
+    }
+
+    func testLostWindowFinAndCreditAreRetried() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 16 * 1024)
+        defer { pair.close() }
+        try pair.first.injectPacketFault(.dropFin, packetIndex: 1)
+        try pair.second.injectPacketFault(.dropNack, packetIndex: 1)
+        let payload = Self.bytes(80 * 128 - WireFrameHeader.byteCount, salt: 51)
+        let expected = Self.header(sender: 1, sequence: 190, layer: 0, payloadLength: payload.count)
+        try Self.send(pair.first, header: expected, payload: payload)
+
+        XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
+        XCTAssertEqual(Self.stats(pair.first).windowCredits, 2)
+        XCTAssertEqual(Self.stats(pair.first).retransmissions, 0)
+    }
+
+    func testLostWindowLossReportIsRetried() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 16 * 1024)
+        defer { pair.close() }
+        try pair.first.injectPacketFault(.dropData, packetIndex: 33)
+        try pair.first.injectPacketFault(.dropParity, packetIndex: 8)
+        try pair.second.injectPacketFault(.dropNack, packetIndex: 1)
+        let payload = Self.bytes(80 * 128 - WireFrameHeader.byteCount, salt: 53)
+        let expected = Self.header(sender: 1, sequence: 191, layer: 0, payloadLength: payload.count)
+        try Self.send(pair.first, header: expected, payload: payload)
+
+        XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
+        XCTAssertEqual(Self.stats(pair.first).windowCredits, 2)
+        XCTAssertEqual(Self.stats(pair.first).retransmissions, 1)
+    }
+
+    func testDuplicateWindowCreditIsIdempotent() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 16 * 1024)
+        defer { pair.close() }
+        try pair.second.injectPacketFault(.duplicateNack, packetIndex: 1)
+        let payload = Self.bytes(80 * 128 - WireFrameHeader.byteCount, salt: 57)
+        let expected = Self.header(sender: 1, sequence: 192, layer: 0, payloadLength: payload.count)
+        try Self.send(pair.first, header: expected, payload: payload)
+
+        XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
+        XCTAssertEqual(Self.stats(pair.first).windowCredits, 2)
+        XCTAssertEqual(Self.stats(pair.first).retransmissions, 0)
     }
 
     func testLostDataAndParityCauseOnlySelectiveRetransmission() throws {
