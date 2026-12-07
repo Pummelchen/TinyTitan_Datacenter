@@ -52,3 +52,19 @@ BPF permissions remain non-persistent. During diagnostics, newly created `/dev/b
 ## Verdict and next gate
 
 The raw-L2 ring is **not currently qualified or operational**. Physical/IP connectivity is healthy, and the first TTDD failure is raw frame transfer before the Swift ring handshake. A privileged `en2`/`en3` reinitialization or coordinated reboot, followed immediately by the vendor probe, this C probe, and `bench-ring`, is the next discriminating experiment. Noninteractive sudo was unavailable, so no privileged reset or reboot was attempted. Do not start production inference until all three levels pass and the result remains repeatable.
+
+## Recovery experiments after root authorization
+
+Root authorization was subsequently provided and used only on the Thunderbolt test nodes. None of these actions restored the vendor raw-L2 probe:
+
+- Down/up and explicit `/30`/MTU restoration on node1 `en3` and node2 `en2`.
+- A controlled reboot of node1 and node2 with no inference or diagnostic workloads running.
+- Continuous concurrent IPv4 ping during the raw-L2 transfer.
+- Running the untouched vendor probe as root.
+- Root AF_NDRV injection with BPF reception; AF_NDRV is not available to the non-root production process and also failed under root.
+
+A further control showed that BPF `tcpdump` on node2 captured **zero frames for successful ordinary ICMP ping**. Thus the current problem is not specific to TTDD, its CRC, EtherType, inline format, or BPF write wrapper. The interface reports Skywalk userspace networking and channel I/O, consistent with the normal packet tap being bypassed.
+
+`debug.bpf_wantpktap=1`, `net.link.generic.system.rxpoll=0`, and fastlane disable were each tested independently without restoring ICMP visibility; all were restored. `skywalkctl enable 0` failed while setting NVRAM under the active system security policy, and a `configd` kickstart was rejected as not permitted while SIP is engaged. No security setting was changed and no SIP bypass was attempted.
+
+**Current blocker:** a safe, supported raw-L2 recovery mechanism has not been found within the project's constraints. The exact trigger that moved the Thunderbolt interfaces into this state remains unproven. The next owner-level options are Apple/macOS-specific recovery without disabling SIP, or an explicitly approved architecture/policy change; an unapproved UDP/TCP fallback is forbidden. No production fix is claimed.
