@@ -1,0 +1,54 @@
+# TB4Net raw-L2 regression and layered probe — 2026-12-07
+
+## Live symptom
+
+After all four nodes rebooted together at approximately 08:06–08:07, the current `ac778443…` build and the retained `e0782185…` / first-L2 builds could not complete `bench-ring`. They timed out during the initial ring handshake before the first traced collective. The current macOS 27.2.1 installation dates from 2026-11-28 and predates the successful December qualifications; the new common event is the reboot, not a same-day OS update.
+
+The four direct Thunderbolt links were active at MTU 9000. `tb4-check` passed, BPF access was available, no inference processes were running, and direct IPv4 ping on every link passed with 0% loss and approximately 0.65–0.73 ms mean RTT. Node3 later reproduced the already-known discovery-only `routeFailed` after ARP expiry; the uncommitted route-validation work addresses that separate false positive.
+
+## Probe
+
+`tools/tb4net_layer_probe.c` calls the public `TB4NetMessageChannel` C API directly on the production `/30` endpoints. It separates:
+
+1. Next/previous channel creation and inline capability.
+2. Inline send/receive in each direction.
+3. A 10,240-byte multi-frame START/DATA/DONE transfer in each direction.
+4. Duplex inline transfer, matching the ring handshake shape.
+
+Every stage verifies the 32-byte header and payload byte-for-byte, reports cumulative statistics with explicit channel labels, and stops at the first failure. `--stage <name>` selects one of `inline-next`, `inline-previous`, `multiframe-next`, `multiframe-previous`, or `duplex-inline`. `--single-link` restricts the probe to node1 sending to node2 for isolation and accepts `--stage inline-next` (the default) or `--stage multiframe-next`.
+
+Build on the MacBook without executing the binary locally:
+
+```bash
+clang -O2 -Wall -Wextra -Werror \
+  -I Sources/TB4NetC/include \
+  tools/tb4net_layer_probe.c Sources/TB4NetC/TB4NetMessageChannel.c \
+  -o .build/tb4net-layer-probe
+```
+
+Run only on nodes, concurrently, after the normal four-node preflight:
+
+```bash
+.runtime/tb4net-layer-probe --rank 0 --timeout 3000
+.runtime/tb4net-layer-probe --rank 1 --timeout 3000
+.runtime/tb4net-layer-probe --rank 2 --timeout 3000
+.runtime/tb4net-layer-probe --rank 3 --timeout 3000
+```
+
+The executable in these commands is deployed under `~/Downloads/TTDD/.runtime/tb4net-layer-probe` on each node.
+
+## Layered evidence
+
+- The vendor's independent raw-L2 ping/pong and jumbo-frame probe initially passed node1→node2: 189 µs minimum / 302 µs mean RTT and 112/112 data frames received. This proves that raw Ethernet and BPF could work after the reboot without TTDD.
+- All four TTDD C probe ranks opened both channels successfully, then timed out on `inline-next` with zero received messages, retransmissions, malformed packets, or wrong-transfer packets.
+- Independently selecting `multiframe-next` timed out waiting for DONE on every rank. The failure is therefore shared by inline and multi-frame paths, not introduced only by inline support.
+- Single-channel, dual-channel, blocking/nonblocking, receiver-ready delay, ARP refresh, thread-pinning, BPF-buffer-size, and filter A/B diagnostics did not establish a software-only fix. Temporary instrumentation was removed after the experiments; none is part of this probe.
+- The untouched vendor probe subsequently also stopped completing on the same link while IPv4 ping continued to pass. The raw-L2 failure is therefore time-varying host/link state, not a deterministic newest-TTDD-binary regression. The exact kernel/driver mechanism remains unproven.
+
+## Operational findings
+
+BPF permissions remain non-persistent. During diagnostics, newly created `/dev/bpf4` and `/dev/bpf5` were root-only while `bpf0`–`bpf3` were world-accessible. The C open loop stops on the first non-`EBUSY` error, so an inaccessible device can produce `EACCES` instead of continuing to later devices. Separately, background diagnostic clients that ignore `SIGINT` can retain BPF devices; they must be terminated with a controlled `SIGTERM`. Neither condition explains the initial four-rank failure, which occurred before those diagnostic processes existed.
+
+## Verdict and next gate
+
+The raw-L2 ring is **not currently qualified or operational**. Physical/IP connectivity is healthy, and the first TTDD failure is raw frame transfer before the Swift ring handshake. A privileged `en2`/`en3` reinitialization or coordinated reboot, followed immediately by the vendor probe, this C probe, and `bench-ring`, is the next discriminating experiment. Noninteractive sudo was unavailable, so no privileged reset or reboot was attempted. Do not start production inference until all three levels pass and the result remains repeatable.
