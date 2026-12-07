@@ -58,6 +58,16 @@ int32_t wt_tb4_message_channel_recv_parts(wt_tb4_message_channel_t *channel,
                                           uint8_t *out_payload, size_t payload_capacity,
                                           size_t *out_payload_length);
 
+/* A synchronous validator may inspect the borrowed header and actual payload length.
+ * Return nonzero to accept. Do not retain the pointer or re-enter the channel.
+ * Rejected messages are consumed without writing to the destination. */
+typedef int32_t (*wt_tb4_header_validator_t)(void *context, const uint8_t *header,
+                                             size_t payload_length);
+int32_t wt_tb4_message_channel_recv_checked_parts(wt_tb4_message_channel_t *channel,
+                                                  size_t header_length, uint8_t *payload,
+                                                  size_t capacity, wt_tb4_header_validator_t validate,
+                                                  void *context);
+
 int32_t wt_tb4_message_channel_is_l2_inline_capable(const wt_tb4_message_channel_t *channel);
 
 uint16_t wt_tb4_message_channel_local_port(const wt_tb4_message_channel_t *channel);

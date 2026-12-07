@@ -316,7 +316,9 @@ public enum TB4NetRingBenchmark {
 
     private static func gatherInput(rank: Int, round: Int, payloadSize: Int) -> [UInt8] {
         (0..<payloadSize).map { index in
-            UInt8(truncatingIfNeeded: index &* 17 &+ rank &* 23 &+ round &* 31)
+            // Include the block position so exchanging equal-length halves is observable.
+            let position = index ^ (index >> 8) ^ (index >> 16)
+            return UInt8(truncatingIfNeeded: position &* 17 &+ rank &* 23 &+ round &* 31)
         }
     }
 

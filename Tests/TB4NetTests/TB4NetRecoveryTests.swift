@@ -8,20 +8,49 @@ import TB4Net
 final class TB4NetRecoveryTests: XCTestCase {
     private static let host = "127.0.0.1"
 
-    func testAbandonedInboundTransferExpiresAndLaterValidSendSucceeds() throws {
-        let receiverPort = try Self.reservePort()
-        var peerPort = try Self.reservePort()
-        while peerPort == receiverPort { peerPort = try Self.reservePort() }
-        let rawPeer = try Self.makeRawSocket(port: peerPort)
-        let receiver = try Self.makeChannel(localPort: receiverPort, peerPort: peerPort, timeout: 80)
-        defer { receiver.close() }
+    func testStatisticsAndCloseDoNotWaitForStalledSendDeadline() throws {
+        let channel = try Self.makeChannel(localPort: 0, peerPort: LoopbackTestPeer.unusedPort(), timeout: 5_000)
+        defer { channel.close() }
+        try channel.injectPacketFault(.sendErrorPersistent, packetIndex: UInt32(EADDRNOTAVAIL))
+        let stopped = expectation(description: "send cancelled")
+        Thread.detachNewThread {
+            let header = WireFrameHeader(
+                messageType: .allGather, senderRank: Rank(rawValue: 1)!, hopIndex: 0,
+                layer: 0, payloadLength: 1, sequenceID: 1, clusterDigestPrefix: 0
+            )
+            do {
+                try withUnsafeBytes(of: UInt8(1)) { try channel.sendFrame(header: header, payload: $0.baseAddress) }
+                XCTFail("Send unexpectedly completed")
+            } catch {
+                XCTAssertEqual(error as? TB4NetFrameChannelError, .closed)
+            }
+            stopped.fulfill()
+        }
+        let start = ContinuousClock.now
+        while channel.statistics.lastPacketsTotal == 0 && start.duration(to: .now) < .seconds(1) {
+            usleep(1_000)
+        }
+        XCTAssertGreaterThan(channel.statistics.lastPacketsTotal, 0)
+        channel.close()
+        wait(for: [stopped], timeout: 1)
+        XCTAssertLessThan(start.duration(to: .now), .seconds(2))
+    }
 
-        try Self.sendStart(
-            socket: rawPeer, destinationPort: receiverPort,
-            transferID: 77, totalBytes: 128, chunkSize: 64
-        )
+    func testAbandonedInboundTransferExpiresAndLaterValidSendSucceeds() throws {
+        let (receiver, peerPort) = try { () -> (TB4NetFrameChannel, UInt16) in
+            let rawPeer = try LoopbackTestPeer()
+            let receiver = try Self.makeChannel(localPort: 0, peerPort: rawPeer.port, timeout: 80)
+            try Self.sendStart(
+                socket: rawPeer.descriptor, destinationPort: receiver.localPort,
+                transferID: 77, totalBytes: 128, chunkSize: 64
+            )
+            var ready = pollfd(fd: rawPeer.descriptor, events: Int16(POLLIN), revents: 0)
+            XCTAssertEqual(Darwin.poll(&ready, 1, 200), 1, "abandoned START must reach the receiver")
+            return (receiver, rawPeer.port)
+        }()
+        defer { receiver.close() }
+        let receiverPort = receiver.localPort
         usleep(220_000)
-        Darwin.close(rawPeer)
 
         let sender = try Self.makeChannel(localPort: peerPort, peerPort: receiverPort, timeout: 250)
         defer { sender.close() }
@@ -56,15 +85,13 @@ final class TB4NetRecoveryTests: XCTestCase {
     }
 
     func testCloseCompletesWhileConfiguredPeerFloodsDatagrams() throws {
-        let receiverPort = try Self.reservePort()
-        var peerPort = try Self.reservePort()
-        while peerPort == receiverPort { peerPort = try Self.reservePort() }
-        let rawPeer = try Self.makeRawSocket(port: peerPort)
+        let rawPeer = try LoopbackTestPeer()
+        defer { withExtendedLifetime(rawPeer) {} }
         let channel = try TB4NetFrameChannel(
             localHost: Self.host,
-            localPort: receiverPort,
+            localPort: 0,
             peerHost: Self.host,
-            peerPort: peerPort,
+            peerPort: rawPeer.port,
             chunkSize: 8_832,
             fecK: 16,
             timeoutMilliseconds: 5_000,
@@ -72,11 +99,11 @@ final class TB4NetRecoveryTests: XCTestCase {
             maxQueuedMessages: 1
         )
         try Self.sendStart(
-            socket: rawPeer, destinationPort: receiverPort,
+            socket: rawPeer.descriptor, destinationPort: channel.localPort,
             transferID: 5, totalBytes: 4 * 1_024 * 1_024, chunkSize: 8_832
         )
         let floodPacket = Self.rawDataPacket(transferID: 5, chunkSize: 8_832)
-        let flooder = RawFlooder(socket: rawPeer, destinationPort: receiverPort, packet: floodPacket)
+        let flooder = try RawFlooder(socket: rawPeer.descriptor, destinationPort: channel.localPort, packet: floodPacket)
         flooder.start(workerCount: 32)
         usleep(50_000)
 
@@ -91,7 +118,6 @@ final class TB4NetRecoveryTests: XCTestCase {
         flooder.stop()
         let floodStopped = flooder.wait(timeout: .now() + 1)
         let drainedClose = closeGroup.wait(timeout: .now() + 2)
-        flooder.closeSocket()
 
         XCTAssertEqual(floodedClose, .success, "close remained blocked while datagrams were arriving")
         XCTAssertEqual(floodStopped, .success)
@@ -100,24 +126,21 @@ final class TB4NetRecoveryTests: XCTestCase {
     }
 
     func testZeroTransferStartDoesNotReceiveDone() throws {
-        let receiverPort = try Self.reservePort()
-        var peerPort = try Self.reservePort()
-        while peerPort == receiverPort { peerPort = try Self.reservePort() }
-        let rawPeer = try Self.makeRawSocket(port: peerPort)
-        defer { Darwin.close(rawPeer) }
-        let receiver = try Self.makeChannel(localPort: receiverPort, peerPort: peerPort, timeout: 100)
+        let rawPeer = try LoopbackTestPeer()
+        let receiver = try Self.makeChannel(localPort: 0, peerPort: rawPeer.port, timeout: 100)
         defer { receiver.close() }
 
         try Self.sendStart(
-            socket: rawPeer, destinationPort: receiverPort,
+            socket: rawPeer.descriptor, destinationPort: receiver.localPort,
             transferID: 0, totalBytes: 32, chunkSize: 64
         )
-        var descriptor = pollfd(fd: rawPeer, events: Int16(POLLIN), revents: 0)
+        var descriptor = pollfd(fd: rawPeer.descriptor, events: Int16(POLLIN), revents: 0)
         let result = Darwin.poll(&descriptor, 1, 180)
+        XCTAssertEqual(receiver.statistics.malformedPackets, 1)
         XCTAssertEqual(result, 0, "zero transfer ID must not receive a control response")
         if result > 0 {
             var packet = [UInt8](repeating: 0, count: 128)
-            let count = recv(rawPeer, &packet, packet.count, 0)
+            let count = recv(rawPeer.descriptor, &packet, packet.count, 0)
             XCTFail("Received unexpected \(count)-byte response")
         }
     }
@@ -140,56 +163,6 @@ final class TB4NetRecoveryTests: XCTestCase {
         )
     }
 
-    private static func reservePort() throws -> UInt16 {
-        let socket = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
-        guard socket >= 0 else { throw POSIXError(.EIO) }
-        defer { Darwin.close(socket) }
-        var address = sockaddr_in()
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_port = 0
-        guard inet_pton(AF_INET, host, &address.sin_addr) == 1 else { throw POSIXError(.EINVAL) }
-        let result = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(socket, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard result == 0 else { throw POSIXError(.EIO) }
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-        guard withUnsafeMutablePointer(to: &address, {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.getsockname(socket, $0, &length)
-            }
-        }) == 0 else { throw POSIXError(.EIO) }
-        return UInt16(bigEndian: address.sin_port)
-    }
-
-    private static func makeRawSocket(port: UInt16) throws -> Int32 {
-        let socket = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
-        guard socket >= 0 else { throw POSIXError(.EIO) }
-        var address = sockaddr_in()
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_port = port.bigEndian
-        guard inet_pton(AF_INET, host, &address.sin_addr) == 1 else {
-            Darwin.close(socket)
-            throw POSIXError(.EINVAL)
-        }
-        let result = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(socket, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard result == 0 else {
-            Darwin.close(socket)
-            throw POSIXError(.EIO)
-        }
-        let flags = fcntl(socket, F_GETFL, 0)
-        guard flags >= 0, fcntl(socket, F_SETFL, flags | O_NONBLOCK) == 0 else {
-            Darwin.close(socket)
-            throw POSIXError(.EIO)
-        }
-        return socket
-    }
-
     private static func sendStart(
         socket: Int32,
         destinationPort: UInt16,
@@ -208,16 +181,13 @@ final class TB4NetRecoveryTests: XCTestCase {
         store(1 as UInt32, at: 48, in: &packet)
         let checksum = crc32c(packet)
         store(checksum, at: 24, in: &packet)
-        var destination = sockaddr_in()
-        destination.sin_family = sa_family_t(AF_INET)
-        destination.sin_port = destinationPort.bigEndian
-        guard inet_pton(AF_INET, host, &destination.sin_addr) == 1 else { throw POSIXError(.EINVAL) }
+        let destination = try LoopbackTestPeer.address(port: destinationPort)
         let result = packet.withUnsafeBytes { bytes in
-            withUnsafePointer(to: &destination) {
+            withUnsafePointer(to: destination) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                     Darwin.sendto(
                         socket, bytes.baseAddress, bytes.count, 0,
-                        $0, socklen_t(MemoryLayout<sockaddr_in>.size)
+                        $0, socklen_t(destination.sun_len)
                     )
                 }
             }
@@ -262,16 +232,15 @@ final class TB4NetRecoveryTests: XCTestCase {
 
 private final class RawFlooder: @unchecked Sendable {
     private let socket: Int32
-    private let destinationPort: UInt16
+    private let destination: sockaddr_un
     private let packet: [UInt8]
     private let lock = NSLock()
     private let group = DispatchGroup()
     private var stopped = false
-    private var socketClosed = false
 
-    init(socket: Int32, destinationPort: UInt16, packet: [UInt8]) {
+    init(socket: Int32, destinationPort: UInt16, packet: [UInt8]) throws {
         self.socket = socket
-        self.destinationPort = destinationPort
+        self.destination = try LoopbackTestPeer.address(port: destinationPort)
         self.packet = packet
     }
 
@@ -280,17 +249,14 @@ private final class RawFlooder: @unchecked Sendable {
             group.enter()
             DispatchQueue.global().async {
                 let packet = self.packet
-                var destination = sockaddr_in()
-                destination.sin_family = sa_family_t(AF_INET)
-                destination.sin_port = self.destinationPort.bigEndian
-                inet_pton(AF_INET, "127.0.0.1", &destination.sin_addr)
+                let destination = self.destination
                 while !self.isStopped() {
                     _ = packet.withUnsafeBytes { bytes in
-                        withUnsafePointer(to: &destination) {
+                        withUnsafePointer(to: destination) {
                             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                                 Darwin.sendto(
                                     self.socket, bytes.baseAddress, bytes.count, MSG_DONTWAIT,
-                                    $0, socklen_t(MemoryLayout<sockaddr_in>.size)
+                                    $0, socklen_t(destination.sun_len)
                                 )
                             }
                         }
@@ -311,15 +277,6 @@ private final class RawFlooder: @unchecked Sendable {
         group.wait(timeout: timeout)
     }
 
-    func closeSocket() {
-        lock.lock()
-        if !socketClosed {
-            Darwin.close(socket)
-            socketClosed = true
-        }
-        lock.unlock()
-    }
-
     private func isStopped() -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -329,6 +286,5 @@ private final class RawFlooder: @unchecked Sendable {
     deinit {
         stop()
         _ = group.wait(timeout: .now() + 1)
-        closeSocket()
     }
 }

@@ -208,7 +208,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
     }
 
     func testCloseInterruptsPersistentSourceAddressRetry() throws {
-        let unusedPort = try Self.reservePort()
+        let unusedPort = try LoopbackTestPeer.unusedPort()
         let channel = try TB4NetFrameChannel(
             localHost: Self.host, localPort: 0,
             peerHost: Self.host, peerPort: unusedPort,
@@ -372,7 +372,8 @@ final class TB4NetMessageChannelTests: XCTestCase {
             (0x10, "NACK"),
             (0x20, "DONE"),
             (0x40, "FIN"),
-            (0x80, "UNKNOWN"),
+            (0x80, "INLINE"),
+            (0x100, "UNKNOWN"),
         ]
         for testCase in cases {
             let actual = try XCTUnwrap(traceKind(testCase.flags))
@@ -412,6 +413,24 @@ final class TB4NetMessageChannelTests: XCTestCase {
         )) {
             XCTAssertEqual($0 as? TB4NetFrameChannelError, .ioFailed(EADDRINUSE))
         }
+        let frame = Self.header(sender: 1, sequence: 17, layer: 0, payloadLength: 1)
+        try Self.send(pair.second, header: frame, payload: [0xA7])
+        XCTAssertEqual(try Self.receive(pair.first, matching: frame).payload, [0xA7])
+    }
+
+    func testZeroPortAllocatesDistinctLocalEndpointIDs() throws {
+        let absentPeer = try LoopbackTestPeer.unusedPort()
+        let first = try TB4NetFrameChannel(
+            localHost: Self.host, localPort: 0, peerHost: Self.host, peerPort: absentPeer
+        )
+        defer { first.close() }
+        let second = try TB4NetFrameChannel(
+            localHost: Self.host, localPort: 0, peerHost: Self.host, peerPort: first.localPort
+        )
+        defer { second.close() }
+        XCTAssertNotEqual(first.localPort, 0)
+        XCTAssertNotEqual(second.localPort, 0)
+        XCTAssertNotEqual(first.localPort, second.localPort)
     }
 
     func testReceiveTimeoutReturnsWithoutAMessage() throws {
@@ -426,7 +445,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
     }
 
     func testCloseUnblocksPendingReceiveAndHandshake() throws {
-        let unusedPort = try Self.reservePort()
+        let unusedPort = try LoopbackTestPeer.unusedPort()
         let channel = try TB4NetFrameChannel(
             localHost: Self.host, localPort: 0,
             peerHost: Self.host, peerPort: unusedPort,
@@ -468,11 +487,9 @@ final class TB4NetMessageChannelTests: XCTestCase {
         maxMessageBytes: UInt32 = 16 * 1024,
         maxQueuedMessages: UInt32 = 4
     ) throws -> ChannelPair {
-        let firstPort = try Self.reservePort()
-        var secondPort = try Self.reservePort()
-        while secondPort == firstPort { secondPort = try Self.reservePort() }
+        let secondPort = try LoopbackTestPeer.unusedPort()
         let first = try TB4NetFrameChannel(
-            localHost: Self.host, localPort: firstPort,
+            localHost: Self.host, localPort: 0,
             peerHost: Self.host, peerPort: secondPort,
             chunkSize: chunkSize, fecK: fecK,
             timeoutMilliseconds: timeoutMilliseconds,
@@ -482,7 +499,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         do {
             let second = try TB4NetFrameChannel(
                 localHost: Self.host, localPort: secondPort,
-                peerHost: Self.host, peerPort: firstPort,
+                peerHost: Self.host, peerPort: first.localPort,
                 chunkSize: chunkSize, fecK: fecK,
                 timeoutMilliseconds: timeoutMilliseconds,
                 maxMessageBytes: maxMessageBytes,
@@ -493,29 +510,6 @@ final class TB4NetMessageChannelTests: XCTestCase {
             first.close()
             throw error
         }
-    }
-
-    private static func reservePort() throws -> UInt16 {
-        let fd = socket(AF_INET, SOCK_DGRAM, 0)
-        guard fd >= 0 else { throw POSIXError(.EIO) }
-        defer { close(fd) }
-        var address = sockaddr_in()
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_port = 0
-        XCTAssertEqual(inet_pton(AF_INET, host, &address.sin_addr), 1)
-        let result = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard result == 0 else { throw POSIXError(.EIO) }
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-        guard withUnsafeMutablePointer(to: &address, {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                getsockname(fd, $0, &length)
-            }
-        }) == 0 else { throw POSIXError(.EIO) }
-        return UInt16(bigEndian: address.sin_port)
     }
 
     private static func header(sender: UInt8, sequence: UInt64, layer: UInt8, payloadLength: Int) -> WireFrameHeader {

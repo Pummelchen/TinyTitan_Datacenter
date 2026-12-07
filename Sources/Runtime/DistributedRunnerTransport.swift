@@ -171,11 +171,7 @@ public final class DistributedCoordinatedTransport: DistributedRunnerTransportin
         self.transport = nil
         lock.unlock()
         guard let active else { return }
-        do { try active.abort() } catch {
-            active.close()
-            throw error
-        }
-        active.close()
+        try active.abort()
     }
 
     func gatherBytes(_ local: Data) throws -> Data {

@@ -1,6 +1,7 @@
 import Accelerate
 import Foundation
 import Core
+import Synchronization
 
 /// Uniform Bidirectional 2-Hop Ring transport for Plan V3 (M1-3).
 ///
@@ -21,6 +22,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
 
     private let sockNext: any FrameChannel
     private let sockPrev: any FrameChannel
+    private let closed = Mutex(false)
 
     private let qSendNext: DispatchQueue
     private let qSendPrev: DispatchQueue
@@ -33,6 +35,9 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     private let bAcc0: UnsafeMutablePointer<Float>
     private let bAcc1: UnsafeMutablePointer<Float>
     private var sequenceID: UInt64 = 1
+    private static let inlinePayloadLimit = 8_832 - WireFrameHeader.byteCount
+    private static let stripedRelayFlag: UInt8 = 1
+    private var stripedRelayNegotiated = false
 
     public init(
         rank: Rank,
@@ -60,8 +65,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     }
 
     deinit {
-        sockNext.close()
-        sockPrev.close()
+        close()
         bPrev.deallocate()
         bNext.deallocate()
         bOpp.deallocate()
@@ -71,20 +75,43 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     }
 
     public func close() {
-        sockNext.close()
-        sockPrev.close()
+        closed.withLock { alreadyClosed in
+            guard !alreadyClosed else { return }
+            // Either close may join a sender. Start both cancellations independently.
+            let closing = DispatchGroup()
+            DispatchQueue.global(qos: .userInitiated).async(group: closing) { [sockNext] in
+                sockNext.close()
+            }
+            sockPrev.close()
+            closing.wait()
+            alreadyClosed = true
+        }
     }
 
     public func abort() throws {
-        if Self.traceEnabled { BidirectionalRingTransport.trace("ABORT injected (seq=\(sequenceID))") }
+        if Self.traceEnabled { BidirectionalRingTransport.trace("ABORT injected") }
+        // A terminal notice has no collective sequence. The watchdog may be
+        // running while a collective on the model thread is allocating its IDs.
         let header = WireFrameHeader(
             messageType: .abort, senderRank: rank, hopIndex: 0, layer: 0xFF,
-            payloadLength: 0, sequenceID: nextSeq(), clusterDigestPrefix: digestPrefix
+            payloadLength: 0, sequenceID: 0, clusterDigestPrefix: digestPrefix
         )
-        var errors: [String] = []
-        do { try sockNext.sendFrame(header: header, payload: nil) } catch { errors.append("\(error)") }
-        do { try sockPrev.sendFrame(header: header, payload: nil) } catch { errors.append("\(error)") }
-        guard errors.isEmpty else { throw TransportError.abortFailed(errors.joined(separator: "; ")) }
+        let notices = DispatchGroup()
+        let errors = Mutex<[String]>([])
+        for channel in [sockNext, sockPrev] {
+            DispatchQueue.global(qos: .userInitiated).async(group: notices) {
+                do { try channel.sendFrame(header: header, payload: nil) }
+                catch { errors.withLock { $0.append(String(describing: error)) } }
+            }
+        }
+        // A notice can be queued behind a send that only close() can release.
+        // One grace period covers both notices, regardless of the I/O timeout.
+        _ = notices.wait(timeout: .now() + .milliseconds(25))
+        close()
+        notices.wait()
+        try errors.withLock { failures in
+            if !failures.isEmpty { throw TransportError.abortFailed(failures.joined(separator: "; ")) }
+        }
     }
 
     public func checkpointBarrier(position: Int) throws {
@@ -113,12 +140,15 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     }
 
     public func performHandshake() throws {
+        stripedRelayNegotiated = false
+        let advertise = sockNext.supportsNonBlockingInlineSend && sockPrev.supportsNonBlockingInlineSend
         let seq = nextSeq()
-        let hdr = WireFrameHeader(
+        var hdr = WireFrameHeader(
             messageType: .handshake,
             senderRank: rank,
             hopIndex: 0,
             layer: 0xFF,
+            flags: advertise ? Self.stripedRelayFlag : 0,
             payloadLength: 32,
             sequenceID: seq,
             clusterDigestPrefix: digestPrefix
@@ -133,17 +163,55 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         }
         clusterDigest.bytes.copyBytes(to: sendBuf.assumingMemoryBound(to: UInt8.self), count: 32)
 
-        try biExchange(
-            hdrNext: hdr, sNext: sendBuf,
-            hdrPrev: hdr, sPrev: sendBuf,
-            expectedType: .handshake, seq: seq, expectedLen: 32,
-            rPrev: recvPrevBuf, rNext: recvNextBuf
-        )
+        let neighbors = [
+            (channel: sockPrev, rank: (rank.rawValue + 3) & 3, buffer: recvPrevBuf),
+            (channel: sockNext, rank: (rank.rawValue + 1) & 3, buffer: recvNextBuf)
+        ]
+        func receiveFlag(_ index: Int, expected: WireFrameHeader) throws -> Bool {
+            let neighbor = neighbors[index]
+            let received = try neighbor.channel.recvFrame(
+                expectedType: .handshake, expectedSequenceID: expected.sequenceID,
+                expectedDigestPrefix: digestPrefix, expectedLayer: expected.layer,
+                expectedHop: expected.hopIndex, expectedLength: expected.payloadLength,
+                payloadBuffer: neighbor.buffer, expectedSenderRank: neighbor.rank
+            )
+            return received.flags & Self.stripedRelayFlag != 0
+        }
+
+        var advertised: [Bool] = []
+        if advertise {
+            for neighbor in neighbors { try neighbor.channel.sendFrame(header: hdr, payload: sendBuf) }
+            advertised = try neighbors.indices.map { try receiveFlag($0, expected: hdr) }
+        } else {
+            try biExchange(
+                hdrNext: hdr, sNext: sendBuf, hdrPrev: hdr, sPrev: sendBuf,
+                expectedType: .handshake, seq: seq, expectedLen: 32,
+                rPrev: recvPrevBuf, rNext: recvNextBuf
+            )
+        }
         let dPrev = Data(bytes: recvPrevBuf, count: 32)
         let dNext = Data(bytes: recvNextBuf, count: 32)
         guard dPrev == clusterDigest.bytes, dNext == clusterDigest.bytes else {
             throw TransportError.clusterDigestMismatch
         }
+        guard advertise else { return }
+
+        // Old peers ignore hop-zero flags. Exchange votes only across links where
+        // both ends advertised, without consuming another collective sequence ID.
+        // On a four-rank ring, each neighbor's vote also covers the opposite rank.
+        let bothAdvertised = advertised.allSatisfy { $0 }
+        hdr.hopIndex = 1
+        hdr.flags = bothAdvertised ? Self.stripedRelayFlag : 0
+        hdr.payloadLength = 0
+        for index in neighbors.indices where advertised[index] {
+            try neighbors[index].channel.sendFrame(header: hdr, payload: nil)
+        }
+        var unanimous = bothAdvertised
+        for index in neighbors.indices where advertised[index] {
+            let neighborAgrees = try receiveFlag(index, expected: hdr)
+            unanimous = unanimous && neighborAgrees
+        }
+        stripedRelayNegotiated = unanimous
     }
 
     private func validatePayloadBytes(_ bytes: Int) throws {
@@ -384,7 +452,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 clusterDigestPrefix: digestPrefix
             )
             if Self.syncInlineEnabled,
-               byteCount + WireFrameHeader.byteCount <= 8_832,
+               byteCount <= Self.inlinePayloadLimit,
                sockNext.supportsNonBlockingInlineSend,
                sockPrev.supportsNonBlockingInlineSend
             {
@@ -548,7 +616,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             clusterDigestPrefix: digestPrefix
         )
         if Self.syncInlineEnabled,
-           Int(lenU32) + WireFrameHeader.byteCount <= 8_832,
+           byteCount <= Self.inlinePayloadLimit,
            sockNext.supportsNonBlockingInlineSend,
            sockPrev.supportsNonBlockingInlineSend
         {
@@ -588,12 +656,31 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             )
             return
         }
+        let isBulk = byteCount > Self.inlinePayloadLimit
+        let half = byteCount / 2
+        let split = stripedRelayNegotiated && isBulk && byteCount.isMultiple(of: 2)
+            && half <= Self.inlinePayloadLimit
+        let pipelineForward = isBulk && !split
+            && sockNext.supportsNonBlockingInlineSend && sockPrev.supportsNonBlockingInlineSend
         try biExchange(
             hdrNext: hdr1, sNext: local,
             hdrPrev: hdr1, sPrev: local,
             expectedType: messageType, seq: seq1, expectedLen: lenU32,
-            rPrev: bPrev, rNext: bNext
+            rPrev: bPrev, rNext: bNext, forwardHeader: pipelineForward ? hdr2 : nil
         )
+        if pipelineForward { return }
+        if split {
+            // Both paths reach the same opposite rank. Relay disjoint halves to
+            // keep each second-hop message within one inline frame.
+            var halfHeader = hdr2
+            halfHeader.payloadLength = UInt32(half)
+            try biExchange(
+                hdrNext: halfHeader, sNext: bPrev, hdrPrev: halfHeader, sPrev: bNext.advanced(by: half),
+                expectedType: messageType, seq: seq2, expectedLen: UInt32(half),
+                rPrev: bOpp, rNext: bOpp.advanced(by: half)
+            )
+            return
+        }
         try uniExchange(
             hdrNext: hdr2, sNext: bPrev,
             expectedType: messageType, seq: seq2, expectedLen: lenU32,
@@ -605,10 +692,11 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         hdrNext: WireFrameHeader, sNext: UnsafeRawPointer,
         hdrPrev: WireFrameHeader, sPrev: UnsafeRawPointer,
         expectedType: WireMessageType, seq: UInt64, expectedLen: UInt32,
-        rPrev: UnsafeMutableRawPointer, rNext: UnsafeMutableRawPointer
+        rPrev: UnsafeMutableRawPointer, rNext: UnsafeMutableRawPointer,
+        forwardHeader: WireFrameHeader? = nil
     ) throws {
         if Self.syncInlineEnabled,
-           Int(expectedLen) + WireFrameHeader.byteCount <= 8_832,
+           Int(expectedLen) <= Self.inlinePayloadLimit,
            sockNext.supportsNonBlockingInlineSend,
            sockPrev.supportsNonBlockingInlineSend
         {
@@ -682,6 +770,26 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 payloadBuffer: rPrev,
                 expectedSenderRank: (self.rank.rawValue + 3) & 3
             )
+            if let forwardHeader {
+                // Both sends use the same serial queue, so the forwarded payload
+                // follows this rank's first hop even when its DONE arrives late.
+                let forward = SendableRawPtr(rPrev)
+                grp.enter()
+                qSendNext.async { [sockNext] in
+                    defer { grp.leave() }
+                    do {
+                        try errBox.throwIfPresent()
+                        try sockNext.sendFrame(header: forwardHeader, payload: forward.ptr)
+                    } catch { errBox.record(error) }
+                }
+                try errBox.throwIfPresent()
+                _ = try sockPrev.recvFrame(
+                    expectedType: expectedType, expectedSequenceID: forwardHeader.sequenceID,
+                    expectedDigestPrefix: digestPrefix, expectedLayer: forwardHeader.layer,
+                    expectedHop: forwardHeader.hopIndex, expectedLength: expectedLen,
+                    payloadBuffer: bOpp, expectedSenderRank: (rank.rawValue + 3) & 3
+                )
+            }
         } catch {
             errBox.record(error)
         }
@@ -695,7 +803,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         rPrev: UnsafeMutableRawPointer
     ) throws {
         if Self.syncInlineEnabled,
-           Int(expectedLen) + WireFrameHeader.byteCount <= 8_832,
+           Int(expectedLen) <= Self.inlinePayloadLimit,
            sockNext.supportsNonBlockingInlineSend
         {
             try sockNext.sendFrame(header: hdrNext, payload: sNext)

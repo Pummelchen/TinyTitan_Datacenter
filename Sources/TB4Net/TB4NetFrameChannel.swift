@@ -1,6 +1,7 @@
 import Foundation
 import Core
 import Transport
+import func TB4NetC.wt_tb4_message_channel_recv_checked_parts
 
 @_silgen_name("wt_tb4_message_channel_open")
 private func wtOpen(
@@ -32,16 +33,6 @@ private func wtSendParts(
     _ headerLength: Int,
     _ payload: UnsafePointer<UInt8>?,
     _ payloadLength: Int
-) -> Int32
-
-@_silgen_name("wt_tb4_message_channel_recv_parts")
-private func wtReceiveParts(
-    _ channel: OpaquePointer,
-    _ outHeader: UnsafeMutablePointer<UInt8>,
-    _ headerLength: Int,
-    _ outPayload: UnsafeMutablePointer<UInt8>,
-    _ payloadCapacity: Int,
-    _ outPayloadLength: UnsafeMutablePointer<Int>
 ) -> Int32
 
 @_silgen_name("wt_tb4_message_channel_is_l2_inline_capable")
@@ -247,28 +238,73 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
     ) throws -> WireFrameHeader {
         recvLock.lock()
         defer { recvLock.unlock() }
-        var hdrTuple = (UInt64(0), UInt64(0), UInt64(0), UInt64(0))
-        var actualPayloadLen = 0
-        let status = withUnsafeMutableBytes(of: &hdrTuple) { rawHdr in
-            wtReceiveParts(
-                channel,
-                rawHdr.baseAddress!.assumingMemoryBound(to: UInt8.self),
-                WireFrameHeader.byteCount,
-                payloadBuffer.assumingMemoryBound(to: UInt8.self),
-                Int(expectedLength),
-                &actualPayloadLen
+        var frame = FrameExpectation(
+            expectedType: expectedType, expectedSequenceID: expectedSequenceID,
+            expectedDigestPrefix: expectedDigestPrefix, expectedLayer: expectedLayer,
+            expectedHop: expectedHop, expectedLength: expectedLength,
+            expectedSenderRank: expectedSenderRank
+        )
+        let status = withUnsafeMutablePointer(to: &frame) { pointer in
+            wt_tb4_message_channel_recv_checked_parts(
+                channel, WireFrameHeader.byteCount, payloadBuffer.assumingMemoryBound(to: UInt8.self),
+                Int(expectedLength), { context, bytes, payloadLength in
+                    guard let context, let bytes else { return 0 }
+                    let frame = context.assumingMemoryBound(to: FrameExpectation.self)
+                    do {
+                        frame.pointee.header = try frame.pointee.validate(bytes, payloadLength: payloadLength)
+                        return 1
+                    } catch {
+                        frame.pointee.error = error
+                        return 0
+                    }
+                }, pointer
             )
         }
-        if status != 0 && status != -7 {
-            throw Self.mapError(
-                status, systemError: wtLastError(),
-                requiredLength: actualPayloadLen + WireFrameHeader.byteCount
-            )
+        if let error = frame.error { throw error }
+        guard status == 0 else {
+            throw Self.mapError(status, systemError: wtLastError(), requiredLength: nil)
         }
-        let header = try withUnsafeBytes(of: &hdrTuple) { rawHdr in
-            try WireFrameHeader.decode(from: rawHdr.baseAddress!)
+        guard let header = frame.header else { throw TB4NetFrameChannelError.protocolFailure }
+        return header
+    }
+
+    public func close() {
+        closeLock.lock()
+        if !closed {
+            wtClose(channel)
+            closed = true
         }
-        guard Int(header.payloadLength) == actualPayloadLen else {
+        closeLock.unlock()
+    }
+
+    static func mapError(_ status: Int32, systemError: Int32, requiredLength: Int?) -> TB4NetFrameChannelError {
+        switch status {
+        case -1: return .invalidArgument
+        case -2: return .ioFailed(systemError)
+        case -3: return .timeout
+        case -4: return .protocolFailure
+        case -5: return .closed
+        case -6: return .messageTooLarge
+        case -7: return .receiveBufferTooSmall(required: requiredLength ?? 0)
+        default: return .ioFailed(status)
+        }
+    }
+}
+
+private struct FrameExpectation {
+    let expectedType: WireMessageType
+    let expectedSequenceID: UInt64
+    let expectedDigestPrefix: UInt64
+    let expectedLayer: UInt8
+    let expectedHop: UInt8
+    let expectedLength: UInt32
+    let expectedSenderRank: UInt8?
+    var header: WireFrameHeader?
+    var error: (any Error)?
+
+    func validate(_ bytes: UnsafeRawPointer, payloadLength: Int) throws -> WireFrameHeader {
+        let header = try WireFrameHeader.decode(from: bytes)
+        guard Int(header.payloadLength) == payloadLength else {
             throw TB4NetFrameChannelError.protocolFailure
         }
         if let expectedSenderRank, header.senderRank != expectedSenderRank {
@@ -299,27 +335,5 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
             )
         }
         return header
-    }
-
-    public func close() {
-        closeLock.lock()
-        if !closed {
-            wtClose(channel)
-            closed = true
-        }
-        closeLock.unlock()
-    }
-
-    static func mapError(_ status: Int32, systemError: Int32, requiredLength: Int?) -> TB4NetFrameChannelError {
-        switch status {
-        case -1: return .invalidArgument
-        case -2: return .ioFailed(systemError)
-        case -3: return .timeout
-        case -4: return .protocolFailure
-        case -5: return .closed
-        case -6: return .messageTooLarge
-        case -7: return .receiveBufferTooSmall(required: requiredLength ?? 0)
-        default: return .ioFailed(status)
-        }
     }
 }

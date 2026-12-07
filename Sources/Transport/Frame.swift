@@ -14,6 +14,7 @@ public protocol FrameChannel: AnyObject, Sendable {
         payloadBuffer: UnsafeMutableRawPointer,
         expectedSenderRank: UInt8?
     ) throws -> WireFrameHeader
+    /// Cancel outstanding sends and receives, including calls waiting for a peer.
     func close()
 }
 
