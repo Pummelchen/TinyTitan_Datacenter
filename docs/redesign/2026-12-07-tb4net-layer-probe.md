@@ -109,3 +109,19 @@ The receiver thread now services outstanding inline sends at the existing 2 ms r
 - On node4, the original and patched C adapter passed the same 24 of 32 message-channel, recovery and benchmark XCTest cases. The eight shared failures cover close/error mapping, duplicate local bind, caller-buffer mutation on header rejection, and two loopback flood/benchmark tests. These remain open.
 
 The earlier failures of the independent vendor probe and ICMP capture have no established cause. The controls above establish raw-frame delivery during this session. They do not establish which host state changed between sessions.
+
+## Swift late-peer qualification
+
+The standalone Swift ping and saturation probes share `TB4NetSwift.InlineRetry.exchange`. Each probe has one outstanding request per exchange. After the first write, a dispatch timer resends the same encoded frame every 2 ms while the caller waits for the matching acknowledgement. The retry worker drains before the exchange returns. A late or duplicate acknowledgement cannot complete the next request. Ping uses a 5 s deadline. Saturation retains its 5.2 s budget per chunk and can acknowledge a repeated final chunk without hashing it twice.
+
+The physical gate starts node1's client first. Wait for `SWIFT-L2 request-written` on stderr, delay 350 ms, then start node2's server. For the original binary, enable `TTDD_SWIFT_L2_TRACE=1` and wait for its first `sent bytes=150` line instead. Require both process exits and the receiver's jumbo verification.
+
+| Gate | Result |
+| --- | --- |
+| Original Swift ping, sender first | Both endpoints timed out. |
+| Patched Swift ping, sender first | Two EtherType 0x88B5 and two IPv4 protocol-253 runs passed. Each verified 100 matched responses and the 8,960-byte payload. IPv4 mode filters unrelated traffic from the same peer. |
+| Patched Swift ping, receiver absent | Client returned a timeout 5.01 s after its first-write marker. |
+| Patched Swift saturation, sender first | All eight directed links delivered 1,048,576 bytes in 132 chunks of at most 8,000 bytes. Both endpoints matched the source SHA-256 `2a17cbfb36e33ae520db649b544fe2f56da3dc5e8c7ece4da8dee5df68de92c7`. Each receiver was launched after its sender's first-write marker. |
+| Swift transport XCTest on node4 | 23/23 passed, including background retry, background write failure, deadline expiry, stale acknowledgement rejection and cessation of writes after return. |
+
+Test binary SHA-256 values were `32ebcc7ef9935391cc957fd3837bc0bb9bf9a48fc08abe1db626b78935889f33` for ping and `9f97a416e440d1c690d1b51340877f83f227b6f3557ebafe6c7ccf33e2d537da` for saturation. These measurements cover the independent Swift test transport. Swift four-rank collectives remain a separate qualification gate.

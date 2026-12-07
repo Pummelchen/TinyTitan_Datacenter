@@ -5,8 +5,8 @@ import TB4NetSwift
 
 private let dataFlags: UInt32 = 0x80
 private let doneFlags: UInt32 = 0x20
-private let acknowledgementTimeoutMilliseconds: UInt64 = 200
-private let maximumRetries = 25
+private let finishFlags: UInt32 = 0x40
+private let transferTimeoutMilliseconds: UInt32 = 5200
 private let receiveInactivityLimitMilliseconds: UInt64 = 30_000
 private let usage = "usage: ttdd-swift-saturation sender|receiver --link <0..3> [--reverse] --file <path> --bytes <positive> --chunk <1..8000>"
 
@@ -90,7 +90,7 @@ private enum ProbeError: Error, CustomStringConvertible {
         case .unexpectedEndOfFile(let expected, let actual):
             return "file ended after \(actual) of \(expected) bytes in a chunk"
         case .acknowledgementTimeout(let transferID):
-            return "transfer \(transferID) was not acknowledged after \(maximumRetries) retries"
+            return "transfer \(transferID) was not acknowledged within \(transferTimeoutMilliseconds) ms"
         case .receiveInactivityTimeout:
             return "receiver made no progress for \(receiveInactivityLimitMilliseconds / 1000) seconds"
         case .invalidPayloadLength(let transferID, let expected, let actual):
@@ -252,47 +252,16 @@ private func sendFrame(
     ))
 }
 
-private func sendDONE(
-    channel: BPFChannel,
-    destination: [UInt8],
-    source: [UInt8],
-    transferID: UInt32,
-    payloadLength: Int
-) throws {
-    try sendFrame(
-        channel: channel,
-        destination: destination,
-        source: source,
-        frame: SwiftL2Frame(
-            transferID: transferID,
-            packetIndex: 0,
-            stripeID: 0,
-            stripePosition: 0,
-            flags: doneFlags,
-            reserved: 0,
-            payload: donePayload(transferID: transferID, payloadLength: payloadLength)
-        )
+private func controlFrame(flags: UInt32, transferID: UInt32, payloadLength: Int) -> SwiftL2Frame {
+    SwiftL2Frame(
+        transferID: transferID,
+        packetIndex: 0,
+        stripeID: 0,
+        stripePosition: 0,
+        flags: flags,
+        reserved: 0,
+        payload: donePayload(transferID: transferID, payloadLength: payloadLength)
     )
-}
-
-private func waitForDONE(
-    channel: BPFChannel,
-    transferID: UInt32
-) throws -> Bool {
-    let deadline = monotonicMilliseconds() + acknowledgementTimeoutMilliseconds
-    while true {
-        let remaining = remainingMilliseconds(until: deadline)
-        guard remaining > 0 else { return false }
-        let timeout = UInt32(min(remaining, acknowledgementTimeoutMilliseconds))
-        guard let frame = try receiveFrame(channel: channel, timeoutMilliseconds: timeout),
-              let decoded = decodeFrame(frame)
-        else {
-            continue
-        }
-        if decoded.flags == doneFlags && decoded.transferID == transferID {
-            return true
-        }
-    }
 }
 
 private func readExactly(from file: FileHandle, count: Int) throws -> Data {
@@ -344,21 +313,32 @@ private func runSender(
         )
         hasher.update(data: payload)
 
-        var acknowledged = false
-        for attempt in 0...maximumRetries {
-            if attempt > 0 { retries += 1 }
+        let wire = ethernetFrame(destination: peerMAC, source: localMAC, body: SwiftL2FrameCodec.encode(frame))
+        let expected = controlFrame(flags: doneFlags, transferID: transferID, payloadLength: payloadLength)
+        do {
+            retries += try InlineRetry.exchange(
+                timeoutMilliseconds: transferTimeoutMilliseconds,
+                firstWrite: {
+                    if transferID == 1 { fputs("SWIFT-SATURATION first frame written\n", stderr) }
+                },
+                send: { timeout in try channel.send(frame: wire, timeoutMilliseconds: timeout) },
+                receiveAcknowledgement: { timeout in
+                    let response = try channel.receive(timeoutMilliseconds: timeout)
+                    return decodeFrame(response) == expected
+                }
+            )
+        } catch BPFChannelError.timeout {
+            throw ProbeError.acknowledgementTimeout(transferID: transferID)
+        }
+
+        if remainingBytes == payloadLength {
             try sendFrame(
                 channel: channel,
                 destination: peerMAC,
                 source: localMAC,
-                frame: frame
+                frame: controlFrame(flags: finishFlags, transferID: transferID, payloadLength: payloadLength)
             )
-            if try waitForDONE(channel: channel, transferID: transferID) {
-                acknowledged = true
-                break
-            }
         }
-        guard acknowledged else { throw ProbeError.acknowledgementTimeout(transferID: transferID) }
 
         remainingBytes -= payloadLength
         chunks += 1
@@ -387,50 +367,59 @@ private func runReceiver(
     let started = DispatchTime.now().uptimeNanoseconds
     var progressDeadline = monotonicMilliseconds() + receiveInactivityLimitMilliseconds
 
-    while receivedBytes < configuration.bytes {
+    var finalData: SwiftL2Frame?
+    while true {
         let remaining = remainingMilliseconds(until: progressDeadline)
-        guard remaining > 0 else { throw ProbeError.receiveInactivityTimeout }
+        guard remaining > 0 else {
+            if finalData != nil { break }
+            throw ProbeError.receiveInactivityTimeout
+        }
         let timeout = UInt32(min(remaining, 1000))
         guard let frame = try receiveFrame(channel: channel, timeoutMilliseconds: timeout),
-              let decoded = decodeFrame(frame),
-              decoded.flags == dataFlags
-        else {
-            continue
-        }
+              let decoded = decodeFrame(frame)
+        else { continue }
 
-        switch queue.enqueue(decoded) {
-        case .enqueued:
-            guard let queued = queue.dequeue() else { throw ProbeError.missingQueuedFrame }
-            let expectedLength = min(configuration.chunk, configuration.bytes - receivedBytes)
-            guard queued.payload.count == expectedLength else {
-                throw ProbeError.invalidPayloadLength(
-                    transferID: queued.transferID,
-                    expected: expectedLength,
-                    actual: queued.payload.count
-                )
+        if let finalData {
+            let finish = controlFrame(
+                flags: finishFlags, transferID: finalData.transferID, payloadLength: finalData.payload.count
+            )
+            if decoded == finish { break }
+            // If the final DONE was lost, re-acknowledge the exact last frame.
+            guard decoded == finalData else { continue }
+        } else {
+            guard decoded.flags == dataFlags, decoded.transferID != 0,
+                  decoded.packetIndex == 0, decoded.stripePosition == 0, decoded.stripeID == 0
+            else { continue }
+            switch queue.enqueue(decoded) {
+            case .enqueued:
+                guard let queued = queue.dequeue() else { throw ProbeError.missingQueuedFrame }
+                let expectedLength = min(configuration.chunk, configuration.bytes - receivedBytes)
+                guard queued.payload.count == expectedLength else {
+                    throw ProbeError.invalidPayloadLength(
+                        transferID: queued.transferID, expected: expectedLength, actual: queued.payload.count
+                    )
+                }
+                hasher.update(data: queued.payload)
+                receivedBytes += queued.payload.count
+                chunks += 1
+                if receivedBytes == configuration.bytes {
+                    finalData = queued
+                    progressDeadline = monotonicMilliseconds() + UInt64(transferTimeoutMilliseconds)
+                } else {
+                    progressDeadline = monotonicMilliseconds() + receiveInactivityLimitMilliseconds
+                }
+            case .duplicate:
+                break
+            case .outOfOrder, .queueFull:
+                continue
             }
-            hasher.update(data: queued.payload)
-            receivedBytes += queued.payload.count
-            chunks += 1
-            try sendDONE(
-                channel: channel,
-                destination: peerMAC,
-                source: localMAC,
-                transferID: queued.transferID,
-                payloadLength: queued.payload.count
-            )
-            progressDeadline = monotonicMilliseconds() + receiveInactivityLimitMilliseconds
-        case .duplicate:
-            try sendDONE(
-                channel: channel,
-                destination: peerMAC,
-                source: localMAC,
-                transferID: decoded.transferID,
-                payloadLength: decoded.payload.count
-            )
-        case .outOfOrder, .queueFull:
-            break
         }
+        try sendFrame(
+            channel: channel,
+            destination: peerMAC,
+            source: localMAC,
+            frame: controlFrame(flags: doneFlags, transferID: decoded.transferID, payloadLength: decoded.payload.count)
+        )
     }
 
     printSummary(
