@@ -160,7 +160,8 @@ limits are recorded:
 No data corruption, state leak, or swap growth was observed. The next
 transport-specific work, if desired, is a bounded sender window or pacing rule
 for multi-megabyte single messages, and a startup readiness handshake for the
-diagnostic probe.
+diagnostic probe. A ready-to-use handover brief for those two items is
+[`2026-12-07-tb4net-residual-handover-prompt.md`](2026-12-07-tb4net-residual-handover-prompt.md).
 
 ## Reproduction
 
