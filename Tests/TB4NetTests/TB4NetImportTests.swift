@@ -19,7 +19,18 @@ final class TB4NetImportTests: XCTestCase {
             .deletingLastPathComponent()
     }
 
+    /// Source-inventory checks are meaningful only when the checked-out source tree
+    /// sits at the compile-time #filePath. Node-side test bundles run without it.
+    private func requireSourceCheckout() throws {
+        guard FileManager.default.fileExists(
+            atPath: repositoryRoot.appending(path: "Vendor/TB4Net").path
+        ) else {
+            throw XCTSkip("source inventory requires the source checkout")
+        }
+    }
+
     func testImportedSourceInventoryIsCompleteAndChecksummed() throws {
+        try requireSourceCheckout()
         let vendor = repositoryRoot.appending(path: "Vendor/TB4Net", directoryHint: .isDirectory)
         let required = [
             "README.md", "c99/tb4_ring_router.h", "c99/tb4_bulk.c",
@@ -60,6 +71,7 @@ final class TB4NetImportTests: XCTestCase {
     }
 
     func testManifestExposesNativeTB4NetTargets() throws {
+        try requireSourceCheckout()
         let manifest = try String(
             contentsOf: repositoryRoot.appending(path: "Package.swift"), encoding: .utf8
         )

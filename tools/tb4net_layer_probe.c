@@ -169,6 +169,11 @@ static int run_duplex(probe_context_t *context) {
             context->rank);
     return 1;
   }
+  const char *settle = getenv("TTDD_PROBE_SETTLE_US");
+  if (settle != NULL) {
+    unsigned long settle_us = strtoul(settle, NULL, 10);
+    if (settle_us > 0UL) usleep((useconds_t)settle_us);
+  }
   const int stage = 5;
   const size_t payload_bytes = 64U;
   fill_bytes(context->send_header, PROBE_HEADER_BYTES, context->rank, stage);

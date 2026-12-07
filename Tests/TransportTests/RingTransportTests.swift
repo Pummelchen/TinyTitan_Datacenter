@@ -53,8 +53,15 @@ final class RingTransportTests: XCTestCase {
         let initialVectors: [[Float]] = (0..<4).map { r in
             (0..<count).map { i in Float(r + 1) * 0.137 + Float(i) * 0.0011 * (r % 2 == 0 ? 1.0 : -0.7) }
         }
+        // The production fast path for hidden-vector multiples sends FP16 on the wire.
+        // TTDD_RING_FP32=1 selects the exact FP32 wire path; both must reduce identically.
+        let fp32Wire = ProcessInfo.processInfo.environment["TTDD_RING_FP32"] == "1"
         let expected: [Float] = (0..<count).map { i in
-            (initialVectors[0][i] + initialVectors[1][i]) + (initialVectors[2][i] + initialVectors[3][i])
+            let values = (0..<4).map { r in
+                let value = initialVectors[r][i]
+                return fp32Wire ? value : Float(Float16(value))
+            }
+            return (values[0] + values[1]) + (values[2] + values[3])
         }
 
         let reduced = try runOnAllFour(transports) { r, t in
@@ -108,6 +115,36 @@ final class RingTransportTests: XCTestCase {
         for r in 0..<4 {
             XCTAssertEqual(argmaxResults[r].logit, 7.25)
             XCTAssertEqual(argmaxResults[r].token, 420)
+        }
+    }
+
+    func testAllReduceFP32ReducesArbitraryNonVectorCountExactly() throws {
+        let digest = Digest.sha256(Data("loopback-ring-fp32-scalar".utf8))
+        let transports = try connectLoopbackCluster(
+            topology: RingTopology.loopback(basePort: 46160),
+            digests: Array(repeating: digest, count: 4)
+        )
+        defer { transports.forEach { $0.close() } }
+
+        // A count that is not a hidden-vector multiple stays on the exact FP32 path.
+        let count = 1001
+        let vectors: [[Float]] = (0..<4).map { rank in
+            (0..<count).map { index in
+                Float(rank) * 0.03125 + Float(index) * 0.0009765625 * (rank % 2 == 0 ? 1.0 : -0.5)
+            }
+        }
+        let expected: [Float] = (0..<count).map { index in
+            (vectors[0][index] + vectors[1][index]) + (vectors[2][index] + vectors[3][index])
+        }
+        let reduced = try runOnAllFour(transports) { rank, transport in
+            var values = vectors[rank]
+            try values.withUnsafeMutableBufferPointer { buffer in
+                try transport.allReduceFP32(inPlace: buffer.baseAddress!, count: count, layer: 6)
+            }
+            return values
+        }
+        for rank in 0..<4 {
+            XCTAssertEqual(reduced[rank].map(\.bitPattern), expected.map(\.bitPattern), "rank \(rank) diverged")
         }
     }
 

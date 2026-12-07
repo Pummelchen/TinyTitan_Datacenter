@@ -5,6 +5,7 @@ Current state: read **[the authoritative 2026-12-02 status](2026-12-02-current-s
 ## Current (V3 — 2026-11-29)
 
 - **[Authoritative current status](2026-12-02-current-status.md)** — published runner, physical A/B evidence, integrated test state, and ordered qualification gates.
+- **[TB4Net ring verification](2026-12-07-tb4net-verification.md)** — four-node payload, traffic, unit-suite, probe, and 1 GiB saturation matrix at `0e53730a`, including the large-message retransmission and direct-duplex startup limits.
 - **[TB4Net raw-L2 regression and layered probe](2026-12-07-tb4net-layer-probe.md)** — current post-reboot handshake failure, C-level staged probe, negative A/B results, and remaining privileged recovery gate.
 - **[Swift UDP/TCP Thunderbolt diagnostic](2026-12-07-swift-ip-transport-matrix.md)** — standalone four-link request/response controls, build/run commands, and measured pass/fail matrices.
 - **[Four-node qualification](2026-12-02-four-node-qualification.md)**, **[decode measurement](2026-12-02-decode-measurement.md)**, and **[ANE prefill](2026-12-02-ane-prefill.md)** — physical prompt regression, 32K measurement contract, and the first rank-local ANE projection.
