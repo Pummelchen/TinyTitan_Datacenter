@@ -71,7 +71,8 @@ extension MetalOps {
         xOffset: Int = 0,
         out: MTLBuffer,
         outOffset: Int = 0,
-        hiddenDim K: Int
+        hiddenDim K: Int,
+        planarQ4: Bool = false
     ) throws {
         let plan = batch.plan
         guard slabOffset >= 0, slabOffset % 4 == 0 else {
@@ -93,16 +94,22 @@ extension MetalOps {
         try PrefillValidation.buffer(batch.tokenRoutes, offset: 0, byteCount: plan.tokenRoutes.count * 16, alignment: 4, label: "Q4 token routes")
 
         for descriptor in plan.slices {
-            let gateUpBytes = try PrefillValidation.product(
-                Int(descriptor.channelCount), 2, K / 64, 36, label: "Q4 gate/up slab"
-            )
-            let downBytes = try PrefillValidation.product(
-                K, Int(descriptor.channelCount) / 64, 36, label: "Q4 down slab"
-            )
             let gateUpOffset = try PrefillValidation.offset(slabOffset, descriptor.gateUpByteOffset, label: "Q4 gate/up offset")
-            let downOffset = try PrefillValidation.offset(slabOffset, descriptor.downByteOffset, label: "Q4 down offset")
-            try PrefillValidation.buffer(slab, offset: gateUpOffset, byteCount: gateUpBytes, alignment: 4, label: "Q4 gate/up slab")
-            try PrefillValidation.buffer(slab, offset: downOffset, byteCount: downBytes, alignment: 4, label: "Q4 down slab")
+            if planarQ4 {
+                let nt = 2 * Int(descriptor.channelCount) * (K / 64) + K * (Int(descriptor.channelCount) / 64)
+                let totalPlanarBytes = try PrefillValidation.product(nt, 36, label: "Q4 planar slab")
+                try PrefillValidation.buffer(slab, offset: gateUpOffset, byteCount: totalPlanarBytes, alignment: 4, label: "Q4 planar slab")
+            } else {
+                let gateUpBytes = try PrefillValidation.product(
+                    Int(descriptor.channelCount), 2, K / 64, 36, label: "Q4 gate/up slab"
+                )
+                let downBytes = try PrefillValidation.product(
+                    K, Int(descriptor.channelCount) / 64, 36, label: "Q4 down slab"
+                )
+                let downOffset = try PrefillValidation.offset(slabOffset, descriptor.downByteOffset, label: "Q4 down offset")
+                try PrefillValidation.buffer(slab, offset: gateUpOffset, byteCount: gateUpBytes, alignment: 4, label: "Q4 gate/up slab")
+                try PrefillValidation.buffer(slab, offset: downOffset, byteCount: downBytes, alignment: 4, label: "Q4 down slab")
+            }
         }
 
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
@@ -110,7 +117,7 @@ extension MetalOps {
         }
         var columns = UInt32(K)
         if !plan.slices.isEmpty {
-            encoder.setComputePipelineState(context.prefillQ4GateUpPSO)
+            encoder.setComputePipelineState(planarQ4 ? context.prefillQ4GateUpPlanarPSO : context.prefillQ4GateUpPSO)
             encoder.setBuffer(slab, offset: slabOffset, index: 0)
             encoder.setBuffer(batch.slices, offset: 0, index: 1)
             encoder.setBuffer(x, offset: xOffset, index: 2)
@@ -125,7 +132,7 @@ extension MetalOps {
         }
 
         if plan.tokenCount >= 4 && !plan.slices.isEmpty {
-            encoder.setComputePipelineState(context.prefillQ4DownByExpertPSO)
+            encoder.setComputePipelineState(planarQ4 ? context.prefillQ4DownByExpertPlanarPSO : context.prefillQ4DownByExpertPSO)
             encoder.setBuffer(slab, offset: slabOffset, index: 0)
             encoder.setBuffer(batch.slices, offset: 0, index: 1)
             encoder.setBuffer(batch.hidden, offset: 0, index: 2)
@@ -152,7 +159,7 @@ extension MetalOps {
             return
         }
 
-        encoder.setComputePipelineState(context.prefillQ4DownPSO)
+        encoder.setComputePipelineState(planarQ4 ? context.prefillQ4DownPlanarPSO : context.prefillQ4DownPSO)
         encoder.setBuffer(slab, offset: slabOffset, index: 0)
         encoder.setBuffer(batch.slices, offset: 0, index: 1)
         encoder.setBuffer(batch.hidden, offset: 0, index: 2)

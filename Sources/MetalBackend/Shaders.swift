@@ -1979,6 +1979,525 @@ internal enum MetalShaders {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // PlanarZeroScatter Exact Q4 MoE Kernels (LZMESH Zero-Scatter Layout):
+    // [ Q4_32B[0..<nt] (nt * 32 B) | ScaleLo[nt] | ScaleHi[nt] | BiasLo[nt] | BiasHi[nt] ]
+    // 0.0-ULP bit-identical to inline36 Q4 kernels with zero CPU scatter pass!
+    // -------------------------------------------------------------------------
+    inline void load_planar_sb(
+        device const uchar* meta_ptr, uint nt, uint t,
+        thread float& sc, thread float& bi
+    ) {
+        uint sb = uint(meta_ptr[t])
+                | (uint(meta_ptr[nt + t]) << 8)
+                | (uint(meta_ptr[2u * nt + t]) << 16)
+                | (uint(meta_ptr[3u * nt + t]) << 24);
+        sc = as_type<float>((sb & 0xFFFFu) << 16);
+        bi = as_type<float>(sb & 0xFFFF0000u);
+    }
+
+    kernel void moe_fused10_gate_up_swiglu_q4_2row_planar(
+        device const uchar*          slab     [[buffer(0)]],
+        device const FusedSliceDesc* descs    [[buffer(1)]],
+        device const float*          X        [[buffer(2)]],
+        device float*                hidden   [[buffer(3)]],
+        constant uint&               numSlots [[buffer(4)]],
+        constant uint&               K        [[buffer(5)]],
+        uint2 tg_id    [[threadgroup_position_in_grid]],
+        uint simd_lane [[thread_index_in_simdgroup]],
+        uint simd_id   [[simdgroup_index_in_threadgroup]]
+    ) {
+        uint slot = tg_id.y;
+        if (slot >= numSlots) return;
+        FusedSliceDesc d = descs[slot];
+        uint row0 = tg_id.x * 8u + simd_id * 2u;
+        if (row0 >= d.channelCount) return;
+        uint row1 = row0 + 1u;
+
+        uint groups = K >> 6;
+        uint nt_gu = 2u * d.channelCount * groups;
+        uint nt = nt_gu + K * (d.channelCount >> 6);
+        device const uchar* base_ptr = slab + d.gateUpByteOffset;
+        device const uchar* meta_ptr = base_ptr + (ulong(nt) << 5);
+        uint t_gate0_base = (2u * row0) * groups;
+        uint t_up0_base = t_gate0_base + groups;
+        uint lane_in_g = simd_lane & 7u;
+        uint lane_grp = simd_lane >> 3;
+
+        if (row1 < d.channelCount) {
+            uint t_gate1_base = t_up0_base + groups;
+            uint t_up1_base = t_gate1_base + groups;
+            float acc_g0 = 0.0f, acc_u0 = 0.0f;
+            float acc_g1 = 0.0f, acc_u1 = 0.0f;
+            for (uint g = 0u; g < groups; g += 4u) {
+                uint g_idx = g + lane_grp;
+                if (g_idx < groups) {
+                    uint x_off = g_idx * 64u + lane_in_g * 8u;
+                    float4 x0 = *(device const float4*)(X + x_off);
+                    float4 x1 = *(device const float4*)(X + x_off + 4u);
+
+                    uint tg0 = t_gate0_base + g_idx;
+                    uint gw0 = *(device const uint*)(base_ptr + (ulong(tg0) << 5) + lane_in_g * 4u);
+                    float gsc0, gbi0;
+                    load_planar_sb(meta_ptr, nt, tg0, gsc0, gbi0);
+                    acc_g0 += dot(float4(float(gw0 & 0xFu), float((gw0 >> 4) & 0xFu), float((gw0 >> 8) & 0xFu), float((gw0 >> 12) & 0xFu)) * gsc0 + gbi0, x0)
+                            + dot(float4(float((gw0 >> 16) & 0xFu), float((gw0 >> 20) & 0xFu), float((gw0 >> 24) & 0xFu), float((gw0 >> 28) & 0xFu)) * gsc0 + gbi0, x1);
+
+                    uint tu0 = t_up0_base + g_idx;
+                    uint uw0 = *(device const uint*)(base_ptr + (ulong(tu0) << 5) + lane_in_g * 4u);
+                    float usc0, ubi0;
+                    load_planar_sb(meta_ptr, nt, tu0, usc0, ubi0);
+                    acc_u0 += dot(float4(float(uw0 & 0xFu), float((uw0 >> 4) & 0xFu), float((uw0 >> 8) & 0xFu), float((uw0 >> 12) & 0xFu)) * usc0 + ubi0, x0)
+                            + dot(float4(float((uw0 >> 16) & 0xFu), float((uw0 >> 20) & 0xFu), float((uw0 >> 24) & 0xFu), float((uw0 >> 28) & 0xFu)) * usc0 + ubi0, x1);
+
+                    uint tg1 = t_gate1_base + g_idx;
+                    uint gw1 = *(device const uint*)(base_ptr + (ulong(tg1) << 5) + lane_in_g * 4u);
+                    float gsc1, gbi1;
+                    load_planar_sb(meta_ptr, nt, tg1, gsc1, gbi1);
+                    acc_g1 += dot(float4(float(gw1 & 0xFu), float((gw1 >> 4) & 0xFu), float((gw1 >> 8) & 0xFu), float((gw1 >> 12) & 0xFu)) * gsc1 + gbi1, x0)
+                            + dot(float4(float((gw1 >> 16) & 0xFu), float((gw1 >> 20) & 0xFu), float((gw1 >> 24) & 0xFu), float((gw1 >> 28) & 0xFu)) * gsc1 + gbi1, x1);
+
+                    uint tu1 = t_up1_base + g_idx;
+                    uint uw1 = *(device const uint*)(base_ptr + (ulong(tu1) << 5) + lane_in_g * 4u);
+                    float usc1, ubi1;
+                    load_planar_sb(meta_ptr, nt, tu1, usc1, ubi1);
+                    acc_u1 += dot(float4(float(uw1 & 0xFu), float((uw1 >> 4) & 0xFu), float((uw1 >> 8) & 0xFu), float((uw1 >> 12) & 0xFu)) * usc1 + ubi1, x0)
+                            + dot(float4(float((uw1 >> 16) & 0xFu), float((uw1 >> 20) & 0xFu), float((uw1 >> 24) & 0xFu), float((uw1 >> 28) & 0xFu)) * usc1 + ubi1, x1);
+                }
+            }
+            acc_g0 = simd_sum(acc_g0);
+            acc_u0 = simd_sum(acc_u0);
+            acc_g1 = simd_sum(acc_g1);
+            acc_u1 = simd_sum(acc_u1);
+            if (simd_lane == 0u) {
+                hidden[d.hiddenOffset + row0] = silu_f(acc_g0) * acc_u0;
+                hidden[d.hiddenOffset + row1] = silu_f(acc_g1) * acc_u1;
+            }
+        } else {
+            float acc_g = 0.0f, acc_u = 0.0f;
+            for (uint g = 0u; g < groups; g += 4u) {
+                uint g_idx = g + lane_grp;
+                if (g_idx < groups) {
+                    uint x_off = g_idx * 64u + lane_in_g * 8u;
+                    float4 x0 = *(device const float4*)(X + x_off);
+                    float4 x1 = *(device const float4*)(X + x_off + 4u);
+
+                    uint tg0 = t_gate0_base + g_idx;
+                    uint gw = *(device const uint*)(base_ptr + (ulong(tg0) << 5) + lane_in_g * 4u);
+                    float gsc, gbi;
+                    load_planar_sb(meta_ptr, nt, tg0, gsc, gbi);
+                    acc_g += dot(float4(float(gw & 0xFu), float((gw >> 4) & 0xFu), float((gw >> 8) & 0xFu), float((gw >> 12) & 0xFu)) * gsc + gbi, x0)
+                           + dot(float4(float((gw >> 16) & 0xFu), float((gw >> 20) & 0xFu), float((gw >> 24) & 0xFu), float((gw >> 28) & 0xFu)) * gsc + gbi, x1);
+
+                    uint tu0 = t_up0_base + g_idx;
+                    uint uw = *(device const uint*)(base_ptr + (ulong(tu0) << 5) + lane_in_g * 4u);
+                    float usc, ubi;
+                    load_planar_sb(meta_ptr, nt, tu0, usc, ubi);
+                    acc_u += dot(float4(float(uw & 0xFu), float((uw >> 4) & 0xFu), float((uw >> 8) & 0xFu), float((uw >> 12) & 0xFu)) * usc + ubi, x0)
+                           + dot(float4(float((uw >> 16) & 0xFu), float((uw >> 20) & 0xFu), float((uw >> 24) & 0xFu), float((uw >> 28) & 0xFu)) * usc + ubi, x1);
+                }
+            }
+            acc_g = simd_sum(acc_g);
+            acc_u = simd_sum(acc_u);
+            if (simd_lane == 0u) {
+                hidden[d.hiddenOffset + row0] = silu_f(acc_g) * acc_u;
+            }
+        }
+    }
+
+    kernel void moe_fused10_down_accum_q4_planar(
+        device const uchar*          slab     [[buffer(0)]],
+        device const FusedSliceDesc* descs    [[buffer(1)]],
+        device const float*          hidden   [[buffer(2)]],
+        device float*                outVec   [[buffer(3)]],
+        constant uint&               numSlots [[buffer(4)]],
+        constant uint&               outDim   [[buffer(5)]],
+        uint tg_id     [[threadgroup_position_in_grid]],
+        uint simd_lane [[thread_index_in_simdgroup]],
+        uint simd_id   [[simdgroup_index_in_threadgroup]]
+    ) {
+        uint out_row = tg_id * 16u + simd_id * 4u;
+        if (out_row >= outDim) return;
+        bool full4 = (out_row + 3u < outDim);
+
+        float total0 = 0.0f, total1 = 0.0f, total2 = 0.0f, total3 = 0.0f;
+        uint lane_in_g = simd_lane & 7u;
+        uint lane_grp = simd_lane >> 3;
+        for (uint slot = 0u; slot < numSlots; ++slot) {
+            FusedSliceDesc d = descs[slot];
+            uint groups = d.channelCount >> 6;
+            uint nt_gu = 2u * d.channelCount * (outDim >> 6);
+            uint nt = nt_gu + outDim * groups;
+            device const uchar* base_ptr = slab + d.gateUpByteOffset;
+            device const uchar* meta_ptr = base_ptr + (ulong(nt) << 5);
+            device const float* h_ptr = hidden + d.hiddenOffset;
+
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            if (full4) {
+                uint t0_base = nt_gu + out_row * groups;
+                uint t1_base = t0_base + groups;
+                uint t2_base = t1_base + groups;
+                uint t3_base = t2_base + groups;
+                for (uint g = 0u; g < groups; g += 4u) {
+                    uint g_idx = g + lane_grp;
+                    if (g_idx < groups) {
+                        uint h_off = g_idx * 64u + lane_in_g * 8u;
+                        float4 h0 = *(device const float4*)(h_ptr + h_off);
+                        float4 h1 = *(device const float4*)(h_ptr + h_off + 4u);
+
+                        uint td0 = t0_base + g_idx;
+                        uint dw0 = *(device const uint*)(base_ptr + (ulong(td0) << 5) + lane_in_g * 4u);
+                        float sc0, bi0; load_planar_sb(meta_ptr, nt, td0, sc0, bi0);
+                        d0 += dot(float4(float(dw0 & 0xFu), float((dw0 >> 4) & 0xFu), float((dw0 >> 8) & 0xFu), float((dw0 >> 12) & 0xFu)) * sc0 + bi0, h0)
+                            + dot(float4(float((dw0 >> 16) & 0xFu), float((dw0 >> 20) & 0xFu), float((dw0 >> 24) & 0xFu), float((dw0 >> 28) & 0xFu)) * sc0 + bi0, h1);
+
+                        uint td1 = t1_base + g_idx;
+                        uint dw1 = *(device const uint*)(base_ptr + (ulong(td1) << 5) + lane_in_g * 4u);
+                        float sc1, bi1; load_planar_sb(meta_ptr, nt, td1, sc1, bi1);
+                        d1 += dot(float4(float(dw1 & 0xFu), float((dw1 >> 4) & 0xFu), float((dw1 >> 8) & 0xFu), float((dw1 >> 12) & 0xFu)) * sc1 + bi1, h0)
+                            + dot(float4(float((dw1 >> 16) & 0xFu), float((dw1 >> 20) & 0xFu), float((dw1 >> 24) & 0xFu), float((dw1 >> 28) & 0xFu)) * sc1 + bi1, h1);
+
+                        uint td2 = t2_base + g_idx;
+                        uint dw2 = *(device const uint*)(base_ptr + (ulong(td2) << 5) + lane_in_g * 4u);
+                        float sc2, bi2; load_planar_sb(meta_ptr, nt, td2, sc2, bi2);
+                        d2 += dot(float4(float(dw2 & 0xFu), float((dw2 >> 4) & 0xFu), float((dw2 >> 8) & 0xFu), float((dw2 >> 12) & 0xFu)) * sc2 + bi2, h0)
+                            + dot(float4(float((dw2 >> 16) & 0xFu), float((dw2 >> 20) & 0xFu), float((dw2 >> 24) & 0xFu), float((dw2 >> 28) & 0xFu)) * sc2 + bi2, h1);
+
+                        uint td3 = t3_base + g_idx;
+                        uint dw3 = *(device const uint*)(base_ptr + (ulong(td3) << 5) + lane_in_g * 4u);
+                        float sc3, bi3; load_planar_sb(meta_ptr, nt, td3, sc3, bi3);
+                        d3 += dot(float4(float(dw3 & 0xFu), float((dw3 >> 4) & 0xFu), float((dw3 >> 8) & 0xFu), float((dw3 >> 12) & 0xFu)) * sc3 + bi3, h0)
+                            + dot(float4(float((dw3 >> 16) & 0xFu), float((dw3 >> 20) & 0xFu), float((dw3 >> 24) & 0xFu), float((dw3 >> 28) & 0xFu)) * sc3 + bi3, h1);
+                    }
+                }
+                d0 = simd_sum(d0); d1 = simd_sum(d1); d2 = simd_sum(d2); d3 = simd_sum(d3);
+                if (simd_lane == 0u) {
+                    total0 += d.routingWeight * d0;
+                    total1 += d.routingWeight * d1;
+                    total2 += d.routingWeight * d2;
+                    total3 += d.routingWeight * d3;
+                }
+            } else {
+                for (uint r = 0u; r < 4u && (out_row + r) < outDim; ++r) {
+                    uint tr_base = nt_gu + (out_row + r) * groups;
+                    float ds = 0.0f;
+                    for (uint g = 0u; g < groups; g += 4u) {
+                        uint g_idx = g + lane_grp;
+                        if (g_idx < groups) {
+                            uint td = tr_base + g_idx;
+                            uint dw = *(device const uint*)(base_ptr + (ulong(td) << 5) + lane_in_g * 4u);
+                            float sc, bi; load_planar_sb(meta_ptr, nt, td, sc, bi);
+                            uint h_off = g_idx * 64u + lane_in_g * 8u;
+                            float4 h0 = *(device const float4*)(h_ptr + h_off);
+                            float4 h1 = *(device const float4*)(h_ptr + h_off + 4u);
+                            ds += dot(float4(float(dw & 0xFu), float((dw >> 4) & 0xFu), float((dw >> 8) & 0xFu), float((dw >> 12) & 0xFu)) * sc + bi, h0)
+                                + dot(float4(float((dw >> 16) & 0xFu), float((dw >> 20) & 0xFu), float((dw >> 24) & 0xFu), float((dw >> 28) & 0xFu)) * sc + bi, h1);
+                        }
+                    }
+                    ds = simd_sum(ds);
+                    if (simd_lane == 0u) {
+                        if (r == 0u) total0 += d.routingWeight * ds;
+                        else if (r == 1u) total1 += d.routingWeight * ds;
+                        else total2 += d.routingWeight * ds;
+                    }
+                }
+            }
+        }
+        if (simd_lane == 0u) {
+            outVec[out_row] = total0;
+            if (out_row + 1u < outDim) outVec[out_row + 1u] = total1;
+            if (out_row + 2u < outDim) outVec[out_row + 2u] = total2;
+            if (out_row + 3u < outDim) outVec[out_row + 3u] = total3;
+        }
+    }
+
+    kernel void moe_per_slot_down_q4_planar(
+        device const uchar*          slab       [[buffer(0)]],
+        device const FusedSliceDesc* descs      [[buffer(1)]],
+        device const float*          hidden     [[buffer(2)]],
+        device float*                perSlotOut [[buffer(3)]],
+        constant uint&               numSlots   [[buffer(4)]],
+        constant uint&               outDim     [[buffer(5)]],
+        uint2 tg_id    [[threadgroup_position_in_grid]],
+        uint simd_lane [[thread_index_in_simdgroup]],
+        uint simd_id   [[simdgroup_index_in_threadgroup]]
+    ) {
+        uint slot = tg_id.y;
+        uint out_row = tg_id.x * 16u + simd_id * 4u;
+        if (slot >= numSlots || out_row >= outDim) return;
+        FusedSliceDesc d = descs[slot];
+        uint groups = d.channelCount >> 6;
+        uint nt_gu = 2u * d.channelCount * (outDim >> 6);
+        uint nt = nt_gu + outDim * groups;
+        device const uchar* base_ptr = slab + d.gateUpByteOffset;
+        device const uchar* meta_ptr = base_ptr + (ulong(nt) << 5);
+        device const float* h_ptr = hidden + d.hiddenOffset;
+        uint lane_in_g = simd_lane & 7u;
+        uint lane_grp = simd_lane >> 3;
+        ulong dst_base = ulong(d.pad) * outDim + out_row;
+
+        if (out_row + 3u < outDim) {
+            uint t0_base = nt_gu + out_row * groups;
+            uint t1_base = t0_base + groups;
+            uint t2_base = t1_base + groups;
+            uint t3_base = t2_base + groups;
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            for (uint g = 0u; g < groups; g += 4u) {
+                uint g_idx = g + lane_grp;
+                if (g_idx < groups) {
+                    uint h_off = g_idx * 64u + lane_in_g * 8u;
+                    float4 h0 = *(device const float4*)(h_ptr + h_off);
+                    float4 h1 = *(device const float4*)(h_ptr + h_off + 4u);
+
+                    uint td0 = t0_base + g_idx;
+                    uint dw0 = *(device const uint*)(base_ptr + (ulong(td0) << 5) + lane_in_g * 4u);
+                    float sc0, bi0; load_planar_sb(meta_ptr, nt, td0, sc0, bi0);
+                    d0 += dot(float4(float(dw0 & 0xFu), float((dw0 >> 4) & 0xFu), float((dw0 >> 8) & 0xFu), float((dw0 >> 12) & 0xFu)) * sc0 + bi0, h0)
+                        + dot(float4(float((dw0 >> 16) & 0xFu), float((dw0 >> 20) & 0xFu), float((dw0 >> 24) & 0xFu), float((dw0 >> 28) & 0xFu)) * sc0 + bi0, h1);
+
+                    uint td1 = t1_base + g_idx;
+                    uint dw1 = *(device const uint*)(base_ptr + (ulong(td1) << 5) + lane_in_g * 4u);
+                    float sc1, bi1; load_planar_sb(meta_ptr, nt, td1, sc1, bi1);
+                    d1 += dot(float4(float(dw1 & 0xFu), float((dw1 >> 4) & 0xFu), float((dw1 >> 8) & 0xFu), float((dw1 >> 12) & 0xFu)) * sc1 + bi1, h0)
+                        + dot(float4(float((dw1 >> 16) & 0xFu), float((dw1 >> 20) & 0xFu), float((dw1 >> 24) & 0xFu), float((dw1 >> 28) & 0xFu)) * sc1 + bi1, h1);
+
+                    uint td2 = t2_base + g_idx;
+                    uint dw2 = *(device const uint*)(base_ptr + (ulong(td2) << 5) + lane_in_g * 4u);
+                    float sc2, bi2; load_planar_sb(meta_ptr, nt, td2, sc2, bi2);
+                    d2 += dot(float4(float(dw2 & 0xFu), float((dw2 >> 4) & 0xFu), float((dw2 >> 8) & 0xFu), float((dw2 >> 12) & 0xFu)) * sc2 + bi2, h0)
+                        + dot(float4(float((dw2 >> 16) & 0xFu), float((dw2 >> 20) & 0xFu), float((dw2 >> 24) & 0xFu), float((dw2 >> 28) & 0xFu)) * sc2 + bi2, h1);
+
+                    uint td3 = t3_base + g_idx;
+                    uint dw3 = *(device const uint*)(base_ptr + (ulong(td3) << 5) + lane_in_g * 4u);
+                    float sc3, bi3; load_planar_sb(meta_ptr, nt, td3, sc3, bi3);
+                    d3 += dot(float4(float(dw3 & 0xFu), float((dw3 >> 4) & 0xFu), float((dw3 >> 8) & 0xFu), float((dw3 >> 12) & 0xFu)) * sc3 + bi3, h0)
+                        + dot(float4(float((dw3 >> 16) & 0xFu), float((dw3 >> 20) & 0xFu), float((dw3 >> 24) & 0xFu), float((dw3 >> 28) & 0xFu)) * sc3 + bi3, h1);
+                }
+            }
+            d0 = simd_sum(d0); d1 = simd_sum(d1); d2 = simd_sum(d2); d3 = simd_sum(d3);
+            if (simd_lane == 0u) {
+                perSlotOut[dst_base]      = d0;
+                perSlotOut[dst_base + 1u] = d1;
+                perSlotOut[dst_base + 2u] = d2;
+                perSlotOut[dst_base + 3u] = d3;
+            }
+            return;
+        }
+        for (uint r = 0u; r < 4u && (out_row + r) < outDim; ++r) {
+            uint tr_base = nt_gu + (out_row + r) * groups;
+            float ds = 0.0f;
+            for (uint g = 0u; g < groups; g += 4u) {
+                uint g_idx = g + lane_grp;
+                if (g_idx < groups) {
+                    uint td = tr_base + g_idx;
+                    uint dw = *(device const uint*)(base_ptr + (ulong(td) << 5) + lane_in_g * 4u);
+                    float sc, bi; load_planar_sb(meta_ptr, nt, td, sc, bi);
+                    uint h_off = g_idx * 64u + lane_in_g * 8u;
+                    float4 h0 = *(device const float4*)(h_ptr + h_off);
+                    float4 h1 = *(device const float4*)(h_ptr + h_off + 4u);
+                    ds += dot(float4(float(dw & 0xFu), float((dw >> 4) & 0xFu), float((dw >> 8) & 0xFu), float((dw >> 12) & 0xFu)) * sc + bi, h0)
+                        + dot(float4(float((dw >> 16) & 0xFu), float((dw >> 20) & 0xFu), float((dw >> 24) & 0xFu), float((dw >> 28) & 0xFu)) * sc + bi, h1);
+                }
+            }
+            ds = simd_sum(ds);
+            if (simd_lane == 0u) perSlotOut[dst_base + r] = ds;
+        }
+    }
+
+    kernel void prefill_q4_gate_up_swiglu_planar(
+        device const uchar*              slab       [[buffer(0)]],
+        device const PrefillSliceDesc*   slices     [[buffer(1)]],
+        device const float*              X          [[buffer(2)]],
+        device float*                    hidden     [[buffer(3)]],
+        device const uint*               offsets    [[buffer(4)]],
+        device const PrefillHit*         hits       [[buffer(5)]],
+        constant uint&                   K          [[buffer(6)]],
+        uint2 tg_id    [[threadgroup_position_in_grid]],
+        uint simd_lane [[thread_index_in_simdgroup]],
+        uint simd_id   [[simdgroup_index_in_threadgroup]]
+    ) {
+        uint expert = tg_id.y;
+        PrefillSliceDesc slice = slices[expert];
+        uint row = tg_id.x * 4u + simd_id;
+        if (row >= slice.channelCount) return;
+        uint groups = K >> 6;
+        uint nt_gu = 2u * slice.channelCount * groups;
+        uint nt = nt_gu + K * (slice.channelCount >> 6);
+        device const uchar* base_ptr = slab + slice.gateUpByteOffset;
+        device const uchar* meta_ptr = base_ptr + (ulong(nt) << 5);
+        uint t_gate_base = (2u * row) * groups;
+        uint t_up_base = t_gate_base + groups;
+        uint begin = offsets[expert];
+        uint end = offsets[expert + 1];
+
+        for (uint hit_base = begin; hit_base < end; hit_base += 8u) {
+            float4 acc_g0 = float4(0.0f), acc_g1 = float4(0.0f);
+            float4 acc_u0 = float4(0.0f), acc_u1 = float4(0.0f);
+            uint hcnt = min(8u, end - hit_base);
+            for (uint g = 0u; g < groups; g += 4u) {
+                uint g_idx = g + (simd_lane >> 3);
+                if (g_idx < groups) {
+                    uint lane_in_g = simd_lane & 7u;
+                    uint x_off = g_idx * 64u + lane_in_g * 8u;
+                    uint tg = t_gate_base + g_idx;
+                    uint gw = *(device const uint*)(base_ptr + (ulong(tg) << 5) + lane_in_g * 4u);
+                    float gsc, gbi; load_planar_sb(meta_ptr, nt, tg, gsc, gbi);
+                    float4 gw0 = float4(float(gw & 0xFu), float((gw >> 4) & 0xFu), float((gw >> 8) & 0xFu), float((gw >> 12) & 0xFu)) * gsc + gbi;
+                    float4 gw1 = float4(float((gw >> 16) & 0xFu), float((gw >> 20) & 0xFu), float((gw >> 24) & 0xFu), float((gw >> 28) & 0xFu)) * gsc + gbi;
+                    uint tu = t_up_base + g_idx;
+                    uint uw = *(device const uint*)(base_ptr + (ulong(tu) << 5) + lane_in_g * 4u);
+                    float usc, ubi; load_planar_sb(meta_ptr, nt, tu, usc, ubi);
+                    float4 uw0 = float4(float(uw & 0xFu), float((uw >> 4) & 0xFu), float((uw >> 8) & 0xFu), float((uw >> 12) & 0xFu)) * usc + ubi;
+                    float4 uw1 = float4(float((uw >> 16) & 0xFu), float((uw >> 20) & 0xFu), float((uw >> 24) & 0xFu), float((uw >> 28) & 0xFu)) * usc + ubi;
+                    for (uint j = 0u; j < min(4u, hcnt); ++j) {
+                        uint token = hits[hit_base + j].tokenIndex;
+                        device const float* x = X + ulong(token) * K + x_off;
+                        float4 x0 = *(device const float4*)x;
+                        float4 x1 = *(device const float4*)(x + 4u);
+                        acc_g0[j] += dot(gw0, x0) + dot(gw1, x1);
+                        acc_u0[j] += dot(uw0, x0) + dot(uw1, x1);
+                    }
+                    for (uint j = 4u; j < hcnt; ++j) {
+                        uint token = hits[hit_base + j].tokenIndex;
+                        device const float* x = X + ulong(token) * K + x_off;
+                        float4 x0 = *(device const float4*)x;
+                        float4 x1 = *(device const float4*)(x + 4u);
+                        acc_g1[j - 4u] += dot(gw0, x0) + dot(gw1, x1);
+                        acc_u1[j - 4u] += dot(uw0, x0) + dot(uw1, x1);
+                    }
+                }
+            }
+            for (uint j = 0u; j < min(4u, hcnt); ++j) {
+                float sg = simd_sum(acc_g0[j]);
+                float su = simd_sum(acc_u0[j]);
+                if (simd_lane == 0u) {
+                    PrefillHit hit = hits[hit_base + j];
+                    hidden[hit.hiddenOffset + row] = silu_f(sg) * su;
+                }
+            }
+            for (uint j = 4u; j < hcnt; ++j) {
+                float sg = simd_sum(acc_g1[j - 4u]);
+                float su = simd_sum(acc_u1[j - 4u]);
+                if (simd_lane == 0u) {
+                    PrefillHit hit = hits[hit_base + j];
+                    hidden[hit.hiddenOffset + row] = silu_f(sg) * su;
+                }
+            }
+        }
+    }
+
+    kernel void prefill_q4_down_accum_planar(
+        device const uchar*              slab       [[buffer(0)]],
+        device const PrefillSliceDesc*   slices     [[buffer(1)]],
+        device const float*              hidden     [[buffer(2)]],
+        device float*                    out        [[buffer(3)]],
+        device const uint*               offsets    [[buffer(4)]],
+        device const PrefillTokenRoute*  routes     [[buffer(5)]],
+        constant uint&                   K          [[buffer(6)]],
+        uint2 tg_id    [[threadgroup_position_in_grid]],
+        uint simd_lane [[thread_index_in_simdgroup]],
+        uint simd_id   [[simdgroup_index_in_threadgroup]]
+    ) {
+        uint out_row = tg_id.x * 4u + simd_id;
+        uint token = tg_id.y;
+        if (out_row >= K) return;
+        float total = 0.0f;
+        for (uint route_index = offsets[token]; route_index < offsets[token + 1]; ++route_index) {
+            PrefillTokenRoute route = routes[route_index];
+            if (route.expertIndex == 0xFFFFFFFFu) continue;
+            PrefillSliceDesc slice = slices[route.expertIndex];
+            uint groups = slice.channelCount >> 6;
+            uint nt_gu = 2u * slice.channelCount * (K >> 6);
+            uint nt = nt_gu + K * groups;
+            device const uchar* base_ptr = slab + slice.gateUpByteOffset;
+            device const uchar* meta_ptr = base_ptr + (ulong(nt) << 5);
+            uint t_down_base = nt_gu + out_row * groups;
+            device const float* h_ptr = hidden + route.hiddenOffset;
+            float dot_s = 0.0f;
+            for (uint g = 0u; g < groups; g += 4u) {
+                uint g_idx = g + (simd_lane >> 3);
+                if (g_idx < groups) {
+                    uint lane_in_g = simd_lane & 7u;
+                    uint td = t_down_base + g_idx;
+                    uint dw = *(device const uint*)(base_ptr + (ulong(td) << 5) + lane_in_g * 4u);
+                    float dsc, dbi; load_planar_sb(meta_ptr, nt, td, dsc, dbi);
+                    uint h_off = g_idx * 64u + lane_in_g * 8u;
+                    float4 h0 = *(device const float4*)(h_ptr + h_off);
+                    float4 h1 = *(device const float4*)(h_ptr + h_off + 4u);
+                    float4 w0 = float4(float(dw & 0xFu), float((dw >> 4) & 0xFu), float((dw >> 8) & 0xFu), float((dw >> 12) & 0xFu)) * dsc + dbi;
+                    float4 w1 = float4(float((dw >> 16) & 0xFu), float((dw >> 20) & 0xFu), float((dw >> 24) & 0xFu), float((dw >> 28) & 0xFu)) * dsc + dbi;
+                    dot_s += dot(w0, h0) + dot(w1, h1);
+                }
+            }
+            dot_s = simd_sum(dot_s);
+            if (simd_lane == 0u) total += route.routingWeight * dot_s;
+        }
+        if (simd_lane == 0u) out[ulong(token) * K + out_row] = total;
+    }
+
+    kernel void prefill_q4_down_by_expert_planar(
+        device const uchar*              slab       [[buffer(0)]],
+        device const PrefillSliceDesc*   slices     [[buffer(1)]],
+        device const float*              hidden     [[buffer(2)]],
+        device float*                    hitOut     [[buffer(3)]],
+        device const uint*               offsets    [[buffer(4)]],
+        device const PrefillHit*         hits       [[buffer(5)]],
+        constant uint&                   K          [[buffer(6)]],
+        uint2 tg_id    [[threadgroup_position_in_grid]],
+        uint simd_lane [[thread_index_in_simdgroup]],
+        uint simd_id   [[simdgroup_index_in_threadgroup]]
+    ) {
+        uint expert = tg_id.y;
+        PrefillSliceDesc slice = slices[expert];
+        uint out_row = tg_id.x * 4u + simd_id;
+        if (out_row >= K) return;
+        uint groups = slice.channelCount >> 6;
+        uint nt_gu = 2u * slice.channelCount * (K >> 6);
+        uint nt = nt_gu + K * groups;
+        device const uchar* base_ptr = slab + slice.gateUpByteOffset;
+        device const uchar* meta_ptr = base_ptr + (ulong(nt) << 5);
+        uint t_down_base = nt_gu + out_row * groups;
+        uint begin = offsets[expert];
+        uint end = offsets[expert + 1];
+
+        for (uint hit_base = begin; hit_base < end; hit_base += 8u) {
+            float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+            uint hcnt = min(8u, end - hit_base);
+            for (uint g = 0u; g < groups; g += 4u) {
+                uint g_idx = g + (simd_lane >> 3);
+                if (g_idx < groups) {
+                    uint lane_in_g = simd_lane & 7u;
+                    uint td = t_down_base + g_idx;
+                    uint dw = *(device const uint*)(base_ptr + (ulong(td) << 5) + lane_in_g * 4u);
+                    float dsc, dbi; load_planar_sb(meta_ptr, nt, td, dsc, dbi);
+                    float4 w0 = float4(float(dw & 0xFu), float((dw >> 4) & 0xFu), float((dw >> 8) & 0xFu), float((dw >> 12) & 0xFu)) * dsc + dbi;
+                    float4 w1 = float4(float((dw >> 16) & 0xFu), float((dw >> 20) & 0xFu), float((dw >> 24) & 0xFu), float((dw >> 28) & 0xFu)) * dsc + dbi;
+                    uint h_off = g_idx * 64u + lane_in_g * 8u;
+                    for (uint j = 0u; j < min(4u, hcnt); ++j) {
+                        device const float* hp = hidden + hits[hit_base + j].hiddenOffset + h_off;
+                        acc0[j] += dot(w0, *(device const float4*)hp) + dot(w1, *(device const float4*)(hp + 4u));
+                    }
+                    for (uint j = 4u; j < hcnt; ++j) {
+                        device const float* hp = hidden + hits[hit_base + j].hiddenOffset + h_off;
+                        acc1[j - 4u] += dot(w0, *(device const float4*)hp) + dot(w1, *(device const float4*)(hp + 4u));
+                    }
+                }
+            }
+            for (uint j = 0u; j < min(4u, hcnt); ++j) {
+                float s = simd_sum(acc0[j]);
+                if (simd_lane == 0u) {
+                    hitOut[ulong(hits[hit_base + j].pad) * K + out_row] = s;
+                }
+            }
+            for (uint j = 4u; j < hcnt; ++j) {
+                float s = simd_sum(acc1[j - 4u]);
+                if (simd_lane == 0u) {
+                    hitOut[ulong(hits[hit_base + j].pad) * K + out_row] = s;
+                }
+            }
+        }
+    }
+
     // Group-64 inline Q2 MoE kernels (20 B / 64 weights: 16 B packed 2-bit quants + 2 B BF16 scale + 2 B BF16 bias).
     // 1.80x smaller than Q4 (36 B -> 20 B) for Plan V4 NVMe & cache capacity scaling.
     kernel void moe_fused10_gate_up_swiglu_q2(

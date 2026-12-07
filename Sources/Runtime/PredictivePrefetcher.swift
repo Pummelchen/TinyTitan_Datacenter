@@ -35,6 +35,34 @@ public final class PredictivePrefetcher: @unchecked Sendable {
     }
 }
 
+public struct PrefetchEnqueueItem: @unchecked Sendable {
+    public let key: ExpertKey
+    public let reader: NVMeSliceReader
+    public let fileOffset: UInt64
+    public let logicalSlotBytes: Int
+    public let physReadBytes: Int
+    public let lzmeshCompressedBytes: Int
+    public let lzmeshRawOutputBytes: Int
+
+    public init(
+        key: ExpertKey,
+        reader: NVMeSliceReader,
+        fileOffset: UInt64,
+        logicalSlotBytes: Int,
+        physReadBytes: Int = 0,
+        lzmeshCompressedBytes: Int = 0,
+        lzmeshRawOutputBytes: Int = 0
+    ) {
+        self.key = key
+        self.reader = reader
+        self.fileOffset = fileOffset
+        self.logicalSlotBytes = logicalSlotBytes
+        self.physReadBytes = physReadBytes > 0 ? physReadBytes : logicalSlotBytes
+        self.lzmeshCompressedBytes = lzmeshCompressedBytes
+        self.lzmeshRawOutputBytes = lzmeshRawOutputBytes
+    }
+}
+
 /// Persistent per-slice ring staging pool for multi-layer asynchronous F_NOCACHE NVMe prefetching.
 /// Each slot tracks its own `NVMeAsyncReadHandle` so completed prefetches can be consumed immediately
 /// without waiting for later-layer (`L+2`) prefetches, and ready slots persist across layers until consumed
@@ -278,6 +306,24 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         maxInFlight: Int = 6
     ) {
         guard !requests.isEmpty else { return }
+        enqueueItems(
+            requests.map {
+                PrefetchEnqueueItem(
+                    key: $0.key,
+                    reader: $0.reader,
+                    fileOffset: $0.fileOffset,
+                    logicalSlotBytes: $0.byteCount
+                )
+            },
+            maxInFlight: maxInFlight
+        )
+    }
+
+    public func enqueueItems(
+        _ requests: [PrefetchEnqueueItem],
+        maxInFlight: Int = 6
+    ) {
+        guard !requests.isEmpty else { return }
         var toLaunch: [(NVMeSliceReader, SliceReadRequest, NVMeAsyncReadHandle)] = []
         toLaunch.reserveCapacity(requests.count)
 
@@ -289,18 +335,19 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         }
         for item in requests {
             if currentInFlight >= maxInFlight { break }
-            guard item.byteCount > 0, keyToSlot[item.key] == nil else { continue }
+            let byteCount = item.logicalSlotBytes
+            guard byteCount > 0, keyToSlot[item.key] == nil else { continue }
             let useWideRing: Bool
             if isDualStride {
-                if item.byteCount <= narrowByteStride {
+                if byteCount <= narrowByteStride {
                     useWideRing = false
-                } else if item.byteCount <= wideByteStride {
+                } else if byteCount <= wideByteStride {
                     useWideRing = true
                 } else {
                     continue
                 }
             } else {
-                guard item.byteCount <= narrowByteStride else { continue }
+                guard byteCount <= narrowByteStride else { continue }
                 useWideRing = false
             }
             let ringStart = useWideRing ? narrowSlots : 0
@@ -340,14 +387,20 @@ public final class PrefetchStagingPool: @unchecked Sendable {
             handle.enter()
             let dest = slotPointer(slot)
             slotKeys[slot] = item.key
-            slotBytes[slot] = item.byteCount
+            slotBytes[slot] = byteCount
             slotHandles[slot] = handle
             keyToSlot[item.key] = slot
             scheduledCount += 1
             currentInFlight += 1
             toLaunch.append((
                 item.reader,
-                SliceReadRequest(fileOffset: item.fileOffset, byteCount: item.byteCount, destination: dest),
+                SliceReadRequest(
+                    fileOffset: item.fileOffset,
+                    byteCount: item.physReadBytes,
+                    destination: dest,
+                    lzmeshCompressedBytes: item.lzmeshCompressedBytes,
+                    lzmeshRawOutputBytes: item.lzmeshRawOutputBytes
+                ),
                 handle
             ))
         }

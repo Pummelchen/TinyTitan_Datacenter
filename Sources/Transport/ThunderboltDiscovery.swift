@@ -20,6 +20,8 @@ public struct ThunderboltLink: Equatable, Sendable {
     public let interface: String
     public let localAddress: String
     public let peerAddress: String
+    /// The directly connected `/30` subnet address (e.g. `10.44.34.0`).
+    public let networkAddress: String
     public let mtu: Int
 
     public init(
@@ -50,6 +52,7 @@ public struct ThunderboltLink: Equatable, Sendable {
         self.interface = interface
         self.localAddress = localAddress
         self.peerAddress = try Self.addressString(peer)
+        self.networkAddress = try Self.addressString(network)
         self.mtu = mtu
     }
 
@@ -75,7 +78,11 @@ public struct ThunderboltLink: Equatable, Sendable {
             fields[line[..<separator].trimmingCharacters(in: .whitespaces)] =
                 line[line.index(after: separator)...].trimmingCharacters(in: .whitespaces)
         }
-        guard fields["destination"] == nil || fields["destination"] == link.peerAddress,
+        // A cloned host route (`destination: <peer>`) exists only while the peer's ARP entry is
+        // fresh; raw-L2 BPF traffic never refreshes it, so after expiry `route get` returns the
+        // connected `/30` subnet route instead. Both are the same direct, gateway-less link.
+        let destination = fields["destination"]
+        guard destination == nil || destination == link.peerAddress || destination == link.networkAddress,
               fields["interface"] == link.interface
         else { throw ThunderboltDiscoveryError.routeFailed(link.peerAddress) }
         if let gateway = fields["gateway"], !gateway.isEmpty,

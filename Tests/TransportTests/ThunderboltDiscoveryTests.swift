@@ -85,6 +85,28 @@ final class ThunderboltDiscoveryTests: XCTestCase {
         ))
     }
 
+    func testRouteValidationAcceptsConnectedSubnetRouteAfterARPExpiry() throws {
+        let link = try ThunderboltLink(
+            interface: "en3", displayName: "Thunderbolt 2", localAddress: "10.44.34.1",
+            prefixLength: 30, mtu: 9000, isUp: true, isRunning: true
+        )
+        XCTAssertEqual(link.networkAddress, "10.44.34.0")
+        // Exact `route -n get` output observed on node3 once the peer's ARP entry expired.
+        try ThunderboltLink.validateRoute(
+            "   route to: 10.44.34.2\ndestination: 10.44.34.0\n       mask: 255.255.255.252\n  interface: en3\n      flags: <UP,DONE,CLONING>\n",
+            link: link
+        )
+        XCTAssertThrowsError(try ThunderboltLink.validateRoute(
+            "destination: 10.44.34.0\ninterface: en2\n", link: link
+        ))
+        XCTAssertThrowsError(try ThunderboltLink.validateRoute(
+            "destination: 10.44.0.0\ninterface: en3\n", link: link
+        ))
+        XCTAssertThrowsError(try ThunderboltLink.validateRoute(
+            "destination: 10.44.34.0\ninterface: en3\ngateway: 10.44.41.1\n", link: link
+        ))
+    }
+
     func testExpectedPeerMustMatchTheDirectLink() throws {
         let link = try ThunderboltLink(
             interface: "en2", displayName: "Thunderbolt 1", localAddress: "10.44.12.1",

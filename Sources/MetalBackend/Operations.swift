@@ -93,7 +93,8 @@ public enum MetalOps {
         hidden: MTLBuffer,
         outVec: MTLBuffer,
         hiddenDim K: Int = 2560,
-        expertBits: Int = 4
+        expertBits: Int = 4,
+        planarQ4: Bool = false
     ) throws {
         precondition(K % 64 == 0)
         guard let enc = commandBuffer.makeComputeCommandEncoder() else {
@@ -103,12 +104,15 @@ public enum MetalOps {
         var kU = UInt32(K)
 
         // Pass 1: Fused gate+up+SwiGLU across all active slots in one 2D grid
-        let use4RowSXH = expertBits == 4 && MetalContext.useMoE4RowSXH && K <= 2560
-        let use2Row = expertBits == 4 && !use4RowSXH && MetalContext.useMoE2Row
+        let use4RowSXH = expertBits == 4 && !planarQ4 && MetalContext.useMoE4RowSXH && K <= 2560
+        let use2Row = expertBits == 4 && (planarQ4 || (!use4RowSXH && MetalContext.useMoE2Row))
         let gateUpPSO: MTLComputePipelineState = switch expertBits {
         case 2: context.moeFusedGateUpSwiGLUQ2PSO
         case 3: context.moeFusedGateUpSwiGLUQ3PSO
-        default: use4RowSXH ? context.moeFusedGateUpSwiGLU4RowSXHPSO : (use2Row ? context.moeFusedGateUpSwiGLU2RowPSO : context.moeFusedGateUpSwiGLUPSO)
+        default:
+            planarQ4
+                ? context.moeFusedGateUpSwiGLU2RowPlanarPSO
+                : (use4RowSXH ? context.moeFusedGateUpSwiGLU4RowSXHPSO : (use2Row ? context.moeFusedGateUpSwiGLU2RowPSO : context.moeFusedGateUpSwiGLUPSO))
         }
         enc.setComputePipelineState(gateUpPSO)
         enc.setBuffer(slab, offset: 0, index: 0)
@@ -124,11 +128,14 @@ public enum MetalOps {
         )
 
         // Pass 2: Fused down_proj + canonical top-k weighted accumulation
-        let useDownSRAM = expertBits == 4 && MetalContext.useMoEDownSRAM && numSlots <= 10
+        let useDownSRAM = expertBits == 4 && !planarQ4 && MetalContext.useMoEDownSRAM && numSlots <= 10
         let downPSO: MTLComputePipelineState = switch expertBits {
         case 2: context.moeFusedDownAccumQ2PSO
         case 3: context.moeFusedDownAccumQ3PSO
-        default: useDownSRAM ? context.moeFusedDownAccumSRAMPSO : context.moeFusedDownAccumPSO
+        default:
+            planarQ4
+                ? context.moeFusedDownAccumPlanarPSO
+                : (useDownSRAM ? context.moeFusedDownAccumSRAMPSO : context.moeFusedDownAccumPSO)
         }
         enc.setComputePipelineState(downPSO)
         enc.setBuffer(slab, offset: 0, index: 0)
@@ -1892,16 +1899,20 @@ public enum MetalOps {
         hidden: MTLBuffer,
         outVec: MTLBuffer,
         hiddenDim K: Int = 2560,
-        expertBits: Int = 4
+        expertBits: Int = 4,
+        planarQ4: Bool = false
     ) {
         var slotsU = UInt32(numSlots)
         var kU = UInt32(K)
-        let use4RowSXH = expertBits == 4 && MetalContext.useMoE4RowSXH && K <= 2560
-        let use2Row = expertBits == 4 && !use4RowSXH && MetalContext.useMoE2Row
+        let use4RowSXH = expertBits == 4 && !planarQ4 && MetalContext.useMoE4RowSXH && K <= 2560
+        let use2Row = expertBits == 4 && (planarQ4 || (!use4RowSXH && MetalContext.useMoE2Row))
         let gateUpPSO: MTLComputePipelineState = switch expertBits {
         case 2: context.moeFusedGateUpSwiGLUQ2PSO
         case 3: context.moeFusedGateUpSwiGLUQ3PSO
-        default: use4RowSXH ? context.moeFusedGateUpSwiGLU4RowSXHPSO : (use2Row ? context.moeFusedGateUpSwiGLU2RowPSO : context.moeFusedGateUpSwiGLUPSO)
+        default:
+            planarQ4
+                ? context.moeFusedGateUpSwiGLU2RowPlanarPSO
+                : (use4RowSXH ? context.moeFusedGateUpSwiGLU4RowSXHPSO : (use2Row ? context.moeFusedGateUpSwiGLU2RowPSO : context.moeFusedGateUpSwiGLUPSO))
         }
         enc.setComputePipelineState(gateUpPSO)
         enc.setBuffer(slab, offset: 0, index: 0)
@@ -1915,11 +1926,14 @@ public enum MetalOps {
             MTLSize(width: guWidth, height: numSlots, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
         )
-        let useDownSRAM = expertBits == 4 && MetalContext.useMoEDownSRAM && numSlots <= 10
+        let useDownSRAM = expertBits == 4 && !planarQ4 && MetalContext.useMoEDownSRAM && numSlots <= 10
         let downPSO: MTLComputePipelineState = switch expertBits {
         case 2: context.moeFusedDownAccumQ2PSO
         case 3: context.moeFusedDownAccumQ3PSO
-        default: useDownSRAM ? context.moeFusedDownAccumSRAMPSO : context.moeFusedDownAccumPSO
+        default:
+            planarQ4
+                ? context.moeFusedDownAccumPlanarPSO
+                : (useDownSRAM ? context.moeFusedDownAccumSRAMPSO : context.moeFusedDownAccumPSO)
         }
         enc.setComputePipelineState(downPSO)
         enc.setBuffer(slab, offset: 0, index: 0)
@@ -1946,15 +1960,18 @@ public enum MetalOps {
         x: MTLBuffer,
         hidden: MTLBuffer,
         perSlotOut: MTLBuffer,
-        hiddenDim K: Int = 2560
+        hiddenDim K: Int = 2560,
+        planarQ4: Bool = false
     ) {
         guard numSlots > 0 else { return }
         var slotsU = UInt32(numSlots)
         var kU = UInt32(K)
-        let use4RowSXH = MetalContext.useMoE4RowSXH && K <= 2560
-        let use2Row = !use4RowSXH && MetalContext.useMoE2Row
+        let use4RowSXH = !planarQ4 && MetalContext.useMoE4RowSXH && K <= 2560
+        let use2Row = planarQ4 || (!use4RowSXH && MetalContext.useMoE2Row)
         enc.setComputePipelineState(
-            use4RowSXH ? context.moeFusedGateUpSwiGLU4RowSXHPSO : (use2Row ? context.moeFusedGateUpSwiGLU2RowPSO : context.moeFusedGateUpSwiGLUPSO)
+            planarQ4
+                ? context.moeFusedGateUpSwiGLU2RowPlanarPSO
+                : (use4RowSXH ? context.moeFusedGateUpSwiGLU4RowSXHPSO : (use2Row ? context.moeFusedGateUpSwiGLU2RowPSO : context.moeFusedGateUpSwiGLUPSO))
         )
         enc.setBuffer(slab, offset: 0, index: 0)
         enc.setBuffer(descriptors, offset: descriptorsOffset, index: 1)
@@ -1968,7 +1985,9 @@ public enum MetalOps {
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
         )
         enc.setComputePipelineState(
-            MetalContext.useMoEDownSRAM ? context.moePerSlotDownQ4SRAMPSO : context.moePerSlotDownQ4PSO
+            planarQ4
+                ? context.moePerSlotDownQ4PlanarPSO
+                : (MetalContext.useMoEDownSRAM ? context.moePerSlotDownQ4SRAMPSO : context.moePerSlotDownQ4PSO)
         )
         enc.setBuffer(slab, offset: 0, index: 0)
         enc.setBuffer(descriptors, offset: descriptorsOffset, index: 1)

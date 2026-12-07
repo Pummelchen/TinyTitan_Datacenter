@@ -20,6 +20,8 @@ let package = Package(
         .library(name: "Runtime", targets: ["Runtime"]),
         .library(name: "TB4NetSwift", targets: ["TB4NetSwift"]),
         .executable(name: "ttdd", targets: ["CLI"]),
+        .executable(name: "ttdd-swift-l2", targets: ["SwiftL2Probe"]),
+        .executable(name: "ttdd-swift-saturation", targets: ["SwiftSaturationProbe"]),
     ],
     dependencies: [
         .package(
@@ -30,7 +32,8 @@ let package = Package(
     targets: [
         .target(name: "TB4NetC"),
         .target(name: "TB4Net", dependencies: ["TB4NetC", "Transport"], swiftSettings: swiftSettings),
-        .target(name: "TB4NetSwift", swiftSettings: swiftSettings),
+        .target(name: "TB4NetSwiftC"),
+        .target(name: "TB4NetSwift", dependencies: ["TB4NetSwiftC"], swiftSettings: swiftSettings),
         .target(name: "Core", swiftSettings: swiftSettings),
         .target(name: "Package", dependencies: ["Core"], swiftSettings: swiftSettings),
         .target(name: "Transport", dependencies: ["Core"], swiftSettings: swiftSettings),
@@ -47,6 +50,16 @@ let package = Package(
         .executableTarget(
             name: "CLI",
             dependencies: ["Core", "Package", "Transport", "TB4Net", "MetalBackend", "Packer", "Runtime"],
+            swiftSettings: swiftSettings
+        ),
+        .executableTarget(
+            name: "SwiftSaturationProbe",
+            dependencies: ["TB4NetSwift"],
+            swiftSettings: swiftSettings
+        ),
+        .executableTarget(
+            name: "SwiftL2Probe",
+            dependencies: ["TB4NetSwift"],
             swiftSettings: swiftSettings
         ),
         .testTarget(

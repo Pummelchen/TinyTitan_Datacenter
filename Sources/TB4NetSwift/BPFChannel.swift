@@ -1,0 +1,241 @@
+import Darwin
+import Foundation
+import TB4NetSwiftC
+
+private let bpfSetBufferLength = UInt(0xC0044266)
+private let bpfSetInterface = UInt(0x8020426C)
+private let bpfImmediate = UInt(0x80044270)
+private let bpfHeaderComplete = UInt(0x80044275)
+private let bpfSeeSent = UInt(0x80044277)
+private let bpfSetFilter = UInt(0x80104267)
+
+public enum BPFChannelError: Error {
+    case invalidRecord
+    case invalidFrame
+    case openFailed(String, Int32)
+    case ioctlFailed(String, Int32)
+    case readFailed(Int32)
+    case writeFailed(Int32)
+    case timeout
+    case closed
+}
+
+public final class BPFChannel: @unchecked Sendable {
+    private static let traceEnabled = ProcessInfo.processInfo.environment["TTDD_SWIFT_L2_TRACE"] == "1"
+    private let descriptor: Int32
+    private let localMAC: [UInt8]
+    private let peerMAC: [UInt8]
+    private let etherType: UInt16
+    private let closeLock = NSLock()
+    private var closed = false
+
+    private init(descriptor: Int32, localMAC: [UInt8], peerMAC: [UInt8], etherType: UInt16) {
+        self.descriptor = descriptor
+        self.localMAC = localMAC
+        self.peerMAC = peerMAC
+        self.etherType = etherType
+    }
+
+    public static func open(
+        interface: String,
+        localMAC: [UInt8],
+        peerMAC: [UInt8],
+        etherType: UInt16 = 0x88B5
+    ) throws -> BPFChannel {
+        guard localMAC.count == 6, peerMAC.count == 6 else { throw BPFChannelError.invalidFrame }
+        var descriptor: Int32 = -1
+        for index in 0..<256 {
+            let candidate = "/dev/bpf\(index)".withCString { Darwin.open($0, O_RDWR) }
+            if candidate >= 0 {
+                descriptor = candidate
+                break
+            }
+            if errno != EBUSY { continue }
+        }
+        guard descriptor >= 0 else { throw BPFChannelError.openFailed(interface, errno) }
+
+        do {
+            var bufferLength = UInt32(512 * 1024)
+            try ioctlRequired(descriptor, bpfSetBufferLength, &bufferLength, "bpfSetBufferLength")
+            var request = interfaceRequest(interface)
+            try ioctlRequired(descriptor, bpfSetInterface, &request, "bpfSetInterface")
+            var one = UInt32(1)
+            var zero = UInt32(0)
+            try ioctlRequired(descriptor, bpfImmediate, &one, "bpfImmediate")
+            try ioctlRequired(descriptor, bpfHeaderComplete, &one, "bpfHeaderComplete")
+            try ioctlRequired(descriptor, bpfSeeSent, &zero, "bpfSeeSent")
+            var instructions = [
+                bpf_insn(code: UInt16(BPF_LD | BPF_H | BPF_ABS), jt: 0, jf: 0, k: 12),
+                bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 0, jf: 1, k: UInt32(etherType)),
+                bpf_insn(code: UInt16(BPF_RET | BPF_K), jt: 0, jf: 0, k: UInt32.max),
+                bpf_insn(code: UInt16(BPF_RET | BPF_K), jt: 0, jf: 0, k: 0),
+            ]
+            try instructions.withUnsafeMutableBufferPointer { buffer in
+                var program = bpf_program()
+                program.bf_len = 4
+                program.bf_insns = buffer.baseAddress!
+                try ioctlRequired(descriptor, bpfSetFilter, &program, "bpfSetFilter")
+            }
+            let flags = fcntl(descriptor, F_GETFL, 0)
+            guard flags >= 0, fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) == 0 else {
+                throw BPFChannelError.ioctlFailed("fcntl", errno)
+            }
+            return BPFChannel(descriptor: descriptor, localMAC: localMAC, peerMAC: peerMAC, etherType: etherType)
+        } catch {
+            Darwin.close(descriptor)
+            throw error
+        }
+    }
+
+    public func send(frame: Data, timeoutMilliseconds: UInt32 = 3000) throws {
+        guard frame.count >= 46, frame.count <= 9014 else { throw BPFChannelError.invalidFrame }
+        let deadline = Self.deadline(milliseconds: timeoutMilliseconds)
+        try frame.withUnsafeBytes { raw in
+            while true {
+                try ensureOpen()
+                let written = Darwin.write(descriptor, raw.baseAddress, raw.count)
+                if written == raw.count {
+                    if Self.traceEnabled { print("SWIFT-BPF sent bytes=\(written)") }
+                    return
+                }
+                if written < 0, errno == EINTR { continue }
+                if written >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    throw BPFChannelError.writeFailed(errno)
+                }
+                if Self.deadlineHasExpired(deadline: deadline, now: Self.nowMicroseconds()) {
+                    throw BPFChannelError.timeout
+                }
+                sched_yield()
+            }
+        }
+    }
+
+    public func receive(timeoutMilliseconds: UInt32 = 3000) throws -> Data {
+        let deadline = Self.deadline(milliseconds: timeoutMilliseconds)
+        var buffer = [UInt8](repeating: 0, count: 512 * 1024)
+        while true {
+            try ensureOpen()
+            if Self.deadlineHasExpired(deadline: deadline, now: Self.nowMicroseconds()) {
+                throw BPFChannelError.timeout
+            }
+            var descriptor = pollfd(fd: self.descriptor, events: Int16(POLLIN), revents: 0)
+            let remaining = max(0, Int(deadline - Self.nowMicroseconds()))
+            let result = poll(&descriptor, 1, Int32(min(remaining / 1000, Int(Int32.max))))
+            if result < 0 {
+                if errno == EINTR { continue }
+                throw BPFChannelError.readFailed(errno)
+            }
+            if result == 0 { continue }
+            let count = buffer.withUnsafeMutableBytes { raw in
+                Darwin.read(self.descriptor, raw.baseAddress, raw.count)
+            }
+            if count < 0 {
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                throw BPFChannelError.readFailed(errno)
+            }
+            if Self.traceEnabled, count > 0 { print("SWIFT-BPF read bytes=\(count)") }
+            let frames = try Self.parseRecords(Data(buffer.prefix(count)))
+            for frame in frames where Self.accepts(
+                frame: frame,
+                localMAC: localMAC,
+                peerMAC: peerMAC,
+                etherType: etherType
+            ) {
+                return frame
+            }
+        }
+    }
+
+    public func close() {
+        closeLock.lock()
+        if !closed {
+            Darwin.close(descriptor)
+            closed = true
+        }
+        closeLock.unlock()
+    }
+
+    private func ensureOpen() throws {
+        closeLock.lock()
+        let isClosed = closed
+        closeLock.unlock()
+        if isClosed { throw BPFChannelError.closed }
+    }
+
+    public static func parseRecords(_ data: Data) throws -> [Data] {
+        var frames: [Data] = []
+        var offset = 0
+        while offset < data.count {
+            guard offset + MemoryLayout<bpf_hdr>.size <= data.count else {
+                throw BPFChannelError.invalidRecord
+            }
+            let header = data.withUnsafeBytes { raw in
+                raw.loadUnaligned(fromByteOffset: offset, as: bpf_hdr.self)
+            }
+            let headerLength = Int(header.bh_hdrlen)
+            let capturedLength = Int(header.bh_caplen)
+            let frameStart = offset + headerLength
+            let frameEnd = frameStart + capturedLength
+            guard headerLength > 0, frameStart >= offset, frameEnd <= data.count else {
+                throw BPFChannelError.invalidRecord
+            }
+            frames.append(Data(data[frameStart..<frameEnd]))
+            let recordLength = (headerLength + capturedLength + 3) & ~3
+            guard recordLength > 0 else { throw BPFChannelError.invalidRecord }
+            offset += recordLength
+        }
+        return frames
+    }
+
+    public static func accepts(
+        frame: Data,
+        localMAC: [UInt8],
+        peerMAC: [UInt8],
+        etherType: UInt16 = 0x88B5
+    ) -> Bool {
+        guard localMAC.count == 6, peerMAC.count == 6, frame.count >= 46 else { return false }
+        let bytes = [UInt8](frame)
+        guard Array(bytes[0..<6]) == localMAC, Array(bytes[6..<12]) == peerMAC else { return false }
+        return UInt16(bytes[12]) << 8 | UInt16(bytes[13]) == etherType
+    }
+
+    public static func deadlineHasExpired(deadline: UInt64, now: UInt64) -> Bool {
+        now >= deadline
+    }
+
+    private static func deadline(milliseconds: UInt32) -> UInt64 {
+        nowMicroseconds() + UInt64(milliseconds) * 1000
+    }
+
+    private static func nowMicroseconds() -> UInt64 {
+        var value = timespec()
+        clock_gettime(CLOCK_MONOTONIC, &value)
+        return UInt64(value.tv_sec) * 1_000_000 + UInt64(value.tv_nsec) / 1000
+    }
+
+    private static func interfaceRequest(_ interface: String) -> ifreq {
+        var request = ifreq()
+        memset(&request, 0, MemoryLayout<ifreq>.size)
+        let bytes = Array(interface.utf8)
+        withUnsafeMutableBytes(of: &request) { raw in
+            for index in 0..<min(bytes.count, Int(IFNAMSIZ) - 1) {
+                raw[index] = bytes[index]
+            }
+        }
+        return request
+    }
+
+    private static func ioctlRequired<T>(
+        _ descriptor: Int32,
+        _ request: UInt,
+        _ value: inout T,
+        _ name: String
+    ) throws {
+        let result = withUnsafeMutableBytes(of: &value) { raw in
+            ttdd_bpf_ioctl(descriptor, request, raw.baseAddress)
+        }
+        guard result == 0 else {
+            throw BPFChannelError.ioctlFailed(name, errno)
+        }
+    }
+}

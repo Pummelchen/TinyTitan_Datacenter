@@ -1,3 +1,4 @@
+import Compression
 import Darwin
 import Foundation
 import Metal
@@ -7,6 +8,7 @@ public enum NVMeReaderError: Error, Equatable, Sendable {
     case openFailed(path: String, errno: Int32)
     case fcntlNoCacheFailed(errno: Int32)
     case shortRead(offset: UInt64, expected: Int, actual: Int)
+    case lzmeshDecodeFailed(offset: UInt64, expected: Int, actual: Int)
     case metalIOFailed(String)
 }
 
@@ -26,23 +28,48 @@ public struct SliceReadRequest: @unchecked Sendable {
     public let fileOffset: UInt64
     public let byteCount: Int
     public let destination: UnsafeMutableRawPointer
+    public let lzmeshCompressedBytes: Int
+    public let lzmeshRawOutputBytes: Int
 
-    public init(fileOffset: UInt64, byteCount: Int, destination: UnsafeMutableRawPointer) {
+    public init(
+        fileOffset: UInt64,
+        byteCount: Int,
+        destination: UnsafeMutableRawPointer,
+        lzmeshCompressedBytes: Int = 0,
+        lzmeshRawOutputBytes: Int = 0
+    ) {
         self.fileOffset = fileOffset
         self.byteCount = byteCount
         self.destination = destination
+        self.lzmeshCompressedBytes = lzmeshCompressedBytes
+        self.lzmeshRawOutputBytes = lzmeshRawOutputBytes
     }
 }
 
 /// 4-worker `F_NOCACHE` parallel NVMe slice streamer (Plan V3 M4-1).
-/// Reads 16 KiB-aligned `544 KiB` / `816 KiB` expert slices directly into preallocated Metal buffers.
+/// Reads 16 KiB-aligned `544 KiB` / `816 KiB` expert slices directly into preallocated Metal buffers,
+/// with optional Mode 2 2-stage decoupled `F_NOCACHE pread -> parallel Apple LZMESH (0xE05) decode`.
 public final class NVMeSliceReader: @unchecked Sendable {
+    private static let lzmeshAlgorithm = compression_algorithm(rawValue: 0xE05)
+    private static let compStagingStride = 835_584
+
     private let fd: Int32
     private let workers: [DispatchQueue]
     private let prefetchWorkers: [DispatchQueue]
+    private let decompWorkers: [DispatchQueue]
+    private let decompScratches: [UnsafeMutableRawPointer]
+    private let syncDecompLock = NSLock()
+    private let syncDecompScratch: UnsafeMutableRawPointer?
+    private let syncCompStage: UnsafeMutableRawPointer?
+    private let compStagingBase: UnsafeMutableRawPointer?
+    private let compStagingCount: Int
+    private let compSem: DispatchSemaphore?
+    private let compLock = NSLock()
+    private var compFreeSlots: [Int] = []
     private let cursorLock = NSLock()
     private var demandWorkerCursor: Int = 0
     private var prefetchWorkerCursor: Int = 0
+    private var decompWorkerCursor: Int = 0
     private var closed = false
     private let closeLock = NSLock()
     private let ioQueue: (any MTLIOCommandQueue)?
@@ -52,7 +79,8 @@ public final class NVMeSliceReader: @unchecked Sendable {
         fileURL: URL,
         workerCount: Int = 4,
         useNoCache: Bool = false,
-        metalDevice: (any MTLDevice)? = nil
+        metalDevice: (any MTLDevice)? = nil,
+        enableLZMESHDecompression: Bool = false
     ) throws {
         precondition(workerCount >= 1 && workerCount <= 8)
         let descriptor = Darwin.open(fileURL.path, O_RDONLY)
@@ -81,7 +109,35 @@ public final class NVMeSliceReader: @unchecked Sendable {
         self.prefetchWorkers = (0..<pfWorkerCount).map {
             DispatchQueue(label: "ttdd.nvme.prefetch.\($0)", qos: pfQoS)
         }
-        if let device = metalDevice {
+        if enableLZMESHDecompression {
+            let stageSlots = max(8, min(32, Int(ProcessInfo.processInfo.environment["TTDD_LZMESH_STAGE_SLOTS"] ?? "12") ?? 12))
+            let decompCount = max(1, min(8, Int(ProcessInfo.processInfo.environment["TTDD_LZMESH_WORKERS"] ?? "4") ?? 4))
+            let scratchBytes = max(64, compression_decode_scratch_buffer_size(Self.lzmeshAlgorithm))
+            self.compStagingCount = stageSlots
+            self.compStagingBase = UnsafeMutableRawPointer.allocate(
+                byteCount: stageSlots * Self.compStagingStride,
+                alignment: 16_384
+            )
+            self.compSem = DispatchSemaphore(value: stageSlots)
+            self.compFreeSlots = Array(0..<stageSlots)
+            self.decompWorkers = (0..<decompCount).map {
+                DispatchQueue(label: "ttdd.nvme.lzmesh.\($0)", qos: .userInitiated)
+            }
+            self.decompScratches = (0..<decompCount).map { _ in
+                UnsafeMutableRawPointer.allocate(byteCount: scratchBytes, alignment: 64)
+            }
+            self.syncDecompScratch = UnsafeMutableRawPointer.allocate(byteCount: scratchBytes, alignment: 64)
+            self.syncCompStage = UnsafeMutableRawPointer.allocate(byteCount: Self.compStagingStride, alignment: 16_384)
+        } else {
+            self.compStagingCount = 0
+            self.compStagingBase = nil
+            self.compSem = nil
+            self.decompWorkers = []
+            self.decompScratches = []
+            self.syncDecompScratch = nil
+            self.syncCompStage = nil
+        }
+        if let device = metalDevice, !enableLZMESHDecompression {
             let ioDesc = MTLIOCommandQueueDescriptor()
             ioDesc.type = .concurrent
             ioDesc.priority = .high
@@ -172,6 +228,12 @@ public final class NVMeSliceReader: @unchecked Sendable {
 
     deinit {
         close()
+        compStagingBase?.deallocate()
+        for ptr in decompScratches {
+            ptr.deallocate()
+        }
+        syncDecompScratch?.deallocate()
+        syncCompStage?.deallocate()
     }
 
     public func close() {
@@ -198,12 +260,16 @@ public final class NVMeSliceReader: @unchecked Sendable {
             let queue = workers[(base + index) % workers.count]
             handle.group.enter()
             queue.async { [self] in
-                do {
-                    try self.readOne(req)
-                } catch {
-                    handle.record(error)
+                if req.lzmeshCompressedBytes > 0, compStagingBase != nil {
+                    self.readAndDispatchLZMESHAsync(req, into: handle)
+                } else {
+                    do {
+                        try self.readOne(req)
+                    } catch {
+                        handle.record(error)
+                    }
+                    handle.group.leave()
                 }
-                handle.group.leave()
             }
         }
     }
@@ -226,6 +292,10 @@ public final class NVMeSliceReader: @unchecked Sendable {
         let queue = prefetchWorkers[lane]
         queue.async { [self] in
             if handle.tryBeginExecution() {
+                if req.lzmeshCompressedBytes > 0, compStagingBase != nil {
+                    self.readAndDispatchLZMESHAsync(req, into: handle)
+                    return
+                }
                 do {
                     try self.readOne(req)
                 } catch {
@@ -237,10 +307,18 @@ public final class NVMeSliceReader: @unchecked Sendable {
     }
 
     /// Reads all requested slices in parallel across the `F_NOCACHE` worker pool.
+    /// When `lzmeshCompressedBytes > 0` and `requests.count >= 2`, automatically uses the Mode 2
+    /// 2-stage decoupled `NVMe pread(b+1) || CPU LZMESH decode(b)` pipeline!
     public func readBatch(_ requests: [SliceReadRequest]) throws {
         if requests.isEmpty { return }
         if requests.count == 1 {
             try readOne(requests[0])
+            return
+        }
+        if requests[0].lzmeshCompressedBytes > 0, compStagingBase != nil {
+            let handle = NVMeAsyncReadHandle()
+            beginReadBatchAsync(requests, into: handle)
+            try handle.wait()
             return
         }
         let sorted = requests.sorted { $0.fileOffset < $1.fileOffset }
@@ -266,24 +344,116 @@ public final class NVMeSliceReader: @unchecked Sendable {
         try errBox.throwIfPresent()
     }
 
-    private func readOne(_ req: SliceReadRequest) throws {
+    /// Stage 1 -> Stage 2 pipelined LZMESH read:
+    /// 1) Acquires a 16 KiB-aligned compressed staging slot and runs `F_NOCACHE pread` on the I/O worker.
+    /// 2) Immediately dispatches `compression_decode_buffer(..., 0xE05)` onto `decompWorkers` and returns
+    ///    so the I/O worker immediately begins `pread` of the next slice (`Read(b+1) || Decompress(b)`).
+    private func readAndDispatchLZMESHAsync(_ req: SliceReadRequest, into handle: NVMeAsyncReadHandle) {
+        guard let compSem, let stageBase = compStagingBase, !decompWorkers.isEmpty else {
+            do {
+                try readOne(req)
+            } catch {
+                handle.record(error)
+            }
+            handle.group.leave()
+            return
+        }
+        compSem.wait()
+        compLock.lock()
+        let stageSlot = compFreeSlots.removeLast()
+        compLock.unlock()
+        let stagePtr = stageBase.advanced(by: stageSlot * Self.compStagingStride)
+
+        do {
+            try preadRaw(offset: req.fileOffset, byteCount: req.byteCount, into: stagePtr)
+        } catch {
+            compLock.lock()
+            compFreeSlots.append(stageSlot)
+            compLock.unlock()
+            compSem.signal()
+            handle.record(error)
+            handle.group.leave()
+            return
+        }
+
+        cursorLock.lock()
+        let dLane = decompWorkerCursor % decompWorkers.count
+        decompWorkerCursor = (decompWorkerCursor &+ 1) % decompWorkers.count
+        cursorLock.unlock()
+
+        decompWorkers[dLane].async { [self] in
+            let slotPtr = self.compStagingBase!.advanced(by: stageSlot * Self.compStagingStride)
+            let scratch = self.decompScratches[dLane]
+            let decoded = compression_decode_buffer(
+                req.destination.assumingMemoryBound(to: UInt8.self),
+                req.lzmeshRawOutputBytes,
+                UnsafeRawPointer(slotPtr).assumingMemoryBound(to: UInt8.self),
+                req.lzmeshCompressedBytes,
+                scratch,
+                Self.lzmeshAlgorithm
+            )
+            self.compLock.lock()
+            self.compFreeSlots.append(stageSlot)
+            self.compLock.unlock()
+            compSem.signal()
+
+            if decoded != req.lzmeshRawOutputBytes {
+                handle.record(NVMeReaderError.lzmeshDecodeFailed(
+                    offset: req.fileOffset,
+                    expected: req.lzmeshRawOutputBytes,
+                    actual: decoded
+                ))
+            }
+            handle.group.leave()
+        }
+    }
+
+    private func preadRaw(offset: UInt64, byteCount: Int, into dst: UnsafeMutableRawPointer) throws {
         var done = 0
-        while done < req.byteCount {
+        while done < byteCount {
             let n = Darwin.pread(
                 fd,
-                req.destination.advanced(by: done),
-                req.byteCount - done,
-                off_t(req.fileOffset) + off_t(done)
+                dst.advanced(by: done),
+                byteCount - done,
+                off_t(offset) + off_t(done)
             )
             if n < 0 {
                 if errno == EINTR { continue }
-                throw NVMeReaderError.shortRead(offset: req.fileOffset, expected: req.byteCount, actual: done)
+                throw NVMeReaderError.shortRead(offset: offset, expected: byteCount, actual: done)
             }
             if n == 0 {
-                throw NVMeReaderError.shortRead(offset: req.fileOffset, expected: req.byteCount, actual: done)
+                throw NVMeReaderError.shortRead(offset: offset, expected: byteCount, actual: done)
             }
             done += n
         }
+    }
+
+    private func readOne(_ req: SliceReadRequest) throws {
+        if req.lzmeshCompressedBytes > 0,
+           let syncStage = syncCompStage,
+           let syncScratch = syncDecompScratch
+        {
+            syncDecompLock.lock()
+            defer { syncDecompLock.unlock() }
+            try preadRaw(offset: req.fileOffset, byteCount: req.byteCount, into: syncStage)
+            let decoded = compression_decode_buffer(
+                req.destination.assumingMemoryBound(to: UInt8.self),
+                req.lzmeshRawOutputBytes,
+                UnsafeRawPointer(syncStage).assumingMemoryBound(to: UInt8.self),
+                req.lzmeshCompressedBytes,
+                syncScratch,
+                Self.lzmeshAlgorithm
+            )
+            guard decoded == req.lzmeshRawOutputBytes else {
+                throw NVMeReaderError.lzmeshDecodeFailed(
+                    offset: req.fileOffset,
+                    expected: req.lzmeshRawOutputBytes,
+                    actual: decoded
+                )
+            }
+            return
+        }
+        try preadRaw(offset: req.fileOffset, byteCount: req.byteCount, into: req.destination)
     }
 }
 

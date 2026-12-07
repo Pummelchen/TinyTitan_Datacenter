@@ -135,6 +135,12 @@ public final class MetalContext: @unchecked Sendable {
     public let writeU64TicketPSO: MTLComputePipelineState
     public let hcUpAndReadMixQ8K64PSO: MTLComputePipelineState
     public let pleExactDecodeFP16PSO: MTLComputePipelineState
+    public let moeFusedGateUpSwiGLU2RowPlanarPSO: MTLComputePipelineState
+    public let moeFusedDownAccumPlanarPSO: MTLComputePipelineState
+    public let moePerSlotDownQ4PlanarPSO: MTLComputePipelineState
+    public let prefillQ4GateUpPlanarPSO: MTLComputePipelineState
+    public let prefillQ4DownPlanarPSO: MTLComputePipelineState
+    public let prefillQ4DownByExpertPlanarPSO: MTLComputePipelineState
 
     public init() throws {
         guard let dev = MTLCreateSystemDefaultDevice() else {
@@ -224,6 +230,12 @@ public final class MetalContext: @unchecked Sendable {
         self.writeU64TicketPSO = try Self.makePSO(dev: dev, lib: lib, name: "write_u64_ticket")
         self.hcUpAndReadMixQ8K64PSO = try Self.makePSO(dev: dev, lib: lib, name: "hc_up_and_read_mix_q8")
         self.pleExactDecodeFP16PSO = try Self.makePSO(dev: dev, lib: lib, name: "ple_exact_decode_fp16")
+        self.moeFusedGateUpSwiGLU2RowPlanarPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_gate_up_swiglu_q4_2row_planar")
+        self.moeFusedDownAccumPlanarPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_down_accum_q4_planar")
+        self.moePerSlotDownQ4PlanarPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_per_slot_down_q4_planar")
+        self.prefillQ4GateUpPlanarPSO = try Self.makePSO(dev: dev, lib: lib, name: "prefill_q4_gate_up_swiglu_planar")
+        self.prefillQ4DownPlanarPSO = try Self.makePSO(dev: dev, lib: lib, name: "prefill_q4_down_accum_planar")
+        self.prefillQ4DownByExpertPlanarPSO = try Self.makePSO(dev: dev, lib: lib, name: "prefill_q4_down_by_expert_planar")
     }
 
     private static func makePSO(dev: MTLDevice, lib: MTLLibrary, name: String) throws -> MTLComputePipelineState {

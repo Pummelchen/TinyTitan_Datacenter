@@ -321,7 +321,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     internal let narrowPhysicalSlotCount: Int
     internal let wideRegionByteOffset: Int
     private let expertQ3Store: ExpertQ3Store?
+    private let expertLZMESHStore: ExpertLZMESHStore?
+    private var isPlanarQ4: Bool { expertLZMESHStore != nil }
     private var expertTileBytes: Int { expertQ3Store != nil ? 28 : 36 }
+    private var expertGateUpNibbleTileBytes: Int { expertQ3Store != nil ? 28 : (expertLZMESHStore != nil ? 32 : 36) }
     private var expertBits: Int { expertQ3Store != nil ? 3 : 4 }
     private let prefetchPool: PrefetchStagingPool
     private let prefetchLaunchQueue = DispatchQueue(label: "ttdd.spec.prefetch.launch", qos: .userInteractive)
@@ -553,6 +556,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let q3Enabled = ProcessInfo.processInfo.environment["TTDD_EXPERT_Q3"] == "1"
         let q3Store = q3Enabled ? ExpertQ3Store(packageRoot: packageRoot, metalDevice: context.device) : nil
         self.expertQ3Store = q3Store
+        let lzmeshEnabled = ProcessInfo.processInfo.environment["TTDD_EXPERT_LZMESH"] == "1" && q3Store == nil
+        let lzStore = lzmeshEnabled ? ExpertLZMESHStore(packageRoot: packageRoot, expectedRank: manifest.rank) : nil
+        self.expertLZMESHStore = lzStore
         let tileB = q3Store != nil ? 28 : 36
         let maximumChannels = 192
         let rawMaximum = maximumChannels * 2 * (configuration.hiddenDim / 64) * tileB
@@ -625,9 +631,17 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 self.prefetchPool = PrefetchStagingPool(maxSlots: Self.prefetchExtraSlots, slotByteStride: uniformStride)
             }
         }
-        if let firstRouted = routedGrid.first(where: { $0 != nil }).flatMap({ $0 }),
-           let url = resolvedPayloads[firstRouted.payloadPath],
-           let rdr = try? NVMeSliceReader(fileURL: url, useNoCache: true, metalDevice: nil)
+        if let lzStore {
+            self.routedExpertsReader = lzStore.reader
+            if let firstRouted = routedGrid.first(where: { $0 != nil }).flatMap({ $0 }),
+               let url = resolvedPayloads[firstRouted.payloadPath],
+               let rawRdr = try? NVMeSliceReader(fileURL: url, useNoCache: true, metalDevice: nil)
+            {
+                self.readers[firstRouted.payloadPath] = rawRdr
+            }
+        } else if let firstRouted = routedGrid.first(where: { $0 != nil }).flatMap({ $0 }),
+                  let url = resolvedPayloads[firstRouted.payloadPath],
+                  let rdr = try? NVMeSliceReader(fileURL: url, useNoCache: true, metalDevice: nil)
         {
             self.routedExpertsReader = rdr
             self.readers[firstRouted.payloadPath] = rdr
@@ -640,6 +654,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
 
     deinit {
         for reader in readers.values { reader.close() }
+        expertLZMESHStore?.reader.close()
         for fd in embedFdCache.values { Darwin.close(fd) }
         gdnSnapshotRecurrent.removeAll()
         gdnSnapshotConv.removeAll()
@@ -1318,6 +1333,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         cache: SynchronizedGlobalExpertCache,
         rdr: NVMeSliceReader,
         routedPlacements: [TensorPlacement?],
+        lzmeshStore: ExpertLZMESHStore?,
         prefetchPool: PrefetchStagingPool,
         rank: Rank,
         hiddenDim: Int
@@ -1330,24 +1346,42 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let layerU8 = UInt8(targetLayer)
         let capPerLayer = min(maxPerLayer, maxInFlight)
         let layout = SlicedExpertLayout()
-        var reqs: [(key: ExpertKey, reader: NVMeSliceReader, fileOffset: UInt64, byteCount: Int)] = []
-        reqs.reserveCapacity(capPerLayer)
+        var items: [PrefetchEnqueueItem] = []
+        items.reserveCapacity(capPerLayer)
         for expertID in candIDs {
             let key = ExpertKey(layer: layerU8, expert: UInt16(expertID))
             if cache.contains(key) || prefetchPool.contains(key) { continue }
             guard expertID >= 0, expertID < 512,
-                  let placement = routedPlacements[targetLayer * 512 + expertID],
                   let slice = try? layout.routedSlice(layer: layerU8, expert: UInt16(expertID), rank: rank)
             else { continue }
             let ch = Int(slice.channelCount)
             let raw = ch * 2 * (hiddenDim / 64) * 36 + hiddenDim * (ch / 64) * 36
             let expected = (raw + 16_383) / 16_384 * 16_384
-            guard placement.payloadRange.length == UInt64(expected) else { continue }
-            reqs.append((key: key, reader: rdr, fileOffset: placement.payloadRange.offset, byteCount: expected))
-            if reqs.count >= capPerLayer { break }
+            if let lz = lzmeshStore, let entry = lz.entry(layer: targetLayer, expert: expertID) {
+                items.append(PrefetchEnqueueItem(
+                    key: key,
+                    reader: lz.reader,
+                    fileOffset: entry.fileOffset,
+                    logicalSlotBytes: expected,
+                    physReadBytes: entry.physAlignedBytes,
+                    lzmeshCompressedBytes: entry.compressedBytes,
+                    lzmeshRawOutputBytes: entry.rawUnpaddedBytes
+                ))
+            } else {
+                guard let placement = routedPlacements[targetLayer * 512 + expertID],
+                      placement.payloadRange.length == UInt64(expected)
+                else { continue }
+                items.append(PrefetchEnqueueItem(
+                    key: key,
+                    reader: rdr,
+                    fileOffset: placement.payloadRange.offset,
+                    logicalSlotBytes: expected
+                ))
+            }
+            if items.count >= capPerLayer { break }
         }
-        if !reqs.isEmpty {
-            prefetchPool.enqueue(requests: reqs, maxInFlight: maxInFlight)
+        if !items.isEmpty {
+            prefetchPool.enqueueItems(items, maxInFlight: maxInFlight)
         }
     }
 
@@ -1363,6 +1397,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             targetLayer: targetLayer, logitsPtr: logitsPtr, topK: topK,
             maxPerLayer: maxPerLayer, maxInFlight: maxInFlight,
             cache: cache, rdr: rdr, routedPlacements: routedPlacements,
+            lzmeshStore: expertLZMESHStore,
             prefetchPool: prefetchPool, rank: rank, hiddenDim: configuration.hiddenDim
         )
     }
@@ -1406,23 +1441,40 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         UnshardedMath.topExpertIDsFromPointer(logitsPtr, count: 512, topK: topK, into: &specCandidateIDs)
         guard !specCandidateIDs.isEmpty else { return }
         let layerU8 = UInt8(targetLayer)
-        var reqs: [(key: ExpertKey, reader: NVMeSliceReader, fileOffset: UInt64, byteCount: Int)] = []
-        reqs.reserveCapacity(6)
+        var items: [PrefetchEnqueueItem] = []
+        items.reserveCapacity(6)
         for expertID in specCandidateIDs {
             let key = ExpertKey(layer: layerU8, expert: UInt16(expertID))
             if cache.contains(key) || prefetchPool.contains(key) { continue }
-            guard let slice = try? layout.routedSlice(layer: layerU8, expert: UInt16(expertID), rank: rank),
-                  let placement = try? routedExpertPlacement(layer: targetLayer, expert: expertID, slice: slice),
-                  let url = resolvedPayloads[placement.payloadPath],
-                  let r = try? reader(path: placement.payloadPath, url: url)
-            else { continue }
+            guard let slice = try? layout.routedSlice(layer: layerU8, expert: UInt16(expertID), rank: rank) else { continue }
             let expected = alignedExpertBytes(channels: Int(slice.channelCount), tileBytes: 36)
-            guard placement.payloadRange.length == UInt64(expected) else { continue }
-            reqs.append((key: key, reader: r, fileOffset: placement.payloadRange.offset, byteCount: expected))
-            if reqs.count >= maxInFlight { break }
+            if let lz = expertLZMESHStore, let entry = lz.entry(layer: targetLayer, expert: expertID) {
+                items.append(PrefetchEnqueueItem(
+                    key: key,
+                    reader: lz.reader,
+                    fileOffset: entry.fileOffset,
+                    logicalSlotBytes: expected,
+                    physReadBytes: entry.physAlignedBytes,
+                    lzmeshCompressedBytes: entry.compressedBytes,
+                    lzmeshRawOutputBytes: entry.rawUnpaddedBytes
+                ))
+            } else {
+                guard let placement = try? routedExpertPlacement(layer: targetLayer, expert: expertID, slice: slice),
+                      let url = resolvedPayloads[placement.payloadPath],
+                      let r = try? reader(path: placement.payloadPath, url: url),
+                      placement.payloadRange.length == UInt64(expected)
+                else { continue }
+                items.append(PrefetchEnqueueItem(
+                    key: key,
+                    reader: r,
+                    fileOffset: placement.payloadRange.offset,
+                    logicalSlotBytes: expected
+                ))
+            }
+            if items.count >= maxInFlight { break }
         }
-        if !reqs.isEmpty {
-            prefetchPool.enqueue(requests: reqs, maxInFlight: maxInFlight)
+        if !items.isEmpty {
+            prefetchPool.enqueueItems(items, maxInFlight: maxInFlight)
         }
     }
 
@@ -2035,7 +2087,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 throw DistributedBackendError.invalidCacheSlot(slot)
             }
             let base = slabOffset(forLogicalSlot: slot)
-            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertTileBytes
+            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertGateUpNibbleTileBytes
             descriptors.append(FusedSliceDescriptor(
                 gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
                 channelCount: UInt32(channels), hiddenOffset: hiddenOffset,
@@ -2059,7 +2111,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 slab: expertSlab, descriptors: scratchMoEDescriptors,
                 numSlots: slices.count, maxChannelCount: maximumChannels,
                 x: state.blockIn, hidden: state.moeHidden,
-                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim, expertBits: expertBits
+                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim,
+                expertBits: expertBits, planarQ4: isPlanarQ4
             )
             MetalOps.dispatchInlineQ8GEMV(
                 context: context, encoder: enc,
@@ -2149,7 +2202,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 throw DistributedBackendError.invalidCacheSlot(slot)
             }
             let base = slabOffset(forLogicalSlot: slot)
-            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertTileBytes
+            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertGateUpNibbleTileBytes
             descriptors.append(FusedSliceDescriptor(
                 gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
                 channelCount: UInt32(channels), hiddenOffset: hiddenOffset,
@@ -2167,7 +2220,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 slab: expertSlab, descriptors: scratchMoEDescriptors,
                 numSlots: slices.count, maxChannelCount: maximumChannels,
                 x: state.blockIn, hidden: state.moeHidden,
-                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim, expertBits: expertBits
+                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim,
+                expertBits: expertBits, planarQ4: isPlanarQ4
             )
         }
         pendingShared.waitUntilCompleted()
@@ -2241,7 +2295,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 throw DistributedBackendError.invalidCacheSlot(slot)
             }
             let base = slabOffset(forLogicalSlot: slot)
-            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertTileBytes
+            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertGateUpNibbleTileBytes
             descriptors.append(FusedSliceDescriptor(
                 gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
                 channelCount: UInt32(channels), hiddenOffset: hiddenOffset,
@@ -2259,7 +2313,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 slab: expertSlab, descriptors: scratchMoEDescriptors,
                 numSlots: slices.count, maxChannelCount: maximumChannels,
                 x: scratchHCOut, hidden: state.moeHidden,
-                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim, expertBits: expertBits
+                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim,
+                expertBits: expertBits, planarQ4: isPlanarQ4
             )
         }
         pendingShared.waitUntilCompleted()
@@ -2355,7 +2410,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 throw DistributedBackendError.invalidCacheSlot(slot)
             }
             let base = slabOffset(forLogicalSlot: slot)
-            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertTileBytes
+            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertGateUpNibbleTileBytes
             descPtr[idx] = FusedSliceDescriptor(
                 gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
                 channelCount: UInt32(channels), hiddenOffset: hiddenOffset,
@@ -2385,6 +2440,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     let maxPL = Self.specPrefetchMaxPerLayer
                     let maxIF = Self.specPrefetchMaxInFlight
                     let placements = routedPlacements
+                    let lzStore = expertLZMESHStore
                     let pool = prefetchPool
                     let localR = rank
                     let hDim = configuration.hiddenDim
@@ -2398,6 +2454,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                             targetLayer: nextL, logitsPtr: logitsPtr, topK: topKVal,
                             maxPerLayer: maxPL, maxInFlight: maxIF,
                             cache: cache, rdr: rdr, routedPlacements: placements,
+                            lzmeshStore: lzStore,
                             prefetchPool: pool, rank: localR, hiddenDim: hDim
                         )
                     }
@@ -2434,6 +2491,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                         let maxPL = Self.specPrefetchMaxPerLayer
                         let maxIF = Self.specPrefetchMaxInFlight
                         let placements = routedPlacements
+                        let lzStore = expertLZMESHStore
                         let pool = prefetchPool
                         let localR = rank
                         let hDim = configuration.hiddenDim
@@ -2443,6 +2501,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                                     targetLayer: nextL, logitsPtr: sLogits.ptr, topK: topKVal,
                                     maxPerLayer: maxPL, maxInFlight: maxIF,
                                     cache: cache, rdr: rdr, routedPlacements: placements,
+                                    lzmeshStore: lzStore,
                                     prefetchPool: pool, rank: localR, hiddenDim: hDim
                                 )
                             }
@@ -2454,6 +2513,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                                         targetLayer: nextL, logitsPtr: sLogits.ptr, topK: topKVal,
                                         maxPerLayer: maxPL, maxInFlight: maxIF,
                                         cache: cache, rdr: rdr, routedPlacements: placements,
+                                        lzmeshStore: lzStore,
                                         prefetchPool: pool, rank: localR, hiddenDim: hDim
                                     )
                                 }
@@ -2478,7 +2538,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 slab: expertSlab, descriptors: scratchMoEDescriptors,
                 numSlots: slices.count, maxChannelCount: maximumChannels,
                 x: scratchHCOut, hidden: state.moeHidden,
-                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim, expertBits: expertBits
+                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim,
+                expertBits: expertBits, planarQ4: isPlanarQ4
             )
             if !sharedAlreadyDispatched {
                 MetalOps.dispatchInlineQ8GEMV(
@@ -2577,7 +2638,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             let key = ExpertKey(layer: layerU8, expert: UInt16(routed.route.expertID))
             guard routed.cache.isHit || expertSlotKeys[slot] == key else { continue }
             let base = slabOffset(forLogicalSlot: slot)
-            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertTileBytes
+            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertGateUpNibbleTileBytes
             descPtr[residentCount] = FusedSliceDescriptor(
                 gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
                 channelCount: UInt32(channels), hiddenOffset: hiddenOffset,
@@ -2591,7 +2652,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         var missingCount = 0
         var maxMissingChannels = 0
         var diskRequests: [(NVMeSliceReader, SliceReadRequest)] = []
-        var claimedPrefetches: [(poolSlot: Int, isZeroCopy: Bool, logicalSlot: Int, expected: Int, reader: NVMeSliceReader, fileOffset: UInt64)] = []
+        var claimedPrefetches: [(poolSlot: Int, isZeroCopy: Bool, logicalSlot: Int, expected: Int, reader: NVMeSliceReader, fallbackReq: SliceReadRequest)] = []
         var loadedSlots: [(Int, ExpertKey)] = []
         let slabBasePtr = expertSlab.contents()
         for (canonicalSlot, routed) in slices.enumerated() {
@@ -2599,43 +2660,78 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             let key = ExpertKey(layer: layerU8, expert: UInt16(routed.route.expertID))
             if routed.cache.isHit || expertSlotKeys[slot] == key { continue }
             let channels = Int(routed.slice.channelCount)
-            let placement = try routedExpertPlacement(layer: layer, expert: routed.route.expertID, slice: routed.slice)
             let expected = alignedExpertBytes(channels: channels, tileBytes: 36)
-            guard placement.payloadRange.length == UInt64(expected) else {
-                throw DistributedBackendError.invalidPlacement(placement.tensor.rawValue)
+            let rdr: NVMeSliceReader
+            let readOffset: UInt64
+            let physBytes: Int
+            let lzCompBytes: Int
+            let lzRawBytes: Int
+            if let lz = expertLZMESHStore, let entry = lz.entry(layer: layer, expert: routed.route.expertID) {
+                rdr = lz.reader
+                readOffset = entry.fileOffset
+                physBytes = entry.physAlignedBytes
+                lzCompBytes = entry.compressedBytes
+                lzRawBytes = entry.rawUnpaddedBytes
+            } else {
+                let placement = try routedExpertPlacement(layer: layer, expert: routed.route.expertID, slice: routed.slice)
+                guard placement.payloadRange.length == UInt64(expected) else {
+                    throw DistributedBackendError.invalidPlacement(placement.tensor.rawValue)
+                }
+                guard let url = resolvedPayloads[placement.payloadPath] else {
+                    throw DistributedBackendError.missingPlacement(placement.payloadPath.rawValue)
+                }
+                rdr = try reader(path: placement.payloadPath, url: url)
+                readOffset = placement.payloadRange.offset
+                physBytes = expected
+                lzCompBytes = 0
+                lzRawBytes = 0
             }
-            guard let url = resolvedPayloads[placement.payloadPath] else {
-                throw DistributedBackendError.missingPlacement(placement.payloadPath.rawValue)
-            }
-            let rdr = try reader(path: placement.payloadPath, url: url)
             if Self.zeroCopyPrefetchEnabled,
                let claim = prefetchPool.tryClaimScheduledForSwap(
                    key: key, callerPhysicalSlot: logicalToPhysicalSlot[slot], expectedBytes: expected
                )
             {
                 logicalToPhysicalSlot[slot] = claim.targetPhysicalSlot
+                let dest = slabBasePtr.advanced(by: slabOffset(forLogicalSlot: slot))
                 claimedPrefetches.append((
                     poolSlot: claim.poolSlot, isZeroCopy: true, logicalSlot: slot, expected: expected,
-                    reader: rdr, fileOffset: placement.payloadRange.offset
+                    reader: rdr,
+                    fallbackReq: SliceReadRequest(
+                        fileOffset: readOffset,
+                        byteCount: physBytes,
+                        destination: dest,
+                        lzmeshCompressedBytes: lzCompBytes,
+                        lzmeshRawOutputBytes: lzRawBytes
+                    )
                 ))
             } else if let poolSlot = prefetchPool.tryClaimScheduled(key: key, expectedBytes: expected) {
+                let dest = slabBasePtr.advanced(by: slabOffset(forLogicalSlot: slot))
                 claimedPrefetches.append((
                     poolSlot: poolSlot, isZeroCopy: false, logicalSlot: slot, expected: expected,
-                    reader: rdr, fileOffset: placement.payloadRange.offset
+                    reader: rdr,
+                    fallbackReq: SliceReadRequest(
+                        fileOffset: readOffset,
+                        byteCount: physBytes,
+                        destination: dest,
+                        lzmeshCompressedBytes: lzCompBytes,
+                        lzmeshRawOutputBytes: lzRawBytes
+                    )
                 ))
             } else {
                 let dest = slabBasePtr.advanced(by: slabOffset(forLogicalSlot: slot))
                 diskRequests.append((
                     rdr,
                     SliceReadRequest(
-                        fileOffset: placement.payloadRange.offset,
-                        byteCount: expected,
-                        destination: dest
+                        fileOffset: readOffset,
+                        byteCount: physBytes,
+                        destination: dest,
+                        lzmeshCompressedBytes: lzCompBytes,
+                        lzmeshRawOutputBytes: lzRawBytes
                     )
                 ))
             }
             let base = slabOffset(forLogicalSlot: slot)
-            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertTileBytes
+            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertGateUpNibbleTileBytes
             descPtr[residentCount + missingCount] = FusedSliceDescriptor(
                 gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
                 channelCount: UInt32(channels), hiddenOffset: hiddenOffset,
@@ -2749,7 +2845,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     slab: expertSlab, descriptors: scratchMoEDescriptors, descriptorsOffset: 0,
                     numSlots: residentCount, maxChannelCount: maxResidentChannels,
                     x: scratchHCOut, hidden: state.moeHidden,
-                    perSlotOut: scratchPerSlotMoEOut, hiddenDim: configuration.hiddenDim
+                    perSlotOut: scratchPerSlotMoEOut, hiddenDim: configuration.hiddenDim,
+                    planarQ4: isPlanarQ4
                 )
             }
             if gpuInlineSpec {
@@ -2781,7 +2878,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 descriptorsOffset: residentCount * MemoryLayout<FusedSliceDescriptor>.stride,
                 numSlots: missingCount, maxChannelCount: maxMissingChannels,
                 x: scratchHCOut, hidden: state.moeHidden,
-                perSlotOut: scratchPerSlotMoEOut, hiddenDim: configuration.hiddenDim
+                perSlotOut: scratchPerSlotMoEOut, hiddenDim: configuration.hiddenDim,
+                planarQ4: isPlanarQ4
             )
         }
         MetalOps.dispatchCanonicalMoEReduceShared(
@@ -2798,9 +2896,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 ? prefetchPool.waitClaimed(slot: item.poolSlot)
                 : prefetchPool.waitAndCopyClaimed(slot: item.poolSlot, destination: dest, expectedBytes: item.expected)
             if !ok {
-                try item.reader.readBatch([SliceReadRequest(
-                    fileOffset: item.fileOffset, byteCount: item.expected, destination: dest
-                )])
+                try item.reader.readBatch([item.fallbackReq])
             }
         }
         try asyncNVMe.wait()
@@ -2930,7 +3026,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 throw DistributedBackendError.invalidCacheSlot(slot)
             }
             let base = slabOffset(forLogicalSlot: slot)
-            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertTileBytes
+            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertGateUpNibbleTileBytes
             descriptors.append(PrefillExpertSliceDescriptor(
                 gateUpByteOffset: UInt64(base),
                 downByteOffset: UInt64(base + gateUp),
@@ -2976,7 +3072,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             try MetalOps.encodeSlicedQ4ExpertBatch(
                 context: context, commandBuffer: command,
                 slab: expertSlab, batch: batchBuffers,
-                x: xBuf, out: outBuf, hiddenDim: configuration.hiddenDim
+                x: xBuf, out: outBuf, hiddenDim: configuration.hiddenDim,
+                planarQ4: isPlanarQ4
             )
         }
         let outPtr = outBuf.contents().bindMemory(to: Float.self, capacity: batchSize * configuration.hiddenDim)
@@ -3159,18 +3256,35 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     public func prefetchExpertKeys(_ keys: [ExpertKey]) {
         guard !enableExpertRollbackBackups, !keys.isEmpty else { return }
         let resident = Set(expertSlotKeys.compactMap { $0 })
-        var reqs: [(key: ExpertKey, reader: NVMeSliceReader, fileOffset: UInt64, byteCount: Int)] = []
+        var items: [PrefetchEnqueueItem] = []
         for key in keys where !resident.contains(key) {
             guard let slice = try? layout.routedSlice(layer: key.layer, expert: key.expert, rank: rank) else { continue }
-            guard let placement = try? routedExpertPlacement(layer: Int(key.layer), expert: Int(key.expert), slice: slice),
-                  let url = resolvedPayloads[placement.payloadPath],
-                  let r = try? reader(path: placement.payloadPath, url: url)
-            else { continue }
             let expected = alignedExpertBytes(channels: Int(slice.channelCount), tileBytes: 36)
-            guard placement.payloadRange.length == UInt64(expected) else { continue }
-            reqs.append((key: key, reader: r, fileOffset: placement.payloadRange.offset, byteCount: expected))
+            if let lz = expertLZMESHStore, let entry = lz.entry(layer: Int(key.layer), expert: Int(key.expert)) {
+                items.append(PrefetchEnqueueItem(
+                    key: key,
+                    reader: lz.reader,
+                    fileOffset: entry.fileOffset,
+                    logicalSlotBytes: expected,
+                    physReadBytes: entry.physAlignedBytes,
+                    lzmeshCompressedBytes: entry.compressedBytes,
+                    lzmeshRawOutputBytes: entry.rawUnpaddedBytes
+                ))
+            } else {
+                guard let placement = try? routedExpertPlacement(layer: Int(key.layer), expert: Int(key.expert), slice: slice),
+                      let url = resolvedPayloads[placement.payloadPath],
+                      let r = try? reader(path: placement.payloadPath, url: url),
+                      placement.payloadRange.length == UInt64(expected)
+                else { continue }
+                items.append(PrefetchEnqueueItem(
+                    key: key,
+                    reader: r,
+                    fileOffset: placement.payloadRange.offset,
+                    logicalSlotBytes: expected
+                ))
+            }
         }
-        prefetchPool.schedule(requests: reqs)
+        prefetchPool.enqueueItems(items, maxInFlight: 20)
     }
 
     public func loadExpertSlices(_ slices: [DistributedRoutedSlice]) throws {
@@ -3245,14 +3359,24 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     }
                 }
                 let dest = expertSlab.contents().advanced(by: slabOffset(forLogicalSlot: slot))
-                guard let url = resolvedPayloads[placement.payloadPath] else {
-                    throw DistributedBackendError.missingPlacement(placement.payloadPath.rawValue)
+                if let lz = expertLZMESHStore, let entry = lz.entry(layer: Int(key.layer), expert: Int(key.expert)) {
+                    diskRequests.append((lz.reader, SliceReadRequest(
+                        fileOffset: entry.fileOffset,
+                        byteCount: entry.physAlignedBytes,
+                        destination: dest,
+                        lzmeshCompressedBytes: entry.compressedBytes,
+                        lzmeshRawOutputBytes: entry.rawUnpaddedBytes
+                    ), slot, key))
+                } else {
+                    guard let url = resolvedPayloads[placement.payloadPath] else {
+                        throw DistributedBackendError.missingPlacement(placement.payloadPath.rawValue)
+                    }
+                    let reader = try reader(path: placement.payloadPath, url: url)
+                    diskRequests.append((reader, SliceReadRequest(
+                        fileOffset: placement.payloadRange.offset,
+                        byteCount: expected, destination: dest
+                    ), slot, key))
                 }
-                let reader = try reader(path: placement.payloadPath, url: url)
-                diskRequests.append((reader, SliceReadRequest(
-                    fileOffset: placement.payloadRange.offset,
-                    byteCount: expected, destination: dest
-                ), slot, key))
                 loadedSlots.append((slot, key))
             }
             if !diskRequests.isEmpty {
@@ -3283,18 +3407,28 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             guard placement.payloadRange.length == UInt64(expected) else {
                 throw DistributedBackendError.invalidPlacement(placement.tensor.rawValue)
             }
+            let key = ExpertKey(
+                layer: UInt8(try activeExpertLayer ?? Self.expertLayer(placement: placement)),
+                expert: UInt16(routed.route.expertID)
+            )
+            let staging = try context.makeSharedBuffer(byteCount: expected)
+            if let lz = expertLZMESHStore, let entry = lz.entry(layer: Int(key.layer), expert: Int(key.expert)) {
+                return (lz.reader, SliceReadRequest(
+                    fileOffset: entry.fileOffset,
+                    byteCount: entry.physAlignedBytes,
+                    destination: staging.contents(),
+                    lzmeshCompressedBytes: entry.compressedBytes,
+                    lzmeshRawOutputBytes: entry.rawUnpaddedBytes
+                ), slot, staging, expected, key)
+            }
             guard let url = resolvedPayloads[placement.payloadPath] else {
                 throw DistributedBackendError.missingPlacement(placement.payloadPath.rawValue)
             }
             let reader = try reader(path: placement.payloadPath, url: url)
-            let staging = try context.makeSharedBuffer(byteCount: expected)
             return (reader, SliceReadRequest(
                 fileOffset: placement.payloadRange.offset,
                 byteCount: expected, destination: staging.contents()
-            ), slot, staging, expected, ExpertKey(
-                layer: UInt8(try activeExpertLayer ?? Self.expertLayer(placement: placement)),
-                expert: UInt16(routed.route.expertID)
-            ))
+            ), slot, staging, expected, key)
         }
         let grouped = Dictionary(grouping: requests, by: { ObjectIdentifier($0.0) })
         for group in grouped.values {
@@ -3350,7 +3484,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 throw DistributedBackendError.invalidCacheSlot(slot)
             }
             let base = slabOffset(forLogicalSlot: slot)
-            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertTileBytes
+            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertGateUpNibbleTileBytes
             descriptors.append(FusedSliceDescriptor(
                 gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
                 channelCount: UInt32(channels), hiddenOffset: hiddenOffset,
@@ -3367,7 +3501,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 slab: expertSlab, descriptors: descriptorBuffer,
                 numSlots: slices.count, maxChannelCount: maximumChannels,
                 x: state.blockIn, hidden: state.moeHidden,
-                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim, expertBits: expertBits
+                outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim,
+                expertBits: expertBits, planarQ4: isPlanarQ4
             )
         }
         return floats(state.moePartialOut, count: configuration.hiddenDim)
