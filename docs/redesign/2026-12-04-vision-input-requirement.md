@@ -25,6 +25,14 @@
    - No silent fallback to text-only when an image is present.
    - Streaming behavior and cancellation preserved.
 
+## Test fixture corpus
+
+`media_test/` is committed as a future client-side fixture corpus for these
+tests: the same twenty-five everyday subjects as a JPEG photo, a one-page PDF,
+and a short MP4 clip. It is input data only. No vision path reads it today, and
+its presence is not evidence that image or video input is implemented or
+qualified. See `media_test/README.md` for format and provenance.
+
 ## Open prerequisites
 
 - Confirm whether the verified SSDAI source and MTP-bearing packages include vision encoder/projector tensors and a processor configuration. If not, a new verified source receipt and packing path are required before implementation.
