@@ -103,10 +103,10 @@ sidecar hash.
 
 | Kind | Files | Encoded | Tokens | Encode time (4 nodes) | Peak footprint |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| JPEG | 25 | 25 | 11,295 | 119.7 s | 486 MiB |
-| PDF | 25 | 25 | 4,400 | 47.0 s | 236 MiB |
-| H.264 video | 25 | 25 | 8,479 | 108.0 s | 443 MiB |
-| **Total** | **75** | **75** | **24,174** | **274.7 s** | **486 MiB** |
+| JPEG | 25 | 25 | 11,295 | 120.0 s | 486 MiB |
+| PDF | 25 | 25 | 4,400 | 51.5 s | 236 MiB |
+| H.264 video | 25 | 25 | 8,479 | 108.2 s | 444 MiB |
+| **Total** | **75** | **75** | **24,174** | **279.7 s** | **486 MiB** |
 
 - **75/75 ok**, backend `metal` on every rank; no CPU fallback.
 - GPU vs CPU oracle on `photos/cat.jpg`: max |diff| **1.08e-05** (bound 1e-4),
@@ -173,5 +173,5 @@ Tests: `MediaInputTests` on node1 — 5 executed, 1 opt-in parity skip, 0
 failures (310.6 s, includes all 25 video samples); `OpenAIServerTests` 18/18
 including the 200 KB body regression.
 
-Evidence: `benchmark-results/media-media-gpu2/` (rank JSON and logs),
-`.runtime/vision-extract.log`, `.runtime/media-matrix-gpu2.log`.
+Evidence: `benchmark-results/media-media-gpu3/` (rank JSON and logs),
+`.runtime/vision-extract.log`, `.runtime/media-matrix-gpu3.log`.
