@@ -30,7 +30,7 @@ path changes execution and is not treated as an unmodified fast-path wall profil
 | Prefetch depth 6 instead of 4 | Slower by 0.53 and 1.13 ms/token; miss layers stayed near 21/token; rejected. |
 | Q8 SRAM four-row kernel | Pair 1 lost 5.54 ms/token and pair 2 gained 0.93; rejected. |
 | Eight demand-NVMe workers | Initial two wins reversed under candidate-first order; NVMe timing stayed unchanged; reverted. |
-| Independent speculative-router queue | Inconclusive and not adopted: the batch had an SSH failure. Its isolated 98.52 ms/token candidate is not valid rejection evidence. |
+| Independent speculative-router queue (`TTDD_SPEC_QUEUE=1`) | Conclusively rejected: candidate lost 10.24 ms/token in pair 1 (87.32→97.56) and 5.76 in candidate-first pair 2 (96.42→90.66 control). Hit-path MoE rose about 3 ms/token; TTFT was mixed. Exact output and unchanged swap. |
 | BPF spin 5,000 µs | Pair 1 gained 1.22 ms/token but pair 2 lost 3.10; rejected. |
 | BPF spin 1,000 µs | Won the first ordering, but candidate-first confirmation produced a 1.57 ms/token loss and a 0.86 ms/token gain. Rejected. |
 | Piggybacked inline ACKs at 2,500 µs spin | Pair 1 lost 0.75 ms/token and pair 2 gained 1.08; rejected. |
