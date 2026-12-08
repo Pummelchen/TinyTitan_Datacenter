@@ -52,6 +52,7 @@ path changes execution and is not treated as an unmodified fast-path wall profil
 | Prefetch depth 2 instead of 4 | Pair 1 gained 3.38 ms/token but pair 2 lost 0.21; scheduled reads fell to 7,183 while miss layers rose slightly. Rejected under the both-pairs rule. |
 | Prefetch depth 3 instead of 4 | Won the first ordering, but candidate-first confirmation produced a 0.02 ms/token tie and a 1.31 ms/token loss. Rejected under the both-pairs rule. |
 | Cache budget 3,648 instead of 3,392 | Lost 3.05 and 4.76 ms/token despite 872 fewer rank0 misses; GDN and ring costs rose. TTFT was worse in both pairs. Exact output and unchanged swap; rejected. |
+| Asynchronous Metal completion-handler harvest (`TTDD_SYNC_CB_HARVEST=0`) | Pair 1 won 0.26 ms/token (91.12→90.86), but candidate-first pair 2 lost 0.21 (88.53→88.32). TTFT was mixed, counters were unchanged, all outputs matched, and swap stayed unchanged. Rejected. |
 
 The demand-worker experiment completed a red/green unit-test cycle, but its source
 and test changes were removed after the reverse-order falsification. No rejected
