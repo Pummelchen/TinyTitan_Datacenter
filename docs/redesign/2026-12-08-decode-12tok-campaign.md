@@ -51,6 +51,7 @@ path changes execution and is not treated as an unmodified fast-path wall profil
 | Speculative router disabled | Lost 25.52 and 29.76 ms/token; miss layers rose to 31.8/token and miss-path MoE doubled. Rejected; speculation is load-bearing. |
 | Prefetch depth 2 instead of 4 | Pair 1 gained 3.38 ms/token but pair 2 lost 0.21; scheduled reads fell to 7,183 while miss layers rose slightly. Rejected under the both-pairs rule. |
 | Prefetch depth 3 instead of 4 | Won the first ordering, but candidate-first confirmation produced a 0.02 ms/token tie and a 1.31 ms/token loss. Rejected under the both-pairs rule. |
+| Cache budget 3,648 instead of 3,392 | Lost 3.05 and 4.76 ms/token despite 872 fewer rank0 misses; GDN and ring costs rose. TTFT was worse in both pairs. Exact output and unchanged swap; rejected. |
 
 The demand-worker experiment completed a red/green unit-test cycle, but its source
 and test changes were removed after the reverse-order falsification. No rejected
@@ -96,6 +97,23 @@ rejected the optional Shader Timeline counter profile as unsupported, so no
 instruction-level claim is made. Trace-run wall time is discarded because tracing
 slowed execution.
 
+A corrected XML join resolves reused narrative references before matching GPU command
+IDs. Over 55 traced tokens, GPU busy time per token is 13.97 ms for GDN (including the
+separate layer-0/1 commands), 8.38 ms for router+shared, 5.61 ms for QSA, 4.98 ms for
+speculative routers, 2.03 ms for the final LM head, 6.02 ms for hit-path MoE, and
+5.27 ms for the two miss-path MoE commands. Submission-to-GPU timestamps include
+intentional pre-encoding and are not treated as queue waits. Encoder durations are
+only about 15–20 µs/command, ruling out large command-encoding overhead. These are
+GPU occupancy measurements, not additive wall-time stages.
+
+The 3,648-slot experiment used the same deployed binary and frozen 128-token request.
+Rank0 hits rose from 50,828 to 51,700 out of 60,960 and miss-path MoE fell by about
+2.5 ms/token, but paired wall times moved 90.79→93.84 and 93.17→88.41 ms/token when
+ordered A/B then B/A. Thus the candidate lost by 3.05 ms/token in pair 1 and 4.76 in
+pair 2. Client TTFT moved 2.2384→2.2493 and 2.2810→2.1918 seconds respectively. All
+four outputs matched SHA-256 `5656152a…ea42`; swap usage was unchanged on every node.
+The 3,392 budget remains the default.
+
 A separate 512-token comparison retained identical output SHA-256
 `ec646151f9350fef65b8d506fb078d1f82c8ffdf7662f35c1fb71c723fd52c0a`, but ran at
 only 10.21–10.37 tok/s as misses and QSA context work increased. This is additional
@@ -111,3 +129,23 @@ of the same lock/check/async-enqueue pattern took 237.708 µs for 128 tokens, or
 1.857 µs/token. This is about 0.04% of the remaining 4.61 ms/token target gap, so
 serving-callback overhead is excluded as a material decode target. No serving change
 is justified by this measurement.
+
+## BPF spin refinement microbenchmark
+
+An interleaved four-rank 10 KiB ring sweep compared 2,000, 2,500, and 3,000 µs in
+A/B/C/C/B/A order, with 120 measured rounds per arm and the same
+`ttdd-bpf-spin-default` binary (`f2eab63e…`) on every node. Mean rank p50 values were:
+
+| Spin | Round | All-reduce p50 | All-gather p50 | Errors / retransmits / FEC |
+| ---: | --- | ---: | ---: | ---: |
+| 2,000 µs | A | 179.146 µs | 389.677 µs | 0 / 0 / 0 |
+| 2,000 µs | B | 180.083 µs | 397.521 µs | 0 / 0 / 0 |
+| 2,500 µs | A | 179.167 µs | 393.760 µs | 0 / 0 / 0 |
+| 2,500 µs | B | 183.896 µs | 387.552 µs | 0 / 0 / 0 |
+| 3,000 µs | A | 191.260 µs | 390.917 µs | 0 / 0 / 0 |
+| 3,000 µs | B | 184.969 µs | 385.219 µs | 0 / 0 / 0 |
+
+The sub-5 µs differences are not a repeatable win in both operations, and 3,000 µs
+does not improve all-reduce. The adopted 2,500 µs default stays unchanged; no model
+A/B is warranted by this sweep. A latest four-rank fast-audit control also confirmed
+balanced ranks at 90.00 ms/token, with no rank straggler to pursue.
