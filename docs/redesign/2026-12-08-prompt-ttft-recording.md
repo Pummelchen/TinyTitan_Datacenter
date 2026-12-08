@@ -80,3 +80,29 @@ bin/ttdd-bench serve --rank N --packages models/qwen38-flash-next-hybrid \
 
 Evidence: `benchmark-results/prompt-20261208/result.json`,
 `build-receipt.json`, and `build.log`.
+
+## +300 MiB cache experiment (2026-12-09)
+
+To use ~300 MiB more RAM per node, the budget was raised by 377 slots
+(377 × 816 KiB ≈ 300.4 MiB): **3,392 → 3,769**, resolving to **4,523** cache
+slots (2,262 narrow + 2,261 wide) versus 4,070 at the baseline. Same prompt,
+binary, and four-rank configuration.
+
+| Metric | 3,392 (4,070 slots) | 3,769 (4,523 slots) |
+| --- | ---: | ---: |
+| TTFT | 6.143 s | 6.083 s |
+| Server prefill | 6.075 s | 6.012 s |
+| Prefill tok/s | 10.53 | 10.65 |
+| Decode tok/s (ITL) | 9.869 | 9.832 |
+| End-to-end tok/s | 8.839 | 8.819 |
+| Rank-0 footprint | not sampled | **5,129 MB (~5.0 GiB)** |
+| Rank-0 swap | 38.6 MB residual | **116.2 MB (+77.6 MB)** |
+| node2–4 footprint | — | 5,031–5,034 MB |
+| node2–4 swap | 45.6 / 50.8 / 55.8 MB | unchanged |
+
+The extra 300 MiB produces no throughput gain (TTFT improves 60 ms, decode is
+0.04 tok/s lower, both within noise) and puts **rank 0 over the 5,120 MiB
+budget** with new swap. The 3,392 budget remains the safe ceiling; this
+configuration is not adopted.
+
+Evidence: `benchmark-results/prompt-20261208/result-cache3769.json`.
