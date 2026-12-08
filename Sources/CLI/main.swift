@@ -433,6 +433,13 @@ struct CLI {
                 fputs("bench-ring failed: \(error)\n", stderr)
                 exit(1)
             }
+        case "media-check":
+            do {
+                try await MediaCheckCommand.run(arguments: Array(args.dropFirst()))
+            } catch {
+                fputs("media-check failed: \(error)\n", stderr)
+                exit(1)
+            }
         case "metal-check":
             do {
                 let ctx = try MetalContext()
@@ -660,6 +667,7 @@ struct CLI {
           pack-mtp-overlay Pack --mtp against --base-packages into --output/node1...node4
           verify-mtp-overlay Verify --output overlays against --base-packages and print exact bytes
           metal-check   Verify Metal device and compile Plan V3 shader pipelines
+          media-check   Decode/preprocess media (and optionally encode) with the vision tower
           reference     Prefill raw --prompt/--token-ids with --chunk-size and --trace or bounded --capture-stream
         """)
     }

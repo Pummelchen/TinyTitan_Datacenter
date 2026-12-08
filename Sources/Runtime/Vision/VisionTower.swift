@@ -3,71 +3,134 @@ import Foundation
 /// A configurable vision transformer: patch embedding, interpolated learned
 /// position embedding, axial-2D-RoPE attention, MLP blocks and the 2×2 merger.
 ///
-/// The first implementation runs on the CPU through Accelerate. It exists to
-/// prove the port against the reference oracle; the same geometry serves the
-/// 27×1152 and 23×1024 towers once their weights and preprocessing are wired
-/// in.
+/// Dense GEMMs, attention and softmax run on the GPU through
+/// MetalPerformanceShaders. Layer normalisation, GELU, RoPE and the position
+/// sampler stay on the CPU, exactly as in the sister project's verified path.
+/// Production construction fails closed when Metal is unavailable; the CPU
+/// path exists only as the oracle used by parity tests (`forceCPU: true`).
+///
+/// Weights are converted from the BF16 sidecar one block at a time, so a
+/// forward pass never holds more than one block's float copy (~60 MB) even
+/// though the full tower is ~1.8 GB in float32.
 package final class VisionTower {
-    private struct Block {
-        let norm1Weight: [Float]
-        let norm1Bias: [Float]
-        let norm2Weight: [Float]
-        let norm2Bias: [Float]
-        let qkvWeight: [Float]
-        let qkvBias: [Float]
-        let projWeight: [Float]
-        let projBias: [Float]
-        let fc1Weight: [Float]
-        let fc1Bias: [Float]
-        let fc2Weight: [Float]
-        let fc2Bias: [Float]
+    private struct BlockNames {
+        let norm1Weight: String
+        let norm1Bias: String
+        let norm2Weight: String
+        let norm2Bias: String
+        let qkvWeight: String
+        let qkvBias: String
+        let projWeight: String
+        let projBias: String
+        let fc1Weight: String
+        let fc1Bias: String
+        let fc2Weight: String
+        let fc2Bias: String
     }
 
     package let config: VisionTowerConfig
-    private let patchWeight: [Float]
-    private let patchBias: [Float]
-    private let positionWeight: [Float]
-    private let mergerNormWeight: [Float]
-    private let mergerNormBias: [Float]
-    private let mergerFC1Weight: [Float]
-    private let mergerFC1Bias: [Float]
-    private let mergerFC2Weight: [Float]
-    private let mergerFC2Bias: [Float]
-    private let blocks: [Block]
+    private let store: VisionWeightStore
+    private let metal: VisionMetal?
+    private let blockNames: [BlockNames]
 
-    package init(config: VisionTowerConfig, store: VisionWeightStore) throws {
+    /// `forceCPU` is the test-only oracle path. Production callers use the
+    /// default and fail closed without a Metal device.
+    package init(
+        config: VisionTowerConfig, store: VisionWeightStore,
+        forceCPU: Bool = false
+    ) throws {
         self.config = config
-        self.patchWeight = try store.float(named: "patch_embed.proj.weight")
-        self.patchBias = try store.float(named: "patch_embed.proj.bias")
-        self.positionWeight = try store.float(named: "pos_embed.weight")
-        self.mergerNormWeight = try store.float(named: "merger.norm.weight")
-        self.mergerNormBias = try store.float(named: "merger.norm.bias")
-        self.mergerFC1Weight = try store.float(named: "merger.linear_fc1.weight")
-        self.mergerFC1Bias = try store.float(named: "merger.linear_fc1.bias")
-        self.mergerFC2Weight = try store.float(named: "merger.linear_fc2.weight")
-        self.mergerFC2Bias = try store.float(named: "merger.linear_fc2.bias")
-        var loaded: [Block] = []
-        loaded.reserveCapacity(config.depth)
-        for layer in 0..<config.depth {
-            func weight(_ suffix: String) throws -> [Float] {
-                try store.float(named: "blocks.\(layer).\(suffix)")
-            }
-            loaded.append(
-                Block(
-                    norm1Weight: try weight("norm1.weight"),
-                    norm1Bias: try weight("norm1.bias"),
-                    norm2Weight: try weight("norm2.weight"),
-                    norm2Bias: try weight("norm2.bias"),
-                    qkvWeight: try weight("attn.qkv.weight"),
-                    qkvBias: try weight("attn.qkv.bias"),
-                    projWeight: try weight("attn.proj.weight"),
-                    projBias: try weight("attn.proj.bias"),
-                    fc1Weight: try weight("mlp.linear_fc1.weight"),
-                    fc1Bias: try weight("mlp.linear_fc1.bias"),
-                    fc2Weight: try weight("mlp.linear_fc2.weight"),
-                    fc2Bias: try weight("mlp.linear_fc2.bias")))
+        self.store = store
+        self.metal = forceCPU ? nil : VisionMetal.shared
+        if !forceCPU && self.metal == nil {
+            throw VisionTowerError.io(
+                "no Metal device; media encoding requires the GPU")
         }
-        self.blocks = loaded
+        self.blockNames = (0..<config.depth).map { layer in
+            let prefix = "blocks.\(layer)."
+            return BlockNames(
+                norm1Weight: prefix + "norm1.weight",
+                norm1Bias: prefix + "norm1.bias",
+                norm2Weight: prefix + "norm2.weight",
+                norm2Bias: prefix + "norm2.bias",
+                qkvWeight: prefix + "attn.qkv.weight",
+                qkvBias: prefix + "attn.qkv.bias",
+                projWeight: prefix + "attn.proj.weight",
+                projBias: prefix + "attn.proj.bias",
+                fc1Weight: prefix + "mlp.linear_fc1.weight",
+                fc1Bias: prefix + "mlp.linear_fc1.bias",
+                fc2Weight: prefix + "mlp.linear_fc2.weight",
+                fc2Bias: prefix + "mlp.linear_fc2.bias")
+        }
+        try validateSidecar()
+    }
+
+    /// The backend a qualification report should print.
+    package var backend: String { metal == nil ? "cpu" : "metal" }
+
+    /// Fail closed on a missing or mis-shaped tensor before any media work
+    /// starts, so a wrong sidecar cannot produce plausible-looking rows.
+    private func validateSidecar() throws {
+        let hidden = config.hiddenSize
+        let merged = config.mergedHidden
+        let expected: [(String, [Int])] = [
+            ("patch_embed.proj.weight", [hidden, config.inChannels, config.temporalPatchSize, config.patchSize, config.patchSize]),
+            ("patch_embed.proj.bias", [hidden]),
+            ("pos_embed.weight", [config.positionGridSide * config.positionGridSide, hidden]),
+            ("merger.norm.weight", [hidden]),
+            ("merger.norm.bias", [hidden]),
+            ("merger.linear_fc1.weight", [merged, merged]),
+            ("merger.linear_fc1.bias", [merged]),
+            ("merger.linear_fc2.weight", [config.outHiddenSize, merged]),
+            ("merger.linear_fc2.bias", [config.outHiddenSize]),
+        ]
+        for (name, shape) in expected {
+            try requireShape(name, shape)
+        }
+        for names in blockNames {
+            try requireShape(names.norm1Weight, [hidden])
+            try requireShape(names.norm1Bias, [hidden])
+            try requireShape(names.norm2Weight, [hidden])
+            try requireShape(names.norm2Bias, [hidden])
+            try requireShape(names.qkvWeight, [hidden * 3, hidden])
+            try requireShape(names.qkvBias, [hidden * 3])
+            try requireShape(names.projWeight, [hidden, hidden])
+            try requireShape(names.projBias, [hidden])
+            try requireShape(names.fc1Weight, [config.intermediateSize, hidden])
+            try requireShape(names.fc1Bias, [config.intermediateSize])
+            try requireShape(names.fc2Weight, [hidden, config.intermediateSize])
+            try requireShape(names.fc2Bias, [hidden])
+        }
+    }
+
+    private func requireShape(_ name: String, _ shape: [Int]) throws {
+        guard let actual = store.shape(of: name) else {
+            throw VisionTowerError.missingTensor(name)
+        }
+        guard actual == shape else {
+            throw VisionTowerError.badGeometry(
+                "\(name) is \(actual), the tower expects \(shape)")
+        }
+    }
+
+    private func linear(
+        _ x: [Float], rows: Int, columns: Int,
+        weight name: String, bias biasName: String, out: Int
+    ) throws -> [Float] {
+        let weight = try store.float(named: name)
+        let bias = try store.float(named: biasName)
+        if let metal {
+            guard
+                let result = metal.linear(
+                    x: x, rows: rows, columns: columns,
+                    weight: weight, out: out, bias: bias)
+            else {
+                throw VisionTowerError.io("MPS GEMM \(name) did not complete")
+            }
+            return result
+        }
+        return VisionMath.linear(
+            x, rows: rows, columns: columns, weight: weight, out: out, bias: bias)
     }
 
     /// `patches` is [tokens, patchElements] row-major; `positionIndices` and
@@ -94,51 +157,28 @@ package final class VisionTower {
                     "attention segments do not cover the token sequence")
             }
         }
-        var hidden = VisionMath.linear(
+        var hidden = try linear(
             patches, rows: tokens, columns: config.patchElements,
-            weight: patchWeight, out: config.hiddenSize, bias: patchBias)
-        let position = positionEmbedding(
+            weight: "patch_embed.proj.weight",
+            bias: "patch_embed.proj.bias",
+            out: config.hiddenSize)
+        let position = try positionEmbedding(
             tokens: tokens, indices: positionIndices, weights: positionWeights)
         for index in 0..<hidden.count {
             hidden[index] += position[index]
         }
 
-        for block in blocks {
-            let normed = VisionMath.layerNorm(
-                hidden, rows: tokens, columns: config.hiddenSize,
-                weight: block.norm1Weight, bias: block.norm1Bias,
-                eps: config.layerNormEps)
-            let qkv = VisionMath.linear(
-                normed, rows: tokens, columns: config.hiddenSize,
-                weight: block.qkvWeight, out: config.hiddenSize * 3,
-                bias: block.qkvBias)
-            let attention = attention(
-                qkv, tokens: tokens, positionIDs: positionIDs,
-                segmentLengths: segmentLengths)
-            let projected = VisionMath.linear(
-                attention, rows: tokens, columns: config.hiddenSize,
-                weight: block.projWeight, out: config.hiddenSize, bias: block.projBias)
-            for index in 0..<hidden.count { hidden[index] += projected[index] }
-
-            let normed2 = VisionMath.layerNorm(
-                hidden, rows: tokens, columns: config.hiddenSize,
-                weight: block.norm2Weight, bias: block.norm2Bias,
-                eps: config.layerNormEps)
-            let expanded = VisionMath.linear(
-                normed2, rows: tokens, columns: config.hiddenSize,
-                weight: block.fc1Weight, out: config.intermediateSize,
-                bias: block.fc1Bias)
-            let activated = VisionMath.geluTanh(expanded)
-            let contracted = VisionMath.linear(
-                activated, rows: tokens, columns: config.intermediateSize,
-                weight: block.fc2Weight, out: config.hiddenSize,
-                bias: block.fc2Bias)
-            for index in 0..<hidden.count { hidden[index] += contracted[index] }
+        for (layer, names) in blockNames.enumerated() {
+            hidden = try forwardBlock(
+                hidden, layer: layer, names: names, tokens: tokens,
+                positionIDs: positionIDs, segmentLengths: segmentLengths)
+            store.releaseResidentPages()
         }
 
         let normalized = VisionMath.layerNorm(
             hidden, rows: tokens, columns: config.hiddenSize,
-            weight: mergerNormWeight, bias: mergerNormBias,
+            weight: try store.float(named: "merger.norm.weight"),
+            bias: try store.float(named: "merger.norm.bias"),
             eps: config.layerNormEps)
         var merged = [Float](repeating: 0, count: (tokens / config.mergeUnit) * config.mergedHidden)
         for row in 0..<(tokens / config.mergeUnit) {
@@ -147,19 +187,69 @@ package final class VisionTower {
                 merged[source + index] = normalized[source + index]
             }
         }
-        let mergedFC1 = VisionMath.linear(
+        let mergedFC1 = try linear(
             merged, rows: tokens / config.mergeUnit, columns: config.mergedHidden,
-            weight: mergerFC1Weight, out: config.mergedHidden, bias: mergerFC1Bias)
+            weight: "merger.linear_fc1.weight",
+            bias: "merger.linear_fc1.bias",
+            out: config.mergedHidden)
         let mergedActivated = VisionMath.geluTanh(mergedFC1)
-        return VisionMath.linear(
+        let output = try linear(
             mergedActivated, rows: tokens / config.mergeUnit,
-            columns: config.mergedHidden, weight: mergerFC2Weight,
-            out: config.outHiddenSize, bias: mergerFC2Bias)
+            columns: config.mergedHidden,
+            weight: "merger.linear_fc2.weight",
+            bias: "merger.linear_fc2.bias",
+            out: config.outHiddenSize)
+        store.releaseResidentPages()
+        return output
+    }
+
+    /// One block. The weight arrays and their GPU buffers live only for this
+    /// call, then the mapped pages are dropped before the next block is read.
+    private func forwardBlock(
+        _ input: [Float], layer: Int, names: BlockNames, tokens: Int,
+        positionIDs: [Int32], segmentLengths: [Int]?
+    ) throws -> [Float] {
+        var hidden = input
+        let normed = VisionMath.layerNorm(
+            hidden, rows: tokens, columns: config.hiddenSize,
+            weight: try store.float(named: names.norm1Weight),
+            bias: try store.float(named: names.norm1Bias),
+            eps: config.layerNormEps)
+        let qkv = try linear(
+            normed, rows: tokens, columns: config.hiddenSize,
+            weight: names.qkvWeight, bias: names.qkvBias,
+            out: config.hiddenSize * 3)
+        let attention = try attention(
+            qkv, tokens: tokens, positionIDs: positionIDs,
+            segmentLengths: segmentLengths)
+        let projected = try linear(
+            attention, rows: tokens, columns: config.hiddenSize,
+            weight: names.projWeight, bias: names.projBias,
+            out: config.hiddenSize)
+        for index in 0..<hidden.count { hidden[index] += projected[index] }
+
+        let normed2 = VisionMath.layerNorm(
+            hidden, rows: tokens, columns: config.hiddenSize,
+            weight: try store.float(named: names.norm2Weight),
+            bias: try store.float(named: names.norm2Bias),
+            eps: config.layerNormEps)
+        let expanded = try linear(
+            normed2, rows: tokens, columns: config.hiddenSize,
+            weight: names.fc1Weight, bias: names.fc1Bias,
+            out: config.intermediateSize)
+        let activated = VisionMath.geluTanh(expanded)
+        let contracted = try linear(
+            activated, rows: tokens, columns: config.intermediateSize,
+            weight: names.fc2Weight, bias: names.fc2Bias,
+            out: config.hiddenSize)
+        for index in 0..<hidden.count { hidden[index] += contracted[index] }
+        return hidden
     }
 
     private func positionEmbedding(
         tokens: Int, indices: [Int32], weights: [Float]
-    ) -> [Float] {
+    ) throws -> [Float] {
+        let positionWeight = try store.float(named: "pos_embed.weight")
         var result = [Float](repeating: 0, count: tokens * config.hiddenSize)
         for token in 0..<tokens {
             for corner in 0..<config.mergeUnit {
@@ -178,7 +268,7 @@ package final class VisionTower {
     private func attention(
         _ qkv: [Float], tokens: Int, positionIDs: [Int32],
         segmentLengths: [Int]?
-    ) -> [Float] {
+    ) throws -> [Float] {
         let hidden = config.hiddenSize
         let headDim = config.headDim
         let scale = 1 / Float(headDim).squareRoot()
@@ -199,38 +289,75 @@ package final class VisionTower {
             VisionMath.applyAxialRoPE(
                 q: &q, k: &k, tokens: tokens, headDim: headDim,
                 positionIDs: positionIDs, theta: config.ropeTheta)
-            // Video attention is per frame (`cu_seqlens` splits the packed
-            // sequence); an image is one segment.
             var start = 0
             for length in segmentLengths ?? [tokens] {
                 let end = start + length
-                var scores = [Float](repeating: 0, count: length * length)
-                for row in start..<end {
-                    let rowBase = (row - start) * length
-                    for column in start..<end {
-                        var sum: Float = 0
-                        for dim in 0..<headDim {
-                            sum += q[row * headDim + dim] * k[column * headDim + dim]
-                        }
-                        scores[rowBase + column - start] = sum * scale
+                if let metal {
+                    let segment = start * headDim
+                    let count = length * headDim
+                    let qs = Array(q[segment..<(segment + count)])
+                    let ks = Array(k[segment..<(segment + count)])
+                    let vs = Array(v[segment..<(segment + count)])
+                    guard
+                        let attended = metal.attention(
+                            q: qs, k: ks, v: vs, tokens: length,
+                            headDim: headDim, scale: scale)
+                    else {
+                        throw VisionTowerError.io("MPS attention did not complete")
                     }
-                    VisionMath.softmaxInPlace(&scores, offset: rowBase, count: length)
-                }
-                for row in start..<end {
-                    let rowBase = (row - start) * length
-                    for dim in 0..<headDim {
-                        var sum: Float = 0
-                        for column in start..<end {
-                            sum +=
-                                scores[rowBase + column - start]
-                                * v[column * headDim + dim]
+                    for row in 0..<length {
+                        let target = (start + row) * hidden + head * headDim
+                        let source = row * headDim
+                        for dim in 0..<headDim {
+                            result[target + dim] = attended[source + dim]
                         }
-                        result[row * hidden + head * headDim + dim] = sum
+                    }
+                } else {
+                    let scalar = scalarAttention(
+                        q: q, k: k, v: v, start: start, length: length,
+                        headDim: headDim, scale: scale)
+                    for row in 0..<length {
+                        let target = (start + row) * hidden + head * headDim
+                        for dim in 0..<headDim {
+                            result[target + dim] = scalar[row * headDim + dim]
+                        }
                     }
                 }
                 start = end
             }
         }
         return result
+    }
+
+    private func scalarAttention(
+        q: [Float], k: [Float], v: [Float], start: Int, length: Int,
+        headDim: Int, scale: Float
+    ) -> [Float] {
+        var scores = [Float](repeating: 0, count: length * length)
+        for row in 0..<length {
+            let rowBase = row * length
+            let globalRow = start + row
+            for column in 0..<length {
+                let globalColumn = start + column
+                var sum: Float = 0
+                for dim in 0..<headDim {
+                    sum += q[globalRow * headDim + dim] * k[globalColumn * headDim + dim]
+                }
+                scores[rowBase + column] = sum * scale
+            }
+            VisionMath.softmaxInPlace(&scores, offset: rowBase, count: length)
+        }
+        var output = [Float](repeating: 0, count: length * headDim)
+        for row in 0..<length {
+            for dim in 0..<headDim {
+                var sum: Float = 0
+                for column in 0..<length {
+                    sum += scores[row * length + column]
+                        * v[(start + column) * headDim + dim]
+                }
+                output[row * headDim + dim] = sum
+            }
+        }
+        return output
     }
 }

@@ -36,27 +36,122 @@ public struct OpenAIGenerationResult: Equatable, Sendable {
     }
 }
 
+public struct OpenAIModelCapabilities: Codable, Equatable, Sendable {
+    public let vision: Bool
+    public let video: Bool
+    public let pdf: Bool
+    public let tools: Bool
+    public let reasoning: Bool
+    public let contextWindow: Int
+
+    public init(
+        vision: Bool = false, video: Bool = false, pdf: Bool = false,
+        tools: Bool = false, reasoning: Bool = false, contextWindow: Int
+    ) {
+        self.vision = vision
+        self.video = video
+        self.pdf = pdf
+        self.tools = tools
+        self.reasoning = reasoning
+        self.contextWindow = contextWindow
+    }
+
+    public static func textOnly(contextWindow: Int) -> OpenAIModelCapabilities {
+        OpenAIModelCapabilities(contextWindow: contextWindow)
+    }
+
+    /// Modalities a client may send, in wire order.
+    public var inputModalities: [String] {
+        var modalities = ["text"]
+        if vision { modalities.append("image") }
+        if pdf { modalities.append("pdf") }
+        if video { modalities.append("video") }
+        return modalities
+    }
+
+    public var isMultimodal: Bool { vision || video || pdf }
+}
+
 public struct OpenAIModelInfo: Codable, Equatable, Sendable {
+    public struct Architecture: Codable, Equatable, Sendable {
+        public let inputModalities: [String]
+        public let outputModalities: [String]
+
+        enum CodingKeys: String, CodingKey {
+            case inputModalities = "input_modalities"
+            case outputModalities = "output_modalities"
+        }
+
+        public init(_ capabilities: OpenAIModelCapabilities) {
+            self.inputModalities = capabilities.inputModalities
+            self.outputModalities = ["text"]
+        }
+    }
+
+    public struct Capabilities: Codable, Equatable, Sendable {
+        public let vision: Bool
+        public let video: Bool
+        public let pdf: Bool
+        public let tools: Bool
+        public let reasoning: Bool
+
+        public init(_ capabilities: OpenAIModelCapabilities) {
+            self.vision = capabilities.vision
+            self.video = capabilities.video
+            self.pdf = capabilities.pdf
+            self.tools = capabilities.tools
+            self.reasoning = capabilities.reasoning
+        }
+    }
+
+    public struct Meta: Codable, Equatable, Sendable {
+        public let nCtx: Int
+        public let multimodal: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case nCtx = "n_ctx"
+            case multimodal
+        }
+
+        public init(_ capabilities: OpenAIModelCapabilities) {
+            self.nCtx = capabilities.contextWindow
+            self.multimodal = capabilities.isMultimodal
+        }
+    }
+
     public let id: String
     public let object: String
     public let created: Int
     public let ownedBy: String
+    public let contextLength: Int?
+    public let maxModelLen: Int?
+    public let architecture: Architecture?
+    public let capabilities: Capabilities?
+    public let meta: Meta?
 
     enum CodingKeys: String, CodingKey {
-        case id, object, created
+        case id, object, created, architecture, capabilities, meta
         case ownedBy = "owned_by"
+        case contextLength = "context_length"
+        case maxModelLen = "max_model_len"
     }
 
     public init(
         id: String = "qwen3.8-flash-next-hybrid",
         object: String = "model",
         created: Int = Int(Date().timeIntervalSince1970),
-        ownedBy: String = "ttdd"
+        ownedBy: String = "ttdd",
+        modelCapabilities: OpenAIModelCapabilities? = nil
     ) {
         self.id = id
         self.object = object
         self.created = created
         self.ownedBy = ownedBy
+        self.contextLength = modelCapabilities?.contextWindow
+        self.maxModelLen = modelCapabilities?.contextWindow
+        self.architecture = modelCapabilities.map(Architecture.init)
+        self.capabilities = modelCapabilities.map(Capabilities.init)
+        self.meta = modelCapabilities.map(Meta.init)
     }
 }
 
@@ -141,8 +236,7 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
                     }
                 case "file", "input_file":
                     if let raw = part.file?.file_data ?? part.file?.data ?? part.file_data ?? part.url {
-                        let defaultMime = part.file?.mime_type
-                            ?? ((part.file?.filename?.lowercased().hasSuffix(".pdf") == true) ? "application/pdf" : "application/pdf")
+                        let defaultMime = part.file?.mime_type ?? "application/pdf"
                         let (mime, data) = try Self.decodeMediaPayload(raw, defaultMime: defaultMime)
                         if mime.contains("video") {
                             media.append(.video(data))
@@ -155,6 +249,12 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
                             pieces.append("<|vision_start|><|image_pad|><|vision_end|>")
                         }
                     }
+                case "input_audio", "audio_url", "input_audio_url":
+                    throw DecodingError.dataCorrupted(
+                        .init(
+                            codingPath: [CodingKeys.content],
+                            debugDescription:
+                                "audio input is not supported by this model; send text, image, PDF, or video"))
                 default:
                     if let t = part.text { pieces.append(t) }
                 }
@@ -182,6 +282,13 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
                 throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "invalid base64 media data URL"))
             }
             return (mime, decoded)
+        }
+        if raw.contains("://") {
+            throw DecodingError.dataCorrupted(
+                .init(
+                    codingPath: [],
+                    debugDescription:
+                        "remote media URLs are not fetched; send a data: base64 URL"))
         }
         if let decoded = Data(base64Encoded: raw, options: .ignoreUnknownCharacters) {
             return (defaultMime, decoded)
@@ -276,15 +383,18 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     private let chatPromptFormatter: ([OpenAIChatMessage]) throws -> String
     private let modelID: String
     private let modelCreated: Int
+    private let modelCapabilities: OpenAIModelCapabilities?
 
     public init(
         modelID: String = "qwen3.8-flash-next-hybrid",
+        modelCapabilities: OpenAIModelCapabilities? = nil,
         readinessCheck: @escaping () -> Bool,
         chatPromptFormatter: (([OpenAIChatMessage]) throws -> String)? = nil,
         generateText: @escaping (String, Int) throws -> (text: String, promptTokens: Int, completionTokens: Int)
     ) {
         self.modelID = modelID
         self.modelCreated = Int(Date().timeIntervalSince1970)
+        self.modelCapabilities = modelCapabilities
         self.readinessCheck = readinessCheck
         self.chatPromptFormatter = chatPromptFormatter ?? Self.defaultChatPrompt
         self.generateText = { prompt, _, maxTokens, emit in
@@ -301,6 +411,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
 
     public init(
         modelID: String = "qwen3.8-flash-next-hybrid",
+        modelCapabilities: OpenAIModelCapabilities? = nil,
         readinessCheck: @escaping () -> Bool,
         chatPromptFormatter: (([OpenAIChatMessage]) throws -> String)? = nil,
         generateText: @escaping (
@@ -309,6 +420,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     ) {
         self.modelID = modelID
         self.modelCreated = Int(Date().timeIntervalSince1970)
+        self.modelCapabilities = modelCapabilities
         self.readinessCheck = readinessCheck
         self.chatPromptFormatter = chatPromptFormatter ?? Self.defaultChatPrompt
         self.generateText = { prompt, _, maxTokens, emit in
@@ -318,6 +430,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
 
     public init(
         modelID: String = "qwen3.8-flash-next-hybrid",
+        modelCapabilities: OpenAIModelCapabilities? = nil,
         readinessCheck: @escaping () -> Bool,
         chatPromptFormatter: (([OpenAIChatMessage]) throws -> String)? = nil,
         generateMultimodal: @escaping (
@@ -326,6 +439,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     ) {
         self.modelID = modelID
         self.modelCreated = Int(Date().timeIntervalSince1970)
+        self.modelCapabilities = modelCapabilities
         self.readinessCheck = readinessCheck
         self.chatPromptFormatter = chatPromptFormatter ?? Self.defaultChatPrompt
         self.generateText = generateMultimodal
@@ -349,7 +463,9 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             }
             return errorResponse(503, "Service Unavailable", "cluster not ready", type: "service_unavailable")
         case ("GET", "/v1/models"):
-            let model = OpenAIModelInfo(id: modelID, created: modelCreated)
+            let model = OpenAIModelInfo(
+                id: modelID, created: modelCreated,
+                modelCapabilities: modelCapabilities)
             guard let data = try? JSONEncoder().encode(OpenAIModelList(models: [model])) else {
                 return errorResponse(500, "Internal Server Error", "failed to encode model list", type: "server_error")
             }
@@ -865,14 +981,17 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
             if raw.count > OpenAIClusterRouter.maxRequestBytes + Self.maxHeaderBytes {
                 throw OpenAIHTTPRequestError.payloadTooLarge
             }
-            if expectedCount == nil, let headerEnd = raw.range(of: Data("\r\n\r\n".utf8)) {
-                guard headerEnd.lowerBound <= Self.maxHeaderBytes else {
+            if expectedCount == nil {
+                if let headerEnd = raw.range(of: Data("\r\n\r\n".utf8)) {
+                    guard headerEnd.lowerBound <= Self.maxHeaderBytes else {
+                        throw OpenAIHTTPRequestError.headerTooLarge
+                    }
+                    let length = try OpenAIHTTPRequest.bodyLength(
+                        header: Data(raw[..<headerEnd.lowerBound]))
+                    expectedCount = headerEnd.upperBound + length
+                } else if raw.count > Self.maxHeaderBytes {
                     throw OpenAIHTTPRequestError.headerTooLarge
                 }
-                let length = try OpenAIHTTPRequest.bodyLength(header: Data(raw[..<headerEnd.lowerBound]))
-                expectedCount = headerEnd.upperBound + length
-            } else if raw.count > Self.maxHeaderBytes {
-                throw OpenAIHTTPRequestError.headerTooLarge
             }
         }
         return try OpenAIHTTPRequest.parse(raw)

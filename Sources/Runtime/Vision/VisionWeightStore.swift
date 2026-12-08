@@ -94,8 +94,17 @@ package final class VisionWeightStore: @unchecked Sendable {
 
     package var tensorNames: [String] { metadata.keys.sorted() }
 
+    /// Drops the mapped pages from the resident set. The sidecar is read once
+    /// per forward; keeping ~900 MB of clean file-backed pages resident on an
+    /// 8 GB node competes with the expert cache. The mapping stays valid and a
+    /// later read faults the page back in.
+    package func releaseResidentPages() {
+        guard length > 0 else { return }
+        _ = madvise(base, length, MADV_PAGEOUT)
+    }
+
     package func shape(of name: String) -> [Int]? {
-        metadata[name]?.shape
+        (metadata[name] ?? metadata["model.visual." + name])?.shape
     }
 
     /// One tensor as row-major Float32. A name may be given with or without the

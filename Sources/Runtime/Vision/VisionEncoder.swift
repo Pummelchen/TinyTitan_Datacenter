@@ -12,8 +12,8 @@ package enum VisionEncoder {
     package static func encode(
         image data: Data, sidecar: URL, config: VisionTowerConfig
     ) throws -> EncodedMedia {
-        let tower = try TowerCache.shared.tower(
-            for: sidecar, config: config)
+        let tower = try VisionTower(
+            config: config, store: VisionWeightStore(path: sidecar))
         let processed = try VisionImage.patches(data: data, config: config)
         let tokens = processed.patches.count / config.patchElements
         let sampler = try VisionPositions.sampler(
@@ -50,7 +50,8 @@ package enum VisionEncoder {
                 temporal: processed.gridT),
             side: config.positionGridSide, merge: config.spatialMergeSize,
             alignCorners: config.positionAlignCorners)
-        let tower = try TowerCache.shared.tower(for: sidecar, config: config)
+        let tower = try VisionTower(
+            config: config, store: VisionWeightStore(path: sidecar))
         let rows = try tower.forward(
             patches: processed.patches,
             tokens: processed.patches.count / config.patchElements,
@@ -71,23 +72,5 @@ package enum VisionEncoder {
             frameTokenCount: frameTokenCount, groupCount: processed.gridT,
             hiddenSize: config.outHiddenSize, rows: rows,
             timestamps: groupTimestamps)
-    }
-
-    /// One loaded tower per (sidecar, geometry).
-    ///
-    /// unchecked-invariant: `VisionTower` holds only immutable weights after
-    /// `init` and every `forward` allocates its own scratch, so concurrent
-    /// reads are safe; the lock guards the cache dictionary, not the tower.
-    private final class TowerCache: @unchecked Sendable {
-        static let shared = TowerCache()
-        private let lock = NSLock()
-        private var towers: [String: VisionTower] = [:]
-
-        func tower(for url: URL, config: VisionTowerConfig) throws -> VisionTower {
-            // On 8 GB cluster nodes, release the ~898 MB vision tower after each
-            // media encode so it does not compete with the 3,840-slot expert cache.
-            let store = try VisionWeightStore(path: url)
-            return try VisionTower(config: config, store: store)
-        }
     }
 }

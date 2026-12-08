@@ -750,7 +750,13 @@ public enum ServeCommand {
 
         let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: options.tokenizerPath)
         var nextRequestID = 1
+        let visionAvailable = Qwen38VisionEncoder.isAvailable(in: options.packagesDirectory)
+        let advertisedCapabilities = OpenAIModelCapabilities(
+            vision: visionAvailable, video: visionAvailable, pdf: visionAvailable,
+            tools: false, reasoning: false,
+            contextWindow: ServeCommand.maxPromptTokens)
         let router = OpenAIClusterRouter(
+            modelCapabilities: advertisedCapabilities,
             readinessCheck: { lifecycle.isReady },
             chatPromptFormatter: { messages in
                 try tokenizer.formatChatPrompt(messages: messages.map {
@@ -930,31 +936,8 @@ public enum ServeCommand {
         var tokens: [Int] = []
         var mediaPositions: [Int] = []
         var mediaRows: [[Float]] = []
-        var attachIdx = 0
-        var cursor = prompt.startIndex
 
-        while cursor < prompt.endIndex {
-            let nextImg = prompt.range(of: imageMarker, range: cursor..<prompt.endIndex)
-            let nextVid = prompt.range(of: videoMarker, range: cursor..<prompt.endIndex)
-            let nextRange: Range<String.Index>?
-            switch (nextImg, nextVid) {
-            case (let a?, let b?): nextRange = a.lowerBound <= b.lowerBound ? a : b
-            case (let a?, nil): nextRange = a
-            case (nil, let b?): nextRange = b
-            case (nil, nil): nextRange = nil
-            }
-            guard let range = nextRange else {
-                tokens.append(contentsOf: tokenizer.encode(String(prompt[cursor..<prompt.endIndex])))
-                break
-            }
-            if cursor < range.lowerBound {
-                tokens.append(contentsOf: tokenizer.encode(String(prompt[cursor..<range.lowerBound])))
-            }
-            guard attachIdx < attachments.count else {
-                throw OpenAIServerError.invalidRequest("media marker count exceeds attachments")
-            }
-            let attachment = attachments[attachIdx]
-            attachIdx += 1
+        func appendAttachment(_ attachment: OpenAIMediaAttachment) throws {
             switch attachment {
             case .image(let data):
                 let encoded = try Qwen38VisionEncoder.encode(image: data, packagesRoot: packagesRoot)
@@ -1008,7 +991,42 @@ public enum ServeCommand {
                     tokens.append(veID)
                 }
             }
+        }
+
+        var attachIdx = 0
+        var cursor = prompt.startIndex
+
+        while cursor < prompt.endIndex {
+            let nextImg = prompt.range(of: imageMarker, range: cursor..<prompt.endIndex)
+            let nextVid = prompt.range(of: videoMarker, range: cursor..<prompt.endIndex)
+            let nextRange: Range<String.Index>?
+            switch (nextImg, nextVid) {
+            case (let a?, let b?): nextRange = a.lowerBound <= b.lowerBound ? a : b
+            case (let a?, nil): nextRange = a
+            case (nil, let b?): nextRange = b
+            case (nil, nil): nextRange = nil
+            }
+            guard let range = nextRange else {
+                tokens.append(contentsOf: tokenizer.encode(String(prompt[cursor..<prompt.endIndex])))
+                break
+            }
+            if cursor < range.lowerBound {
+                tokens.append(contentsOf: tokenizer.encode(String(prompt[cursor..<range.lowerBound])))
+            }
+            guard attachIdx < attachments.count else {
+                throw OpenAIServerError.invalidRequest("media marker count exceeds attachments")
+            }
+            try appendAttachment(attachments[attachIdx])
+            attachIdx += 1
             cursor = range.upperBound
+        }
+        // A client may attach media without the template's placeholder (some
+        // clients emit only the media part). Append what is left instead of
+        // silently answering text-only, which is the failure this path exists
+        // to prevent.
+        while attachIdx < attachments.count {
+            try appendAttachment(attachments[attachIdx])
+            attachIdx += 1
         }
         return (tokens, mediaPositions, mediaRows)
     }

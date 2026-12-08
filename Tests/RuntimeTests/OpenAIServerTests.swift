@@ -23,6 +23,61 @@ final class OpenAIServerTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(model["created"] as? Int), 0)
     }
 
+    func testModelsEndpointAdvertisesInstalledMediaCapabilities() throws {
+        let capabilities = OpenAIModelCapabilities(
+            vision: true, video: true, pdf: true, contextWindow: 262_144)
+        let router = OpenAIClusterRouter(
+            modelCapabilities: capabilities,
+            readinessCheck: { true },
+            generateText: { _, _ in ("ok", 1, 1) }
+        )
+        let models = router.handle(method: "GET", path: "/v1/models", body: Data())
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: models.body) as? [String: Any])
+        let model = try XCTUnwrap((object["data"] as? [[String: Any]])?.first)
+        XCTAssertEqual(model["context_length"] as? Int, 262_144)
+        XCTAssertEqual(model["max_model_len"] as? Int, 262_144)
+        let architecture = try XCTUnwrap(model["architecture"] as? [String: Any])
+        XCTAssertEqual(
+            architecture["input_modalities"] as? [String],
+            ["text", "image", "pdf", "video"])
+        let flags = try XCTUnwrap(model["capabilities"] as? [String: Any])
+        XCTAssertEqual(flags["vision"] as? Bool, true)
+        XCTAssertEqual(flags["pdf"] as? Bool, true)
+        XCTAssertEqual(flags["video"] as? Bool, true)
+        XCTAssertEqual(flags["tools"] as? Bool, false)
+        let meta = try XCTUnwrap(model["meta"] as? [String: Any])
+        XCTAssertEqual(meta["n_ctx"] as? Int, 262_144)
+        XCTAssertEqual(meta["multimodal"] as? Bool, true)
+    }
+
+    func testTextOnlyModelAdvertisesNoMedia() throws {
+        let router = OpenAIClusterRouter(
+            modelCapabilities: .textOnly(contextWindow: 32_768),
+            readinessCheck: { true },
+            generateText: { _, _ in ("ok", 1, 1) }
+        )
+        let models = router.handle(method: "GET", path: "/v1/models", body: Data())
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: models.body) as? [String: Any])
+        let model = try XCTUnwrap((object["data"] as? [[String: Any]])?.first)
+        let architecture = try XCTUnwrap(model["architecture"] as? [String: Any])
+        XCTAssertEqual(architecture["input_modalities"] as? [String], ["text"])
+        let flags = try XCTUnwrap(model["capabilities"] as? [String: Any])
+        XCTAssertEqual(flags["vision"] as? Bool, false)
+        XCTAssertEqual((model["meta"] as? [String: Any])?["multimodal"] as? Bool, false)
+    }
+
+    func testAudioContentPartIsRejectedExplicitly() throws {
+        let body = Data("""
+        {"model":"m","messages":[{"role":"user","content":[
+          {"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}
+        ]}]}
+        """.utf8)
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(OpenAIChatCompletionRequest.self, from: body))
+    }
+
     func testChatPromptUsesExactChatMLForSystemUserAndAssistantTurns() throws {
         var capturedPrompt = ""
         let router = OpenAIClusterRouter(
@@ -302,7 +357,21 @@ final class OpenAIServerTests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
     }
 
+    func testLargeBodyIsNotMistakenForHeaders() throws {
+        let body = "{\"model\":\"qwen3.8-flash-next-hybrid\",\"prompt\":\""
+            + String(repeating: "x", count: 200_000) + "\"}"
+        let header = "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+            + "Content-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n\r\n"
+        let response = try serveRaw(Data(header.utf8) + Data(body.utf8))
+        let text = String(decoding: response, as: UTF8.self)
+        XCTAssertTrue(text.contains("HTTP/1.1 200"), String(text.prefix(200)))
+    }
+
     private func serveRaw(_ request: String) throws -> Data {
+        try serveRaw(Data(request.utf8))
+    }
+
+    private func serveRaw(_ request: Data) throws -> Data {
         let router = OpenAIClusterRouter(
             readinessCheck: { true },
             generateText: { _, _ in ("ok", 1, 1) }
@@ -328,11 +397,15 @@ final class OpenAIServerTests: XCTestCase {
         }
         XCTAssertEqual(connected, 0)
         defer { Darwin.close(client) }
-        let bytes = Array(request.utf8)
-        let written = bytes.withUnsafeBytes { pointer in
-            Darwin.write(client, pointer.baseAddress, bytes.count)
+        let bytes = [UInt8](request)
+        var offset = 0
+        while offset < bytes.count {
+            let written = bytes.withUnsafeBytes { pointer in
+                Darwin.write(client, pointer.baseAddress! + offset, bytes.count - offset)
+            }
+            XCTAssertGreaterThan(written, 0)
+            offset += written
         }
-        XCTAssertEqual(written, bytes.count)
         Darwin.shutdown(client, SHUT_WR)
         var response = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)

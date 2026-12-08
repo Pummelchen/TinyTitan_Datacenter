@@ -1,6 +1,10 @@
 # Vision input requirement — Qwen 3.8 Flash Next
 
-**Status: recorded requirement, not implemented.** Owner direction (2026-12-04): TTDD must support vision inputs for Qwen 3.8 Flash Next — images first, and video if the model/checkpoint supports temporal or multi-frame input.
+**Status: implemented and physically qualified on 2026-12-08 — images, PDF, and
+video run through the GPU vision tower; see [media input
+qualification](2026-12-08-media-input-qualification.md).** Owner direction
+(2026-12-04): TTDD must support vision inputs for Qwen 3.8 Flash Next — images
+first, and video if the model/checkpoint supports temporal or multi-frame input.
 
 ## Scope
 

@@ -49,7 +49,7 @@ public struct EncodedVideo: Sendable, Equatable {
 public enum Qwen38VisionEncoder {
     /// 27 blocks of 1152, 16 heads, patch 16, temporal 2, merge 2, learned
     /// 48x48 positions, 4608 -> 2560 merger matching Qwen3.8-Flash-Next `vision_config`.
-    internal static let config = VisionTowerConfig(
+    package static let config = VisionTowerConfig(
         depth: 27, hiddenSize: 1_152, numHeads: 16, intermediateSize: 4_304,
         patchSize: 16, temporalPatchSize: 2, spatialMergeSize: 2,
         positionEmbeddings: 2_304, outHiddenSize: 2_560, ropeTheta: 10_000,
@@ -63,6 +63,11 @@ public enum Qwen38VisionEncoder {
     public static let visionEndToken = "<|vision_end|>"
     public static let imagePadToken = "<|image_pad|>"
     public static let videoPadToken = "<|video_pad|>"
+
+    /// The backend media encoding will use. Production requires `metal`.
+    public static var backend: String {
+        VisionMetal.shared == nil ? "unavailable" : "metal"
+    }
 
     public static func sidecar(in packagesRoot: URL) -> URL {
         packagesRoot.appendingPathComponent(sidecarRelativePath)

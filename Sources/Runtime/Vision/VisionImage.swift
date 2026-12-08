@@ -21,10 +21,35 @@ package enum VisionImage {
     /// Decodes PNG/JPEG (anything ImageIO reads) to row-major RGB8, top-left
     /// origin, no EXIF rotation — the same orientation PIL's `Image.open`
     /// presents to the reference processor.
-    package static func decode(_ data: Data) throws -> RGB {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-            let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        else {
+    ///
+    /// `maxPixelSize` bounds the decoded bitmap before it is allocated. The
+    /// processor never needs more than `2 * sqrt(maxPixels)` on the long edge
+    /// (8192 px for the shipped tower), so a much larger source is downsampled
+    /// by ImageIO instead of materialising a multi-gigabyte RGBA buffer.
+    package static func decode(
+        _ data: Data, maxPixelSize: Int = 8_192
+    ) throws -> RGB {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            throw VisionTowerError.io("image data is not a decodable image")
+        }
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+            as? [CFString: Any]
+        let sourceWidth = properties?[kCGImagePropertyPixelWidth] as? Int ?? 0
+        let sourceHeight = properties?[kCGImagePropertyPixelHeight] as? Int ?? 0
+        let image: CGImage?
+        if max(sourceWidth, sourceHeight) > maxPixelSize {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: false,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            image = CGImageSourceCreateThumbnailAtIndex(
+                source, 0, options as CFDictionary)
+        } else {
+            image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        }
+        guard let image else {
             throw VisionTowerError.io("image data is not a decodable image")
         }
         let width = image.width

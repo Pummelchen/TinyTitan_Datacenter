@@ -4,6 +4,11 @@ import Foundation
 /// Samples frames from a video file into RGB images and their presentation
 /// times. The reference processor defaults to 2 fps, at least 4 and at most
 /// 768 frames; this keeps the same bounds and evenly spaced indices.
+///
+/// AVFoundation is the decoder. A container it refuses (an unusual profile, a
+/// codec without a system decoder) is transcoded once with ffmpeg and retried,
+/// because a client's clip should not fail on a container quirk when the
+/// pictures are readable.
 package enum VideoFrameSampler {
     package struct Sampled: Sendable {
         package let frames: [VisionImage.RGB]
@@ -25,6 +30,33 @@ package enum VideoFrameSampler {
     package static func sample(
         video data: Data, fps: Double = 2,
         minFrames: Int = 4, maxFrames: Int = 768
+    ) async throws -> Sampled {
+        do {
+            return try await sampleOnce(
+                video: data, fps: fps, minFrames: minFrames, maxFrames: maxFrames)
+        } catch Failure.unreadable(let detail) {
+            // One transcode attempt, then one retry. A second failure is
+            // reported with both causes rather than looping.
+            let transcoded: Data
+            do {
+                transcoded = try transcode(data)
+            } catch {
+                throw Failure.unreadable(
+                    "\(detail); ffmpeg transcode unavailable: \(error)")
+            }
+            do {
+                return try await sampleOnce(
+                    video: transcoded, fps: fps, minFrames: minFrames,
+                    maxFrames: maxFrames)
+            } catch {
+                throw Failure.unreadable(
+                    "\(detail); the transcoded clip also failed: \(error)")
+            }
+        }
+    }
+
+    private static func sampleOnce(
+        video data: Data, fps: Double, minFrames: Int, maxFrames: Int
     ) async throws -> Sampled {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("tinytitan-video-\(UUID().uuidString)")
@@ -85,5 +117,86 @@ package enum VideoFrameSampler {
             }
         }
         return Sampled(frames: frames, times: times)
+    }
+
+    /// Re-encode to H.264/yuv420p, the profile AVFoundation decodes everywhere.
+    /// `avconvert` is part of macOS and is tried first; ffmpeg is a secondary
+    /// fallback for clips the system exporter also refuses. The output is
+    /// bounded by the same 512 MiB ceiling as a media body.
+    private static func transcode(_ data: Data) throws -> Data {
+        guard data.count <= 512 * 1024 * 1024 else {
+            throw Failure.unreadable("the clip is too large to transcode")
+        }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tinytitan-transcode-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let input = directory.appendingPathComponent("input.mp4")
+        try data.write(to: input)
+
+        var failures: [String] = []
+        for tool in ["avconvert", "ffmpeg"] {
+            let output = directory.appendingPathComponent("output-\(tool).mp4")
+            do {
+                try run(tool: tool, input: input, output: output)
+                return try Data(contentsOf: output)
+            } catch {
+                failures.append("\(tool): \(error)")
+            }
+        }
+        throw Failure.unreadable(
+            "the clip could not be transcoded (\(failures.joined(separator: "; ")))")
+    }
+
+    private static func run(tool: String, input: URL, output: URL) throws {
+        let arguments: [String]
+        let executable: String
+        switch tool {
+        case "avconvert":
+            executable = "/usr/bin/avconvert"
+            arguments = [
+                // HighestQuality can remux a clip AVFoundation already
+                // refuses; 640x480 forces a decode/encode pass. The tower's
+                // own processor downsizes to at most 32x32x768 anyway.
+                "--preset", "Preset640x480",
+                "--source", input.path,
+                "--output", output.path,
+            ]
+        default:
+            executable = "/usr/bin/env"
+            arguments = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-i", input.path,
+                "-c:v", "libx264", "-preset", "veryfast",
+                "-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart",
+                output.path,
+            ]
+        }
+        guard FileManager.default.isExecutableFile(atPath: executable) else {
+            throw Failure.unreadable("\(executable) is not available")
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            throw Failure.unreadable("cannot start \(executable): \(error)")
+        }
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw Failure.unreadable(
+                "\(tool) exited \(process.terminationStatus)")
+        }
+        guard FileManager.default.fileExists(atPath: output.path) else {
+            throw Failure.unreadable("\(tool) produced no output")
+        }
+        let size = (try? output.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        guard size > 0 else {
+            throw Failure.unreadable("\(tool) produced no output")
+        }
     }
 }
