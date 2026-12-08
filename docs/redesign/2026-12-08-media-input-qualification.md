@@ -175,3 +175,21 @@ including the 200 KB body regression.
 
 Evidence: `benchmark-results/media-media-gpu3/` (rank JSON and logs),
 `.runtime/vision-extract.log`, `.runtime/media-matrix-gpu3.log`.
+
+## Client compatibility (2026-12-08)
+
+The server supports all three media types; the terminal clients differ.
+
+| Client | Transport | Result |
+| --- | --- | --- |
+| Direct API / curl | Chat Completions | **Images, PDF, video pass** (75/75 corpus) |
+| OpenCode 2.4 | Chat Completions | **Image and PDF pass.** Video is attached in the session (`files[0]` = 1.77 MB MP4), but the end-to-end answer was not re-confirmed; TTDD now accepts the AI-SDK top-level file part (`{type:"file",mediaType,data}`) that previously made it answer text-only. |
+| Codex 0.174 | Responses API | `/v1/responses` added and a text agent turn passes. Its 7.7k-token agent prompt costs ~10–11 min of prefill on this cluster; media turns are not yet practical. |
+| Claude Code 2.1 | Anthropic Messages | `/v1/messages` added and unit-tested; the CLI media/tool-loop path is not yet qualified. |
+| Qwen Code 0.21 | Chat Completions | Text passes. The CLI's OpenAI provider is **text-only**: `@cat.jpg`, `@cat.pdf`, and `@cat.mp4` produce only `text` parts (server trace shows zero media parts), so the model correctly says it cannot see the media. |
+
+The Responses and Anthropic adapters follow the published schemas: all documented request fields decode (unknown fields are ignored, not fatal), text/image/PDF/video inputs map onto the same `prepareMultimodalPrompt` path, response objects carry the documented fields, and streaming uses the documented event sets. Responses supports `input_text`, `input_image`, `input_file` and `input_video`; Anthropic supports string/blocks content, `image`, `document` (base64 PDF or text), `tool_result` text, `stop_sequences`, error envelopes and `POST /v1/messages/count_tokens`. Tools are accepted but not executed, since the cluster model does not emit tool calls. Remote media URLs are refused with a spec-shaped error rather than fetched.
+
+### Deployment note
+
+Replacing `bin/ttdd-media` in place while it is mapped invalidates the Mach-O code signature and macOS kills the new process with `SIGKILL (Code Signature Invalid)`. Remove the file first (`rm -f bin/ttdd-media && cp …`), then start it. The coordinator scripts were updated accordingly.

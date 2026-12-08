@@ -357,6 +357,130 @@ final class OpenAIServerTests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
     }
 
+    func testResponsesEndpointMapsTextAndImage() throws {
+        var capturedAttachments: [OpenAIMediaAttachment] = []
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateMultimodal: { _, attachments, _, _ in
+                capturedAttachments = attachments
+                return OpenAIGenerationResult(text: "ok", promptTokens: 1, completionTokens: 1, finishReason: .stop)
+            }
+        )
+        let image = Data([0xFF, 0xD8, 0xFF, 0xD9]).base64EncodedString()
+        let body = Data("""
+        {"model":"qwen3.8-flash-next-hybrid","max_output_tokens":8,
+         "input":[{"type":"message","role":"user","content":[
+           {"type":"input_text","text":"what is this"},
+           {"type":"input_image","image_url":"data:image/jpeg;base64,\(image)"}]}]}
+        """.utf8)
+        let response = router.handle(method: "POST", path: "/v1/responses", body: body)
+        XCTAssertEqual(response.statusCode, 200, String(decoding: response.body, as: UTF8.self))
+        XCTAssertEqual(capturedAttachments.count, 1)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+        XCTAssertEqual(object["object"] as? String, "response")
+        let output = try XCTUnwrap(object["output"] as? [[String: Any]])
+        let content = try XCTUnwrap(output.first?["content"] as? [[String: Any]])
+        XCTAssertEqual(content.first?["text"] as? String, "ok")
+    }
+
+    func testAnthropicMessagesEndpointMapsTextAndPDF() throws {
+        var capturedAttachments: [OpenAIMediaAttachment] = []
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateMultimodal: { _, attachments, _, _ in
+                capturedAttachments = attachments
+                return OpenAIGenerationResult(text: "ok", promptTokens: 1, completionTokens: 1, finishReason: .stop)
+            }
+        )
+        let pdf = Data([0x25, 0x50, 0x44, 0x46]).base64EncodedString()
+        let body = Data("""
+        {"model":"qwen3.8-flash-next-hybrid","max_tokens":16,
+         "messages":[{"role":"user","content":[
+           {"type":"text","text":"title?"},
+           {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"\(pdf)"}}]}]}
+        """.utf8)
+        let response = router.handle(method: "POST", path: "/v1/messages", body: body)
+        XCTAssertEqual(response.statusCode, 200, String(decoding: response.body, as: UTF8.self))
+        XCTAssertEqual(capturedAttachments.count, 1)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+        XCTAssertEqual(object["type"] as? String, "message")
+        let content = try XCTUnwrap(object["content"] as? [[String: Any]])
+        XCTAssertEqual(content.first?["text"] as? String, "ok")
+    }
+
+    func testResponsesAndAnthropicStreamComplete() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("ok", 1, 1) }
+        )
+        for (path, body) in [
+            ("/v1/responses", Data(#"{"model":"qwen3.8-flash-next-hybrid","input":"hi","stream":true}"#.utf8)),
+            ("/v1/messages", Data(#"{"model":"qwen3.8-flash-next-hybrid","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#.utf8)),
+        ] {
+            var written = Data()
+            let response = router.handle(
+                method: "POST", path: path, body: body,
+                streamEventWriter: { written.append($0) })
+            XCTAssertEqual(response.statusCode, 200)
+            let text = String(decoding: written, as: UTF8.self)
+            XCTAssertTrue(text.contains(path == "/v1/responses" ? "response.completed" : "message_stop"), text)
+        }
+    }
+
+    func testResponsesVideoInputAndCountTokens() throws {
+        var captured: [OpenAIMediaAttachment] = []
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateMultimodal: { _, attachments, _, _ in
+                captured = attachments
+                return OpenAIGenerationResult(text: "ok", promptTokens: 1, completionTokens: 1, finishReason: .stop)
+            }
+        )
+        let video = Data([0x00, 0x00, 0x00, 0x18]).base64EncodedString()
+        let body = Data("""
+        {"model":"qwen3.8-flash-next-hybrid","max_output_tokens":8,
+         "input":[{"type":"message","role":"user","content":[
+           {"type":"input_text","text":"what is this"},
+           {"type":"input_video","video_url":"data:video/mp4;base64,\(video)"}]}]}
+        """.utf8)
+        let response = router.handle(method: "POST", path: "/v1/responses", body: body)
+        XCTAssertEqual(response.statusCode, 200, String(decoding: response.body, as: UTF8.self))
+        XCTAssertEqual(captured.count, 1)
+        if case .video = captured[0] {} else { XCTFail("expected a video attachment") }
+
+        let count = router.handle(
+            method: "POST", path: "/v1/messages/count_tokens",
+            body: Data(#"{"model":"qwen3.8-flash-next-hybrid","messages":[{"role":"user","content":"hello world"}]}"#.utf8))
+        XCTAssertEqual(count.statusCode, 200)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: count.body) as? [String: Any])
+        XCTAssertGreaterThan(object["input_tokens"] as? Int ?? 0, 0)
+    }
+
+    func testAnthropicStopSequenceAndToolResult() throws {
+        var capturedPrompt = ""
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateMultimodal: { prompt, _, _, _ in
+                capturedPrompt = prompt
+                return OpenAIGenerationResult(text: "helloSTOPworld", promptTokens: 1, completionTokens: 1, finishReason: .stop)
+            }
+        )
+        let body = Data("""
+        {"model":"qwen3.8-flash-next-hybrid","max_tokens":16,"stop_sequences":["STOP"],
+         "messages":[
+           {"role":"user","content":[
+             {"type":"tool_result","content":[{"type":"text","text":"tool says hi"}]},
+             {"type":"text","text":"continue"}]}]}
+        """.utf8)
+        let response = router.handle(method: "POST", path: "/v1/messages", body: body)
+        XCTAssertEqual(response.statusCode, 200, String(decoding: response.body, as: UTF8.self))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+        let content = try XCTUnwrap(object["content"] as? [[String: Any]])
+        XCTAssertEqual(content.first?["text"] as? String, "hello")
+        XCTAssertEqual(object["stop_reason"] as? String, "stop_sequence")
+        XCTAssertTrue(capturedPrompt.contains("tool says hi"), capturedPrompt)
+    }
+
     func testLargeBodyIsNotMistakenForHeaders() throws {
         let body = "{\"model\":\"qwen3.8-flash-next-hybrid\",\"prompt\":\""
             + String(repeating: "x", count: 200_000) + "\"}"

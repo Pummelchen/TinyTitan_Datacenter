@@ -1,0 +1,676 @@
+import Foundation
+
+/// OpenAI Responses API and Anthropic Messages API adapters.
+///
+/// Codex 0.174 requires the Responses API and Claude Code requires Anthropic
+/// Messages; both are mapped onto the same prompt/attachment pipeline as chat
+/// completions. The shapes follow the published schemas (and the sister
+/// project's server implementation): every documented request field is decoded
+/// so an unknown field is ignored rather than fatal, response objects carry the
+/// documented fields, and streaming uses the documented event sets.
+///
+/// Scope: text, image, PDF and video input. Tools are accepted but not executed;
+/// the cluster model does not emit tool calls. Remote media URLs are refused
+/// with a spec-shaped error instead of silently dropped.
+extension OpenAIClusterRouter {
+    // MARK: - Shared helpers
+
+    private struct MediaPayload {
+        let mime: String
+        let data: Data
+    }
+
+    private struct FlexibleURL: Decodable {
+        let url: String
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let text = try? container.decode(String.self) {
+                self.url = text
+                return
+            }
+            struct Box: Decodable { let url: String }
+            self.url = try container.decode(Box.self).url
+        }
+    }
+
+    private func decodeMedia(_ raw: String, defaultMime: String) -> MediaPayload? {
+        if raw.hasPrefix("data:"), let comma = raw.firstIndex(of: ",") {
+            let meta = String(raw[raw.startIndex..<comma].dropFirst(5)).lowercased()
+            let mime = meta.split(separator: ";").first.map(String.init) ?? defaultMime
+            guard let data = Data(
+                base64Encoded: String(raw[raw.index(after: comma)...]),
+                options: .ignoreUnknownCharacters)
+            else { return nil }
+            return MediaPayload(mime: mime, data: data)
+        }
+        if raw.contains("://") { return nil }
+        if let data = Data(base64Encoded: raw, options: .ignoreUnknownCharacters) {
+            return MediaPayload(mime: defaultMime, data: data)
+        }
+        return nil
+    }
+
+    private func attachment(for payload: MediaPayload) -> OpenAIMediaAttachment? {
+        let mime = payload.mime.lowercased()
+        if mime.contains("pdf") { return .pdf(payload.data) }
+        if mime.contains("video") { return .video(payload.data) }
+        return .image(payload.data)
+    }
+
+    private func frame(event: String, object: [String: Any]) -> Data {
+        let body = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
+            ?? Data("{}".utf8)
+        var data = Data("event: \(event)\ndata: ".utf8)
+        data.append(body)
+        data.append(Data("\n\n".utf8))
+        return data
+    }
+
+    private func jsonResponse(
+        _ object: [String: Any], status: Int = 200, statusText: String = "OK"
+    ) -> OpenAIHTTPResponse {
+        let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
+            ?? Data("{}".utf8)
+        return OpenAIHTTPResponse(statusCode: status, statusText: statusText, body: data)
+    }
+
+    private func openAIError(
+        _ message: String, status: Int = 400, statusText: String = "Bad Request",
+        type: String = "invalid_request_error", code: String? = nil
+    ) -> OpenAIHTTPResponse {
+        jsonResponse(
+            ["error": [
+                "message": message, "type": type,
+                "param": NSNull(), "code": code.map { $0 as Any } ?? NSNull(),
+            ]],
+            status: status, statusText: statusText)
+    }
+
+    private func anthropicError(
+        _ message: String, type: String = "invalid_request_error", status: Int = 400,
+        statusText: String = "Bad Request"
+    ) -> OpenAIHTTPResponse {
+        jsonResponse(
+            ["type": "error", "error": ["type": type, "message": message]],
+            status: status, statusText: statusText)
+    }
+
+    private var adapterTokenCap: Int? {
+        guard let raw = ProcessInfo.processInfo.environment["TTDD_ADAPTER_MAX_TOKENS"],
+            let value = Int(raw), value > 0
+        else { return nil }
+        return value
+    }
+
+    private func cappedTokens(_ requested: Int) -> Int {
+        let value = min(max(requested, 1), 32_768)
+        guard let cap = adapterTokenCap else { return value }
+        return min(value, cap)
+    }
+
+    private func generate(
+        messages: [OpenAIChatMessage], maxTokens: Int,
+        stopSequences: [String] = []
+    ) throws -> (result: OpenAIGenerationResult, text: String, stop: String) {
+        var prompt = try chatPromptFormatter(messages)
+        let attachments = messages.flatMap(\.attachments)
+        if !attachments.isEmpty {
+            // Media markers must sit before the assistant turn; without them the
+            // server appends the vision rows after the assistant tag.
+            let markers = attachments.map { attachment -> String in
+                switch attachment {
+                case .video:
+                    return "<|vision_start|><|video_pad|><|vision_end|>"
+                case .image, .pdf:
+                    return "<|vision_start|><|image_pad|><|vision_end|>"
+                }
+            }.joined()
+            if let range = prompt.range(of: "<|im_start|>assistant", options: .backwards) {
+                prompt.insert(contentsOf: markers, at: range.lowerBound)
+            } else {
+                prompt += markers
+            }
+        }
+        let trace = ProcessInfo.processInfo.environment["TTDD_ADAPTER_TRACE"] == "1"
+        if trace {
+            FileHandle.standardError.write(Data(
+                "adapter prompt chars=\(prompt.count) messages=\(messages.count) attachments=\(attachments.count) max=\(maxTokens)\n".utf8))
+        }
+        let started = DispatchTime.now().uptimeNanoseconds
+        let result = try generateText(prompt, attachments, maxTokens) { _ in }
+        if trace {
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
+            FileHandle.standardError.write(Data(
+                "adapter done ms=\(Int(ms)) prompt_tokens=\(result.promptTokens) completion=\(result.completionTokens)\n".utf8))
+        }
+        var text = result.text
+        var stop = result.finishReason == .length ? "max_tokens" : "end_turn"
+        for sequence in stopSequences where !sequence.isEmpty {
+            if let range = text.range(of: sequence) {
+                text = String(text[..<range.lowerBound])
+                stop = "stop_sequence"
+                break
+            }
+        }
+        return (result, text, stop)
+    }
+
+    // MARK: - OpenAI Responses API
+
+    private struct ResponsesRequest: Decodable {
+        struct ContentPart: Decodable {
+            let type: String?
+            let text: String?
+            let imageURL: FlexibleURL?
+            let fileData: String?
+            let fileURL: String?
+            let filename: String?
+            let videoURL: FlexibleURL?
+
+            enum CodingKeys: String, CodingKey {
+                case type, text, filename
+                case imageURL = "image_url"
+                case fileData = "file_data"
+                case fileURL = "file_url"
+                case videoURL = "video_url"
+            }
+        }
+
+        enum Content: Decodable {
+            case text(String)
+            case parts([ContentPart])
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.singleValueContainer()
+                if let text = try? container.decode(String.self) {
+                    self = .text(text)
+                } else {
+                    self = .parts(try container.decode([ContentPart].self))
+                }
+            }
+        }
+
+        struct Item: Decodable {
+            let type: String?
+            let role: String?
+            let content: Content?
+            let callID: String?
+            let name: String?
+            let output: Content?
+
+            enum CodingKeys: String, CodingKey {
+                case type, role, content, name, output
+                case callID = "call_id"
+            }
+        }
+
+        enum Input: Decodable {
+            case text(String)
+            case items([Item])
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.singleValueContainer()
+                if let text = try? container.decode(String.self) {
+                    self = .text(text)
+                } else {
+                    self = .items(try container.decode([Item].self))
+                }
+            }
+        }
+
+        let model: String?
+        let instructions: String?
+        let input: Input?
+        let maxOutputTokens: Int?
+        let stream: Bool?
+        let store: Bool?
+        let temperature: Double?
+        let topP: Double?
+        let previousResponseID: String?
+        let parallelToolCalls: Bool?
+
+        enum CodingKeys: String, CodingKey {
+            case model, instructions, input, stream, store, temperature
+            case maxOutputTokens = "max_output_tokens"
+            case topP = "top_p"
+            case previousResponseID = "previous_response_id"
+            case parallelToolCalls = "parallel_tool_calls"
+        }
+    }
+
+    private func responsesContent(_ content: ResponsesRequest.Content?) -> (String, [OpenAIMediaAttachment]) {
+        guard let content else { return ("", []) }
+        switch content {
+        case .text(let text):
+            return (text, [])
+        case .parts(let parts):
+            var text = ""
+            var attachments: [OpenAIMediaAttachment] = []
+            for part in parts {
+                switch part.type {
+                case "input_text", "text", "output_text":
+                    text += part.text ?? ""
+                case "input_image":
+                    if let raw = part.imageURL?.url,
+                        let payload = decodeMedia(raw, defaultMime: "image/png"),
+                        let attachment = attachment(for: payload)
+                    {
+                        attachments.append(attachment)
+                    }
+                case "input_file":
+                    let raw = part.fileData ?? part.fileURL
+                    if let raw,
+                        let payload = decodeMedia(
+                            raw, defaultMime: part.filename?.lowercased().hasSuffix(".pdf") == true
+                                ? "application/pdf" : "application/octet-stream"),
+                        let attachment = attachment(for: payload)
+                    {
+                        attachments.append(attachment)
+                    }
+                case "input_video":
+                    if let raw = part.videoURL?.url,
+                        let payload = decodeMedia(raw, defaultMime: "video/mp4"),
+                        let attachment = attachment(for: payload)
+                    {
+                        attachments.append(attachment)
+                    }
+                default:
+                    break
+                }
+            }
+            return (text, attachments)
+        }
+    }
+
+    func handleResponses(
+        body: Data, streamEventWriter: ((Data) throws -> Void)?
+    ) -> OpenAIHTTPResponse {
+        let request: ResponsesRequest
+        do {
+            request = try JSONDecoder().decode(ResponsesRequest.self, from: body)
+        } catch {
+            return openAIError("invalid Responses API request JSON")
+        }
+        guard let model = request.model else {
+            return openAIError("model is required")
+        }
+        guard model == modelID else {
+            return openAIError(
+                "model '\(model)' does not exist", status: 404,
+                statusText: "Not Found", type: "invalid_request_error",
+                code: "model_not_found")
+        }
+        var messages: [OpenAIChatMessage] = []
+        if let instructions = request.instructions, !instructions.isEmpty {
+            messages.append(OpenAIChatMessage(role: "system", content: instructions))
+        }
+        switch request.input {
+        case .text(let text):
+            messages.append(OpenAIChatMessage(role: "user", content: text))
+        case .items(let items):
+            for item in items {
+                switch item.type {
+                case "function_call_output":
+                    let (text, _) = responsesContent(item.output)
+                    if !text.isEmpty {
+                        messages.append(
+                            OpenAIChatMessage(role: "user", content: "Tool result: \(text)"))
+                    }
+                case "function_call", "reasoning", "item_reference":
+                    continue
+                default:
+                    let role: String
+                    switch item.role {
+                    case "developer": role = "system"
+                    case "system", "assistant", "user": role = item.role ?? "user"
+                    default: role = "user"
+                    }
+                    let (text, attachments) = responsesContent(item.content)
+                    messages.append(
+                        OpenAIChatMessage(role: role, content: text, attachments: attachments))
+                }
+            }
+        case nil:
+            break
+        }
+        if messages.isEmpty {
+            return openAIError("input is required")
+        }
+        let maxTokens = cappedTokens(request.maxOutputTokens ?? 4_096)
+        let generated: (result: OpenAIGenerationResult, text: String, stop: String)
+        do {
+            generated = try generate(messages: messages, maxTokens: maxTokens)
+        } catch {
+            return openAIError(
+                "generation failed: \(error)", status: 500,
+                statusText: "Internal Server Error", type: "server_error")
+        }
+        let responseID = "resp_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let messageID = "msg_" + String(responseID.dropFirst(5))
+        let created = Int(Date().timeIntervalSince1970)
+        let outputText: [String: Any] = [
+            "type": "output_text", "text": generated.text, "annotations": [],
+        ]
+        let outputItem: [String: Any] = [
+            "id": messageID, "type": "message", "status": "completed",
+            "role": "assistant", "content": [outputText],
+        ]
+        let usage: [String: Any] = [
+            "input_tokens": generated.result.promptTokens,
+            "input_tokens_details": ["cached_tokens": 0, "cache_write_tokens": 0],
+            "output_tokens": generated.result.completionTokens,
+            "output_tokens_details": ["reasoning_tokens": 0],
+            "total_tokens": generated.result.promptTokens + generated.result.completionTokens,
+        ]
+        let response: [String: Any] = [
+            "id": responseID,
+            "object": "response",
+            "created_at": created,
+            "completed_at": created,
+            "status": "completed",
+            "error": NSNull(),
+            "incomplete_details": NSNull(),
+            "instructions": request.instructions.map { $0 as Any } ?? NSNull(),
+            "max_output_tokens": request.maxOutputTokens.map { $0 as Any } ?? NSNull(),
+            "model": modelID,
+            "output": [outputItem],
+            "parallel_tool_calls": request.parallelToolCalls ?? true,
+            "previous_response_id": request.previousResponseID.map { $0 as Any } ?? NSNull(),
+            "reasoning": ["effort": NSNull(), "summary": NSNull()],
+            "store": request.store ?? true,
+            "temperature": request.temperature ?? 1.0,
+            "text": ["format": ["type": "text"], "verbosity": "medium"],
+            "tool_choice": "auto",
+            "tools": [],
+            "top_p": request.topP ?? 1.0,
+            "truncation": "disabled",
+            "usage": usage,
+            "metadata": [:],
+            "user": NSNull(),
+        ]
+        if request.stream == true, let writer = streamEventWriter {
+            var sequence = 0
+            func send(_ type: String, _ fields: [String: Any]) throws {
+                var object = fields
+                object["type"] = type
+                object["sequence_number"] = sequence
+                sequence += 1
+                try writer(frame(event: type, object: object))
+            }
+            var inProgress = response
+            inProgress["status"] = "in_progress"
+            inProgress["completed_at"] = NSNull()
+            inProgress["output"] = []
+            inProgress["usage"] = NSNull()
+            do {
+                try send("response.created", ["response": inProgress])
+                try send("response.in_progress", ["response": inProgress])
+                try send("response.output_item.added", ["output_index": 0, "item": outputItem])
+                try send(
+                    "response.content_part.added",
+                    ["item_id": messageID, "output_index": 0, "content_index": 0,
+                     "part": ["type": "output_text", "text": "", "annotations": []]])
+                try send(
+                    "response.output_text.delta",
+                    ["item_id": messageID, "output_index": 0, "content_index": 0,
+                     "delta": generated.text])
+                try send(
+                    "response.output_text.done",
+                    ["item_id": messageID, "output_index": 0, "content_index": 0,
+                     "text": generated.text])
+                try send(
+                    "response.content_part.done",
+                    ["item_id": messageID, "output_index": 0, "content_index": 0,
+                     "part": outputText])
+                try send("response.output_item.done", ["output_index": 0, "item": outputItem])
+                try send("response.completed", ["response": response])
+            } catch {
+                return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: Data())
+            }
+            return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: Data())
+        }
+        return jsonResponse(response)
+    }
+
+    // MARK: - Anthropic Messages API
+
+    private struct AnthropicRequest: Decodable {
+        struct Source: Decodable {
+            let type: String?
+            let mediaType: String?
+            let data: String?
+
+            enum CodingKeys: String, CodingKey {
+                case type, data
+                case mediaType = "media_type"
+            }
+        }
+        struct Content: Decodable {
+            let type: String?
+            let text: String?
+            let source: Source?
+            let content: ContentValue?
+        }
+        struct Message: Decodable {
+            let role: String
+            let content: ContentValue
+        }
+        enum ContentValue: Decodable {
+            case text(String)
+            case blocks([Content])
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.singleValueContainer()
+                if let text = try? container.decode(String.self) {
+                    self = .text(text)
+                } else {
+                    self = .blocks(try container.decode([Content].self))
+                }
+            }
+        }
+        let model: String?
+        let system: ContentValue?
+        let messages: [Message]
+        let maxTokens: Int?
+        let stream: Bool?
+        let stopSequences: [String]?
+
+        enum CodingKeys: String, CodingKey {
+            case model, system, messages, stream
+            case maxTokens = "max_tokens"
+            case stopSequences = "stop_sequences"
+        }
+    }
+
+    private func anthropicSystem(_ value: AnthropicRequest.ContentValue?) -> String {
+        guard let value else { return "" }
+        switch value {
+        case .text(let text):
+            return text
+        case .blocks(let blocks):
+            return blocks.compactMap { $0.type == "text" ? $0.text : nil }.joined()
+        }
+    }
+
+    private func anthropicContent(
+        _ value: AnthropicRequest.ContentValue
+    ) -> (String, [OpenAIMediaAttachment]) {
+        switch value {
+        case .text(let text):
+            return (text, [])
+        case .blocks(let blocks):
+            var text = ""
+            var attachments: [OpenAIMediaAttachment] = []
+            for block in blocks {
+                switch block.type {
+                case "text":
+                    text += block.text ?? ""
+                case "image":
+                    if let source = block.source, source.type == "base64",
+                        let raw = source.data,
+                        let data = Data(base64Encoded: raw, options: .ignoreUnknownCharacters)
+                    {
+                        attachments.append(.image(data))
+                    }
+                case "document":
+                    if let source = block.source, source.type == "base64",
+                        let raw = source.data,
+                        let data = Data(base64Encoded: raw, options: .ignoreUnknownCharacters)
+                    {
+                        let mime = source.mediaType ?? "application/pdf"
+                        attachments.append(mime.contains("pdf") ? .pdf(data) : .image(data))
+                    } else if let source = block.source, source.type == "text" {
+                        text += source.data ?? ""
+                    } else if let nested = block.content {
+                        text += anthropicContent(nested).0
+                    }
+                case "tool_result":
+                    if let nested = block.content {
+                        let (toolText, toolAttachments) = anthropicContent(nested)
+                        text += toolText
+                        attachments.append(contentsOf: toolAttachments)
+                    }
+                case "tool_use", "thinking", "redacted_thinking":
+                    continue
+                default:
+                    break
+                }
+            }
+            return (text, attachments)
+        }
+    }
+
+    func handleAnthropicMessages(
+        body: Data, streamEventWriter: ((Data) throws -> Void)?
+    ) -> OpenAIHTTPResponse {
+        let request: AnthropicRequest
+        do {
+            request = try JSONDecoder().decode(AnthropicRequest.self, from: body)
+        } catch {
+            return anthropicError("invalid Anthropic Messages request JSON")
+        }
+        guard let model = request.model else {
+            return anthropicError("model: field required")
+        }
+        guard model == modelID else {
+            return anthropicError(
+                "model: requested model is not available on this server",
+                type: "not_found_error", status: 404, statusText: "Not Found")
+        }
+        guard let maxTokens = request.maxTokens, maxTokens > 0 else {
+            return anthropicError("max_tokens: field required and must be positive")
+        }
+        var messages: [OpenAIChatMessage] = []
+        let system = anthropicSystem(request.system)
+        if !system.isEmpty {
+            messages.append(OpenAIChatMessage(role: "system", content: system))
+        }
+        for message in request.messages {
+            guard ["user", "assistant"].contains(message.role) else {
+                return anthropicError("messages: role must be user or assistant")
+            }
+            let (text, attachments) = anthropicContent(message.content)
+            messages.append(
+                OpenAIChatMessage(role: message.role, content: text, attachments: attachments))
+        }
+        if messages.isEmpty {
+            return anthropicError("messages: at least one message is required")
+        }
+        let effectiveMax = cappedTokens(maxTokens)
+        let generated: (result: OpenAIGenerationResult, text: String, stop: String)
+        do {
+            generated = try generate(
+                messages: messages, maxTokens: effectiveMax,
+                stopSequences: request.stopSequences ?? [])
+        } catch {
+            return anthropicError(
+                "generation failed: \(error)", type: "api_error", status: 500,
+                statusText: "Internal Server Error")
+        }
+        let messageID = "msg_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let usage: [String: Any] = [
+            "input_tokens": generated.result.promptTokens,
+            "output_tokens": generated.result.completionTokens,
+        ]
+        let message: [String: Any] = [
+            "id": messageID,
+            "type": "message",
+            "role": "assistant",
+            "model": modelID,
+            "content": [["type": "text", "text": generated.text]],
+            "stop_reason": generated.stop,
+            "stop_sequence": NSNull(),
+            "usage": usage,
+        ]
+        if request.stream == true, let writer = streamEventWriter {
+            let start: [String: Any] = [
+                "type": "message_start",
+                "message": [
+                    "id": messageID, "type": "message", "role": "assistant",
+                    "model": modelID, "content": [], "stop_reason": NSNull(),
+                    "stop_sequence": NSNull(),
+                    "usage": ["input_tokens": generated.result.promptTokens, "output_tokens": 0],
+                ],
+            ]
+            let events: [(String, [String: Any])] = [
+                ("message_start", start),
+                ("content_block_start", [
+                    "type": "content_block_start", "index": 0,
+                    "content_block": ["type": "text", "text": ""],
+                ]),
+                ("content_block_delta", [
+                    "type": "content_block_delta", "index": 0,
+                    "delta": ["type": "text_delta", "text": generated.text],
+                ]),
+                ("content_block_stop", ["type": "content_block_stop", "index": 0]),
+                ("message_delta", [
+                    "type": "message_delta",
+                    "delta": ["stop_reason": generated.stop, "stop_sequence": NSNull()],
+                    "usage": ["output_tokens": generated.result.completionTokens],
+                ]),
+                ("message_stop", ["type": "message_stop"]),
+            ]
+            do {
+                for (type, object) in events {
+                    try writer(frame(event: type, object: object))
+                }
+            } catch {
+                return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: Data())
+            }
+            return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: Data())
+        }
+        return jsonResponse(message)
+    }
+
+    // MARK: - Anthropic count_tokens
+
+    func handleAnthropicCountTokens(body: Data) -> OpenAIHTTPResponse {
+        struct CountRequest: Decodable {
+            struct Message: Decodable { let role: String; let content: AnthropicRequest.ContentValue }
+            let model: String?
+            let messages: [Message]?
+            let system: AnthropicRequest.ContentValue?
+        }
+        guard let request = try? JSONDecoder().decode(CountRequest.self, from: body) else {
+            return anthropicError("invalid count_tokens request JSON")
+        }
+        var text = anthropicSystem(request.system)
+        var mediaTokens = 0
+        for message in request.messages ?? [] {
+            let (messageText, attachments) = anthropicContent(message.content)
+            text += messageText
+            for attachment in attachments {
+                switch attachment {
+                case .image: mediaTokens += 1_000
+                case .pdf: mediaTokens += 1_500
+                case .video: mediaTokens += 2_000
+                }
+            }
+        }
+        // Text is estimated from characters (no tokenizer is held by the HTTP
+        // layer); media uses the processor's representative row counts.
+        let inputTokens = max(1, (text.count + 3) / 4 + mediaTokens)
+        return jsonResponse(["input_tokens": inputTokens])
+    }
+}

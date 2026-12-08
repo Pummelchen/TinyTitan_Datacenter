@@ -193,6 +193,7 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
             let data: String?
             let filename: String?
             let mime_type: String?
+            let mediaType: String?
         }
         let type: String
         let text: String?
@@ -201,6 +202,12 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
         let file: FileBox?
         let file_data: String?
         let url: String?
+        // AI SDK file parts put these at the part level:
+        // {"type":"file","mediaType":"video/mp4","data":"<base64>","filename":"..."}
+        let mediaType: String?
+        let mimeType: String?
+        let data: String?
+        let filename: String?
     }
 
     public init(from decoder: Decoder) throws {
@@ -214,7 +221,14 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
         if let parts = try? container.decode([ContentPart].self, forKey: .content) {
             var pieces: [String] = []
             var media: [OpenAIMediaAttachment] = []
+            let trace = ProcessInfo.processInfo.environment["TTDD_OPENAI_TRACE_PARTS"] == "1"
             for part in parts {
+                if trace {
+                    let mime = part.file?.mime_type ?? part.file?.mediaType ?? ""
+                    let length = (part.file?.file_data ?? part.file?.data ?? part.url ?? "").count
+                    FileHandle.standardError.write(Data(
+                        "media-part type=\(part.type) mime=\(mime) chars=\(length)\n".utf8))
+                }
                 switch part.type {
                 case "text", "input_text":
                     if let t = part.text { pieces.append(t) }
@@ -235,8 +249,13 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
                         pieces.append("<|vision_start|><|video_pad|><|vision_end|>")
                     }
                 case "file", "input_file":
-                    if let raw = part.file?.file_data ?? part.file?.data ?? part.file_data ?? part.url {
-                        let defaultMime = part.file?.mime_type ?? "application/pdf"
+                    if let raw = part.file?.file_data ?? part.file?.data
+                        ?? part.file_data ?? part.data ?? part.url
+                    {
+                        let defaultMime = part.file?.mime_type
+                            ?? part.file?.mediaType
+                            ?? part.mediaType ?? part.mimeType
+                            ?? "application/pdf"
                         let (mime, data) = try Self.decodeMediaPayload(raw, defaultMime: defaultMime)
                         if mime.contains("video") {
                             media.append(.video(data))
@@ -375,15 +394,15 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     public static let maxRequestBytes = 64 * 1024 * 1024
     public static let maxGenerationTokens = 262_144
 
-    private let sessionLock = NSLock()
-    private let readinessCheck: () -> Bool
-    private let generateText: (
+    let sessionLock = NSLock()
+    let readinessCheck: () -> Bool
+    let generateText: (
         String, [OpenAIMediaAttachment], Int, @escaping (String) throws -> Void
     ) throws -> OpenAIGenerationResult
-    private let chatPromptFormatter: ([OpenAIChatMessage]) throws -> String
-    private let modelID: String
-    private let modelCreated: Int
-    private let modelCapabilities: OpenAIModelCapabilities?
+    let chatPromptFormatter: ([OpenAIChatMessage]) throws -> String
+    let modelID: String
+    let modelCreated: Int
+    let modelCapabilities: OpenAIModelCapabilities?
 
     public init(
         modelID: String = "qwen3.8-flash-next-hybrid",
@@ -454,6 +473,21 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         if body.count > Self.maxRequestBytes {
             return errorResponse(413, "Payload Too Large", "request body exceeds \(Self.maxRequestBytes) bytes")
         }
+        if ProcessInfo.processInfo.environment["TTDD_OPENAI_TRACE_BODY"] == "1",
+            path == "/v1/chat/completions",
+            let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+            let messages = object["messages"] as? [[String: Any]]
+        {
+            for message in messages {
+                guard let content = message["content"] as? [[String: Any]] else { continue }
+                for part in content {
+                    let keys = part.keys.sorted().joined(separator: ",")
+                    let dataLength = (part["data"] as? String)?.count ?? 0
+                    let line = "PART type=\(part["type"] ?? "?") mediaType=\(part["mediaType"] ?? "-") mime=\(part["mime_type"] ?? "-") dataChars=\(dataLength) keys=\(keys)\n"
+                    FileHandle.standardError.write(Data(line.utf8))
+                }
+            }
+        }
         switch (method.uppercased(), path) {
         case ("GET", "/health"):
             return jsonResponse(200, "OK", ["status": "ok"])
@@ -474,6 +508,12 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             return handleCompletion(body: body, streamEventWriter: streamEventWriter)
         case ("POST", "/v1/chat/completions"):
             return handleChatCompletion(body: body, streamEventWriter: streamEventWriter)
+        case ("POST", "/v1/responses"):
+            return handleResponses(body: body, streamEventWriter: streamEventWriter)
+        case ("POST", "/v1/messages"):
+            return handleAnthropicMessages(body: body, streamEventWriter: streamEventWriter)
+        case ("POST", "/v1/messages/count_tokens"):
+            return handleAnthropicCountTokens(body: body)
         default:
             return errorResponse(404, "Not Found", "unknown route \(method) \(path)")
         }
@@ -942,23 +982,32 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
             return
         }
         var streamStarted = false
-        let response = router.handle(
-            method: request.method,
-            path: request.path,
-            body: request.body,
-            streamEventWriter: { event in
-                if !streamStarted {
-                    let header = OpenAIHTTPResponse(
-                        statusCode: 200, statusText: "OK", contentType: "text/event-stream", body: Data()
-                    ).serializeStreamingHeaders()
-                    try Self.writeAll(to: client, data: header)
-                    streamStarted = true
+        do {
+            let response = router.handle(
+                method: request.method,
+                path: request.path,
+                body: request.body,
+                streamEventWriter: { event in
+                    if !streamStarted {
+                        let header = OpenAIHTTPResponse(
+                            statusCode: 200, statusText: "OK", contentType: "text/event-stream", body: Data()
+                        ).serializeStreamingHeaders()
+                        try Self.writeAll(to: client, data: header)
+                        streamStarted = true
+                    }
+                    try Self.writeAll(to: client, data: event)
                 }
-                try Self.writeAll(to: client, data: event)
+            )
+            if !streamStarted {
+                try Self.writeAll(to: client, data: response.serialize())
             }
-        )
-        if !streamStarted {
-            try Self.writeAll(to: client, data: response.serialize())
+        } catch OpenAIServerError.socketFailed(let operation, let code)
+            where code == EPIPE || code == ECONNRESET || code == ENOTCONN
+        {
+            // A coding client that stops reading must not abort the cluster's
+            // ring collectives. Closing this one connection is enough.
+            _ = operation
+            return
         }
     }
 
