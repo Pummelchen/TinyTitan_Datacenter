@@ -16,8 +16,10 @@ Tested artifacts:
 
 ## Changes
 
-- Default BPF spinning is zero instead of 2,500 µs. Explicitly enabled spinning
-  still services inline retry timers.
+- This stall-recovery revision initially set default BPF spinning to zero instead
+  of 2,500 µs. A subsequent paired production A/B reinstated 2,500 µs as the
+  default after it reduced both ring phases on every pair; explicit spinning still
+  services inline retry timers and `TTDD_BPF_SPIN_US=0` disables it.
 - Split two-hop relays schedule each half behind its own first-hop serial send
   queue. The slower opposite first hop no longer blocks the earlier relay.
 - NACK replay write failures become terminal status with the original errno
@@ -44,8 +46,8 @@ On node4:
 - TB4NetSwiftTests: **23/23**.
 - TransportTests: **22/22 in default FP16 and 22/22 with `TTDD_RING_FP32=1`**.
 
-New tests cover zero default spin, independent delayed relay, exact 33-packet
-window FIN delay below 500 µs, small dropped-DONE recovery below 1 ms,
+New tests at this revision covered zero default spin, independent delayed relay,
+exact 33-packet window FIN delay below 500 µs, small dropped-DONE recovery below 1 ms,
 replay-only `EADDRINUSE`, and the deterministic DONE-before-eager-FIN boundary.
 The relay test failed before implementation because relay transmission followed
 the delayed opposite first hop; it passes with independent scheduling.

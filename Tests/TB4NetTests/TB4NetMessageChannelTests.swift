@@ -28,10 +28,10 @@ final class TB4NetMessageChannelTests: XCTestCase {
         XCTAssertNoThrow(try second.flushInlineTransfers())
     }
 
-    func testDefaultReceiverSpinIsDisabled() throws {
+    func testDefaultReceiverSpinIs2500Microseconds() throws {
         let pair = try Self.makePair()
         defer { pair.close() }
-        XCTAssertEqual(pair.first.bpfSpinMicroseconds, 0)
+        XCTAssertEqual(pair.first.bpfSpinMicroseconds, 2_500)
     }
 
     func testInlineBurstReceiveCapacityMatchesPool() {

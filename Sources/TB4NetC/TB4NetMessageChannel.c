@@ -1822,7 +1822,7 @@ int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
   wt_tb4_message_channel_t *channel = calloc(1U, sizeof(*channel));
   if (channel == NULL) return wt_io_failure(ENOMEM);
   const char *spin = getenv("TTDD_BPF_SPIN_US");
-  int64_t spin_us = spin ? strtoll(spin, NULL, 10) : 0;
+  int64_t spin_us = spin ? strtoll(spin, NULL, 10) : 2500;
   channel->bpf_spin_us = spin_us > 0 ? (uint64_t)spin_us : 0ULL;
   const char *piggy = getenv("TTDD_INLINE_PIGGY_ACK");
   channel->piggyback_enabled = piggy && strcmp(piggy, "1") == 0;
