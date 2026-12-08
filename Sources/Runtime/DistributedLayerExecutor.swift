@@ -315,6 +315,7 @@ public final class DistributedLayerExecutor {
     private(set) var fastMoEARNs: UInt64 = 0
     private(set) var fastSpecHarvNs: UInt64 = 0
     private(set) var fastMissLayers: UInt64 = 0
+    private var fastLayerMisses = [UInt64](repeating: 0, count: 48)
     private(set) var cacheHitTotal: UInt64 = 0
     private(set) var cacheMissTotal: UInt64 = 0
     private(set) var cacheMissBytesTotal: UInt64 = 0
@@ -323,14 +324,19 @@ public final class DistributedLayerExecutor {
         accumulatedStepNanoseconds.removeAll(keepingCapacity: true)
         fastGdnNs = 0; fastQsaNs = 0; fastAttnARNs = 0; fastRouterNs = 0; fastCachePfNs = 0
         fastMoEHitNs = 0; fastMoEMissNs = 0; fastMoEARNs = 0; fastSpecHarvNs = 0; fastMissLayers = 0
+        fastLayerMisses = Array(repeating: 0, count: 48)
         cacheHitTotal = 0
         cacheMissTotal = 0
         cacheMissBytesTotal = 0
     }
 
+    func recordFastAuditLayerMisses(layer: Int, count: Int) {
+        fastLayerMisses[layer] &+= UInt64(count)
+    }
+
     public func fastAuditSnapshot(decToks: Int) -> String {
         let d = Double(max(1, decToks)) * 1_000_000.0
-        return String(
+        let base = String(
             format: "gdn=%.2f qsa=%.2f attnAR=%.2f router=%.2f cachePf=%.2f moeHit=%.2f moeMiss=%.2f(L=%.1f) moeAR=%.2f specH=%.2f",
             Double(fastGdnNs) / d, Double(fastQsaNs) / d, Double(fastAttnARNs) / d,
             Double(fastRouterNs) / d, Double(fastCachePfNs) / d,
@@ -338,6 +344,10 @@ public final class DistributedLayerExecutor {
             Double(fastMissLayers) / Double(max(1, decToks)),
             Double(fastMoEARNs) / d, Double(fastSpecHarvNs) / d
         )
+        let layerMisses = fastLayerMisses.enumerated().compactMap { layer, count in
+            count > 0 ? "\(layer):\(count)" : nil
+        }.joined(separator: ",")
+        return base + " layerMiss=" + (layerMisses.isEmpty ? "-" : layerMisses)
     }
 
     public var cacheTelemetry: (hits: UInt64, misses: UInt64, missBytes: UInt64) {
@@ -766,6 +776,7 @@ public final class DistributedLayerExecutor {
             cacheHitTotal &+= UInt64(cacheHits)
             let missCount = scratchRoutedSlices.count - cacheHits
             cacheMissTotal &+= UInt64(missCount)
+            if fa { recordFastAuditLayerMisses(layer: layer, count: missCount) }
             let sharedSlice = try layout.sharedSlice(layer: layerID, rank: rank)
             let remainingMisses = missCount > 0
                 ? concrete.trySatisfyCompletedPrefetches(layer: layer, slices: scratchRoutedSlices)

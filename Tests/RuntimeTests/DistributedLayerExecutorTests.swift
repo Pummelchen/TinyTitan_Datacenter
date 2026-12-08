@@ -35,6 +35,19 @@ final class DistributedLayerExecutorTests: XCTestCase {
         XCTAssertEqual(result.routes.count, 10)
     }
 
+    func testFastAuditSnapshotReportsPerLayerMisses() throws {
+        let executor = DistributedLayerExecutor(
+            rank: Rank(rawValue: 0)!, backend: SyntheticDistributedBackend(),
+            allReduce: SyntheticAllReducer(), cacheCapacity: 32
+        )
+        executor.recordFastAuditLayerMisses(layer: 5, count: 3)
+        executor.recordFastAuditLayerMisses(layer: 5, count: 3)
+        executor.recordFastAuditLayerMisses(layer: 12, count: 1)
+
+        let snapshot = executor.fastAuditSnapshot(decToks: 2)
+        XCTAssertTrue(snapshot.contains("layerMiss=5:6,12:1"), snapshot)
+    }
+
     func testQSALayerUsesLocalQSAStateAtSuppliedPosition() throws {
         let backend = SyntheticDistributedBackend()
         let executor = DistributedLayerExecutor(

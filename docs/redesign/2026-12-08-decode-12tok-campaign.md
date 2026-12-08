@@ -150,3 +150,15 @@ The sub-5 µs differences are not a repeatable win in both operations, and 3,000
 does not improve all-reduce. The adopted 2,500 µs default stays unchanged; no model
 A/B is warranted by this sweep. A latest four-rank fast-audit control also confirmed
 balanced ranks at 90.00 ms/token, with no rank straggler to pursue.
+
+## Per-layer miss audit checkpoint
+
+`TTDD_FAST_AUDIT=1` now appends nonzero `layerMiss=layer:count` totals to the existing
+fast-audit line. The counters are recorded only in the fast-audit path and do not alter
+routing or cache decisions. The new snapshot regression was red before implementation
+and green afterward; the release build passes on node1. The full
+`DistributedLayerExecutorTests` filter executed 15 tests: the new test and 13 others
+passed, while `testFourLoopbackTransportAdaptersReduceDistinctNonassociativeInputs`
+and `testRankDivergentMoEOverflowCoordinatesAllReduceFailureTrace` failed in unrelated
+loopback/non-finite transport assertions. No physical model run or new decode result
+was taken for this diagnostic checkpoint before the owner stopped the session.
