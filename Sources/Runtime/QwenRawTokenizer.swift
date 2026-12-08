@@ -12,7 +12,7 @@ public struct QwenChatMessage: Equatable, Sendable {
 }
 
 public enum QwenRawTokenizerError: Error, Equatable, Sendable {
-    case nonMonotonicDetokenization
+    case nonMonotonicDetokenization(token: Int, recentTokens: [Int])
 }
 
 public struct QwenRawTokenizer: Sendable {
@@ -70,23 +70,41 @@ public struct QwenIncrementalDetokenizer: Sendable {
         let windowDecoded = tokenizer.decode(windowTokens, skipSpecialTokens: true)
         if windowDecoded.hasPrefix(windowBaseText) {
             let delta = String(windowDecoded.dropFirst(windowBaseText.count))
-            text.append(delta)
+            let emitted = delta.hasSuffix("\u{FFFD}") ? String(delta.dropLast()) : delta
+            text.append(emitted)
             if windowTokens.count >= 8 && !windowDecoded.unicodeScalars.contains("\u{FFFD}") {
                 windowStart += windowTokens.count - 4
                 windowBaseText = tokenizer.decode(Array(tokens[windowStart...]), skipSpecialTokens: true)
             } else {
                 windowBaseText = windowDecoded
             }
-            return delta
+            return emitted
         }
         let decoded = tokenizer.decode(tokens, skipSpecialTokens: true)
         guard decoded.hasPrefix(text) else {
-            throw QwenRawTokenizerError.nonMonotonicDetokenization
+            throw QwenRawTokenizerError.nonMonotonicDetokenization(
+                token: token,
+                recentTokens: Array(tokens.suffix(16))
+            )
+        }
+        let delta = String(decoded.dropFirst(text.count))
+        let emitted = delta.hasSuffix("\u{FFFD}") ? String(delta.dropLast()) : delta
+        text.append(emitted)
+        windowStart = max(0, tokens.count - 4)
+        windowBaseText = tokenizer.decode(Array(tokens[windowStart...]), skipSpecialTokens: true)
+        return emitted
+    }
+
+    public mutating func finish() throws -> String {
+        let decoded = tokenizer.decode(tokens, skipSpecialTokens: true)
+        guard decoded.hasPrefix(text) else {
+            throw QwenRawTokenizerError.nonMonotonicDetokenization(
+                token: tokens.last ?? -1,
+                recentTokens: Array(tokens.suffix(16))
+            )
         }
         let delta = String(decoded.dropFirst(text.count))
         text = decoded
-        windowStart = max(0, tokens.count - 4)
-        windowBaseText = tokenizer.decode(Array(tokens[windowStart...]), skipSpecialTokens: true)
         return delta
     }
 }

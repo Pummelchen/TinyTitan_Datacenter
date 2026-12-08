@@ -30,7 +30,7 @@ let package = Package(
         ),
     ],
     targets: [
-        .target(name: "TB4NetC"),
+        .target(name: "TB4NetC", cSettings: [.unsafeFlags(["-O2"])]),
         .target(name: "TB4Net", dependencies: ["TB4NetC", "Transport"], swiftSettings: swiftSettings),
         .target(name: "TB4NetSwiftC"),
         .target(name: "TB4NetSwift", dependencies: ["TB4NetSwiftC"], swiftSettings: swiftSettings),

@@ -78,5 +78,6 @@ final class TB4NetImportTests: XCTestCase {
         XCTAssertTrue(manifest.contains(#".target(name: "TB4NetC""#))
         XCTAssertTrue(manifest.contains(#".target(name: "TB4Net""#))
         XCTAssertTrue(manifest.contains(#"dependencies: ["TB4NetC", "Transport"]"#))
+        XCTAssertTrue(manifest.contains(#".target(name: "TB4NetC", cSettings: [.unsafeFlags(["-O2"])])"#))
     }
 }

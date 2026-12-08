@@ -273,6 +273,7 @@ final class ServeClusterLifecycle: @unchecked Sendable {
     }
 
     func fail(_ error: any Error) throws -> Never {
+        FileHandle.standardError.write(Data("serve cluster failure: \(String(describing: error))\n".utf8))
         lock.lock()
         let shouldAbort = !failed
         failed = true
@@ -837,6 +838,8 @@ public enum ServeCommand {
                     }
                     sseQueue.sync {}
                     if let err = sseState.firstError { throw err }
+                    let finalDelta = try sseState.detokenizer.finish()
+                    if !finalDelta.isEmpty { try sseState.emitFn(finalDelta) }
                     return OpenAIGenerationResult(
                         text: sseState.detokenizer.text,
                         promptTokens: promptIDs.count,
@@ -850,6 +853,7 @@ public enum ServeCommand {
         )
         let server = try OpenAIHTTPServer(host: options.host, port: options.port, router: router)
         print("TTDD OpenAI cluster server listening on http://\(options.host):\(server.port)")
+        fflush(stdout)
         try lifecycle.run {
             while true {
                 try server.acceptOne()
