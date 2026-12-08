@@ -258,6 +258,10 @@ static int run_probe(const probe_config_t *config) {
     fprintf(stderr, "channel open failed with error %" PRId32 "\n", result);
     goto cleanup;
   }
+  if (!config->sender) {
+    fprintf(stderr, "TB4NET-SATURATION role=receiver link=%u direction=%s status=ready\n",
+            config->link, direction);
+  }
 
   if (CC_SHA256_Init(&hash) != 1) {
     fprintf(stderr, "SHA256 initialization failed\n");

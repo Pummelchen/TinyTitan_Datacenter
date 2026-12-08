@@ -20,6 +20,7 @@ typedef struct wt_tb4_message_channel_stats {
   uint64_t wrong_transfer_packets;
   uint64_t flow_control_waits;
   uint64_t window_credits;
+  uint64_t last_fin_delay_us;
   uint64_t queue_high_watermark;
   uint32_t last_packets_total;
   int32_t last_sha256_ok;
@@ -39,6 +40,10 @@ typedef struct wt_tb4_message_channel_stats {
 #define WT_TB4_FAULT_DUPLICATE_NACK 12
 #define WT_TB4_FAULT_DROP_READY 13
 #define WT_TB4_FAULT_DROP_DONE 14
+#define WT_TB4_FAULT_SEND_ERROR_REPLAY 16
+#define WT_TB4_FAULT_DELAY_FIN 17
+#define WT_TB4_FAULT_SEND_ERROR_FIN 18
+#define WT_TB4_FAULT_DELAY_DONE 19
 
 int32_t wt_tb4_message_channel_inline_transfer_is_next(uint32_t last_completed_id, uint32_t candidate_id);
 
@@ -79,6 +84,7 @@ int32_t wt_tb4_message_channel_is_l2_inline_capable(const wt_tb4_message_channel
 int32_t wt_tb4_message_channel_flush_inline(wt_tb4_message_channel_t *channel);
 
 uint16_t wt_tb4_message_channel_local_port(const wt_tb4_message_channel_t *channel);
+uint64_t wt_tb4_message_channel_bpf_spin_us(const wt_tb4_message_channel_t *channel);
 
 int32_t wt_tb4_message_channel_inject_fault(wt_tb4_message_channel_t *channel, int32_t fault,
                                             uint32_t packet_index);

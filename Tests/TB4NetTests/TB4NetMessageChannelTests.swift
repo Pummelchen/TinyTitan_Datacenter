@@ -28,6 +28,12 @@ final class TB4NetMessageChannelTests: XCTestCase {
         XCTAssertNoThrow(try second.flushInlineTransfers())
     }
 
+    func testDefaultReceiverSpinIsDisabled() throws {
+        let pair = try Self.makePair()
+        defer { pair.close() }
+        XCTAssertEqual(pair.first.bpfSpinMicroseconds, 0)
+    }
+
     func testInlineBurstReceiveCapacityMatchesPool() {
         XCTAssertEqual(TB4NetFrameChannel.defaultMaxQueuedMessages, 32)
     }
@@ -320,6 +326,73 @@ final class TB4NetMessageChannelTests: XCTestCase {
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
         XCTAssertEqual(Self.stats(pair.first).windowCredits, 2)
         XCTAssertEqual(Self.stats(pair.first).retransmissions, 0)
+    }
+
+    func testReplayWriteFailureReturnsOriginalError() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 4096)
+        defer { pair.close() }
+        try pair.first.injectPacketFault(.dropData, packetIndex: 1)
+        try pair.first.injectPacketFault(.dropParity, packetIndex: 0)
+        try pair.first.injectPacketFault(.sendErrorReplay, packetIndex: UInt32(EADDRINUSE))
+        let payload = Self.bytes(900, salt: 107)
+        let expected = Self.header(sender: 1, sequence: 260, layer: 0, payloadLength: payload.count)
+        let start = Date()
+        XCTAssertThrowsError(try Self.send(pair.first, header: expected, payload: payload)) {
+            XCTAssertEqual($0 as? TB4NetFrameChannelError, .ioFailed(EADDRINUSE))
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+    }
+
+    func testWindowFINIsIssuedWithoutDoneSpinOrCondwaitDelay() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 16 * 1024)
+        defer { pair.close() }
+        let payload = Self.bytes(33 * 128 - WireFrameHeader.byteCount, salt: 109)
+        let expected = Self.header(sender: 1, sequence: 261, layer: 0, payloadLength: payload.count)
+        try Self.send(pair.first, header: expected, payload: payload)
+
+        XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
+        XCTAssertEqual(Self.stats(pair.first).lastPacketsTotal, 33)
+        XCTAssertEqual(Self.stats(pair.first).windowCredits, 1)
+        XCTAssertLessThan(Self.stats(pair.first).lastFinDelayMicroseconds, 500)
+        XCTAssertEqual(Self.stats(pair.first).retransmissions, 0)
+    }
+
+    func testSmallDroppedDoneDoesNotAddCondwaitDelay() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 4096)
+        defer { pair.close() }
+        try pair.second.injectPacketFault(.dropDone, packetIndex: 1)
+        let payload = Self.bytes(900, salt: 113)
+        let expected = Self.header(sender: 1, sequence: 262, layer: 0, payloadLength: payload.count)
+        try Self.send(pair.first, header: expected, payload: payload)
+
+        XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
+        XCTAssertLessThan(Self.stats(pair.first).lastFinDelayMicroseconds, 1_000)
+    }
+
+    func testDoneArrivingBeforeDelayedFinSuppressesWriteError() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 4096)
+        defer { pair.close() }
+        try pair.second.injectPacketFault(.delayDone, packetIndex: 50_000)
+        try pair.first.injectPacketFault(.delayFin, packetIndex: 100_000)
+        try pair.first.injectPacketFault(.sendErrorFin, packetIndex: UInt32(EADDRINUSE))
+        let payload = Self.bytes(900, salt: 127)
+        let expected = Self.header(sender: 1, sequence: 263, layer: 0, payloadLength: payload.count)
+        try Self.send(pair.first, header: expected, payload: payload)
+
+        XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
+        XCTAssertEqual(Self.stats(pair.first).lastFinDelayMicroseconds, 0)
+        XCTAssertEqual(Self.stats(pair.first).retransmissions, 0)
+    }
+
+    func testCleanSmallTransferDoesNotEmitEagerFIN() throws {
+        let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 4096)
+        defer { pair.close() }
+        let payload = Self.bytes(900, salt: 131)
+        let expected = Self.header(sender: 1, sequence: 264, layer: 0, payloadLength: payload.count)
+        try Self.send(pair.first, header: expected, payload: payload)
+
+        XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
+        XCTAssertEqual(Self.stats(pair.first).lastFinDelayMicroseconds, 0)
     }
 
     func testLostDataAndParityCauseOnlySelectiveRetransmission() throws {

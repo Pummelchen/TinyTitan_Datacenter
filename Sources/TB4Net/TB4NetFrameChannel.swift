@@ -41,6 +41,9 @@ private func wtIsL2InlineCapable(_ channel: OpaquePointer) -> Int32
 @_silgen_name("wt_tb4_message_channel_local_port")
 private func wtLocalPort(_ channel: OpaquePointer) -> UInt16
 
+@_silgen_name("wt_tb4_message_channel_bpf_spin_us")
+private func wtBpfSpinMicroseconds(_ channel: OpaquePointer) -> UInt64
+
 @_silgen_name("wt_tb4_message_channel_flush_inline")
 private func wtFlushInline(_ channel: OpaquePointer) -> Int32
 
@@ -57,6 +60,7 @@ private struct RawTB4NetMessageChannelStats {
     var wrongTransferPackets: UInt64 = 0
     var flowControlWaits: UInt64 = 0
     var windowCredits: UInt64 = 0
+    var lastFinDelayMicroseconds: UInt64 = 0
     var queueHighWatermark: UInt64 = 0
     var lastPacketsTotal: UInt32 = 0
     var lastSHA256OK: Int32 = 0
@@ -102,6 +106,10 @@ public enum TB4NetPacketFault: Int32, Sendable {
     case duplicateNack = 12
     case dropReady = 13
     case dropDone = 14
+    case sendErrorReplay = 16
+    case delayFin = 17
+    case sendErrorFin = 18
+    case delayDone = 19
 }
 
 public struct TB4NetMessageChannelStats: Equatable, Sendable {
@@ -114,6 +122,7 @@ public struct TB4NetMessageChannelStats: Equatable, Sendable {
     public let wrongTransferPackets: UInt64
     public let flowControlWaits: UInt64
     public let windowCredits: UInt64
+    public let lastFinDelayMicroseconds: UInt64
     public let queueHighWatermark: UInt64
     public let lastPacketsTotal: UInt32
     public let lastSHA256OK: Bool
@@ -131,6 +140,7 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
     private var nextTransferID: UInt32 = 0
 
     public var localPort: UInt16 { wtLocalPort(channel) }
+    public var bpfSpinMicroseconds: UInt64 { wtBpfSpinMicroseconds(channel) }
 
     public func flushInlineTransfers() throws {
         let status = wtFlushInline(channel)
@@ -156,6 +166,7 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
             wrongTransferPackets: raw.wrongTransferPackets,
             flowControlWaits: raw.flowControlWaits,
             windowCredits: raw.windowCredits,
+            lastFinDelayMicroseconds: raw.lastFinDelayMicroseconds,
             queueHighWatermark: raw.queueHighWatermark,
             lastPacketsTotal: raw.lastPacketsTotal,
             lastSHA256OK: raw.lastSHA256OK != 0

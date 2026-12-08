@@ -666,6 +666,15 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             && half <= Self.inlinePayloadLimit
         let pipelineForward = isBulk && !split
             && sockNext.supportsNonBlockingInlineSend && sockPrev.supportsNonBlockingInlineSend
+        if split {
+            var halfHeader = hdr2
+            halfHeader.payloadLength = UInt32(half)
+            try splitBiExchange(
+                firstHeader: hdr1, secondHeader: halfHeader, local: local, half: half,
+                expectedType: messageType
+            )
+            return
+        }
         try biExchange(
             hdrNext: hdr1, sNext: local,
             hdrPrev: hdr1, sPrev: local,
@@ -673,23 +682,89 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             rPrev: bPrev, rNext: bNext, forwardHeader: pipelineForward ? hdr2 : nil
         )
         if pipelineForward { return }
-        if split {
-            // Both paths reach the same opposite rank. Relay disjoint halves to
-            // keep each second-hop message within one inline frame.
-            var halfHeader = hdr2
-            halfHeader.payloadLength = UInt32(half)
-            try biExchange(
-                hdrNext: halfHeader, sNext: bPrev, hdrPrev: halfHeader, sPrev: bNext.advanced(by: half),
-                expectedType: messageType, seq: seq2, expectedLen: UInt32(half),
-                rPrev: bOpp, rNext: bOpp.advanced(by: half)
-            )
-            return
-        }
         try uniExchange(
             hdrNext: hdr2, sNext: bPrev,
             expectedType: messageType, seq: seq2, expectedLen: lenU32,
             rPrev: bOpp
         )
+    }
+
+    private func splitBiExchange(
+        firstHeader: WireFrameHeader,
+        secondHeader: WireFrameHeader,
+        local: UnsafeRawPointer,
+        half: Int,
+        expectedType: WireMessageType
+    ) throws {
+        let grp = DispatchGroup()
+        let errBox = FirstErrorBox()
+        let pLocal = SendableRawPtr(local)
+        let expectedLength = UInt32(half)
+
+        grp.enter()
+        qSendNext.async { [sockNext] in
+            defer { grp.leave() }
+            do { try sockNext.sendFrame(header: firstHeader, payload: pLocal.ptr) }
+            catch { errBox.record(error) }
+        }
+        grp.enter()
+        qSendPrev.async { [sockPrev] in
+            defer { grp.leave() }
+            do { try sockPrev.sendFrame(header: firstHeader, payload: pLocal.ptr) }
+            catch { errBox.record(error) }
+        }
+        grp.enter()
+        qRecvNext.async { [self, sockNext, digestPrefix] in
+            defer { grp.leave() }
+            do {
+                _ = try sockNext.recvFrame(
+                    expectedType: expectedType, expectedSequenceID: firstHeader.sequenceID,
+                    expectedDigestPrefix: digestPrefix, expectedLayer: firstHeader.layer,
+                    expectedHop: firstHeader.hopIndex, expectedLength: firstHeader.payloadLength,
+                    payloadBuffer: bNext, expectedSenderRank: (self.rank.rawValue + 1) & 3
+                )
+                let relay = SendableRawPtr(bNext.advanced(by: half))
+                grp.enter()
+                qSendPrev.async { [sockPrev] in
+                    defer { grp.leave() }
+                    do { try sockPrev.sendFrame(header: secondHeader, payload: relay.ptr) }
+                    catch { errBox.record(error) }
+                }
+                try errBox.throwIfPresent()
+                _ = try sockNext.recvFrame(
+                    expectedType: expectedType, expectedSequenceID: secondHeader.sequenceID,
+                    expectedDigestPrefix: digestPrefix, expectedLayer: secondHeader.layer,
+                    expectedHop: secondHeader.hopIndex, expectedLength: expectedLength,
+                    payloadBuffer: bOpp.advanced(by: half),
+                    expectedSenderRank: (self.rank.rawValue + 1) & 3
+                )
+            } catch { errBox.record(error) }
+        }
+
+        do {
+            _ = try sockPrev.recvFrame(
+                expectedType: expectedType, expectedSequenceID: firstHeader.sequenceID,
+                expectedDigestPrefix: digestPrefix, expectedLayer: firstHeader.layer,
+                expectedHop: firstHeader.hopIndex, expectedLength: firstHeader.payloadLength,
+                payloadBuffer: bPrev, expectedSenderRank: (self.rank.rawValue + 3) & 3
+            )
+            let relay = SendableRawPtr(bPrev)
+            grp.enter()
+            qSendNext.async { [sockNext] in
+                defer { grp.leave() }
+                do { try sockNext.sendFrame(header: secondHeader, payload: relay.ptr) }
+                catch { errBox.record(error) }
+            }
+            try errBox.throwIfPresent()
+            _ = try sockPrev.recvFrame(
+                expectedType: expectedType, expectedSequenceID: secondHeader.sequenceID,
+                expectedDigestPrefix: digestPrefix, expectedLayer: secondHeader.layer,
+                expectedHop: secondHeader.hopIndex, expectedLength: expectedLength,
+                payloadBuffer: bOpp, expectedSenderRank: (self.rank.rawValue + 3) & 3
+            )
+        } catch { errBox.record(error) }
+        grp.wait()
+        try errBox.throwIfPresent()
     }
 
     private func biExchange(

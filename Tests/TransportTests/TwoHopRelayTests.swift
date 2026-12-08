@@ -12,6 +12,10 @@ final class TwoHopRelayTests: XCTestCase {
         try checkRelay(bytes: 8_800, expectSplit: false)
     }
 
+    func testSplitRelayDoesNotWaitForSlowerFirstHopDirection() throws {
+        try checkRelay(bytes: 10_240, nextHopZeroDelayMicroseconds: 200_000, expectSplit: true)
+    }
+
     func testMixedPeersAndMissingHandshakePreserveFullSecondHop() throws {
         try checkRelay(bytes: 10_240, previousAdvertises: false, expectSplit: false)
         try checkRelay(bytes: 10_240, neighborVotesYes: false, expectSplit: false)
@@ -21,7 +25,8 @@ final class TwoHopRelayTests: XCTestCase {
 
     private func checkRelay(
         bytes: Int, previousAdvertises: Bool = true, neighborVotesYes: Bool = true,
-        localSupportsInline: Bool = true, performHandshake: Bool = true, expectSplit: Bool
+        localSupportsInline: Bool = true, performHandshake: Bool = true,
+        nextHopZeroDelayMicroseconds: UInt32 = 0, expectSplit: Bool
     ) throws {
         let rankPayloads = (0..<4).map { rank in
             Data((0..<bytes).map { i in UInt8(truncatingIfNeeded: rank * 17 + (i >> 8) * 7 + i) })
@@ -29,6 +34,7 @@ final class TwoHopRelayTests: XCTestCase {
         let digest = Digest.sha256(Data("relay-negotiation".utf8))
         let previous = RelayPeer(rank: 3, advertises: previousAdvertises)
         let next = RelayPeer(rank: 1, advertises: true)
+        next.hopZeroDelayMicroseconds = nextHopZeroDelayMicroseconds
         for peer in [previous, next] {
             peer.supportsNonBlockingInlineSend = localSupportsInline
             peer.digest = digest.bytes
@@ -48,6 +54,11 @@ final class TwoHopRelayTests: XCTestCase {
             }
         }
         XCTAssertEqual(result, rankPayloads.reduce(Data(), +))
+        if nextHopZeroDelayMicroseconds > 0 {
+            let relayTime = try XCTUnwrap(next.hopOneSendNanoseconds)
+            let firstHopCompletion = try XCTUnwrap(next.hopZeroCompletionNanoseconds)
+            XCTAssertLessThan(relayTime, firstHopCompletion)
+        }
         let collectiveSequence: UInt64 = performHandshake ? 2 : 1
         for peer in [previous, next] {
             let sent = peer.sentFrames
@@ -91,6 +102,9 @@ private final class RelayPeer: FrameChannel, @unchecked Sendable {
     var digest = Data()
     var neighborPayload = Data()
     var oppositePayload = Data()
+    var hopZeroDelayMicroseconds: UInt32 = 0
+    private(set) var hopZeroCompletionNanoseconds: UInt64?
+    private(set) var hopOneSendNanoseconds: UInt64?
     // Each direction's sends are serialized by the ring; the test inspects them after the join.
     private(set) var sentFrames: [(header: WireFrameHeader, body: Data)] = []
 
@@ -100,6 +114,9 @@ private final class RelayPeer: FrameChannel, @unchecked Sendable {
     }
 
     func sendFrame(header: WireFrameHeader, payload: UnsafeRawPointer?) throws {
+        if header.messageType == WireMessageType.allGather.rawValue && header.hopIndex == 1 {
+            hopOneSendNanoseconds = DispatchTime.now().uptimeNanoseconds
+        }
         let data = payload.map { Data(bytes: $0, count: Int(header.payloadLength)) } ?? Data()
         sentFrames.append((header, data))
     }
@@ -110,6 +127,10 @@ private final class RelayPeer: FrameChannel, @unchecked Sendable {
         payloadBuffer: UnsafeMutableRawPointer, expectedSenderRank: UInt8?
     ) throws -> WireFrameHeader {
         XCTAssertEqual(expectedSenderRank, rank)
+        if expectedType == .allGather && expectedHop == 0 && hopZeroDelayMicroseconds > 0 {
+            usleep(hopZeroDelayMicroseconds)
+            hopZeroCompletionNanoseconds = DispatchTime.now().uptimeNanoseconds
+        }
         var flags: UInt8 = 0
         let payload: Data
         if expectedType == .handshake {
