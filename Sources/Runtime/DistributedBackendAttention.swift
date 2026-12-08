@@ -1167,6 +1167,7 @@ extension DistributedBackend: DistributedQSAObserving {
             throw DistributedBackendError.commandBufferCreationFailed
         }
         try encodeGDNFastIntoCommandBuffer(command, layer: layer, handles: h, pendingMLPWriteBuf: pendingWriteBuf)
+        if Self.commandLabelsEnabled { command.label = "gdn.\(layer)" }
         return command
     }
 
@@ -2555,6 +2556,7 @@ extension DistributedBackend: DistributedQSAObserving {
         if Self.preAttnInjectEnabled {
             additionalState.attnInjectPrecomputedLayer = layer
         }
+        if Self.commandLabelsEnabled { command.label = "qsa.\(layer)" }
         return command
     }
 

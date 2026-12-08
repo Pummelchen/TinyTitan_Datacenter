@@ -202,6 +202,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     public var enableTimingLedger = true
     static let gpuProfilingEnabled =
         ProcessInfo.processInfo.environment["TTDD_GPU_PROFILE"] == "1"
+    static let commandLabelsEnabled =
+        ProcessInfo.processInfo.environment["TTDD_METAL_TRACE_LABELS"] == "1"
     /// Diagnostic only: split the fused QSA score/select/attention/out phase
     /// into separate command buffers so per-kernel GPU time can be attributed.
     static let splitGPUProfileEnabled =
@@ -2466,6 +2468,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     : (specQueue.makeCommandBufferWithUnretainedReferences() ?? specQueue.makeCommandBuffer())),
                    let senc = scb.makeComputeCommandEncoder()
                 {
+                    if Self.commandLabelsEnabled { scb.label = "spec.router.\(layer + 1)" }
                     let hitRouterSlot = layer & 3
                     try encodeSpeculativeRouterProbe(
                         targetLayer: layer + 1, routerOutOffset: hitRouterSlot * 512 * 4, encoder: senc
@@ -2855,6 +2858,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 )
             }
             enc1.endEncoding()
+            if Self.commandLabelsEnabled { cb1.label = "moe.miss.resident.\(layer)" }
             if Self.gpuProfilingEnabled {
                 cb1.commit()
             } else {
@@ -2889,6 +2893,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             totalSlots: slices.count, outDim: configuration.hiddenDim
         )
         enc2.endEncoding()
+        if Self.commandLabelsEnabled { cb2.label = "moe.miss.reduce.\(layer)" }
 
         for item in claimedPrefetches {
             let dest = slabBasePtr.advanced(by: slabOffset(forLogicalSlot: item.logicalSlot))
@@ -3868,6 +3873,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             else {
                 throw DistributedBackendError.commandBufferCreationFailed
             }
+            if Self.commandLabelsEnabled { command.label = operation }
             try encode(command)
             let ok: Bool
             if let whileWaiting {
@@ -3888,6 +3894,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 guard let command = context.commandQueue.makeCommandBuffer() else {
                     throw DistributedBackendError.commandBufferCreationFailed
                 }
+                if Self.commandLabelsEnabled { command.label = operation }
                 try encode(command)
                 if Self.gpuProfilingEnabled {
                     command.commit()

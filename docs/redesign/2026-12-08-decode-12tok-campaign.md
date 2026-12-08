@@ -32,8 +32,25 @@ path changes execution and is not treated as an unmodified fast-path wall profil
 | Eight demand-NVMe workers | Initial two wins reversed under candidate-first order; NVMe timing stayed unchanged; reverted. |
 | Independent speculative-router queue | Inconclusive and not adopted: the batch had an SSH failure. Its isolated 98.52 ms/token candidate is not valid rejection evidence. |
 | BPF spin 5,000 µs | Pair 1 gained 1.22 ms/token but pair 2 lost 3.10; rejected. |
+| BPF spin 1,000 µs | Won the first ordering, but candidate-first confirmation produced a 1.57 ms/token loss and a 0.86 ms/token gain. Rejected. |
 | Piggybacked inline ACKs at 2,500 µs spin | Pair 1 lost 0.75 ms/token and pair 2 gained 1.08; rejected. |
 | Fast-path temporal prefetch, one candidate/layer | Lost 7.15 and 4.83 ms/token; hit-path MoE rose from about 7.7–7.9 to 13.1 ms/token. Production and test changes were reverted after a red/green fixture regression proved activation. |
+| P-core pinning disabled | Pair 1 was neutral (+0.06 ms/token), but pair 2 lost 4.91 ms/token; rejected. |
+| Fused hit-path speculative-router command buffer | The valid pair lost 7.11 ms/token and hit-path MoE rose to 12.47 ms; the other candidate did not start because of an SSH preflight failure. Rejected without adoption. |
+| Q8 SXH exact-FP16 projections | Lost 4.81 and 3.53 ms/token; rejected. |
+| MoE four-row SXH gate/up | Pair 1 lost 4.46 ms/token and pair 2 gained 0.81; rejected. |
+| Full Q8 register-only kernel including LM head | Pair 1 lost 4.08 ms/token and pair 2 lost 0.27; rejected. |
+| No-SRAM GDN recurrence | Lost 1.45 and 4.65 ms/token; rejected. |
+| Two-layer speculative-router lookahead | Lost 17.04 and 18.81 ms/token; scheduled reads doubled and miss layers increased. Rejected. |
+| Fused PLE plus GDN1 | Lost 1.39 and 0.21 ms/token and changed cache-hit behavior; rejected despite matching response bytes. |
+| Pre-encode next layer before miss-path NVMe waits | Pair 1 gained 1.11 ms/token but pair 2 lost 1.60; miss-path time was unchanged. Reverted. |
+| QSA batch 16 / batch 8 | Batch 16 mixed (+4.41/−2.72 ms/token); batch 8 lost 0.64 and 2.53 ms/token. Both reverted. |
+| QSA four-dimension value update | Pair 1 gained 4.77 ms/token but pair 2 was neutral and QSA was not consistently faster; reverted. |
+| SRAM+Vec4 GDN hybrid | Passed its CPU oracle after fixing lane-indexed cache storage, but long-window and reverse-order evidence did not establish a durable win; reverted. |
+| Event-gated early router commit | Router time improved slightly, but pair 1 was neutral and pair 2 lost 1.62 ms/token. Implementation and regression reverted. |
+| Speculative router disabled | Lost 25.52 and 29.76 ms/token; miss layers rose to 31.8/token and miss-path MoE doubled. Rejected; speculation is load-bearing. |
+| Prefetch depth 2 instead of 4 | Pair 1 gained 3.38 ms/token but pair 2 lost 0.21; scheduled reads fell to 7,183 while miss layers rose slightly. Rejected under the both-pairs rule. |
+| Prefetch depth 3 instead of 4 | Won the first ordering, but candidate-first confirmation produced a 0.02 ms/token tie and a 1.31 ms/token loss. Rejected under the both-pairs rule. |
 
 The demand-worker experiment completed a red/green unit-test cycle, but its source
 and test changes were removed after the reverse-order falsification. No rejected
@@ -68,3 +85,29 @@ The paired candidates leave 4.55–5.59 ms/token to the 83.33 ms/token target;
 the two default-only confirmations leave 4.61 and 5.09 ms/token. Further tuning
 and final resource/transport verification remain open until a real four-node run
 reaches at least 12 tok/s.
+
+## Metal trace and longer-window evidence
+
+Opt-in `TTDD_METAL_TRACE_LABELS=1` labels the fast-path GDN, QSA, MoE, speculative,
+and final command buffers without changing the router label contract. A five-second
+attached Metal System Trace on node1 confirmed the command-level distribution,
+including approximately 2.03 ms/token for the final LM-head command. The M2 driver
+rejected the optional Shader Timeline counter profile as unsupported, so no
+instruction-level claim is made. Trace-run wall time is discarded because tracing
+slowed execution.
+
+A separate 512-token comparison retained identical output SHA-256
+`ec646151f9350fef65b8d506fb078d1f82c8ffdf7662f35c1fb71c723fd52c0a`, but ran at
+only 10.21–10.37 tok/s as misses and QSA context work increased. This is additional
+negative evidence, not a qualified 12 tok/s result.
+
+## Serving callback exclusion
+
+The OpenAI serving path does not synchronously detokenize or write to the client from
+the decode loop. `ServeCommand.executeRequest` calls `onToken`, which performs a lock
+check and dispatches detokenization/SSE emission to `ttdd.serve.sse`; socket writes
+therefore cannot backpressure individual decode steps. A node1 proxy microbenchmark
+of the same lock/check/async-enqueue pattern took 237.708 µs for 128 tokens, or
+1.857 µs/token. This is about 0.04% of the remaining 4.61 ms/token target gap, so
+serving-callback overhead is excluded as a material decode target. No serving change
+is justified by this measurement.
