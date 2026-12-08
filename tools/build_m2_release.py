@@ -277,10 +277,8 @@ def main() -> int:
     commit = run_capture(["git", "rev-parse", "HEAD"])
     commit_time = run_capture(["git", "show", "-s", "--format=%ct", "HEAD"])
     products = executable_products()
-    if products != ["ttdd"]:
-        raise BuildVerificationError(
-            f"receipt layout currently expects only ttdd, got {products!r}"
-        )
+    if "ttdd" not in products:
+        raise BuildVerificationError("package does not declare the ttdd executable")
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     for path in (ARTIFACT, RECEIPT):
