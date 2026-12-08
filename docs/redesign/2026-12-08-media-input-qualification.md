@@ -91,6 +91,11 @@ on the four nodes and summarises them.
 
 ## Physical results
 
+This is a **source/candidate** qualification on the nodes as `bin/ttdd-media`;
+the deployed production executable remains `bin/ttdd` (`e0782185…`, receipt
+`a036d869`) and final current-main attestation is still M5-3.g. Media becomes
+live in production only when a current-main build replaces that binary.
+
 Binary `bin/ttdd-media` sha256
 `f784b187fb3e2fed8092c805495d27223fe70b04dbb535c020f6d5f255747a3e`
 (the GPU/HTTP-fix build). All four nodes ran the same hash with the same
