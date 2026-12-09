@@ -5,6 +5,7 @@ Current state: read **[the authoritative 2026-12-02 status](2026-12-02-current-s
 ## Current (V3 — 2026-11-29)
 
 - **[Authoritative current status](2026-12-02-current-status.md)** — published runner, physical A/B evidence, integrated test state, and ordered qualification gates.
+- **[Host, kernel, ring, and MTP findings](2026-12-09-host-kernel-ring-findings.md)** — ring p50/p99 and zero errors, GDN/QSA variant results, router/ MoE fusion A/B, MTP dropped decision.
 - **[Prompt TTFT, prefill, and decode recording](2026-12-08-prompt-ttft-recording.md)** — receipted node1 release, 64-token prompt: 6.157 s TTFT, 6.085 s prefill (10.52 tok/s), 9.80 tok/s decode at 4,070 slots.
 - **[Media input qualification](2026-12-08-media-input-qualification.md)** — 75/75 corpus files (JPEG/PDF/MP4) through the Metal vision tower, GPU/CPU parity 1.08e-5, 486 MiB peak, sidecar extraction and serving fixes.
 - **[TB4Net ring verification](2026-12-07-tb4net-verification.md)** — four-node payload, traffic, unit-suite, probe, and 1 GiB saturation matrix at `0e53730a`, including the large-message retransmission and direct-duplex startup limits.
