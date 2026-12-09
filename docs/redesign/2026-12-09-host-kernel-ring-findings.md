@@ -75,3 +75,29 @@ On node1 (`swift test --filter "GDN|QSA"`, main `build-src`): **23 tests
 executed, 0 failures** (the kernel-selection suites took 21.2 s, the remainder
 0.1 s). The existing GDN/QSA kernels are correct; the opt-in variants do not
 improve decode.
+
+## Host-wait screening (single runs at 3,700, then paired)
+
+| Switch | tok/s | Decision |
+|---|---:|---|
+| baseline (fused) | 9.728 | control |
+| `TTDD_STATUS_SPIN=1` | 9.194 | worse; rejected |
+| `TTDD_TICKET_SYNC=1` | 9.837 | candidate |
+| `TTDD_SYNC_CB_HARVEST=0` | 9.780 | within noise |
+| `TTDD_PREFETCH_WORKERS=8` | 9.664 | worse |
+| `TTDD_LFU_SHIELD=0` | 9.794 | within noise |
+| `TTDD_MOE_2ROW=0` | 9.824 | within noise |
+| `TTDD_CONCURRENT_ENC=0` | 9.785 | within noise |
+| ticket + async harvest | 9.648 | combo rejected |
+
+Paired confirmation for ticket sync:
+
+| Pair | Baseline | Ticket sync | Δ |
+|---|---:|---:|---:|
+| 1 | 9.652 | **9.780** | +0.128 |
+| 2 | 9.765 | **9.806** | +0.041 |
+
+TTFT also improved in both pairs (6.134→6.035, 6.050→6.025). The frozen
+5-token gate remains exact `[3709, 5513, 4961, 328, 248044]` on all four ranks.
+**`TTDD_TICKET_SYNC` is now default-on** (`TTDD_TICKET_SYNC=0` opts out);
+binary `0037bf02…` built on node1.

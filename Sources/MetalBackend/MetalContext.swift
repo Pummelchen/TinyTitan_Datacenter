@@ -19,7 +19,7 @@ public final class MetalContext: @unchecked Sendable {
     public let specCommandQueue: MTLCommandQueue
     public let library: MTLLibrary
     public static let useTicketBufferSync =
-        ProcessInfo.processInfo.environment["TTDD_TICKET_SYNC"] == "1"
+        ProcessInfo.processInfo.environment["TTDD_TICKET_SYNC"] != "0"
     public static let useStatusSpin =
         ProcessInfo.processInfo.environment["TTDD_STATUS_SPIN"] == "1"
     public static let useQ8SRAM4Row =
