@@ -4077,7 +4077,10 @@ internal enum MetalShaders {
         uint gid [[thread_position_in_grid]]
     ) {
         if (gid == 0u) {
+            threadgroup_barrier(mem_flags::mem_device);
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
             atomic_store_explicit(dst, uint(val & 0xFFFFFFFFul), memory_order_relaxed);
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
         }
     }
 

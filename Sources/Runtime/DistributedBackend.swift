@@ -250,6 +250,11 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         gpuProfileEntries.removeAll(keepingCapacity: true)
         prefetchPool.resetTelemetry()
         aneSpecRouter?.resetTelemetry()
+        context.resetSyncTelemetry()
+    }
+
+    public var gpuSyncTelemetry: GPUSyncTelemetry {
+        context.syncTelemetry
     }
 
     let context: MetalContext
@@ -1141,8 +1146,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         if Self.routerSharedFusedEnabled && !enableTimingLedger && !Self.gpuProfilingEnabled
             && !enableExpertRollbackBackups && expertQ3Store == nil
         {
-            let rTicket = context.nextRouterTicket()
-            command.encodeSignalEvent(context.routerReadyEvent, value: rTicket)
+            let rTicket = context.encodeRouterReadySignal(into: command)
             if let enc2 = command.makeComputeCommandEncoder() {
                 let weights = h.sharedWeights
                 MetalOps.dispatchInlineQ8GEMV(
@@ -1687,8 +1691,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         )
         enc1.endEncoding()
 
-        let rTicket = context.nextRouterTicket()
-        command.encodeSignalEvent(context.routerReadyEvent, value: rTicket)
+        let rTicket = context.encodeRouterReadySignal(into: command)
 
         guard let enc2 = command.makeComputeCommandEncoder() else {
             throw MetalBackendError.encoderCreationFailed
@@ -2560,7 +2563,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                         }
                         scb.commit()
                     } else {
-                        let t = context.commitAsyncWithTicket(scb)
+                        let t = context.commitAsyncWithTicket(
+                            scb,
+                            onSeparateSpecQueue: MetalContext.useSeparateSpecQueue
+                        )
                         committedSpec = (scb, t)
                     }
                 }
