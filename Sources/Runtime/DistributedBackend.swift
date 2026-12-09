@@ -324,9 +324,23 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     internal let wideRegionByteOffset: Int
     private let expertQ3Store: ExpertQ3Store?
     private let expertLZMESHStore: ExpertLZMESHStore?
-    private var isPlanarQ4: Bool { expertLZMESHStore != nil }
+    private let expertLZMESHDecodeStore: ExpertLZMESHStore?
+    private let lzmeshPrefillOnly: Bool
+    private var isPlanarQ4: Bool {
+        expertLZMESHStore != nil || expertLZMESHDecodeStore != nil
+    }
+    /// Prefill-only LZMESH: compressed sidecar during prefill, uncompressed
+    /// planar sidecar during decode, so decode never pays decompression.
+    private var activeLZMESHStore: ExpertLZMESHStore? {
+        if lzmeshPrefillOnly, !anePrefillActive {
+            return expertLZMESHDecodeStore
+        }
+        return expertLZMESHStore
+    }
     private var expertTileBytes: Int { expertQ3Store != nil ? 28 : 36 }
-    private var expertGateUpNibbleTileBytes: Int { expertQ3Store != nil ? 28 : (expertLZMESHStore != nil ? 32 : 36) }
+    private var expertGateUpNibbleTileBytes: Int {
+        expertQ3Store != nil ? 28 : ((expertLZMESHStore != nil || expertLZMESHDecodeStore != nil) ? 32 : 36)
+    }
     private var expertBits: Int { expertQ3Store != nil ? 3 : 4 }
     private let prefetchPool: PrefetchStagingPool
     private let prefetchLaunchQueue = DispatchQueue(label: "ttdd.spec.prefetch.launch", qos: .userInteractive)
@@ -559,8 +573,30 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let q3Store = q3Enabled ? ExpertQ3Store(packageRoot: packageRoot, metalDevice: context.device) : nil
         self.expertQ3Store = q3Store
         let lzmeshEnabled = ProcessInfo.processInfo.environment["TTDD_EXPERT_LZMESH"] == "1" && q3Store == nil
-        let lzStore = lzmeshEnabled ? ExpertLZMESHStore(packageRoot: packageRoot, expectedRank: manifest.rank) : nil
+        let prefillOnly = lzmeshEnabled
+            && ProcessInfo.processInfo.environment["TTDD_LZMESH_PREFILL_ONLY"] == "1"
+        let lzStore = lzmeshEnabled
+            ? ExpertLZMESHStore(packageRoot: packageRoot, expectedRank: manifest.rank) : nil
         self.expertLZMESHStore = lzStore
+        self.lzmeshPrefillOnly = prefillOnly
+        if prefillOnly {
+            guard let rawRoot = ProcessInfo.processInfo.environment["TTDD_LZMESH_RAW_DIR"]
+                .map({ URL(fileURLWithPath: $0, isDirectory: true) })
+            else {
+                throw DistributedBackendError.invalidShape(
+                    "TTDD_LZMESH_PREFILL_ONLY requires TTDD_LZMESH_RAW_DIR")
+            }
+            guard let raw = ExpertLZMESHStore(
+                packageRoot: packageRoot, expectedRank: manifest.rank,
+                rootOverride: rawRoot, label: "lzmesh-raw")
+            else {
+                throw DistributedBackendError.invalidShape(
+                    "uncompressed planar LZMESH sidecar not found at \(rawRoot.path)")
+            }
+            self.expertLZMESHDecodeStore = raw
+        } else {
+            self.expertLZMESHDecodeStore = nil
+        }
         let tileB = q3Store != nil ? 28 : 36
         let maximumChannels = 192
         let rawMaximum = maximumChannels * 2 * (configuration.hiddenDim / 64) * tileB
@@ -656,7 +692,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
 
     deinit {
         for reader in readers.values { reader.close() }
-        expertLZMESHStore?.reader.close()
+        expertLZMESHStore?.reader.close(); expertLZMESHDecodeStore?.reader.close()
         for fd in embedFdCache.values { Darwin.close(fd) }
         gdnSnapshotRecurrent.removeAll()
         gdnSnapshotConv.removeAll()
@@ -1399,7 +1435,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             targetLayer: targetLayer, logitsPtr: logitsPtr, topK: topK,
             maxPerLayer: maxPerLayer, maxInFlight: maxInFlight,
             cache: cache, rdr: rdr, routedPlacements: routedPlacements,
-            lzmeshStore: expertLZMESHStore,
+            lzmeshStore: activeLZMESHStore,
             prefetchPool: prefetchPool, rank: rank, hiddenDim: configuration.hiddenDim
         )
     }
@@ -1450,7 +1486,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             if cache.contains(key) || prefetchPool.contains(key) { continue }
             guard let slice = try? layout.routedSlice(layer: layerU8, expert: UInt16(expertID), rank: rank) else { continue }
             let expected = alignedExpertBytes(channels: Int(slice.channelCount), tileBytes: 36)
-            if let lz = expertLZMESHStore, let entry = lz.entry(layer: targetLayer, expert: expertID) {
+            if let lz = activeLZMESHStore, let entry = lz.entry(layer: targetLayer, expert: expertID) {
                 items.append(PrefetchEnqueueItem(
                     key: key,
                     reader: lz.reader,
@@ -2442,7 +2478,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     let maxPL = Self.specPrefetchMaxPerLayer
                     let maxIF = Self.specPrefetchMaxInFlight
                     let placements = routedPlacements
-                    let lzStore = expertLZMESHStore
+                    let lzStore = activeLZMESHStore
                     let pool = prefetchPool
                     let localR = rank
                     let hDim = configuration.hiddenDim
@@ -2494,7 +2530,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                         let maxPL = Self.specPrefetchMaxPerLayer
                         let maxIF = Self.specPrefetchMaxInFlight
                         let placements = routedPlacements
-                        let lzStore = expertLZMESHStore
+                        let lzStore = activeLZMESHStore
                         let pool = prefetchPool
                         let localR = rank
                         let hDim = configuration.hiddenDim
@@ -2669,7 +2705,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             let physBytes: Int
             let lzCompBytes: Int
             let lzRawBytes: Int
-            if let lz = expertLZMESHStore, let entry = lz.entry(layer: layer, expert: routed.route.expertID) {
+            if let lz = activeLZMESHStore, let entry = lz.entry(layer: layer, expert: routed.route.expertID) {
                 rdr = lz.reader
                 readOffset = entry.fileOffset
                 physBytes = entry.physAlignedBytes
@@ -3265,7 +3301,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         for key in keys where !resident.contains(key) {
             guard let slice = try? layout.routedSlice(layer: key.layer, expert: key.expert, rank: rank) else { continue }
             let expected = alignedExpertBytes(channels: Int(slice.channelCount), tileBytes: 36)
-            if let lz = expertLZMESHStore, let entry = lz.entry(layer: Int(key.layer), expert: Int(key.expert)) {
+            if let lz = activeLZMESHStore, let entry = lz.entry(layer: Int(key.layer), expert: Int(key.expert)) {
                 items.append(PrefetchEnqueueItem(
                     key: key,
                     reader: lz.reader,
@@ -3364,7 +3400,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     }
                 }
                 let dest = expertSlab.contents().advanced(by: slabOffset(forLogicalSlot: slot))
-                if let lz = expertLZMESHStore, let entry = lz.entry(layer: Int(key.layer), expert: Int(key.expert)) {
+                if let lz = activeLZMESHStore, let entry = lz.entry(layer: Int(key.layer), expert: Int(key.expert)) {
                     diskRequests.append((lz.reader, SliceReadRequest(
                         fileOffset: entry.fileOffset,
                         byteCount: entry.physAlignedBytes,
@@ -3417,7 +3453,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 expert: UInt16(routed.route.expertID)
             )
             let staging = try context.makeSharedBuffer(byteCount: expected)
-            if let lz = expertLZMESHStore, let entry = lz.entry(layer: Int(key.layer), expert: Int(key.expert)) {
+            if let lz = activeLZMESHStore, let entry = lz.entry(layer: Int(key.layer), expert: Int(key.expert)) {
                 return (lz.reader, SliceReadRequest(
                     fileOffset: entry.fileOffset,
                     byteCount: entry.physAlignedBytes,

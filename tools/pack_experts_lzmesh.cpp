@@ -102,10 +102,13 @@ static bool write_all(int fd, const void* buf, size_t len) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 5) {
-        std::fprintf(stderr, "Usage: %s <rank> <routed_experts.bin> <spec.bin> <out_dir>\n", argv[0]);
+    if (argc != 5 && argc != 6) {
+        std::fprintf(stderr,
+            "Usage: %s <rank> <routed_experts.bin> <spec.bin> <out_dir> [--no-compress]\n",
+            argv[0]);
         return 1;
     }
+    const bool no_compress = argc == 6 && std::strcmp(argv[5], "--no-compress") == 0;
     int rank = std::atoi(argv[1]);
     std::string in_bin_path = argv[2];
     std::string spec_path = argv[3];
@@ -173,10 +176,13 @@ int main(int argc, char** argv) {
 
             std::vector<uint8_t> scratch(std::max<size_t>(1, enc_scratch_sz));
             std::vector<uint8_t> comp(raw_unpadded);
-            size_t clen = compression_encode_buffer(
-                comp.data(), comp.size(), planar.data(), raw_unpadded,
-                enc_scratch_sz > 0 ? scratch.data() : nullptr, ALG_LZMESH
-            );
+            size_t clen = 0;
+            if (!no_compress) {
+                clen = compression_encode_buffer(
+                    comp.data(), comp.size(), planar.data(), raw_unpadded,
+                    enc_scratch_sz > 0 ? scratch.data() : nullptr, ALG_LZMESH
+                );
+            }
 
             EncodedSlice& dst = chunk_ptr[k];
             dst.channelCount = sp.channelCount;
