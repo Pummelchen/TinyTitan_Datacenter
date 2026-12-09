@@ -25,9 +25,19 @@ public final class ExpertLZMESHStore: @unchecked Sendable {
     public let reader: NVMeSliceReader
     private let entries: [ExpertLZMESHEntry]
 
-    public init?(packageRoot: URL, expectedRank: Rank) {
-        let idxURL = packageRoot.appendingPathComponent(Self.indexFileName)
-        let binURL = packageRoot.appendingPathComponent(Self.binaryFileName)
+    public init?(
+        packageRoot: URL, expectedRank: Rank, rootOverride: URL? = nil,
+        label: String = "lzmesh"
+    ) {
+        // LZMESH artifacts are separate from the verified package: they are a
+        // derived, lossless sidecar. TTDD_LZMESH_DIR points at a directory
+        // outside the package so repacking never touches the current weights.
+        let root = rootOverride
+            ?? ProcessInfo.processInfo.environment["TTDD_LZMESH_DIR"]
+                .map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? packageRoot
+        let idxURL = root.appendingPathComponent(Self.indexFileName)
+        let binURL = root.appendingPathComponent(Self.binaryFileName)
         guard FileManager.default.fileExists(atPath: idxURL.path),
               FileManager.default.fileExists(atPath: binURL.path),
               let idxData = try? Data(contentsOf: idxURL),
