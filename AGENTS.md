@@ -26,6 +26,10 @@ TinyTitan Datacenter (**TTDD**) implements the clean-sheet Plan V3 proposal in `
 
 `README.md` is written and maintained by the human owner. No AI agent may change it, including its badges. If it becomes inconsistent with the repository state, report that and leave it untouched.
 
+## Canonical user benchmark prompt
+
+- `"difference swift vs c++ in detail in 10 chapters"` (exact string; use this prompt for user-prompt TTFT, prefill, and decode benchmarks).
+
 ## Related project
 
 The single-Mac TinyTitan repository (**TT**) is a separate sister project. It may be studied for design lessons, but TTDD remains standalone unless a future approved design explicitly decides otherwise.
