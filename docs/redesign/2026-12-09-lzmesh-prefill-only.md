@@ -1,7 +1,7 @@
 # Prefill-only LZMESH — paired result (2026-12-09)
 
-Branch: `research/lzmesh-prefill-only` (`c34c5023`), from
-`research/lzmesh-planar`. **`main` is untouched.**
+Branch: `lzmesh_prefill` (`c34c5023`), from
+`lzmesh_predec`. **`main` is untouched.**
 
 ## Design
 
