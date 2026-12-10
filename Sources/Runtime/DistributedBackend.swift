@@ -1065,6 +1065,11 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     public func makePreEncodedHCWriteReadRouterCB(
         layer: Int, attnOutBuf: MTLBuffer
     ) throws -> MTLCommandBuffer {
+        let cp = CausalProfiler.shared
+        let prof = cp.enabled && cp.currentDecodeToken != 0xFFFF_FFFF
+        let layerU8 = UInt8(truncatingIfNeeded: layer)
+        if prof { cp.record(op: .gpuRouterEncode, flags: CausalEventFlags.start, layer: layerU8) }
+        defer { if prof { cp.record(op: .gpuRouterEncode, flags: CausalEventFlags.end, layer: layerU8) } }
         activeExpertLayer = layer
         let wide = configuration.hcStreams * configuration.hiddenDim
         let h = try ensureDecodeMLPHandles(layer: layer)
@@ -1193,11 +1198,19 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     ) throws -> (routes: [UnshardedRoute], sharedDispatched: Bool) {
         var sharedQueued = false
         if let cb = preEncodedCB, !enableTimingLedger, !Self.gpuProfilingEnabled {
+            let cp = CausalProfiler.shared
+            let prof = cp.enabled && cp.currentDecodeToken != 0xFFFF_FFFF
+            let layerU8 = UInt8(truncatingIfNeeded: layer)
             if queueSharedAsync, let lbl = cb.label, lbl.hasPrefix("rt:"), let rTicket = UInt64(lbl.dropFirst(3)) {
+                let cbID = prof ? context.attachCausalGPUExecutionProbe(cb, hwOp: .gpuSharedHWExec, layer: layerU8) : 0
+                if prof { cp.record(op: .gpuRouterSubmit, flags: CausalEventFlags.instant, layer: layerU8, cbID: cbID) }
                 cb.commit()
                 context.waitRouterTicket(rTicket, fallbackCommandBuffer: cb)
+                if prof { cp.record(op: .gpuRouterUsable, flags: CausalEventFlags.instant, layer: layerU8, cbID: cbID) }
                 sharedQueued = true
             } else {
+                let cbID = prof ? context.attachCausalGPUExecutionProbe(cb, hwOp: .gpuSharedHWExec, layer: layerU8) : 0
+                if prof { cp.record(op: .gpuRouterSubmit, flags: CausalEventFlags.instant, layer: layerU8, cbID: cbID) }
                 let canOverlapShared = queueSharedAsync && Self.overlapSharedEnabled
                     && !enableExpertRollbackBackups && expertQ3Store == nil
                 let ok: Bool
@@ -1242,6 +1255,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                         throw DistributedBackendError.gpuExecutionFailed(cb.error.map(String.init(describing:)) ?? "router")
                     }
                 }
+                if prof { cp.record(op: .gpuRouterUsable, flags: CausalEventFlags.instant, layer: layerU8, cbID: cbID) }
             }
         } else {
             if queueSharedAsync && Self.routerSharedFusedEnabled && !enableTimingLedger && !Self.gpuProfilingEnabled
@@ -1252,7 +1266,12 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             try encodeHCWriteReadRouterGPU(layer: layer, attnOutBuf: attnOutBuf)
         }
         let ptr = scratchRouterOut.contents().assumingMemoryBound(to: Float.self)
+        let cpRoute = CausalProfiler.shared
+        let profRoute = cpRoute.enabled && cpRoute.currentDecodeToken != 0xFFFF_FFFF
+        let layerRouteU8 = UInt8(truncatingIfNeeded: layer)
+        if profRoute { cpRoute.record(op: .cpuRouteSelect, flags: CausalEventFlags.start, layer: layerRouteU8) }
         let routes = try UnshardedMath.routeFromPointer(ptr, count: 512, topK: topK)
+        if profRoute { cpRoute.record(op: .cpuRouteSelect, flags: CausalEventFlags.end, layer: layerRouteU8) }
         return (routes, sharedQueued)
     }
 
@@ -1561,12 +1580,18 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
         let slabBase = expertSlab.contents()
         let layerU8 = UInt8(layer)
-        var unresolved: [(slot: Int, key: ExpertKey, expected: Int)] = []
-        for routed in slices where !routed.cache.isHit {
+        let cp = CausalProfiler.shared
+        let prof = cp.enabled && cp.currentDecodeToken != 0xFFFF_FFFF
+        let curTok = prof ? cp.currentDecodeToken : 0
+        if prof { cp.record(op: .cpuPrefetchHarvest, flags: CausalEventFlags.start, layer: layerU8) }
+        defer { if prof { cp.record(op: .cpuPrefetchHarvest, flags: CausalEventFlags.end, layer: layerU8) } }
+        var unresolved: [(slotIndex: Int, slot: Int, key: ExpertKey, expected: Int)] = []
+        for (slotIdx, routed) in slices.enumerated() where !routed.cache.isHit {
             let slot = routed.cache.slotIndex
             let expected = alignedExpertBytes(channels: Int(routed.slice.channelCount), tileBytes: 36)
+            let wideFlag: UInt8 = expected > 560_000 ? CausalEventFlags.nvmeWideSlice : 0
             guard slot >= 0, slot < cacheCapacity, expected <= slotCapacityBytes(forLogicalSlot: slot) else {
-                unresolved.append((slot: slot, key: ExpertKey(layer: layerU8, expert: UInt16(routed.route.expertID)), expected: 0))
+                unresolved.append((slotIndex: slotIdx, slot: slot, key: ExpertKey(layer: layerU8, expert: UInt16(routed.route.expertID)), expected: 0))
                 continue
             }
             let key = ExpertKey(layer: layerU8, expert: UInt16(routed.route.expertID))
@@ -1576,15 +1601,31 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 ) {
                     logicalToPhysicalSlot[slot] = newPhys
                     expertSlotKeys[slot] = key
+                    if prof {
+                        cp.updateRouteSlotFlags(decodeToken: curTok, layer: layer, slotIndex: slotIdx, orFlags: CausalRouteSlotRecord.flagPrefetchReady)
+                        cp.record(
+                            op: .nvmePrefetchConsumed,
+                            flags: CausalEventFlags.instant | CausalEventFlags.nvmePrefetchHit | wideFlag,
+                            layer: layerU8, auxID: UInt32(key.expert), cbID: UInt32(expected)
+                        )
+                    }
                 } else {
-                    unresolved.append((slot: slot, key: key, expected: expected))
+                    unresolved.append((slotIndex: slotIdx, slot: slot, key: key, expected: expected))
                 }
             } else {
                 let dest = slabBase.advanced(by: slabOffset(forLogicalSlot: slot))
                 if prefetchPool.tryCopyIfCompleted(key: key, destination: dest, expectedBytes: expected) {
                     expertSlotKeys[slot] = key
+                    if prof {
+                        cp.updateRouteSlotFlags(decodeToken: curTok, layer: layer, slotIndex: slotIdx, orFlags: CausalRouteSlotRecord.flagPrefetchReady)
+                        cp.record(
+                            op: .nvmePrefetchConsumed,
+                            flags: CausalEventFlags.instant | CausalEventFlags.nvmePrefetchHit | wideFlag,
+                            layer: layerU8, auxID: UInt32(key.expert), cbID: UInt32(expected)
+                        )
+                    }
                 } else {
-                    unresolved.append((slot: slot, key: key, expected: expected))
+                    unresolved.append((slotIndex: slotIdx, slot: slot, key: key, expected: expected))
                 }
             }
         }
@@ -1595,14 +1636,14 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         {
             var stillMissing = 0
             if Self.zeroCopyPrefetchEnabled {
-                var claims: [(poolSlot: Int, slot: Int, key: ExpertKey)] = []
+                var claims: [(slotIndex: Int, poolSlot: Int, slot: Int, key: ExpertKey, expected: Int)] = []
                 claims.reserveCapacity(unresolved.count)
                 for u in unresolved {
                     if let c = prefetchPool.tryClaimScheduledForSwap(
                         key: u.key, callerPhysicalSlot: logicalToPhysicalSlot[u.slot], expectedBytes: u.expected
                     ) {
                         logicalToPhysicalSlot[u.slot] = c.targetPhysicalSlot
-                        claims.append((poolSlot: c.poolSlot, slot: u.slot, key: u.key))
+                        claims.append((slotIndex: u.slotIndex, poolSlot: c.poolSlot, slot: u.slot, key: u.key, expected: u.expected))
                     } else {
                         stillMissing += 1
                     }
@@ -1610,6 +1651,15 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 for c in claims {
                     if prefetchPool.waitClaimed(slot: c.poolSlot) {
                         expertSlotKeys[c.slot] = c.key
+                        if prof {
+                            let wf: UInt8 = c.expected > 560_000 ? CausalEventFlags.nvmeWideSlice : 0
+                            cp.updateRouteSlotFlags(decodeToken: curTok, layer: layer, slotIndex: c.slotIndex, orFlags: CausalRouteSlotRecord.flagPrefetchInFlight)
+                            cp.record(
+                                op: .nvmePrefetchConsumed,
+                                flags: CausalEventFlags.instant | CausalEventFlags.nvmePrefetchHit | CausalEventFlags.nvmeClaimedWait | wf,
+                                layer: layerU8, auxID: UInt32(c.key.expert), cbID: UInt32(c.expected)
+                            )
+                        }
                     } else {
                         stillMissing += 1
                     }
@@ -1619,6 +1669,15 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     let dest = slabBase.advanced(by: slabOffset(forLogicalSlot: u.slot))
                     if prefetchPool.waitAndCopyIfReady(key: u.key, destination: dest, expectedBytes: u.expected) {
                         expertSlotKeys[u.slot] = u.key
+                        if prof {
+                            let wf: UInt8 = u.expected > 560_000 ? CausalEventFlags.nvmeWideSlice : 0
+                            cp.updateRouteSlotFlags(decodeToken: curTok, layer: layer, slotIndex: u.slotIndex, orFlags: CausalRouteSlotRecord.flagPrefetchInFlight)
+                            cp.record(
+                                op: .nvmePrefetchConsumed,
+                                flags: CausalEventFlags.instant | CausalEventFlags.nvmePrefetchHit | CausalEventFlags.nvmeClaimedWait | wf,
+                                layer: layerU8, auxID: UInt32(u.key.expert), cbID: UInt32(u.expected)
+                            )
+                        }
                     } else {
                         stillMissing += 1
                     }
@@ -1718,11 +1777,21 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             logitOffset: 2 * weights.channels * 4, count: configuration.hiddenDim
         )
         enc2.endEncoding()
+        let cpFused = CausalProfiler.shared
+        let profFused = cpFused.enabled && cpFused.currentDecodeToken != 0xFFFF_FFFF
+        let layerFusedU8 = UInt8(truncatingIfNeeded: layer)
+        let cbIDFused = profFused ? context.attachCausalGPUExecutionProbe(command, hwOp: .gpuSharedHWExec, layer: layerFusedU8) : 0
+        if profFused { cpFused.record(op: .gpuRouterSubmit, flags: CausalEventFlags.instant, layer: layerFusedU8, cbID: cbIDFused) }
         command.commit()
 
         context.waitRouterTicket(rTicket, fallbackCommandBuffer: command)
+        if profFused {
+            cpFused.record(op: .gpuRouterUsable, flags: CausalEventFlags.instant, layer: layerFusedU8, cbID: cbIDFused)
+            cpFused.record(op: .cpuRouteSelect, flags: CausalEventFlags.start, layer: layerFusedU8)
+        }
         let ptr = scratchRouterOut.contents().assumingMemoryBound(to: Float.self)
         let routes = try UnshardedMath.routeFromPointer(ptr, count: 512, topK: topK)
+        if profFused { cpFused.record(op: .cpuRouteSelect, flags: CausalEventFlags.end, layer: layerFusedU8) }
         return (routes, true)
     }
 
@@ -2538,7 +2607,17 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                         let localR = rank
                         let hDim = configuration.hiddenDim
                         if Self.syncCBHarvestEnabled {
+                            let cpSpec = CausalProfiler.shared
+                            let specLayerU8 = UInt8(truncatingIfNeeded: layer + 1)
+                            let specCBID = cpSpec.enabled ? context.attachCausalGPUExecutionProbe(scb, hwOp: .gpuSpecHWExec, layer: specLayerU8) : 0
+                            if cpSpec.enabled && cpSpec.currentDecodeToken != 0xFFFF_FFFF {
+                                cpSpec.record(op: .gpuSpecSubmit, flags: CausalEventFlags.instant, layer: specLayerU8, cbID: specCBID)
+                            }
+                            let specTok = cpSpec.currentDecodeToken
                             scb.addCompletedHandler { _ in
+                                if cpSpec.enabled && specTok != 0xFFFF_FFFF {
+                                    cpSpec.record(op: .gpuSpecHostDone, flags: CausalEventFlags.instant, layer: specLayerU8, tokenPos: specTok, cbID: specCBID)
+                                }
                                 DistributedBackend.launchAsyncLayerPrefetchStatic(
                                     targetLayer: nextL, logitsPtr: sLogits.ptr, topK: topKVal,
                                     maxPerLayer: maxPL, maxInFlight: maxIF,
@@ -2563,6 +2642,12 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                         }
                         scb.commit()
                     } else {
+                        let cpSpec = CausalProfiler.shared
+                        let specLayerU8 = UInt8(truncatingIfNeeded: layer + 1)
+                        let specCBID = cpSpec.enabled ? context.attachCausalGPUExecutionProbe(scb, hwOp: .gpuSpecHWExec, layer: specLayerU8) : 0
+                        if cpSpec.enabled && cpSpec.currentDecodeToken != 0xFFFF_FFFF {
+                            cpSpec.record(op: .gpuSpecSubmit, flags: CausalEventFlags.instant, layer: specLayerU8, cbID: specCBID)
+                        }
                         let t = context.commitAsyncWithTicket(
                             scb,
                             onSeparateSpecQueue: MetalContext.useSeparateSpecQueue
@@ -2697,15 +2782,19 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         var missingCount = 0
         var maxMissingChannels = 0
         var diskRequests: [(NVMeSliceReader, SliceReadRequest)] = []
-        var claimedPrefetches: [(poolSlot: Int, isZeroCopy: Bool, logicalSlot: Int, expected: Int, reader: NVMeSliceReader, fallbackReq: SliceReadRequest)] = []
+        var claimedPrefetches: [(canonicalSlot: Int, key: ExpertKey, poolSlot: Int, isZeroCopy: Bool, logicalSlot: Int, expected: Int, reader: NVMeSliceReader, fallbackReq: SliceReadRequest)] = []
         var loadedSlots: [(Int, ExpertKey)] = []
         let slabBasePtr = expertSlab.contents()
+        let cpMiss = CausalProfiler.shared
+        let profMiss = cpMiss.enabled && cpMiss.currentDecodeToken != 0xFFFF_FFFF
+        let curMissTok = profMiss ? cpMiss.currentDecodeToken : 0
         for (canonicalSlot, routed) in slices.enumerated() {
             let slot = routed.cache.slotIndex
             let key = ExpertKey(layer: layerU8, expert: UInt16(routed.route.expertID))
             if routed.cache.isHit || expertSlotKeys[slot] == key { continue }
             let channels = Int(routed.slice.channelCount)
             let expected = alignedExpertBytes(channels: channels, tileBytes: 36)
+            let wideFlag: UInt8 = expected > 560_000 ? CausalEventFlags.nvmeWideSlice : 0
             let rdr: NVMeSliceReader
             let readOffset: UInt64
             let physBytes: Int
@@ -2738,7 +2827,11 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             {
                 logicalToPhysicalSlot[slot] = claim.targetPhysicalSlot
                 let dest = slabBasePtr.advanced(by: slabOffset(forLogicalSlot: slot))
+                if profMiss {
+                    cpMiss.updateRouteSlotFlags(decodeToken: curMissTok, layer: layer, slotIndex: canonicalSlot, orFlags: CausalRouteSlotRecord.flagPrefetchInFlight)
+                }
                 claimedPrefetches.append((
+                    canonicalSlot: canonicalSlot, key: key,
                     poolSlot: claim.poolSlot, isZeroCopy: true, logicalSlot: slot, expected: expected,
                     reader: rdr,
                     fallbackReq: SliceReadRequest(
@@ -2746,12 +2839,19 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                         byteCount: physBytes,
                         destination: dest,
                         lzmeshCompressedBytes: lzCompBytes,
-                        lzmeshRawOutputBytes: lzRawBytes
+                        lzmeshRawOutputBytes: lzRawBytes,
+                        causalLayer: layerU8,
+                        causalExpertID: key.expert,
+                        causalFlags: wideFlag
                     )
                 ))
             } else if let poolSlot = prefetchPool.tryClaimScheduled(key: key, expectedBytes: expected) {
                 let dest = slabBasePtr.advanced(by: slabOffset(forLogicalSlot: slot))
+                if profMiss {
+                    cpMiss.updateRouteSlotFlags(decodeToken: curMissTok, layer: layer, slotIndex: canonicalSlot, orFlags: CausalRouteSlotRecord.flagPrefetchInFlight)
+                }
                 claimedPrefetches.append((
+                    canonicalSlot: canonicalSlot, key: key,
                     poolSlot: poolSlot, isZeroCopy: false, logicalSlot: slot, expected: expected,
                     reader: rdr,
                     fallbackReq: SliceReadRequest(
@@ -2759,11 +2859,17 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                         byteCount: physBytes,
                         destination: dest,
                         lzmeshCompressedBytes: lzCompBytes,
-                        lzmeshRawOutputBytes: lzRawBytes
+                        lzmeshRawOutputBytes: lzRawBytes,
+                        causalLayer: layerU8,
+                        causalExpertID: key.expert,
+                        causalFlags: wideFlag
                     )
                 ))
             } else {
                 let dest = slabBasePtr.advanced(by: slabOffset(forLogicalSlot: slot))
+                if profMiss {
+                    cpMiss.updateRouteSlotFlags(decodeToken: curMissTok, layer: layer, slotIndex: canonicalSlot, orFlags: CausalRouteSlotRecord.flagDemandRead)
+                }
                 diskRequests.append((
                     rdr,
                     SliceReadRequest(
@@ -2771,7 +2877,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                         byteCount: physBytes,
                         destination: dest,
                         lzmeshCompressedBytes: lzCompBytes,
-                        lzmeshRawOutputBytes: lzRawBytes
+                        lzmeshRawOutputBytes: lzRawBytes,
+                        causalLayer: layerU8,
+                        causalExpertID: key.expert,
+                        causalFlags: wideFlag
                     )
                 ))
             }
@@ -2901,6 +3010,22 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             }
             enc1.endEncoding()
             if Self.commandLabelsEnabled { cb1.label = "moe.miss.resident.\(layer)" }
+            let resCountU32 = UInt32(residentCount)
+            let cb1ID = profMiss ? context.attachCausalGPUExecutionProbe(cb1, hwOp: .gpuResidentHWExec, layer: layerU8, auxID: resCountU32) : 0
+            if profMiss {
+                cpMiss.record(op: .gpuResidentSubmit, flags: CausalEventFlags.instant, layer: layerU8, auxID: resCountU32, cbID: cb1ID)
+                if gpuInlineSpec {
+                    cpMiss.record(op: .gpuSpecSubmit, flags: CausalEventFlags.instant, layer: UInt8(truncatingIfNeeded: layer + 1), cbID: cb1ID)
+                }
+                let tok1 = curMissTok
+                cb1.addCompletedHandler { _ in
+                    let ts = CausalProfiler.nowNanoseconds()
+                    cpMiss.record(op: .gpuResidentHostDone, flags: CausalEventFlags.instant, layer: layerU8, tokenPos: tok1, auxID: resCountU32, cbID: cb1ID, timestampNs: ts)
+                    if gpuInlineSpec {
+                        cpMiss.record(op: .gpuSpecHostDone, flags: CausalEventFlags.instant, layer: UInt8(truncatingIfNeeded: layer + 1), tokenPos: tok1, cbID: cb1ID, timestampNs: ts)
+                    }
+                }
+            }
             if Self.gpuProfilingEnabled {
                 cb1.commit()
             } else {
@@ -2910,6 +3035,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
 
         // 3) Pre-encode CB2 while CB1 + NVMe F_NOCACHE workers run concurrently!
+        if profMiss { cpMiss.record(op: .gpuMissingEncode, flags: CausalEventFlags.start, layer: layerU8, auxID: UInt32(missingCount)) }
         guard let cb2 = (Self.gpuProfilingEnabled
             ? context.commandQueue.makeCommandBuffer()
             : (context.commandQueue.makeCommandBufferWithUnretainedReferences() ?? context.commandQueue.makeCommandBuffer())),
@@ -2935,6 +3061,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             totalSlots: slices.count, outDim: configuration.hiddenDim
         )
         enc2.endEncoding()
+        if profMiss { cpMiss.record(op: .gpuMissingEncode, flags: CausalEventFlags.end, layer: layerU8, auxID: UInt32(missingCount)) }
         if Self.commandLabelsEnabled { cb2.label = "moe.miss.reduce.\(layer)" }
 
         for item in claimedPrefetches {
@@ -2942,11 +3069,31 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             let ok = item.isZeroCopy
                 ? prefetchPool.waitClaimed(slot: item.poolSlot)
                 : prefetchPool.waitAndCopyClaimed(slot: item.poolSlot, destination: dest, expectedBytes: item.expected)
+            if profMiss {
+                let wf: UInt8 = item.expected > 560_000 ? CausalEventFlags.nvmeWideSlice : 0
+                if ok {
+                    cpMiss.record(
+                        op: .nvmePrefetchConsumed,
+                        flags: CausalEventFlags.instant | CausalEventFlags.nvmePrefetchHit | CausalEventFlags.nvmeClaimedWait | wf,
+                        layer: layerU8, auxID: UInt32(item.key.expert), cbID: UInt32(item.expected)
+                    )
+                } else {
+                    cpMiss.record(
+                        op: .nvmeFallbackOrFail,
+                        flags: CausalEventFlags.instant | CausalEventFlags.nvmeSpeculative | wf,
+                        layer: layerU8, auxID: UInt32(item.key.expert), cbID: UInt32(item.expected)
+                    )
+                }
+            }
             if !ok {
                 try item.reader.readBatch([item.fallbackReq])
             }
         }
         try asyncNVMe.wait()
+        let cb2ID = profMiss ? context.attachCausalGPUExecutionProbe(cb2, hwOp: .gpuMissingHWExec, layer: layerU8, auxID: UInt32(missingCount)) : 0
+        if profMiss {
+            cpMiss.record(op: .gpuMissingSubmit, flags: CausalEventFlags.instant, layer: layerU8, auxID: UInt32(missingCount), cbID: cb2ID)
+        }
         // 4) Single host wait at the end of CB2 — launch L+1 NVMe prefetches inside CB2's GPU window
         // so L+1 speculative reads NEVER contend with Layer L's critical-path NVMe reads!
         if Self.gpuProfilingEnabled {
@@ -3010,6 +3157,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
         for (slot, key) in loadedSlots {
             expertSlotKeys[slot] = key
+        }
+        if profMiss {
+            cpMiss.record(op: .gpuMissingHostDone, flags: CausalEventFlags.instant, layer: layerU8, auxID: UInt32(missingCount), cbID: cb2ID)
         }
         if enableTimingLedger || Self.gpuProfilingEnabled {
             let totalElapsed = DispatchTime.now().uptimeNanoseconds &- wallStart
@@ -3910,6 +4060,16 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         encode: (MTLCommandBuffer) throws -> Void
     ) throws {
         if !enableTimingLedger && !Self.gpuProfilingEnabled {
+            let cp = CausalProfiler.shared
+            let prof = cp.enabled && cp.currentDecodeToken != 0xFFFF_FFFF
+            let ly = prof ? cp.currentLayer : 0xFF
+            let isAttnOp = operation.hasPrefix("gdn.") || operation.hasPrefix("qsa.")
+            let isHitMoEOp = operation == "moe.routed_and_shared"
+            let isPLEOp = operation.hasPrefix("ple.")
+            let isFinalOp = operation == "final.mlp_mixer_lm_head"
+            if prof && isAttnOp {
+                cp.record(op: .gpuAttnEncode, flags: CausalEventFlags.start, layer: ly)
+            }
             guard let command = context.commandQueue.makeCommandBufferWithUnretainedReferences()
                 ?? context.commandQueue.makeCommandBuffer()
             else {
@@ -3917,6 +4077,23 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             }
             if Self.commandLabelsEnabled { command.label = operation }
             try encode(command)
+            var cbID: UInt32 = 0
+            if prof {
+                if isAttnOp {
+                    cp.record(op: .gpuAttnEncode, flags: CausalEventFlags.end, layer: ly)
+                    cbID = context.attachCausalGPUExecutionProbe(command, hwOp: .gpuAttnHWExec, layer: ly)
+                    cp.record(op: .gpuAttnSubmit, flags: CausalEventFlags.instant, layer: ly, cbID: cbID)
+                } else if isHitMoEOp {
+                    cbID = context.attachCausalGPUExecutionProbe(command, hwOp: .gpuResidentHWExec, layer: ly)
+                    cp.record(op: .gpuResidentSubmit, flags: CausalEventFlags.instant, layer: ly, cbID: cbID)
+                } else if isPLEOp {
+                    cbID = context.attachCausalGPUExecutionProbe(command, hwOp: .gpuPLEHWExec, layer: 0xFE)
+                    cp.record(op: .gpuPLESubmit, flags: CausalEventFlags.instant, layer: 0xFE, cbID: cbID)
+                } else if isFinalOp {
+                    cbID = context.attachCausalGPUExecutionProbe(command, hwOp: .gpuFinalHWExec, layer: 0xFF)
+                    cp.record(op: .gpuFinalSubmit, flags: CausalEventFlags.instant, layer: 0xFF, cbID: cbID)
+                }
+            }
             let ok: Bool
             if let whileWaiting {
                 ok = try context.commitAndSpinWait(command, whileWaiting: whileWaiting)
@@ -3926,6 +4103,17 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             if !ok {
                 guard command.status == .completed else {
                     throw DistributedBackendError.gpuExecutionFailed(command.error.map(String.init(describing:)) ?? "unknown")
+                }
+            }
+            if prof {
+                if isAttnOp {
+                    cp.record(op: .gpuAttnHostObserved, flags: CausalEventFlags.instant, layer: ly, cbID: cbID)
+                } else if isHitMoEOp {
+                    cp.record(op: .gpuResidentHostDone, flags: CausalEventFlags.instant, layer: ly, cbID: cbID)
+                } else if isPLEOp {
+                    cp.record(op: .gpuPLEHostDone, flags: CausalEventFlags.instant, layer: 0xFE, cbID: cbID)
+                } else if isFinalOp {
+                    cp.record(op: .gpuFinalHostDone, flags: CausalEventFlags.instant, layer: 0xFF, cbID: cbID)
                 }
             }
             return

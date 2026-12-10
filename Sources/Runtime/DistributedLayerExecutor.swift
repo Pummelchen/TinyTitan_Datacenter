@@ -193,9 +193,10 @@ extension BidirectionalRingTransport: DistributedFP32AllReducing {
     public func allReduceFP32(
         _ values: inout [Float], layer: UInt8, phase: DistributedReductionPhase
     ) throws {
+        let pFlag = phase == .moe ? CausalEventFlags.ringPhaseMoE : CausalEventFlags.ringPhaseAttn
         try values.withUnsafeMutableBufferPointer { buffer in
             guard let base = buffer.baseAddress else { return }
-            try allReduceFP32(inPlace: base, count: buffer.count, layer: layer)
+            try allReduceFP32(inPlace: base, count: buffer.count, layer: layer, causalPhaseFlags: pFlag)
         }
     }
 
@@ -203,7 +204,8 @@ extension BidirectionalRingTransport: DistributedFP32AllReducing {
         inPlace ptr: UnsafeMutablePointer<Float>, count: Int,
         layer: UInt8, phase: DistributedReductionPhase
     ) throws {
-        try allReduceFP32(inPlace: ptr, count: count, layer: layer)
+        let pFlag = phase == .moe ? CausalEventFlags.ringPhaseMoE : CausalEventFlags.ringPhaseAttn
+        try allReduceFP32(inPlace: ptr, count: count, layer: layer, causalPhaseFlags: pFlag)
     }
 }
 
@@ -660,6 +662,10 @@ public final class DistributedLayerExecutor {
             throw DistributedLayerError.observationUnsupported(.gdn)
         }
         let layerID = UInt8(layer)
+        let cp = CausalProfiler.shared
+        let prof = cp.enabled && cp.currentDecodeToken != 0xFFFF_FFFF
+        let curTok = prof ? cp.currentDecodeToken : 0
+        if prof { cp.setCurrentLayer(layerID) }
         if !concrete.enableTimingLedger && !DistributedBackend.gpuProfilingEnabled && !concrete.enableExpertRollbackBackups {
             let fa = Self.fastAuditEnabled
             let t0 = fa ? DispatchTime.now().uptimeNanoseconds : 0
@@ -738,6 +744,9 @@ public final class DistributedLayerExecutor {
             if fa {
                 if kind == .gdn { fastGdnNs &+= t1 &- t0 } else { fastQsaNs &+= t1 &- t0 }
             }
+            if prof {
+                cp.record(op: .ringLocalComputeDone, flags: CausalEventFlags.instant | CausalEventFlags.ringPhaseAttn, layer: layerID)
+            }
             let attnPtr = attnBuf.contents().assumingMemoryBound(to: Float.self)
             let isRingAR = allReduce is BidirectionalRingTransport
             do {
@@ -759,11 +768,13 @@ public final class DistributedLayerExecutor {
             let t3 = fa ? DispatchTime.now().uptimeNanoseconds : 0
             if fa { fastRouterNs &+= t3 &- t2 }
             scratchRoutedSlices.removeAll(keepingCapacity: true)
+            if prof { cp.record(op: .cpuCacheResolve, flags: CausalEventFlags.start, layer: layerID) }
             var cacheHits = 0
-            for route in routes {
+            for (slotIdx, route) in routes.enumerated() {
                 let expertU16 = UInt16(route.expertID)
                 let lookup = cache.access(ExpertKey(layer: layerID, expert: expertU16))
                 let slice = try layout.routedSlice(layer: layerID, expert: expertU16, rank: rank)
+                let isWide = slice.channelCount > 128
                 if lookup.isHit {
                     cacheHits += 1
                 } else {
@@ -771,8 +782,25 @@ public final class DistributedLayerExecutor {
                     let raw = channels * 2 * (Self.hiddenDim / 64) * 36 + Self.hiddenDim * (channels / 64) * 36
                     cacheMissBytesTotal &+= UInt64((raw + 16_383) / 16_384 * 16_384)
                 }
+                if prof {
+                    var rFlags: UInt8 = isWide ? CausalRouteSlotRecord.flagWideSlice : 0
+                    var eFlags: UInt8 = isWide ? CausalEventFlags.nvmeWideSlice : 0
+                    if lookup.isHit {
+                        rFlags |= CausalRouteSlotRecord.flagCacheHit
+                        eFlags |= CausalEventFlags.nvmeCacheHit
+                    }
+                    cp.recordRouteSlot(
+                        decodeToken: curTok, layer: layer, slotIndex: slotIdx,
+                        expertID: expertU16, residencyFlags: rFlags
+                    )
+                    cp.record(
+                        op: .nvmeLookup, flags: CausalEventFlags.instant | eFlags,
+                        layer: layerID, auxID: UInt32(expertU16), cbID: UInt32(slotIdx)
+                    )
+                }
                 scratchRoutedSlices.append(DistributedRoutedSlice(route: route, cache: lookup, slice: slice))
             }
+            if prof { cp.record(op: .cpuCacheResolve, flags: CausalEventFlags.end, layer: layerID, auxID: UInt32(cacheHits)) }
             cacheHitTotal &+= UInt64(cacheHits)
             let missCount = scratchRoutedSlices.count - cacheHits
             cacheMissTotal &+= UInt64(missCount)
@@ -822,6 +850,9 @@ public final class DistributedLayerExecutor {
                 if fa { fastMoEHitNs &+= DispatchTime.now().uptimeNanoseconds &- t4 }
             }
             let t5 = fa ? DispatchTime.now().uptimeNanoseconds : 0
+            if prof {
+                cp.record(op: .ringLocalComputeDone, flags: CausalEventFlags.instant | CausalEventFlags.ringPhaseMoE, layer: layerID)
+            }
             let moePtr = moeBuf.contents().assumingMemoryBound(to: Float.self)
             do {
                 try allReduce.allReduceFP32Buffer(inPlace: moePtr, count: Self.hiddenDim, layer: layerID, phase: .moe)

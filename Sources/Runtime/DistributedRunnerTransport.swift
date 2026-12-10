@@ -122,13 +122,14 @@ public final class DistributedCoordinatedTransport: DistributedRunnerTransportin
         guard count > 0 else {
             throw DistributedBackendError.invalidShape("empty allReduceFP32 payload")
         }
+        let pFlag = phase == .moe ? CausalEventFlags.ringPhaseMoE : CausalEventFlags.ringPhaseAttn
         try values.withUnsafeMutableBytes { buffer in
             guard let base = buffer.baseAddress else {
                 throw DistributedBackendError.invalidShape("nil allReduceFP32 baseAddress")
             }
             try current().allReduceFP32(
                 inPlace: base.assumingMemoryBound(to: Float.self),
-                count: count, layer: layer
+                count: count, layer: layer, causalPhaseFlags: pFlag
             )
         }
     }
@@ -140,7 +141,12 @@ public final class DistributedCoordinatedTransport: DistributedRunnerTransportin
         guard count > 0 else {
             throw DistributedBackendError.invalidShape("empty allReduceFP32Buffer payload")
         }
-        try current().allReduceFP32(inPlace: ptr, count: count, layer: layer)
+        let pFlag = phase == .moe ? CausalEventFlags.ringPhaseMoE : CausalEventFlags.ringPhaseAttn
+        try current().allReduceFP32(inPlace: ptr, count: count, layer: layer, causalPhaseFlags: pFlag)
+    }
+
+    public func calibrateClockOffsets(warmupRounds: Int = 8, measuredRounds: Int = 64) throws -> [CausalClockLinkSample] {
+        try current().calibrateClockOffsets(warmupRounds: warmupRounds, measuredRounds: measuredRounds)
     }
 
     public func broadcastFP32(_ values: inout [Float], root: Rank) throws {

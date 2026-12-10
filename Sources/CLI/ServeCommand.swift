@@ -473,13 +473,25 @@ public enum ServeCommand {
             runtime.backend.resetTimingTelemetry()
             runtime.executor.resetStepDurations()
         }
+        let cp = CausalProfiler.shared
+        let causalEnabled = cp.enabled
+        if causalEnabled {
+            cp.reset(rank: runtime.rank.rawValue)
+            let preCalib = try runtime.coordinatedTransport.calibrateClockOffsets()
+            cp.recordPreCalibration(preCalib)
+        }
         let decodeWallStart = DispatchTime.now().uptimeNanoseconds
         let promptLookupK = max(0, min(4, Int(ProcessInfo.processInfo.environment["TTDD_PROMPT_LOOKUP_K"] ?? "0") ?? 0))
         var tokenHistory: [Int] = promptIDs + generated
         var lookupRounds = 0
         var lookupProposed = 0
         var lookupAccepted = 0
+        var decodeStepOrdinal = 0
         while !stopped, generated.count < maxTokens {
+            if causalEnabled {
+                cp.setCurrentDecodeToken(decodeStepOrdinal)
+                cp.record(op: .tokenStep, flags: CausalEventFlags.start, layer: 0xFF, tokenPos: UInt32(decodeStepOrdinal), auxID: UInt32(runner.nextPosition))
+            }
             let emitted: [DistributedModelStepResult]
             let draftCount = mtpDraftCount(
                 mtpDraftK: mtpDraftK, remainingTokens: maxTokens - generated.count
@@ -588,14 +600,42 @@ public enum ServeCommand {
             } else {
                 emitted = [try runner.decode()]
             }
+            if causalEnabled {
+                cp.record(op: .tokenStep, flags: CausalEventFlags.end, layer: 0xFF, tokenPos: UInt32(decodeStepOrdinal), auxID: UInt32(emitted.first?.outputToken ?? 0))
+                decodeStepOrdinal += 1
+            }
             for step in emitted {
                 if generated.count >= maxTokens || stopped { break }
                 try append(step)
                 if let lastGen = generated.last { tokenHistory.append(lastGen) }
             }
         }
+        let decodeWallEnd = DispatchTime.now().uptimeNanoseconds
+        if causalEnabled {
+            cp.setCurrentDecodeToken(-1)
+            // Drain Metal command queues so all async addCompletedHandler GPU timestamps land before serialization!
+            let drainMain = runtime.backend.metalContext.commandQueue.makeCommandBuffer()
+            drainMain?.commit()
+            drainMain?.waitUntilCompleted()
+            let drainSpec = runtime.backend.metalContext.specCommandQueue.makeCommandBuffer()
+            drainSpec?.commit()
+            drainSpec?.waitUntilCompleted()
+            let postCalib = try runtime.coordinatedTransport.calibrateClockOffsets()
+            cp.recordPostCalibration(postCalib)
+            let ttddRoot = FileManager.default.homeDirectoryForCurrentUser
+                .appending(path: "Downloads/TTDD", directoryHint: .isDirectory)
+            let relDir = ProcessInfo.processInfo.environment["TTDD_CAUSAL_OUT_DIR"] ?? "benchmark-results/causal-profile"
+            let tag = ProcessInfo.processInfo.environment["TTDD_CAUSAL_TAG"] ?? "causal"
+            let outDir = ttddRoot.appending(path: relDir, directoryHint: .isDirectory)
+            try cp.serialize(toDirectory: outDir, tag: tag)
+            print(String(
+                format: "[TP4-CAUSAL rank=%d] events=%d ts_overhead=%.2f ns dir=%@ tag=%@",
+                runtime.rank.rawValue, cp.recordedEventCount, cp.measuredTimestampOverheadNs, outDir.path, tag
+            ))
+            fflush(stdout)
+        }
         if fastAudit && !profileDecode {
-            let decodeWallNs = DispatchTime.now().uptimeNanoseconds &- decodeWallStart
+            let decodeWallNs = decodeWallEnd &- decodeWallStart
             let decToks = max(1, generated.count - 1)
             let wallMs = Double(decodeWallNs) / 1_000_000.0 / Double(decToks)
             let cacheTel = runtime.executor.cacheTelemetry
@@ -619,7 +659,7 @@ public enum ServeCommand {
             fflush(stdout)
         }
         if profileDecode {
-            let decodeWallNs = DispatchTime.now().uptimeNanoseconds &- decodeWallStart
+            let decodeWallNs = decodeWallEnd &- decodeWallStart
             let decToks = max(1, generated.count - 1)
             let wallMsPerTok = Double(decodeWallNs) / 1_000_000.0 / Double(decToks)
             let steps = runtime.executor.stepDurationSnapshot()

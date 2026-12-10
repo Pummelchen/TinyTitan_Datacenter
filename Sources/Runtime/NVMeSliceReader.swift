@@ -1,4 +1,5 @@
 import Compression
+import Core
 import Darwin
 import Foundation
 import Metal
@@ -30,19 +31,28 @@ public struct SliceReadRequest: @unchecked Sendable {
     public let destination: UnsafeMutableRawPointer
     public let lzmeshCompressedBytes: Int
     public let lzmeshRawOutputBytes: Int
+    public let causalLayer: UInt8
+    public let causalExpertID: UInt16
+    public let causalFlags: UInt8
 
     public init(
         fileOffset: UInt64,
         byteCount: Int,
         destination: UnsafeMutableRawPointer,
         lzmeshCompressedBytes: Int = 0,
-        lzmeshRawOutputBytes: Int = 0
+        lzmeshRawOutputBytes: Int = 0,
+        causalLayer: UInt8 = 0xFF,
+        causalExpertID: UInt16 = 0,
+        causalFlags: UInt8 = 0
     ) {
         self.fileOffset = fileOffset
         self.byteCount = byteCount
         self.destination = destination
         self.lzmeshCompressedBytes = lzmeshCompressedBytes
         self.lzmeshRawOutputBytes = lzmeshRawOutputBytes
+        self.causalLayer = causalLayer
+        self.causalExpertID = causalExpertID
+        self.causalFlags = causalFlags
     }
 }
 
@@ -258,14 +268,78 @@ public final class NVMeSliceReader: @unchecked Sendable {
         cursorLock.unlock()
         for (index, req) in sorted.enumerated() {
             let queue = workers[(base + index) % workers.count]
+            let cp = CausalProfiler.shared
+            let prof = cp.enabled && req.causalLayer != 0xFF
+            let enqTok = prof ? cp.currentDecodeToken : 0
+            if prof {
+                cp.record(
+                    op: .nvmeQueueInsert,
+                    flags: CausalEventFlags.instant | req.causalFlags,
+                    layer: req.causalLayer,
+                    tokenPos: enqTok,
+                    auxID: UInt32(req.causalExpertID),
+                    cbID: UInt32(req.byteCount)
+                )
+            }
             handle.group.enter()
             queue.async { [self] in
+                if prof {
+                    cp.record(
+                        op: .nvmeWorkerStart,
+                        flags: CausalEventFlags.instant | req.causalFlags,
+                        layer: req.causalLayer,
+                        tokenPos: enqTok,
+                        auxID: UInt32(req.causalExpertID),
+                        cbID: UInt32(req.byteCount)
+                    )
+                }
                 if req.lzmeshCompressedBytes > 0, compStagingBase != nil {
                     self.readAndDispatchLZMESHAsync(req, into: handle)
                 } else {
+                    if prof {
+                        cp.record(
+                            op: .nvmePread,
+                            flags: CausalEventFlags.start | req.causalFlags,
+                            layer: req.causalLayer,
+                            tokenPos: enqTok,
+                            auxID: UInt32(req.causalExpertID),
+                            cbID: UInt32(req.byteCount)
+                        )
+                    }
                     do {
                         try self.readOne(req)
+                        if prof {
+                            let ts = CausalProfiler.nowNanoseconds()
+                            cp.record(
+                                op: .nvmePread,
+                                flags: CausalEventFlags.end | req.causalFlags,
+                                layer: req.causalLayer,
+                                tokenPos: enqTok,
+                                auxID: UInt32(req.causalExpertID),
+                                cbID: UInt32(req.byteCount),
+                                timestampNs: ts
+                            )
+                            cp.record(
+                                op: .nvmeGPUUsable,
+                                flags: CausalEventFlags.instant | req.causalFlags,
+                                layer: req.causalLayer,
+                                tokenPos: enqTok,
+                                auxID: UInt32(req.causalExpertID),
+                                cbID: UInt32(req.byteCount),
+                                timestampNs: ts
+                            )
+                        }
                     } catch {
+                        if prof {
+                            cp.record(
+                                op: .nvmeFallbackOrFail,
+                                flags: CausalEventFlags.instant | req.causalFlags,
+                                layer: req.causalLayer,
+                                tokenPos: enqTok,
+                                auxID: UInt32(req.causalExpertID),
+                                cbID: UInt32(req.byteCount)
+                            )
+                        }
                         handle.record(error)
                     }
                     handle.group.leave()
@@ -285,6 +359,19 @@ public final class NVMeSliceReader: @unchecked Sendable {
     /// Dispatches a speculative prefetch slice read whose `handle.enter()` has ALREADY been recorded
     /// under `PrefetchStagingPool`'s lock (guaranteeing `handle.isCompleted == false` before publication).
     public func beginPrefetchSlicePreEnteredAsync(_ req: SliceReadRequest, into handle: NVMeAsyncReadHandle) {
+        let cp = CausalProfiler.shared
+        let prof = cp.enabled && req.causalLayer != 0xFF
+        let enqTok = prof ? cp.currentDecodeToken : 0
+        if prof {
+            cp.record(
+                op: .nvmeQueueInsert,
+                flags: CausalEventFlags.instant | req.causalFlags,
+                layer: req.causalLayer,
+                tokenPos: enqTok,
+                auxID: UInt32(req.causalExpertID),
+                cbID: UInt32(req.byteCount)
+            )
+        }
         cursorLock.lock()
         let lane = prefetchWorkerCursor % prefetchWorkers.count
         prefetchWorkerCursor = (prefetchWorkerCursor &+ 1) % prefetchWorkers.count
@@ -292,13 +379,64 @@ public final class NVMeSliceReader: @unchecked Sendable {
         let queue = prefetchWorkers[lane]
         queue.async { [self] in
             if handle.tryBeginExecution() {
+                if prof {
+                    cp.record(
+                        op: .nvmeWorkerStart,
+                        flags: CausalEventFlags.instant | req.causalFlags,
+                        layer: req.causalLayer,
+                        tokenPos: enqTok,
+                        auxID: UInt32(req.causalExpertID),
+                        cbID: UInt32(req.byteCount)
+                    )
+                }
                 if req.lzmeshCompressedBytes > 0, compStagingBase != nil {
                     self.readAndDispatchLZMESHAsync(req, into: handle)
                     return
                 }
+                if prof {
+                    cp.record(
+                        op: .nvmePread,
+                        flags: CausalEventFlags.start | req.causalFlags,
+                        layer: req.causalLayer,
+                        tokenPos: enqTok,
+                        auxID: UInt32(req.causalExpertID),
+                        cbID: UInt32(req.byteCount)
+                    )
+                }
                 do {
                     try self.readOne(req)
+                    if prof {
+                        let ts = CausalProfiler.nowNanoseconds()
+                        cp.record(
+                            op: .nvmePread,
+                            flags: CausalEventFlags.end | req.causalFlags,
+                            layer: req.causalLayer,
+                            tokenPos: enqTok,
+                            auxID: UInt32(req.causalExpertID),
+                            cbID: UInt32(req.byteCount),
+                            timestampNs: ts
+                        )
+                        cp.record(
+                            op: .nvmeGPUUsable,
+                            flags: CausalEventFlags.instant | req.causalFlags,
+                            layer: req.causalLayer,
+                            tokenPos: enqTok,
+                            auxID: UInt32(req.causalExpertID),
+                            cbID: UInt32(req.byteCount),
+                            timestampNs: ts
+                        )
+                    }
                 } catch {
+                    if prof {
+                        cp.record(
+                            op: .nvmeFallbackOrFail,
+                            flags: CausalEventFlags.instant | req.causalFlags,
+                            layer: req.causalLayer,
+                            tokenPos: enqTok,
+                            auxID: UInt32(req.causalExpertID),
+                            cbID: UInt32(req.byteCount)
+                        )
+                    }
                     handle.record(error)
                 }
             }

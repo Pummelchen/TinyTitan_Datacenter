@@ -1,3 +1,4 @@
+import Core
 import Foundation
 import Metal
 import Synchronization
@@ -518,12 +519,55 @@ public final class MetalContext: @unchecked Sendable {
         return rTicket
     }
 
+    /// When causal profiling (`TTDD_CAUSAL_PROFILE=1`) is enabled, attaches a non-blocking completion handler
+    /// recording the hardware AGX `gpuStartTime` / `gpuEndTime` in the same Mach-timebase nanosecond domain
+    /// as `CausalProfiler.nowNanoseconds()`, and returns the assigned monotonic `cbID`.
+    @inline(__always)
+    public func attachCausalGPUExecutionProbe(
+        _ commandBuffer: MTLCommandBuffer,
+        hwOp: CausalEventOp,
+        layer: UInt8? = nil,
+        auxID: UInt32 = 0
+    ) -> UInt32 {
+        let cp = CausalProfiler.shared
+        guard cp.enabled else { return 0 }
+        let tok = cp.currentDecodeToken
+        guard tok != 0xFFFF_FFFF else { return 0 }
+        let ly = layer ?? cp.currentLayer
+        let cbID = cp.nextCommandBufferID()
+        commandBuffer.addCompletedHandler { finishedCB in
+            let gs = CausalProfiler.machSecondsToNanoseconds(finishedCB.gpuStartTime)
+            let ge = CausalProfiler.machSecondsToNanoseconds(finishedCB.gpuEndTime)
+            if gs > 0 && ge >= gs {
+                cp.record(
+                    op: hwOp, flags: CausalEventFlags.start,
+                    layer: ly, tokenPos: tok, auxID: auxID, cbID: cbID, timestampNs: gs
+                )
+                cp.record(
+                    op: hwOp, flags: CausalEventFlags.end,
+                    layer: ly, tokenPos: tok, auxID: auxID, cbID: cbID, timestampNs: ge
+                )
+            }
+        }
+        return cbID
+    }
+
     @inline(__always)
     public func waitRouterTicket(
         _ ticket: UInt64,
         fallbackCommandBuffer: MTLCommandBuffer,
         spinNanoseconds: UInt64 = 8_000_000
     ) {
+        let cp = CausalProfiler.shared
+        let prof = cp.enabled && cp.currentDecodeToken != 0xFFFF_FFFF
+        if prof {
+            cp.record(op: .cpuSyncWait, flags: CausalEventFlags.start, auxID: 1)
+        }
+        defer {
+            if prof {
+                cp.record(op: .cpuSyncWait, flags: CausalEventFlags.end, auxID: 1)
+            }
+        }
         if syncMode == .ticketBuffer && (ticket >> 32) == 1 {
             let target32 = UInt32(truncatingIfNeeded: ticket)
             _ = spinWaitOnTicketSlot(
@@ -597,6 +641,16 @@ public final class MetalContext: @unchecked Sendable {
         fallbackCommandBuffer: MTLCommandBuffer,
         spinNanoseconds: UInt64 = 8_000_000
     ) {
+        let cp = CausalProfiler.shared
+        let prof = cp.enabled && cp.currentDecodeToken != 0xFFFF_FFFF
+        if prof {
+            cp.record(op: .cpuSyncWait, flags: CausalEventFlags.start, auxID: 2)
+        }
+        defer {
+            if prof {
+                cp.record(op: .cpuSyncWait, flags: CausalEventFlags.end, auxID: 2)
+            }
+        }
         if syncMode == .statusSpin {
             statusSpinWaitCount.wrappingAdd(1, ordering: .relaxed)
             if fallbackCommandBuffer.status.rawValue >= MTLCommandBufferStatus.completed.rawValue {
@@ -666,10 +720,19 @@ public final class MetalContext: @unchecked Sendable {
         _ commandBuffer: MTLCommandBuffer,
         spinNanoseconds: UInt64 = 8_000_000
     ) -> Bool {
+        let cp = CausalProfiler.shared
+        let prof = cp.enabled && cp.currentDecodeToken != 0xFFFF_FFFF
+        defer {
+            if prof {
+                cp.record(op: .cpuSyncWait, flags: CausalEventFlags.end, auxID: 0)
+            }
+        }
         switch syncMode {
         case .statusSpin:
             statusSpinWaitCount.wrappingAdd(1, ordering: .relaxed)
+            if prof { cp.record(op: .cpuGPUSubmit, flags: CausalEventFlags.instant) }
             commandBuffer.commit()
+            if prof { cp.record(op: .cpuSyncWait, flags: CausalEventFlags.start, auxID: 0) }
             if commandBuffer.status.rawValue >= MTLCommandBufferStatus.completed.rawValue {
                 memoryAcquireFence()
                 return commandBuffer.status == .completed
@@ -695,7 +758,9 @@ public final class MetalContext: @unchecked Sendable {
         case .ticketBuffer:
             let t32 = nextSlotTicket(slot: 0)
             if encodeTicketWrite(into: commandBuffer, slot: 0, ticket: t32) {
+                if prof { cp.record(op: .cpuGPUSubmit, flags: CausalEventFlags.instant) }
                 commandBuffer.commit()
+                if prof { cp.record(op: .cpuSyncWait, flags: CausalEventFlags.start, auxID: 0) }
                 return spinWaitOnTicketSlot(
                     slot: 0,
                     target: t32,
@@ -710,7 +775,9 @@ public final class MetalContext: @unchecked Sendable {
             completionCounter &+= 1
             let ticket = completionCounter
             commandBuffer.encodeSignalEvent(gpuCompletionEvent, value: ticket)
+            if prof { cp.record(op: .cpuGPUSubmit, flags: CausalEventFlags.instant) }
             commandBuffer.commit()
+            if prof { cp.record(op: .cpuSyncWait, flags: CausalEventFlags.start, auxID: 0) }
             if gpuCompletionEvent.signaledValue >= ticket {
                 memoryAcquireFence()
                 return true
@@ -742,11 +809,24 @@ public final class MetalContext: @unchecked Sendable {
         spinNanoseconds: UInt64 = 8_000_000,
         whileWaiting: () throws -> Void
     ) rethrows -> Bool {
+        let cp = CausalProfiler.shared
+        let prof = cp.enabled && cp.currentDecodeToken != 0xFFFF_FFFF
+        var waitStarted = false
+        defer {
+            if prof && waitStarted {
+                cp.record(op: .cpuSyncWait, flags: CausalEventFlags.end, auxID: 0)
+            }
+        }
         switch syncMode {
         case .statusSpin:
             statusSpinWaitCount.wrappingAdd(1, ordering: .relaxed)
+            if prof { cp.record(op: .cpuGPUSubmit, flags: CausalEventFlags.instant) }
             commandBuffer.commit()
             try whileWaiting()
+            if prof {
+                waitStarted = true
+                cp.record(op: .cpuSyncWait, flags: CausalEventFlags.start, auxID: 0)
+            }
             if commandBuffer.status.rawValue >= MTLCommandBufferStatus.completed.rawValue {
                 memoryAcquireFence()
                 return commandBuffer.status == .completed
@@ -772,8 +852,13 @@ public final class MetalContext: @unchecked Sendable {
         case .ticketBuffer:
             let t32 = nextSlotTicket(slot: 0)
             if encodeTicketWrite(into: commandBuffer, slot: 0, ticket: t32) {
+                if prof { cp.record(op: .cpuGPUSubmit, flags: CausalEventFlags.instant) }
                 commandBuffer.commit()
                 try whileWaiting()
+                if prof {
+                    waitStarted = true
+                    cp.record(op: .cpuSyncWait, flags: CausalEventFlags.start, auxID: 0)
+                }
                 return spinWaitOnTicketSlot(
                     slot: 0,
                     target: t32,
@@ -788,8 +873,13 @@ public final class MetalContext: @unchecked Sendable {
             completionCounter &+= 1
             let ticket = completionCounter
             commandBuffer.encodeSignalEvent(gpuCompletionEvent, value: ticket)
+            if prof { cp.record(op: .cpuGPUSubmit, flags: CausalEventFlags.instant) }
             commandBuffer.commit()
             try whileWaiting()
+            if prof {
+                waitStarted = true
+                cp.record(op: .cpuSyncWait, flags: CausalEventFlags.start, auxID: 0)
+            }
             if gpuCompletionEvent.signaledValue >= ticket {
                 memoryAcquireFence()
                 return true

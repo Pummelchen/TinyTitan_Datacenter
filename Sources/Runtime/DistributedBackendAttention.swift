@@ -680,6 +680,10 @@ extension DistributedBackend: DistributedQSAObserving {
         // Fast fused GPU path: fuses Layer-0 MLP write + PLE KV Q8 GEMV + PLE exact FP16 decode + Layer-1 GDN
         // into a single pre-encoded MTLCommandBuffer (0 extra CBs, 0 scalar CPU loops, 0 368 KB CPU memcpy)!
         if Self.fusePLEIntoGDN1Enabled && !enableTimingLedger && !Self.gpuProfilingEnabled && !enableExpertRollbackBackups {
+            let cpPLE = CausalProfiler.shared
+            let profPLE = cpPLE.enabled && cpPLE.currentDecodeToken != 0xFFFF_FFFF
+            if profPLE { cpPLE.record(op: .gpuAttnEncode, flags: CausalEventFlags.start, layer: 1) }
+            defer { if profPLE { cpPLE.record(op: .gpuAttnEncode, flags: CausalEventFlags.end, layer: 1) } }
             let gdn1Handles = try ensureDecodeGDNHandles(layer: 1)
             if let command = context.commandQueue.makeCommandBufferWithUnretainedReferences()
                 ?? context.commandQueue.makeCommandBuffer(),
@@ -1152,6 +1156,11 @@ extension DistributedBackend: DistributedQSAObserving {
         pendingMLPWriteLayer: Int?,
         pendingMOEBuf: MTLBuffer?
     ) throws -> MTLCommandBuffer {
+        let cp = CausalProfiler.shared
+        let prof = cp.enabled && cp.currentDecodeToken != 0xFFFF_FFFF
+        let layerU8 = UInt8(truncatingIfNeeded: layer)
+        if prof { cp.record(op: .gpuAttnEncode, flags: CausalEventFlags.start, layer: layerU8) }
+        defer { if prof { cp.record(op: .gpuAttnEncode, flags: CausalEventFlags.end, layer: layerU8) } }
         let h = try ensureDecodeGDNHandles(layer: layer)
         let pendingWriteBuf: (injectWeight: MTLBuffer, moeBuf: MTLBuffer)?
         if let prevLayer = pendingMLPWriteLayer, let prevBuf = pendingMOEBuf {
@@ -1184,6 +1193,11 @@ extension DistributedBackend: DistributedQSAObserving {
                 layer: layer, expected: additionalState.gdnPositions[layer], actual: position
             )
         }
+        let cp = CausalProfiler.shared
+        let prof = cp.enabled && cp.currentDecodeToken != 0xFFFF_FFFF
+        let layerU8 = UInt8(truncatingIfNeeded: layer)
+        let cbID = prof ? context.attachCausalGPUExecutionProbe(preEncodedCB, hwOp: .gpuAttnHWExec, layer: layerU8) : 0
+        if prof { cp.record(op: .gpuAttnSubmit, flags: CausalEventFlags.instant, layer: layerU8, cbID: cbID) }
         let ok: Bool
         if let whileGPUWaiting {
             ok = try context.commitAndSpinWait(preEncodedCB, whileWaiting: whileGPUWaiting)
@@ -1195,6 +1209,7 @@ extension DistributedBackend: DistributedQSAObserving {
                 throw DistributedBackendError.gpuExecutionFailed(preEncodedCB.error.map(String.init(describing:)) ?? "gdn_pre")
             }
         }
+        if prof { cp.record(op: .gpuAttnHostObserved, flags: CausalEventFlags.instant, layer: layerU8, cbID: cbID) }
         additionalState.gdnPositions[layer] += 1
         state.currentPosition = max(state.currentPosition, position + 1)
         return additionalState.gdnOutBuf
@@ -2394,6 +2409,11 @@ extension DistributedBackend: DistributedQSAObserving {
         else {
             return nil
         }
+        let cp = CausalProfiler.shared
+        let prof = cp.enabled && cp.currentDecodeToken != 0xFFFF_FFFF
+        let layerU8 = UInt8(truncatingIfNeeded: layer)
+        if prof { cp.record(op: .gpuAttnEncode, flags: CausalEventFlags.start, layer: layerU8) }
+        defer { if prof { cp.record(op: .gpuAttnEncode, flags: CausalEventFlags.end, layer: layerU8) } }
         let h = try ensureDecodeQSAHandles(layer: layer)
         let pendingWriteBuf: (injectWeight: MTLBuffer, moeBuf: MTLBuffer)?
         if let prevLayer = pendingMLPWriteLayer, let prevBuf = pendingMOEBuf {
@@ -2574,6 +2594,11 @@ extension DistributedBackend: DistributedQSAObserving {
                 layer: layer, expected: additionalState.qsaPositions[layer], actual: position
             )
         }
+        let cp = CausalProfiler.shared
+        let prof = cp.enabled && cp.currentDecodeToken != 0xFFFF_FFFF
+        let layerU8 = UInt8(truncatingIfNeeded: layer)
+        let cbID = prof ? context.attachCausalGPUExecutionProbe(preEncodedCB, hwOp: .gpuAttnHWExec, layer: layerU8) : 0
+        if prof { cp.record(op: .gpuAttnSubmit, flags: CausalEventFlags.instant, layer: layerU8, cbID: cbID) }
         let ok: Bool
         if let whileGPUWaiting {
             ok = try context.commitAndSpinWait(preEncodedCB, whileWaiting: whileGPUWaiting)
@@ -2585,6 +2610,7 @@ extension DistributedBackend: DistributedQSAObserving {
                 throw DistributedBackendError.gpuExecutionFailed(preEncodedCB.error.map(String.init(describing:)) ?? "qsa_pre")
             }
         }
+        if prof { cp.record(op: .gpuAttnHostObserved, flags: CausalEventFlags.instant, layer: layerU8, cbID: cbID) }
         let localQ = configuration.qsaLocalQHeads * 2 * configuration.qsaHeadDim
         let localKV = configuration.qsaLocalKVHeads * configuration.qsaHeadDim
         let iqRows = configuration.indexerHeads * configuration.indexerHeadDim

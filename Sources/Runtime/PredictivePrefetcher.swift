@@ -1,3 +1,4 @@
+import Core
 import Foundation
 import Package
 
@@ -230,11 +231,23 @@ public final class PrefetchStagingPool: @unchecked Sendable {
                   let h = slotHandles[i]
             else { continue }
             if h.tryCancelBeforeStart() {
+                let cancelledBytes = slotBytes[i]
                 keyToSlot.removeValue(forKey: key)
                 slotKeys[i] = nil
                 slotBytes[i] = 0
                 slotHandles[i] = nil
                 cancelledCount += 1
+                let cp = CausalProfiler.shared
+                if cp.enabled {
+                    let wideFlag: UInt8 = cancelledBytes > 560_000 ? CausalEventFlags.nvmeWideSlice : 0
+                    cp.record(
+                        op: .nvmeCancelled,
+                        flags: CausalEventFlags.instant | CausalEventFlags.nvmeSpeculative | wideFlag,
+                        layer: key.layer,
+                        auxID: UInt32(key.expert),
+                        cbID: UInt32(cancelledBytes)
+                    )
+                }
             }
         }
     }
@@ -368,7 +381,19 @@ public final class PrefetchStagingPool: @unchecked Sendable {
                     let idx = ringStart + ((cursor + probe) % ringCount)
                     if !slotClaimed[idx], claimedHandles[idx] == nil, !slotCopying[idx], (slotHandles[idx]?.isCompleted ?? true) {
                         if let oldKey = slotKeys[idx] {
+                            let oldBytes = slotBytes[idx]
                             keyToSlot.removeValue(forKey: oldKey)
+                            let cp = CausalProfiler.shared
+                            if cp.enabled {
+                                let wideFlag: UInt8 = oldBytes > 560_000 ? CausalEventFlags.nvmeWideSlice : 0
+                                cp.record(
+                                    op: .nvmePrefetchEvictedUnused,
+                                    flags: CausalEventFlags.instant | CausalEventFlags.nvmeSpeculative | wideFlag,
+                                    layer: oldKey.layer,
+                                    auxID: UInt32(oldKey.expert),
+                                    cbID: UInt32(oldBytes)
+                                )
+                            }
                         }
                         slotKeys[idx] = nil
                         slotHandles[idx] = nil
@@ -392,6 +417,7 @@ public final class PrefetchStagingPool: @unchecked Sendable {
             keyToSlot[item.key] = slot
             scheduledCount += 1
             currentInFlight += 1
+            let specWideFlag: UInt8 = byteCount > 560_000 ? CausalEventFlags.nvmeWideSlice : 0
             toLaunch.append((
                 item.reader,
                 SliceReadRequest(
@@ -399,7 +425,10 @@ public final class PrefetchStagingPool: @unchecked Sendable {
                     byteCount: item.physReadBytes,
                     destination: dest,
                     lzmeshCompressedBytes: item.lzmeshCompressedBytes,
-                    lzmeshRawOutputBytes: item.lzmeshRawOutputBytes
+                    lzmeshRawOutputBytes: item.lzmeshRawOutputBytes,
+                    causalLayer: item.key.layer,
+                    causalExpertID: item.key.expert,
+                    causalFlags: CausalEventFlags.nvmeSpeculative | specWideFlag
                 ),
                 handle
             ))

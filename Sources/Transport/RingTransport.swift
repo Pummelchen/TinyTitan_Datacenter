@@ -230,8 +230,14 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     public func allReduceFP32(
         inPlace ptr: UnsafeMutablePointer<Float>,
         count: Int,
-        layer: UInt8 = 0xFF
+        layer: UInt8 = 0xFF,
+        causalPhaseFlags: UInt8 = CausalEventFlags.ringPhaseAttn
     ) throws {
+        let cp = CausalProfiler.shared
+        let prof = cp.enabled
+        if prof {
+            cp.record(op: .ringCollectiveEntry, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer)
+        }
         let (byteCount, overflow) = count.multipliedReportingOverflow(by: MemoryLayout<Float>.size)
         guard count >= 0, !overflow else { throw TransportError.invalidElementCount(count) }
         // Fast 1-frame FP16 wire path for hiddenDim=2560 (5,120 B + 32 B hdr <= 8,832 B -> single L2 inline frame!).
@@ -243,7 +249,10 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 var offset = 0
                 while offset < count {
                     let chunk = min(maxSliceCount, count - offset)
-                    try allReduceFP32(inPlace: ptr.advanced(by: offset), count: chunk, layer: layer)
+                    try allReduceFP32(
+                        inPlace: ptr.advanced(by: offset), count: chunk,
+                        layer: layer, causalPhaseFlags: causalPhaseFlags
+                    )
                     offset += chunk
                 }
                 return
@@ -256,7 +265,10 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             var dst16Buf = vImage_Buffer(data: pSelfMut, height: 1, width: width, rowBytes: fp16Bytes)
             vImageConvert_PlanarFtoPlanar16F(&srcBuf, &dst16Buf, vImage_Flags(kvImageNoFlags))
 
-            try twoHopGather(local: UnsafeRawPointer(pSelfMut), byteCount: fp16Bytes, messageType: .allReduce, layer: layer)
+            let seqUsed = try twoHopGather(
+                local: UnsafeRawPointer(pSelfMut), byteCount: fp16Bytes,
+                messageType: .allReduce, layer: layer, causalPhaseFlags: causalPhaseFlags
+            )
             let pSelf = UnsafeMutableRawPointer(pSelfMut)
             let (p0, p1, p2, p3): (UnsafeMutableRawPointer, UnsafeMutableRawPointer, UnsafeMutableRawPointer, UnsafeMutableRawPointer)
             switch rank.rawValue {
@@ -287,10 +299,18 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                     throw TransportError.ioFailed(operation: "allReduceFP32.nonFinite", errno: EINVAL)
                 }
             }
+            if prof {
+                let ts = CausalProfiler.nowNanoseconds()
+                cp.record(op: .ringReduceDone, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seqUsed, timestampNs: ts)
+                cp.record(op: .ringCollectiveReturn, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seqUsed, timestampNs: ts)
+            }
             return
         }
         try validatePayloadBytes(byteCount)
-        try twoHopGather(local: ptr, byteCount: byteCount, messageType: .allReduce, layer: layer)
+        let seqUsed = try twoHopGather(
+            local: ptr, byteCount: byteCount, messageType: .allReduce,
+            layer: layer, causalPhaseFlags: causalPhaseFlags
+        )
 
         // Map (self, prev, next, opp) to canonical rank order 0, 1, 2, 3.
         let pSelf = UnsafePointer(ptr)
@@ -314,6 +334,11 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         }
         if hasNonFinite {
             throw TransportError.ioFailed(operation: "allReduceFP32.nonFinite", errno: EINVAL)
+        }
+        if prof {
+            let ts = CausalProfiler.nowNanoseconds()
+            cp.record(op: .ringReduceDone, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seqUsed, timestampNs: ts)
+            cp.record(op: .ringCollectiveReturn, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seqUsed, timestampNs: ts)
         }
     }
 
@@ -538,11 +563,120 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         layer: UInt8 = 0xFF
     ) throws {
         try validatePayloadBytes(chunkBytes)
-        try twoHopGather(local: local, byteCount: chunkBytes, messageType: .allGather, layer: layer)
+        let phaseFlags = (chunkBytes == 8 && layer == 0xFF)
+            ? CausalEventFlags.ringPhaseDecision
+            : CausalEventFlags.ringPhaseAux
+        let cp = CausalProfiler.shared
+        let prof = cp.enabled
+        if prof {
+            cp.record(op: .ringCollectiveEntry, flags: CausalEventFlags.instant | phaseFlags, layer: layer)
+        }
+        let seqUsed = try twoHopGather(
+            local: local, byteCount: chunkBytes, messageType: .allGather,
+            layer: layer, causalPhaseFlags: phaseFlags
+        )
         for r in UInt8(0)..<UInt8(4) {
             let src = sourcePointer(forRank: Rank(rawValue: r)!, selfPtr: local)
             memcpy(output.advanced(by: Int(r) * chunkBytes), src, chunkBytes)
         }
+        if prof {
+            cp.record(op: .ringCollectiveReturn, flags: CausalEventFlags.instant | phaseFlags, layer: layer, auxID: seqUsed)
+        }
+    }
+
+    /// Runs a 4-link bidirectional ping-pong clock-offset and RTT bound calibration across `(0,1), (1,2), (2,3), (3,0)`.
+    /// Each neighbor link executes `warmupRounds + measuredRounds` 16-byte exchanges where the initiator sends
+    /// its `t0`, the responder echoes its local `tPeer`, and the initiator records `t2`, yielding
+    /// `RTT = t2 - t0` and bounded clock offset `peer - self = tPeer - (t0 + t2)/2 ± RTT/2`.
+    public func calibrateClockOffsets(warmupRounds: Int = 8, measuredRounds: Int = 64) throws -> [CausalClockLinkSample] {
+        try checkpointBarrier(position: 0x7FFF_0001)
+        let total = max(1, warmupRounds + measuredRounds)
+        let nextRank = (rank.rawValue + 1) & 3
+        let prevRank = (rank.rawValue + 3) & 3
+        var results: [CausalClockLinkSample] = []
+
+        // Four directed links in deterministic order so only one pair contends at a time:
+        // link 0: 0 <-> 1 (initiator=0 on sockNext, responder=1 on sockPrev)
+        // link 1: 1 <-> 2 (initiator=1 on sockNext, responder=2 on sockPrev)
+        // link 2: 2 <-> 3 (initiator=2 on sockNext, responder=3 on sockPrev)
+        // link 3: 3 <-> 0 (initiator=3 on sockNext, responder=0 on sockPrev)
+        let buf = UnsafeMutableRawPointer.allocate(byteCount: 16, alignment: 8)
+        defer { buf.deallocate() }
+
+        for link in UInt8(0)..<UInt8(4) {
+            let initiator = link
+            let responder = (link + 1) & 3
+            var rtts: [UInt64] = []
+            var offsetsAtMin: Int64 = 0
+            var minRtt: UInt64 = UInt64.max
+            rtts.reserveCapacity(measuredRounds)
+
+            for round in 0..<total {
+                let seqReq = nextSeq()
+                let seqResp = nextSeq()
+                if rank.rawValue == initiator {
+                    let hdrReq = WireFrameHeader(
+                        messageType: .allGather, senderRank: rank, hopIndex: 0, layer: 0xFD,
+                        payloadLength: 16, sequenceID: seqReq, clusterDigestPrefix: digestPrefix
+                    )
+                    let t0 = CausalProfiler.nowNanoseconds()
+                    buf.storeBytes(of: t0.littleEndian, toByteOffset: 0, as: UInt64.self)
+                    buf.storeBytes(of: UInt64(0), toByteOffset: 8, as: UInt64.self)
+                    try sockNext.sendFrame(header: hdrReq, payload: buf)
+                    _ = try sockNext.recvFrame(
+                        expectedType: .allGather, expectedSequenceID: seqResp,
+                        expectedDigestPrefix: digestPrefix, expectedLayer: 0xFD,
+                        expectedHop: 1, expectedLength: 16, payloadBuffer: buf,
+                        expectedSenderRank: responder
+                    )
+                    let t2 = CausalProfiler.nowNanoseconds()
+                    let tPeer = UInt64(littleEndian: buf.load(fromByteOffset: 8, as: UInt64.self))
+                    if round >= warmupRounds && t2 >= t0 {
+                        let rtt = t2 - t0
+                        rtts.append(rtt)
+                        let mid = t0 + (rtt / 2)
+                        let off = Int64(bitPattern: tPeer) &- Int64(bitPattern: mid)
+                        if rtt < minRtt {
+                            minRtt = rtt
+                            offsetsAtMin = off
+                        }
+                    }
+                } else if rank.rawValue == responder {
+                    _ = try sockPrev.recvFrame(
+                        expectedType: .allGather, expectedSequenceID: seqReq,
+                        expectedDigestPrefix: digestPrefix, expectedLayer: 0xFD,
+                        expectedHop: 0, expectedLength: 16, payloadBuffer: buf,
+                        expectedSenderRank: initiator
+                    )
+                    let tPeer = CausalProfiler.nowNanoseconds()
+                    buf.storeBytes(of: tPeer.littleEndian, toByteOffset: 8, as: UInt64.self)
+                    let hdrResp = WireFrameHeader(
+                        messageType: .allGather, senderRank: rank, hopIndex: 1, layer: 0xFD,
+                        payloadLength: 16, sequenceID: seqResp, clusterDigestPrefix: digestPrefix
+                    )
+                    try sockPrev.sendFrame(header: hdrResp, payload: buf)
+                }
+            }
+            if rank.rawValue == initiator, !rtts.isEmpty {
+                let sorted = rtts.sorted()
+                let med = sorted[sorted.count / 2]
+                results.append(CausalClockLinkSample(
+                    neighborRank: nextRank,
+                    rttMinNs: minRtt,
+                    rttMedianNs: med,
+                    estimatedPeerMinusSelfNs: offsetsAtMin,
+                    halfRttBoundNs: minRtt / 2
+                ))
+                CausalProfiler.shared.record(
+                    op: .calibrationPing, flags: CausalEventFlags.instant,
+                    layer: 0xFD, tokenPos: 0xFFFF_FFFE,
+                    auxID: UInt32(truncatingIfNeeded: minRtt), cbID: UInt32(nextRank)
+                )
+            }
+            _ = prevRank
+        }
+        try checkpointBarrier(position: 0x7FFF_0002)
+        return results
     }
 
     /// Deterministic global greedy argmax over `(logit, token)` with smaller `token` tie-break.
@@ -589,14 +723,19 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         }
     }
 
+    @discardableResult
     private func twoHopGather(
         local: UnsafeRawPointer,
         byteCount: Int,
         messageType: WireMessageType,
-        layer: UInt8
-    ) throws {
+        layer: UInt8,
+        causalPhaseFlags: UInt8 = CausalEventFlags.ringPhaseAttn
+    ) throws -> UInt32 {
         let lenU32 = UInt32(byteCount)
         let seq1 = nextSeq()
+        let seq32 = UInt32(truncatingIfNeeded: seq1)
+        let cp = CausalProfiler.shared
+        let prof = cp.enabled
         if Self.traceEnabled {
             BidirectionalRingTransport.trace("gather type=\(messageType.rawValue) layer=\(layer) seq=\(seq1) bytes=\(byteCount)")
         }
@@ -624,8 +763,14 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
            sockNext.supportsNonBlockingInlineSend,
            sockPrev.supportsNonBlockingInlineSend
         {
+            if prof {
+                cp.record(op: .ringSendInit, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32)
+            }
             try sockNext.sendFrame(header: hdr1, payload: local)
             try sockPrev.sendFrame(header: hdr1, payload: local)
+            if prof {
+                cp.record(op: .cpuRingPollWait, flags: CausalEventFlags.start | causalPhaseFlags, layer: layer, auxID: seq32)
+            }
             _ = try sockPrev.recvFrame(
                 expectedType: messageType,
                 expectedSequenceID: seq1,
@@ -636,6 +781,11 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 payloadBuffer: bPrev,
                 expectedSenderRank: (self.rank.rawValue + 3) & 3
             )
+            if prof {
+                let ts = CausalProfiler.nowNanoseconds()
+                cp.record(op: .ringHop1RecvPrev, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+                cp.record(op: .ringRelaySend, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+            }
             // Pipeline Hop 1 TX immediately once `bPrev` arrives (before waiting on `sockNext` Hop 0 RX)!
             try sockNext.sendFrame(header: hdr2, payload: bPrev)
             _ = try sockNext.recvFrame(
@@ -648,6 +798,9 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 payloadBuffer: bNext,
                 expectedSenderRank: (self.rank.rawValue + 1) & 3
             )
+            if prof {
+                cp.record(op: .ringHop1RecvNext, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32)
+            }
             _ = try sockPrev.recvFrame(
                 expectedType: messageType,
                 expectedSequenceID: seq2,
@@ -658,7 +811,16 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 payloadBuffer: bOpp,
                 expectedSenderRank: (self.rank.rawValue + 3) & 3
             )
-            return
+            if prof {
+                let ts = CausalProfiler.nowNanoseconds()
+                cp.record(op: .ringHop2Recv, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+                cp.record(op: .cpuRingPollWait, flags: CausalEventFlags.end | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+            }
+            return seq32
+        }
+        if prof {
+            cp.record(op: .ringSendInit, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32)
+            cp.record(op: .cpuRingPollWait, flags: CausalEventFlags.start | causalPhaseFlags, layer: layer, auxID: seq32)
         }
         let isBulk = byteCount > Self.inlinePayloadLimit
         let half = byteCount / 2
@@ -673,7 +835,12 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 firstHeader: hdr1, secondHeader: halfHeader, local: local, half: half,
                 expectedType: messageType
             )
-            return
+            if prof {
+                let ts = CausalProfiler.nowNanoseconds()
+                cp.record(op: .ringHop2Recv, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+                cp.record(op: .cpuRingPollWait, flags: CausalEventFlags.end | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+            }
+            return seq32
         }
         try biExchange(
             hdrNext: hdr1, sNext: local,
@@ -681,12 +848,31 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             expectedType: messageType, seq: seq1, expectedLen: lenU32,
             rPrev: bPrev, rNext: bNext, forwardHeader: pipelineForward ? hdr2 : nil
         )
-        if pipelineForward { return }
+        if pipelineForward {
+            if prof {
+                let ts = CausalProfiler.nowNanoseconds()
+                cp.record(op: .ringHop2Recv, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+                cp.record(op: .cpuRingPollWait, flags: CausalEventFlags.end | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+            }
+            return seq32
+        }
+        if prof {
+            let ts = CausalProfiler.nowNanoseconds()
+            cp.record(op: .ringHop1RecvPrev, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+            cp.record(op: .ringHop1RecvNext, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+            cp.record(op: .ringRelaySend, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+        }
         try uniExchange(
             hdrNext: hdr2, sNext: bPrev,
             expectedType: messageType, seq: seq2, expectedLen: lenU32,
             rPrev: bOpp
         )
+        if prof {
+            let ts = CausalProfiler.nowNanoseconds()
+            cp.record(op: .ringHop2Recv, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+            cp.record(op: .cpuRingPollWait, flags: CausalEventFlags.end | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+        }
+        return seq32
     }
 
     private func splitBiExchange(
