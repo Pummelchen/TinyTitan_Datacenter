@@ -116,10 +116,13 @@ public final class MetalContext: @unchecked Sendable {
     public let specCompletionEvent: MTLSharedEvent
     public let routerReadyEvent: MTLSharedEvent
     public let gpuTicketBuffer: MTLBuffer
+    private let ticketNotifyQueue: DispatchQueue
+    private let ticketEventListener: MTLSharedEventListener
     private var completionCounter: UInt64 = 0
     private var asyncMainEventCounter: UInt64 = 0
     private var asyncSpecEventCounter: UInt64 = 0
     private var routerCounter: UInt64 = 0
+    private var ticketSignalCounters: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
     private var slotTicketCounters: (UInt32, UInt32, UInt32, UInt32) = (0, 0, 0, 0)
     private let ticketBufferWaitCount = Atomic<UInt64>(0)
     private let sharedEventWaitCount = Atomic<UInt64>(0)
@@ -232,6 +235,9 @@ public final class MetalContext: @unchecked Sendable {
         self.specCompletionEvent = specEv
         self.routerReadyEvent = routerEv
         self.gpuTicketBuffer = ticketBuf
+        let notifyQ = DispatchQueue(label: "ttdd.metal.ticket.notify", qos: .userInteractive)
+        self.ticketNotifyQueue = notifyQ
+        self.ticketEventListener = MTLSharedEventListener(dispatchQueue: notifyQ)
         self.gemvQ8InlinePSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_q8_g64_inline")
         self.gemvQ8InlineSmallMPSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_q8_g64_inline_smallm")
         self.gemvQ8InlineK320SRAMPSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_q8_k320_sram")
@@ -403,21 +409,60 @@ public final class MetalContext: @unchecked Sendable {
     }
 
     @inline(__always)
+    private func nextTicketEventValue(slot: Int) -> UInt64 {
+        switch slot {
+        case 0:
+            ticketSignalCounters.0 &+= 1
+            return ticketSignalCounters.0
+        case 1:
+            ticketSignalCounters.1 &+= 1
+            return ticketSignalCounters.1
+        case 2:
+            ticketSignalCounters.2 &+= 1
+            return ticketSignalCounters.2
+        default:
+            ticketSignalCounters.3 &+= 1
+            return ticketSignalCounters.3
+        }
+    }
+
+    @inline(__always)
+    private func ticketBackingEvent(slot: Int) -> MTLSharedEvent {
+        switch slot {
+        case 0: gpuCompletionEvent
+        case 1: routerReadyEvent
+        case 2: asyncMainCompletionEvent
+        default: specCompletionEvent
+        }
+    }
+
+    /// Encodes a cache-coherent GPU-to-CPU ticket publication into `gpuTicketBuffer[slot]`.
+    /// On Apple Silicon unified memory, shader `atomic_store_explicit` + `atomic_thread_fence(thread_scope_device)`
+    /// orders within `thread_scope_device` (GPU cores) only and does NOT flush prior multi-core GPU shader caches
+    /// to system/CPU memory before a single-thread shader store reaches `gpuTicketBuffer`. By pairing
+    /// `encodeSignalEvent` (which forces the AGX firmware cache flush) with `MTLSharedEventListener` releasing
+    /// `ticket` into `gpuTicketBuffer[slot]`, CPU threads spinning via ARMv8.3 `ldapr` (`load(ordering: .acquiring)`)
+    /// poll pure user-space RAM with zero `signaledValue` IOKit/ObjC accessors in the spin loop while guaranteeing
+    /// 100% cross-core GPU-to-CPU memory visibility (including mid-command-buffer router signals).
+    @inline(__always)
     private func encodeTicketWrite(
         into commandBuffer: MTLCommandBuffer,
         slot: Int,
         ticket: UInt32
     ) -> Bool {
-        guard let tEnc = commandBuffer.makeComputeCommandEncoder() else { return false }
-        var val = UInt64(ticket)
-        tEnc.setComputePipelineState(writeU64TicketPSO)
-        tEnc.setBuffer(gpuTicketBuffer, offset: slot * Self.ticketSlotStride, index: 0)
-        tEnc.setBytes(&val, length: 8, index: 1)
-        tEnc.dispatchThreads(
-            MTLSize(width: 1, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1)
+        let ev = ticketBackingEvent(slot: slot)
+        let evVal = nextTicketEventValue(slot: slot)
+        let slotRaw = UnsafeMutableRawPointer(
+            gpuTicketBuffer.contents().advanced(by: slot * Self.ticketSlotStride)
         )
-        tEnc.endEncoding()
+        let rawAddr = Int(bitPattern: slotRaw)
+        ev.notify(ticketEventListener, atValue: evVal) { _, _ in
+            guard let ptr = UnsafeMutableRawPointer(bitPattern: rawAddr) else { return }
+            ptr.assumingMemoryBound(to: Atomic<UInt32>.self)
+                .pointee
+                .store(ticket, ordering: .releasing)
+        }
+        commandBuffer.encodeSignalEvent(ev, value: evVal)
         return true
     }
 

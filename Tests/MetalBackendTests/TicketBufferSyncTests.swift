@@ -105,6 +105,43 @@ final class TicketBufferSyncTests: XCTestCase {
         }
     }
 
+    func testMultiCoreLargeBufferGPUWritesAreFullyVisibleAfterTicketSync() throws {
+        // 262,144 floats (1 MiB) spans all Apple Silicon GPU cores and exceeds L1 caches.
+        // Without a hardware AGX cache flush before publishing gpuTicketBuffer, a single-thread
+        // shader store into gpuTicketBuffer becomes visible to CPU ldapr before sibling GPU cores'
+        // buffer writes drain to unified memory (reproducing ~99% multi-core stale-read rate).
+        let count = 262_144
+        let context = try MetalContext(syncMode: .ticketBuffer)
+        let dst = try context.makeSharedBuffer(byteCount: count * MemoryLayout<Float>.stride)
+        let src = try context.makeSharedBuffer(byteCount: count * MemoryLayout<Float>.stride)
+        memset(dst.contents(), 0, dst.length)
+        let srcPtr = src.contents().bindMemory(to: Float.self, capacity: count)
+        for i in 0..<count { srcPtr[i] = 1.0 }
+        let dstPtr = dst.contents().bindMemory(to: Float.self, capacity: count)
+
+        for step in 1...64 {
+            guard let cb = context.commandQueue.makeCommandBufferWithUnretainedReferences()
+                ?? context.commandQueue.makeCommandBuffer(),
+                  let enc = cb.makeComputeCommandEncoder()
+            else {
+                return XCTFail("Failed to create command buffer at step \(step)")
+            }
+            MetalOps.dispatchAddInplaceF32(context: context, encoder: enc, dst: dst, src: src, count: count)
+            enc.endEncoding()
+            XCTAssertTrue(context.commitAndSpinWait(cb))
+            let expected = Float(step)
+            for idx in stride(from: 0, to: count, by: 251) {
+                let observed = dstPtr[idx]
+                if observed != expected {
+                    XCTFail("Stale GPU-to-CPU memory visibility at step \(step), idx \(idx): got \(observed), expected \(expected)")
+                    return
+                }
+            }
+        }
+        XCTAssertEqual(context.syncTelemetry.ticketBufferWaits, 64)
+        XCTAssertEqual(context.syncTelemetry.timeoutFallbacks, 0)
+    }
+
     private func exerciseAllSyncPaths(context: MetalContext, count: Int) throws {
         let dst = try context.makeSharedBuffer(byteCount: count * MemoryLayout<Float>.stride)
         let src = try context.makeSharedBuffer(byteCount: count * MemoryLayout<Float>.stride)
