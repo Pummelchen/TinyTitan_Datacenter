@@ -64,7 +64,7 @@ public final class NVMeSliceReader: @unchecked Sendable {
     private static let compStagingStride = 835_584
 
     private let fd: Int32
-    private let workers: [DispatchQueue]
+    internal let workers: [DispatchQueue]
     private let prefetchWorkers: [DispatchQueue]
     private let decompWorkers: [DispatchQueue]
     private let decompScratches: [UnsafeMutableRawPointer]
@@ -259,6 +259,91 @@ public final class NVMeSliceReader: @unchecked Sendable {
     /// worker queues directly into Unified Memory (`expertSlab.contents()`), bypassing macOS's Unified
     /// Buffer Cache completely (`0` `File-backed pages`, `0` WKdm compressor thrash, `0` swapouts)
     /// while overlapping NVMe DMA with concurrent GPU compute.
+    public func beginSingleSliceAsync(_ req: SliceReadRequest, into handle: NVMeAsyncReadHandle) {
+        cursorLock.lock()
+        let lane = demandWorkerCursor % workers.count
+        demandWorkerCursor = (demandWorkerCursor &+ 1) % workers.count
+        cursorLock.unlock()
+        let queue = workers[lane]
+        let cp = CausalProfiler.shared
+        let prof = cp.enabled && req.causalLayer != 0xFF
+        let enqTok = prof ? cp.currentDecodeToken : 0
+        if prof {
+            cp.record(
+                op: .nvmeQueueInsert,
+                flags: CausalEventFlags.instant | req.causalFlags,
+                layer: req.causalLayer,
+                tokenPos: enqTok,
+                auxID: UInt32(req.causalExpertID),
+                cbID: UInt32(req.byteCount)
+            )
+        }
+        handle.group.enter()
+        queue.async { [self] in
+            if prof {
+                cp.record(
+                    op: .nvmeWorkerStart,
+                    flags: CausalEventFlags.instant | req.causalFlags,
+                    layer: req.causalLayer,
+                    tokenPos: enqTok,
+                    auxID: UInt32(req.causalExpertID),
+                    cbID: UInt32(req.byteCount)
+                )
+            }
+            if req.lzmeshCompressedBytes > 0, compStagingBase != nil {
+                self.readAndDispatchLZMESHAsync(req, into: handle)
+            } else {
+                if prof {
+                    cp.record(
+                        op: .nvmePread,
+                        flags: CausalEventFlags.start | req.causalFlags,
+                        layer: req.causalLayer,
+                        tokenPos: enqTok,
+                        auxID: UInt32(req.causalExpertID),
+                        cbID: UInt32(req.byteCount)
+                    )
+                }
+                do {
+                    try self.readOne(req)
+                    if prof {
+                        let ts = CausalProfiler.nowNanoseconds()
+                        cp.record(
+                            op: .nvmePread,
+                            flags: CausalEventFlags.end | req.causalFlags,
+                            layer: req.causalLayer,
+                            tokenPos: enqTok,
+                            auxID: UInt32(req.causalExpertID),
+                            cbID: UInt32(req.byteCount),
+                            timestampNs: ts
+                        )
+                        cp.record(
+                            op: .nvmeGPUUsable,
+                            flags: CausalEventFlags.instant | req.causalFlags,
+                            layer: req.causalLayer,
+                            tokenPos: enqTok,
+                            auxID: UInt32(req.causalExpertID),
+                            cbID: UInt32(req.byteCount),
+                            timestampNs: ts
+                        )
+                    }
+                } catch {
+                    if prof {
+                        cp.record(
+                            op: .nvmeFallbackOrFail,
+                            flags: CausalEventFlags.instant | req.causalFlags,
+                            layer: req.causalLayer,
+                            tokenPos: enqTok,
+                            auxID: UInt32(req.causalExpertID),
+                            cbID: UInt32(req.byteCount)
+                        )
+                    }
+                    handle.record(error)
+                }
+                handle.group.leave()
+            }
+        }
+    }
+
     public func beginReadBatchAsync(_ requests: [SliceReadRequest], into handle: NVMeAsyncReadHandle) {
         if requests.isEmpty { return }
         let sorted = requests.count > 1 ? requests.sorted { $0.fileOffset < $1.fileOffset } : requests

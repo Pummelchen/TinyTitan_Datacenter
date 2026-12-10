@@ -643,6 +643,7 @@ public enum ServeCommand {
             let pfCanc = runtime.backend.prefetchCancelledTelemetry
             let aneCount = runtime.backend.aneSpecTelemetry
             let syncTel = runtime.backend.gpuSyncTelemetry
+            let missTel = runtime.backend.missSchedulerTelemetry
             let activeSyncWaits: UInt64 = switch syncTel.mode {
             case .ticketBuffer: syncTel.ticketBufferWaits
             case .sharedEvent: syncTel.sharedEventWaits
@@ -650,10 +651,11 @@ public enum ServeCommand {
             }
             let snap = runtime.executor.fastAuditSnapshot(decToks: decToks)
             print(String(
-                format: "[TP4-FAST rank=%d] wall=%.2f ms/tok (%.2f tok/s) hits=%llu/%llu pf=%d/%d(-%d) ane=%llu sync=%@:%llu(to=%llu) | %@",
+                format: "[TP4-FAST rank=%d] wall=%.2f ms/tok (%.2f tok/s) hits=%llu/%llu pf=%d/%d(-%d) ane=%llu sync=%@:%llu(to=%llu) missSched=epf:%llu,w1:%llu/%llu | %@",
                 runtime.rank.rawValue, wallMs, 1000.0 / wallMs,
                 cacheTel.hits, max(1, cacheTel.hits + cacheTel.misses), pfTel.served, pfTel.scheduled, pfCanc, aneCount,
                 syncTel.mode.rawValue, activeSyncWaits, syncTel.timeoutFallbacks,
+                missTel.earlyPrefetchLaunches, missTel.wave1Dispatches, missTel.wave1Slices,
                 snap
             ))
             fflush(stdout)

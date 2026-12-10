@@ -530,6 +530,13 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         return (slot, targetPhys)
     }
 
+    public func isClaimedCompleted(slot: Int) -> Bool {
+        lock.lock()
+        let h = claimedHandles[slot]
+        lock.unlock()
+        return h?.isCompleted ?? true
+    }
+
     public func waitClaimed(slot: Int) -> Bool {
         lock.lock()
         let h = claimedHandles[slot]

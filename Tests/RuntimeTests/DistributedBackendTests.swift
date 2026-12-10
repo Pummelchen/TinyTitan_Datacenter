@@ -388,6 +388,209 @@ final class DistributedBackendTests: XCTestCase {
         XCTAssertEqual(routes.map(\.weight), [1])
     }
 
+    func testNVMeSingleSliceAsyncAndPrefetchClaimReadinessTrackCompletionAndPropagateErrors() throws {
+        let ctx = try MetalContext()
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-single-slice-\(UUID().uuidString).bin")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let recSize = 16_384
+        var payload = Data(repeating: 0x5A, count: recSize)
+        payload.append(Data(repeating: 0xA5, count: recSize))
+        try payload.write(to: tempURL)
+
+        let reader = try NVMeSliceReader(fileURL: tempURL, workerCount: 2)
+        defer { reader.close() }
+
+        let buf0 = try ctx.makeSharedBuffer(byteCount: recSize)
+        let buf1 = try ctx.makeSharedBuffer(byteCount: recSize)
+        let h0 = NVMeAsyncReadHandle()
+        let h1 = NVMeAsyncReadHandle()
+        reader.beginSingleSliceAsync(
+            SliceReadRequest(fileOffset: 0, byteCount: recSize, destination: buf0.contents()),
+            into: h0
+        )
+        reader.beginSingleSliceAsync(
+            SliceReadRequest(fileOffset: UInt64(recSize), byteCount: recSize, destination: buf1.contents()),
+            into: h1
+        )
+        try h0.wait()
+        try h1.wait()
+        XCTAssertTrue(h0.isCompleted)
+        XCTAssertTrue(h1.isCompleted)
+        XCTAssertFalse(h0.hasError)
+        XCTAssertFalse(h1.hasError)
+        XCTAssertEqual(buf0.contents().assumingMemoryBound(to: UInt8.self)[0], 0x5A)
+        XCTAssertEqual(buf1.contents().assumingMemoryBound(to: UInt8.self)[recSize - 1], 0xA5)
+
+        // Short-read failure on out-of-range offset must propagate via handle.wait()
+        let hErr = NVMeAsyncReadHandle()
+        reader.beginSingleSliceAsync(
+            SliceReadRequest(fileOffset: UInt64(recSize * 2), byteCount: recSize, destination: buf0.contents()),
+            into: hErr
+        )
+        XCTAssertThrowsError(try hErr.wait()) { error in
+            guard case NVMeReaderError.shortRead = error else {
+                return XCTFail("Expected shortRead, got \(error)")
+            }
+        }
+        XCTAssertTrue(hErr.isCompleted)
+        XCTAssertTrue(hErr.hasError)
+
+        // PrefetchStagingPool.isClaimedCompleted transitions cleanly once the read finishes
+        let pool = PrefetchStagingPool(maxSlots: 2, slotByteStride: recSize)
+        let key = ExpertKey(layer: 0, expert: 7)
+        pool.enqueue(
+            requests: [(key: key, reader: reader, fileOffset: 0, byteCount: recSize)],
+            maxInFlight: 2
+        )
+        guard let claimedSlot = pool.tryClaimScheduled(key: key, expectedBytes: recSize) else {
+            return XCTFail("Expected scheduled prefetch slot to be claimable")
+        }
+        let copyBuf = try ctx.makeSharedBuffer(byteCount: recSize)
+        XCTAssertTrue(pool.waitAndCopyClaimed(slot: claimedSlot, destination: copyBuf.contents(), expectedBytes: recSize))
+        XCTAssertTrue(pool.isClaimedCompleted(slot: claimedSlot))
+        XCTAssertEqual(copyBuf.contents().assumingMemoryBound(to: UInt8.self)[0], 0x5A)
+    }
+
+    func testExecuteDecodeMoEWithAsyncMissesWaveAndEarlyPrefetchMatchBaselineBitExactly() throws {
+        let fixture = DistributedBackendFixture(configuration: .parity, rank: 0)
+        let rank0 = Rank(rawValue: 0)!
+        let layout = SlicedExpertLayout()
+        let sharedSlice = try layout.sharedSlice(layer: 0, rank: rank0)
+
+        // Install shared expert weights for layer 0 AND layer 1 (needed by inline L+1 spec_router probe!)
+        for layer in [0, 1] {
+            let layerSharedSlice = try layout.sharedSlice(layer: UInt8(layer), rank: rank0)
+            let sCh = Int(layerSharedSlice.channelCount)
+            let gate = DistributedBackendFixture.q8(rows: sCh, columns: 64, seed: UInt64(300 + layer * 10))
+            let up = DistributedBackendFixture.q8(rows: sCh, columns: 64, seed: UInt64(301 + layer * 10))
+            let down = DistributedBackendFixture.q8(rows: 64, columns: sCh, seed: UInt64(302 + layer * 10))
+            let rowBytes = 68
+            var sRec = [UInt8]()
+            for row in 0..<sCh {
+                sRec += gate[(row * rowBytes)..<((row + 1) * rowBytes)]
+                sRec += up[(row * rowBytes)..<((row + 1) * rowBytes)]
+            }
+            sRec += down
+            sRec += [UInt8](repeating: 0, count: ((sRec.count + 16_383) / 16_384 * 16_384) - sRec.count)
+            try fixture.addRaw(
+                named: "shared.layer.\(layer)", shape: [640, 64], data: Data(sRec),
+                logicalRange: (UInt64(layerSharedSlice.channelStart), UInt64(sCh))
+            )
+            try fixture.addQ8(
+                named: "model.language_model.layers.\(layer).mlp.shared_expert_gate.weight",
+                rows: 1, columns: 64, tiles: DistributedBackendFixture.q8(rows: 1, columns: 64, seed: UInt64(303 + layer * 10))
+            )
+            let wide = 4 * 64
+            let attnPrefix = "model.language_model.layers.\(layer).attn_hyper_connection"
+            let mlpPrefix = "model.language_model.layers.\(layer).mlp_hyper_connection"
+            try fixture.addQ8(named: attnPrefix + ".block_inject_weight.weight", rows: 4, columns: wide, tiles: DistributedBackendFixture.q8(rows: 4, columns: wide, seed: UInt64(304 + layer * 10)))
+            try fixture.addBF16(named: mlpPrefix + ".hc_norm", shape: [UInt64(wide)], values: (0..<wide).map { BF16.fromFloat(0.9 + Float($0 % 4) * 0.05) })
+            try fixture.addQ8(named: mlpPrefix + ".input_mix_weight_down.weight", rows: 64, columns: wide, tiles: DistributedBackendFixture.q8(rows: 64, columns: wide, seed: UInt64(305 + layer * 10)))
+            try fixture.addQ8(named: mlpPrefix + ".input_mix_weight_up.weight", rows: wide, columns: 64, tiles: DistributedBackendFixture.q8(rows: wide, columns: 64, seed: UInt64(306 + layer * 10)))
+            try fixture.addQ8(named: mlpPrefix + ".block_inject_weight.weight", rows: 4, columns: wide, tiles: DistributedBackendFixture.q8(rows: 4, columns: wide, seed: UInt64(307 + layer * 10)))
+            try fixture.addQ8(named: "model.language_model.layers.\(layer).mlp.gate.weight", rows: 512, columns: 64, tiles: DistributedBackendFixture.q8(rows: 512, columns: 64, seed: UInt64(308 + layer * 10)))
+        }
+
+        // Install 4 routed experts on layer 0 + top candidates on layer 1
+        var expertSlices: [ExpertSlice] = []
+        for e in 0..<4 {
+            let sl = try layout.routedSlice(layer: 0, expert: UInt16(e), rank: rank0)
+            expertSlices.append(sl)
+            let rec = DistributedBackendFixture.q4Record(slice: sl, hiddenDim: 64, seed: UInt64(400 + e))
+            try fixture.addExpert(layer: 0, expert: e, slice: sl, record: rec)
+        }
+        for e in 0..<16 {
+            let sl = try layout.routedSlice(layer: 1, expert: UInt16(e), rank: rank0)
+            let rec = DistributedBackendFixture.q4Record(slice: sl, hiddenDim: 64, seed: UInt64(500 + e))
+            try fixture.addExpert(layer: 1, expert: e, slice: sl, record: rec)
+        }
+
+        let inputX = (0..<64).map { Float(($0 % 11) - 5) * 0.05 }
+        let wideVals = (0..<256).map { Float(($0 % 13) - 6) * 0.03 }
+
+        func runCase(wave: Bool, earlyPF: Bool, stallDemandWorkersMs: UInt32) throws -> (out: [Float], tel: (earlyPrefetchLaunches: UInt64, wave1Dispatches: UInt64, wave1Slices: UInt64)) {
+            let b = try fixture.makeBackend(cacheCapacity: 8)
+            b.enableExpertRollbackBackups = false
+            b.enableTimingLedger = false
+            b.missWaveDispatchOverride = wave
+            b.earlyMissPrefetchOverride = earlyPF
+            let cache = SynchronizedGlobalExpertCache(capacity: 8)
+
+            // Pre-populate expert 0 as cache HIT
+            let hitResv = cache.reserve(plan: try RoutePlan(layer: 0, expertIDs: [0]))
+            let hitSlice = DistributedRoutedSlice(
+                route: UnshardedRoute(expertID: 0, weight: 1.0),
+                cache: hitResv.lookups[0],
+                slice: expertSlices[0]
+            )
+            try b.loadExpertSlices([hitSlice])
+            cache.commit(hitResv)
+
+            // Prestage expert 1 in prefetch pool so it is ready immediately in memory!
+            b.prefetchExpertKeys([ExpertKey(layer: 0, expert: 1)])
+            usleep(25_000)
+
+            // Deterministic wave-split trigger: if stallDemandWorkersMs > 0, occupy expert 2's NVMe reader
+            // worker queues briefly so expert 2 & 3 remain in-flight when CB1 completes while expert 1 is ready!
+            if stallDemandWorkersMs > 0 {
+                let plc2 = try b.routedExpertPlacement(layer: 0, expert: 2, slice: expertSlices[2])
+                let rdr2 = try b.reader(path: plc2.payloadPath, url: b.resolvedPayloads[plc2.payloadPath]!)
+                for q in rdr2.workers {
+                    q.async { usleep(stallDemandWorkersMs * 1_000) }
+                }
+                let plc3 = try b.routedExpertPlacement(layer: 0, expert: 3, slice: expertSlices[3])
+                let rdr3 = try b.reader(path: plc3.payloadPath, url: b.resolvedPayloads[plc3.payloadPath]!)
+                for q in rdr3.workers {
+                    q.async { usleep(stallDemandWorkersMs * 1_000) }
+                }
+            }
+
+            try b.copy(inputX, to: b.scratchHCOut)
+            try b.copy(wideVals, to: b.state.wideResidual)
+
+            let plan = try RoutePlan(layer: 0, expertIDs: [0, 1, 2, 3])
+            let resv = cache.reserve(plan: plan)
+            let weights: [Float] = [0.40, 0.25, 0.20, 0.15]
+            let slices = (0..<4).map { i in
+                DistributedRoutedSlice(
+                    route: UnshardedRoute(expertID: i, weight: weights[i]),
+                    cache: resv.lookups[i],
+                    slice: expertSlices[i]
+                )
+            }
+            let outBuf = try b.executeDecodeMoEWithAsyncMissesGPUBuffer(
+                layer: 0,
+                slices: slices,
+                sharedSlice: sharedSlice,
+                sharedAlreadyDispatched: false,
+                specPrefetchCache: cache
+            )
+            cache.commit(resv)
+            return (b.floats(outBuf, count: 64), b.missSchedulerTelemetry)
+        }
+
+        let baseline = try runCase(wave: false, earlyPF: false, stallDemandWorkersMs: 0)
+        XCTAssertEqual(baseline.tel.earlyPrefetchLaunches, 0)
+        XCTAssertEqual(baseline.tel.wave1Dispatches, 0)
+        XCTAssertEqual(baseline.tel.wave1Slices, 0)
+
+        let waveRun = try runCase(wave: true, earlyPF: false, stallDemandWorkersMs: 12)
+        XCTAssertEqual(waveRun.out, baseline.out, "Wave dispatch must preserve bit-exact canonical FP32 accumulation")
+        XCTAssertEqual(waveRun.tel.wave1Dispatches, 1, "Pre-completed claimed prefetch + delayed demand reads must trigger Wave 1 dispatch")
+        XCTAssertEqual(waveRun.tel.wave1Slices, 1)
+
+        let earlyPFRun = try runCase(wave: false, earlyPF: true, stallDemandWorkersMs: 12)
+        XCTAssertEqual(earlyPFRun.out, baseline.out, "Early miss-layer L+1 prefetch launch must preserve bit-exact output")
+        XCTAssertEqual(earlyPFRun.tel.earlyPrefetchLaunches, 1)
+
+        let combinedRun = try runCase(wave: true, earlyPF: true, stallDemandWorkersMs: 12)
+        XCTAssertEqual(combinedRun.out, baseline.out, "Combined wave + early prefetch must preserve bit-exact output")
+        XCTAssertEqual(combinedRun.tel.earlyPrefetchLaunches, 1)
+        XCTAssertEqual(combinedRun.tel.wave1Dispatches, 1)
+    }
+
     private func putBF16(_ value: Float, into data: inout [UInt8], at offset: Int) {
         let bits = BF16.fromFloat(value)
         data[offset] = UInt8(bits & 0xFF)

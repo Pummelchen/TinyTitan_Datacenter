@@ -234,6 +234,26 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         max(1, Int(ProcessInfo.processInfo.environment["TTDD_SPEC_MAX_PER_LAYER"] ?? "4") ?? 4)
     static let specPrefetchMaxInFlight =
         max(1, Int(ProcessInfo.processInfo.environment["TTDD_SPEC_MAX_INFLIGHT"] ?? "7") ?? 7)
+    public static let earlyMissPrefetchEnabled =
+        ProcessInfo.processInfo.environment["TTDD_MISS_EARLY_PF"] == "1"
+    public static let missWaveDispatchEnabled =
+        ProcessInfo.processInfo.environment["TTDD_MISS_WAVE"] == "1"
+    public var earlyMissPrefetchOverride: Bool? = nil
+    public var missWaveDispatchOverride: Bool? = nil
+    @inline(__always)
+    private var isEarlyMissPrefetchActive: Bool {
+        earlyMissPrefetchOverride ?? Self.earlyMissPrefetchEnabled
+    }
+    @inline(__always)
+    private var isMissWaveDispatchActive: Bool {
+        missWaveDispatchOverride ?? Self.missWaveDispatchEnabled
+    }
+    private var earlyMissPrefetchLaunches: UInt64 = 0
+    private var missWave1Dispatches: UInt64 = 0
+    private var missWave1Slices: UInt64 = 0
+    public var missSchedulerTelemetry: (earlyPrefetchLaunches: UInt64, wave1Dispatches: UInt64, wave1Slices: UInt64) {
+        (earlyMissPrefetchLaunches, missWave1Dispatches, missWave1Slices)
+    }
     private static let prefetchExtraSlots = 16
     private static let dualPoolPrefetchSlotsPerClass = 10
     private(set) var gpuProfileEntries: [String: DistributedGPUProfileEntry] = [:]
@@ -251,6 +271,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         prefetchPool.resetTelemetry()
         aneSpecRouter?.resetTelemetry()
         context.resetSyncTelemetry()
+        earlyMissPrefetchLaunches = 0
+        missWave1Dispatches = 0
+        missWave1Slices = 0
     }
 
     public var gpuSyncTelemetry: GPUSyncTelemetry {
@@ -552,7 +575,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         self.scratchSharedDown = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
         self.scratchPerSlotMoEOut = try context.makeSharedBuffer(byteCount: 10 * configuration.hiddenDim * 4)
         self.scratchRouterOut = try context.makeSharedBuffer(byteCount: 512 * 4)
-        self.scratchMoEDescriptors = try context.makeSharedBuffer(byteCount: 16 * MemoryLayout<FusedSliceDescriptor>.stride)
+        self.scratchMoEDescriptors = try context.makeSharedBuffer(byteCount: 32 * MemoryLayout<FusedSliceDescriptor>.stride)
         let batch = Self.maxBatchTokens
         self.scratchBatchWide = try context.makeSharedBuffer(byteCount: batch * wide * 4)
         self.scratchBatchAttnNorm = try context.makeSharedBuffer(byteCount: batch * wide * 4)
@@ -2781,8 +2804,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
 
         var missingCount = 0
         var maxMissingChannels = 0
-        var diskRequests: [(NVMeSliceReader, SliceReadRequest)] = []
-        var claimedPrefetches: [(canonicalSlot: Int, key: ExpertKey, poolSlot: Int, isZeroCopy: Bool, logicalSlot: Int, expected: Int, reader: NVMeSliceReader, fallbackReq: SliceReadRequest)] = []
+        var diskRequests: [(missOrdinal: Int, rdr: NVMeSliceReader, req: SliceReadRequest)] = []
+        var claimedPrefetches: [(missOrdinal: Int, canonicalSlot: Int, key: ExpertKey, poolSlot: Int, isZeroCopy: Bool, logicalSlot: Int, expected: Int, reader: NVMeSliceReader, fallbackReq: SliceReadRequest)] = []
         var loadedSlots: [(Int, ExpertKey)] = []
         let slabBasePtr = expertSlab.contents()
         let cpMiss = CausalProfiler.shared
@@ -2820,6 +2843,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 lzCompBytes = 0
                 lzRawBytes = 0
             }
+            let curMissOrd = missingCount
             if Self.zeroCopyPrefetchEnabled,
                let claim = prefetchPool.tryClaimScheduledForSwap(
                    key: key, callerPhysicalSlot: logicalToPhysicalSlot[slot], expectedBytes: expected
@@ -2831,7 +2855,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     cpMiss.updateRouteSlotFlags(decodeToken: curMissTok, layer: layer, slotIndex: canonicalSlot, orFlags: CausalRouteSlotRecord.flagPrefetchInFlight)
                 }
                 claimedPrefetches.append((
-                    canonicalSlot: canonicalSlot, key: key,
+                    missOrdinal: curMissOrd, canonicalSlot: canonicalSlot, key: key,
                     poolSlot: claim.poolSlot, isZeroCopy: true, logicalSlot: slot, expected: expected,
                     reader: rdr,
                     fallbackReq: SliceReadRequest(
@@ -2851,7 +2875,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     cpMiss.updateRouteSlotFlags(decodeToken: curMissTok, layer: layer, slotIndex: canonicalSlot, orFlags: CausalRouteSlotRecord.flagPrefetchInFlight)
                 }
                 claimedPrefetches.append((
-                    canonicalSlot: canonicalSlot, key: key,
+                    missOrdinal: curMissOrd, canonicalSlot: canonicalSlot, key: key,
                     poolSlot: poolSlot, isZeroCopy: false, logicalSlot: slot, expected: expected,
                     reader: rdr,
                     fallbackReq: SliceReadRequest(
@@ -2871,8 +2895,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     cpMiss.updateRouteSlotFlags(decodeToken: curMissTok, layer: layer, slotIndex: canonicalSlot, orFlags: CausalRouteSlotRecord.flagDemandRead)
                 }
                 diskRequests.append((
-                    rdr,
-                    SliceReadRequest(
+                    missOrdinal: curMissOrd,
+                    rdr: rdr,
+                    req: SliceReadRequest(
                         fileOffset: readOffset,
                         byteCount: physBytes,
                         destination: dest,
@@ -2900,16 +2925,30 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let routingWeights = slices.map(\.route.weight)
         let wallStart = (enableTimingLedger || Self.gpuProfilingEnabled)
             ? DispatchTime.now().uptimeNanoseconds : 0
+        let useWaveDispatch = isMissWaveDispatchActive && !Self.gpuProfilingEnabled && missingCount >= 2
 
         // Cancel any unclaimed, not-yet-started speculative prefetches for `layer` BEFORE critical-path NVMe reads!
         prefetchPool.cancelUnclaimedQueued(forLayer: UInt8(layer))
 
         // 1) Launch non-blocking 4-worker F_NOCACHE NVMe DMA first!
         let asyncNVMe = NVMeAsyncReadHandle()
+        var perSliceDemandHandles: [(missOrdinal: Int, handle: NVMeAsyncReadHandle)] = []
         if !diskRequests.isEmpty {
-            let grouped = Dictionary(grouping: diskRequests, by: { ObjectIdentifier($0.0) })
-            for group in grouped.values {
-                group[0].0.beginReadBatchAsync(group.map(\.1), into: asyncNVMe)
+            if useWaveDispatch {
+                let sortedReqs = diskRequests.count > 1
+                    ? diskRequests.sorted { $0.req.fileOffset < $1.req.fileOffset }
+                    : diskRequests
+                perSliceDemandHandles.reserveCapacity(sortedReqs.count)
+                for item in sortedReqs {
+                    let h = NVMeAsyncReadHandle()
+                    item.rdr.beginSingleSliceAsync(item.req, into: h)
+                    perSliceDemandHandles.append((missOrdinal: item.missOrdinal, handle: h))
+                }
+            } else {
+                let grouped = Dictionary(grouping: diskRequests, by: { ObjectIdentifier($0.rdr) })
+                for group in grouped.values {
+                    group[0].rdr.beginReadBatchAsync(group.map(\.req), into: asyncNVMe)
+                }
             }
         }
 
@@ -3034,68 +3073,275 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             cb1Opt = cb1
         }
 
-        // 3) Pre-encode CB2 while CB1 + NVMe F_NOCACHE workers run concurrently!
-        if profMiss { cpMiss.record(op: .gpuMissingEncode, flags: CausalEventFlags.start, layer: layerU8, auxID: UInt32(missingCount)) }
-        guard let cb2 = (Self.gpuProfilingEnabled
-            ? context.commandQueue.makeCommandBuffer()
-            : (context.commandQueue.makeCommandBufferWithUnretainedReferences() ?? context.commandQueue.makeCommandBuffer())),
-              let enc2 = cb2.makeComputeCommandEncoder()
-        else {
-            throw MetalBackendError.encoderCreationFailed
-        }
-        if missingCount > 0 {
-            MetalOps.dispatchPerSlotSlicedMoEQ4(
-                context: context, encoder: enc2,
-                slab: expertSlab, descriptors: scratchMoEDescriptors,
-                descriptorsOffset: residentCount * MemoryLayout<FusedSliceDescriptor>.stride,
-                numSlots: missingCount, maxChannelCount: maxMissingChannels,
-                x: scratchHCOut, hidden: state.moeHidden,
-                perSlotOut: scratchPerSlotMoEOut, hiddenDim: configuration.hiddenDim,
-                planarQ4: isPlanarQ4
-            )
-        }
-        MetalOps.dispatchCanonicalMoEReduceShared(
-            context: context, encoder: enc2,
-            perSlotOut: scratchPerSlotMoEOut, sharedDown: scratchSharedDown,
-            outVec: state.moePartialOut, routingWeights: routingWeights,
-            totalSlots: slices.count, outDim: configuration.hiddenDim
-        )
-        enc2.endEncoding()
-        if profMiss { cpMiss.record(op: .gpuMissingEncode, flags: CausalEventFlags.end, layer: layerU8, auxID: UInt32(missingCount)) }
-        if Self.commandLabelsEnabled { cb2.label = "moe.miss.reduce.\(layer)" }
+        // 3) Pre-encode CB2 (or wait + readiness-driven two-wave dispatch when `TTDD_MISS_WAVE=1`)
+        //    and optionally harvest CB1's L+1 speculative router probe early (`TTDD_MISS_EARLY_PF=1`)
+        //    while waiting on Layer L's NVMe reads!
+        var specPrefetchLaunchedEarly = false
+        let canEarlyHarvestSpec = isEarlyMissPrefetchActive && !Self.gpuProfilingEnabled && gpuInlineSpec && cb1Opt != nil
 
-        for item in claimedPrefetches {
-            let dest = slabBasePtr.advanced(by: slabOffset(forLogicalSlot: item.logicalSlot))
-            let ok = item.isZeroCopy
-                ? prefetchPool.waitClaimed(slot: item.poolSlot)
-                : prefetchPool.waitAndCopyClaimed(slot: item.poolSlot, destination: dest, expectedBytes: item.expected)
-            if profMiss {
-                let wf: UInt8 = item.expected > 560_000 ? CausalEventFlags.nvmeWideSlice : 0
-                if ok {
-                    cpMiss.record(
-                        op: .nvmePrefetchConsumed,
-                        flags: CausalEventFlags.instant | CausalEventFlags.nvmePrefetchHit | CausalEventFlags.nvmeClaimedWait | wf,
-                        layer: layerU8, auxID: UInt32(item.key.expert), cbID: UInt32(item.expected)
+        var cb2: MTLCommandBuffer
+        var wave1CBOpt: MTLCommandBuffer? = nil
+        if !useWaveDispatch {
+            if profMiss { cpMiss.record(op: .gpuMissingEncode, flags: CausalEventFlags.start, layer: layerU8, auxID: UInt32(missingCount)) }
+            guard let preCB2 = (Self.gpuProfilingEnabled
+                ? context.commandQueue.makeCommandBuffer()
+                : (context.commandQueue.makeCommandBufferWithUnretainedReferences() ?? context.commandQueue.makeCommandBuffer())),
+                  let enc2 = preCB2.makeComputeCommandEncoder()
+            else {
+                throw MetalBackendError.encoderCreationFailed
+            }
+            if missingCount > 0 {
+                MetalOps.dispatchPerSlotSlicedMoEQ4(
+                    context: context, encoder: enc2,
+                    slab: expertSlab, descriptors: scratchMoEDescriptors,
+                    descriptorsOffset: residentCount * MemoryLayout<FusedSliceDescriptor>.stride,
+                    numSlots: missingCount, maxChannelCount: maxMissingChannels,
+                    x: scratchHCOut, hidden: state.moeHidden,
+                    perSlotOut: scratchPerSlotMoEOut, hiddenDim: configuration.hiddenDim,
+                    planarQ4: isPlanarQ4
+                )
+            }
+            MetalOps.dispatchCanonicalMoEReduceShared(
+                context: context, encoder: enc2,
+                perSlotOut: scratchPerSlotMoEOut, sharedDown: scratchSharedDown,
+                outVec: state.moePartialOut, routingWeights: routingWeights,
+                totalSlots: slices.count, outDim: configuration.hiddenDim
+            )
+            enc2.endEncoding()
+            if profMiss { cpMiss.record(op: .gpuMissingEncode, flags: CausalEventFlags.end, layer: layerU8, auxID: UInt32(missingCount)) }
+            if Self.commandLabelsEnabled { preCB2.label = "moe.miss.reduce.\(layer)" }
+            cb2 = preCB2
+
+            // If early L+1 prefetch harvesting is enabled and Layer L's NVMe reads are still in flight,
+            // wait on cb1 (~276 us) and enqueue L+1 prefetches onto idle prefetch lanes before blocking on Layer L's reads!
+            if canEarlyHarvestSpec, let cb1 = cb1Opt {
+                let anyPendingClaim = claimedPrefetches.contains { !prefetchPool.isClaimedCompleted(slot: $0.poolSlot) }
+                let anyPendingDemand = !diskRequests.isEmpty && !asyncNVMe.isCompleted
+                if anyPendingClaim || anyPendingDemand {
+                    context.waitCompletionTicket(cb1Ticket, fallbackCommandBuffer: cb1)
+                    launchAsyncLayerPrefetch(
+                        targetLayer: layer + 1, routerSlot: routerSlot,
+                        topK: Self.specRouterTopK,
+                        maxPerLayer: Self.specPrefetchMaxPerLayer,
+                        maxInFlight: Self.specPrefetchMaxInFlight,
+                        cache: specPrefetchCache
                     )
-                } else {
-                    cpMiss.record(
-                        op: .nvmeFallbackOrFail,
-                        flags: CausalEventFlags.instant | CausalEventFlags.nvmeSpeculative | wf,
-                        layer: layerU8, auxID: UInt32(item.key.expert), cbID: UInt32(item.expected)
-                    )
+                    specPrefetchLaunchedEarly = true
+                    earlyMissPrefetchLaunches &+= 1
                 }
             }
-            if !ok {
-                try item.reader.readBatch([item.fallbackReq])
+
+            for item in claimedPrefetches {
+                let dest = slabBasePtr.advanced(by: slabOffset(forLogicalSlot: item.logicalSlot))
+                let ok = item.isZeroCopy
+                    ? prefetchPool.waitClaimed(slot: item.poolSlot)
+                    : prefetchPool.waitAndCopyClaimed(slot: item.poolSlot, destination: dest, expectedBytes: item.expected)
+                if profMiss {
+                    let wf: UInt8 = item.expected > 560_000 ? CausalEventFlags.nvmeWideSlice : 0
+                    if ok {
+                        cpMiss.record(
+                            op: .nvmePrefetchConsumed,
+                            flags: CausalEventFlags.instant | CausalEventFlags.nvmePrefetchHit | CausalEventFlags.nvmeClaimedWait | wf,
+                            layer: layerU8, auxID: UInt32(item.key.expert), cbID: UInt32(item.expected)
+                        )
+                    } else {
+                        cpMiss.record(
+                            op: .nvmeFallbackOrFail,
+                            flags: CausalEventFlags.instant | CausalEventFlags.nvmeSpeculative | wf,
+                            layer: layerU8, auxID: UInt32(item.key.expert), cbID: UInt32(item.expected)
+                        )
+                    }
+                }
+                if !ok {
+                    try item.reader.readBatch([item.fallbackReq])
+                }
+            }
+            try asyncNVMe.wait()
+        } else {
+            // Readiness-driven two-wave missing-expert scheduler (`TTDD_MISS_WAVE=1`, `missingCount >= 2`):
+            // 1) Wait for CB1 (or check readiness) and launch L+1 speculative prefetches if enabled.
+            if let cb1 = cb1Opt {
+                context.waitCompletionTicket(cb1Ticket, fallbackCommandBuffer: cb1)
+                if canEarlyHarvestSpec {
+                    launchAsyncLayerPrefetch(
+                        targetLayer: layer + 1, routerSlot: routerSlot,
+                        topK: Self.specRouterTopK,
+                        maxPerLayer: Self.specPrefetchMaxPerLayer,
+                        maxInFlight: Self.specPrefetchMaxInFlight,
+                        cache: specPrefetchCache
+                    )
+                    specPrefetchLaunchedEarly = true
+                    earlyMissPrefetchLaunches &+= 1
+                }
+            }
+
+            // 2) Poll which missing slices have ALREADY finished DMA (zero blocking wait!).
+            //    If 0 are ready yet, spin-poll briefly until >=1 slice becomes ready (or all complete)
+            //    so readiness-driven Wave 1 fires as soon as the first missing expert lands in unified memory!
+            var sliceReady = [Bool](repeating: false, count: missingCount)
+            func harvestCompletedSlices() throws -> Int {
+                var count = 0
+                for item in claimedPrefetches {
+                    if sliceReady[item.missOrdinal] {
+                        count += 1
+                        continue
+                    }
+                    if prefetchPool.isClaimedCompleted(slot: item.poolSlot) {
+                        let dest = slabBasePtr.advanced(by: slabOffset(forLogicalSlot: item.logicalSlot))
+                        let ok = item.isZeroCopy
+                            ? prefetchPool.waitClaimed(slot: item.poolSlot)
+                            : prefetchPool.waitAndCopyClaimed(slot: item.poolSlot, destination: dest, expectedBytes: item.expected)
+                        if !ok {
+                            try item.reader.readBatch([item.fallbackReq])
+                        }
+                        sliceReady[item.missOrdinal] = true
+                        count += 1
+                    }
+                }
+                for dItem in perSliceDemandHandles {
+                    if sliceReady[dItem.missOrdinal] {
+                        count += 1
+                        continue
+                    }
+                    if dItem.handle.isCompleted {
+                        try dItem.handle.wait()
+                        sliceReady[dItem.missOrdinal] = true
+                        count += 1
+                    }
+                }
+                return count
+            }
+
+            var readyNow = try harvestCompletedSlices()
+            if readyNow == 0 {
+                let pollDeadline = DispatchTime.now().uptimeNanoseconds &+ 5_000_000 // up to 5 ms readiness poll
+                while readyNow == 0 && DispatchTime.now().uptimeNanoseconds < pollDeadline {
+                    usleep(10)
+                    readyNow = try harvestCompletedSlices()
+                }
+            }
+
+            let waveBase = 16
+            var wave2Count = 0
+            var maxWave2Channels = 0
+
+            if readyNow > 0 && readyNow < missingCount {
+                // Partition descriptors[residentCount ..< residentCount + missingCount] into
+                // Wave 1 (readyNow slices -> commit immediately!) and Wave 2 (remaining slices -> wait & reduce)!
+                var wave1Count = 0
+                var maxWave1Channels = 0
+                for m in 0..<missingCount where sliceReady[m] {
+                    let d = descPtr[residentCount + m]
+                    descPtr[waveBase + wave1Count] = d
+                    maxWave1Channels = max(maxWave1Channels, Int(d.channelCount))
+                    wave1Count += 1
+                }
+                for m in 0..<missingCount where !sliceReady[m] {
+                    let d = descPtr[residentCount + m]
+                    descPtr[waveBase + wave1Count + wave2Count] = d
+                    maxWave2Channels = max(maxWave2Channels, Int(d.channelCount))
+                    wave2Count += 1
+                }
+                if let w1CB = context.commandQueue.makeCommandBufferWithUnretainedReferences()
+                    ?? context.commandQueue.makeCommandBuffer(),
+                   let w1Enc = w1CB.makeComputeCommandEncoder()
+                {
+                    MetalOps.dispatchPerSlotSlicedMoEQ4(
+                        context: context, encoder: w1Enc,
+                        slab: expertSlab, descriptors: scratchMoEDescriptors,
+                        descriptorsOffset: waveBase * MemoryLayout<FusedSliceDescriptor>.stride,
+                        numSlots: wave1Count, maxChannelCount: maxWave1Channels,
+                        x: scratchHCOut, hidden: state.moeHidden,
+                        perSlotOut: scratchPerSlotMoEOut, hiddenDim: configuration.hiddenDim,
+                        planarQ4: isPlanarQ4
+                    )
+                    w1Enc.endEncoding()
+                    w1CB.commit()
+                    wave1CBOpt = w1CB
+                    missWave1Dispatches &+= 1
+                    missWave1Slices &+= UInt64(wave1Count)
+                }
+                // Wait for the remaining pending slices while Wave 1 computes on GPU!
+                for item in claimedPrefetches where !sliceReady[item.missOrdinal] {
+                    let dest = slabBasePtr.advanced(by: slabOffset(forLogicalSlot: item.logicalSlot))
+                    let ok = item.isZeroCopy
+                        ? prefetchPool.waitClaimed(slot: item.poolSlot)
+                        : prefetchPool.waitAndCopyClaimed(slot: item.poolSlot, destination: dest, expectedBytes: item.expected)
+                    if !ok {
+                        try item.reader.readBatch([item.fallbackReq])
+                    }
+                }
+                for dItem in perSliceDemandHandles where !sliceReady[dItem.missOrdinal] {
+                    try dItem.handle.wait()
+                }
+                guard let w2CB = context.commandQueue.makeCommandBufferWithUnretainedReferences()
+                    ?? context.commandQueue.makeCommandBuffer(),
+                      let w2Enc = w2CB.makeComputeCommandEncoder()
+                else {
+                    throw MetalBackendError.encoderCreationFailed
+                }
+                MetalOps.dispatchPerSlotSlicedMoEQ4(
+                    context: context, encoder: w2Enc,
+                    slab: expertSlab, descriptors: scratchMoEDescriptors,
+                    descriptorsOffset: (waveBase + wave1Count) * MemoryLayout<FusedSliceDescriptor>.stride,
+                    numSlots: wave2Count, maxChannelCount: maxWave2Channels,
+                    x: scratchHCOut, hidden: state.moeHidden,
+                    perSlotOut: scratchPerSlotMoEOut, hiddenDim: configuration.hiddenDim,
+                    planarQ4: isPlanarQ4
+                )
+                MetalOps.dispatchCanonicalMoEReduceShared(
+                    context: context, encoder: w2Enc,
+                    perSlotOut: scratchPerSlotMoEOut, sharedDown: scratchSharedDown,
+                    outVec: state.moePartialOut, routingWeights: routingWeights,
+                    totalSlots: slices.count, outDim: configuration.hiddenDim
+                )
+                w2Enc.endEncoding()
+                cb2 = w2CB
+            } else {
+                // Either all ready already or poll deadline elapsed with 0 ready: wait remaining and submit single CB2
+                for item in claimedPrefetches where !sliceReady[item.missOrdinal] {
+                    let dest = slabBasePtr.advanced(by: slabOffset(forLogicalSlot: item.logicalSlot))
+                    let ok = item.isZeroCopy
+                        ? prefetchPool.waitClaimed(slot: item.poolSlot)
+                        : prefetchPool.waitAndCopyClaimed(slot: item.poolSlot, destination: dest, expectedBytes: item.expected)
+                    if !ok {
+                        try item.reader.readBatch([item.fallbackReq])
+                    }
+                }
+                for dItem in perSliceDemandHandles where !sliceReady[dItem.missOrdinal] {
+                    try dItem.handle.wait()
+                }
+                guard let singleCB2 = context.commandQueue.makeCommandBufferWithUnretainedReferences()
+                    ?? context.commandQueue.makeCommandBuffer(),
+                      let enc2 = singleCB2.makeComputeCommandEncoder()
+                else {
+                    throw MetalBackendError.encoderCreationFailed
+                }
+                MetalOps.dispatchPerSlotSlicedMoEQ4(
+                    context: context, encoder: enc2,
+                    slab: expertSlab, descriptors: scratchMoEDescriptors,
+                    descriptorsOffset: residentCount * MemoryLayout<FusedSliceDescriptor>.stride,
+                    numSlots: missingCount, maxChannelCount: maxMissingChannels,
+                    x: scratchHCOut, hidden: state.moeHidden,
+                    perSlotOut: scratchPerSlotMoEOut, hiddenDim: configuration.hiddenDim,
+                    planarQ4: isPlanarQ4
+                )
+                MetalOps.dispatchCanonicalMoEReduceShared(
+                    context: context, encoder: enc2,
+                    perSlotOut: scratchPerSlotMoEOut, sharedDown: scratchSharedDown,
+                    outVec: state.moePartialOut, routingWeights: routingWeights,
+                    totalSlots: slices.count, outDim: configuration.hiddenDim
+                )
+                enc2.endEncoding()
+                cb2 = singleCB2
             }
         }
-        try asyncNVMe.wait()
         let cb2ID = profMiss ? context.attachCausalGPUExecutionProbe(cb2, hwOp: .gpuMissingHWExec, layer: layerU8, auxID: UInt32(missingCount)) : 0
         if profMiss {
             cpMiss.record(op: .gpuMissingSubmit, flags: CausalEventFlags.instant, layer: layerU8, auxID: UInt32(missingCount), cbID: cb2ID)
         }
         // 4) Single host wait at the end of CB2 — launch L+1 NVMe prefetches inside CB2's GPU window
-        // so L+1 speculative reads NEVER contend with Layer L's critical-path NVMe reads!
+        // (unless already launched early via `specPrefetchLaunchedEarly`)!
         if Self.gpuProfilingEnabled {
             cb2.commit()
             if inlineSpec, let cb1 = cb1Opt {
@@ -3118,18 +3364,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             }
         } else {
             let fast = try context.commitAndSpinWait(cb2, whileWaiting: { [self] in
-                if gpuInlineSpec, let cb1 = cb1Opt {
-                    context.waitCompletionTicket(cb1Ticket, fallbackCommandBuffer: cb1)
-                    launchAsyncLayerPrefetch(
-                        targetLayer: layer + 1, routerSlot: routerSlot,
-                        topK: Self.specRouterTopK,
-                        maxPerLayer: Self.specPrefetchMaxPerLayer,
-                        maxInFlight: Self.specPrefetchMaxInFlight,
-                        cache: specPrefetchCache
-                    )
-                } else if missSpecHandledByANE, deferredANEMissLogits != nil {
-                    aneSpecRouter?.waitUntilIdle()
-                    if aneDoneBox.isDone {
+                if !specPrefetchLaunchedEarly {
+                    if gpuInlineSpec, let cb1 = cb1Opt {
+                        context.waitCompletionTicket(cb1Ticket, fallbackCommandBuffer: cb1)
                         launchAsyncLayerPrefetch(
                             targetLayer: layer + 1, routerSlot: routerSlot,
                             topK: Self.specRouterTopK,
@@ -3137,6 +3374,17 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                             maxInFlight: Self.specPrefetchMaxInFlight,
                             cache: specPrefetchCache
                         )
+                    } else if missSpecHandledByANE, deferredANEMissLogits != nil {
+                        aneSpecRouter?.waitUntilIdle()
+                        if aneDoneBox.isDone {
+                            launchAsyncLayerPrefetch(
+                                targetLayer: layer + 1, routerSlot: routerSlot,
+                                topK: Self.specRouterTopK,
+                                maxPerLayer: Self.specPrefetchMaxPerLayer,
+                                maxInFlight: Self.specPrefetchMaxInFlight,
+                                cache: specPrefetchCache
+                            )
+                        }
                     }
                 }
                 if let whileGPUWaiting {
@@ -3148,6 +3396,12 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     cb1.waitUntilCompleted()
                     guard cb1.status == .completed else {
                         throw DistributedBackendError.gpuExecutionFailed(cb1.error.map(String.init(describing:)) ?? "cb1")
+                    }
+                }
+                if let w1 = wave1CBOpt {
+                    w1.waitUntilCompleted()
+                    guard w1.status == .completed else {
+                        throw DistributedBackendError.gpuExecutionFailed(w1.error.map(String.init(describing:)) ?? "wave1")
                     }
                 }
                 guard cb2.status == .completed else {
@@ -4212,7 +4466,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         return match
     }
 
-    private func routedExpertPlacement(layer: Int, expert: Int, slice: ExpertSlice) throws -> TensorPlacement {
+    internal func routedExpertPlacement(layer: Int, expert: Int, slice: ExpertSlice) throws -> TensorPlacement {
         if layer >= 0, layer < 48, expert >= 0, expert < 512,
            let fast = routedPlacements[layer * 512 + expert],
            fast.logicalRange?.offset == UInt64(slice.channelStart),
