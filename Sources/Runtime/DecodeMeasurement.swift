@@ -63,7 +63,10 @@ public struct RankDecodeMeasurement: Codable, Equatable, Sendable {
 }
 
 public struct ClusterDecodeMeasurement: Codable, Equatable, Sendable {
-    public static let maximumPhysicalFootprintBytes: UInt64 = 5_368_709_120
+    /// 5,222.4 MiB: the 5,120 MiB zero-swap ceiling plus the 102.4 MiB the
+    /// router, PLE-key, QSA-indexer, hyper-connection and GDN a/b groups cost
+    /// when they are promoted to bf16. The expert cache budget is unchanged.
+    public static let maximumPhysicalFootprintBytes: UInt64 = 5_476_083_302
 
     public let warmupStepsRequested: Int
     public let windowStepsRequested: Int?

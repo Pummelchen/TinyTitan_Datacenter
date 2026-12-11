@@ -33,19 +33,19 @@ final class DecodeMeasurementTests: XCTestCase {
         XCTAssertThrowsError(try ClusterDecodeMeasurement(warmup: 1, limit: 1, ranks: short + [record(rank: 3, seed: 2)]))
     }
 
-    func testInclusive5120MiBLimitAndSwapOnAnyRank() throws {
+    func testInclusiveFootprintLimitAndSwapOnAnyRank() throws {
         let clean = (0..<3).map { record(rank: $0) }
         let passing = try ClusterDecodeMeasurement(warmup: 1, limit: 1, ranks: clean + [record(rank: 3)])
         XCTAssertTrue(passing.windowComplete)
         XCTAssertTrue(passing.allRanksWithinMemoryAndSwapLimits)
-        for rejected in [record(rank: 3, peak: 5_368_709_121), record(rank: 3, peak: 0),
+        for rejected in [record(rank: 3, peak: 5_476_083_303), record(rank: 3, peak: 0),
                          record(rank: 3, initialSwap: 1), record(rank: 3, finalSwap: 1), record(rank: 3, pagesOut: 1)] {
             let result = try ClusterDecodeMeasurement(warmup: 1, limit: 1, ranks: clean + [rejected])
             XCTAssertFalse(result.allRanksWithinMemoryAndSwapLimits)
         }
     }
 
-    private func record(rank: Int, peak: UInt64 = 5_368_709_120, initialSwap: UInt64 = 0,
+    private func record(rank: Int, peak: UInt64 = 5_476_083_302, initialSwap: UInt64 = 0,
                         finalSwap: UInt64 = 0, pagesOut: UInt64 = 0, seed: UInt8 = 1) -> RankDecodeMeasurement {
         var window = DecodeMeasurementWindow(warmup: 1, limit: 2)
         window.record(step: 2, position: 100, startedAt: 0, finishedAt: UInt64(rank + 1) * 20_000_000)
