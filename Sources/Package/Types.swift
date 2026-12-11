@@ -174,6 +174,9 @@ public struct TensorPlacement: Equatable, Sendable {
     public let authoritativeOwner: Rank
     public let physicalReplicas: [Rank]
     public let consumers: [Rank]
+    /// Storage precision of this record. Absent means the slot default (an
+    /// inline Q8/Q4 tile); `"BF16"` marks a record the converter promoted.
+    public let precision: String?
 
     public var physicalRanks: [Rank] {
         [authoritativeOwner] + physicalReplicas
@@ -188,7 +191,8 @@ public struct TensorPlacement: Equatable, Sendable {
         payloadRange: ByteRange,
         authoritativeOwner: Rank,
         physicalReplicas: [Rank],
-        consumers: [Rank]
+        consumers: [Rank],
+        precision: String? = nil
     ) throws {
         var replicaSet = Set<Rank>()
         for replica in physicalReplicas {
@@ -215,6 +219,7 @@ public struct TensorPlacement: Equatable, Sendable {
         self.authoritativeOwner = authoritativeOwner
         self.physicalReplicas = physicalReplicas.sorted()
         self.consumers = consumers.sorted()
+        self.precision = precision
     }
 }
 
@@ -229,6 +234,7 @@ extension TensorPlacement: Codable {
         case authoritativeOwner
         case physicalReplicas
         case consumers
+        case precision
     }
 
     public init(from decoder: Decoder) throws {
@@ -242,7 +248,8 @@ extension TensorPlacement: Codable {
             payloadRange: container.decode(ByteRange.self, forKey: .payloadRange),
             authoritativeOwner: container.decode(Rank.self, forKey: .authoritativeOwner),
             physicalReplicas: container.decode([Rank].self, forKey: .physicalReplicas),
-            consumers: container.decode([Rank].self, forKey: .consumers)
+            consumers: container.decode([Rank].self, forKey: .consumers),
+            precision: container.decodeIfPresent(String.self, forKey: .precision)
         )
     }
 
@@ -257,5 +264,6 @@ extension TensorPlacement: Codable {
         try container.encode(authoritativeOwner, forKey: .authoritativeOwner)
         try container.encode(physicalReplicas, forKey: .physicalReplicas)
         try container.encode(consumers, forKey: .consumers)
+        try container.encodeIfPresent(precision, forKey: .precision)
     }
 }
