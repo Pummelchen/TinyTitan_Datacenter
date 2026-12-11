@@ -172,8 +172,11 @@ its 3,700 default budget, and 32K qualification of the deployed binary.
 4. Restore or retire `bin/ttdd-pp` as the documented Plan V4 artifact.
 5. Re-measure at 32K before any further performance claim; the deployed binary
    has only been measured at the 128-token campaign workload.
-6. `tools/replay_cache_policies.py` is now runnable: the 4-rank `.routes.bin`
-   traces exist under `benchmark-results/causal-512-p1` and `-p2` on the nodes.
+6. **Closed:** `tools/replay_cache_policies.py` ran on the captured 4-rank trace.
+   No policy beats the current production cache — the best alternative trims the
+   critical path by 0.45 %, far below run-to-run noise. The causal analyzer also
+   shows partial residency is only 0.35 %, so synchronising residency cannot pay.
+   See [post-LZMESH experiments](2026-12-11-post-lzmesh-experiments.md) §6.
 
 ## 6. Credential hygiene
 

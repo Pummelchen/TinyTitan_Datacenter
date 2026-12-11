@@ -71,8 +71,13 @@ of the confirmation never ran — the session ended there.
 ## 2. Clean re-test of early miss-layer prefetch — rejected
 
 The `p4` series ran degraded: every `p4` control shows `gdn≈21.5` against
-`≈18.0–18.3` elsewhere, and prefill was 200–400 ms slower. Its early-prefetch
-"win" therefore could not be trusted. Re-run on 2026-12-11 with build `a7b6bcc8`
+`≈18.0–18.3` elsewhere, and prefill was 200–400 ms slower. **The cause was node1
+running an auto-login GUI session** (`console=node1`, Finder and Dock active)
+while node2–node4 were GUI-less; that shifted the cluster baseline from ~88.2 to
+94.4–96.5 ms/tok and added swap pressure on node1. The previous session removed
+`autoLoginUser` and rebooted node1 into login-window mode before launching the
+clean batch, which is why the 2026-12-11 re-tests below ran on a healthy cluster.
+Its early-prefetch "win" therefore could not be trusted. Re-run on 2026-12-11 with build `a7b6bcc8`
 (`3825eb50…`) in a healthy state:
 
 | Pair | Order | Control | `TTDD_MISS_EARLY_PF=1` | Δ |
@@ -127,12 +132,78 @@ band, but the current binary has not been separately qualified at 32K.
 | Causal profiler (`TTDD_CAUSAL_PROFILE=1`) | kept as an opt-in diagnostic |
 | `TTDD_MISS_WAVE` / `TTDD_MISS_EARLY_PF` | code kept, **off by default**, both rejected |
 
-## 6. Still open
+## 6. Offline analyses on the captured 4-rank trace
 
-- `tools/replay_cache_policies.py` has never been run. The 4-rank `.routes.bin`
-  traces it needs now exist (`benchmark-results/causal-512-p1` and `-p2` on the
-  nodes), so decision **D3** is unblocked.
+Both tools had never been run. The `causal-512-p1` capture (511 tokens, 2,050,134
+events/rank, 0 dropped) was copied from all four ranks and analysed on 2026-12-11.
+
+### 6.1 Cache-policy replay — decision D3 closed, no change
+
+`tools/replay_cache_policies.py` replays one canonical `.routes.bin` (routing is
+replicated, so a single rank's file is the canonical trace) against all four rank
+caches. Measured window 383 tokens after a 128-token warmup:
+
+| Policy | misses/tok | critical-path MiB/tok | partial-residency slots |
+| --- | ---: | ---: | ---: |
+| 1 current independent dual LRU + LFU shield | 87.85 | 66.03 | 435 |
+| 2 independent dual pure LRU | 87.90 | 66.06 | 423 |
+| 3 rotation 4-pool synchronized | 87.90 | **65.73** | **0** |
+| 5 cluster-wide cost-aware dual | 87.85 | 66.03 | 438 |
+| 6 layer-partitioned 4-pool | 90.25 | 67.36 | 0 |
+
+Every policy is within 0.15 % on misses/token except the layer-partitioned one,
+which is 2.7 % worse. The rotation-class policies remove partial residency
+entirely and trim the critical path by 0.45 % — far below the ~4 ms/token
+run-to-run band. **Verdict: keep the current production policy.**
+
+### 6.2 Causal critical path — where the 98.16 ms/token goes
+
+Rank 0, per token, clock closure error −0.6 µs:
+
+| Component | ms/token |
+| --- | ---: |
+| GPU busy | 48.78 |
+| Unhidden NVMe wait | 16.01 |
+| CPU submit and scheduling gap | 15.14 |
+| Collective arrival skew | 10.62 |
+| Post-ready transport and reduction | 7.15 |
+| CPU explicit work | 0.47 |
+
+GPU breakdown: attention GDN/QSA 21.92, MoE hit 10.43, router and shared 9.79,
+speculative router 3.03, LM head 1.98, MoE missing reduce 1.26, PLE 0.43.
+
+Two results explain earlier verdicts:
+
+- **Phase 4's recoverable ceiling is 2.54 ms/token**, which is why the miss-wave
+  and early-prefetch switches could not show a win.
+- **Partial residency is only 0.35 %** (848 of 245,280 slots; the hit mask only
+  takes the patterns `0000`, `0101`, `1010`, `1111`), so synchronising residency
+  cannot buy meaningful critical-path time.
+
+New lead: of 44,682 scheduled speculative reads, **15,642 (35 %) were evicted
+unused**, against 21,088 consumed with zero wait and 7,931 claimed in flight.
+
+## 7. Phase 5 — non-finite all-reduce forwarding
+
+The two long-red executor tests shared one defect. `reduceBufferInPlace` and
+`reduce` never mapped the transport's `allReduceFP32.nonFinite` failure to
+`nonFiniteOutput`, so a rank-divergent overflow surfaced as a generic
+`stageFailed` instead of the coordinated failure the trace contract requires.
+Both paths now map it exactly like the fast-path call sites.
+
+The second failure was environmental: the ring defaults to an **FP16 wire**, so
+the loopback test's `1e20` partials overflow to Inf before reduction. The
+transport now takes an explicit `forceFP32Wire` option (production behaviour
+unchanged) and the two loopback tests use it.
+
+`DistributedLayerExecutorTests` is **15/15 green on node1** after the fix.
+
+## 8. Still open
+
 - The deployed binary has not been re-qualified at 32K, and the 12 tok/s target
   remains open.
 - Control-arm variance of ~4 ms/token means single arms are not evidence; keep
   using interleaved pairs.
+- The "QSA short-context `[Q | K | V | ik | iq]` layout" idea from the previous
+  session's audit has no specification in the repository, so it was not
+  implemented.
