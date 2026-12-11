@@ -13,10 +13,10 @@ public struct ServeOptions: Equatable, Sendable {
     public let mtpDraftK: Int
     public let timeoutSeconds: Double
 
-    /// A single request is a whole generation, so the watchdog must not cut a
-    /// legitimate answer. The default is one day: it only fires on a wedged
-    /// run, and an operator who wants a tighter bound passes `--timeout`.
-    public static let defaultRequestTimeoutSeconds: Double = 86_400
+    /// A single request is a whole generation, so the watchdog is **opt-in**:
+    /// `0` (the default) runs a request to completion or EOS, bounded only by
+    /// the model context. Pass `--timeout <seconds>` to bound a wedged run.
+    public static let defaultRequestTimeoutSeconds: Double = 0
 
     public static func parse(_ args: [String]) throws -> ServeOptions {
         var rank: Rank?
@@ -76,8 +76,8 @@ public struct ServeOptions: Equatable, Sendable {
                 mtpDraftK = k
             case "--timeout":
                 let v = try nextValue()
-                guard let t = Double(v), t.isFinite, t > 0, t < Double(Int.max) else {
-                    throw RunModelCLIError.invalidOptionValue(arg, "expected positive seconds")
+                guard let t = Double(v), t.isFinite, t >= 0, t < Double(Int.max) else {
+                    throw RunModelCLIError.invalidOptionValue(arg, "expected seconds, 0 disables")
                 }
                 timeoutSeconds = t
             default:
@@ -364,6 +364,7 @@ public enum ServeCommand {
         operation: @escaping () throws -> (tokens: [Int], finishReason: OpenAIFinishReason)
     ) throws -> (tokens: [Int], finishReason: OpenAIFinishReason) {
         let boxed = ServeRequestOperation(operation: operation)
+        guard timeoutSeconds > 0 else { return try boxed.run() }
         return try ProductionRuntime.withWholeExecutionWatchdog(
             timeoutSeconds: Int(timeoutSeconds),
             abort: { try lifecycle.abort() },
@@ -730,7 +731,7 @@ public enum ServeCommand {
             rank: options.rank,
             packagesRoot: options.packagesDirectory,
             cacheCapacity: options.cacheCapacity,
-            timeoutSeconds: Int(options.timeoutSeconds),
+            timeoutSeconds: options.timeoutSeconds > 0 ? Int(options.timeoutSeconds) : 300,
             persistentChannels: true,
             observeRoutedActivations: false,
             maxSeqLen: options.maxContextLength
