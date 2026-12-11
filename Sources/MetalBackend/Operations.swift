@@ -1340,6 +1340,32 @@ public enum MetalOps {
 
     // MARK: - Single-Encoder Serial Decode Dispatches (Zero Subpass-TearDown Overhead)
 
+    public static func dispatchBF16GEMV(
+        context: MetalContext,
+        encoder enc: MTLComputeCommandEncoder,
+        weights: MTLBuffer,
+        weightsOffset: Int = 0,
+        x: MTLBuffer,
+        xOffset: Int = 0,
+        y: MTLBuffer,
+        yOffset: Int = 0,
+        rows M: Int,
+        cols K: Int
+    ) {
+        var mU = UInt32(M)
+        var kU = UInt32(K)
+        enc.setComputePipelineState(context.gemvBF16PSO)
+        enc.setBuffer(weights, offset: weightsOffset, index: 0)
+        enc.setBuffer(x, offset: xOffset, index: 1)
+        enc.setBuffer(y, offset: yOffset, index: 2)
+        enc.setBytes(&mU, length: 4, index: 3)
+        enc.setBytes(&kU, length: 4, index: 4)
+        enc.dispatchThreadgroups(
+            MTLSize(width: (M + 3) / 4, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+        )
+    }
+
     public static func dispatchInlineQ8GEMV(
         context: MetalContext,
         encoder enc: MTLComputeCommandEncoder,

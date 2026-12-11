@@ -1120,9 +1120,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         if additionalState.attnInjectPrecomputedLayer == layer {
             additionalState.attnInjectPrecomputedLayer = -1
         } else {
-            MetalOps.dispatchInlineQ8GEMV(
-                context: context, encoder: enc,
-                tiles: h.attnInject, x: state.normedWide, y: scratchHCLogits,
+            dispatchDenseGEMV(
+                isBF16: h.attnInjectIsBF16, encoder: enc,
+                weights: h.attnInject, x: state.normedWide, y: scratchHCLogits,
                 rows: configuration.hcStreams, cols: wide
             )
         }
@@ -1179,9 +1179,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
             )
         }
-        MetalOps.dispatchInlineQ8GEMV(
-            context: context, encoder: enc,
-            tiles: h.routerWeight, x: scratchHCOut, y: scratchRouterOut,
+        dispatchDenseGEMV(
+            isBF16: h.routerIsBF16, encoder: enc,
+            weights: h.routerWeight, x: scratchHCOut, y: scratchRouterOut,
             rows: 512, cols: configuration.hiddenDim, xIsExactFP16: true
         )
         enc.endEncoding()
@@ -1411,11 +1411,12 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
             )
         }
-        MetalOps.dispatchInlineQ8GEMV(
-            context: context, encoder: enc,
-            tiles: nh.routerWeight, x: scratchBatchHCOut,
-            y: scratchBatchRouterOut, yOffset: routerOutOffset,
-            rows: 512, cols: configuration.hiddenDim, xIsExactFP16: true
+        dispatchDenseGEMV(
+            isBF16: nh.routerIsBF16, encoder: enc,
+            weights: nh.routerWeight, x: scratchBatchHCOut,
+            y: scratchBatchRouterOut,
+            rows: 512, cols: configuration.hiddenDim,
+            yOffset: routerOutOffset, xIsExactFP16: true
         )
     }
 
@@ -1750,9 +1751,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         else {
             throw DistributedBackendError.commandBufferCreationFailed
         }
-        MetalOps.dispatchInlineQ8GEMV(
-            context: context, encoder: enc1,
-            tiles: h.attnInject, x: state.normedWide, y: scratchHCLogits,
+        dispatchDenseGEMV(
+            isBF16: h.attnInjectIsBF16, encoder: enc1,
+            weights: h.attnInject, x: state.normedWide, y: scratchHCLogits,
             rows: configuration.hcStreams, cols: wide
         )
         MetalOps.dispatchHCWriteInjectLogits(
@@ -1785,9 +1786,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             normalized: state.normedWide, mixed: scratchHCMixed, out: scratchHCOut,
             hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
         )
-        MetalOps.dispatchInlineQ8GEMV(
-            context: context, encoder: enc1,
-            tiles: h.routerWeight, x: scratchHCOut, y: scratchRouterOut,
+        dispatchDenseGEMV(
+            isBF16: h.routerIsBF16, encoder: enc1,
+            weights: h.routerWeight, x: scratchHCOut, y: scratchRouterOut,
             rows: 512, cols: configuration.hiddenDim, xIsExactFP16: true
         )
         enc1.endEncoding()
@@ -4217,6 +4218,26 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             logicalDimension: logicalDimension, expectedBytes: q8ExpectedBytes
         )
         return (buffer, false)
+    }
+
+    /// Encoder-form counterpart of `encodeDenseGEMV`. `xIsExactFP16` only selects
+    /// an inline-Q8 kernel variant, so it is irrelevant on the bf16 path.
+    func dispatchDenseGEMV(
+        isBF16: Bool, encoder enc: MTLComputeCommandEncoder,
+        weights: MTLBuffer, x: MTLBuffer, y: MTLBuffer,
+        rows: Int, cols: Int, yOffset: Int = 0, xIsExactFP16: Bool = false
+    ) {
+        if isBF16 {
+            MetalOps.dispatchBF16GEMV(
+                context: context, encoder: enc, weights: weights,
+                x: x, y: y, yOffset: yOffset, rows: rows, cols: cols
+            )
+        } else {
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: enc, tiles: weights, x: x, y: y,
+                yOffset: yOffset, rows: rows, cols: cols, xIsExactFP16: xIsExactFP16
+            )
+        }
     }
 
     /// Dispatches the GEMV that matches the record's storage precision.
