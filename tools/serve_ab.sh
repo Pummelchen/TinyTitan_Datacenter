@@ -42,10 +42,8 @@ done
 echo "== launch ($LABEL, max_tokens=$MAX_TOKENS, env=[$EXTRA_ENV]) =="
 for r in 0 1 2 3; do
   h=$HOSTS[$((r+1))]
-  n=$((r+1))
-  tok=""
-  [[ $r == 0 ]] && tok="--tokenizer \$HOME/Downloads/TTDD/models/qwen38-flash-next-hybrid/tokenizer"
-  ssh -o BatchMode=yes $h "cd \$HOME/Downloads/TTDD && TTDD_FAST_AUDIT=1 $EXTRA_ENV nohup bin/ttdd serve --rank $r --packages \$HOME/Downloads/TTDD/models/qwen38-flash-next-hybrid/node$n $tok --cache-capacity $CAPACITY --timeout 600 > benchmark-results/$LABEL-rank$r.log 2>&1 &"
+  # --packages is the parent: loadAndConnect appends node<rank+1> itself.
+  ssh -o BatchMode=yes $h "cd \$HOME/Downloads/TTDD && TTDD_FAST_AUDIT=1 $EXTRA_ENV nohup bin/ttdd serve --rank $r --packages \$HOME/Downloads/TTDD/models/qwen38-flash-next-hybrid --cache-capacity $CAPACITY --timeout 600 > benchmark-results/$LABEL-rank$r.log 2>&1 &"
 done
 
 echo "== wait for readiness =="
