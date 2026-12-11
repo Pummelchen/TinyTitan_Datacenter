@@ -1,0 +1,10 @@
+{
+  "meta": {"device": "Apple M2", "rank": 0, "swap_delta_bytes": 0},
+  "mtlio_disjoint_cold": [
+    {"id": "MTLIO_Raw_ColdDisjoint", "savings_pct": 0.000000, "cold_qd1_gib_s": 1.605094, "cold_qd4_gib_s": 1.404651, "warm_ram_qd4_gib_s": 23.275207, "cold_qd4_ms": 2.199766, "cpu_cold_qd4_pct": 34.174097, "exact_ok": true, "diag": "OK"},
+    {"id": "MTLIO_LZ4_ColdDisjoint", "savings_pct": 4.539416, "cold_qd1_gib_s": 4.600316, "cold_qd4_gib_s": 9.442208, "warm_ram_qd4_gib_s": 9.538949, "cold_qd4_ms": 0.327244, "cpu_cold_qd4_pct": 179.253878, "exact_ok": true, "diag": "OK"},
+    {"id": "MTLIO_LZBitmap_ColdDisjoint", "savings_pct": 5.234978, "cold_qd1_gib_s": 4.638298, "cold_qd4_gib_s": 9.779280, "warm_ram_qd4_gib_s": 10.041586, "cold_qd4_ms": 0.315964, "cpu_cold_qd4_pct": 181.541388, "exact_ok": true, "diag": "OK"},
+    {"id": "MTLIO_LZFSE_ColdDisjoint", "savings_pct": 10.130441, "cold_qd1_gib_s": 0.662939, "cold_qd4_gib_s": 0.709418, "warm_ram_qd4_gib_s": 0.723150, "cold_qd4_ms": 4.355548, "cpu_cold_qd4_pct": 104.599044, "exact_ok": true, "diag": "OK"},
+    {"id": "MTLIO_Zlib_ColdDisjoint", "savings_pct": 10.951644, "cold_qd1_gib_s": 0.244216, "cold_qd4_gib_s": 0.251037, "warm_ram_qd4_gib_s": 0.250962, "cold_qd4_ms": 12.308582, "cpu_cold_qd4_pct": 101.539522, "exact_ok": true, "diag": "OK"}
+  ]
+}

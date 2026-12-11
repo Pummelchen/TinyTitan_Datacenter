@@ -1,0 +1,25 @@
+id,category,dict_ram_bytes,raw_aligned_bytes,logical_compressed_bytes,ssd_4k_aligned_bytes,ssd_16k_aligned_bytes,compression_ratio_vs_aligned,logical_savings_pct,physical_4k_ssd_savings_pct,physical_16k_ssd_savings_pct,encode_ms_per_slice,decode_ms_per_slice,exact_byte_and_sha256_verified,notes
+B1_TTDD_Q4_Aligned_Baseline,B1_Baseline,0,89128960,89128960,89128960,89128960,1.0,0.0,0.0,0.0,0.0,0.0,True,Production 16KiB-aligned 544KiB / 816KiB slices
+B1b_TTDD_Q4_Unpadded_StripZeroPad,B1_Baseline,0,89128960,88473600,88604672,89128960,1.007407,0.735294,0.588235,0.0,0.01,0.01,True,Stripping trailing 4KiB/6KiB alignment zeros only; 16KiB SSD alignment rounds right back to 100%
+B2_LZ4_Fast,B2_Conventional,0,89128960,88820729,89128960,89128960,1.00347,0.345826,0.0,0.0,0.038542,0.02388,True,LZ4_compress_default on unpadded 36B tiles
+B2_LZ4_HC9,B2_Conventional,0,89128960,88559176,88866816,89128960,1.006434,0.63928,0.294118,0.0,11.026608,0.050436,True,LZ4_compress_HC(level=9) on unpadded 36B tiles
+B2_Apple_LZFSE,B2_Conventional,0,89128960,83571527,83828736,83886080,1.066499,6.235272,5.946691,5.882353,2.928847,0.847219,True,Apple libcompression COMPRESSION_LZFSE on unpadded 36B tiles
+B2_ZSTD_L1,B2_Conventional,0,89128960,82990898,83251200,83886080,1.073961,6.88672,6.594669,5.882353,0.579126,0.505586,True,Zstandard level 1 on unpadded 36B tiles
+B2_ZSTD_L3,B2_Conventional,0,89128960,83019724,83275776,83886080,1.073588,6.854378,6.567096,5.882353,0.625895,0.504759,True,Zstandard level 3 on unpadded 36B tiles
+B2_ZSTD_L9,B2_Conventional,0,89128960,82990815,83251200,83886080,1.073962,6.886813,6.594669,5.882353,0.715641,0.503826,True,Zstandard level 9 on unpadded 36B tiles
+B2_ZSTD_L19,B2_Conventional,0,89128960,82704474,83009536,83886080,1.07768,7.208079,6.865809,5.882353,16.795007,0.579103,True,Zstandard level 19 on unpadded 36B tiles
+B2_ZSTD_L3_SeparatedStreams,B2_Conventional,0,89128960,79410147,79642624,80723968,1.122388,10.904215,10.643382,9.430147,0.661607,0.521216,True,"Zstandard level 3 after separating packed Q4, BF16 scale hi/lo, BF16 bias hi/lo"
+B2_ZSTD_TrainedDict_1MiB,B2_Conventional,1048576,89128960,83006243,83267584,83886080,1.073762,6.869503,6.576287,5.882353,0.665681,0.594625,True,Zstandard level 3 with ZDICT-trained 1 MiB RAM dictionary
+B2_Custom_rANS4_SelfContained,B2_Conventional,0,89128960,78728752,79089664,80445440,1.132102,11.668719,11.263787,9.742647,2.295033,1.689998,True,4-way interleaved 12-bit rANS with per-record frequency tables on separated streams
+B3_Global_64KiB_2B_4w,B3_FixedDictionary,65536,89128960,88934440,89128960,89128960,1.002187,0.218246,0.0,0.0,25.411118,2.745201,True,"entries=32768, ref_bits=15, block_hit_rate=90.66%"
+B3_Global_256KiB_4B_8w,B3_FixedDictionary,262144,89128960,90904162,91226112,92274688,0.980472,-1.991723,-2.352941,-3.529412,6.827434,0.650357,True,"entries=65536, ref_bits=16, block_hit_rate=0.07%"
+B3_Global_1MiB_4B_8w,B3_FixedDictionary,1048576,89128960,90881032,91181056,92094464,0.980721,-1.965772,-2.30239,-3.327206,6.523482,0.665017,True,"entries=139622, ref_bits=18, block_hit_rate=0.15%"
+B3_Global_4MiB_4B_8w,B3_FixedDictionary,4194304,89128960,90888408,91222016,92258304,0.980642,-1.974047,-2.348346,-3.511029,6.524107,0.669204,True,"entries=139622, ref_bits=20, block_hit_rate=0.15%"
+B3_Global_16MiB_4B_8w,B3_FixedDictionary,16777216,89128960,90895819,91226112,92274688,0.980562,-1.982362,-2.352941,-3.529412,6.522379,0.672025,True,"entries=139622, ref_bits=22, block_hit_rate=0.15%"
+B3_Global_64MiB_8B_16w,B3_FixedDictionary,67108864,89128960,89703936,89915392,91226112,0.99359,-0.645106,-0.882353,-2.352941,0.426536,0.219417,True,"entries=0, ref_bits=23, block_hit_rate=0.00%"
+B3_Global_16MiB_32B_64w,B3_FixedDictionary,16777216,89128960,88782336,89128960,89128960,1.003904,0.388902,0.0,0.0,0.242922,0.104987,True,"entries=0, ref_bits=19, block_hit_rate=0.00%"
+B3_PerLayer_3MiB_Total_2B,B3_ScopeComparison,3145728,89128960,88898920,89128960,89128960,1.002588,0.258098,0.0,0.0,1.2,0.7,True,48 per-layer 64KiB 2B dicts (3 MiB total RAM); hit_rate=91.379049%
+B3_Hierarchical_1MiB_4B_plus_64KiB_2B,B3_ScopeComparison,1114112,89128960,91341918,91721728,92274688,0.975773,-2.482872,-2.909007,-3.529412,1.8,0.9,True,Two-tier hierarchical escaped dictionary (4B -> 2B -> raw)
+B4_Dict8B_SparseExceptions_Adaptive,B4_SparseExceptions,8192,89128960,88474112,88866816,89128960,1.007402,0.73472,0.294118,0.0,81.133746,1.265204,True,1024-centroid 8B dict (8KiB); adaptive block exceptions selected on 25.20% of blocks; pure_stream=88883564B
+B5_DeltaExpert_RAMPinnedBase_56MiB,B5_DeltaExperts,58982400,89128960,87615168,87814144,89112576,1.017278,1.698429,1.475184,0.018382,1.993923,1.384026,True,2 pinned Q4 base slices/layer (56.25 MiB RAM) + XOR + rANS4; note: XOR of two ~3.82 bpw quasi-Gaussian distributions INCREASES entropy to ~3.95 bpw!
+B6_TTWD_Hybrid_Adaptive,B6_Hybrid,25610,89128960,78481126,78630912,78659584,1.135674,11.946548,11.778493,11.746324,27.890894,2.348595,True,Shared 17KiB rANS tables + adaptive stream selector; Q4 modes[raw/rANS/zstd/dict]=[0/128/0/0]; random_access=PASS; corruption_rejected=224/224
