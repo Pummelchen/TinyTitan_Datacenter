@@ -805,6 +805,17 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         name: String, rows: Int, cols: Int
     ) throws -> [Float] {
         if let cached = cachedHCInjectWeights[name] { return cached }
+        if isBF16Weight(named: name, logicalRange: nil, logicalDimension: 0) {
+            let buf = try bf16SliceBuffer(
+                named: name, shape: [UInt64(rows), UInt64(cols)],
+                logicalRange: nil, logicalDimension: 0, label: name
+            )
+            let count = rows * cols
+            let raw = buf.contents().bindMemory(to: UInt16.self, capacity: count)
+            let out = (0..<count).map { BF16.toFloat(raw[$0]) }
+            cachedHCInjectWeights[name] = out
+            return out
+        }
         let tilesBuf = try q8WeightBuffer(
             named: name,
             shape: [UInt64(rows), UInt64(cols)],
@@ -884,12 +895,15 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
               normalized.count == B, flatBlockOutput.count == B * D
         else { throw DistributedBackendError.invalidShape("hcWriteBatch") }
         let prefix = try hcPrefix(layer: layer, phase: phase)
-        let injectWeight = try q8WeightBuffer(
+        let injectRecord = try denseWeightBuffer(
             named: prefix + ".block_inject_weight.weight",
             shape: [UInt64(configuration.hcStreams), UInt64(wide)],
             logicalRange: nil, logicalDimension: 0,
-            expectedBytes: configuration.hcStreams * (wide / 64) * 68
+            q8ExpectedBytes: configuration.hcStreams * (wide / 64) * 68,
+            label: "batch block inject weight"
         )
+        let injectWeight = injectRecord.buffer
+        let injectIsBF16 = injectRecord.isBF16
         let widePtr = scratchBatchWide.contents().bindMemory(to: Float.self, capacity: B * wide)
         let normPtr = scratchBatchMLPNorm.contents().bindMemory(to: Float.self, capacity: B * wide)
         let outPtr = scratchBatchBlockOut.contents().bindMemory(to: Float.self, capacity: B * D)
@@ -909,9 +923,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             memcpy(outPtr, raw.baseAddress!, raw.count)
         }
         try gpu("hc.write_batch") { command in
-            try MetalOps.encodeInlineQ8GEMM(
-                context: context, commandBuffer: command,
-                tiles: injectWeight, x: scratchBatchMLPNorm, y: scratchBatchLogits,
+            try encodeDenseGEMM(
+                isBF16: injectIsBF16, commandBuffer: command,
+                weights: injectWeight, x: scratchBatchMLPNorm, y: scratchBatchLogits,
                 rows: configuration.hcStreams, cols: wide, tokenCount: B
             )
             for t in 0..<B {
@@ -955,12 +969,15 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
 
         let attnPrefix = try hcPrefix(layer: layer, phase: .attention)
         let mlpPrefix = try hcPrefix(layer: layer, phase: .mlp)
-        let injectWeight = try q8WeightBuffer(
+        let injectRecord = try denseWeightBuffer(
             named: attnPrefix + ".block_inject_weight.weight",
             shape: [UInt64(configuration.hcStreams), UInt64(wide)],
             logicalRange: nil, logicalDimension: 0,
-            expectedBytes: configuration.hcStreams * (wide / 64) * 68
+            q8ExpectedBytes: configuration.hcStreams * (wide / 64) * 68,
+            label: "block inject weight"
         )
+        let injectWeight = injectRecord.buffer
+        let injectIsBF16 = injectRecord.isBF16
         let mlpNorm = try bf16Buffer(named: mlpPrefix + ".hc_norm", shape: [UInt64(wide)], label: "hc_norm")
         let downWeight = try q8WeightBuffer(
             named: mlpPrefix + ".input_mix_weight_down.weight",
@@ -993,9 +1010,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         try copy(attnBlockOutput, to: state.blockOut)
 
         try gpu("hc.write_read_router") { command in
-            try MetalOps.encodeInlineQ8GEMV(
-                context: context, commandBuffer: command,
-                tiles: injectWeight, x: state.normedWide, y: scratchHCLogits,
+            try encodeDenseGEMV(
+                isBF16: injectIsBF16, commandBuffer: command,
+                weights: injectWeight, x: state.normedWide, y: scratchHCLogits,
                 rows: configuration.hcStreams, cols: wide
             )
             try MetalOps.encodeHCWriteInjectLogits(
@@ -1071,17 +1088,20 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     public func flushMLPWriteToGPU(layer: Int, moeOutput: [Float]) throws -> [Float16] {
         let wide = configuration.hcStreams * configuration.hiddenDim
         let mlpPrefix = try hcPrefix(layer: layer, phase: .mlp)
-        let injectWeight = try q8WeightBuffer(
+        let injectRecord = try denseWeightBuffer(
             named: mlpPrefix + ".block_inject_weight.weight",
             shape: [UInt64(configuration.hcStreams), UInt64(wide)],
             logicalRange: nil, logicalDimension: 0,
-            expectedBytes: configuration.hcStreams * (wide / 64) * 68
+            q8ExpectedBytes: configuration.hcStreams * (wide / 64) * 68,
+            label: "mlp block inject weight"
         )
+        let injectWeight = injectRecord.buffer
+        let injectIsBF16 = injectRecord.isBF16
         try copy(moeOutput, to: state.blockOut)
         try gpu("hc.mlp_write_flush") { command in
-            try MetalOps.encodeInlineQ8GEMV(
-                context: context, commandBuffer: command,
-                tiles: injectWeight, x: state.normedWide, y: scratchHCLogits,
+            try encodeDenseGEMV(
+                isBF16: injectIsBF16, commandBuffer: command,
+                weights: injectWeight, x: state.normedWide, y: scratchHCLogits,
                 rows: configuration.hcStreams, cols: wide
             )
             try MetalOps.encodeHCWriteInjectLogits(
@@ -1917,12 +1937,6 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let wide = configuration.hcStreams * configuration.hiddenDim
         let attnPrefix = try hcPrefix(layer: layer, phase: .attention)
         let mlpPrefix = try hcPrefix(layer: layer, phase: .mlp)
-        let injectWeight = try q8WeightBuffer(
-            named: attnPrefix + ".block_inject_weight.weight",
-            shape: [UInt64(configuration.hcStreams), UInt64(wide)],
-            logicalRange: nil, logicalDimension: 0,
-            expectedBytes: configuration.hcStreams * (wide / 64) * 68
-        )
         let mlpNorm = try bf16Buffer(named: mlpPrefix + ".hc_norm", shape: [UInt64(wide)], label: "hc_norm")
         let downWeight = try q8WeightBuffer(
             named: mlpPrefix + ".input_mix_weight_down.weight",
@@ -1936,12 +1950,24 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             logicalRange: nil, logicalDimension: 0,
             expectedBytes: wide * (configuration.hcLowRank / 64) * 68
         )
-        let routerWeight = try q8WeightBuffer(
+        let injectRecord = try denseWeightBuffer(
+            named: attnPrefix + ".block_inject_weight.weight",
+            shape: [UInt64(configuration.hcStreams), UInt64(wide)],
+            logicalRange: nil, logicalDimension: 0,
+            q8ExpectedBytes: configuration.hcStreams * (wide / 64) * 68,
+            label: "batch block inject weight"
+        )
+        let injectWeight = injectRecord.buffer
+        let injectIsBF16 = injectRecord.isBF16
+        let routerRecord = try denseWeightBuffer(
             named: "model.language_model.layers.\(layer).mlp.gate.weight",
             shape: [512, UInt64(configuration.hiddenDim)],
             logicalRange: nil, logicalDimension: 0,
-            expectedBytes: 512 * (configuration.hiddenDim / 64) * 68
+            q8ExpectedBytes: 512 * (configuration.hiddenDim / 64) * 68,
+            label: "batch router"
         )
+        let routerWeight = routerRecord.buffer
+        let routerIsBF16 = routerRecord.isBF16
 
         let wideBuf = scratchBatchWide
         let attnNormBuf = scratchBatchAttnNorm
@@ -1970,9 +1996,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
 
         if anePrefillActive && anePrefillRegistry != nil {
             try gpu("hc.write_read_batch") { command in
-                try MetalOps.encodeInlineQ8GEMM(
-                    context: context, commandBuffer: command,
-                    tiles: injectWeight, x: attnNormBuf, y: logitsBuf,
+                try encodeDenseGEMM(
+                    isBF16: injectIsBF16, commandBuffer: command,
+                    weights: injectWeight, x: attnNormBuf, y: logitsBuf,
                     rows: configuration.hcStreams, cols: wide, tokenCount: batchSize
                 )
                 for t in 0..<batchSize {
@@ -2038,9 +2064,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 // Parallel ANE+Metal co-execution: 16-core M2 ANE executes B=64 conv projections concurrently
                 // with Metal inline-Q8 GEMMs, preserving 0.0-ULP exact Q8 trajectory!
                 try gpu("hc.write_down_batch") { command in
-                    try MetalOps.encodeInlineQ8GEMM(
-                        context: context, commandBuffer: command,
-                        tiles: injectWeight, x: attnNormBuf, y: logitsBuf,
+                    try encodeDenseGEMM(
+                        isBF16: injectIsBF16, commandBuffer: command,
+                        weights: injectWeight, x: attnNormBuf, y: logitsBuf,
                         rows: configuration.hcStreams, cols: wide, tokenCount: batchSize
                     )
                     for t in 0..<batchSize {
@@ -2093,17 +2119,17 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                             hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
                         )
                     }
-                    try MetalOps.encodeInlineQ8GEMM(
-                        context: context, commandBuffer: command,
-                        tiles: routerWeight, x: hcOutBuf, y: routerOutBuf,
+                    try encodeDenseGEMM(
+                        isBF16: routerIsBF16, commandBuffer: command,
+                        weights: routerWeight, x: hcOutBuf, y: routerOutBuf,
                         rows: 512, cols: configuration.hiddenDim, tokenCount: batchSize
                     )
                 }
             } else {
                 try gpu("hc.write_down_batch") { command in
-                    try MetalOps.encodeInlineQ8GEMM(
-                        context: context, commandBuffer: command,
-                        tiles: injectWeight, x: attnNormBuf, y: logitsBuf,
+                    try encodeDenseGEMM(
+                        isBF16: injectIsBF16, commandBuffer: command,
+                        weights: injectWeight, x: attnNormBuf, y: logitsBuf,
                         rows: configuration.hcStreams, cols: wide, tokenCount: batchSize
                     )
                     for t in 0..<batchSize {
@@ -2147,9 +2173,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             }
         } else {
             try gpu("hc.write_read_router_batch") { command in
-                try MetalOps.encodeInlineQ8GEMM(
-                    context: context, commandBuffer: command,
-                    tiles: injectWeight, x: attnNormBuf, y: logitsBuf,
+                try encodeDenseGEMM(
+                    isBF16: injectIsBF16, commandBuffer: command,
+                    weights: injectWeight, x: attnNormBuf, y: logitsBuf,
                     rows: configuration.hcStreams, cols: wide, tokenCount: batchSize
                 )
                 for t in 0..<batchSize {
@@ -2191,9 +2217,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                         hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
                     )
                 }
-                try MetalOps.encodeInlineQ8GEMM(
-                    context: context, commandBuffer: command,
-                    tiles: routerWeight, x: hcOutBuf, y: routerOutBuf,
+                try encodeDenseGEMM(
+                    isBF16: routerIsBF16, commandBuffer: command,
+                    weights: routerWeight, x: hcOutBuf, y: routerOutBuf,
                     rows: 512, cols: configuration.hiddenDim, tokenCount: batchSize
                 )
             }
@@ -4087,15 +4113,40 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     ) throws -> [Float] {
         let localRows = logicalDimension == 0 && logicalRange != nil ? Int(logicalRange!.length) : rows
         let localColumns = logicalDimension == 1 && logicalRange != nil ? Int(logicalRange!.length) : columns
-        let weight = try q8WeightBuffer(
+        let record = try denseWeightBuffer(
             named: name, shape: [UInt64(rows), UInt64(columns)],
             logicalRange: logicalRange, logicalDimension: logicalDimension,
-            expectedBytes: localRows * (localColumns / 64) * 68
+            q8ExpectedBytes: localRows * (localColumns / 64) * 68,
+            label: name
         )
+        if record.isBF16 {
+            return try bf16ProjectExistingRaw(
+                buffer: record.buffer, rows: localRows, columns: localColumns,
+                input: input, operation: name
+            )
+        }
         return try q8ProjectExistingRaw(
-            buffer: weight, rows: localRows, columns: localColumns,
+            buffer: record.buffer, rows: localRows, columns: localColumns,
             input: input, operation: name
         )
+    }
+
+    func bf16ProjectExistingRaw(
+        buffer weights: MTLBuffer, rows: Int, columns: Int, input: [Float], operation: String
+    ) throws -> [Float] {
+        guard columns > 0, input.count == columns else {
+            throw DistributedBackendError.invalidShape(operation)
+        }
+        let rounded = input.map { Float(Float16($0)) }
+        let inputBuffer = try buffer(rounded)
+        let output = try context.makeSharedBuffer(byteCount: rows * 4)
+        try gpu(operation) { command in
+            try MetalOps.encodeBF16GEMV(
+                context: context, commandBuffer: command,
+                weights: weights, x: inputBuffer, y: output, rows: rows, cols: columns
+            )
+        }
+        return floats(output, count: rows)
     }
 
     func q8ProjectExistingRaw(
@@ -4258,6 +4309,25 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             try MetalOps.encodeInlineQ8GEMV(
                 context: context, commandBuffer: commandBuffer, tiles: weights,
                 x: x, y: y, rows: rows, cols: cols
+            )
+        }
+    }
+
+    /// Multi-token counterpart of `encodeDenseGEMV` for the batch HC/router GEMMs.
+    func encodeDenseGEMM(
+        isBF16: Bool, commandBuffer: MTLCommandBuffer,
+        weights: MTLBuffer, x: MTLBuffer, y: MTLBuffer,
+        rows: Int, cols: Int, tokenCount: Int
+    ) throws {
+        if isBF16 {
+            try MetalOps.encodeBF16GEMM(
+                context: context, commandBuffer: commandBuffer, weights: weights,
+                x: x, y: y, rows: rows, cols: cols, tokenCount: tokenCount
+            )
+        } else {
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: commandBuffer, tiles: weights,
+                x: x, y: y, rows: rows, cols: cols, tokenCount: tokenCount
             )
         }
     }
