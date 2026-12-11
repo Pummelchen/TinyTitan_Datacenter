@@ -19,6 +19,7 @@ ROOT="Downloads/TTDD"
 OUT="benchmark-results/gate-$TAG"
 REMOTE_ENV=""
 [[ -n ${TTDD_TB4_TRACE_IO:-} ]] && REMOTE_ENV+="TTDD_TB4_TRACE_IO=1 "
+[[ -n ${TTDD_QSA_IK_COPY_GPU:-} ]] && REMOTE_ENV+="TTDD_QSA_IK_COPY_GPU=${TTDD_QSA_IK_COPY_GPU} "
 [[ -n ${TTDD_RING_TRACE:-} ]] && REMOTE_ENV+="TTDD_RING_TRACE=1"
 
 for h in $HOSTS; do
