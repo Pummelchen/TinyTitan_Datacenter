@@ -68,6 +68,16 @@ of the confirmation never ran — the session ended there.
 
 **Verdict: rejected.** This closes decision **D2** for the wave switch.
 
+Re-run on the final binary `fa5d4627…` (Phase 5 build, gate exact on all ranks):
+
+| Pair | Order | Control | `TTDD_MISS_WAVE=1` | Δ |
+| --- | --- | ---: | ---: | ---: |
+| 1 | control first | 89.95 ms/tok | 95.16 | **+5.21** |
+| 2 | candidate first | 90.46 | 89.92 | −0.54 |
+
+Still mixed, and the candidate arms themselves swing by 5.2 ms — the switch adds
+variance rather than speed.
+
 ## 2. Clean re-test of early miss-layer prefetch — rejected
 
 The `p4` series ran degraded: every `p4` control shows `gdn≈21.5` against
@@ -94,6 +104,16 @@ run (`gdn 18.90`, `attnAR 6.89`, `moeAR 11.31` against `18.22/5.94/9.69` and
 **Verdict: rejected — no reproducible improvement.** The earlier "both pairs
 positive" reading was an artifact of the degraded series. `TTDD_MISS_EARLY_PF`
 stays opt-in and off by default.
+
+Class B (512-token sustained, chat path, output `bfb0e2c2…`) on the final binary:
+
+| Pair | Order | Control | `TTDD_MISS_EARLY_PF=1` | Δ |
+| --- | --- | ---: | ---: | ---: |
+| 1 | control first | 97.17 ms/tok | 97.06 | −0.11 |
+| 2 | candidate first | 96.39 | 96.21 | −0.18 |
+
+Both pairs are marginally better but by 0.1–0.2 % against a 0.78 ms control
+spread, so the rejection holds at the sustained workload too.
 
 ## 3. Prefill LZMESH as the default — confirmed
 

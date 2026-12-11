@@ -108,14 +108,14 @@ default-on and `TTDD_LFU_SHIELD=0` opts out (`Sources/Runtime/GlobalExpertCache.
 ## 3. Verified current state (2026-12-11 probes)
 
 **Deployed binary.** All four nodes now carry `~/Downloads/TTDD/bin/ttdd` SHA-256
-`3825eb500dacc544323e20351f7bb66523fe9ef77b266487533c1c7d6e9bae18`, 15,590,312
-bytes, receipt commit `a7b6bcc8`, built on node1 in release with
+`fa5d46271953fcd77d70348274a18422b2e829a92a30471386ca1c99660ed1f0`, receipt
+commit `bb993dc1`, built on node1 in release with
 `-O -target-cpu apple-m2 -warnings-as-errors` and C/C++ `-O2 -mcpu=apple-m2`. It
-passes the frozen gate on all four ranks with LZMESH active and was used for the
-2026-12-11 A/B sequence. The previous deployment
-(`b2edbe08…`, receipt `e79eb123`) is preserved on every node as
-`bin/ttdd-e79eb123`. Campaign binaries such as `ttdd-bpf-spin-default` remain
-node-local under `.runtime/verify-tb4net-reliability/`.
+passes the frozen gate on all four ranks and produced the final miss-wave and
+Class B evidence. Earlier deployments are preserved on every node as
+`bin/ttdd-a7b6bcc8` (`3825eb50…`) and `bin/ttdd-e79eb123` (`b2edbe08…`).
+Campaign binaries such as `ttdd-bpf-spin-default` remain node-local under
+`.runtime/verify-tb4net-reliability/`.
 
 Other binaries in `bin/` on every node: `ttdd-bench` (`0037bf02…`, the ticket-sync-on
 build), `ttdd-dual-bcb0` (`ac778443…`), `ttdd-lzmesh-po` (`7be7b16e…`), and `ttdd-pp`,
