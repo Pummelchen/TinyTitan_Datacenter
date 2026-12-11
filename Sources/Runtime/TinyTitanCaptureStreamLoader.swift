@@ -336,7 +336,10 @@ public enum TinyTitanCaptureStreamLoader {
                 throw TinyTitanCaptureLoaderError.invalidArtifact(url.lastPathComponent)
             }
             if values.isRegularFile == true {
-                paths.insert(String(url.path.dropFirst(root.path.count + 1)))
+                guard let relative = TinyTitanCapturePath.relative(url, under: root) else {
+                    throw TinyTitanCaptureLoaderError.invalidArtifact(url.lastPathComponent)
+                }
+                paths.insert(relative)
             }
         }
         return paths

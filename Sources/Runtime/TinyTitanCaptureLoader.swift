@@ -406,7 +406,12 @@ public enum TinyTitanCaptureLoader {
             guard values.isSymbolicLink != true else {
                 throw TinyTitanCaptureLoaderError.invalidArtifact(url.lastPathComponent)
             }
-            if values.isRegularFile == true { paths.insert(String(url.path.dropFirst(root.path.count + 1))) }
+            if values.isRegularFile == true {
+                guard let relative = TinyTitanCapturePath.relative(url, under: root) else {
+                    throw TinyTitanCaptureLoaderError.invalidArtifact(url.lastPathComponent)
+                }
+                paths.insert(relative)
+            }
         }
         return paths
     }
@@ -418,5 +423,19 @@ public enum TinyTitanCaptureLoader {
     private static func isSHA256(_ value: String?) -> Bool {
         guard let value else { return false }
         return value.count == 64 && value.allSatisfy(\.isHexDigit)
+    }
+}
+
+
+/// Derives a capture artifact's path relative to its root from path
+/// components. Counting characters off `root.path.count` breaks whenever the
+/// enumerated URL spells a symlinked prefix differently (`/var` versus
+/// `/private/var`), which silently turns the artifact list into garbage.
+internal enum TinyTitanCapturePath {
+    static func relative(_ url: URL, under root: URL) -> String? {
+        let base = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        let parts = url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        guard parts.count > base.count, Array(parts.prefix(base.count)) == base else { return nil }
+        return parts.dropFirst(base.count).joined(separator: "/")
     }
 }

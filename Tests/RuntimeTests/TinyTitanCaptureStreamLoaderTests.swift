@@ -99,6 +99,38 @@ final class TinyTitanCaptureStreamLoaderTests: XCTestCase {
         XCTAssertEqual(position.ple?.rowIDs, [17, 4])
     }
 
+
+    func testRelativeArtifactPathSurvivesASymlinkedRootSpelling() throws {
+        // The failure this guards: `/var` and `/private/var` name the same
+        // directory, so counting characters off `root.path` yields a path
+        // fragment of the root itself instead of the artifact.
+        let base = URL(fileURLWithPath: "/tmp/ttdd-relative-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let file = base.appendingPathComponent("pos0/decisions.json")
+        XCTAssertEqual(TinyTitanCapturePath.relative(file, under: base), "pos0/decisions.json")
+
+        let spelledThroughSymlink = URL(fileURLWithPath: "/private" + base.path, isDirectory: true)
+        XCTAssertEqual(
+            TinyTitanCapturePath.relative(file, under: spelledThroughSymlink),
+            "pos0/decisions.json"
+        )
+        XCTAssertNil(TinyTitanCapturePath.relative(base, under: base))
+    }
+
+    func testAcceptsRootReachedThroughASymlink() throws {
+        let root = try makeValidCapture()
+        let link = root.deletingLastPathComponent()
+            .appendingPathComponent("link-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: root)
+        defer {
+            try? FileManager.default.removeItem(at: link)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let reader = try TinyTitanCaptureStreamLoader.open(root: link)
+        XCTAssertEqual(reader.header.promptTokenIDs, [10, 11])
+        XCTAssertNotNil(try reader.nextPosition())
+    }
+
     private func makeValidCapture() throws -> URL {
         let base = ProcessInfo.processInfo.environment["TTDD_TEST_ROOT"].map {
             URL(fileURLWithPath: $0, isDirectory: true)
