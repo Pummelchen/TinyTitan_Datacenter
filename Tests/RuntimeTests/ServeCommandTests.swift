@@ -13,7 +13,7 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertEqual(defaults.tokenizerPath.path, "/tmp/pkg/tokenizer")
         XCTAssertEqual(defaults.host, "127.0.0.1")
         XCTAssertEqual(defaults.port, 8080)
-        XCTAssertEqual(defaults.cacheCapacity, 3_700)
+        XCTAssertEqual(defaults.cacheCapacity, 3_392)
         XCTAssertEqual(defaults.mtpDraftK, 0)
         XCTAssertEqual(defaults.timeoutSeconds, ServeOptions.defaultRequestTimeoutSeconds)
         XCTAssertEqual(defaults.timeoutSeconds, 0)

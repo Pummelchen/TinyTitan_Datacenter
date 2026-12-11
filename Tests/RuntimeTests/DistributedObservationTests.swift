@@ -140,6 +140,7 @@ final class DistributedObservationTests: XCTestCase {
         }
         try fixture.addBF16(named: prefix + ".indexer.q_layernorm", shape: [64], values: qNorm)
         try fixture.addBF16(named: prefix + ".indexer.k_layernorm", shape: [64], values: kNorm)
+        try fixture.addAttentionHyperConnection(layer: 3)
         let backend = try fixture.makeBackend()
         let inputs: [[Float]] = [
             (0..<64).map { Float($0 % 11) * 0.025 - 0.1 },

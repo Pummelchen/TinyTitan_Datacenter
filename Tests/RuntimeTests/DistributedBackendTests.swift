@@ -678,6 +678,31 @@ final class DistributedBackendFixture {
         return url
     }
 
+    /// The attention hyper-connection records `localQSA`/`localGDN` load for
+    /// their layer. Zero-valued projections keep the HC contribution neutral so
+    /// an oracle that models only the attention math still matches.
+    func addAttentionHyperConnection(layer: Int) throws {
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        let low = configuration.hcLowRank
+        let prefix = "model.language_model.layers.\(layer).attn_hyper_connection"
+        try addBF16(
+            named: prefix + ".hc_norm", shape: [UInt64(wide)],
+            values: [UInt16](repeating: BF16.fromFloat(1), count: wide)
+        )
+        try addQ8(
+            named: prefix + ".input_mix_weight_down.weight", rows: low, columns: wide,
+            tiles: [UInt8](repeating: 0, count: low * (wide / 64) * 68)
+        )
+        try addQ8(
+            named: prefix + ".input_mix_weight_up.weight", rows: wide, columns: low,
+            tiles: [UInt8](repeating: 0, count: wide * (low / 64) * 68)
+        )
+        try addQ8(
+            named: prefix + ".block_inject_weight.weight", rows: 4, columns: wide,
+            tiles: [UInt8](repeating: 0, count: 4 * (wide / 64) * 68)
+        )
+    }
+
     @discardableResult
     func addExpert(
         layer: Int, expert: Int, slice: ExpertSlice, record: [UInt8], truncate: Bool = false

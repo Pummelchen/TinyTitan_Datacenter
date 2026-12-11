@@ -18,7 +18,7 @@ final class ProductionRuntime {
     static func loadAndConnect(
         rank: Rank,
         packagesRoot: URL,
-        cacheCapacity: Int = 2_880,
+        cacheCapacity: Int = 3_392,
         timeoutSeconds: Int = 10,
         persistentChannels: Bool = false,
         observeRoutedActivations: Bool = true,
