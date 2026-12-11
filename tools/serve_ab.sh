@@ -56,10 +56,12 @@ done
 [[ $ready == 1 ]] || { echo "cluster never became ready; inspect benchmark-results/$LABEL-rank*.log" >&2; exit 1 }
 
 echo "== request =="
-ssh -o BatchMode=yes node1 "curl -s -X POST http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"$PROMPT\"}],\"max_tokens\":$MAX_TOKENS,\"stream\":false}' > \$HOME/Downloads/TTDD/benchmark-results/$LABEL-response.json"
+# Raw /v1/completions keeps the 12-token canonical prompt, matching the 12 tok/s
+# campaign workload; the chat path templates it to 64 tokens and is not comparable.
+ssh -o BatchMode=yes node1 "curl -s -X POST http://127.0.0.1:8080/v1/completions -H 'Content-Type: application/json' -d '{\"model\":\"$MODEL\",\"prompt\":\"$PROMPT\",\"max_tokens\":$MAX_TOKENS,\"stream\":false}' > \$HOME/Downloads/TTDD/benchmark-results/$LABEL-response.json"
 # The response envelope carries a per-run id and timestamp, so invariance is checked
 # on the generated text rather than the raw JSON.
-HASH_CMD='import json,sys,hashlib; d=json.load(open(sys.argv[1])); t=d["choices"][0]["message"]["content"]; print("content_sha256=" + hashlib.sha256(t.encode()).hexdigest()[:32] + " chars=" + str(len(t)))'
+HASH_CMD='import json,sys,hashlib; d=json.load(open(sys.argv[1])); c=d["choices"][0]; t=c.get("text") or c["message"]["content"]; print("content_sha256=" + hashlib.sha256(t.encode()).hexdigest()[:32] + " chars=" + str(len(t)))'
 ssh -o BatchMode=yes node1 "python3 -c '$HASH_CMD' \$HOME/Downloads/TTDD/benchmark-results/$LABEL-response.json"
 
 echo "== wait for fast-audit line =="
