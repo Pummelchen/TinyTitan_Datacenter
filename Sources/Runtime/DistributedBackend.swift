@@ -974,12 +974,15 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             logicalRange: nil, logicalDimension: 0,
             expectedBytes: wide * (configuration.hcLowRank / 64) * 68
         )
-        let routerWeight = try q8WeightBuffer(
+        let routerRecord = try denseWeightBuffer(
             named: "model.language_model.layers.\(layer).mlp.gate.weight",
             shape: [512, UInt64(configuration.hiddenDim)],
             logicalRange: nil, logicalDimension: 0,
-            expectedBytes: 512 * (configuration.hiddenDim / 64) * 68
+            q8ExpectedBytes: 512 * (configuration.hiddenDim / 64) * 68,
+            label: "router"
         )
+        let routerWeight = routerRecord.buffer
+        let routerIsBF16 = routerRecord.isBF16
 
         let wideDst = state.wideResidual.contents().bindMemory(to: Float.self, capacity: wide)
         let normDst = state.normedWide.contents().bindMemory(to: Float.self, capacity: wide)
@@ -1028,9 +1031,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 normalized: state.normedWide, mixed: scratchHCMixed, out: scratchHCOut,
                 hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
             )
-            try MetalOps.encodeInlineQ8GEMV(
-                context: context, commandBuffer: command,
-                tiles: routerWeight, x: scratchHCOut, y: scratchRouterOut,
+            try encodeDenseGEMV(
+                isBF16: routerIsBF16, commandBuffer: command,
+                weights: routerWeight, x: scratchHCOut, y: scratchRouterOut,
                 rows: 512, cols: configuration.hiddenDim
             )
         }
@@ -1849,6 +1852,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let downWeight = h.mlpDown
         let upWeight = h.mlpUp
         let routerWeight = h.routerWeight
+        let routerIsBF16 = h.routerIsBF16
         try gpu("hc.write_read_router") { command in
             guard let enc = command.makeComputeCommandEncoder() else {
                 throw MetalBackendError.encoderCreationFailed
@@ -1888,9 +1892,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 normalized: state.normedWide, mixed: scratchHCMixed, out: scratchHCOut,
                 hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
             )
-            MetalOps.dispatchInlineQ8GEMV(
-                context: context, encoder: enc,
-                tiles: routerWeight, x: scratchHCOut, y: scratchRouterOut,
+            dispatchDenseGEMV(
+                isBF16: routerIsBF16, encoder: enc,
+                weights: routerWeight, x: scratchHCOut, y: scratchRouterOut,
                 rows: 512, cols: configuration.hiddenDim
             )
             enc.endEncoding()
