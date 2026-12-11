@@ -30,10 +30,6 @@ A cluster of 4x M5 Pro Minis beats an M5 Ultra by:
 
 ## Model modules and quantization
 
-The default install is quantized per module, not uniformly. Group-64 records carry a
-BF16 scale and bias per 64 weights, so the effective width is 0.5 bpw above the code
-width (`4.53` with 16 KiB alignment); norms, convs and the n-gram table are stored
-unquantized, and five dense groups are promoted to raw bf16.
 
 | Module | Tensors | Quant | bpw | Params | Size |
 |---|---|---|---:|---:|---:|
