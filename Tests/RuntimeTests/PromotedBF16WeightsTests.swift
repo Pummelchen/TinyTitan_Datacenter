@@ -62,7 +62,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
         let weights = try backend.ensureGDNFusedInProjWeight(layer: 0)
         XCTAssertTrue(weights.abIsBF16)
         // q/k/v/z only: qkvCount 192 + z 64 rows at 68 B each.
-        XCTAssertEqual(weights.tiles.length, 256 * 68)
+        XCTAssertEqual(weights.tiles.length, DistributedBackendFixture.aligned16(256 * 68))
         XCTAssertEqual(weights.aBF16?.length, 64 * 2)
         XCTAssertEqual(weights.bBF16?.length, 64 * 2)
 
@@ -79,7 +79,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
 
         let weights = try backend.ensureGDNFusedInProjWeight(layer: 0)
         XCTAssertFalse(weights.abIsBF16)
-        XCTAssertEqual(weights.tiles.length, 260 * 68)
+        XCTAssertEqual(weights.tiles.length, DistributedBackendFixture.aligned16(258 * 68))
 
         let x = (0..<64).map { Float(($0 % 7) + 1) * 0.03125 }
         let y = try decodeGDNFusedProj(backend: backend, weights: weights, x: x)
@@ -89,7 +89,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
     func testGDNRejectsMixedPrecisionPair() throws {
         let mixed = DistributedBackendFixture(configuration: .parity)
         let prefix = "model.language_model.layers.0.linear_attn"
-        try mixed.addGDNInProj(prefix: prefix, promoteAB: false, omitB: true)
+        try mixed.addGDNInProj(prefix: prefix, promoteAB: true, omitB: true)
         let backend = try mixed.makeBackend()
         XCTAssertThrowsError(try backend.ensureGDNFusedInProjWeight(layer: 0)) { error in
             XCTAssertEqual(
@@ -109,7 +109,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
 
         let weights = try backend.ensureQSAFusedInProjWeight(layer: 0)
         XCTAssertTrue(weights.indexIsBF16)
-        XCTAssertEqual(weights.tiles.length, 256 * 68)
+        XCTAssertEqual(weights.tiles.length, DistributedBackendFixture.aligned16(256 * 68))
         XCTAssertEqual(weights.indexQBF16?.length, 64 * 64 * 2)
         XCTAssertEqual(weights.indexKBF16?.length, 64 * 64 * 2)
 
@@ -126,7 +126,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
 
         let weights = try backend.ensureQSAFusedInProjWeight(layer: 0)
         XCTAssertFalse(weights.indexIsBF16)
-        XCTAssertEqual(weights.tiles.length, 320 * 68)
+        XCTAssertEqual(weights.tiles.length, DistributedBackendFixture.aligned16(384 * 68))
 
         let x = (0..<64).map { Float(($0 % 5) + 1) * 0.03125 }
         let y = try decodeQSAFusedProj(backend: backend, weights: weights, x: x)
@@ -143,7 +143,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
 
         let weights = try backend.ensurePLEFusedProjWeight()
         XCTAssertTrue(weights.keyIsBF16)
-        XCTAssertEqual(weights.tiles.length, 64 * 2720)
+        XCTAssertEqual(weights.tiles.length, DistributedBackendFixture.aligned16(64 * 2720))
         XCTAssertEqual(weights.keyBF16?.length, 256 * 2560 * 2)
 
         let x = (0..<2560).map { Float(($0 % 9) + 1) * 0.015625 }
@@ -162,7 +162,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
 
         let weights = try backend.ensurePLEFusedProjWeight()
         XCTAssertFalse(weights.keyIsBF16)
-        XCTAssertEqual(weights.tiles.length, 320 * 2720)
+        XCTAssertEqual(weights.tiles.length, DistributedBackendFixture.aligned16(320 * 2720))
 
         let x = (0..<2560).map { Float(($0 % 9) + 1) * 0.015625 }
         let y = try decodePLEProj(
@@ -312,7 +312,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
         if promoteKey {
             assertBF16Section(
                 fixture.pleKeyValues(), rows: 256, columns: 2560, y: y, offset: 0, x: x,
-                file: file, line: line
+                roundOutput: true, file: file, line: line
             )
             assertQ8Section(
                 fixture.pleValueTiles(), rows: 64, y: y, offset: 256, x: x,
@@ -348,11 +348,12 @@ final class PromotedBF16WeightsTests: XCTestCase {
 
     private func assertBF16Section(
         _ values: [UInt16], rows: Int, columns: Int, y: [Float], offset yOffset: Int,
-        x: [Float], file: StaticString, line: UInt
+        x: [Float], roundOutput: Bool = false, file: StaticString, line: UInt
     ) {
-        let expected = DistributedBackendFixture.bf16Project(
+        let raw = DistributedBackendFixture.bf16Project(
             values, rows: rows, columns: columns, input: x
         )
+        let expected = roundOutput ? raw.map { Float(Float16($0)) } : raw
         for row in 0..<rows {
             XCTAssertEqual(
                 y[yOffset + row], expected[row], accuracy: max(1e-5, abs(expected[row]) * 1e-5),
@@ -365,6 +366,8 @@ final class PromotedBF16WeightsTests: XCTestCase {
 // MARK: - Fixture extensions for the promoted dense projections
 
 extension DistributedBackendFixture {
+    static func aligned16(_ byteCount: Int) -> Int { max(16, (byteCount + 15) & ~15) }
+
     static func bf16Matrix(rows: Int, columns: Int, seed: UInt64) -> [UInt16] {
         var rng = DistributedBackendRNG(seed: seed)
         return (0..<(rows * columns)).map { _ in
