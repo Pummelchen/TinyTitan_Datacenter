@@ -128,6 +128,17 @@ Run on node1, `swift test -c debug --filter PromotedBF16WeightsTests`, 2026-12-1
 unpromoted path is proven to produce the documented Q8 result on hardware and
 the promoted path to produce the bf16 result.
 
+Regression evidence for the untouched Q8 path: the affected suites
+(`DistributedBackendTests`, `DistributedBackendAttentionTests`,
+`DistributedBackendLoopbackTests`, `DistributedObservationTests`,
+`PackageTests`) plus the new suite were run on node1 at the parent `95f270ef`
+and at HEAD. The failure signature set is **identical** (16 assertions, same
+tests, same messages): the change adds no failure. Those 16 are a pre-existing
+node1 cluster, not a property of `main` — the GDN oracle test alone fails 10 of
+them at the pre-promotion commit `e79eb123`, alongside four expert-slab
+`shortRead` fixtures and one missing `layers.3` HC placement. They are recorded
+as tracker decision D12.
+
 Writer/loader agreement was audited as well: the tool writes a plain SHA-256 of
 `dense.bin`, which is exactly what `StreamingFileSHA256` verifies, and the
 receipt's `fileDigests` really is a `{path, digest}` list, which is how the tool
