@@ -433,6 +433,21 @@ PROMOTE_TO_BF16_AT_8BIT = (
     ".self_attn.indexer.index_k_proj",
 )
 
+# `--promote GROUP[,GROUP...]` asks for a family by name and overrides both the
+# slot model and the `--rest-*` flags, so a group can be lifted to bf16 inside an
+# otherwise 8-bit build. Same stems as above, grouped by the component they
+# belong to.
+PROMOTE_GROUPS = {
+    "router": (".mlp.gate", ".mlp.shared_expert_gate"),
+    "hc": (".block_inject_weight",),
+    "gdn": (".linear_attn.in_proj_a", ".linear_attn.in_proj_b"),
+    "ple": (".ple.key_proj",),
+    "qsa": (".self_attn.indexer.index_q_proj", ".self_attn.indexer.index_k_proj"),
+}
+
+#: Stems requested through `--promote`; empty means no explicit promotion.
+PROMOTED_STEMS: tuple[str, ...] = ()
+
 
 # `--rest-bf16`: every tensor except the routed experts stays at the
 # checkpoint's bf16. An evaluation build (requested 2026-11-12), not an
@@ -460,9 +475,11 @@ def is_routed_expert(name: str) -> bool:
 
 def promoted_to_bf16(name: str, width: int) -> bool:
     """Is this tensor kept unquantized in a build of this width?"""
+    stem = name[: -len(".weight")] if name.endswith(".weight") else name
+    if PROMOTED_STEMS and stem.endswith(PROMOTED_STEMS):
+        return True
     if width != BITS_8:
         return False
-    stem = name[: -len(".weight")] if name.endswith(".weight") else name
     return stem.endswith(PROMOTE_TO_BF16_AT_8BIT)
 
 
@@ -511,6 +528,12 @@ def quant_bits(name: str, width: int = BITS_4) -> int | None:
     """
     if not name.endswith(".weight"):
         return None
+    # Checked before every flag and slot rule below: an explicit promotion
+    # overrides all of them, which is the point of naming a group. The runtime
+    # reads these tensors' width from their own dtype rather than from the slot
+    # they nominally belong to.
+    if promoted_to_bf16(name, width):
+        return None
     if REST_BF16 and not is_routed_expert(name):
         return None
     if REST_8BIT and not is_routed_expert(name):
@@ -520,11 +543,6 @@ def quant_bits(name: str, width: int = BITS_4) -> int | None:
     if name.endswith("conv1d.weight"):
         return None
     if name.endswith("norm.weight"):
-        return None
-    # Checked before the slot rules below: promotion overrides the slot, which
-    # is the whole point of it. The runtime reads these tensors' width from
-    # their own dtype rather than from the slot they nominally belong to.
-    if promoted_to_bf16(name, width):
         return None
     if name.endswith("embed_tokens.weight") or name == "lm_head.weight":
         return BITS_8  # embedding slot
@@ -1036,6 +1054,95 @@ def convert_shard(
                 writer.add(stem + ".biases", biases)
 
 
+def convert_local_tensors(
+    directory: Path, writer: OutputWriter, width: int, only_promoted: bool = False
+) -> int:
+    """Convert a locally cached subset of checkpoint tensors.
+
+    `--local-tensors DIR` reads `DIR/index.json`, the manifest written by the
+    range-fetch downloader, and converts exactly those tensors without touching
+    the Hub. Everything downstream of the read — renaming, expert and indexer
+    splitting, promotion, quantisation, shard writing — is the same code path as
+    `convert_shard`, so a subset build and a full build agree tensor for tensor.
+
+    With `only_promoted`, entries whose outputs are not promoted are skipped:
+    the local cache is wider than the promotion list, and the unpromoted tensors
+    are already in the node packages at their slot width.
+    """
+    import ml_dtypes
+
+    dtypes = {
+        "BF16": ml_dtypes.bfloat16,
+        "F16": np.float16,
+        "F32": np.float32,
+        "I64": np.int64,
+    }
+    index = json.loads((directory / "index.json").read_text(encoding="utf-8"))
+    converted = 0
+    skipped_unsupported: list[str] = []
+    skipped_unpromoted: list[str] = []
+    skipped_mtp: list[str] = []
+    for entry in index["tensors"]:
+        name = entry["tensor"]
+        if name.startswith("mtp."):
+            # The TTDD base packages are MTP-free by contract; a draft head is a
+            # separate overlay artifact, never part of a base conversion.
+            skipped_mtp.append(name)
+            continue
+        if is_multimodal(name) or is_ngram(name) or is_ple_buffer(name):
+            skipped_unsupported.append(name)
+            continue
+        dtype = dtypes.get(entry["dtype"])
+        if dtype is None:
+            raise SystemExit(f"unsupported local dtype {entry['dtype']} for {name}")
+        raw = (directory / entry["file"]).read_bytes()
+        if len(raw) != entry["bytes"]:
+            raise SystemExit(
+                f"{entry['file']} is {len(raw)} bytes, manifest says {entry['bytes']}"
+            )
+        value = np.frombuffer(raw, dtype=dtype).reshape(entry["shape"])
+        outputs = outputs_for(name, list(value.shape))
+        if only_promoted and not any(
+            promoted_to_bf16(out_name, width) for out_name, _ in outputs
+        ):
+            skipped_unpromoted.append(name)
+            continue
+        for out_name, _ in outputs:
+            if out_name.endswith("switch_mlp.gate_proj.weight"):
+                piece = value[:, : value.shape[1] // 2, :]
+            elif out_name.endswith("switch_mlp.up_proj.weight"):
+                piece = value[:, value.shape[1] // 2 :, :]
+            elif out_name.endswith("indexer.index_q_proj.weight"):
+                piece = value[:INDEXER_QUERY_ROWS]
+            elif out_name.endswith("indexer.index_k_proj.weight"):
+                piece = value[INDEXER_QUERY_ROWS:]
+            else:
+                piece = value
+            bits = quant_bits(out_name, width)
+            if bits is None:
+                writer.add(
+                    out_name, np.ascontiguousarray(fold_unit_offset(out_name, piece))
+                )
+            else:
+                stem = out_name[: -len(".weight")]
+                packed, scales, biases = quantize_affine(
+                    np.ascontiguousarray(piece), bits
+                )
+                writer.add(stem + ".weight", packed)
+                writer.add(stem + ".scales", scales)
+                writer.add(stem + ".biases", biases)
+            converted += 1
+    if skipped_mtp:
+        print(f"skipped {len(skipped_mtp)} mtp.* tensors (the TTDD base is MTP-free)")
+    if skipped_unsupported:
+        print(
+            f"skipped {len(skipped_unsupported)} multimodal/ngram/PLE-buffer tensors"
+        )
+    if skipped_unpromoted:
+        print(f"skipped {len(skipped_unpromoted)} cached tensors not named by --promote")
+    return converted
+
+
 class NgramTable:
     """Assembles ngram_table.bin from the checkpoint's 128 table shards.
 
@@ -1539,6 +1646,26 @@ def main() -> int:
         "(experts stay at --bits; ~+2.6 GB resident against the 4-bit install)",
     )
     ap.add_argument(
+        "--promote",
+        default="",
+        metavar="GROUP[,GROUP...]",
+        help="keep these families at bf16 regardless of --bits/--rest-*: "
+        + ", ".join(sorted(PROMOTE_GROUPS)),
+    )
+    ap.add_argument(
+        "--local-tensors",
+        type=Path,
+        metavar="DIR",
+        help="convert only the tensors listed in DIR/index.json (the range-fetch "
+        "manifest) instead of fetching the checkpoint from the Hub",
+    )
+    ap.add_argument(
+        "--only-promoted",
+        action="store_true",
+        help="with --local-tensors, skip cached tensors that --promote does not "
+        "lift; the rest is already in the node packages at its slot width",
+    )
+    ap.add_argument(
         "--rewrite-config", type=Path, help="regenerate config.json for an existing snapshot"
     )
     ap.add_argument("--output", type=Path)
@@ -1572,13 +1699,36 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    global HF_ENDPOINT, BASE, REST_BF16, REST_8BIT
+    global HF_ENDPOINT, BASE, REST_BF16, REST_8BIT, PROMOTED_STEMS
     if args.rest_bf16 and args.rest_8bit:
         ap.error("--rest-bf16 and --rest-8bit are exclusive")
     REST_BF16 = args.rest_bf16
     REST_8BIT = args.rest_8bit
     HF_ENDPOINT = args.endpoint.rstrip("/")
     BASE = endpoint_base(HF_ENDPOINT)
+
+    groups = [g.strip() for g in args.promote.split(",") if g.strip()]
+    unknown = [g for g in groups if g not in PROMOTE_GROUPS]
+    if unknown:
+        ap.error(
+            f"unknown --promote group(s): {', '.join(unknown)}; "
+            f"choose from {', '.join(sorted(PROMOTE_GROUPS))}"
+        )
+    PROMOTED_STEMS = tuple(stem for g in groups for stem in PROMOTE_GROUPS[g])
+
+    if args.local_tensors is not None:
+        if args.output is None:
+            ap.error("--local-tensors requires --output")
+        writer = OutputWriter(args.output.resolve())
+        count = convert_local_tensors(
+            args.local_tensors.resolve(), writer, args.bits, args.only_promoted
+        )
+        writer.finish()
+        print(
+            f"converted {count} tensors from {args.local_tensors} into {args.output} "
+            f"(promoted: {', '.join(groups) if groups else 'none'})"
+        )
+        return 0
 
     logger: ChecksumLogger | None = None
     if args.checksum_log is not None:
