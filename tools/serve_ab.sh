@@ -1,0 +1,86 @@
+#!/bin/zsh
+# Four-rank `ttdd serve` A/B arm runner.
+#
+# Usage: tools/serve_ab.sh <label> [max-tokens] [ENV=VALUE ...]
+#   <label>       evidence tag; logs land in benchmark-results/<label>-rank<r>.log on each node
+#   [max-tokens]  generated tokens (default 128)
+#   [ENV=VALUE]   extra environment applied to every rank, e.g. TTDD_MISS_EARLY_PF=1
+#
+# Starts the four ranks, waits for readiness, sends the canonical benchmark prompt,
+# captures the response and the TP4 fast-audit line, then stops the ranks after the
+# run has completed. Ranks are never terminated mid-run.
+
+set -e
+LABEL="${1:?usage: serve_ab.sh <label> [max-tokens] [ENV=VALUE ...]}"
+shift
+MAX_TOKENS=128
+if [[ $1 == <-> ]]; then
+  MAX_TOKENS=$1
+  shift
+fi
+EXTRA_ENV="$*"
+
+HOSTS=(node1 node2 node3 node4)
+MODEL='qwen3.8-flash-next-hybrid'
+PROMPT='difference swift vs c++ in detail in 10 chapters'
+CAPACITY=3392
+
+echo "== preflight =="
+for h in $HOSTS; do
+  ssh -o BatchMode=yes -o ConnectTimeout=5 $h true || { echo "node unreachable: $h" >&2; exit 1 }
+  console=$(ssh -o BatchMode=yes $h 'stat -f %Su /dev/console')
+  route=$(ssh -o BatchMode=yes $h 'route -n get default | awk "/interface:/{print \$2}"')
+  swap=$(ssh -o BatchMode=yes $h 'sysctl -n vm.swapusage')
+  stray=$(ssh -o BatchMode=yes $h 'pgrep -x ttdd | wc -l | tr -d " "')
+  bpf=$(ssh -o BatchMode=yes $h '[ -r /dev/bpf0 ] && [ -w /dev/bpf0 ] && echo ok || echo deny')
+  echo "   $h console=$console route=$route swap=[$swap] ttdd=$stray bpf=$bpf"
+  [[ $route == en1 ]] || { echo "default route is not en1 on $h" >&2; exit 1 }
+  [[ $stray == 0 ]] || { echo "stray ttdd process on $h" >&2; exit 1 }
+  [[ $bpf == ok ]] || { echo "BPF access denied on $h" >&2; exit 1 }
+done
+
+echo "== launch ($LABEL, max_tokens=$MAX_TOKENS, env=[$EXTRA_ENV]) =="
+for r in 0 1 2 3; do
+  h=$HOSTS[$((r+1))]
+  n=$((r+1))
+  tok=""
+  [[ $r == 0 ]] && tok="--tokenizer \$HOME/Downloads/TTDD/models/qwen38-flash-next-hybrid/tokenizer"
+  ssh -o BatchMode=yes $h "cd \$HOME/Downloads/TTDD && TTDD_FAST_AUDIT=1 $EXTRA_ENV nohup bin/ttdd serve --rank $r --packages \$HOME/Downloads/TTDD/models/qwen38-flash-next-hybrid/node$n $tok --cache-capacity $CAPACITY --timeout 600 > benchmark-results/$LABEL-rank$r.log 2>&1 &"
+done
+
+echo "== wait for readiness =="
+ready=0
+for _ in {1..120}; do
+  code=$(ssh -o BatchMode=yes node1 "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/ready || true")
+  [[ $code == 200 ]] && { ready=1; break }
+  sleep 5
+done
+[[ $ready == 1 ]] || { echo "cluster never became ready; inspect benchmark-results/$LABEL-rank*.log" >&2; exit 1 }
+
+echo "== request =="
+ssh -o BatchMode=yes node1 "curl -s -X POST http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"$PROMPT\"}],\"max_tokens\":$MAX_TOKENS,\"stream\":false}' > \$HOME/Downloads/TTDD/benchmark-results/$LABEL-response.json"
+ssh -o BatchMode=yes node1 "shasum -a 256 \$HOME/Downloads/TTDD/benchmark-results/$LABEL-response.json | cut -c1-64"
+
+echo "== wait for fast-audit line =="
+fast=0
+for _ in {1..60}; do
+  if ssh -o BatchMode=yes node1 "grep -q 'TP4-FAST' \$HOME/Downloads/TTDD/benchmark-results/$LABEL-rank0.log"; then
+    fast=1
+    break
+  fi
+  sleep 5
+done
+[[ $fast == 1 ]] || { echo "no TP4-FAST line; run did not complete cleanly" >&2; exit 1 }
+
+echo "== stop ranks (run complete) =="
+for h in $HOSTS; do
+  ssh -o BatchMode=yes $h 'pkill -x ttdd || true'
+done
+sleep 5
+for h in $HOSTS; do
+  stray=$(ssh -o BatchMode=yes $h 'pgrep -x ttdd | wc -l | tr -d " "')
+  [[ $stray == 0 ]] || { echo "rank still running on $h" >&2; exit 1 }
+done
+
+echo "== metrics =="
+ssh -o BatchMode=yes node1 "grep -h 'TP4-TTFT\|TP4-FAST\|TP4-CAUSAL' \$HOME/Downloads/TTDD/benchmark-results/$LABEL-rank0.log"
