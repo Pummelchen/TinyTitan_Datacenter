@@ -1,5 +1,10 @@
 # TTDD handover — 2026-12-04 (post 20 tok/s hunt)
 
+> **Superseded (2026-12-11):** the state in sections 2 and 7 is historical. Read
+> [the main state reconciliation](2026-12-11-main-state-reconciliation.md) for current
+> defaults, the deployed binary, and open decisions. The hard rules in section 1 still
+> apply.
+
 You are taking over TinyTitan Datacenter (TTDD) in
 `/Users/andreborchert/Downloads/TinyTitan_Datacenter` (branch `main`).
 The sister single-Mac project is `/Users/andreborchert/Downloads/TinyTitan`.

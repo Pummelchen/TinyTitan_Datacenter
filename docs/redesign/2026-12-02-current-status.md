@@ -1,5 +1,10 @@
 # TTDD current implementation and qualification status — 2026-12-02
 
+> **Superseded for current state (2026-12-11):** read
+> [the main state reconciliation](2026-12-11-main-state-reconciliation.md) first. This
+> page is retained as the M0–M4 qualified-evidence baseline; its deployed-binary,
+> cache-capacity, and K=0 ledger statements are historical.
+
 This is the authoritative current-state page. Revision identifiers pin each result. Dated A/B, design, and benchmark documents remain historical evidence; this page supersedes their old status banners. **2026-12-03 update:** the third-token decode regression was fixed in `eba753fa`; see [token-3 regression localization and fix](2026-12-03-token3-regression-fix.md).
 
 ## Current snapshot
