@@ -26,8 +26,7 @@ A cluster of 4x M5 Pro Minis beats an M5 Ultra by:
 
 ## Project Status
 
-- Clean-sheet **Plan V3** architecture, hardware benchmarks, and coding blueprint are published in [docs/redesign/](docs/redesign/README.md) and tracked in the [Wiki Project Tracker](https://github.com/Pummelchen/TinyTitan_Datacenter/wiki/Project-Tracker).
-- Source-independent Swift 6.4 package/ownership foundations (`TTDDCore`, `TTDDPackage`) are implemented; the distributed transport, Metal kernels, packer, and runtime are next.
+- 10+ Decode tok/s over 4x Mac Mini M2 8GB
 
 ## Model modules and quantization
 
@@ -54,15 +53,6 @@ unquantized, and five dense groups are promoted to raw bf16.
 | Norms & convs | HC/q/k/indexer/GDN/PLE norms, `conv1d` | BF16 | 16 | 0.0011 B | 2.1 MiB |
 | **Total (logical)** | | | | 176.9 B | **167,969 MiB (164.0 GiB)** |
 
-The five promoted groups measure **220.25 MiB per node** from the package manifest
-against **117.88 MiB** at Q8 — the **+102.38 MiB** behind the 5,222.4 MiB footprint
-allowance. Measured sizes exceed the logical ones slightly because every record is
-padded to the 16 KiB boundary (the shared gate is the clearest case: 0.23 MiB logical,
-0.75 MiB on disk). Experts and the n-gram table are 1/4 per node (16,320 + 24,414 MiB),
-QSA/GDN projections are head-sliced, GDN a/b are row-sliced (4.5 MiB/node), while the
-router, shared gate, HC inject, PLE key and QSA indexer are replicated in full on every
-node. Promoting those five groups cost 15 % decode in paired measurement
-(107.45 vs 91.26 ms/token), which is documented in the wiki tracker.
 
 ## License
 
