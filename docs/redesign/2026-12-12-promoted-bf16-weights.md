@@ -120,6 +120,16 @@ Design rules that keep an unpromoted package identical:
 
 These are GPU tests and therefore run on the nodes, not the MacBook.
 
+Run on node1, `swift test -c debug --filter PromotedBF16WeightsTests`, 2026-12-11:
+**9 executed, 0 failures** — including both branches of every stem, so the
+unpromoted path is proven to produce the documented Q8 result on hardware and
+the promoted path to produce the bf16 result.
+
+Writer/loader agreement was audited as well: the tool writes a plain SHA-256 of
+`dense.bin`, which is exactly what `StreamingFileSHA256` verifies, and the
+receipt's `fileDigests` really is a `{path, digest}` list, which is how the tool
+edits it.
+
 ## 8. Gate before a promoted package may be used
 
 1. Regenerate the ANE prefill sidecars for the promoted stages and re-bind the
