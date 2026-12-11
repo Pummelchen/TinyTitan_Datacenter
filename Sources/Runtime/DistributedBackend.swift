@@ -624,8 +624,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 lzStore = nil
                 lzDecodeStore = nil
                 FileHandle.standardError.write(Data(
-                    "[lzmesh rank=\(manifest.rank.rawValue)] default sidecar absent at "
-                    + "\(selection.compressedRoot.path); using the package expert store\n".utf8))
+                    ("[lzmesh rank=\(manifest.rank.rawValue)] default sidecar absent at "
+                     + "\(selection.compressedRoot.path); using the package expert store\n")
+                        .utf8))
             }
         }
         self.expertLZMESHStore = lzStore
