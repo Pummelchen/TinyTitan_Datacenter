@@ -728,7 +728,9 @@ final class DistributedBackendFixture {
         return tiles
     }
 
-    static func q8Project(_ tiles: [UInt8], rows: Int, columns: Int, input: [Float]) -> [Float] {
+    static func q8Project(
+        _ tiles: [UInt8], rows: Int, columns: Int, input: [Float], roundOutput: Bool = true
+    ) -> [Float] {
         let rounded = input.map { Float(Float16($0)) }
         return (0..<rows).map { row in
             var total: Float = 0
@@ -739,7 +741,7 @@ final class DistributedBackendFixture {
                     total += (Float(tiles[base + lane]) * scale + bias) * rounded[group * 64 + lane]
                 }
             }
-            return Float(Float16(total))
+            return roundOutput ? Float(Float16(total)) : total
         }
     }
 

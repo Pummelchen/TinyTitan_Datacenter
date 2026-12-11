@@ -66,7 +66,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
         XCTAssertEqual(weights.aBF16?.length, 64 * 2)
         XCTAssertEqual(weights.bBF16?.length, 64 * 2)
 
-        let x = (0..<64).map { Float(($0 % 7) + 1) * 0.01 }
+        let x = (0..<64).map { Float(($0 % 7) + 1) * 0.03125 }
         let y = try decodeGDNFusedProj(backend: backend, weights: weights, x: x)
         assertGDNFusedProjOutputs(fixture: fixture, y: y, x: x, promoteAB: true)
     }
@@ -81,7 +81,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
         XCTAssertFalse(weights.abIsBF16)
         XCTAssertEqual(weights.tiles.length, 260 * 68)
 
-        let x = (0..<64).map { Float(($0 % 7) + 1) * 0.01 }
+        let x = (0..<64).map { Float(($0 % 7) + 1) * 0.03125 }
         let y = try decodeGDNFusedProj(backend: backend, weights: weights, x: x)
         assertGDNFusedProjOutputs(fixture: fixture, y: y, x: x, promoteAB: false)
     }
@@ -113,7 +113,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
         XCTAssertEqual(weights.indexQBF16?.length, 64 * 2)
         XCTAssertEqual(weights.indexKBF16?.length, 64 * 2)
 
-        let x = (0..<64).map { Float(($0 % 5) + 1) * 0.02 }
+        let x = (0..<64).map { Float(($0 % 5) + 1) * 0.03125 }
         let y = try decodeQSAFusedProj(backend: backend, weights: weights, x: x)
         assertQSAFusedProjOutputs(fixture: fixture, y: y, x: x, promoteIndexer: true)
     }
@@ -128,7 +128,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
         XCTAssertFalse(weights.indexIsBF16)
         XCTAssertEqual(weights.tiles.length, 320 * 68)
 
-        let x = (0..<64).map { Float(($0 % 5) + 1) * 0.02 }
+        let x = (0..<64).map { Float(($0 % 5) + 1) * 0.03125 }
         let y = try decodeQSAFusedProj(backend: backend, weights: weights, x: x)
         assertQSAFusedProjOutputs(fixture: fixture, y: y, x: x, promoteIndexer: false)
     }
@@ -146,7 +146,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
         XCTAssertEqual(weights.tiles.length, 64 * 2720)
         XCTAssertEqual(weights.keyBF16?.length, 256 * 2560 * 2)
 
-        let x = (0..<2560).map { Float(($0 % 9) + 1) * 0.005 }
+        let x = (0..<2560).map { Float(($0 % 9) + 1) * 0.015625 }
         let y = try decodePLEProj(
             backend: backend, weights: weights, x: x,
             wide: 256, dim: 64, embeddingDim: 2560, roundFP16AllRows: true
@@ -164,7 +164,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
         XCTAssertFalse(weights.keyIsBF16)
         XCTAssertEqual(weights.tiles.length, 320 * 2720)
 
-        let x = (0..<2560).map { Float(($0 % 9) + 1) * 0.005 }
+        let x = (0..<2560).map { Float(($0 % 9) + 1) * 0.015625 }
         let y = try decodePLEProj(
             backend: backend, weights: weights, x: x,
             wide: 256, dim: 64, embeddingDim: 2560, roundFP16AllRows: true
@@ -199,7 +199,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
     ) throws -> [Float] {
         let xBuffer = try backend.context.makeSharedBuffer(byteCount: x.count * 4)
         x.withUnsafeBytes { xBuffer.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
-        let yBuffer = try backend.context.makeSharedBuffer(byteCount: 320 * 4)
+        let yBuffer = try backend.context.makeSharedBuffer(byteCount: 384 * 4)
         let command = try XCTUnwrap(backend.context.commandQueue.makeCommandBuffer())
         let enc = try XCTUnwrap(command.makeComputeCommandEncoder())
         backend.dispatchQSAFusedInProjGEMV(
@@ -210,7 +210,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
         command.commit()
         command.waitUntilCompleted()
         return UnsafeBufferPointer(
-            start: yBuffer.contents().bindMemory(to: Float.self, capacity: 320), count: 320
+            start: yBuffer.contents().bindMemory(to: Float.self, capacity: 384), count: 384
         ).map { $0 }
     }
 
@@ -242,10 +242,19 @@ final class PromotedBF16WeightsTests: XCTestCase {
     ) {
         let qkv = fixture.gdnQkvTiles()
         // q/k/v (2 x 64 rows) and z (64 rows) keep the inline-Q8 kernel.
-        assertQ8Section(qkv[0], rows: 64, y: y, offset: 0, x: x, file: file, line: line)
-        assertQ8Section(qkv[1], rows: 64, y: y, offset: 64, x: x, file: file, line: line)
-        assertQ8Section(qkv[2], rows: 64, y: y, offset: 128, x: x, file: file, line: line)
-        assertQ8Section(fixture.gdnZTiles(), rows: 64, y: y, offset: 192, x: x, file: file, line: line)
+        assertQ8Section(
+            qkv[0], rows: 64, y: y, offset: 0, x: x, roundOutput: false, file: file, line: line
+        )
+        assertQ8Section(
+            qkv[1], rows: 64, y: y, offset: 64, x: x, roundOutput: false, file: file, line: line
+        )
+        assertQ8Section(
+            qkv[2], rows: 64, y: y, offset: 128, x: x, roundOutput: false, file: file, line: line
+        )
+        assertQ8Section(
+            fixture.gdnZTiles(), rows: 64, y: y, offset: 192, x: x, roundOutput: false,
+            file: file, line: line
+        )
 
         if promoteAB {
             assertBF16Section(
@@ -257,8 +266,14 @@ final class PromotedBF16WeightsTests: XCTestCase {
                 file: file, line: line
             )
         } else {
-            assertQ8Section(fixture.gdnATiles(), rows: 1, y: y, offset: 256, x: x, file: file, line: line)
-            assertQ8Section(fixture.gdnBTiles(), rows: 1, y: y, offset: 257, x: x, file: file, line: line)
+            assertQ8Section(
+                fixture.gdnATiles(), rows: 1, y: y, offset: 256, x: x, roundOutput: false,
+                file: file, line: line
+            )
+            assertQ8Section(
+                fixture.gdnBTiles(), rows: 1, y: y, offset: 257, x: x, roundOutput: false,
+                file: file, line: line
+            )
         }
     }
 
@@ -279,8 +294,14 @@ final class PromotedBF16WeightsTests: XCTestCase {
                 file: file, line: line
             )
         } else {
-            assertQ8Section(fixture.qsaIndexQTiles(), rows: 64, y: y, offset: 256, x: x, file: file, line: line)
-            assertQ8Section(fixture.qsaIndexKTiles(), rows: 64, y: y, offset: 320, x: x, file: file, line: line)
+            assertQ8Section(
+                fixture.qsaIndexQTiles(), rows: 64, y: y, offset: 256, x: x, roundOutput: false,
+                file: file, line: line
+            )
+            assertQ8Section(
+                fixture.qsaIndexKTiles(), rows: 64, y: y, offset: 320, x: x, roundOutput: false,
+                file: file, line: line
+            )
         }
     }
 
@@ -311,10 +332,11 @@ final class PromotedBF16WeightsTests: XCTestCase {
 
     private func assertQ8Section(
         _ tiles: [UInt8], rows: Int, y: [Float], offset yOffset: Int,
-        x: [Float], columns: Int = 64, file: StaticString, line: UInt
+        x: [Float], columns: Int = 64, roundOutput: Bool = true,
+        file: StaticString, line: UInt
     ) {
         let expected = DistributedBackendFixture.q8Project(
-            tiles, rows: rows, columns: columns, input: x
+            tiles, rows: rows, columns: columns, input: x, roundOutput: roundOutput
         )
         for row in 0..<rows {
             XCTAssertEqual(
