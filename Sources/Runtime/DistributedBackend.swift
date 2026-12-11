@@ -171,11 +171,14 @@ internal struct DistributedSharedWeights {
 
 internal struct DecodeMLPAndRouterHandles {
     let attnInject: MTLBuffer
+    let attnInjectIsBF16: Bool
     let mlpNorm: MTLBuffer
     let mlpDown: MTLBuffer
     let mlpUp: MTLBuffer
     let mlpInject: MTLBuffer
+    let mlpInjectIsBF16: Bool
     let routerWeight: MTLBuffer
+    let routerIsBF16: Bool
     let sharedWeights: DistributedSharedWeights
 }
 
@@ -1314,11 +1317,12 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let wide = configuration.hcStreams * configuration.hiddenDim
         let attnPrefix = try hcPrefix(layer: layer, phase: .attention)
         let mlpPrefix = try hcPrefix(layer: layer, phase: .mlp)
-        let attnInject = try q8WeightBuffer(
+        let attnInjectRecord = try denseWeightBuffer(
             named: attnPrefix + ".block_inject_weight.weight",
             shape: [UInt64(configuration.hcStreams), UInt64(wide)],
             logicalRange: nil, logicalDimension: 0,
-            expectedBytes: configuration.hcStreams * (wide / 64) * 68
+            q8ExpectedBytes: configuration.hcStreams * (wide / 64) * 68,
+            label: "attn_block_inject"
         )
         let mlpNorm = try bf16Buffer(named: mlpPrefix + ".hc_norm", shape: [UInt64(wide)], label: "hc_norm")
         let mlpDown = try q8WeightBuffer(
@@ -1333,23 +1337,27 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             logicalRange: nil, logicalDimension: 0,
             expectedBytes: wide * (configuration.hcLowRank / 64) * 68
         )
-        let mlpInject = try q8WeightBuffer(
+        let mlpInjectRecord = try denseWeightBuffer(
             named: mlpPrefix + ".block_inject_weight.weight",
             shape: [UInt64(configuration.hcStreams), UInt64(wide)],
             logicalRange: nil, logicalDimension: 0,
-            expectedBytes: configuration.hcStreams * (wide / 64) * 68
+            q8ExpectedBytes: configuration.hcStreams * (wide / 64) * 68,
+            label: "mlp_block_inject"
         )
-        let routerWeight = try q8WeightBuffer(
+        let routerRecord = try denseWeightBuffer(
             named: "model.language_model.layers.\(layer).mlp.gate.weight",
             shape: [512, UInt64(configuration.hiddenDim)],
             logicalRange: nil, logicalDimension: 0,
-            expectedBytes: 512 * (configuration.hiddenDim / 64) * 68
+            q8ExpectedBytes: 512 * (configuration.hiddenDim / 64) * 68,
+            label: "router"
         )
         let sharedSlice = try layout.sharedSlice(layer: UInt8(layer), rank: rank)
         let sharedW = try loadShared(layer: layer, slice: sharedSlice)
         let built = DecodeMLPAndRouterHandles(
-            attnInject: attnInject, mlpNorm: mlpNorm, mlpDown: mlpDown,
-            mlpUp: mlpUp, mlpInject: mlpInject, routerWeight: routerWeight,
+            attnInject: attnInjectRecord.buffer, attnInjectIsBF16: attnInjectRecord.isBF16,
+            mlpNorm: mlpNorm, mlpDown: mlpDown,
+            mlpUp: mlpUp, mlpInject: mlpInjectRecord.buffer, mlpInjectIsBF16: mlpInjectRecord.isBF16,
+            routerWeight: routerRecord.buffer, routerIsBF16: routerRecord.isBF16,
             sharedWeights: sharedW
         )
         decodeMLPHandles[layer] = built
