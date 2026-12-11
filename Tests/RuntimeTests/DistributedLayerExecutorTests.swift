@@ -275,7 +275,8 @@ final class DistributedLayerExecutorTests: XCTestCase {
         let digest = Digest.sha256(Data("distributed-layer-loopback-v3".utf8))
         let transports = try connectDistributedLoopbackCluster(
             topology: RingTopology.loopback(basePort: 46200),
-            digest: digest
+            digest: digest,
+            forceFP32Wire: true
         )
         defer { transports.forEach { $0.close() } }
         let attentionPartials = [
@@ -328,7 +329,8 @@ final class DistributedLayerExecutorTests: XCTestCase {
     func testRankDivergentMoEOverflowCoordinatesAllReduceFailureTrace() throws {
         let digest = Digest.sha256(Data("distributed-layer-nonfinite-loopback-v3".utf8))
         let transports = try connectDistributedLoopbackCluster(
-            topology: RingTopology.loopback(basePort: 46210), digest: digest
+            topology: RingTopology.loopback(basePort: 46210), digest: digest,
+            forceFP32Wire: true
         )
         defer { transports.forEach { $0.close() } }
         let backends = (0..<4).map { _ in SyntheticDistributedBackend() }
@@ -557,7 +559,8 @@ final class SyntheticDistributedBackend: DistributedLayerBackend {
 
 private func connectDistributedLoopbackCluster(
     topology: RingTopology,
-    digest: Digest
+    digest: Digest,
+    forceFP32Wire: Bool = false
 ) throws -> [BidirectionalRingTransport] {
     let group = DispatchGroup()
     let results = SyncTransportResultArray(count: 4)
@@ -567,7 +570,8 @@ private func connectDistributedLoopbackCluster(
             results.set(rank, Result {
                 try BidirectionalRingTransport.connect(
                     rank: Rank(rawValue: UInt8(rank))!, topology: topology,
-                    clusterDigest: digest, timeoutSeconds: 3
+                    clusterDigest: digest, timeoutSeconds: 3,
+                    forceFP32Wire: forceFP32Wire
                 )
             })
             group.leave()

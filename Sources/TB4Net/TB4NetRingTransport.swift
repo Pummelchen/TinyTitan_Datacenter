@@ -7,14 +7,16 @@ public extension BidirectionalRingTransport {
         topology: RingTopology,
         clusterDigest: Digest,
         maxPayloadBytes: Int = 128 * 1024,
-        timeoutSeconds: Int = 10
+        timeoutSeconds: Int = 10,
+        forceFP32Wire: Bool = false
     ) throws -> BidirectionalRingTransport {
         try TB4NetRingConnector.connect(
             rank: rank,
             topology: topology,
             clusterDigest: clusterDigest,
             maxPayloadBytes: maxPayloadBytes,
-            timeoutSeconds: timeoutSeconds
+            timeoutSeconds: timeoutSeconds,
+            forceFP32Wire: forceFP32Wire
         )
     }
 }
@@ -31,14 +33,16 @@ public enum TB4NetRingConnector {
         topology: RingTopology,
         clusterDigest: Digest,
         maxPayloadBytes: Int = 128 * 1024,
-        timeoutSeconds: Int = 10
+        timeoutSeconds: Int = 10,
+        forceFP32Wire: Bool = false
     ) throws -> BidirectionalRingTransport {
         try connectForBenchmark(
             rank: rank,
             topology: topology,
             clusterDigest: clusterDigest,
             maxPayloadBytes: maxPayloadBytes,
-            timeoutSeconds: timeoutSeconds
+            timeoutSeconds: timeoutSeconds,
+            forceFP32Wire: forceFP32Wire
         ).transport
     }
 
@@ -47,7 +51,8 @@ public enum TB4NetRingConnector {
         topology: RingTopology,
         clusterDigest: Digest,
         maxPayloadBytes: Int,
-        timeoutSeconds: Int
+        timeoutSeconds: Int,
+        forceFP32Wire: Bool = false
     ) throws -> TB4NetBenchmarkConnection {
         guard maxPayloadBytes >= 0,
               maxPayloadBytes <= Int(WireFrameHeader.maxPayloadBytes),
@@ -93,7 +98,8 @@ public enum TB4NetRingConnector {
             clusterDigest: clusterDigest,
             sockNext: next,
             sockPrev: previousChannel,
-            maxPayloadBytes: maxPayloadBytes
+            maxPayloadBytes: maxPayloadBytes,
+            forceFP32Wire: forceFP32Wire
         )
         do {
             try transport.performHandshake()

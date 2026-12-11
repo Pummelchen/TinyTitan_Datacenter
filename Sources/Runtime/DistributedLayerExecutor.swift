@@ -1205,7 +1205,11 @@ public final class DistributedLayerExecutor {
         let step: DistributedLayerStep = phase == .attention ? .attentionAllReduce : .moeAllReduce
         try perform(step, trace: &trace) {
             let ptr = buffer.contents().assumingMemoryBound(to: Float.self)
-            try allReduce.allReduceFP32Buffer(inPlace: ptr, count: count, layer: layer, phase: phase)
+            do {
+                try allReduce.allReduceFP32Buffer(inPlace: ptr, count: count, layer: layer, phase: phase)
+            } catch TransportError.ioFailed(let op, _) where op == "allReduceFP32.nonFinite" {
+                throw DistributedLayerError.nonFiniteOutput(step)
+            }
             for i in 0..<count where !ptr[i].isFinite {
                 throw DistributedLayerError.nonFiniteOutput(step)
             }
@@ -1220,7 +1224,11 @@ public final class DistributedLayerExecutor {
         let step: DistributedLayerStep = phase == .attention ? .attentionAllReduce : .moeAllReduce
         return try perform(step, trace: &trace) {
             var output = local
-            try allReduce.allReduceFP32(&output, layer: layer, phase: phase)
+            do {
+                try allReduce.allReduceFP32(&output, layer: layer, phase: phase)
+            } catch TransportError.ioFailed(let op, _) where op == "allReduceFP32.nonFinite" {
+                throw DistributedLayerError.nonFiniteOutput(step)
+            }
             try requireBlock(output, step: step)
             return output
         }

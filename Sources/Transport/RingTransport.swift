@@ -9,7 +9,7 @@ import Synchronization
 /// and preallocated 64-byte-aligned scratch buffers for zero per-token allocation.
 public final class BidirectionalRingTransport: @unchecked Sendable {
     public static let traceEnabled = ProcessInfo.processInfo.environment["TTDD_RING_TRACE"] != nil
-    private static let useFP32Wire = ProcessInfo.processInfo.environment["TTDD_RING_FP32"] == "1"
+    private static let useFP32WireEnv = ProcessInfo.processInfo.environment["TTDD_RING_FP32"] == "1"
     private static let syncInlineEnabled = ProcessInfo.processInfo.environment["TTDD_SYNC_RING"] != "0"
     public static func trace(_ message: String) {
         FileHandle.standardError.write(Data("RINGTRACE \(message)\n".utf8))
@@ -35,6 +35,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     private let bAcc0: UnsafeMutablePointer<Float>
     private let bAcc1: UnsafeMutablePointer<Float>
     private var sequenceID: UInt64 = 1
+    private let useFP32Wire: Bool
     private static let inlinePayloadLimit = 8_832 - WireFrameHeader.byteCount
     private static let stripedRelayFlag: UInt8 = 1
     private var stripedRelayNegotiated = false
@@ -44,7 +45,8 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         clusterDigest: Digest,
         sockNext: any FrameChannel,
         sockPrev: any FrameChannel,
-        maxPayloadBytes: Int
+        maxPayloadBytes: Int,
+        forceFP32Wire: Bool = false
     ) {
         self.rank = rank
         self.clusterDigest = clusterDigest
@@ -52,6 +54,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         self.sockNext = sockNext
         self.sockPrev = sockPrev
         self.maxPayloadBytes = maxPayloadBytes
+        self.useFP32Wire = forceFP32Wire || Self.useFP32WireEnv
         self.qSendNext = DispatchQueue(label: "ttdd.ring.r\(rank.rawValue).sendNext", qos: .userInteractive)
         self.qSendPrev = DispatchQueue(label: "ttdd.ring.r\(rank.rawValue).sendPrev", qos: .userInteractive)
         self.qRecvNext = DispatchQueue(label: "ttdd.ring.r\(rank.rawValue).recvNext", qos: .userInteractive)
@@ -242,7 +245,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         guard count >= 0, !overflow else { throw TransportError.invalidElementCount(count) }
         // Fast 1-frame FP16 wire path for hiddenDim=2560 (5,120 B + 32 B hdr <= 8,832 B -> single L2 inline frame!).
         // Uses Accelerate AMX/NEON vImageConvert + vDSP_vadd + vDSP_sve finiteness check.
-        if count > 0 && count % 2560 == 0 && count <= 2560 * 64 && !Self.useFP32Wire {
+        if count > 0 && count % 2560 == 0 && count <= 2560 * 64 && !useFP32Wire {
             // Split at whole hidden vectors so every FP16 slice fits in the receive buffers.
             let maxSliceCount = min(2560 * 64, (maxPayloadBytes / (2 * 2560)) * 2560)
             if maxSliceCount >= 2560 && count > maxSliceCount {
