@@ -58,7 +58,14 @@ done
 echo "== request =="
 # Raw /v1/completions keeps the 12-token canonical prompt, matching the 12 tok/s
 # campaign workload; the chat path templates it to 64 tokens and is not comparable.
-ssh -o BatchMode=yes node1 "curl -s -X POST http://127.0.0.1:8080/v1/completions -H 'Content-Type: application/json' -d '{\"model\":\"$MODEL\",\"prompt\":\"$PROMPT\",\"max_tokens\":$MAX_TOKENS,\"stream\":false}' > \$HOME/Downloads/TTDD/benchmark-results/$LABEL-response.json"
+# TTDD_AB_CHAT=1 selects the chat path for the sustained Class B workload.
+ENDPOINT="/v1/completions"
+BODY="{\"model\":\"$MODEL\",\"prompt\":\"$PROMPT\",\"max_tokens\":$MAX_TOKENS,\"stream\":false}"
+if [[ -n ${TTDD_AB_CHAT:-} ]]; then
+  ENDPOINT="/v1/chat/completions"
+  BODY="{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"$PROMPT\"}],\"max_tokens\":$MAX_TOKENS,\"stream\":false}"
+fi
+ssh -o BatchMode=yes node1 "curl -s -X POST http://127.0.0.1:8080$ENDPOINT -H 'Content-Type: application/json' -d '$BODY' > \$HOME/Downloads/TTDD/benchmark-results/$LABEL-response.json"
 # The response envelope carries a per-run id and timestamp, so invariance is checked
 # on the generated text rather than the raw JSON.
 HASH_CMD='import json,sys,hashlib; d=json.load(open(sys.argv[1])); c=d["choices"][0]; t=c.get("text") or c["message"]["content"]; print("content_sha256=" + hashlib.sha256(t.encode()).hexdigest()[:32] + " chars=" + str(len(t)))'
