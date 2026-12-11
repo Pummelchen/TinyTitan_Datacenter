@@ -23,7 +23,7 @@ EXTRA_ENV="$*"
 HOSTS=(node1 node2 node3 node4)
 MODEL='qwen3.8-flash-next-hybrid'
 PROMPT='difference swift vs c++ in detail in 10 chapters'
-CAPACITY=3392
+CAPACITY=3400
 
 echo "== preflight =="
 for h in $HOSTS; do
