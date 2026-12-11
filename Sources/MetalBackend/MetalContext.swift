@@ -139,6 +139,7 @@ public final class MetalContext: @unchecked Sendable {
     public let gemvQ8InlineReg4PSO: MTLComputePipelineState
     public let gemmQ8InlinePSO: MTLComputePipelineState
     public let gemmQ8InlineB16PSO: MTLComputePipelineState
+    public let gemmBF16PSO: MTLComputePipelineState
     public let addRoundFP16PSO: MTLComputePipelineState
     public let argmaxRowsPSO: MTLComputePipelineState
     public let argmaxRowsPairPSO: MTLComputePipelineState
@@ -248,6 +249,7 @@ public final class MetalContext: @unchecked Sendable {
         self.gemvQ8InlineReg4PSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_q8_g64_inline_reg4")
         self.gemmQ8InlinePSO = try Self.makePSO(dev: dev, lib: lib, name: "gemm_q8_g64_inline")
         self.gemmQ8InlineB16PSO = try Self.makePSO(dev: dev, lib: lib, name: "gemm_q8_g64_inline_b8")
+        self.gemmBF16PSO = try Self.makePSO(dev: dev, lib: lib, name: "gemm_bf16")
         self.addRoundFP16PSO = try Self.makePSO(dev: dev, lib: lib, name: "add_round_fp16")
         self.argmaxRowsPSO = try Self.makePSO(dev: dev, lib: lib, name: "argmax_rows")
         self.argmaxRowsPairPSO = try Self.makePSO(dev: dev, lib: lib, name: "argmax_rows_pair")

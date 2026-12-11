@@ -3924,6 +3924,62 @@ internal enum MetalShaders {
         if (simd_lane == 0) y[row] = acc;
     }
 
+    // BF16 GEMM over [M, K] bf16 weights and [N, K] fp32 activations, [N, M] fp32 out.
+    // Same 8-token tile shape as gemm_q8_g64_inline_b8, one row per simdgroup.
+    kernel void gemm_bf16(
+        device const ushort* W [[buffer(0)]], // [M, K] BF16
+        device const float*  X [[buffer(1)]], // [N, K]
+        device float*        Y [[buffer(2)]], // [N, M]
+        constant uint&       M [[buffer(3)]],
+        constant uint&       K [[buffer(4)]],
+        constant uint&       N [[buffer(5)]],
+        uint2 tg_id    [[threadgroup_position_in_grid]],
+        uint simd_lane [[thread_index_in_simdgroup]],
+        uint simd_id   [[simdgroup_index_in_threadgroup]]
+    ) {
+        uint row = tg_id.x * 4u + simd_id;
+        uint first_token = tg_id.y * 8u;
+        if (row >= M) return;
+        device const ushort* wRow = W + ulong(row) * ulong(K);
+        bool h0 = first_token < N;
+        bool h1 = first_token + 1 < N;
+        bool h2 = first_token + 2 < N;
+        bool h3 = first_token + 3 < N;
+        bool h4 = first_token + 4 < N;
+        bool h5 = first_token + 5 < N;
+        bool h6 = first_token + 6 < N;
+        bool h7 = first_token + 7 < N;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        for (uint k = simd_lane * 4u; k < K; k += 128u) {
+            float4 wv = float4(
+                bf16_to_float(wRow[k]), bf16_to_float(wRow[k + 1u]),
+                bf16_to_float(wRow[k + 2u]), bf16_to_float(wRow[k + 3u])
+            );
+            uint x_off = k;
+            if (h0) a0 += dot(wv, *(device const float4*)(X + ulong(first_token) * K + x_off));
+            if (h1) a1 += dot(wv, *(device const float4*)(X + ulong(first_token + 1u) * K + x_off));
+            if (h2) a2 += dot(wv, *(device const float4*)(X + ulong(first_token + 2u) * K + x_off));
+            if (h3) a3 += dot(wv, *(device const float4*)(X + ulong(first_token + 3u) * K + x_off));
+            if (h4) a4 += dot(wv, *(device const float4*)(X + ulong(first_token + 4u) * K + x_off));
+            if (h5) a5 += dot(wv, *(device const float4*)(X + ulong(first_token + 5u) * K + x_off));
+            if (h6) a6 += dot(wv, *(device const float4*)(X + ulong(first_token + 6u) * K + x_off));
+            if (h7) a7 += dot(wv, *(device const float4*)(X + ulong(first_token + 7u) * K + x_off));
+        }
+        a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+        a4 = simd_sum(a4); a5 = simd_sum(a5); a6 = simd_sum(a6); a7 = simd_sum(a7);
+        if (simd_lane == 0) {
+            if (h0) Y[ulong(first_token) * M + row] = a0;
+            if (h1) Y[ulong(first_token + 1u) * M + row] = a1;
+            if (h2) Y[ulong(first_token + 2u) * M + row] = a2;
+            if (h3) Y[ulong(first_token + 3u) * M + row] = a3;
+            if (h4) Y[ulong(first_token + 4u) * M + row] = a4;
+            if (h5) Y[ulong(first_token + 5u) * M + row] = a5;
+            if (h6) Y[ulong(first_token + 6u) * M + row] = a6;
+            if (h7) Y[ulong(first_token + 7u) * M + row] = a7;
+        }
+    }
+
     // Fused Q8 HC-up projection [streams * D, K] + FP16 sigmoid read-mix across S=4 streams:
     // Exact bit-for-bit accumulation match with gemv_q8_g64_inline + hc_read_mix_fp16,
     // eliminates 40 KiB scratchHCMixed global write/read and 143 kernel dispatches per token.

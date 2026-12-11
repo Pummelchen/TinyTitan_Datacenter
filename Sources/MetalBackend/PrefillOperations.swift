@@ -58,6 +58,49 @@ extension MetalOps {
         }
         encoder.endEncoding()
     }
+
+    public static func encodeBF16GEMM(
+        context: MetalContext,
+        commandBuffer: MTLCommandBuffer,
+        weights: MTLBuffer,
+        weightsOffset: Int = 0,
+        x: MTLBuffer,
+        xOffset: Int = 0,
+        y: MTLBuffer,
+        yOffset: Int = 0,
+        rows M: Int,
+        cols K: Int,
+        tokenCount N: Int
+    ) throws {
+        guard M > 0, M <= Int(UInt32.max), K > 0, K % 4 == 0, K <= Int(UInt32.max),
+              N > 0, N <= Int(UInt32.max)
+        else { throw MetalBackendError.invalidShape("BF16 GEMM dimensions") }
+        let weightBytes = try PrefillValidation.product(M, K, 2, label: "BF16 GEMM weights")
+        let inputBytes = try PrefillValidation.product(N, K, 4, label: "BF16 GEMM input")
+        let outputBytes = try PrefillValidation.product(N, M, 4, label: "BF16 GEMM output")
+        try PrefillValidation.buffer(weights, offset: weightsOffset, byteCount: weightBytes, alignment: 4, label: "BF16 GEMM weights")
+        try PrefillValidation.buffer(x, offset: xOffset, byteCount: inputBytes, alignment: 16, label: "BF16 GEMM input")
+        try PrefillValidation.buffer(y, offset: yOffset, byteCount: outputBytes, alignment: 4, label: "BF16 GEMM output")
+
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        var rows = UInt32(M)
+        var columns = UInt32(K)
+        var tokens = UInt32(N)
+        encoder.setComputePipelineState(context.gemmBF16PSO)
+        encoder.setBuffer(weights, offset: weightsOffset, index: 0)
+        encoder.setBuffer(x, offset: xOffset, index: 1)
+        encoder.setBuffer(y, offset: yOffset, index: 2)
+        encoder.setBytes(&rows, length: 4, index: 3)
+        encoder.setBytes(&columns, length: 4, index: 4)
+        encoder.setBytes(&tokens, length: 4, index: 5)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (M + 3) / 4, height: (N + 7) / 8, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+        )
+        encoder.endEncoding()
+    }
 }
 
 extension MetalOps {
