@@ -102,7 +102,8 @@ Raw numbers are in `docs/redesign/2026-12-04-20tok-hunt.md` and
 python3 tools/build_m2_release.py
 # prints artifact sha256 and writes bin/ttdd + bin/ttdd.build-receipt.json
 
-# 2. Deploy to the four nodes (passwordless key auth; sudo password kekskeks1A$)
+# 2. Deploy to the four nodes (passwordless key auth; the node sudo password lives only
+#    in the local, gitignored operator runbooks — never commit it)
 for h in node1 node2 node3 node4; do
   ssh $h 'cd ~/Downloads/TTDD/bin && cp -f ttdd ttdd-prev'
   scp -q bin/ttdd $h:~/Downloads/TTDD/bin/ttdd.new
@@ -116,7 +117,8 @@ done
 
 # 3. BPF access is not persistent across reboot (dedicated nodes):
 for h in node1 node2 node3 node4; do
-  ssh $h 'printf "kekskeks1A\$\n" | sudo -S -p "" sh -c "chmod 666 /dev/bpf*"'
+  # sudo prompts for the node password; take it from the local operator runbook.
+  ssh $h 'sudo -S -p "" sh -c "chmod 666 /dev/bpf*"'
 done
 
 # 4. Frozen reference gate + exact 64-token ledger
@@ -149,7 +151,7 @@ gate alone is not enough for a kernel change.
 
 ## 9. Environment quirks
 
-- Nodes: `node1`–`node4`, key auth; sudo password `kekskeks1A$`. Tailscale IPs
+- Nodes: `node1`–`node4`, key auth; the sudo password is recorded only in the local, gitignored operator runbooks (`boot_nodes.txt` / `gui_less_nodes_prompt.txt`) and must never be committed. Tailscale IPs
   are in `gui_less_nodes_prompt.txt` (gitignored). mDNS `.local` names normally
   resolve; if not, use the Tailscale IPs with `StrictHostKeyChecking=accept-new`.
 - Node timezone is UTC+7; the Mac is not.
