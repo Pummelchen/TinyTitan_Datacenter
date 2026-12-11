@@ -600,31 +600,37 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let q3Enabled = ProcessInfo.processInfo.environment["TTDD_EXPERT_Q3"] == "1"
         let q3Store = q3Enabled ? ExpertQ3Store(packageRoot: packageRoot, metalDevice: context.device) : nil
         self.expertQ3Store = q3Store
-        let lzmeshEnabled = ProcessInfo.processInfo.environment["TTDD_EXPERT_LZMESH"] == "1" && q3Store == nil
-        let prefillOnly = lzmeshEnabled
-            && ProcessInfo.processInfo.environment["TTDD_LZMESH_PREFILL_ONLY"] == "1"
-        let lzStore = lzmeshEnabled
-            ? ExpertLZMESHStore(packageRoot: packageRoot, expectedRank: manifest.rank) : nil
-        self.expertLZMESHStore = lzStore
-        self.lzmeshPrefillOnly = prefillOnly
-        if prefillOnly {
-            guard let rawRoot = ProcessInfo.processInfo.environment["TTDD_LZMESH_RAW_DIR"]
-                .map({ URL(fileURLWithPath: $0, isDirectory: true) })
-            else {
-                throw DistributedBackendError.invalidShape(
-                    "TTDD_LZMESH_PREFILL_ONLY requires TTDD_LZMESH_RAW_DIR")
-            }
-            guard let raw = ExpertLZMESHStore(
+        let selection = LZMESHSelection.resolve(packageRoot: packageRoot, rank: manifest.rank)
+        var lzStore: ExpertLZMESHStore?
+        var lzDecodeStore: ExpertLZMESHStore?
+        var prefillOnly = false
+        if selection.enabled, q3Store == nil {
+            lzStore = ExpertLZMESHStore(
                 packageRoot: packageRoot, expectedRank: manifest.rank,
-                rootOverride: rawRoot, label: "lzmesh-raw")
-            else {
-                throw DistributedBackendError.invalidShape(
-                    "uncompressed planar LZMESH sidecar not found at \(rawRoot.path)")
+                rootOverride: selection.compressedRoot)
+            if selection.prefillOnly {
+                lzDecodeStore = ExpertLZMESHStore(
+                    packageRoot: packageRoot, expectedRank: manifest.rank,
+                    rootOverride: selection.rawRoot, label: "lzmesh-raw")
             }
-            self.expertLZMESHDecodeStore = raw
-        } else {
-            self.expertLZMESHDecodeStore = nil
+            let satisfied = lzStore != nil && (!selection.prefillOnly || lzDecodeStore != nil)
+            if satisfied {
+                prefillOnly = selection.prefillOnly
+            } else if selection.explicitlyRequested {
+                throw DistributedBackendError.invalidShape(
+                    "LZMESH sidecar not found at \(selection.compressedRoot.path)"
+                    + (selection.prefillOnly ? " / \(selection.rawRoot.path)" : ""))
+            } else {
+                lzStore = nil
+                lzDecodeStore = nil
+                FileHandle.standardError.write(Data(
+                    "[lzmesh rank=\(manifest.rank.rawValue)] default sidecar absent at "
+                    + "\(selection.compressedRoot.path); using the package expert store\n".utf8))
+            }
         }
+        self.expertLZMESHStore = lzStore
+        self.expertLZMESHDecodeStore = lzDecodeStore
+        self.lzmeshPrefillOnly = prefillOnly
         let tileB = q3Store != nil ? 28 : 36
         let maximumChannels = 192
         let rawMaximum = maximumChannels * 2 * (configuration.hiddenDim / 64) * tileB

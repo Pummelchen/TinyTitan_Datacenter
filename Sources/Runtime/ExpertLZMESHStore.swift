@@ -12,6 +12,52 @@ public struct ExpertLZMESHEntry: Sendable {
     public let channelCount: UInt16
 }
 
+/// Resolved LZMESH sidecar selection. Prefill-only LZMESH is the default expert
+/// path: compressed PlanarZeroScatter + LZMESH during prefill, uncompressed planar
+/// during decode. `TTDD_EXPERT_LZMESH=0` opts out and `TTDD_LZMESH_PREFILL_ONLY=0`
+/// restores the full-LZMESH decode path.
+///
+/// An explicitly requested sidecar that cannot be opened fails closed; the default
+/// path without sidecars falls back to the package expert store with a notice.
+public struct LZMESHSelection: Sendable, Equatable {
+    public let enabled: Bool
+    public let prefillOnly: Bool
+    public let compressedRoot: URL
+    public let rawRoot: URL
+    public let explicitlyRequested: Bool
+
+    public static func resolve(
+        packageRoot: URL,
+        rank: Rank,
+        env: [String: String] = ProcessInfo.processInfo.environment,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> LZMESHSelection {
+        let explicitEnable = env["TTDD_EXPERT_LZMESH"] == "1"
+        let explicitDisable = env["TTDD_EXPERT_LZMESH"] == "0"
+        let explicitDir = env["TTDD_LZMESH_DIR"] != nil || env["TTDD_LZMESH_RAW_DIR"] != nil
+        let nodeRoot = home.appending(path: "Downloads/TTDD", directoryHint: .isDirectory)
+
+        func root(_ key: String, _ sidecar: String) -> URL {
+            if let value = env[key] {
+                return URL(fileURLWithPath: value, isDirectory: true)
+            }
+            if explicitEnable {
+                return packageRoot
+            }
+            return nodeRoot.appending(
+                path: "\(sidecar)/rank\(rank.rawValue)", directoryHint: .isDirectory)
+        }
+
+        return LZMESHSelection(
+            enabled: !explicitDisable,
+            prefillOnly: env["TTDD_LZMESH_PREFILL_ONLY"] != "0",
+            compressedRoot: root("TTDD_LZMESH_DIR", "lzmesh"),
+            rawRoot: root("TTDD_LZMESH_RAW_DIR", "lzmesh-raw"),
+            explicitlyRequested: explicitEnable || explicitDir
+        )
+    }
+}
+
 /// Mode 2 `PlanarZeroScatter + Apple LZMESH` (`0xE05`) routed expert sidecar store (`15.94 -> 14.44 GiB`, `-9.42%`
 /// physical 16 KiB NVMe pages). Uses a 2-stage decoupled `F_NOCACHE pread -> parallel LZMESH decode` pipeline
 /// inside `NVMeSliceReader` so SSD reads (`Read(b+1)`) overlap continuously with CPU LZMESH decompression (`Decompress(b)`)
