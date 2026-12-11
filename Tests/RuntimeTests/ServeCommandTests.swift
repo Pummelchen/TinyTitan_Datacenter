@@ -15,6 +15,8 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertEqual(defaults.port, 8080)
         XCTAssertEqual(defaults.cacheCapacity, 3_700)
         XCTAssertEqual(defaults.mtpDraftK, 0)
+        XCTAssertEqual(defaults.timeoutSeconds, ServeOptions.defaultRequestTimeoutSeconds)
+        XCTAssertEqual(defaults.timeoutSeconds, 86_400)
 
         let custom = try ServeOptions.parse([
             "--rank", "0",

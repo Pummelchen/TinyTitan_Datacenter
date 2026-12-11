@@ -13,6 +13,11 @@ public struct ServeOptions: Equatable, Sendable {
     public let mtpDraftK: Int
     public let timeoutSeconds: Double
 
+    /// A single request is a whole generation, so the watchdog must not cut a
+    /// legitimate answer. The default is one day: it only fires on a wedged
+    /// run, and an operator who wants a tighter bound passes `--timeout`.
+    public static let defaultRequestTimeoutSeconds: Double = 86_400
+
     public static func parse(_ args: [String]) throws -> ServeOptions {
         var rank: Rank?
         var packages: String?
@@ -22,7 +27,7 @@ public struct ServeOptions: Equatable, Sendable {
         var cacheCapacity = 3_700
         var maxContextLength = ServeCommand.maxPromptTokens
         var mtpDraftK = 0
-        var timeoutSeconds: Double = 300
+        var timeoutSeconds: Double = ServeOptions.defaultRequestTimeoutSeconds
 
         var index = 0
         while index < args.count {
