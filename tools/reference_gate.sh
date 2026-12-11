@@ -33,7 +33,7 @@ for h in $HOSTS; do
   console=$(ssh -o BatchMode=yes $h 'stat -f %Su /dev/console')
   route=$(ssh -o BatchMode=yes $h 'route -n get default | awk "/interface:/{print \$2}"')
   swap=$(ssh -o BatchMode=yes $h 'sysctl -n vm.swapusage')
-  stray=$(ssh -o BatchMode=yes $h 'pgrep -x ttdd | wc -l | tr -d " "')
+  stray=$(ssh -o BatchMode=yes $h 'pgrep -f "bin/ttdd" | wc -l | tr -d " "')
   bpf=$(ssh -o BatchMode=yes $h '[ -r /dev/bpf0 ] && [ -w /dev/bpf0 ] && echo ok || echo deny')
   echo "== $h: console=$console route=$route swap=[$swap] ttdd_procs=$stray bpf=$bpf"
   [[ $route == en1 ]] || { echo "default route is not en1 on $h" >&2; exit 1; }
