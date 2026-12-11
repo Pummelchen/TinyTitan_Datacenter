@@ -1715,6 +1715,27 @@ public enum MetalOps {
         )
     }
 
+    public static func dispatchQSAIKCopyFP16(
+        context: MetalContext,
+        encoder enc: MTLComputeCommandEncoder,
+        src: MTLBuffer,
+        srcOffset: Int,
+        dst: MTLBuffer,
+        dstOffset: Int,
+        count: Int
+    ) {
+        var nU = UInt32(count)
+        enc.setComputePipelineState(context.qsaIKCopyFP16PSO)
+        enc.setBuffer(src, offset: srcOffset, index: 0)
+        enc.setBuffer(dst, offset: dstOffset, index: 1)
+        enc.setBytes(&nU, length: 4, index: 2)
+        let tg = min(256, max(1, count))
+        enc.dispatchThreads(
+            MTLSize(width: count, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tg, height: 1, depth: 1)
+        )
+    }
+
     public static func dispatchQSANormRoPEAndKV8Write(
         context: MetalContext,
         encoder enc: MTLComputeCommandEncoder,

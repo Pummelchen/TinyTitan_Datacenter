@@ -2598,6 +2598,27 @@ extension DistributedBackend: DistributedQSAObserving {
         let prof = cp.enabled && cp.currentDecodeToken != 0xFFFF_FFFF
         let layerU8 = UInt8(truncatingIfNeeded: layer)
         let cbID = prof ? context.attachCausalGPUExecutionProbe(preEncodedCB, hwOp: .gpuAttnHWExec, layer: layerU8) : 0
+        let localQ = configuration.qsaLocalQHeads * 2 * configuration.qsaHeadDim
+        let localKV = configuration.qsaLocalKVHeads * configuration.qsaHeadDim
+        let iqRows = configuration.indexerHeads * configuration.indexerHeadDim
+        let ikRows = configuration.indexerHeadDim
+        let ikOff = (localQ + localKV * 2 + iqRows) * 4
+        let index = layer / 4
+        let visible = position + 1
+        let rawBuffer = additionalState.qsaRawIndexKeys[index]
+        if Self.useGPUQSAIKCopy {
+            guard let ikEncoder = preEncodedCB.makeComputeCommandEncoder() else {
+                throw DistributedBackendError.gpuExecutionFailed("qsa_ik_encoder")
+            }
+            MetalOps.dispatchQSAIKCopyFP16(
+                context: context, encoder: ikEncoder,
+                src: additionalState.qsaFusedInProjOutBuf, srcOffset: ikOff,
+                dst: rawBuffer,
+                dstOffset: (position % configuration.indexerCompressRatio) * configuration.indexerHeadDim * 2,
+                count: ikRows
+            )
+            ikEncoder.endEncoding()
+        }
         if prof { cp.record(op: .gpuAttnSubmit, flags: CausalEventFlags.instant, layer: layerU8, cbID: cbID) }
         let ok: Bool
         if let whileGPUWaiting {
@@ -2611,19 +2632,13 @@ extension DistributedBackend: DistributedQSAObserving {
             }
         }
         if prof { cp.record(op: .gpuAttnHostObserved, flags: CausalEventFlags.instant, layer: layerU8, cbID: cbID) }
-        let localQ = configuration.qsaLocalQHeads * 2 * configuration.qsaHeadDim
-        let localKV = configuration.qsaLocalKVHeads * configuration.qsaHeadDim
-        let iqRows = configuration.indexerHeads * configuration.indexerHeadDim
-        let ikRows = configuration.indexerHeadDim
-        let ikOff = (localQ + localKV * 2 + iqRows) * 4
-        let index = layer / 4
-        let visible = position + 1
-        let rawBuffer = additionalState.qsaRawIndexKeys[index]
-        let ikPtr = additionalState.qsaFusedInProjOutBuf.contents().advanced(by: ikOff).bindMemory(to: Float.self, capacity: ikRows)
-        let rawDst = rawBuffer.contents()
-            .advanced(by: (position % configuration.indexerCompressRatio) * configuration.indexerHeadDim * 2)
-            .bindMemory(to: Float16.self, capacity: ikRows)
-        for i in 0..<ikRows { rawDst[i] = Float16(ikPtr[i]) }
+        if !Self.useGPUQSAIKCopy {
+            let ikPtr = additionalState.qsaFusedInProjOutBuf.contents().advanced(by: ikOff).bindMemory(to: Float.self, capacity: ikRows)
+            let rawDst = rawBuffer.contents()
+                .advanced(by: (position % configuration.indexerCompressRatio) * configuration.indexerHeadDim * 2)
+                .bindMemory(to: Float16.self, capacity: ikRows)
+            for i in 0..<ikRows { rawDst[i] = Float16(ikPtr[i]) }
+        }
         let finalized = visible / configuration.indexerCompressRatio
         let rawCount = visible % configuration.indexerCompressRatio
         if rawCount == 0 {

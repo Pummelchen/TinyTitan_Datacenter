@@ -3812,6 +3812,17 @@ internal enum MetalShaders {
         if (gid < N) { buf[gid] = float(half(buf[gid])); }
     }
 
+    // Rounds one index-key row out of the fused QSA in-projection output into the
+    // raw index-key slot, replacing the per-token CPU loop in the decode path.
+    kernel void qsa_ik_copy_fp16(
+        device const float* src [[buffer(0)]],
+        device half*        dst [[buffer(1)]],
+        constant uint&      N   [[buffer(2)]],
+        uint gid [[thread_position_in_grid]]
+    ) {
+        if (gid < N) { dst[gid] = half(src[gid]); }
+    }
+
     kernel void shared_swiglu_fp16(
         device const float* gate [[buffer(0)]],
         device const float* up   [[buffer(1)]],

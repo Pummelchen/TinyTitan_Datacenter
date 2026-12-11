@@ -238,6 +238,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         ProcessInfo.processInfo.environment["TTDD_MISS_EARLY_PF"] == "1"
     public static let missWaveDispatchEnabled =
         ProcessInfo.processInfo.environment["TTDD_MISS_WAVE"] == "1"
+    /// Rounds the QSA index-key row on the GPU inside the attention command buffer
+    /// instead of copying it on the CPU after the wait.
+    public static let useGPUQSAIKCopy =
+        ProcessInfo.processInfo.environment["TTDD_QSA_IK_COPY_GPU"] == "1"
     public var earlyMissPrefetchOverride: Bool? = nil
     public var missWaveDispatchOverride: Bool? = nil
     @inline(__always)

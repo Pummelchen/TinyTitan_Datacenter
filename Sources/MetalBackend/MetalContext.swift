@@ -186,6 +186,7 @@ public final class MetalContext: @unchecked Sendable {
     public let gemvBF16PSO: MTLComputePipelineState
     public let gemvQ4InlinePSO: MTLComputePipelineState
     public let roundFP16InplacePSO: MTLComputePipelineState
+    public let qsaIKCopyFP16PSO: MTLComputePipelineState
     public let writeU64TicketPSO: MTLComputePipelineState
     public let hcUpAndReadMixQ8K64PSO: MTLComputePipelineState
     public let pleExactDecodeFP16PSO: MTLComputePipelineState
@@ -294,6 +295,7 @@ public final class MetalContext: @unchecked Sendable {
         self.gemvBF16PSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_bf16")
         self.gemvQ4InlinePSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_q4_g64_inline")
         self.roundFP16InplacePSO = try Self.makePSO(dev: dev, lib: lib, name: "round_fp16_inplace")
+        self.qsaIKCopyFP16PSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_ik_copy_fp16")
         self.writeU64TicketPSO = try Self.makePSO(dev: dev, lib: lib, name: "write_u64_ticket")
         self.hcUpAndReadMixQ8K64PSO = try Self.makePSO(dev: dev, lib: lib, name: "hc_up_and_read_mix_q8")
         self.pleExactDecodeFP16PSO = try Self.makePSO(dev: dev, lib: lib, name: "ple_exact_decode_fp16")
