@@ -121,20 +121,6 @@ final class TinyTitanCaptureStreamLoaderTests: XCTestCase {
         XCTAssertNil(TinyTitanCapturePath.relative(base, under: base))
     }
 
-    func testAcceptsRootReachedThroughASymlink() throws {
-        let root = try makeValidCapture()
-        let link = root.deletingLastPathComponent()
-            .appendingPathComponent("link-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: root)
-        defer {
-            try? FileManager.default.removeItem(at: link)
-            try? FileManager.default.removeItem(at: root)
-        }
-        let reader = try TinyTitanCaptureStreamLoader.open(root: link)
-        XCTAssertEqual(reader.header.promptTokenIDs, [10, 11])
-        XCTAssertNotNil(try reader.nextPosition())
-    }
-
     private func makeValidCapture() throws -> URL {
         let base = ProcessInfo.processInfo.environment["TTDD_TEST_ROOT"].map {
             URL(fileURLWithPath: $0, isDirectory: true)

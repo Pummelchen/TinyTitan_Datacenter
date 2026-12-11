@@ -301,7 +301,7 @@ final class TinyTitanCaptureLoaderTests: XCTestCase {
             guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
                   url.lastPathComponent != "manifest.json" else { continue }
             let data = try Data(contentsOf: url)
-            let relative = String(url.path.dropFirst(root.path.count + 1))
+            let relative = try XCTUnwrap(TinyTitanCapturePath.relative(url, under: root))
             result.append([
                 "relative_path": relative, "byte_count": data.count,
                 "sha256": SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
