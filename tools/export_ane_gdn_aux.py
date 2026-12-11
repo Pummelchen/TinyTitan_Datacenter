@@ -24,6 +24,44 @@ def bf16(parts):
     return (words << 16).view(np.float32).reshape(parts.shape[:-1])
 
 
+
+def _bf16_effective(placements, root, rows, global_columns, dimension, rank):
+    """Row-sliced promoted bf16 records -> float32 weights.
+
+    A promoted placement stores raw little-endian bf16 rows for its slice,
+    padded to the 16 KiB record boundary; there is no scale/bias, so the value
+    is the weight. Only row slices occur for the promoted ANE stages.
+    """
+    if dimension != 0:
+        raise ValueError("promoted bf16 records are row-sliced only")
+    parts = []
+    for p in placements:
+        span = p.get("logicalRange") or {"offset": 0, "length": rows}
+        count = span["length"]
+        if count <= 0 or count > rows:
+            raise ValueError("invalid bf16 slice length")
+        relative = Path(p["payloadPath"])
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError("payload path escapes rank package")
+        path = root
+        for part in relative.parts:
+            path = path / part
+        need = count * global_columns * 2
+        offset = p["payloadRange"]["offset"]
+        if not path.is_file() or need > p["payloadRange"]["length"]:
+            raise ValueError("invalid bf16 payload extent")
+        with path.open("rb") as handle:
+            handle.seek(offset)
+            data = handle.read(need)
+        if len(data) != need:
+            raise ValueError("truncated bf16 payload")
+        words = np.frombuffer(data, dtype="<u2").reshape(count, global_columns)
+        parts.append((words.astype(np.uint32) << 16).view(np.float32))
+    effective = np.concatenate(parts, axis=0)
+    if effective.shape[0] != rows:
+        raise ValueError("incomplete bf16 logical coverage")
+    return effective
+
 def load_shard(root, layer, stage):
     manifest = json.loads((root / "manifest.json").read_bytes())
     rank = manifest["rank"]
@@ -38,6 +76,10 @@ def load_shard(root, layer, stage):
     tensor = f"model.language_model.layers.{layer}.{PROJECTION_SPECS[stage]}"
     placements = sorted((p for p in manifest["placements"] if p["tensor"] == tensor),
                         key=lambda p: p["logicalRange"]["offset"])
+    if placements and all(p.get("precision") == "BF16" for p in placements):
+        return (("effective",
+                 _bf16_effective(placements, root, ROWS, COLUMNS, 0, rank)),
+                rank, tensor, manifest["clusterIdentity"])
     tiles = np.empty((ROWS, GROUPS, 68), dtype=np.uint8)
     logical_base = rank * ROWS
     consumed = 0
@@ -81,13 +123,16 @@ def export(root, layer, output, stage):
     if output.suffix != ".mlpackage" or output.exists():
         raise ValueError("choose a new .mlpackage output")
     tiles, rank, tensor, identity = load_shard(root.resolve(), layer, stage)
-    q8 = tiles[:, :, :64].reshape((ROWS, COLUMNS)).copy()
-    scale = bf16(tiles[:, :, 64:66])
-    bias = bf16(tiles[:, :, 66:68])
-    if not np.isfinite(scale).all() or not np.isfinite(bias).all():
-        raise ValueError("nonfinite affine metadata")
-    effective = (q8.reshape(ROWS, GROUPS, 64).astype(np.float32) * scale[:, :, None]
-                 + bias[:, :, None]).reshape(ROWS, COLUMNS)
+    if isinstance(tiles, tuple):
+        _, effective = tiles
+    else:
+        q8 = tiles[:, :, :64].reshape((ROWS, COLUMNS)).copy()
+        scale = bf16(tiles[:, :, 64:66])
+        bias = bf16(tiles[:, :, 66:68])
+        if not np.isfinite(scale).all() or not np.isfinite(bias).all():
+            raise ValueError("nonfinite affine metadata")
+        effective = (q8.reshape(ROWS, GROUPS, 64).astype(np.float32) * scale[:, :, None]
+                     + bias[:, :, None]).reshape(ROWS, COLUMNS)
     weight = effective.astype(np.float16)
     residual = (effective - weight.astype(np.float32)).astype(np.float16)
     if not np.isfinite(weight).all() or not np.isfinite(residual).all():

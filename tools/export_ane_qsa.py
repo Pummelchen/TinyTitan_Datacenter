@@ -131,6 +131,44 @@ def load_shared_stage_cluster(root, layer, stage, rank=0):
     return full, rank, tensor, identity
 
 
+
+def _bf16_effective(placements, root, rows, global_columns, dimension, rank):
+    """Row-sliced promoted bf16 records -> float32 weights.
+
+    A promoted placement stores raw little-endian bf16 rows for its slice,
+    padded to the 16 KiB record boundary; there is no scale/bias, so the value
+    is the weight. Only row slices occur for the promoted ANE stages.
+    """
+    if dimension != 0:
+        raise ValueError("promoted bf16 records are row-sliced only")
+    parts = []
+    for p in placements:
+        span = p.get("logicalRange") or {"offset": 0, "length": rows}
+        count = span["length"]
+        if count <= 0 or count > rows:
+            raise ValueError("invalid bf16 slice length")
+        relative = Path(p["payloadPath"])
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError("payload path escapes rank package")
+        path = root
+        for part in relative.parts:
+            path = path / part
+        need = count * global_columns * 2
+        offset = p["payloadRange"]["offset"]
+        if not path.is_file() or need > p["payloadRange"]["length"]:
+            raise ValueError("invalid bf16 payload extent")
+        with path.open("rb") as handle:
+            handle.seek(offset)
+            data = handle.read(need)
+        if len(data) != need:
+            raise ValueError("truncated bf16 payload")
+        words = np.frombuffer(data, dtype="<u2").reshape(count, global_columns)
+        parts.append((words.astype(np.uint32) << 16).view(np.float32))
+    effective = np.concatenate(parts, axis=0)
+    if effective.shape[0] != rows:
+        raise ValueError("incomplete bf16 logical coverage")
+    return effective
+
 def load_shard(root, layer, stage="qsaQProj"):
     manifest = json.loads((root / "manifest.json").read_bytes())
     rank = manifest["rank"]
@@ -157,6 +195,10 @@ def load_shard(root, layer, stage="qsaQProj"):
             raise ValueError(f"expected one complete replica in {tensor}")
         placements = [dict(placements[0])]
         placements[0]["logicalRange"] = {"offset": 0, "length": rows}
+    if placements and all(p.get("precision") == "BF16" for p in placements):
+        return (("effective",
+                 _bf16_effective(placements, root, rows, global_columns, dimension, rank)),
+                rank, tensor, manifest["clusterIdentity"])
     tiles = np.empty((rows, groups, 68), dtype=np.uint8)
     local_length = rows if dimension == 0 else groups * 64
     logical_base = (rank // 2) * rows if pairwise else 0 if full_replica else rank * local_length
@@ -233,19 +275,26 @@ def export(root, layer, output, stage="qsaQProj", cluster=False):
             tiles, rank, tensor, identity = load_shared_stage(root.resolve(), layer, base_stage)
     else:
         tiles, rank, tensor, identity = load_shard(root.resolve(), layer, base_stage)
-    rows, groups = tiles.shape[:2]
-    columns = groups * 64
+    if isinstance(tiles, tuple):
+        _, effective = tiles
+        rows, columns = effective.shape
+        groups = columns // 64
+        scale = bias = None
+    else:
+        rows, groups = tiles.shape[:2]
+        columns = groups * 64
     stage = base_stage
     model_columns = (2048 if stage in ("hcAttnUp", "hcMLPUp")
                      else 512 if pad256 and columns < 512 else columns)
     batch = 16 if stage in ("qsaOProj", "gdnOutProj") else 8
-    q8 = tiles[:, :, :64].reshape((rows, columns)).copy()
-    scale = bf16(tiles[:, :, 64:66])
-    bias = bf16(tiles[:, :, 66:68])
-    if not np.isfinite(scale).all() or not np.isfinite(bias).all():
-        raise ValueError("nonfinite affine metadata")
-    effective = (q8.reshape(rows, groups, 64).astype(np.float32) * scale[:, :, None]
-                 + bias[:, :, None]).reshape(rows, columns)
+    if scale is not None:
+        q8 = tiles[:, :, :64].reshape((rows, columns)).copy()
+        scale = bf16(tiles[:, :, 64:66])
+        bias = bf16(tiles[:, :, 66:68])
+        if not np.isfinite(scale).all() or not np.isfinite(bias).all():
+            raise ValueError("nonfinite affine metadata")
+        effective = (q8.reshape(rows, groups, 64).astype(np.float32) * scale[:, :, None]
+                     + bias[:, :, None]).reshape(rows, columns)
     weight = effective.astype(np.float16)
     residual = ((effective - weight.astype(np.float32)).astype(np.float16)
                 if stage.startswith("hc") or stage == "moeRouterGate" else None)
