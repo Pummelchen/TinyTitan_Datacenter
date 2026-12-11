@@ -4157,6 +4157,78 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         return try weightBuffer(placement: placement, expectedBytes: Int(elements) * 2)
     }
 
+    /// Whether the package stores this record as raw bf16 (a tensor the
+    /// converter promoted) rather than as an inline Q8/Q4 tile.
+    func isBF16Weight(
+        named name: String,
+        logicalRange: (offset: UInt64, length: UInt64)?,
+        logicalDimension: Int
+    ) -> Bool {
+        manifestPlacements(named: name).first {
+            $0.logicalDimension == logicalDimension
+                && $0.logicalRange?.offset == logicalRange?.offset
+                && $0.logicalRange?.length == logicalRange?.length
+        }?.precision == "BF16"
+    }
+
+    /// Reads a bf16 record, honouring the placement's slice.
+    func bf16SliceBuffer(
+        named name: String, shape: [UInt64],
+        logicalRange: (offset: UInt64, length: UInt64)?, logicalDimension: Int,
+        label: String
+    ) throws -> MTLBuffer {
+        let placement = try placement(
+            named: name, shape: shape,
+            logicalRange: logicalRange, logicalDimension: logicalDimension
+        )
+        var elements = shape
+        if let logicalRange, logicalDimension < elements.count {
+            elements[logicalDimension] = logicalRange.length
+        }
+        let count = elements.reduce(UInt64(1), *)
+        guard count <= UInt64(Int.max) else { throw DistributedBackendError.invalidPlacement(label) }
+        return try weightBuffer(placement: placement, expectedBytes: Int(count) * 2)
+    }
+
+    /// Dense weight record plus its storage precision, so the call site can pick
+    /// the matching GEMV instead of assuming an inline Q8 tile.
+    func denseWeightBuffer(
+        named name: String, shape: [UInt64],
+        logicalRange: (offset: UInt64, length: UInt64)?, logicalDimension: Int,
+        q8ExpectedBytes: Int, label: String
+    ) throws -> (buffer: MTLBuffer, isBF16: Bool) {
+        if isBF16Weight(named: name, logicalRange: logicalRange, logicalDimension: logicalDimension) {
+            let buffer = try bf16SliceBuffer(
+                named: name, shape: shape, logicalRange: logicalRange,
+                logicalDimension: logicalDimension, label: label
+            )
+            return (buffer, true)
+        }
+        let buffer = try q8WeightBuffer(
+            named: name, shape: shape, logicalRange: logicalRange,
+            logicalDimension: logicalDimension, expectedBytes: q8ExpectedBytes
+        )
+        return (buffer, false)
+    }
+
+    /// Dispatches the GEMV that matches the record's storage precision.
+    func encodeDenseGEMV(
+        isBF16: Bool, commandBuffer: MTLCommandBuffer,
+        weights: MTLBuffer, x: MTLBuffer, y: MTLBuffer, rows: Int, cols: Int
+    ) throws {
+        if isBF16 {
+            try MetalOps.encodeBF16GEMV(
+                context: context, commandBuffer: commandBuffer, weights: weights,
+                x: x, y: y, rows: rows, cols: cols
+            )
+        } else {
+            try MetalOps.encodeInlineQ8GEMV(
+                context: context, commandBuffer: commandBuffer, tiles: weights,
+                x: x, y: y, rows: rows, cols: cols
+            )
+        }
+    }
+
     func placement(
         named name: String, shape: [UInt64],
         logicalRange: (offset: UInt64, length: UInt64)?,
