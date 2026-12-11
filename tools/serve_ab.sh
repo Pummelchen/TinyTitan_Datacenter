@@ -59,7 +59,10 @@ done
 
 echo "== request =="
 ssh -o BatchMode=yes node1 "curl -s -X POST http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"$PROMPT\"}],\"max_tokens\":$MAX_TOKENS,\"stream\":false}' > \$HOME/Downloads/TTDD/benchmark-results/$LABEL-response.json"
-ssh -o BatchMode=yes node1 "shasum -a 256 \$HOME/Downloads/TTDD/benchmark-results/$LABEL-response.json | cut -c1-64"
+# The response envelope carries a per-run id and timestamp, so invariance is checked
+# on the generated text rather than the raw JSON.
+HASH_CMD='import json,sys,hashlib; d=json.load(open(sys.argv[1])); t=d["choices"][0]["message"]["content"]; print("content_sha256=" + hashlib.sha256(t.encode()).hexdigest()[:32] + " chars=" + str(len(t)))'
+ssh -o BatchMode=yes node1 "python3 -c '$HASH_CMD' \$HOME/Downloads/TTDD/benchmark-results/$LABEL-response.json"
 
 echo "== wait for fast-audit line =="
 fast=0
@@ -84,3 +87,8 @@ done
 
 echo "== metrics =="
 ssh -o BatchMode=yes node1 "grep -h 'TP4-TTFT\|TP4-FAST\|TP4-CAUSAL' \$HOME/Downloads/TTDD/benchmark-results/$LABEL-rank0.log"
+echo "== swap after run =="
+for h in $HOSTS; do
+  printf "   %s " $h
+  ssh -o BatchMode=yes $h 'sysctl -n vm.swapusage'
+done
