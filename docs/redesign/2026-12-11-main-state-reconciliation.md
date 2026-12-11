@@ -107,14 +107,15 @@ default-on and `TTDD_LFU_SHIELD=0` opts out (`Sources/Runtime/GlobalExpertCache.
 
 ## 3. Verified current state (2026-12-11 probes)
 
-**Deployed binary.** All four nodes carry the same `~/Downloads/TTDD/bin/ttdd`:
-SHA-256 `b2edbe08ac2deca13721c3f6ec59e32d5187bd8a33cb1670726d383cdf1e6712`,
-15,569,976 bytes, receipt commit `e79eb123d3a6436ff4232e6485eb1c18a052b05a`, built
-2026-12-11 01:33 in release with `-O -target-cpu apple-m2 -warnings-as-errors` and
-C/C++ `-O2 -mcpu=apple-m2`. **This binary has not been re-measured.** The qualified
-11.31–11.37 tok/s result comes from earlier binaries, which are retained node-locally
-under `.runtime/verify-tb4net-reliability/` (for example `ttdd-bpf-spin-default`),
-not in `bin/`.
+**Deployed binary.** All four nodes now carry `~/Downloads/TTDD/bin/ttdd` SHA-256
+`3825eb500dacc544323e20351f7bb66523fe9ef77b266487533c1c7d6e9bae18`, 15,590,312
+bytes, receipt commit `a7b6bcc8`, built on node1 in release with
+`-O -target-cpu apple-m2 -warnings-as-errors` and C/C++ `-O2 -mcpu=apple-m2`. It
+passes the frozen gate on all four ranks with LZMESH active and was used for the
+2026-12-11 A/B sequence. The previous deployment
+(`b2edbe08…`, receipt `e79eb123`) is preserved on every node as
+`bin/ttdd-e79eb123`. Campaign binaries such as `ttdd-bpf-spin-default` remain
+node-local under `.runtime/verify-tb4net-reliability/`.
 
 Other binaries in `bin/` on every node: `ttdd-bench` (`0037bf02…`, the ticket-sync-on
 build), `ttdd-dual-bcb0` (`ac778443…`), `ttdd-lzmesh-po` (`7be7b16e…`), and `ttdd-pp`,
@@ -139,19 +140,29 @@ budgets; that is an untested configuration, not a regression.
 **Node disk.** Free space on `/System/Volumes/Data` is 36 GiB on `node1` and 46 GiB on
 `node2`–`node4`, with `lzmesh/` and `lzmesh-raw/` sidecars present on all four nodes.
 
-## 4. Unmeasured — do not claim
+## 4. Measured since this page was written
 
-- The deployed `b2edbe08…` binary (current `main`) at any decode rate.
-- `TTDD_TICKET_SYNC=1` on the `39c298d5`-fixed path.
-- `TTDD_CAUSAL_PROFILE=1` output from any physical run.
-- `TTDD_MISS_WAVE=1` and `TTDD_MISS_EARLY_PF=1`.
-- Any `tools/replay_cache_policies.py` policy verdict.
-- `ttdd serve` at its 3,700 default budget.
+See [post-LZMESH experiments](2026-12-11-post-lzmesh-experiments.md) for the full
+tables.
+
+- Ticket-buffer sync on the cache-flush-fixed path: **slower in 4/4 pairs**
+  (+2.24 to +7.16 ms/token) — stays opt-in.
+- `TTDD_MISS_WAVE`: mixed, and the clean confirmation lost (+1.56 ms/token) —
+  rejected.
+- `TTDD_MISS_EARLY_PF`: clean re-test on `3825eb50…` gave +0.09 and −4.40
+  ms/token with a 4.28 ms control spread — **rejected**, no reproducible win.
+- Prefill LZMESH default-on: frozen gate exact, and on beat off in both pairs
+  (−67.5/−70.8 ms prefill, −0.87/−3.76 ms/token).
+- Causal profiler overhead: below the control spread; kept as a diagnostic.
+
+Still unmeasured: any `tools/replay_cache_policies.py` verdict, `ttdd serve` at
+its 3,700 default budget, and 32K qualification of the deployed binary.
 
 ## 5. Open decisions
 
-1. Re-adopt ticket-buffer sync as default-on, or keep it opt-in — requires a paired
-   A/B on the fixed path.
+1. **Closed:** ticket-buffer sync stays opt-in — measured slower in 4/4 pairs on
+   the fixed path. Prefill LZMESH is now the default expert path
+   (`TTDD_EXPERT_LZMESH=0` opts out).
 2. Decide whether the two uncommitted experiments preserved in `stash@{0}`
    (`pre-ttwd-dirty-worktree-backup-aaf813b1`: a `TTDD_ROUTER_TICKET_BUF` wait path and
    an `hc_grouped_rms_norm_mean4_fp16` kernel, neither present on `main`) are ported
@@ -159,7 +170,10 @@ budgets; that is an untested configuration, not a regression.
 3. Reconcile the `ttdd run` / `ttdd serve` cache-capacity defaults with the qualified
    3,392 budget.
 4. Restore or retire `bin/ttdd-pp` as the documented Plan V4 artifact.
-5. Re-measure current `main` on the nodes before any further performance claim.
+5. Re-measure at 32K before any further performance claim; the deployed binary
+   has only been measured at the 128-token campaign workload.
+6. `tools/replay_cache_policies.py` is now runnable: the 4-rank `.routes.bin`
+   traces exist under `benchmark-results/causal-512-p1` and `-p2` on the nodes.
 
 ## 6. Credential hygiene
 

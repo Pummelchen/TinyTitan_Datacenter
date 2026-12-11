@@ -4,6 +4,7 @@ Current state: `main` is `e79eb123`. Read **[the 2026-12-11 main state reconcili
 
 ## Current (V3 — 2026-11-29)
 
+- **[Post-LZMESH experiments (2026-12-11)](2026-12-11-post-lzmesh-experiments.md)** — recovered 2026-12-10 A/Bs plus clean re-tests: ticket sync rejected (4/4 slower), miss-wave and early miss-layer prefetch rejected, prefill LZMESH confirmed as the default.
 - **[Main state reconciliation (2026-12-11)](2026-12-11-main-state-reconciliation.md)** — the four undocumented 2026-12-09/10 commits, corrected ticket-sync default, deployed-binary identity, CLI cache-capacity defaults, unmeasured items, and open decisions.
 - **[Authoritative current status](2026-12-02-current-status.md)** — published runner, physical A/B evidence, integrated test state, and ordered qualification gates.
 - **[Host, kernel, ring, and MTP findings](2026-12-09-host-kernel-ring-findings.md)** — ring p50/p99 and zero errors, GDN/QSA variant results, router/ MoE fusion A/B, MTP dropped decision.
