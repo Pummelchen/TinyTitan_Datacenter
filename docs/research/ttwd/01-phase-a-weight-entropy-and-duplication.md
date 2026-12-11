@@ -1,7 +1,7 @@
 # Phase A — Real Model Weight Entropy, Duplication & Similarity Analysis
 
-**Analyzer:** [ttwd_phase_a_analyzer.cpp](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/tools/ttwd/ttwd_phase_a_analyzer.cpp)  
-**Raw Data:** [phase_a_full.json](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/phase_a_full.json), [phase_a_pattern_duplication.csv](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/phase_a_pattern_duplication.csv)  
+**Analyzer:** [ttwd_phase_a_analyzer.cpp](../../../tools/ttwd/ttwd_phase_a_analyzer.cpp)  
+**Raw Data:** [phase_a_full.json](data/phase_a_full.json), [phase_a_pattern_duplication.csv](data/phase_a_pattern_duplication.csv)  
 **Scope:** Complete 4-rank production `routed_experts.bin` packages (`98,304` slices, `1,887,436,800` group-64 tiles, `120,795,955,200` quantized weights, `68,451,041,280` aligned bytes).
 
 ---

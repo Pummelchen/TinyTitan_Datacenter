@@ -1,13 +1,13 @@
 # Phase E — Real Routing-Trace Cache Simulation Report
 
-**Simulator:** [ttwd_phase_e_cache_sim.cpp](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/tools/ttwd/ttwd_phase_e_cache_sim.cpp) (implements exact `GlobalExpertCache` Clock-LFU shield + Plan V3 4-way rotated `192/192/128/128` slice geometry + per-layer cross-rank barrier straggler accounting)  
+**Simulator:** [ttwd_phase_e_cache_sim.cpp](../../../tools/ttwd/ttwd_phase_e_cache_sim.cpp) (implements exact `GlobalExpertCache` Clock-LFU shield + Plan V3 4-way rotated `192/192/128/128` slice geometry + per-layer cross-rank barrier straggler accounting)  
 **Executed On:** `node2` (`Apple M2`)  
 **Traces Replayed (`64,800` total layer-steps):**
 1. `trace_v520_521tok` (`route-trace-qwen38-4bit-v520-20261015.txt.gz`, `25,008` layer-steps, `521` tokens, `473` post-warmup decode tokens)
 2. `trace_prompt2_416tok` (`route-trace-qwen38-4bit-v520-20261016-prompt2.txt.gz`, `19,968` layer-steps, `416` tokens)
 3. `trace_oct11` (`route-trace-qwen38-4bit-20261011.txt.gz`, `19,824` layer-steps, `413` tokens)
 
-**Raw Data:** [phase_e_cache_sim.json](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/phase_e_cache_sim.json), [phase_e_cache_simulations.csv](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/phase_e_cache_simulations.csv) (`273` simulated scenarios).
+**Raw Data:** [phase_e_cache_sim.json](data/phase_e_cache_sim.json), [phase_e_cache_simulations.csv](data/phase_e_cache_simulations.csv) (`273` simulated scenarios).
 
 ---
 

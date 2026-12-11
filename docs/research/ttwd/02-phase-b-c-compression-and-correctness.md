@@ -1,8 +1,8 @@
 # Phase B & Phase C — Experimental Compression Formats & Exact Verification Report
 
-**Implementation:** [ttwd_phase_bc_codecs.cpp](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/tools/ttwd/ttwd_phase_bc_codecs.cpp)  
+**Implementation:** [ttwd_phase_bc_codecs.cpp](../../../tools/ttwd/ttwd_phase_bc_codecs.cpp)  
 **Executed On:** `node1` (`Apple M2`, 8 GB RAM, macOS 27.2.1, under `~/Downloads/TTDD`)  
-**Raw Data:** [phase_bc_node1.json](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/phase_bc_node1.json), [phase_b_compression_comparison.csv](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/phase_b_compression_comparison.csv)
+**Raw Data:** [phase_bc_node1.json](data/phase_bc_node1.json), [phase_b_compression_comparison.csv](data/phase_b_compression_comparison.csv)
 
 ---
 

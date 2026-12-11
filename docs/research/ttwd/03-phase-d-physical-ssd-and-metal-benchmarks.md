@@ -1,8 +1,8 @@
 # Phase D — Physical Apple Silicon NVMe + Metal Hardware Benchmark Report
 
-**Harness:** [ttwd_phase_d_bench.mm](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/tools/ttwd/ttwd_phase_d_bench.mm)  
+**Harness:** [ttwd_phase_d_bench.mm](../../../tools/ttwd/ttwd_phase_d_bench.mm)  
 **Hardware:** Physical TTDD M2 Cluster (`node2` Rank 1, `node3` Rank 2, `node4` Rank 3 — Mac mini M2, 8 GB Unified Memory, 256 GB Apple NVMe SSD, Metal GPU)  
-**Raw Data:** [phase_d_node2_cold2048.json](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/phase_d_node2_cold2048.json), [phase_d_node3_cold2048.json](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/phase_d_node3_cold2048.json), [phase_d_node4_cold2048.json](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/phase_d_node4_cold2048.json), [phase_d_physical_benchmarks.csv](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/phase_d_physical_benchmarks.csv)
+**Raw Data:** [phase_d_node2_cold2048.json](data/phase_d_node2_cold2048.json), [phase_d_node3_cold2048.json](data/phase_d_node3_cold2048.json), [phase_d_node4_cold2048.json](data/phase_d_node4_cold2048.json), [phase_d_physical_benchmarks.csv](data/phase_d_physical_benchmarks.csv)
 
 ---
 
@@ -18,7 +18,7 @@ To avoid synthetic shortcuts or OS/controller cache illusions:
 
 ## 2. Single-Expert Random Access (`QD=1`, 256 Reads, NAND-Cold vs. Warm UBC)
 
-*Values shown are `node2` (`node3` and `node4` agree within `±3%`; full per-node numbers in [phase_d_physical_benchmarks.csv](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/phase_d_physical_benchmarks.csv)):*
+*Values shown are `node2` (`node3` and `node4` agree within `±3%`; full per-node numbers in [phase_d_physical_benchmarks.csv](data/phase_d_physical_benchmarks.csv)):*
 
 | Configuration | Read Amp (Phys/Logical) | $T_{\text{SSD}}$ (`ms`) | $T_{\text{recon}}$ (`ms`) | $T_{\text{compute}}$ (`ms` wall / GPU HW) | $T_{\text{total}}$ Mean (`ms`) | P50 / P95 / P99 (`ms`) | Effective SSD (`GiB/s`) | CPU Util |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|

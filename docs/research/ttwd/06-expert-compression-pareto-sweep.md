@@ -2,14 +2,14 @@
 
 **Date:** 2026-12-06  
 **Branch:** `research/ttwd-weight-dictionary`  
-**Harnesses:** [ttwd_expert_transfer_pareto.mm](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/tools/ttwd/ttwd_expert_transfer_pareto.mm) (`41` protocols/levels) and [ttwd_pareto_final_ab.mm](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/tools/ttwd/ttwd_pareto_final_ab.mm) (`9`-candidate 5-round paired interleaved cold-SSD A/B + verified `MTLIOCommandQueue` suite)  
+**Harnesses:** [ttwd_expert_transfer_pareto.mm](../../../tools/ttwd/ttwd_expert_transfer_pareto.mm) (`41` protocols/levels) and [ttwd_pareto_final_ab.mm](../../../tools/ttwd/ttwd_pareto_final_ab.mm) (`9`-candidate 5-round paired interleaved cold-SSD A/B + verified `MTLIOCommandQueue` suite)  
 **Physical Hardware:** TTDD Apple M2 Cluster (`node1` Rank 0, `node2` Rank 1, `node3` Rank 2 — Mac mini M2, 8 GB Unified Memory, 256 GB Apple NVMe SSD, macOS 26/27 SDK)  
 **Machine-Readable Datasets:**
-- [pareto_node1.json](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/pareto_node1.json), [pareto_protocols_node1.csv](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/pareto_protocols_node1.csv)
-- [pareto_node2.json](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/pareto_node2.json), [pareto_protocols_node2.csv](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/pareto_protocols_node2.csv)
-- [pareto_node3_p2.json](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/pareto_node3_p2.json)
-- [pareto_final_ab_node1.json](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/pareto_final_ab_node1.json), [pareto_final_ab_node2.json](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/pareto_final_ab_node2.json), [pareto_final_ab_summary.csv](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/pareto_final_ab_summary.csv)
-- [mtlio_fixed_node1.json](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/mtlio_fixed_node1.json)
+- [pareto_node1.json](data/pareto_node1.json), [pareto_protocols_node1.csv](data/pareto_protocols_node1.csv)
+- [pareto_node2.json](data/pareto_node2.json), [pareto_protocols_node2.csv](data/pareto_protocols_node2.csv)
+- [pareto_node3_p2.json](data/pareto_node3_p2.json)
+- [pareto_final_ab_node1.json](data/pareto_final_ab_node1.json), [pareto_final_ab_node2.json](data/pareto_final_ab_node2.json), [pareto_final_ab_summary.csv](data/pareto_final_ab_summary.csv)
+- [mtlio_fixed_node1.json](data/mtlio_fixed_node1.json)
 
 ---
 
@@ -59,7 +59,7 @@ We evaluated four expert wire layouts combined with 15 codec families/levels (`L
 
 ## 4. Full 41-Protocol Sweep Results (`node1` Rank 0 & `node2` Rank 1)
 
-*All protocols `00`–`35` below use `F_NOCACHE` cold-SSD reads (`3.0 GiB` eviction before every phase) and passed `exact=OK`. Full 28-column metrics are in [pareto_protocols_node1.csv](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/pareto_protocols_node1.csv) and [pareto_protocols_node2.csv](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/pareto_protocols_node2.csv).*
+*All protocols `00`–`35` below use `F_NOCACHE` cold-SSD reads (`3.0 GiB` eviction before every phase) and passed `exact=OK`. Full 28-column metrics are in [pareto_protocols_node1.csv](data/pareto_protocols_node1.csv) and [pareto_protocols_node2.csv](data/pareto_protocols_node2.csv).*
 
 | Protocol ID | Wire Layout | Offline Encode (`ms/exp`) | Logical Ratio | **16K Phys SSD Savings** | 1-Core RAM Decode (`GiB/s`) | `QD=1` Net (`GiB/s`) | **`QD=4` Sync Net (`GiB/s`)** | `QD=4` Batch (`ms`) | **Pipelined Net (`GiB/s`)** | `QD=4` CPU% |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -112,7 +112,7 @@ Notice `PlanarZeroScatter` across **nine Zstandard levels**:
 
 ## 5. Definitive 5-Round Paired Interleaved Cold-SSD Head-to-Head (`768` Experts/Container)
 
-To eliminate run-to-run NVMe drift and test **Hybrid Split-Stream Planar Codecs** (`A5`, `A6`), [ttwd_pareto_final_ab.mm](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/tools/ttwd/ttwd_pareto_final_ab.mm) materialized 9 candidate containers simultaneously (`768` experts each) on both `node1` (Rank 0) and `node2` (Rank 1) and ran **5 alternating forward/reverse rounds** (`A0..A8`, `A8..A0`, …) with a `2.0 GiB` `F_NOCACHE` eviction sweep before every single measurement (`100%` `exact=OK`, `0 B` swap delta):
+To eliminate run-to-run NVMe drift and test **Hybrid Split-Stream Planar Codecs** (`A5`, `A6`), [ttwd_pareto_final_ab.mm](../../../tools/ttwd/ttwd_pareto_final_ab.mm) materialized 9 candidate containers simultaneously (`768` experts each) on both `node1` (Rank 0) and `node2` (Rank 1) and ran **5 alternating forward/reverse rounds** (`A0..A8`, `A8..A0`, …) with a `2.0 GiB` `F_NOCACHE` eviction sweep before every single measurement (`100%` `exact=OK`, `0 B` swap delta):
 
 ### 5.1 `node1` (Rank 0 — 5-Round Paired Mean & Median)
 
@@ -130,7 +130,7 @@ To eliminate run-to-run NVMe drift and test **Hybrid Split-Stream Planar Codecs*
 
 ### 5.2 `node2` (Rank 1 — 5-Round Paired Median & Mean)
 
-*(On `node2`, occasional background macOS NVMe GC/trim paused a single round on `A0`/`A1`/`A2`/`A5`; paired 5-round medians cancel that single-round spike cleanly, with both medians and means reported in [pareto_final_ab_summary.csv](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/pareto_final_ab_summary.csv)):*
+*(On `node2`, occasional background macOS NVMe GC/trim paused a single round on `A0`/`A1`/`A2`/`A5`; paired 5-round medians cancel that single-round spike cleanly, with both medians and means reported in [pareto_final_ab_summary.csv](data/pareto_final_ab_summary.csv)):*
 
 | Candidate Protocol | **16K SSD Sav%** | 1-Core RAM Decode | **Sync `QD=4` Median (`GiB/s`)** | Sync `QD=4` vs Raw | **Pipelined Median (`GiB/s`)** | Pipelined vs Raw | `QD=4` CPU% |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -148,7 +148,7 @@ To eliminate run-to-run NVMe drift and test **Hybrid Split-Stream Planar Codecs*
 
 ## 6. Apple `MTLIOCommandQueue` Hardware/Kernel Decompression Investigation
 
-We also evaluated Apple's Metal Fast Resource Loading (`MTLIOCommandQueue` + `MTLIOCreateCompressionContext`, `64 KiB` chunks, `exact=OK` across all 5 modes in [mtlio_fixed_node1.json](file:///Users/andreborchert/Downloads/TinyTitan_Datacenter/docs/research/ttwd/data/mtlio_fixed_node1.json)):
+We also evaluated Apple's Metal Fast Resource Loading (`MTLIOCommandQueue` + `MTLIOCreateCompressionContext`, `64 KiB` chunks, `exact=OK` across all 5 modes in [mtlio_fixed_node1.json](data/mtlio_fixed_node1.json)):
 
 1. **Two Critical `MTLIOCompressionContext` Implementation Pitfalls Discovered & Solved:**
    - **Async Pointer Retention:** `MTLIOCompressionContextAppendData(ctx, ptr, len)` queues compression asynchronously on background worker threads and **does not copy `ptr` immediately**; callers must keep every appended slice buffer alive until `MTLIOFlushAndDestroyCompressionContext(ctx)` returns, or background chunks silently compress overwritten/freed memory!
