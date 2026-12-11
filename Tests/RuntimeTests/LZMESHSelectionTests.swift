@@ -1,5 +1,5 @@
+import Core
 import Foundation
-import Package
 import XCTest
 @testable import Runtime
 
