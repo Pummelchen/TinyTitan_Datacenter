@@ -54,6 +54,7 @@ internal struct DecodeGDNHandles {
     let attnDown: MTLBuffer
     let attnUp: MTLBuffer
     let attnInject: MTLBuffer
+    let attnInjectIsBF16: Bool
     let fusedInProj: GDNFusedInProjWeight
     let conv: MTLBuffer
     let aLog: MTLBuffer
@@ -82,6 +83,7 @@ internal struct DecodeQSAHandles {
     let attnDown: MTLBuffer
     let attnUp: MTLBuffer
     let attnInject: MTLBuffer
+    let attnInjectIsBF16: Bool
     let fusedInProj: QSAFusedInProjWeight
     let qNorm: MTLBuffer
     let kNorm: MTLBuffer
@@ -105,6 +107,7 @@ internal struct PLEFusedProjWeight {
 
 internal struct DecodePLEHandles {
     let l0Inject: MTLBuffer
+    let l0InjectIsBF16: Bool
     let fusedProj: PLEFusedProjWeight
     let normKey: MTLBuffer
     let normQuery: MTLBuffer
@@ -636,11 +639,11 @@ extension DistributedBackend: DistributedQSAObserving {
         let wide = configuration.hiddenDim * configuration.hcStreams
         let streams = configuration.hcStreams
         let l0Pref = try hcPrefix(layer: 0, phase: .mlp)
-        let l0InjectWeight = try q8WeightBuffer(
+        let l0InjectRecord = try denseWeightBuffer(
             named: l0Pref + ".block_inject_weight.weight",
             shape: [UInt64(streams), UInt64(wide)],
             logicalRange: nil, logicalDimension: 0,
-            expectedBytes: streams * (wide / 64) * 68
+            q8ExpectedBytes: streams * (wide / 64) * 68, label: "attn l0 inject"
         )
         let prefix = "model.language_model.layers.1.ple"
         let fusedPLEWeight = try ensurePLEFusedProjWeight()
@@ -654,7 +657,8 @@ extension DistributedBackend: DistributedQSAObserving {
             convBuf = try bf16Buffer(named: prefix + ".conv1d", shape: [UInt64(wide), 4], label: "conv1d")
         }
         let built = DecodePLEHandles(
-            l0Inject: l0InjectWeight, fusedProj: fusedPLEWeight,
+            l0Inject: l0InjectRecord.buffer, l0InjectIsBF16: l0InjectRecord.isBF16,
+            fusedProj: fusedPLEWeight,
             normKey: normKeyBuf, normQuery: normQueryBuf, normConv: normConvBuf, conv: convBuf
         )
         additionalState.decodePLEHandles = built
@@ -714,6 +718,7 @@ extension DistributedBackend: DistributedQSAObserving {
         }
         let ph = try ensureDecodePLEHandles()
         let l0InjectWeight = ph.l0Inject
+        let l0InjectIsBF16 = ph.l0InjectIsBF16
         let fusedPLEWeight = ph.fusedProj
         let normKeyBuf = ph.normKey
         let normQueryBuf = ph.normQuery
@@ -736,11 +741,11 @@ extension DistributedBackend: DistributedQSAObserving {
                 ?? context.commandQueue.makeCommandBuffer(),
                let enc = command.makeComputeCommandEncoder()
             {
-                MetalOps.dispatchInlineQ8GEMV(
-                    context: context, encoder: enc,
-                    tiles: l0InjectWeight, x: state.normedWide, y: scratchHCLogits,
+                dispatchDenseGEMV(
+                    isBF16: l0InjectIsBF16, encoder: enc,
+                    weights: l0InjectWeight, x: state.normedWide, y: scratchHCLogits,
                     rows: streams, cols: wide
-                )
+                   )
                 MetalOps.dispatchHCWriteInjectLogits(
                     context: context, encoder: enc,
                     wide: state.wideResidual, blockOut: layer0MOEBuf,
@@ -778,11 +783,11 @@ extension DistributedBackend: DistributedQSAObserving {
             guard let enc = command.makeComputeCommandEncoder() else {
                 throw MetalBackendError.encoderCreationFailed
             }
-            MetalOps.dispatchInlineQ8GEMV(
-                context: context, encoder: enc,
-                tiles: l0InjectWeight, x: state.normedWide, y: scratchHCLogits,
+            dispatchDenseGEMV(
+                isBF16: l0InjectIsBF16, encoder: enc,
+                weights: l0InjectWeight, x: state.normedWide, y: scratchHCLogits,
                 rows: streams, cols: wide
-            )
+               )
             MetalOps.dispatchHCWriteInjectLogits(
                 context: context, encoder: enc,
                 wide: state.wideResidual, blockOut: layer0MOEBuf,
@@ -1065,16 +1070,20 @@ extension DistributedBackend: DistributedQSAObserving {
             logicalRange: nil, logicalDimension: 0,
             expectedBytes: wide * (configuration.hcLowRank / 64) * 68
         )
-        let pendingWrite: (injectWeight: MTLBuffer, moeOutput: [Float])?
+        let pendingWrite: (injectWeight: MTLBuffer, injectIsBF16: Bool, moeOutput: [Float])?
         if let prevLayer = pendingMLPWriteLayer, let prevMOE = pendingMOEOutput {
             let prevPref = try hcPrefix(layer: prevLayer, phase: .mlp)
-            let injectWeight = try q8WeightBuffer(
+            let injectRecord = try denseWeightBuffer(
                 named: prevPref + ".block_inject_weight.weight",
                 shape: [UInt64(configuration.hcStreams), UInt64(wide)],
                 logicalRange: nil, logicalDimension: 0,
-                expectedBytes: configuration.hcStreams * (wide / 64) * 68
+                q8ExpectedBytes: configuration.hcStreams * (wide / 64) * 68,
+                label: "pending inject"
             )
-            pendingWrite = (injectWeight: injectWeight, moeOutput: prevMOE)
+            pendingWrite = (
+                injectWeight: injectRecord.buffer, injectIsBF16: injectRecord.isBF16,
+                moeOutput: prevMOE
+            )
         } else {
             pendingWrite = nil
         }
@@ -1181,14 +1190,16 @@ extension DistributedBackend: DistributedQSAObserving {
             logicalDimension: 1,
             expectedBytes: configuration.hiddenDim * (localV / 64) * 68
         )
-        let attnInject = try q8WeightBuffer(
+        let attnInjectRecord = try denseWeightBuffer(
             named: hcPref + ".block_inject_weight.weight",
             shape: [UInt64(configuration.hcStreams), UInt64(wide)],
             logicalRange: nil, logicalDimension: 0,
-            expectedBytes: configuration.hcStreams * (wide / 64) * 68
+            q8ExpectedBytes: configuration.hcStreams * (wide / 64) * 68,
+            label: "attn inject"
         )
         let built = DecodeGDNHandles(
-            attnNorm: hcNorm, attnDown: hcDown, attnUp: hcUp, attnInject: attnInject,
+            attnNorm: hcNorm, attnDown: hcDown, attnUp: hcUp,
+            attnInject: attnInjectRecord.buffer, attnInjectIsBF16: attnInjectRecord.isBF16,
             fusedInProj: fusedInProjBuf, conv: convBuffer,
             aLog: aLogBuf, dtBias: dtBiasBuf, norm: norm, outProj: outProjBuf
         )
@@ -1211,10 +1222,13 @@ extension DistributedBackend: DistributedQSAObserving {
         if prof { cp.record(op: .gpuAttnEncode, flags: CausalEventFlags.start, layer: layerU8) }
         defer { if prof { cp.record(op: .gpuAttnEncode, flags: CausalEventFlags.end, layer: layerU8) } }
         let h = try ensureDecodeGDNHandles(layer: layer)
-        let pendingWriteBuf: (injectWeight: MTLBuffer, moeBuf: MTLBuffer)?
+        let pendingWriteBuf: (injectWeight: MTLBuffer, injectIsBF16: Bool, moeBuf: MTLBuffer)?
         if let prevLayer = pendingMLPWriteLayer, let prevBuf = pendingMOEBuf {
-            let injectWeight = try ensureDecodeMLPInjectWeight(layer: prevLayer)
-            pendingWriteBuf = (injectWeight: injectWeight, moeBuf: prevBuf)
+            let injectRecord = try ensureDecodeMLPInjectRecord(layer: prevLayer)
+            pendingWriteBuf = (
+                injectWeight: injectRecord.buffer, injectIsBF16: injectRecord.isBF16,
+                moeBuf: prevBuf
+            )
         } else {
             pendingWriteBuf = nil
         }
@@ -1268,7 +1282,7 @@ extension DistributedBackend: DistributedQSAObserving {
         _ command: MTLCommandBuffer,
         layer: Int,
         handles h: DecodeGDNHandles,
-        pendingMLPWriteBuf: (injectWeight: MTLBuffer, moeBuf: MTLBuffer)?
+        pendingMLPWriteBuf: (injectWeight: MTLBuffer, injectIsBF16: Bool, moeBuf: MTLBuffer)?
     ) throws {
         let localQ = configuration.gdnLocalKeyHeads * configuration.gdnKeyDim
         let localV = configuration.gdnLocalValueHeads * configuration.gdnValueDim
@@ -1285,11 +1299,11 @@ extension DistributedBackend: DistributedQSAObserving {
             throw MetalBackendError.encoderCreationFailed
         }
         if let pending = pendingMLPWriteBuf {
-            MetalOps.dispatchInlineQ8GEMV(
-                context: context, encoder: enc,
-                tiles: pending.injectWeight, x: state.normedWide, y: scratchHCLogits,
+            dispatchDenseGEMV(
+                isBF16: pending.injectIsBF16, encoder: enc,
+                weights: pending.injectWeight, x: state.normedWide, y: scratchHCLogits,
                 rows: configuration.hcStreams, cols: wide
-            )
+               )
             if MetalContext.useFusedInjectNorm {
                 MetalOps.dispatchHCWriteInjectAndRMSNorm(
                     context: context, encoder: enc,
@@ -1412,11 +1426,11 @@ extension DistributedBackend: DistributedQSAObserving {
                 rows: configuration.hiddenDim, cols: localV, roundFP16Rows: configuration.hiddenDim,
                 xIsExactFP16: true
             )
-            MetalOps.dispatchInlineQ8GEMV(
-                context: context, encoder: tailEnc,
-                tiles: h.attnInject, x: state.normedWide, y: scratchHCLogits,
+            dispatchDenseGEMV(
+                isBF16: h.attnInjectIsBF16, encoder: tailEnc,
+                weights: h.attnInject, x: state.normedWide, y: scratchHCLogits,
                 rows: configuration.hcStreams, cols: wide
-            )
+               )
             tailEnc.endEncoding()
         } else {
             MetalOps.dispatchInlineQ8GEMV(
@@ -1426,11 +1440,11 @@ extension DistributedBackend: DistributedQSAObserving {
                 xIsExactFP16: true
             )
             if Self.preAttnInjectEnabled {
-                MetalOps.dispatchInlineQ8GEMV(
-                    context: context, encoder: enc,
-                    tiles: h.attnInject, x: state.normedWide, y: scratchHCLogits,
+                dispatchDenseGEMV(
+                    isBF16: h.attnInjectIsBF16, encoder: enc,
+                    weights: h.attnInject, x: state.normedWide, y: scratchHCLogits,
                     rows: configuration.hcStreams, cols: wide
-                )
+                   )
             }
             enc.endEncoding()
         }
@@ -1453,10 +1467,13 @@ extension DistributedBackend: DistributedQSAObserving {
             )
         }
         let h = try ensureDecodeGDNHandles(layer: layer)
-        let pendingWriteBuf: (injectWeight: MTLBuffer, moeBuf: MTLBuffer)?
+        let pendingWriteBuf: (injectWeight: MTLBuffer, injectIsBF16: Bool, moeBuf: MTLBuffer)?
         if let prevLayer = pendingMLPWriteLayer, let prevBuf = pendingMOEBuf {
-            let injectWeight = try ensureDecodeMLPInjectWeight(layer: prevLayer)
-            pendingWriteBuf = (injectWeight: injectWeight, moeBuf: prevBuf)
+            let injectRecord = try ensureDecodeMLPInjectRecord(layer: prevLayer)
+            pendingWriteBuf = (
+                injectWeight: injectRecord.buffer, injectIsBF16: injectRecord.isBF16,
+                moeBuf: prevBuf
+            )
         } else {
             pendingWriteBuf = nil
         }
@@ -1471,7 +1488,7 @@ extension DistributedBackend: DistributedQSAObserving {
     private func performGDNToBufferFast(
         layer: Int,
         handles h: DecodeGDNHandles,
-        pendingMLPWriteBuf: (injectWeight: MTLBuffer, moeBuf: MTLBuffer)?,
+        pendingMLPWriteBuf: (injectWeight: MTLBuffer, injectIsBF16: Bool, moeBuf: MTLBuffer)?,
         whileGPUWaiting: (() throws -> Void)? = nil
     ) throws {
         try gpu("gdn.fused", whileWaiting: whileGPUWaiting) { command in
@@ -1482,12 +1499,15 @@ extension DistributedBackend: DistributedQSAObserving {
     private func performGDN(
         layer: Int, position: Int, input: [Float],
         fusedHC: (norm: MTLBuffer, down: MTLBuffer, up: MTLBuffer)? = nil,
-        pendingMLPWrite: (injectWeight: MTLBuffer, moeOutput: [Float])? = nil
+        pendingMLPWrite: (injectWeight: MTLBuffer, injectIsBF16: Bool, moeOutput: [Float])? = nil
     ) throws -> [Float] {
-        let pendingWriteBuf: (injectWeight: MTLBuffer, moeBuf: MTLBuffer)?
+        let pendingWriteBuf: (injectWeight: MTLBuffer, injectIsBF16: Bool, moeBuf: MTLBuffer)?
         if let pending = pendingMLPWrite {
             try copy(pending.moeOutput, to: state.blockOut)
-            pendingWriteBuf = (injectWeight: pending.injectWeight, moeBuf: state.blockOut)
+            pendingWriteBuf = (
+                injectWeight: pending.injectWeight, injectIsBF16: pending.injectIsBF16,
+                moeBuf: state.blockOut
+            )
         } else {
             pendingWriteBuf = nil
         }
@@ -1583,7 +1603,7 @@ extension DistributedBackend: DistributedQSAObserving {
     private func performGDNToBuffer(
         layer: Int, position: Int, input: [Float],
         fusedHC: (norm: MTLBuffer, down: MTLBuffer, up: MTLBuffer)? = nil,
-        pendingMLPWriteBuf: (injectWeight: MTLBuffer, moeBuf: MTLBuffer)? = nil
+        pendingMLPWriteBuf: (injectWeight: MTLBuffer, injectIsBF16: Bool, moeBuf: MTLBuffer)? = nil
     ) throws {
         let keyHeads = configuration.gdnLocalKeyHeads * 4
         let valueHeads = configuration.gdnLocalValueHeads * 4
@@ -1686,11 +1706,11 @@ extension DistributedBackend: DistributedQSAObserving {
                 throw MetalBackendError.encoderCreationFailed
             }
             if let pending = pendingMLPWriteBuf {
-                MetalOps.dispatchInlineQ8GEMV(
-                    context: context, encoder: enc,
-                    tiles: pending.injectWeight, x: state.normedWide, y: scratchHCLogits,
+                dispatchDenseGEMV(
+                    isBF16: pending.injectIsBF16, encoder: enc,
+                    weights: pending.injectWeight, x: state.normedWide, y: scratchHCLogits,
                     rows: configuration.hcStreams, cols: wide
-                )
+                   )
                 MetalOps.dispatchHCWriteInjectLogits(
                     context: context, encoder: enc,
                     wide: state.wideResidual, blockOut: pending.moeBuf,
@@ -2376,16 +2396,20 @@ extension DistributedBackend: DistributedQSAObserving {
             logicalRange: nil, logicalDimension: 0,
             expectedBytes: wide * (configuration.hcLowRank / 64) * 68
         )
-        let pendingWrite: (injectWeight: MTLBuffer, moeOutput: [Float])?
+        let pendingWrite: (injectWeight: MTLBuffer, injectIsBF16: Bool, moeOutput: [Float])?
         if let prevLayer = pendingMLPWriteLayer, let prevMOE = pendingMOEOutput {
             let prevPref = try hcPrefix(layer: prevLayer, phase: .mlp)
-            let injectWeight = try q8WeightBuffer(
+            let injectRecord = try denseWeightBuffer(
                 named: prevPref + ".block_inject_weight.weight",
                 shape: [UInt64(configuration.hcStreams), UInt64(wide)],
                 logicalRange: nil, logicalDimension: 0,
-                expectedBytes: configuration.hcStreams * (wide / 64) * 68
+                q8ExpectedBytes: configuration.hcStreams * (wide / 64) * 68,
+                label: "pending inject"
             )
-            pendingWrite = (injectWeight: injectWeight, moeOutput: prevMOE)
+            pendingWrite = (
+                injectWeight: injectRecord.buffer, injectIsBF16: injectRecord.isBF16,
+                moeOutput: prevMOE
+            )
         } else {
             pendingWrite = nil
         }
@@ -2436,14 +2460,16 @@ extension DistributedBackend: DistributedQSAObserving {
             logicalDimension: 1,
             expectedBytes: configuration.hiddenDim * (localOCols / 64) * 68
         )
-        let attnInject = try q8WeightBuffer(
+        let attnInjectRecord = try denseWeightBuffer(
             named: hcPref + ".block_inject_weight.weight",
             shape: [UInt64(configuration.hcStreams), UInt64(wide)],
             logicalRange: nil, logicalDimension: 0,
-            expectedBytes: configuration.hcStreams * (wide / 64) * 68
+            q8ExpectedBytes: configuration.hcStreams * (wide / 64) * 68,
+            label: "attn inject"
         )
         let built = DecodeQSAHandles(
-            attnNorm: hcNorm, attnDown: hcDown, attnUp: hcUp, attnInject: attnInject,
+            attnNorm: hcNorm, attnDown: hcDown, attnUp: hcUp,
+            attnInject: attnInjectRecord.buffer, attnInjectIsBF16: attnInjectRecord.isBF16,
             fusedInProj: fusedInProj, qNorm: qNorm, kNorm: kNorm,
             iqNorm: iqNorm, ikNorm: ikNorm, oProj: oProjBuf
         )
@@ -2552,10 +2578,13 @@ extension DistributedBackend: DistributedQSAObserving {
         if prof { cp.record(op: .gpuAttnEncode, flags: CausalEventFlags.start, layer: layerU8) }
         defer { if prof { cp.record(op: .gpuAttnEncode, flags: CausalEventFlags.end, layer: layerU8) } }
         let h = try ensureDecodeQSAHandles(layer: layer)
-        let pendingWriteBuf: (injectWeight: MTLBuffer, moeBuf: MTLBuffer)?
+        let pendingWriteBuf: (injectWeight: MTLBuffer, injectIsBF16: Bool, moeBuf: MTLBuffer)?
         if let prevLayer = pendingMLPWriteLayer, let prevBuf = pendingMOEBuf {
-            let injectWeight = try ensureDecodeMLPInjectWeight(layer: prevLayer)
-            pendingWriteBuf = (injectWeight: injectWeight, moeBuf: prevBuf)
+            let injectRecord = try ensureDecodeMLPInjectRecord(layer: prevLayer)
+            pendingWriteBuf = (
+                injectWeight: injectRecord.buffer, injectIsBF16: injectRecord.isBF16,
+                moeBuf: prevBuf
+            )
         } else {
             pendingWriteBuf = nil
         }
@@ -2577,11 +2606,11 @@ extension DistributedBackend: DistributedQSAObserving {
         let wide = configuration.hcStreams * configuration.hiddenDim
         let localOCols = configuration.qsaLocalQHeads * configuration.qsaHeadDim
         if let pending = pendingWriteBuf {
-            MetalOps.dispatchInlineQ8GEMV(
-                context: context, encoder: enc,
-                tiles: pending.injectWeight, x: state.normedWide, y: scratchHCLogits,
+            dispatchDenseGEMV(
+                isBF16: pending.injectIsBF16, encoder: enc,
+                weights: pending.injectWeight, x: state.normedWide, y: scratchHCLogits,
                 rows: configuration.hcStreams, cols: wide
-            )
+               )
             if MetalContext.useFusedInjectNorm {
                 MetalOps.dispatchHCWriteInjectAndRMSNorm(
                     context: context, encoder: enc,
@@ -2685,11 +2714,11 @@ extension DistributedBackend: DistributedQSAObserving {
                 rows: configuration.hiddenDim, cols: localOCols,
                 roundFP16Rows: configuration.hiddenDim
             )
-            MetalOps.dispatchInlineQ8GEMV(
-                context: context, encoder: tailEnc,
-                tiles: h.attnInject, x: state.normedWide, y: scratchHCLogits,
+            dispatchDenseGEMV(
+                isBF16: h.attnInjectIsBF16, encoder: tailEnc,
+                weights: h.attnInject, x: state.normedWide, y: scratchHCLogits,
                 rows: configuration.hcStreams, cols: wide
-            )
+               )
             tailEnc.endEncoding()
         } else {
             MetalOps.dispatchInlineQ8GEMV(
@@ -2699,11 +2728,11 @@ extension DistributedBackend: DistributedQSAObserving {
                 roundFP16Rows: configuration.hiddenDim
             )
             if Self.preAttnInjectEnabled {
-                MetalOps.dispatchInlineQ8GEMV(
-                    context: context, encoder: enc,
-                    tiles: h.attnInject, x: state.normedWide, y: scratchHCLogits,
+                dispatchDenseGEMV(
+                    isBF16: h.attnInjectIsBF16, encoder: enc,
+                    weights: h.attnInject, x: state.normedWide, y: scratchHCLogits,
                     rows: configuration.hcStreams, cols: wide
-                )
+                   )
             }
             enc.endEncoding()
         }
@@ -2798,10 +2827,13 @@ extension DistributedBackend: DistributedQSAObserving {
             )
         }
         let h = try ensureDecodeQSAHandles(layer: layer)
-        let pendingWriteBuf: (injectWeight: MTLBuffer, moeBuf: MTLBuffer)?
+        let pendingWriteBuf: (injectWeight: MTLBuffer, injectIsBF16: Bool, moeBuf: MTLBuffer)?
         if let prevLayer = pendingMLPWriteLayer, let prevBuf = pendingMOEBuf {
-            let injectWeight = try ensureDecodeMLPInjectWeight(layer: prevLayer)
-            pendingWriteBuf = (injectWeight: injectWeight, moeBuf: prevBuf)
+            let injectRecord = try ensureDecodeMLPInjectRecord(layer: prevLayer)
+            pendingWriteBuf = (
+                injectWeight: injectRecord.buffer, injectIsBF16: injectRecord.isBF16,
+                moeBuf: prevBuf
+            )
         } else {
             pendingWriteBuf = nil
         }
@@ -2821,12 +2853,15 @@ extension DistributedBackend: DistributedQSAObserving {
     private func performQSA(
         layer: Int, position: Int, input: [Float],
         fusedHC: (norm: MTLBuffer, down: MTLBuffer, up: MTLBuffer)? = nil,
-        pendingMLPWrite: (injectWeight: MTLBuffer, moeOutput: [Float])? = nil
+        pendingMLPWrite: (injectWeight: MTLBuffer, injectIsBF16: Bool, moeOutput: [Float])? = nil
     ) throws -> (output: [Float], observation: DistributedQSAObservation) {
-        let pendingWriteBuf: (injectWeight: MTLBuffer, moeBuf: MTLBuffer)?
+        let pendingWriteBuf: (injectWeight: MTLBuffer, injectIsBF16: Bool, moeBuf: MTLBuffer)?
         if let pending = pendingMLPWrite {
             try copy(pending.moeOutput, to: state.blockOut)
-            pendingWriteBuf = (injectWeight: pending.injectWeight, moeBuf: state.blockOut)
+            pendingWriteBuf = (
+                injectWeight: pending.injectWeight, injectIsBF16: pending.injectIsBF16,
+                moeBuf: state.blockOut
+            )
         } else {
             pendingWriteBuf = nil
         }
@@ -2840,7 +2875,7 @@ extension DistributedBackend: DistributedQSAObserving {
     private func performQSAToBuffer(
         layer: Int, position: Int, input: [Float],
         fusedHC: (norm: MTLBuffer, down: MTLBuffer, up: MTLBuffer)? = nil,
-        pendingMLPWriteBuf: (injectWeight: MTLBuffer, moeBuf: MTLBuffer)? = nil,
+        pendingMLPWriteBuf: (injectWeight: MTLBuffer, injectIsBF16: Bool, moeBuf: MTLBuffer)? = nil,
         preResolvedHandles: DecodeQSAHandles? = nil,
         whileGPUWaiting: (() throws -> Void)? = nil
     ) throws -> DistributedQSAObservation {
@@ -2880,11 +2915,11 @@ extension DistributedBackend: DistributedQSAObserving {
                 throw MetalBackendError.encoderCreationFailed
             }
             if let pending = pendingMLPWriteBuf {
-                MetalOps.dispatchInlineQ8GEMV(
-                    context: context, encoder: enc,
-                    tiles: pending.injectWeight, x: state.normedWide, y: scratchHCLogits,
+                dispatchDenseGEMV(
+                    isBF16: pending.injectIsBF16, encoder: enc,
+                    weights: pending.injectWeight, x: state.normedWide, y: scratchHCLogits,
                     rows: configuration.hcStreams, cols: wide
-                )
+                   )
                 if let hc = fusedHC, MetalContext.useFusedInjectNorm {
                     MetalOps.dispatchHCWriteInjectAndRMSNorm(
                         context: context, encoder: enc,
@@ -2982,11 +3017,11 @@ extension DistributedBackend: DistributedQSAObserving {
                     roundFP16Rows: configuration.hiddenDim
                 )
                 if Self.preAttnInjectEnabled && fusedHC != nil {
-                    MetalOps.dispatchInlineQ8GEMV(
-                        context: context, encoder: enc,
-                        tiles: h.attnInject, x: state.normedWide, y: scratchHCLogits,
+                    dispatchDenseGEMV(
+                        isBF16: h.attnInjectIsBF16, encoder: enc,
+                        weights: h.attnInject, x: state.normedWide, y: scratchHCLogits,
                         rows: configuration.hcStreams, cols: wide
-                    )
+                       )
                 }
             }
             enc.endEncoding()

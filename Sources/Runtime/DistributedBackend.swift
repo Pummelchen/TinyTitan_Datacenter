@@ -1395,6 +1395,13 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         try ensureDecodeMLPHandles(layer: layer).mlpInject
     }
 
+    /// The layer's MLP inject weight together with its storage precision, for
+    /// dispatch sites that must pick between the Q8 and bf16 kernels.
+    func ensureDecodeMLPInjectRecord(layer: Int) throws -> (buffer: MTLBuffer, isBF16: Bool) {
+        let handles = try ensureDecodeMLPHandles(layer: layer)
+        return (handles.mlpInject, handles.mlpInjectIsBF16)
+    }
+
     private func encodeSpeculativeRouterProbe(
         targetLayer: Int, routerOutOffset: Int, encoder enc: MTLComputeCommandEncoder
     ) throws {
@@ -1871,6 +1878,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let wide = configuration.hcStreams * configuration.hiddenDim
         let h = try ensureDecodeMLPHandles(layer: layer)
         let injectWeight = h.attnInject
+        let injectIsBF16 = h.attnInjectIsBF16
         let mlpNorm = h.mlpNorm
         let downWeight = h.mlpDown
         let upWeight = h.mlpUp
@@ -1880,9 +1888,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             guard let enc = command.makeComputeCommandEncoder() else {
                 throw MetalBackendError.encoderCreationFailed
             }
-            MetalOps.dispatchInlineQ8GEMV(
-                context: context, encoder: enc,
-                tiles: injectWeight, x: state.normedWide, y: scratchHCLogits,
+            dispatchDenseGEMV(
+                isBF16: injectIsBF16, encoder: enc,
+                weights: injectWeight, x: state.normedWide, y: scratchHCLogits,
                 rows: configuration.hcStreams, cols: wide
             )
             MetalOps.dispatchHCWriteInjectLogits(
@@ -5104,7 +5112,7 @@ extension DistributedBackend {
         let shardSize = vocabularySize / 4
         let offset = Int(rank.rawValue) * shardSize
         let wide = configuration.hcStreams * configuration.hiddenDim
-        let injectWeight = try ensureDecodeMLPInjectWeight(layer: pendingMLPWriteLayer)
+        let injectRecord = try ensureDecodeMLPInjectRecord(layer: pendingMLPWriteLayer)
         let fh: DecodeFinalHandles
         if let cached = decodeFinalHandles {
             fh = cached
@@ -5136,9 +5144,9 @@ extension DistributedBackend {
             guard let enc = command.makeComputeCommandEncoder() else {
                 throw MetalBackendError.encoderCreationFailed
             }
-            MetalOps.dispatchInlineQ8GEMV(
-                context: context, encoder: enc,
-                tiles: injectWeight, x: state.normedWide, y: scratchHCLogits,
+            dispatchDenseGEMV(
+                isBF16: injectRecord.isBF16, encoder: enc,
+                weights: injectRecord.buffer, x: state.normedWide, y: scratchHCLogits,
                 rows: configuration.hcStreams, cols: wide
             )
             if MetalContext.useFusedInjectNorm {
