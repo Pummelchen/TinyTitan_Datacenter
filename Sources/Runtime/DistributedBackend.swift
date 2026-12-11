@@ -164,6 +164,9 @@ private struct DistributedWeightKey: Hashable {
 
 internal struct DistributedSharedWeights {
     let fusedGateUpScalar: MTLBuffer
+    /// Promoted bf16 gate record; nil means the gate is the last Q8 row of
+    /// `fusedGateUpScalar` and every consumer uses the inline-Q8 path.
+    let gateBF16: MTLBuffer?
     let down: MTLBuffer
     let channels: Int
     let rowBytes: Int
@@ -1214,10 +1217,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             let rTicket = context.encodeRouterReadySignal(into: command)
             if let enc2 = command.makeComputeCommandEncoder() {
                 let weights = h.sharedWeights
-                MetalOps.dispatchInlineQ8GEMV(
-                    context: context, encoder: enc2,
-                    tiles: weights.fusedGateUpScalar, x: scratchHCOut, y: scratchSharedGateUpScalar,
-                    rows: 2 * weights.channels + 1, cols: configuration.hiddenDim, xIsExactFP16: true
+                dispatchSharedGateUpScalar(
+                    weights: weights, encoder: enc2,
+                    x: scratchHCOut, y: scratchSharedGateUpScalar, xIsExactFP16: true
                 )
                 MetalOps.dispatchSharedSwiGLUFP16(
                     context: context, encoder: enc2,
@@ -1281,10 +1283,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                             ?? context.commandQueue.makeCommandBuffer(),
                            let senc = scb.makeComputeCommandEncoder()
                         {
-                            MetalOps.dispatchInlineQ8GEMV(
-                                context: context, encoder: senc,
-                                tiles: weights.fusedGateUpScalar, x: scratchHCOut, y: scratchSharedGateUpScalar,
-                                rows: 2 * weights.channels + 1, cols: configuration.hiddenDim
+                            dispatchSharedGateUpScalar(
+                                weights: weights, encoder: senc,
+                                x: scratchHCOut, y: scratchSharedGateUpScalar
                             )
                             MetalOps.dispatchSharedSwiGLUFP16(
                                 context: context, encoder: senc,
@@ -1821,10 +1822,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         guard let enc2 = command.makeComputeCommandEncoder() else {
             throw MetalBackendError.encoderCreationFailed
         }
-        MetalOps.dispatchInlineQ8GEMV(
-            context: context, encoder: enc2,
-            tiles: weights.fusedGateUpScalar, x: scratchHCOut, y: scratchSharedGateUpScalar,
-            rows: 2 * weights.channels + 1, cols: configuration.hiddenDim, xIsExactFP16: true
+        dispatchSharedGateUpScalar(
+            weights: weights, encoder: enc2,
+            x: scratchHCOut, y: scratchSharedGateUpScalar, xIsExactFP16: true
         )
         MetalOps.dispatchSharedSwiGLUFP16(
             context: context, encoder: enc2,
@@ -2297,10 +2297,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim,
                 expertBits: expertBits, planarQ4: isPlanarQ4
             )
-            MetalOps.dispatchInlineQ8GEMV(
-                context: context, encoder: enc,
-                tiles: weights.fusedGateUpScalar, x: state.blockIn, y: scratchSharedGateUpScalar,
-                rows: 2 * weights.channels + 1, cols: configuration.hiddenDim
+            dispatchSharedGateUpScalar(
+                weights: weights, encoder: enc,
+                x: state.blockIn, y: scratchSharedGateUpScalar
             )
             MetalOps.dispatchSharedSwiGLUFP16(
                 context: context, encoder: enc,
@@ -2341,10 +2340,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         else {
             throw MetalBackendError.encoderCreationFailed
         }
-        MetalOps.dispatchInlineQ8GEMV(
-            context: context, encoder: enc,
-            tiles: weights.fusedGateUpScalar, x: state.blockIn, y: scratchSharedGateUpScalar,
-            rows: 2 * weights.channels + 1, cols: configuration.hiddenDim
+        dispatchSharedGateUpScalar(
+            weights: weights, encoder: enc,
+            x: state.blockIn, y: scratchSharedGateUpScalar
         )
         MetalOps.dispatchSharedSwiGLUFP16(
             context: context, encoder: enc,
@@ -2434,10 +2432,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         else {
             throw MetalBackendError.encoderCreationFailed
         }
-        MetalOps.dispatchInlineQ8GEMV(
-            context: context, encoder: enc,
-            tiles: weights.fusedGateUpScalar, x: scratchHCOut, y: scratchSharedGateUpScalar,
-            rows: 2 * weights.channels + 1, cols: configuration.hiddenDim
+        dispatchSharedGateUpScalar(
+            weights: weights, encoder: enc,
+            x: scratchHCOut, y: scratchSharedGateUpScalar
         )
         MetalOps.dispatchSharedSwiGLUFP16(
             context: context, encoder: enc,
@@ -2745,10 +2742,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 expertBits: expertBits, planarQ4: isPlanarQ4
             )
             if !sharedAlreadyDispatched {
-                MetalOps.dispatchInlineQ8GEMV(
-                    context: context, encoder: enc,
-                    tiles: weights.fusedGateUpScalar, x: scratchHCOut, y: scratchSharedGateUpScalar,
-                    rows: 2 * weights.channels + 1, cols: configuration.hiddenDim
+                dispatchSharedGateUpScalar(
+                    weights: weights, encoder: enc,
+                    x: scratchHCOut, y: scratchSharedGateUpScalar
                 )
                 MetalOps.dispatchSharedSwiGLUFP16(
                     context: context, encoder: enc,
@@ -3060,10 +3056,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 throw MetalBackendError.encoderCreationFailed
             }
             if !sharedAlreadyDispatched {
-                MetalOps.dispatchInlineQ8GEMV(
-                    context: context, encoder: enc1,
-                    tiles: weights.fusedGateUpScalar, x: scratchHCOut, y: scratchSharedGateUpScalar,
-                    rows: 2 * weights.channels + 1, cols: configuration.hiddenDim
+                dispatchSharedGateUpScalar(
+                    weights: weights, encoder: enc1,
+                    x: scratchHCOut, y: scratchSharedGateUpScalar
                 )
                 MetalOps.dispatchSharedSwiGLUFP16(
                     context: context, encoder: enc1,
@@ -3619,11 +3614,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             x: xBuf, y: scratchBatchExpertUp,
             rows: weights.channels, cols: configuration.hiddenDim, tokenCount: batchSize
         )
-        try MetalOps.encodeInlineQ8GEMM(
-            context: context, commandBuffer: command,
-            tiles: weights.fusedGateUpScalar, tilesOffset: 2 * weights.channels * weights.rowBytes,
-            x: xBuf, y: scratchBatchScalar,
-            rows: 1, cols: configuration.hiddenDim, tokenCount: batchSize
+        try encodeSharedScalarGEMM(
+            weights: weights, commandBuffer: command,
+            x: xBuf, y: scratchBatchScalar, tokenCount: batchSize
         )
         try MetalOps.encodeSharedSwiGLUFP16(
             context: context, commandBuffer: command,
@@ -3708,11 +3701,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     x: xBuf, y: upBuf,
                     rows: weights.channels, cols: configuration.hiddenDim, tokenCount: batchSize
                 )
-                try MetalOps.encodeInlineQ8GEMM(
-                    context: context, commandBuffer: command,
-                    tiles: weights.fusedGateUpScalar, tilesOffset: 2 * weights.channels * weights.rowBytes,
-                    x: xBuf, y: scalarBuf,
-                    rows: 1, cols: configuration.hiddenDim, tokenCount: batchSize
+                try encodeSharedScalarGEMM(
+                    weights: weights, commandBuffer: command,
+                    x: xBuf, y: scalarBuf, tokenCount: batchSize
                 )
             }
             try MetalOps.encodeSharedSwiGLUFP16(
@@ -4028,10 +4019,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             guard let enc = command.makeComputeCommandEncoder() else {
                 throw MetalBackendError.encoderCreationFailed
             }
-            MetalOps.dispatchInlineQ8GEMV(
-                context: context, encoder: enc,
-                tiles: weights.fusedGateUpScalar, x: scratchSharedIn, y: scratchSharedGateUpScalar,
-                rows: 2 * weights.channels + 1, cols: configuration.hiddenDim
+            dispatchSharedGateUpScalar(
+                weights: weights, encoder: enc,
+                x: scratchSharedIn, y: scratchSharedGateUpScalar
             )
             MetalOps.dispatchSharedSwiGLUFP16(
                 context: context, encoder: enc,
@@ -4328,6 +4318,51 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: commandBuffer, tiles: weights,
                 x: x, y: y, rows: rows, cols: cols, tokenCount: tokenCount
+            )
+        }
+    }
+
+    /// Dispatches the fused shared gate/up rows plus the scalar logit row,
+    /// splitting the promoted bf16 gate out of the Q8 tile buffer.
+    func dispatchSharedGateUpScalar(
+        weights: DistributedSharedWeights, encoder enc: MTLComputeCommandEncoder,
+        x: MTLBuffer, y: MTLBuffer, xIsExactFP16: Bool = false
+    ) {
+        if let gate = weights.gateBF16 {
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: enc, tiles: weights.fusedGateUpScalar,
+                x: x, y: y, rows: 2 * weights.channels, cols: configuration.hiddenDim,
+                xIsExactFP16: xIsExactFP16
+            )
+            MetalOps.dispatchBF16GEMV(
+                context: context, encoder: enc, weights: gate, x: x, y: y,
+                yOffset: 2 * weights.channels * 4, rows: 1, cols: configuration.hiddenDim
+            )
+        } else {
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: enc, tiles: weights.fusedGateUpScalar,
+                x: x, y: y, rows: 2 * weights.channels + 1, cols: configuration.hiddenDim,
+                xIsExactFP16: xIsExactFP16
+            )
+        }
+    }
+
+    /// Batch counterpart of `dispatchSharedGateUpScalar` for the scalar logit row.
+    func encodeSharedScalarGEMM(
+        weights: DistributedSharedWeights, commandBuffer: MTLCommandBuffer,
+        x: MTLBuffer, y: MTLBuffer, tokenCount: Int
+    ) throws {
+        if let gate = weights.gateBF16 {
+            try MetalOps.encodeBF16GEMM(
+                context: context, commandBuffer: commandBuffer, weights: gate,
+                x: x, y: y, rows: 1, cols: configuration.hiddenDim, tokenCount: tokenCount
+            )
+        } else {
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: commandBuffer,
+                tiles: weights.fusedGateUpScalar,
+                tilesOffset: 2 * weights.channels * weights.rowBytes,
+                x: x, y: y, rows: 1, cols: configuration.hiddenDim, tokenCount: tokenCount
             )
         }
     }
@@ -4709,29 +4744,50 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let record = try readData(placement: placement)
         let rowBytes = configuration.hiddenDim / 64 * 68
         let downBytes = configuration.hiddenDim * (channels / 64) * 68
-        let fusedBuf = try context.makeSharedBuffer(byteCount: (2 * channels + 1) * rowBytes)
-        let fusedDst = fusedBuf.contents()
+        let gateName = "model.language_model.layers.\(layer).mlp.shared_expert_gate.weight"
+        let gateBF16: MTLBuffer?
+        let fusedBuf: MTLBuffer
+        if isBF16Weight(named: gateName, logicalRange: nil, logicalDimension: 0) {
+            fusedBuf = try context.makeSharedBuffer(byteCount: 2 * channels * rowBytes)
+            let fusedDst = fusedBuf.contents()
+            record.withUnsafeBytes { raw in
+                let src = raw.baseAddress!
+                for row in 0..<channels {
+                    let base = row * 2 * rowBytes
+                    memcpy(fusedDst.advanced(by: row * rowBytes), src.advanced(by: base), rowBytes)
+                    memcpy(fusedDst.advanced(by: (channels + row) * rowBytes), src.advanced(by: base + rowBytes), rowBytes)
+                }
+            }
+            gateBF16 = try bf16SliceBuffer(
+                named: gateName, shape: [1, UInt64(configuration.hiddenDim)],
+                logicalRange: nil, logicalDimension: 0, label: "shared expert gate"
+            )
+        } else {
+            fusedBuf = try context.makeSharedBuffer(byteCount: (2 * channels + 1) * rowBytes)
+            let fusedDst = fusedBuf.contents()
+            record.withUnsafeBytes { raw in
+                let src = raw.baseAddress!
+                for row in 0..<channels {
+                    let base = row * 2 * rowBytes
+                    memcpy(fusedDst.advanced(by: row * rowBytes), src.advanced(by: base), rowBytes)
+                    memcpy(fusedDst.advanced(by: (channels + row) * rowBytes), src.advanced(by: base + rowBytes), rowBytes)
+                }
+            }
+            try readQ8SliceIntoBuffer(
+                named: gateName,
+                shape: [1, UInt64(configuration.hiddenDim)],
+                logicalRange: nil, logicalDimension: 0,
+                expectedBytes: rowBytes,
+                destination: fusedDst.advanced(by: 2 * channels * rowBytes)
+            )
+            gateBF16 = nil
+        }
+        let downBase = channels * 2 * rowBytes
         var down = [UInt8]()
         down.reserveCapacity(downBytes)
-        record.withUnsafeBytes { raw in
-            let src = raw.baseAddress!
-            for row in 0..<channels {
-                let base = row * 2 * rowBytes
-                memcpy(fusedDst.advanced(by: row * rowBytes), src.advanced(by: base), rowBytes)
-                memcpy(fusedDst.advanced(by: (channels + row) * rowBytes), src.advanced(by: base + rowBytes), rowBytes)
-            }
-        }
-        try readQ8SliceIntoBuffer(
-            named: "model.language_model.layers.\(layer).mlp.shared_expert_gate.weight",
-            shape: [1, UInt64(configuration.hiddenDim)],
-            logicalRange: nil, logicalDimension: 0,
-            expectedBytes: rowBytes,
-            destination: fusedDst.advanced(by: 2 * channels * rowBytes)
-        )
-        let downBase = channels * 2 * rowBytes
         down.append(contentsOf: record[downBase..<(downBase + downBytes)])
         let loaded = DistributedSharedWeights(
-            fusedGateUpScalar: fusedBuf, down: try buffer(down), channels: channels, rowBytes: rowBytes
+            fusedGateUpScalar: fusedBuf, gateBF16: gateBF16, down: try buffer(down), channels: channels, rowBytes: rowBytes
         )
         sharedWeights[layer] = loaded
         return loaded
