@@ -105,8 +105,12 @@ final class TinyTitanCaptureStreamLoaderTests: XCTestCase {
         // directory, so counting characters off `root.path` yields a path
         // fragment of the root itself instead of the artifact.
         let base = URL(fileURLWithPath: "/tmp/ttdd-relative-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: base.appendingPathComponent("pos0"), withIntermediateDirectories: true
+        )
         defer { try? FileManager.default.removeItem(at: base) }
         let file = base.appendingPathComponent("pos0/decisions.json")
+        try Data("{}".utf8).write(to: file)
         XCTAssertEqual(TinyTitanCapturePath.relative(file, under: base), "pos0/decisions.json")
 
         let spelledThroughSymlink = URL(fileURLWithPath: "/private" + base.path, isDirectory: true)
@@ -198,7 +202,7 @@ final class TinyTitanCaptureStreamLoaderTests: XCTestCase {
                   url.lastPathComponent != "manifest.json" else { continue }
             let data = try Data(contentsOf: url)
             result.append([
-                "relative_path": String(url.path.dropFirst(root.path.count + 1)),
+                "relative_path": try XCTUnwrap(TinyTitanCapturePath.relative(url, under: root)),
                 "byte_count": data.count,
                 "sha256": SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
             ])

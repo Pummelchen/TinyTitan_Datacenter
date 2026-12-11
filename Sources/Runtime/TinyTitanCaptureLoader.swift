@@ -427,15 +427,25 @@ public enum TinyTitanCaptureLoader {
 }
 
 
-/// Derives a capture artifact's path relative to its root from path
-/// components. Counting characters off `root.path.count` breaks whenever the
-/// enumerated URL spells a symlinked prefix differently (`/var` versus
-/// `/private/var`), which silently turns the artifact list into garbage.
+/// Derives a capture artifact's path relative to its root from canonicalized
+/// path components. Counting characters off `root.path.count` breaks whenever
+/// the two URL spellings differ (`/var` versus `/private/var`, or a root
+/// reached through a symlink), which silently turns the artifact list into
+/// garbage. `URL.resolvingSymlinksInPath()` is not enough: Foundation leaves
+/// `/var` and `/tmp` unresolved, so this uses `realpath(3)`.
 internal enum TinyTitanCapturePath {
     static func relative(_ url: URL, under root: URL) -> String? {
-        let base = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
-        let parts = url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
-        guard parts.count > base.count, Array(parts.prefix(base.count)) == base else { return nil }
+        guard let base = canonicalComponents(root), let parts = canonicalComponents(url),
+              parts.count > base.count, Array(parts.prefix(base.count)) == base
+        else { return nil }
         return parts.dropFirst(base.count).joined(separator: "/")
+    }
+
+    private static func canonicalComponents(_ url: URL) -> [String]? {
+        guard url.path.hasPrefix("/") else { return nil }
+        guard let resolved = url.path.withCString({ realpath($0, nil) }) else { return nil }
+        defer { free(resolved) }
+        let path = String(cString: resolved)
+        return path.split(separator: "/").map(String.init)
     }
 }
