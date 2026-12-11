@@ -137,7 +137,10 @@ tests, same messages): the change adds no failure. Those 16 are a pre-existing
 node1 cluster, not a property of `main` — the GDN oracle test alone fails 10 of
 them at the pre-promotion commit `e79eb123`, alongside four expert-slab
 `shortRead` fixtures and one missing `layers.3` HC placement. They are recorded
-as tracker decision D12.
+as tracker decision D12. The same interrupted run exposed a separate real bug —
+capture artifact paths derived by character count instead of canonical
+components — which is fixed (`50d514da`, `15b94654`) and takes the two
+capture-loader suites to 17/17 on node1.
 
 Writer/loader agreement was audited as well: the tool writes a plain SHA-256 of
 `dense.bin`, which is exactly what `StreamingFileSHA256` verifies, and the
