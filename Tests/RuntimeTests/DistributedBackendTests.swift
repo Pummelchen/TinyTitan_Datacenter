@@ -657,7 +657,8 @@ final class DistributedBackendFixture {
     func addRaw(
         named name: String, shape: [UInt64], data: Data,
         logicalRange: (offset: UInt64, length: UInt64)? = nil,
-        logicalDimension: Int = 0
+        logicalDimension: Int = 0,
+        precision: String? = nil
     ) throws -> URL {
         let relative = try PackagePath(rawValue: "payloads/\(nextPayload).bin")
         nextPayload += 1
@@ -671,7 +672,8 @@ final class DistributedBackendFixture {
             logicalRange: try logicalRange.map { try ByteRange(offset: $0.offset, length: $0.length) },
             logicalDimension: logicalDimension,
             payloadPath: relative, payloadRange: ByteRange(offset: 0, length: UInt64(aligned)),
-            authoritativeOwner: rank, physicalReplicas: [], consumers: []
+            authoritativeOwner: rank, physicalReplicas: [], consumers: [],
+            precision: precision
         ))
         return url
     }

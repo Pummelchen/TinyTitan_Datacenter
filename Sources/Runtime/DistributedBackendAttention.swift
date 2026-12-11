@@ -37,12 +37,24 @@ struct DistributedBackendCheckpoint {
     let pleHistory: [UInt8]?
 }
 
+/// The fused GDN `[q | k | v | z | a | b]` input projection. `a`/`b` are the
+/// last two row blocks and are the only promoted members: when the converter
+/// promoted them, `tiles` holds the q/k/v/z rows and the a/b rows come from
+/// their own bf16 records.
+internal struct GDNFusedInProjWeight {
+    let tiles: MTLBuffer
+    let aBF16: MTLBuffer?
+    let bBF16: MTLBuffer?
+
+    var abIsBF16: Bool { aBF16 != nil }
+}
+
 internal struct DecodeGDNHandles {
     let attnNorm: MTLBuffer
     let attnDown: MTLBuffer
     let attnUp: MTLBuffer
     let attnInject: MTLBuffer
-    let fusedInProj: MTLBuffer
+    let fusedInProj: GDNFusedInProjWeight
     let conv: MTLBuffer
     let aLog: MTLBuffer
     let dtBias: MTLBuffer
@@ -50,12 +62,27 @@ internal struct DecodeGDNHandles {
     let outProj: MTLBuffer
 }
 
+/// The fused QSA `[q | k | v | index_q | index_k]` projection, split along the
+/// storage-precision boundary. Both indexer rows are inline Q8 tiles for an
+/// unpromoted package; when the converter promoted them, `tiles` holds the
+/// q/k/v rows alone and the indexer rows come from their own bf16 records.
+internal struct QSAFusedInProjWeight {
+    let tiles: MTLBuffer
+    /// Promoted bf16 `indexer.index_q_proj` / `indexer.index_k_proj` records.
+    /// They are promoted together; a package that promotes only one is rejected
+    /// by the assembler.
+    let indexQBF16: MTLBuffer?
+    let indexKBF16: MTLBuffer?
+
+    var indexIsBF16: Bool { indexQBF16 != nil }
+}
+
 internal struct DecodeQSAHandles {
     let attnNorm: MTLBuffer
     let attnDown: MTLBuffer
     let attnUp: MTLBuffer
     let attnInject: MTLBuffer
-    let fusedInProj: MTLBuffer
+    let fusedInProj: QSAFusedInProjWeight
     let qNorm: MTLBuffer
     let kNorm: MTLBuffer
     let iqNorm: MTLBuffer
@@ -63,9 +90,22 @@ internal struct DecodeQSAHandles {
     let oProj: MTLBuffer
 }
 
+/// The fused PLE `[key | value]` projection, split along the storage-precision
+/// boundary. Both rows are inline Q8 tiles for an unpromoted package; when the
+/// converter promoted `key_proj`, the key rows live in their own bf16 record and
+/// `tiles` holds the value rows alone.
+internal struct PLEFusedProjWeight {
+    let tiles: MTLBuffer
+    /// Promoted bf16 `ple.key_proj` record; nil means the key rows are the first
+    /// `keyRows` rows of `tiles`.
+    let keyBF16: MTLBuffer?
+
+    var keyIsBF16: Bool { keyBF16 != nil }
+}
+
 internal struct DecodePLEHandles {
     let l0Inject: MTLBuffer
-    let fusedProj: MTLBuffer
+    let fusedProj: PLEFusedProjWeight
     let normKey: MTLBuffer
     let normQuery: MTLBuffer
     let normConv: MTLBuffer
@@ -116,9 +156,9 @@ final class DistributedBackendAdditionalState {
     let qsaFusedInProjOutBuf: MTLBuffer
     let pleInBuf: MTLBuffer
     let pleOutBuf: MTLBuffer
-    var gdnFusedInProjWeights: [Int: MTLBuffer] = [:]
-    var qsaFusedInProjWeights: [Int: MTLBuffer] = [:]
-    var pleFusedProjWeight: MTLBuffer?
+    var gdnFusedInProjWeights: [Int: GDNFusedInProjWeight] = [:]
+    var qsaFusedInProjWeights: [Int: QSAFusedInProjWeight] = [:]
+    var pleFusedProjWeight: PLEFusedProjWeight?
     var pleCachedFloats: [String: [Float]] = [:]
     var gdnConvWeights: [Int: MTLBuffer] = [:]
     var gdnALogBuffers: [Int: MTLBuffer] = [:]
@@ -445,7 +485,6 @@ extension DistributedBackend: DistributedQSAObserving {
             }
             let prefix = "model.language_model.layers.1.ple"
             let embeddingDim = configuration.pleHeads * configuration.pleHeadDim
-            let rowStride = (embeddingDim / 64) * 68
             let fusedPLEWeight = try ensurePLEFusedProjWeight()
             let normKey = try bf16Buffer(named: prefix + ".norm_key", shape: [UInt64(wide)], label: "norm_key")
             let normQuery = try bf16Buffer(named: prefix + ".norm_query", shape: [UInt64(wide)], label: "norm_query")
@@ -463,17 +502,10 @@ extension DistributedBackend: DistributedQSAObserving {
                 guard let enc = command.makeComputeCommandEncoder() else {
                     throw MetalBackendError.encoderCreationFailed
                 }
-                MetalOps.dispatchInlineQ8GEMV(
-                    context: context, encoder: enc,
-                    tiles: fusedPLEWeight, tilesOffset: 0,
-                    x: additionalState.pleInBuf, y: additionalState.pleOutBuf, yOffset: 0,
-                    rows: wide, cols: embeddingDim
-                )
-                MetalOps.dispatchInlineQ8GEMV(
-                    context: context, encoder: enc,
-                    tiles: fusedPLEWeight, tilesOffset: wide * rowStride,
-                    x: additionalState.pleInBuf, y: additionalState.pleOutBuf, yOffset: wide * 4,
-                    rows: configuration.hiddenDim, cols: embeddingDim
+                dispatchPLEKeyValueGEMV(
+                    weights: fusedPLEWeight, encoder: enc,
+                    x: additionalState.pleInBuf, y: additionalState.pleOutBuf,
+                    wide: wide, dim: configuration.hiddenDim, embeddingDim: embeddingDim
                 )
                 MetalOps.dispatchRoundFP16Inplace(
                     context: context, encoder: enc,
@@ -512,32 +544,47 @@ extension DistributedBackend: DistributedQSAObserving {
         return vals
     }
 
-    private func ensurePLEFusedProjWeight() throws -> MTLBuffer {
+    func ensurePLEFusedProjWeight() throws -> PLEFusedProjWeight {
         if let cached = additionalState.pleFusedProjWeight { return cached }
         let wide = configuration.hiddenDim * configuration.hcStreams
         let dim = configuration.hiddenDim
         let embeddingDim = configuration.pleHeads * configuration.pleHeadDim
         let rowStride = (embeddingDim / 64) * 68
         let prefix = "model.language_model.layers.1.ple"
-        let totalRows = wide + dim
-        let buf = try context.makeSharedBuffer(byteCount: totalRows * rowStride)
-        let dst = buf.contents()
-        try readQ8SliceIntoBuffer(
-            named: prefix + ".key_proj.weight",
-            shape: [UInt64(wide), UInt64(embeddingDim)],
-            logicalRange: nil, logicalDimension: 0,
-            expectedBytes: wide * rowStride,
-            destination: dst
+        let keyIsBF16 = isBF16Weight(
+            named: prefix + ".key_proj.weight", logicalRange: nil, logicalDimension: 0
         )
+        let q8Rows = (keyIsBF16 ? 0 : wide) + dim
+        let buf = try context.makeSharedBuffer(byteCount: q8Rows * rowStride)
+        let dst = buf.contents()
+        var dstOff = 0
+        if !keyIsBF16 {
+            try readQ8SliceIntoBuffer(
+                named: prefix + ".key_proj.weight",
+                shape: [UInt64(wide), UInt64(embeddingDim)],
+                logicalRange: nil, logicalDimension: 0,
+                expectedBytes: wide * rowStride,
+                destination: dst
+            )
+            dstOff += wide * rowStride
+        }
         try readQ8SliceIntoBuffer(
             named: prefix + ".value_proj.weight",
             shape: [UInt64(dim), UInt64(embeddingDim)],
             logicalRange: nil, logicalDimension: 0,
             expectedBytes: dim * rowStride,
-            destination: dst.advanced(by: wide * rowStride)
+            destination: dst.advanced(by: dstOff)
         )
-        additionalState.pleFusedProjWeight = buf
-        return buf
+        let keyBF16 = keyIsBF16
+            ? try bf16SliceBuffer(
+                named: prefix + ".key_proj.weight",
+                shape: [UInt64(wide), UInt64(embeddingDim)],
+                logicalRange: nil, logicalDimension: 0, label: "ple.key_proj"
+            )
+            : nil
+        let built = PLEFusedProjWeight(tiles: buf, keyBF16: keyBF16)
+        additionalState.pleFusedProjWeight = built
+        return built
     }
 
     /// Starts reading the 4 local `ngram_table` rows asynchronously at token start so the SSD reads
@@ -699,10 +746,11 @@ extension DistributedBackend: DistributedQSAObserving {
                     wide: state.wideResidual, blockOut: layer0MOEBuf,
                     logits: scratchHCLogits, hiddenDim: dim, streams: streams
                 )
-                MetalOps.dispatchInlineQ8GEMV(
-                    context: context, encoder: enc,
-                    tiles: fusedPLEWeight, x: additionalState.pleInBuf, y: additionalState.pleOutBuf,
-                    rows: outRows, cols: embeddingDim, roundFP16Rows: outRows, xIsExactFP16: true
+                dispatchPLEKeyValueGEMV(
+                    weights: fusedPLEWeight, encoder: enc,
+                    x: additionalState.pleInBuf, y: additionalState.pleOutBuf,
+                    wide: wide, dim: dim, embeddingDim: embeddingDim,
+                    roundFP16AllRows: true, xIsExactFP16: true
                 )
                 MetalOps.dispatchPLEExactDecodeFP16(
                     context: context, encoder: enc,
@@ -740,10 +788,11 @@ extension DistributedBackend: DistributedQSAObserving {
                 wide: state.wideResidual, blockOut: layer0MOEBuf,
                 logits: scratchHCLogits, hiddenDim: dim, streams: streams
             )
-            MetalOps.dispatchInlineQ8GEMV(
-                context: context, encoder: enc,
-                tiles: fusedPLEWeight, x: additionalState.pleInBuf, y: additionalState.pleOutBuf,
-                rows: outRows, cols: embeddingDim, roundFP16Rows: outRows, xIsExactFP16: true
+            dispatchPLEKeyValueGEMV(
+                weights: fusedPLEWeight, encoder: enc,
+                x: additionalState.pleInBuf, y: additionalState.pleOutBuf,
+                wide: wide, dim: dim, embeddingDim: embeddingDim,
+                roundFP16AllRows: true, xIsExactFP16: true
             )
             enc.endEncoding()
         }
@@ -1225,7 +1274,6 @@ extension DistributedBackend: DistributedQSAObserving {
         let localV = configuration.gdnLocalValueHeads * configuration.gdnValueDim
         let localVH = configuration.gdnLocalValueHeads
         let qkvCount = localQ * 2 + localV
-        let fusedRows = qkvCount + localV + localVH * 2
         let index = layer - (layer + 1) / 4
         let repeatFactor = localVH / configuration.gdnLocalKeyHeads
         let wide = configuration.hcStreams * configuration.hiddenDim
@@ -1302,10 +1350,9 @@ extension DistributedBackend: DistributedQSAObserving {
                 hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
             )
         }
-        MetalOps.dispatchInlineQ8GEMV(
-            context: context, encoder: enc,
-            tiles: h.fusedInProj, x: scratchHCOut, y: fusedOut,
-            rows: fusedRows, cols: configuration.hiddenDim, xIsExactFP16: true
+        dispatchGDNFusedInProjGEMV(
+            weights: h.fusedInProj, encoder: enc, x: scratchHCOut, y: fusedOut,
+            qkvCount: qkvCount, localV: localV, localVH: localVH
         )
         if MetalContext.useFusedGDNConvPrep && configuration.gdnKeyDim == 128 {
             MetalOps.dispatchGDNConvAndPrepDecode(
@@ -1451,7 +1498,7 @@ extension DistributedBackend: DistributedQSAObserving {
         return floats(additionalState.gdnOutBuf, count: configuration.hiddenDim)
     }
 
-    private func ensureGDNFusedInProjWeight(layer: Int) throws -> MTLBuffer {
+    func ensureGDNFusedInProjWeight(layer: Int) throws -> GDNFusedInProjWeight {
         if let cached = additionalState.gdnFusedInProjWeights[layer] { return cached }
         let keyHeads = configuration.gdnLocalKeyHeads * 4
         let valueHeads = configuration.gdnLocalValueHeads * 4
@@ -1462,7 +1509,6 @@ extension DistributedBackend: DistributedQSAObserving {
         let localV = configuration.gdnLocalValueHeads * configuration.gdnValueDim
         let localVH = configuration.gdnLocalValueHeads
         let qkvCount = localQ * 2 + localV
-        let fusedRows = qkvCount + localV + localVH * 2
         let rowStride = (configuration.hiddenDim / 64) * 68
         let prefix = "model.language_model.layers.\(layer).linear_attn"
         let ranges = [
@@ -1470,7 +1516,18 @@ extension DistributedBackend: DistributedQSAObserving {
             UInt64(qRows + Int(rank.rawValue) * localQ),
             UInt64(qRows * 2 + Int(rank.rawValue) * localV),
         ]
-        let buf = try context.makeSharedBuffer(byteCount: fusedRows * rowStride)
+        let aRange = (UInt64(Int(rank.rawValue) * localVH), UInt64(localVH))
+        let aIsBF16 = isBF16Weight(
+            named: prefix + ".in_proj_a.weight", logicalRange: aRange, logicalDimension: 0
+        )
+        let bIsBF16 = isBF16Weight(
+            named: prefix + ".in_proj_b.weight", logicalRange: aRange, logicalDimension: 0
+        )
+        guard aIsBF16 == bIsBF16 else {
+            throw DistributedBackendError.unsupported("mixed precision for linear_attn.in_proj_a/b")
+        }
+        let q8Rows = qkvCount + localV + (aIsBF16 ? 0 : localVH * 2)
+        let buf = try context.makeSharedBuffer(byteCount: q8Rows * rowStride)
         var dstOff = 0
         let dst = buf.contents()
         for (index, offset) in ranges.enumerated() {
@@ -1490,21 +1547,37 @@ extension DistributedBackend: DistributedQSAObserving {
             expectedBytes: localV * rowStride, destination: dst.advanced(by: dstOff)
         )
         dstOff += localV * rowStride
-        try readQ8SliceIntoBuffer(
-            named: prefix + ".in_proj_a.weight",
-            shape: [UInt64(valueHeads), UInt64(configuration.hiddenDim)],
-            logicalRange: (UInt64(Int(rank.rawValue) * localVH), UInt64(localVH)), logicalDimension: 0,
-            expectedBytes: localVH * rowStride, destination: dst.advanced(by: dstOff)
-        )
-        dstOff += localVH * rowStride
-        try readQ8SliceIntoBuffer(
-            named: prefix + ".in_proj_b.weight",
-            shape: [UInt64(valueHeads), UInt64(configuration.hiddenDim)],
-            logicalRange: (UInt64(Int(rank.rawValue) * localVH), UInt64(localVH)), logicalDimension: 0,
-            expectedBytes: localVH * rowStride, destination: dst.advanced(by: dstOff)
-        )
-        additionalState.gdnFusedInProjWeights[layer] = buf
-        return buf
+        var aBF16: MTLBuffer?
+        var bBF16: MTLBuffer?
+        if aIsBF16 {
+            aBF16 = try bf16SliceBuffer(
+                named: prefix + ".in_proj_a.weight",
+                shape: [UInt64(valueHeads), UInt64(configuration.hiddenDim)],
+                logicalRange: aRange, logicalDimension: 0, label: "linear_attn.in_proj_a"
+            )
+            bBF16 = try bf16SliceBuffer(
+                named: prefix + ".in_proj_b.weight",
+                shape: [UInt64(valueHeads), UInt64(configuration.hiddenDim)],
+                logicalRange: aRange, logicalDimension: 0, label: "linear_attn.in_proj_b"
+            )
+        } else {
+            try readQ8SliceIntoBuffer(
+                named: prefix + ".in_proj_a.weight",
+                shape: [UInt64(valueHeads), UInt64(configuration.hiddenDim)],
+                logicalRange: aRange, logicalDimension: 0,
+                expectedBytes: localVH * rowStride, destination: dst.advanced(by: dstOff)
+            )
+            dstOff += localVH * rowStride
+            try readQ8SliceIntoBuffer(
+                named: prefix + ".in_proj_b.weight",
+                shape: [UInt64(valueHeads), UInt64(configuration.hiddenDim)],
+                logicalRange: aRange, logicalDimension: 0,
+                expectedBytes: localVH * rowStride, destination: dst.advanced(by: dstOff)
+            )
+        }
+        let built = GDNFusedInProjWeight(tiles: buf, aBF16: aBF16, bBF16: bBF16)
+        additionalState.gdnFusedInProjWeights[layer] = built
+        return built
     }
 
     private func performGDNToBuffer(
@@ -1521,7 +1594,6 @@ extension DistributedBackend: DistributedQSAObserving {
         let localV = configuration.gdnLocalValueHeads * configuration.gdnValueDim
         let localVH = configuration.gdnLocalValueHeads
         let qkvCount = localQ * 2 + localV
-        let fusedRows = qkvCount + localV + localVH * 2
         let prefix = "model.language_model.layers.\(layer).linear_attn"
         let ranges = [
             UInt64(Int(rank.rawValue) * localQ),
@@ -1662,10 +1734,9 @@ extension DistributedBackend: DistributedQSAObserving {
                     )
                 }
             }
-            MetalOps.dispatchInlineQ8GEMV(
-                context: context, encoder: enc,
-                tiles: fusedInProjBuf, x: gdnX, y: fusedOut,
-                rows: fusedRows, cols: configuration.hiddenDim, xIsExactFP16: true
+            dispatchGDNFusedInProjGEMV(
+                weights: fusedInProjBuf, encoder: enc, x: gdnX, y: fusedOut,
+                qkvCount: qkvCount, localV: localV, localVH: localVH
             )
             MetalOps.dispatchGDNConvDecode(
                 context: context, encoder: enc,
@@ -1925,34 +1996,47 @@ extension DistributedBackend: DistributedQSAObserving {
             )
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: fusedInProjBuf, tilesOffset: 0, x: scratchBatchHCOut, y: additionalState.gdnBatchQBuf,
+                tiles: fusedInProjBuf.tiles, tilesOffset: 0, x: scratchBatchHCOut, y: additionalState.gdnBatchQBuf,
                 rows: localQ, cols: configuration.hiddenDim, tokenCount: B
             )
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: fusedInProjBuf, tilesOffset: localQ * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchKBuf,
+                tiles: fusedInProjBuf.tiles, tilesOffset: localQ * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchKBuf,
                 rows: localQ, cols: configuration.hiddenDim, tokenCount: B
             )
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: fusedInProjBuf, tilesOffset: 2 * localQ * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchVBuf,
+                tiles: fusedInProjBuf.tiles, tilesOffset: 2 * localQ * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchVBuf,
                 rows: localV, cols: configuration.hiddenDim, tokenCount: B
             )
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: fusedInProjBuf, tilesOffset: qkvCount * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchZBuf,
+                tiles: fusedInProjBuf.tiles, tilesOffset: qkvCount * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchZBuf,
                 rows: localV, cols: configuration.hiddenDim, tokenCount: B
             )
-            try MetalOps.encodeInlineQ8GEMM(
-                context: context, commandBuffer: command,
-                tiles: fusedInProjBuf, tilesOffset: (qkvCount + localV) * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchABuf,
-                rows: vHeads, cols: configuration.hiddenDim, tokenCount: B
-            )
-            try MetalOps.encodeInlineQ8GEMM(
-                context: context, commandBuffer: command,
-                tiles: fusedInProjBuf, tilesOffset: (qkvCount + localV + vHeads) * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchBBuf,
-                rows: vHeads, cols: configuration.hiddenDim, tokenCount: B
-            )
+            if let a = fusedInProjBuf.aBF16, let b = fusedInProjBuf.bBF16 {
+                try MetalOps.encodeBF16GEMM(
+                    context: context, commandBuffer: command, weights: a,
+                    x: scratchBatchHCOut, y: additionalState.gdnBatchABuf,
+                    rows: vHeads, cols: configuration.hiddenDim, tokenCount: B
+                )
+                try MetalOps.encodeBF16GEMM(
+                    context: context, commandBuffer: command, weights: b,
+                    x: scratchBatchHCOut, y: additionalState.gdnBatchBBuf,
+                    rows: vHeads, cols: configuration.hiddenDim, tokenCount: B
+                )
+            } else {
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: command,
+                    tiles: fusedInProjBuf.tiles, tilesOffset: (qkvCount + localV) * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchABuf,
+                    rows: vHeads, cols: configuration.hiddenDim, tokenCount: B
+                )
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: command,
+                    tiles: fusedInProjBuf.tiles, tilesOffset: (qkvCount + localV + vHeads) * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchBBuf,
+                    rows: vHeads, cols: configuration.hiddenDim, tokenCount: B
+                )
+            }
             // Single-CB fused GDN batch: all B token steps + GPU blit snapshots (when requested) + batched out_proj!
             let blitSnapshots = (onStepComplete != nil) && (gdnSnapshotRecurrent.count >= B - 1)
             let gdnIdx = DistributedBackendAdditionalState.gdnIndex(layer)
@@ -2142,11 +2226,35 @@ extension DistributedBackend: DistributedQSAObserving {
                 normalized: scratchBatchAttnNorm, mixed: scratchBatchMixed, out: scratchBatchHCOut,
                 hiddenDim: D, streams: configuration.hcStreams, batchSize: B
             )
-            try MetalOps.encodeInlineQ8GEMM(
-                context: context, commandBuffer: command,
-                tiles: h.fusedInProj, x: scratchBatchHCOut, y: batchFusedBuf,
-                rows: fusedRows, cols: D, tokenCount: B
-            )
+            if let iq = h.fusedInProj.indexQBF16, let ik = h.fusedInProj.indexKBF16 {
+                let qkvRows = localQ + localKV * 2
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: command,
+                    tiles: h.fusedInProj.tiles, x: scratchBatchHCOut, y: batchFusedBuf,
+                    rows: qkvRows, cols: D, tokenCount: B
+                )
+                for t in 0..<B {
+                    let tFusedOff = t * fusedRows * 4
+                    try MetalOps.encodeBF16GEMV(
+                        context: context, commandBuffer: command, weights: iq,
+                        x: scratchBatchHCOut, xOffset: t * D * 4,
+                        y: batchFusedBuf, yOffset: tFusedOff + qkvRows * 4,
+                        rows: iqRows, cols: D
+                    )
+                    try MetalOps.encodeBF16GEMV(
+                        context: context, commandBuffer: command, weights: ik,
+                        x: scratchBatchHCOut, xOffset: t * D * 4,
+                        y: batchFusedBuf, yOffset: tFusedOff + (qkvRows + iqRows) * 4,
+                        rows: ikRows, cols: D
+                    )
+                }
+            } else {
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: command,
+                    tiles: h.fusedInProj.tiles, x: scratchBatchHCOut, y: batchFusedBuf,
+                    rows: fusedRows, cols: D, tokenCount: B
+                )
+            }
             guard let enc = command.makeComputeCommandEncoder() else {
                 throw MetalBackendError.encoderCreationFailed
             }
@@ -2310,59 +2418,8 @@ extension DistributedBackend: DistributedQSAObserving {
             expectedBytes: wide * (configuration.hcLowRank / 64) * 68
         )
         let prefix = "model.language_model.layers.\(layer).self_attn"
-        let localQ = configuration.qsaLocalQHeads * 2 * configuration.qsaHeadDim
-        let localKV = configuration.qsaLocalKVHeads * configuration.qsaHeadDim
         let globalQHeads = configuration.qsaLocalQHeads * 4
-        let globalQ = globalQHeads * 2 * configuration.qsaHeadDim
-        let globalKV = 2 * configuration.qsaHeadDim
-        let kvHead = rank.rawValue / 2
-        let kvOffset = UInt64(Int(kvHead) * configuration.qsaHeadDim)
-        let rowStride = (configuration.hiddenDim / 64) * 68
-        let iqRows = configuration.indexerHeads * configuration.indexerHeadDim
-        let ikRows = configuration.indexerHeadDim
-        let index = layer / 4
-        let fusedRows = localQ + localKV * 2 + iqRows + ikRows
-        let fusedInProjBuf: MTLBuffer
-        if let cached = additionalState.qsaFusedInProjWeights[index] {
-            fusedInProjBuf = cached
-        } else {
-            let buf = try context.makeSharedBuffer(byteCount: fusedRows * rowStride)
-            let dst = buf.contents()
-            var dstOff = 0
-            try readQ8SliceIntoBuffer(
-                named: prefix + ".q_proj.weight", shape: [UInt64(globalQ), UInt64(configuration.hiddenDim)],
-                logicalRange: (UInt64(Int(rank.rawValue) * localQ), UInt64(localQ)), logicalDimension: 0,
-                expectedBytes: localQ * rowStride, destination: dst.advanced(by: dstOff)
-            )
-            dstOff += localQ * rowStride
-            try readQ8SliceIntoBuffer(
-                named: prefix + ".k_proj.weight", shape: [UInt64(globalKV), UInt64(configuration.hiddenDim)],
-                logicalRange: (kvOffset, UInt64(localKV)), logicalDimension: 0,
-                expectedBytes: localKV * rowStride, destination: dst.advanced(by: dstOff)
-            )
-            dstOff += localKV * rowStride
-            try readQ8SliceIntoBuffer(
-                named: prefix + ".v_proj.weight", shape: [UInt64(globalKV), UInt64(configuration.hiddenDim)],
-                logicalRange: (kvOffset, UInt64(localKV)), logicalDimension: 0,
-                expectedBytes: localKV * rowStride, destination: dst.advanced(by: dstOff)
-            )
-            dstOff += localKV * rowStride
-            try readQ8SliceIntoBuffer(
-                named: prefix + ".indexer.index_q_proj.weight",
-                shape: [UInt64(iqRows), UInt64(configuration.hiddenDim)],
-                logicalRange: nil, logicalDimension: 0,
-                expectedBytes: iqRows * rowStride, destination: dst.advanced(by: dstOff)
-            )
-            dstOff += iqRows * rowStride
-            try readQ8SliceIntoBuffer(
-                named: prefix + ".indexer.index_k_proj.weight",
-                shape: [UInt64(ikRows), UInt64(configuration.hiddenDim)],
-                logicalRange: nil, logicalDimension: 0,
-                expectedBytes: ikRows * rowStride, destination: dst.advanced(by: dstOff)
-            )
-            additionalState.qsaFusedInProjWeights[index] = buf
-            fusedInProjBuf = buf
-        }
+        let fusedInProj = try ensureQSAFusedInProjWeight(layer: layer)
         let qNorm = try bf16Buffer(named: prefix + ".q_norm", shape: [UInt64(configuration.qsaHeadDim)], label: "q_norm")
         let kNorm = try bf16Buffer(named: prefix + ".k_norm", shape: [UInt64(configuration.qsaHeadDim)], label: "k_norm")
         let iqNorm = try bf16Buffer(
@@ -2387,10 +2444,90 @@ extension DistributedBackend: DistributedQSAObserving {
         )
         let built = DecodeQSAHandles(
             attnNorm: hcNorm, attnDown: hcDown, attnUp: hcUp, attnInject: attnInject,
-            fusedInProj: fusedInProjBuf, qNorm: qNorm, kNorm: kNorm,
+            fusedInProj: fusedInProj, qNorm: qNorm, kNorm: kNorm,
             iqNorm: iqNorm, ikNorm: ikNorm, oProj: oProjBuf
         )
         additionalState.decodeQSAHandles[layer] = built
+        return built
+    }
+
+    /// Assembles the fused QSA `[q | k | v | index_q | index_k]` projection,
+    /// splitting the indexer rows out when the converter promoted them.
+    func ensureQSAFusedInProjWeight(layer: Int) throws -> QSAFusedInProjWeight {
+        let prefix = "model.language_model.layers.\(layer).self_attn"
+        let localQ = configuration.qsaLocalQHeads * 2 * configuration.qsaHeadDim
+        let localKV = configuration.qsaLocalKVHeads * configuration.qsaHeadDim
+        let globalQ = configuration.qsaLocalQHeads * 4 * 2 * configuration.qsaHeadDim
+        let globalKV = 2 * configuration.qsaHeadDim
+        let kvOffset = UInt64(Int(rank.rawValue / 2) * configuration.qsaHeadDim)
+        let rowStride = (configuration.hiddenDim / 64) * 68
+        let iqRows = configuration.indexerHeads * configuration.indexerHeadDim
+        let ikRows = configuration.indexerHeadDim
+        let index = layer / 4
+        if let cached = additionalState.qsaFusedInProjWeights[index] { return cached }
+        let iqIsBF16 = isBF16Weight(
+            named: prefix + ".indexer.index_q_proj.weight", logicalRange: nil, logicalDimension: 0
+        )
+        let ikIsBF16 = isBF16Weight(
+            named: prefix + ".indexer.index_k_proj.weight", logicalRange: nil, logicalDimension: 0
+        )
+        guard iqIsBF16 == ikIsBF16 else {
+            throw DistributedBackendError.unsupported("mixed precision for indexer.index_q/k_proj")
+        }
+        let q8Rows = localQ + localKV * 2 + (iqIsBF16 ? 0 : iqRows + ikRows)
+        let buf = try context.makeSharedBuffer(byteCount: q8Rows * rowStride)
+        let dst = buf.contents()
+        var dstOff = 0
+        try readQ8SliceIntoBuffer(
+            named: prefix + ".q_proj.weight", shape: [UInt64(globalQ), UInt64(configuration.hiddenDim)],
+            logicalRange: (UInt64(Int(rank.rawValue) * localQ), UInt64(localQ)), logicalDimension: 0,
+            expectedBytes: localQ * rowStride, destination: dst.advanced(by: dstOff)
+        )
+        dstOff += localQ * rowStride
+        try readQ8SliceIntoBuffer(
+            named: prefix + ".k_proj.weight", shape: [UInt64(globalKV), UInt64(configuration.hiddenDim)],
+            logicalRange: (kvOffset, UInt64(localKV)), logicalDimension: 0,
+            expectedBytes: localKV * rowStride, destination: dst.advanced(by: dstOff)
+        )
+        dstOff += localKV * rowStride
+        try readQ8SliceIntoBuffer(
+            named: prefix + ".v_proj.weight", shape: [UInt64(globalKV), UInt64(configuration.hiddenDim)],
+            logicalRange: (kvOffset, UInt64(localKV)), logicalDimension: 0,
+            expectedBytes: localKV * rowStride, destination: dst.advanced(by: dstOff)
+        )
+        dstOff += localKV * rowStride
+        var indexQBF16: MTLBuffer?
+        var indexKBF16: MTLBuffer?
+        if iqIsBF16 {
+            indexQBF16 = try bf16SliceBuffer(
+                named: prefix + ".indexer.index_q_proj.weight",
+                shape: [UInt64(iqRows), UInt64(configuration.hiddenDim)],
+                logicalRange: nil, logicalDimension: 0, label: "indexer.index_q_proj"
+            )
+            indexKBF16 = try bf16SliceBuffer(
+                named: prefix + ".indexer.index_k_proj.weight",
+                shape: [UInt64(ikRows), UInt64(configuration.hiddenDim)],
+                logicalRange: nil, logicalDimension: 0, label: "indexer.index_k_proj"
+            )
+        } else {
+            try readQ8SliceIntoBuffer(
+                named: prefix + ".indexer.index_q_proj.weight",
+                shape: [UInt64(iqRows), UInt64(configuration.hiddenDim)],
+                logicalRange: nil, logicalDimension: 0,
+                expectedBytes: iqRows * rowStride, destination: dst.advanced(by: dstOff)
+            )
+            dstOff += iqRows * rowStride
+            try readQ8SliceIntoBuffer(
+                named: prefix + ".indexer.index_k_proj.weight",
+                shape: [UInt64(ikRows), UInt64(configuration.hiddenDim)],
+                logicalRange: nil, logicalDimension: 0,
+                expectedBytes: ikRows * rowStride, destination: dst.advanced(by: dstOff)
+            )
+        }
+        let built = QSAFusedInProjWeight(
+            tiles: buf, indexQBF16: indexQBF16, indexKBF16: indexKBF16
+        )
+        additionalState.qsaFusedInProjWeights[index] = built
         return built
     }
 
@@ -2434,7 +2571,6 @@ extension DistributedBackend: DistributedQSAObserving {
         let iqRows = configuration.indexerHeads * configuration.indexerHeadDim
         let ikRows = configuration.indexerHeadDim
         let index = layer / 4
-        let fusedRows = localQ + localKV * 2 + iqRows + ikRows
         let fusedOut = additionalState.qsaFusedInProjOutBuf
         let kOff = localQ * 4
         let vOff = (localQ + localKV) * 4
@@ -2506,11 +2642,9 @@ extension DistributedBackend: DistributedQSAObserving {
                 hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams
             )
         }
-        MetalOps.dispatchInlineQ8GEMV(
-            context: context, encoder: enc,
-            tiles: h.fusedInProj, x: scratchHCOut, y: fusedOut,
-            rows: fusedRows, cols: configuration.hiddenDim,
-            roundFP16Rows: localQ + localKV * 2, xIsExactFP16: true
+        dispatchQSAFusedInProjGEMV(
+            weights: h.fusedInProj, encoder: enc, x: scratchHCOut, y: fusedOut,
+            localQ: localQ, localKV: localKV, iqRows: iqRows, ikRows: ikRows
         )
         MetalOps.dispatchQSANormRoPEAndKV8Write(
             context: context, encoder: enc,
@@ -2718,7 +2852,6 @@ extension DistributedBackend: DistributedQSAObserving {
         let iqRows = configuration.indexerHeads * configuration.indexerHeadDim
         let ikRows = configuration.indexerHeadDim
         let index = layer / 4
-        let fusedRows = localQ + localKV * 2 + iqRows + ikRows
         let fusedInProjBuf = h.fusedInProj
         let qNorm = h.qNorm
         let kNorm = h.kNorm
@@ -2810,11 +2943,9 @@ extension DistributedBackend: DistributedQSAObserving {
                     )
                 }
             }
-            MetalOps.dispatchInlineQ8GEMV(
-                context: context, encoder: enc,
-                tiles: fusedInProjBuf, x: qsaX, y: fusedOut,
-                rows: fusedRows, cols: configuration.hiddenDim,
-                roundFP16Rows: localQ + localKV * 2, xIsExactFP16: true
+            dispatchQSAFusedInProjGEMV(
+                weights: fusedInProjBuf, encoder: enc, x: qsaX, y: fusedOut,
+                localQ: localQ, localKV: localKV, iqRows: iqRows, ikRows: ikRows
             )
             MetalOps.dispatchQSANormRoPEAndKV8Write(
                 context: context, encoder: enc,

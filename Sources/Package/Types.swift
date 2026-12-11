@@ -27,6 +27,7 @@ public enum PackageError: Error, Equatable, Sendable {
     case logicalCoverageExtentMismatch(tensor: String, expected: UInt64, actual: UInt64)
     case invalidLogicalDimension(Int)
     case inconsistentLogicalGeometry(String)
+    case invalidStoragePrecision(String)
     case mixedLogicalCoverage(String)
     case missingPhysicalReplica(tensor: String, rank: UInt8)
     case mismatchedPhysicalReplica(tensor: String, rank: UInt8)
@@ -178,6 +179,13 @@ public struct TensorPlacement: Equatable, Sendable {
     /// inline Q8/Q4 tile); `"BF16"` marks a record the converter promoted.
     public let precision: String?
 
+    /// The only non-default storage precision the format defines: a raw
+    /// `bf16` dense record written by the promoted-weight converter.
+    public static let bf16Precision = "BF16"
+
+    /// Whether this record is stored as a promoted raw `bf16` dense record.
+    public var isPromotedBF16: Bool { precision == Self.bf16Precision }
+
     public var physicalRanks: [Rank] {
         [authoritativeOwner] + physicalReplicas
     }
@@ -208,6 +216,11 @@ public struct TensorPlacement: Equatable, Sendable {
             guard consumerSet.insert(consumer).inserted else {
                 throw PackageError.duplicateConsumer(consumer.rawValue)
             }
+        }
+        // Storage precision is a closed vocabulary: the runtime selects a kernel
+        // by it, so an unknown marker must fail at load rather than be ignored.
+        if let precision, precision != TensorPlacement.bf16Precision {
+            throw PackageError.invalidStoragePrecision(precision)
         }
 
         self.tensor = tensor

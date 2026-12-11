@@ -20,6 +20,9 @@ public enum DistributedBackendError: Error, Equatable, Sendable {
     case commandBufferCreationFailed
     case gpuExecutionFailed(String)
     case anePartitionMissing(layer: Int, stage: String)
+    /// A promoted `bf16` record was requested through an inline-Q8 tile reader.
+    /// Failing here is deliberate: reading it as Q8 would decode silently wrong.
+    case promotedRecordReadAsQ8(String)
 }
 
 public enum DistributedBackendResource: String, Codable, Sendable {
@@ -4367,6 +4370,122 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
     }
 
+    /// Dispatches the fused PLE `[key | value]` projection inside one encoder.
+    /// An unpromoted package takes exactly the previous inline-Q8 dispatch, so
+    /// Q8 numerics and dispatch count are unchanged; a promoted `key_proj` is
+    /// read from its own bf16 record and the value rows keep the Q8 kernel.
+    func dispatchPLEKeyValueGEMV(
+        weights: PLEFusedProjWeight,
+        encoder enc: MTLComputeCommandEncoder,
+        x: MTLBuffer, y: MTLBuffer,
+        wide: Int, dim: Int, embeddingDim: Int,
+        roundFP16AllRows: Bool = false, xIsExactFP16: Bool = false
+    ) {
+        let rowStride = (embeddingDim / 64) * 68
+        if let key = weights.keyBF16 {
+            MetalOps.dispatchBF16GEMV(
+                context: context, encoder: enc, weights: key, x: x, y: y,
+                yOffset: 0, rows: wide, cols: embeddingDim
+            )
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: enc, tiles: weights.tiles,
+                x: x, y: y, yOffset: wide * 4, rows: dim, cols: embeddingDim,
+                roundFP16Rows: roundFP16AllRows ? dim : 0,
+                xIsExactFP16: xIsExactFP16
+            )
+            if roundFP16AllRows {
+                MetalOps.dispatchRoundFP16Inplace(
+                    context: context, encoder: enc, buffer: y, offset: 0, count: wide
+                )
+            }
+        } else if roundFP16AllRows {
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: enc, tiles: weights.tiles,
+                x: x, y: y, yOffset: 0, rows: wide + dim, cols: embeddingDim,
+                roundFP16Rows: wide + dim, xIsExactFP16: xIsExactFP16
+            )
+        } else {
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: enc, tiles: weights.tiles,
+                tilesOffset: 0, x: x, y: y, yOffset: 0, rows: wide, cols: embeddingDim,
+                xIsExactFP16: xIsExactFP16
+            )
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: enc, tiles: weights.tiles,
+                tilesOffset: wide * rowStride, x: x, y: y, yOffset: wide * 4,
+                rows: dim, cols: embeddingDim, xIsExactFP16: xIsExactFP16
+            )
+        }
+    }
+
+    /// Dispatches the fused QSA `[q | k | v | index_q | index_k]` projection.
+    /// Unpromoted packages keep the single inline-Q8 dispatch (and therefore
+    /// identical numerics and dispatch count); promoted indexer rows are read
+    /// from their bf16 records into the same output offsets.
+    func dispatchQSAFusedInProjGEMV(
+        weights: QSAFusedInProjWeight,
+        encoder enc: MTLComputeCommandEncoder,
+        x: MTLBuffer, y: MTLBuffer,
+        localQ: Int, localKV: Int, iqRows: Int, ikRows: Int
+    ) {
+        let qkvRows = localQ + localKV * 2
+        if let iq = weights.indexQBF16, let ik = weights.indexKBF16 {
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: enc, tiles: weights.tiles,
+                x: x, y: y, yOffset: 0, rows: qkvRows, cols: configuration.hiddenDim,
+                roundFP16Rows: qkvRows, xIsExactFP16: true
+            )
+            MetalOps.dispatchBF16GEMV(
+                context: context, encoder: enc, weights: iq, x: x, y: y,
+                yOffset: qkvRows * 4, rows: iqRows, cols: configuration.hiddenDim
+            )
+            MetalOps.dispatchBF16GEMV(
+                context: context, encoder: enc, weights: ik, x: x, y: y,
+                yOffset: (qkvRows + iqRows) * 4, rows: ikRows, cols: configuration.hiddenDim
+            )
+        } else {
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: enc, tiles: weights.tiles,
+                x: x, y: y, yOffset: 0, rows: qkvRows + iqRows + ikRows,
+                cols: configuration.hiddenDim,
+                roundFP16Rows: qkvRows, xIsExactFP16: true
+            )
+        }
+    }
+
+    /// Dispatches the fused GDN `[q | k | v | z | a | b]` projection. Unpromoted
+    /// packages keep the single inline-Q8 dispatch; promoted a/b rows are read
+    /// from their bf16 records into the same output offsets.
+    func dispatchGDNFusedInProjGEMV(
+        weights: GDNFusedInProjWeight,
+        encoder enc: MTLComputeCommandEncoder,
+        x: MTLBuffer, y: MTLBuffer,
+        qkvCount: Int, localV: Int, localVH: Int
+    ) {
+        let qkvRows = qkvCount + localV
+        if let a = weights.aBF16, let b = weights.bBF16 {
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: enc, tiles: weights.tiles,
+                x: x, y: y, yOffset: 0, rows: qkvRows, cols: configuration.hiddenDim,
+                xIsExactFP16: true
+            )
+            MetalOps.dispatchBF16GEMV(
+                context: context, encoder: enc, weights: a, x: x, y: y,
+                yOffset: qkvRows * 4, rows: localVH, cols: configuration.hiddenDim
+            )
+            MetalOps.dispatchBF16GEMV(
+                context: context, encoder: enc, weights: b, x: x, y: y,
+                yOffset: (qkvRows + localVH) * 4, rows: localVH, cols: configuration.hiddenDim
+            )
+        } else {
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context, encoder: enc, tiles: weights.tiles,
+                x: x, y: y, yOffset: 0, rows: qkvRows + localVH * 2,
+                cols: configuration.hiddenDim, xIsExactFP16: true
+            )
+        }
+    }
+
     func placement(
         named name: String, shape: [UInt64],
         logicalRange: (offset: UInt64, length: UInt64)?,
@@ -4397,6 +4516,12 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
         guard !matches.isEmpty, expectedBytes > 0 else {
             throw DistributedBackendError.missingPlacement(name)
+        }
+        // Fail closed on a promoted record: its payload is a raw bf16 matrix,
+        // not an inline Q8 tile, so any Q8 reader must refuse it instead of
+        // reinterpreting the bytes.
+        guard !matches.contains(where: \.isPromotedBF16) else {
+            throw DistributedBackendError.promotedRecordReadAsQ8(name)
         }
         guard matches.allSatisfy({ $0.shape.dimensions == shape }) else {
             throw DistributedBackendError.invalidPlacement(name)
