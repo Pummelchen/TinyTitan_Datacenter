@@ -18,6 +18,8 @@ HOSTS=(node1 node2 node3 node4)
 ROOT="Downloads/TTDD"
 OUT="benchmark-results/gate-$TAG"
 REMOTE_ENV=""
+PACKAGES_ARG=""
+[[ -n ${TTDD_PACKAGES:-} ]] && PACKAGES_ARG="--packages ${TTDD_PACKAGES}"
 [[ -n ${TTDD_TB4_TRACE_IO:-} ]] && REMOTE_ENV+="TTDD_TB4_TRACE_IO=1 "
 [[ -n ${TTDD_QSA_IK_COPY_GPU:-} ]] && REMOTE_ENV+="TTDD_QSA_IK_COPY_GPU=${TTDD_QSA_IK_COPY_GPU} "
 [[ -n ${TTDD_RING_TRACE:-} ]] && REMOTE_ENV+="TTDD_RING_TRACE=1"
@@ -40,7 +42,7 @@ for h in $HOSTS; do
 done
 
 for r in 0 1 2 3; do
-  ssh -o BatchMode=yes $HOSTS[$((r+1))] "export $REMOTE_ENV; cd ~/$ROOT && nohup $BIN run --rank $r --prompt-tokens 100 --max-tokens 12 --timeout 600 --output $OUT-rank$r.json > $OUT-rank$r.log 2>&1 & echo launched rank$r"
+  ssh -o BatchMode=yes $HOSTS[$((r+1))] "export $REMOTE_ENV; cd ~/$ROOT && nohup $BIN run --rank $r --prompt-tokens 100 --max-tokens 12 --timeout 600 $PACKAGES_ARG --output $OUT-rank$r.json > $OUT-rank$r.log 2>&1 & echo launched rank$r"
 done
 
 fail=0
