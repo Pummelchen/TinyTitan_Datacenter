@@ -4223,9 +4223,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     ) -> Bool {
         manifestPlacements(named: name).first {
             $0.logicalDimension == logicalDimension
+                && $0.physicalRanks.contains(rank)
                 && $0.logicalRange?.offset == logicalRange?.offset
                 && $0.logicalRange?.length == logicalRange?.length
-        }?.precision == "BF16"
+        }?.isPromotedBF16 ?? false
     }
 
     /// Reads a bf16 record, honouring the placement's slice.
