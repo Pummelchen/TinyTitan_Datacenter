@@ -16,6 +16,11 @@ BIN="${1:?usage: reference_gate.sh <node-binary> [tag]}"
 TAG="${2:-$(cd "$(dirname "$0")/.." && git rev-parse --short HEAD)-$(date +%s)}"
 HOSTS=(node1 node2 node3 node4)
 ROOT="Downloads/TTDD"
+# Each install configuration carries its own frozen sequence: the Q8 install's
+# `[3709, 5513, 4961, 328, 248044]` is a lock on that weight set, and a promoted
+# install legitimately selects different experts. Set TTDD_EXPECTED to the
+# sequence qualified for the package set under test.
+EXPECTED="${TTDD_EXPECTED:-[3709, 5513, 4961, 328, 248044]}"
 OUT="benchmark-results/gate-$TAG"
 REMOTE_ENV=""
 PACKAGES_ARG=""
@@ -58,7 +63,7 @@ except Exception:
     sleep 5
   done
   echo "rank$r $seq"
-  [[ "$seq" == "[3709, 5513, 4961, 328, 248044]" ]] || fail=1
+  [[ "$seq" == "$EXPECTED" ]] || fail=1
 done
 
 echo "evidence: ~\$HOME/$ROOT/$OUT-rank*.json on each node"
