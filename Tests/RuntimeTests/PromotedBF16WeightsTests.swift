@@ -110,8 +110,8 @@ final class PromotedBF16WeightsTests: XCTestCase {
         let weights = try backend.ensureQSAFusedInProjWeight(layer: 0)
         XCTAssertTrue(weights.indexIsBF16)
         XCTAssertEqual(weights.tiles.length, 256 * 68)
-        XCTAssertEqual(weights.indexQBF16?.length, 64 * 2)
-        XCTAssertEqual(weights.indexKBF16?.length, 64 * 2)
+        XCTAssertEqual(weights.indexQBF16?.length, 64 * 64 * 2)
+        XCTAssertEqual(weights.indexKBF16?.length, 64 * 64 * 2)
 
         let x = (0..<64).map { Float(($0 % 5) + 1) * 0.03125 }
         let y = try decodeQSAFusedProj(backend: backend, weights: weights, x: x)
