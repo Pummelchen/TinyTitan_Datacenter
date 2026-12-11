@@ -53,7 +53,10 @@ Two guards, both fail-closed:
 2. **Every inline-Q8 reader refuses a promoted record**
    (`DistributedBackendError.promotedRecordReadAsQ8`), enforced inside
    `readQ8SliceIntoBuffer` — the single choke point every Q8 tile read funnels
-   through, including the fused projections and the CPU dequantizer.
+   through, including the fused projections and the CPU dequantizer. The
+   precision probe (`isBF16Weight`) is scoped to this rank's placements, so a
+   manifest that also lists other ranks' records cannot answer for a record this
+   node does not read.
 
 Consequence: an unwired consumer can no longer misinterpret a bf16 record as Q8
 tiles and decode silently wrong. It stops. This is what lets the converter and
