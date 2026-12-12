@@ -1,0 +1,75 @@
+// TinyTitan Datacenter — OpenCode provider configuration.
+//
+// One file serves both clients: the OpenCode CLI and the macOS desktop app read
+// the same global config, because the app talks to the same background service.
+// Copy it to `~/.config/opencode/opencode.jsonc` (or `$XDG_CONFIG_HOME/opencode/`)
+// and restart the service only if it was already running: `opencode service restart`.
+//
+// `baseURL` is the node1 address this cluster was tested against. `node1.local`
+// resolves to the same host over mDNS; use whichever is stable on your LAN.
+// `apiKey` is arbitrary — the server does not authenticate requests.
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "ttdd": {
+      "name": "TinyTitan Datacenter",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://10.43.1.103:8080/v1",
+        "apiKey": "ttdd",
+        // A generation on this cluster is slow and its prefill can outlast any
+        // sane header timeout, so both bounds are off.
+        "timeout": false,
+        "headerTimeout": false
+      },
+      "models": {
+        "qwen3.8-flash-next": {
+          "modelID": "qwen3.8-flash-next",
+          "name": "Qwen3.8-Flash-Next 125B-A6B (4-Node TTDD)",
+          // The model card's defaults. `reasoning_effort` xhigh, thinking on and
+          // preserve-thinking on are what the template does by itself; they are
+          // pinned here so a template change cannot silently alter behaviour.
+          "body": {
+            "reasoning_effort": "xhigh",
+            "enable_thinking": true,
+            "preserve_thinking": true,
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence_penalty": 0.0,
+            "repetition_penalty": 1.0
+          },
+          "capabilities": {
+            "tools": false,
+            "input": ["text", "image", "pdf", "video"],
+            "output": ["text"],
+            "temperature": true,
+            "reasoning": { "supported": true }
+          },
+          // The server writes reasoning to `reasoning_content` and reads the
+          // output cap from `max_tokens`; its default would be
+          // `max_completion_tokens`, which this server ignores.
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "maxTokensField": "max_tokens"
+          },
+          // The server accepts 262,144; only the 32 K window has a zero-swap
+          // qualification, so a prompt near the maximum will page.
+          "limit": {
+            "context": 262144,
+            "output": 32768
+          },
+          // `off` disables thinking through the template switch, not through an
+          // effort value (the template rejects anything outside xhigh/medium/low).
+          "variants": [
+            { "id": "off", "body": { "enable_thinking": false } },
+            { "id": "low", "body": { "reasoning_effort": "low" } },
+            { "id": "medium", "body": { "reasoning_effort": "medium" } },
+            { "id": "xhigh", "body": { "reasoning_effort": "xhigh" } }
+          ]
+        }
+      }
+    }
+  }
+}

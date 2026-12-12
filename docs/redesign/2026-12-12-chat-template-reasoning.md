@@ -144,6 +144,8 @@ and both previously returned it inline. Surfacing it there is a separate decisio
 
 ## Client wiring (OpenCode V2)
 
+The shipped, sanitized provider file is [`configs/opencode/opencode.jsonc`](../../configs/opencode/opencode.jsonc) with install notes in [`configs/opencode/README.md`](../../configs/opencode/README.md); the CLI and the macOS desktop app read the same file through the shared service.
+
 The server's contract only matters if the client sends the right fields. OpenCode's
 `@opencode/ai/providers/openai-compatible` package needs three declarations that
 its defaults get wrong for this endpoint:
