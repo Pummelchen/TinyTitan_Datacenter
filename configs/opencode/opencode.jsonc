@@ -18,9 +18,14 @@
         "baseURL": "http://10.43.1.103:8080/v1",
         "apiKey": "ttdd",
         // A generation on this cluster is slow and its prefill can outlast any
-        // sane header timeout, so both bounds are off.
+        // sane header timeout (a 6.5K-token agent prompt is ~8.6 minutes at
+        // 12.66 tok/s), so every bound is off. chunkTimeout is the one that
+        // actually fires: without it the client drops the silent prefill at
+        // 120 s and the abandoned request keeps the single-connection server
+        // busy until the ranks restart.
         "timeout": false,
-        "headerTimeout": false
+        "headerTimeout": false,
+        "chunkTimeout": false
       },
       "models": {
         "qwen3.8-flash-next": {
