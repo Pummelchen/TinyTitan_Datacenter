@@ -16,7 +16,8 @@ public enum MediaCheckCommand {
         var encode = false
         var requireEncode = false
         var jsonPath: String?
-        var maxEdge = 512
+        /// Follows the server default (`TTDD_PDF_PAGE_EDGE`, else 1024).
+        var maxEdge = PDFPageRenderer.configuredMaxEdge()
         var shardIndex = 0
         var shardCount = 1
         var parity = false
