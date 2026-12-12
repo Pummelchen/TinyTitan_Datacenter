@@ -300,7 +300,7 @@ extension OpenAIClusterRouter {
         guard let model = request.model else {
             return openAIError("model is required")
         }
-        guard model == modelID else {
+        guard OpenAIModelIdentity.accepts(model, configured: modelID) else {
             return openAIError(
                 "model '\(model)' does not exist", status: 404,
                 statusText: "Not Found", type: "invalid_request_error",
@@ -558,7 +558,7 @@ extension OpenAIClusterRouter {
         guard let model = request.model else {
             return anthropicError("model: field required")
         }
-        guard model == modelID else {
+        guard OpenAIModelIdentity.accepts(model, configured: modelID) else {
             return anthropicError(
                 "model: requested model is not available on this server",
                 type: "not_found_error", status: 404, statusText: "Not Found")

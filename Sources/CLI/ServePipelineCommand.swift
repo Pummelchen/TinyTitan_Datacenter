@@ -138,7 +138,7 @@ public enum ServePipelineCommand {
             let server = try ConcurrentPipelineHTTPServer(
                 host: host,
                 port: port,
-                modelID: "qwen3.8-flash-next-hybrid",
+                modelID: OpenAIModelIdentity.current,
                 tokenizer: tokenizer,
                 maxContext: maxContext,
                 fanout: min(fanout, streamCount),

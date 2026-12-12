@@ -36,6 +36,20 @@ public struct OpenAIGenerationResult: Equatable, Sendable {
     }
 }
 
+/// The model identity this server advertises.
+///
+/// The install directory and package names still say `-hybrid`; the public model
+/// ID does not. The previous ID stays accepted so existing clients keep working.
+public enum OpenAIModelIdentity {
+    public static let current = "qwen3.8-flash-next"
+    public static let legacy = "qwen3.8-flash-next-hybrid"
+
+    /// Whether a request may name this server's model.
+    public static func accepts(_ requested: String, configured: String) -> Bool {
+        requested == configured || (configured == current && requested == legacy)
+    }
+}
+
 public struct OpenAIModelCapabilities: Codable, Equatable, Sendable {
     public let vision: Bool
     public let video: Bool
@@ -137,7 +151,7 @@ public struct OpenAIModelInfo: Codable, Equatable, Sendable {
     }
 
     public init(
-        id: String = "qwen3.8-flash-next-hybrid",
+        id: String = OpenAIModelIdentity.current,
         object: String = "model",
         created: Int = Int(Date().timeIntervalSince1970),
         ownedBy: String = "ttdd",
@@ -436,7 +450,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     let modelCapabilities: OpenAIModelCapabilities?
 
     public init(
-        modelID: String = "qwen3.8-flash-next-hybrid",
+        modelID: String = OpenAIModelIdentity.current,
         modelCapabilities: OpenAIModelCapabilities? = nil,
         readinessCheck: @escaping () -> Bool,
         chatPromptFormatter: (([OpenAIChatMessage], ChatTemplateOptions) throws -> String)? = nil,
@@ -460,7 +474,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     }
 
     public init(
-        modelID: String = "qwen3.8-flash-next-hybrid",
+        modelID: String = OpenAIModelIdentity.current,
         modelCapabilities: OpenAIModelCapabilities? = nil,
         readinessCheck: @escaping () -> Bool,
         chatPromptFormatter: (([OpenAIChatMessage], ChatTemplateOptions) throws -> String)? = nil,
@@ -479,7 +493,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     }
 
     public init(
-        modelID: String = "qwen3.8-flash-next-hybrid",
+        modelID: String = OpenAIModelIdentity.current,
         modelCapabilities: OpenAIModelCapabilities? = nil,
         readinessCheck: @escaping () -> Bool,
         chatPromptFormatter: (([OpenAIChatMessage], ChatTemplateOptions) throws -> String)? = nil,
@@ -560,7 +574,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         guard let req = try? JSONDecoder().decode(OpenAICompletionRequest.self, from: body) else {
             return errorResponse(400, "Bad Request", "invalid completion request JSON")
         }
-        guard req.model == modelID else {
+        guard OpenAIModelIdentity.accepts(req.model, configured: modelID) else {
             return errorResponse(404, "Not Found", "model '\(req.model)' does not exist", code: "model_not_found")
         }
         guard !req.prompt.isEmpty else {
@@ -592,7 +606,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         else {
             return errorResponse(400, "Bad Request", "invalid chat completion request JSON")
         }
-        guard req.model == modelID else {
+        guard OpenAIModelIdentity.accepts(req.model, configured: modelID) else {
             return errorResponse(404, "Not Found", "model '\(req.model)' does not exist", code: "model_not_found")
         }
         guard req.messages.allSatisfy({ ["system", "user", "assistant"].contains($0.role) }),

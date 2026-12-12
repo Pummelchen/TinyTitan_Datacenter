@@ -18,7 +18,7 @@ final class OpenAIServerTests: XCTestCase {
         let models = router.handle(method: "GET", path: "/v1/models", body: Data())
         XCTAssertEqual(models.statusCode, 200)
         let decoded = try JSONDecoder().decode(OpenAIModelList.self, from: models.body)
-        XCTAssertEqual(decoded.data.first?.id, "qwen3.8-flash-next-hybrid")
+        XCTAssertEqual(decoded.data.first?.id, OpenAIModelIdentity.current)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: models.body) as? [String: Any])
         let model = try XCTUnwrap((object["data"] as? [[String: Any]])?.first)
         XCTAssertGreaterThan(try XCTUnwrap(model["created"] as? Int), 0)
@@ -90,7 +90,7 @@ final class OpenAIServerTests: XCTestCase {
             }
         )
         let req = OpenAIChatCompletionRequest(
-            model: "qwen3.8-flash-next-hybrid",
+            model: OpenAIModelIdentity.current,
             messages: [
                 OpenAIChatMessage(role: "system", content: " Be precise. \n"),
                 OpenAIChatMessage(role: "user", content: "hi"),
@@ -111,7 +111,7 @@ final class OpenAIServerTests: XCTestCase {
             generateText: { _, maxTok in ("hello", 3, maxTok) }
         )
         let req = OpenAICompletionRequest(
-            model: "qwen3.8-flash-next-hybrid", prompt: "hello", maxTokens: 2, stream: false
+            model: OpenAIModelIdentity.current, prompt: "hello", maxTokens: 2, stream: false
         )
         let body = try JSONEncoder().encode(req)
         let first = try jsonObject(router.handle(method: "POST", path: "/v1/completions", body: body))
@@ -134,7 +134,7 @@ final class OpenAIServerTests: XCTestCase {
             generateText: { _, _ in ("done", 4, 1) }
         )
         let req = OpenAICompletionRequest(
-            model: "qwen3.8-flash-next-hybrid", prompt: "hello", maxTokens: 8, stream: false
+            model: OpenAIModelIdentity.current, prompt: "hello", maxTokens: 8, stream: false
         )
         let object = try jsonObject(router.handle(
             method: "POST", path: "/v1/completions", body: JSONEncoder().encode(req)
@@ -166,7 +166,7 @@ final class OpenAIServerTests: XCTestCase {
             generateText: { _, _ in ("hello", 2, 1) }
         )
         let req = OpenAIChatCompletionRequest(
-            model: "qwen3.8-flash-next-hybrid",
+            model: OpenAIModelIdentity.current,
             messages: [OpenAIChatMessage(role: "user", content: "hi")],
             maxTokens: 16,
             stream: true
@@ -198,7 +198,7 @@ final class OpenAIServerTests: XCTestCase {
             }
         )
         let req = OpenAIChatCompletionRequest(
-            model: "qwen3.8-flash-next-hybrid",
+            model: OpenAIModelIdentity.current,
             messages: [OpenAIChatMessage(role: "user", content: "hi")],
             maxTokens: 16,
             stream: true
@@ -236,14 +236,14 @@ final class OpenAIServerTests: XCTestCase {
         )
         for maxTokens in [0, -1, OpenAIClusterRouter.maxGenerationTokens + 1] {
             let req = OpenAICompletionRequest(
-                model: "qwen3.8-flash-next-hybrid", prompt: "hello", maxTokens: maxTokens, stream: false
+                model: OpenAIModelIdentity.current, prompt: "hello", maxTokens: maxTokens, stream: false
             )
             XCTAssertEqual(router.handle(
                 method: "POST", path: "/v1/completions", body: try JSONEncoder().encode(req)
             ).statusCode, 400)
         }
         let empty = OpenAICompletionRequest(
-            model: "qwen3.8-flash-next-hybrid", prompt: "", maxTokens: 1, stream: false
+            model: OpenAIModelIdentity.current, prompt: "", maxTokens: 1, stream: false
         )
         XCTAssertEqual(router.handle(
             method: "POST", path: "/v1/completions", body: try JSONEncoder().encode(empty)
@@ -259,7 +259,7 @@ final class OpenAIServerTests: XCTestCase {
             }
         )
         let req = OpenAICompletionRequest(
-            model: "qwen3.8-flash-next-hybrid", prompt: "hello", maxTokens: 4, stream: true
+            model: OpenAIModelIdentity.current, prompt: "hello", maxTokens: 4, stream: true
         )
         var written: [String] = []
         let response = router.handle(
@@ -287,7 +287,7 @@ final class OpenAIServerTests: XCTestCase {
             }
         )
         let req = OpenAICompletionRequest(
-            model: "qwen3.8-flash-next-hybrid", prompt: "hello", maxTokens: 4, stream: true
+            model: OpenAIModelIdentity.current, prompt: "hello", maxTokens: 4, stream: true
         )
         var written: [String] = []
         let response = router.handle(
@@ -307,7 +307,7 @@ final class OpenAIServerTests: XCTestCase {
             generateText: { _, _ in throw OpenAIServerError.socketFailed(message, 1) }
         )
         let req = OpenAICompletionRequest(
-            model: "qwen3.8-flash-next-hybrid", prompt: "hello", maxTokens: 1, stream: false
+            model: OpenAIModelIdentity.current, prompt: "hello", maxTokens: 1, stream: false
         )
         let response = router.handle(
             method: "POST", path: "/v1/completions", body: try JSONEncoder().encode(req)
@@ -343,7 +343,7 @@ final class OpenAIServerTests: XCTestCase {
         let data = try Data(contentsOf: url)
         wait(for: [exp], timeout: 5.0)
         let decoded = try JSONDecoder().decode(OpenAIModelList.self, from: data)
-        XCTAssertEqual(decoded.data.first?.id, "qwen3.8-flash-next-hybrid")
+        XCTAssertEqual(decoded.data.first?.id, OpenAIModelIdentity.current)
     }
 
     func testMalformedContentLengthReturnsExplicit400() throws {
@@ -359,7 +359,7 @@ final class OpenAIServerTests: XCTestCase {
             generateText: { _, _ in ("<think>weigh options</think>\n\nHi there.", 4, 6) }
         )
         let req = OpenAIChatCompletionRequest(
-            model: "qwen3.8-flash-next-hybrid",
+            model: OpenAIModelIdentity.current,
             messages: [OpenAIChatMessage(role: "user", content: "hi")],
             maxTokens: 8, stream: false
         )
@@ -378,7 +378,7 @@ final class OpenAIServerTests: XCTestCase {
             generateText: { _, _ in ("\n<think>plan</think>\n\nBody", 4, 6) }
         )
         let req = OpenAICompletionRequest(
-            model: "qwen3.8-flash-next-hybrid", prompt: "go", maxTokens: 8, stream: false)
+            model: OpenAIModelIdentity.current, prompt: "go", maxTokens: 8, stream: false)
         let object = try jsonObject(
             router.handle(method: "POST", path: "/v1/completions", body: try JSONEncoder().encode(req)))
         let choice = try XCTUnwrap((object["choices"] as? [[String: Any]])?.first)
@@ -397,7 +397,7 @@ final class OpenAIServerTests: XCTestCase {
             generateText: { _, _ in ("ok", 1, 1) }
         )
         let body = Data("""
-        {"model":"qwen3.8-flash-next-hybrid","messages":[{"role":"user","content":"hi"}],
+        {"model":OpenAIModelIdentity.current,"messages":[{"role":"user","content":"hi"}],
          "reasoning_effort":"low","enable_thinking":false}
         """.utf8)
         let response = router.handle(method: "POST", path: "/v1/chat/completions", body: body)
@@ -417,7 +417,7 @@ final class OpenAIServerTests: XCTestCase {
             generateText: { _, _ in ("ok", 1, 1) }
         )
         let body = Data("""
-        {"model":"qwen3.8-flash-next-hybrid","messages":[{"role":"user","content":"hi"}],
+        {"model":OpenAIModelIdentity.current,"messages":[{"role":"user","content":"hi"}],
          "enable_thinking":false,"chat_template_kwargs":{"enable_thinking":true,"custom":2}}
         """.utf8)
         XCTAssertEqual(
@@ -437,7 +437,7 @@ final class OpenAIServerTests: XCTestCase {
             generateText: { _, _ in ("ok", 1, 1) }
         )
         let body = Data("""
-        {"model":"qwen3.8-flash-next-hybrid","messages":[{"role":"user","content":"hi"}],
+        {"model":OpenAIModelIdentity.current,"messages":[{"role":"user","content":"hi"}],
          "reasoning_effort":"max"}
         """.utf8)
         let response = router.handle(method: "POST", path: "/v1/chat/completions", body: body)
@@ -458,7 +458,7 @@ final class OpenAIServerTests: XCTestCase {
             }
         )
         let req = OpenAIChatCompletionRequest(
-            model: "qwen3.8-flash-next-hybrid",
+            model: OpenAIModelIdentity.current,
             messages: [OpenAIChatMessage(role: "user", content: "hi")],
             maxTokens: 8, stream: true
         )
@@ -482,7 +482,7 @@ final class OpenAIServerTests: XCTestCase {
             generateText: { _, _ in ("weigh options</think>\n\nAnswer.", 3, 6) }
         )
         let req = OpenAIChatCompletionRequest(
-            model: "qwen3.8-flash-next-hybrid",
+            model: OpenAIModelIdentity.current,
             messages: [OpenAIChatMessage(role: "user", content: "hi")],
             maxTokens: 8, stream: false
         )
@@ -502,7 +502,7 @@ final class OpenAIServerTests: XCTestCase {
             generateText: { _, _ in ("plan</think>\n\nAnswer.", 3, 6) }
         )
         let body = Data("""
-        {"model":"qwen3.8-flash-next-hybrid","max_tokens":16,
+        {"model":OpenAIModelIdentity.current,"max_tokens":16,
          "messages":[{"role":"user","content":"hi"}]}
         """.utf8)
         let object = try jsonObject(
@@ -510,6 +510,27 @@ final class OpenAIServerTests: XCTestCase {
         let content = try XCTUnwrap(object["content"] as? [[String: Any]])
         XCTAssertEqual(content.count, 1)
         XCTAssertEqual(content.first?["text"] as? String, "Answer.")
+    }
+
+    func testModelIDIsTheShortNameAndTheLegacyIDStaysAccepted() throws {
+        XCTAssertEqual(OpenAIModelIdentity.current, "qwen3.8-flash-next")
+        XCTAssertTrue(
+            OpenAIModelIdentity.accepts("qwen3.8-flash-next", configured: OpenAIModelIdentity.current))
+        XCTAssertTrue(
+            OpenAIModelIdentity.accepts(
+                "qwen3.8-flash-next-hybrid", configured: OpenAIModelIdentity.current))
+        XCTAssertFalse(
+            OpenAIModelIdentity.accepts("qwen3.8-flash-next-hybrid", configured: "custom"))
+        XCTAssertFalse(
+            OpenAIModelIdentity.accepts("gpt", configured: OpenAIModelIdentity.current))
+
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("ok", 1, 1) })
+        let body = Data("{\"model\":\"qwen3.8-flash-next-hybrid\",\"prompt\":\"hi\"}".utf8)
+        let object = try jsonObject(
+            router.handle(method: "POST", path: "/v1/completions", body: body))
+        XCTAssertEqual(object["model"] as? String, "qwen3.8-flash-next")
     }
 
     private func jsonObject(_ response: OpenAIHTTPResponse) throws -> [String: Any] {
@@ -528,7 +549,7 @@ final class OpenAIServerTests: XCTestCase {
         )
         let image = Data([0xFF, 0xD8, 0xFF, 0xD9]).base64EncodedString()
         let body = Data("""
-        {"model":"qwen3.8-flash-next-hybrid","max_output_tokens":8,
+        {"model":OpenAIModelIdentity.current,"max_output_tokens":8,
          "input":[{"type":"message","role":"user","content":[
            {"type":"input_text","text":"what is this"},
            {"type":"input_image","image_url":"data:image/jpeg;base64,\(image)"}]}]}
@@ -554,7 +575,7 @@ final class OpenAIServerTests: XCTestCase {
         )
         let pdf = Data([0x25, 0x50, 0x44, 0x46]).base64EncodedString()
         let body = Data("""
-        {"model":"qwen3.8-flash-next-hybrid","max_tokens":16,
+        {"model":OpenAIModelIdentity.current,"max_tokens":16,
          "messages":[{"role":"user","content":[
            {"type":"text","text":"title?"},
            {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"\(pdf)"}}]}]}
@@ -574,8 +595,8 @@ final class OpenAIServerTests: XCTestCase {
             generateText: { _, _ in ("ok", 1, 1) }
         )
         for (path, body) in [
-            ("/v1/responses", Data(#"{"model":"qwen3.8-flash-next-hybrid","input":"hi","stream":true}"#.utf8)),
-            ("/v1/messages", Data(#"{"model":"qwen3.8-flash-next-hybrid","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#.utf8)),
+            ("/v1/responses", Data(#"{"model":OpenAIModelIdentity.current,"input":"hi","stream":true}"#.utf8)),
+            ("/v1/messages", Data(#"{"model":OpenAIModelIdentity.current,"max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#.utf8)),
         ] {
             var written = Data()
             let response = router.handle(
@@ -598,7 +619,7 @@ final class OpenAIServerTests: XCTestCase {
         )
         let video = Data([0x00, 0x00, 0x00, 0x18]).base64EncodedString()
         let body = Data("""
-        {"model":"qwen3.8-flash-next-hybrid","max_output_tokens":8,
+        {"model":OpenAIModelIdentity.current,"max_output_tokens":8,
          "input":[{"type":"message","role":"user","content":[
            {"type":"input_text","text":"what is this"},
            {"type":"input_video","video_url":"data:video/mp4;base64,\(video)"}]}]}
@@ -610,7 +631,7 @@ final class OpenAIServerTests: XCTestCase {
 
         let count = router.handle(
             method: "POST", path: "/v1/messages/count_tokens",
-            body: Data(#"{"model":"qwen3.8-flash-next-hybrid","messages":[{"role":"user","content":"hello world"}]}"#.utf8))
+            body: Data(#"{"model":OpenAIModelIdentity.current,"messages":[{"role":"user","content":"hello world"}]}"#.utf8))
         XCTAssertEqual(count.statusCode, 200)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: count.body) as? [String: Any])
         XCTAssertGreaterThan(object["input_tokens"] as? Int ?? 0, 0)
@@ -626,7 +647,7 @@ final class OpenAIServerTests: XCTestCase {
             }
         )
         let body = Data("""
-        {"model":"qwen3.8-flash-next-hybrid","max_tokens":16,"stop_sequences":["STOP"],
+        {"model":OpenAIModelIdentity.current,"max_tokens":16,"stop_sequences":["STOP"],
          "messages":[
            {"role":"user","content":[
              {"type":"tool_result","content":[{"type":"text","text":"tool says hi"}]},
