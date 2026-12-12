@@ -4,7 +4,10 @@ import XCTest
 @testable import Runtime
 
 final class LZMESHSelectionTests: XCTestCase {
-    private let packageRoot = URL(fileURLWithPath: "/tmp/ttdd-package", isDirectory: true)
+    private let packageRoot = URL(
+        fileURLWithPath: "/Users/node1/Downloads/TTDD/models/qwen38-flash-next-hybrid",
+        isDirectory: true)
+    private let outsidePackageRoot = URL(fileURLWithPath: "/tmp/ttdd-package", isDirectory: true)
     private let home = URL(fileURLWithPath: "/Users/node1", isDirectory: true)
 
     private func resolve(_ env: [String: String], rank: UInt8 = 2) -> LZMESHSelection {
@@ -42,6 +45,25 @@ final class LZMESHSelectionTests: XCTestCase {
         let selection = resolve(["TTDD_LZMESH_PREFILL_ONLY": "0"])
         XCTAssertTrue(selection.enabled)
         XCTAssertFalse(selection.prefillOnly)
+    }
+
+    func testAPackageOutsideTheNodeRootGetsNoDefaultSidecar() {
+        // A test fixture or an out-of-tree repack must not pair with the
+        // production sidecar: it was not built for that package.
+        let selection = LZMESHSelection.resolve(
+            packageRoot: outsidePackageRoot, rank: Rank(rawValue: 0)!,
+            env: [:], home: home)
+        XCTAssertFalse(selection.enabled)
+        XCTAssertFalse(selection.explicitlyRequested)
+    }
+
+    func testExplicitEnableStillWorksForAnOutOfTreePackage() {
+        let selection = LZMESHSelection.resolve(
+            packageRoot: outsidePackageRoot, rank: Rank(rawValue: 0)!,
+            env: ["TTDD_EXPERT_LZMESH": "1"], home: home)
+        XCTAssertTrue(selection.enabled)
+        XCTAssertTrue(selection.explicitlyRequested)
+        XCTAssertEqual(selection.compressedRoot.path, outsidePackageRoot.path)
     }
 
     func testExplicitEnableKeepsTheLegacyPackageRootAndIsStrict() {

@@ -94,7 +94,9 @@ final class DistributedBackendAttentionTests: XCTestCase {
         }
         let expected = DistributedBackendFixture.q8Project(out, rows: 64, columns: 64, input: gated)
         for index in 0..<64 {
-            XCTAssertEqual(Double(actual[index]), Double(expected[index]), accuracy: 0.002, "column \(index)")
+            XCTAssertEqual(
+                Double(actual[index]), Double(expected[index]),
+                accuracy: max(0.002, Double(Self.halfStep(expected[index]))), "column \(index)")
         }
         let recurrent = backend.state.gdnRecurrentStates[0].contents().bindMemory(
             to: Float.self, capacity: 64 * 64
@@ -150,7 +152,9 @@ final class DistributedBackendAttentionTests: XCTestCase {
         }
         let expectedSecond = DistributedBackendFixture.q8Project(out, rows: 64, columns: 64, input: gated2)
         for index in 0..<64 {
-            XCTAssertEqual(Double(actualSecond[index]), Double(expectedSecond[index]), accuracy: 0.002, "column \(index)")
+            XCTAssertEqual(
+                Double(actualSecond[index]), Double(expectedSecond[index]),
+                accuracy: max(0.002, Double(Self.halfStep(expectedSecond[index]))), "column \(index)")
         }
         XCTAssertEqual(backend.position(layer: 0, kind: .gdn), 2)
         XCTAssertThrowsError(try backend.localGDN(layer: 0, position: 0, input: input)) { error in
@@ -672,6 +676,16 @@ final class DistributedBackendAttentionTests: XCTestCase {
             }
         }
     }
+    /// One half-precision step at `value`: the finest difference this pipeline
+    /// can represent, because the GDN output is stored as Float16. The flat 0.002
+    /// bound was below one representable step for outputs around 4–5, so a
+    /// different accumulation order could fail it by a single bit.
+    private static func halfStep(_ value: Float) -> Float {
+        let half = Float16(value)
+        let next = Float16(bitPattern: half.bitPattern &+ 1)
+        return abs(Float(next) - Float(half))
+    }
+
     private static func gdnNormalize(_ values: [Float], offset: Int, scale: Float, dim: Int = 64) -> [Float] {
         let sum = (0..<dim).reduce(Float(0)) { $0 + values[offset + $1] * values[offset + $1] }
         let rms = 1 / sqrt(sum / Float(dim) + 1e-6)

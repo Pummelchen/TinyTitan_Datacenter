@@ -8,9 +8,19 @@ import MetalBackend
 
 final class DistributedProductionRunnerTests: XCTestCase {
     func testFullScaleRunnerCheckpointHasSingleBoundedBackendState() throws {
-        let backend = try DistributedBackendFixture(configuration: .fullScale).makeBackend(cacheCapacity: 2240)
-        XCTAssertEqual(backend.state.qsaKCache[0].length, 32768 * 256)
-        XCTAssertEqual(backend.additionalState.qsaPooledIndexKeys[0].length, 8192 * 128 * 2)
+        let fixture = DistributedBackendFixture(configuration: .fullScale)
+        let configuration = fixture.configuration
+        let backend = try fixture.makeBackend(cacheCapacity: 2240)
+        // KV8 is growable: the state allocates the initial window and grows on
+        // demand up to maxSeqLen, so the checkpoint carries the initial size.
+        let initialSeq = min(configuration.maxSeqLen, 4096)
+        XCTAssertEqual(
+            backend.state.qsaKCache[0].length,
+            initialSeq * configuration.qsaLocalKVHeads * configuration.qsaHeadDim)
+        XCTAssertEqual(
+            backend.additionalState.qsaPooledIndexKeys[0].length,
+            max(1, initialSeq / configuration.indexerCompressRatio)
+                * configuration.indexerHeadDim * 2)
         let transport = SyntheticRunnerTransport()
         let runnerBackend = DistributedProductionRunnerBackend(backend: backend, transport: transport)
         let executor = DistributedLayerExecutor(

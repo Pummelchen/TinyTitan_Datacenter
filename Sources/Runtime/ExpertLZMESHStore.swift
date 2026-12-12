@@ -36,6 +36,15 @@ public struct LZMESHSelection: Sendable, Equatable {
         let explicitDisable = env["TTDD_EXPERT_LZMESH"] == "0"
         let explicitDir = env["TTDD_LZMESH_DIR"] != nil || env["TTDD_LZMESH_RAW_DIR"] != nil
         let nodeRoot = home.appending(path: "Downloads/TTDD", directoryHint: .isDirectory)
+        // The node sidecar is shared by every package installed under the node
+        // root and carries no package digest, so it is only eligible for a
+        // package that lives there. Without this an out-of-tree package (a test
+        // fixture, or a repack being A/B'd) silently loads experts from the
+        // production sidecar and reads the wrong geometry.
+        let nodePath = nodeRoot.standardizedFileURL.path
+        let packagePath = packageRoot.standardizedFileURL.path
+        let packageUnderNode =
+            packagePath == nodePath || packagePath.hasPrefix(nodePath + "/")
 
         func root(_ key: String, _ sidecar: String) -> URL {
             if let value = env[key] {
@@ -44,12 +53,13 @@ public struct LZMESHSelection: Sendable, Equatable {
             if explicitEnable {
                 return packageRoot
             }
+            guard packageUnderNode else { return packageRoot }
             return nodeRoot.appending(
                 path: "\(sidecar)/rank\(rank.rawValue)", directoryHint: .isDirectory)
         }
 
         return LZMESHSelection(
-            enabled: !explicitDisable,
+            enabled: !explicitDisable && (packageUnderNode || explicitEnable || explicitDir),
             prefillOnly: env["TTDD_LZMESH_PREFILL_ONLY"] != "0",
             compressedRoot: root("TTDD_LZMESH_DIR", "lzmesh"),
             rawRoot: root("TTDD_LZMESH_RAW_DIR", "lzmesh-raw"),

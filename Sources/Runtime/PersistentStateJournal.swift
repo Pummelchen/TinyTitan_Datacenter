@@ -257,11 +257,20 @@ public final class PersistentStateJournal {
         guard try validateLeaf(in: parent) else { return nil }
         try beforeLeafOperation?()
         let data = try readData(in: parent)
+        let envelope: DiskEnvelope
         do {
-            return try JSONDecoder().decode(DiskEnvelope.self, from: data)
+            envelope = try JSONDecoder().decode(DiskEnvelope.self, from: data)
         } catch {
             throw PersistentStateJournalError.malformedRecord(fileURL.path)
         }
+        // The file is written as canonical JSON. Requiring the round trip to
+        // reproduce it byte-for-byte is what makes the digest a check on the
+        // bytes on disk: a corrupted *key* decodes to its default and would
+        // otherwise re-encode to the same content and pass.
+        guard let canonical = try? CanonicalJSON.encode(envelope), canonical == data else {
+            throw PersistentStateJournalError.malformedRecord(fileURL.path)
+        }
+        return envelope
     }
 
     private func writeAtomically(_ data: Data, didCommit: inout Bool) throws {

@@ -28,7 +28,10 @@ final class PersistentStateJournalTests: XCTestCase {
     private var outside: URL!
 
     override func setUpWithError() throws {
-        let testRoot = try XCTUnwrap(ProcessInfo.processInfo.environment["TTDD_TEST_ROOT"])
+        // The suite is hermetic without a harness: TTDD_TEST_ROOT only
+        // relocates the scratch tree (e.g. onto a node-local disk).
+        let testRoot = ProcessInfo.processInfo.environment["TTDD_TEST_ROOT"]
+            ?? FileManager.default.temporaryDirectory.path
         base = URL(fileURLWithPath: testRoot, isDirectory: true)
             .appendingPathComponent("persistent-journal-\(UUID().uuidString)", isDirectory: true)
         nodeRoot = base.appendingPathComponent("node", isDirectory: true)

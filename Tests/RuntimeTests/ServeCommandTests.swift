@@ -110,7 +110,8 @@ final class ServeCommandTests: XCTestCase {
         var invalidTokenAssembler = ServeControlAssembler()
         XCTAssertThrowsError(try invalidTokenAssembler.accept(invalidToken))
         XCTAssertThrowsError(try ServeCommand.encodeControlFrames(
-            promptIDs: Array(repeating: 0, count: 32_769), maxTokens: 1, requestID: 1
+            promptIDs: Array(repeating: 0, count: ServeCommand.maxPromptTokens + 1),
+            maxTokens: 1, requestID: 1
         ))
         XCTAssertThrowsError(try ServeCommand.encodeControlFrames(promptIDs: [], maxTokens: 1, requestID: 1))
     }
@@ -128,15 +129,26 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertEqual(ServeCommand.mtpDraftCount(mtpDraftK: 3, remainingTokens: 1), 0)
     }
 
-    func testContextValidationRejectsOver32KAsPayloadTooLarge() {
+    func testContextValidationSeparatesTheServerCapFromTheRequestWindow() {
+        // Over the server's hard cap: 413, carrying the prompt size.
+        let overCap = ServeCommand.maxPromptTokens + 1
         XCTAssertThrowsError(try ServeCommand.validateContext(
-            promptCount: 32_769, maxTokens: 1, maxContextLength: 32_768
+            promptCount: overCap, maxTokens: 1, maxContextLength: ServeCommand.maxPromptTokens
         )) {
-            XCTAssertEqual($0 as? OpenAIServerError, .payloadTooLarge(32_769))
+            XCTAssertEqual($0 as? OpenAIServerError, .payloadTooLarge(overCap))
         }
-        XCTAssertThrowsError(try ServeCommand.validateContext(
-            promptCount: 32_768, maxTokens: 1, maxContextLength: 32_768
-        ))
+        // Inside the cap but past the request's own window: 400 with the reason,
+        // because the same prompt is legal at a larger --context.
+        for (prompt, tokens) in [(32_769, 1), (32_768, 1), (32_000, 769)] {
+            XCTAssertThrowsError(try ServeCommand.validateContext(
+                promptCount: prompt, maxTokens: tokens, maxContextLength: 32_768
+            )) { error in
+                guard case .invalidRequest(let message) = error as? OpenAIServerError else {
+                    return XCTFail("Unexpected error: \(error)")
+                }
+                XCTAssertTrue(message.contains("exceed the 32768-token context"), message)
+            }
+        }
         XCTAssertNoThrow(try ServeCommand.validateContext(
             promptCount: 32_767, maxTokens: 1, maxContextLength: 32_768
         ))
