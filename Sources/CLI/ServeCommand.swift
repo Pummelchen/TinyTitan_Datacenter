@@ -980,7 +980,9 @@ public enum ServeCommand {
                                     do {
                                         let delta = try sseState.detokenizer.append(token)
                                         if !delta.isEmpty { try sseState.emitFn(delta) }
-                                        if let logprob {
+                                        // A token the detokenizer suppresses (EOS) emits
+                                        // nothing, so it gets no logprob entry either.
+                                        if let logprob, !delta.isEmpty {
                                             sseState.lock.lock()
                                             sseState.collectedLogprobs.append(
                                                 (delta, logprob, topLogprobs))
