@@ -618,13 +618,20 @@ final class OpenAIServerTests: XCTestCase {
         XCTAssertEqual(resolved.temperature, 1.0)
         XCTAssertEqual(resolved.topP, 0.95)
         XCTAssertEqual(resolved.topK, 20)
+        XCTAssertEqual(resolved.minP, 0.0)
+        XCTAssertEqual(resolved.presencePenalty, 0.0)
+        XCTAssertEqual(resolved.repetitionPenalty, 1.0)
         XCTAssertFalse(resolved.isGreedy)
 
         let explicit = try OpenAIClusterRouter.resolveSampling(
-            temperature: 0.4, topP: 0.8, topK: 5, seed: 11)
+            temperature: 0.4, topP: 0.8, topK: 5, minP: 0.05,
+            presencePenalty: 0.3, repetitionPenalty: 1.2, seed: 11)
         XCTAssertEqual(explicit.temperature, 0.4)
         XCTAssertEqual(explicit.topP, 0.8)
         XCTAssertEqual(explicit.topK, 5)
+        XCTAssertEqual(explicit.minP, 0.05)
+        XCTAssertEqual(explicit.presencePenalty, 0.3)
+        XCTAssertEqual(explicit.repetitionPenalty, 1.2)
         XCTAssertEqual(explicit.seed, 11)
 
         let greedy = try OpenAIClusterRouter.resolveSampling(
@@ -650,7 +657,10 @@ final class OpenAIServerTests: XCTestCase {
         XCTAssertEqual(applied.first?.seed, 1234)
         XCTAssertEqual(applied.last, .greedy, "sampling must be cleared after the request")
 
-        for bad in ["\"temperature\":-1", "\"top_p\":0", "\"top_p\":1.5", "\"top_k\":-2"] {
+        for bad in [
+            "\"temperature\":-1", "\"top_p\":0", "\"top_p\":1.5", "\"top_k\":-2",
+            "\"min_p\":1.5", "\"presence_penalty\":3", "\"repetition_penalty\":0",
+        ] {
             let payload = Data("{\"model\":\"qwen3.8-flash-next\",\"prompt\":\"hi\",\(bad)}".utf8)
             let rejected = router.handle(
                 method: "POST", path: "/v1/completions", body: payload)

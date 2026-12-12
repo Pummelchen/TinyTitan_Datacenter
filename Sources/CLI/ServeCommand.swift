@@ -179,7 +179,7 @@ public struct ServeControlAssembler: Sendable {
         if kind == 2 {
             // Sampling configuration for the next request, broadcast before the
             // prompt frames so every rank decodes with the same parameters.
-            guard frame[6...].allSatisfy({ $0 == 0 }) else {
+            guard frame[9...].allSatisfy({ $0 == 0 }) else {
                 throw ServeControlError.invalidFrame("nonzero sampling payload")
             }
             let temperature = Float(bitPattern: frame[1].bitPattern)
@@ -187,11 +187,18 @@ public struct ServeControlAssembler: Sendable {
             let topK = Int(frame[3].bitPattern)
             let high = UInt64(frame[4].bitPattern)
             let low = UInt64(frame[5].bitPattern)
-            guard temperature.isFinite, temperature >= 0, topP > 0, topP <= 1 else {
+            let minP = Float(bitPattern: frame[6].bitPattern)
+            let presence = Float(bitPattern: frame[7].bitPattern)
+            let repetition = Float(bitPattern: frame[8].bitPattern)
+            guard temperature.isFinite, temperature >= 0, topP > 0, topP <= 1,
+                minP.isFinite, minP >= 0, minP <= 1,
+                presence.isFinite, repetition.isFinite, repetition > 0
+            else {
                 throw ServeControlError.invalidFrame("invalid sampling frame")
             }
             return .sampling(SamplingConfiguration(
                 temperature: temperature, topP: topP, topK: topK,
+                minP: minP, presencePenalty: presence, repetitionPenalty: repetition,
                 seed: (high << 32) | low))
         }
         guard kind == 1 else { throw ServeControlError.invalidFrame("unknown frame kind \(kind)") }
@@ -352,6 +359,9 @@ public enum ServeCommand {
         frame[3] = Float(bitPattern: UInt32(clamping: configuration.topK))
         frame[4] = Float(bitPattern: UInt32(truncatingIfNeeded: configuration.seed >> 32))
         frame[5] = Float(bitPattern: UInt32(truncatingIfNeeded: configuration.seed))
+        frame[6] = Float(bitPattern: configuration.minP.bitPattern)
+        frame[7] = Float(bitPattern: configuration.presencePenalty.bitPattern)
+        frame[8] = Float(bitPattern: configuration.repetitionPenalty.bitPattern)
         return frame
     }
 
@@ -435,7 +445,7 @@ public enum ServeCommand {
         sampling: SamplingConfiguration = .greedy,
         onToken: (Int) throws -> Void
     ) throws -> (tokens: [Int], finishReason: OpenAIFinishReason) {
-        runtime.backend.beginSampling(sampling)
+        runtime.backend.beginSampling(sampling, history: promptIDs)
         defer { runtime.backend.beginSampling(.greedy) }
         let profileDecode = ProcessInfo.processInfo.environment["TTDD_GPU_PROFILE"] == "1"
         let fastAudit = DistributedLayerExecutor.fastAuditEnabled

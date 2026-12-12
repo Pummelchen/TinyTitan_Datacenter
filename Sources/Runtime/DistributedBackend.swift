@@ -376,21 +376,52 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     /// gate and every benchmark run through `transport.globalArgmax`.
     internal private(set) var samplingConfiguration: SamplingConfiguration = .greedy
     private var samplingDraw: UInt64 = 0
+    /// Prompt + generated tokens, for the presence/repetition penalties.
+    private var samplingSeenTokens: Set<Int> = []
+    private var penaltyScratch: [Float] = []
 
     /// Arm sampling for one request. Resets the per-token draw counter so a
-    /// seeded request reproduces exactly.
-    public func beginSampling(_ configuration: SamplingConfiguration) {
+    /// seeded request reproduces exactly, and seeds the penalty history with the
+    /// prompt.
+    public func beginSampling(
+        _ configuration: SamplingConfiguration, history: [Int] = []
+    ) {
         samplingConfiguration = configuration
         samplingDraw = 0
+        samplingSeenTokens = Set(history)
     }
 
     private func sampledDecision(
         logits: UnsafePointer<Float>, shardSize: Int, offset: Int,
         transport: any DistributedRunnerTransporting
     ) throws -> (logit: Float, token: Int) {
-        let local = TokenSampler.localTopK(
-            logits: logits, count: shardSize, idOffset: offset,
-            k: samplingConfiguration.effectiveLocalTopK)
+        let local: [SamplingCandidate]
+        if samplingConfiguration.appliesPenalties {
+            // Penalise a copy: the shard logits live in a shared Metal buffer and
+            // only the tokens already seen change.
+            if penaltyScratch.count != shardSize {
+                penaltyScratch = [Float](repeating: 0, count: shardSize)
+            }
+            penaltyScratch.withUnsafeMutableBufferPointer { destination in
+                destination.baseAddress!.update(from: logits, count: shardSize)
+            }
+            for token in samplingSeenTokens {
+                let index = token - offset
+                guard index >= 0, index < shardSize else { continue }
+                penaltyScratch[index] = TokenSampler.penalize(
+                    penaltyScratch[index], seen: true,
+                    configuration: samplingConfiguration)
+            }
+            local = penaltyScratch.withUnsafeBufferPointer {
+                TokenSampler.localTopK(
+                    logits: $0.baseAddress!, count: shardSize, idOffset: offset,
+                    k: samplingConfiguration.effectiveLocalTopK)
+            }
+        } else {
+            local = TokenSampler.localTopK(
+                logits: logits, count: shardSize, idOffset: offset,
+                k: samplingConfiguration.effectiveLocalTopK)
+        }
         let merged = try transport.globalTopK(local)
         let draw = samplingDraw
         samplingDraw &+= 1
@@ -402,6 +433,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         guard choice.logit.isFinite else {
             throw DistributedBackendError.invalidShape("non-finite sampled logit")
         }
+        samplingSeenTokens.insert(Int(choice.token))
         return (choice.logit, Int(choice.token))
     }
 

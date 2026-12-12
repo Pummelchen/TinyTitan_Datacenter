@@ -374,6 +374,9 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
     public let temperature: Float?
     public let topP: Float?
     public let topK: Int?
+    public let minP: Float?
+    public let presencePenalty: Float?
+    public let repetitionPenalty: Float?
     public let seed: Int?
 
     enum CodingKeys: String, CodingKey {
@@ -384,6 +387,9 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         case chatTemplateKwargs = "chat_template_kwargs"
         case topP = "top_p"
         case topK = "top_k"
+        case minP = "min_p"
+        case presencePenalty = "presence_penalty"
+        case repetitionPenalty = "repetition_penalty"
     }
 
     public init(
@@ -395,6 +401,7 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         enableThinking: Bool? = nil,
         chatTemplateKwargs: [String: ChatTemplateValue]? = nil,
         temperature: Float? = nil, topP: Float? = nil, topK: Int? = nil,
+        minP: Float? = nil, presencePenalty: Float? = nil, repetitionPenalty: Float? = nil,
         seed: Int? = nil
     ) {
         self.model = model
@@ -407,6 +414,9 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         self.temperature = temperature
         self.topP = topP
         self.topK = topK
+        self.minP = minP
+        self.presencePenalty = presencePenalty
+        self.repetitionPenalty = repetitionPenalty
         self.seed = seed
     }
 
@@ -433,6 +443,9 @@ public struct OpenAICompletionRequest: Codable, Equatable, Sendable {
     public let temperature: Float?
     public let topP: Float?
     public let topK: Int?
+    public let minP: Float?
+    public let presencePenalty: Float?
+    public let repetitionPenalty: Float?
     public let seed: Int?
 
     enum CodingKeys: String, CodingKey {
@@ -440,11 +453,16 @@ public struct OpenAICompletionRequest: Codable, Equatable, Sendable {
         case maxTokens = "max_tokens"
         case topP = "top_p"
         case topK = "top_k"
+        case minP = "min_p"
+        case presencePenalty = "presence_penalty"
+        case repetitionPenalty = "repetition_penalty"
     }
 
     public init(
         model: String, prompt: String, maxTokens: Int?, stream: Bool?,
-        temperature: Float? = nil, topP: Float? = nil, topK: Int? = nil, seed: Int? = nil
+        temperature: Float? = nil, topP: Float? = nil, topK: Int? = nil,
+        minP: Float? = nil, presencePenalty: Float? = nil, repetitionPenalty: Float? = nil,
+        seed: Int? = nil
     ) {
         self.model = model
         self.prompt = prompt
@@ -453,6 +471,9 @@ public struct OpenAICompletionRequest: Codable, Equatable, Sendable {
         self.temperature = temperature
         self.topP = topP
         self.topK = topK
+        self.minP = minP
+        self.presencePenalty = presencePenalty
+        self.repetitionPenalty = repetitionPenalty
         self.seed = seed
     }
 }
@@ -656,7 +677,11 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         do {
             sampling = try Self.resolveSampling(
                 temperature: req.temperature.map(Double.init),
-                topP: req.topP.map(Double.init), topK: req.topK, seed: req.seed)
+                topP: req.topP.map(Double.init), topK: req.topK,
+                minP: req.minP.map(Double.init),
+                presencePenalty: req.presencePenalty.map(Double.init),
+                repetitionPenalty: req.repetitionPenalty.map(Double.init),
+                seed: req.seed)
         } catch {
             return errorResponse(400, "Bad Request", bounded(error))
         }
@@ -716,7 +741,11 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         do {
             sampling = try Self.resolveSampling(
                 temperature: req.temperature.map(Double.init),
-                topP: req.topP.map(Double.init), topK: req.topK, seed: req.seed)
+                topP: req.topP.map(Double.init), topK: req.topK,
+                minP: req.minP.map(Double.init),
+                presencePenalty: req.presencePenalty.map(Double.init),
+                repetitionPenalty: req.repetitionPenalty.map(Double.init),
+                seed: req.seed)
         } catch {
             return errorResponse(400, "Bad Request", bounded(error))
         }
@@ -898,7 +927,9 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     /// Resolve a request's sampling parameters, applying the model card's
     /// defaults: temperature 1.0, top-p 0.95, top-k 20, fresh seed per request.
     static func resolveSampling(
-        temperature: Double?, topP: Double?, topK: Int?, seed: Int?
+        temperature: Double?, topP: Double?, topK: Int?,
+        minP: Double? = nil, presencePenalty: Double? = nil,
+        repetitionPenalty: Double? = nil, seed: Int? = nil
     ) throws -> SamplingConfiguration {
         let resolvedTemperature = temperature ?? 1.0
         guard resolvedTemperature.isFinite, resolvedTemperature >= 0 else {
@@ -912,11 +943,25 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         guard resolvedTopK >= 0 else {
             throw OpenAIServerError.invalidRequest("top_k must be >= 0")
         }
+        let resolvedMinP = minP ?? 0.0
+        guard resolvedMinP.isFinite, resolvedMinP >= 0, resolvedMinP <= 1 else {
+            throw OpenAIServerError.invalidRequest("min_p must be in [0, 1]")
+        }
+        let resolvedPresence = presencePenalty ?? 0.0
+        guard resolvedPresence.isFinite, abs(resolvedPresence) <= 2 else {
+            throw OpenAIServerError.invalidRequest("presence_penalty must be in [-2, 2]")
+        }
+        let resolvedRepetition = repetitionPenalty ?? 1.0
+        guard resolvedRepetition.isFinite, resolvedRepetition > 0 else {
+            throw OpenAIServerError.invalidRequest("repetition_penalty must be > 0")
+        }
         let resolvedSeed = seed.map { UInt64(bitPattern: Int64($0)) }
             ?? UInt64.random(in: UInt64.min...UInt64.max)
         return SamplingConfiguration(
             temperature: Float(resolvedTemperature), topP: Float(resolvedTopP),
-            topK: resolvedTopK, seed: resolvedSeed)
+            topK: resolvedTopK, minP: Float(resolvedMinP),
+            presencePenalty: Float(resolvedPresence),
+            repetitionPenalty: Float(resolvedRepetition), seed: resolvedSeed)
     }
 
     private func validatedMaxTokens(_ value: Int?) -> Int? {

@@ -91,6 +91,63 @@ final class SamplingTests: XCTestCase {
             candidates([(-.infinity, 1)]), configuration: configuration, draw: 0))
     }
 
+    func testMinPDropsEverythingBelowThePeak() {
+        // One dominant candidate; min_p 0.5 must leave only it.
+        let pool = candidates([(6.0, 1), (0.0, 2), (0.0, 3)])
+        let configuration = SamplingConfiguration(
+            temperature: 1, topP: 1, topK: 0, minP: 0.5, seed: 1)
+        for draw in 0..<100 {
+            XCTAssertEqual(TokenSampler.pick(pool, configuration: configuration, draw: UInt64(draw))?.token, 1)
+        }
+        // min_p 0 keeps the tail.
+        let openPool = SamplingConfiguration(temperature: 1, topP: 1, topK: 0, minP: 0, seed: 1)
+        var seen = Set<UInt32>()
+        for draw in 0..<400 {
+            if let token = TokenSampler.pick(pool, configuration: openPool, draw: UInt64(draw))?.token {
+                seen.insert(token)
+            }
+        }
+        XCTAssertGreaterThan(seen.count, 1)
+    }
+
+    func testPenaltiesAreNoOpsAtTheirDefaults() {
+        let configuration = SamplingConfiguration.greedy
+        XCTAssertEqual(TokenSampler.penalize(2.5, seen: true, configuration: configuration), 2.5)
+        XCTAssertEqual(TokenSampler.penalize(-1.5, seen: true, configuration: configuration), -1.5)
+        XCTAssertTrue(configuration.isGreedy)
+        XCTAssertFalse(configuration.appliesPenalties)
+    }
+
+    func testPresencePenaltyIsAdditive() {
+        let configuration = SamplingConfiguration(
+            temperature: 1, topP: 1, topK: 0, presencePenalty: 0.5)
+        XCTAssertEqual(
+            TokenSampler.penalize(1.0, seen: true, configuration: configuration), 0.5)
+        XCTAssertEqual(
+            TokenSampler.penalize(1.0, seen: false, configuration: configuration), 1.0)
+        XCTAssertFalse(configuration.isGreedy, "a penalty keeps the sampler on")
+    }
+
+    func testRepetitionPenaltyIsMultiplicative() {
+        let configuration = SamplingConfiguration(
+            temperature: 1, topP: 1, topK: 0, repetitionPenalty: 2)
+        XCTAssertEqual(
+            TokenSampler.penalize(2.0, seen: true, configuration: configuration), 1.0)
+        XCTAssertEqual(
+            TokenSampler.penalize(-2.0, seen: true, configuration: configuration), -4.0)
+    }
+
+    func testPenaltyCanChangeWhichTokenWins() {
+        var logits: [Float] = [1.0, 2.0, 0.0]
+        let configuration = SamplingConfiguration(repetitionPenalty: 3)
+        // The seen token 1 normally wins; a 3x penalty drops it below token 0.
+        logits[1] = TokenSampler.penalize(logits[1], seen: true, configuration: configuration)
+        let top = logits.withUnsafeBufferPointer {
+            TokenSampler.localTopK(logits: $0.baseAddress!, count: $0.count, idOffset: 0, k: 1)
+        }
+        XCTAssertEqual(top.first?.token, 0)
+    }
+
     func testEffectiveTopKBoundsTheGatherPayload() {
         XCTAssertEqual(
             SamplingConfiguration(temperature: 1, topP: 1, topK: 0).effectiveLocalTopK,

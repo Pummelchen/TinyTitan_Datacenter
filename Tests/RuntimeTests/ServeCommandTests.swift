@@ -120,7 +120,9 @@ final class ServeCommandTests: XCTestCase {
     func testSamplingFrameRoundTripsBeforeThePromptFrames() throws {
         var assembler = ServeControlAssembler()
         let configuration = SamplingConfiguration(
-            temperature: 0.7, topP: 0.9, topK: 12, seed: 0x1122_3344_5566_7788)
+            temperature: 0.7, topP: 0.9, topK: 12, minP: 0.05,
+            presencePenalty: 0.25, repetitionPenalty: 1.1,
+            seed: 0x1122_3344_5566_7788)
         XCTAssertEqual(
             try assembler.accept(ServeCommand.encodeSamplingFrame(configuration)),
             .sampling(configuration))

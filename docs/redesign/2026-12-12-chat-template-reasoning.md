@@ -231,6 +231,9 @@ The model card's recommended defaults, all enforced:
 | Temperature | **1.0** | `resolveSampling` default; `0` is greedy, and the sampler scales logits by it |
 | Top-p | **0.95** | nucleus filter over the gathered candidate set |
 | Top-k | **20** | local top-k per rank before the all-gather |
+| Min-p | **0.0** | drop candidates below `min_p × peak`; `0` keeps the whole pool |
+| Presence penalty | **0.0** | additive penalty on prompt + generated tokens |
+| Repetition penalty | **1.0** | CTRL-style multiplicative penalty on prompt + generated tokens |
 | Prefix caching | **enabled** | `TTDD_PREFIX_CACHE != "0"`; `tryRestorePrefixCache` reuses the longest matching prefix when there is no media, no MTP draft, and ≥2 prompt tokens |
 
 Sampling is real as of `1ddb5efb`: the vocabulary is sharded, so each rank
