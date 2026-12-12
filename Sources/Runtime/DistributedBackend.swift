@@ -5493,9 +5493,14 @@ extension DistributedBackend {
             guard bestLogit.isFinite else {
                 throw DistributedBackendError.invalidShape("local LM head")
             }
-            return try transport.globalArgmax(
+            let chosen = try transport.globalArgmax(
                 localLogit: bestLogit, localToken: bestToken
             )
+            try captureLogprobs(
+                logits: yBuf.contents().assumingMemoryBound(to: Float.self),
+                shardSize: shardSize, offset: offset,
+                chosenLogit: chosen.logit, transport: transport)
+            return chosen
         } else {
             logits = try q8Project(
                 name: "lm_head.weight", rows: vocabularySize, columns: configuration.hiddenDim,
@@ -5514,9 +5519,15 @@ extension DistributedBackend {
         }
         var localIndex = 0
         for index in logits.indices where logits[index] > logits[localIndex] { localIndex = index }
-        return try transport.globalArgmax(
+        let chosen = try transport.globalArgmax(
             localLogit: logits[localIndex], localToken: offset + localIndex
         )
+        try logits.withUnsafeBufferPointer {
+            try captureLogprobs(
+                logits: $0.baseAddress!, shardSize: shardSize, offset: offset,
+                chosenLogit: chosen.logit, transport: transport)
+        }
+        return chosen
     }
 }
 
