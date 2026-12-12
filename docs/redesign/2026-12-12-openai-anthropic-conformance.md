@@ -6,10 +6,9 @@ Sources, fetched 2026-12-12: OpenAI `openai/openai-openapi` **master** (`openapi
 **main** (`src/resources/messages/messages.ts`, `api.md`). Both are the current
 published schemas, not a recollection.
 
-Status: the gaps below were closed in `8eb6ab9f` (binary `bba55c8f`, frozen gate
-exact), except structured tool calls and `logprobs`, which are subsystems rather
-than parameters. The "TTDD" column records the state **after** that change; the
-gaps that remain are listed at the end.
+Status: every applicable surface below is implemented. Parameters landed in
+`8eb6ab9f`; structured tool calls and log probabilities in the following change.
+The "TTDD" column records the current state; what remains is listed at the end.
 
 ## Endpoints
 
@@ -40,10 +39,11 @@ gaps that remain are listed at the end.
 | `logit_bias` | ✓ | ✅ applies to unseen tokens too |
 | `stop` | ✓ | ✅ up to 4, streaming-safe |
 | `n` | ✓ | ✅ 1...8, indexed; seeds advance per choice |
-| `logprobs`, `top_logprobs` | ✓ | ❌ |
+| `logprobs`, `top_logprobs` | ✓ | ✅ non-streaming; streaming returns 400 |
 | `response_format` | ✓ (JSON mode / schema) | ⚠️ `text` accepted; JSON/schema → 400 |
 | `stream_options` (`.include_usage`) | ✓ | ✅ usage only when requested, in a final empty-choices chunk |
-| `tools`, `tool_choice`, `parallel_tool_calls`, `functions`, `function_call` | ✓ | ❌ `capabilities.tools: false`; `<tool_call>` stays text |
+| `tools`, `tool_choice` | ✓ | ✅ rendered by the template; output parsed to `tool_calls`, `finish_reason: tool_calls` |
+| `parallel_tool_calls`, `functions`, `function_call` | ✓ | ⚠️ accepted, not used (legacy/parallel scheduling) |
 | `user`, `metadata`, `store` | ✓ | ❌ ignored (no storage) |
 | `modalities`, `audio`, `prediction`, `web_search_options`, `verbosity`, `service_tier`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `prompt_cache_options`, `moderation` | ✓ | **N/A / ignored** — no audio/web-search/multi-deployment surface |
 
@@ -60,7 +60,8 @@ reasoning, not an OpenAI field.
 | `temperature`, `top_p`, `seed`, `presence_penalty` | ✅ |
 | `stop` | ✅ |
 | `n` | ✅ |
-| `logprobs`, `echo`, `best_of`, `suffix` | ❌ |
+| `logprobs` | ✅ legacy shape |
+| `echo`, `best_of`, `suffix` | ❌ |
 | `frequency_penalty`, `logit_bias`, `stream_options` | ✅ |
 | `user` | ❌ ignored |
 
@@ -89,11 +90,11 @@ Decoded: `model`, `input` (text and item arrays), `instructions`,
 | `thinking` (`adaptive` / `disabled` / `between_tools`, `display: summarized\|omitted`) | ✓ | ⚠️ `disabled` turns the scratchpad off; adaptive/between_tools render as enabled; `display` ignored |
 | `output_config.effort` (`low\|medium\|high\|xhigh\|max`) | ✓ **the current control** | ✅ mapped to the template's low/medium/xhigh |
 | `output_config.format` (structured outputs) | ✓ | ❌ |
-| `tools`, `tool_choice` | ✓ | ❌ not executed |
+| `tools`, `tool_choice` | ✓ | ✅ rendered; output returned as `tool_use` blocks |
 | `cache_control` markers | ✓ | ❌ ignored (the server's own prefix cache still applies) |
 | `metadata`, `service_tier`, `container`, `inference_geo`, `speed`, `diagnostics`, `user_profile_id`, `workspace_id` | ✓ | ❌ ignored / N/A |
 | content blocks: `text`, `image` (base64), `document` (base64/text) | ✓ | ✅ |
-| content blocks: `tool_use`, `thinking`, `redacted_thinking` | ✓ | ❌ **dropped** |
+| content blocks: `tool_use`, `thinking`, `redacted_thinking` | ✓ | ⚠️ `tool_result` reaches the prompt as text; `tool_use`/`thinking` in history are still dropped |
 | `image`/`document` with `url` source | ✓ | ❌ base64 only |
 | response `content[]`: `text` | ✓ | ✅ |
 | response `content[]`: `thinking` (with `signature`) | ✓ | ✅ emitted before the text block, streaming deltas included |
@@ -130,17 +131,17 @@ Now supported: `n`, `frequency_penalty`, `logit_bias`, `text` response format,
 `metadata` echo, `stream_options.include_usage`, Anthropic thinking blocks and the
 `cache_*` usage counters.
 
-Still open, and deliberately left for their own change:
+Still open:
 
-- **Structured tool calls.** `tools`/`tool_choice` are accepted but never rendered
-  or executed, `<tool_call>` stays text, `capabilities.tools` stays false. This
-  needs prompt rendering, `<tool_call>` argument parsing, `role: "tool"` handling
-  and streaming `tool_calls` deltas.
-- **`logprobs` / `top_logprobs`.** The per-token log probability needs a
-  log-sum-exp reduction across the four shards, which the transport does not have;
-  returning the raw argmax logit as a "logprob" would be wrong.
-- Remote `url` media sources (`document`/`image`) stay rejected: the server does
-  not fetch remote media by design.
+- **Streaming logprobs.** The token-level data is captured, but the per-delta SSE
+  path does not carry it, so `logprobs` with `stream: true` is a 400 instead of a
+  silently ignored field.
+- **Remote `url` media sources** (`document`/`image`) stay rejected: the server
+  does not fetch remote media by design, and only `data:` URLs are accepted.
+- **Structured outputs** (`response_format` JSON/schema, `text.format`) are
+  rejected: they need constrained decoding, which the engine does not have.
+- Anthropic `tool_use`/`thinking` blocks in *history* are dropped rather than
+  re-rendered; `tool_result` is flattened into the prompt text.
 
 ## Deliberately out of scope
 
