@@ -203,8 +203,20 @@ Run on node1 (`swift test -c debug --filter "QwenReasoningSplitTests|OpenAIServe
 `Test Suite 'OpenAIServerTests' passed`, `'OpenAIServiceTransportTests' passed`,
 `'QwenReasoningSplitTests' passed`, 0 failures.
 
-Cluster verification and the recorded prompt run are appended once the release
-gate completes.
+Cluster verification (`f63c4e51`, frozen gate exact on the promoted default, 3,392
+slots, all four nodes):
+
+| Request | Answer | `reasoning_content` | Model echoed |
+|---|---:|---:|---|
+| default (`xhigh`) | 64 chars | 237 chars | `qwen3.8-flash-next` |
+| `reasoning_effort: low` | 84 | 136 | `qwen3.8-flash-next` |
+| `enable_thinking: false` | 85 | none | `qwen3.8-flash-next` |
+| legacy model ID | 85 | none | `qwen3.8-flash-next` |
+
+No `<think>` appeared in any answer. Client verification through OpenCode 2.5.1
+against the same binary: `#off` → `pong`; `#low` → a one-sentence answer with no
+scratchpad; and `--file media_test/photos/03671ed2.jpg` → `House`, so the vision
+path survives the rename and the new request fields.
 
 ## Limits
 
