@@ -171,11 +171,17 @@ the request as-is:
 `capabilities.reasoning` is declared `{"supported": true}` **without** `effort`,
 so OpenCode does not synthesize its own variant list on top of these.
 
-`limit.context` is set to the qualified **32,768**, not the nominal 262,144 that
-`/v1/models` reports: the 32 K window is what has a measured zero-swap
-qualification at 3,392 slots, and advertising more invites a prompt that pushes a
-rank past the 5,222.4 MiB allowance. Raising it requires the corresponding
-long-context qualification.
+The model body sets `{"reasoning_effort": "xhigh"}`, so xhigh is the default for
+every request even if the template's own default changes; the `off`/`low`/`medium`
+variants override it and are applied last.
+
+`limit` follows the owner's decision: **context 262,144, output 32,768** — the
+server's accepted maximum. Only the **32 K** window has a measured zero-swap
+qualification at 3,392 slots, so a prompt near the advertised maximum is expected
+to page; the limit is a ceiling, not a qualification.
+
+The public model ID is **`qwen3.8-flash-next`**. `qwen3.8-flash-next-hybrid` is
+still accepted for existing clients, and responses echo the current ID.
 
 ## Verification
 
