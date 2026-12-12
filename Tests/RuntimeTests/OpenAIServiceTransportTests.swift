@@ -98,6 +98,47 @@ final class OpenAIServiceTransportTests: XCTestCase {
         XCTAssertEqual(decoder.text, tokenizer.decode(observed, skipSpecialTokens: true))
     }
 
+    func testChatTemplateHonoursReasoningEffortAndThinkingSwitch() async throws {
+        let root = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "Downloads/TTDD/models/qwen38-flash-next-hybrid/tokenizer")
+        guard FileManager.default.fileExists(atPath: root.appendingPathComponent("tokenizer.json").path) else {
+            throw XCTSkip("installed model tokenizer is unavailable")
+        }
+        let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
+        let messages = [
+            QwenChatMessage(role: "system", content: "Be brief."),
+            QwenChatMessage(role: "user", content: "hi"),
+        ]
+        let defaultPrompt = try tokenizer.formatChatPrompt(messages: messages)
+        let lowPrompt = try tokenizer.formatChatPrompt(
+            messages: messages, options: ChatTemplateOptions(reasoningEffort: "low"))
+        let offPrompt = try tokenizer.formatChatPrompt(
+            messages: messages, options: ChatTemplateOptions(enableThinking: false))
+
+        XCTAssertTrue(defaultPrompt.contains("Reasoning effort is set to xhigh"))
+        XCTAssertTrue(lowPrompt.contains("Reasoning effort is set to low"))
+        XCTAssertFalse(lowPrompt.contains("set to xhigh"))
+        XCTAssertFalse(offPrompt.contains("Reasoning effort is set to"))
+
+        // The instruction is prepended inside the system turn.
+        XCTAssertTrue(defaultPrompt.hasPrefix("<|im_start|>system\nReasoning effort is set to xhigh"))
+        XCTAssertTrue(lowPrompt.hasPrefix("<|im_start|>system\nReasoning effort is set to low"))
+        XCTAssertTrue(offPrompt.hasPrefix("<|im_start|>system\nBe brief.<|im_end|>\n"))
+
+        // The template prefills the assistant turn: an open scratchpad when
+        // thinking, and a closed empty one when it is disabled.
+        XCTAssertTrue(defaultPrompt.hasSuffix("<|im_start|>assistant\n<think>\n"))
+        XCTAssertTrue(lowPrompt.hasSuffix("<|im_start|>assistant\n<think>\n"))
+        XCTAssertTrue(offPrompt.hasSuffix("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+        XCTAssertTrue(defaultPrompt.contains("Be brief.<|im_end|>"))
+        XCTAssertThrowsError(
+            try tokenizer.formatChatPrompt(
+                messages: messages, options: ChatTemplateOptions(reasoningEffort: "max"))
+        ) { error in
+            XCTAssertEqual(error as? QwenRawTokenizerError, .unsupportedReasoningEffort("max"))
+        }
+    }
+
     func testHTTPParserAcceptsExactBodyAndRejectsMalformedLengths() throws {
         let valid = try OpenAIHTTPRequest.parse(Data(
             "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}".utf8

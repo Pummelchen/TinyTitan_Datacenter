@@ -321,17 +321,48 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
     public let messages: [OpenAIChatMessage]
     public let maxTokens: Int?
     public let stream: Bool?
+    /// Qwen 3.8 template knob: `xhigh` (model default), `medium`, or `low`.
+    public let reasoningEffort: String?
+    /// Qwen 3.8 template knob: `false` renders a prompt without the scratchpad.
+    public let enableThinking: Bool?
+    /// vLLM-style passthrough for any other `chat_template.jinja` variable.
+    public let chatTemplateKwargs: [String: ChatTemplateValue]?
 
     enum CodingKeys: String, CodingKey {
         case model, messages, stream
         case maxTokens = "max_tokens"
+        case reasoningEffort = "reasoning_effort"
+        case enableThinking = "enable_thinking"
+        case chatTemplateKwargs = "chat_template_kwargs"
     }
 
-    public init(model: String, messages: [OpenAIChatMessage], maxTokens: Int?, stream: Bool?) {
+    public init(
+        model: String,
+        messages: [OpenAIChatMessage],
+        maxTokens: Int?,
+        stream: Bool?,
+        reasoningEffort: String? = nil,
+        enableThinking: Bool? = nil,
+        chatTemplateKwargs: [String: ChatTemplateValue]? = nil
+    ) {
         self.model = model
         self.messages = messages
         self.maxTokens = maxTokens
         self.stream = stream
+        self.reasoningEffort = reasoningEffort
+        self.enableThinking = enableThinking
+        self.chatTemplateKwargs = chatTemplateKwargs
+    }
+
+    /// Template variables for this request, or `nil` when the client asked for
+    /// the template's own defaults.
+    public var templateOptions: ChatTemplateOptions? {
+        var options = ChatTemplateOptions(
+            enableThinking: enableThinking, reasoningEffort: reasoningEffort)
+        if let chatTemplateKwargs {
+            options.merge(kwargs: chatTemplateKwargs)
+        }
+        return options.isEmpty ? nil : options
     }
 }
 
@@ -399,7 +430,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     let generateText: (
         String, [OpenAIMediaAttachment], Int, @escaping (String) throws -> Void
     ) throws -> OpenAIGenerationResult
-    let chatPromptFormatter: ([OpenAIChatMessage]) throws -> String
+    let chatPromptFormatter: ([OpenAIChatMessage], ChatTemplateOptions) throws -> String
     let modelID: String
     let modelCreated: Int
     let modelCapabilities: OpenAIModelCapabilities?
@@ -408,7 +439,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         modelID: String = "qwen3.8-flash-next-hybrid",
         modelCapabilities: OpenAIModelCapabilities? = nil,
         readinessCheck: @escaping () -> Bool,
-        chatPromptFormatter: (([OpenAIChatMessage]) throws -> String)? = nil,
+        chatPromptFormatter: (([OpenAIChatMessage], ChatTemplateOptions) throws -> String)? = nil,
         generateText: @escaping (String, Int) throws -> (text: String, promptTokens: Int, completionTokens: Int)
     ) {
         self.modelID = modelID
@@ -432,7 +463,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         modelID: String = "qwen3.8-flash-next-hybrid",
         modelCapabilities: OpenAIModelCapabilities? = nil,
         readinessCheck: @escaping () -> Bool,
-        chatPromptFormatter: (([OpenAIChatMessage]) throws -> String)? = nil,
+        chatPromptFormatter: (([OpenAIChatMessage], ChatTemplateOptions) throws -> String)? = nil,
         generateText: @escaping (
             String, Int, @escaping (String) throws -> Void
         ) throws -> OpenAIGenerationResult
@@ -451,7 +482,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         modelID: String = "qwen3.8-flash-next-hybrid",
         modelCapabilities: OpenAIModelCapabilities? = nil,
         readinessCheck: @escaping () -> Bool,
-        chatPromptFormatter: (([OpenAIChatMessage]) throws -> String)? = nil,
+        chatPromptFormatter: (([OpenAIChatMessage], ChatTemplateOptions) throws -> String)? = nil,
         generateMultimodal: @escaping (
             String, [OpenAIMediaAttachment], Int, @escaping (String) throws -> Void
         ) throws -> OpenAIGenerationResult
@@ -574,9 +605,17 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 400, "Bad Request", "max_tokens must be in 1...\(Self.maxGenerationTokens)"
             )
         }
+        let options = req.templateOptions ?? ChatTemplateOptions()
+        if let effort = options.reasoningEffort,
+            !ChatTemplateOptions.supportedReasoningEfforts.contains(effort)
+        {
+            return errorResponse(
+                400, "Bad Request",
+                "reasoning_effort must be one of \(ChatTemplateOptions.supportedReasoningEfforts.joined(separator: ", "))")
+        }
         let prompt: String
         do {
-            prompt = try chatPromptFormatter(req.messages)
+            prompt = try chatPromptFormatter(req.messages, options)
         } catch {
             return errorResponse(400, "Bad Request", "unable to render chat prompt: \(bounded(error))")
         }
@@ -603,6 +642,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         let created = Int(Date().timeIntervalSince1970)
         var streamBody = Data()
         var streamStarted = false
+        var splitter = QwenReasoningSplitter()
 
         func send(_ event: String) throws {
             let data = Data(event.utf8)
@@ -612,6 +652,33 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
 
         func sendObject(_ object: String) throws {
             try send("data: \(object)\n\n")
+        }
+
+        // `<think>` text is not answer text. Chat streaming carries it as
+        // `reasoning_content`; text completions stream the answer only.
+        func emit(_ event: QwenReasoningSplitter.Event) throws {
+            switch event {
+            case .reasoning(let text):
+                guard isChat else { return }
+                try sendObject(self.chatChunk(
+                    id: id, created: created,
+                    delta: "\"reasoning_content\":\(self.jsonString(text))",
+                    finishReason: nil, usage: nil
+                ))
+            case .content(let text):
+                if isChat {
+                    try sendObject(self.chatChunk(
+                        id: id, created: created,
+                        delta: "\"content\":\(self.jsonString(text))",
+                        finishReason: nil, usage: nil
+                    ))
+                } else {
+                    try sendObject(self.completionChunk(
+                        id: id, created: created, text: text,
+                        finishReason: nil, usage: nil
+                    ))
+                }
+            }
         }
 
         sessionLock.lock()
@@ -627,16 +694,18 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             let result = try generateText(prompt, attachments, maxTokens) { delta in
                 guard stream, !delta.isEmpty else { return }
                 streamStarted = true
-                if isChat {
-                    try sendObject(self.chatChunk(
-                        id: id, created: created,
-                        delta: "\"content\":\(self.jsonString(delta))", finishReason: nil, usage: nil
-                    ))
-                } else {
-                    try sendObject(self.completionChunk(
-                        id: id, created: created, text: delta, finishReason: nil, usage: nil
-                    ))
+                for event in splitter.consume(delta) {
+                    try emit(event)
                 }
+            }
+            let split: QwenReasoningSplit
+            if stream {
+                for event in splitter.finish() {
+                    try emit(event)
+                }
+                split = splitter.split
+            } else {
+                split = QwenReasoningSplitter.split(result.text)
             }
             let usage = usageJSON(result)
             if stream {
@@ -657,11 +726,14 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     statusCode: 200, statusText: "OK", contentType: "text/event-stream", body: streamBody
                 )
             }
+            let reasoning = split.optionalReasoning.map {
+                ",\"reasoning_content\":\(jsonString($0))"
+            } ?? ""
             let payload: String
             if isChat {
-                payload = "{\"id\":\(jsonString(id)),\"object\":\"chat.completion\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\(jsonString(result.text))},\"finish_reason\":\(jsonString(result.finishReason.rawValue))}],\"usage\":\(usage)}"
+                payload = "{\"id\":\(jsonString(id)),\"object\":\"chat.completion\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\(jsonString(split.content))\(reasoning)},\"finish_reason\":\(jsonString(result.finishReason.rawValue))}],\"usage\":\(usage)}"
             } else {
-                payload = "{\"id\":\(jsonString(id)),\"object\":\"text_completion\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"text\":\(jsonString(result.text)),\"index\":0,\"finish_reason\":\(jsonString(result.finishReason.rawValue))}],\"usage\":\(usage)}"
+                payload = "{\"id\":\(jsonString(id)),\"object\":\"text_completion\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"text\":\(jsonString(split.content)),\"index\":0,\"finish_reason\":\(jsonString(result.finishReason.rawValue))\(reasoning)}],\"usage\":\(usage)}"
             }
             return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: Data(payload.utf8))
         } catch let error as OpenAIServerError {
@@ -750,7 +822,9 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         return "{\"id\":\(jsonString(id)),\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"index\":0,\"delta\":{\(delta)},\"finish_reason\":\(finish)}],\"usage\":\(usage)}"
     }
 
-    private static func defaultChatPrompt(messages: [OpenAIChatMessage]) throws -> String {
+    private static func defaultChatPrompt(
+        messages: [OpenAIChatMessage], _ options: ChatTemplateOptions
+    ) throws -> String {
         var prompt = ""
         for message in messages {
             let content = message.content.trimmingCharacters(in: .whitespacesAndNewlines)

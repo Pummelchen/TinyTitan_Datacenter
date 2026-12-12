@@ -1,4 +1,5 @@
 import Foundation
+import Runtime
 
 /// OpenAI Responses API and Anthropic Messages API adapters.
 ///
@@ -112,8 +113,8 @@ extension OpenAIClusterRouter {
     private func generate(
         messages: [OpenAIChatMessage], maxTokens: Int,
         stopSequences: [String] = []
-    ) throws -> (result: OpenAIGenerationResult, text: String, stop: String) {
-        var prompt = try chatPromptFormatter(messages)
+    ) throws -> (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String) {
+        var prompt = try chatPromptFormatter(messages, ChatTemplateOptions())
         let attachments = messages.flatMap(\.attachments)
         if !attachments.isEmpty {
             // Media markers must sit before the assistant turn; without them the
@@ -144,7 +145,10 @@ extension OpenAIClusterRouter {
             FileHandle.standardError.write(Data(
                 "adapter done ms=\(Int(ms)) prompt_tokens=\(result.promptTokens) completion=\(result.completionTokens)\n".utf8))
         }
-        var text = result.text
+        // The adapters surface the answer only; the scratchpad is dropped here
+        // rather than leaking `<think>` into a protocol's text field.
+        let split = QwenReasoningSplitter.split(result.text)
+        var text = split.content
         var stop = result.finishReason == .length ? "max_tokens" : "end_turn"
         for sequence in stopSequences where !sequence.isEmpty {
             if let range = text.range(of: sequence) {
@@ -153,7 +157,7 @@ extension OpenAIClusterRouter {
                 break
             }
         }
-        return (result, text, stop)
+        return (result, text, split.optionalReasoning, stop)
     }
 
     // MARK: - OpenAI Responses API
@@ -338,7 +342,7 @@ extension OpenAIClusterRouter {
             return openAIError("input is required")
         }
         let maxTokens = cappedTokens(request.maxOutputTokens ?? 4_096)
-        let generated: (result: OpenAIGenerationResult, text: String, stop: String)
+        let generated: (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String)
         do {
             generated = try generate(messages: messages, maxTokens: maxTokens)
         } catch {
@@ -578,7 +582,7 @@ extension OpenAIClusterRouter {
             return anthropicError("messages: at least one message is required")
         }
         let effectiveMax = cappedTokens(maxTokens)
-        let generated: (result: OpenAIGenerationResult, text: String, stop: String)
+        let generated: (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String)
         do {
             generated = try generate(
                 messages: messages, maxTokens: effectiveMax,

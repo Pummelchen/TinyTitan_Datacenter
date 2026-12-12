@@ -1,0 +1,203 @@
+import Foundation
+
+/// A generated answer split into the two channels Qwen 3.8 emits.
+///
+/// The model wraps its scratchpad in `<think>…</think>`. Upstream advertises
+/// exactly that in `tokenizer_config.json` → `response_template`:
+///
+/// ```
+/// "start_anchor": "<|im_start|>assistant\n",
+/// "fields": { "reasoning_content": { "open": "<think>", "close_pattern": "</think>|(?=<tool_call>)" } }
+/// ```
+///
+/// so a `<tool_call>` also terminates the scratchpad. This type is the single
+/// place that decodes the convention, so every protocol adapter can present
+/// reasoning and answer separately instead of leaking `<think>` into the answer.
+public struct QwenReasoningSplit: Equatable, Sendable {
+    /// The scratchpad between `<think>` and `</think>`.
+    public let reasoning: String
+    /// Everything the user should see.
+    public let content: String
+
+    public init(reasoning: String = "", content: String = "") {
+        self.reasoning = reasoning
+        self.content = content
+    }
+
+    /// `reasoning_content` for OpenAI-shaped messages, or `nil` when the model
+    /// did not think — callers omit the field entirely in that case.
+    public var optionalReasoning: String? {
+        reasoning.isEmpty ? nil : reasoning
+    }
+}
+
+/// Incremental decoder for the reasoning/answer split.
+///
+/// Feed generated deltas in order; each call returns the events that became
+/// decidable. Tags may straddle delta boundaries, so a partial tag at the tail
+/// is held back until the next delta (or `finish()`).
+public struct QwenReasoningSplitter: Sendable {
+    public enum Event: Equatable, Sendable {
+        case reasoning(String)
+        case content(String)
+    }
+
+    private enum State: Sendable {
+        case preamble
+        case thinking
+        case answering
+    }
+
+    private enum Tag: Sendable {
+        case open
+        case close
+        case tool
+    }
+
+    static let openTag = "<think>"
+    static let closeTag = "</think>"
+    static let toolTag = "<tool_call>"
+    private static let markers = [openTag, closeTag, toolTag]
+    private static let longestMarker = markers.map(\.count).max() ?? 0
+
+    private var state: State = .preamble
+    private var pending = ""
+    private var answerNeedsTrim = false
+
+    public private(set) var reasoning = ""
+    public private(set) var content = ""
+
+    public init() {}
+
+    public var split: QwenReasoningSplit {
+        QwenReasoningSplit(reasoning: reasoning, content: content)
+    }
+
+    /// Consume one generated delta.
+    public mutating func consume(_ delta: String) -> [Event] {
+        guard !delta.isEmpty else { return [] }
+        pending += delta
+        return drain(final: false)
+    }
+
+    /// Flush anything still held back. Call after the last delta.
+    public mutating func finish() -> [Event] {
+        drain(final: true)
+    }
+
+    /// One-shot split of a complete text.
+    public static func split(_ text: String) -> QwenReasoningSplit {
+        var splitter = QwenReasoningSplitter()
+        _ = splitter.consume(text)
+        _ = splitter.finish()
+        return splitter.split
+    }
+
+    // MARK: - Decoding
+
+    private mutating func drain(final: Bool) -> [Event] {
+        var events: [Event] = []
+        while true {
+            if state == .answering {
+                if !pending.isEmpty {
+                    emit(&events, pending)
+                    pending = ""
+                }
+                return events
+            }
+            guard let hit = nextMarker() else {
+                let hold = final ? 0 : Self.heldBackSuffixLength(pending)
+                let end = pending.index(pending.endIndex, offsetBy: -hold)
+                let slice = pending[..<end]
+                // A whitespace-only preamble is usually the lead-in to
+                // `"\n<think>"`; hold it until the next delta decides, because a
+                // partial tag also forces this early flush.
+                let possibleTagLead = state == .preamble && content.isEmpty && !final
+                    && slice.allSatisfy(\.isWhitespace)
+                if !possibleTagLead {
+                    if !slice.isEmpty {
+                        emit(&events, String(slice))
+                    }
+                    pending = String(pending[end...])
+                }
+                return events
+            }
+            if pending.startIndex < hit.start {
+                let prefix = String(pending[..<hit.start])
+                // Whitespace before the opening tag belongs to neither channel.
+                if !(state == .preamble && content.isEmpty && prefix.allSatisfy(\.isWhitespace)) {
+                    emit(&events, prefix)
+                }
+            }
+            switch hit.tag {
+            case .open:
+                state = .thinking
+                pending = String(pending[hit.end...])
+            case .close:
+                state = .answering
+                answerNeedsTrim = true
+                pending = String(pending[hit.end...])
+            case .tool:
+                // `(?=<tool_call>)` closes the scratchpad but the tag itself is
+                // part of the answer.
+                state = .answering
+                answerNeedsTrim = false
+                pending = String(pending[hit.start...])
+            }
+        }
+    }
+
+    private func nextMarker() -> (tag: Tag, start: String.Index, end: String.Index)? {
+        var best: (tag: Tag, start: String.Index, end: String.Index)?
+        var candidates: [(Tag, String)]
+        switch state {
+        case .preamble: candidates = [(.open, Self.openTag), (.close, Self.closeTag), (.tool, Self.toolTag)]
+        case .thinking: candidates = [(.close, Self.closeTag), (.tool, Self.toolTag)]
+        case .answering: return nil
+        }
+        for (tag, marker) in candidates {
+            guard let range = pending.range(of: marker) else { continue }
+            if let current = best, current.start <= range.lowerBound { continue }
+            best = (tag, range.lowerBound, range.upperBound)
+        }
+        return best
+    }
+
+    private mutating func emit(_ events: inout [Event], _ text: String) {
+        guard !text.isEmpty else { return }
+        switch state {
+        case .thinking:
+            reasoning += text
+            events.append(.reasoning(text))
+        case .preamble, .answering:
+            var value = text
+            if answerNeedsTrim {
+                // `</think>` is conventionally followed by a blank line.
+                // Newlines only: a leading space can be meaningful (code).
+                while let first = value.first, first == "\n" || first == "\r" {
+                    value.removeFirst()
+                }
+                if !value.isEmpty { answerNeedsTrim = false }
+            }
+            guard !value.isEmpty else { return }
+            content += value
+            events.append(.content(value))
+        }
+    }
+
+    /// Length of the longest suffix of `text` that is a proper prefix of a tag,
+    /// so the caller can hold it back until the tag is decidable.
+    private static func heldBackSuffixLength(_ text: String) -> Int {
+        guard !text.isEmpty else { return 0 }
+        let characters = Array(text)
+        let limit = min(characters.count, longestMarker - 1)
+        guard limit > 0 else { return 0 }
+        for length in stride(from: limit, through: 1, by: -1) {
+            let suffix = String(characters[(characters.count - length)...])
+            if markers.contains(where: { $0.count > length && $0.hasPrefix(suffix) }) {
+                return length
+            }
+        }
+        return 0
+    }
+}

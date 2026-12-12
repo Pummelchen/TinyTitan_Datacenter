@@ -809,15 +809,17 @@ public enum ServeCommand {
         let visionAvailable = Qwen38VisionEncoder.isAvailable(in: options.packagesDirectory)
         let advertisedCapabilities = OpenAIModelCapabilities(
             vision: visionAvailable, video: visionAvailable, pdf: visionAvailable,
-            tools: false, reasoning: false,
+            tools: false, reasoning: true,
             contextWindow: ServeCommand.maxPromptTokens)
         let router = OpenAIClusterRouter(
             modelCapabilities: advertisedCapabilities,
             readinessCheck: { lifecycle.isReady },
-            chatPromptFormatter: { messages in
-                try tokenizer.formatChatPrompt(messages: messages.map {
-                    QwenChatMessage(role: $0.role, content: $0.content)
-                })
+            chatPromptFormatter: { messages, templateOptions in
+                try tokenizer.formatChatPrompt(
+                    messages: messages.map {
+                        QwenChatMessage(role: $0.role, content: $0.content)
+                    },
+                    options: templateOptions)
             },
             generateMultimodal: { prompt, attachments, maxTokens, emit in
                 let (promptIDs, mediaPositions, mediaRows) = try prepareMultimodalPrompt(

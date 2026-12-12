@@ -13,6 +13,101 @@ public struct QwenChatMessage: Equatable, Sendable {
 
 public enum QwenRawTokenizerError: Error, Equatable, Sendable {
     case nonMonotonicDetokenization(token: Int, recentTokens: [Int])
+    case unsupportedReasoningEffort(String)
+}
+
+/// A scalar that can be handed to the Jinja chat template.
+public enum ChatTemplateValue: Equatable, Sendable, Codable {
+    case string(String)
+    case bool(Bool)
+    case int(Int)
+    case double(Double)
+
+    public init(from decoder: any Swift.Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let value = try? container.decode(Bool.self) {
+            self = .bool(value)
+        } else if let value = try? container.decode(Int.self) {
+            self = .int(value)
+        } else if let value = try? container.decode(Double.self) {
+            self = .double(value)
+        } else if let value = try? container.decode(String.self) {
+            self = .string(value)
+        } else {
+            throw Swift.DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "chat_template_kwargs values must be string, boolean, or number")
+        }
+    }
+
+    public func encode(to encoder: any Swift.Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .string(let value): try container.encode(value)
+        case .bool(let value): try container.encode(value)
+        case .int(let value): try container.encode(value)
+        case .double(let value): try container.encode(value)
+        }
+    }
+
+    var renderValue: any Sendable {
+        switch self {
+        case .string(let value): return value
+        case .bool(let value): return value
+        case .int(let value): return value
+        case .double(let value): return value
+        }
+    }
+}
+
+/// Template variables Qwen 3.8's `chat_template.jinja` reads.
+///
+/// The template defaults `enable_thinking` to true and `reasoning_effort` to
+/// `"xhigh"`, and raises for any effort outside `xhigh`/`medium`/`low`.
+public struct ChatTemplateOptions: Equatable, Sendable {
+    public static let supportedReasoningEfforts = ["xhigh", "medium", "low"]
+
+    public var enableThinking: Bool?
+    public var reasoningEffort: String?
+    /// Any other template variable, passed through verbatim.
+    public var extra: [String: ChatTemplateValue]
+
+    public init(
+        enableThinking: Bool? = nil,
+        reasoningEffort: String? = nil,
+        extra: [String: ChatTemplateValue] = [:]
+    ) {
+        self.enableThinking = enableThinking
+        self.reasoningEffort = reasoningEffort
+        self.extra = extra
+    }
+
+    /// Folds `chat_template_kwargs` entries for the two variables this server
+    /// understands into their typed fields.
+    public mutating func merge(kwargs: [String: ChatTemplateValue]) {
+        for (key, value) in kwargs {
+            switch (key, value) {
+            case ("enable_thinking", .bool(let enabled)): enableThinking = enabled
+            case ("reasoning_effort", .string(let effort)): reasoningEffort = effort
+            default: extra[key] = value
+            }
+        }
+    }
+
+    public func additionalContext() throws -> [String: any Sendable] {
+        if let reasoningEffort, !Self.supportedReasoningEfforts.contains(reasoningEffort) {
+            throw QwenRawTokenizerError.unsupportedReasoningEffort(reasoningEffort)
+        }
+        var context: [String: any Sendable] = [:]
+        if let enableThinking { context["enable_thinking"] = enableThinking }
+        if let reasoningEffort { context["reasoning_effort"] = reasoningEffort }
+        for (key, value) in extra { context[key] = value.renderValue }
+        return context
+    }
+
+    public var isEmpty: Bool {
+        enableThinking == nil && reasoningEffort == nil && extra.isEmpty
+    }
 }
 
 public struct QwenRawTokenizer: Sendable {
@@ -37,17 +132,22 @@ public struct QwenRawTokenizer: Sendable {
         tokenizer.decode(tokens: tokens, skipSpecialTokens: skipSpecialTokens)
     }
 
-    public func formatChatPrompt(messages: [QwenChatMessage]) throws -> String {
+    public func formatChatPrompt(
+        messages: [QwenChatMessage],
+        options: ChatTemplateOptions = ChatTemplateOptions()
+    ) throws -> String {
         let templateMessages: [Tokenizers.Message] = messages.map {
             ["role": $0.role, "content": $0.content]
         }
+        let additionalContext = try options.additionalContext()
         let ids = try tokenizer.applyChatTemplate(
             messages: templateMessages,
             chatTemplate: chatTemplate.map(ChatTemplateArgument.literal),
             addGenerationPrompt: true,
             truncation: false,
             maxLength: nil,
-            tools: nil
+            tools: nil,
+            additionalContext: additionalContext.isEmpty ? nil : additionalContext
         )
         return decode(ids, skipSpecialTokens: false)
     }

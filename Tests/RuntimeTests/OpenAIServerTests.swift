@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import XCTest
 @testable import CLI
+@testable import Runtime
 
 final class OpenAIServerTests: XCTestCase {
     func testHealthReadyAndModelsEndpoints() throws {
@@ -350,6 +351,126 @@ final class OpenAIServerTests: XCTestCase {
         let header = String(decoding: response, as: UTF8.self)
         XCTAssertTrue(header.contains("HTTP/1.1 400"))
         XCTAssertTrue(header.contains("invalid Content-Length"))
+    }
+
+    func testChatCompletionSeparatesReasoningFromAnswer() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("<think>weigh options</think>\n\nHi there.", 4, 6) }
+        )
+        let req = OpenAIChatCompletionRequest(
+            model: "qwen3.8-flash-next-hybrid",
+            messages: [OpenAIChatMessage(role: "user", content: "hi")],
+            maxTokens: 8, stream: false
+        )
+        let object = try jsonObject(
+            router.handle(
+                method: "POST", path: "/v1/chat/completions", body: try JSONEncoder().encode(req)))
+        let message = try XCTUnwrap(
+            (object["choices"] as? [[String: Any]])?.first?["message"] as? [String: Any])
+        XCTAssertEqual(message["content"] as? String, "Hi there.")
+        XCTAssertEqual(message["reasoning_content"] as? String, "weigh options")
+    }
+
+    func testTextCompletionReturnsAnswerWithoutScratchpad() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("\n<think>plan</think>\n\nBody", 4, 6) }
+        )
+        let req = OpenAICompletionRequest(
+            model: "qwen3.8-flash-next-hybrid", prompt: "go", maxTokens: 8, stream: false)
+        let object = try jsonObject(
+            router.handle(method: "POST", path: "/v1/completions", body: try JSONEncoder().encode(req)))
+        let choice = try XCTUnwrap((object["choices"] as? [[String: Any]])?.first)
+        XCTAssertEqual(choice["text"] as? String, "Body")
+        XCTAssertEqual(choice["reasoning_content"] as? String, "plan")
+    }
+
+    func testReasoningEffortAndEnableThinkingReachTheTemplate() throws {
+        var captured: ChatTemplateOptions?
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, options in
+                captured = options
+                return "<|im_start|>assistant\n"
+            },
+            generateText: { _, _ in ("ok", 1, 1) }
+        )
+        let body = Data("""
+        {"model":"qwen3.8-flash-next-hybrid","messages":[{"role":"user","content":"hi"}],
+         "reasoning_effort":"low","enable_thinking":false}
+        """.utf8)
+        let response = router.handle(method: "POST", path: "/v1/chat/completions", body: body)
+        XCTAssertEqual(response.statusCode, 200, String(decoding: response.body, as: UTF8.self))
+        XCTAssertEqual(captured?.reasoningEffort, "low")
+        XCTAssertEqual(captured?.enableThinking, false)
+    }
+
+    func testChatTemplateKwargsOverrideTopLevelKnobs() throws {
+        var captured: ChatTemplateOptions?
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, options in
+                captured = options
+                return "p"
+            },
+            generateText: { _, _ in ("ok", 1, 1) }
+        )
+        let body = Data("""
+        {"model":"qwen3.8-flash-next-hybrid","messages":[{"role":"user","content":"hi"}],
+         "enable_thinking":false,"chat_template_kwargs":{"enable_thinking":true,"custom":2}}
+        """.utf8)
+        XCTAssertEqual(
+            router.handle(method: "POST", path: "/v1/chat/completions", body: body).statusCode, 200)
+        XCTAssertEqual(captured?.enableThinking, true)
+        XCTAssertEqual(captured?.extra["custom"], ChatTemplateValue.int(2))
+    }
+
+    func testInvalidReasoningEffortIsRejected() throws {
+        var formatted = false
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, _ in
+                formatted = true
+                return "p"
+            },
+            generateText: { _, _ in ("ok", 1, 1) }
+        )
+        let body = Data("""
+        {"model":"qwen3.8-flash-next-hybrid","messages":[{"role":"user","content":"hi"}],
+         "reasoning_effort":"max"}
+        """.utf8)
+        let response = router.handle(method: "POST", path: "/v1/chat/completions", body: body)
+        XCTAssertEqual(response.statusCode, 400)
+        XCTAssertFalse(formatted)
+        XCTAssertTrue(
+            String(decoding: response.body, as: UTF8.self).contains("reasoning_effort must be one of"))
+    }
+
+    func testStreamingChatEmitsReasoningBeforeAnswer() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _, emit in
+                try emit("<think>step one</think>\n\nAnswer.")
+                return OpenAIGenerationResult(
+                    text: "<think>step one</think>\n\nAnswer.",
+                    promptTokens: 3, completionTokens: 5, finishReason: .stop)
+            }
+        )
+        let req = OpenAIChatCompletionRequest(
+            model: "qwen3.8-flash-next-hybrid",
+            messages: [OpenAIChatMessage(role: "user", content: "hi")],
+            maxTokens: 8, stream: true
+        )
+        let response = router.handle(
+            method: "POST", path: "/v1/chat/completions", body: try JSONEncoder().encode(req))
+        XCTAssertEqual(response.statusCode, 200)
+        let stream = String(decoding: response.body, as: UTF8.self)
+        XCTAssertFalse(stream.contains("<think>"))
+        let reasoningIndex = try XCTUnwrap(stream.range(of: "\"reasoning_content\":\"step one\""))
+        let contentIndex = try XCTUnwrap(stream.range(of: "\"content\":\"Answer.\""))
+        XCTAssertLessThan(reasoningIndex.lowerBound, contentIndex.lowerBound)
+        XCTAssertTrue(stream.hasSuffix("data: [DONE]\n\n"))
     }
 
     private func jsonObject(_ response: OpenAIHTTPResponse) throws -> [String: Any] {

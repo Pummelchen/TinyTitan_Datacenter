@@ -1,0 +1,106 @@
+import XCTest
+@testable import Runtime
+
+final class QwenReasoningSplitTests: XCTestCase {
+    func testAnswerWithoutThinkingIsUnchanged() {
+        let split = QwenReasoningSplitter.split("plain answer")
+        XCTAssertEqual(split.content, "plain answer")
+        XCTAssertEqual(split.reasoning, "")
+        XCTAssertNil(split.optionalReasoning)
+    }
+
+    func testThinkBlockIsSeparatedFromAnswer() {
+        let split = QwenReasoningSplitter.split("<think>weigh options</think>\n\nThe answer.")
+        XCTAssertEqual(split.reasoning, "weigh options")
+        XCTAssertEqual(split.content, "The answer.")
+        XCTAssertEqual(split.optionalReasoning, "weigh options")
+    }
+
+    func testLeadingNewlineBeforeThinkIsNotAnswerText() {
+        // The promoted install emits exactly this shape for a bare completion.
+        let split = QwenReasoningSplitter.split("\n<think>plan</think>\n\nBody")
+        XCTAssertEqual(split.reasoning, "plan")
+        XCTAssertEqual(split.content, "Body")
+    }
+
+    func testToolCallTerminatesTheScratchpad() {
+        let split = QwenReasoningSplitter.split(
+            "<think>need weather</think><tool_call><function=get>")
+        XCTAssertEqual(split.reasoning, "need weather")
+        XCTAssertTrue(split.content.hasPrefix("<tool_call>"))
+    }
+
+    func testToolCallWithoutScratchpadAlternationIsContent() {
+        let split = QwenReasoningSplitter.split("<tool_call><function=get>")
+        XCTAssertEqual(split.reasoning, "")
+        XCTAssertEqual(split.content, "<tool_call><function=get>")
+    }
+
+    func testUnclosedScratchpadIsAllReasoning() {
+        let split = QwenReasoningSplitter.split("<think>still deciding")
+        XCTAssertEqual(split.reasoning, "still deciding")
+        XCTAssertEqual(split.content, "")
+    }
+
+    func testTextBeforeTheScratchpadIsContent() {
+        let split = QwenReasoningSplitter.split("Preamble. <think>inner</think> Rest.")
+        XCTAssertEqual(split.reasoning, "inner")
+        XCTAssertEqual(split.content, "Preamble.  Rest.")
+    }
+
+    func testTagsSplitAcrossDeltasAreDecoded() {
+        let deltas = ["<thi", "nk>rea", "soning</thi", "nk>\n", "\nans", "wer"]
+        var splitter = QwenReasoningSplitter()
+        var events: [QwenReasoningSplitter.Event] = []
+        for delta in deltas {
+            events += splitter.consume(delta)
+        }
+        events += splitter.finish()
+        XCTAssertEqual(splitter.split, QwenReasoningSplitter.split(deltas.joined()))
+        XCTAssertEqual(splitter.reasoning, "reasoning")
+        XCTAssertEqual(splitter.content, "answer")
+        let reasoningEvents = events.compactMap { event -> String? in
+            if case .reasoning(let text) = event { return text }
+            return nil
+        }
+        XCTAssertEqual(reasoningEvents.joined(), "reasoning")
+    }
+
+    func testSingleCharacterDeltasReconstructExactChannels() {
+        let text = "\n<think>a<b>c</think>\n\nHe said <think> is a tag."
+        var splitter = QwenReasoningSplitter()
+        for character in text {
+            _ = splitter.consume(String(character))
+        }
+        _ = splitter.finish()
+        let expected = QwenReasoningSplitter.split(text)
+        XCTAssertEqual(splitter.split, expected)
+        // `<think>` after the answer started is literal text, not a new block.
+        XCTAssertEqual(expected.reasoning, "a<b>c")
+        XCTAssertEqual(expected.content, "He said <think> is a tag.")
+    }
+
+    func testEmptyInputProducesEmptyChannels() {
+        var splitter = QwenReasoningSplitter()
+        XCTAssertEqual(splitter.consume(""), [])
+        XCTAssertEqual(splitter.finish(), [])
+        XCTAssertEqual(splitter.split, QwenReasoningSplit())
+    }
+
+    func testTemplateDefaultsAreDocumented() throws {
+        XCTAssertEqual(ChatTemplateOptions.supportedReasoningEfforts, ["xhigh", "medium", "low"])
+        XCTAssertNoThrow(try ChatTemplateOptions(reasoningEffort: "low").additionalContext())
+        XCTAssertThrowsError(
+            try ChatTemplateOptions(reasoningEffort: "max").additionalContext()
+        ) { error in
+            XCTAssertEqual(
+                error as? QwenRawTokenizerError, .unsupportedReasoningEffort("max"))
+        }
+        var options = ChatTemplateOptions(enableThinking: true)
+        options.merge(kwargs: ["enable_thinking": .bool(false), "custom": .int(3)])
+        XCTAssertEqual(options.enableThinking, false)
+        let context = try options.additionalContext()
+        XCTAssertEqual(context["enable_thinking"] as? Bool, false)
+        XCTAssertEqual(context["custom"] as? Int, 3)
+    }
+}
