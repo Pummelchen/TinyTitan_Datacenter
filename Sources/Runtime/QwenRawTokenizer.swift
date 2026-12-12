@@ -6,11 +6,20 @@ public struct QwenChatMessage: Equatable, Sendable {
     public let content: String
     /// Reasoning the caller wants preserved for a prior assistant turn.
     public let reasoningContent: String?
+    /// Tool calls a prior assistant turn made, in OpenAI shape.
+    public let toolCalls: [SendableJSON]?
+    /// The call a `tool` message answers.
+    public let toolCallID: String?
 
-    public init(role: String, content: String, reasoningContent: String? = nil) {
+    public init(
+        role: String, content: String, reasoningContent: String? = nil,
+        toolCalls: [SendableJSON]? = nil, toolCallID: String? = nil
+    ) {
         self.role = role
         self.content = content
         self.reasoningContent = reasoningContent
+        self.toolCalls = toolCalls
+        self.toolCallID = toolCallID
     }
 }
 
@@ -77,6 +86,8 @@ public struct ChatTemplateOptions: Equatable, Sendable {
     public var reasoningEffort: String?
     /// Render prior assistant reasoning back inside `<think>…</think>`.
     public var preserveThinking: Bool?
+    /// OpenAI-shaped `tools` to render into the system turn.
+    public var tools: [SendableJSON]?
     /// Any other template variable, passed through verbatim.
     public var extra: [String: ChatTemplateValue]
 
@@ -84,11 +95,13 @@ public struct ChatTemplateOptions: Equatable, Sendable {
         enableThinking: Bool? = nil,
         reasoningEffort: String? = nil,
         preserveThinking: Bool? = nil,
+        tools: [SendableJSON]? = nil,
         extra: [String: ChatTemplateValue] = [:]
     ) {
         self.enableThinking = enableThinking
         self.reasoningEffort = reasoningEffort
         self.preserveThinking = preserveThinking
+        self.tools = tools
         self.extra = extra
     }
 
@@ -167,6 +180,12 @@ public struct QwenRawTokenizer: Sendable {
             if let reasoning = message.reasoningContent, !reasoning.isEmpty {
                 rendered["reasoning_content"] = reasoning
             }
+            if let calls = message.toolCalls, !calls.isEmpty {
+                rendered["tool_calls"] = calls.map(\.renderValue)
+            }
+            if let id = message.toolCallID, !id.isEmpty {
+                rendered["tool_call_id"] = id
+            }
             return rendered
         }
         let additionalContext = try options.additionalContext()
@@ -176,7 +195,7 @@ public struct QwenRawTokenizer: Sendable {
             addGenerationPrompt: true,
             truncation: false,
             maxLength: nil,
-            tools: nil,
+            tools: options.tools?.map { $0.renderValue as? Tokenizers.ToolSpec ?? [:] },
             additionalContext: additionalContext.isEmpty ? nil : additionalContext
         )
         return decode(ids, skipSpecialTokens: false)

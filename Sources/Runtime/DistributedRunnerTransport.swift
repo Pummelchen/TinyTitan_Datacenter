@@ -9,6 +9,8 @@ public protocol DistributedRunnerTransporting: AnyObject, DistributedPLEAllGathe
     func globalArgmax(localLogit: Float, localToken: Int) throws -> (logit: Float, token: Int)
     /// All-gather every rank's local top-k candidates for sampling.
     func globalTopK(_ local: [SamplingCandidate]) throws -> [SamplingCandidate]
+    /// Combine `(max, Σexp(logit − max))` across ranks, for log probabilities.
+    func globalLogSumExp(localMax: Float, localSumExp: Float) throws -> (max: Float, sumExp: Float)
     func abort() throws
     func gatherCheckpointDigests(_ digest: Core.Digest) throws -> [Core.Digest]
     func checkpointBarrier(position: Int) throws
@@ -19,6 +21,12 @@ extension DistributedRunnerTransporting {
     /// must fail rather than silently sample one shard.
     public func globalTopK(_ local: [SamplingCandidate]) throws -> [SamplingCandidate] {
         throw DistributedBackendError.invalidShape("transport does not implement globalTopK")
+    }
+
+    public func globalLogSumExp(
+        localMax: Float, localSumExp: Float
+    ) throws -> (max: Float, sumExp: Float) {
+        throw DistributedBackendError.invalidShape("transport does not implement globalLogSumExp")
     }
 
     public func broadcastFP16Fast(_ values: inout [Float16], root: Rank) throws {
@@ -88,6 +96,42 @@ extension BidirectionalRingTransport: DistributedRunnerTransporting {
         }
         let result = try globalArgmax(localLogit: localLogit, localToken: UInt32(localToken))
         return (result.logit, Int(result.token))
+    }
+
+    public func globalLogSumExp(
+        localMax: Float, localSumExp: Float
+    ) throws -> (max: Float, sumExp: Float) {
+        var payload = Data(count: 8)
+        payload.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            base.storeBytes(of: localMax, toByteOffset: 0, as: Float.self)
+            base.storeBytes(of: localSumExp, toByteOffset: 4, as: Float.self)
+        }
+        let members = try gatherBytes(payload)
+        var globalMax = -Float.infinity
+        members.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for rank in 0..<4 {
+                let value = base.loadUnaligned(fromByteOffset: rank * 8, as: Float.self)
+                if value > globalMax { globalMax = value }
+            }
+        }
+        guard globalMax.isFinite else {
+            throw DistributedBackendError.invalidShape("non-finite log-sum-exp maximum")
+        }
+        var total = 0.0
+        members.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for rank in 0..<4 {
+                let rankMax = base.loadUnaligned(fromByteOffset: rank * 8, as: Float.self)
+                let rankSum = base.loadUnaligned(fromByteOffset: rank * 8 + 4, as: Float.self)
+                total += exp(Double(rankMax - globalMax)) * Double(rankSum)
+            }
+        }
+        guard total.isFinite, total > 0 else {
+            throw DistributedBackendError.invalidShape("invalid log-sum-exp total")
+        }
+        return (globalMax, Float(total))
     }
 
     public func globalTopK(_ local: [SamplingCandidate]) throws -> [SamplingCandidate] {
@@ -212,6 +256,12 @@ public final class DistributedCoordinatedTransport: DistributedRunnerTransportin
 
     public func globalTopK(_ local: [SamplingCandidate]) throws -> [SamplingCandidate] {
         try current().globalTopK(local)
+    }
+
+    public func globalLogSumExp(
+        localMax: Float, localSumExp: Float
+    ) throws -> (max: Float, sumExp: Float) {
+        try current().globalLogSumExp(localMax: localMax, localSumExp: localSumExp)
     }
 
     public func abortDistributed() throws { try abort() }

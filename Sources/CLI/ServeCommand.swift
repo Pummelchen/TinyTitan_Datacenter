@@ -879,7 +879,7 @@ public enum ServeCommand {
         let visionAvailable = Qwen38VisionEncoder.isAvailable(in: options.packagesDirectory)
         let advertisedCapabilities = OpenAIModelCapabilities(
             vision: visionAvailable, video: visionAvailable, pdf: visionAvailable,
-            tools: false, reasoning: true, temperature: true,
+            tools: true, reasoning: true, temperature: true,
             contextWindow: ServeCommand.maxPromptTokens)
         let samplingBox = ServeSamplingBox()
         let router = OpenAIClusterRouter(
@@ -890,7 +890,8 @@ public enum ServeCommand {
                     messages: messages.map {
                         QwenChatMessage(
                             role: $0.role, content: $0.content,
-                            reasoningContent: $0.reasoningContent)
+                            reasoningContent: $0.reasoningContent,
+                            toolCalls: $0.toolCalls, toolCallID: $0.toolCallID)
                     },
                     options: templateOptions)
             },
@@ -924,6 +925,7 @@ public enum ServeCommand {
                         var detokenizer: QwenIncrementalDetokenizer
                         let emitFn: (String) throws -> Void
                         var firstError: (any Error)?
+                        var collectedLogprobs: [(delta: String, logprob: Double, top: [(Int, Double)])] = []
                         let lock = NSLock()
                         init(tokenizer: QwenRawTokenizer, emit: @escaping (String) throws -> Void) {
                             self.detokenizer = QwenIncrementalDetokenizer(tokenizer: tokenizer)
@@ -959,6 +961,10 @@ public enum ServeCommand {
                                 let err = sseState.firstError
                                 sseState.lock.unlock()
                                 if let err { throw err }
+                                // Read the engine's record for this token now; the
+                                // next step overwrites it.
+                                let logprob = runtime.backend.lastTokenLogprob
+                                let topLogprobs = runtime.backend.lastTopLogprobs
                                 sseQueue.async {
                                     sseState.lock.lock()
                                     if sseState.firstError != nil {
@@ -969,6 +975,12 @@ public enum ServeCommand {
                                     do {
                                         let delta = try sseState.detokenizer.append(token)
                                         if !delta.isEmpty { try sseState.emitFn(delta) }
+                                        if let logprob {
+                                            sseState.lock.lock()
+                                            sseState.collectedLogprobs.append(
+                                                (delta, logprob, topLogprobs))
+                                            sseState.lock.unlock()
+                                        }
                                     } catch {
                                         sseState.lock.lock()
                                         if sseState.firstError == nil { sseState.firstError = error }
@@ -982,11 +994,25 @@ public enum ServeCommand {
                     if let err = sseState.firstError { throw err }
                     let finalDelta = try sseState.detokenizer.finish()
                     if !finalDelta.isEmpty { try sseState.emitFn(finalDelta) }
+                    let tokenLogprobs: [OpenAITokenLogprob]? = sseState.lock.withLock {
+                        guard !sseState.collectedLogprobs.isEmpty else { return nil }
+                        return sseState.collectedLogprobs.map { entry in
+                            OpenAITokenLogprob(
+                                token: entry.delta,
+                                logprob: entry.logprob,
+                                top: entry.top.map {
+                                    OpenAITopLogprob(
+                                        token: tokenizer.decode([$0.0]),
+                                        logprob: $0.1)
+                                })
+                        }
+                    }
                     return OpenAIGenerationResult(
                         text: sseState.detokenizer.text,
                         promptTokens: promptIDs.count,
                         completionTokens: execution.tokens.count,
-                        finishReason: execution.finishReason
+                        finishReason: execution.finishReason,
+                        tokenLogprobs: tokenLogprobs
                     )
                 } catch {
                     try lifecycle.fail(error)

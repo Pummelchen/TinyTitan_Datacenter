@@ -15,6 +15,32 @@ public enum OpenAIServerError: Error, Equatable, Sendable {
 public enum OpenAIFinishReason: String, Codable, Equatable, Sendable {
     case stop
     case length
+    /// The model asked for one or more tools instead of answering.
+    case toolCalls = "tool_calls"
+}
+
+/// One alternative token and its log probability.
+public struct OpenAITopLogprob: Equatable, Sendable {
+    public let token: String
+    public let logprob: Double
+
+    public init(token: String, logprob: Double) {
+        self.token = token
+        self.logprob = logprob
+    }
+}
+
+/// Per-token log probability, aligned with the generated stream.
+public struct OpenAITokenLogprob: Equatable, Sendable {
+    public let token: String
+    public let logprob: Double
+    public let top: [OpenAITopLogprob]
+
+    public init(token: String, logprob: Double, top: [OpenAITopLogprob]) {
+        self.token = token
+        self.logprob = logprob
+        self.top = top
+    }
 }
 
 public struct OpenAIGenerationResult: Equatable, Sendable {
@@ -22,17 +48,21 @@ public struct OpenAIGenerationResult: Equatable, Sendable {
     public let promptTokens: Int
     public let completionTokens: Int
     public let finishReason: OpenAIFinishReason
+    /// Only when the request asked for logprobs and the engine captured them.
+    public let tokenLogprobs: [OpenAITokenLogprob]?
 
     public init(
         text: String,
         promptTokens: Int,
         completionTokens: Int,
-        finishReason: OpenAIFinishReason
+        finishReason: OpenAIFinishReason,
+        tokenLogprobs: [OpenAITokenLogprob]? = nil
     ) {
         self.text = text
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
         self.finishReason = finishReason
+        self.tokenLogprobs = tokenLogprobs
     }
 }
 
@@ -233,20 +263,29 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
     /// Prior assistant reasoning, when the client preserves it. The Qwen chat
     /// template renders it back inside `<think>…</think>`.
     public let reasoningContent: String?
+    /// Tool calls a prior assistant turn made (arguments parsed to an object).
+    public let toolCalls: [SendableJSON]?
+    /// The call a `tool` message answers.
+    public let toolCallID: String?
 
     public init(
         role: String, content: String, attachments: [OpenAIMediaAttachment] = [],
-        reasoningContent: String? = nil
+        reasoningContent: String? = nil, toolCalls: [SendableJSON]? = nil,
+        toolCallID: String? = nil
     ) {
         self.role = role
         self.content = content
         self.attachments = attachments
         self.reasoningContent = reasoningContent
+        self.toolCalls = toolCalls
+        self.toolCallID = toolCallID
     }
 
     private enum CodingKeys: String, CodingKey {
         case role, content
         case reasoningContent = "reasoning_content"
+        case toolCalls = "tool_calls"
+        case toolCallID = "tool_call_id"
     }
 
     private struct ContentPart: Decodable {
@@ -278,6 +317,10 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
         self.role = try container.decode(String.self, forKey: .role)
         self.reasoningContent = try? container.decodeIfPresent(
             String.self, forKey: .reasoningContent)
+        self.toolCalls = try? container.decodeIfPresent(
+            [SendableJSON].self, forKey: .toolCalls)
+        self.toolCallID = try? container.decodeIfPresent(
+            String.self, forKey: .toolCallID)
         if let str = try? container.decode(String.self, forKey: .content) {
             self.content = str
             self.attachments = []
@@ -460,10 +503,15 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
     public let n: Int?
     public let streamOptions: OpenAIStreamOptions?
     public let responseFormat: OpenAIResponseFormat?
+    public let tools: [SendableJSON]?
+    public let toolChoice: SendableJSON?
+    public let parallelToolCalls: Bool?
+    public let logprobs: Bool?
+    public let topLogprobs: Int?
     public let seed: Int?
 
     enum CodingKeys: String, CodingKey {
-        case model, messages, stream, temperature, seed, stop, n
+        case model, messages, stream, temperature, seed, stop, n, tools, logprobs
         case maxTokens = "max_tokens"
         case maxCompletionTokens = "max_completion_tokens"
         case reasoningEffort = "reasoning_effort"
@@ -478,6 +526,9 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         case logitBias = "logit_bias"
         case streamOptions = "stream_options"
         case responseFormat = "response_format"
+        case toolChoice = "tool_choice"
+        case parallelToolCalls = "parallel_tool_calls"
+        case topLogprobs = "top_logprobs"
     }
 
     public init(
@@ -493,6 +544,8 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         frequencyPenalty: Float? = nil, logitBias: [String: Float]? = nil,
         maxCompletionTokens: Int? = nil, stop: OpenAIStopSequence? = nil, n: Int? = nil,
         streamOptions: OpenAIStreamOptions? = nil, responseFormat: OpenAIResponseFormat? = nil,
+        tools: [SendableJSON]? = nil, toolChoice: SendableJSON? = nil,
+        parallelToolCalls: Bool? = nil, logprobs: Bool? = nil, topLogprobs: Int? = nil,
         seed: Int? = nil
     ) {
         self.model = model
@@ -515,6 +568,11 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         self.n = n
         self.streamOptions = streamOptions
         self.responseFormat = responseFormat
+        self.tools = tools
+        self.toolChoice = toolChoice
+        self.parallelToolCalls = parallelToolCalls
+        self.logprobs = logprobs
+        self.topLogprobs = topLogprobs
         self.seed = seed
     }
 
@@ -550,10 +608,11 @@ public struct OpenAICompletionRequest: Codable, Equatable, Sendable {
     public let stop: OpenAIStopSequence?
     public let n: Int?
     public let streamOptions: OpenAIStreamOptions?
+    public let logprobs: Int?
     public let seed: Int?
 
     enum CodingKeys: String, CodingKey {
-        case model, prompt, stream, temperature, seed, stop, n
+        case model, prompt, stream, temperature, seed, stop, n, logprobs
         case maxTokens = "max_tokens"
         case maxCompletionTokens = "max_completion_tokens"
         case topP = "top_p"
@@ -572,7 +631,7 @@ public struct OpenAICompletionRequest: Codable, Equatable, Sendable {
         minP: Float? = nil, presencePenalty: Float? = nil, repetitionPenalty: Float? = nil,
         frequencyPenalty: Float? = nil, logitBias: [String: Float]? = nil,
         maxCompletionTokens: Int? = nil, stop: OpenAIStopSequence? = nil, n: Int? = nil,
-        streamOptions: OpenAIStreamOptions? = nil,
+        streamOptions: OpenAIStreamOptions? = nil, logprobs: Int? = nil,
         seed: Int? = nil
     ) {
         self.model = model
@@ -591,6 +650,7 @@ public struct OpenAICompletionRequest: Codable, Equatable, Sendable {
         self.stop = stop
         self.n = n
         self.streamOptions = streamOptions
+        self.logprobs = logprobs
         self.seed = seed
     }
 }
@@ -806,7 +866,9 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 repetitionPenalty: req.repetitionPenalty.map(Double.init),
                 frequencyPenalty: req.frequencyPenalty.map(Double.init),
                 logitBias: req.logitBias, stop: req.stop, n: req.n,
-                streamOptions: req.streamOptions, responseFormat: nil, seed: req.seed)
+                streamOptions: req.streamOptions, responseFormat: nil,
+                logprobsAlternatives: req.logprobs, stream: req.stream == true,
+                seed: req.seed)
         } catch {
             return errorResponse(400, "Bad Request", bounded(error))
         }
@@ -838,10 +900,12 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         guard OpenAIModelIdentity.accepts(req.model, configured: modelID) else {
             return errorResponse(404, "Not Found", "model '\(req.model)' does not exist", code: "model_not_found")
         }
-        guard req.messages.allSatisfy({ ["system", "user", "assistant"].contains($0.role) }),
+        guard req.messages.allSatisfy({ ["system", "user", "assistant", "tool"].contains($0.role) }),
               req.messages.enumerated().allSatisfy({ $0.offset == 0 || $0.element.role != "system" })
         else {
-            return errorResponse(400, "Bad Request", "roles must be system, user, or assistant; system must be first")
+            return errorResponse(
+                400, "Bad Request",
+                "roles must be system, user, assistant, or tool; system must be first")
         }
         let options: OpenAICommonOptions
         do {
@@ -853,11 +917,14 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 repetitionPenalty: req.repetitionPenalty.map(Double.init),
                 frequencyPenalty: req.frequencyPenalty.map(Double.init),
                 logitBias: req.logitBias, stop: req.stop, n: req.n,
-                streamOptions: req.streamOptions, responseFormat: req.responseFormat, seed: req.seed)
+                streamOptions: req.streamOptions, responseFormat: req.responseFormat,
+                logprobsAlternatives: req.logprobs == true ? (req.topLogprobs ?? 0) : nil,
+                stream: req.stream == true, seed: req.seed)
         } catch {
             return errorResponse(400, "Bad Request", bounded(error))
         }
-        let templateOptions = req.templateOptions
+        var templateOptions = req.templateOptions
+        templateOptions.tools = req.tools
         if let effort = templateOptions.reasoningEffort,
             !ChatTemplateOptions.supportedReasoningEfforts.contains(effort),
             !ChatTemplateOptions.turnsThinkingOff(effort)
@@ -885,6 +952,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             stopSequences: options.stopSequences,
             choiceCount: options.choiceCount,
             includeUsage: options.includeUsage,
+            toolsProvided: !(req.tools?.isEmpty ?? true),
             streamEventWriter: streamEventWriter
         )
     }
@@ -899,6 +967,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         stopSequences: [String] = [],
         choiceCount: Int = 1,
         includeUsage: Bool = true,
+        toolsProvided: Bool = false,
         streamEventWriter: ((Data) throws -> Void)?
     ) -> OpenAIHTTPResponse {
         let id = "\(isChat ? "chatcmpl" : "cmpl")-\(UUID().uuidString.lowercased())"
@@ -947,6 +1016,9 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     choiceSampling.seed = sampling.seed &+ UInt64(index)
                 }
                 applySampling(choiceSampling)
+                // A tool call is assembled from the whole answer, so the choice
+                // is buffered instead of streamed token by token.
+                let buffered = isChat && toolsProvided
                 var splitter = QwenReasoningSplitter(startsInScratchpad: promptOpensScratchpad)
                 var stopFilter = StopSequenceFilter(stopSequences)
 
@@ -956,7 +1028,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 }
 
                 let result = try generateText(prompt, attachments, maxTokens) { delta in
-                    guard stream, !delta.isEmpty else { return }
+                    guard stream, !buffered, !delta.isEmpty else { return }
                     streamStarted = true
                     for event in splitter.consume(delta) {
                         switch event {
@@ -974,7 +1046,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                         }
                     }
                 }
-                for event in splitter.finish() {
+                for event in (buffered ? [] : splitter.finish()) {
                     switch event {
                     case .reasoning(let text):
                         guard stream, isChat else { continue }
@@ -991,10 +1063,16 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     }
                 }
 
-                let split = stream
-                    ? splitter.split
-                    : QwenReasoningSplitter.split(
+                let split: QwenReasoningSplit
+                if buffered {
+                    split = QwenReasoningSplitter.split(
                         result.text, startsInScratchpad: promptOpensScratchpad)
+                } else if stream {
+                    split = splitter.split
+                } else {
+                    split = QwenReasoningSplitter.split(
+                        result.text, startsInScratchpad: promptOpensScratchpad)
+                }
                 var content = split.content
                 if !stopSequences.isEmpty {
                     if stream {
@@ -1010,9 +1088,37 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                         content = stopFilter.feed(split.content) + stopFilter.finish()
                     }
                 }
-                let finish = stopFilter.stopped ? OpenAIFinishReason.stop : result.finishReason
+                var toolCalls: [ParsedToolCall] = []
+                if toolsProvided {
+                    let parsed = QwenToolCallParser.parse(content)
+                    content = parsed.content
+                    toolCalls = parsed.calls
+                }
+                if !toolCalls.isEmpty {
+                    totalPromptTokens = result.promptTokens
+                    totalCompletionTokens += result.completionTokens
+                }
+                let finish: OpenAIFinishReason = toolCalls.isEmpty
+                    ? (stopFilter.stopped ? .stop : result.finishReason)
+                    : .toolCalls
                 totalPromptTokens = result.promptTokens
                 totalCompletionTokens += result.completionTokens
+
+                if stream, buffered {
+                    streamStarted = true
+                    if !split.reasoning.isEmpty {
+                        try emitChat(index: index, field: "reasoning_content", value: split.reasoning)
+                    }
+                    if !content.isEmpty {
+                        try emitChat(index: index, field: "content", value: content)
+                    }
+                    if !toolCalls.isEmpty {
+                        try sendObject(self.chatChunk(
+                            id: id, created: created,
+                            delta: "\"tool_calls\":\(self.toolCallsJSON(toolCalls))",
+                            finishReason: nil, usage: nil, index: index))
+                    }
+                }
 
                 if stream {
                     if isChat {
@@ -1030,12 +1136,14 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 let reasoning = split.optionalReasoning.map {
                     ",\"reasoning_content\":\(self.jsonString($0))"
                 } ?? ""
+                let calls = toolCalls.isEmpty ? "" : ",\"tool_calls\":\(self.toolCallsJSON(toolCalls))"
+                let logprobs = self.logprobsJSON(result.tokenLogprobs, isChat: isChat)
                 if isChat {
                     choicePayloads.append(
-                        "{\"index\":\(index),\"message\":{\"role\":\"assistant\",\"content\":\(self.jsonString(content))\(reasoning)},\"finish_reason\":\(self.jsonString(finish.rawValue))}")
+                        "{\"index\":\(index),\"message\":{\"role\":\"assistant\",\"content\":\(self.jsonString(content))\(reasoning)\(calls)\(logprobs)},\"finish_reason\":\(self.jsonString(finish.rawValue))}")
                 } else {
                     choicePayloads.append(
-                        "{\"text\":\(self.jsonString(content)),\"index\":\(index),\"finish_reason\":\(self.jsonString(finish.rawValue))\(reasoning)}")
+                        "{\"text\":\(self.jsonString(content)),\"index\":\(index),\"finish_reason\":\(self.jsonString(finish.rawValue))\(reasoning)\(logprobs)}")
                 }
             }
 
@@ -1178,7 +1286,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         presencePenalty: Double?, repetitionPenalty: Double?, frequencyPenalty: Double?,
         logitBias: [String: Float]?, stop: OpenAIStopSequence?, n: Int?,
         streamOptions: OpenAIStreamOptions?, responseFormat: OpenAIResponseFormat?,
-        seed: Int?
+        logprobsAlternatives: Int?, stream: Bool, seed: Int?
     ) throws -> OpenAICommonOptions {
         // `max_completion_tokens` is the current field; `max_tokens` stays
         // accepted for older clients.
@@ -1198,10 +1306,21 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         guard stopSequences.count <= 4 else {
             throw OpenAIServerError.invalidRequest("stop accepts at most 4 sequences")
         }
-        let sampling = try Self.resolveSampling(
+        var sampling = try Self.resolveSampling(
             temperature: temperature, topP: topP, topK: topK, minP: minP,
             presencePenalty: presencePenalty, repetitionPenalty: repetitionPenalty,
             frequencyPenalty: frequencyPenalty, logitBias: logitBias, seed: seed)
+        if let alternatives = logprobsAlternatives {
+            guard (0...20).contains(alternatives) else {
+                throw OpenAIServerError.invalidRequest("logprobs must be in 0...20")
+            }
+            guard !stream else {
+                throw OpenAIServerError.invalidRequest(
+                    "logprobs is not supported together with stream=true")
+            }
+            sampling.captureLogprobs = true
+            sampling.topLogprobs = alternatives
+        }
         return OpenAICommonOptions(
             maxTokens: maxTokens, sampling: sampling, stopSequences: stopSequences,
             choiceCount: choiceCount,
@@ -1212,6 +1331,41 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         let maxTokens = value ?? Self.maxGenerationTokens
         guard (1...Self.maxGenerationTokens).contains(maxTokens) else { return nil }
         return maxTokens
+    }
+
+    /// `logprobs` in the shape each endpoint uses, or "" when none were captured.
+    private func logprobsJSON(_ logprobs: [OpenAITokenLogprob]?, isChat: Bool) -> String {
+        guard let logprobs, !logprobs.isEmpty else { return "" }
+        func bytes(_ token: String) -> String {
+            "[" + [UInt8](token.utf8).map(String.init).joined(separator: ",") + "]"
+        }
+        if isChat {
+            let items = logprobs.map { entry in
+                let top = entry.top.map {
+                    "{\"token\":\(jsonString($0.token)),\"logprob\":\($0.logprob),\"bytes\":\(bytes($0.token))}"
+                }.joined(separator: ",")
+                return "{\"token\":\(jsonString(entry.token)),\"logprob\":\(entry.logprob),\"bytes\":\(bytes(entry.token)),\"top_logprobs\":[\(top)]}"
+            }.joined(separator: ",")
+            return ",\"logprobs\":{\"content\":[\(items)]}"
+        }
+        let tokens = logprobs.map { jsonString($0.token) }.joined(separator: ",")
+        let values = logprobs.map { String($0.logprob) }.joined(separator: ",")
+        let offsets = logprobs.indices.map(String.init).joined(separator: ",")
+        let tops = logprobs.map { entry in
+            "{" + entry.top.map {
+                "\(jsonString($0.token)):\($0.logprob)"
+            }.joined(separator: ",") + "}"
+        }.joined(separator: ",")
+        return ",\"logprobs\":{\"tokens\":[\(tokens)],\"token_logprobs\":[\(values)],\"top_logprobs\":[\(tops)],\"text_offset\":[\(offsets)]}"
+    }
+
+    /// `tool_calls` in OpenAI shape, each call with a fresh id.
+    private func toolCallsJSON(_ calls: [ParsedToolCall]) -> String {
+        let encoded = calls.enumerated().map { index, call in
+            let id = "call_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24)
+            return "{\"id\":\(jsonString(String(id))),\"index\":\(index),\"type\":\"function\",\"function\":{\"name\":\(jsonString(call.name)),\"arguments\":\(jsonString(call.arguments))}}"
+        }
+        return "[" + encoded.joined(separator: ",") + "]"
     }
 
     private func usageJSON(_ result: OpenAIGenerationResult) -> String {

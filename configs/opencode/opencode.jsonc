@@ -41,7 +41,7 @@
             "repetition_penalty": 1.0
           },
           "capabilities": {
-            "tools": false,
+            "tools": true,
             "input": ["text", "image", "pdf", "video"],
             "output": ["text"],
             "temperature": true,

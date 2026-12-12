@@ -378,6 +378,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private var samplingDraw: UInt64 = 0
     /// Prompt + generated token counts, for the presence/frequency/repetition penalties.
     private var samplingSeenTokens: [Int: Int] = [:]
+    /// Filled when `SamplingConfiguration.captureLogprobs` is set.
+    public private(set) var lastTokenLogprob: Double?
+    public private(set) var lastTopLogprobs: [(token: Int, logprob: Double)] = []
     private var penaltyScratch: [Float] = []
 
     /// Arm sampling for one request. Resets the per-token draw counter so a
@@ -390,6 +393,43 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         samplingDraw = 0
         samplingSeenTokens = [:]
         for token in history { samplingSeenTokens[token, default: 0] += 1 }
+        lastTokenLogprob = nil
+        lastTopLogprobs = []
+    }
+
+    /// Record the log probability of the chosen token and its alternatives.
+    ///
+    /// The denominator is `log Σ exp(logit)` over the full vocabulary, which is
+    /// split across the four ranks, so it needs a max and a sum-exp reduction.
+    private func captureLogprobs(
+        logits: UnsafePointer<Float>, shardSize: Int, offset: Int,
+        chosenLogit: Float, transport: any DistributedRunnerTransporting
+    ) throws {
+        guard samplingConfiguration.captureLogprobs else { return }
+        var localMax = -Float.infinity
+        for index in 0..<shardSize where logits[index] > localMax {
+            localMax = logits[index]
+        }
+        guard localMax.isFinite else { return }
+        var sum = 0.0
+        for index in 0..<shardSize {
+            sum += exp(Double(logits[index] - localMax))
+        }
+        let global = try transport.globalLogSumExp(
+            localMax: localMax, localSumExp: Float(sum))
+        let denominator = Double(global.max) + log(Double(global.sumExp))
+        lastTokenLogprob = Double(chosenLogit) - denominator
+        guard samplingConfiguration.topLogprobs > 0 else {
+            lastTopLogprobs = []
+            return
+        }
+        let k = min(max(samplingConfiguration.topLogprobs, 1), SamplingConfiguration.maxCandidates)
+        let local = TokenSampler.localTopK(
+            logits: logits, count: shardSize, idOffset: offset, k: k)
+        let merged = try transport.globalTopK(local)
+        lastTopLogprobs = TokenSampler.merge(merged, k: k).map {
+            (token: Int($0.token), logprob: Double($0.logit) - denominator)
+        }
     }
 
     private func sampledDecision(
@@ -443,7 +483,21 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             throw DistributedBackendError.invalidShape("non-finite sampled logit")
         }
         samplingSeenTokens[Int(choice.token), default: 0] += 1
-        return (choice.logit, Int(choice.token))
+        let chosen = (choice.logit, Int(choice.token))
+        if samplingConfiguration.captureLogprobs {
+            if samplingConfiguration.appliesPenalties, !penaltyScratch.isEmpty {
+                try penaltyScratch.withUnsafeBufferPointer {
+                    try captureLogprobs(
+                        logits: $0.baseAddress!, shardSize: shardSize, offset: offset,
+                        chosenLogit: choice.logit, transport: transport)
+                }
+            } else {
+                try captureLogprobs(
+                    logits: logits, shardSize: shardSize, offset: offset,
+                    chosenLogit: choice.logit, transport: transport)
+            }
+        }
+        return chosen
     }
 
     private var activeLZMESHStore: ExpertLZMESHStore? {
@@ -5289,9 +5343,14 @@ extension DistributedBackend {
         guard bestLogit.isFinite else {
             throw DistributedBackendError.invalidShape("local LM head")
         }
-        return try transport.globalArgmax(
+        let chosen = try transport.globalArgmax(
             localLogit: bestLogit, localToken: bestToken
         )
+        try captureLogprobs(
+            logits: scratchLMHeadY.contents().assumingMemoryBound(to: Float.self),
+            shardSize: shardSize, offset: offset,
+            chosenLogit: chosen.logit, transport: transport)
+        return chosen
     }
 
     public func prewarmDenseWeightsForServing(vocabularySize: Int = 248_320) throws {

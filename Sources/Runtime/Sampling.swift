@@ -24,13 +24,18 @@ public struct SamplingConfiguration: Equatable, Sendable {
     public var frequencyPenalty: Float
     /// Per-token additive bias applied before sampling (OpenAI `logit_bias`).
     public var logitBias: [Int: Float]
+    /// Record the chosen token's log probability (needs the log-sum-exp reduction).
+    public var captureLogprobs: Bool
+    /// How many alternatives to record per token.
+    public var topLogprobs: Int
     /// Seed for the per-token uniform draw.
     public var seed: UInt64
 
     public init(
         temperature: Float = 0, topP: Float = 1, topK: Int = 0,
         minP: Float = 0, presencePenalty: Float = 0, repetitionPenalty: Float = 1,
-        frequencyPenalty: Float = 0, logitBias: [Int: Float] = [:], seed: UInt64 = 0
+        frequencyPenalty: Float = 0, logitBias: [Int: Float] = [:],
+        captureLogprobs: Bool = false, topLogprobs: Int = 0, seed: UInt64 = 0
     ) {
         self.temperature = temperature
         self.topP = topP
@@ -40,6 +45,8 @@ public struct SamplingConfiguration: Equatable, Sendable {
         self.repetitionPenalty = repetitionPenalty
         self.frequencyPenalty = frequencyPenalty
         self.logitBias = logitBias
+        self.captureLogprobs = captureLogprobs
+        self.topLogprobs = topLogprobs
         self.seed = seed
     }
 

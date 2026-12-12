@@ -517,6 +517,8 @@ extension OpenAIClusterRouter {
         let topK: Int?
         let outputConfig: OutputConfig?
         let thinking: ThinkingConfig?
+        let tools: [SendableJSON]?
+        let toolChoice: SendableJSON?
 
         enum CodingKeys: String, CodingKey {
             case model, system, messages, stream, temperature, thinking
@@ -525,6 +527,8 @@ extension OpenAIClusterRouter {
             case topP = "top_p"
             case topK = "top_k"
             case outputConfig = "output_config"
+            case tools
+            case toolChoice = "tool_choice"
         }
     }
 
@@ -641,10 +645,19 @@ extension OpenAIClusterRouter {
                 temperature: request.temperature.map(Double.init),
                 topP: request.topP.map(Double.init), topK: request.topK, seed: nil)
             let thinkingOff = request.thinking?.type?.lowercased() == "disabled"
-            let templateOptions = ChatTemplateOptions(
+            var templateOptions = ChatTemplateOptions(
                 enableThinking: thinkingOff ? false : true,
                 reasoningEffort: anthropicEffort(request.outputConfig?.effort),
                 preserveThinking: true)
+            templateOptions.tools = request.tools?.map { tool in
+                let fields = tool.objectValue ?? [:]
+                let function: [String: SendableJSON] = [
+                    "name": fields["name"] ?? .string(""),
+                    "description": fields["description"] ?? .string(""),
+                    "parameters": fields["input_schema"] ?? .object([:]),
+                ]
+                return .object(["type": .string("function"), "function": .object(function)])
+            }
             generated = try generate(
                 messages: messages, maxTokens: effectiveMax,
                 stopSequences: request.stopSequences ?? [], sampling: sampling,
@@ -664,18 +677,35 @@ extension OpenAIClusterRouter {
             "server_tool_use": NSNull(),
             "service_tier": NSNull(),
         ]
+        let parsed = request.tools == nil
+            ? (content: generated.text, calls: [] as [ParsedToolCall])
+            : QwenToolCallParser.parse(generated.text)
         var content: [[String: Any]] = []
         if !reasoning.isEmpty {
             content.append(["type": "thinking", "thinking": reasoning, "signature": ""])
         }
-        content.append(["type": "text", "text": generated.text])
+        if !parsed.content.isEmpty {
+            content.append(["type": "text", "text": parsed.content])
+        }
+        for call in parsed.calls {
+            let input = SendableJSON.parse(call.arguments)?.anyValue ?? [:]
+            content.append([
+                "type": "tool_use",
+                "id": "toolu_" + UUID().uuidString.lowercased().prefix(24),
+                "name": call.name,
+                "input": input,
+            ])
+        }
+        if content.isEmpty {
+            content.append(["type": "text", "text": generated.text])
+        }
         let message: [String: Any] = [
             "id": messageID,
             "type": "message",
             "role": "assistant",
             "model": modelID,
             "content": content,
-            "stop_reason": generated.stop,
+            "stop_reason": parsed.calls.isEmpty ? generated.stop : "tool_use",
             "stop_sequence": NSNull(),
             "usage": usage,
         ]
