@@ -121,6 +121,18 @@ final class QwenReasoningSplitTests: XCTestCase {
             XCTAssertEqual(
                 error as? QwenRawTokenizerError, .unsupportedReasoningEffort("max"))
         }
+        // `off`/`none` are the sister project's and OpenAI's spellings for
+        // "do not think"; they map to enable_thinking: false, not an effort.
+        let off = try ChatTemplateOptions(reasoningEffort: "off").additionalContext()
+        XCTAssertEqual(off["enable_thinking"] as? Bool, false)
+        XCTAssertNil(off["reasoning_effort"])
+        let none = try ChatTemplateOptions(reasoningEffort: "none").additionalContext()
+        XCTAssertEqual(none["enable_thinking"] as? Bool, false)
+        // An explicit switch wins over the alias.
+        let explicit = try ChatTemplateOptions(enableThinking: true, reasoningEffort: "off")
+            .additionalContext()
+        XCTAssertEqual(explicit["enable_thinking"] as? Bool, true)
+
         var options = ChatTemplateOptions(enableThinking: true)
         options.merge(kwargs: ["enable_thinking": .bool(false), "custom": .int(3)])
         XCTAssertEqual(options.enableThinking, false)

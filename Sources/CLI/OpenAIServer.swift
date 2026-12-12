@@ -56,17 +56,22 @@ public struct OpenAIModelCapabilities: Codable, Equatable, Sendable {
     public let pdf: Bool
     public let tools: Bool
     public let reasoning: Bool
+    /// Server-sent events are always available; the flag is advertised because
+    /// clients read it from `/v1/models` before choosing a transport.
+    public let streaming: Bool
     public let contextWindow: Int
 
     public init(
         vision: Bool = false, video: Bool = false, pdf: Bool = false,
-        tools: Bool = false, reasoning: Bool = false, contextWindow: Int
+        tools: Bool = false, reasoning: Bool = false, streaming: Bool = true,
+        contextWindow: Int
     ) {
         self.vision = vision
         self.video = video
         self.pdf = pdf
         self.tools = tools
         self.reasoning = reasoning
+        self.streaming = streaming
         self.contextWindow = contextWindow
     }
 
@@ -90,15 +95,19 @@ public struct OpenAIModelInfo: Codable, Equatable, Sendable {
     public struct Architecture: Codable, Equatable, Sendable {
         public let inputModalities: [String]
         public let outputModalities: [String]
+        /// llama.cpp's single-string form, e.g. `text+image+pdf+video->text`.
+        public let modality: String
 
         enum CodingKeys: String, CodingKey {
             case inputModalities = "input_modalities"
             case outputModalities = "output_modalities"
+            case modality
         }
 
         public init(_ capabilities: OpenAIModelCapabilities) {
             self.inputModalities = capabilities.inputModalities
             self.outputModalities = ["text"]
+            self.modality = capabilities.inputModalities.joined(separator: "+") + "->text"
         }
     }
 
@@ -108,6 +117,7 @@ public struct OpenAIModelInfo: Codable, Equatable, Sendable {
         public let pdf: Bool
         public let tools: Bool
         public let reasoning: Bool
+        public let streaming: Bool
 
         public init(_ capabilities: OpenAIModelCapabilities) {
             self.vision = capabilities.vision
@@ -115,6 +125,7 @@ public struct OpenAIModelInfo: Codable, Equatable, Sendable {
             self.pdf = capabilities.pdf
             self.tools = capabilities.tools
             self.reasoning = capabilities.reasoning
+            self.streaming = capabilities.streaming
         }
     }
 
@@ -142,12 +153,15 @@ public struct OpenAIModelInfo: Codable, Equatable, Sendable {
     public let architecture: Architecture?
     public let capabilities: Capabilities?
     public let meta: Meta?
+    /// The bare list, for clients that read it at the top level.
+    public let inputModalities: [String]?
 
     enum CodingKeys: String, CodingKey {
         case id, object, created, architecture, capabilities, meta
         case ownedBy = "owned_by"
         case contextLength = "context_length"
         case maxModelLen = "max_model_len"
+        case inputModalities = "input_modalities"
     }
 
     public init(
@@ -166,6 +180,7 @@ public struct OpenAIModelInfo: Codable, Equatable, Sendable {
         self.architecture = modelCapabilities.map(Architecture.init)
         self.capabilities = modelCapabilities.map(Capabilities.init)
         self.meta = modelCapabilities.map(Meta.init)
+        self.inputModalities = modelCapabilities?.inputModalities
     }
 }
 
@@ -621,11 +636,14 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         }
         let options = req.templateOptions ?? ChatTemplateOptions()
         if let effort = options.reasoningEffort,
-            !ChatTemplateOptions.supportedReasoningEfforts.contains(effort)
+            !ChatTemplateOptions.supportedReasoningEfforts.contains(effort),
+            !ChatTemplateOptions.turnsThinkingOff(effort)
         {
+            let accepted = ChatTemplateOptions.supportedReasoningEfforts
+                + ChatTemplateOptions.thinkingOffEfforts
             return errorResponse(
                 400, "Bad Request",
-                "reasoning_effort must be one of \(ChatTemplateOptions.supportedReasoningEfforts.joined(separator: ", "))")
+                "reasoning_effort must be one of \(accepted.joined(separator: ", "))")
         }
         let prompt: String
         do {

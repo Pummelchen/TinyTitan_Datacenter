@@ -66,6 +66,9 @@ public enum ChatTemplateValue: Equatable, Sendable, Codable {
 /// `"xhigh"`, and raises for any effort outside `xhigh`/`medium`/`low`.
 public struct ChatTemplateOptions: Equatable, Sendable {
     public static let supportedReasoningEfforts = ["xhigh", "medium", "low"]
+    /// Spellings other servers accept for "do not think": the sister project
+    /// sends `off`, and OpenAI-style clients send `none`.
+    public static let thinkingOffEfforts = ["off", "none", "disabled"]
 
     public var enableThinking: Bool?
     public var reasoningEffort: String?
@@ -94,13 +97,24 @@ public struct ChatTemplateOptions: Equatable, Sendable {
         }
     }
 
+    /// Whether an effort spelling means "do not think".
+    public static func turnsThinkingOff(_ effort: String) -> Bool {
+        thinkingOffEfforts.contains(effort.lowercased())
+    }
+
     public func additionalContext() throws -> [String: any Sendable] {
-        if let reasoningEffort, !Self.supportedReasoningEfforts.contains(reasoningEffort) {
-            throw QwenRawTokenizerError.unsupportedReasoningEffort(reasoningEffort)
-        }
         var context: [String: any Sendable] = [:]
+        if let reasoningEffort {
+            if Self.turnsThinkingOff(reasoningEffort) {
+                // An explicit `enable_thinking` still wins.
+                if enableThinking == nil { context["enable_thinking"] = false }
+            } else if Self.supportedReasoningEfforts.contains(reasoningEffort) {
+                context["reasoning_effort"] = reasoningEffort
+            } else {
+                throw QwenRawTokenizerError.unsupportedReasoningEffort(reasoningEffort)
+            }
+        }
         if let enableThinking { context["enable_thinking"] = enableThinking }
-        if let reasoningEffort { context["reasoning_effort"] = reasoningEffort }
         for (key, value) in extra { context[key] = value.renderValue }
         return context
     }

@@ -52,6 +52,40 @@ final class OpenAIServerTests: XCTestCase {
         XCTAssertEqual(meta["multimodal"] as? Bool, true)
     }
 
+    func testModelsEndpointAdvertisesDiscoveryFields() throws {
+        // Mirrors the sister project's `/v1/models` contract so a client can tell
+        // what the install honours before sending media.
+        let capabilities = OpenAIModelCapabilities(
+            vision: true, video: true, pdf: true, reasoning: true, contextWindow: 262_144)
+        let router = OpenAIClusterRouter(
+            modelCapabilities: capabilities,
+            readinessCheck: { true },
+            generateText: { _, _ in ("ok", 1, 1) })
+        let models = router.handle(method: "GET", path: "/v1/models", body: Data())
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: models.body) as? [String: Any])
+        let model = try XCTUnwrap((object["data"] as? [[String: Any]])?.first)
+        XCTAssertEqual(
+            model["input_modalities"] as? [String], ["text", "image", "pdf", "video"])
+        let architecture = try XCTUnwrap(model["architecture"] as? [String: Any])
+        XCTAssertEqual(architecture["modality"] as? String, "text+image+pdf+video->text")
+        let flags = try XCTUnwrap(model["capabilities"] as? [String: Any])
+        XCTAssertEqual(flags["streaming"] as? Bool, true)
+        XCTAssertEqual(flags["reasoning"] as? Bool, true)
+    }
+
+    func testGIFContentIsAcceptedAsAnImage() throws {
+        // Clients pass GIF through unchanged; ImageIO decodes the first frame, so
+        // the server must not classify it as a document.
+        let gif = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+        let body = Data("""
+        {"role":"user","content":[{"type":"image_url",
+         "image_url":{"url":"data:image/gif;base64,\(gif)"}}]}
+        """.utf8)
+        let message = try JSONDecoder().decode(OpenAIChatMessage.self, from: body)
+        XCTAssertEqual(message.attachments, [.image(Data(base64Encoded: gif)!)])
+    }
+
     func testTextOnlyModelAdvertisesNoMedia() throws {
         let router = OpenAIClusterRouter(
             modelCapabilities: .textOnly(contextWindow: 32_768),
@@ -397,7 +431,7 @@ final class OpenAIServerTests: XCTestCase {
             generateText: { _, _ in ("ok", 1, 1) }
         )
         let body = Data("""
-        {"model":OpenAIModelIdentity.current,"messages":[{"role":"user","content":"hi"}],
+        {"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"hi"}],
          "reasoning_effort":"low","enable_thinking":false}
         """.utf8)
         let response = router.handle(method: "POST", path: "/v1/chat/completions", body: body)
@@ -417,13 +451,32 @@ final class OpenAIServerTests: XCTestCase {
             generateText: { _, _ in ("ok", 1, 1) }
         )
         let body = Data("""
-        {"model":OpenAIModelIdentity.current,"messages":[{"role":"user","content":"hi"}],
+        {"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"hi"}],
          "enable_thinking":false,"chat_template_kwargs":{"enable_thinking":true,"custom":2}}
         """.utf8)
         XCTAssertEqual(
             router.handle(method: "POST", path: "/v1/chat/completions", body: body).statusCode, 200)
         XCTAssertEqual(captured?.enableThinking, true)
         XCTAssertEqual(captured?.extra["custom"], ChatTemplateValue.int(2))
+    }
+
+    func testReasoningEffortOffIsAcceptedAsThinkingOff() throws {
+        var captured: ChatTemplateOptions?
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, options in
+                captured = options
+                return "p"
+            },
+            generateText: { _, _ in ("ok", 1, 1) })
+        let body = Data("""
+        {"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"hi"}],
+         "reasoning_effort":"off"}
+        """.utf8)
+        let response = router.handle(method: "POST", path: "/v1/chat/completions", body: body)
+        XCTAssertEqual(response.statusCode, 200, String(decoding: response.body, as: UTF8.self))
+        XCTAssertEqual(
+            try captured?.additionalContext()["enable_thinking"] as? Bool, false)
     }
 
     func testInvalidReasoningEffortIsRejected() throws {
@@ -437,7 +490,7 @@ final class OpenAIServerTests: XCTestCase {
             generateText: { _, _ in ("ok", 1, 1) }
         )
         let body = Data("""
-        {"model":OpenAIModelIdentity.current,"messages":[{"role":"user","content":"hi"}],
+        {"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"hi"}],
          "reasoning_effort":"max"}
         """.utf8)
         let response = router.handle(method: "POST", path: "/v1/chat/completions", body: body)
@@ -502,7 +555,7 @@ final class OpenAIServerTests: XCTestCase {
             generateText: { _, _ in ("plan</think>\n\nAnswer.", 3, 6) }
         )
         let body = Data("""
-        {"model":OpenAIModelIdentity.current,"max_tokens":16,
+        {"model":"qwen3.8-flash-next","max_tokens":16,
          "messages":[{"role":"user","content":"hi"}]}
         """.utf8)
         let object = try jsonObject(
@@ -549,7 +602,7 @@ final class OpenAIServerTests: XCTestCase {
         )
         let image = Data([0xFF, 0xD8, 0xFF, 0xD9]).base64EncodedString()
         let body = Data("""
-        {"model":OpenAIModelIdentity.current,"max_output_tokens":8,
+        {"model":"qwen3.8-flash-next","max_output_tokens":8,
          "input":[{"type":"message","role":"user","content":[
            {"type":"input_text","text":"what is this"},
            {"type":"input_image","image_url":"data:image/jpeg;base64,\(image)"}]}]}
@@ -575,7 +628,7 @@ final class OpenAIServerTests: XCTestCase {
         )
         let pdf = Data([0x25, 0x50, 0x44, 0x46]).base64EncodedString()
         let body = Data("""
-        {"model":OpenAIModelIdentity.current,"max_tokens":16,
+        {"model":"qwen3.8-flash-next","max_tokens":16,
          "messages":[{"role":"user","content":[
            {"type":"text","text":"title?"},
            {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"\(pdf)"}}]}]}
@@ -595,8 +648,8 @@ final class OpenAIServerTests: XCTestCase {
             generateText: { _, _ in ("ok", 1, 1) }
         )
         for (path, body) in [
-            ("/v1/responses", Data(#"{"model":OpenAIModelIdentity.current,"input":"hi","stream":true}"#.utf8)),
-            ("/v1/messages", Data(#"{"model":OpenAIModelIdentity.current,"max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#.utf8)),
+            ("/v1/responses", Data(#"{"model":"qwen3.8-flash-next","input":"hi","stream":true}"#.utf8)),
+            ("/v1/messages", Data(#"{"model":"qwen3.8-flash-next","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#.utf8)),
         ] {
             var written = Data()
             let response = router.handle(
@@ -619,7 +672,7 @@ final class OpenAIServerTests: XCTestCase {
         )
         let video = Data([0x00, 0x00, 0x00, 0x18]).base64EncodedString()
         let body = Data("""
-        {"model":OpenAIModelIdentity.current,"max_output_tokens":8,
+        {"model":"qwen3.8-flash-next","max_output_tokens":8,
          "input":[{"type":"message","role":"user","content":[
            {"type":"input_text","text":"what is this"},
            {"type":"input_video","video_url":"data:video/mp4;base64,\(video)"}]}]}
@@ -631,7 +684,7 @@ final class OpenAIServerTests: XCTestCase {
 
         let count = router.handle(
             method: "POST", path: "/v1/messages/count_tokens",
-            body: Data(#"{"model":OpenAIModelIdentity.current,"messages":[{"role":"user","content":"hello world"}]}"#.utf8))
+            body: Data(#"{"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"hello world"}]}"#.utf8))
         XCTAssertEqual(count.statusCode, 200)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: count.body) as? [String: Any])
         XCTAssertGreaterThan(object["input_tokens"] as? Int ?? 0, 0)
@@ -647,7 +700,7 @@ final class OpenAIServerTests: XCTestCase {
             }
         )
         let body = Data("""
-        {"model":OpenAIModelIdentity.current,"max_tokens":16,"stop_sequences":["STOP"],
+        {"model":"qwen3.8-flash-next","max_tokens":16,"stop_sequences":["STOP"],
          "messages":[
            {"role":"user","content":[
              {"type":"tool_result","content":[{"type":"text","text":"tool says hi"}]},
