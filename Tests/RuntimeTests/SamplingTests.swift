@@ -1,0 +1,104 @@
+import XCTest
+@testable import Runtime
+
+final class SamplingTests: XCTestCase {
+    private func candidates(_ logits: [(Float, UInt32)]) -> [SamplingCandidate] {
+        logits.map { SamplingCandidate(logit: $0.0, token: $0.1) }
+    }
+
+    func testLocalTopKKeepsTheLargestWithAbsoluteTokenIDs() {
+        let logits: [Float] = [0.5, 9.0, -1.0, 3.0, 7.5]
+        let top = logits.withUnsafeBufferPointer {
+            TokenSampler.localTopK(
+                logits: $0.baseAddress!, count: $0.count, idOffset: 100, k: 3)
+        }
+        XCTAssertEqual(top.map(\.token), [101, 104, 103])
+        XCTAssertEqual(top.map(\.logit), [9.0, 7.5, 3.0])
+    }
+
+    func testLocalTopKIsBoundedByKAndTheShard() {
+        let logits: [Float] = (0..<50).map { Float($0) }
+        let top = logits.withUnsafeBufferPointer {
+            TokenSampler.localTopK(logits: $0.baseAddress!, count: $0.count, idOffset: 0, k: 4)
+        }
+        XCTAssertEqual(top.count, 4)
+        XCTAssertEqual(top.map(\.token), [49, 48, 47, 46])
+    }
+
+    func testMergeIsDeterministicForTiedLogits() {
+        let merged = TokenSampler.merge(
+            candidates([(1.0, 9), (1.0, 4), (2.0, 7)]), k: 2)
+        XCTAssertEqual(merged.map(\.token), [7, 4])
+    }
+
+    func testGreedyPicksTheLargestAndIgnoresTheSeed() {
+        let pool = candidates([(1.0, 10), (5.0, 11), (2.0, 12)])
+        let greedy = SamplingConfiguration(temperature: 0, topP: 1, topK: 0, seed: 7)
+        for draw in 0..<8 {
+            XCTAssertEqual(TokenSampler.pick(pool, configuration: greedy, draw: UInt64(draw))?.token, 11)
+        }
+    }
+
+    func testTopKExcludesLowerCandidates() {
+        let pool = candidates([(10.0, 1), (9.0, 2), (-30.0, 3)])
+        let configuration = SamplingConfiguration(temperature: 1, topP: 1, topK: 2, seed: 42)
+        for draw in 0..<200 {
+            let picked = TokenSampler.pick(pool, configuration: configuration, draw: UInt64(draw))
+            XCTAssertNotEqual(picked?.token, 3, "top_k must drop the tail")
+        }
+    }
+
+    func testTopPNucleusKeepsOnlyTheLeadingToken() {
+        let pool = candidates([(20.0, 1), (0.0, 2), (0.0, 3)])
+        let configuration = SamplingConfiguration(temperature: 1, topP: 0.5, topK: 0, seed: 5)
+        for draw in 0..<100 {
+            XCTAssertEqual(TokenSampler.pick(pool, configuration: configuration, draw: UInt64(draw))?.token, 1)
+        }
+    }
+
+    func testSeededSamplingIsReproducibleAndVariesAcrossDraws() {
+        let pool = candidates([(2.0, 1), (2.0, 2), (2.0, 3), (2.0, 4)])
+        let configuration = SamplingConfiguration(temperature: 1, topP: 1, topK: 0, seed: 99)
+        let first = (0..<64).compactMap {
+            TokenSampler.pick(pool, configuration: configuration, draw: UInt64($0))?.token
+        }
+        let second = (0..<64).compactMap {
+            TokenSampler.pick(pool, configuration: configuration, draw: UInt64($0))?.token
+        }
+        XCTAssertEqual(first, second, "same seed and draw must reproduce")
+        XCTAssertGreaterThan(Set(first).count, 1, "equal logits should not collapse")
+    }
+
+    func testUniformIsDeterministicAndInRange() {
+        var values: [Double] = []
+        for draw in 0..<1000 {
+            let value = TokenSampler.uniform(seed: 1234, draw: UInt64(draw))
+            XCTAssertGreaterThanOrEqual(value, 0)
+            XCTAssertLessThan(value, 1)
+            values.append(value)
+        }
+        XCTAssertEqual(values.first, TokenSampler.uniform(seed: 1234, draw: 0))
+        XCTAssertGreaterThan(Set(values).count, 990)
+    }
+
+    func testInfiniteCandidatesAreIgnored() {
+        let pool = candidates([(-.infinity, 1), (1.0, 2), (-.infinity, 3)])
+        let configuration = SamplingConfiguration(temperature: 1, topP: 1, topK: 0, seed: 3)
+        for draw in 0..<32 {
+            XCTAssertEqual(TokenSampler.pick(pool, configuration: configuration, draw: UInt64(draw))?.token, 2)
+        }
+        XCTAssertNil(TokenSampler.pick(
+            candidates([(-.infinity, 1)]), configuration: configuration, draw: 0))
+    }
+
+    func testEffectiveTopKBoundsTheGatherPayload() {
+        XCTAssertEqual(
+            SamplingConfiguration(temperature: 1, topP: 1, topK: 0).effectiveLocalTopK,
+            SamplingConfiguration.defaultCandidates)
+        XCTAssertEqual(
+            SamplingConfiguration(temperature: 1, topP: 1, topK: 500).effectiveLocalTopK,
+            SamplingConfiguration.maxCandidates)
+        XCTAssertEqual(
+            SamplingConfiguration(temperature: 1, topP: 1, topK: 5).effectiveLocalTopK, 5)
+    }
+}

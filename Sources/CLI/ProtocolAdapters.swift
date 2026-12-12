@@ -112,8 +112,10 @@ extension OpenAIClusterRouter {
 
     private func generate(
         messages: [OpenAIChatMessage], maxTokens: Int,
-        stopSequences: [String] = []
+        stopSequences: [String] = [], sampling: SamplingConfiguration = .greedy
     ) throws -> (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String) {
+        applySampling(sampling)
+        defer { applySampling(.greedy) }
         var prompt = try chatPromptFormatter(
             messages, ChatTemplateOptions(preserveThinking: true))
         let attachments = messages.flatMap(\.attachments)
@@ -346,7 +348,10 @@ extension OpenAIClusterRouter {
         let maxTokens = cappedTokens(request.maxOutputTokens ?? 4_096)
         let generated: (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String)
         do {
-            generated = try generate(messages: messages, maxTokens: maxTokens)
+            let sampling = try Self.resolveSampling(
+                temperature: request.temperature, topP: request.topP, topK: nil, seed: nil)
+            generated = try generate(
+                messages: messages, maxTokens: maxTokens, sampling: sampling)
         } catch {
             return openAIError(
                 "generation failed: \(error)", status: 500,
@@ -481,11 +486,16 @@ extension OpenAIClusterRouter {
         let maxTokens: Int?
         let stream: Bool?
         let stopSequences: [String]?
+        let temperature: Float?
+        let topP: Float?
+        let topK: Int?
 
         enum CodingKeys: String, CodingKey {
-            case model, system, messages, stream
+            case model, system, messages, stream, temperature
             case maxTokens = "max_tokens"
             case stopSequences = "stop_sequences"
+            case topP = "top_p"
+            case topK = "top_k"
         }
     }
 
@@ -586,9 +596,12 @@ extension OpenAIClusterRouter {
         let effectiveMax = cappedTokens(maxTokens)
         let generated: (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String)
         do {
+            let sampling = try Self.resolveSampling(
+                temperature: request.temperature.map(Double.init),
+                topP: request.topP.map(Double.init), topK: request.topK, seed: nil)
             generated = try generate(
                 messages: messages, maxTokens: effectiveMax,
-                stopSequences: request.stopSequences ?? [])
+                stopSequences: request.stopSequences ?? [], sampling: sampling)
         } catch {
             return anthropicError(
                 "generation failed: \(error)", type: "api_error", status: 500,

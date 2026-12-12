@@ -7,12 +7,20 @@ public protocol DistributedRunnerTransporting: AnyObject, DistributedPLEAllGathe
     func broadcastFP16Fast(_ values: inout [Float16], root: Rank) throws
     func allGatherPLEFP16(_ local: [Float16]) throws -> [Float16]
     func globalArgmax(localLogit: Float, localToken: Int) throws -> (logit: Float, token: Int)
+    /// All-gather every rank's local top-k candidates for sampling.
+    func globalTopK(_ local: [SamplingCandidate]) throws -> [SamplingCandidate]
     func abort() throws
     func gatherCheckpointDigests(_ digest: Core.Digest) throws -> [Core.Digest]
     func checkpointBarrier(position: Int) throws
 }
 
 extension DistributedRunnerTransporting {
+    /// Sampling is opt-in per request; a transport that only carries the argmax
+    /// must fail rather than silently sample one shard.
+    public func globalTopK(_ local: [SamplingCandidate]) throws -> [SamplingCandidate] {
+        throw DistributedBackendError.invalidShape("transport does not implement globalTopK")
+    }
+
     public func broadcastFP16Fast(_ values: inout [Float16], root: Rank) throws {
         var fp32 = values.map(Float.init)
         try broadcastFP32(&fp32, root: root)
@@ -80,6 +88,39 @@ extension BidirectionalRingTransport: DistributedRunnerTransporting {
         }
         let result = try globalArgmax(localLogit: localLogit, localToken: UInt32(localToken))
         return (result.logit, Int(result.token))
+    }
+
+    public func globalTopK(_ local: [SamplingCandidate]) throws -> [SamplingCandidate] {
+        // Fixed width so every rank gathers the same payload regardless of how
+        // many finite candidates its shard produced.
+        let width = SamplingConfiguration.maxCandidates
+        guard !local.isEmpty, local.count <= width else {
+            throw DistributedBackendError.invalidShape("invalid top-k payload")
+        }
+        var padded = local
+        while padded.count < width {
+            padded.append(SamplingCandidate(logit: -.infinity, token: .max))
+        }
+        var payload = Data(count: width * 8)
+        payload.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for (index, candidate) in padded.enumerated() {
+                base.storeBytes(of: candidate.logit, toByteOffset: index * 8, as: Float.self)
+                base.storeBytes(of: candidate.token, toByteOffset: index * 8 + 4, as: UInt32.self)
+            }
+        }
+        let members = try gatherBytes(payload)
+        var merged: [SamplingCandidate] = []
+        merged.reserveCapacity(4 * width)
+        members.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for index in 0..<(4 * width) {
+                let logit = base.loadUnaligned(fromByteOffset: index * 8, as: Float.self)
+                let token = base.loadUnaligned(fromByteOffset: index * 8 + 4, as: UInt32.self)
+                merged.append(SamplingCandidate(logit: logit, token: token))
+            }
+        }
+        return merged
     }
 }
 
@@ -167,6 +208,10 @@ public final class DistributedCoordinatedTransport: DistributedRunnerTransportin
 
     public func globalArgmax(localLogit: Float, localToken: Int) throws -> (logit: Float, token: Int) {
         try current().globalArgmax(localLogit: localLogit, localToken: localToken)
+    }
+
+    public func globalTopK(_ local: [SamplingCandidate]) throws -> [SamplingCandidate] {
+        try current().globalTopK(local)
     }
 
     public func abortDistributed() throws { try abort() }

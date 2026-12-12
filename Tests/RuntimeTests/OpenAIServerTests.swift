@@ -612,6 +612,66 @@ final class OpenAIServerTests: XCTestCase {
         XCTAssertEqual(object["model"] as? String, "qwen3.8-flash-next")
     }
 
+    func testSamplingDefaultsMatchTheModelCard() throws {
+        let resolved = try OpenAIClusterRouter.resolveSampling(
+            temperature: nil, topP: nil, topK: nil, seed: nil)
+        XCTAssertEqual(resolved.temperature, 1.0)
+        XCTAssertEqual(resolved.topP, 0.95)
+        XCTAssertEqual(resolved.topK, 20)
+        XCTAssertFalse(resolved.isGreedy)
+
+        let explicit = try OpenAIClusterRouter.resolveSampling(
+            temperature: 0.4, topP: 0.8, topK: 5, seed: 11)
+        XCTAssertEqual(explicit.temperature, 0.4)
+        XCTAssertEqual(explicit.topP, 0.8)
+        XCTAssertEqual(explicit.topK, 5)
+        XCTAssertEqual(explicit.seed, 11)
+
+        let greedy = try OpenAIClusterRouter.resolveSampling(
+            temperature: 0, topP: 1, topK: 0, seed: nil)
+        XCTAssertTrue(greedy.isGreedy)
+    }
+
+    func testSamplingParametersReachTheDecoderAndBadValuesAreRejected() throws {
+        var applied: [SamplingConfiguration] = []
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            applySampling: { applied.append($0) },
+            generateText: { _, _ in ("ok", 1, 1) })
+        let body = Data("""
+        {"model":"qwen3.8-flash-next","prompt":"hi","temperature":0.2,
+         "top_p":0.7,"top_k":9,"seed":1234}
+        """.utf8)
+        let response = router.handle(method: "POST", path: "/v1/completions", body: body)
+        XCTAssertEqual(response.statusCode, 200, String(decoding: response.body, as: UTF8.self))
+        XCTAssertEqual(applied.first?.temperature, 0.2)
+        XCTAssertEqual(applied.first?.topP, 0.7)
+        XCTAssertEqual(applied.first?.topK, 9)
+        XCTAssertEqual(applied.first?.seed, 1234)
+        XCTAssertEqual(applied.last, .greedy, "sampling must be cleared after the request")
+
+        for bad in ["\"temperature\":-1", "\"top_p\":0", "\"top_p\":1.5", "\"top_k\":-2"] {
+            let payload = Data("{\"model\":\"qwen3.8-flash-next\",\"prompt\":\"hi\",\(bad)}".utf8)
+            let rejected = router.handle(
+                method: "POST", path: "/v1/completions", body: payload)
+            XCTAssertEqual(rejected.statusCode, 400, bad)
+        }
+    }
+
+    func testModelsEndpointAdvertisesSamplingSupport() throws {
+        let capabilities = OpenAIModelCapabilities(temperature: true, contextWindow: 1024)
+        let router = OpenAIClusterRouter(
+            modelCapabilities: capabilities,
+            readinessCheck: { true },
+            generateText: { _, _ in ("ok", 1, 1) })
+        let models = router.handle(method: "GET", path: "/v1/models", body: Data())
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: models.body) as? [String: Any])
+        let model = try XCTUnwrap((object["data"] as? [[String: Any]])?.first)
+        let flags = try XCTUnwrap(model["capabilities"] as? [String: Any])
+        XCTAssertEqual(flags["temperature"] as? Bool, true)
+    }
+
     private func jsonObject(_ response: OpenAIHTTPResponse) throws -> [String: Any] {
         XCTAssertEqual(response.statusCode, 200, String(decoding: response.body, as: UTF8.self))
         return try XCTUnwrap(JSONSerialization.jsonObject(with: response.body) as? [String: Any])

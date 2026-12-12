@@ -1,6 +1,7 @@
 import XCTest
 import Core
 @testable import CLI
+@testable import Runtime
 
 final class ServeCommandTests: XCTestCase {
     func testParseDefaultsAndCustomOptions() throws {
@@ -114,6 +115,27 @@ final class ServeCommandTests: XCTestCase {
             maxTokens: 1, requestID: 1
         ))
         XCTAssertThrowsError(try ServeCommand.encodeControlFrames(promptIDs: [], maxTokens: 1, requestID: 1))
+    }
+
+    func testSamplingFrameRoundTripsBeforeThePromptFrames() throws {
+        var assembler = ServeControlAssembler()
+        let configuration = SamplingConfiguration(
+            temperature: 0.7, topP: 0.9, topK: 12, seed: 0x1122_3344_5566_7788)
+        XCTAssertEqual(
+            try assembler.accept(ServeCommand.encodeSamplingFrame(configuration)),
+            .sampling(configuration))
+
+        // The prompt frames after it still assemble into a request.
+        let frames = try ServeCommand.encodeControlFrames(
+            promptIDs: Array(0..<8), maxTokens: 3, requestID: 5)
+        var result: ServeControlInput = .incomplete
+        for frame in frames { result = try assembler.accept(frame) }
+        guard case .request(let request) = result else {
+            return XCTFail("expected a request, got \(result)")
+        }
+        XCTAssertEqual(request.promptIDs, Array(0..<8))
+        XCTAssertEqual(request.maxTokens, 3)
+        XCTAssertEqual(request.requestID, 5)
     }
 
     func testControlShutdownIsExplicit() throws {

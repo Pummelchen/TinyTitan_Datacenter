@@ -372,6 +372,39 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     }
     /// Prefill-only LZMESH: compressed sidecar during prefill, uncompressed
     /// planar sidecar during decode, so decode never pays decompression.
+    /// Per-request sampling. `greedy` is the qualified default: the reference
+    /// gate and every benchmark run through `transport.globalArgmax`.
+    internal private(set) var samplingConfiguration: SamplingConfiguration = .greedy
+    private var samplingDraw: UInt64 = 0
+
+    /// Arm sampling for one request. Resets the per-token draw counter so a
+    /// seeded request reproduces exactly.
+    public func beginSampling(_ configuration: SamplingConfiguration) {
+        samplingConfiguration = configuration
+        samplingDraw = 0
+    }
+
+    private func sampledDecision(
+        logits: UnsafePointer<Float>, shardSize: Int, offset: Int,
+        transport: any DistributedRunnerTransporting
+    ) throws -> (logit: Float, token: Int) {
+        let local = TokenSampler.localTopK(
+            logits: logits, count: shardSize, idOffset: offset,
+            k: samplingConfiguration.effectiveLocalTopK)
+        let merged = try transport.globalTopK(local)
+        let draw = samplingDraw
+        samplingDraw &+= 1
+        guard let choice = TokenSampler.pick(
+            merged, configuration: samplingConfiguration, draw: draw)
+        else {
+            throw DistributedBackendError.invalidShape("empty sampling pool")
+        }
+        guard choice.logit.isFinite else {
+            throw DistributedBackendError.invalidShape("non-finite sampled logit")
+        }
+        return (choice.logit, Int(choice.token))
+    }
+
     private var activeLZMESHStore: ExpertLZMESHStore? {
         if lzmeshPrefillOnly, !anePrefillActive {
             return expertLZMESHDecodeStore
@@ -5204,6 +5237,11 @@ extension DistributedBackend {
             )
             enc.endEncoding()
         }
+        if !samplingConfiguration.isGreedy {
+            return try sampledDecision(
+                logits: scratchLMHeadY.contents().assumingMemoryBound(to: Float.self),
+                shardSize: shardSize, offset: offset, transport: transport)
+        }
         let pairRaw = scratchLMHeadPairs.contents()
         let bestLogit = pairRaw.load(fromByteOffset: 0, as: Float.self)
         let bestToken = Int(pairRaw.load(fromByteOffset: 4, as: UInt32.self))
@@ -5344,6 +5382,11 @@ extension DistributedBackend {
             )
             cb.commit()
             cb.waitUntilCompleted()
+            if !samplingConfiguration.isGreedy {
+                return try sampledDecision(
+                    logits: yBuf.contents().assumingMemoryBound(to: Float.self),
+                    shardSize: shardSize, offset: offset, transport: transport)
+            }
             let pairRaw = scratchLMHeadPairs.contents()
             let bestLogit = pairRaw.load(fromByteOffset: 0, as: Float.self)
             let bestToken = Int(pairRaw.load(fromByteOffset: 4, as: UInt32.self))
@@ -5361,6 +5404,13 @@ extension DistributedBackend {
         }
         guard logits.count == shardSize, logits.allSatisfy(\.isFinite) else {
             throw DistributedBackendError.invalidShape("local LM head")
+        }
+        if !samplingConfiguration.isGreedy {
+            return try logits.withUnsafeBufferPointer { buffer in
+                try sampledDecision(
+                    logits: buffer.baseAddress!, shardSize: shardSize, offset: offset,
+                    transport: transport)
+            }
         }
         var localIndex = 0
         for index in logits.indices where logits[index] > logits[localIndex] { localIndex = index }

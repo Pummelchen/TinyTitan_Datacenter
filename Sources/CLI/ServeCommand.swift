@@ -129,6 +129,27 @@ public enum ServeControlInput: Equatable, Sendable {
     case shutdown
     case incomplete
     case request(ServeControlRequest)
+    case sampling(SamplingConfiguration)
+}
+
+/// Hands the per-request sampling parameters from the HTTP layer to the
+/// generation closure. Serve processes one request at a time, so a single
+/// slot is enough; the lock only keeps the hand-off visible.
+final class ServeSamplingBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var configuration = SamplingConfiguration.greedy
+
+    func set(_ value: SamplingConfiguration) {
+        lock.lock()
+        configuration = value
+        lock.unlock()
+    }
+
+    var current: SamplingConfiguration {
+        lock.lock()
+        defer { lock.unlock() }
+        return configuration
+    }
 }
 
 public struct ServeControlAssembler: Sendable {
@@ -154,6 +175,24 @@ public struct ServeControlAssembler: Sendable {
             }
             reset()
             return .shutdown
+        }
+        if kind == 2 {
+            // Sampling configuration for the next request, broadcast before the
+            // prompt frames so every rank decodes with the same parameters.
+            guard frame[6...].allSatisfy({ $0 == 0 }) else {
+                throw ServeControlError.invalidFrame("nonzero sampling payload")
+            }
+            let temperature = Float(bitPattern: frame[1].bitPattern)
+            let topP = Float(bitPattern: frame[2].bitPattern)
+            let topK = Int(frame[3].bitPattern)
+            let high = UInt64(frame[4].bitPattern)
+            let low = UInt64(frame[5].bitPattern)
+            guard temperature.isFinite, temperature >= 0, topP > 0, topP <= 1 else {
+                throw ServeControlError.invalidFrame("invalid sampling frame")
+            }
+            return .sampling(SamplingConfiguration(
+                temperature: temperature, topP: topP, topK: topK,
+                seed: (high << 32) | low))
         }
         guard kind == 1 else { throw ServeControlError.invalidFrame("unknown frame kind \(kind)") }
         let values = try (1...6).map { index -> Int in
@@ -303,6 +342,19 @@ public enum ServeCommand {
     public static let controlTokensPerFrame = controlFrameLength - controlHeaderLength
     static let maxControlRequestID = 16_777_215
 
+    /// Broadcast before a request's prompt frames; carries the sampling
+    /// parameters as raw bit patterns so nothing is lost in Float transport.
+    public static func encodeSamplingFrame(_ configuration: SamplingConfiguration) -> [Float] {
+        var frame = [Float](repeating: 0, count: controlFrameLength)
+        frame[0] = 2
+        frame[1] = Float(bitPattern: configuration.temperature.bitPattern)
+        frame[2] = Float(bitPattern: configuration.topP.bitPattern)
+        frame[3] = Float(bitPattern: UInt32(clamping: configuration.topK))
+        frame[4] = Float(bitPattern: UInt32(truncatingIfNeeded: configuration.seed >> 32))
+        frame[5] = Float(bitPattern: UInt32(truncatingIfNeeded: configuration.seed))
+        return frame
+    }
+
     public static func encodeControlFrames(
         promptIDs: [Int],
         maxTokens: Int,
@@ -380,8 +432,11 @@ public enum ServeCommand {
         maxTokens: Int,
         mtpDraftK: Int,
         mtpAdapter: MTPDraftPrimitiveAdapter?,
+        sampling: SamplingConfiguration = .greedy,
         onToken: (Int) throws -> Void
     ) throws -> (tokens: [Int], finishReason: OpenAIFinishReason) {
+        runtime.backend.beginSampling(sampling)
+        defer { runtime.backend.beginSampling(.greedy) }
         let profileDecode = ProcessInfo.processInfo.environment["TTDD_GPU_PROFILE"] == "1"
         let fastAudit = DistributedLayerExecutor.fastAuditEnabled
         runtime.backend.enableTimingLedger = profileDecode
@@ -771,6 +826,7 @@ public enum ServeCommand {
             fflush(stdout)
             try lifecycle.run {
                 var assembler = ServeControlAssembler()
+                var sampling = SamplingConfiguration.greedy
                 while true {
                     var frame = [Float](repeating: 0, count: controlFrameLength)
                     try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
@@ -778,6 +834,9 @@ public enum ServeCommand {
                     case .shutdown:
                         return
                     case .incomplete:
+                        continue
+                    case .sampling(let configuration):
+                        sampling = configuration
                         continue
                     case .request(let request):
                         let mediaEmbeddings = try broadcastMediaEmbeddings(
@@ -795,6 +854,7 @@ public enum ServeCommand {
                                 maxTokens: request.maxTokens,
                                 mtpDraftK: options.mtpDraftK,
                                 mtpAdapter: mtpAdapter,
+                                sampling: sampling,
                                 onToken: { _ in }
                             )
                         }
@@ -809,8 +869,9 @@ public enum ServeCommand {
         let visionAvailable = Qwen38VisionEncoder.isAvailable(in: options.packagesDirectory)
         let advertisedCapabilities = OpenAIModelCapabilities(
             vision: visionAvailable, video: visionAvailable, pdf: visionAvailable,
-            tools: false, reasoning: true,
+            tools: false, reasoning: true, temperature: true,
             contextWindow: ServeCommand.maxPromptTokens)
+        let samplingBox = ServeSamplingBox()
         let router = OpenAIClusterRouter(
             modelCapabilities: advertisedCapabilities,
             readinessCheck: { lifecycle.isReady },
@@ -823,6 +884,7 @@ public enum ServeCommand {
                     },
                     options: templateOptions)
             },
+            applySampling: { samplingBox.set($0) },
             generateMultimodal: { prompt, attachments, maxTokens, emit in
                 let (promptIDs, mediaPositions, mediaRows) = try prepareMultimodalPrompt(
                     prompt: prompt,
@@ -863,6 +925,9 @@ public enum ServeCommand {
                     let execution = try withRequestWatchdog(
                         lifecycle: lifecycle, timeoutSeconds: options.timeoutSeconds
                     ) {
+                        var samplingFrame = encodeSamplingFrame(samplingBox.current)
+                        try runtime.coordinatedTransport.broadcastFP32(
+                            &samplingFrame, root: rootRank)
                         for var frame in frames {
                             try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
                         }
@@ -878,6 +943,7 @@ public enum ServeCommand {
                             maxTokens: effectiveMaxTokens,
                             mtpDraftK: options.mtpDraftK,
                             mtpAdapter: mtpAdapter,
+                            sampling: samplingBox.current,
                             onToken: { token in
                                 sseState.lock.lock()
                                 let err = sseState.firstError

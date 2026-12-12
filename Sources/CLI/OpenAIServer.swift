@@ -56,6 +56,8 @@ public struct OpenAIModelCapabilities: Codable, Equatable, Sendable {
     public let pdf: Bool
     public let tools: Bool
     public let reasoning: Bool
+    /// Sampling is supported: `temperature`/`top_p`/`top_k` reach the decoder.
+    public let temperature: Bool
     /// Server-sent events are always available; the flag is advertised because
     /// clients read it from `/v1/models` before choosing a transport.
     public let streaming: Bool
@@ -63,14 +65,15 @@ public struct OpenAIModelCapabilities: Codable, Equatable, Sendable {
 
     public init(
         vision: Bool = false, video: Bool = false, pdf: Bool = false,
-        tools: Bool = false, reasoning: Bool = false, streaming: Bool = true,
-        contextWindow: Int
+        tools: Bool = false, reasoning: Bool = false, temperature: Bool = false,
+        streaming: Bool = true, contextWindow: Int
     ) {
         self.vision = vision
         self.video = video
         self.pdf = pdf
         self.tools = tools
         self.reasoning = reasoning
+        self.temperature = temperature
         self.streaming = streaming
         self.contextWindow = contextWindow
     }
@@ -117,6 +120,7 @@ public struct OpenAIModelInfo: Codable, Equatable, Sendable {
         public let pdf: Bool
         public let tools: Bool
         public let reasoning: Bool
+        public let temperature: Bool
         public let streaming: Bool
 
         public init(_ capabilities: OpenAIModelCapabilities) {
@@ -125,6 +129,7 @@ public struct OpenAIModelInfo: Codable, Equatable, Sendable {
             self.pdf = capabilities.pdf
             self.tools = capabilities.tools
             self.reasoning = capabilities.reasoning
+            self.temperature = capabilities.temperature
             self.streaming = capabilities.streaming
         }
     }
@@ -366,13 +371,19 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
     public let enableThinking: Bool?
     /// vLLM-style passthrough for any other `chat_template.jinja` variable.
     public let chatTemplateKwargs: [String: ChatTemplateValue]?
+    public let temperature: Float?
+    public let topP: Float?
+    public let topK: Int?
+    public let seed: Int?
 
     enum CodingKeys: String, CodingKey {
-        case model, messages, stream
+        case model, messages, stream, temperature, seed
         case maxTokens = "max_tokens"
         case reasoningEffort = "reasoning_effort"
         case enableThinking = "enable_thinking"
         case chatTemplateKwargs = "chat_template_kwargs"
+        case topP = "top_p"
+        case topK = "top_k"
     }
 
     public init(
@@ -382,7 +393,9 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         stream: Bool?,
         reasoningEffort: String? = nil,
         enableThinking: Bool? = nil,
-        chatTemplateKwargs: [String: ChatTemplateValue]? = nil
+        chatTemplateKwargs: [String: ChatTemplateValue]? = nil,
+        temperature: Float? = nil, topP: Float? = nil, topK: Int? = nil,
+        seed: Int? = nil
     ) {
         self.model = model
         self.messages = messages
@@ -391,6 +404,10 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         self.reasoningEffort = reasoningEffort
         self.enableThinking = enableThinking
         self.chatTemplateKwargs = chatTemplateKwargs
+        self.temperature = temperature
+        self.topP = topP
+        self.topK = topK
+        self.seed = seed
     }
 
     /// Template variables for this request. `preserve_thinking` is pinned on —
@@ -413,17 +430,30 @@ public struct OpenAICompletionRequest: Codable, Equatable, Sendable {
     public let prompt: String
     public let maxTokens: Int?
     public let stream: Bool?
+    public let temperature: Float?
+    public let topP: Float?
+    public let topK: Int?
+    public let seed: Int?
 
     enum CodingKeys: String, CodingKey {
-        case model, prompt, stream
+        case model, prompt, stream, temperature, seed
         case maxTokens = "max_tokens"
+        case topP = "top_p"
+        case topK = "top_k"
     }
 
-    public init(model: String, prompt: String, maxTokens: Int?, stream: Bool?) {
+    public init(
+        model: String, prompt: String, maxTokens: Int?, stream: Bool?,
+        temperature: Float? = nil, topP: Float? = nil, topK: Int? = nil, seed: Int? = nil
+    ) {
         self.model = model
         self.prompt = prompt
         self.maxTokens = maxTokens
         self.stream = stream
+        self.temperature = temperature
+        self.topP = topP
+        self.topK = topK
+        self.seed = seed
     }
 }
 
@@ -473,6 +503,9 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         String, [OpenAIMediaAttachment], Int, @escaping (String) throws -> Void
     ) throws -> OpenAIGenerationResult
     let chatPromptFormatter: ([OpenAIChatMessage], ChatTemplateOptions) throws -> String
+    /// Arms or clears sampling on the decoder for one request. A no-op here
+    /// keeps every test and the deterministic CLI paths greedy.
+    let applySampling: (SamplingConfiguration) -> Void
     let modelID: String
     let modelCreated: Int
     let modelCapabilities: OpenAIModelCapabilities?
@@ -482,6 +515,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         modelCapabilities: OpenAIModelCapabilities? = nil,
         readinessCheck: @escaping () -> Bool,
         chatPromptFormatter: (([OpenAIChatMessage], ChatTemplateOptions) throws -> String)? = nil,
+        applySampling: @escaping (SamplingConfiguration) -> Void = { _ in },
         generateText: @escaping (String, Int) throws -> (text: String, promptTokens: Int, completionTokens: Int)
     ) {
         self.modelID = modelID
@@ -489,6 +523,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         self.modelCapabilities = modelCapabilities
         self.readinessCheck = readinessCheck
         self.chatPromptFormatter = chatPromptFormatter ?? Self.defaultChatPrompt
+        self.applySampling = applySampling
         self.generateText = { prompt, _, maxTokens, emit in
             let result = try generateText(prompt, maxTokens)
             try emit(result.text)
@@ -506,6 +541,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         modelCapabilities: OpenAIModelCapabilities? = nil,
         readinessCheck: @escaping () -> Bool,
         chatPromptFormatter: (([OpenAIChatMessage], ChatTemplateOptions) throws -> String)? = nil,
+        applySampling: @escaping (SamplingConfiguration) -> Void = { _ in },
         generateText: @escaping (
             String, Int, @escaping (String) throws -> Void
         ) throws -> OpenAIGenerationResult
@@ -515,6 +551,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         self.modelCapabilities = modelCapabilities
         self.readinessCheck = readinessCheck
         self.chatPromptFormatter = chatPromptFormatter ?? Self.defaultChatPrompt
+        self.applySampling = applySampling
         self.generateText = { prompt, _, maxTokens, emit in
             try generateText(prompt, maxTokens, emit)
         }
@@ -525,6 +562,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         modelCapabilities: OpenAIModelCapabilities? = nil,
         readinessCheck: @escaping () -> Bool,
         chatPromptFormatter: (([OpenAIChatMessage], ChatTemplateOptions) throws -> String)? = nil,
+        applySampling: @escaping (SamplingConfiguration) -> Void = { _ in },
         generateMultimodal: @escaping (
             String, [OpenAIMediaAttachment], Int, @escaping (String) throws -> Void
         ) throws -> OpenAIGenerationResult
@@ -534,6 +572,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         self.modelCapabilities = modelCapabilities
         self.readinessCheck = readinessCheck
         self.chatPromptFormatter = chatPromptFormatter ?? Self.defaultChatPrompt
+        self.applySampling = applySampling
         self.generateText = generateMultimodal
     }
 
@@ -613,11 +652,20 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 400, "Bad Request", "max_tokens must be in 1...\(Self.maxGenerationTokens)"
             )
         }
+        let sampling: SamplingConfiguration
+        do {
+            sampling = try Self.resolveSampling(
+                temperature: req.temperature.map(Double.init),
+                topP: req.topP.map(Double.init), topK: req.topK, seed: req.seed)
+        } catch {
+            return errorResponse(400, "Bad Request", bounded(error))
+        }
         return performGeneration(
             prompt: req.prompt,
             maxTokens: maxTokens,
             stream: req.stream == true,
             isChat: false,
+            sampling: sampling,
             streamEventWriter: streamEventWriter
         )
     }
@@ -664,6 +712,14 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         } catch {
             return errorResponse(400, "Bad Request", "unable to render chat prompt: \(bounded(error))")
         }
+        let sampling: SamplingConfiguration
+        do {
+            sampling = try Self.resolveSampling(
+                temperature: req.temperature.map(Double.init),
+                topP: req.topP.map(Double.init), topK: req.topK, seed: req.seed)
+        } catch {
+            return errorResponse(400, "Bad Request", bounded(error))
+        }
         let attachments = req.messages.flatMap(\.attachments)
         return performGeneration(
             prompt: prompt,
@@ -671,6 +727,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             maxTokens: maxTokens,
             stream: req.stream == true,
             isChat: true,
+            sampling: sampling,
             streamEventWriter: streamEventWriter
         )
     }
@@ -681,8 +738,11 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         maxTokens: Int,
         stream: Bool,
         isChat: Bool,
+        sampling: SamplingConfiguration = .greedy,
         streamEventWriter: ((Data) throws -> Void)?
     ) -> OpenAIHTTPResponse {
+        applySampling(sampling)
+        defer { applySampling(.greedy) }
         let id = "\(isChat ? "chatcmpl" : "cmpl")-\(UUID().uuidString.lowercased())"
         let created = Int(Date().timeIntervalSince1970)
         var streamBody = Data()
@@ -833,6 +893,30 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             return bounded(message)
         }
         return "generation failed"
+    }
+
+    /// Resolve a request's sampling parameters, applying the model card's
+    /// defaults: temperature 1.0, top-p 0.95, top-k 20, fresh seed per request.
+    static func resolveSampling(
+        temperature: Double?, topP: Double?, topK: Int?, seed: Int?
+    ) throws -> SamplingConfiguration {
+        let resolvedTemperature = temperature ?? 1.0
+        guard resolvedTemperature.isFinite, resolvedTemperature >= 0 else {
+            throw OpenAIServerError.invalidRequest("temperature must be a finite value >= 0")
+        }
+        let resolvedTopP = topP ?? 0.95
+        guard resolvedTopP.isFinite, resolvedTopP > 0, resolvedTopP <= 1 else {
+            throw OpenAIServerError.invalidRequest("top_p must be in (0, 1]")
+        }
+        let resolvedTopK = topK ?? 20
+        guard resolvedTopK >= 0 else {
+            throw OpenAIServerError.invalidRequest("top_k must be >= 0")
+        }
+        let resolvedSeed = seed.map { UInt64(bitPattern: Int64($0)) }
+            ?? UInt64.random(in: UInt64.min...UInt64.max)
+        return SamplingConfiguration(
+            temperature: Float(resolvedTemperature), topP: Float(resolvedTopP),
+            topK: resolvedTopK, seed: resolvedSeed)
     }
 
     private func validatedMaxTokens(_ value: Int?) -> Int? {
