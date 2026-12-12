@@ -179,7 +179,7 @@ public struct ServeControlAssembler: Sendable {
         if kind == 2 {
             // Sampling configuration for the next request, broadcast before the
             // prompt frames so every rank decodes with the same parameters.
-            guard frame[9...].allSatisfy({ $0 == 0 }) else {
+            guard frame[11...].allSatisfy({ $0 == 0 }) else {
                 throw ServeControlError.invalidFrame("nonzero sampling payload")
             }
             let temperature = Float(bitPattern: frame[1].bitPattern)
@@ -190,6 +190,8 @@ public struct ServeControlAssembler: Sendable {
             let minP = Float(bitPattern: frame[6].bitPattern)
             let presence = Float(bitPattern: frame[7].bitPattern)
             let repetition = Float(bitPattern: frame[8].bitPattern)
+            let captureLogprobs = frame[9].bitPattern != 0
+            let topLogprobs = Int(frame[10].bitPattern)
             guard temperature.isFinite, temperature >= 0, topP > 0, topP <= 1,
                 minP.isFinite, minP >= 0, minP <= 1,
                 presence.isFinite, repetition.isFinite, repetition > 0
@@ -199,6 +201,7 @@ public struct ServeControlAssembler: Sendable {
             return .sampling(SamplingConfiguration(
                 temperature: temperature, topP: topP, topK: topK,
                 minP: minP, presencePenalty: presence, repetitionPenalty: repetition,
+                captureLogprobs: captureLogprobs, topLogprobs: topLogprobs,
                 seed: (high << 32) | low))
         }
         guard kind == 1 else { throw ServeControlError.invalidFrame("unknown frame kind \(kind)") }
@@ -362,6 +365,8 @@ public enum ServeCommand {
         frame[6] = Float(bitPattern: configuration.minP.bitPattern)
         frame[7] = Float(bitPattern: configuration.presencePenalty.bitPattern)
         frame[8] = Float(bitPattern: configuration.repetitionPenalty.bitPattern)
+        frame[9] = Float(bitPattern: configuration.captureLogprobs ? 1 : 0)
+        frame[10] = Float(bitPattern: UInt32(clamping: configuration.topLogprobs))
         return frame
     }
 
