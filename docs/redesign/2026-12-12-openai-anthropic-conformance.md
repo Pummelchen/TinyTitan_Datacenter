@@ -6,16 +6,17 @@ Sources, fetched 2026-12-12: OpenAI `openai/openai-openapi` **master** (`openapi
 **main** (`src/resources/messages/messages.ts`, `api.md`). Both are the current
 published schemas, not a recollection.
 
-Verdict up front: **TTDD implements the core generation surfaces, but not every
-parameter that applies to it.** Four gaps break current clients outright; the rest
-are either model-inapplicable or unimplemented fidelity features.
+Status: the gaps below were closed in `8eb6ab9f` (binary `bba55c8f`, frozen gate
+exact), except structured tool calls and `logprobs`, which are subsystems rather
+than parameters. The "TTDD" column records the state **after** that change; the
+gaps that remain are listed at the end.
 
 ## Endpoints
 
 | Endpoint | Spec | TTDD |
 |---|---|---|
 | `GET /v1/models` | OpenAI | ✅ |
-| `GET /v1/models/{model}` | OpenAI | ❌ **404** (no route) |
+| `GET /v1/models/{model}` | OpenAI | ✅ (with `shutdown_date`) |
 | `POST /v1/chat/completions` | OpenAI | ✅ |
 | `POST /v1/completions` | OpenAI | ✅ |
 | `POST /v1/responses` | OpenAI | ✅ subset (see below) |
@@ -32,16 +33,16 @@ are either model-inapplicable or unimplemented fidelity features.
 |---|---|---|
 | `model`, `messages`, `stream` | required | ✅ |
 | `max_tokens` | deprecated but present | ✅ |
-| `max_completion_tokens` | **the current field** | ❌ **not decoded** — a client sending only it gets the full 262,144 cap |
+| `max_completion_tokens` | **the current field** | ✅ decoded; wins over `max_tokens` |
 | `temperature`, `top_p`, `seed` | ✓ | ✅ |
 | `presence_penalty` | ✓ | ✅ |
-| `frequency_penalty` | ✓ | ❌ |
-| `logit_bias` | ✓ | ❌ |
-| `stop` | ✓ | ❌ **silently ignored** |
-| `n` | ✓ | ❌ always one choice |
+| `frequency_penalty` | ✓ | ✅ per occurrence |
+| `logit_bias` | ✓ | ✅ applies to unseen tokens too |
+| `stop` | ✓ | ✅ up to 4, streaming-safe |
+| `n` | ✓ | ✅ 1...8, indexed; seeds advance per choice |
 | `logprobs`, `top_logprobs` | ✓ | ❌ |
-| `response_format` | ✓ (JSON mode / schema) | ❌ ignored |
-| `stream_options` (`.include_usage`) | ✓ | ⚠️ ignored; usage is always in the final chunk |
+| `response_format` | ✓ (JSON mode / schema) | ⚠️ `text` accepted; JSON/schema → 400 |
+| `stream_options` (`.include_usage`) | ✓ | ✅ usage only when requested, in a final empty-choices chunk |
 | `tools`, `tool_choice`, `parallel_tool_calls`, `functions`, `function_call` | ✓ | ❌ `capabilities.tools: false`; `<tool_call>` stays text |
 | `user`, `metadata`, `store` | ✓ | ❌ ignored (no storage) |
 | `modalities`, `audio`, `prediction`, `web_search_options`, `verbosity`, `service_tier`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `prompt_cache_options`, `moderation` | ✓ | **N/A / ignored** — no audio/web-search/multi-deployment surface |
@@ -57,20 +58,23 @@ reasoning, not an OpenAI field.
 |---|---|
 | `model`, `prompt`, `max_tokens`, `stream` | ✅ |
 | `temperature`, `top_p`, `seed`, `presence_penalty` | ✅ |
-| `stop` | ❌ **ignored** |
-| `n`, `logprobs`, `echo`, `best_of`, `suffix` | ❌ |
-| `frequency_penalty`, `logit_bias`, `user`, `stream_options` | ❌ |
+| `stop` | ✅ |
+| `n` | ✅ |
+| `logprobs`, `echo`, `best_of`, `suffix` | ❌ |
+| `frequency_penalty`, `logit_bias`, `stream_options` | ✅ |
+| `user` | ❌ ignored |
 
 ## `POST /v1/responses`
 
 Decoded: `model`, `input` (text and item arrays), `instructions`,
 `max_output_tokens`, `stream`, `store`, `temperature`, `top_p`,
-`previous_response_id`, `parallel_tool_calls`.
+`previous_response_id`, `parallel_tool_calls`, `truncation`, `metadata` (echoed),
+`reasoning.effort`, `text.format` (`text` only).
 
 | Gap | Notes |
 |---|---|
-| `truncation`, `tool_choice`, `metadata`, `reasoning` | not decoded; the response echoes `"reasoning": {"effort": null, "summary": null}` |
-| `text.format` (structured outputs), `verbosity` | ignored |
+| `tool_choice` | accepted, not executed |
+| `text.format` (structured outputs), `verbosity` | `json_schema` rejected with 400; verbosity ignored |
 | `tools` execution | tools are never executed; the output has no `function_call` items |
 | `include`, `conversation`, `context_management`, `background_options`, `prompt_cache_*`, `service_tier`, `image`, `access_programs`, `storage_routing`, `moderation`, `safety_identifier`, `user` | ignored / N/A |
 | `usage.output_tokens_details.reasoning_tokens` | always `0` |
@@ -82,8 +86,8 @@ Decoded: `model`, `input` (text and item arrays), `instructions`,
 | `model`, `max_tokens`, `messages`, `system` (string or blocks), `stream` | required | ✅ |
 | `stop_sequences` | ✓ | ✅ |
 | `temperature`, `top_p`, `top_k` | **no longer in the current schema** | ✅ (accepts them anyway) |
-| `thinking` (`adaptive` / `disabled` / `between_tools`, `display: summarized\|omitted`) | ✓ | ⚠️ accepted as an input block type but ignored; not configurable |
-| `output_config.effort` (`low\|medium\|high\|xhigh\|max`) | ✓ **the current control** | ❌ **not decoded** |
+| `thinking` (`adaptive` / `disabled` / `between_tools`, `display: summarized\|omitted`) | ✓ | ⚠️ `disabled` turns the scratchpad off; adaptive/between_tools render as enabled; `display` ignored |
+| `output_config.effort` (`low\|medium\|high\|xhigh\|max`) | ✓ **the current control** | ✅ mapped to the template's low/medium/xhigh |
 | `output_config.format` (structured outputs) | ✓ | ❌ |
 | `tools`, `tool_choice` | ✓ | ❌ not executed |
 | `cache_control` markers | ✓ | ❌ ignored (the server's own prefix cache still applies) |
@@ -92,9 +96,9 @@ Decoded: `model`, `input` (text and item arrays), `instructions`,
 | content blocks: `tool_use`, `thinking`, `redacted_thinking` | ✓ | ❌ **dropped** |
 | `image`/`document` with `url` source | ✓ | ❌ base64 only |
 | response `content[]`: `text` | ✓ | ✅ |
-| response `content[]`: `thinking` (with `signature`), `redacted_thinking`, `tool_use` | ✓ | ❌ reasoning is dropped, never returned as a block |
+| response `content[]`: `thinking` (with `signature`) | ✓ | ✅ emitted before the text block, streaming deltas included |
 | `usage`: `input_tokens`, `output_tokens` | ✓ | ✅ |
-| `usage`: `cache_creation_input_tokens`, `cache_read_input_tokens`, `server_tool_use`, `service_tier` | ✓ | ❌ absent |
+| `usage`: `cache_creation_input_tokens`, `cache_read_input_tokens`, `server_tool_use`, `service_tier` | ✓ | ✅ present (cache counters are 0; the server's prefix cache is not reported) |
 | headers `anthropic-version` (required), `anthropic-beta`, `x-api-key` | ✓ | ignored (lenient) |
 | SSE: `message_start`, `content_block_start/delta/stop`, `message_delta`, `message_stop` | ✓ | ✅ |
 | SSE: `ping`, `thinking_delta`, `signature_delta`, `input_json_delta` | ✓ | ❌ |
@@ -107,7 +111,7 @@ Decoded: `model`, `input` (text and item arrays), `instructions`,
   `ping`, thinking and tool deltas ❌.
 - Neither sends `retry:` or keep-alives; clients tolerate the absence.
 
-## The four that actually break clients
+## The four that broke clients (all fixed)
 
 1. **`max_completion_tokens` is not decoded.** Current OpenAI-style clients send
    it, not `max_tokens`; without it the request runs to the 262,144 cap. TTDD's
@@ -120,13 +124,23 @@ Decoded: `model`, `input` (text and item arrays), `instructions`,
    `top_p` / `top_k` — which the current schema no longer offers — are. A modern
    Anthropic client's effort setting is ignored.
 
-## Next tier (fidelity, not breakage)
+## Next tier (partly fixed)
 
-`n`, `logprobs`/`top_logprobs`, `frequency_penalty`, `logit_bias`,
-`response_format`/`text.format`, `user`/`metadata` echo,
-`stream_options.include_usage`, Anthropic thinking blocks with signature and the
-`cache_*` usage counters, `document`/`image` URL sources, and structured tool
-calls (which would also flip `capabilities.tools` to true).
+Now supported: `n`, `frequency_penalty`, `logit_bias`, `text` response format,
+`metadata` echo, `stream_options.include_usage`, Anthropic thinking blocks and the
+`cache_*` usage counters.
+
+Still open, and deliberately left for their own change:
+
+- **Structured tool calls.** `tools`/`tool_choice` are accepted but never rendered
+  or executed, `<tool_call>` stays text, `capabilities.tools` stays false. This
+  needs prompt rendering, `<tool_call>` argument parsing, `role: "tool"` handling
+  and streaming `tool_calls` deltas.
+- **`logprobs` / `top_logprobs`.** The per-token log probability needs a
+  log-sum-exp reduction across the four shards, which the transport does not have;
+  returning the raw argmax logit as a "logprob" would be wrong.
+- Remote `url` media sources (`document`/`image`) stay rejected: the server does
+  not fetch remote media by design.
 
 ## Deliberately out of scope
 
