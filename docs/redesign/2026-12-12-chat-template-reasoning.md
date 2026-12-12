@@ -220,9 +220,7 @@ path survives the rename and the new request fields.
 
 ## Serving defaults
 
-The model card's recommended defaults, mapped onto what this server actually
-enforces. Anything marked *declared* is accepted and echoed but does not change
-the tokens.
+The model card's recommended defaults, all enforced:
 
 | Setting | Default | Enforced by |
 |---|---|---|
@@ -230,16 +228,16 @@ the tokens.
 | Enable thinking | **true** | `enable_thinking: true`; `false` prefills a closed `<think>\n\n</think>\n\n` turn |
 | Preserve thinking | **true** | `preserve_thinking: true` is pinned by the server; prior assistant `reasoning_content` is rendered back inside `<think>…</think>` |
 | Context window | **262,144** | `limit.context` on the client; `ServeCommand.maxPromptTokens` and `--context` on the server |
-| Temperature | 1.0 | **declared only** — decode is greedy (sharded argmax), and `/v1/models` advertises `temperature: false` |
-| Top-p | 0.95 | **declared only** (greedy decode) |
-| Top-k | 20 | **declared only** (greedy decode) |
+| Temperature | **1.0** | `resolveSampling` default; `0` is greedy, and the sampler scales logits by it |
+| Top-p | **0.95** | nucleus filter over the gathered candidate set |
+| Top-k | **20** | local top-k per rank before the all-gather |
 | Prefix caching | **enabled** | `TTDD_PREFIX_CACHE != "0"`; `tryRestorePrefixCache` reuses the longest matching prefix when there is no media, no MTP draft, and ≥2 prompt tokens |
 
-The three sampling values are the checkpoint's recommended *sampling* settings.
-TTDD has no sampler: every token is the shard-reduced argmax, which is why the
-seven-token reference gate and the canonical prompt are bit-reproducible. Making
-them effective needs a distributed top-k/top-p reducer in the decode path and a
-seeded RNG shared across ranks; that is a separate, qualified change.
+Sampling is real as of `1ddb5efb`: the vocabulary is sharded, so each rank
+contributes its local top-k, the ring all-gathers them, and every rank applies the
+same temperature/nucleus filter and the same seeded draw. See
+[the sampler design](2026-12-12-sampling.md). Temperature `0` keeps the exact
+argmax path that the reference gate and every benchmark measure.
 
 ## Limits
 
