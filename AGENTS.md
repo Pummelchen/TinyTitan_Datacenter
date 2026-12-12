@@ -22,6 +22,12 @@ TinyTitan Datacenter (**TTDD**) implements the clean-sheet Plan V3 proposal in `
 - Run historical code only when a task explicitly requires a reference experiment. Run it from `legacy/pre-redesign/` and follow `legacy/pre-redesign/AGENTS.md`; model-dependent checks still require already installed models.
 - New design work belongs in `docs/redesign/`. Proposed behavior must not be presented as implemented; implemented contracts must not be presented as architecture approval or model correctness evidence.
 
+## Client CLI testing
+
+- OpenCode CLI checks against the cluster use the **system-installed CLI** — `opencode` on `PATH` (`/opt/homebrew/bin/opencode` → `/Applications/OpenCode.app/Contents/Resources/opencode-cli`) — never a repository-local or ad-hoc copy.
+- Run it from a directory **outside** the repository. From inside the checkout OpenCode injects this `AGENTS.md` and repository context, and the canonical prompt is then read as a question about TTDD's own Swift/C++ code rather than as a general language question. Use `--archived` so the test sessions stay out of the session list.
+- Procedure, measurements and limits: `docs/redesign/2026-12-12-opencode-cli-qualification.md`.
+
 ## Human-owned README
 
 `README.md` is written and maintained by the human owner. No AI agent may change it, including its badges. If it becomes inconsistent with the repository state, report that and leave it untouched.
