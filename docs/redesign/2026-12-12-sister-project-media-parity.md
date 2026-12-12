@@ -41,6 +41,21 @@ Trade recorded with the change: 1024 quadruples a page's visual tokens
 (≈176 → ≈700 per page), which is why the knob exists. `TTDD_PDF_PAGE_EDGE=512`
 restores the old raster for throughput.
 
+## Verification of the PDF/video port
+
+Binary `e5c9516d`, frozen gate **exact** on the promoted default, all four nodes.
+
+- **The 6-point page, live.** A one-page PDF whose only content is "Verification
+  code: WALRUS-7" in 6-point Helvetica answers **`WALRUS-7`** at the 1024 raster —
+  829 prompt tokens — through both client shapes (a PDF inside `image_url`, the
+  LiteLLM/Aider form, and a `file` part, the AI SDK form). This is TT's motivating
+  case reproduced on this cluster.
+- **Video, live.** `media_test/videos/04762492.mp4` (a hand holding a smartphone)
+  answers **`phone`**, 410 prompt tokens, 44 s — with frames decoded under the new
+  bound rather than at source resolution.
+- The 75-file corpus matrix (`ttdd media-check --encode --require-encode`) is
+  recorded in the run log; `TTDD_PDF_PAGE_EDGE=512` restores the old raster.
+
 ## Not ported
 
 - Everything PDF-specific (`e31d8931` PDF-as-`image_url`, `e1dca016` 1024 px page render, `04000244` `ContentPart` typing).
