@@ -817,7 +817,9 @@ public enum ServeCommand {
             chatPromptFormatter: { messages, templateOptions in
                 try tokenizer.formatChatPrompt(
                     messages: messages.map {
-                        QwenChatMessage(role: $0.role, content: $0.content)
+                        QwenChatMessage(
+                            role: $0.role, content: $0.content,
+                            reasoningContent: $0.reasoningContent)
                     },
                     options: templateOptions)
             },

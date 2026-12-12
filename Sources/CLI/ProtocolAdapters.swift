@@ -114,7 +114,8 @@ extension OpenAIClusterRouter {
         messages: [OpenAIChatMessage], maxTokens: Int,
         stopSequences: [String] = []
     ) throws -> (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String) {
-        var prompt = try chatPromptFormatter(messages, ChatTemplateOptions())
+        var prompt = try chatPromptFormatter(
+            messages, ChatTemplateOptions(preserveThinking: true))
         let attachments = messages.flatMap(\.attachments)
         if !attachments.isEmpty {
             // Media markers must sit before the assistant turn; without them the

@@ -204,15 +204,23 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
     public let role: String
     public let content: String
     public let attachments: [OpenAIMediaAttachment]
+    /// Prior assistant reasoning, when the client preserves it. The Qwen chat
+    /// template renders it back inside `<think>…</think>`.
+    public let reasoningContent: String?
 
-    public init(role: String, content: String, attachments: [OpenAIMediaAttachment] = []) {
+    public init(
+        role: String, content: String, attachments: [OpenAIMediaAttachment] = [],
+        reasoningContent: String? = nil
+    ) {
         self.role = role
         self.content = content
         self.attachments = attachments
+        self.reasoningContent = reasoningContent
     }
 
     private enum CodingKeys: String, CodingKey {
         case role, content
+        case reasoningContent = "reasoning_content"
     }
 
     private struct ContentPart: Decodable {
@@ -242,6 +250,8 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.role = try container.decode(String.self, forKey: .role)
+        self.reasoningContent = try? container.decodeIfPresent(
+            String.self, forKey: .reasoningContent)
         if let str = try? container.decode(String.self, forKey: .content) {
             self.content = str
             self.attachments = []
@@ -383,15 +393,18 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         self.chatTemplateKwargs = chatTemplateKwargs
     }
 
-    /// Template variables for this request, or `nil` when the client asked for
-    /// the template's own defaults.
-    public var templateOptions: ChatTemplateOptions? {
+    /// Template variables for this request. `preserve_thinking` is pinned on —
+    /// the model card's default — so prior assistant reasoning is rendered back
+    /// into the prompt instead of being dropped; `chat_template_kwargs` can still
+    /// turn it off.
+    public var templateOptions: ChatTemplateOptions {
         var options = ChatTemplateOptions(
-            enableThinking: enableThinking, reasoningEffort: reasoningEffort)
+            enableThinking: enableThinking, reasoningEffort: reasoningEffort,
+            preserveThinking: true)
         if let chatTemplateKwargs {
             options.merge(kwargs: chatTemplateKwargs)
         }
-        return options.isEmpty ? nil : options
+        return options
     }
 }
 
@@ -634,7 +647,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 400, "Bad Request", "max_tokens must be in 1...\(Self.maxGenerationTokens)"
             )
         }
-        let options = req.templateOptions ?? ChatTemplateOptions()
+        let options = req.templateOptions
         if let effort = options.reasoningEffort,
             !ChatTemplateOptions.supportedReasoningEfforts.contains(effort),
             !ChatTemplateOptions.turnsThinkingOff(effort)

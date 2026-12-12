@@ -139,6 +139,28 @@ final class OpenAIServiceTransportTests: XCTestCase {
         }
     }
 
+    func testPreserveThinkingRendersPriorReasoningIntoThePrompt() async throws {
+        let root = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "Downloads/TTDD/models/qwen38-flash-next-hybrid/tokenizer")
+        guard FileManager.default.fileExists(atPath: root.appendingPathComponent("tokenizer.json").path) else {
+            throw XCTSkip("installed model tokenizer is unavailable")
+        }
+        let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
+        let history = [
+            QwenChatMessage(role: "user", content: "hi"),
+            QwenChatMessage(role: "assistant", content: "Answer.", reasoningContent: "my reasoning"),
+            QwenChatMessage(role: "user", content: "again"),
+        ]
+        let preserved = try tokenizer.formatChatPrompt(
+            messages: history, options: ChatTemplateOptions(preserveThinking: true))
+        XCTAssertTrue(
+            preserved.contains("<think>\nmy reasoning\n</think>\n\nAnswer."), preserved)
+        let dropped = try tokenizer.formatChatPrompt(
+            messages: history, options: ChatTemplateOptions(preserveThinking: false))
+        XCTAssertFalse(dropped.contains("my reasoning"), dropped)
+        XCTAssertTrue(dropped.contains("Answer."))
+    }
+
     func testHTTPParserAcceptsExactBodyAndRejectsMalformedLengths() throws {
         let valid = try OpenAIHTTPRequest.parse(Data(
             "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}".utf8

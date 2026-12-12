@@ -218,6 +218,29 @@ against the same binary: `#off` → `pong`; `#low` → a one-sentence answer wit
 scratchpad; and `--file media_test/photos/03671ed2.jpg` → `House`, so the vision
 path survives the rename and the new request fields.
 
+## Serving defaults
+
+The model card's recommended defaults, mapped onto what this server actually
+enforces. Anything marked *declared* is accepted and echoed but does not change
+the tokens.
+
+| Setting | Default | Enforced by |
+|---|---|---|
+| Reasoning effort | **xhigh** | `reasoning_effort: "xhigh"` on the OpenCode model; the template's own default is also `xhigh` |
+| Enable thinking | **true** | `enable_thinking: true`; `false` prefills a closed `<think>\n\n</think>\n\n` turn |
+| Preserve thinking | **true** | `preserve_thinking: true` is pinned by the server; prior assistant `reasoning_content` is rendered back inside `<think>…</think>` |
+| Context window | **262,144** | `limit.context` on the client; `ServeCommand.maxPromptTokens` and `--context` on the server |
+| Temperature | 1.0 | **declared only** — decode is greedy (sharded argmax), and `/v1/models` advertises `temperature: false` |
+| Top-p | 0.95 | **declared only** (greedy decode) |
+| Top-k | 20 | **declared only** (greedy decode) |
+| Prefix caching | **enabled** | `TTDD_PREFIX_CACHE != "0"`; `tryRestorePrefixCache` reuses the longest matching prefix when there is no media, no MTP draft, and ≥2 prompt tokens |
+
+The three sampling values are the checkpoint's recommended *sampling* settings.
+TTDD has no sampler: every token is the shard-reduced argmax, which is why the
+seven-token reference gate and the canonical prompt are bit-reproducible. Making
+them effective needs a distributed top-k/top-p reducer in the decode path and a
+seeded RNG shared across ranks; that is a separate, qualified change.
+
 ## Limits
 
 - Reasoning is not surfaced on `/v1/responses` or `/v1/messages`.

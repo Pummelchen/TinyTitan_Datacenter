@@ -4,10 +4,13 @@ import Tokenizers
 public struct QwenChatMessage: Equatable, Sendable {
     public let role: String
     public let content: String
+    /// Reasoning the caller wants preserved for a prior assistant turn.
+    public let reasoningContent: String?
 
-    public init(role: String, content: String) {
+    public init(role: String, content: String, reasoningContent: String? = nil) {
         self.role = role
         self.content = content
+        self.reasoningContent = reasoningContent
     }
 }
 
@@ -72,16 +75,20 @@ public struct ChatTemplateOptions: Equatable, Sendable {
 
     public var enableThinking: Bool?
     public var reasoningEffort: String?
+    /// Render prior assistant reasoning back inside `<think>…</think>`.
+    public var preserveThinking: Bool?
     /// Any other template variable, passed through verbatim.
     public var extra: [String: ChatTemplateValue]
 
     public init(
         enableThinking: Bool? = nil,
         reasoningEffort: String? = nil,
+        preserveThinking: Bool? = nil,
         extra: [String: ChatTemplateValue] = [:]
     ) {
         self.enableThinking = enableThinking
         self.reasoningEffort = reasoningEffort
+        self.preserveThinking = preserveThinking
         self.extra = extra
     }
 
@@ -92,6 +99,7 @@ public struct ChatTemplateOptions: Equatable, Sendable {
             switch (key, value) {
             case ("enable_thinking", .bool(let enabled)): enableThinking = enabled
             case ("reasoning_effort", .string(let effort)): reasoningEffort = effort
+            case ("preserve_thinking", .bool(let preserved)): preserveThinking = preserved
             default: extra[key] = value
             }
         }
@@ -115,12 +123,14 @@ public struct ChatTemplateOptions: Equatable, Sendable {
             }
         }
         if let enableThinking { context["enable_thinking"] = enableThinking }
+        if let preserveThinking { context["preserve_thinking"] = preserveThinking }
         for (key, value) in extra { context[key] = value.renderValue }
         return context
     }
 
     public var isEmpty: Bool {
-        enableThinking == nil && reasoningEffort == nil && extra.isEmpty
+        enableThinking == nil && reasoningEffort == nil && preserveThinking == nil
+            && extra.isEmpty
     }
 }
 
@@ -150,8 +160,14 @@ public struct QwenRawTokenizer: Sendable {
         messages: [QwenChatMessage],
         options: ChatTemplateOptions = ChatTemplateOptions()
     ) throws -> String {
-        let templateMessages: [Tokenizers.Message] = messages.map {
-            ["role": $0.role, "content": $0.content]
+        let templateMessages: [Tokenizers.Message] = messages.map { message in
+            var rendered: Tokenizers.Message = [
+                "role": message.role, "content": message.content,
+            ]
+            if let reasoning = message.reasoningContent, !reasoning.isEmpty {
+                rendered["reasoning_content"] = reasoning
+            }
+            return rendered
         }
         let additionalContext = try options.additionalContext()
         let ids = try tokenizer.applyChatTemplate(

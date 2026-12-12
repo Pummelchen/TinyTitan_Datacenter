@@ -526,6 +526,32 @@ final class OpenAIServerTests: XCTestCase {
         XCTAssertTrue(stream.hasSuffix("data: [DONE]\n\n"))
     }
 
+    func testPriorReasoningIsDecodedAndPreservedByDefault() throws {
+        var captured: [OpenAIChatMessage] = []
+        var options: ChatTemplateOptions?
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, templateOptions in
+                captured = messages
+                options = templateOptions
+                return "p"
+            },
+            generateText: { _, _ in ("ok", 1, 1) })
+        let body = Data("""
+        {"model":"qwen3.8-flash-next","messages":[
+          {"role":"user","content":"hi"},
+          {"role":"assistant","content":"Answer.","reasoning_content":"why"},
+          {"role":"user","content":"again"}]}
+        """.utf8)
+        XCTAssertEqual(
+            router.handle(method: "POST", path: "/v1/chat/completions", body: body).statusCode, 200)
+        XCTAssertEqual(captured.count, 3)
+        XCTAssertEqual(captured[1].reasoningContent, "why")
+        XCTAssertEqual(options?.preserveThinking, true)
+        XCTAssertEqual(
+            try options?.additionalContext()["preserve_thinking"] as? Bool, true)
+    }
+
     func testTemplatedPromptThatPrefillsThinkStartsInReasoning() throws {
         // The Qwen chat template ends the assistant turn with `<think>\n`, so the
         // completion contains only the closing tag.
