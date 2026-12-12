@@ -24,6 +24,23 @@ reviewed and deliberately skipped, as instructed.
 | Request body cap | 64 MiB (`OpenAIClusterRouter.maxRequestBytes`) versus TT's 16 MiB default. | No change; permissive, not a correctness gap. |
 | Media probe methodology | `ttdd media-check` is a CLI path, unaffected by the chat template. Any HTTP/OpenCode probe must use thinking off. | Recorded here; the OpenCode image check used `#off`. |
 
+## Second pass: PDF and video (2026-12-12)
+
+The PDF and video changes that were explicitly skipped in the first pass are now
+ported.
+
+| TT change | TTDD |
+|---|---|
+| `e1dca016` renders PDF pages at **1024 px**, not 512, with `TINYTITAN_PDF_PAGE_EDGE` (512…2048) as the operator knob. A page whose only answer was 6-point text made the model invent a value at 512 and read it correctly at 1024. | Ported as `TTDD_PDF_PAGE_EDGE` with the same range and the same 1024 default; `PDFPageRenderer.configuredMaxEdge` is the single reader, `pageImages`/`encode(pdf:)` default to it. |
+| `ee4fb98a` bounds video frame decoding: `AVAssetImageGenerator.maximumSize` is twice each frame's share of the processor pixel budget (floor 256, ceiling 2048), so a 4K clip is not decoded at 3840×2160 per frame. | Ported as `VideoFrameSampler.boundedFrameEdge` and applied to the generator; `sample(video:…)` takes `maxPixels` (default `VideoPreprocessor.defaultMaxPixels`). |
+| `e31d8931` accepts a PDF sent as an `image_url` (LiteLLM/Aider shape) | Already implemented: the parser maps an `image_url` whose MIME contains `pdf` to a PDF attachment. |
+| `04000244` TT-specific `ContentPart` type fix | Not applicable. |
+| ffmpeg fallback for containers AVFoundation refuses | Already implemented (avconvert first, ffmpeg second). |
+
+Trade recorded with the change: 1024 quadruples a page's visual tokens
+(≈176 → ≈700 per page), which is why the knob exists. `TTDD_PDF_PAGE_EDGE=512`
+restores the old raster for throughput.
+
 ## Not ported
 
 - Everything PDF-specific (`e31d8931` PDF-as-`image_url`, `e1dca016` 1024 px page render, `04000244` `ContentPart` typing).

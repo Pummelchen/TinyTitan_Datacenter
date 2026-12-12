@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import XCTest
 @testable import Runtime
 
@@ -82,6 +83,54 @@ final class MediaInputTests: XCTestCase {
                     * config.patchElements,
                 clip.lastPathComponent)
         }
+    }
+
+    func testPDFPageEdgeDefaultsTo1024AndHonoursTheKnob() {
+        XCTAssertEqual(PDFPageRenderer.defaultMaxEdge, 1_024)
+        XCTAssertEqual(PDFPageRenderer.configuredMaxEdge(environment: [:]), 1_024)
+        XCTAssertEqual(
+            PDFPageRenderer.configuredMaxEdge(environment: ["TTDD_PDF_PAGE_EDGE": "512"]), 512)
+        XCTAssertEqual(
+            PDFPageRenderer.configuredMaxEdge(environment: ["TTDD_PDF_PAGE_EDGE": "1536"]), 1_536)
+        // Out of range or unparseable values keep the default.
+        XCTAssertEqual(
+            PDFPageRenderer.configuredMaxEdge(environment: ["TTDD_PDF_PAGE_EDGE": "100"]), 1_024)
+        XCTAssertEqual(
+            PDFPageRenderer.configuredMaxEdge(environment: ["TTDD_PDF_PAGE_EDGE": "4096"]), 1_024)
+        XCTAssertEqual(
+            PDFPageRenderer.configuredMaxEdge(environment: ["TTDD_PDF_PAGE_EDGE": "big"]), 1_024)
+    }
+
+    func testVideoFramesDecodeAtTwiceTheirShareOfThePixelBudget() {
+        let budget = VideoPreprocessor.defaultMaxPixels
+        // 768 frames: 1024 px each -> sqrt 32, doubled 64, floored at 256.
+        XCTAssertEqual(
+            VideoFrameSampler.boundedFrameEdge(maxPixels: budget, frameCount: 768), 256)
+        // 4 frames: 196 608 px each -> sqrt ~443.4, doubled ~887.
+        XCTAssertEqual(
+            VideoFrameSampler.boundedFrameEdge(maxPixels: budget, frameCount: 4), 887)
+        // One frame: ~1774, still under the 2048 ceiling.
+        XCTAssertEqual(
+            VideoFrameSampler.boundedFrameEdge(maxPixels: budget, frameCount: 1), 1_774)
+        // A generous budget is capped at 2048, not a 4K bitmap.
+        XCTAssertEqual(
+            VideoFrameSampler.boundedFrameEdge(maxPixels: budget * 16, frameCount: 1), 2_048)
+    }
+
+    func testCorpusPDFRendersAtTheConfiguredEdge() throws {
+        let pdfs = try files("pdf", "pdf")
+        guard let first = pdfs.first else { throw XCTSkip("no PDF fixtures") }
+        let data = try Data(contentsOf: first)
+        let pages = try PDFPageRenderer.pageImages(data: data, maxEdge: 1_024)
+        XCTAssertEqual(pages.count, 1)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(pages[0] as CFData, nil))
+        let width = try XCTUnwrap(
+            CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+                .flatMap { ($0 as NSDictionary)[kCGImagePropertyPixelWidth] as? Int })
+        let height = try XCTUnwrap(
+            CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+                .flatMap { ($0 as NSDictionary)[kCGImagePropertyPixelHeight] as? Int })
+        XCTAssertEqual(max(width, height), 1_024)
     }
 
     func testVisionTowerEncodesWhenSidecarIsInstalled() throws {

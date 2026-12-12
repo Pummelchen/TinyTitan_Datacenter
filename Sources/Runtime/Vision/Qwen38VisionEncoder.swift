@@ -81,8 +81,11 @@ public enum Qwen38VisionEncoder {
         try VisionEncoder.encode(image: data, sidecar: sidecar(in: packagesRoot), config: config)
     }
 
-    public static func encode(pdf data: Data, packagesRoot: URL, maxEdge: Int = 512) throws -> [EncodedMedia] {
-        let pages = try PDFPageRenderer.pageImages(data: data, maxEdge: maxEdge)
+    public static func encode(
+        pdf data: Data, packagesRoot: URL, maxEdge: Int? = nil
+    ) throws -> [EncodedMedia] {
+        let edge = maxEdge ?? PDFPageRenderer.configuredMaxEdge()
+        let pages = try PDFPageRenderer.pageImages(data: data, maxEdge: edge)
         let weights = sidecar(in: packagesRoot)
         return try pages.map { pagePNG in
             try VisionEncoder.encode(image: pagePNG, sidecar: weights, config: config)

@@ -3,12 +3,28 @@ import Foundation
 import ImageIO
 
 /// Renders PDF pages to images so the vision tower can read them. There is no
-/// native PDF tensor path: a page becomes a PNG image (default 512 px on the
-/// longest edge so CPU Accelerate vision encoding finishes in tens of seconds
-/// rather than minutes).
+/// native PDF tensor path: a page becomes a PNG raster.
 package enum PDFPageRenderer {
-    package static let defaultMaxEdge = 512
+    /// 1024, not 512: the sister project measured a page whose only answer was
+    /// 6-point text — a 512-px raster made the model invent a value while 1024
+    /// read it correctly. The cost is real (roughly 4x the page's visual tokens
+    /// and tower time), so `TTDD_PDF_PAGE_EDGE=512` restores the cheap raster.
+    package static let defaultMaxEdge = 1_024
     package static let defaultMaximumPages = 32
+    package static let minimumMaxEdge = 512
+    package static let maximumMaxEdge = 2_048
+
+    /// `TTDD_PDF_PAGE_EDGE` (512...2048) or the 1024 default.
+    package static func configuredMaxEdge(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Int {
+        guard let raw = environment["TTDD_PDF_PAGE_EDGE"],
+            let value = Int(raw), (minimumMaxEdge...maximumMaxEdge).contains(value)
+        else {
+            return defaultMaxEdge
+        }
+        return value
+    }
 
     package enum Failure: Error, CustomStringConvertible {
         case invalid(String)
@@ -27,7 +43,7 @@ package enum PDFPageRenderer {
 
     /// One PNG per page, in page order, longest edge `maxEdge` pixels.
     package static func pageImages(
-        data: Data, maxEdge: Int = defaultMaxEdge,
+        data: Data, maxEdge: Int = PDFPageRenderer.configuredMaxEdge(),
         maximumPages: Int = defaultMaximumPages
     ) throws -> [Data] {
         guard let provider = CGDataProvider(data: data as CFData),

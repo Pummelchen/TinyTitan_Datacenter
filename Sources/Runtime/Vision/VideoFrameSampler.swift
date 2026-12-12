@@ -29,11 +29,13 @@ package enum VideoFrameSampler {
 
     package static func sample(
         video data: Data, fps: Double = 2,
-        minFrames: Int = 4, maxFrames: Int = 768
+        minFrames: Int = 4, maxFrames: Int = 768,
+        maxPixels: Int = VideoPreprocessor.defaultMaxPixels
     ) async throws -> Sampled {
         do {
             return try await sampleOnce(
-                video: data, fps: fps, minFrames: minFrames, maxFrames: maxFrames)
+                video: data, fps: fps, minFrames: minFrames, maxFrames: maxFrames,
+                maxPixels: maxPixels)
         } catch Failure.unreadable(let detail) {
             // One transcode attempt, then one retry. A second failure is
             // reported with both causes rather than looping.
@@ -47,7 +49,7 @@ package enum VideoFrameSampler {
             do {
                 return try await sampleOnce(
                     video: transcoded, fps: fps, minFrames: minFrames,
-                    maxFrames: maxFrames)
+                    maxFrames: maxFrames, maxPixels: maxPixels)
             } catch {
                 throw Failure.unreadable(
                     "\(detail); the transcoded clip also failed: \(error)")
@@ -55,8 +57,18 @@ package enum VideoFrameSampler {
         }
     }
 
+    /// Longest edge to decode one frame at: twice its share of the processor's
+    /// pixel budget, floored at 256 and capped at 2048. Decoding a 4K clip at
+    /// source resolution for a 32x32 grid would allocate 3840x2160 per frame.
+    package static func boundedFrameEdge(maxPixels: Int, frameCount: Int) -> Int {
+        let perFramePixels = max(1, maxPixels / max(frameCount, 1))
+        let edge = Int((Double(perFramePixels).squareRoot() * 2).rounded(.up))
+        return min(max(edge, 256), 2_048)
+    }
+
     private static func sampleOnce(
-        video data: Data, fps: Double, minFrames: Int, maxFrames: Int
+        video data: Data, fps: Double, minFrames: Int, maxFrames: Int,
+        maxPixels: Int
     ) async throws -> Sampled {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("tinytitan-video-\(UUID().uuidString)")
@@ -94,6 +106,8 @@ package enum VideoFrameSampler {
             maxFrames, totalFrames)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
+        let bounded = Self.boundedFrameEdge(maxPixels: maxPixels, frameCount: count)
+        generator.maximumSize = CGSize(width: bounded, height: bounded)
         let tolerance = CMTime(seconds: 0.5 / sourceFPS, preferredTimescale: 600)
         generator.requestedTimeToleranceBefore = tolerance
         generator.requestedTimeToleranceAfter = tolerance
