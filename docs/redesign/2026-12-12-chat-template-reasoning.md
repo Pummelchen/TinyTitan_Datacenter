@@ -47,6 +47,30 @@ Three consequences TTDD had to honour:
 3. **A tool call also ends the scratchpad** (`close_pattern` is
    `</think>|(?=<tool_call>)`), so splitting on `</think>` alone is wrong.
 
+The template also **prefills the assistant turn**, which is the mechanical reason
+`enable_thinking` works:
+
+```jinja
+{%- if add_generation_prompt %}
+    {{- '<|im_start|>assistant\n' }}
+    {%- if enable_thinking is defined and enable_thinking is false %}
+        {{- '<think>\n\n</think>\n\n' }}
+    {%- else %}
+        {{- '<think>\n' }}
+    {%- endif %}
+{%- endif %}
+```
+
+With thinking on, the prompt ends `<|im_start|>assistant\n<think>\n`, so the model
+writes the scratchpad first and the answer after `</think>`. With thinking off,
+the prompt ends with an already-closed empty block and the model answers directly.
+`enable_thinking: false` therefore does not merely ask the model to skip thinking —
+it removes the opening tag the model would continue.
+
+The reasoning instruction itself is injected **inside the system turn**
+(`<|im_start|>system\nReasoning effort is set to xhigh. …\n\n<system text>`), and
+only when `enable_thinking` is not false.
+
 ## What was wrong before
 
 - `formatChatPrompt` passed no template variables, so every request silently got
@@ -70,6 +94,15 @@ value type with no I/O, fed deltas in order:
 - a whitespace-only preamble is dropped, so `"\n<think>"` does not leak a newline.
 
 `QwenReasoningSplitter.split(text)` is the one-shot form used by non-streaming paths.
+
+**The prompt decides the initial state.** Because the chat template prefills
+`<think>\n`, a chat completion starts *inside* the scratchpad and contains only
+`</think>`. The first live run on the cluster showed the consequence: with the
+splitter starting in the preamble, the whole scratchpad plus the answer came back
+as `content`, with the `</think>` marker silently consumed. The server now starts
+the splitter in the thinking state when the rendered prompt ends with an open
+`<think>` (`QwenReasoningSplitter.opensScratchpad`), and in the answer state when
+`enable_thinking: false` prefilled a closed block.
 
 ### `Sources/Runtime/QwenRawTokenizer.swift`
 
@@ -109,23 +142,63 @@ The Responses and Anthropic adapters drop the scratchpad deliberately: neither h
 an uncontroversial field for it (Anthropic thinking blocks expect a `signature`),
 and both previously returned it inline. Surfacing it there is a separate decision.
 
+## Client wiring (OpenCode V2)
+
+The server's contract only matters if the client sends the right fields. OpenCode's
+`@opencode/ai/providers/openai-compatible` package needs three declarations that
+its defaults get wrong for this endpoint:
+
+| Setting | Why |
+|---|---|
+| `compatibility.maxTokensField: "max_tokens"` | The package defaults to `max_completion_tokens` for unknown providers; TTDD reads `max_tokens` and would otherwise treat every request as unbounded (cap 262,144). |
+| `compatibility.reasoningField: "reasoning_content"` | The field this server now writes, and the one it can accept back on prior assistant turns. |
+| `settings.headerTimeout: false` | TTDD sends SSE headers only after prefill; a 30 K-token prompt at ~50 ms/token exceeds any sane default header timeout. |
+
+`settings.timeout: false` keeps the whole-request bound off (it has no default).
+
+Variants map directly onto the two template knobs, because `body` is merged into
+the request as-is:
+
+```jsonc
+"variants": [
+  { "id": "off",    "body": { "enable_thinking": false } },
+  { "id": "low",    "body": { "reasoning_effort": "low" } },
+  { "id": "medium", "body": { "reasoning_effort": "medium" } },
+  { "id": "xhigh",  "body": { "reasoning_effort": "xhigh" } }
+]
+```
+
+`capabilities.reasoning` is declared `{"supported": true}` **without** `effort`,
+so OpenCode does not synthesize its own variant list on top of these.
+
+`limit.context` is set to the qualified **32,768**, not the nominal 262,144 that
+`/v1/models` reports: the 32 K window is what has a measured zero-swap
+qualification at 3,392 slots, and advertising more invites a prompt that pushes a
+rank past the 5,222.4 MiB allowance. Raising it requires the corresponding
+long-context qualification.
+
 ## Verification
 
 Unit and router coverage (`Tests/RuntimeTests/`):
 
-- `QwenReasoningSplitTests` — no-think, think, leading newline, tool-call close,
-  unclosed scratchpad, text before the scratchpad, tags split across deltas,
+- `QwenReasoningSplitTests` (11 cases) — no-think, think, leading newline, tool-call
+  close, unclosed scratchpad, text before the scratchpad, tags split across deltas,
   one-character deltas, empty input, option validation/merge.
-- `OpenAIServerTests` — chat separates `reasoning_content` from `content`; text
-  completions return the answer only; `reasoning_effort`/`enable_thinking` reach
-  the formatter; `chat_template_kwargs` override; invalid effort is `400` before
-  rendering; streaming emits reasoning before content.
-- `OpenAIServiceTransportTests` — real installed tokenizer: default prompt says
-  `xhigh`, `low` says `low` and not `xhigh`, `enable_thinking: false` omits the
-  instruction, the ChatML framing is unchanged, and `"max"` throws.
+- `OpenAIServerTests` (29 cases, all green) — includes chat separating
+  `reasoning_content` from `content`; text completions returning the answer only;
+  `reasoning_effort`/`enable_thinking` reaching the formatter; `chat_template_kwargs`
+  overriding; invalid effort rejected as `400` before rendering; streaming emitting
+  reasoning before content.
+- `OpenAIServiceTransportTests` (green) — real installed tokenizer: default prompt
+  says `xhigh`, `low` says `low` and not `xhigh`, `enable_thinking: false` prefills
+  the closed empty block, the ChatML framing is unchanged, and `"max"` throws.
 
-Cluster verification and the recorded prompt run are appended below once the gate
-completes.
+Run on node1 (`swift test -c debug --filter "QwenReasoningSplitTests|OpenAIServerTests|OpenAIServiceTransportTests"`):
+`Test Suite 'OpenAIServerTests' passed`, `'OpenAIServiceTransportTests' passed`,
+`'QwenReasoningSplitTests' passed`, 0 failures.
+
+Cluster verification and the recorded prompt run are appended once the release
+gate completes.
 
 ## Limits
 

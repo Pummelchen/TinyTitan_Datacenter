@@ -4,6 +4,7 @@ Current state: `main` as of 2026-12-12 (the promoted-bf16 dispatch layer landed 
 
 ## Current (V3 — 2026-11-29)
 
+- **[Chat template variables and the reasoning channel (2026-12-12)](2026-12-12-chat-template-reasoning.md)** — what `Qwen/Qwen3.8-Flash-Next` actually ships (`chat_template.jinja` as a standalone file, the `response_template` parser spec, the prefilled `<think>` turn), the `reasoning_effort`/`enable_thinking`/`chat_template_kwargs` surface, and which endpoints expose `reasoning_content`.
 - **[Promoted bf16 dense weights (2026-12-12)](2026-12-12-promoted-bf16-weights.md)** — the eight promoted stems: format, kernels, the fail-closed Q8-reader invariant, every wired consumer, what is deliberately unwired (ANE sidecars, pipeline packs), tests, and the gate before a patched package may run.
 - **[Post-LZMESH experiments (2026-12-11)](2026-12-11-post-lzmesh-experiments.md)** — recovered 2026-12-10 A/Bs plus clean re-tests: ticket sync rejected (4/4 slower), miss-wave and early miss-layer prefetch rejected, prefill LZMESH confirmed as the default.
 - **[Main state reconciliation (2026-12-11)](2026-12-11-main-state-reconciliation.md)** — the four undocumented 2026-12-09/10 commits, corrected ticket-sync default, deployed-binary identity, CLI cache-capacity defaults, unmeasured items, and open decisions.

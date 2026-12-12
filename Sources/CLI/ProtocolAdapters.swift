@@ -147,7 +147,8 @@ extension OpenAIClusterRouter {
         }
         // The adapters surface the answer only; the scratchpad is dropped here
         // rather than leaking `<think>` into a protocol's text field.
-        let split = QwenReasoningSplitter.split(result.text)
+        let split = QwenReasoningSplitter.split(
+            result.text, startsInScratchpad: QwenReasoningSplitter.opensScratchpad(prompt))
         var text = split.content
         var stop = result.finishReason == .length ? "max_tokens" : "end_turn"
         for sequence in stopSequences where !sequence.isEmpty {

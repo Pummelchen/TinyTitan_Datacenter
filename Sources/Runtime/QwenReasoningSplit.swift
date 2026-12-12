@@ -67,7 +67,23 @@ public struct QwenReasoningSplitter: Sendable {
     public private(set) var reasoning = ""
     public private(set) var content = ""
 
-    public init() {}
+    /// `startsInScratchpad` is true when the prompt already ends with an open
+    /// `<think>`, as Qwen 3.8's chat template does for the assistant turn. The
+    /// completion then begins mid-scratchpad and only the closing tag appears.
+    public init(startsInScratchpad: Bool = false) {
+        if startsInScratchpad {
+            state = .thinking
+        }
+    }
+
+    /// Whether a rendered prompt leaves the scratchpad open.
+    public static func opensScratchpad(_ prompt: String) -> Bool {
+        var tail = Substring(prompt)
+        while let last = tail.last, last.isWhitespace {
+            tail = tail.dropLast()
+        }
+        return tail.hasSuffix(openTag)
+    }
 
     public var split: QwenReasoningSplit {
         QwenReasoningSplit(reasoning: reasoning, content: content)
@@ -86,8 +102,10 @@ public struct QwenReasoningSplitter: Sendable {
     }
 
     /// One-shot split of a complete text.
-    public static func split(_ text: String) -> QwenReasoningSplit {
-        var splitter = QwenReasoningSplitter()
+    public static func split(
+        _ text: String, startsInScratchpad: Bool = false
+    ) -> QwenReasoningSplit {
+        var splitter = QwenReasoningSplitter(startsInScratchpad: startsInScratchpad)
         _ = splitter.consume(text)
         _ = splitter.finish()
         return splitter.split

@@ -1,6 +1,15 @@
 import XCTest
 @testable import Runtime
 
+extension QwenReasoningSplitter {
+    fileprivate func splitting(_ text: String) -> QwenReasoningSplit {
+        var copy = self
+        _ = copy.consume(text)
+        _ = copy.finish()
+        return copy.split
+    }
+}
+
 final class QwenReasoningSplitTests: XCTestCase {
     func testAnswerWithoutThinkingIsUnchanged() {
         let split = QwenReasoningSplitter.split("plain answer")
@@ -78,6 +87,22 @@ final class QwenReasoningSplitTests: XCTestCase {
         // `<think>` after the answer started is literal text, not a new block.
         XCTAssertEqual(expected.reasoning, "a<b>c")
         XCTAssertEqual(expected.content, "He said <think> is a tag.")
+    }
+
+    func testPromptOpenedScratchpadStartsInReasoning() {
+        let prompt = "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        XCTAssertTrue(QwenReasoningSplitter.opensScratchpad(prompt))
+        XCTAssertFalse(
+            QwenReasoningSplitter.opensScratchpad(prompt + "\n</think>\n\n"),
+            "the enable_thinking: false prefill is a closed block")
+        XCTAssertFalse(QwenReasoningSplitter.opensScratchpad("plain prompt"))
+
+        // With the tag in the prompt, only the closing tag is generated.
+        let split = QwenReasoningSplitter(
+            startsInScratchpad: true
+        ).splitting("weigh options</think>\n\nAnswer.")
+        XCTAssertEqual(split.reasoning, "weigh options")
+        XCTAssertEqual(split.content, "Answer.")
     }
 
     func testEmptyInputProducesEmptyChannels() {

@@ -642,7 +642,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         let created = Int(Date().timeIntervalSince1970)
         var streamBody = Data()
         var streamStarted = false
-        var splitter = QwenReasoningSplitter()
+        let promptOpensScratchpad = QwenReasoningSplitter.opensScratchpad(prompt)
+        var splitter = QwenReasoningSplitter(startsInScratchpad: promptOpensScratchpad)
 
         func send(_ event: String) throws {
             let data = Data(event.utf8)
@@ -705,7 +706,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 }
                 split = splitter.split
             } else {
-                split = QwenReasoningSplitter.split(result.text)
+                split = QwenReasoningSplitter.split(
+                    result.text, startsInScratchpad: promptOpensScratchpad)
             }
             let usage = usageJSON(result)
             if stream {

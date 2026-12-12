@@ -473,6 +473,45 @@ final class OpenAIServerTests: XCTestCase {
         XCTAssertTrue(stream.hasSuffix("data: [DONE]\n\n"))
     }
 
+    func testTemplatedPromptThatPrefillsThinkStartsInReasoning() throws {
+        // The Qwen chat template ends the assistant turn with `<think>\n`, so the
+        // completion contains only the closing tag.
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, _ in "<|im_start|>assistant\n<think>\n" },
+            generateText: { _, _ in ("weigh options</think>\n\nAnswer.", 3, 6) }
+        )
+        let req = OpenAIChatCompletionRequest(
+            model: "qwen3.8-flash-next-hybrid",
+            messages: [OpenAIChatMessage(role: "user", content: "hi")],
+            maxTokens: 8, stream: false
+        )
+        let object = try jsonObject(
+            router.handle(
+                method: "POST", path: "/v1/chat/completions", body: try JSONEncoder().encode(req)))
+        let message = try XCTUnwrap(
+            (object["choices"] as? [[String: Any]])?.first?["message"] as? [String: Any])
+        XCTAssertEqual(message["content"] as? String, "Answer.")
+        XCTAssertEqual(message["reasoning_content"] as? String, "weigh options")
+    }
+
+    func testAnthropicMessagesDropPrefilledScratchpad() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, _ in "<|im_start|>assistant\n<think>\n" },
+            generateText: { _, _ in ("plan</think>\n\nAnswer.", 3, 6) }
+        )
+        let body = Data("""
+        {"model":"qwen3.8-flash-next-hybrid","max_tokens":16,
+         "messages":[{"role":"user","content":"hi"}]}
+        """.utf8)
+        let object = try jsonObject(
+            router.handle(method: "POST", path: "/v1/messages", body: body))
+        let content = try XCTUnwrap(object["content"] as? [[String: Any]])
+        XCTAssertEqual(content.count, 1)
+        XCTAssertEqual(content.first?["text"] as? String, "Answer.")
+    }
+
     private func jsonObject(_ response: OpenAIHTTPResponse) throws -> [String: Any] {
         XCTAssertEqual(response.statusCode, 200, String(decoding: response.body, as: UTF8.self))
         return try XCTUnwrap(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
