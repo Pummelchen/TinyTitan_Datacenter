@@ -236,9 +236,10 @@ The model card's recommended defaults, all enforced:
 | Repetition penalty | **1.0** | CTRL-style multiplicative penalty on prompt + generated tokens |
 | Prefix caching | **enabled** | `TTDD_PREFIX_CACHE != "0"`; `tryRestorePrefixCache` reuses the longest matching prefix when there is no media, no MTP draft, and ≥2 prompt tokens |
 
-Sampling is real as of `1ddb5efb`: the vocabulary is sharded, so each rank
-contributes its local top-k, the ring all-gathers them, and every rank applies the
-same temperature/nucleus filter and the same seeded draw. See
+Sampling is real as of `1ddb5efb` / `4852a6c3`: the vocabulary is sharded, so each
+rank contributes its local top-k, the ring all-gathers them, and every rank
+applies the same temperature/nucleus/min-p filter, the same penalties and the same
+seeded draw. See
 [the sampler design](2026-12-12-sampling.md). Temperature `0` keeps the exact
 argmax path that the reference gate and every benchmark measure.
 
