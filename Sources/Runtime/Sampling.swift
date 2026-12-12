@@ -20,13 +20,17 @@ public struct SamplingConfiguration: Equatable, Sendable {
     public var presencePenalty: Float
     /// Multiplicative penalty for tokens already seen; `1` disables it.
     public var repetitionPenalty: Float
+    /// Additive penalty per occurrence of a token already seen; `0` disables it.
+    public var frequencyPenalty: Float
+    /// Per-token additive bias applied before sampling (OpenAI `logit_bias`).
+    public var logitBias: [Int: Float]
     /// Seed for the per-token uniform draw.
     public var seed: UInt64
 
     public init(
         temperature: Float = 0, topP: Float = 1, topK: Int = 0,
         minP: Float = 0, presencePenalty: Float = 0, repetitionPenalty: Float = 1,
-        seed: UInt64 = 0
+        frequencyPenalty: Float = 0, logitBias: [Int: Float] = [:], seed: UInt64 = 0
     ) {
         self.temperature = temperature
         self.topP = topP
@@ -34,6 +38,8 @@ public struct SamplingConfiguration: Equatable, Sendable {
         self.minP = minP
         self.presencePenalty = presencePenalty
         self.repetitionPenalty = repetitionPenalty
+        self.frequencyPenalty = frequencyPenalty
+        self.logitBias = logitBias
         self.seed = seed
     }
 
@@ -43,7 +49,8 @@ public struct SamplingConfiguration: Equatable, Sendable {
     /// keep the sampler on; with the card defaults this is exactly the old
     /// argmax path.
     public var appliesPenalties: Bool {
-        presencePenalty != 0 || repetitionPenalty != 1
+        presencePenalty != 0 || repetitionPenalty != 1 || frequencyPenalty != 0
+            || !logitBias.isEmpty
     }
 
     public var isGreedy: Bool {
@@ -74,16 +81,24 @@ public struct SamplingCandidate: Equatable, Sendable {
 public enum TokenSampler {
     /// CTRL-style multiplicative and OpenAI-style additive penalty for one logit.
     public static func penalize(
-        _ logit: Float, seen: Bool, configuration: SamplingConfiguration
+        _ logit: Float, seen: Bool, configuration: SamplingConfiguration,
+        occurrences: Int = 0, token: Int? = nil
     ) -> Float {
-        guard seen else { return logit }
         var value = logit
-        if configuration.repetitionPenalty != 1 {
-            let r = configuration.repetitionPenalty
-            value = value > 0 ? value / r : value * r
+        if seen {
+            if configuration.repetitionPenalty != 1 {
+                let r = configuration.repetitionPenalty
+                value = value > 0 ? value / r : value * r
+            }
+            if configuration.presencePenalty != 0 {
+                value -= configuration.presencePenalty
+            }
+            if configuration.frequencyPenalty != 0 {
+                value -= configuration.frequencyPenalty * Float(occurrences)
+            }
         }
-        if configuration.presencePenalty != 0 {
-            value -= configuration.presencePenalty
+        if let token, let bias = configuration.logitBias[token] {
+            value += bias
         }
         return value
     }

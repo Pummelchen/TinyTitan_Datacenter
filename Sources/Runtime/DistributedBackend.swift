@@ -376,8 +376,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     /// gate and every benchmark run through `transport.globalArgmax`.
     internal private(set) var samplingConfiguration: SamplingConfiguration = .greedy
     private var samplingDraw: UInt64 = 0
-    /// Prompt + generated tokens, for the presence/repetition penalties.
-    private var samplingSeenTokens: Set<Int> = []
+    /// Prompt + generated token counts, for the presence/frequency/repetition penalties.
+    private var samplingSeenTokens: [Int: Int] = [:]
     private var penaltyScratch: [Float] = []
 
     /// Arm sampling for one request. Resets the per-token draw counter so a
@@ -388,7 +388,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     ) {
         samplingConfiguration = configuration
         samplingDraw = 0
-        samplingSeenTokens = Set(history)
+        samplingSeenTokens = [:]
+        for token in history { samplingSeenTokens[token, default: 0] += 1 }
     }
 
     private func sampledDecision(
@@ -405,12 +406,20 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             penaltyScratch.withUnsafeMutableBufferPointer { destination in
                 destination.baseAddress!.update(from: logits, count: shardSize)
             }
-            for token in samplingSeenTokens {
+            for (token, occurrences) in samplingSeenTokens {
                 let index = token - offset
                 guard index >= 0, index < shardSize else { continue }
                 penaltyScratch[index] = TokenSampler.penalize(
                     penaltyScratch[index], seen: true,
-                    configuration: samplingConfiguration)
+                    configuration: samplingConfiguration,
+                    occurrences: occurrences, token: token)
+            }
+            // A bias applies even to a token that has not appeared yet.
+            for (token, bias) in samplingConfiguration.logitBias
+            where samplingSeenTokens[token] == nil {
+                let index = token - offset
+                guard index >= 0, index < shardSize else { continue }
+                penaltyScratch[index] += bias
             }
             local = penaltyScratch.withUnsafeBufferPointer {
                 TokenSampler.localTopK(
@@ -433,7 +442,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         guard choice.logit.isFinite else {
             throw DistributedBackendError.invalidShape("non-finite sampled logit")
         }
-        samplingSeenTokens.insert(Int(choice.token))
+        samplingSeenTokens[Int(choice.token), default: 0] += 1
         return (choice.logit, Int(choice.token))
     }
 

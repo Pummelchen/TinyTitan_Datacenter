@@ -160,6 +160,8 @@ public struct OpenAIModelInfo: Codable, Equatable, Sendable {
     public let meta: Meta?
     /// The bare list, for clients that read it at the top level.
     public let inputModalities: [String]?
+    /// Always null here: this deployment has no planned shutdown.
+    public let shutdownDate: String?
 
     enum CodingKeys: String, CodingKey {
         case id, object, created, architecture, capabilities, meta
@@ -167,6 +169,7 @@ public struct OpenAIModelInfo: Codable, Equatable, Sendable {
         case contextLength = "context_length"
         case maxModelLen = "max_model_len"
         case inputModalities = "input_modalities"
+        case shutdownDate = "shutdown_date"
     }
 
     public init(
@@ -186,6 +189,24 @@ public struct OpenAIModelInfo: Codable, Equatable, Sendable {
         self.capabilities = modelCapabilities.map(Capabilities.init)
         self.meta = modelCapabilities.map(Meta.init)
         self.inputModalities = modelCapabilities?.inputModalities
+        self.shutdownDate = nil
+    }
+
+    /// Explicit nulls: OpenAI always returns `shutdown_date` and the optional
+    /// architecture/capability blocks, so clients can read the keys.
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(object, forKey: .object)
+        try container.encode(created, forKey: .created)
+        try container.encode(ownedBy, forKey: .ownedBy)
+        try container.encode(contextLength, forKey: .contextLength)
+        try container.encode(maxModelLen, forKey: .maxModelLen)
+        try container.encode(architecture, forKey: .architecture)
+        try container.encode(capabilities, forKey: .capabilities)
+        try container.encode(meta, forKey: .meta)
+        try container.encode(inputModalities, forKey: .inputModalities)
+        try container.encode(shutdownDate, forKey: .shutdownDate)
     }
 }
 
@@ -360,6 +381,61 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
     }
 }
 
+/// `stop` is a string or up to four strings in the OpenAI schema.
+public enum OpenAIStopSequence: Equatable, Sendable {
+    case one(String)
+    case many([String])
+
+    public var sequences: [String] {
+        switch self {
+        case .one(let value): value.isEmpty ? [] : [value]
+        case .many(let values): values.filter { !$0.isEmpty }
+        }
+    }
+}
+
+extension OpenAIStopSequence: Codable {
+    public init(from decoder: any Swift.Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let value = try? container.decode(String.self) {
+            self = .one(value)
+            return
+        }
+        self = .many(try container.decode([String].self))
+    }
+
+    public func encode(to encoder: any Swift.Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .one(let value): try container.encode(value)
+        case .many(let values): try container.encode(values)
+        }
+    }
+}
+
+/// `stream_options.include_usage`; the schema's default is `false`.
+public struct OpenAIStreamOptions: Codable, Equatable, Sendable {
+    public let includeUsage: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case includeUsage = "include_usage"
+    }
+
+    public init(includeUsage: Bool? = nil) {
+        self.includeUsage = includeUsage
+    }
+}
+
+/// Only `{"type":"text"}` is accepted; structured output needs constrained
+/// decoding, which this engine does not have.
+public struct OpenAIResponseFormat: Codable, Equatable, Sendable {
+    public let type: String?
+
+    public init(type: String? = nil) {
+        self.type = type
+    }
+}
+
 public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
     public let model: String
     public let messages: [OpenAIChatMessage]
@@ -377,11 +453,19 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
     public let minP: Float?
     public let presencePenalty: Float?
     public let repetitionPenalty: Float?
+    public let frequencyPenalty: Float?
+    public let logitBias: [String: Float]?
+    public let maxCompletionTokens: Int?
+    public let stop: OpenAIStopSequence?
+    public let n: Int?
+    public let streamOptions: OpenAIStreamOptions?
+    public let responseFormat: OpenAIResponseFormat?
     public let seed: Int?
 
     enum CodingKeys: String, CodingKey {
-        case model, messages, stream, temperature, seed
+        case model, messages, stream, temperature, seed, stop, n
         case maxTokens = "max_tokens"
+        case maxCompletionTokens = "max_completion_tokens"
         case reasoningEffort = "reasoning_effort"
         case enableThinking = "enable_thinking"
         case chatTemplateKwargs = "chat_template_kwargs"
@@ -390,6 +474,10 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         case minP = "min_p"
         case presencePenalty = "presence_penalty"
         case repetitionPenalty = "repetition_penalty"
+        case frequencyPenalty = "frequency_penalty"
+        case logitBias = "logit_bias"
+        case streamOptions = "stream_options"
+        case responseFormat = "response_format"
     }
 
     public init(
@@ -402,6 +490,9 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         chatTemplateKwargs: [String: ChatTemplateValue]? = nil,
         temperature: Float? = nil, topP: Float? = nil, topK: Int? = nil,
         minP: Float? = nil, presencePenalty: Float? = nil, repetitionPenalty: Float? = nil,
+        frequencyPenalty: Float? = nil, logitBias: [String: Float]? = nil,
+        maxCompletionTokens: Int? = nil, stop: OpenAIStopSequence? = nil, n: Int? = nil,
+        streamOptions: OpenAIStreamOptions? = nil, responseFormat: OpenAIResponseFormat? = nil,
         seed: Int? = nil
     ) {
         self.model = model
@@ -417,6 +508,13 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         self.minP = minP
         self.presencePenalty = presencePenalty
         self.repetitionPenalty = repetitionPenalty
+        self.frequencyPenalty = frequencyPenalty
+        self.logitBias = logitBias
+        self.maxCompletionTokens = maxCompletionTokens
+        self.stop = stop
+        self.n = n
+        self.streamOptions = streamOptions
+        self.responseFormat = responseFormat
         self.seed = seed
     }
 
@@ -446,22 +544,35 @@ public struct OpenAICompletionRequest: Codable, Equatable, Sendable {
     public let minP: Float?
     public let presencePenalty: Float?
     public let repetitionPenalty: Float?
+    public let frequencyPenalty: Float?
+    public let logitBias: [String: Float]?
+    public let maxCompletionTokens: Int?
+    public let stop: OpenAIStopSequence?
+    public let n: Int?
+    public let streamOptions: OpenAIStreamOptions?
     public let seed: Int?
 
     enum CodingKeys: String, CodingKey {
-        case model, prompt, stream, temperature, seed
+        case model, prompt, stream, temperature, seed, stop, n
         case maxTokens = "max_tokens"
+        case maxCompletionTokens = "max_completion_tokens"
         case topP = "top_p"
         case topK = "top_k"
         case minP = "min_p"
         case presencePenalty = "presence_penalty"
         case repetitionPenalty = "repetition_penalty"
+        case frequencyPenalty = "frequency_penalty"
+        case logitBias = "logit_bias"
+        case streamOptions = "stream_options"
     }
 
     public init(
         model: String, prompt: String, maxTokens: Int?, stream: Bool?,
         temperature: Float? = nil, topP: Float? = nil, topK: Int? = nil,
         minP: Float? = nil, presencePenalty: Float? = nil, repetitionPenalty: Float? = nil,
+        frequencyPenalty: Float? = nil, logitBias: [String: Float]? = nil,
+        maxCompletionTokens: Int? = nil, stop: OpenAIStopSequence? = nil, n: Int? = nil,
+        streamOptions: OpenAIStreamOptions? = nil,
         seed: Int? = nil
     ) {
         self.model = model
@@ -474,6 +585,12 @@ public struct OpenAICompletionRequest: Codable, Equatable, Sendable {
         self.minP = minP
         self.presencePenalty = presencePenalty
         self.repetitionPenalty = repetitionPenalty
+        self.frequencyPenalty = frequencyPenalty
+        self.logitBias = logitBias
+        self.maxCompletionTokens = maxCompletionTokens
+        self.stop = stop
+        self.n = n
+        self.streamOptions = streamOptions
         self.seed = seed
     }
 }
@@ -629,6 +746,17 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 return jsonResponse(200, "OK", ["status": "ready", "model": modelID])
             }
             return errorResponse(503, "Service Unavailable", "cluster not ready", type: "service_unavailable")
+        case ("GET", _) where path.hasPrefix("/v1/models/"):
+            let requested = String(path.dropFirst("/v1/models/".count))
+            guard OpenAIModelIdentity.accepts(requested, configured: modelID) else {
+                return errorResponse(
+                    404, "Not Found", "model '\(requested)' does not exist", code: "model_not_found")
+            }
+            let info = OpenAIModelInfo(modelCapabilities: modelCapabilities)
+            guard let data = try? JSONEncoder().encode(info) else {
+                return errorResponse(500, "Internal Server Error", "failed to encode model")
+            }
+            return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: data)
         case ("GET", "/v1/models"):
             let model = OpenAIModelInfo(
                 id: modelID, created: modelCreated,
@@ -668,29 +796,29 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         guard !req.prompt.isEmpty else {
             return errorResponse(400, "Bad Request", "prompt must not be empty")
         }
-        guard let maxTokens = validatedMaxTokens(req.maxTokens) else {
-            return errorResponse(
-                400, "Bad Request", "max_tokens must be in 1...\(Self.maxGenerationTokens)"
-            )
-        }
-        let sampling: SamplingConfiguration
+        let options: OpenAICommonOptions
         do {
-            sampling = try Self.resolveSampling(
-                temperature: req.temperature.map(Double.init),
-                topP: req.topP.map(Double.init), topK: req.topK,
-                minP: req.minP.map(Double.init),
+            options = try resolveCommonOptions(
+                maxTokens: req.maxTokens, maxCompletionTokens: req.maxCompletionTokens,
+                temperature: req.temperature.map(Double.init), topP: req.topP.map(Double.init),
+                topK: req.topK, minP: req.minP.map(Double.init),
                 presencePenalty: req.presencePenalty.map(Double.init),
                 repetitionPenalty: req.repetitionPenalty.map(Double.init),
-                seed: req.seed)
+                frequencyPenalty: req.frequencyPenalty.map(Double.init),
+                logitBias: req.logitBias, stop: req.stop, n: req.n,
+                streamOptions: req.streamOptions, responseFormat: nil, seed: req.seed)
         } catch {
             return errorResponse(400, "Bad Request", bounded(error))
         }
         return performGeneration(
             prompt: req.prompt,
-            maxTokens: maxTokens,
+            maxTokens: options.maxTokens,
             stream: req.stream == true,
             isChat: false,
-            sampling: sampling,
+            sampling: options.sampling,
+            stopSequences: options.stopSequences,
+            choiceCount: options.choiceCount,
+            includeUsage: options.includeUsage,
             streamEventWriter: streamEventWriter
         )
     }
@@ -715,13 +843,22 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         else {
             return errorResponse(400, "Bad Request", "roles must be system, user, or assistant; system must be first")
         }
-        guard let maxTokens = validatedMaxTokens(req.maxTokens) else {
-            return errorResponse(
-                400, "Bad Request", "max_tokens must be in 1...\(Self.maxGenerationTokens)"
-            )
+        let options: OpenAICommonOptions
+        do {
+            options = try resolveCommonOptions(
+                maxTokens: req.maxTokens, maxCompletionTokens: req.maxCompletionTokens,
+                temperature: req.temperature.map(Double.init), topP: req.topP.map(Double.init),
+                topK: req.topK, minP: req.minP.map(Double.init),
+                presencePenalty: req.presencePenalty.map(Double.init),
+                repetitionPenalty: req.repetitionPenalty.map(Double.init),
+                frequencyPenalty: req.frequencyPenalty.map(Double.init),
+                logitBias: req.logitBias, stop: req.stop, n: req.n,
+                streamOptions: req.streamOptions, responseFormat: req.responseFormat, seed: req.seed)
+        } catch {
+            return errorResponse(400, "Bad Request", bounded(error))
         }
-        let options = req.templateOptions
-        if let effort = options.reasoningEffort,
+        let templateOptions = req.templateOptions
+        if let effort = templateOptions.reasoningEffort,
             !ChatTemplateOptions.supportedReasoningEfforts.contains(effort),
             !ChatTemplateOptions.turnsThinkingOff(effort)
         {
@@ -733,30 +870,21 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         }
         let prompt: String
         do {
-            prompt = try chatPromptFormatter(req.messages, options)
+            prompt = try chatPromptFormatter(req.messages, templateOptions)
         } catch {
             return errorResponse(400, "Bad Request", "unable to render chat prompt: \(bounded(error))")
-        }
-        let sampling: SamplingConfiguration
-        do {
-            sampling = try Self.resolveSampling(
-                temperature: req.temperature.map(Double.init),
-                topP: req.topP.map(Double.init), topK: req.topK,
-                minP: req.minP.map(Double.init),
-                presencePenalty: req.presencePenalty.map(Double.init),
-                repetitionPenalty: req.repetitionPenalty.map(Double.init),
-                seed: req.seed)
-        } catch {
-            return errorResponse(400, "Bad Request", bounded(error))
         }
         let attachments = req.messages.flatMap(\.attachments)
         return performGeneration(
             prompt: prompt,
             attachments: attachments,
-            maxTokens: maxTokens,
+            maxTokens: options.maxTokens,
             stream: req.stream == true,
             isChat: true,
-            sampling: sampling,
+            sampling: options.sampling,
+            stopSequences: options.stopSequences,
+            choiceCount: options.choiceCount,
+            includeUsage: options.includeUsage,
             streamEventWriter: streamEventWriter
         )
     }
@@ -768,16 +896,20 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         stream: Bool,
         isChat: Bool,
         sampling: SamplingConfiguration = .greedy,
+        stopSequences: [String] = [],
+        choiceCount: Int = 1,
+        includeUsage: Bool = true,
         streamEventWriter: ((Data) throws -> Void)?
     ) -> OpenAIHTTPResponse {
-        applySampling(sampling)
-        defer { applySampling(.greedy) }
         let id = "\(isChat ? "chatcmpl" : "cmpl")-\(UUID().uuidString.lowercased())"
         let created = Int(Date().timeIntervalSince1970)
         var streamBody = Data()
         var streamStarted = false
+        defer { applySampling(.greedy) }
         let promptOpensScratchpad = QwenReasoningSplitter.opensScratchpad(prompt)
-        var splitter = QwenReasoningSplitter(startsInScratchpad: promptOpensScratchpad)
+        var choicePayloads: [String] = []
+        var totalPromptTokens = 0
+        var totalCompletionTokens = 0
 
         func send(_ event: String) throws {
             let data = Data(event.utf8)
@@ -789,88 +921,138 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             try send("data: \(object)\n\n")
         }
 
-        // `<think>` text is not answer text. Chat streaming carries it as
-        // `reasoning_content`; text completions stream the answer only.
-        func emit(_ event: QwenReasoningSplitter.Event) throws {
-            switch event {
-            case .reasoning(let text):
-                guard isChat else { return }
-                try sendObject(self.chatChunk(
-                    id: id, created: created,
-                    delta: "\"reasoning_content\":\(self.jsonString(text))",
-                    finishReason: nil, usage: nil
-                ))
-            case .content(let text):
-                if isChat {
-                    try sendObject(self.chatChunk(
-                        id: id, created: created,
-                        delta: "\"content\":\(self.jsonString(text))",
-                        finishReason: nil, usage: nil
-                    ))
-                } else {
-                    try sendObject(self.completionChunk(
-                        id: id, created: created, text: text,
-                        finishReason: nil, usage: nil
-                    ))
-                }
-            }
+        func emitChat(index: Int, field: String, value: String) throws {
+            try sendObject(self.chatChunk(
+                id: id, created: created,
+                delta: "\"\(field)\":\(self.jsonString(value))",
+                finishReason: nil, usage: nil, index: index
+            ))
+        }
+
+        func emitText(index: Int, text: String) throws {
+            try sendObject(self.completionChunk(
+                id: id, created: created, text: text,
+                finishReason: nil, usage: nil, index: index
+            ))
         }
 
         sessionLock.lock()
         defer { sessionLock.unlock() }
         do {
-            if stream, isChat {
-                streamStarted = true
-                try sendObject(chatChunk(
-                    id: id, created: created, delta: "\"role\":\"assistant\",\"content\":\"\"",
-                    finishReason: nil, usage: nil
-                ))
-            }
-            let result = try generateText(prompt, attachments, maxTokens) { delta in
-                guard stream, !delta.isEmpty else { return }
-                streamStarted = true
-                for event in splitter.consume(delta) {
-                    try emit(event)
+            for index in 0..<choiceCount {
+                var choiceSampling = sampling
+                if choiceCount > 1 {
+                    // A seeded multi-choice request must not return N identical
+                    // samples, so each choice consumes the next seed.
+                    choiceSampling.seed = sampling.seed &+ UInt64(index)
                 }
-            }
-            let split: QwenReasoningSplit
-            if stream {
+                applySampling(choiceSampling)
+                var splitter = QwenReasoningSplitter(startsInScratchpad: promptOpensScratchpad)
+                var stopFilter = StopSequenceFilter(stopSequences)
+
+                if stream, isChat {
+                    streamStarted = true
+                    try emitChat(index: index, field: "role", value: "assistant")
+                }
+
+                let result = try generateText(prompt, attachments, maxTokens) { delta in
+                    guard stream, !delta.isEmpty else { return }
+                    streamStarted = true
+                    for event in splitter.consume(delta) {
+                        switch event {
+                        case .reasoning(let text):
+                            guard isChat else { continue }
+                            try emitChat(index: index, field: "reasoning_content", value: text)
+                        case .content(let text):
+                            let safe = stopFilter.feed(text)
+                            guard !safe.isEmpty else { continue }
+                            if isChat {
+                                try emitChat(index: index, field: "content", value: safe)
+                            } else {
+                                try emitText(index: index, text: safe)
+                            }
+                        }
+                    }
+                }
                 for event in splitter.finish() {
-                    try emit(event)
+                    switch event {
+                    case .reasoning(let text):
+                        guard stream, isChat else { continue }
+                        try emitChat(index: index, field: "reasoning_content", value: text)
+                    case .content(let text):
+                        guard stream else { continue }
+                        let safe = stopFilter.feed(text)
+                        guard !safe.isEmpty else { continue }
+                        if isChat {
+                            try emitChat(index: index, field: "content", value: safe)
+                        } else {
+                            try emitText(index: index, text: safe)
+                        }
+                    }
                 }
-                split = splitter.split
-            } else {
-                split = QwenReasoningSplitter.split(
-                    result.text, startsInScratchpad: promptOpensScratchpad)
-            }
-            let usage = usageJSON(result)
-            if stream {
-                streamStarted = true
+
+                let split = stream
+                    ? splitter.split
+                    : QwenReasoningSplitter.split(
+                        result.text, startsInScratchpad: promptOpensScratchpad)
+                var content = split.content
+                if !stopSequences.isEmpty {
+                    if stream {
+                        let tail = stopFilter.finish()
+                        if !tail.isEmpty {
+                            if isChat {
+                                try emitChat(index: index, field: "content", value: tail)
+                            } else {
+                                try emitText(index: index, text: tail)
+                            }
+                        }
+                    } else {
+                        content = stopFilter.feed(split.content) + stopFilter.finish()
+                    }
+                }
+                let finish = stopFilter.stopped ? OpenAIFinishReason.stop : result.finishReason
+                totalPromptTokens = result.promptTokens
+                totalCompletionTokens += result.completionTokens
+
+                if stream {
+                    if isChat {
+                        try sendObject(self.chatChunk(
+                            id: id, created: created, delta: "",
+                            finishReason: finish.rawValue, usage: nil, index: index))
+                    } else {
+                        try sendObject(self.completionChunk(
+                            id: id, created: created, text: "",
+                            finishReason: finish.rawValue, usage: nil, index: index))
+                    }
+                    continue
+                }
+
+                let reasoning = split.optionalReasoning.map {
+                    ",\"reasoning_content\":\(self.jsonString($0))"
+                } ?? ""
                 if isChat {
-                    try sendObject(chatChunk(
-                        id: id, created: created, delta: "",
-                        finishReason: result.finishReason.rawValue, usage: usage
-                    ))
+                    choicePayloads.append(
+                        "{\"index\":\(index),\"message\":{\"role\":\"assistant\",\"content\":\(self.jsonString(content))\(reasoning)},\"finish_reason\":\(self.jsonString(finish.rawValue))}")
                 } else {
-                    try sendObject(completionChunk(
-                        id: id, created: created, text: "",
-                        finishReason: result.finishReason.rawValue, usage: usage
-                    ))
+                    choicePayloads.append(
+                        "{\"text\":\(self.jsonString(content)),\"index\":\(index),\"finish_reason\":\(self.jsonString(finish.rawValue))\(reasoning)}")
+                }
+            }
+
+            let usage = usageJSON(
+                promptTokens: totalPromptTokens, completionTokens: totalCompletionTokens)
+            if stream {
+                if includeUsage {
+                    // OpenAI sends a final chunk with an empty choices array.
+                    try sendObject(
+                        "{\"id\":\(jsonString(id)),\"object\":\"\(isChat ? "chat.completion.chunk" : "text_completion")\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[],\"usage\":\(usage)}")
                 }
                 try send("data: [DONE]\n\n")
                 return OpenAIHTTPResponse(
                     statusCode: 200, statusText: "OK", contentType: "text/event-stream", body: streamBody
                 )
             }
-            let reasoning = split.optionalReasoning.map {
-                ",\"reasoning_content\":\(jsonString($0))"
-            } ?? ""
-            let payload: String
-            if isChat {
-                payload = "{\"id\":\(jsonString(id)),\"object\":\"chat.completion\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\(jsonString(split.content))\(reasoning)},\"finish_reason\":\(jsonString(result.finishReason.rawValue))}],\"usage\":\(usage)}"
-            } else {
-                payload = "{\"id\":\(jsonString(id)),\"object\":\"text_completion\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"text\":\(jsonString(split.content)),\"index\":0,\"finish_reason\":\(jsonString(result.finishReason.rawValue))\(reasoning)}],\"usage\":\(usage)}"
-            }
+            let payload = "{\"id\":\(jsonString(id)),\"object\":\"\(isChat ? "chat.completion" : "text_completion")\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[\(choicePayloads.joined(separator: ","))],\"usage\":\(usage)}"
             return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: Data(payload.utf8))
         } catch let error as OpenAIServerError {
             if stream, streamStarted {
@@ -929,7 +1111,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     static func resolveSampling(
         temperature: Double?, topP: Double?, topK: Int?,
         minP: Double? = nil, presencePenalty: Double? = nil,
-        repetitionPenalty: Double? = nil, seed: Int? = nil
+        repetitionPenalty: Double? = nil, frequencyPenalty: Double? = nil,
+        logitBias: [String: Float]? = nil, seed: Int? = nil
     ) throws -> SamplingConfiguration {
         let resolvedTemperature = temperature ?? 1.0
         guard resolvedTemperature.isFinite, resolvedTemperature >= 0 else {
@@ -955,13 +1138,74 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         guard resolvedRepetition.isFinite, resolvedRepetition > 0 else {
             throw OpenAIServerError.invalidRequest("repetition_penalty must be > 0")
         }
+        let resolvedFrequency = frequencyPenalty ?? 0.0
+        guard resolvedFrequency.isFinite, abs(resolvedFrequency) <= 2 else {
+            throw OpenAIServerError.invalidRequest("frequency_penalty must be in [-2, 2]")
+        }
+        var resolvedBias: [Int: Float] = [:]
+        for (key, value) in logitBias ?? [:] {
+            guard let token = Int(key), token >= 0, token < 248_320,
+                value.isFinite, abs(value) <= 100
+            else {
+                throw OpenAIServerError.invalidRequest(
+                    "logit_bias keys must be token ids and values in [-100, 100]")
+            }
+            resolvedBias[token] = value
+        }
         let resolvedSeed = seed.map { UInt64(bitPattern: Int64($0)) }
             ?? UInt64.random(in: UInt64.min...UInt64.max)
         return SamplingConfiguration(
             temperature: Float(resolvedTemperature), topP: Float(resolvedTopP),
             topK: resolvedTopK, minP: Float(resolvedMinP),
             presencePenalty: Float(resolvedPresence),
-            repetitionPenalty: Float(resolvedRepetition), seed: resolvedSeed)
+            repetitionPenalty: Float(resolvedRepetition),
+            frequencyPenalty: Float(resolvedFrequency), logitBias: resolvedBias,
+            seed: resolvedSeed)
+    }
+
+    /// Parameters both OpenAI generation endpoints share.
+    private struct OpenAICommonOptions {
+        let maxTokens: Int
+        let sampling: SamplingConfiguration
+        let stopSequences: [String]
+        let choiceCount: Int
+        let includeUsage: Bool
+    }
+
+    private func resolveCommonOptions(
+        maxTokens: Int?, maxCompletionTokens: Int?,
+        temperature: Double?, topP: Double?, topK: Int?, minP: Double?,
+        presencePenalty: Double?, repetitionPenalty: Double?, frequencyPenalty: Double?,
+        logitBias: [String: Float]?, stop: OpenAIStopSequence?, n: Int?,
+        streamOptions: OpenAIStreamOptions?, responseFormat: OpenAIResponseFormat?,
+        seed: Int?
+    ) throws -> OpenAICommonOptions {
+        // `max_completion_tokens` is the current field; `max_tokens` stays
+        // accepted for older clients.
+        guard let maxTokens = validatedMaxTokens(maxCompletionTokens ?? maxTokens) else {
+            throw OpenAIServerError.invalidRequest(
+                "max tokens must be in 1...\(Self.maxGenerationTokens)")
+        }
+        if let type = responseFormat?.type, !type.isEmpty, type != "text" {
+            throw OpenAIServerError.invalidRequest(
+                "response_format '\(type)' needs structured outputs, which this server does not implement")
+        }
+        let choiceCount = n ?? 1
+        guard (1...8).contains(choiceCount) else {
+            throw OpenAIServerError.invalidRequest("n must be in 1...8")
+        }
+        let stopSequences = stop?.sequences ?? []
+        guard stopSequences.count <= 4 else {
+            throw OpenAIServerError.invalidRequest("stop accepts at most 4 sequences")
+        }
+        let sampling = try Self.resolveSampling(
+            temperature: temperature, topP: topP, topK: topK, minP: minP,
+            presencePenalty: presencePenalty, repetitionPenalty: repetitionPenalty,
+            frequencyPenalty: frequencyPenalty, logitBias: logitBias, seed: seed)
+        return OpenAICommonOptions(
+            maxTokens: maxTokens, sampling: sampling, stopSequences: stopSequences,
+            choiceCount: choiceCount,
+            includeUsage: streamOptions?.includeUsage ?? false)
     }
 
     private func validatedMaxTokens(_ value: Int?) -> Int? {
@@ -971,7 +1215,11 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     }
 
     private func usageJSON(_ result: OpenAIGenerationResult) -> String {
-        "{\"prompt_tokens\":\(result.promptTokens),\"completion_tokens\":\(result.completionTokens),\"total_tokens\":\(result.promptTokens + result.completionTokens)}"
+        usageJSON(promptTokens: result.promptTokens, completionTokens: result.completionTokens)
+    }
+
+    private func usageJSON(promptTokens: Int, completionTokens: Int) -> String {
+        "{\"prompt_tokens\":\(promptTokens),\"completion_tokens\":\(completionTokens),\"total_tokens\":\(promptTokens + completionTokens)}"
     }
 
     private func completionChunk(
@@ -979,11 +1227,12 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         created: Int,
         text: String,
         finishReason: String?,
-        usage: String?
+        usage: String?,
+        index: Int = 0
     ) -> String {
         let finish = finishReason.map(jsonString) ?? "null"
         let usage = usage ?? "null"
-        return "{\"id\":\(jsonString(id)),\"object\":\"text_completion\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"text\":\(jsonString(text)),\"index\":0,\"finish_reason\":\(finish)}],\"usage\":\(usage)}"
+        return "{\"id\":\(jsonString(id)),\"object\":\"text_completion\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"text\":\(jsonString(text)),\"index\":\(index),\"finish_reason\":\(finish)}],\"usage\":\(usage)}"
     }
 
     private func chatChunk(
@@ -991,11 +1240,12 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         created: Int,
         delta: String,
         finishReason: String?,
-        usage: String?
+        usage: String?,
+        index: Int = 0
     ) -> String {
         let finish = finishReason.map(jsonString) ?? "null"
         let usage = usage ?? "null"
-        return "{\"id\":\(jsonString(id)),\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"index\":0,\"delta\":{\(delta)},\"finish_reason\":\(finish)}],\"usage\":\(usage)}"
+        return "{\"id\":\(jsonString(id)),\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"index\":\(index),\"delta\":{\(delta)},\"finish_reason\":\(finish)}],\"usage\":\(usage)}"
     }
 
     private static func defaultChatPrompt(

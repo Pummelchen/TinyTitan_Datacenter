@@ -112,12 +112,12 @@ extension OpenAIClusterRouter {
 
     private func generate(
         messages: [OpenAIChatMessage], maxTokens: Int,
-        stopSequences: [String] = [], sampling: SamplingConfiguration = .greedy
+        stopSequences: [String] = [], sampling: SamplingConfiguration = .greedy,
+        templateOptions: ChatTemplateOptions = ChatTemplateOptions(preserveThinking: true)
     ) throws -> (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String) {
         applySampling(sampling)
         defer { applySampling(.greedy) }
-        var prompt = try chatPromptFormatter(
-            messages, ChatTemplateOptions(preserveThinking: true))
+        var prompt = try chatPromptFormatter(messages, templateOptions)
         let attachments = messages.flatMap(\.attachments)
         if !attachments.isEmpty {
             // Media markers must sit before the assistant turn; without them the
@@ -237,13 +237,23 @@ extension OpenAIClusterRouter {
         let topP: Double?
         let previousResponseID: String?
         let parallelToolCalls: Bool?
+        let truncation: String?
+        let metadata: [String: String]?
+        struct Reasoning: Decodable { let effort: String? }
+        let reasoning: Reasoning?
+        struct TextConfig: Decodable {
+            struct Format: Decodable { let type: String? }
+            let format: Format?
+        }
+        let text: TextConfig?
 
         enum CodingKeys: String, CodingKey {
-            case model, instructions, input, stream, store, temperature
+            case model, instructions, input, stream, store, temperature, truncation, metadata
             case maxOutputTokens = "max_output_tokens"
             case topP = "top_p"
             case previousResponseID = "previous_response_id"
             case parallelToolCalls = "parallel_tool_calls"
+            case reasoning, text
         }
     }
 
@@ -346,12 +356,21 @@ extension OpenAIClusterRouter {
             return openAIError("input is required")
         }
         let maxTokens = cappedTokens(request.maxOutputTokens ?? 4_096)
+        if let type = request.text?.format?.type, !type.isEmpty, type != "text" {
+            return openAIError(
+                "text.format '\(type)' needs structured outputs, which this server does not implement")
+        }
         let generated: (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String)
         do {
             let sampling = try Self.resolveSampling(
                 temperature: request.temperature, topP: request.topP, topK: nil, seed: nil)
+            let templateOptions = ChatTemplateOptions(
+                enableThinking: true,
+                reasoningEffort: anthropicEffort(request.reasoning?.effort),
+                preserveThinking: true)
             generated = try generate(
-                messages: messages, maxTokens: maxTokens, sampling: sampling)
+                messages: messages, maxTokens: maxTokens, sampling: sampling,
+                templateOptions: templateOptions)
         } catch {
             return openAIError(
                 "generation failed: \(error)", status: 500,
@@ -388,7 +407,8 @@ extension OpenAIClusterRouter {
             "output": [outputItem],
             "parallel_tool_calls": request.parallelToolCalls ?? true,
             "previous_response_id": request.previousResponseID.map { $0 as Any } ?? NSNull(),
-            "reasoning": ["effort": NSNull(), "summary": NSNull()],
+            "reasoning": ["effort": request.reasoning?.effort.map { $0 as Any } ?? NSNull(),
+                          "summary": NSNull()],
             "store": request.store ?? true,
             "temperature": request.temperature ?? 1.0,
             "text": ["format": ["type": "text"], "verbosity": "medium"],
@@ -397,7 +417,7 @@ extension OpenAIClusterRouter {
             "top_p": request.topP ?? 1.0,
             "truncation": "disabled",
             "usage": usage,
-            "metadata": [:],
+            "metadata": request.metadata ?? [:],
             "user": NSNull(),
         ]
         if request.stream == true, let writer = streamEventWriter {
@@ -483,19 +503,40 @@ extension OpenAIClusterRouter {
         let model: String?
         let system: ContentValue?
         let messages: [Message]
+        struct OutputConfig: Decodable {
+            let effort: String?
+        }
+        struct ThinkingConfig: Decodable {
+            let type: String?
+        }
         let maxTokens: Int?
         let stream: Bool?
         let stopSequences: [String]?
         let temperature: Float?
         let topP: Float?
         let topK: Int?
+        let outputConfig: OutputConfig?
+        let thinking: ThinkingConfig?
 
         enum CodingKeys: String, CodingKey {
-            case model, system, messages, stream, temperature
+            case model, system, messages, stream, temperature, thinking
             case maxTokens = "max_tokens"
             case stopSequences = "stop_sequences"
             case topP = "top_p"
             case topK = "top_k"
+            case outputConfig = "output_config"
+        }
+    }
+
+    /// `output_config.effort` (low/medium/high/xhigh/max) onto the template's
+    /// supported efforts (low/medium/xhigh).
+    private func anthropicEffort(_ value: String?) -> String? {
+        switch value?.lowercased() {
+        case nil, "": return nil
+        case "low": return "low"
+        case "medium": return "medium"
+        case "high", "xhigh", "max": return "xhigh"
+        default: return nil
         }
     }
 
@@ -599,25 +640,41 @@ extension OpenAIClusterRouter {
             let sampling = try Self.resolveSampling(
                 temperature: request.temperature.map(Double.init),
                 topP: request.topP.map(Double.init), topK: request.topK, seed: nil)
+            let thinkingOff = request.thinking?.type?.lowercased() == "disabled"
+            let templateOptions = ChatTemplateOptions(
+                enableThinking: thinkingOff ? false : true,
+                reasoningEffort: anthropicEffort(request.outputConfig?.effort),
+                preserveThinking: true)
             generated = try generate(
                 messages: messages, maxTokens: effectiveMax,
-                stopSequences: request.stopSequences ?? [], sampling: sampling)
+                stopSequences: request.stopSequences ?? [], sampling: sampling,
+                templateOptions: templateOptions)
         } catch {
             return anthropicError(
                 "generation failed: \(error)", type: "api_error", status: 500,
                 statusText: "Internal Server Error")
         }
         let messageID = "msg_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let reasoning = generated.reasoning ?? ""
         let usage: [String: Any] = [
             "input_tokens": generated.result.promptTokens,
             "output_tokens": generated.result.completionTokens,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "server_tool_use": NSNull(),
+            "service_tier": NSNull(),
         ]
+        var content: [[String: Any]] = []
+        if !reasoning.isEmpty {
+            content.append(["type": "thinking", "thinking": reasoning, "signature": ""])
+        }
+        content.append(["type": "text", "text": generated.text])
         let message: [String: Any] = [
             "id": messageID,
             "type": "message",
             "role": "assistant",
             "model": modelID,
-            "content": [["type": "text", "text": generated.text]],
+            "content": content,
             "stop_reason": generated.stop,
             "stop_sequence": NSNull(),
             "usage": usage,
@@ -632,24 +689,43 @@ extension OpenAIClusterRouter {
                     "usage": ["input_tokens": generated.result.promptTokens, "output_tokens": 0],
                 ],
             ]
-            let events: [(String, [String: Any])] = [
-                ("message_start", start),
-                ("content_block_start", [
+            var events: [(String, [String: Any])] = [("message_start", start)]
+            var textIndex = 0
+            if !reasoning.isEmpty {
+                events.append(("content_block_start", [
                     "type": "content_block_start", "index": 0,
-                    "content_block": ["type": "text", "text": ""],
-                ]),
-                ("content_block_delta", [
+                    "content_block": ["type": "thinking", "thinking": "", "signature": ""],
+                ]))
+                events.append(("content_block_delta", [
                     "type": "content_block_delta", "index": 0,
-                    "delta": ["type": "text_delta", "text": generated.text],
-                ]),
-                ("content_block_stop", ["type": "content_block_stop", "index": 0]),
-                ("message_delta", [
-                    "type": "message_delta",
-                    "delta": ["stop_reason": generated.stop, "stop_sequence": NSNull()],
-                    "usage": ["output_tokens": generated.result.completionTokens],
-                ]),
-                ("message_stop", ["type": "message_stop"]),
-            ]
+                    "delta": ["type": "thinking_delta", "thinking": reasoning],
+                ]))
+                events.append(("content_block_delta", [
+                    "type": "content_block_delta", "index": 0,
+                    "delta": ["type": "signature_delta", "signature": ""],
+                ]))
+                events.append(("content_block_stop", ["type": "content_block_stop", "index": 0]))
+                textIndex = 1
+            }
+            events.append(("content_block_start", [
+                "type": "content_block_start", "index": textIndex,
+                "content_block": ["type": "text", "text": ""],
+            ]))
+            events.append(("content_block_delta", [
+                "type": "content_block_delta", "index": textIndex,
+                "delta": ["type": "text_delta", "text": generated.text],
+            ]))
+            events.append(("content_block_stop", ["type": "content_block_stop", "index": textIndex]))
+            events.append(("message_delta", [
+                "type": "message_delta",
+                "delta": ["stop_reason": generated.stop, "stop_sequence": NSNull()],
+                "usage": [
+                    "output_tokens": generated.result.completionTokens,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                ],
+            ]))
+            events.append(("message_stop", ["type": "message_stop"]))
             do {
                 for (type, object) in events {
                     try writer(frame(event: type, object: object))
