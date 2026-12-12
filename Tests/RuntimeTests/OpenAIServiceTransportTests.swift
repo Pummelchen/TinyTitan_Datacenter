@@ -80,6 +80,24 @@ final class OpenAIServiceTransportTests: XCTestCase {
         XCTAssertEqual(try decoder.finish(), "")
     }
 
+    func testNonMonotonicTokenStreamNeverFailsAndFinishesExact() async throws {
+        let root = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "Downloads/TTDD/models/qwen38-flash-next-hybrid/tokenizer")
+        guard FileManager.default.fileExists(atPath: root.appendingPathComponent("tokenizer.json").path) else {
+            throw XCTSkip("installed model tokenizer is unavailable")
+        }
+        let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
+        // Tail of the sequence that aborted an 8,205-token promoted-weight answer
+        // with `nonMonotonicDetokenization(token: 29545)`.
+        let observed = [8553, 8, 735, 189551, 318, 28767, 8, 735, 198, 91, 5342, 735, 2765, 248, 254, 29545]
+        var decoder = QwenIncrementalDetokenizer(tokenizer: tokenizer)
+        for token in observed {
+            XCTAssertNoThrow(try decoder.append(token))
+        }
+        _ = try decoder.finish()
+        XCTAssertEqual(decoder.text, tokenizer.decode(observed, skipSpecialTokens: true))
+    }
+
     func testHTTPParserAcceptsExactBodyAndRejectsMalformedLengths() throws {
         let valid = try OpenAIHTTPRequest.parse(Data(
             "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}".utf8
