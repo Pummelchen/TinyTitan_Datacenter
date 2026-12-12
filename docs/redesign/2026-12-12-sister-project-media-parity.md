@@ -53,8 +53,11 @@ Binary `e5c9516d`, frozen gate **exact** on the promoted default, all four nodes
 - **Video, live.** `media_test/videos/04762492.mp4` (a hand holding a smartphone)
   answers **`phone`**, 410 prompt tokens, 44 s — with frames decoded under the new
   bound rather than at source resolution.
-- The 75-file corpus matrix (`ttdd media-check --encode --require-encode`) is
-  recorded in the run log; `TTDD_PDF_PAGE_EDGE=512` restores the old raster.
+- **75/75** on the committed corpus through the Metal tower
+  (`ttdd media-check --encode --require-encode`): sidecar present, one PDF page
+  costs **736 visual tokens** and 9-12 s of tower time at 1024 (it was ~176-206
+  at 512), and the whole matrix peaks at **372.9 MiB**. `TTDD_PDF_PAGE_EDGE=512`
+  restores the cheap raster for operators who prefer throughput.
 
 ## Not ported
 
