@@ -82,10 +82,15 @@ public struct QwenIncrementalDetokenizer: Sendable {
         }
         let decoded = tokenizer.decode(tokens, skipSpecialTokens: true)
         guard decoded.hasPrefix(text) else {
-            throw QwenRawTokenizerError.nonMonotonicDetokenization(
-                token: token,
-                recentTokens: Array(tokens.suffix(16))
-            )
+            // Tokenizer output is not prefix-monotonic across arbitrary token
+            // boundaries (byte-level BPE can re-render an earlier byte when a
+            // following token completes a character, and special tokens can be
+            // dropped from the middle). Re-anchor instead of failing the
+            // request: emit nothing for this token and let later appends and
+            // `finish()` carry the authoritative text.
+            windowStart = max(0, tokens.count - 4)
+            windowBaseText = tokenizer.decode(Array(tokens[windowStart...]), skipSpecialTokens: true)
+            return ""
         }
         let delta = String(decoded.dropFirst(text.count))
         let emitted = delta.hasSuffix("\u{FFFD}") ? String(delta.dropLast()) : delta
@@ -97,13 +102,11 @@ public struct QwenIncrementalDetokenizer: Sendable {
 
     public mutating func finish() throws -> String {
         let decoded = tokenizer.decode(tokens, skipSpecialTokens: true)
-        guard decoded.hasPrefix(text) else {
-            throw QwenRawTokenizerError.nonMonotonicDetokenization(
-                token: tokens.last ?? -1,
-                recentTokens: Array(tokens.suffix(16))
-            )
-        }
-        let delta = String(decoded.dropFirst(text.count))
+        // The full decode is authoritative. If an earlier boundary re-rendered
+        // text, emit only what extends the already-delivered prefix; the stored
+        // text is always the exact decode.
+        let common = decoded.commonPrefix(with: text).count
+        let delta = String(decoded.dropFirst(common))
         text = decoded
         return delta
     }
