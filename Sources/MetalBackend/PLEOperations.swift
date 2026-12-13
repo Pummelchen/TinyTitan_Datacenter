@@ -71,7 +71,7 @@ extension MetalOps {
         let gated = try context.makeSharedBuffer(byteCount: channels * 4)
         let normalized = try context.makeSharedBuffer(byteCount: channels * 4)
 
-        guard let convert = commandBuffer.makeComputeCommandEncoder() else {
+        guard let convert = context.makeDecodeComputeEncoder(commandBuffer) else {
             throw MetalBackendError.encoderCreationFailed
         }
         var embedCount = UInt32(embeddingDim)
@@ -106,7 +106,7 @@ extension MetalOps {
             hiddenDim: D, eps: eps
         )
 
-        guard let gateEncoder = commandBuffer.makeComputeCommandEncoder() else {
+        guard let gateEncoder = context.makeDecodeComputeEncoder(commandBuffer) else {
             throw MetalBackendError.encoderCreationFailed
         }
         var dimU = UInt32(D)
@@ -129,7 +129,7 @@ extension MetalOps {
             wide: gated, gammaBF16: normConvBF16, out: normalized,
             hiddenDim: D, eps: eps
         )
-        guard let convEncoder = commandBuffer.makeComputeCommandEncoder() else {
+        guard let convEncoder = context.makeDecodeComputeEncoder(commandBuffer) else {
             throw MetalBackendError.encoderCreationFailed
         }
         var channelsU = UInt32(channels)

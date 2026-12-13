@@ -127,13 +127,14 @@ public final class ExpertLZMESHStore: @unchecked Sendable {
             }
             return (r, list)
         }
-        guard let parsed,
-              let rdr = try? NVMeSliceReader(
+        guard let parsed else { return nil }
+        let needsLZMESHDecode = parsed.entries.contains { $0.compressedBytes > 0 }
+        guard let rdr = try? NVMeSliceReader(
                   fileURL: binURL,
                   workerCount: 4,
                   useNoCache: true,
                   metalDevice: nil,
-                  enableLZMESHDecompression: true
+                  enableLZMESHDecompression: needsLZMESHDecode
               )
         else { return nil }
 

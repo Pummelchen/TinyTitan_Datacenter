@@ -115,6 +115,29 @@ internal struct DecodePLEHandles {
     let conv: MTLBuffer
 }
 
+internal struct PrefillBatchAttentionScratch {
+    let gdnBatchQBuf: MTLBuffer
+    let gdnBatchKBuf: MTLBuffer
+    let gdnBatchVBuf: MTLBuffer
+    let gdnBatchZBuf: MTLBuffer
+    let gdnBatchABuf: MTLBuffer
+    let gdnBatchBBuf: MTLBuffer
+    let gdnBatchGatedBuf: MTLBuffer
+
+    init(context: MetalContext, configuration: DistributedBackendConfiguration) throws {
+        let maxB = DistributedBackend.maxBatchTokens
+        let localQ = configuration.gdnLocalKeyHeads * configuration.gdnKeyDim
+        let localV = configuration.gdnLocalValueHeads * configuration.gdnValueDim
+        self.gdnBatchQBuf = try context.makeSharedBuffer(byteCount: maxB * localQ * 4, allowHeap: false)
+        self.gdnBatchKBuf = try context.makeSharedBuffer(byteCount: maxB * localQ * 4, allowHeap: false)
+        self.gdnBatchVBuf = try context.makeSharedBuffer(byteCount: maxB * localV * 4, allowHeap: false)
+        self.gdnBatchZBuf = try context.makeSharedBuffer(byteCount: maxB * localV * 4, allowHeap: false)
+        self.gdnBatchABuf = try context.makeSharedBuffer(byteCount: maxB * configuration.gdnLocalValueHeads * 4, allowHeap: false)
+        self.gdnBatchBBuf = try context.makeSharedBuffer(byteCount: maxB * configuration.gdnLocalValueHeads * 4, allowHeap: false)
+        self.gdnBatchGatedBuf = try context.makeSharedBuffer(byteCount: maxB * localV * 4, allowHeap: false)
+    }
+}
+
 final class DistributedBackendAdditionalState {
     var gdnPositions: [Int]
     var qsaPositions: [Int]
@@ -139,13 +162,7 @@ final class DistributedBackendAdditionalState {
     let gdnYBuf: MTLBuffer
     let gdnGatedBuf: MTLBuffer
     let gdnOutBuf: MTLBuffer
-    let gdnBatchQBuf: MTLBuffer
-    let gdnBatchKBuf: MTLBuffer
-    let gdnBatchVBuf: MTLBuffer
-    let gdnBatchZBuf: MTLBuffer
-    let gdnBatchABuf: MTLBuffer
-    let gdnBatchBBuf: MTLBuffer
-    let gdnBatchGatedBuf: MTLBuffer
+    var prefillBatchScratch: PrefillBatchAttentionScratch?
     let qsaQBuf: MTLBuffer
     let qsaKBuf: MTLBuffer
     let qsaVBuf: MTLBuffer
@@ -159,6 +176,9 @@ final class DistributedBackendAdditionalState {
     let qsaFusedInProjOutBuf: MTLBuffer
     let pleInBuf: MTLBuffer
     let pleOutBuf: MTLBuffer
+    let attnReducedRingBuf: MTLBuffer
+    var attnReducedRingCursor: Int = 0
+    static let attnReducedRingSlots = 256
     var gdnFusedInProjWeights: [Int: GDNFusedInProjWeight] = [:]
     var qsaFusedInProjWeights: [Int: QSAFusedInProjWeight] = [:]
     var pleFusedProjWeight: PLEFusedProjWeight?
@@ -170,10 +190,15 @@ final class DistributedBackendAdditionalState {
     var decodeQSAHandles: [DecodeQSAHandles?] = Array(repeating: nil, count: 48)
     var decodePLEHandles: DecodePLEHandles?
     var pendingFusedPLEAndGDN1CB: MTLCommandBuffer?
+    var pendingDecodeMegaChunk1: PreCommittedDecodeMegaChunk?
+    var pendingPreCommittedLayer1: PreCommittedLayerAttnRouterCB?
     var attnInjectPrecomputedLayer: Int = -1
+    var mlpInjectPrecomputedLayer: Int = -1
     let qsaScoresScratch: MTLBuffer
     let qsaKeepScratch: MTLBuffer
     let plePrefetchScratch: UnsafeMutableRawPointer
+    let pleDecodeScratch: UnsafeMutablePointer<Float>
+    private let pleDecodeScratchCount: Int
     var plePrefetchHandle: NVMeAsyncReadHandle?
     var plePrefetchToken: Int = -1
     var plePrefetchPrevCount: Int = -1
@@ -192,7 +217,7 @@ final class DistributedBackendAdditionalState {
         qsaHeadDim = configuration.qsaHeadDim
         indexerHeadDim = configuration.indexerHeadDim
         indexerBlockRatio = configuration.indexerCompressRatio
-        let initialSeq = min(configuration.maxSeqLen, 4096)
+        let initialSeq = min(configuration.maxSeqLen, 1024)
         allocatedSeqLen = initialSeq
         let groups = (configuration.qsaHeadDim + 63) / 64
         let affineBytes = initialSeq * configuration.qsaLocalKVHeads * groups * 2
@@ -225,14 +250,7 @@ final class DistributedBackendAdditionalState {
         gdnYBuf = try context.makeSharedBuffer(byteCount: localV * 4)
         gdnGatedBuf = try context.makeSharedBuffer(byteCount: localV * 4)
         gdnOutBuf = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
-        let maxB = DistributedBackend.maxBatchTokens
-        gdnBatchQBuf = try context.makeSharedBuffer(byteCount: maxB * localQ * 4)
-        gdnBatchKBuf = try context.makeSharedBuffer(byteCount: maxB * localQ * 4)
-        gdnBatchVBuf = try context.makeSharedBuffer(byteCount: maxB * localV * 4)
-        gdnBatchZBuf = try context.makeSharedBuffer(byteCount: maxB * localV * 4)
-        gdnBatchABuf = try context.makeSharedBuffer(byteCount: maxB * configuration.gdnLocalValueHeads * 4)
-        gdnBatchBBuf = try context.makeSharedBuffer(byteCount: maxB * configuration.gdnLocalValueHeads * 4)
-        gdnBatchGatedBuf = try context.makeSharedBuffer(byteCount: maxB * localV * 4)
+        prefillBatchScratch = nil
         let qsaLocalQ = configuration.qsaLocalQHeads * 2 * configuration.qsaHeadDim
         let qsaLocalKV = configuration.qsaLocalKVHeads * configuration.qsaHeadDim
         let qsaIQRows = configuration.indexerHeads * configuration.indexerHeadDim
@@ -247,13 +265,17 @@ final class DistributedBackendAdditionalState {
         qsaOutBuf = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
         qsaKeepAllOnesBuf = try context.makeSharedBuffer(byteCount: max(1, configuration.indexerBudget))
         memset(qsaKeepAllOnesBuf.contents(), 1, max(1, configuration.indexerBudget))
+        let initialScratchLen = min(configuration.maxSeqLen, 4096)
         qsaScoresScratch = try context.makeSharedBuffer(
-            byteCount: max(16, (configuration.maxSeqLen / max(1, configuration.indexerCompressRatio) + 4) * 4)
+            byteCount: max(16, (initialScratchLen / max(1, configuration.indexerCompressRatio) + 4) * 4)
         )
-        qsaKeepScratch = try context.makeSharedBuffer(byteCount: max(16, configuration.maxSeqLen))
+        qsaKeepScratch = try context.makeSharedBuffer(byteCount: max(16, initialScratchLen))
         plePrefetchScratch = UnsafeMutableRawPointer.allocate(
             byteCount: max(64, 4 * configuration.pleHeadDim * 2), alignment: 64
         )
+        let wideCount = max(16, configuration.hcStreams * configuration.hiddenDim)
+        pleDecodeScratchCount = 3 * wideCount
+        pleDecodeScratch = UnsafeMutablePointer<Float>.allocate(capacity: pleDecodeScratchCount)
         let gdnFusedRows = localQ * 2 + localV * 2 + configuration.gdnLocalValueHeads * 2
         gdnFusedInProjOutBuf = try context.makeSharedBuffer(byteCount: gdnFusedRows * 4)
         let qsaFusedRows = qsaLocalQ + qsaLocalKV * 2 + qsaIQRows + qsaIKRows
@@ -262,16 +284,30 @@ final class DistributedBackendAdditionalState {
         let pleOutRows = configuration.hcStreams * configuration.hiddenDim + configuration.hiddenDim
         pleInBuf = try context.makeSharedBuffer(byteCount: pleEmbDim * 4)
         pleOutBuf = try context.makeSharedBuffer(byteCount: pleOutRows * 4)
+        attnReducedRingBuf = try context.makeSharedBuffer(
+            byteCount: Self.attnReducedRingSlots * configuration.hiddenDim * 4,
+            allowHeap: false
+        )
     }
 
     deinit {
         try? plePrefetchHandle?.wait()
         plePrefetchScratch.deallocate()
+        pleDecodeScratch.deallocate()
+    }
+
+    func ensurePrefillBatchScratch(
+        context: MetalContext, configuration: DistributedBackendConfiguration
+    ) throws -> PrefillBatchAttentionScratch {
+        if let existing = prefillBatchScratch { return existing }
+        let created = try PrefillBatchAttentionScratch(context: context, configuration: configuration)
+        prefillBatchScratch = created
+        return created
     }
 
     func ensureSeqCapacity(_ requiredPositions: Int, context: MetalContext) throws {
         guard requiredPositions > allocatedSeqLen else { return }
-        var newLen = max(allocatedSeqLen, 4096)
+        var newLen = max(allocatedSeqLen, 1024)
         while newLen < requiredPositions && newLen < maxSeqLen {
             newLen = min(maxSeqLen, newLen * 2)
         }
@@ -282,7 +318,7 @@ final class DistributedBackendAdditionalState {
         func grow(_ arr: inout [MTLBuffer], newBytes: Int) throws {
             for i in 0..<arr.count {
                 let old = arr[i]
-                let fresh = try context.makeSharedBuffer(byteCount: newBytes)
+                let fresh = try context.makeSharedBuffer(byteCount: newBytes, allowHeap: false)
                 memcpy(fresh.contents(), old.contents(), min(old.length, newBytes))
                 if newBytes > old.length {
                     memset(fresh.contents().advanced(by: old.length), 0, newBytes - old.length)
@@ -296,6 +332,7 @@ final class DistributedBackendAdditionalState {
         try grow(&qsaVBiases, newBytes: newAffineBytes)
         try grow(&qsaPooledIndexKeys, newBytes: newPooledBytes)
         allocatedSeqLen = newLen
+        context.commitResidencySet()
     }
 
     func checkpoint(
@@ -502,7 +539,7 @@ extension DistributedBackend: DistributedQSAObserving {
             for i in 0..<embeddingDim { inPtr[i] = Float(gathered[i]) }
             let outRows = wide + configuration.hiddenDim
             try gpu("ple.fused_kv") { command in
-                guard let enc = command.makeComputeCommandEncoder() else {
+                guard let enc = context.makeDecodeComputeEncoder(command) else {
                     throw MetalBackendError.encoderCreationFailed
                 }
                 dispatchPLEKeyValueGEMV(
@@ -558,7 +595,7 @@ extension DistributedBackend: DistributedQSAObserving {
             named: prefix + ".key_proj.weight", logicalRange: nil, logicalDimension: 0
         )
         let q8Rows = (keyIsBF16 ? 0 : wide) + dim
-        let buf = try context.makeSharedBuffer(byteCount: q8Rows * rowStride)
+        let buf = try context.makeImmutableWeightBuffer(byteCount: q8Rows * rowStride)
         let dst = buf.contents()
         var dstOff = 0
         if !keyIsBF16 {
@@ -671,6 +708,18 @@ extension DistributedBackend: DistributedQSAObserving {
         return cb
     }
 
+    public func consumePendingDecodeMegaChunk1() -> PreCommittedDecodeMegaChunk? {
+        let chunk = additionalState.pendingDecodeMegaChunk1
+        additionalState.pendingDecodeMegaChunk1 = nil
+        return chunk
+    }
+
+    public func consumePendingPreCommittedLayer1() -> PreCommittedLayerAttnRouterCB? {
+        let pre = additionalState.pendingPreCommittedLayer1
+        additionalState.pendingPreCommittedLayer1 = nil
+        return pre
+    }
+
     public func executePLEFromGPUDecode(
         token: Int,
         previousTokens: [Int],
@@ -739,17 +788,24 @@ extension DistributedBackend: DistributedQSAObserving {
             let gdn1Handles = try ensureDecodeGDNHandles(layer: 1)
             if let command = context.commandQueue.makeCommandBufferWithUnretainedReferences()
                 ?? context.commandQueue.makeCommandBuffer(),
-               let enc = command.makeComputeCommandEncoder()
+               let enc = context.makeDecodeComputeEncoder(command)
             {
-                dispatchDenseGEMV(
-                    isBF16: l0InjectIsBF16, encoder: enc,
-                    weights: l0InjectWeight, x: state.normedWide, y: scratchHCLogits,
-                    rows: streams, cols: wide
-                   )
+                let l0Logits: MTLBuffer
+                if additionalState.mlpInjectPrecomputedLayer == 0 {
+                    additionalState.mlpInjectPrecomputedLayer = -1
+                    l0Logits = scratchMLPInjectLogits
+                } else {
+                    dispatchDenseGEMV(
+                        isBF16: l0InjectIsBF16, encoder: enc,
+                        weights: l0InjectWeight, x: state.normedWide, y: scratchHCLogits,
+                        rows: streams, cols: wide
+                    )
+                    l0Logits = scratchHCLogits
+                }
                 MetalOps.dispatchHCWriteInjectLogits(
                     context: context, encoder: enc,
                     wide: state.wideResidual, blockOut: layer0MOEBuf,
-                    logits: scratchHCLogits, hiddenDim: dim, streams: streams
+                    logits: l0Logits, hiddenDim: dim, streams: streams
                 )
                 dispatchPLEKeyValueGEMV(
                     weights: fusedPLEWeight, encoder: enc,
@@ -779,19 +835,44 @@ extension DistributedBackend: DistributedQSAObserving {
         let normQuery = cachedPLEBF16Floats(named: "norm_query", buffer: normQueryBuf)
         let normConv = cachedPLEBF16Floats(named: "norm_conv", buffer: normConvBuf)
         let convWeight = cachedPLEBF16Floats(named: "conv1d", buffer: convBuf)
-        try gpu("ple.fused_l0_kv") { command in
-            guard let enc = command.makeComputeCommandEncoder() else {
+        additionalState.pendingDecodeMegaChunk1 = nil
+        additionalState.pendingPreCommittedLayer1 = nil
+        let curPos = additionalState.gdnPositions[1]
+        let megaCfg = DistributedBackend.megaCBChunkSize
+        let canPreCommitChunk1 = megaCfg >= 2
+            && !CausalProfiler.shared.enabled
+            && canUseDecodeMegaChunk(startLayer: 1, count: min(megaCfg, 47), position: curPos)
+        let canPreCommitLayer1 = !canPreCommitChunk1
+            && !CausalProfiler.shared.enabled
+            && canPreCommitLayerAttnRouter(layer: 1, position: curPos)
+        try gpu("ple.fused_l0_kv", whileWaiting: canPreCommitChunk1 ? { [self] in
+            additionalState.pendingDecodeMegaChunk1 = try makeAndCommitDecodeMegaChunk(
+                startLayer: 1, count: min(megaCfg, 47), position: curPos, firstPendingMLPWriteLayer: nil
+            )
+        } : (canPreCommitLayer1 ? { [self] in
+            additionalState.pendingPreCommittedLayer1 = try makeAndCommitLayerAttnRouterCB(
+                layer: 1, position: curPos, pendingMLPWriteLayer: nil
+            )
+        } : nil)) { command in
+            guard let enc = context.makeDecodeComputeEncoder(command) else {
                 throw MetalBackendError.encoderCreationFailed
             }
-            dispatchDenseGEMV(
-                isBF16: l0InjectIsBF16, encoder: enc,
-                weights: l0InjectWeight, x: state.normedWide, y: scratchHCLogits,
-                rows: streams, cols: wide
-               )
+            let l0Logits: MTLBuffer
+            if additionalState.mlpInjectPrecomputedLayer == 0 {
+                additionalState.mlpInjectPrecomputedLayer = -1
+                l0Logits = scratchMLPInjectLogits
+            } else {
+                dispatchDenseGEMV(
+                    isBF16: l0InjectIsBF16, encoder: enc,
+                    weights: l0InjectWeight, x: state.normedWide, y: scratchHCLogits,
+                    rows: streams, cols: wide
+                )
+                l0Logits = scratchHCLogits
+            }
             MetalOps.dispatchHCWriteInjectLogits(
                 context: context, encoder: enc,
                 wide: state.wideResidual, blockOut: layer0MOEBuf,
-                logits: scratchHCLogits, hiddenDim: dim, streams: streams
+                logits: l0Logits, hiddenDim: dim, streams: streams
             )
             dispatchPLEKeyValueGEMV(
                 weights: fusedPLEWeight, encoder: enc,
@@ -809,10 +890,10 @@ extension DistributedBackend: DistributedQSAObserving {
         let valPtr = UnsafePointer(kvPtr).advanced(by: wide)
         let histPtr = additionalState.pleState.history.contents().bindMemory(to: Float.self, capacity: 9 * wide)
         let nextHistPtr = additionalState.pleState.nextHistory.contents().bindMemory(to: Float.self, capacity: 9 * wide)
-        // Use scratchBatchWide / scratchBatchAttnNorm / scratchBatchMLPNorm (each >= 10,240 floats, unused in B=1 decode) as zero-alloc scratch!
-        let keyNormedPtr = scratchBatchWide.contents().bindMemory(to: Float.self, capacity: wide)
-        let queryNormedPtr = scratchBatchAttnNorm.contents().bindMemory(to: Float.self, capacity: wide)
-        let gatedPtr = scratchBatchMLPNorm.contents().bindMemory(to: Float.self, capacity: wide)
+        // Use dedicated preallocated CPU heap scratch (zero MTLBuffer dependency, zero per-token alloc!).
+        let keyNormedPtr = additionalState.pleDecodeScratch
+        let queryNormedPtr = additionalState.pleDecodeScratch.advanced(by: wide)
+        let gatedPtr = additionalState.pleDecodeScratch.advanced(by: 2 * wide)
 
         normKey.withUnsafeBufferPointer { nkBuf in
             normQuery.withUnsafeBufferPointer { nqBuf in
@@ -1150,7 +1231,7 @@ extension DistributedBackend: DistributedQSAObserving {
                 }
                 convBytes += try cachedShardData(placement: conv, byteCount: rows * 4 * 2)
             }
-            let buf = try buffer(convBytes)
+            let buf = try buffer(convBytes, allowHeap: true)
             additionalState.gdnConvWeights[layer] = buf
             convBuffer = buf
         }
@@ -1238,7 +1319,10 @@ extension DistributedBackend: DistributedQSAObserving {
         else {
             throw DistributedBackendError.commandBufferCreationFailed
         }
-        try encodeGDNFastIntoCommandBuffer(command, layer: layer, handles: h, pendingMLPWriteBuf: pendingWriteBuf)
+        try encodeGDNFastIntoCommandBuffer(
+            command, layer: layer, handles: h,
+            pendingMLPWriteLayer: pendingMLPWriteLayer, pendingMLPWriteBuf: pendingWriteBuf
+        )
         if Self.commandLabelsEnabled { command.label = "gdn.\(layer)" }
         return command
     }
@@ -1282,6 +1366,7 @@ extension DistributedBackend: DistributedQSAObserving {
         _ command: MTLCommandBuffer,
         layer: Int,
         handles h: DecodeGDNHandles,
+        pendingMLPWriteLayer: Int? = nil,
         pendingMLPWriteBuf: (injectWeight: MTLBuffer, injectIsBF16: Bool, moeBuf: MTLBuffer)?
     ) throws {
         let localQ = configuration.gdnLocalKeyHeads * configuration.gdnKeyDim
@@ -1295,19 +1380,26 @@ extension DistributedBackend: DistributedQSAObserving {
         let zOff = qkvCount * 4
         let aOff = (qkvCount + localV) * 4
         let bOff = (qkvCount + localV + localVH) * 4
-        guard let enc = command.makeComputeCommandEncoder() else {
+        guard let enc = context.makeDecodeComputeEncoder(command) else {
             throw MetalBackendError.encoderCreationFailed
         }
         if let pending = pendingMLPWriteBuf {
-            dispatchDenseGEMV(
-                isBF16: pending.injectIsBF16, encoder: enc,
-                weights: pending.injectWeight, x: state.normedWide, y: scratchHCLogits,
-                rows: configuration.hcStreams, cols: wide
-               )
+            let mlpLogits: MTLBuffer
+            if let prevLayer = pendingMLPWriteLayer, additionalState.mlpInjectPrecomputedLayer == prevLayer {
+                additionalState.mlpInjectPrecomputedLayer = -1
+                mlpLogits = scratchMLPInjectLogits
+            } else {
+                dispatchDenseGEMV(
+                    isBF16: pending.injectIsBF16, encoder: enc,
+                    weights: pending.injectWeight, x: state.normedWide, y: scratchHCLogits,
+                    rows: configuration.hcStreams, cols: wide
+                )
+                mlpLogits = scratchHCLogits
+            }
             if MetalContext.useFusedInjectNorm {
                 MetalOps.dispatchHCWriteInjectAndRMSNorm(
                     context: context, encoder: enc,
-                    wide: state.wideResidual, blockOut: pending.moeBuf, logits: scratchHCLogits,
+                    wide: state.wideResidual, blockOut: pending.moeBuf, logits: mlpLogits,
                     gammaBF16: h.attnNorm, out: state.normedWide,
                     hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams, roundToFP16: true
                 )
@@ -1315,7 +1407,7 @@ extension DistributedBackend: DistributedQSAObserving {
                 MetalOps.dispatchHCWriteInjectLogits(
                     context: context, encoder: enc,
                     wide: state.wideResidual, blockOut: pending.moeBuf,
-                    logits: scratchHCLogits, hiddenDim: configuration.hiddenDim,
+                    logits: mlpLogits, hiddenDim: configuration.hiddenDim,
                     streams: configuration.hcStreams
                 )
                 MetalOps.dispatchHCGroupedRMSNorm(
@@ -1417,7 +1509,7 @@ extension DistributedBackend: DistributedQSAObserving {
         let concurrentTail = MetalContext.useConcurrentEncoders && Self.preAttnInjectEnabled
         if concurrentTail {
             enc.endEncoding()
-            guard let tailEnc = command.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+            guard let tailEnc = context.makeDecodeComputeEncoder(command, concurrent: true) else {
                 throw MetalBackendError.encoderCreationFailed
             }
             MetalOps.dispatchInlineQ8GEMV(
@@ -1428,7 +1520,7 @@ extension DistributedBackend: DistributedQSAObserving {
             )
             dispatchDenseGEMV(
                 isBF16: h.attnInjectIsBF16, encoder: tailEnc,
-                weights: h.attnInject, x: state.normedWide, y: scratchHCLogits,
+                weights: h.attnInject, x: state.normedWide, y: scratchAttnInjectLogits,
                 rows: configuration.hcStreams, cols: wide
                )
             tailEnc.endEncoding()
@@ -1442,7 +1534,7 @@ extension DistributedBackend: DistributedQSAObserving {
             if Self.preAttnInjectEnabled {
                 dispatchDenseGEMV(
                     isBF16: h.attnInjectIsBF16, encoder: enc,
-                    weights: h.attnInject, x: state.normedWide, y: scratchHCLogits,
+                    weights: h.attnInject, x: state.normedWide, y: scratchAttnInjectLogits,
                     rows: configuration.hcStreams, cols: wide
                    )
             }
@@ -1456,6 +1548,7 @@ extension DistributedBackend: DistributedQSAObserving {
     public func hcReadAndGDNGPUBuffer(
         layer: Int, position: Int,
         pendingMLPWriteLayer: Int? = nil, pendingMOEBuf: MTLBuffer? = nil,
+        specPrefetchCache: SynchronizedGlobalExpertCache? = nil,
         whileGPUWaiting: (() throws -> Void)? = nil
     ) throws -> MTLBuffer {
         guard layer >= 0, layer < 48, (layer + 1) % 4 != 0 else {
@@ -1477,9 +1570,57 @@ extension DistributedBackend: DistributedQSAObserving {
         } else {
             pendingWriteBuf = nil
         }
-        try performGDNToBufferFast(
-            layer: layer, handles: h, pendingMLPWriteBuf: pendingWriteBuf, whileGPUWaiting: whileGPUWaiting
-        )
+        let doSpec0 = (layer == 0 || (layer == 1 && DistributedBackend.specPostPLELayer1PrefetchEnabled))
+            && pendingMLPWriteLayer == nil
+            && DistributedBackend.specLayer0PrefetchEnabled
+            && isSpeculativeRouterLookaheadActive
+            && DistributedBackend.specRouterTopK > 0
+            && !enableTimingLedger
+            && !Self.gpuProfilingEnabled
+            && specPrefetchCache != nil
+        if doSpec0 {
+            _ = try ensureDecodeMLPHandles(layer: layer)
+            let slotSpec = layer == 0 ? 50 : 51
+            var specTicket: UInt64 = 0
+            var gdn0CB: MTLCommandBuffer? = nil
+            try gpu("gdn.fused", whileWaiting: { [self] in
+                if let cb = gdn0CB {
+                    context.waitRouterTicket(specTicket, fallbackCommandBuffer: cb)
+                    if let cache = specPrefetchCache {
+                        if layer == 0 {
+                            launchLayer0SpecPrefetch(routerSlot: slotSpec, cache: cache)
+                        } else {
+                            launchLayer1SpecPrefetch(routerSlot: slotSpec, cache: cache)
+                        }
+                    }
+                }
+                if let whileGPUWaiting {
+                    try whileGPUWaiting()
+                }
+            }) { command in
+                gdn0CB = command
+                guard let specEnc = context.makeDecodeComputeEncoder(command) else {
+                    throw MetalBackendError.encoderCreationFailed
+                }
+                try encodeSpeculativeRouterProbe(
+                    targetLayer: layer, routerOutOffset: slotSpec * 512 * 4, encoder: specEnc
+                )
+                specEnc.endEncoding()
+                specTicket = context.encodeRouterReadySignal(into: command)
+                try encodeGDNFastIntoCommandBuffer(
+                    command, layer: layer, handles: h,
+                    pendingMLPWriteLayer: pendingMLPWriteLayer,
+                    pendingMLPWriteBuf: pendingWriteBuf
+                )
+            }
+        } else {
+            try performGDNToBufferFast(
+                layer: layer, handles: h,
+                pendingMLPWriteLayer: pendingMLPWriteLayer,
+                pendingMLPWriteBuf: pendingWriteBuf,
+                whileGPUWaiting: whileGPUWaiting
+            )
+        }
         additionalState.gdnPositions[layer] += 1
         state.currentPosition = max(state.currentPosition, position + 1)
         return additionalState.gdnOutBuf
@@ -1488,11 +1629,16 @@ extension DistributedBackend: DistributedQSAObserving {
     private func performGDNToBufferFast(
         layer: Int,
         handles h: DecodeGDNHandles,
+        pendingMLPWriteLayer: Int? = nil,
         pendingMLPWriteBuf: (injectWeight: MTLBuffer, injectIsBF16: Bool, moeBuf: MTLBuffer)?,
         whileGPUWaiting: (() throws -> Void)? = nil
     ) throws {
         try gpu("gdn.fused", whileWaiting: whileGPUWaiting) { command in
-            try encodeGDNFastIntoCommandBuffer(command, layer: layer, handles: h, pendingMLPWriteBuf: pendingMLPWriteBuf)
+            try encodeGDNFastIntoCommandBuffer(
+                command, layer: layer, handles: h,
+                pendingMLPWriteLayer: pendingMLPWriteLayer,
+                pendingMLPWriteBuf: pendingMLPWriteBuf
+            )
         }
     }
 
@@ -1547,7 +1693,7 @@ extension DistributedBackend: DistributedQSAObserving {
             throw DistributedBackendError.unsupported("mixed precision for linear_attn.in_proj_a/b")
         }
         let q8Rows = qkvCount + localV + (aIsBF16 ? 0 : localVH * 2)
-        let buf = try context.makeSharedBuffer(byteCount: q8Rows * rowStride)
+        let buf = try context.makeImmutableWeightBuffer(byteCount: q8Rows * rowStride)
         var dstOff = 0
         let dst = buf.contents()
         for (index, offset) in ranges.enumerated() {
@@ -1642,7 +1788,7 @@ extension DistributedBackend: DistributedQSAObserving {
                 }
                 convBytes += try cachedShardData(placement: conv, byteCount: rows * 4 * 2)
             }
-            let buf = try buffer(convBytes)
+            let buf = try buffer(convBytes, allowHeap: true)
             additionalState.gdnConvWeights[layer] = buf
             convBuffer = buf
         }
@@ -1702,7 +1848,7 @@ extension DistributedBackend: DistributedQSAObserving {
         let aOff = (qkvCount + localV) * 4
         let bOff = (qkvCount + localV + localVH) * 4
         try gpu(hcANE ? "gdn.core" : "gdn.fused") { command in
-            guard let enc = command.makeComputeCommandEncoder() else {
+            guard let enc = context.makeDecodeComputeEncoder(command) else {
                 throw MetalBackendError.encoderCreationFailed
             }
             if let pending = pendingMLPWriteBuf {
@@ -1889,7 +2035,7 @@ extension DistributedBackend: DistributedQSAObserving {
                 }
                 convBytes += try cachedShardData(placement: conv, byteCount: rows * 4 * 2)
             }
-            let buf = try buffer(convBytes)
+            let buf = try buffer(convBytes, allowHeap: true)
             additionalState.gdnConvWeights[layer] = buf
             convBuffer = buf
         }
@@ -1932,9 +2078,13 @@ extension DistributedBackend: DistributedQSAObserving {
         let gdnIdx = DistributedBackendAdditionalState.gdnIndex(layer)
         let repeatFactor = configuration.gdnLocalValueHeads / configuration.gdnLocalKeyHeads
         let vHeads = configuration.gdnLocalValueHeads
+        let pb = try ensurePrefillBatchScratchBuffers()
+        let gdnBatch = try additionalState.ensurePrefillBatchScratch(
+            context: context, configuration: configuration
+        )
 
-        // Copy all B wide residuals into scratchBatchWide
-        let wideDst = scratchBatchWide.contents().bindMemory(to: Float.self, capacity: B * wide)
+        // Copy all B wide residuals into pb.wide
+        let wideDst = pb.wide.contents().bindMemory(to: Float.self, capacity: B * wide)
         for t in 0..<B {
             let row = residuals[t]
             guard row.count == wide else { throw DistributedBackendError.invalidShape("HC residual") }
@@ -1946,28 +2096,46 @@ extension DistributedBackend: DistributedQSAObserving {
             guard let blit = command.makeBlitCommandEncoder() else {
                 throw MetalBackendError.encoderCreationFailed
             }
-            blit.copy(from: additionalState.gdnBatchQBuf, sourceOffset: t * localQ * 4, to: additionalState.gdnQKVBuf, destinationOffset: 0, size: localQ * 4)
-            blit.copy(from: additionalState.gdnBatchKBuf, sourceOffset: t * localQ * 4, to: additionalState.gdnQKVBuf, destinationOffset: localQ * 4, size: localQ * 4)
-            blit.copy(from: additionalState.gdnBatchVBuf, sourceOffset: t * localV * 4, to: additionalState.gdnQKVBuf, destinationOffset: localQ * 2 * 4, size: localV * 4)
+            blit.copy(from: gdnBatch.gdnBatchQBuf, sourceOffset: t * localQ * 4, to: additionalState.gdnQKVBuf, destinationOffset: 0, size: localQ * 4)
+            blit.copy(from: gdnBatch.gdnBatchKBuf, sourceOffset: t * localQ * 4, to: additionalState.gdnQKVBuf, destinationOffset: localQ * 4, size: localQ * 4)
+            blit.copy(from: gdnBatch.gdnBatchVBuf, sourceOffset: t * localV * 4, to: additionalState.gdnQKVBuf, destinationOffset: localQ * 2 * 4, size: localV * 4)
             blit.endEncoding()
-            try MetalOps.encodeGDNConvDecode(
-                context: context, commandBuffer: command,
-                x: additionalState.gdnQKVBuf, state: state.gdnConvStates[gdnIdx], weightBF16: convBuffer,
-                out: additionalState.gdnConvOutBuf, channels: qkvCount, roundToFP16: true
-            )
-            try MetalOps.encodeGDNPrepQKDecayBeta(
-                context: context, commandBuffer: command,
-                convOut: additionalState.gdnConvOutBuf,
-                a: additionalState.gdnBatchABuf, aOffset: t * vHeads * 4,
-                b: additionalState.gdnBatchBBuf, bOffset: t * vHeads * 4,
-                aLogBF16: aLogBuf, dtBiasBF16: dtBiasBuf,
-                decay: additionalState.gdnDecayBuf, beta: additionalState.gdnBetaBuf,
-                keyHeads: configuration.gdnLocalKeyHeads,
-                valueHeads: vHeads,
-                keyDim: configuration.gdnKeyDim
-            )
-            try MetalOps.encodeGDNDeltaDecode(
-                context: context, commandBuffer: command,
+            guard let stepEnc = context.makeDecodeComputeEncoder(command) else {
+                throw MetalBackendError.encoderCreationFailed
+            }
+            if MetalContext.useFusedGDNConvPrep && configuration.gdnKeyDim == 128 {
+                MetalOps.dispatchGDNConvAndPrepDecode(
+                    context: context, encoder: stepEnc,
+                    x: additionalState.gdnQKVBuf, xOffset: 0, state: state.gdnConvStates[gdnIdx], weightBF16: convBuffer,
+                    convOut: additionalState.gdnConvOutBuf,
+                    a: gdnBatch.gdnBatchABuf, aOffset: t * vHeads * 4,
+                    b: gdnBatch.gdnBatchBBuf, bOffset: t * vHeads * 4,
+                    aLogBF16: aLogBuf, dtBiasBF16: dtBiasBuf,
+                    decay: additionalState.gdnDecayBuf, beta: additionalState.gdnBetaBuf,
+                    channels: qkvCount,
+                    keyHeads: configuration.gdnLocalKeyHeads,
+                    valueHeads: vHeads
+                )
+            } else {
+                MetalOps.dispatchGDNConvDecode(
+                    context: context, encoder: stepEnc,
+                    x: additionalState.gdnQKVBuf, state: state.gdnConvStates[gdnIdx], weightBF16: convBuffer,
+                    out: additionalState.gdnConvOutBuf, channels: qkvCount, roundToFP16: true
+                )
+                MetalOps.dispatchGDNPrepQKDecayBeta(
+                    context: context, encoder: stepEnc,
+                    convOut: additionalState.gdnConvOutBuf,
+                    a: gdnBatch.gdnBatchABuf, aOffset: t * vHeads * 4,
+                    b: gdnBatch.gdnBatchBBuf, bOffset: t * vHeads * 4,
+                    aLogBF16: aLogBuf, dtBiasBF16: dtBiasBuf,
+                    decay: additionalState.gdnDecayBuf, beta: additionalState.gdnBetaBuf,
+                    keyHeads: configuration.gdnLocalKeyHeads,
+                    valueHeads: vHeads,
+                    keyDim: configuration.gdnKeyDim
+                )
+            }
+            MetalOps.dispatchGDNDeltaDecode(
+                context: context, encoder: stepEnc,
                 q: additionalState.gdnConvOutBuf, qOffset: 0,
                 k: additionalState.gdnConvOutBuf, kOffset: localQ * 4,
                 v: additionalState.gdnConvOutBuf, vOffset: localQ * 2 * 4,
@@ -1977,83 +2145,84 @@ extension DistributedBackend: DistributedQSAObserving {
                 keyDim: configuration.gdnKeyDim, valueDim: configuration.gdnValueDim,
                 qkRepeat: repeatFactor
             )
-            try MetalOps.encodeGDNPerHeadNorm(
-                context: context, commandBuffer: command,
+            MetalOps.dispatchGDNPerHeadNorm(
+                context: context, encoder: stepEnc,
                 y: additionalState.gdnYBuf,
-                z: additionalState.gdnBatchZBuf, zOffset: t * localV * 4,
+                z: gdnBatch.gdnBatchZBuf, zOffset: t * localV * 4,
                 weightBF16: norm,
-                out: additionalState.gdnBatchGatedBuf, outOffset: t * localV * 4,
+                out: gdnBatch.gdnBatchGatedBuf, outOffset: t * localV * 4,
                 vHeads: vHeads, headDim: configuration.gdnValueDim, roundToFP16: true
             )
+            stepEnc.endEncoding()
         }
 
         // CB 1: Batched HC Read + Batched Q/K/V/Z/A/B Q8 GEMMs (1x weight read!) + token 0 GDN state step
         try gpu("gdn.batch_proj_step0") { command in
             try MetalOps.encodeHCGroupedRMSNormBatch(
                 context: context, commandBuffer: command,
-                wide: scratchBatchWide, gammaBF16: hcNorm, out: scratchBatchAttnNorm,
+                wide: pb.wide, gammaBF16: hcNorm, out: pb.attnNorm,
                 hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams,
                 batchSize: B, roundToFP16: true
             )
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: hcDown, x: scratchBatchAttnNorm, y: scratchBatchDown,
+                tiles: hcDown, x: pb.attnNorm, y: pb.down,
                 rows: configuration.hcLowRank, cols: wide, tokenCount: B
             )
             try MetalOps.encodeHCSiLUScaleFP16(
                 context: context, commandBuffer: command,
-                data: scratchBatchDown, count: B * configuration.hcLowRank, streams: configuration.hcStreams
+                data: pb.down, count: B * configuration.hcLowRank, streams: configuration.hcStreams
             )
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: hcUp, x: scratchBatchDown, y: scratchBatchMixed,
+                tiles: hcUp, x: pb.down, y: pb.mixed,
                 rows: wide, cols: configuration.hcLowRank, tokenCount: B
             )
             try MetalOps.encodeHCReadMixFP16Batch(
                 context: context, commandBuffer: command,
-                normalized: scratchBatchAttnNorm, mixed: scratchBatchMixed, out: scratchBatchHCOut,
+                normalized: pb.attnNorm, mixed: pb.mixed, out: pb.hcOut,
                 hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams, batchSize: B
             )
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: fusedInProjBuf.tiles, tilesOffset: 0, x: scratchBatchHCOut, y: additionalState.gdnBatchQBuf,
+                tiles: fusedInProjBuf.tiles, tilesOffset: 0, x: pb.hcOut, y: gdnBatch.gdnBatchQBuf,
                 rows: localQ, cols: configuration.hiddenDim, tokenCount: B
             )
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: fusedInProjBuf.tiles, tilesOffset: localQ * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchKBuf,
+                tiles: fusedInProjBuf.tiles, tilesOffset: localQ * rowStride, x: pb.hcOut, y: gdnBatch.gdnBatchKBuf,
                 rows: localQ, cols: configuration.hiddenDim, tokenCount: B
             )
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: fusedInProjBuf.tiles, tilesOffset: 2 * localQ * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchVBuf,
+                tiles: fusedInProjBuf.tiles, tilesOffset: 2 * localQ * rowStride, x: pb.hcOut, y: gdnBatch.gdnBatchVBuf,
                 rows: localV, cols: configuration.hiddenDim, tokenCount: B
             )
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: fusedInProjBuf.tiles, tilesOffset: qkvCount * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchZBuf,
+                tiles: fusedInProjBuf.tiles, tilesOffset: qkvCount * rowStride, x: pb.hcOut, y: gdnBatch.gdnBatchZBuf,
                 rows: localV, cols: configuration.hiddenDim, tokenCount: B
             )
             if let a = fusedInProjBuf.aBF16, let b = fusedInProjBuf.bBF16 {
                 try MetalOps.encodeBF16GEMM(
                     context: context, commandBuffer: command, weights: a,
-                    x: scratchBatchHCOut, y: additionalState.gdnBatchABuf,
+                    x: pb.hcOut, y: gdnBatch.gdnBatchABuf,
                     rows: vHeads, cols: configuration.hiddenDim, tokenCount: B
                 )
                 try MetalOps.encodeBF16GEMM(
                     context: context, commandBuffer: command, weights: b,
-                    x: scratchBatchHCOut, y: additionalState.gdnBatchBBuf,
+                    x: pb.hcOut, y: gdnBatch.gdnBatchBBuf,
                     rows: vHeads, cols: configuration.hiddenDim, tokenCount: B
                 )
             } else {
                 try MetalOps.encodeInlineQ8GEMM(
                     context: context, commandBuffer: command,
-                    tiles: fusedInProjBuf.tiles, tilesOffset: (qkvCount + localV) * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchABuf,
+                    tiles: fusedInProjBuf.tiles, tilesOffset: (qkvCount + localV) * rowStride, x: pb.hcOut, y: gdnBatch.gdnBatchABuf,
                     rows: vHeads, cols: configuration.hiddenDim, tokenCount: B
                 )
                 try MetalOps.encodeInlineQ8GEMM(
                     context: context, commandBuffer: command,
-                    tiles: fusedInProjBuf.tiles, tilesOffset: (qkvCount + localV + vHeads) * rowStride, x: scratchBatchHCOut, y: additionalState.gdnBatchBBuf,
+                    tiles: fusedInProjBuf.tiles, tilesOffset: (qkvCount + localV + vHeads) * rowStride, x: pb.hcOut, y: gdnBatch.gdnBatchBBuf,
                     rows: vHeads, cols: configuration.hiddenDim, tokenCount: B
                 )
             }
@@ -2075,16 +2244,16 @@ extension DistributedBackend: DistributedQSAObserving {
             }
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: outProjBuf, x: additionalState.gdnBatchGatedBuf, y: scratchBatchOutput,
+                tiles: outProjBuf, x: gdnBatch.gdnBatchGatedBuf, y: pb.output,
                 rows: configuration.hiddenDim, cols: localV, tokenCount: B
             )
         }
         additionalState.gdnPositions[layer] += B
         state.currentPosition = max(state.currentPosition, startPosition + B)
 
-        let normSrc = scratchBatchAttnNorm.contents().bindMemory(to: Float.self, capacity: B * wide)
-        let hcSrc = scratchBatchHCOut.contents().bindMemory(to: Float.self, capacity: B * configuration.hiddenDim)
-        let outSrc = scratchBatchOutput.contents().bindMemory(to: Float.self, capacity: B * configuration.hiddenDim)
+        let normSrc = pb.attnNorm.contents().bindMemory(to: Float.self, capacity: B * wide)
+        let hcSrc = pb.hcOut.contents().bindMemory(to: Float.self, capacity: B * configuration.hiddenDim)
+        let outSrc = pb.output.contents().bindMemory(to: Float.self, capacity: B * configuration.hiddenDim)
         var reads: [DistributedHCRead] = []
         reads.reserveCapacity(B)
         for t in 0..<B {
@@ -2203,16 +2372,23 @@ extension DistributedBackend: DistributedQSAObserving {
         let index = layer / 4
         let localOCols = configuration.qsaLocalQHeads * configuration.qsaHeadDim
 
-        let batchFusedBytes = B * fusedRows * 4
+        let pb = try ensurePrefillBatchScratchBuffers()
+        let qkvRows = localQ + localKV * 2
+        let isPromotedBF16 = h.fusedInProj.indexQBF16 != nil && h.fusedInProj.indexKBF16 != nil
+        let batchQKVStride = isPromotedBF16 ? qkvRows : fusedRows
+        let batchFusedBytes = B * batchQKVStride * 4
         let batchAttnBytes = B * localOCols * 4
         let batchFusedBuf = batchFusedBytes <= additionalState.qsaFusedInProjOutBuf.length
             ? additionalState.qsaFusedInProjOutBuf
             : try context.makeSharedBuffer(byteCount: batchFusedBytes)
+        let batchIKBuf: MTLBuffer? = isPromotedBF16
+            ? try context.makeSharedBuffer(byteCount: B * ikRows * 4)
+            : nil
         let batchAttnBuf = batchAttnBytes <= additionalState.qsaAttentionBuf.length
             ? additionalState.qsaAttentionBuf
             : try context.makeSharedBuffer(byteCount: batchAttnBytes)
 
-        let wideDst = scratchBatchWide.contents().bindMemory(to: Float.self, capacity: B * wide)
+        let wideDst = pb.wide.contents().bindMemory(to: Float.self, capacity: B * wide)
         for t in 0..<B {
             let row = residuals[t]
             guard row.count == wide else { throw DistributedBackendError.invalidShape("HC residual") }
@@ -2223,66 +2399,57 @@ extension DistributedBackend: DistributedQSAObserving {
         try gpu("qsa.batch_fused") { command in
             try MetalOps.encodeHCGroupedRMSNormBatch(
                 context: context, commandBuffer: command,
-                wide: scratchBatchWide, gammaBF16: h.attnNorm, out: scratchBatchAttnNorm,
+                wide: pb.wide, gammaBF16: h.attnNorm, out: pb.attnNorm,
                 hiddenDim: D, streams: configuration.hcStreams,
                 batchSize: B, roundToFP16: true
             )
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: h.attnDown, x: scratchBatchAttnNorm, y: scratchBatchDown,
+                tiles: h.attnDown, x: pb.attnNorm, y: pb.down,
                 rows: configuration.hcLowRank, cols: wide, tokenCount: B
             )
             try MetalOps.encodeHCSiLUScaleFP16(
                 context: context, commandBuffer: command,
-                data: scratchBatchDown, count: B * configuration.hcLowRank, streams: configuration.hcStreams
+                data: pb.down, count: B * configuration.hcLowRank, streams: configuration.hcStreams
             )
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: h.attnUp, x: scratchBatchDown, y: scratchBatchMixed,
+                tiles: h.attnUp, x: pb.down, y: pb.mixed,
                 rows: wide, cols: configuration.hcLowRank, tokenCount: B
             )
             try MetalOps.encodeHCReadMixFP16Batch(
                 context: context, commandBuffer: command,
-                normalized: scratchBatchAttnNorm, mixed: scratchBatchMixed, out: scratchBatchHCOut,
+                normalized: pb.attnNorm, mixed: pb.mixed, out: pb.hcOut,
                 hiddenDim: D, streams: configuration.hcStreams, batchSize: B
             )
-            if let iq = h.fusedInProj.indexQBF16, let ik = h.fusedInProj.indexKBF16 {
-                let qkvRows = localQ + localKV * 2
+            if let ik = h.fusedInProj.indexKBF16, let ikOut = batchIKBuf {
                 try MetalOps.encodeInlineQ8GEMM(
                     context: context, commandBuffer: command,
-                    tiles: h.fusedInProj.tiles, x: scratchBatchHCOut, y: batchFusedBuf,
+                    tiles: h.fusedInProj.tiles, x: pb.hcOut, y: batchFusedBuf,
                     rows: qkvRows, cols: D, tokenCount: B
                 )
-                for t in 0..<B {
-                    let tFusedOff = t * fusedRows * 4
-                    try MetalOps.encodeBF16GEMV(
-                        context: context, commandBuffer: command, weights: iq,
-                        x: scratchBatchHCOut, xOffset: t * D * 4,
-                        y: batchFusedBuf, yOffset: tFusedOff + qkvRows * 4,
-                        rows: iqRows, cols: D
-                    )
-                    try MetalOps.encodeBF16GEMV(
-                        context: context, commandBuffer: command, weights: ik,
-                        x: scratchBatchHCOut, xOffset: t * D * 4,
-                        y: batchFusedBuf, yOffset: tFusedOff + (qkvRows + iqRows) * 4,
-                        rows: ikRows, cols: D
-                    )
-                }
+                // Short-context keep-all batch (`startPosition + B <= indexerBudget`):
+                // `index_q` is completely unused, while `index_k` runs as a single batched BF16 GEMM!
+                try MetalOps.encodeBF16GEMM(
+                    context: context, commandBuffer: command, weights: ik,
+                    x: pb.hcOut, y: ikOut,
+                    rows: ikRows, cols: D, tokenCount: B
+                )
             } else {
                 try MetalOps.encodeInlineQ8GEMM(
                     context: context, commandBuffer: command,
-                    tiles: h.fusedInProj.tiles, x: scratchBatchHCOut, y: batchFusedBuf,
+                    tiles: h.fusedInProj.tiles, x: pb.hcOut, y: batchFusedBuf,
                     rows: fusedRows, cols: D, tokenCount: B
                 )
             }
-            guard let enc = command.makeComputeCommandEncoder() else {
+            guard let enc = context.makeDecodeComputeEncoder(command) else {
                 throw MetalBackendError.encoderCreationFailed
             }
             for t in 0..<B {
-                let tFusedOff = t * fusedRows * 4
+                let tFusedOff = t * batchQKVStride * 4
                 MetalOps.dispatchRoundFP16Inplace(
                     context: context, encoder: enc,
-                    buffer: batchFusedBuf, offset: tFusedOff, count: localQ + localKV * 2
+                    buffer: batchFusedBuf, offset: tFusedOff, count: qkvRows
                 )
                 let pos = startPosition + t
                 MetalOps.dispatchQSANormRoPEAndKV8Write(
@@ -2311,21 +2478,22 @@ extension DistributedBackend: DistributedQSAObserving {
                     out: batchAttnBuf, outOffset: t * localOCols * 4,
                     numQHeads: configuration.qsaLocalQHeads,
                     numKVHeads: configuration.qsaLocalKVHeads,
-                    headDim: configuration.qsaHeadDim, visibleKeys: pos + 1
+                    headDim: configuration.qsaHeadDim, visibleKeys: pos + 1,
+                    keepAll: true
                 )
             }
             enc.endEncoding()
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
-                tiles: h.oProj, x: batchAttnBuf, y: scratchBatchOutput,
+                tiles: h.oProj, x: batchAttnBuf, y: pb.output,
                 rows: D, cols: localOCols, tokenCount: B
             )
-            guard let rEnc = command.makeComputeCommandEncoder() else {
+            guard let rEnc = context.makeDecodeComputeEncoder(command) else {
                 throw MetalBackendError.encoderCreationFailed
             }
             MetalOps.dispatchRoundFP16Inplace(
                 context: context, encoder: rEnc,
-                buffer: scratchBatchOutput, count: B * D
+                buffer: pb.output, count: B * D
             )
             rEnc.endEncoding()
         }
@@ -2334,8 +2502,13 @@ extension DistributedBackend: DistributedQSAObserving {
         for t in 0..<B {
             let pos = startPosition + t
             let visible = pos + 1
-            let tFusedOff = t * fusedRows * 4
-            let ikPtr = batchFusedBuf.contents().advanced(by: tFusedOff + ikOff).bindMemory(to: Float.self, capacity: ikRows)
+            let ikPtr: UnsafePointer<Float>
+            if let ikOut = batchIKBuf {
+                ikPtr = UnsafePointer(ikOut.contents().advanced(by: t * ikRows * 4).bindMemory(to: Float.self, capacity: ikRows))
+            } else {
+                let tFusedOff = t * fusedRows * 4
+                ikPtr = UnsafePointer(batchFusedBuf.contents().advanced(by: tFusedOff + ikOff).bindMemory(to: Float.self, capacity: ikRows))
+            }
             let rawDst = rawBuffer.contents()
                 .advanced(by: (pos % configuration.indexerCompressRatio) * configuration.indexerHeadDim * 2)
                 .bindMemory(to: Float16.self, capacity: ikRows)
@@ -2351,8 +2524,8 @@ extension DistributedBackend: DistributedQSAObserving {
         }
         additionalState.lastQSAObservation = DistributedQSAObservation(scores: [], selections: [])
 
-        let normPtr = scratchBatchAttnNorm.contents().bindMemory(to: Float.self, capacity: B * wide)
-        let hcPtr = scratchBatchHCOut.contents().bindMemory(to: Float.self, capacity: B * D)
+        let normPtr = pb.attnNorm.contents().bindMemory(to: Float.self, capacity: B * wide)
+        let hcPtr = pb.hcOut.contents().bindMemory(to: Float.self, capacity: B * D)
         let reads: [DistributedHCRead] = (0..<B).map { t in
             let wBase = t * wide
             let dBase = t * D
@@ -2366,7 +2539,7 @@ extension DistributedBackend: DistributedQSAObserving {
             }
             return DistributedHCRead(input: inp, normalized: normed)
         }
-        return (reads, floats(scratchBatchOutput, count: B * D))
+        return (reads, floats(pb.output, count: B * D))
     }
 
     public func hcReadAndQSAGPU(
@@ -2501,7 +2674,7 @@ extension DistributedBackend: DistributedQSAObserving {
             throw DistributedBackendError.unsupported("mixed precision for indexer.index_q/k_proj")
         }
         let q8Rows = localQ + localKV * 2 + (iqIsBF16 ? 0 : iqRows + ikRows)
-        let buf = try context.makeSharedBuffer(byteCount: q8Rows * rowStride)
+        let buf = try context.makeImmutableWeightBuffer(byteCount: q8Rows * rowStride)
         let dst = buf.contents()
         var dstOff = 0
         try readQ8SliceIntoBuffer(
@@ -2591,7 +2764,7 @@ extension DistributedBackend: DistributedQSAObserving {
         guard let command = (Self.gpuProfilingEnabled
             ? context.commandQueue.makeCommandBuffer()
             : (context.commandQueue.makeCommandBufferWithUnretainedReferences() ?? context.commandQueue.makeCommandBuffer())),
-              let enc = command.makeComputeCommandEncoder()
+              let enc = context.makeDecodeComputeEncoder(command)
         else {
             return nil
         }
@@ -2606,15 +2779,22 @@ extension DistributedBackend: DistributedQSAObserving {
         let wide = configuration.hcStreams * configuration.hiddenDim
         let localOCols = configuration.qsaLocalQHeads * configuration.qsaHeadDim
         if let pending = pendingWriteBuf {
-            dispatchDenseGEMV(
-                isBF16: pending.injectIsBF16, encoder: enc,
-                weights: pending.injectWeight, x: state.normedWide, y: scratchHCLogits,
-                rows: configuration.hcStreams, cols: wide
-               )
+            let mlpLogits: MTLBuffer
+            if let prevLayer = pendingMLPWriteLayer, additionalState.mlpInjectPrecomputedLayer == prevLayer {
+                additionalState.mlpInjectPrecomputedLayer = -1
+                mlpLogits = scratchMLPInjectLogits
+            } else {
+                dispatchDenseGEMV(
+                    isBF16: pending.injectIsBF16, encoder: enc,
+                    weights: pending.injectWeight, x: state.normedWide, y: scratchHCLogits,
+                    rows: configuration.hcStreams, cols: wide
+                )
+                mlpLogits = scratchHCLogits
+            }
             if MetalContext.useFusedInjectNorm {
                 MetalOps.dispatchHCWriteInjectAndRMSNorm(
                     context: context, encoder: enc,
-                    wide: state.wideResidual, blockOut: pending.moeBuf, logits: scratchHCLogits,
+                    wide: state.wideResidual, blockOut: pending.moeBuf, logits: mlpLogits,
                     gammaBF16: h.attnNorm, out: state.normedWide,
                     hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams, roundToFP16: true
                 )
@@ -2622,7 +2802,7 @@ extension DistributedBackend: DistributedQSAObserving {
                 MetalOps.dispatchHCWriteInjectLogits(
                     context: context, encoder: enc,
                     wide: state.wideResidual, blockOut: pending.moeBuf,
-                    logits: scratchHCLogits, hiddenDim: configuration.hiddenDim,
+                    logits: mlpLogits, hiddenDim: configuration.hiddenDim,
                     streams: configuration.hcStreams
                 )
                 MetalOps.dispatchHCGroupedRMSNorm(
@@ -2673,7 +2853,8 @@ extension DistributedBackend: DistributedQSAObserving {
         }
         dispatchQSAFusedInProjGEMV(
             weights: h.fusedInProj, encoder: enc, x: scratchHCOut, y: fusedOut,
-            localQ: localQ, localKV: localKV, iqRows: iqRows, ikRows: ikRows
+            localQ: localQ, localKV: localKV, iqRows: iqRows, ikRows: ikRows,
+            includeIndexQ: false
         )
         MetalOps.dispatchQSANormRoPEAndKV8Write(
             context: context, encoder: enc,
@@ -2700,12 +2881,13 @@ extension DistributedBackend: DistributedQSAObserving {
             keep: additionalState.qsaKeepAllOnesBuf, out: additionalState.qsaAttentionBuf,
             numQHeads: configuration.qsaLocalQHeads,
             numKVHeads: configuration.qsaLocalKVHeads,
-            headDim: configuration.qsaHeadDim, visibleKeys: visible
+            headDim: configuration.qsaHeadDim, visibleKeys: visible,
+            keepAll: true
         )
         let concurrentTail = MetalContext.useConcurrentEncoders && Self.preAttnInjectEnabled
         if concurrentTail {
             enc.endEncoding()
-            guard let tailEnc = command.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+            guard let tailEnc = context.makeDecodeComputeEncoder(command, concurrent: true) else {
                 return nil
             }
             MetalOps.dispatchInlineQ8GEMV(
@@ -2716,7 +2898,7 @@ extension DistributedBackend: DistributedQSAObserving {
             )
             dispatchDenseGEMV(
                 isBF16: h.attnInjectIsBF16, encoder: tailEnc,
-                weights: h.attnInject, x: state.normedWide, y: scratchHCLogits,
+                weights: h.attnInject, x: state.normedWide, y: scratchAttnInjectLogits,
                 rows: configuration.hcStreams, cols: wide
                )
             tailEnc.endEncoding()
@@ -2730,7 +2912,7 @@ extension DistributedBackend: DistributedQSAObserving {
             if Self.preAttnInjectEnabled {
                 dispatchDenseGEMV(
                     isBF16: h.attnInjectIsBF16, encoder: enc,
-                    weights: h.attnInject, x: state.normedWide, y: scratchHCLogits,
+                    weights: h.attnInject, x: state.normedWide, y: scratchAttnInjectLogits,
                     rows: configuration.hcStreams, cols: wide
                    )
             }
@@ -2770,7 +2952,7 @@ extension DistributedBackend: DistributedQSAObserving {
         let visible = position + 1
         let rawBuffer = additionalState.qsaRawIndexKeys[index]
         if Self.useGPUQSAIKCopy {
-            guard let ikEncoder = preEncodedCB.makeComputeCommandEncoder() else {
+            guard let ikEncoder = context.makeDecodeComputeEncoder(preEncodedCB) else {
                 throw DistributedBackendError.gpuExecutionFailed("qsa_ik_encoder")
             }
             MetalOps.dispatchQSAIKCopyFP16(
@@ -2840,6 +3022,7 @@ extension DistributedBackend: DistributedQSAObserving {
         let observation = try performQSAToBuffer(
             layer: layer, position: position, input: [],
             fusedHC: (norm: h.attnNorm, down: h.attnDown, up: h.attnUp),
+            pendingMLPWriteLayer: pendingMLPWriteLayer,
             pendingMLPWriteBuf: pendingWriteBuf,
             preResolvedHandles: h,
             whileGPUWaiting: whileGPUWaiting
@@ -2875,6 +3058,7 @@ extension DistributedBackend: DistributedQSAObserving {
     private func performQSAToBuffer(
         layer: Int, position: Int, input: [Float],
         fusedHC: (norm: MTLBuffer, down: MTLBuffer, up: MTLBuffer)? = nil,
+        pendingMLPWriteLayer: Int? = nil,
         pendingMLPWriteBuf: (injectWeight: MTLBuffer, injectIsBF16: Bool, moeBuf: MTLBuffer)? = nil,
         preResolvedHandles: DecodeQSAHandles? = nil,
         whileGPUWaiting: (() throws -> Void)? = nil
@@ -2911,19 +3095,26 @@ extension DistributedBackend: DistributedQSAObserving {
         let attention = additionalState.qsaAttentionBuf
         let outBuffer = additionalState.qsaOutBuf
         try gpu("qsa.hc_qkv_kv8", whileWaiting: whileGPUWaiting) { command in
-            guard let enc = command.makeComputeCommandEncoder() else {
+            guard let enc = context.makeDecodeComputeEncoder(command) else {
                 throw MetalBackendError.encoderCreationFailed
             }
             if let pending = pendingMLPWriteBuf {
-                dispatchDenseGEMV(
-                    isBF16: pending.injectIsBF16, encoder: enc,
-                    weights: pending.injectWeight, x: state.normedWide, y: scratchHCLogits,
-                    rows: configuration.hcStreams, cols: wide
-                   )
+                let mlpLogits: MTLBuffer
+                if let prevLayer = pendingMLPWriteLayer, additionalState.mlpInjectPrecomputedLayer == prevLayer {
+                    additionalState.mlpInjectPrecomputedLayer = -1
+                    mlpLogits = scratchMLPInjectLogits
+                } else {
+                    dispatchDenseGEMV(
+                        isBF16: pending.injectIsBF16, encoder: enc,
+                        weights: pending.injectWeight, x: state.normedWide, y: scratchHCLogits,
+                        rows: configuration.hcStreams, cols: wide
+                    )
+                    mlpLogits = scratchHCLogits
+                }
                 if let hc = fusedHC, MetalContext.useFusedInjectNorm {
                     MetalOps.dispatchHCWriteInjectAndRMSNorm(
                         context: context, encoder: enc,
-                        wide: state.wideResidual, blockOut: pending.moeBuf, logits: scratchHCLogits,
+                        wide: state.wideResidual, blockOut: pending.moeBuf, logits: mlpLogits,
                         gammaBF16: hc.norm, out: state.normedWide,
                         hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams, roundToFP16: true
                     )
@@ -2931,7 +3122,7 @@ extension DistributedBackend: DistributedQSAObserving {
                     MetalOps.dispatchHCWriteInjectLogits(
                         context: context, encoder: enc,
                         wide: state.wideResidual, blockOut: pending.moeBuf,
-                        logits: scratchHCLogits, hiddenDim: configuration.hiddenDim,
+                        logits: mlpLogits, hiddenDim: configuration.hiddenDim,
                         streams: configuration.hcStreams
                     )
                 }
@@ -2980,7 +3171,8 @@ extension DistributedBackend: DistributedQSAObserving {
             }
             dispatchQSAFusedInProjGEMV(
                 weights: fusedInProjBuf, encoder: enc, x: qsaX, y: fusedOut,
-                localQ: localQ, localKV: localKV, iqRows: iqRows, ikRows: ikRows
+                localQ: localQ, localKV: localKV, iqRows: iqRows, ikRows: ikRows,
+                includeIndexQ: !singleCBQSA
             )
             MetalOps.dispatchQSANormRoPEAndKV8Write(
                 context: context, encoder: enc,
@@ -3008,7 +3200,8 @@ extension DistributedBackend: DistributedQSAObserving {
                     keep: additionalState.qsaKeepAllOnesBuf, out: attention,
                     numQHeads: configuration.qsaLocalQHeads,
                     numKVHeads: configuration.qsaLocalKVHeads,
-                    headDim: configuration.qsaHeadDim, visibleKeys: visible
+                    headDim: configuration.qsaHeadDim, visibleKeys: visible,
+                    keepAll: true
                 )
                 MetalOps.dispatchInlineQ8GEMV(
                     context: context, encoder: enc,
@@ -3019,7 +3212,7 @@ extension DistributedBackend: DistributedQSAObserving {
                 if Self.preAttnInjectEnabled && fusedHC != nil {
                     dispatchDenseGEMV(
                         isBF16: h.attnInjectIsBF16, encoder: enc,
-                        weights: h.attnInject, x: state.normedWide, y: scratchHCLogits,
+                        weights: h.attnInject, x: state.normedWide, y: scratchAttnInjectLogits,
                         rows: configuration.hcStreams, cols: wide
                        )
                 }
@@ -3084,7 +3277,7 @@ extension DistributedBackend: DistributedQSAObserving {
                 )
             }
             try gpu("qsa.sub.out_proj") { cmd in
-                guard let enc = cmd.makeComputeCommandEncoder() else { throw MetalBackendError.encoderCreationFailed }
+                guard let enc = context.makeDecodeComputeEncoder(cmd) else { throw MetalBackendError.encoderCreationFailed }
                 MetalOps.dispatchInlineQ8GEMV(
                     context: context, encoder: enc, tiles: oProjBuf, x: attention, y: outBuffer,
                     rows: configuration.hiddenDim, cols: localOCols
@@ -3094,7 +3287,7 @@ extension DistributedBackend: DistributedQSAObserving {
             }
         } else {
             try gpu("qsa.score_select_attn_out") { command in
-                guard let enc = command.makeComputeCommandEncoder() else {
+                guard let enc = context.makeDecodeComputeEncoder(command) else {
                     throw MetalBackendError.encoderCreationFailed
                 }
                 if enableQSAObservation || visible > configuration.indexerBudget {

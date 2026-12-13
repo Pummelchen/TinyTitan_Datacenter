@@ -118,20 +118,34 @@ public enum TokenSampler {
         logits: UnsafePointer<Float>, count: Int, idOffset: Int, k: Int
     ) -> [SamplingCandidate] {
         guard count > 0, k > 0 else { return [] }
+        let cap = min(k, count)
         var best: [SamplingCandidate] = []
-        best.reserveCapacity(min(k, count))
+        best.reserveCapacity(cap)
+        var threshold = -Float.infinity
         for index in 0..<count {
             let logit = logits[index]
-            guard logit.isFinite else { continue }
-            let token = UInt32(idOffset + index)
-            if best.count == k, let last = best.last, logit <= last.logit { continue }
-            let candidate = SamplingCandidate(logit: logit, token: token)
+            if best.count == cap {
+                // Fast reject for 99.9% of shard vocabulary: NaN and `<= threshold` both evaluate false!
+                guard logit > threshold && logit != .infinity else { continue }
+            } else {
+                guard logit.isFinite else { continue }
+            }
+            let candidate = SamplingCandidate(logit: logit, token: UInt32(idOffset + index))
             var insertAt = best.count
             while insertAt > 0, best[insertAt - 1].logit < logit {
                 insertAt -= 1
             }
-            best.insert(candidate, at: insertAt)
-            if best.count > k { best.removeLast() }
+            if best.count < cap {
+                best.insert(candidate, at: insertAt)
+            } else if insertAt < cap {
+                for shift in stride(from: cap - 1, through: insertAt + 1, by: -1) {
+                    best[shift] = best[shift - 1]
+                }
+                best[insertAt] = candidate
+            }
+            if best.count == cap {
+                threshold = best[cap - 1].logit
+            }
         }
         return best
     }

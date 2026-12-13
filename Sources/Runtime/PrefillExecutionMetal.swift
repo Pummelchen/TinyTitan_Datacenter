@@ -8,7 +8,7 @@ extension PrefillExecution {
     ) throws -> [[Float]] {
         let tileBuffer = try buffer([UInt8](tiles), context: context)
         let inputBuffer = try buffer(inputs.flatMap { $0 }, context: context)
-        let outputBuffer = try context.makeSharedBuffer(byteCount: rows * inputs.count * 4)
+        let outputBuffer = try context.makeSharedBuffer(byteCount: rows * inputs.count * 4, allowHeap: false)
         let command = try makeCommandBuffer(context: context)
         try MetalOps.encodeInlineQ8GEMM(
             context: context, commandBuffer: command, tiles: tileBuffer,
@@ -67,7 +67,7 @@ extension PrefillExecution {
         let batch = try PrefillExpertBatchBuffers(context: context, plan: plan)
         let slabBuffer = try buffer([UInt8](slab), context: context)
         let inputBuffer = try buffer(inputs.flatMap { $0 }, context: context)
-        let outputBuffer = try context.makeSharedBuffer(byteCount: inputs.count * columns * 4)
+        let outputBuffer = try context.makeSharedBuffer(byteCount: inputs.count * columns * 4, allowHeap: false)
         let command = try makeCommandBuffer(context: context)
         try MetalOps.encodeSlicedQ4ExpertBatch(
             context: context, commandBuffer: command, slab: slabBuffer, batch: batch,
@@ -159,7 +159,7 @@ extension PrefillExecution {
     }
 
     private func buffer<T>(_ values: [T], context: MetalContext) throws -> MTLBuffer {
-        let result = try context.makeSharedBuffer(byteCount: values.count * MemoryLayout<T>.stride)
+        let result = try context.makeSharedBuffer(byteCount: values.count * MemoryLayout<T>.stride, allowHeap: false)
         values.withUnsafeBytes {
             if !$0.isEmpty { _ = memcpy(result.contents(), $0.baseAddress!, $0.count) }
         }

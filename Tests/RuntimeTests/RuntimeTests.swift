@@ -212,6 +212,135 @@ final class RuntimeTests: XCTestCase {
             XCTAssertEqual(ptr[recSize - 1], expected)
         }
     }
+
+    func testPOSIXExpertVictimCacheRoundTripsDualStrideAndEvictsLRU() throws {
+        guard let l2 = POSIXExpertVictimCache(
+            narrowCapacity: 2,
+            wideCapacity: 2,
+            narrowByteStride: 16_384,
+            wideByteStride: 32_768
+        ) else {
+            XCTFail("POSIXExpertVictimCache mmap failed")
+            return
+        }
+        let n0 = [UInt8](repeating: 0xA1, count: 16_384)
+        let n1 = [UInt8](repeating: 0xB2, count: 16_384)
+        let n2 = [UInt8](repeating: 0xC3, count: 16_384)
+        let w0 = [UInt8](repeating: 0xD4, count: 32_768)
+
+        let kn0 = ExpertKey(layer: 0, expert: 2)
+        let kn1 = ExpertKey(layer: 0, expert: 3)
+        let kn2 = ExpertKey(layer: 1, expert: 2)
+        let kw0 = ExpertKey(layer: 0, expert: 0)
+
+        n0.withUnsafeBytes { l2.insert(key: kn0, source: $0.baseAddress!, byteCount: n0.count) }
+        n1.withUnsafeBytes { l2.insert(key: kn1, source: $0.baseAddress!, byteCount: n1.count) }
+        w0.withUnsafeBytes { l2.insert(key: kw0, source: $0.baseAddress!, byteCount: w0.count) }
+        XCTAssertTrue(l2.contains(kn0))
+        XCTAssertTrue(l2.contains(kn1))
+        XCTAssertTrue(l2.contains(kw0))
+
+        // Inserting a 3rd narrow slice must evict kn0 (oldest narrow) while leaving kw0 intact!
+        n2.withUnsafeBytes { l2.insert(key: kn2, source: $0.baseAddress!, byteCount: n2.count) }
+        XCTAssertFalse(l2.contains(kn0))
+        XCTAssertTrue(l2.contains(kn1))
+        XCTAssertTrue(l2.contains(kn2))
+        XCTAssertTrue(l2.contains(kw0))
+
+        var outN = [UInt8](repeating: 0, count: 16_384)
+        let hitN = outN.withUnsafeMutableBytes {
+            l2.tryTakeAndCopy(key: kn2, destination: $0.baseAddress!, expectedBytes: 16_384)
+        }
+        XCTAssertTrue(hitN)
+        XCTAssertEqual(outN, n2)
+        // Exclusive cache: tryTakeAndCopy removes kn2 from L2 and frees its slot.
+        XCTAssertFalse(l2.contains(kn2))
+
+        var outW = [UInt8](repeating: 0, count: 32_768)
+        let hitW = outW.withUnsafeMutableBytes {
+            l2.tryTakeAndCopy(key: kw0, destination: $0.baseAddress!, expectedBytes: 32_768)
+        }
+        XCTAssertTrue(hitW)
+        XCTAssertEqual(outW, w0)
+        XCTAssertEqual(l2.hits, 2)
+    }
+
+    func testUnifiedDualPoolLRUMaintainsExactFourRankHitSymmetryAndRollback() throws {
+        // 4 ranks with dual-stride physical pools (narrowCapacity = 16, wideCapacity = 16, total = 32)
+        // and unifiedLogicalLimit = 20 (+6 physical slack slots per class).
+        // Even with heavily skewed routing sequences, all 4 ranks must agree 100% on isHit for every slot!
+        let caches = (0..<4).map { r in
+            SynchronizedGlobalExpertCache(
+                narrowCapacity: 16,
+                wideCapacity: 16,
+                rank: Rank(rawValue: UInt8(r))!,
+                unifiedLogicalLimit: 20
+            )
+        }
+        XCTAssertTrue(caches[0].unifiedDualLRU)
+        var rng: UInt64 = 0xCAFE_BABE_1234_5678
+        func nextRand() -> Int {
+            rng ^= rng << 13
+            rng ^= rng >> 7
+            rng ^= rng << 17
+            return Int(rng & 0x7FFF_FFFF)
+        }
+        for step in 0..<80 {
+            let layer = UInt8(step % 48)
+            var seen = Set<UInt16>()
+            var experts: [UInt16] = []
+            while experts.count < 10 {
+                // Bias toward low IDs (zipf-like hot set + cold tail)
+                let draw = nextRand() % 100
+                let eid = UInt16(draw < 65 ? (nextRand() % 8) : (nextRand() % 64))
+                if seen.insert(eid).inserted {
+                    experts.append(eid)
+                }
+            }
+            let plan = try RoutePlan(layer: layer, expertIDs: experts)
+            if step % 11 == 5 {
+                // Verify reserve + rollback across cross-pool evictions
+                let before = caches.map { $0.captureFullState() }
+                let resvs = caches.map { $0.reserve(plan: plan) }
+                for (c, r) in zip(caches, resvs) { c.rollback(r) }
+                for r in 0..<4 {
+                    XCTAssertEqual(caches[r].captureFullState(), before[r], "Rollback mismatch on rank \(r) at step \(step)")
+                }
+            }
+            let reservations = caches.map { $0.reserve(plan: plan) }
+            let hitMasks = reservations.map { $0.lookups.map(\.isHit) }
+            for r in 1..<4 {
+                XCTAssertEqual(hitMasks[r], hitMasks[0], "Rank \(r) hit-mask diverged from Rank 0 at step \(step)")
+            }
+            // Verify every assigned physical slot matches rank's narrow/wide stride class!
+            for r in 0..<4 {
+                let rank = Rank(rawValue: UInt8(r))!
+                for (eid, lookup) in zip(experts, reservations[r].lookups) {
+                    let isWide = SlicedExpertLayout.isWideRoutedSlice(layer: layer, expert: eid, rank: rank)
+                    if isWide {
+                        XCTAssertGreaterThanOrEqual(lookup.slotIndex, 16)
+                        XCTAssertLessThan(lookup.slotIndex, 32)
+                    } else {
+                        XCTAssertGreaterThanOrEqual(lookup.slotIndex, 0)
+                        XCTAssertLessThan(lookup.slotIndex, 16)
+                    }
+                }
+                caches[r].commit(reservations[r])
+            }
+        }
+        // Checkpoint round-trip in unifiedDualLRU mode
+        for r in 0..<4 {
+            let saved = caches[r].captureFullState()
+            let restored = SynchronizedGlobalExpertCache(
+                narrowCapacity: 16,
+                wideCapacity: 16,
+                rank: Rank(rawValue: UInt8(r))!,
+                unifiedLogicalLimit: 20
+            )
+            try restored.restoreFullState(from: saved)
+            XCTAssertEqual(restored.captureFullState(), saved)
+        }
+    }
 }
 
 private struct TestExpertSlotEntry: Codable {

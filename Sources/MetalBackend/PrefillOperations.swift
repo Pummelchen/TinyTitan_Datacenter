@@ -25,7 +25,7 @@ extension MetalOps {
         try PrefillValidation.buffer(x, offset: xOffset, byteCount: inputBytes, alignment: 16, label: "Q8 GEMM input")
         try PrefillValidation.buffer(y, offset: yOffset, byteCount: outputBytes, alignment: 4, label: "Q8 GEMM output")
 
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+        guard let encoder = context.makeDecodeComputeEncoder(commandBuffer) else {
             throw MetalBackendError.encoderCreationFailed
         }
         var rows = UInt32(M)
@@ -82,7 +82,7 @@ extension MetalOps {
         try PrefillValidation.buffer(x, offset: xOffset, byteCount: inputBytes, alignment: 16, label: "BF16 GEMM input")
         try PrefillValidation.buffer(y, offset: yOffset, byteCount: outputBytes, alignment: 4, label: "BF16 GEMM output")
 
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+        guard let encoder = context.makeDecodeComputeEncoder(commandBuffer) else {
             throw MetalBackendError.encoderCreationFailed
         }
         var rows = UInt32(M)
@@ -155,7 +155,7 @@ extension MetalOps {
             }
         }
 
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+        guard let encoder = context.makeDecodeComputeEncoder(commandBuffer) else {
             throw MetalBackendError.encoderCreationFailed
         }
         var columns = UInt32(K)

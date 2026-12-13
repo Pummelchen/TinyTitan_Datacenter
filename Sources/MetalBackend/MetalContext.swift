@@ -83,8 +83,20 @@ public final class MetalContext: @unchecked Sendable {
         ProcessInfo.processInfo.environment["TTDD_FUSE_INJECT_NORM"] != "0"
     public static let useQ8SmallM =
         ProcessInfo.processInfo.environment["TTDD_Q8_SMALLM"] != "0"
+    public static let useBF16SmallM =
+        ProcessInfo.processInfo.environment["TTDD_BF16_SMALLM"] != "0"
+    public static let useBF16SXH2Row =
+        ProcessInfo.processInfo.environment["TTDD_BF16_SXH"] != "0"
+    public static let useQ81RowWideK =
+        ProcessInfo.processInfo.environment["TTDD_Q8_1ROW_WIDEK"] != "0"
+    public static let useFusedQ8BF16Tail =
+        ProcessInfo.processInfo.environment["TTDD_FUSE_Q8_BF16_TAIL"] != "0"
     public static let useQ8K320SRAM =
         ProcessInfo.processInfo.environment["TTDD_Q8_K320"] != "0"
+    public static let useQ8K1536SRAM =
+        ProcessInfo.processInfo.environment["TTDD_Q8_K1536"] == "1"
+    public static let useFusedTailSXH =
+        ProcessInfo.processInfo.environment["TTDD_TAIL_SXH"] == "1"
     public static let useQ8K10240Reg4 =
         ProcessInfo.processInfo.environment["TTDD_Q8_K10240_REG4"] == "1"
     public static let q8SXHMinRows: Int = {
@@ -108,21 +120,58 @@ public final class MetalContext: @unchecked Sendable {
         ProcessInfo.processInfo.environment["TTDD_SPEC_QUEUE"] == "1"
     public static let useConcurrentEncoders =
         ProcessInfo.processInfo.environment["TTDD_CONCURRENT_ENC"] != "0"
+    public static let usePlanarMoESRAM =
+        ProcessInfo.processInfo.environment["TTDD_PLANAR_MOE_SRAM"] == "1"
+    public static let usePlanarMoE4RowSXH =
+        ProcessInfo.processInfo.environment["TTDD_PLANAR_MOE_4ROW"] == "1"
+    public static let useQSA8WayDecode =
+        ProcessInfo.processInfo.environment["TTDD_QSA_8WAY"] == "1"
+    public static let useQSAVTileDecode =
+        ProcessInfo.processInfo.environment["TTDD_QSA_VTILE"] != "0"
+    public static let useRouterTicketSync =
+        ProcessInfo.processInfo.environment["TTDD_ROUTER_TICKET_SYNC"] == "1"
+    public static let useResidencySet =
+        ProcessInfo.processInfo.environment["TTDD_RESIDENCY_SET"] == "1"
+    public static let useUntrackedBuffers =
+        ProcessInfo.processInfo.environment["TTDD_UNTRACKED_BUFFERS"] == "1"
+    /// Suballocates immutable read-only dense weights (~800 buffers, `1,618.1 MiB`) from ONE unified `.storageModeShared`,
+    /// `.hazardTrackingModeUntracked` `MTLHeap` (`TTDD_WEIGHT_HEAP_MB`, default `1624` MiB; `0` disables).
+    /// Sized tightly (`1,624 MiB`) so `MTLDevice.currentAllocatedSize` stays <= `4,356 MiB` (below M2's 4,360+ MiB IOGPU cliff).
+    public static let immutableWeightHeapMegaBytes: Int = {
+        let raw = Int(ProcessInfo.processInfo.environment["TTDD_WEIGHT_HEAP_MB"] ?? "0") ?? 0
+        return max(0, min(2048, raw))
+    }()
+    public static let sharedHeapMegaBytes: Int = {
+        let raw = Int(ProcessInfo.processInfo.environment["TTDD_METAL_HEAP_MB"] ?? "0") ?? 0
+        return max(0, min(2048, raw))
+    }()
     public static let ticketSlotStride = 128
     public static let ticketSlotCount = 4
 
+    public let residencySet: (any MTLResidencySet)?
+    public private(set) var immutableWeightHeap: (any MTLHeap)? = nil
+    public private(set) var sharedHeap: (any MTLHeap)? = nil
+    private var residencyLock = os_unfair_lock()
+    private var pendingResidencyCount: Int = 0
     public let ioSharedEvent: MTLSharedEvent
+    public let hostToGPUEvent: MTLSharedEvent
     public let gpuCompletionEvent: MTLSharedEvent
+    public let preCommitAttnDoneEvent: MTLSharedEvent
     public let asyncMainCompletionEvent: MTLSharedEvent
     public let specCompletionEvent: MTLSharedEvent
     public let routerReadyEvent: MTLSharedEvent
+    public let preCommitRouterDoneEvent: MTLSharedEvent
+    public let hitMoEReadyEvent: MTLSharedEvent
     public let gpuTicketBuffer: MTLBuffer
     private let ticketNotifyQueue: DispatchQueue
     private let ticketEventListener: MTLSharedEventListener
     private var completionCounter: UInt64 = 0
+    private var preCommitAttnDoneCounter: UInt64 = 0
     private var asyncMainEventCounter: UInt64 = 0
     private var asyncSpecEventCounter: UInt64 = 0
     private var routerCounter: UInt64 = 0
+    private var preCommitRouterDoneCounter: UInt64 = 0
+    private var hitMoECounter: UInt64 = 0
     private var ticketSignalCounters: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
     private var slotTicketCounters: (UInt32, UInt32, UInt32, UInt32) = (0, 0, 0, 0)
     private let ticketBufferWaitCount = Atomic<UInt64>(0)
@@ -132,8 +181,10 @@ public final class MetalContext: @unchecked Sendable {
     private var fenceLock = os_unfair_lock()
 
     public let gemvQ8InlinePSO: MTLComputePipelineState
+    public let gemvQ8Inline1RowPSO: MTLComputePipelineState
     public let gemvQ8InlineSmallMPSO: MTLComputePipelineState
     public let gemvQ8InlineK320SRAMPSO: MTLComputePipelineState
+    public let gemvQ8InlineK1536SRAMPSO: MTLComputePipelineState
     public let gemvQ8InlineSXH4RowPSO: MTLComputePipelineState
     public let gemvQ8Inline4RowPSO: MTLComputePipelineState
     public let gemvQ8InlineReg4PSO: MTLComputePipelineState
@@ -174,6 +225,7 @@ public final class MetalContext: @unchecked Sendable {
     public let qsaIndexerPooledScorePSO: MTLComputePipelineState
     public let qsaIndexerSelectPSO: MTLComputePipelineState
     public let qsaSparseAttentionDecodePSO: MTLComputePipelineState
+    public let qsaSparseAttentionDecodeVTilePSO: MTLComputePipelineState
     public let pleFP16ToFloatPSO: MTLComputePipelineState
     public let pleGateValuePSO: MTLComputePipelineState
     public let pleConvResidualPSO: MTLComputePipelineState
@@ -185,6 +237,9 @@ public final class MetalContext: @unchecked Sendable {
     public let sharedScaleAddInplaceF32PSO: MTLComputePipelineState
     public let gdnPrepQKDecayBetaPSO: MTLComputePipelineState
     public let gemvBF16PSO: MTLComputePipelineState
+    public let gemvBF16SmallMPSO: MTLComputePipelineState
+    public let gemvBF16SXH2RowPSO: MTLComputePipelineState
+    public let gemvQ8InlineBF16TailPSO: MTLComputePipelineState
     public let gemvQ4InlinePSO: MTLComputePipelineState
     public let roundFP16InplacePSO: MTLComputePipelineState
     public let qsaIKCopyFP16PSO: MTLComputePipelineState
@@ -192,11 +247,19 @@ public final class MetalContext: @unchecked Sendable {
     public let hcUpAndReadMixQ8K64PSO: MTLComputePipelineState
     public let pleExactDecodeFP16PSO: MTLComputePipelineState
     public let moeFusedGateUpSwiGLU2RowPlanarPSO: MTLComputePipelineState
+    public let moeFusedGateUpSwiGLU4RowSXHPlanarPSO: MTLComputePipelineState
     public let moeFusedDownAccumPlanarPSO: MTLComputePipelineState
+    public let moeFusedDownAccumPlanarSRAMPSO: MTLComputePipelineState
     public let moePerSlotDownQ4PlanarPSO: MTLComputePipelineState
+    public let moePerSlotDownQ4PlanarSRAMPSO: MTLComputePipelineState
     public let prefillQ4GateUpPlanarPSO: MTLComputePipelineState
     public let prefillQ4DownPlanarPSO: MTLComputePipelineState
     public let prefillQ4DownByExpertPlanarPSO: MTLComputePipelineState
+    public let moeFusedDownAccumDynPSO: MTLComputePipelineState
+    public let moeFusedDownAccumPlanarDynPSO: MTLComputePipelineState
+    public let moeCanonicalReduceSharedDynPSO: MTLComputePipelineState
+    public let hcSpecLookaheadRMSNormPSO: MTLComputePipelineState
+    public let moePartialEstimateForSpecPSO: MTLComputePipelineState
 
     public init(syncMode: GPUSyncMode = .fromEnvironment()) throws {
         guard let dev = MTLCreateSystemDefaultDevice() else {
@@ -206,10 +269,14 @@ public final class MetalContext: @unchecked Sendable {
         guard let queue = dev.makeCommandQueue(),
               let specQueue = dev.makeCommandQueue(),
               let sharedEv = dev.makeSharedEvent(),
+              let hostEv = dev.makeSharedEvent(),
               let completionEv = dev.makeSharedEvent(),
+              let preAttnEv = dev.makeSharedEvent(),
               let asyncMainEv = dev.makeSharedEvent(),
               let specEv = dev.makeSharedEvent(),
               let routerEv = dev.makeSharedEvent(),
+              let preRouterEv = dev.makeSharedEvent(),
+              let hitMoEEv = dev.makeSharedEvent(),
               let ticketBuf = dev.makeBuffer(length: ticketBufBytes, options: .storageModeShared)
         else {
             throw MetalBackendError.commandQueueCreationFailed
@@ -230,20 +297,43 @@ public final class MetalContext: @unchecked Sendable {
         self.device = dev
         self.commandQueue = queue
         self.specCommandQueue = specQueue
+        if Self.useResidencySet {
+            let rsDesc = MTLResidencySetDescriptor()
+            rsDesc.label = "ttdd.residency"
+            rsDesc.initialCapacity = 1024
+            if let rs = try? dev.makeResidencySet(descriptor: rsDesc) {
+                queue.addResidencySet(rs)
+                specQueue.addResidencySet(rs)
+                rs.addAllocation(ticketBuf)
+                rs.commit()
+                rs.requestResidency()
+                self.residencySet = rs
+            } else {
+                self.residencySet = nil
+            }
+        } else {
+            self.residencySet = nil
+        }
         self.library = lib
         self.syncMode = syncMode
         self.ioSharedEvent = sharedEv
+        self.hostToGPUEvent = hostEv
         self.gpuCompletionEvent = completionEv
+        self.preCommitAttnDoneEvent = preAttnEv
         self.asyncMainCompletionEvent = asyncMainEv
         self.specCompletionEvent = specEv
         self.routerReadyEvent = routerEv
+        self.preCommitRouterDoneEvent = preRouterEv
+        self.hitMoEReadyEvent = hitMoEEv
         self.gpuTicketBuffer = ticketBuf
         let notifyQ = DispatchQueue(label: "ttdd.metal.ticket.notify", qos: .userInteractive)
         self.ticketNotifyQueue = notifyQ
         self.ticketEventListener = MTLSharedEventListener(dispatchQueue: notifyQ)
         self.gemvQ8InlinePSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_q8_g64_inline")
+        self.gemvQ8Inline1RowPSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_q8_g64_inline_1row")
         self.gemvQ8InlineSmallMPSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_q8_g64_inline_smallm")
         self.gemvQ8InlineK320SRAMPSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_q8_k320_sram")
+        self.gemvQ8InlineK1536SRAMPSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_q8_k1536_sram")
         self.gemvQ8InlineSXH4RowPSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_q8_sxh_4row")
         self.gemvQ8Inline4RowPSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_q8_g64_inline_4row")
         self.gemvQ8InlineReg4PSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_q8_g64_inline_reg4")
@@ -284,6 +374,7 @@ public final class MetalContext: @unchecked Sendable {
         self.qsaIndexerPooledScorePSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_indexer_pooled_score")
         self.qsaIndexerSelectPSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_select_decode")
         self.qsaSparseAttentionDecodePSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_sparse_attention_decode")
+        self.qsaSparseAttentionDecodeVTilePSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_sparse_attention_decode_vtile")
         self.pleFP16ToFloatPSO = try Self.makePSO(dev: dev, lib: lib, name: "ple_fp16_to_float")
         self.pleGateValuePSO = try Self.makePSO(dev: dev, lib: lib, name: "ple_gate_value")
         self.pleConvResidualPSO = try Self.makePSO(dev: dev, lib: lib, name: "ple_conv_residual")
@@ -295,6 +386,9 @@ public final class MetalContext: @unchecked Sendable {
         self.sharedScaleAddInplaceF32PSO = try Self.makePSO(dev: dev, lib: lib, name: "shared_scale_add_inplace_f32")
         self.gdnPrepQKDecayBetaPSO = try Self.makePSO(dev: dev, lib: lib, name: "gdn_prep_qk_decay_beta")
         self.gemvBF16PSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_bf16")
+        self.gemvBF16SmallMPSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_bf16_smallm")
+        self.gemvBF16SXH2RowPSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_bf16_sxh_2row")
+        self.gemvQ8InlineBF16TailPSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_q8_g64_inline_bf16_tail")
         self.gemvQ4InlinePSO = try Self.makePSO(dev: dev, lib: lib, name: "gemv_q4_g64_inline")
         self.roundFP16InplacePSO = try Self.makePSO(dev: dev, lib: lib, name: "round_fp16_inplace")
         self.qsaIKCopyFP16PSO = try Self.makePSO(dev: dev, lib: lib, name: "qsa_ik_copy_fp16")
@@ -302,11 +396,19 @@ public final class MetalContext: @unchecked Sendable {
         self.hcUpAndReadMixQ8K64PSO = try Self.makePSO(dev: dev, lib: lib, name: "hc_up_and_read_mix_q8")
         self.pleExactDecodeFP16PSO = try Self.makePSO(dev: dev, lib: lib, name: "ple_exact_decode_fp16")
         self.moeFusedGateUpSwiGLU2RowPlanarPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_gate_up_swiglu_q4_2row_planar")
+        self.moeFusedGateUpSwiGLU4RowSXHPlanarPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_gate_up_swiglu_q4_4row_sxh_planar")
         self.moeFusedDownAccumPlanarPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_down_accum_q4_planar")
+        self.moeFusedDownAccumPlanarSRAMPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_down_accum_q4_planar_sram")
         self.moePerSlotDownQ4PlanarPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_per_slot_down_q4_planar")
+        self.moePerSlotDownQ4PlanarSRAMPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_per_slot_down_q4_planar_sram")
         self.prefillQ4GateUpPlanarPSO = try Self.makePSO(dev: dev, lib: lib, name: "prefill_q4_gate_up_swiglu_planar")
         self.prefillQ4DownPlanarPSO = try Self.makePSO(dev: dev, lib: lib, name: "prefill_q4_down_accum_planar")
         self.prefillQ4DownByExpertPlanarPSO = try Self.makePSO(dev: dev, lib: lib, name: "prefill_q4_down_by_expert_planar")
+        self.moeFusedDownAccumDynPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_down_accum_q4_dyn")
+        self.moeFusedDownAccumPlanarDynPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_down_accum_q4_planar_dyn")
+        self.moeCanonicalReduceSharedDynPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_canonical_reduce_shared_dyn")
+        self.hcSpecLookaheadRMSNormPSO = try Self.makePSO(dev: dev, lib: lib, name: "hc_spec_lookahead_rms_norm")
+        self.moePartialEstimateForSpecPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_partial_estimate_for_spec")
     }
 
     private static func makePSO(dev: MTLDevice, lib: MTLLibrary, name: String) throws -> MTLComputePipelineState {
@@ -316,12 +418,123 @@ public final class MetalContext: @unchecked Sendable {
         return try dev.makeComputePipelineState(function: fn)
     }
 
-    public func makeSharedBuffer(byteCount: Int) throws -> MTLBuffer {
+    /// Enables single-`MTLHeap` suballocation for all subsequent `makeSharedBuffer(byteCount:useHeap:true)` calls.
+    public static let useHeapEncoderResidency =
+        ProcessInfo.processInfo.environment["TTDD_USE_HEAP_ENC"] != "0"
+
+    @inline(__always)
+    public func makeDecodeComputeEncoder(_ commandBuffer: MTLCommandBuffer, concurrent: Bool = false) -> MTLComputeCommandEncoder? {
+        let enc = concurrent
+            ? commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent)
+            : commandBuffer.makeComputeCommandEncoder()
+        if let enc, Self.useHeapEncoderResidency {
+            if let wh = immutableWeightHeap {
+                enc.useHeap(wh)
+            }
+            if let h = sharedHeap {
+                enc.useHeap(h)
+            }
+        }
+        return enc
+    }
+
+    public func configureImmutableWeightHeap(byteCount: Int) {
+        guard byteCount > 0, immutableWeightHeap == nil else { return }
+        let hd = MTLHeapDescriptor()
+        hd.size = byteCount
+        hd.storageMode = .shared
+        hd.hazardTrackingMode = .untracked
+        hd.type = .automatic
+        if let h = device.makeHeap(descriptor: hd) {
+            immutableWeightHeap = h
+            if let rs = residencySet {
+                os_unfair_lock_lock(&residencyLock)
+                rs.addAllocation(h)
+                pendingResidencyCount += 1
+                os_unfair_lock_unlock(&residencyLock)
+            }
+        }
+    }
+
+    public func configureSharedHeap(byteCount: Int) {
+        guard byteCount > 0, sharedHeap == nil else { return }
+        let hd = MTLHeapDescriptor()
+        hd.size = byteCount
+        hd.storageMode = .shared
+        hd.hazardTrackingMode = Self.useUntrackedBuffers ? .untracked : .tracked
+        hd.type = .automatic
+        if let h = device.makeHeap(descriptor: hd) {
+            sharedHeap = h
+            if let rs = residencySet {
+                os_unfair_lock_lock(&residencyLock)
+                rs.addAllocation(h)
+                pendingResidencyCount += 1
+                os_unfair_lock_unlock(&residencyLock)
+            }
+        }
+    }
+
+    /// Allocates an immutable read-only weight buffer (written once by CPU at load time, read-only on GPU forever).
+    /// Suballocates from `immutableWeightHeap` (`.storageModeShared`, `.hazardTrackingModeUntracked`) when configured.
+    public func makeImmutableWeightBuffer(byteCount: Int, pinResident: Bool = true) throws -> MTLBuffer {
         let aligned = max(16, (byteCount + 15) & ~15)
-        guard let buf = device.makeBuffer(length: aligned, options: .storageModeShared) else {
+        if aligned <= 512 * 1024 * 1024, let wh = immutableWeightHeap {
+            let opts: MTLResourceOptions = [.storageModeShared, .hazardTrackingModeUntracked]
+            os_unfair_lock_lock(&residencyLock)
+            let sub = wh.makeBuffer(length: aligned, options: opts)
+            os_unfair_lock_unlock(&residencyLock)
+            if let sub {
+                return sub
+            }
+        }
+        return try makeSharedBuffer(byteCount: byteCount, pinResident: pinResident, allowHeap: true)
+    }
+
+    public func makeSharedBuffer(byteCount: Int, pinResident: Bool = true, allowHeap: Bool = true) throws -> MTLBuffer {
+        let aligned = max(16, (byteCount + 15) & ~15)
+        let opts: MTLResourceOptions = Self.useUntrackedBuffers
+            ? [.storageModeShared, .hazardTrackingModeUntracked]
+            : .storageModeShared
+        if allowHeap, aligned <= 512 * 1024 * 1024, let h = sharedHeap {
+            os_unfair_lock_lock(&residencyLock)
+            let sub = h.makeBuffer(length: aligned, options: opts)
+            os_unfair_lock_unlock(&residencyLock)
+            if let sub {
+                return sub
+            }
+        }
+        guard let buf = device.makeBuffer(length: aligned, options: opts) else {
             throw MetalBackendError.bufferAllocationFailed(aligned)
         }
+        if pinResident, let rs = residencySet {
+            os_unfair_lock_lock(&residencyLock)
+            rs.addAllocation(buf)
+            pendingResidencyCount += 1
+            os_unfair_lock_unlock(&residencyLock)
+        }
         return buf
+    }
+
+    public func commitResidencySet() {
+        guard let rs = residencySet else { return }
+        os_unfair_lock_lock(&residencyLock)
+        let pending = pendingResidencyCount
+        pendingResidencyCount = 0
+        if pending > 0 {
+            rs.commit()
+            rs.requestResidency()
+        }
+        os_unfair_lock_unlock(&residencyLock)
+    }
+
+    public func removeFromResidencySet(_ buffers: [MTLBuffer]) {
+        guard let rs = residencySet, !buffers.isEmpty else { return }
+        os_unfair_lock_lock(&residencyLock)
+        for b in buffers {
+            rs.removeAllocation(b)
+        }
+        rs.commit()
+        os_unfair_lock_unlock(&residencyLock)
     }
 
     public var syncTelemetry: GPUSyncTelemetry {
@@ -476,7 +689,8 @@ public final class MetalContext: @unchecked Sendable {
         slot: Int,
         target: UInt32,
         fallbackCommandBuffer: MTLCommandBuffer,
-        spinNanoseconds: UInt64
+        spinNanoseconds: UInt64,
+        allowCBWaitFallback: Bool = true
     ) -> Bool {
         ticketBufferWaitCount.wrappingAdd(1, ordering: .relaxed)
         if Self.isTicketReached(observed: readTicketSlotAcquire(slot: slot), target: target) {
@@ -485,7 +699,14 @@ public final class MetalContext: @unchecked Sendable {
         }
         if spinNanoseconds == 0 {
             timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
-            fallbackCommandBuffer.waitUntilCompleted()
+            if allowCBWaitFallback {
+                fallbackCommandBuffer.waitUntilCompleted()
+            } else {
+                while !Self.isTicketReached(observed: readTicketSlotAcquire(slot: slot), target: target) {
+                    if fallbackCommandBuffer.status == .error || fallbackCommandBuffer.status == .completed { break }
+                    usleep(10)
+                }
+            }
             return false
         }
         let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
@@ -494,7 +715,14 @@ public final class MetalContext: @unchecked Sendable {
             iter &+= 1
             if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
                 timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
-                fallbackCommandBuffer.waitUntilCompleted()
+                if allowCBWaitFallback {
+                    fallbackCommandBuffer.waitUntilCompleted()
+                } else {
+                    while !Self.isTicketReached(observed: readTicketSlotAcquire(slot: slot), target: target) {
+                        if fallbackCommandBuffer.status == .error || fallbackCommandBuffer.status == .completed { break }
+                        usleep(10)
+                    }
+                }
                 return false
             }
         }
@@ -512,7 +740,7 @@ public final class MetalContext: @unchecked Sendable {
     /// and before the shared-expert encoder starts in the same command buffer.
     @inline(__always)
     public func encodeRouterReadySignal(into commandBuffer: MTLCommandBuffer) -> UInt64 {
-        if syncMode == .ticketBuffer {
+        if syncMode == .ticketBuffer || Self.useRouterTicketSync {
             let t32 = nextSlotTicket(slot: 1)
             if encodeTicketWrite(into: commandBuffer, slot: 1, ticket: t32) {
                 return (UInt64(1) << 32) | UInt64(t32)
@@ -521,6 +749,53 @@ public final class MetalContext: @unchecked Sendable {
         let rTicket = nextRouterTicket()
         commandBuffer.encodeSignalEvent(routerReadyEvent, value: rTicket)
         return rTicket
+    }
+
+    @inline(__always)
+    public func encodeHitMoEReadySignal(into commandBuffer: MTLCommandBuffer) -> UInt64 {
+        hitMoECounter &+= 1
+        let hTicket = hitMoECounter
+        commandBuffer.encodeSignalEvent(hitMoEReadyEvent, value: hTicket)
+        return hTicket
+    }
+
+    @inline(__always)
+    public func waitHitMoETicket(
+        _ ticket: UInt64,
+        fallbackCommandBuffer: MTLCommandBuffer,
+        spinNanoseconds: UInt64 = 8_000_000
+    ) {
+        let cp = CausalProfiler.shared
+        let prof = cp.enabled && cp.currentDecodeToken != 0xFFFF_FFFF
+        if prof {
+            cp.record(op: .cpuSyncWait, flags: CausalEventFlags.start, auxID: 2)
+        }
+        defer {
+            if prof {
+                cp.record(op: .cpuSyncWait, flags: CausalEventFlags.end, auxID: 2)
+            }
+        }
+        sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
+        if hitMoEReadyEvent.signaledValue >= ticket {
+            memoryAcquireFence()
+            return
+        }
+        if spinNanoseconds == 0 {
+            timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
+            fallbackCommandBuffer.waitUntilCompleted()
+            return
+        }
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
+        var iter = 0
+        while hitMoEReadyEvent.signaledValue < ticket {
+            iter &+= 1
+            if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
+                timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
+                fallbackCommandBuffer.waitUntilCompleted()
+                return
+            }
+        }
+        memoryAcquireFence()
     }
 
     /// When causal profiling (`TTDD_CAUSAL_PROFILE=1`) is enabled, attaches a non-blocking completion handler
@@ -560,7 +835,8 @@ public final class MetalContext: @unchecked Sendable {
     public func waitRouterTicket(
         _ ticket: UInt64,
         fallbackCommandBuffer: MTLCommandBuffer,
-        spinNanoseconds: UInt64 = 8_000_000
+        spinNanoseconds: UInt64 = 8_000_000,
+        isMidMegaCB: Bool = false
     ) {
         let cp = CausalProfiler.shared
         let prof = cp.enabled && cp.currentDecodeToken != 0xFFFF_FFFF
@@ -572,13 +848,14 @@ public final class MetalContext: @unchecked Sendable {
                 cp.record(op: .cpuSyncWait, flags: CausalEventFlags.end, auxID: 1)
             }
         }
-        if syncMode == .ticketBuffer && (ticket >> 32) == 1 {
+        if (syncMode == .ticketBuffer || Self.useRouterTicketSync) && (ticket >> 32) == 1 {
             let target32 = UInt32(truncatingIfNeeded: ticket)
             _ = spinWaitOnTicketSlot(
                 slot: 1,
                 target: target32,
                 fallbackCommandBuffer: fallbackCommandBuffer,
-                spinNanoseconds: spinNanoseconds
+                spinNanoseconds: spinNanoseconds,
+                allowCBWaitFallback: !isMidMegaCB
             )
             return
         }
@@ -589,7 +866,15 @@ public final class MetalContext: @unchecked Sendable {
         }
         if spinNanoseconds == 0 {
             timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
-            fallbackCommandBuffer.waitUntilCompleted()
+            if !isMidMegaCB {
+                fallbackCommandBuffer.waitUntilCompleted()
+            } else {
+                while routerReadyEvent.signaledValue < ticket {
+                    if fallbackCommandBuffer.status == .error || fallbackCommandBuffer.status == .completed { break }
+                    usleep(10)
+                }
+                memoryAcquireFence()
+            }
             return
         }
         let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
@@ -598,7 +883,15 @@ public final class MetalContext: @unchecked Sendable {
             iter &+= 1
             if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
                 timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
-                fallbackCommandBuffer.waitUntilCompleted()
+                if !isMidMegaCB {
+                    fallbackCommandBuffer.waitUntilCompleted()
+                } else {
+                    while routerReadyEvent.signaledValue < ticket {
+                        if fallbackCommandBuffer.status == .error || fallbackCommandBuffer.status == .completed { break }
+                        usleep(10)
+                    }
+                    memoryAcquireFence()
+                }
                 return
             }
         }
@@ -906,5 +1199,132 @@ public final class MetalContext: @unchecked Sendable {
             memoryAcquireFence()
             return true
         }
+    }
+
+    private var hostToGPUCounter: UInt64 = 0
+
+    @inline(__always)
+    public func nextHostToGPUTicket() -> UInt64 {
+        hostToGPUCounter &+= 1
+        return hostToGPUCounter
+    }
+
+    @inline(__always)
+    public func nextGPUCompletionTicket() -> UInt64 {
+        completionCounter &+= 1
+        return completionCounter
+    }
+
+    @inline(__always)
+    public func nextPreCommitAttnDoneTicket() -> UInt64 {
+        preCommitAttnDoneCounter &+= 1
+        return preCommitAttnDoneCounter
+    }
+
+    @inline(__always)
+    public func encodePreCommitRouterReadySignal(into commandBuffer: MTLCommandBuffer) -> UInt64 {
+        preCommitRouterDoneCounter &+= 1
+        let t = preCommitRouterDoneCounter
+        commandBuffer.encodeSignalEvent(preCommitRouterDoneEvent, value: t)
+        return t
+    }
+
+    @inline(__always)
+    public func waitPreCommitAttnDoneEventValue(
+        _ target: UInt64,
+        fallbackCommandBuffer: MTLCommandBuffer,
+        spinNanoseconds: UInt64 = 12_000_000
+    ) -> Bool {
+        sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
+        if preCommitAttnDoneEvent.signaledValue >= target {
+            memoryAcquireFence()
+            return true
+        }
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
+        var iter = 0
+        while preCommitAttnDoneEvent.signaledValue < target {
+            iter &+= 1
+            if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
+                timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
+                while preCommitAttnDoneEvent.signaledValue < target {
+                    if fallbackCommandBuffer.status == .error || fallbackCommandBuffer.status == .completed {
+                        memoryAcquireFence()
+                        return fallbackCommandBuffer.status == .completed && preCommitAttnDoneEvent.signaledValue >= target
+                    }
+                    usleep(10)
+                }
+                memoryAcquireFence()
+                return true
+            }
+        }
+        memoryAcquireFence()
+        return true
+    }
+
+    @inline(__always)
+    public func waitPreCommitRouterTicket(
+        _ target: UInt64,
+        fallbackCommandBuffer: MTLCommandBuffer,
+        spinNanoseconds: UInt64 = 8_000_000
+    ) {
+        sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
+        if preCommitRouterDoneEvent.signaledValue >= target {
+            memoryAcquireFence()
+            return
+        }
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
+        var iter = 0
+        while preCommitRouterDoneEvent.signaledValue < target {
+            iter &+= 1
+            if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
+                timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
+                while preCommitRouterDoneEvent.signaledValue < target {
+                    if fallbackCommandBuffer.status == .error || fallbackCommandBuffer.status == .completed { break }
+                    usleep(10)
+                }
+                memoryAcquireFence()
+                return
+            }
+        }
+        memoryAcquireFence()
+    }
+
+    @inline(__always)
+    public func signalHostToGPU(_ value: UInt64) {
+        hostToGPUEvent.signaledValue = value
+    }
+
+    @inline(__always)
+    public func waitGPUCompletionEventValue(
+        _ target: UInt64,
+        fallbackCommandBuffer: MTLCommandBuffer,
+        spinNanoseconds: UInt64 = 12_000_000
+    ) -> Bool {
+        sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
+        if gpuCompletionEvent.signaledValue >= target {
+            memoryAcquireFence()
+            return true
+        }
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
+        var iter = 0
+        while gpuCompletionEvent.signaledValue < target {
+            iter &+= 1
+            if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
+                timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
+                // NEVER call `fallbackCommandBuffer.waitUntilCompleted()` mid-Mega-CB:
+                // later stages in `fallbackCommandBuffer` are waiting on `hostToGPUEvent` from THIS CPU thread!
+                while gpuCompletionEvent.signaledValue < target {
+                    if fallbackCommandBuffer.status == .error || fallbackCommandBuffer.status == .completed {
+                        memoryAcquireFence()
+                        return fallbackCommandBuffer.status == .completed && gpuCompletionEvent.signaledValue >= target
+                    }
+                    usleep(10)
+                }
+                memoryAcquireFence()
+                return true
+            }
+        }
+        memoryAcquireFence()
+        return true
     }
 }

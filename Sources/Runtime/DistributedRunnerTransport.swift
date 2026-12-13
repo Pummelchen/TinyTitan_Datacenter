@@ -200,6 +200,8 @@ public final class DistributedCoordinatedTransport: DistributedRunnerTransportin
         return connected
     }
 
+    public var validatesFiniteReductionOutput: Bool { true }
+
     public func allReduceFP32(
         _ values: inout [Float], layer: UInt8, phase: DistributedReductionPhase
     ) throws {

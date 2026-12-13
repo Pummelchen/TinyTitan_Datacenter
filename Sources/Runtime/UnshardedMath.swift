@@ -122,10 +122,17 @@ public enum UnshardedMath {
         _ logits: UnsafePointer<Float>, count: Int, topK: Int, into out: inout [Int]
     ) {
         out.removeAll(keepingCapacity: true)
-        let k = min(max(0, topK), min(16, count))
+        let k = min(max(0, topK), min(32, count))
         guard k > 0 else { return }
-        var bestIdx = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        var bestIdx = (
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        )
         var bestVal = (
+            -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
+            -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
+            -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
+            -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
             -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
             -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
             -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,

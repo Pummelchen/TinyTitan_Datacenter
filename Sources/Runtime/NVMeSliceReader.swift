@@ -4,6 +4,7 @@ import Darwin
 import Foundation
 import Metal
 import MetalBackend
+import Synchronization
 
 public enum NVMeReaderError: Error, Equatable, Sendable {
     case openFailed(path: String, errno: Int32)
@@ -62,8 +63,11 @@ public struct SliceReadRequest: @unchecked Sendable {
 public final class NVMeSliceReader: @unchecked Sendable {
     private static let lzmeshAlgorithm = compression_algorithm(rawValue: 0xE05)
     private static let compStagingStride = 835_584
+    private static let demandPriorityEnabled =
+        ProcessInfo.processInfo.environment["TTDD_DEMAND_IO_PRIORITY"] != "0"
 
     private let fd: Int32
+    private let activeDemandReads = Atomic<Int32>(0)
     internal let workers: [DispatchQueue]
     private let prefetchWorkers: [DispatchQueue]
     private let decompWorkers: [DispatchQueue]
@@ -279,7 +283,9 @@ public final class NVMeSliceReader: @unchecked Sendable {
             )
         }
         handle.group.enter()
+        activeDemandReads.wrappingAdd(1, ordering: .acquiringAndReleasing)
         queue.async { [self] in
+            defer { _ = activeDemandReads.wrappingSubtract(1, ordering: .acquiringAndReleasing) }
             if prof {
                 cp.record(
                     op: .nvmeWorkerStart,
@@ -367,7 +373,9 @@ public final class NVMeSliceReader: @unchecked Sendable {
                 )
             }
             handle.group.enter()
+            activeDemandReads.wrappingAdd(1, ordering: .acquiringAndReleasing)
             queue.async { [self] in
+                defer { _ = activeDemandReads.wrappingSubtract(1, ordering: .acquiringAndReleasing) }
                 if prof {
                     cp.record(
                         op: .nvmeWorkerStart,
@@ -463,6 +471,17 @@ public final class NVMeSliceReader: @unchecked Sendable {
         cursorLock.unlock()
         let queue = prefetchWorkers[lane]
         queue.async { [self] in
+            if Self.demandPriorityEnabled {
+                var yielded = 0
+                while activeDemandReads.load(ordering: .acquiring) > 0 && yielded < 60 {
+                    if handle.isCancelledBeforeStart {
+                        handle.group.leave()
+                        return
+                    }
+                    Darwin.usleep(50)
+                    yielded += 1
+                }
+            }
             if handle.tryBeginExecution() {
                 if prof {
                     cp.record(
@@ -535,6 +554,8 @@ public final class NVMeSliceReader: @unchecked Sendable {
     public func readBatch(_ requests: [SliceReadRequest]) throws {
         if requests.isEmpty { return }
         if requests.count == 1 {
+            activeDemandReads.wrappingAdd(1, ordering: .acquiringAndReleasing)
+            defer { _ = activeDemandReads.wrappingSubtract(1, ordering: .acquiringAndReleasing) }
             try readOne(requests[0])
             return
         }
@@ -544,6 +565,8 @@ public final class NVMeSliceReader: @unchecked Sendable {
             try handle.wait()
             return
         }
+        activeDemandReads.wrappingAdd(Int32(requests.count), ordering: .acquiringAndReleasing)
+        defer { _ = activeDemandReads.wrappingSubtract(Int32(requests.count), ordering: .acquiringAndReleasing) }
         let sorted = requests.sorted { $0.fileOffset < $1.fileOffset }
         let grp = DispatchGroup()
         let lock = NSLock()
@@ -717,6 +740,13 @@ public final class NVMeAsyncReadHandle: @unchecked Sendable {
 
     public var isCompleted: Bool {
         group.wait(timeout: .now()) == .success
+    }
+
+    public var isCancelledBeforeStart: Bool {
+        lock.lock()
+        let c = execState == 2
+        lock.unlock()
+        return c
     }
 
     public var hasError: Bool {

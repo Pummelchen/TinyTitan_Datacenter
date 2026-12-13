@@ -22,6 +22,7 @@ fileprivate enum CacheUndoOp: Sendable {
     case hit(slot: Int32, oldPrev: Int32, oldNext: Int32)
     case missFromFree(slot: Int32, key: ExpertKey)
     case missEvicted(slot: Int32, newKey: ExpertKey, evictedKey: ExpertKey)
+    case missEvictedFromSlot(evictedSlot: Int32, evictedKey: ExpertKey)
 }
 
 public struct CacheReservation: Sendable {
@@ -111,6 +112,8 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
     public let narrowCapacity: Int
     public let wideCapacity: Int
     public let partitionedRank: Rank?
+    public let maxResidentLogicalCount: Int
+    public let unifiedDualLRU: Bool
     public var isDualPoolPartitioned: Bool { partitionedRank != nil }
 
     private var lock = os_unfair_lock()
@@ -125,9 +128,14 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
     private var lruTails: (Int32, Int32) = (-1, -1) // newest per pool
     private var freeSlots0: [Int32]
     private var freeSlots1: [Int32]
+    private var occupiedCount: Int = 0
     private var slotHitCount: [UInt8]
     private static let lfuShieldEnabled =
         ProcessInfo.processInfo.environment["TTDD_LFU_SHIELD"] != "0"
+    public static let defaultUnifiedDualPoolSlack: Int = {
+        guard ProcessInfo.processInfo.environment["TTDD_SYNC_DUAL_LRU"] == "1" else { return 0 }
+        return max(0, Int(ProcessInfo.processInfo.environment["TTDD_DUAL_LRU_SLACK"] ?? "48") ?? 48)
+    }()
 
     public private(set) var hits: UInt64 = 0
     public private(set) var misses: UInt64 = 0
@@ -138,6 +146,8 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
         self.narrowCapacity = capacity
         self.wideCapacity = 0
         self.partitionedRank = nil
+        self.maxResidentLogicalCount = capacity
+        self.unifiedDualLRU = false
         self.directLookup = [Int32](repeating: -1, count: Self.directLayers * Self.directExperts)
         self.slotToKey = Array(repeating: nil, count: capacity)
         self.lruPrev = [Int32](repeating: -1, count: capacity)
@@ -150,13 +160,32 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
     /// Initializes a dual-stride (`544 KiB` narrow + `816 KiB` wide) partitioned cache for `rank`.
     /// Narrow (`128`-ch) slices map strictly to `0..<narrowCapacity`; wide (`192`-ch) slices map strictly
     /// to `narrowCapacity..<(narrowCapacity + wideCapacity)`.
-    public init(narrowCapacity: Int, wideCapacity: Int, rank: Rank) {
+    /// When `unifiedLogicalLimit` is in `1..<total`, a single rank-independent logical LRU list of up to
+    /// `unifiedLogicalLimit` entries is shared across both physical pools so all 4 ranks cache and evict
+    /// the exact same `(layer, expert)` keys while keeping `+slack` physical slots per stride class.
+    public init(
+        narrowCapacity: Int,
+        wideCapacity: Int,
+        rank: Rank,
+        unifiedLogicalLimit: Int? = nil
+    ) {
         precondition(narrowCapacity > 0 && wideCapacity > 0, "Dual-pool capacities must be positive")
         let total = narrowCapacity + wideCapacity
+        let resolvedLimit: Int
+        let isUnified: Bool
+        if let limit = unifiedLogicalLimit, limit > 0, limit < total {
+            resolvedLimit = limit
+            isUnified = true
+        } else {
+            resolvedLimit = total
+            isUnified = false
+        }
         self.capacity = total
         self.narrowCapacity = narrowCapacity
         self.wideCapacity = wideCapacity
         self.partitionedRank = rank
+        self.maxResidentLogicalCount = resolvedLimit
+        self.unifiedDualLRU = isUnified
         self.directLookup = [Int32](repeating: -1, count: Self.directLayers * Self.directExperts)
         self.slotToKey = Array(repeating: nil, count: total)
         self.lruPrev = [Int32](repeating: -1, count: total)
@@ -175,6 +204,11 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
     @inline(__always)
     private func poolForSlot(_ slot: Int32) -> Int {
         (partitionedRank != nil && Int(slot) >= narrowCapacity) ? 1 : 0
+    }
+
+    @inline(__always)
+    private func lruListForPool(_ physPool: Int) -> Int {
+        unifiedDualLRU ? 0 : physPool
     }
 
     @inline(__always)
@@ -263,30 +297,112 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
     }
 
     private func accessInternal(_ key: ExpertKey, undoLog: inout [CacheUndoOp]?) -> CacheLookupResult {
-        let pool = poolForKey(key)
+        let physPool = poolForKey(key)
+        let lruPool = lruListForPool(physPool)
         let existing = lookupSlot(key)
         if existing >= 0 {
             hits &+= 1
             if Self.lfuShieldEnabled && slotHitCount[Int(existing)] < 3 {
                 slotHitCount[Int(existing)] &+= 1
             }
-            if existing != getTail(pool) {
+            if existing != getTail(lruPool) {
                 let oldP = lruPrev[Int(existing)]
                 let oldN = lruNext[Int(existing)]
-                unlink(existing, pool: pool)
-                appendTail(existing, pool: pool)
+                unlink(existing, pool: lruPool)
+                appendTail(existing, pool: lruPool)
                 undoLog?.append(.hit(slot: existing, oldPrev: oldP, oldNext: oldN))
             }
             return CacheLookupResult(slotIndex: Int(existing), isHit: true)
         }
 
         misses &+= 1
+        if unifiedDualLRU {
+            let slot: Int32
+            let hasFreeInTarget = physPool == 0 ? !freeSlots0.isEmpty : !freeSlots1.isEmpty
+            if occupiedCount < maxResidentLogicalCount && hasFreeInTarget {
+                slot = popFreeSlot(physPool)!
+                occupiedCount += 1
+                undoLog?.append(.missFromFree(slot: slot, key: key))
+            } else if hasFreeInTarget {
+                // Evict from the single rank-independent unified LRU list (lruPool == 0), then allocate
+                // a matching physical slot from `physPool` (reusing `victim` directly if same physical pool).
+                let head = getHead(0)
+                var victim = head
+                if Self.lfuShieldEnabled {
+                    var cur = head
+                    var scanned = 0
+                    while cur >= 0 && scanned < 16 {
+                        if slotHitCount[Int(cur)] == 0 {
+                            victim = cur
+                            break
+                        }
+                        slotHitCount[Int(cur)] &-= 1
+                        cur = lruNext[Int(cur)]
+                        scanned += 1
+                    }
+                }
+                unlink(victim, pool: 0)
+                let vPool = poolForSlot(victim)
+                if let evicted = slotToKey[Int(victim)] {
+                    setLookup(evicted, slot: -1)
+                    slotToKey[Int(victim)] = nil
+                    slotHitCount[Int(victim)] = 0
+                    if vPool == physPool {
+                        slot = victim
+                        undoLog?.append(.missEvicted(slot: slot, newKey: key, evictedKey: evicted))
+                    } else {
+                        pushFreeSlot(vPool, victim)
+                        undoLog?.append(.missEvictedFromSlot(evictedSlot: victim, evictedKey: evicted))
+                        slot = popFreeSlot(physPool)!
+                        undoLog?.append(.missFromFree(slot: slot, key: key))
+                    }
+                } else {
+                    slot = victim
+                    undoLog?.append(.missFromFree(slot: slot, key: key))
+                }
+            } else {
+                // Target physical pool exhausted its slack: evict oldest slot belonging to `physPool`.
+                var cur = getHead(0)
+                var victim: Int32 = -1
+                var firstMatch: Int32 = -1
+                var scannedMatch = 0
+                while cur >= 0 {
+                    if poolForSlot(cur) == physPool {
+                        if firstMatch < 0 { firstMatch = cur }
+                        if !Self.lfuShieldEnabled || slotHitCount[Int(cur)] == 0 || scannedMatch >= 16 {
+                            victim = (Self.lfuShieldEnabled && scannedMatch >= 16) ? firstMatch : cur
+                            break
+                        }
+                        slotHitCount[Int(cur)] &-= 1
+                        scannedMatch += 1
+                    }
+                    cur = lruNext[Int(cur)]
+                }
+                if victim < 0 { victim = firstMatch }
+                slot = victim
+                unlink(slot, pool: 0)
+                if let evicted = slotToKey[Int(slot)] {
+                    setLookup(evicted, slot: -1)
+                    undoLog?.append(.missEvicted(slot: slot, newKey: key, evictedKey: evicted))
+                } else {
+                    occupiedCount += 1
+                    undoLog?.append(.missFromFree(slot: slot, key: key))
+                }
+            }
+            slotHitCount[Int(slot)] = 0
+            slotToKey[Int(slot)] = key
+            setLookup(key, slot: slot)
+            appendTail(slot, pool: 0)
+            return CacheLookupResult(slotIndex: Int(slot), isHit: false)
+        }
+
         let slot: Int32
-        if let free = popFreeSlot(pool) {
+        if let free = popFreeSlot(physPool) {
             slot = free
+            occupiedCount += 1
             undoLog?.append(.missFromFree(slot: slot, key: key))
         } else {
-            let head = getHead(pool)
+            let head = getHead(lruPool)
             var victim = head
             if Self.lfuShieldEnabled {
                 var cur = head
@@ -302,19 +418,27 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                 }
             }
             slot = victim
-            unlink(slot, pool: pool)
+            unlink(slot, pool: lruPool)
             if let evicted = slotToKey[Int(slot)] {
                 setLookup(evicted, slot: -1)
                 undoLog?.append(.missEvicted(slot: slot, newKey: key, evictedKey: evicted))
             } else {
+                occupiedCount += 1
                 undoLog?.append(.missFromFree(slot: slot, key: key))
             }
         }
         slotHitCount[Int(slot)] = 0
         slotToKey[Int(slot)] = key
         setLookup(key, slot: slot)
-        appendTail(slot, pool: pool)
+        appendTail(slot, pool: lruPool)
         return CacheLookupResult(slotIndex: Int(slot), isHit: false)
+    }
+
+    public func resetCounters() {
+        os_unfair_lock_lock(&lock)
+        hits = 0
+        misses = 0
+        os_unfair_lock_unlock(&lock)
     }
 
     public func access(_ key: ExpertKey) -> CacheLookupResult {
@@ -389,38 +513,115 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                 continue
             }
             misses &+= 1
-            let pool = poolForKey(key)
-            if let free = popFreeSlot(pool) {
+            let physPool = poolForKey(key)
+            let lruPool = lruListForPool(physPool)
+            if unifiedDualLRU {
+                let hasFreeInTarget = physPool == 0 ? !freeSlots0.isEmpty : !freeSlots1.isEmpty
+                if occupiedCount < maxResidentLogicalCount && hasFreeInTarget {
+                    let free = popFreeSlot(physPool)!
+                    occupiedCount += 1
+                    slotToKey[Int(free)] = key
+                    setLookup(key, slot: free)
+                    appendTail(free, pool: 0)
+                    layerPinnedSlots.insert(free)
+                    log?.append(.missFromFree(slot: free, key: key))
+                    lookups.append(CacheLookupResult(slotIndex: Int(free), isHit: false))
+                    continue
+                }
+                var cur = evictCursors.0
+                if hasFreeInTarget {
+                    while cur >= 0 && layerPinnedSlots.contains(cur) {
+                        cur = lruNext[Int(cur)]
+                    }
+                    let victim = cur >= 0 ? cur : getHead(0)
+                    if cur >= 0 { cur = lruNext[Int(cur)] }
+                    evictCursors.0 = cur
+                    unlink(victim, pool: 0)
+                    let vPool = poolForSlot(victim)
+                    let slot: Int32
+                    if let evicted = slotToKey[Int(victim)] {
+                        setLookup(evicted, slot: -1)
+                        slotToKey[Int(victim)] = nil
+                        if vPool == physPool {
+                            slot = victim
+                            log?.append(.missEvicted(slot: slot, newKey: key, evictedKey: evicted))
+                        } else {
+                            pushFreeSlot(vPool, victim)
+                            log?.append(.missEvictedFromSlot(evictedSlot: victim, evictedKey: evicted))
+                            slot = popFreeSlot(physPool)!
+                            log?.append(.missFromFree(slot: slot, key: key))
+                        }
+                    } else {
+                        slot = victim
+                        log?.append(.missFromFree(slot: slot, key: key))
+                    }
+                    slotToKey[Int(slot)] = key
+                    setLookup(key, slot: slot)
+                    insertAt(slot, prev: -1, next: getHead(0), pool: 0)
+                    layerPinnedSlots.insert(slot)
+                    lookups.append(CacheLookupResult(slotIndex: Int(slot), isHit: false))
+                    continue
+                } else {
+                    var scan = getHead(0)
+                    while scan >= 0 && (layerPinnedSlots.contains(scan) || poolForSlot(scan) != physPool) {
+                        scan = lruNext[Int(scan)]
+                    }
+                    if scan < 0 {
+                        scan = getHead(0)
+                        while scan >= 0 && poolForSlot(scan) != physPool {
+                            scan = lruNext[Int(scan)]
+                        }
+                    }
+                    let victim = scan
+                    unlink(victim, pool: 0)
+                    if let evicted = slotToKey[Int(victim)] {
+                        setLookup(evicted, slot: -1)
+                        log?.append(.missEvicted(slot: victim, newKey: key, evictedKey: evicted))
+                    } else {
+                        occupiedCount += 1
+                        log?.append(.missFromFree(slot: victim, key: key))
+                    }
+                    slotToKey[Int(victim)] = key
+                    setLookup(key, slot: victim)
+                    insertAt(victim, prev: -1, next: getHead(0), pool: 0)
+                    layerPinnedSlots.insert(victim)
+                    lookups.append(CacheLookupResult(slotIndex: Int(victim), isHit: false))
+                    continue
+                }
+            }
+            if let free = popFreeSlot(physPool) {
+                occupiedCount += 1
                 slotToKey[Int(free)] = key
                 setLookup(key, slot: free)
-                appendTail(free, pool: pool)
+                appendTail(free, pool: lruPool)
                 layerPinnedSlots.insert(free)
                 log?.append(.missFromFree(slot: free, key: key))
                 lookups.append(CacheLookupResult(slotIndex: Int(free), isHit: false))
                 continue
             }
-            var evictCursor = pool == 0 ? evictCursors.0 : evictCursors.1
+            var evictCursor = physPool == 0 ? evictCursors.0 : evictCursors.1
             // Find oldest unpinned slot in this pool's LRU
             while evictCursor >= 0 && layerPinnedSlots.contains(evictCursor) {
                 evictCursor = lruNext[Int(evictCursor)]
             }
-            let victim = evictCursor >= 0 ? evictCursor : getHead(pool)
+            let victim = evictCursor >= 0 ? evictCursor : getHead(lruPool)
             if evictCursor >= 0 {
                 evictCursor = lruNext[Int(evictCursor)]
             }
-            if pool == 0 { evictCursors.0 = evictCursor } else { evictCursors.1 = evictCursor }
-            unlink(victim, pool: pool)
+            if physPool == 0 { evictCursors.0 = evictCursor } else { evictCursors.1 = evictCursor }
+            unlink(victim, pool: lruPool)
             if let evicted = slotToKey[Int(victim)] {
                 setLookup(evicted, slot: -1)
                 log?.append(.missEvicted(slot: victim, newKey: key, evictedKey: evicted))
             } else {
+                occupiedCount += 1
                 log?.append(.missFromFree(slot: victim, key: key))
             }
             slotToKey[Int(victim)] = key
             setLookup(key, slot: victim)
             // Insert at this pool's LRU head (oldest) so subsequent layers reuse these ~100 victim slots
             // instead of sweeping through the hot decode working set!
-            insertAt(victim, prev: -1, next: getHead(pool), pool: pool)
+            insertAt(victim, prev: -1, next: getHead(lruPool), pool: lruPool)
             layerPinnedSlots.insert(victim)
             lookups.append(CacheLookupResult(slotIndex: Int(victim), isHit: false))
         }
@@ -437,22 +638,36 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
         for op in reservation.undoOps.reversed() {
             switch op {
             case .hit(let s, let oldP, let oldN):
-                let pool = poolForSlot(s)
-                unlink(s, pool: pool)
-                insertAt(s, prev: oldP, next: oldN, pool: pool)
+                let lruPool = lruListForPool(poolForSlot(s))
+                unlink(s, pool: lruPool)
+                insertAt(s, prev: oldP, next: oldN, pool: lruPool)
             case .missFromFree(let s, let key):
-                let pool = poolForSlot(s)
-                unlink(s, pool: pool)
+                let physPool = poolForSlot(s)
+                let lruPool = lruListForPool(physPool)
+                unlink(s, pool: lruPool)
                 setLookup(key, slot: -1)
                 slotToKey[Int(s)] = nil
-                pushFreeSlot(pool, s)
+                pushFreeSlot(physPool, s)
+                occupiedCount = max(0, occupiedCount - 1)
             case .missEvicted(let s, let newKey, let evictedKey):
-                let pool = poolForSlot(s)
-                unlink(s, pool: pool)
+                let lruPool = lruListForPool(poolForSlot(s))
+                unlink(s, pool: lruPool)
                 setLookup(newKey, slot: -1)
                 slotToKey[Int(s)] = evictedKey
                 setLookup(evictedKey, slot: s)
-                insertAt(s, prev: -1, next: getHead(pool), pool: pool)
+                insertAt(s, prev: -1, next: getHead(lruPool), pool: lruPool)
+            case .missEvictedFromSlot(let evictedSlot, let evictedKey):
+                let physPool = poolForSlot(evictedSlot)
+                let lruPool = lruListForPool(physPool)
+                if physPool == 0 {
+                    if let idx = freeSlots0.lastIndex(of: evictedSlot) { freeSlots0.remove(at: idx) }
+                } else {
+                    if let idx = freeSlots1.lastIndex(of: evictedSlot) { freeSlots1.remove(at: idx) }
+                }
+                slotToKey[Int(evictedSlot)] = evictedKey
+                setLookup(evictedKey, slot: evictedSlot)
+                insertAt(evictedSlot, prev: -1, next: getHead(lruPool), pool: lruPool)
+                occupiedCount += 1
             }
         }
         hits = reservation.oldHits
@@ -474,7 +689,7 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             order.append(Int(cur0))
             cur0 = lruNext[Int(cur0)]
         }
-        if partitionedRank != nil {
+        if partitionedRank != nil && !unifiedDualLRU {
             var cur1 = lruHeads.1
             while cur1 >= 0 {
                 order.append(Int(cur1))
@@ -520,6 +735,9 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             throw GlobalExpertCacheError.incompatibleCheckpoint
         }
         if let rank = partitionedRank {
+            if unifiedDualLRU && occupiedKeys.count > maxResidentLogicalCount {
+                throw GlobalExpertCacheError.incompatibleCheckpoint
+            }
             for (slot, key) in saved.slotToKey.enumerated() {
                 guard let key else { continue }
                 let isWide = SlicedExpertLayout.isWideRoutedSlice(layer: key.layer, expert: key.expert, rank: rank)
@@ -549,8 +767,9 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
         lruTails = (-1, -1)
         for s in saved.lruOrder {
             let slot32 = Int32(s)
-            appendTail(slot32, pool: poolForSlot(slot32))
+            appendTail(slot32, pool: lruListForPool(poolForSlot(slot32)))
         }
+        occupiedCount = saved.lruOrder.count
         if partitionedRank != nil {
             freeSlots0 = saved.freeSlots.filter { $0 < narrowCapacity }.map(Int32.init)
             freeSlots1 = saved.freeSlots.filter { $0 >= narrowCapacity }.map(Int32.init)
@@ -564,4 +783,373 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
 
     /// Deterministic snapshot of `(slotIndex, key)` for cross-rank drift verification in tests.
     public var snapshot: [ExpertKey?] { slotToKey }
+}
+
+/// Anonymous RAM (`mmap(MAP_ANON | MAP_PRIVATE)`) second-level victim/extension cache for Plan V3
+/// dual-stride `544 KiB` / `816 KiB` expert slices.
+///
+/// Allocates **zero** `MTLBuffer` bytes (keeping `MTLDevice.currentAllocatedSize` strictly below M2 IOGPU's
+/// `~4,450 MiB` residency cliff) while holding up to `narrowCapacity + wideCapacity` evicted Q4 slices in
+/// unified system RAM. On an L1 `SynchronizedGlobalExpertCache` miss, `tryCopy` restores the slice into
+/// `expertSlab` via `memcpy` in ~60 µs (vs ~1,400 µs from NVMe SSD), promoting the layer onto the single-CB
+/// `moeHit` path with 0.0-ULP bit-exact Q4 payloads.
+public final class POSIXExpertVictimCache: @unchecked Sendable {
+    public let narrowCapacity: Int
+    public let wideCapacity: Int
+    public let narrowByteStride: Int
+    public let wideByteStride: Int
+    public let totalMappedBytes: Int
+    public let maxResidentLogicalCount: Int
+    public let unifiedDualLRU: Bool
+
+    private let basePtr: UnsafeMutableRawPointer?
+    private let wideRegionOffset: Int
+    private var lock = os_unfair_lock()
+    private static let directLayers = 64
+    private static let directExperts = 512
+    private var directLookup: [Int32]
+    private var overflowKeyToSlot: [ExpertKey: Int] = [:]
+    private var slotToKey: [ExpertKey?]
+    private var slotByteCounts: [Int]
+    private var lruPrev: [Int32]
+    private var lruNext: [Int32]
+    private var lruHeads: (Int32, Int32) = (-1, -1)
+    private var lruTails: (Int32, Int32) = (-1, -1)
+    private var freeSlots0: [Int32]
+    private var freeSlots1: [Int32]
+    private var slotBusyCount: [UInt16]
+    private var occupiedCount: Int = 0
+
+    public private(set) var hits: UInt64 = 0
+    public private(set) var misses: UInt64 = 0
+    public private(set) var inserts: UInt64 = 0
+
+    public init?(
+        narrowCapacity: Int,
+        wideCapacity: Int,
+        narrowByteStride: Int,
+        wideByteStride: Int,
+        unifiedLogicalLimit: Int? = nil,
+        pretouchPages: Bool = true
+    ) {
+        let nCap = max(0, narrowCapacity)
+        let wCap = max(0, wideCapacity)
+        let totalSlots = nCap + wCap
+        guard totalSlots > 0, narrowByteStride > 0, wideByteStride >= narrowByteStride else {
+            return nil
+        }
+        let resolvedLimit: Int
+        let isUnified: Bool
+        if let limit = unifiedLogicalLimit, limit > 0, limit < totalSlots, nCap > 0, wCap > 0 {
+            resolvedLimit = limit
+            isUnified = true
+        } else {
+            resolvedLimit = totalSlots
+            isUnified = false
+        }
+        let wideOff = nCap * narrowByteStride
+        let rawBytes = wideOff + wCap * wideByteStride
+        let pageAligned = (rawBytes + 16_383) & ~16_383
+        let mapped = Darwin.mmap(
+            nil,
+            pageAligned,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANON,
+            -1,
+            0
+        )
+        guard let ptr = mapped, ptr != MAP_FAILED else {
+            return nil
+        }
+        // Pre-touch 16 KiB anonymous pages at startup so first-touch VM page faults (~35,000 minor faults)
+        // never land on the cold prefill TTFT or cold decode critical path.
+        if pretouchPages && pageAligned > 0 {
+            let bytes = ptr.assumingMemoryBound(to: UInt8.self)
+            var off = 0
+            while off < pageAligned {
+                bytes[off] = 0
+                off += 16_384
+            }
+        }
+        self.narrowCapacity = nCap
+        self.wideCapacity = wCap
+        self.narrowByteStride = narrowByteStride
+        self.wideByteStride = wideByteStride
+        self.totalMappedBytes = pageAligned
+        self.maxResidentLogicalCount = resolvedLimit
+        self.unifiedDualLRU = isUnified
+        self.basePtr = ptr
+        self.wideRegionOffset = wideOff
+        self.directLookup = [Int32](repeating: -1, count: Self.directLayers * Self.directExperts)
+        self.slotToKey = Array(repeating: nil, count: totalSlots)
+        self.slotByteCounts = [Int](repeating: 0, count: totalSlots)
+        self.lruPrev = [Int32](repeating: -1, count: totalSlots)
+        self.lruNext = [Int32](repeating: -1, count: totalSlots)
+        self.freeSlots0 = (0..<nCap).reversed().map(Int32.init)
+        self.freeSlots1 = (nCap..<totalSlots).reversed().map(Int32.init)
+        self.slotBusyCount = [UInt16](repeating: 0, count: totalSlots)
+    }
+
+    deinit {
+        if let ptr = basePtr, totalMappedBytes > 0 {
+            _ = Darwin.munmap(ptr, totalMappedBytes)
+        }
+    }
+
+    @inline(__always)
+    private func slotPointer(_ slot: Int) -> UnsafeMutableRawPointer {
+        if slot < narrowCapacity {
+            return basePtr!.advanced(by: slot * narrowByteStride)
+        } else {
+            return basePtr!.advanced(by: wideRegionOffset + (slot - narrowCapacity) * wideByteStride)
+        }
+    }
+
+    @inline(__always)
+    private func lookupSlot(_ key: ExpertKey) -> Int32 {
+        let l = Int(key.layer), e = Int(key.expert)
+        if l < Self.directLayers && e < Self.directExperts {
+            return directLookup[l * Self.directExperts + e]
+        }
+        return overflowKeyToSlot[key].map(Int32.init) ?? -1
+    }
+
+    @inline(__always)
+    private func setLookup(_ key: ExpertKey, slot: Int32) {
+        let l = Int(key.layer), e = Int(key.expert)
+        if l < Self.directLayers && e < Self.directExperts {
+            directLookup[l * Self.directExperts + e] = slot
+        } else if slot >= 0 {
+            overflowKeyToSlot[key] = Int(slot)
+        } else {
+            overflowKeyToSlot.removeValue(forKey: key)
+        }
+    }
+
+    @inline(__always)
+    private func getHead(_ pool: Int) -> Int32 { pool == 0 ? lruHeads.0 : lruHeads.1 }
+    @inline(__always)
+    private func setHead(_ pool: Int, _ val: Int32) { if pool == 0 { lruHeads.0 = val } else { lruHeads.1 = val } }
+    @inline(__always)
+    private func getTail(_ pool: Int) -> Int32 { pool == 0 ? lruTails.0 : lruTails.1 }
+    @inline(__always)
+    private func setTail(_ pool: Int, _ val: Int32) { if pool == 0 { lruTails.0 = val } else { lruTails.1 = val } }
+
+    @inline(__always)
+    private func unlink(_ s: Int32, pool: Int) {
+        let i = Int(s)
+        let p = lruPrev[i]
+        let n = lruNext[i]
+        if p >= 0 { lruNext[Int(p)] = n } else { setHead(pool, n) }
+        if n >= 0 { lruPrev[Int(n)] = p } else { setTail(pool, p) }
+        lruPrev[i] = -1
+        lruNext[i] = -1
+    }
+
+    @inline(__always)
+    private func appendTail(_ s: Int32, pool: Int) {
+        let i = Int(s)
+        let tail = getTail(pool)
+        lruPrev[i] = tail
+        lruNext[i] = -1
+        if tail >= 0 {
+            lruNext[Int(tail)] = s
+        } else {
+            setHead(pool, s)
+        }
+        setTail(pool, s)
+    }
+
+    @inline(__always)
+    public func contains(_ key: ExpertKey) -> Bool {
+        os_unfair_lock_lock(&lock)
+        let ok = lookupSlot(key) >= 0
+        os_unfair_lock_unlock(&lock)
+        return ok
+    }
+
+    public func resetTelemetry() {
+        os_unfair_lock_lock(&lock)
+        hits = 0
+        misses = 0
+        inserts = 0
+        os_unfair_lock_unlock(&lock)
+    }
+
+    public func clearAll() {
+        os_unfair_lock_lock(&lock)
+        for i in 0..<directLookup.count { directLookup[i] = -1 }
+        overflowKeyToSlot.removeAll(keepingCapacity: true)
+        let total = narrowCapacity + wideCapacity
+        for i in 0..<total {
+            slotToKey[i] = nil
+            slotByteCounts[i] = 0
+            lruPrev[i] = -1
+            lruNext[i] = -1
+            slotBusyCount[i] = 0
+        }
+        lruHeads = (-1, -1)
+        lruTails = (-1, -1)
+        freeSlots0 = (0..<narrowCapacity).reversed().map(Int32.init)
+        freeSlots1 = (narrowCapacity..<total).reversed().map(Int32.init)
+        occupiedCount = 0
+        os_unfair_lock_unlock(&lock)
+    }
+
+    /// Saves an evicted L1 slice into L2 anonymous RAM. If `key` is already resident in L2, simply
+    /// promotes it to MRU without a redundant `memcpy`.
+    public func insert(key: ExpertKey, source: UnsafeRawPointer, byteCount: Int) {
+        let physPool: Int
+        if byteCount <= narrowByteStride && narrowCapacity > 0 {
+            physPool = 0
+        } else if byteCount <= wideByteStride && wideCapacity > 0 {
+            physPool = 1
+        } else {
+            return
+        }
+        let lruPool = unifiedDualLRU ? 0 : physPool
+        os_unfair_lock_lock(&lock)
+        let existing = lookupSlot(key)
+        if existing >= 0, slotByteCounts[Int(existing)] == byteCount {
+            if existing != getTail(lruPool) {
+                unlink(existing, pool: lruPool)
+                appendTail(existing, pool: lruPool)
+            }
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+        if existing >= 0, slotBusyCount[Int(existing)] == 0 {
+            let oldPhysPool = Int(existing) < narrowCapacity ? 0 : 1
+            let oldLruPool = unifiedDualLRU ? 0 : oldPhysPool
+            unlink(existing, pool: oldLruPool)
+            setLookup(key, slot: -1)
+            slotToKey[Int(existing)] = nil
+            slotByteCounts[Int(existing)] = 0
+            if oldPhysPool == 0 { freeSlots0.append(existing) } else { freeSlots1.append(existing) }
+            occupiedCount = max(0, occupiedCount - 1)
+        } else if existing >= 0 {
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+        let slot: Int32
+        if unifiedDualLRU {
+            let hasFreeInTarget = physPool == 0 ? !freeSlots0.isEmpty : !freeSlots1.isEmpty
+            if occupiedCount < maxResidentLogicalCount && hasFreeInTarget {
+                slot = (physPool == 0 ? freeSlots0.popLast() : freeSlots1.popLast())!
+                occupiedCount += 1
+            } else if hasFreeInTarget {
+                var victim = getHead(0)
+                while victim >= 0 && slotBusyCount[Int(victim)] > 0 {
+                    victim = lruNext[Int(victim)]
+                }
+                guard victim >= 0 else {
+                    os_unfair_lock_unlock(&lock)
+                    return
+                }
+                unlink(victim, pool: 0)
+                let vPool = Int(victim) < narrowCapacity ? 0 : 1
+                if let evicted = slotToKey[Int(victim)] {
+                    setLookup(evicted, slot: -1)
+                }
+                slotToKey[Int(victim)] = nil
+                slotByteCounts[Int(victim)] = 0
+                if vPool == physPool {
+                    slot = victim
+                } else {
+                    if vPool == 0 { freeSlots0.append(victim) } else { freeSlots1.append(victim) }
+                    slot = (physPool == 0 ? freeSlots0.popLast() : freeSlots1.popLast())!
+                }
+            } else {
+                var cur = getHead(0)
+                while cur >= 0 && (slotBusyCount[Int(cur)] > 0 || ((Int(cur) < narrowCapacity ? 0 : 1) != physPool)) {
+                    cur = lruNext[Int(cur)]
+                }
+                guard cur >= 0 else {
+                    os_unfair_lock_unlock(&lock)
+                    return
+                }
+                unlink(cur, pool: 0)
+                if let evicted = slotToKey[Int(cur)] {
+                    setLookup(evicted, slot: -1)
+                }
+                slot = cur
+            }
+        } else if let free = (physPool == 0 ? freeSlots0.popLast() : freeSlots1.popLast()) {
+            slot = free
+            occupiedCount += 1
+        } else {
+            var victim = getHead(lruPool)
+            while victim >= 0 && slotBusyCount[Int(victim)] > 0 {
+                victim = lruNext[Int(victim)]
+            }
+            guard victim >= 0 else {
+                os_unfair_lock_unlock(&lock)
+                return
+            }
+            unlink(victim, pool: lruPool)
+            if let evicted = slotToKey[Int(victim)] {
+                setLookup(evicted, slot: -1)
+            }
+            slot = victim
+        }
+        let idx = Int(slot)
+        slotBusyCount[idx] &+= 1
+        let dst = slotPointer(idx)
+        os_unfair_lock_unlock(&lock)
+
+        // Copy 544/816 KiB OUTSIDE `lock` so main-thread `contains`/`tryTakeAndCopy` never stall on background evictions!
+        memcpy(dst, source, byteCount)
+
+        os_unfair_lock_lock(&lock)
+        slotBusyCount[idx] &-= 1
+        if lookupSlot(key) >= 0 {
+            if physPool == 0 { freeSlots0.append(slot) } else { freeSlots1.append(slot) }
+            occupiedCount = max(0, occupiedCount - 1)
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+        slotToKey[idx] = key
+        slotByteCounts[idx] = byteCount
+        setLookup(key, slot: slot)
+        appendTail(slot, pool: lruPool)
+        inserts &+= 1
+        os_unfair_lock_unlock(&lock)
+    }
+
+    /// Copies `key` out of L2 into `destination` (`expertSlab`) outside `lock` and frees the L2 slot (exclusive L1/L2 cache:
+    /// no duplicate copies between L1 and L2, maximizing total distinct cached slices across L1 + L2!).
+    public func tryTakeAndCopy(key: ExpertKey, destination: UnsafeMutableRawPointer, expectedBytes: Int) -> Bool {
+        os_unfair_lock_lock(&lock)
+        let slot = lookupSlot(key)
+        guard slot >= 0, slotByteCounts[Int(slot)] == expectedBytes else {
+            misses &+= 1
+            os_unfair_lock_unlock(&lock)
+            return false
+        }
+        let idx = Int(slot)
+        guard slotBusyCount[idx] == 0 else {
+            misses &+= 1
+            os_unfair_lock_unlock(&lock)
+            return false
+        }
+        let physPool = idx < narrowCapacity ? 0 : 1
+        let lruPool = unifiedDualLRU ? 0 : physPool
+        unlink(slot, pool: lruPool)
+        setLookup(key, slot: -1)
+        slotToKey[idx] = nil
+        slotByteCounts[idx] = 0
+        slotBusyCount[idx] &+= 1
+        hits &+= 1
+        let src = slotPointer(idx)
+        os_unfair_lock_unlock(&lock)
+
+        memcpy(destination, src, expectedBytes)
+
+        os_unfair_lock_lock(&lock)
+        slotBusyCount[idx] &-= 1
+        if physPool == 0 { freeSlots0.append(slot) } else { freeSlots1.append(slot) }
+        occupiedCount = max(0, occupiedCount - 1)
+        os_unfair_lock_unlock(&lock)
+        return true
+    }
 }

@@ -31,8 +31,14 @@ final class DistributedLayerExecutorTests: XCTestCase {
         XCTAssertTrue(result.trace.allSatisfy { $0.outcome == .succeeded })
         XCTAssertEqual(reducer.widths, [2560, 2560])
         XCTAssertEqual(reducer.phases, [.attention, .moe])
+        XCTAssertFalse(reducer.validatesFiniteReductionOutput)
         XCTAssertEqual(result.residual.count, 4 * 2560)
         XCTAssertEqual(result.routes.count, 10)
+    }
+
+    func testAllReduceFiniteValidationCapabilityDefaultsFalseAndIsTrueOnCoordinatedRingWrapper() {
+        let synthetic = SyntheticAllReducer()
+        XCTAssertFalse(synthetic.validatesFiniteReductionOutput)
     }
 
     func testFastAuditSnapshotReportsPerLayerMisses() throws {

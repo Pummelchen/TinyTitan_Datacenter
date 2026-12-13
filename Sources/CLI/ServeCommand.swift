@@ -486,7 +486,7 @@ public enum ServeCommand {
         let fastAudit = DistributedLayerExecutor.fastAuditEnabled
         runtime.backend.enableTimingLedger = profileDecode
         try validateContext(promptCount: promptIDs.count, maxTokens: maxTokens, maxContextLength: config.maxContextLength)
-        let prefixCacheEnabled = ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] != "0"
+        let prefixCacheEnabled = ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] == "1"
             && mediaEmbeddings.isEmpty && mtpDraftK == 0 && promptIDs.count >= 2
         let cachedPrefixLen = prefixCacheEnabled
             ? runtime.backend.tryRestorePrefixCache(matching: promptIDs)
@@ -751,6 +751,7 @@ public enum ServeCommand {
             let decToks = max(1, generated.count - 1)
             let wallMs = Double(decodeWallNs) / 1_000_000.0 / Double(decToks)
             let cacheTel = runtime.executor.cacheTelemetry
+            let l2Tel = runtime.backend.l2CacheTelemetry
             let pfTel = runtime.backend.prefetchTelemetry
             let pfCanc = runtime.backend.prefetchCancelledTelemetry
             let aneCount = runtime.backend.aneSpecTelemetry
@@ -763,9 +764,11 @@ public enum ServeCommand {
             }
             let snap = runtime.executor.fastAuditSnapshot(decToks: decToks)
             print(String(
-                format: "[TP4-FAST rank=%d] wall=%.2f ms/tok (%.2f tok/s) hits=%llu/%llu pf=%d/%d(-%d) ane=%llu sync=%@:%llu(to=%llu) missSched=epf:%llu,w1:%llu/%llu | %@",
+                format: "[TP4-FAST rank=%d] wall=%.2f ms/tok (%.2f tok/s) hits=%llu/%llu l2=%llu/%llu(ins=%llu) pf=%d/%d(-%d) ane=%llu sync=%@:%llu(to=%llu) missSched=epf:%llu,w1:%llu/%llu | %@",
                 runtime.rank.rawValue, wallMs, 1000.0 / wallMs,
-                cacheTel.hits, max(1, cacheTel.hits + cacheTel.misses), pfTel.served, pfTel.scheduled, pfCanc, aneCount,
+                cacheTel.hits, max(1, cacheTel.hits + cacheTel.misses),
+                l2Tel.hits, max(1, l2Tel.hits + l2Tel.misses), l2Tel.inserts,
+                pfTel.served, pfTel.scheduled, pfCanc, aneCount,
                 syncTel.mode.rawValue, activeSyncWaits, syncTel.timeoutFallbacks,
                 missTel.earlyPrefetchLaunches, missTel.wave1Dispatches, missTel.wave1Slices,
                 snap
@@ -851,8 +854,22 @@ public enum ServeCommand {
         )
         let prewarmStart = DispatchTime.now().uptimeNanoseconds
         try runtime.backend.prewarmDenseWeightsForServing(vocabularySize: config.vocabularySize)
+        let prewarmedExperts = try runtime.backend.prewarmExpertSlabForServing(cache: runtime.executor.cache)
         let prewarmMs = Double(DispatchTime.now().uptimeNanoseconds &- prewarmStart) / 1_000_000.0
-        print(String(format: "[serve rank=%d] dense weights prewarmed in %.1f ms", options.rank.rawValue, prewarmMs))
+        let mtlMiB = Double(runtime.backend.metalContext.device.currentAllocatedSize) / 1_048_576.0
+        let maxWsMiB = Double(runtime.backend.metalContext.device.recommendedMaxWorkingSetSize) / 1_048_576.0
+        var heapParts: [String] = []
+        if let wh = runtime.backend.metalContext.immutableWeightHeap {
+            heapParts.append(String(format: "wheap=%.1f/%.1f MiB", Double(wh.usedSize) / 1_048_576.0, Double(wh.size) / 1_048_576.0))
+        }
+        if let h = runtime.backend.metalContext.sharedHeap {
+            heapParts.append(String(format: "heap=%.1f/%.1f MiB", Double(h.usedSize) / 1_048_576.0, Double(h.size) / 1_048_576.0))
+        }
+        let heapInfo = heapParts.isEmpty ? "" : ", " + heapParts.joined(separator: ", ")
+        print(String(
+            format: "[serve rank=%d] dense + %d expert slices prewarmed in %.1f ms (mtl_alloc=%.1f/%.1f MiB%@)",
+            options.rank.rawValue, prewarmedExperts, prewarmMs, mtlMiB, maxWsMiB, heapInfo
+        ))
         fflush(stdout)
         guard let rootRank = Rank(rawValue: 0) else {
             throw RunModelCLIError.invalidOptionValue("--rank", "invalid root rank")

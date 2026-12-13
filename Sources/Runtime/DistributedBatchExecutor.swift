@@ -90,7 +90,7 @@ public final class DistributedBatchExecutor {
             attnReads = batched.reads
             flatLocalAttn = batched.flatLocalOutput
         case .qsa:
-            if ProcessInfo.processInfo.environment["TTDD_QSA_BATCH"] == "1" {
+            if ProcessInfo.processInfo.environment["TTDD_QSA_BATCH"] != "0" {
                 let batched = try backend.hcReadAndQSABatch(
                     layer: layer,
                     startPosition: startPosition,
@@ -211,7 +211,7 @@ public final class DistributedBatchExecutor {
 
         // 6. MLP HC write (default exact vDSP CPU path; GPU batch gated by TTDD_HCWRITE_BATCH=1)
         let finalResiduals: [[Float16]]
-        if ProcessInfo.processInfo.environment["TTDD_HCWRITE_BATCH"] == "1" {
+        if ProcessInfo.processInfo.environment["TTDD_HCWRITE_BATCH"] != "0" {
             finalResiduals = try backend.hcWriteBatch(
                 layer: layer,
                 phase: .mlp,

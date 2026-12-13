@@ -169,6 +169,9 @@ public struct DistributedLayerResult: Equatable, Sendable {
 }
 
 public protocol DistributedFP32AllReducing {
+    /// True only when `allReduceFP32` and `allReduceFP32Buffer` already reject
+    /// non-finite reduction outputs (`NaN` / `±Inf`) before returning.
+    var validatesFiniteReductionOutput: Bool { get }
     func allReduceFP32(
         _ values: inout [Float], layer: UInt8, phase: DistributedReductionPhase
     ) throws
@@ -179,6 +182,8 @@ public protocol DistributedFP32AllReducing {
 }
 
 extension DistributedFP32AllReducing {
+    public var validatesFiniteReductionOutput: Bool { false }
+
     public func allReduceFP32Buffer(
         inPlace ptr: UnsafeMutablePointer<Float>, count: Int,
         layer: UInt8, phase: DistributedReductionPhase
@@ -190,6 +195,8 @@ extension DistributedFP32AllReducing {
 }
 
 extension BidirectionalRingTransport: DistributedFP32AllReducing {
+    public var validatesFiniteReductionOutput: Bool { true }
+
     public func allReduceFP32(
         _ values: inout [Float], layer: UInt8, phase: DistributedReductionPhase
     ) throws {
@@ -305,6 +312,9 @@ public final class DistributedLayerExecutor {
     private var scratchRoutedSlices: [DistributedRoutedSlice] = []
     private var preEncodedNextGDNCB: (layer: Int, position: Int, cb: MTLCommandBuffer)? = nil
     private var preEncodedNextQSACB: (layer: Int, position: Int, cb: MTLCommandBuffer)? = nil
+    private var preCommittedNextLayerCB: PreCommittedLayerAttnRouterCB? = nil
+    private var activeMegaChunk: PreCommittedDecodeMegaChunk? = nil
+    private var nextMegaChunk: PreCommittedDecodeMegaChunk? = nil
     public static let fastAuditEnabled =
         ProcessInfo.processInfo.environment["TTDD_FAST_AUDIT"] == "1"
     private(set) var fastGdnNs: UInt64 = 0
@@ -397,6 +407,11 @@ public final class DistributedLayerExecutor {
         dualPool: DualPoolCacheConfiguration,
         observeRoutedActivations: Bool = false
     ) {
+        let slack = SynchronizedGlobalExpertCache.defaultUnifiedDualPoolSlack
+        let total = dualPool.totalCapacity
+        let unifiedLimit = (slack > 0 && min(dualPool.narrowCapacity, dualPool.wideCapacity) > slack * 2)
+            ? (total - slack * 2)
+            : nil
         self.init(
             rank: rank,
             backend: backend,
@@ -404,7 +419,8 @@ public final class DistributedLayerExecutor {
             cache: SynchronizedGlobalExpertCache(
                 narrowCapacity: dualPool.narrowCapacity,
                 wideCapacity: dualPool.wideCapacity,
-                rank: rank
+                rank: rank,
+                unifiedLogicalLimit: unifiedLimit
             ),
             observeRoutedActivations: observeRoutedActivations
         )
@@ -668,13 +684,210 @@ public final class DistributedLayerExecutor {
         if prof { cp.setCurrentLayer(layerID) }
         if !concrete.enableTimingLedger && !DistributedBackend.gpuProfilingEnabled && !concrete.enableExpertRollbackBackups {
             let fa = Self.fastAuditEnabled
+            let megaChunkCfg = DistributedBackend.megaCBChunkSize
+            if layer == 0 {
+                activeMegaChunk = nil
+                nextMegaChunk = nil
+                preCommittedNextLayerCB = nil
+            } else if !prof && megaChunkCfg >= 2 {
+                // Promote `nextMegaChunk` if we just crossed a chunk boundary!
+                if let active = activeMegaChunk,
+                   (active.position != position || layer < active.startLayer || layer >= active.startLayer + active.count)
+                {
+                    activeMegaChunk = nil
+                }
+                if activeMegaChunk == nil,
+                   let nextC = nextMegaChunk,
+                   nextC.position == position,
+                   nextC.startLayer == layer
+                {
+                    activeMegaChunk = nextC
+                    nextMegaChunk = nil
+                }
+                // On Layer 1 (if not using `pendingFusedPLEAndGDN1CB`), consume `pendingDecodeMegaChunk1`
+                // pre-committed during `ple.fused_l0_kv`, or build `[1..<min(48, 1+chunk)]`!
+                // On Layer 2 (when Layer 1 DID consume `pendingFusedPLEAndGDN1CB`), start MegaChunk at Layer 2!
+                if activeMegaChunk == nil,
+                   ((layer == 1 && concrete.additionalState.pendingFusedPLEAndGDN1CB == nil) || layer == 2)
+                {
+                    if layer == 1,
+                       let pre1 = concrete.consumePendingDecodeMegaChunk1(),
+                       pre1.position == position,
+                       pre1.startLayer == 1
+                    {
+                        activeMegaChunk = pre1
+                    } else {
+                        let cCount = min(megaChunkCfg, 48 - layer)
+                        activeMegaChunk = try concrete.makeAndCommitDecodeMegaChunk(
+                            startLayer: layer, count: cCount, position: position, firstPendingMLPWriteLayer: pendingMLPWriteLayer
+                        )
+                    }
+                }
+
+                if let chunk = activeMegaChunk,
+                   chunk.position == position,
+                   layer >= chunk.startLayer,
+                   layer < chunk.startLayer + chunk.count
+                {
+                    let idxInChunk = layer - chunk.startLayer
+                    let ticket = chunk.layers[idxInChunk]
+                    let isLastInChunk = (idxInChunk == chunk.count - 1)
+                    let nextChunkStart = chunk.startLayer + chunk.count
+                    // Pre-commit `nextMegaChunk` on the LAST layer of `chunk` (after `chunk` is already 87% retired
+                    // and < 2 ms from finishing) — NEVER on `idxInChunk == 0` when a 15 ms chunk would otherwise
+                    // sit queued in IOGPU behind cold NVMe demand reads and trip macOS's 5s IOGPU CB watchdog!
+                    let shouldPreCommitNextChunk = isLastInChunk && (nextChunkStart < 48) && (nextMegaChunk == nil)
+                    let t0 = fa ? DispatchTime.now().uptimeNanoseconds : 0
+                    let attnStep: DistributedLayerStep = kind == .gdn ? .gdn : .qsa
+                    let attnBuf: MTLBuffer
+                    do {
+                        attnBuf = try concrete.runMegaChunkAttention(
+                            ticket: ticket,
+                            position: position,
+                            commandBuffer: chunk.commandBuffer,
+                            whileGPUWaiting: shouldPreCommitNextChunk ? {
+                                let nCount = min(megaChunkCfg, 48 - nextChunkStart)
+                                self.nextMegaChunk = try concrete.makeAndCommitDecodeMegaChunk(
+                                    startLayer: nextChunkStart,
+                                    count: nCount,
+                                    position: position,
+                                    firstPendingMLPWriteLayer: nextChunkStart - 1
+                                )
+                            } : nil
+                        )
+                    } catch let e as DistributedLayerError {
+                        throw e
+                    } catch {
+                        throw DistributedLayerError.stageFailed(attnStep, String(describing: error))
+                    }
+                    let t1 = fa ? DispatchTime.now().uptimeNanoseconds : 0
+                    if fa {
+                        if kind == .gdn { fastGdnNs &+= t1 &- t0 } else { fastQsaNs &+= t1 &- t0 }
+                    }
+                    let attnPtr = attnBuf.contents().assumingMemoryBound(to: Float.self)
+                    let isRingAR = allReduce.validatesFiniteReductionOutput
+                    do {
+                        try allReduce.allReduceFP32Buffer(inPlace: attnPtr, count: Self.hiddenDim, layer: layerID, phase: .attention)
+                    } catch TransportError.ioFailed(let op, _) where op == "allReduceFP32.nonFinite" {
+                        throw DistributedLayerError.nonFiniteOutput(.attentionAllReduce)
+                    }
+                    if !isRingAR {
+                        for i in 0..<Self.hiddenDim where !attnPtr[i].isFinite {
+                            throw DistributedLayerError.nonFiniteOutput(.attentionAllReduce)
+                        }
+                    }
+                    let t2 = fa ? DispatchTime.now().uptimeNanoseconds : 0
+                    if fa { fastAttnARNs &+= t2 &- t1 }
+
+                    let routes = try concrete.runMegaChunkRouter(
+                        ticket: ticket, topK: Self.topK, commandBuffer: chunk.commandBuffer
+                    )
+                    guard routes.count == Self.topK else { throw DistributedLayerError.invalidRouteCount(routes.count) }
+                    let t3 = fa ? DispatchTime.now().uptimeNanoseconds : 0
+                    if fa { fastRouterNs &+= t3 &- t2 }
+
+                    scratchRoutedSlices.removeAll(keepingCapacity: true)
+                    var cacheHits = 0
+                    for route in routes {
+                        let expertU16 = UInt16(route.expertID)
+                        let lookup = cache.access(ExpertKey(layer: layerID, expert: expertU16))
+                        let slice = try layout.routedSlice(layer: layerID, expert: expertU16, rank: rank)
+                        if lookup.isHit {
+                            cacheHits += 1
+                        } else {
+                            let channels = Int(slice.channelCount)
+                            let raw = channels * 2 * (Self.hiddenDim / 64) * 36 + Self.hiddenDim * (channels / 64) * 36
+                            cacheMissBytesTotal &+= UInt64((raw + 16_383) / 16_384 * 16_384)
+                        }
+                        scratchRoutedSlices.append(DistributedRoutedSlice(route: route, cache: lookup, slice: slice))
+                    }
+                    cacheHitTotal &+= UInt64(cacheHits)
+                    let missCount = scratchRoutedSlices.count - cacheHits
+                    cacheMissTotal &+= UInt64(missCount)
+                    if fa { recordFastAuditLayerMisses(layer: layer, count: missCount) }
+
+                    let remainingMisses = missCount > 0
+                        ? concrete.trySatisfyCompletedPrefetches(layer: layer, slices: scratchRoutedSlices)
+                        : 0
+                    let t4 = fa ? DispatchTime.now().uptimeNanoseconds : 0
+                    if fa { fastCachePfNs &+= t4 &- t3 }
+
+                    let moeBuf: MTLBuffer
+                    if remainingMisses > 0 {
+                        moeBuf = try concrete.runMegaChunkMoEMiss(
+                            ticket: ticket,
+                            slices: scratchRoutedSlices,
+                            specPrefetchCache: cache,
+                            commandBuffer: chunk.commandBuffer
+                        )
+                        if fa {
+                            fastMoEMissNs &+= DispatchTime.now().uptimeNanoseconds &- t4
+                            fastMissLayers &+= 1
+                        }
+                    } else {
+                        moeBuf = try concrete.runMegaChunkMoEHit(
+                            ticket: ticket,
+                            slices: scratchRoutedSlices,
+                            commandBuffer: chunk.commandBuffer
+                        )
+                        if fa { fastMoEHitNs &+= DispatchTime.now().uptimeNanoseconds &- t4 }
+                    }
+                    let t5 = fa ? DispatchTime.now().uptimeNanoseconds : 0
+                    let moePtr = moeBuf.contents().assumingMemoryBound(to: Float.self)
+                    do {
+                        try allReduce.allReduceFP32Buffer(inPlace: moePtr, count: Self.hiddenDim, layer: layerID, phase: .moe)
+                    } catch TransportError.ioFailed(let op, _) where op == "allReduceFP32.nonFinite" {
+                        throw DistributedLayerError.nonFiniteOutput(.moeAllReduce)
+                    }
+                    if !isRingAR {
+                        for i in 0..<Self.hiddenDim where !moePtr[i].isFinite {
+                            throw DistributedLayerError.nonFiniteOutput(.moeAllReduce)
+                        }
+                    }
+                    let t6 = fa ? DispatchTime.now().uptimeNanoseconds : 0
+                    if fa { fastMoEARNs &+= t6 &- t5 }
+                    if remainingMisses == 0 {
+                        concrete.harvestMegaChunkHitSpecPrefetch(
+                            ticket: ticket, commandBuffer: chunk.commandBuffer, cache: cache
+                        )
+                    }
+                    if isLastInChunk {
+                        activeMegaChunk = nil
+                    }
+                    if fa { fastSpecHarvNs &+= DispatchTime.now().uptimeNanoseconds &- t6 }
+                    return moeBuf
+                }
+            }
             let t0 = fa ? DispatchTime.now().uptimeNanoseconds : 0
             let attnStep: DistributedLayerStep = kind == .gdn ? .gdn : .qsa
             let targetOutBuf = concrete.attentionOutBuffer(for: kind)
             var preEncodedRouterCB: MTLCommandBuffer? = nil
+            var activePreCommittedLayer: PreCommittedLayerAttnRouterCB? = nil
+            if !prof {
+                if layer == 1,
+                   concrete.additionalState.pendingFusedPLEAndGDN1CB == nil,
+                   let pre1 = concrete.consumePendingPreCommittedLayer1(),
+                   pre1.layer == 1,
+                   pre1.position == position
+                {
+                    activePreCommittedLayer = pre1
+                } else if let preN = preCommittedNextLayerCB,
+                          preN.layer == layer,
+                          preN.position == position
+                {
+                    activePreCommittedLayer = preN
+                }
+                preCommittedNextLayerCB = nil
+            }
             let attnBuf: MTLBuffer
             do {
-                if layer == 1, kind == .gdn, let fusedPLEGDN1 = concrete.consumePendingFusedPLEAndGDN1CB() {
+                if let preLayer = activePreCommittedLayer {
+                    preEncodedNextGDNCB = nil
+                    preEncodedNextQSACB = nil
+                    attnBuf = try concrete.runPreCommittedLayerAttention(
+                        preLayer, position: position, specPrefetchCache: cache
+                    )
+                } else if layer == 1, kind == .gdn, let fusedPLEGDN1 = concrete.consumePendingFusedPLEAndGDN1CB() {
                     preEncodedNextGDNCB = nil
                     attnBuf = try concrete.commitPreEncodedGDNGPUBuffer(
                         layer: 1, position: position, preEncodedCB: fusedPLEGDN1,
@@ -719,6 +932,7 @@ public final class DistributedLayerExecutor {
                         ? try concrete.hcReadAndGDNGPUBuffer(
                             layer: layer, position: position,
                             pendingMLPWriteLayer: pendingMLPWriteLayer, pendingMOEBuf: pendingMOEBuf,
+                            specPrefetchCache: cache,
                             whileGPUWaiting: {
                                 preEncodedRouterCB = try concrete.makePreEncodedHCWriteReadRouterCB(
                                     layer: layer, attnOutBuf: targetOutBuf
@@ -748,7 +962,7 @@ public final class DistributedLayerExecutor {
                 cp.record(op: .ringLocalComputeDone, flags: CausalEventFlags.instant | CausalEventFlags.ringPhaseAttn, layer: layerID)
             }
             let attnPtr = attnBuf.contents().assumingMemoryBound(to: Float.self)
-            let isRingAR = allReduce is BidirectionalRingTransport
+            let isRingAR = allReduce.validatesFiniteReductionOutput
             do {
                 try allReduce.allReduceFP32Buffer(inPlace: attnPtr, count: Self.hiddenDim, layer: layerID, phase: .attention)
             } catch TransportError.ioFailed(let op, _) where op == "allReduceFP32.nonFinite" {
@@ -761,9 +975,16 @@ public final class DistributedLayerExecutor {
             }
             let t2 = fa ? DispatchTime.now().uptimeNanoseconds : 0
             if fa { fastAttnARNs &+= t2 &- t1 }
-            let (routes, sharedAlreadyDispatched) = try concrete.hcWriteReadRouterAndQueueSharedGPU(
-                layer: layer, attnOutBuf: attnBuf, topK: Self.topK, preEncodedCB: preEncodedRouterCB, queueSharedAsync: true
-            )
+            let (routes, sharedAlreadyDispatched): ([UnshardedRoute], Bool)
+            if let preLayer = activePreCommittedLayer {
+                (routes, sharedAlreadyDispatched) = try concrete.runPreCommittedLayerRouter(
+                    preLayer, reducedAttnSource: attnPtr, topK: Self.topK
+                )
+            } else {
+                (routes, sharedAlreadyDispatched) = try concrete.hcWriteReadRouterAndQueueSharedGPU(
+                    layer: layer, attnOutBuf: attnBuf, topK: Self.topK, preEncodedCB: preEncodedRouterCB, queueSharedAsync: true
+                )
+            }
             guard routes.count == Self.topK else { throw DistributedLayerError.invalidRouteCount(routes.count) }
             let t3 = fa ? DispatchTime.now().uptimeNanoseconds : 0
             if fa { fastRouterNs &+= t3 &- t2 }
@@ -817,7 +1038,15 @@ public final class DistributedLayerExecutor {
             let moeOutTarget = concrete.state.moePartialOut
             var asyncSpecProbe: (cb: MTLCommandBuffer, ticket: UInt64)? = nil
             let preEncodeNextClosure: (() throws -> Void)? = canPreEncodeNext ? {
-                if nextIsGDN {
+                let commitNow = remainingMisses == 0
+                if !prof,
+                   let preNext = try concrete.makeAndCommitLayerAttnRouterCB(
+                    layer: layer + 1, position: position, pendingMLPWriteLayer: layer,
+                    commitImmediately: commitNow
+                   )
+                {
+                    self.preCommittedNextLayerCB = preNext
+                } else if nextIsGDN {
                     let nextCB = try concrete.makePreEncodedGDNCB(
                         layer: layer + 1, pendingMLPWriteLayer: layer, pendingMOEBuf: moeOutTarget
                     )
@@ -835,6 +1064,9 @@ public final class DistributedLayerExecutor {
                     specPrefetchCache: cache,
                     whileGPUWaiting: preEncodeNextClosure
                 )
+                if let preNext = preCommittedNextLayerCB, preNext.commandBuffer.status == .notEnqueued {
+                    preNext.commandBuffer.commit()
+                }
                 if fa {
                     fastMoEMissNs &+= DispatchTime.now().uptimeNanoseconds &- t4
                     fastMissLayers &+= 1
@@ -847,6 +1079,9 @@ public final class DistributedLayerExecutor {
                     whileGPUWaiting: preEncodeNextClosure,
                     outAsyncSpecProbe: &asyncSpecProbe
                 )
+                if let preNext = preCommittedNextLayerCB, preNext.commandBuffer.status == .notEnqueued {
+                    preNext.commandBuffer.commit()
+                }
                 if fa { fastMoEHitNs &+= DispatchTime.now().uptimeNanoseconds &- t4 }
             }
             let t5 = fa ? DispatchTime.now().uptimeNanoseconds : 0
@@ -1210,8 +1445,10 @@ public final class DistributedLayerExecutor {
             } catch TransportError.ioFailed(let op, _) where op == "allReduceFP32.nonFinite" {
                 throw DistributedLayerError.nonFiniteOutput(step)
             }
-            for i in 0..<count where !ptr[i].isFinite {
-                throw DistributedLayerError.nonFiniteOutput(step)
+            if !allReduce.validatesFiniteReductionOutput {
+                for i in 0..<count where !ptr[i].isFinite {
+                    throw DistributedLayerError.nonFiniteOutput(step)
+                }
             }
         }
     }

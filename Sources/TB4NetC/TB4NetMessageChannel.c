@@ -279,6 +279,7 @@ struct wt_tb4_message_channel {
   _Atomic uint32_t piggyback_ack_id;
   _Atomic uint32_t unacked_inline_count;
   uint64_t bpf_spin_us;
+  uint64_t fg_spin_us;
   int piggyback_enabled;
   int trace_io;
   uint32_t last_completed_id;
@@ -1824,6 +1825,9 @@ int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
   const char *spin = getenv("TTDD_BPF_SPIN_US");
   int64_t spin_us = spin ? strtoll(spin, NULL, 10) : 2500;
   channel->bpf_spin_us = spin_us > 0 ? (uint64_t)spin_us : 0ULL;
+  const char *fg_spin = getenv("TTDD_FG_SPIN_US");
+  int64_t fg_us = fg_spin ? strtoll(fg_spin, NULL, 10) : 2500;
+  channel->fg_spin_us = fg_us > 0 ? (uint64_t)fg_us : 0ULL;
   const char *piggy = getenv("TTDD_INLINE_PIGGY_ACK");
   channel->piggyback_enabled = piggy && strcmp(piggy, "1") == 0;
   channel->trace_io = getenv("TTDD_TB4_TRACE_IO") != NULL;
@@ -2304,8 +2308,9 @@ int32_t wt_tb4_message_channel_recv(wt_tb4_message_channel_t *channel, uint8_t *
   if (channel == NULL || buffer == NULL || out_length == NULL) return WT_ERR_INVALID_ARGUMENT;
   uint64_t deadline = wt_now_us() + (uint64_t)channel->timeout_ms * 1000ULL;
   /* User-space spin-poll (~2500 us) to avoid kernel condvar wakeup latency across rank skew. */
-  if (atomic_load_explicit(&channel->rx_queued, memory_order_acquire) == 0U) {
-    uint64_t spin_until = wt_now_us() + 2500ULL;
+  if (channel->fg_spin_us > 0ULL &&
+      atomic_load_explicit(&channel->rx_queued, memory_order_acquire) == 0U) {
+    uint64_t spin_until = wt_now_us() + channel->fg_spin_us;
     uint32_t spin_it = 0U;
     while (atomic_load_explicit(&channel->rx_queued, memory_order_acquire) == 0U) {
 #if defined(__aarch64__)
@@ -2415,8 +2420,9 @@ static int32_t wt_receive_parts(wt_tb4_message_channel_t *channel,
                                 size_t payload_capacity, size_t *out_payload_length,
                                 wt_tb4_header_validator_t validate, void *context) {
   uint64_t deadline = wt_now_us() + (uint64_t)channel->timeout_ms * 1000ULL;
-  if (atomic_load_explicit(&channel->rx_queued, memory_order_acquire) == 0U) {
-    uint64_t spin_until = wt_now_us() + 2500ULL;
+  if (channel->fg_spin_us > 0ULL &&
+      atomic_load_explicit(&channel->rx_queued, memory_order_acquire) == 0U) {
+    uint64_t spin_until = wt_now_us() + channel->fg_spin_us;
     uint32_t spin_it = 0U;
     while (atomic_load_explicit(&channel->rx_queued, memory_order_acquire) == 0U) {
 #if defined(__aarch64__)

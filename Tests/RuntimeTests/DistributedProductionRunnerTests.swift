@@ -13,7 +13,7 @@ final class DistributedProductionRunnerTests: XCTestCase {
         let backend = try fixture.makeBackend(cacheCapacity: 2240)
         // KV8 is growable: the state allocates the initial window and grows on
         // demand up to maxSeqLen, so the checkpoint carries the initial size.
-        let initialSeq = min(configuration.maxSeqLen, 4096)
+        let initialSeq = min(configuration.maxSeqLen, 1024)
         XCTAssertEqual(
             backend.state.qsaKCache[0].length,
             initialSeq * configuration.qsaLocalKVHeads * configuration.qsaHeadDim)

@@ -96,40 +96,37 @@ public final class SessionState: @unchecked Sendable {
             try context.makeSharedBuffer(byteCount: gdnConvBytes)
         }
 
-        let initialSeq = min(config.maxSeqLen, 4096)
+        let initialSeq = min(config.maxSeqLen, 1024)
         self.allocatedSeqLen = initialSeq
         let kvBytes = initialSeq * config.qsaLocalKVHeads * config.qsaHeadDim
-        let scaleBytes = initialSeq * config.qsaLocalKVHeads * 2
         self.qsaKCache = try (0..<config.qsaLayers).map { _ in try context.makeSharedBuffer(byteCount: kvBytes) }
-        self.qsaKScales = try (0..<config.qsaLayers).map { _ in try context.makeSharedBuffer(byteCount: scaleBytes) }
+        self.qsaKScales = []
         self.qsaVCache = try (0..<config.qsaLayers).map { _ in try context.makeSharedBuffer(byteCount: kvBytes) }
-        self.qsaVScales = try (0..<config.qsaLayers).map { _ in try context.makeSharedBuffer(byteCount: scaleBytes) }
+        self.qsaVScales = []
     }
 
     /// Dynamically grows KV8 buffers on demand up to `config.maxSeqLen` (e.g. 256K),
-    /// keeping physical memory minimal (~16 MiB) for short/medium prompts.
+    /// keeping physical memory minimal (~6 MiB) for short/medium prompts.
     public func ensureSeqCapacity(_ requiredPositions: Int, context: MetalContext) throws {
         guard requiredPositions > allocatedSeqLen else { return }
-        var newLen = max(allocatedSeqLen, 4096)
+        var newLen = max(allocatedSeqLen, 1024)
         while newLen < requiredPositions && newLen < config.maxSeqLen {
             newLen = min(config.maxSeqLen, newLen * 2)
         }
         newLen = min(config.maxSeqLen, max(newLen, requiredPositions))
         let newKVBytes = newLen * config.qsaLocalKVHeads * config.qsaHeadDim
-        let newScaleBytes = newLen * config.qsaLocalKVHeads * 2
         func grow(_ arr: inout [MTLBuffer], newBytes: Int) throws {
             for i in 0..<arr.count {
                 let old = arr[i]
-                let fresh = try context.makeSharedBuffer(byteCount: newBytes)
+                let fresh = try context.makeSharedBuffer(byteCount: newBytes, allowHeap: false)
                 memcpy(fresh.contents(), old.contents(), min(old.length, newBytes))
                 arr[i] = fresh
             }
         }
         try grow(&qsaKCache, newBytes: newKVBytes)
-        try grow(&qsaKScales, newBytes: newScaleBytes)
         try grow(&qsaVCache, newBytes: newKVBytes)
-        try grow(&qsaVScales, newBytes: newScaleBytes)
         allocatedSeqLen = newLen
+        context.commitResidencySet()
     }
 
     /// Returns the process's current physical memory footprint in bytes (macOS `phys_footprint`).

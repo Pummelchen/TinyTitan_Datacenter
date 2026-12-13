@@ -454,6 +454,98 @@ final class QSAKernelTests: XCTestCase {
         XCTAssertEqual(keep, expected)
         XCTAssertNotEqual(scores, scores.sorted())
     }
+
+    func testQSAVTileDecodeMatchesBaseKernelZeroULP() throws {
+        let hq = 6
+        let hkv = 1
+        let dim = 256
+        let groups = 4
+        let maxVisible = 600
+        var rng = SplitMix64(seed: 0x51A0_2026)
+        let queryGate = (0..<(hq * 2 * dim)).map { _ in Float(rng.nextUnit() - 0.5) * 2.4 }
+        let kCacheBytes = (0..<(maxVisible * hkv * dim)).map { _ in UInt8(rng.next() & 0xFF) }
+        let vCacheBytes = (0..<(maxVisible * hkv * dim)).map { _ in UInt8(rng.next() & 0xFF) }
+        let kScales = (0..<(maxVisible * hkv * groups)).map { _ in Float16(0.005 + Float(rng.nextUnit()) * 0.04) }
+        let kBiases = (0..<(maxVisible * hkv * groups)).map { _ in Float16(Float(rng.nextUnit() - 0.5) * 1.5) }
+        let vScales = (0..<(maxVisible * hkv * groups)).map { _ in Float16(0.005 + Float(rng.nextUnit()) * 0.04) }
+        let vBiases = (0..<(maxVisible * hkv * groups)).map { _ in Float16(Float(rng.nextUnit() - 0.5) * 1.5) }
+        let keepOnes = [UInt8](repeating: 1, count: maxVisible)
+
+        let qgB = try buffer(queryGate)
+        let kCacheB = try buffer(kCacheBytes)
+        let vCacheB = try buffer(vCacheBytes)
+        let kScalesB = try buffer(kScales)
+        let kBiasesB = try buffer(kBiases)
+        let vScalesB = try buffer(vScales)
+        let vBiasesB = try buffer(vBiases)
+        let keepB = try buffer(keepOnes)
+        let outRefB = try ctx.makeSharedBuffer(byteCount: hq * dim * 4)
+        let outVTileB = try ctx.makeSharedBuffer(byteCount: hq * dim * 4)
+
+        for visible in [1, 7, 12, 64, 129, 320, 576] {
+            memset(outRefB.contents(), 0, hq * dim * 4)
+            memset(outVTileB.contents(), 0, hq * dim * 4)
+            let cb = ctx.commandQueue.makeCommandBuffer()!
+            do {
+                let enc = cb.makeComputeCommandEncoder()!
+                var hqU = UInt32(hq)
+                var hkvU = UInt32(hkv)
+                var hdU = UInt32(dim)
+                var visU = UInt32(visible)
+                var flagsU = UInt32(1) // keepAll=true, 8way=false (base 2-sg reduction)
+                enc.setComputePipelineState(ctx.qsaSparseAttentionDecodePSO)
+                enc.setBuffer(qgB, offset: 0, index: 0)
+                enc.setBuffer(kCacheB, offset: 0, index: 1)
+                enc.setBuffer(kScalesB, offset: 0, index: 2)
+                enc.setBuffer(kBiasesB, offset: 0, index: 3)
+                enc.setBuffer(vCacheB, offset: 0, index: 4)
+                enc.setBuffer(vScalesB, offset: 0, index: 5)
+                enc.setBuffer(vBiasesB, offset: 0, index: 6)
+                enc.setBuffer(keepB, offset: 0, index: 7)
+                enc.setBuffer(outRefB, offset: 0, index: 8)
+                enc.setBytes(&hqU, length: 4, index: 9)
+                enc.setBytes(&hkvU, length: 4, index: 10)
+                enc.setBytes(&hdU, length: 4, index: 11)
+                enc.setBytes(&visU, length: 4, index: 12)
+                enc.setBytes(&flagsU, length: 4, index: 13)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: hq, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+                )
+
+                enc.setComputePipelineState(ctx.qsaSparseAttentionDecodeVTilePSO)
+                enc.setBuffer(qgB, offset: 0, index: 0)
+                enc.setBuffer(kCacheB, offset: 0, index: 1)
+                enc.setBuffer(kScalesB, offset: 0, index: 2)
+                enc.setBuffer(kBiasesB, offset: 0, index: 3)
+                enc.setBuffer(vCacheB, offset: 0, index: 4)
+                enc.setBuffer(vScalesB, offset: 0, index: 5)
+                enc.setBuffer(vBiasesB, offset: 0, index: 6)
+                enc.setBuffer(outVTileB, offset: 0, index: 7)
+                enc.setBytes(&hqU, length: 4, index: 8)
+                enc.setBytes(&hkvU, length: 4, index: 9)
+                enc.setBytes(&visU, length: 4, index: 10)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: 4, height: hq, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                )
+                enc.endEncoding()
+            }
+            cb.commit()
+            cb.waitUntilCompleted()
+            XCTAssertEqual(cb.status, .completed)
+
+            let refBits = Array(UnsafeBufferPointer(
+                start: outRefB.contents().bindMemory(to: UInt32.self, capacity: hq * dim),
+                count: hq * dim
+            ))
+            let vtileBits = Array(UnsafeBufferPointer(
+                start: outVTileB.contents().bindMemory(to: UInt32.self, capacity: hq * dim),
+                count: hq * dim
+            ))
+            XCTAssertEqual(vtileBits, refBits, "0-ULP mismatch at visible=\(visible)")
+        }
+    }
     private static func normRoPE(
         _ heads: [[Float]], weights: [UInt16], position: Int, rotary: Int
     ) -> [[Double]] {
