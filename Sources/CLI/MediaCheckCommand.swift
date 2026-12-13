@@ -362,7 +362,7 @@ public enum MediaCheckCommand {
           --require-encode    Fail if the sidecar is missing
           --parity            Compare the GPU tower against the CPU oracle (images)
           --json <path>       Write the JSON report instead of stdout
-          --max-edge <px>     PDF render longest edge (default: 512)
+          --max-edge <px>     PDF render longest edge (default: 1024, or TTDD_PDF_PAGE_EDGE)
           --shard <i>/<n>     Process only every n-th sorted file starting at i
         """)
     }

@@ -179,9 +179,6 @@ public struct ServeControlAssembler: Sendable {
         if kind == 2 {
             // Sampling configuration for the next request, broadcast before the
             // prompt frames so every rank decodes with the same parameters.
-            guard frame[11...].allSatisfy({ $0 == 0 }) else {
-                throw ServeControlError.invalidFrame("nonzero sampling payload")
-            }
             let temperature = Float(bitPattern: frame[1].bitPattern)
             let topP = Float(bitPattern: frame[2].bitPattern)
             let topK = Int(frame[3].bitPattern)
@@ -192,15 +189,37 @@ public struct ServeControlAssembler: Sendable {
             let repetition = Float(bitPattern: frame[8].bitPattern)
             let captureLogprobs = frame[9].bitPattern != 0
             let topLogprobs = Int(frame[10].bitPattern)
+            let frequency = Float(bitPattern: frame[11].bitPattern)
+            let biasCount = Int(frame[12].bitPattern)
             guard temperature.isFinite, temperature >= 0, topP > 0, topP <= 1,
                 minP.isFinite, minP >= 0, minP <= 1,
-                presence.isFinite, repetition.isFinite, repetition > 0
+                presence.isFinite, abs(presence) <= 2,
+                repetition.isFinite, repetition > 0,
+                frequency.isFinite, abs(frequency) <= 2,
+                biasCount >= 0, biasCount <= ServeCommand.maxControlLogitBiasEntries
             else {
                 throw ServeControlError.invalidFrame("invalid sampling frame")
+            }
+            let biasEnd = 13 + biasCount * 2
+            guard frame[biasEnd...].allSatisfy({ $0 == 0 }) else {
+                throw ServeControlError.invalidFrame("nonzero sampling payload")
+            }
+            var logitBias: [Int: Float] = [:]
+            logitBias.reserveCapacity(biasCount)
+            for index in 0..<biasCount {
+                let token = Int(frame[13 + index * 2].bitPattern)
+                let bias = Float(bitPattern: frame[14 + index * 2].bitPattern)
+                guard token >= 0, token < 248_320, bias.isFinite, abs(bias) <= 100,
+                    logitBias[token] == nil
+                else {
+                    throw ServeControlError.invalidFrame("invalid sampling logit_bias payload")
+                }
+                logitBias[token] = bias
             }
             return .sampling(SamplingConfiguration(
                 temperature: temperature, topP: topP, topK: topK,
                 minP: minP, presencePenalty: presence, repetitionPenalty: repetition,
+                frequencyPenalty: frequency, logitBias: logitBias,
                 captureLogprobs: captureLogprobs, topLogprobs: topLogprobs,
                 seed: (high << 32) | low))
         }
@@ -350,11 +369,15 @@ public enum ServeCommand {
     public static let controlHeaderLength = 7
     public static let controlFrameLength = 515
     public static let controlTokensPerFrame = controlFrameLength - controlHeaderLength
+    public static let maxControlLogitBiasEntries = (controlFrameLength - 13) / 2
     static let maxControlRequestID = 16_777_215
 
     /// Broadcast before a request's prompt frames; carries the sampling
     /// parameters as raw bit patterns so nothing is lost in Float transport.
     public static func encodeSamplingFrame(_ configuration: SamplingConfiguration) -> [Float] {
+        precondition(
+            configuration.logitBias.count <= maxControlLogitBiasEntries,
+            "logitBias exceeds single control frame capacity")
         var frame = [Float](repeating: 0, count: controlFrameLength)
         frame[0] = 2
         frame[1] = Float(bitPattern: configuration.temperature.bitPattern)
@@ -367,6 +390,13 @@ public enum ServeCommand {
         frame[8] = Float(bitPattern: configuration.repetitionPenalty.bitPattern)
         frame[9] = Float(bitPattern: configuration.captureLogprobs ? 1 : 0)
         frame[10] = Float(bitPattern: UInt32(clamping: configuration.topLogprobs))
+        frame[11] = Float(bitPattern: configuration.frequencyPenalty.bitPattern)
+        let sortedBias = configuration.logitBias.sorted { $0.key < $1.key }
+        frame[12] = Float(bitPattern: UInt32(sortedBias.count))
+        for (index, entry) in sortedBias.enumerated() {
+            frame[13 + index * 2] = Float(bitPattern: UInt32(entry.key))
+            frame[14 + index * 2] = Float(bitPattern: entry.value.bitPattern)
+        }
         return frame
     }
 
@@ -450,7 +480,7 @@ public enum ServeCommand {
         sampling: SamplingConfiguration = .greedy,
         onToken: (Int) throws -> Void
     ) throws -> (tokens: [Int], finishReason: OpenAIFinishReason) {
-        runtime.backend.beginSampling(sampling, history: promptIDs)
+        runtime.backend.beginSampling(.greedy)
         defer { runtime.backend.beginSampling(.greedy) }
         let profileDecode = ProcessInfo.processInfo.environment["TTDD_GPU_PROFILE"] == "1"
         let fastAudit = DistributedLayerExecutor.fastAuditEnabled
@@ -488,6 +518,7 @@ public enum ServeCommand {
 
         let prefillResults: [DistributedModelStepResult]
         if cachedPrefixLen > 0 {
+            runtime.backend.beginSampling(sampling, history: promptIDs)
             prefillResults = try runner.prefill(
                 tokens: Array(promptIDs[cachedPrefixLen...]),
                 mediaEmbeddings: mediaEmbeddings
@@ -500,14 +531,19 @@ public enum ServeCommand {
                 layerExecutor: runtime.executor,
                 configuration: config
             )
+            // Keep greedy active while prefilling the discarded prefix slice so
+            // `samplingDraw` and `samplingSeenTokens` are untouched until the
+            // terminal prompt token's real decision.
             _ = try prefixRunner.prefill(tokens: prefixSlice, mediaEmbeddings: mediaEmbeddings)
             runtime.backend.capturePrefixCache(tokens: prefixSlice)
             runner.setPrefixCachePosition(prefixSlice.count)
+            runtime.backend.beginSampling(sampling, history: promptIDs)
             prefillResults = try runner.prefill(
                 tokens: [promptIDs[promptIDs.count - 1]],
                 mediaEmbeddings: mediaEmbeddings
             )
         } else {
+            runtime.backend.beginSampling(sampling, history: promptIDs)
             prefillResults = try runner.prefill(
                 tokens: promptIDs,
                 mediaEmbeddings: mediaEmbeddings,

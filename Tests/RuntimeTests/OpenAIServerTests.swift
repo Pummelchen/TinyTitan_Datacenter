@@ -803,14 +803,21 @@ final class OpenAIServerTests: XCTestCase {
 
     func testModelLookupById() throws {
         let router = OpenAIClusterRouter(
+            modelID: "custom-model",
             readinessCheck: { true },
             generateText: { _, _ in ("ok", 1, 1) })
+        let list = try XCTUnwrap(
+            JSONSerialization.jsonObject(
+                with: router.handle(method: "GET", path: "/v1/models", body: Data()).body
+            ) as? [String: Any])
+        let listedModel = try XCTUnwrap((list["data"] as? [[String: Any]])?.first)
         let found = router.handle(
-            method: "GET", path: "/v1/models/\(OpenAIModelIdentity.current)", body: Data())
+            method: "GET", path: "/v1/models/custom-model", body: Data())
         XCTAssertEqual(found.statusCode, 200)
         let object = try XCTUnwrap(
             JSONSerialization.jsonObject(with: found.body) as? [String: Any])
-        XCTAssertEqual(object["id"] as? String, OpenAIModelIdentity.current)
+        XCTAssertEqual(object["id"] as? String, "custom-model")
+        XCTAssertEqual(object["created"] as? Int, listedModel["created"] as? Int)
         XCTAssertTrue(object.keys.contains("shutdown_date"))
         XCTAssertEqual(
             router.handle(method: "GET", path: "/v1/models/nope", body: Data()).statusCode, 404)
@@ -894,6 +901,10 @@ final class OpenAIServerTests: XCTestCase {
         let object = try jsonObject(
             router.handle(method: "POST", path: "/v1/chat/completions", body: body))
         let choice = try XCTUnwrap((object["choices"] as? [[String: Any]])?.first)
+        let usage = try XCTUnwrap(object["usage"] as? [String: Any])
+        XCTAssertEqual(usage["prompt_tokens"] as? Int, 3)
+        XCTAssertEqual(usage["completion_tokens"] as? Int, 9)
+        XCTAssertEqual(usage["total_tokens"] as? Int, 12)
         XCTAssertEqual(choice["finish_reason"] as? String, "tool_calls")
         let message = try XCTUnwrap(choice["message"] as? [String: Any])
         let calls = try XCTUnwrap(message["tool_calls"] as? [[String: Any]])
@@ -1008,8 +1019,11 @@ final class OpenAIServerTests: XCTestCase {
             readinessCheck: { true },
             generateText: { _, _, _ in
                 OpenAIGenerationResult(
-                    text: "ok", promptTokens: 1, completionTokens: 1, finishReason: .stop,
-                    tokenLogprobs: [OpenAITokenLogprob(token: "ok", logprob: -0.5, top: [])])
+                    text: "hello world", promptTokens: 1, completionTokens: 2, finishReason: .stop,
+                    tokenLogprobs: [
+                        OpenAITokenLogprob(token: "hello", logprob: -0.5, top: []),
+                        OpenAITokenLogprob(token: " world", logprob: -0.25, top: []),
+                    ])
             })
         let body = Data("""
         {"model":"qwen3.8-flash-next","prompt":"hi","logprobs":2}
@@ -1018,8 +1032,88 @@ final class OpenAIServerTests: XCTestCase {
             router.handle(method: "POST", path: "/v1/completions", body: body))
         let choice = try XCTUnwrap((object["choices"] as? [[String: Any]])?.first)
         let logprobs = try XCTUnwrap(choice["logprobs"] as? [String: Any])
-        XCTAssertEqual(logprobs["tokens"] as? [String], ["ok"])
-        XCTAssertEqual((logprobs["token_logprobs"] as? [Double])?.first, -0.5)
+        XCTAssertEqual(logprobs["tokens"] as? [String], ["hello", " world"])
+        XCTAssertEqual(logprobs["token_logprobs"] as? [Double], [-0.5, -0.25])
+        XCTAssertEqual(logprobs["text_offset"] as? [Int], [0, 5])
+    }
+
+    func testAnthropicStreamingEmitsToolUseBlocksWithoutRawTagsAndRespectsReadiness() throws {
+        var isReady = false
+        let router = OpenAIClusterRouter(
+            readinessCheck: { isReady },
+            chatPromptFormatter: { _, _ in "<|im_start|>assistant\n<think>\n" },
+            generateText: { _, _ in
+                ("plan</think>\n\nChecking.\n<tool_call>\n<function=lookup>\n<parameter=q>\nswift\n</parameter>\n</function>\n</tool_call>", 3, 9)
+            })
+        let body = Data("""
+        {"model":"qwen3.8-flash-next","max_tokens":32,"stream":true,
+         "messages":[{"role":"user","content":"look it up"}],
+         "tools":[{"name":"lookup","description":"search",
+                   "input_schema":{"type":"object","properties":{"q":{"type":"string"}}}}]}
+        """.utf8)
+        XCTAssertEqual(router.handle(method: "POST", path: "/v1/messages", body: body).statusCode, 503)
+        let responsesNotReady = Data(#"{"model":"qwen3.8-flash-next","input":"hi"}"#.utf8)
+        XCTAssertEqual(router.handle(method: "POST", path: "/v1/responses", body: responsesNotReady).statusCode, 503)
+
+        isReady = true
+        let response = router.handle(method: "POST", path: "/v1/messages", body: body)
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(response.contentType, "text/event-stream")
+        let stream = String(decoding: response.body, as: UTF8.self)
+        XCTAssertFalse(stream.contains("<tool_call>"), "raw tool_call XML must not leak into text_delta")
+        XCTAssertTrue(stream.contains("\"thinking_delta\""), stream)
+        XCTAssertTrue(stream.contains("\"type\":\"tool_use\""), stream)
+        XCTAssertTrue(stream.contains("\"input_json_delta\""), stream)
+        XCTAssertTrue(stream.contains("\"stop_reason\":\"tool_use\""), stream)
+    }
+
+    func testProtocolAdaptersInlineMediaMarkersInsideTheUserTurn() throws {
+        var capturedPrompts: [String] = []
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateMultimodal: { prompt, _, _, _ in
+                capturedPrompts.append(prompt)
+                return OpenAIGenerationResult(text: "ok", promptTokens: 4, completionTokens: 1, finishReason: .stop)
+            })
+        let image = Data([0xFF, 0xD8, 0xFF, 0xD9]).base64EncodedString()
+        let responsesBody = Data("""
+        {"model":"qwen3.8-flash-next","max_output_tokens":8,
+         "input":[{"type":"message","role":"user","content":[
+           {"type":"input_text","text":"before "},
+           {"type":"input_image","image_url":"data:image/jpeg;base64,\(image)"},
+           {"type":"input_text","text":" after"}]}]}
+        """.utf8)
+        XCTAssertEqual(router.handle(method: "POST", path: "/v1/responses", body: responsesBody).statusCode, 200)
+        XCTAssertEqual(
+            capturedPrompts.last,
+            "<|im_start|>user\nbefore <|vision_start|><|image_pad|><|vision_end|> after<|im_end|>\n<|im_start|>assistant\n")
+
+        let anthropicBody = Data("""
+        {"model":"qwen3.8-flash-next","max_tokens":8,
+         "messages":[{"role":"user","content":[
+           {"type":"text","text":"see "},
+           {"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"\(image)"}},
+           {"type":"text","text":" now"}]}]}
+        """.utf8)
+        XCTAssertEqual(router.handle(method: "POST", path: "/v1/messages", body: anthropicBody).statusCode, 200)
+        XCTAssertEqual(
+            capturedPrompts.last,
+            "<|im_start|>user\nsee <|vision_start|><|image_pad|><|vision_end|> now<|im_end|>\n<|im_start|>assistant\n")
+    }
+
+    func testOversizedLogitBiasMapIsRejectedCleanly() {
+        var entries: [String] = []
+        for idx in 0...(ServeCommand.maxControlLogitBiasEntries) {
+            entries.append("\"\(idx)\":1.0")
+        }
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("ok", 1, 1) })
+        let body = Data(
+            "{\"model\":\"qwen3.8-flash-next\",\"prompt\":\"hi\",\"logit_bias\":{\(entries.joined(separator: ","))}}".utf8)
+        let response = router.handle(method: "POST", path: "/v1/completions", body: body)
+        XCTAssertEqual(response.statusCode, 400)
+        XCTAssertTrue(String(decoding: response.body, as: UTF8.self).contains("logit_bias accepts at most"))
     }
 
     private func jsonObject(_ response: OpenAIHTTPResponse) throws -> [String: Any] {

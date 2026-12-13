@@ -158,7 +158,7 @@ public enum TokenSampler {
         guard !finite.isEmpty else { return nil }
         let ordered = merge(finite, k: configuration.topK > 0 ? configuration.topK : finite.count)
         guard let first = ordered.first else { return nil }
-        if configuration.isGreedy || ordered.count == 1 {
+        if !(configuration.temperature > 0) || configuration.isGreedy || ordered.count == 1 {
             return first
         }
         let temperature = Double(configuration.temperature)
@@ -177,7 +177,9 @@ public enum TokenSampler {
             kept += 1
             if cumulative >= topP { break }
         }
-        var pool = Array(weights.prefix(max(kept, 1)))
+        let prefixCount = max(kept, 1)
+        var candidatesPool = Array(ordered.prefix(prefixCount))
+        var pool = Array(weights.prefix(prefixCount))
         var poolTotal = pool.reduce(0, +)
         guard poolTotal.isFinite, poolTotal > 0 else { return first }
         pool = pool.map { $0 / poolTotal }
@@ -187,6 +189,7 @@ public enum TokenSampler {
             let floor = Double(configuration.minP) * peak
             let keptIndices = pool.indices.filter { pool[$0] >= floor }
             if keptIndices.isEmpty == false, keptIndices.count < pool.count {
+                candidatesPool = keptIndices.map { candidatesPool[$0] }
                 pool = keptIndices.map { pool[$0] }
                 poolTotal = pool.reduce(0, +)
                 guard poolTotal.isFinite, poolTotal > 0 else { return first }
@@ -198,9 +201,9 @@ public enum TokenSampler {
         var threshold = uniform
         for (index, weight) in pool.enumerated() {
             threshold -= weight
-            if threshold < 0 { return ordered[index] }
+            if threshold < 0 { return candidatesPool[index] }
         }
-        return ordered[pool.count - 1]
+        return candidatesPool[pool.count - 1]
     }
 
     /// SplitMix64 → `[0, 1)`. Stateless in `draw`, so a seeded request is

@@ -1,10 +1,14 @@
 # Promoted bf16 dense weights — storage, dispatch, and the fail-closed boundary
 
-Status as of `332a3df7` (2026-12-12). **No package has been patched and no
-physical gate has been run on a promoted package.** The converter, the patch
-tool, the kernels, and the dispatch layer exist; the ANE sidecars and the
-physical qualification do not. Nothing in this page is a performance or
-correctness claim about a promoted cluster.
+Status: implemented (`332a3df7`…`9fbcd7d7`), patched, resealed, gated, and
+adopted as the default node tree (`models/qwen38-flash-next-hybrid`, 289 `BF16`
+placements/node, +102.4 MiB/node, peak 4,396–4,401 MiB, zero swap, deterministic
+promoted frozen sequence `[3709, 27, 91, 316, 52933, 91, 29, 837, 198, 262, 364, 803]`
+across 4/4 ranks; pure Q8 preserved side-by-side as `models/qwen38-flash-next-hybrid-q8`).
+In a 3-pair interleaved A/B on the canonical prompt, the promoted BF16 install
+measured 107.45 vs 91.26 ms/token (−15% decode throughput vs pure Q8) and was
+adopted as the default by owner direction; promoted ANE base + GDN-aux sidecars
+were also regenerated and distributed (`93d30b3e`).
 
 ## 1. Why these weights
 

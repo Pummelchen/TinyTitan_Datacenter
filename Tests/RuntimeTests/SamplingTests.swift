@@ -158,4 +158,18 @@ final class SamplingTests: XCTestCase {
         XCTAssertEqual(
             SamplingConfiguration(temperature: 1, topP: 1, topK: 5).effectiveLocalTopK, 5)
     }
+
+    func testZeroTemperatureWithPenaltiesOrMinPPicksDeterministicTopCandidate() {
+        let pool = candidates([(1.5, 10), (3.0, 11), (3.0, 9), (0.2, 12)])
+        let penalizedGreedy = SamplingConfiguration(
+            temperature: 0, topP: 0.9, topK: 0, minP: 0.25,
+            presencePenalty: 0.5, frequencyPenalty: 0.25, logitBias: [9: 0.5], seed: 42)
+        XCTAssertFalse(penalizedGreedy.isGreedy)
+        for draw in 0..<16 {
+            // Ties break on lower token ID (9 beats 11), without NaN 0.0/0.0 division.
+            XCTAssertEqual(
+                TokenSampler.pick(pool, configuration: penalizedGreedy, draw: UInt64(draw))?.token,
+                9)
+        }
+    }
 }

@@ -115,13 +115,17 @@ extension OpenAIClusterRouter {
         stopSequences: [String] = [], sampling: SamplingConfiguration = .greedy,
         templateOptions: ChatTemplateOptions = ChatTemplateOptions(preserveThinking: true)
     ) throws -> (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String) {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
         applySampling(sampling)
         defer { applySampling(.greedy) }
         var prompt = try chatPromptFormatter(messages, templateOptions)
         let attachments = messages.flatMap(\.attachments)
-        if !attachments.isEmpty {
-            // Media markers must sit before the assistant turn; without them the
-            // server appends the vision rows after the assistant tag.
+        if !attachments.isEmpty,
+            !prompt.contains("<|vision_start|><|image_pad|><|vision_end|>"),
+            !prompt.contains("<|vision_start|><|video_pad|><|vision_end|>")
+        {
+            // Fallback for a custom formatter that dropped inline media markers.
             let markers = attachments.map { attachment -> String in
                 switch attachment {
                 case .video:
@@ -257,6 +261,15 @@ extension OpenAIClusterRouter {
         }
     }
 
+    private static func mediaMarker(for attachment: OpenAIMediaAttachment) -> String {
+        switch attachment {
+        case .video:
+            return "<|vision_start|><|video_pad|><|vision_end|>"
+        case .image, .pdf:
+            return "<|vision_start|><|image_pad|><|vision_end|>"
+        }
+    }
+
     private func responsesContent(_ content: ResponsesRequest.Content?) -> (String, [OpenAIMediaAttachment]) {
         guard let content else { return ("", []) }
         switch content {
@@ -275,6 +288,7 @@ extension OpenAIClusterRouter {
                         let attachment = attachment(for: payload)
                     {
                         attachments.append(attachment)
+                        text += Self.mediaMarker(for: attachment)
                     }
                 case "input_file":
                     let raw = part.fileData ?? part.fileURL
@@ -285,6 +299,7 @@ extension OpenAIClusterRouter {
                         let attachment = attachment(for: payload)
                     {
                         attachments.append(attachment)
+                        text += Self.mediaMarker(for: attachment)
                     }
                 case "input_video":
                     if let raw = part.videoURL?.url,
@@ -292,6 +307,7 @@ extension OpenAIClusterRouter {
                         let attachment = attachment(for: payload)
                     {
                         attachments.append(attachment)
+                        text += Self.mediaMarker(for: attachment)
                     }
                 default:
                     break
@@ -304,6 +320,11 @@ extension OpenAIClusterRouter {
     func handleResponses(
         body: Data, streamEventWriter: ((Data) throws -> Void)?
     ) -> OpenAIHTTPResponse {
+        guard readinessCheck() else {
+            return openAIError(
+                "cluster not ready", status: 503,
+                statusText: "Service Unavailable", type: "service_unavailable")
+        }
         let request: ResponsesRequest
         do {
             request = try JSONDecoder().decode(ResponsesRequest.self, from: body)
@@ -420,14 +441,17 @@ extension OpenAIClusterRouter {
             "metadata": request.metadata ?? [:],
             "user": NSNull(),
         ]
-        if request.stream == true, let writer = streamEventWriter {
+        if request.stream == true {
+            var streamBody = Data()
             var sequence = 0
             func send(_ type: String, _ fields: [String: Any]) throws {
                 var object = fields
                 object["type"] = type
                 object["sequence_number"] = sequence
                 sequence += 1
-                try writer(frame(event: type, object: object))
+                let event = frame(event: type, object: object)
+                streamBody.append(event)
+                try streamEventWriter?(event)
             }
             var inProgress = response
             inProgress["status"] = "in_progress"
@@ -457,9 +481,13 @@ extension OpenAIClusterRouter {
                 try send("response.output_item.done", ["output_index": 0, "item": outputItem])
                 try send("response.completed", ["response": response])
             } catch {
-                return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: Data())
+                return OpenAIHTTPResponse(
+                    statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                    body: streamBody)
             }
-            return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: Data())
+            return OpenAIHTTPResponse(
+                statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                body: streamBody)
         }
         return jsonResponse(response)
     }
@@ -572,7 +600,9 @@ extension OpenAIClusterRouter {
                         let raw = source.data,
                         let data = Data(base64Encoded: raw, options: .ignoreUnknownCharacters)
                     {
-                        attachments.append(.image(data))
+                        let attachment = OpenAIMediaAttachment.image(data)
+                        attachments.append(attachment)
+                        text += Self.mediaMarker(for: attachment)
                     }
                 case "document":
                     if let source = block.source, source.type == "base64",
@@ -580,11 +610,15 @@ extension OpenAIClusterRouter {
                         let data = Data(base64Encoded: raw, options: .ignoreUnknownCharacters)
                     {
                         let mime = source.mediaType ?? "application/pdf"
-                        attachments.append(mime.contains("pdf") ? .pdf(data) : .image(data))
+                        let attachment: OpenAIMediaAttachment = mime.contains("pdf") ? .pdf(data) : .image(data)
+                        attachments.append(attachment)
+                        text += Self.mediaMarker(for: attachment)
                     } else if let source = block.source, source.type == "text" {
                         text += source.data ?? ""
                     } else if let nested = block.content {
-                        text += anthropicContent(nested).0
+                        let (nestedText, nestedAttachments) = anthropicContent(nested)
+                        text += nestedText
+                        attachments.append(contentsOf: nestedAttachments)
                     }
                 case "tool_result":
                     if let nested = block.content {
@@ -605,6 +639,11 @@ extension OpenAIClusterRouter {
     func handleAnthropicMessages(
         body: Data, streamEventWriter: ((Data) throws -> Void)?
     ) -> OpenAIHTTPResponse {
+        guard readinessCheck() else {
+            return anthropicError(
+                "cluster not ready", type: "overloaded_error", status: 503,
+                statusText: "Service Unavailable")
+        }
         let request: AnthropicRequest
         do {
             request = try JSONDecoder().decode(AnthropicRequest.self, from: body)
@@ -680,6 +719,12 @@ extension OpenAIClusterRouter {
         let parsed = request.tools == nil
             ? (content: generated.text, calls: [] as [ParsedToolCall])
             : QwenToolCallParser.parse(generated.text)
+        let resolvedTools: [(id: String, name: String, arguments: String, input: Any)] = parsed.calls.map { call in
+            let id = "toolu_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "").prefix(24)
+            let input = SendableJSON.parse(call.arguments)?.anyValue ?? [:]
+            return (String(id), call.name, call.arguments, input)
+        }
+        let stopReason = resolvedTools.isEmpty ? generated.stop : "tool_use"
         var content: [[String: Any]] = []
         if !reasoning.isEmpty {
             content.append(["type": "thinking", "thinking": reasoning, "signature": ""])
@@ -687,13 +732,12 @@ extension OpenAIClusterRouter {
         if !parsed.content.isEmpty {
             content.append(["type": "text", "text": parsed.content])
         }
-        for call in parsed.calls {
-            let input = SendableJSON.parse(call.arguments)?.anyValue ?? [:]
+        for call in resolvedTools {
             content.append([
                 "type": "tool_use",
-                "id": "toolu_" + UUID().uuidString.lowercased().prefix(24),
+                "id": call.id,
                 "name": call.name,
-                "input": input,
+                "input": call.input,
             ])
         }
         if content.isEmpty {
@@ -705,11 +749,12 @@ extension OpenAIClusterRouter {
             "role": "assistant",
             "model": modelID,
             "content": content,
-            "stop_reason": parsed.calls.isEmpty ? generated.stop : "tool_use",
+            "stop_reason": stopReason,
             "stop_sequence": NSNull(),
             "usage": usage,
         ]
-        if request.stream == true, let writer = streamEventWriter {
+        if request.stream == true {
+            var streamBody = Data()
             let start: [String: Any] = [
                 "type": "message_start",
                 "message": [
@@ -720,35 +765,53 @@ extension OpenAIClusterRouter {
                 ],
             ]
             var events: [(String, [String: Any])] = [("message_start", start)]
-            var textIndex = 0
+            var blockIndex = 0
             if !reasoning.isEmpty {
                 events.append(("content_block_start", [
-                    "type": "content_block_start", "index": 0,
+                    "type": "content_block_start", "index": blockIndex,
                     "content_block": ["type": "thinking", "thinking": "", "signature": ""],
                 ]))
                 events.append(("content_block_delta", [
-                    "type": "content_block_delta", "index": 0,
+                    "type": "content_block_delta", "index": blockIndex,
                     "delta": ["type": "thinking_delta", "thinking": reasoning],
                 ]))
                 events.append(("content_block_delta", [
-                    "type": "content_block_delta", "index": 0,
+                    "type": "content_block_delta", "index": blockIndex,
                     "delta": ["type": "signature_delta", "signature": ""],
                 ]))
-                events.append(("content_block_stop", ["type": "content_block_stop", "index": 0]))
-                textIndex = 1
+                events.append(("content_block_stop", ["type": "content_block_stop", "index": blockIndex]))
+                blockIndex += 1
             }
-            events.append(("content_block_start", [
-                "type": "content_block_start", "index": textIndex,
-                "content_block": ["type": "text", "text": ""],
-            ]))
-            events.append(("content_block_delta", [
-                "type": "content_block_delta", "index": textIndex,
-                "delta": ["type": "text_delta", "text": generated.text],
-            ]))
-            events.append(("content_block_stop", ["type": "content_block_stop", "index": textIndex]))
+            if !parsed.content.isEmpty || (reasoning.isEmpty && resolvedTools.isEmpty) {
+                let emittedText = parsed.content.isEmpty ? generated.text : parsed.content
+                events.append(("content_block_start", [
+                    "type": "content_block_start", "index": blockIndex,
+                    "content_block": ["type": "text", "text": ""],
+                ]))
+                events.append(("content_block_delta", [
+                    "type": "content_block_delta", "index": blockIndex,
+                    "delta": ["type": "text_delta", "text": emittedText],
+                ]))
+                events.append(("content_block_stop", ["type": "content_block_stop", "index": blockIndex]))
+                blockIndex += 1
+            }
+            for call in resolvedTools {
+                events.append(("content_block_start", [
+                    "type": "content_block_start", "index": blockIndex,
+                    "content_block": [
+                        "type": "tool_use", "id": call.id, "name": call.name, "input": [:] as [String: Any],
+                    ],
+                ]))
+                events.append(("content_block_delta", [
+                    "type": "content_block_delta", "index": blockIndex,
+                    "delta": ["type": "input_json_delta", "partial_json": call.arguments],
+                ]))
+                events.append(("content_block_stop", ["type": "content_block_stop", "index": blockIndex]))
+                blockIndex += 1
+            }
             events.append(("message_delta", [
                 "type": "message_delta",
-                "delta": ["stop_reason": generated.stop, "stop_sequence": NSNull()],
+                "delta": ["stop_reason": stopReason, "stop_sequence": NSNull()],
                 "usage": [
                     "output_tokens": generated.result.completionTokens,
                     "cache_creation_input_tokens": 0,
@@ -758,12 +821,18 @@ extension OpenAIClusterRouter {
             events.append(("message_stop", ["type": "message_stop"]))
             do {
                 for (type, object) in events {
-                    try writer(frame(event: type, object: object))
+                    let event = frame(event: type, object: object)
+                    streamBody.append(event)
+                    try streamEventWriter?(event)
                 }
             } catch {
-                return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: Data())
+                return OpenAIHTTPResponse(
+                    statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                    body: streamBody)
             }
-            return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: Data())
+            return OpenAIHTTPResponse(
+                statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                body: streamBody)
         }
         return jsonResponse(message)
     }
@@ -780,11 +849,16 @@ extension OpenAIClusterRouter {
         guard let request = try? JSONDecoder().decode(CountRequest.self, from: body) else {
             return anthropicError("invalid count_tokens request JSON")
         }
+            // Text is estimated from characters (no tokenizer is held by the HTTP
+            // layer); media uses the processor's representative row counts.
         var text = anthropicSystem(request.system)
         var mediaTokens = 0
         for message in request.messages ?? [] {
             let (messageText, attachments) = anthropicContent(message.content)
-            text += messageText
+            let stripped = messageText
+                .replacingOccurrences(of: "<|vision_start|><|image_pad|><|vision_end|>", with: "")
+                .replacingOccurrences(of: "<|vision_start|><|video_pad|><|vision_end|>", with: "")
+            text += stripped
             for attachment in attachments {
                 switch attachment {
                 case .image: mediaTokens += 1_000
@@ -793,8 +867,6 @@ extension OpenAIClusterRouter {
                 }
             }
         }
-        // Text is estimated from characters (no tokenizer is held by the HTTP
-        // layer); media uses the processor's representative row counts.
         let inputTokens = max(1, (text.count + 3) / 4 + mediaTokens)
         return jsonResponse(["input_tokens": inputTokens])
     }

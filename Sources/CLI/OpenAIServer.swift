@@ -812,7 +812,9 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 return errorResponse(
                     404, "Not Found", "model '\(requested)' does not exist", code: "model_not_found")
             }
-            let info = OpenAIModelInfo(modelCapabilities: modelCapabilities)
+            let info = OpenAIModelInfo(
+                id: modelID, created: modelCreated,
+                modelCapabilities: modelCapabilities)
             guard let data = try? JSONEncoder().encode(info) else {
                 return errorResponse(500, "Internal Server Error", "failed to encode model")
             }
@@ -1094,10 +1096,6 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     content = parsed.content
                     toolCalls = parsed.calls
                 }
-                if !toolCalls.isEmpty {
-                    totalPromptTokens = result.promptTokens
-                    totalCompletionTokens += result.completionTokens
-                }
                 let finish: OpenAIFinishReason = toolCalls.isEmpty
                     ? (stopFilter.stopped ? .stop : result.finishReason)
                     : .toolCalls
@@ -1251,6 +1249,10 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             throw OpenAIServerError.invalidRequest("frequency_penalty must be in [-2, 2]")
         }
         var resolvedBias: [Int: Float] = [:]
+        if let logitBias, logitBias.count > ServeCommand.maxControlLogitBiasEntries {
+            throw OpenAIServerError.invalidRequest(
+                "logit_bias accepts at most \(ServeCommand.maxControlLogitBiasEntries) entries")
+        }
         for (key, value) in logitBias ?? [:] {
             guard let token = Int(key), token >= 0, token < 248_320,
                 value.isFinite, abs(value) <= 100
@@ -1350,7 +1352,14 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         }
         let tokens = logprobs.map { jsonString($0.token) }.joined(separator: ",")
         let values = logprobs.map { String($0.logprob) }.joined(separator: ",")
-        let offsets = logprobs.indices.map(String.init).joined(separator: ",")
+        var cursor = 0
+        var offsetValues: [String] = []
+        offsetValues.reserveCapacity(logprobs.count)
+        for entry in logprobs {
+            offsetValues.append(String(cursor))
+            cursor += entry.token.count
+        }
+        let offsets = offsetValues.joined(separator: ",")
         let tops = logprobs.map { entry in
             "{" + entry.top.map {
                 "\(jsonString($0.token)):\($0.logprob)"

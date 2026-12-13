@@ -121,7 +121,8 @@ final class ServeCommandTests: XCTestCase {
         var assembler = ServeControlAssembler()
         let configuration = SamplingConfiguration(
             temperature: 0.7, topP: 0.9, topK: 12, minP: 0.05,
-            presencePenalty: 0.25, repetitionPenalty: 1.1,
+            presencePenalty: -0.25, repetitionPenalty: 1.1,
+            frequencyPenalty: 0.75, logitBias: [0: -100.0, 42: 3.5, 248_319: -1.25],
             captureLogprobs: true, topLogprobs: 3,
             seed: 0x1122_3344_5566_7788)
         XCTAssertEqual(
@@ -139,6 +140,16 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertEqual(request.promptIDs, Array(0..<8))
         XCTAssertEqual(request.maxTokens, 3)
         XCTAssertEqual(request.requestID, 5)
+
+        // Corrupting trailing payload after logit_bias entries or invalid token IDs fails closed.
+        var badTrailing = ServeCommand.encodeSamplingFrame(configuration)
+        badTrailing[ServeCommand.controlFrameLength - 1] = 1
+        XCTAssertThrowsError(try assembler.accept(badTrailing))
+
+        var badToken = ServeCommand.encodeSamplingFrame(
+            SamplingConfiguration(temperature: 1, logitBias: [10: 1.0]))
+        badToken[13] = Float(bitPattern: 248_320)
+        XCTAssertThrowsError(try assembler.accept(badToken))
     }
 
     func testControlShutdownIsExplicit() throws {
