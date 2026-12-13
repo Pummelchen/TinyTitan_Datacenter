@@ -1,0 +1,28 @@
+target-version = "py312"
+line-length = 120
+extend-exclude = [
+  "legacy",
+  "Vendor",
+  ".build",
+  ".runtime",
+  "benchmark-results",
+]
+
+[lint]
+select = [
+  "E",
+  "F",
+  "W",
+  "B",
+  "E722",
+  "S101",
+  "PT",
+  "PLW1510",
+  "DTZ",
+]
+ignore = [
+  "E501",
+]
+
+[lint.per-file-ignores]
+"tools/tests/*.py" = ["S101"]

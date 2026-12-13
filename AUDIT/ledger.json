@@ -1,0 +1,9 @@
+{
+  "branch": "audit/2026-12-13",
+  "baseline_commit": "1313b0807a9062e0857612dc56d6a5f7bb62fa5a",
+  "primary_host": "node1",
+  "verification_host": "node2",
+  "milestone_non_terminal_counts": [],
+  "destructive_command_log": [],
+  "tasks": []
+}

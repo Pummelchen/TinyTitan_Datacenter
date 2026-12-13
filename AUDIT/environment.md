@@ -1,0 +1,77 @@
+# TTDD Audit Environment & Pinned Toolchain Record (§1 & §1b)
+
+## 1. Host Assignment (§1b)
+
+| Role | Host | Hardware | OS | Notes |
+|---|---|---|---|---|
+| **Primary Audit Host** | `node1` | Apple Mac mini (M2, 8-core CPU [4P+4E], 10-core GPU, 16-core ANE, 8 GB unified memory, 256 GB NVMe SSD) | `macOS 27.2.1 (Build 26B131)` | Runs all Phase A baseline builds/scanners/coverage, Phase B/C unit/integration/sanitizer runs, and Phase D convergence verification in isolated directory `~/Downloads/TTDD/audit-workspace`. At most one heavy job runs concurrently on this 8 GB host (§1b). |
+| **Independent Verification Host** | `node2` | Apple Mac mini (M2, 8-core CPU [4P+4E], 10-core GPU, 16-core ANE, 8 GB unified memory, 256 GB NVMe SSD) | `macOS 27.2.1 (Build 26B131)` | Runs the single clean Phase E verification from a fresh clone in `~/Downloads/TTDD/audit-verify-phase-e`. |
+| **Editing / Git Workstation** | MacBook | Apple Silicon Mac | macOS | Source editing and git commit management on branch `audit/2026-12-13` only; per `AGENTS.md`, no TT/TTDD test, inference, or benchmark binaries are executed on the MacBook. |
+
+- **Live Runtime Protection (§0 & `AGENTS.md`):** Deployed production `~/Downloads/TTDD/bin/ttdd` and installed `~/Downloads/TTDD/models/*` packages on `node1`–`node4` are never modified, restarted, or overwritten by this audit.
+
+---
+
+## 2. Pinned Toolchain & Scanner Versions (§1)
+
+One pinned version per language and scanner class is enforced across `node1` (primary) and `node2` (Phase E independent verification):
+
+| Category | Language | Tool | Pinned Version | Install Method | Verified Hosts |
+|---|---|---|---|---|---|
+| Compiler & Type / Concurrency Checker | Swift (`Swift 6` mode) | `Apple Swift` (`Xcode 27.2`, Build `27B52`) | `6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)` (`swift-driver 1.168.6`) | System `/Applications/Xcode.app` (`xcodebuild -version`, `swift --version`) | `node1`, `node2` |
+| Formatter | Swift | `xcrun swift-format` | `6.4.4` | Bundled in Xcode `27.2` toolchain | `node1`, `node2` |
+| Linter (`--strict`) | Swift | `swiftlint` | `0.65.1` | Homebrew (`/opt/homebrew/bin/swiftlint`) | `node1` (`node2` synced for Phase E) |
+| Sanitizer | Swift | Swift Thread Sanitizer (`TSan`) | Xcode `27.2` (`swift test --sanitize=thread`) | Bundled in Xcode `27.2` toolchain | `node1`, `node2` |
+| Compiler (`-std=c99 -pedantic-errors`) | C (Tier A) | `Apple clang` | `21.0.0 (clang-2100.4.1.1)` | Bundled in Xcode `27.2` toolchain | `node1`, `node2` |
+| Formatter | C | `clang-format` | `23.1.7` | Homebrew (`/opt/homebrew/bin/clang-format`) | `node1` (`node2` synced for Phase E) |
+| Static Analyzer / Linter | C (Tier A) | `cppcheck` | `2.23.0` | Homebrew (`/opt/homebrew/bin/cppcheck`) | `node1` (`node2` synced for Phase E) |
+| Sanitizers | C (Tier A) | Clang `ASan + UBSan` | `clang 21.0.0` (`-fsanitize=address,undefined`) | Bundled in Xcode `27.2` toolchain | `node1`, `node2` |
+| Runtime | Python | `python3` (+ isolated audit venv `~/Downloads/TTDD/.audit-venv` with `numpy`) | `Python 3.15.3` | Homebrew (`/opt/homebrew/bin/python3`) + `python3 -m venv` | `node1` (`node2` synced for Phase E) |
+| Formatter & Linter | Python | `ruff` | `0.17.7` | Homebrew (`/opt/homebrew/bin/ruff`) | `node1` (`node2` synced for Phase E) |
+| SAST (Tier A + Tier B) | Swift, C, Python, Shell | `semgrep` | `1.189.0` | Homebrew (`/opt/homebrew/bin/semgrep`) | `node1` (`node2` synced for Phase E) |
+| Dependency / CVE Scanner | SwiftPM / Lockfiles | `osv-scanner` | `2.7.1` | Homebrew (`/opt/homebrew/bin/osv-scanner`) | `node1` (`node2` synced for Phase E) |
+| Secret Scanner (Full History) | All | `gitleaks` | `8.30.1` | Homebrew (`/opt/homebrew/bin/gitleaks`) | `node1` (`node2` synced for Phase E) |
+
+> **Python `pip-audit` note (§1):** Per §1 ("Run `pip-audit` once at baseline if a requirements/lock file exists"), the repository contains zero `requirements*.txt`, `pyproject.toml`, `Pipfile.lock`, `poetry.lock`, or `uv.lock` files (`Package.resolved` is the sole lockfile and is scanned with `osv-scanner 2.7.1`).
+
+---
+
+## 3. Exact Host Verification Outputs (`node1` & `node2`)
+
+### `xcodebuild -version` (`node1` & `node2`)
+```text
+Xcode 27.2
+Build version 27B52
+```
+
+### `swift --version` (`node1` & `node2`)
+```text
+swift-driver version: 1.168.6 Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)
+Target: arm64-apple-macosx27.2.0
+```
+
+### `clang --version` (`node1` & `node2`)
+```text
+Apple clang version 21.0.0 (clang-2100.4.1.1)
+Target: arm64-apple-darwin27.2.0
+```
+
+---
+
+## 4. Remote Host Installation Log (§1b)
+
+### `node1` (Installed during Phase A discovery)
+- Installed via Homebrew (`/opt/homebrew/bin/brew install`):
+  - `swiftlint` (`0.65.1`)
+  - `clang-format` (`23.1.7`)
+  - `cppcheck` (`2.23.0`)
+  - `ruff` (`0.17.7`)
+  - `gitleaks` (`8.30.1`)
+  - `osv-scanner` (`2.7.1`)
+  - `semgrep` (`1.189.0`, bringing Homebrew formula dependency `python@3.15` `3.15.3`)
+- Isolated audit workspace created at `~/Downloads/TTDD/audit-workspace` (temporary; cleaned up after Phase E).
+- Isolated Python test virtual environment `~/Downloads/TTDD/.audit-venv` created for unit tests requiring `numpy` (`tools/tests/test_ane_projection_export.py`); cleaned up after Phase E.
+
+### `node2` (Independent Verification Host)
+- Pre-existing verified base toolchain: `macOS 27.2.1 (26B131)`, `Xcode 27.2 (27B52)`, `Apple Swift 6.4.2`, `Apple clang 21.0.0`, `xcrun swift-format 6.4.4`.
+- Matching CLI scanner formulas (`swiftlint 0.65.1`, `clang-format 23.1.7`, `cppcheck 2.23.0`, `ruff 0.17.7`, `gitleaks 8.30.1`, `osv-scanner 2.7.1`, `semgrep 1.189.0`) and `~/Downloads/TTDD/.audit-venv` (`numpy`) are installed prior to the single clean Phase E run in `~/Downloads/TTDD/audit-verify-phase-e` and cleaned up post-verification.

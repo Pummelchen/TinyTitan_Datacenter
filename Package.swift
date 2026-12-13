@@ -3,7 +3,23 @@ import PackageDescription
 
 let swiftSettings: [SwiftSetting] = [
     .swiftLanguageMode(.v6),
-    .unsafeFlags(["-warnings-as-errors"]),
+    .unsafeFlags(["-strict-concurrency=complete", "-warnings-as-errors"]),
+]
+
+let strictC99Flags: [String] = [
+    "-std=c99",
+    "-pedantic-errors",
+    "-Werror",
+    "-Wall",
+    "-Wextra",
+    "-Wshadow",
+    "-Wconversion",
+    "-Wsign-conversion",
+    "-Wcast-qual",
+    "-Wwrite-strings",
+    "-Wformat=2",
+    "-Wstrict-prototypes",
+    "-Wmissing-prototypes",
 ]
 
 let package = Package(
@@ -32,7 +48,7 @@ let package = Package(
     targets: [
         .target(name: "TB4NetC", cSettings: [.unsafeFlags(["-O2"])]),
         .target(name: "TB4Net", dependencies: ["TB4NetC", "Transport"], swiftSettings: swiftSettings),
-        .target(name: "TB4NetSwiftC"),
+        .target(name: "TB4NetSwiftC", cSettings: [.unsafeFlags(strictC99Flags)]),
         .target(name: "TB4NetSwift", dependencies: ["TB4NetSwiftC"], swiftSettings: swiftSettings),
         .target(name: "Core", swiftSettings: swiftSettings),
         .target(name: "Package", dependencies: ["Core"], swiftSettings: swiftSettings),
