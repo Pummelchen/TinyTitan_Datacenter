@@ -144,3 +144,23 @@ Compared with the 2026-12-08 pure-Q8 pre-LZMESH recording (`6.157 s` TTFT, `6.08
 - Server decode (`[TP4-FAST]`, slowest rank): **9.04 tok/s** (`110.64 ms/tok`), cache hits `50,427 / 60,960` (`82.72%`), `0.00M` swap on all four nodes.
 
 Evidence on `node1`: `benchmark-results/prompt-20261213-chat512.json` and `benchmark-results/prompt-20261213-{chat512,raw128}-rank*.log`.
+
+## Promoted BF16 + L2 victim cache + vectorized BF16 kernel recording (2026-12-13, `93dc1f0d`)
+
+Re-recorded on the receipted release binary **`78beea4bb8eff6c007a581d5d9d46474c17b82a5ecd8b78aceaa91420fc30f04`** (build receipt `2474056ee324f5072daa1777fa2357e56283bbc014048686cbdc5c07edbfaba9`, commit `93dc1f0de53df942373701c9a10210ded714d2ab`) deployed across `node1`–`node4`:
+
+- Canonical prompt: `"difference swift vs c++ in detail in 10 chapters"` (`POST /v1/chat/completions`, 64-token ChatML prompt, `max_tokens: 512`, `stream: true`)
+- Package set: `models/qwen38-flash-next-hybrid` (all 289 promoted BF16 placements preserved; zero reduction in quantization quality)
+- Default serving cache hierarchy: L1 `3,140` budget (`3,768` dual-stride 544/816 KiB `MTLBuffer` slots = `2,502.2 MiB`, keeping `mtl_alloc = 4,341.5 MiB` below M2 IOGPU's `4,360 MiB` residency cliff) + L2 `760` anonymous `mmap` victim/staging slots (`504.4 MiB`), plus prefill-only LZMESH default
+- Full architectural & A/B report: [2026-12-13-promoted-bf16-speed-optimizations.md](2026-12-13-promoted-bf16-speed-optimizations.md)
+
+| Metric | `0aae1db6` (`8c96a9b9`) Baseline | `78beea4b` (`93dc1f0d`) Default (with startup prewarm) | `78beea4b` (`93dc1f0d`) Cold (`TTDD_PREWARM_EXPERTS=0`) |
+| --- | ---: | ---: | ---: |
+| Prompt tokens (ChatML) | **64** | **64** | **64** |
+| Client TTFT | `5,955.60 ms` | **`5,371.32 ms`** (`−584.3 ms`) | **`5,551.80 ms`** (`−403.8 ms`) |
+| Server prefill (`[TP4-TTFT rank=0]`) | `5,885.45 ms` (`10.87 tok/s`) | **`5,295.29 ms` (`12.09 tok/s`)** | **`5,484.14 ms` (`11.67 tok/s`)** |
+| Completion tokens | **512** | **512** | **512** |
+| Decode throughput | `9.05 tok/s` (`110.46 ms/tok`) | **`10.37 tok/s` (`96.39 ms/tok`)** | **`10.73 tok/s` (`93.18 ms/tok`)** |
+| Step breakdown (`gdn` / `qsa`, ms/tok) | `gdn=28.73` / `qsa=13.16` | `gdn=18.21` / `qsa=7.84` | **`gdn=17.99` / `qsa=7.75`** |
+| Greedy output SHA-256 prefix | `abbc855a0de7b617` | **`abbc855a0de7b617`** | **`abbc855a0de7b617`** |
+| Cold-boot swap (`node1`–`node4`) | `0.00M` | `0.00M` (`node1`–`node3`; `node4` `23M` only after 3 sequential runs) | **`0.00M` on all 4 nodes** |
