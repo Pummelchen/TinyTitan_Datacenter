@@ -106,3 +106,41 @@ budget** with new swap. The 3,392 budget remains the safe ceiling; this
 configuration is not adopted.
 
 Evidence: `benchmark-results/prompt-20261208/result-cache3769.json`.
+
+## Promoted BF16 + prefill-only LZMESH default recording (2026-12-13)
+
+Re-recorded cold on the post-audit release binary (`0aae1db610d5fc4cf69efcf8da15cf0be957a4544ad4a2b31422677ddce026c2`, commit `8c96a9b9`) with the current default configuration:
+
+- Canonical prompt: `"difference swift vs c++ in detail in 10 chapters"`
+- Package set: `models/qwen38-flash-next-hybrid` (promoted 289-placement BF16 default)
+- Expert path: prefill-only LZMESH default (`~/Downloads/TTDD/lzmesh/rankN` + `~/Downloads/TTDD/lzmesh-raw/rankN`)
+- Cache budget: `--cache-capacity 3392` (`4,070` dual-stride slots/node)
+- Sync: `sharedEvent` default, `0.00M` swap before and after on all four nodes
+
+### 1. Chat completion (`POST /v1/chat/completions`, 512 tokens, cold, model-card defaults)
+
+| Metric | Value |
+| --- | ---: |
+| Prompt tokens (Qwen 3.8 Jinja template, `effort=xhigh`) | **64** |
+| Client TTFT | **5.956 s** (`5,955.6 ms`) |
+| Server prefill (`[TP4-TTFT rank=0]`) | **5.885 s** (`5,885.45 ms`) |
+| Prefill throughput | **10.87 tok/s** |
+| First token after prefill | ~70 ms |
+| Completion tokens | **512** (`finish_reason: length`) |
+| Client decode window (511 intervals) | **56.444 s** |
+| Decode throughput (client ITL / server `[TP4-FAST]`) | **9.05 tok/s** (`110.46 ms/tok`) |
+| Median / p95 / p99 ITL | **106.65 / 137.22 / 154.54 ms** |
+| End-to-end throughput (`512 / 62.401 s`) | **8.21 tok/s** |
+| Cache hit rate (rank 0) | **85.26%** (`209,115 / 245,280`; `22,252 / 37,790` prefetches served) |
+| Fast-audit step breakdown (rank 0, ms/tok) | `gdn=28.73` `moeMiss=19.63` `router=14.11` `qsa=13.16` `moeHit=9.78` `moeAR=9.69` `attnAR=8.90` |
+| Swap (`node1`–`node4`) | **`0.00M`** |
+
+Compared with the 2026-12-08 pure-Q8 pre-LZMESH recording (`6.157 s` TTFT, `6.085 s` prefill, `9.80 tok/s` decode), TTFT improves by **−201 ms** (prefill-only LZMESH) while decode reflects the previously measured promoted-BF16 dense-dispatch cost (`gdn` ~18.5 → 28.7 ms/tok, `qsa` ~10 → 13.2 ms/tok).
+
+### 2. Raw completion (`POST /v1/completions`, 128 tokens, cold, greedy `temperature: 0`)
+
+- Prompt tokens: **12**
+- Server prefill (`[TP4-TTFT rank=0]`): **2.090 s** (`2,089.62 ms`, **5.74 tok/s** cold first-request prefill)
+- Server decode (`[TP4-FAST]`, slowest rank): **9.04 tok/s** (`110.64 ms/tok`), cache hits `50,427 / 60,960` (`82.72%`), `0.00M` swap on all four nodes.
+
+Evidence on `node1`: `benchmark-results/prompt-20261213-chat512.json` and `benchmark-results/prompt-20261213-{chat512,raw128}-rank*.log`.
