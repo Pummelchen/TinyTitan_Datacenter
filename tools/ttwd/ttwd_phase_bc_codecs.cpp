@@ -293,8 +293,9 @@ static SeparatedExpertStreams separate_expert_record(const uint8_t* aligned_rec,
     s.bi_lo.resize(n_tiles);
 
     for (uint32_t t = 0; t < n_tiles; ++t) {
-        const uint8_t* tp = aligned_rec + t * TILE_BYTES;
-        std::memcpy(s.q4.data() + t * 32, tp, 32);
+        std::array<uint8_t, TILE_BYTES> tp;
+        std::memcpy(tp.data(), aligned_rec + t * TILE_BYTES, tp.size());
+        std::memcpy(s.q4.data() + t * 32, tp.data(), 32);
         s.sc_lo[t] = tp[32];
         s.sc_hi[t] = tp[33];
         s.bi_lo[t] = tp[34];
