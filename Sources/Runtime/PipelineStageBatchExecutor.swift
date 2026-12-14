@@ -808,6 +808,13 @@ extension PipelineStageFullEngine {
         let downBuf = try denseBuffer(named: "\(prefix).input_mix_weight_down.weight")
         let upBuf = try denseBuffer(named: "\(prefix).input_mix_weight_up.weight")
         let lmHeadBuf = try denseBuffer(named: "lm_head.weight")
+        let requiredLogitsBytes = B * V * MemoryLayout<Float>.stride
+        let logitsBuffer: MTLBuffer
+        if scratch.lmHeadYBuf.length >= requiredLogitsBytes {
+            logitsBuffer = scratch.lmHeadYBuf
+        } else {
+            logitsBuffer = try context.makeSharedBuffer(byteCount: requiredLogitsBytes)
+        }
 
         let tLM = DispatchTime.now().uptimeNanoseconds
         try autoreleasepool {
@@ -828,10 +835,10 @@ extension PipelineStageFullEngine {
                 context: context, commandBuffer: cb, normalized: scratch.normedWideBuf, mixed: scratch.hcMixedBuf, out: scratch.lmHeadXBuf,
                 hiddenDim: D, streams: S, batchSize: B)
             try MetalOps.encodeInlineQ8GEMM(
-                context: context, commandBuffer: cb, tiles: lmHeadBuf, x: scratch.lmHeadXBuf, y: scratch.lmHeadYBuf, rows: V, cols: D,
+                context: context, commandBuffer: cb, tiles: lmHeadBuf, x: scratch.lmHeadXBuf, y: logitsBuffer, rows: V, cols: D,
                 tokenCount: B)
             try MetalOps.encodeArgmaxRows(
-                context: context, commandBuffer: cb, logits: scratch.lmHeadYBuf, outIds: scratch.sharedScalarBuf, vocabSize: V, batchSize: B
+                context: context, commandBuffer: cb, logits: logitsBuffer, outIds: scratch.sharedScalarBuf, vocabSize: V, batchSize: B
             )
             cb.commit()
             cb.waitUntilCompleted()

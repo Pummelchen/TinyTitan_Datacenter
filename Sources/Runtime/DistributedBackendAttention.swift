@@ -35,6 +35,7 @@ struct DistributedBackendCheckpoint {
     let first: [UInt8]?
     let second: [UInt8]?
     let qsaRows: [[UInt8]]
+    let qsaRowStrides: [Int]
     let rawIndexKey: [UInt8]?
     let pooledIndexKey: [UInt8]?
     let pleHistory: [UInt8]?
@@ -345,6 +346,7 @@ final class DistributedBackendAdditionalState {
         var first: [UInt8]?
         var second: [UInt8]?
         var rows: [[UInt8]] = []
+        var qsaRowStrides: [Int] = []
         var raw: [UInt8]?
         var pooled: [UInt8]?
         if kind == .gdn {
@@ -357,26 +359,25 @@ final class DistributedBackendAdditionalState {
                 state.qsaKCache[index], state.qsaVCache[index],
                 qsaKScales[index], qsaKBiases[index], qsaVScales[index], qsaVBiases[index]
             ]
-            rows = cacheBuffers.map { buffer in
-                let rowBytes = buffer.length / allocatedSeqLen
+            let rowStrides = cacheBuffers.map { $0.length / allocatedSeqLen }
+            rows = zip(cacheBuffers, rowStrides).map { buffer, rowBytes in
                 guard position < allocatedSeqLen else { return [] }
                 return bytes(buffer, offset: position * rowBytes, count: rowBytes)
             }
             let rawBytes = indexerHeadDim * 2
-            raw =
-                position < maxSeqLen
-                ? bytes(
-                    qsaRawIndexKeys[index], offset: (position % indexerBlockRatio) * rawBytes, count: rawBytes
-                ) : nil
-            pooled =
-                position < maxSeqLen
-                ? bytes(
-                    qsaPooledIndexKeys[index], offset: (position / indexerBlockRatio) * rawBytes, count: rawBytes
-                ) : nil
+            let rawOffset = (position % indexerBlockRatio) * rawBytes
+            if position < maxSeqLen, rawOffset >= 0, rawOffset + rawBytes <= qsaRawIndexKeys[index].length {
+                raw = bytes(qsaRawIndexKeys[index], offset: rawOffset, count: rawBytes)
+            }
+            let pooledOffset = (position / indexerBlockRatio) * rawBytes
+            if pooledOffset >= 0, pooledOffset + rawBytes <= qsaPooledIndexKeys[index].length {
+                pooled = bytes(qsaPooledIndexKeys[index], offset: pooledOffset, count: rawBytes)
+            }
+            qsaRowStrides = rowStrides
         }
         return DistributedBackendCheckpoint(
             layer: layer, kind: kind, position: position, currentPosition: state.currentPosition,
-            first: first, second: second, qsaRows: rows, rawIndexKey: raw,
+            first: first, second: second, qsaRows: rows, qsaRowStrides: qsaRowStrides, rawIndexKey: raw,
             pooledIndexKey: pooled, pleHistory: nil
         )
     }
@@ -384,7 +385,7 @@ final class DistributedBackendAdditionalState {
     func checkpointPLE(state: SessionState) -> DistributedBackendCheckpoint {
         DistributedBackendCheckpoint(
             layer: 1, kind: nil, position: 0, currentPosition: state.currentPosition,
-            first: nil, second: nil, qsaRows: [], rawIndexKey: nil, pooledIndexKey: nil,
+            first: nil, second: nil, qsaRows: [], qsaRowStrides: [], rawIndexKey: nil, pooledIndexKey: nil,
             pleHistory: bytes(pleState.history)
         )
     }
@@ -404,8 +405,10 @@ final class DistributedBackendAdditionalState {
                     state.qsaKCache[index], state.qsaVCache[index],
                     qsaKScales[index], qsaKBiases[index], qsaVScales[index], qsaVBiases[index]
                 ]
-                for (buffer, row) in zip(buffers, checkpoint.qsaRows) where !row.isEmpty {
-                    restore(row, to: buffer, offset: checkpoint.position * (buffer.length / allocatedSeqLen))
+                for ((buffer, row), rowBytes) in zip(zip(buffers, checkpoint.qsaRows), checkpoint.qsaRowStrides)
+                where !row.isEmpty
+                {
+                    restore(row, to: buffer, offset: checkpoint.position * rowBytes)
                 }
                 if let raw = checkpoint.rawIndexKey {
                     restore(

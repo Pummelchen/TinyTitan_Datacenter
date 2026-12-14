@@ -68,6 +68,14 @@ private func probePayload(in frame: Data, from source: [UInt8], to destination: 
     guard frame[14] >> 4 == 4, headerLength >= 20, headerLength <= totalLength,
         14 + totalLength <= frame.count, fragmentation & 0xBFFF == 0
     else { throw SwiftL2FrameError.invalidFrame }
+    var checksum: UInt32 = 0
+    for index in stride(from: 14, to: 14 + headerLength, by: 2) {
+        checksum += UInt32(frame[index]) << 8 | UInt32(frame[index + 1])
+    }
+    while checksum > UInt32(UInt16.max) {
+        checksum = (checksum & 0xFFFF) + (checksum >> 16)
+    }
+    guard checksum == 0xFFFF else { throw SwiftL2FrameError.invalidFrame }
     return frame[(14 + headerLength)..<(14 + totalLength)]
 }
 

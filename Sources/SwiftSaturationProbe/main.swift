@@ -77,6 +77,7 @@ private enum ProbeError: Error, CustomStringConvertible {
     case unexpectedEndOfFile(expected: Int, actual: Int)
     case acknowledgementTimeout(transferID: UInt32)
     case receiveInactivityTimeout
+    case finishTimeout
     case invalidPayloadLength(transferID: UInt32, expected: Int, actual: Int)
     case missingQueuedFrame
 
@@ -94,6 +95,8 @@ private enum ProbeError: Error, CustomStringConvertible {
             return "transfer \(transferID) was not acknowledged within \(transferTimeoutMilliseconds) ms"
         case .receiveInactivityTimeout:
             return "receiver made no progress for \(receiveInactivityLimitMilliseconds / 1000) seconds"
+        case .finishTimeout:
+            return "receiver did not observe the final finish frame"
         case .invalidPayloadLength(let transferID, let expected, let actual):
             return "transfer \(transferID) payload has \(actual) bytes; expected \(expected)"
         case .missingQueuedFrame:
@@ -370,10 +373,12 @@ private func runReceiver(
     var progressDeadline = monotonicMilliseconds() + receiveInactivityLimitMilliseconds
 
     var finalData: SwiftL2Frame?
+    var finishSeen = false
     while true {
         let remaining = remainingMilliseconds(until: progressDeadline)
         guard remaining > 0 else {
-            if finalData != nil { break }
+            if finishSeen { break }
+            if finalData != nil { throw ProbeError.finishTimeout }
             throw ProbeError.receiveInactivityTimeout
         }
         let timeout = UInt32(min(remaining, 1000))
@@ -385,7 +390,10 @@ private func runReceiver(
             let finish = controlFrame(
                 flags: finishFlags, transferID: finalData.transferID, payloadLength: finalData.payload.count
             )
-            if decoded == finish { break }
+            if decoded == finish {
+                finishSeen = true
+                break
+            }
             // If the final DONE was lost, re-acknowledge the exact last frame.
             guard decoded == finalData else { continue }
         } else {

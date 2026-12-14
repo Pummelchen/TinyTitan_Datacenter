@@ -531,8 +531,11 @@ static int wt_send_datagram(wt_tb4_message_channel_t *channel, const uint8_t *pa
     }
     if (written >= 0) {
       /* BPF reports the padded frame length, which can exceed the bytes we
-       * supplied, so any nonnegative write is success on the L2 path. */
-      if (channel->transport == WT_TRANSPORT_L2) return WT_OK;
+       * supplied.  A short write, however, is still a failure. */
+      if (channel->transport == WT_TRANSPORT_L2) {
+        size_t expected = (size_t)WTB4_L2_HEADER_SIZE + length;
+        return (size_t)written >= expected ? WT_OK : wt_io_failure(EIO);
+      }
       if ((size_t)written != length && getenv("TTDD_TB4_TRACE_IO") != NULL) {
         fprintf(stderr, "TB4IO short write transport=%s ifname=%s requested=%zu written=%zd\n",
                 channel->transport == WT_TRANSPORT_L2 ? "l2" : "unix", channel->ifname, length,
@@ -633,7 +636,7 @@ static int wt_send_control_ex(wt_tb4_message_channel_t *channel, uint32_t transf
     do {
       written = write(channel->fd, frame, frame_len);
     } while (written < 0 && errno == EINTR && !channel->closed);
-    if (written >= 0) return WT_OK;
+    if (written >= 0) return (size_t)written >= frame_len ? WT_OK : wt_io_failure(EIO);
   }
   uint8_t packet[WTB4_MAX_PKT];
   wtb4_hdr_t header;
