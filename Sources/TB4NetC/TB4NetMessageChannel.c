@@ -1604,7 +1604,7 @@ static void *wt_receiver_main(void *argument) {
           goto finished;
         }
         size_t record_length = BPF_WORDALIGN(header_length + captured);
-        if (record_length == 0 || record_length > remaining) {
+        if (record_length == 0) {
           receiver_error = EPROTO;
           goto finished;
         }
