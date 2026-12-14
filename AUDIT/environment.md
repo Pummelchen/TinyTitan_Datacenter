@@ -137,10 +137,10 @@ The tokenizer-only check passed, but the next integrated attempt revealed that t
 
 ### Execution ban compliance
 
-**During the static-review pass, no TTDD application, Swift build, test suite, sanitizer, benchmark or runtime verification was performed.** Post-review residual remediation used the HF tree API and the Python/CoreML ANE conversion path; post-review runtime verification then built the release binary on node1, deployed it to node1–node4 and ran the canonical serving benchmark (report §7). The full Swift test suite, sanitizers, swift-format and broader runtime verification remain **NOT RUN**; the release build itself passed its strict SwiftLint gate.
+**During the static-review pass, no TTDD application, Swift build, test suite, sanitizer, benchmark or runtime verification was performed.** Post-review residual remediation used the HF tree API and the Python/CoreML ANE conversion path; post-review runtime verification then built the release binary on node1, deployed it to node1–node4 and ran the canonical serving benchmark (report §7). The full Swift test suite, sanitizers, swift-format and broader runtime verification remain **NOT RUN**; the release build itself passed its strict SwiftLint gate. **ANE integration is deferred by owner direction (2026-12-14) with no plan to implement at this stage.**
 
 ### Static-only limitations
 
 - Declared Swift/C/Python configuration was inspected as text; effective compiler enforcement and warning counts are unverified.
-- Metal/ANE behavior, BPF/kernel behavior, concurrency timing, filesystem races, command-buffer error states and media behavior remain runtime obligations.
+- Metal behavior, BPF/kernel behavior, concurrency timing, filesystem races, command-buffer error states and media behavior remain runtime obligations. ANE integration is deferred by owner direction (2026-12-14; no plan at this stage); static ANE placement/exporter work remains `DONE (STATIC)`.
 - The reviewers read the assigned source fully where marked `COMPLETE`; unresolved gaps are enumerated in `AUDIT/coverage.md`.
