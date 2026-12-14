@@ -251,7 +251,7 @@ def analyze(directory: pathlib.Path, tag: str) -> dict[str, Any]:
     # Index token start/end per rank for drift interpolation
     tok_bounds: dict[int, dict[int, list[int]]] = {r: {} for r in range(4)}
     for r in range(4):
-        for ts, tok, aux, cb, rk, ly, op, flg in events_by_rank[r]:
+        for ts, tok, _, _, _, _, op, flg in events_by_rank[r]:
             if op == OP_TOKEN_STEP:
                 b = tok_bounds[r].setdefault(tok, [0, 0])
                 if (flg & FLAG_SPAN_MASK) == FLAG_START:
@@ -277,7 +277,7 @@ def analyze(directory: pathlib.Path, tag: str) -> dict[str, Any]:
     # key: (tok, layer, ring_phase) -> {rank: (comp_done, entry, hop2, ret)}
     coll_times: dict[tuple[int, int, int], dict[int, list[int]]] = defaultdict(lambda: {r: [0, 0, 0, 0] for r in range(4)})
     for r in range(4):
-        for ts, tok, aux, cb, rk, ly, op, flg in events_by_rank[r]:
+        for ts, tok, _, _, _, ly, op, flg in events_by_rank[r]:
             if tok >= tok_count:
                 continue
             if op in (OP_RING_COMP_DONE, OP_RING_ENTRY, OP_RING_HOP2, OP_RING_RETURN):
@@ -385,7 +385,7 @@ def analyze(directory: pathlib.Path, tag: str) -> dict[str, Any]:
             cpu_spans_raw: list[tuple[int, int]] = []
             cpu_starts: dict[tuple[int, int], int] = {}
 
-            for ts, _, aux, cb, _, ly, op, flg in evs_by_tok[tok]:
+            for ts, _, _, cb, _, ly, op, flg in evs_by_tok[tok]:
                 sp = flg & FLAG_SPAN_MASK
                 if op in GPU_HW_OPS:
                     if sp == FLAG_START:
@@ -419,7 +419,7 @@ def analyze(directory: pathlib.Path, tag: str) -> dict[str, Any]:
 
             # Ring intervals for attnAR & moeAR across all 48 layers + aux collectives
             ring_entries_local: dict[tuple[int, int], int] = {}
-            for ts, _, aux, cb, _, ly, op, flg in evs_by_tok[tok]:
+            for ts, _, _, _, _, ly, op, flg in evs_by_tok[tok]:
                 ph = flg & RING_PHASE_MASK
                 if op == OP_RING_ENTRY:
                     ring_entries_local[(ly, ph)] = ts

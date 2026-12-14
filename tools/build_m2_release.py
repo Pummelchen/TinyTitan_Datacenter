@@ -251,19 +251,20 @@ def executable_products() -> list[str]:
 
 def run_build(command: list[str], environment: dict[str, str]) -> None:
     with BUILD_LOG.open("w", encoding="utf-8") as log:
-        process = subprocess.Popen(
+        with subprocess.Popen(
             command,
             cwd=str(ROOT),
             env=environment,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-        )
-        assert process.stdout is not None
-        for line in process.stdout:
-            sys.stdout.write(line)
-            log.write(line)
-        returncode = process.wait()
+        ) as process:
+            if process.stdout is None:
+                raise BuildVerificationError("release build did not provide a stdout pipe")
+            for line in process.stdout:
+                sys.stdout.write(line)
+                log.write(line)
+            returncode = process.wait()
     if returncode != 0:
         raise BuildVerificationError(f"release build failed with exit code {returncode}")
 

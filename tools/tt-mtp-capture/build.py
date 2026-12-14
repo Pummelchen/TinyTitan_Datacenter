@@ -24,12 +24,13 @@ def digest(path: pathlib.Path) -> str:
 def run(arguments: list[str], *, cwd: pathlib.Path | None = None, timeout: int = 600) -> str:
     environment = os.environ.copy()
     environment["GIT_ALLOW_PROTOCOL"] = "file"
-    result = subprocess.run(
-        arguments, cwd=cwd, env=environment, text=True,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout,
-    )
-    if result.returncode:
-        raise RuntimeError(f"command failed ({result.returncode}): {arguments}\n{result.stdout}")
+    try:
+        result = subprocess.run(
+            arguments, cwd=cwd, env=environment, text=True, check=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout,
+        )
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(f"command failed ({error.returncode}): {arguments}\n{error.stdout}") from error
     return result.stdout
 
 
@@ -66,20 +67,27 @@ def stage_source(
     if tt_repo is not None:
         tt_repo = tt_repo.resolve()
         run(["git", "-C", str(tt_repo), "cat-file", "-e", PIN + "^{commit}"] , timeout=30)
-        archive = subprocess.Popen(
+        with subprocess.Popen(
             ["git", "-C", str(tt_repo), "archive", PIN],
             stdout=subprocess.PIPE,
             env={**os.environ, "GIT_ALLOW_PROTOCOL": "file"},
-        )
-        assert archive.stdout is not None
-        extract = subprocess.run(
-            ["tar", "-xf", "-", "-C", str(source)], stdin=archive.stdout,
-            capture_output=True, text=True, timeout=60,
-        )
-        archive.stdout.close()
-        archive_status = archive.wait(timeout=30)
-        if extract.returncode or archive_status:
-            raise ValueError(f"cannot archive pinned TT revision: {extract.stderr}")
+        ) as archive:
+            if archive.stdout is None:
+                raise RuntimeError("git archive did not provide a stdout pipe")
+            try:
+                with archive.stdout:
+                    subprocess.run(
+                        ["tar", "-xf", "-", "-C", str(source)], stdin=archive.stdout,
+                        capture_output=True, text=True, timeout=60, check=True,
+                    )
+                archive_status = archive.wait(timeout=30)
+            except subprocess.CalledProcessError as error:
+                raise ValueError(f"cannot extract pinned TT revision: {error.stderr}") from error
+            except subprocess.TimeoutExpired:
+                archive.kill()
+                raise
+        if archive_status:
+            raise ValueError(f"cannot archive pinned TT revision: git exited {archive_status}")
         run([
             "patch", "-s", "-p1", "-i", str(REFERENCE / "tensor-windows.patch")
         ], cwd=source, timeout=30)
@@ -163,7 +171,8 @@ def main() -> int:
             "--scratch-path", str(build), "--configuration", "release",
             "--disable-automatic-resolution", "--skip-update", "-j", "2",
             "--product", product,
-        ], env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900)
+        ], env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900,
+            check=False)  # Always save the build log before raising on a failed build.
         (work / (product + ".build.log")).write_text(result.stdout)
         if result.returncode:
             raise RuntimeError(f"{product} build failed; see {work / (product + '.build.log')}")

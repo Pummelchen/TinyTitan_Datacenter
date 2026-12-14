@@ -118,6 +118,7 @@ else:
             arguments.append(checkout)
         return subprocess.run(
             arguments,
+            check=False,  # Each case asserts its expected exit status, including rejection paths.
             cwd=self.project,
             env=environment,
             capture_output=True,
@@ -258,6 +259,7 @@ else:
                 str(REFERENCE / "tensor-windows.patch"),
             ],
             cwd=source,
+            check=True,
             capture_output=True,
             text=True,
             timeout=10,

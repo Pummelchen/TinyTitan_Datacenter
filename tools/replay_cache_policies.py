@@ -26,7 +26,6 @@ import argparse
 import json
 import pathlib
 import struct
-from dataclasses import dataclass
 from typing import Callable
 
 ROUTE_STRUCT = struct.Struct("<HBB")
