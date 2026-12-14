@@ -2,7 +2,7 @@
 
 Reviewed revision: working tree based on `4e8bd301` on local branch `audit/2026-12-14`; untracked `start-ttdd.sh` inspected separately.
 
-This denominator contains the active first-party source tree: 133 `Sources/` files, 89 `Tests/` files, 52 non-test `tools/` files, 16 `tools/tests/` files and 17 benchmark source/config files (307 files). Benchmark result data, model weights, media fixtures, vendored code, documentation prose and the retired `legacy/` tree are catalogued separately below.
+This denominator contains the active first-party source tree: 133 `Sources/` files, 90 `Tests/` files, 52 non-test `tools/` files, 16 `tools/tests/` files and 17 benchmark source/config files (308 files). Benchmark result data, model weights, media fixtures, vendored code, documentation prose and the retired `legacy/` tree are catalogued separately below.
 
 Status is **review depth in this static cycle**, not whether a finding was fixed. All reviews were manual source reading plus targeted reference checks; no application, compiler, test, sanitizer, script or repository tool was executed.
 
@@ -11,11 +11,11 @@ Status is **review depth in this static cycle**, not whether a finding was fixed
 | Tier | Files |
 |---|---:|
 | A | 153 |
-| C | 154 |
+| C | 155 |
 
 | Status | Files |
 |---|---:|
-| COMPLETE | 287 |
+| COMPLETE | 288 |
 | NOT REVIEWED | 13 |
 | PARTIAL | 7 |
 
@@ -26,7 +26,7 @@ Status is **review depth in this static cycle**, not whether a finding was fixed
 | A | COMPLETE | 150 |
 | A | NOT REVIEWED | 1 |
 | A | PARTIAL | 2 |
-| C | COMPLETE | 137 |
+| C | COMPLETE | 138 |
 | C | NOT REVIEWED | 12 |
 | C | PARTIAL | 5 |
 
@@ -55,7 +55,7 @@ Status is **review depth in this static cycle**, not whether a finding was fixed
 | `Tests/TransportTests` | 5 | COMPLETE:5 | |
 | `Tests/TB4NetTests` | 5 | COMPLETE:5 | |
 | `Tests/PackerTests` | 18 | COMPLETE:18 | |
-| `Tests/RuntimeTests` | 47 | COMPLETE:30, NOT REVIEWED:12, PARTIAL:5 | |
+| `Tests/RuntimeTests` | 48 | COMPLETE:31, NOT REVIEWED:12, PARTIAL:5 | |
 | `tools/tests` | 16 | COMPLETE:16 | |
 
 ## Material exclusions and review limitations
@@ -244,6 +244,7 @@ Status is **review depth in this static cycle**, not whether a finding was fixed
 | `Tests/RuntimeTests/ANESharedExpertIntegrationTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/BoundedStateJournalTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/DecodeMeasurementTests.swift` | C | COMPLETE |  |
+| `Tests/RuntimeTests/ExpertQ3StoreTests.swift` | C | COMPLETE | New regression test authored in this static cycle. |
 | `Tests/RuntimeTests/DistributedBackendAttentionTests.swift` | C | PARTIAL | Reviewer read only a bounded region; see report gaps. |
 | `Tests/RuntimeTests/DistributedBackendLoopbackTests.swift` | C | NOT REVIEWED | Not assigned to a reviewer in this cycle. |
 | `Tests/RuntimeTests/DistributedBackendTests.swift` | C | NOT REVIEWED | Not assigned to a reviewer in this cycle. |

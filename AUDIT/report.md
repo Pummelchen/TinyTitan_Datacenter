@@ -3,40 +3,38 @@
 ## 1. Scope, revision and coverage
 
 - **Reviewed revision:** working tree based on `4e8bd3015f03e5cb6f031b8bcb68e5764a760852` on local branch `audit/2026-12-14` (created from the `audit/2026-12-13` tip, which is the merge-base of `origin/main`). The pre-existing untracked `start-ttdd.sh` was reviewed as user work and left unmodified.
-- **Active first-party source/config denominator:** **307 files** — 133 `Sources/`, 89 `Tests/`, 52 non-test `tools/`, 16 `tools/tests/`, 17 benchmark source/config files.
-- **Coverage in this static cycle:** **287 complete**, **7 partial**, **13 not reviewed**. Per-file status, reviewer scope and reasons are in `AUDIT/coverage.md`.
+- **Active first-party source/config denominator:** **308 files** — 133 `Sources/`, 90 `Tests/`, 52 non-test `tools/`, 16 `tools/tests/`, 17 benchmark source/config files.
+- **Coverage in this static cycle:** **288 complete**, **7 partial**, **13 not reviewed**. Per-file status, reviewer scope and reasons are in `AUDIT/coverage.md`.
 - **Material exclusions/gaps:** `legacy/pre-redesign/` (868 files, frozen archive), vendored implementations (provenance hash verification only), 118 documentation files (key claims cross-checked, not all prose), benchmark result data, model weights and media fixtures. These make the review **INCOMPLETE** as a full-repository coverage statement.
 
 No repository code, executable, script, test, benchmark, build, compiler, sanitizer, linter, formatter, package installer, container, VM, network service or deployment was run. **NO APPLICATION, BUILD OR TEST EXECUTION PERFORMED.**
 
 ## 2. Findings and dispositions
 
-The prior runtime-assisted audit ledger (tasks 0001–0043) is preserved. This static cycle added **66 tasks** (0044–0109), all with static evidence:
+The prior runtime-assisted audit ledger (tasks 0001–0043) is preserved. This static cycle added **68 tasks** (0044–0111), all with static evidence:
 
 | Severity | Tasks | DONE (STATIC) | OPEN | REPORTED (OWNER ACTION) |
 |---|---:|---:|---:|---:|
 | S0 | 0 | 0 | 0 | 0 |
-| S1 | 13 | 7 | 6 | 0 |
-| S2 | 37 | 6 | 29 | 2 |
+| S1 | 13 | 9 | 4 | 0 |
+| S2 | 39 | 6 | 31 | 2 |
 | S3 | 16 | 1 | 15 | 0 |
-| **Total** | **66** | **14** | **50** | **2** |
+| **Total** | **68** | **16** | **50** | **2** |
 
-Confidence for the new tasks: 57 `PROVEN STATIC`, 9 `HIGH CONFIDENCE`, 0 `SUSPECTED`. The prior ledger additionally retains 42 `DONE` (legacy runtime-assisted) and 1 `BLOCKED` item (legacy `swift-nio` advisories, task 0009).
+Confidence for the new tasks: 59 `PROVEN STATIC`, 9 `HIGH CONFIDENCE`, 0 `SUSPECTED`. The prior ledger additionally retains 42 `DONE` (legacy runtime-assisted) and 1 `BLOCKED` item (legacy `swift-nio` advisories, task 0009).
 
 ### Unresolved S0/S1 items (must be handled first)
 
 1. **0049 S1 — Batch prefill dispatches concurrent GDN kernels against duplicate per-stream state.** `Sources/Runtime/PipelineStageBatchExecutor.swift:442-484`; multiple tokens of one stream share the same in-place GDN conv/recurrent `MTLBuffer` while kernels run concurrently. Consequence: lost updates/wrong GDN outputs for `microBatch > 1`. Runtime verification required on nodes with a frozen parity gate.
 2. **0050 S1 — Batch QSA raw indexer state is overwritten before earlier tokens consume it.** `PipelineStageBatchExecutor.swift:601-655`. A batch crossing an `indexerCompressRatio` boundary can give earlier tokens slots already overwritten by later tokens; wrong keep masks, sparse attention and logits.
 3. **0051 S1/S2 — Expert slab pin generation is advanced before the prior half completes.** `PipelineStageBatchExecutor.swift:316-338,694-763`. Saturated caches can evict/overwrite experts still needed by an in-flight half.
-4. **0052 S1 — LZMESH `.idx` offsets/sizes/geometry are not validated before pread/decode.** `Sources/Runtime/ExpertLZMESHStore.swift:101-131`, `Sources/Runtime/NVMeSliceReader.swift:610-716`. Crafted/corrupt sidecar can cause out-of-bounds I/O, decode overflow, crash or wrong experts.
-5. **0053 S1 — Q3 manifest/bin agreement, bounds and atomic publication are missing.** `Sources/Runtime/ExpertQ3Store.swift:55-74,80-92,145-249`. Stale manifest/truncated bin can cause OOB or wrong weights.
-6. **0087 S1 — L2 open does not fail closed when interface identity/MAC checks fail.** `Sources/TB4NetC/TB4NetMessageChannel.c:1683-1698,1915-1920`. Nonfatal MAC mismatch and no endpoint-IP-on-interface check can let a wrong/renamed NIC open a ring link.
+4. **0087 S1 — L2 open does not fail closed when interface identity/MAC checks fail.** `Sources/TB4NetC/TB4NetMessageChannel.c:1683-1698,1915-1920`. Nonfatal MAC mismatch and no endpoint-IP-on-interface check can let a wrong/renamed NIC open a ring link.
 
 The prior task 0009 remains blocked: 3 advisories in the frozen legacy `swift-nio 2.99.0` pin. It is not in the active release build; owner waiver or authorization is still needed.
 
 ### Notable unresolved S2 items
 
-The ledger records 31 open S2 tasks. High-risk classes include: `serve-pipeline` request validation/fan-out state (`0063`), blocking/unbounded pipeline clients (`0064`), ANE placement verification gaps (`0067`), MTP cache/state/rollback consistency (`0068`), batch LM-head buffer sizing (`0069`), vision duration/transcode/memory bounds (`0077`), async NVMe/Metal I/O status and descriptor lifetime (`0078`), package/path TOCTOU and manifest-range validation (`0088`, `0089`), remote-shell environment interpolation (`0057`), prepare-snapshot publication/transport integrity (`0059`, `0060`), standalone C++ argument bounds (`0061`), and unauthenticated network exposure (`0079`, owner decision).
+The ledger records 31 open S2 tasks (including follow-up 0110 for atomic Q3 publication and 0111 for direct NVMe request bounds). High-risk classes include: `serve-pipeline` request validation/fan-out state (`0063`), blocking/unbounded pipeline clients (`0064`), ANE placement verification gaps (`0067`), MTP cache/state/rollback consistency (`0068`), batch LM-head buffer sizing (`0069`), vision duration/transcode/memory bounds (`0077`), async NVMe/Metal I/O status and descriptor lifetime (`0078`), package/path TOCTOU and manifest-range validation (`0088`, `0089`), remote-shell environment interpolation (`0057`), prepare-snapshot publication/transport integrity (`0059`, `0060`), standalone C++ argument bounds (`0061`), and unauthenticated network exposure (`0079`, owner decision).
 
 ### Owner-action items
 
@@ -45,7 +43,7 @@ The ledger records 31 open S2 tasks. High-risk classes include: `serve-pipeline`
 
 ## 3. Static corrections made in this cycle (all DONE (STATIC), runtime NOT RUN)
 
-Local code/config corrections are recorded in commit **`e35b1ed429ea299f0f51d524391337630395f013`** on `audit/2026-12-14` (not pushed). The audit evidence is committed separately.
+Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d524391337630395f013`** and **`c5a29b825c9990c5a10079ee0217e3feea9db528`** on `audit/2026-12-14` (not pushed). The audit evidence is committed separately.
 
 | ID | Correction |
 |---|---|
@@ -63,6 +61,8 @@ Local code/config corrections are recorded in commit **`e35b1ed429ea299f0f51d524
 | 0085 | Batch QSA sparse-attention encoder now binds `keepFlags` at buffer index 13. |
 | 0086 | Speculative-router scratch now allocates 60 slots (was 52; maximum used is slot 58). |
 | 0098 | Route validation now requires a destination field; regression test source added. |
+| 0052 | LZMESH sidecar entries are validated against SlicedExpertLayout geometry, staging limits and bin file size before reader creation; regression test source added. |
+| 0053 | Q3 manifest stride/entry geometry, channel counts, duplicate IDs, byte ranges and slab bounds are validated before reads; regression test source added. Atomic publication remains task 0110. |
 
 ### Tests edited or added as source (NEVER EXECUTED)
 
@@ -71,7 +71,7 @@ Local code/config corrections are recorded in commit **`e35b1ed429ea299f0f51d524
 - `Tests/TransportTests/ThunderboltDiscoveryTests.swift`: missing-destination route rejection.
 - `tools/tests/test_prepare_qwen38_checksums.py`: shard path-component rejection cases.
 
-The expected before/after outcomes above are reasoned predictions, not observed results. No modified code was compiled or run.
+The expected before/after outcomes above are reasoned predictions, not observed results. No modified code was compiled or run. The two tests added in the latest local commit are `Tests/RuntimeTests/ExpertQ3StoreTests.swift` and the invalid-sidecar case in `Tests/RuntimeTests/LZMESHSelectionTests.swift`.
 
 ## 4. Remaining gaps and limitations
 
@@ -85,11 +85,11 @@ The expected before/after outcomes above are reasoned predictions, not observed 
 1. Reconcile/fetch `main` and resolve the untracked `start-ttdd.sh` ownership before publishing any audit commit; do not force-push or merge from this branch.
 2. Run the Swift build (Debug/Release), full test suites, strict SwiftLint/swift-format, strict C99 compilation and sanitizers, Python/Ruff tests, and the existing Semgrep/OSV/gitleaks baselines.
 3. Exercise the corrected HTTP/SSE disconnect paths, invalid host/CLI parsing, pipeline prompt length limits, QSA batch binding, speculative-router high-layer chunks, route validation and prepare-snapshot path rejection.
-4. Reproduce and fix the six open S1 items (0049–0053, 0087) with frozen-parity, Metal-validation, malformed-sidecar/manifest and NIC-mismatch tests; resolve or explicitly waive owner items 0056/0079 and legacy advisory 0009.
+4. Reproduce and fix the four open S1 items (0049–0051, 0087) with frozen-parity, Metal-validation and NIC-mismatch tests; resolve or explicitly waive owner items 0056/0079, open S2 0110/0111 and legacy advisory 0009.
 5. Re-review every static correction after compilation and with targeted integration tests; update the ledger statuses and GitHub wiki/tracker only after those are green.
 
 ## 6. Conclusion
 
-**STATIC REVIEW INCOMPLETE.** The active source tree was substantially reviewed and 14 static corrections were made, but coverage gaps remain and 50 findings are still open (including six S1 items). **Release readiness is NOT VERIFIED.** Static evidence alone does not establish successful builds, passing tests, zero vulnerabilities, runtime correctness or safe deployment.
+**STATIC REVIEW INCOMPLETE.** The active source tree was substantially reviewed and 16 static corrections were made, but coverage gaps remain and 50 findings are still open (including four S1 items). **Release readiness is NOT VERIFIED.** Static evidence alone does not establish successful builds, passing tests, zero vulnerabilities, runtime correctness or safe deployment.
 
 **NO APPLICATION, BUILD OR TEST EXECUTION PERFORMED.**
