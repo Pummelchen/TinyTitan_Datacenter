@@ -31,8 +31,7 @@ enum ANEQSAQualification {
     }
 
     static func main() async {
-        do { try await qualify() }
-        catch {
+        do { try await qualify() } catch {
             FileHandle.standardError.write(Data("ANE QSA qualification failed: \(error)\n".utf8))
             exit(EXIT_FAILURE)
         }
@@ -53,16 +52,19 @@ enum ANEQSAQualification {
     static func qualify() async throws {
         let args = CommandLine.arguments
         guard (4...6).contains(args.count), let layer = Int(args[3]), (0..<48).contains(layer),
-              args.count < 6 || args[5] == "--gpu-oracle"
+            args.count < 6 || args[5] == "--gpu-oracle"
         else { throw Failure.usage }
         let useGPUOracle = args.count == 6 && args[5] == "--gpu-oracle"
         let stageName = args.count >= 5 ? args[4] : "qsaQProj"
         let streamPartitioned = stageName.hasSuffix("SP")
         let paddedDown = stageName.hasSuffix("Pad256")
         let threeWay = stageName.hasSuffix("3") && !streamPartitioned
-        let baseStageName = streamPartitioned ? String(stageName.dropLast(2))
-            : threeWay ? String(stageName.dropLast(1))
-            : paddedDown ? String(stageName.dropLast(6)) : stageName
+        let baseStageName =
+            streamPartitioned
+            ? String(stageName.dropLast(2))
+            : threeWay
+                ? String(stageName.dropLast(1))
+                : paddedDown ? String(stageName.dropLast(6)) : stageName
         let stage: ANEPrefillStage
         switch baseStageName {
         case "qsaQProj": stage = .qsaQProj
@@ -84,7 +86,8 @@ enum ANEQSAQualification {
         case "moeSharedDown": stage = .moeSharedDown
         default: throw Failure.usage
         }
-        guard (baseStageName.hasPrefix("qsa") && layer % 4 == 3)
+        guard
+            (baseStageName.hasPrefix("qsa") && layer % 4 == 3)
                 || (baseStageName.hasPrefix("gdn") && layer % 4 == 0)
                 || baseStageName.hasPrefix("hc") || baseStageName.hasPrefix("moe")
                 || streamPartitioned
@@ -109,33 +112,61 @@ enum ANEQSAQualification {
         let sharedChannels = Self.sharedChannels(layer: layer, rank: rank)
         switch stage {
         case .qsaQProj:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (12_288, 2_560, 3_072, 2_560, 0, false, false, true)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
+                12_288, 2_560, 3_072, 2_560, 0, false, false, true
+            )
         case .qsaKProj, .qsaVProj:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (512, 2_560, 256, 2_560, 0, true, false, true)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
+                512, 2_560, 256, 2_560, 0, true, false, true
+            )
         case .qsaOProj:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (2_560, 6_144, 2_560, 1_536, 1, false, false, true)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
+                2_560, 6_144, 2_560, 1_536, 1, false, false, true
+            )
         case .qsaIndexQ:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (512, 2_560, 512, 2_560, 0, false, true, true)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
+                512, 2_560, 512, 2_560, 0, false, true, true
+            )
         case .qsaIndexK:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (128, 2_560, 128, 2_560, 0, false, true, true)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
+                128, 2_560, 128, 2_560, 0, false, true, true
+            )
         case .gdnInProjQKV:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (10_240, 2_560, 2_560, 2_560, 0, false, false, false)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
+                10_240, 2_560, 2_560, 2_560, 0, false, false, false
+            )
         case .gdnInProjZ:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (6_144, 2_560, 1_536, 2_560, 0, false, false, false)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
+                6_144, 2_560, 1_536, 2_560, 0, false, false, false
+            )
         case .gdnOutProj:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (2_560, 6_144, 2_560, 1_536, 1, false, false, true)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
+                2_560, 6_144, 2_560, 1_536, 1, false, false, true
+            )
         case .hcAttnDown, .hcMLPDown:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (320, 10_240, 320, threeWay ? 30_720 : 20_480, 0, false, true, true)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
+                320, 10_240, 320, threeWay ? 30_720 : 20_480, 0, false, true, true
+            )
         case .hcAttnUp, .hcMLPUp:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (10_240, 320, 10_240, 4_096, 0, false, true, true)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
+                10_240, 320, 10_240, 4_096, 0, false, true, true
+            )
         case .moeRouterGate:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (512, 2_560, 512, 5_120, 0, false, true, true)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
+                512, 2_560, 512, 5_120, 0, false, true, true
+            )
         case .moeSharedGate:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (1, 2_560, 1, 2_560, 0, false, true, true)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
+                1, 2_560, 1, 2_560, 0, false, true, true
+            )
         case .moeSharedUp:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (640, 2_560, sharedChannels, 2_560, 0, false, false, false)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
+                640, 2_560, sharedChannels, 2_560, 0, false, false, false
+            )
         case .moeSharedDown:
-            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (640, 2_560, 2_560, paddedDown ? 256 : sharedChannels, 1, false, false, false)
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
+                640, 2_560, 2_560, paddedDown ? 256 : sharedChannels, 1, false, false, false
+            )
         }
         let batch: Int
         switch stage {
@@ -185,7 +216,7 @@ enum ANEQSAQualification {
         let repeated = try projection.project(input)
         let partial = try projection.project([input[0]])
         guard zip(actual.joined(), repeated.joined()).allSatisfy({ $0.bitPattern == $1.bitPattern }),
-              zip(actual[0], partial[0]).allSatisfy({ $0.bitPattern == $1.bitPattern })
+            zip(actual[0], partial[0]).allSatisfy({ $0.bitPattern == $1.bitPattern })
         else { throw Failure.nonDeterministic }
 
         let name = isShared ? "shared.layer.\(layer)" : stage.tensorName(layer: layer)
@@ -197,10 +228,12 @@ enum ANEQSAQualification {
         var gpuMismatches = 0
         var gpuLargest: Float = 0
         let gpuContext = useGPUOracle ? try MetalContext() : nil
-        let sourceWidth = stage == .hcAttnUp || stage == .hcMLPUp
+        let sourceWidth =
+            stage == .hcAttnUp || stage == .hcMLPUp
             ? 320
-            : stage == .hcAttnDown || stage == .hcMLPDown ? 10_240
-            : stage == .moeRouterGate ? 2_560 : width
+            : stage == .hcAttnDown || stage == .hcMLPDown
+                ? 10_240
+                : stage == .moeRouterGate ? 2_560 : width
         let groups = sourceWidth / 64
         let tolerance = ReferenceTolerance.fp16
         let localLength = logicalDimension == 0 ? rows : width
@@ -215,13 +248,14 @@ enum ANEQSAQualification {
             } else if contiguous {
                 validRange = range?.offset == UInt64(logicalBase + covered) && logicalCount > 0
             } else if let range {
-                validRange = previousEnd <= Int(range.offset)
+                validRange =
+                    previousEnd <= Int(range.offset)
                     && Int(range.offset) + logicalCount <= globalLength
             } else {
                 validRange = false
             }
-            guard (p.authoritativeOwner == manifest.rank || p.physicalReplicas.contains(manifest.rank)),
-                  isShared
+            guard p.authoritativeOwner == manifest.rank || p.physicalReplicas.contains(manifest.rank),
+                isShared
                     ? p.logicalDimension == 0
                         && p.shape.dimensions == [UInt64(640), UInt64(2_560)]
                         && range?.offset == UInt64(Self.sharedChannelStart(layer: layer, rank: rank))
@@ -230,9 +264,9 @@ enum ANEQSAQualification {
                     : p.logicalDimension == logicalDimension
                         && p.shape.dimensions == [UInt64(globalRows), UInt64(globalColumns)]
                         && validRange,
-                  logicalCount > 0, logicalCount <= localLength - covered,
-                  logicalDimension == 0 || logicalCount % 64 == 0,
-                  !fullReplica || logicalDimension == 0
+                logicalCount > 0, logicalCount <= localLength - covered,
+                logicalDimension == 0 || logicalCount % 64 == 0,
+                !fullReplica || logicalDimension == 0
             else { throw Failure.sourceExtent }
             let outputCount = logicalDimension == 0 ? logicalCount : rows
             let groupsPerRow = logicalDimension == 0 ? groups : logicalCount / 64
@@ -319,14 +353,19 @@ enum ANEQSAQualification {
                         if !delta.isFinite || delta > tolerance.absolute + tolerance.relative * max(abs(expected), abs(observed)) {
                             mismatches += 1
                             if mismatches <= 16 {
-                                FileHandle.standardError.write(Data("mismatch token=\(token) row=\(outputRow) expected=\(expected) observed=\(observed) delta=\(delta)\n".utf8))
+                                FileHandle.standardError.write(
+                                    Data(
+                                        "mismatch token=\(token) row=\(outputRow) expected=\(expected) observed=\(observed) delta=\(delta)\n"
+                                            .utf8))
                             }
                         }
                         if let gpuOutput {
                             let gpuExpected = gpuOutput[token * outputCount + local]
                             let gpuDelta = abs(gpuExpected - observed)
                             gpuLargest = max(gpuLargest, gpuDelta)
-                            if !gpuDelta.isFinite || gpuDelta > tolerance.absolute + tolerance.relative * max(abs(gpuExpected), abs(observed)) {
+                            if !gpuDelta.isFinite
+                                || gpuDelta > tolerance.absolute + tolerance.relative * max(abs(gpuExpected), abs(observed))
+                            {
                                 gpuMismatches += 1
                             }
                         }
@@ -337,11 +376,12 @@ enum ANEQSAQualification {
             if !fullReplica { previousEnd = Int(range?.offset ?? 0) + logicalCount }
         }
         guard covered == localLength else { throw Failure.sourceExtent }
-        let report = Report(rank: rank, layer: layer, stage: stage.rawValue, packageDigest: digest,
-                            neuralEngineOperations: projection.operationNames, comparedElements: rows * batch,
-                            mismatches: mismatches, maxAbsoluteError: largest,
-                            gpuOracleMismatches: useGPUOracle ? gpuMismatches : nil,
-                            gpuOracleMaxAbsoluteError: useGPUOracle ? gpuLargest : nil)
+        let report = Report(
+            rank: rank, layer: layer, stage: stage.rawValue, packageDigest: digest,
+            neuralEngineOperations: projection.operationNames, comparedElements: rows * batch,
+            mismatches: mismatches, maxAbsoluteError: largest,
+            gpuOracleMismatches: useGPUOracle ? gpuMismatches : nil,
+            gpuOracleMaxAbsoluteError: useGPUOracle ? gpuLargest : nil)
         print(String(decoding: try JSONEncoder().encode(report), as: UTF8.self))
         if useGPUOracle {
             guard gpuMismatches == 0 else { throw Failure.gpuParity(gpuMismatches) }

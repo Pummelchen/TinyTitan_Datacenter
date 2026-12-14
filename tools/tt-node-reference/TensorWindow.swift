@@ -39,7 +39,7 @@ struct ResidentTensorWindow: Hashable {
         var start = fileOffset
         var end = fileOffset
         for (offset, count) in [
-            (fileOffset, sizeBytes), (scaleOffset, scaleSize), (biasOffset, biasSize),
+            (fileOffset, sizeBytes), (scaleOffset, scaleSize), (biasOffset, biasSize)
         ] where count > 0 {
             let (last, overflow) = offset.addingReportingOverflow(count)
             guard !overflow, offset >= regionStart, last <= regionEnd else {

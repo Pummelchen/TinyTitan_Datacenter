@@ -3,7 +3,7 @@ import PackageDescription
 
 let swiftSettings: [SwiftSetting] = [
     .swiftLanguageMode(.v6),
-    .unsafeFlags(["-strict-concurrency=complete", "-warnings-as-errors"]),
+    .unsafeFlags(["-strict-concurrency=complete", "-warnings-as-errors"])
 ]
 
 let strictC99Flags: [String] = [
@@ -19,13 +19,13 @@ let strictC99Flags: [String] = [
     "-Wwrite-strings",
     "-Wformat=2",
     "-Wstrict-prototypes",
-    "-Wmissing-prototypes",
+    "-Wmissing-prototypes"
 ]
 
 let package = Package(
     name: "TinyTitanDatacenter",
     platforms: [
-        .macOS(.v26),
+        .macOS(.v26)
     ],
     products: [
         .library(name: "Core", targets: ["Core"]),
@@ -37,13 +37,13 @@ let package = Package(
         .library(name: "TB4NetSwift", targets: ["TB4NetSwift"]),
         .executable(name: "ttdd", targets: ["CLI"]),
         .executable(name: "ttdd-swift-l2", targets: ["SwiftL2Probe"]),
-        .executable(name: "ttdd-swift-saturation", targets: ["SwiftSaturationProbe"]),
+        .executable(name: "ttdd-swift-saturation", targets: ["SwiftSaturationProbe"])
     ],
     dependencies: [
         .package(
             url: "https://github.com/huggingface/swift-transformers.git",
             revision: "2fa33e1f5e7131a7fc64c28e6d161dcec0d24820"
-        ),
+        )
     ],
     targets: [
         .target(name: "TB4NetC", cSettings: [.unsafeFlags(["-O2"] + strictC99Flags)]),
@@ -59,7 +59,7 @@ let package = Package(
             name: "Runtime",
             dependencies: [
                 "Core", "Package", "Transport", "MetalBackend", "Packer",
-                .product(name: "Transformers", package: "swift-transformers"),
+                .product(name: "Transformers", package: "swift-transformers")
             ],
             swiftSettings: swiftSettings
         ),
@@ -113,6 +113,6 @@ let package = Package(
             name: "RuntimeTests",
             dependencies: ["Runtime", "TB4Net", "MetalBackend", "Package", "Core", "CLI"],
             swiftSettings: swiftSettings
-        ),
+        )
     ]
 )

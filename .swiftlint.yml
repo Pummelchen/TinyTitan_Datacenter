@@ -1,6 +1,9 @@
 included:
   - Sources
   - Tests
+  - Package.swift
+  - benchmark
+  - tools
 
 excluded:
   - .build

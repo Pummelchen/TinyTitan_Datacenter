@@ -61,11 +61,12 @@ public enum TTMTPCapture {
             context: context,
             maxContext: StreamingMTPMemoryPlan.defaultDraftKVTokens,
             runtimeConfiguration: runtime)
-        guard let draft = try await runner.captureFirstDraftMTP38(
-            tokens: [3709],
-            targetHiddenRows: targetHiddenRows,
-            startPosition: 0,
-            predictNext: true)
+        guard
+            let draft = try await runner.captureFirstDraftMTP38(
+                tokens: [3709],
+                targetHiddenRows: targetHiddenRows,
+                startPosition: 0,
+                predictNext: true)
         else {
             throw GoldenCaptureError.missingCaptureData("draft head returned no token")
         }
@@ -90,7 +91,7 @@ public enum TTMTPCapture {
             ("route_weights", "router_layer0.f16", "f16", 10),
             ("moe_output", "L0_mlp_out.f16", "f16", 2_560),
             ("draft_residual", "L0_rows_after.f16", "f16", 10_240),
-            ("mixer_output", "mixer_output.f16", "f16", 2_560),
+            ("mixer_output", "mixer_output.f16", "f16", 2_560)
         ]
         var descriptors: [String: TensorDescriptor] = [:]
         for (field, sourceName, dtype, count) in fields {

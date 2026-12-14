@@ -24,14 +24,14 @@ func jsonNumber(_ value: Double) -> String {
 let device = try require(MTLCreateSystemDefaultDevice(), "device")
 let queue = try require(device.makeCommandQueue(), "queue")
 let shader = """
-#include <metal_stdlib>
-using namespace metal;
-kernel void copyFloat4(device const float4 *source [[buffer(0)]],
-                       device float4 *destination [[buffer(1)]],
-                       uint index [[thread_position_in_grid]]) {
-    destination[index] = source[index];
-}
-"""
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void copyFloat4(device const float4 *source [[buffer(0)]],
+                           device float4 *destination [[buffer(1)]],
+                           uint index [[thread_position_in_grid]]) {
+        destination[index] = source[index];
+    }
+    """
 let library = try device.makeLibrary(source: shader, options: nil)
 let function = try require(library.makeFunction(name: "copyFloat4"), "function")
 let pipeline = try device.makeComputePipelineState(function: function)
@@ -48,8 +48,9 @@ for iteration in 0..<30 {
     encoder.setComputePipelineState(pipeline)
     encoder.setBuffer(source, offset: 0, index: 0)
     encoder.setBuffer(destination, offset: 0, index: 1)
-    encoder.dispatchThreads(MTLSize(width: elements, height: 1, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+    encoder.dispatchThreads(
+        MTLSize(width: elements, height: 1, depth: 1),
+        threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     encoder.endEncoding()
     command.commit()
     command.waitUntilCompleted()

@@ -41,7 +41,7 @@ enum ANEGDNAuxQualification {
             config.computeUnits = .cpuAndNeuralEngine
             let plan = try await MLComputePlan.load(contentsOf: compiledModel, configuration: config)
             guard case .program(let program) = plan.modelStructure,
-                  program.functions.count == 1, let main = program.functions["main"]
+                program.functions.count == 1, let main = program.functions["main"]
             else { throw Failure.invalidModel("main") }
             var operations: [String] = []
             for op in main.block.operations {
@@ -60,17 +60,18 @@ enum ANEGDNAuxQualification {
             let loaded = try MLModel(contentsOf: compiledModel, configuration: config)
             let desc = loaded.modelDescription
             guard let metadata = desc.metadata[.creatorDefinedKey] as? [String: String],
-                  metadata["ttdd.tensor"] == tensor,
-                  metadata["ttdd.rank"] == String(rank),
-                  metadata["ttdd.packageDigest"] == packageDigest
+                metadata["ttdd.tensor"] == tensor,
+                metadata["ttdd.rank"] == String(rank),
+                metadata["ttdd.packageDigest"] == packageDigest
             else { throw Failure.invalidModel("package binding") }
             func dims(_ feature: MLFeatureDescription?) -> [Int]? {
                 guard let constraint = feature?.multiArrayConstraint,
-                      constraint.dataType == .float16 else { return nil }
+                    constraint.dataType == .float16
+                else { return nil }
                 return constraint.shape.map(\.intValue)
             }
             guard dims(desc.inputDescriptionsByName["hidden"]) == [8, 5_120],
-                  dims(desc.outputDescriptionsByName["query_gate"]) == [8, 12]
+                dims(desc.outputDescriptionsByName["query_gate"]) == [8, 12]
             else { throw Failure.invalidModel("projection dimensions") }
             operationNames = operations
             model = loaded
@@ -78,7 +79,7 @@ enum ANEGDNAuxQualification {
 
         func project(_ hidden: [[Float16]]) throws -> [[Float16]] {
             guard (1...8).contains(hidden.count),
-                  hidden.allSatisfy({ $0.count == 5_120 && $0.allSatisfy(\.isFinite) })
+                hidden.allSatisfy({ $0.count == 5_120 && $0.allSatisfy(\.isFinite) })
             else { throw Failure.invalidModel("input") }
             let input = try MLMultiArray(shape: [8, 5_120], dataType: .float16)
             input.withUnsafeMutableBytes { bytes, strides in
@@ -91,11 +92,11 @@ enum ANEGDNAuxQualification {
                 }
             }
             let provider = try MLDictionaryFeatureProvider(dictionary: [
-                "hidden": MLFeatureValue(multiArray: input),
+                "hidden": MLFeatureValue(multiArray: input)
             ])
             let result = try model.prediction(from: provider)
             guard let output = result.featureValue(for: "query_gate")?.multiArrayValue,
-                  output.shape.map(\.intValue) == [8, 12], output.dataType == .float16
+                output.shape.map(\.intValue) == [8, 12], output.dataType == .float16
             else { throw Failure.invalidModel("output") }
             let rows: [[Float16]] = output.withUnsafeBytes { bytes in
                 let strides = output.strides.map(\.intValue)
@@ -111,8 +112,7 @@ enum ANEGDNAuxQualification {
     }
 
     static func main() async {
-        do { try await qualify() }
-        catch {
+        do { try await qualify() } catch {
             FileHandle.standardError.write(Data("ANE GDN auxiliary qualification failed: \(error)\n".utf8))
             exit(EXIT_FAILURE)
         }
@@ -121,8 +121,8 @@ enum ANEGDNAuxQualification {
     static func qualify() async throws {
         let args = CommandLine.arguments
         guard args.count == 5, let layer = Int(args[3]),
-              (0..<48).contains(layer), layer % 4 == 0,
-              args[4] == "gdnInProjA" || args[4] == "gdnInProjB"
+            (0..<48).contains(layer), layer % 4 == 0,
+            args[4] == "gdnInProjA" || args[4] == "gdnInProjB"
         else { throw Failure.usage }
         let stage = args[4]
         let suffix = stage == "gdnInProjA" ? "linear_attn.in_proj_a.weight" : "linear_attn.in_proj_b.weight"
@@ -164,10 +164,10 @@ enum ANEGDNAuxQualification {
         var largest: Float = 0
         for p in placements {
             let logicalCount = Int(p.logicalRange?.length ?? 0)
-            guard (p.authoritativeOwner == manifest.rank || p.physicalReplicas.contains(manifest.rank)),
-                  p.logicalDimension == 0, p.shape.dimensions == [48, 2_560],
-                  p.logicalRange?.offset == UInt64(rank * 12 + covered),
-                  logicalCount > 0, logicalCount <= 12 - covered
+            guard p.authoritativeOwner == manifest.rank || p.physicalReplicas.contains(manifest.rank),
+                p.logicalDimension == 0, p.shape.dimensions == [48, 2_560],
+                p.logicalRange?.offset == UInt64(rank * 12 + covered),
+                logicalCount > 0, logicalCount <= 12 - covered
             else { throw Failure.sourceExtent }
             let count = logicalCount * 40 * 68
             guard count <= p.payloadRange.length else { throw Failure.sourceExtent }
@@ -200,11 +200,14 @@ enum ANEGDNAuxQualification {
                         let delta = abs(expected - observed)
                         largest = max(largest, delta)
                         if !delta.isFinite
-                            || delta > tolerance.absolute + tolerance.relative * max(abs(expected), abs(observed)) {
+                            || delta > tolerance.absolute + tolerance.relative * max(abs(expected), abs(observed))
+                        {
                             mismatches += 1
                             if mismatches <= 16 {
-                                FileHandle.standardError.write(Data(
-                                    "mismatch token=\(token) row=\(outputRow) expected=\(expected) observed=\(observed) delta=\(delta)\n".utf8))
+                                FileHandle.standardError.write(
+                                    Data(
+                                        "mismatch token=\(token) row=\(outputRow) expected=\(expected) observed=\(observed) delta=\(delta)\n"
+                                            .utf8))
                             }
                         }
                     }

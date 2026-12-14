@@ -45,7 +45,7 @@ for iteration in 0..<(iterations + 20) {
     let start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
     let output = try model.prediction(from: provider, options: options)
     let elapsed = Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start) / 1e6
-    guard let result = output.featureValue(for: "y")?.multiArrayValue, result.count > 0 else {
+    guard let result = output.featureValue(for: "y")?.multiArrayValue, result.count >= 1 else {
         throw CocoaError(.coderValueNotFound)
     }
     outputChecksum = result[min(12345, result.count - 1)].doubleValue

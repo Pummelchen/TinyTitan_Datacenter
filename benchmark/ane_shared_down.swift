@@ -32,8 +32,7 @@ enum ANESharedDownQualification {
     }
 
     static func main() async {
-        do { try await qualify() }
-        catch {
+        do { try await qualify() } catch {
             FileHandle.standardError.write(Data("ANE shared DOWN qualification failed: \(error)\n".utf8))
             exit(EXIT_FAILURE)
         }
@@ -73,7 +72,7 @@ enum ANESharedDownQualification {
         let repeated = try projection.project(activation)
         let partial = try projection.project([activation[0]])
         guard zip(actual.joined(), repeated.joined()).allSatisfy({ $0.bitPattern == $1.bitPattern }),
-              zip(actual[0], partial[0]).allSatisfy({ $0.bitPattern == $1.bitPattern })
+            zip(actual[0], partial[0]).allSatisfy({ $0.bitPattern == $1.bitPattern })
         else { throw Failure.nonDeterministic }
 
         let tolerance = ReferenceTolerance.fp16
@@ -92,11 +91,11 @@ enum ANESharedDownQualification {
             let start = channelStart(layer: layer, rank: rank)
             let placements = manifest.placements.filter { $0.tensor.rawValue == "shared.layer.\(layer)" }
             guard placements.count == 1, let placement = placements.first,
-                  placement.shape.dimensions == [640, 2_560], placement.logicalDimension == 0,
-                  placement.logicalRange?.offset == UInt64(start),
-                  placement.logicalRange?.length == UInt64(expectedChannels),
-                  placement.authoritativeOwner == manifest.rank
-                        || placement.physicalReplicas.contains(manifest.rank)
+                placement.shape.dimensions == [640, 2_560], placement.logicalDimension == 0,
+                placement.logicalRange?.offset == UInt64(start),
+                placement.logicalRange?.length == UInt64(expectedChannels),
+                placement.authoritativeOwner == manifest.rank
+                    || placement.physicalReplicas.contains(manifest.rank)
             else { throw Failure.sourceExtent }
             let groups = expectedChannels / 64
             let gateUpBytes = expectedChannels * 2 * 40 * 68
@@ -138,12 +137,14 @@ enum ANESharedDownQualification {
                         let delta = abs(expected - observed)
                         largest = max(largest, delta)
                         if !delta.isFinite
-                            || delta > tolerance.absolute + tolerance.relative * max(abs(expected), abs(observed)) {
+                            || delta > tolerance.absolute + tolerance.relative * max(abs(expected), abs(observed))
+                        {
                             mismatches += 1
                             if mismatches <= 16 {
-                                FileHandle.standardError.write(Data(
-                                    "mismatch token=\(token) row=\(row) expected=\(expected) observed=\(observed) delta=\(delta)\n".utf8
-                                ))
+                                FileHandle.standardError.write(
+                                    Data(
+                                        "mismatch token=\(token) row=\(row) expected=\(expected) observed=\(observed) delta=\(delta)\n".utf8
+                                    ))
                             }
                         }
                     }

@@ -68,7 +68,7 @@ private struct ResidentBufferTests {
             throw ResidentBufferTestError.wrongIdentity
         }
         guard first.offset == 4, first.scaleOffset == page, first.biasOffset == page + 808,
-              overlap.offset == 104
+            overlap.offset == 104
         else { throw ResidentBufferTestError.wrongOffset }
 
         for _ in 0..<3 {
