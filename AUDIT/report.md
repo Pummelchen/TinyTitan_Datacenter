@@ -17,9 +17,9 @@ The prior runtime-assisted audit ledger (tasks 0001–0043) is preserved. This s
 |---|---:|---:|---:|---:|
 | S0 | 0 | 0 | 0 | 0 |
 | S1 | 14 | 10 | 3 | 1 |
-| S2 | 43 | 8 | 33 | 2 |
-| S3 | 30 | 6 | 24 | 0 |
-| **Total** | **87** | **24** | **60** | **3** |
+| S2 | 43 | 10 | 31 | 2 |
+| S3 | 30 | 10 | 20 | 0 |
+| **Total** | **87** | **30** | **54** | **3** |
 
 Confidence for the new tasks: 71 `PROVEN STATIC`, 16 `HIGH CONFIDENCE`, 0 `SUSPECTED`. The prior ledger additionally retains 42 `DONE` (legacy runtime-assisted) and 1 `BLOCKED` item (legacy `swift-nio` advisories, task 0009).
 
@@ -36,7 +36,7 @@ The prior task 0009 remains blocked: 3 advisories in the frozen legacy `swift-ni
 
 ### Notable unresolved S2 items
 
-The ledger records 33 open S2 tasks (including follow-up 0110 for atomic Q3 publication and 0111 for direct NVMe request bounds). High-risk classes include: `serve-pipeline` request validation/fan-out state (`0063`), blocking/unbounded pipeline clients (`0064`), ANE placement verification gaps (`0067`), MTP cache/state/rollback consistency (`0068`), batch LM-head buffer sizing (`0069`), vision duration/transcode/memory bounds (`0077`), async NVMe/Metal I/O status and descriptor lifetime (`0078`), package/path TOCTOU and manifest-range validation (`0088`, `0089`), remote-shell environment interpolation (`0057`), prepare-snapshot publication/transport integrity (`0059`, `0060`), standalone C++ argument bounds (`0061`), and unauthenticated network exposure (`0079`, owner decision).
+The ledger records 31 open S2 tasks (including follow-up 0110 for atomic Q3 publication and 0111 for direct NVMe request bounds). High-risk classes include: `serve-pipeline` request validation/fan-out state (`0063`), blocking/unbounded pipeline clients (`0064`), ANE placement verification gaps (`0067`), MTP cache/state/rollback consistency (`0068`), vision duration/transcode/memory bounds (`0077`), async NVMe/Metal I/O status and descriptor lifetime (`0078`), package/path TOCTOU and manifest-range validation (`0088`, `0089`), remote-shell environment interpolation (`0057`), prepare-snapshot publication/transport integrity (`0059`, `0060`), standalone C++ argument bounds (`0061`), and unauthenticated network exposure (`0079`, owner decision).
 
 ### Test and diagnostic gaps
 
@@ -50,7 +50,7 @@ The follow-up test-gap review records 12 test-correctness/coverage defects (0119
 
 ## 3. Static corrections made in this cycle (all DONE (STATIC), runtime NOT RUN)
 
-Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d524391337630395f013`**, **`c5a29b825c9990c5a10079ee0217e3feea9db528`**, **`e10d5866d548d6bcbdcc49dfafb93a123c970a7d`**, **`3d9661e8ce40679c9cd756e3e6aaf6139295104d`** and **`ea310a7cfda46d0becf84420c579749d0155a74b`** on `audit/2026-12-14` (not pushed). The audit evidence is committed separately.
+Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d524391337630395f013`**, **`c5a29b825c9990c5a10079ee0217e3feea9db528`**, **`e10d5866d548d6bcbdcc49dfafb93a123c970a7d`**, **`3d9661e8ce40679c9cd756e3e6aaf6139295104d`**, **`ea310a7cfda46d0becf84420c579749d0155a74b`** and **`588afec1a20b1309d3ad55a046eb9b70850a3e82`** on `audit/2026-12-14` (not pushed). The audit evidence is committed separately.
 
 | ID | Correction |
 |---|---|
@@ -78,6 +78,12 @@ Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d52
 | 0106 | Public QSA entry points now guard positions against `maxSeqLen`. |
 | 0117 | IP probe closes the TCP socket on bind failure. |
 | 0118 | IP probe checks poll revents and uses a nonblocking TCP listener. |
+| 0069 | Full-vocabulary lm_head logits use a correctly sized local buffer when the shared scratch is too small. |
+| 0093 | QSA checkpoints capture row strides, bound-check raw/pooled reads and restore with captured strides. |
+| 0099 | Short/zero L2 BPF writes are rejected instead of reported as success. |
+| 0100 | `SwiftL2Frame` encode now rejects nonzero reserved values, matching decode. |
+| 0114 | Saturation receiver requires the finish frame before reporting success. |
+| 0116 | IPv4 probe mode verifies the IPv4 header checksum. |
 
 ### Tests edited or added as source (NEVER EXECUTED)
 
@@ -106,6 +112,6 @@ The expected before/after outcomes above are reasoned predictions, not observed 
 
 ## 6. Conclusion
 
-**STATIC REVIEW INCOMPLETE.** The active source tree was substantially reviewed and 24 static corrections were made; all active source/test files were reviewed, but documentation/legacy/vendor gaps remain and 60 findings are still open (including three open S1 items and one owner-action S1 item). **Release readiness is NOT VERIFIED.** Static evidence alone does not establish successful builds, passing tests, zero vulnerabilities, runtime correctness or safe deployment.
+**STATIC REVIEW INCOMPLETE.** The active source tree was substantially reviewed and 30 static corrections were made; all active source/test files were reviewed, but documentation/legacy/vendor gaps remain and 54 findings are still open (including three open S1 items and one owner-action S1 item). **Release readiness is NOT VERIFIED.** Static evidence alone does not establish successful builds, passing tests, zero vulnerabilities, runtime correctness or safe deployment.
 
 **NO APPLICATION, BUILD OR TEST EXECUTION PERFORMED.**
