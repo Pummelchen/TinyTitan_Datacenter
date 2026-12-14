@@ -1,6 +1,8 @@
 #include "TB4NetMessageChannel.h"
 
 #include <CommonCrypto/CommonDigest.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <SystemConfiguration/SystemConfiguration.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1691,24 +1693,48 @@ static int wt_open_io_failure(wt_tb4_message_channel_t *channel, int error) {
   return wt_io_failure(error);
 }
 
-/// Returns 1 only when the interface's visible link-layer address matches the
-/// permanent table. Missing or unavailable link-layer state is a failure: the
-/// production ring must establish identity from the OS, never from an
-/// unverified fallback table.
+/// Returns 1 only when SystemConfiguration's trusted hardware-address source
+/// matches the permanent table. macOS 27 redacts AF_LINK from getifaddrs for
+/// unprivileged processes, so that source cannot establish identity.
 static int wt_interface_mac_matches(const char *ifname, const uint8_t expected[6]) {
-  struct ifaddrs *entries = NULL;
-  if (getifaddrs(&entries) != 0) return 0;
+  CFArrayRef interfaces = SCNetworkInterfaceCopyAll();
+  if (interfaces == NULL) return 0;
   int result = 0;
-  for (struct ifaddrs *entry = entries; entry != NULL; entry = entry->ifa_next) {
-    if (entry->ifa_addr == NULL || entry->ifa_addr->sa_family != AF_LINK) continue;
-    if (strncmp(entry->ifa_name, ifname, IFNAMSIZ) != 0) continue;
-    const struct sockaddr_dl *link = (const struct sockaddr_dl *)entry->ifa_addr;
-    if (link->sdl_alen != 6) continue;
-    const uint8_t *mac_bytes = (const uint8_t *)link->sdl_data + link->sdl_nlen;
-    result = memcmp(mac_bytes, expected, 6U) == 0 ? 1 : 0;
+  CFIndex count = CFArrayGetCount(interfaces);
+  for (CFIndex interfaceIndex = 0; interfaceIndex < count; interfaceIndex++) {
+    SCNetworkInterfaceRef interface =
+        (SCNetworkInterfaceRef)CFArrayGetValueAtIndex(interfaces, interfaceIndex);
+    CFStringRef bsd_name = SCNetworkInterfaceGetBSDName(interface);
+    if (bsd_name == NULL) continue;
+    char name[IFNAMSIZ];
+    if (!CFStringGetCString(
+            bsd_name, name, (CFIndex)sizeof(name), kCFStringEncodingUTF8)) {
+      continue;
+    }
+    if (strcmp(name, ifname) != 0) continue;
+    CFStringRef hardware = SCNetworkInterfaceGetHardwareAddressString(interface);
+    if (hardware == NULL) break;
+    char text[32];
+    if (!CFStringGetCString(
+            hardware, text, (CFIndex)sizeof(text), kCFStringEncodingUTF8)) {
+      break;
+    }
+    unsigned int octets[6] = {0U, 0U, 0U, 0U, 0U, 0U};
+    if (sscanf(text, "%x:%x:%x:%x:%x:%x", &octets[0], &octets[1], &octets[2],
+               &octets[3], &octets[4], &octets[5]) != 6) {
+      break;
+    }
+    int matches = 1;
+    for (size_t i = 0U; i < 6U; i++) {
+      if (octets[i] > 0xFFU || (uint8_t)octets[i] != expected[i]) {
+        matches = 0;
+        break;
+      }
+    }
+    result = matches;
     break;
   }
-  freeifaddrs(entries);
+  CFRelease(interfaces);
   return result;
 }
 
