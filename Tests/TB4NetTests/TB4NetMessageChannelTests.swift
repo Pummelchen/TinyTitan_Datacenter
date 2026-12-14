@@ -3,6 +3,7 @@ import Foundation
 import XCTest
 import Core
 import Transport
+import TB4NetC
 @testable import TB4Net
 
 @_silgen_name("wt_tb4_message_channel_inline_transfer_is_next")
@@ -800,6 +801,33 @@ final class TB4NetMessageChannelTests: XCTestCase {
             expectedSenderRank: expected.senderRank
         )
         return (actual, Array(UnsafeRawBufferPointer(start: destination, count: count)))
+    }
+
+    func testSendPartsRejectsSizeTOverflowWithoutHeapCorruption() throws {
+        var ch: OpaquePointer?
+        let rcOpen = wt_tb4_message_channel_open(
+            "127.0.0.1", 0, "127.0.0.1", 1,
+            8832, 4, 500, 4096, 4, &ch
+        )
+        XCTAssertEqual(rcOpen, 0)
+        let sender = try XCTUnwrap(ch)
+        defer {
+            wt_tb4_message_channel_close(sender)
+            wt_tb4_message_channel_destroy(sender)
+        }
+        let header: [UInt8] = [1, 2, 3, 4]
+        let payload: [UInt8] = [5, 6, 7, 8]
+        // Choose header_length + payload_length that wraps size_t to 0 (<= max_message_bytes).
+        let wrapHeaderLen = header.count
+        let wrapPayloadLen: size_t = Int(bitPattern: UInt.max - UInt(wrapHeaderLen) + 1)
+        let rc = header.withUnsafeBufferPointer { hBuf in
+            payload.withUnsafeBufferPointer { pBuf in
+                wt_tb4_message_channel_send_parts(
+                    sender, 1, hBuf.baseAddress, wrapHeaderLen, pBuf.baseAddress, wrapPayloadLen
+                )
+            }
+        }
+        XCTAssertEqual(rc, -6) // WT_ERR_MESSAGE_TOO_LARGE
     }
 
     private static func stats(_ channel: TB4NetFrameChannel) -> TB4NetMessageChannelStats {

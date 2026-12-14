@@ -79,7 +79,7 @@ int32_t wt_tb4_message_channel_recv_checked_parts(wt_tb4_message_channel_t *chan
                                                   size_t capacity, wt_tb4_header_validator_t validate,
                                                   void *context);
 
-int32_t wt_tb4_message_channel_is_l2_inline_capable(const wt_tb4_message_channel_t *channel);
+int32_t wt_tb4_message_channel_is_l2_inline_capable(wt_tb4_message_channel_t *channel);
 
 int32_t wt_tb4_message_channel_flush_inline(wt_tb4_message_channel_t *channel);
 

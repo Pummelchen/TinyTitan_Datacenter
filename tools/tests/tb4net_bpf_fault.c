@@ -18,7 +18,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-static _Atomic int injected;
+static atomic_int injected;
 
 static int is_bpf(int fd) {
   unsigned int data_link_type;
