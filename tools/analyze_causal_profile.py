@@ -33,7 +33,7 @@ from collections import defaultdict
 from typing import Any
 
 EVENT_STRUCT = struct.Struct("<QIIIBBBB")  # 24 bytes
-ROUTE_STRUCT = struct.Struct("<HBB")       # 4 bytes
+ROUTE_STRUCT = struct.Struct("<HBB")  # 4 bytes
 
 # CausalEventOp values
 OP_CALIB = 1
@@ -236,10 +236,7 @@ def load_rank_routes(path: pathlib.Path, tokens: int) -> list[tuple[int, int]]:
 
 
 def analyze(directory: pathlib.Path, tag: str) -> dict[str, Any]:
-    metas = {
-        r: json.loads((directory / f"{tag}-rank{r}.meta.json").read_text(encoding="utf-8"))
-        for r in range(4)
-    }
+    metas = {r: json.loads((directory / f"{tag}-rank{r}.meta.json").read_text(encoding="utf-8")) for r in range(4)}
     pre_clock = solve_clock_offsets(metas, "preCalibration")
     post_clock = solve_clock_offsets(metas, "postCalibration")
     tok_count = min(metas[r]["decodeTokensRecorded"] for r in range(4))
@@ -275,7 +272,9 @@ def analyze(directory: pathlib.Path, tag: str) -> dict[str, Any]:
 
     # Collect cross-rank collective entry & return timestamps in Rank-0 clock frame:
     # key: (tok, layer, ring_phase) -> {rank: (comp_done, entry, hop2, ret)}
-    coll_times: dict[tuple[int, int, int], dict[int, list[int]]] = defaultdict(lambda: {r: [0, 0, 0, 0] for r in range(4)})
+    coll_times: dict[tuple[int, int, int], dict[int, list[int]]] = defaultdict(
+        lambda: {r: [0, 0, 0, 0] for r in range(4)}
+    )
     for r in range(4):
         for ts, tok, _, _, _, ly, op, flg in events_by_rank[r]:
             if tok >= tok_count:
@@ -368,7 +367,7 @@ def analyze(directory: pathlib.Path, tag: str) -> dict[str, Any]:
             if t_end <= t_start:
                 continue
             base_iv = [(t_start, t_end)]
-            wall_ns_total += (t_end - t_start)
+            wall_ns_total += t_end - t_start
 
             gpu_spans_raw: list[tuple[int, int]] = []
             gpu_starts: dict[tuple[int, int], int] = {}
@@ -397,7 +396,7 @@ def analyze(directory: pathlib.Path, tag: str) -> dict[str, Any]:
                             ce = min(t_end, ts)
                             if ce > cs:
                                 gpu_spans_raw.append((cs, ce))
-                                gpu_hw_by_op[op] += (ce - cs)
+                                gpu_hw_by_op[op] += ce - cs
                             if op == OP_GPU_RES_HW and ly < 48:
                                 layer_res_hw_end[ly] = max(layer_res_hw_end.get(ly, 0), ts)
                 elif op == OP_GPU_RES_SUB and ly < 48:
@@ -409,7 +408,14 @@ def analyze(directory: pathlib.Path, tag: str) -> dict[str, Any]:
                 elif op == OP_NVME_USABLE and (flg & NVME_SPEC) == 0 and ly < 48:
                     layer_demand_usable[ly].append(ts)
 
-                if op in (OP_CPU_ROUTE, OP_CPU_CACHE, OP_CPU_PF_HARV, OP_GPU_ATTN_ENC, OP_GPU_ROUTER_ENC, OP_GPU_MISS_ENC):
+                if op in (
+                    OP_CPU_ROUTE,
+                    OP_CPU_CACHE,
+                    OP_CPU_PF_HARV,
+                    OP_GPU_ATTN_ENC,
+                    OP_GPU_ROUTER_ENC,
+                    OP_GPU_MISS_ENC,
+                ):
                     if sp == FLAG_START:
                         cpu_starts[(op, ly)] = ts
                     elif sp == FLAG_END:
@@ -523,16 +529,25 @@ def analyze(directory: pathlib.Path, tag: str) -> dict[str, Any]:
                 + pure_transport_ns_total
                 + cpu_active_ns_total
                 + unattributed_ns_total
-            ) / denom,
-            "gpu_hw_breakdown_ms_per_tok": {
-                op_names[k]: v / denom for k, v in sorted(gpu_hw_by_op.items())
-            },
-            "nvme_demand_queue_delay_us_median": (statistics.median(nvme_q_delays_ns) / 1000.0) if nvme_q_delays_ns else 0.0,
-            "nvme_demand_queue_delay_us_p95": (sorted(nvme_q_delays_ns)[int(0.95 * (len(nvme_q_delays_ns) - 1))] / 1000.0) if nvme_q_delays_ns else 0.0,
+            )
+            / denom,
+            "gpu_hw_breakdown_ms_per_tok": {op_names[k]: v / denom for k, v in sorted(gpu_hw_by_op.items())},
+            "nvme_demand_queue_delay_us_median": (statistics.median(nvme_q_delays_ns) / 1000.0)
+            if nvme_q_delays_ns
+            else 0.0,
+            "nvme_demand_queue_delay_us_p95": (
+                sorted(nvme_q_delays_ns)[int(0.95 * (len(nvme_q_delays_ns) - 1))] / 1000.0
+            )
+            if nvme_q_delays_ns
+            else 0.0,
             "nvme_demand_pread_ms_median": (statistics.median(demand_pread_ns) / 1e6) if demand_pread_ns else 0.0,
-            "nvme_demand_pread_ms_p95": (sorted(demand_pread_ns)[int(0.95 * (len(demand_pread_ns) - 1))] / 1e6) if demand_pread_ns else 0.0,
+            "nvme_demand_pread_ms_p95": (sorted(demand_pread_ns)[int(0.95 * (len(demand_pread_ns) - 1))] / 1e6)
+            if demand_pread_ns
+            else 0.0,
             "nvme_demand_reads_count": len(demand_pread_ns),
-            "nvme_spec_queue_delay_us_median": (statistics.median(spec_q_delays_ns) / 1000.0) if spec_q_delays_ns else 0.0,
+            "nvme_spec_queue_delay_us_median": (statistics.median(spec_q_delays_ns) / 1000.0)
+            if spec_q_delays_ns
+            else 0.0,
             "nvme_spec_pread_ms_median": (statistics.median(spec_pread_ns) / 1e6) if spec_pread_ns else 0.0,
             "speculative_io": {
                 "scheduled": spec_scheduled,
@@ -546,14 +561,14 @@ def analyze(directory: pathlib.Path, tag: str) -> dict[str, Any]:
         }
 
     # Phase 3 four-rank route & cache residency divergence analysis!
-    fully_resident = 0        # all 4 ranks cacheHit
-    fully_missing_cache = 0   # 0/4 ranks cacheHit
-    partially_resident = 0    # 1..3 ranks cacheHit (DIVERGENT!)
+    fully_resident = 0  # all 4 ranks cacheHit
+    fully_missing_cache = 0  # 0/4 ranks cacheHit
+    partially_resident = 0  # 1..3 ranks cacheHit (DIVERGENT!)
     route_mismatch_slots = 0
 
-    fully_satisfied_no_io = 0     # all 4 ranks (cacheHit or pfReady)
-    partially_stalled_io = 0      # 1..3 ranks had (pfInflight or demandRead) while peers were ready!
-    fully_stalled_io = 0          # all 4 ranks had (pfInflight or demandRead)
+    fully_satisfied_no_io = 0  # all 4 ranks (cacheHit or pfReady)
+    partially_stalled_io = 0  # 1..3 ranks had (pfInflight or demandRead) while peers were ready!
+    fully_stalled_io = 0  # all 4 ranks had (pfInflight or demandRead)
 
     misses_per_rank = [0, 0, 0, 0]
     demand_reads_per_rank = [0, 0, 0, 0]
@@ -584,13 +599,13 @@ def analyze(directory: pathlib.Path, tag: str) -> dict[str, Any]:
                     is_wide = (f & ROUTE_WIDE) != 0
                     slice_bytes = 835_584 if is_wide else 557_056
                     if (f & ROUTE_HIT) != 0:
-                        hmask |= (1 << r)
+                        hmask |= 1 << r
                     else:
                         misses_per_rank[r] += 1
                         miss_bytes_per_rank[r] += slice_bytes
                         rank_has_miss[r] = True
                     if (f & (ROUTE_DEMAND | ROUTE_PF_INFLIGHT)) != 0:
-                        iomask |= (1 << r)
+                        iomask |= 1 << r
                         rank_has_unhidden[r] = True
                     if (f & ROUTE_DEMAND) != 0:
                         demand_reads_per_rank[r] += 1
@@ -638,8 +653,8 @@ def analyze(directory: pathlib.Path, tag: str) -> dict[str, Any]:
                 mx = max(ents_a)
                 mn = min(ents_a)
                 avg = sum(ents_a) / 4.0
-                sum_max_minus_mean_attn_ns += (mx - avg)
-                sum_max_minus_min_attn_ns += (mx - mn)
+                sum_max_minus_mean_attn_ns += mx - avg
+                sum_max_minus_min_attn_ns += mx - mn
                 attn_straggler_rank_counts[ents_a.index(mx)] += 1
 
             # MoE compute duration per rank = moe_entry_r - attn_return_r (pure local interval, clock-offset FREE!)
@@ -651,8 +666,8 @@ def analyze(directory: pathlib.Path, tag: str) -> dict[str, Any]:
                 mx_d = max(durs)
                 mn_d = min(durs)
                 avg_d = sum(durs) / 4.0
-                sum_max_minus_mean_moe_ns += (mx_d - avg_d)
-                sum_max_minus_min_moe_ns += (mx_d - mn_d)
+                sum_max_minus_mean_moe_ns += mx_d - avg_d
+                sum_max_minus_min_moe_ns += mx_d - mn_d
                 moe_straggler_rank_counts[durs.index(mx_d)] += 1
 
     denom_ms = max(1, tok_count) * 1_000_000.0
@@ -707,8 +722,7 @@ def analyze(directory: pathlib.Path, tag: str) -> dict[str, Any]:
             "pre": pre_clock,
             "post": post_clock,
             "drift_minus_rank0_ns": {
-                r: post_clock["rank_minus_rank0_ns"][r] - pre_clock["rank_minus_rank0_ns"][r]
-                for r in range(4)
+                r: post_clock["rank_minus_rank0_ns"][r] - pre_clock["rank_minus_rank0_ns"][r] for r in range(4)
             },
         },
         "critical_path_by_rank": rank_reports,

@@ -140,29 +140,17 @@ def main() -> int:
         raise SystemExit("the checkpoint config has no vision_config")
     for key, value in EXPECTED_CONFIG.items():
         if checkpoint_config.get(key) != value:
-            raise SystemExit(
-                f"vision_config.{key} is {checkpoint_config.get(key)!r}, "
-                f"TTDD implements {value!r}"
-            )
-    print(
-        "vision_config: "
-        + ", ".join(f"{key}={checkpoint_config[key]}" for key in EXPECTED_CONFIG)
-    )
+            raise SystemExit(f"vision_config.{key} is {checkpoint_config.get(key)!r}, TTDD implements {value!r}")
+    print("vision_config: " + ", ".join(f"{key}={checkpoint_config[key]}" for key in EXPECTED_CONFIG))
 
     index_url = f"{endpoint}/{repo}/raw/{revision}/model.safetensors.index.json"
     weight_map = metadata(index_url, timeout=60)["weight_map"]
-    visual = {
-        name: shard
-        for name, shard in weight_map.items()
-        if name.startswith(PREFIX)
-    }
+    visual = {name: shard for name, shard in weight_map.items() if name.startswith(PREFIX)}
     expected = expected_shapes(checkpoint_config)
     if set(visual) != set(expected):
         missing = sorted(set(expected) - set(visual))
         extra = sorted(set(visual) - set(expected))
-        raise SystemExit(
-            f"visual tensor set mismatch: missing={missing[:5]} extra={extra[:5]}"
-        )
+        raise SystemExit(f"visual tensor set mismatch: missing={missing[:5]} extra={extra[:5]}")
     print(f"{len(visual)} visual tensors across {len(set(visual.values()))} shard(s)")
 
     tensors: dict[str, np.ndarray] = {}
@@ -202,13 +190,9 @@ def main() -> int:
                 for name, start, end in group:
                     meta = header[name]
                     raw = block[start - base : end - base]
-                    array = np.frombuffer(raw, dtype=ml_dtypes.bfloat16).reshape(
-                        meta["shape"]
-                    )
+                    array = np.frombuffer(raw, dtype=ml_dtypes.bfloat16).reshape(meta["shape"])
                     if list(array.shape) != expected[name]:
-                        raise SystemExit(
-                            f"{name}: shape {list(array.shape)}, expected {expected[name]}"
-                        )
+                        raise SystemExit(f"{name}: shape {list(array.shape)}, expected {expected[name]}")
                     tensors[name] = array
                     sources[name] = shard
         print(f"  fetched {len(tensors)} tensors so far")
@@ -217,9 +201,7 @@ def main() -> int:
     output.mkdir(parents=True, exist_ok=True)
     target = output / "vision_weights.safetensors"
     temporary = output / "vision_weights.safetensors.partial"
-    save_file(
-        tensors, str(temporary), metadata={"format": "pt", "source": revision}
-    )
+    save_file(tensors, str(temporary), metadata={"format": "pt", "source": revision})
 
     digest = hashlib.sha256()
     with open(temporary, "rb") as handle:
@@ -235,18 +217,12 @@ def main() -> int:
         "sha256": digest.hexdigest(),
         "bytes": size,
         "tensors": {
-            name: {"shape": list(array.shape), "shard": sources[name]}
-            for name, array in sorted(tensors.items())
+            name: {"shape": list(array.shape), "shard": sources[name]} for name, array in sorted(tensors.items())
         },
     }
-    (output / "vision_manifest.json").write_text(
-        json.dumps(manifest, indent=1) + "\n", encoding="utf-8"
-    )
+    (output / "vision_manifest.json").write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
     total = sum(array.nbytes for array in tensors.values())
-    print(
-        f"wrote {target} ({len(tensors)} tensors, {total / 1e9:.3f} GB, "
-        f"{size} bytes, sha256 {digest.hexdigest()})"
-    )
+    print(f"wrote {target} ({len(tensors)} tensors, {total / 1e9:.3f} GB, {size} bytes, sha256 {digest.hexdigest()})")
     return 0
 
 

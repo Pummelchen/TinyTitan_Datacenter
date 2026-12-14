@@ -48,9 +48,13 @@ MTP_SHAPES = {
 
 TARGET_TENSORS = ("model.language_model.embed_tokens.weight", "lm_head.weight")
 NORM_SUFFIXES = (
-    ".hc_norm", ".self_attn.q_norm", ".self_attn.k_norm",
-    ".self_attn.indexer.q_layernorm", ".self_attn.indexer.k_layernorm",
-    ".pre_fc_norm_embedding", ".pre_fc_norm_hidden",
+    ".hc_norm",
+    ".self_attn.q_norm",
+    ".self_attn.k_norm",
+    ".self_attn.indexer.q_layernorm",
+    ".self_attn.indexer.k_layernorm",
+    ".pre_fc_norm_embedding",
+    ".pre_fc_norm_hidden",
 )
 
 
@@ -129,20 +133,24 @@ def plan_mtp_tensors(descriptors: dict[str, dict]) -> list[TensorPlan]:
         if source_name.endswith(".mlp.experts.gate_up_proj"):
             stem = source_name.removesuffix("experts.gate_up_proj") + "switch_mlp."
             split_bytes = 512 * 640 * 2560 * 2
-            plans.extend([
-                TensorPlan(source_name, stem + "gate_proj.weight", [512, 640, 2560], 0, split_bytes),
-                TensorPlan(source_name, stem + "up_proj.weight", [512, 640, 2560], split_bytes, split_bytes),
-            ])
+            plans.extend(
+                [
+                    TensorPlan(source_name, stem + "gate_proj.weight", [512, 640, 2560], 0, split_bytes),
+                    TensorPlan(source_name, stem + "up_proj.weight", [512, 640, 2560], split_bytes, split_bytes),
+                ]
+            )
         elif source_name.endswith(".mlp.experts.down_proj"):
             name = source_name.removesuffix("experts.down_proj") + "switch_mlp.down_proj.weight"
             plans.append(TensorPlan(source_name, name, expected_shape, 0, expected_bytes))
         elif source_name.endswith(".self_attn.indexer.index_qk_proj.weight"):
             stem = source_name.removesuffix("index_qk_proj.weight")
             split_bytes = 512 * 2560 * 2
-            plans.extend([
-                TensorPlan(source_name, stem + "index_q_proj.weight", [512, 2560], 0, split_bytes),
-                TensorPlan(source_name, stem + "index_k_proj.weight", [128, 2560], split_bytes, 128 * 2560 * 2),
-            ])
+            plans.extend(
+                [
+                    TensorPlan(source_name, stem + "index_q_proj.weight", [512, 2560], 0, split_bytes),
+                    TensorPlan(source_name, stem + "index_k_proj.weight", [128, 2560], split_bytes, 128 * 2560 * 2),
+                ]
+            )
         else:
             plans.append(TensorPlan(source_name, renamed, expected_shape, 0, expected_bytes))
     return plans
@@ -203,16 +211,21 @@ def read_resident_index(path: pathlib.Path) -> ResidentIndex:
             name = index_bytes[string_offset : string_offset + name_length].decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ValueError("invalid resident tensor name") from exc
-        for start, size in (
-            (file_offset, size_bytes), (scale_offset, scale_size), (bias_offset, bias_size)
-        ):
+        for start, size in ((file_offset, size_bytes), (scale_offset, scale_size), (bias_offset, bias_size)):
             if size and (start < index_size or start + size > file_size):
                 raise ValueError(f"resident range for {name} lies outside the payload")
         if name in entries:
             raise ValueError(f"duplicate resident tensor {name}")
         entries[name] = ResidentEntry(
-            name, dtype, file_offset, size_bytes, shape,
-            scale_offset, scale_size, bias_offset, bias_size,
+            name,
+            dtype,
+            file_offset,
+            size_bytes,
+            shape,
+            scale_offset,
+            scale_size,
+            bias_offset,
+            bias_size,
         )
     return ResidentIndex(index_size, resident_size, entries)
 
@@ -227,16 +240,23 @@ def q8_safetensors(path: pathlib.Path, index: ResidentIndex, name: str) -> dict[
     expected_weight = rows * columns
     expected_aux = rows * (columns // 64) * 2
     if (
-        entry.dtype != 0 or entry.size_bytes != expected_weight
-        or entry.scale_size != expected_aux or entry.bias_size != expected_aux
-        or not entry.scale_offset or not entry.bias_offset
+        entry.dtype != 0
+        or entry.size_bytes != expected_weight
+        or entry.scale_size != expected_aux
+        or entry.bias_size != expected_aux
+        or not entry.scale_offset
+        or not entry.bias_offset
     ):
         raise ValueError(f"{name} is not a complete group-64 Q8 resident tensor")
     stem = name.removesuffix(".weight")
     return {
         name: ByteRange(name, "U32", [rows, columns // 4], entry.file_offset, entry.size_bytes),
-        stem + ".scales": ByteRange(stem + ".scales", "BF16", [rows, columns // 64], entry.scale_offset, entry.scale_size),
-        stem + ".biases": ByteRange(stem + ".biases", "BF16", [rows, columns // 64], entry.bias_offset, entry.bias_size),
+        stem + ".scales": ByteRange(
+            stem + ".scales", "BF16", [rows, columns // 64], entry.scale_offset, entry.scale_size
+        ),
+        stem + ".biases": ByteRange(
+            stem + ".biases", "BF16", [rows, columns // 64], entry.bias_offset, entry.bias_size
+        ),
     }
 
 
@@ -247,9 +267,13 @@ def _write_json(path: pathlib.Path, value: dict) -> None:
 
 
 def write_snapshot_metadata(
-    *, output: pathlib.Path, config_source: pathlib.Path,
-    mtp_source: pathlib.Path, base_weights: pathlib.Path,
-    tensor_names: list[str], q8_digests: dict[str, str],
+    *,
+    output: pathlib.Path,
+    config_source: pathlib.Path,
+    mtp_source: pathlib.Path,
+    base_weights: pathlib.Path,
+    tensor_names: list[str],
+    q8_digests: dict[str, str],
 ) -> dict:
     output.mkdir(parents=True, exist_ok=False)
     config = json.loads(config_source.read_text(encoding="utf-8"))
@@ -257,26 +281,34 @@ def write_snapshot_metadata(
     for name in TARGET_TENSORS:
         quantization[name.removesuffix(".weight")] = {"bits": 8, "group_size": 64}
     for name in (
-        "mtp.layers.0.mlp.gate", "mtp.layers.0.mlp.shared_expert_gate",
+        "mtp.layers.0.mlp.gate",
+        "mtp.layers.0.mlp.shared_expert_gate",
     ):
         if name + ".weight" in tensor_names:
             quantization[name] = {"bits": 8, "group_size": 64}
     config["quantization"] = quantization
     _write_json(output / "config.json", config)
     weight_map = {name: "model-00001-of-00001.safetensors" for name in sorted(tensor_names)}
-    _write_json(output / "model.safetensors.index.json", {
-        "metadata": {"total_size": 0}, "weight_map": weight_map,
-    })
-    _write_json(output / "reduction.json", {
-        "format": "ttdd-reduced-tt-mtp-v1",
-        "mtp_source": mtp_source.name,
-        "verified_base_weights": base_weights.name,
-        "q8_byte_preservation": "copied-resident-ranges",
-        "q8_sha256": q8_digests,
-        "target_decoder_tensors": 0,
-        "tokenizer_included": False,
-        "ple_included": False,
-    })
+    _write_json(
+        output / "model.safetensors.index.json",
+        {
+            "metadata": {"total_size": 0},
+            "weight_map": weight_map,
+        },
+    )
+    _write_json(
+        output / "reduction.json",
+        {
+            "format": "ttdd-reduced-tt-mtp-v1",
+            "mtp_source": mtp_source.name,
+            "verified_base_weights": base_weights.name,
+            "q8_byte_preservation": "copied-resident-ranges",
+            "q8_sha256": q8_digests,
+            "target_decoder_tensors": 0,
+            "tokenizer_included": False,
+            "ple_included": False,
+        },
+    )
     return config
 
 
@@ -288,8 +320,11 @@ def _sha256_ranges(path: pathlib.Path, ranges: dict[str, ByteRange]) -> str:
 
 
 def convert_snapshot(
-    *, mtp_source: pathlib.Path, base_weights: pathlib.Path,
-    config_source: pathlib.Path, output: pathlib.Path,
+    *,
+    mtp_source: pathlib.Path,
+    base_weights: pathlib.Path,
+    config_source: pathlib.Path,
+    output: pathlib.Path,
 ) -> dict:
     import ml_dtypes
     import numpy as np
@@ -297,6 +332,7 @@ def convert_snapshot(
     from safetensors.numpy import save_file
 
     import conversion_math
+
     base_index = read_resident_index(base_weights)
     q8 = {name: q8_safetensors(base_weights, base_index, name) for name in TARGET_TENSORS}
     digests = {name: _sha256_ranges(base_weights, ranges) for name, ranges in q8.items()}
@@ -310,7 +346,9 @@ def convert_snapshot(
             dtype = item.get_dtype()
             count = math.prod(shape)
             descriptors[name] = {
-                "dtype": dtype, "shape": shape, "data_offsets": [0, count * 2],
+                "dtype": dtype,
+                "shape": shape,
+                "data_offsets": [0, count * 2],
             }
         plans = plan_mtp_tensors(descriptors)
         current_name = None
@@ -335,8 +373,7 @@ def convert_snapshot(
                 raise ValueError(f"split produced the wrong shape for {plan.name}")
             bits = conversion_math.quant_bits(plan.name)
             if bits is None:
-                tensors[plan.name] = np.ascontiguousarray(
-                    conversion_math.fold_unit_offset(plan.name, value))
+                tensors[plan.name] = np.ascontiguousarray(conversion_math.fold_unit_offset(plan.name, value))
             else:
                 stem = plan.name.removesuffix(".weight")
                 packed, scales, biases = conversion_math.quantize_affine(value, bits)
@@ -349,9 +386,12 @@ def convert_snapshot(
                 dtype = np.uint32 if byte_range.dtype == "U32" else ml_dtypes.bfloat16
                 tensors[output_name] = np.frombuffer(raw, dtype=dtype).reshape(byte_range.shape)
         write_snapshot_metadata(
-            output=output, config_source=config_source,
-            mtp_source=mtp_source, base_weights=base_weights,
-            tensor_names=list(tensors), q8_digests=digests,
+            output=output,
+            config_source=config_source,
+            mtp_source=mtp_source,
+            base_weights=base_weights,
+            tensor_names=list(tensors),
+            q8_digests=digests,
         )
         save_file(tensors, str(output / "model-00001-of-00001.safetensors"))
     total_size = (output / "model-00001-of-00001.safetensors").stat().st_size
@@ -399,8 +439,10 @@ def main() -> int:
     if arguments.output.exists():
         parser.error("--output must not exist")
     result = convert_snapshot(
-        mtp_source=arguments.mtp, base_weights=arguments.base,
-        config_source=arguments.config, output=arguments.output,
+        mtp_source=arguments.mtp,
+        base_weights=arguments.base,
+        config_source=arguments.config,
+        output=arguments.output,
     )
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0

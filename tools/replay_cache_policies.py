@@ -29,8 +29,8 @@ import struct
 from typing import Callable
 
 ROUTE_STRUCT = struct.Struct("<HBB")
-NARROW_BYTES = 557_056   # 544 KiB
-WIDE_BYTES = 835_584     # 816 KiB
+NARROW_BYTES = 557_056  # 544 KiB
+WIDE_BYTES = 835_584  # 816 KiB
 
 
 def is_wide(layer: int, expert: int, rank: int) -> bool:
@@ -45,7 +45,9 @@ def rot_class(layer: int, expert: int) -> int:
 class IntrusivePool:
     """Exact replica of SynchronizedGlobalExpertCache single pool with configurable LFU shield."""
 
-    def __init__(self, capacity: int, lfu_cap: int = 3, lfu_scan: int = 16, init_hit_fn: Callable[[int, int], int] | None = None):
+    def __init__(
+        self, capacity: int, lfu_cap: int = 3, lfu_scan: int = 16, init_hit_fn: Callable[[int, int], int] | None = None
+    ):
         self.capacity = capacity
         self.lfu_cap = lfu_cap
         self.lfu_scan = lfu_scan
@@ -127,14 +129,16 @@ class RankCachePolicy:
 
 
 class DualStrideRankCache(RankCachePolicy):
-    def __init__(self, rank: int, narrow_cap: int, wide_cap: int, lfu_cap: int = 3, lfu_scan: int = 16, wide_bonus: int = 0):
+    def __init__(
+        self, rank: int, narrow_cap: int, wide_cap: int, lfu_cap: int = 3, lfu_scan: int = 16, wide_bonus: int = 0
+    ):
         self.rank = rank
         self.narrow = IntrusivePool(narrow_cap, lfu_cap=lfu_cap, lfu_scan=lfu_scan)
         self.wide = IntrusivePool(
             wide_cap,
             lfu_cap=lfu_cap + wide_bonus,
             lfu_scan=lfu_scan,
-            init_hit_fn=(lambda l, e: wide_bonus) if wide_bonus > 0 else None,
+            init_hit_fn=(lambda _layer, _expert: wide_bonus) if wide_bonus > 0 else None,
         )
 
     def access(self, layer: int, expert: int) -> bool:
@@ -162,7 +166,13 @@ class FourRotationClassRankCache(RankCachePolicy):
       Result: 100% cluster-synchronized cache residency on all 4 ranks with ZERO communication and ZERO byte budget increase!
     """
 
-    def __init__(self, per_class_cap: int = 1017, lfu_cap: int = 3, lfu_scan: int = 16, layer_bonus_fn: Callable[[int, int], int] | None = None):
+    def __init__(
+        self,
+        per_class_cap: int = 1017,
+        lfu_cap: int = 3,
+        lfu_scan: int = 16,
+        layer_bonus_fn: Callable[[int, int], int] | None = None,
+    ):
         self.pools = [
             IntrusivePool(per_class_cap, lfu_cap=lfu_cap, lfu_scan=lfu_scan, init_hit_fn=layer_bonus_fn)
             for _ in range(4)
@@ -286,7 +296,10 @@ def main() -> int:
         ("2_independent_dual_pure_lru", lambda r: DualStrideRankCache(r, 2035, 2035, lfu_cap=0, lfu_scan=0)),
         ("3_rotation_4pool_sync_lru_lfu", lambda r: FourRotationClassRankCache(1017, lfu_cap=3, lfu_scan=16)),
         ("4_rotation_4pool_sync_pure_lru", lambda r: FourRotationClassRankCache(1017, lfu_cap=0, lfu_scan=0)),
-        ("5_cluster_wide_cost_aware_dual", lambda r: DualStrideRankCache(r, 2035, 2035, lfu_cap=3, lfu_scan=16, wide_bonus=1)),
+        (
+            "5_cluster_wide_cost_aware_dual",
+            lambda r: DualStrideRankCache(r, 2035, 2035, lfu_cap=3, lfu_scan=16, wide_bonus=1),
+        ),
         ("6_layer_partitioned_4pool_sync", lambda r: LayerPartitionedSynchronizedCache(1017, lfu_cap=3, lfu_scan=8)),
         (
             "7_layer_weighted_rotation_4pool_sync",

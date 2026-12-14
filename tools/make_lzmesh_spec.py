@@ -36,13 +36,9 @@ def main() -> int:
     args = parser.parse_args()
 
     manifest = json.loads(args.manifest.read_text())
-    placements = [
-        p for p in manifest["placements"]
-        if p.get("payloadPath") == "payloads/routed_experts.bin"
-    ]
+    placements = [p for p in manifest["placements"] if p.get("payloadPath") == "payloads/routed_experts.bin"]
     if len(placements) != LAYERS * EXPERTS:
-        raise SystemExit(
-            f"expected {LAYERS * EXPERTS} routed slices, got {len(placements)}")
+        raise SystemExit(f"expected {LAYERS * EXPERTS} routed slices, got {len(placements)}")
     by_key: dict[tuple[int, int], tuple[int, int, int]] = {}
     for placement in placements:
         match = NAME.match(placement["tensor"])
@@ -54,12 +50,10 @@ def main() -> int:
         payload = placement["payloadRange"]
         channels = placement["logicalRange"]["length"]
         if channels not in (128, 192):
-            raise SystemExit(
-                f"{placement['tensor']}: unexpected channel count {channels}")
+            raise SystemExit(f"{placement['tensor']}: unexpected channel count {channels}")
         aligned = payload["length"]
         if aligned != (557_056 if channels == 128 else 835_584):
-            raise SystemExit(
-                f"{placement['tensor']}: {aligned} bytes does not match {channels} channels")
+            raise SystemExit(f"{placement['tensor']}: {aligned} bytes does not match {channels} channels")
         key = (layer, expert)
         if key in by_key:
             raise SystemExit(f"duplicate routed slice {key}")
@@ -71,9 +65,7 @@ def main() -> int:
             for expert in range(EXPERTS):
                 offset, aligned, channels = by_key[(layer, expert)]
                 handle.write(RECORD.pack(offset, aligned, channels, 0))
-    print(
-        f"wrote {args.output} ({LAYERS * EXPERTS} slices, "
-        f"{args.output.stat().st_size} bytes)")
+    print(f"wrote {args.output} ({LAYERS * EXPERTS} slices, {args.output.stat().st_size} bytes)")
     return 0
 
 

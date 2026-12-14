@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build TTDD rank/layer/expert-local routed Q4 projection sidecars."""
+
 import argparse
 import json
 from pathlib import Path
@@ -50,9 +51,12 @@ def load_routed_stage(root, layer, expert, stage):
     root = root.resolve()
     manifest = json.loads((root / "manifest.json").read_bytes())
     rank = manifest["rank"]
-    if (rank not in range(4) or manifest["node"] != f"node{rank + 1}"
-            or manifest["formatVersion"] != 2
-            or manifest["clusterIdentity"]["packageFormatVersion"] != 2):
+    if (
+        rank not in range(4)
+        or manifest["node"] != f"node{rank + 1}"
+        or manifest["formatVersion"] != 2
+        or manifest["clusterIdentity"]["packageFormatVersion"] != 2
+    ):
         raise ValueError("invalid rank identity or non-V3 package")
 
     tensor = f"routed.layer.{layer}.expert.{expert}"
@@ -63,11 +67,13 @@ def load_routed_stage(root, layer, expert, stage):
     channels = channel_count(layer, expert, rank)
     start = channel_start(layer, expert, rank)
     span = p.get("logicalRange") or {}
-    if (p["shape"]["dimensions"] != [INTERMEDIATE, HIDDEN]
-            or p["logicalDimension"] != 0
-            or span.get("offset") != start or span.get("length") != channels
-            or (rank != p["authoritativeOwner"]
-                and rank not in p.get("physicalReplicas", []))):
+    if (
+        p["shape"]["dimensions"] != [INTERMEDIATE, HIDDEN]
+        or p["logicalDimension"] != 0
+        or span.get("offset") != start
+        or span.get("length") != channels
+        or (rank != p["authoritativeOwner"] and rank not in p.get("physicalReplicas", []))
+    ):
         raise ValueError(f"invalid ownership, shape or channel slice in {tensor}")
 
     relative = Path(p["payloadPath"])
@@ -80,10 +86,14 @@ def load_routed_stage(root, layer, expert, stage):
             raise ValueError("symlink in rank payload path")
     gate_up_bytes, down_bytes, raw_bytes, aligned_bytes = record_byte_counts(channels)
     offset = p["payloadRange"]["offset"]
-    if (not path.is_relative_to(root) or not path.is_file() or offset < 0
-            or offset % RECORD_ALIGNMENT != 0
-            or p["payloadRange"]["length"] != aligned_bytes
-            or offset + aligned_bytes > path.stat().st_size):
+    if (
+        not path.is_relative_to(root)
+        or not path.is_file()
+        or offset < 0
+        or offset % RECORD_ALIGNMENT != 0
+        or p["payloadRange"]["length"] != aligned_bytes
+        or offset + aligned_bytes > path.stat().st_size
+    ):
         raise ValueError(f"invalid routed-expert payload extent in {tensor}")
     with path.open("rb") as handle:
         handle.seek(offset)
@@ -96,24 +106,23 @@ def load_routed_stage(root, layer, expert, stage):
 
     if stage in ("gate", "up"):
         pair = 0 if stage == "gate" else 1
-        tiles = record[:gate_up_bytes].reshape(
-            channels, 2, HIDDEN_GROUPS, TILE_BYTES)[:, pair].copy()
+        tiles = record[:gate_up_bytes].reshape(channels, 2, HIDDEN_GROUPS, TILE_BYTES)[:, pair].copy()
         layout = {
             "pair": pair,
             "rowStrideBytes": 2 * HIDDEN_GROUPS * TILE_BYTES,
             "stageTileBytes": channels * HIDDEN_GROUPS * TILE_BYTES,
         }
     else:
-        tiles = record[gate_up_bytes:raw_bytes].reshape(
-            HIDDEN, channels // GROUP_SIZE, TILE_BYTES).copy()
+        tiles = record[gate_up_bytes:raw_bytes].reshape(HIDDEN, channels // GROUP_SIZE, TILE_BYTES).copy()
         layout = {
             "rowStrideBytes": (channels // GROUP_SIZE) * TILE_BYTES,
             "stageTileBytes": down_bytes,
             "sectionOffset": gate_up_bytes,
         }
 
-    digests = [item["digest"] for item in manifest["clusterIdentity"]["nodePackageDigests"]
-               if item["node"] == manifest["node"]]
+    digests = [
+        item["digest"] for item in manifest["clusterIdentity"]["nodePackageDigests"] if item["node"] == manifest["node"]
+    ]
     if len(digests) != 1 or len(digests[0]) != 64:
         raise ValueError("missing rank package digest")
     try:
@@ -143,8 +152,7 @@ def effective_weights(tiles):
     rows, groups = tiles.shape[:2]
     columns = groups * GROUP_SIZE
     packed = tiles[:, :, :PACKED_BYTES]
-    q4 = np.stack((packed & 0x0F, packed >> 4), axis=-1).reshape(
-        rows, groups, GROUP_SIZE).astype(np.float32)
+    q4 = np.stack((packed & 0x0F, packed >> 4), axis=-1).reshape(rows, groups, GROUP_SIZE).astype(np.float32)
     scale = bf16(tiles[:, :, 32:34])
     bias = bf16(tiles[:, :, 34:36])
     if not np.isfinite(scale).all() or not np.isfinite(bias).all():
@@ -165,40 +173,47 @@ def export(root, layer, expert, stage, output):
     rows, columns = tiles.shape[0], tiles.shape[1] * GROUP_SIZE
     input_columns = 2 * columns
 
-    @mb.program(input_specs=[mb.TensorSpec(shape=(BATCH, input_columns), dtype=types.fp16)],
-                opset_version=ct.target.macOS13)
+    @mb.program(
+        input_specs=[mb.TensorSpec(shape=(BATCH, input_columns), dtype=types.fp16)], opset_version=ct.target.macOS13
+    )
     def projection(hidden):
         return mb.linear(x=hidden, weight=combined_weight, name="query_gate")
 
-    model = ct.convert(projection, convert_to="mlprogram",
-                       minimum_deployment_target=ct.target.macOS13,
-                       compute_precision=ct.precision.FLOAT16, skip_model_load=True)
-    model.user_defined_metadata.update({
-        "ttdd.tensor": source["tensor"],
-        "ttdd.rank": str(source["rank"]),
-        "ttdd.layer": str(layer),
-        "ttdd.expert": str(expert),
-        "ttdd.stage": stage,
-        "ttdd.channelStart": str(source["channelStart"]),
-        "ttdd.channelCount": str(source["channelCount"]),
-        "ttdd.batchSize": str(BATCH),
-        "ttdd.sourceTileBytes": str(TILE_BYTES),
-        "ttdd.weightEncoding": WEIGHT_ENCODING,
-        "ttdd.packageDigest": source["packageDigest"],
-    })
-    model.short_description = (
-        f"TTDD rank-local routed Q4 {stage} projection, layer {layer}, expert {expert}"
+    model = ct.convert(
+        projection,
+        convert_to="mlprogram",
+        minimum_deployment_target=ct.target.macOS13,
+        compute_precision=ct.precision.FLOAT16,
+        skip_model_load=True,
     )
+    model.user_defined_metadata.update(
+        {
+            "ttdd.tensor": source["tensor"],
+            "ttdd.rank": str(source["rank"]),
+            "ttdd.layer": str(layer),
+            "ttdd.expert": str(expert),
+            "ttdd.stage": stage,
+            "ttdd.channelStart": str(source["channelStart"]),
+            "ttdd.channelCount": str(source["channelCount"]),
+            "ttdd.batchSize": str(BATCH),
+            "ttdd.sourceTileBytes": str(TILE_BYTES),
+            "ttdd.weightEncoding": WEIGHT_ENCODING,
+            "ttdd.packageDigest": source["packageDigest"],
+        }
+    )
+    model.short_description = f"TTDD rank-local routed Q4 {stage} projection, layer {layer}, expert {expert}"
     model.save(str(output))
     report = dict(source)
-    report.update({
-        "output": str(output),
-        "batchSize": BATCH,
-        "sourceColumns": columns,
-        "inputColumns": input_columns,
-        "outputRows": rows,
-        "weightEncoding": WEIGHT_ENCODING,
-    })
+    report.update(
+        {
+            "output": str(output),
+            "batchSize": BATCH,
+            "sourceColumns": columns,
+            "inputColumns": input_columns,
+            "outputRows": rows,
+            "weightEncoding": WEIGHT_ENCODING,
+        }
+    )
     print(json.dumps(report, sort_keys=True))
 
 

@@ -5,6 +5,7 @@ The graph takes one (128,320) FP16 input named x and returns y. Placement,
 determinism, and production-oracle parity are qualified on a node, never on
 the MacBook.
 """
+
 import argparse
 import pathlib
 
@@ -16,8 +17,7 @@ ROWS = 128
 COLS = 320
 
 
-@mb.program(input_specs=[mb.TensorSpec(shape=(ROWS, COLS), dtype=types.fp16)],
-            opset_version=ct.target.macOS13)
+@mb.program(input_specs=[mb.TensorSpec(shape=(ROWS, COLS), dtype=types.fp16)], opset_version=ct.target.macOS13)
 def hc_silu_scale(x):
     scale = mb.mul(x=x, y=np.array(0.25, dtype=np.float16), name="scale")
     neg = mb.mul(x=scale, y=np.array(-1.0, dtype=np.float16), name="neg")
@@ -36,18 +36,23 @@ def main() -> int:
         if not args.force:
             raise SystemExit(f"{out} exists; pass --force to replace")
         import shutil
+
         shutil.rmtree(out)
     model = ct.convert(
-        hc_silu_scale, convert_to="mlprogram",
+        hc_silu_scale,
+        convert_to="mlprogram",
         minimum_deployment_target=ct.target.macOS13,
-        compute_precision=ct.precision.FLOAT16, skip_model_load=True,
+        compute_precision=ct.precision.FLOAT16,
+        skip_model_load=True,
     )
     model.short_description = "TTDD fixed-shape FP16 HC SiLU-scale placement probe"
-    model.user_defined_metadata.update({
-        "ttdd.graph": "hcSiLUScale",
-        "ttdd.streams": "4",
-        "ttdd.shape": f"{ROWS},{COLS}",
-    })
+    model.user_defined_metadata.update(
+        {
+            "ttdd.graph": "hcSiLUScale",
+            "ttdd.streams": "4",
+            "ttdd.shape": f"{ROWS},{COLS}",
+        }
+    )
     model.save(str(out))
     print(f"saved {out}")
     return 0

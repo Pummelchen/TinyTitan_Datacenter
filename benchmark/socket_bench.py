@@ -60,14 +60,16 @@ def run(host, port, bind, sizes, iterations):
                 receive_exact(connection, size, bytearray(size))
                 samples.append((time.perf_counter_ns() - start) / 1_000)
             ordered = sorted(samples)
-            records.append({
-                "payload_bytes": size,
-                "iterations": iterations,
-                "rtt_us_median": statistics.median(samples),
-                "rtt_us_p95": ordered[int(0.95 * (len(ordered) - 1))],
-                "rtt_us_min": ordered[0],
-                "rtt_us_max": ordered[-1],
-            })
+            records.append(
+                {
+                    "payload_bytes": size,
+                    "iterations": iterations,
+                    "rtt_us_median": statistics.median(samples),
+                    "rtt_us_p95": ordered[int(0.95 * (len(ordered) - 1))],
+                    "rtt_us_min": ordered[0],
+                    "rtt_us_max": ordered[-1],
+                }
+            )
         connection.sendall(HEADER.pack(0))
     return {"server": host, "client_bind": bind, "transport": "TCP_NODELAY echo", "sizes": records}
 

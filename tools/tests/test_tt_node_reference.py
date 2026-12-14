@@ -12,6 +12,12 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from . import ttdd_checks as check
+else:
+    import ttdd_checks as check
+
+
 TOOLS = pathlib.Path(__file__).resolve().parents[1]
 REFERENCE = TOOLS / "tt-node-reference"
 PIN = "f8c996d806123af5d8d0b1ca1a09980a3d50571a"
@@ -33,9 +39,7 @@ class TTNodeReferenceBuildTests(unittest.TestCase):
         self.project = self.ttdd / "cases" / "project"
         self.tools = self.project / "tools" / "tt-node-reference"
         self.tools.mkdir(parents=True)
-        for name in (
-            "build.sh", "tensor-windows.patch", "TensorWindow.swift", "ResidentBuffer.swift"
-        ):
+        for name in ("build.sh", "tensor-windows.patch", "TensorWindow.swift", "ResidentBuffer.swift"):
             source = REFERENCE / name
             if source.exists():
                 shutil.copy2(source, self.tools / name)
@@ -106,9 +110,7 @@ else:
         )
         swift.chmod(0o755)
 
-    def _run(
-        self, script: pathlib.Path | None = None, checkout: str | None = None
-    ) -> subprocess.CompletedProcess[str]:
+    def _run(self, script: pathlib.Path | None = None, checkout: str | None = None) -> subprocess.CompletedProcess[str]:
         environment = os.environ.copy()
         environment["HOME"] = str(self.home)
         environment["PATH"] = f"{self.fake_bin}:{environment['PATH']}"
@@ -138,55 +140,49 @@ else:
 
     def test_cache_reuses_only_identical_revision_and_overlay(self) -> None:
         first = self._run(checkout=str(self.repo))
-        self.assertEqual(first.returncode, 0, first.stderr)
+        check.equal(first.returncode, 0, first.stderr)
         initial_source = self._source_path(self._calls()[0])
 
         second = self._run(checkout=str(self.repo))
-        self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertEqual(self._source_path(self._calls()[2]), initial_source)
-        self.assertEqual(
-            (initial_source / "original.txt").read_text(encoding="utf-8"),
-            "revision one\n",
-        )
+        check.equal(second.returncode, 0, second.stderr)
+        check.equal(self._source_path(self._calls()[2]), initial_source)
+        check.equal((initial_source / "original.txt").read_text(encoding="utf-8"), "revision one\n")
 
         (self.tools / "tensor-windows.patch").write_text(
-            (REFERENCE / "tensor-windows.patch").read_text(encoding="utf-8")
-            + "\n# alternate overlay\n",
+            (REFERENCE / "tensor-windows.patch").read_text(encoding="utf-8") + "\n# alternate overlay\n",
             encoding="utf-8",
         )
         overlay = self._run(checkout=str(self.repo))
-        self.assertEqual(overlay.returncode, 0, overlay.stderr)
+        check.equal(overlay.returncode, 0, overlay.stderr)
         overlay_source = self._source_path(self._calls()[4])
-        self.assertNotEqual(overlay_source, initial_source)
+        if overlay_source == initial_source:
+            self.fail(f"Changed overlay reused {initial_source}")
 
         revision_script = self._script_at_revision(self.revision2, "build-revision-two.sh")
         changed = self._run(script=revision_script, checkout=str(self.repo))
-        self.assertEqual(changed.returncode, 0, changed.stderr)
+        check.equal(changed.returncode, 0, changed.stderr)
         revision_source = self._source_path(self._calls()[6])
-        self.assertNotEqual(revision_source, initial_source)
-        self.assertEqual(
-            (revision_source / "original.txt").read_text(encoding="utf-8"),
-            "revision two\n",
-        )
+        if revision_source == initial_source:
+            self.fail(f"Changed revision reused {initial_source}")
+        check.equal((revision_source / "original.txt").read_text(encoding="utf-8"), "revision two\n")
 
     def test_modified_prepared_source_is_rejected_before_build(self) -> None:
         result = self._run(checkout=str(self.repo))
-        self.assertEqual(result.returncode, 0, result.stderr)
+        check.equal(result.returncode, 0, result.stderr)
         source = self._source_path(self._calls()[0])
         (source / "original.txt").write_text("tampered\n", encoding="utf-8")
 
         rejected = self._run(checkout=str(self.repo))
 
-        self.assertNotEqual(rejected.returncode, 0)
-        self.assertEqual(len(self._calls()), 2)
-        self.assertIn("modified", rejected.stderr.lower())
-        self.assertEqual(
-            (source / "original.txt").read_text(encoding="utf-8"), "tampered\n"
-        )
+        if rejected.returncode == 0:
+            self.fail(f"Expected build rejection, got {rejected.stdout!r}")
+        check.equal(len(self._calls()), 2)
+        check.contains("modified", rejected.stderr.lower())
+        check.equal((source / "original.txt").read_text(encoding="utf-8"), "tampered\n")
 
     def test_prepared_source_symlink_is_rejected_before_build(self) -> None:
         result = self._run(checkout=str(self.repo))
-        self.assertEqual(result.returncode, 0, result.stderr)
+        check.equal(result.returncode, 0, result.stderr)
         source = self._source_path(self._calls()[0])
         escaped = self.home / "Downloads" / "escaped-source"
         source.rename(escaped)
@@ -194,37 +190,40 @@ else:
 
         rejected = self._run(checkout=str(self.repo))
 
-        self.assertNotEqual(rejected.returncode, 0)
-        self.assertEqual(len(self._calls()), 2)
-        self.assertIn("symlink", rejected.stderr.lower())
+        if rejected.returncode == 0:
+            self.fail(f"Expected build rejection, got {rejected.stdout!r}")
+        check.equal(len(self._calls()), 2)
+        check.contains("symlink", rejected.stderr.lower())
 
     def test_default_and_custom_checkouts_are_contained_under_ttdd(self) -> None:
         default = self._run()
-        self.assertEqual(default.returncode, 0, default.stderr)
+        check.equal(default.returncode, 0, default.stderr)
         custom = self._run(checkout=str(self.repo))
-        self.assertEqual(custom.returncode, 0, custom.stderr)
+        check.equal(custom.returncode, 0, custom.stderr)
 
         outside = self.home / "Downloads" / "TinyTitan-outside"
         shutil.copytree(self.repo, outside)
         rejected = self._run(checkout=str(outside))
-        self.assertNotEqual(rejected.returncode, 0)
-        self.assertIn("contained", rejected.stderr.lower())
+        if rejected.returncode == 0:
+            self.fail(f"Expected build rejection, got {rejected.stdout!r}")
+        check.contains("contained", rejected.stderr.lower())
 
         link = self.ttdd / "TinyTitan-link"
         link.symlink_to(outside, target_is_directory=True)
         rejected_link = self._run(checkout=str(link))
-        self.assertNotEqual(rejected_link.returncode, 0)
-        self.assertIn("contained", rejected_link.stderr.lower())
+        if rejected_link.returncode == 0:
+            self.fail(f"Expected build rejection, got {rejected_link.stdout!r}")
+        check.contains("contained", rejected_link.stderr.lower())
 
     def test_build_disables_remote_git_and_dependency_resolution(self) -> None:
         result = self._run(checkout=str(self.repo))
-        self.assertEqual(result.returncode, 0, result.stderr)
+        check.equal(result.returncode, 0, result.stderr)
         call = self._calls()[0]
-        self.assertEqual(call["git_allow_protocol"], "file")
+        check.equal(call["git_allow_protocol"], "file")
         arguments = call["args"]
         assert isinstance(arguments, list)
-        self.assertIn("--disable-automatic-resolution", arguments)
-        self.assertIn("--skip-update", arguments)
+        check.contains("--disable-automatic-resolution", arguments)
+        check.contains("--skip-update", arguments)
 
     def test_overlay_is_well_formed_and_matches_tested_resident_buffer(self) -> None:
         overlay = (REFERENCE / "tensor-windows.patch").read_text(encoding="utf-8")
@@ -232,20 +231,18 @@ else:
         files = list(re.finditer(r"(?m)^--- a/(.+)$", overlay))
         for file_index, file_match in enumerate(files):
             end = files[file_index + 1].start() if file_index + 1 < len(files) else len(overlay)
-            body = overlay[file_match.end():end]
+            body = overlay[file_match.end() : end]
             original = (
                 ["import Darwin", "import Foundation"]
-                if file_match.group(1).endswith("ModelIO/ResidentBuffer.swift") else []
+                if file_match.group(1).endswith("ModelIO/ResidentBuffer.swift")
+                else []
             )
             hunks = list(re.finditer(r"(?m)^@@ -(\d+)(?:,\d+)? \+[^\n]*$", body))
             for hunk_index, hunk in enumerate(hunks):
-                hunk_end = (
-                    hunks[hunk_index + 1].start()
-                    if hunk_index + 1 < len(hunks) else len(body)
-                )
+                hunk_end = hunks[hunk_index + 1].start() if hunk_index + 1 < len(hunks) else len(body)
                 start = int(hunk.group(1))
                 original.extend([""] * (start - 1 - len(original)))
-                lines = body[hunk.end():hunk_end].splitlines()[1:]
+                lines = body[hunk.end() : hunk_end].splitlines()[1:]
                 for line in lines:
                     if line.startswith((" ", "-")):
                         original.append(line[1:])
@@ -255,7 +252,10 @@ else:
 
         applied = subprocess.run(
             [
-                "patch", "-s", "-p1", "-i",
+                "patch",
+                "-s",
+                "-p1",
+                "-i",
                 str(REFERENCE / "tensor-windows.patch"),
             ],
             cwd=source,
@@ -264,11 +264,9 @@ else:
             text=True,
             timeout=10,
         )
-        self.assertEqual(applied.returncode, 0, applied.stderr)
+        check.equal(applied.returncode, 0, applied.stderr)
         resident = source / "sources/Engines/Qwen38FlashNext/ModelIO/ResidentBuffer.swift"
-        self.assertEqual(
-            resident.read_bytes(), (REFERENCE / "ResidentBuffer.swift").read_bytes()
-        )
+        check.equal(resident.read_bytes(), (REFERENCE / "ResidentBuffer.swift").read_bytes())
 
 
 if __name__ == "__main__":

@@ -7,6 +7,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+if __package__:
+    from . import ttdd_checks as check
+else:
+    import ttdd_checks as check
+
+
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[2]), *sys.path]):
     from tools import fetch_promoted_subset as subset
     from tools import hub_transport
@@ -16,7 +22,7 @@ class HubTransferTests(unittest.TestCase):
     def test_https_is_required_before_any_network_io(self):
         with patch.object(subprocess, "run") as run:
             for endpoint in ("http://example.org", "file:///local", "https:///empty"):
-                with self.assertRaises(ValueError):
+                with check.raises(ValueError):
                     hub_transport.metadata(endpoint, timeout=1)
             run.assert_not_called()
 
@@ -24,12 +30,12 @@ class HubTransferTests(unittest.TestCase):
         with patch.object(subprocess, "run") as run:
             run.return_value.stdout = b"ab"
             data = hub_transport.download("https://example.org/model", timeout=10, span=(8, 9))
-            self.assertEqual(data, b"ab")
+            check.equal(data, b"ab")
             command = run.call_args.args[0]
-            self.assertEqual(command[command.index("--proto-redir") + 1], "=https")
-            self.assertEqual(command[command.index("--range") + 1], "8-9")
+            check.equal(command[command.index("--proto-redir") + 1], "=https")
+            check.equal(command[command.index("--range") + 1], "8-9")
             run.return_value.stdout = b"a"
-            with self.assertRaises(ValueError):
+            with check.raises(ValueError):
                 hub_transport.download("https://example.org/model", timeout=10, span=(8, 9))
 
     def test_concurrent_shards_and_dry_run(self):
@@ -45,16 +51,17 @@ class HubTransferTests(unittest.TestCase):
             output = Path(directory) / "new"
             args = ["fetch_promoted_subset", "--output", str(output)]
             with patch.object(sys, "argv", [*args, "--dry-run"]):
-                self.assertEqual(subset.main(), 0)
-            self.assertFalse(output.exists())
+                check.equal(subset.main(), 0)
+            if output.exists():
+                self.fail(f"Dry run unexpectedly created {output}")
             fetch.assert_not_called()
             with patch.object(sys, "argv", args):
-                self.assertEqual(subset.main(), 0)
-            self.assertEqual(fetch.call_count, 2)
+                check.equal(subset.main(), 0)
+            check.equal(fetch.call_count, 2)
             for call in fetch.call_args_list:
-                self.assertEqual(call.args[1:], (40, 41))
+                check.equal(call.args[1:], (40, 41))
             for name in names:
-                self.assertEqual((output / f"{name}.bin").read_bytes(), b"ab")
+                check.equal((output / f"{name}.bin").read_bytes(), b"ab")
 
 
 if __name__ == "__main__":

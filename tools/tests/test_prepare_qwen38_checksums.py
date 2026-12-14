@@ -26,6 +26,12 @@ import threading
 import unittest
 from unittest import mock
 
+if __package__:
+    from . import ttdd_checks as check
+else:
+    import ttdd_checks as check
+
+
 try:
     import ml_dtypes
     import numpy as np
@@ -136,16 +142,12 @@ def _build_fixture(scratch: pathlib.Path) -> dict[str, bytes]:
     shard1_tensors = {
         "model.language_model.layers.0.hc_norm.weight": bf16((64,)),
         "model.language_model.layers.0.mlp.experts.gate_up_proj": bf16((2, 128, 64)),
-        "model.language_model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight": bf16(
-            (30, 4)
-        ),
+        "model.language_model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight": bf16((30, 4)),
     }
     shard2_tensors = {
         "model.language_model.layers.0.mlp.experts.down_proj": bf16((2, 64, 64)),
         "model.language_model.layers.0.linear_attn.norm.weight": bf16((64,)),
-        "model.language_model.layers.0.ple.ple_embedding.ngram_embedding.shard_1.weight": bf16(
-            (30, 4)
-        ),
+        "model.language_model.layers.0.ple.ple_embedding.ngram_embedding.shard_1.weight": bf16((30, 4)),
     }
     save_file(shard1_tensors, str(shard1_path))
     save_file(shard2_tensors, str(shard2_path))
@@ -234,36 +236,35 @@ class PrepareQwen38ChecksumTests(unittest.TestCase):
         ):
             rc = prepare.main()
 
-        self.assertEqual(rc, 0)
-        self.assertTrue(log_path.is_file())
-        self.assertFalse((snap / "qwen38.checksums.log").exists())
+        check.equal(rc, 0)
+        if not log_path.is_file():
+            self.fail(f"Missing checksum log at {log_path}")
+        if (snap / "qwen38.checksums.log").exists():
+            self.fail(f"Unexpected checksum log inside {snap}")
 
         # Both source shards were deleted from --work after conversion.
-        self.assertEqual(list(work.glob("*.safetensors")), [])
+        check.equal(list(work.glob("*.safetensors")), [])
 
         entries = parse_checksum_log(log_path)
         for stamp, stage, digest, size, name in entries:
-            self.assertRegex(stamp, UTC_RE, f"non-UTC timestamp for {name}: {stamp}")
-            self.assertIn(stage, ("INPUT", "OUTPUT"))
-            self.assertRegex(digest, SHA256_RE, f"invalid SHA-256 for {name}: {digest}")
-            self.assertGreater(size, 0, name)
+            if UTC_RE.search(stamp) is None:
+                self.fail(f"non-UTC timestamp for {name}: {stamp}")
+            check.contains(stage, ("INPUT", "OUTPUT"))
+            if SHA256_RE.search(digest) is None:
+                self.fail(f"invalid SHA-256 for {name}: {digest}")
+            if size <= 0:
+                self.fail(f"Expected positive size for {name}, got {size}")
 
         inputs = {
-            name: (idx, digest, size)
-            for idx, (_, stage, digest, size, name) in enumerate(entries)
-            if stage == "INPUT"
+            name: (idx, digest, size) for idx, (_, stage, digest, size, name) in enumerate(entries) if stage == "INPUT"
         }
         outputs = {
-            name: (idx, digest, size)
-            for idx, (_, stage, digest, size, name) in enumerate(entries)
-            if stage == "OUTPUT"
+            name: (idx, digest, size) for idx, (_, stage, digest, size, name) in enumerate(entries) if stage == "OUTPUT"
         }
 
         repo_prefix = f"/{prepare.REPO}"
         expected_inputs = {
-            "model.safetensors.index.json": self.files[
-                f"{repo_prefix}/raw/main/model.safetensors.index.json"
-            ],
+            "model.safetensors.index.json": self.files[f"{repo_prefix}/raw/main/model.safetensors.index.json"],
             "config.json": self.files[f"{repo_prefix}/raw/main/config.json"],
             "model-00001-of-00002.safetensors": self.files[
                 f"{repo_prefix}/resolve/main/model-00001-of-00002.safetensors"
@@ -272,36 +273,36 @@ class PrepareQwen38ChecksumTests(unittest.TestCase):
                 f"{repo_prefix}/resolve/main/model-00002-of-00002.safetensors"
             ],
             "tokenizer.json": self.files[f"{repo_prefix}/resolve/main/tokenizer.json"],
-            "tokenizer_config.json": self.files[
-                f"{repo_prefix}/resolve/main/tokenizer_config.json"
-            ],
+            "tokenizer_config.json": self.files[f"{repo_prefix}/resolve/main/tokenizer_config.json"],
         }
-        self.assertEqual(set(inputs.keys()), set(expected_inputs.keys()))
+        check.equal(set(inputs.keys()), set(expected_inputs.keys()))
         for name, raw in expected_inputs.items():
             _, digest, size = inputs[name]
-            self.assertEqual(digest, sha256_bytes(raw), name)
-            self.assertEqual(size, len(raw), name)
+            check.equal(digest, sha256_bytes(raw), name)
+            check.equal(size, len(raw), name)
 
         # Every input shard must be logged before any output file is finalized.
         max_input_idx = max(idx for idx, _, _ in inputs.values())
         min_output_idx = min(idx for idx, _, _ in outputs.values())
-        self.assertLess(max_input_idx, min_output_idx)
+        if max_input_idx >= min_output_idx:
+            self.fail(f"Inputs must precede outputs, got {max_input_idx=} and {min_output_idx=}")
 
         disk_outputs = {p.name: p.read_bytes() for p in snap.iterdir() if p.is_file()}
-        self.assertIn("model.safetensors.index.json", disk_outputs)
-        self.assertIn("ngram_table.bin", disk_outputs)
-        self.assertIn("ple_constants.json", disk_outputs)
-        self.assertIn("config.json", disk_outputs)
-        self.assertIn("conversion.json", disk_outputs)
-        self.assertIn("tokenizer.json", disk_outputs)
-        self.assertIn("tokenizer_config.json", disk_outputs)
-        self.assertTrue(any(name.endswith(".safetensors") for name in disk_outputs))
+        check.contains("model.safetensors.index.json", disk_outputs)
+        check.contains("ngram_table.bin", disk_outputs)
+        check.contains("ple_constants.json", disk_outputs)
+        check.contains("config.json", disk_outputs)
+        check.contains("conversion.json", disk_outputs)
+        check.contains("tokenizer.json", disk_outputs)
+        check.contains("tokenizer_config.json", disk_outputs)
+        if not any(name.endswith(".safetensors") for name in disk_outputs):
+            self.fail(f"No safetensors outputs in {snap}")
 
-        self.assertEqual(set(outputs.keys()), set(disk_outputs.keys()))
+        check.equal(set(outputs.keys()), set(disk_outputs.keys()))
         for name, raw in disk_outputs.items():
             _, digest, size = outputs[name]
-            self.assertEqual(digest, sha256_bytes(raw), name)
-            self.assertEqual(size, len(raw), name)
+            check.equal(digest, sha256_bytes(raw), name)
+            check.equal(size, len(raw), name)
 
     def test_default_checksum_log_stays_outside_snapshot_dir(self) -> None:
         snap = self.root / "snap-default"
@@ -322,9 +323,10 @@ class PrepareQwen38ChecksumTests(unittest.TestCase):
         with mock.patch.object(sys, "argv", argv):
             rc = prepare.main()
 
-        self.assertEqual(rc, 0)
-        self.assertTrue(default_log.is_file())
-        self.assertEqual([p.name for p in snap.glob("*.log")], [])
+        check.equal(rc, 0)
+        if not default_log.is_file():
+            self.fail(f"Missing default checksum log at {default_log}")
+        check.equal([p.name for p in snap.glob("*.log")], [])
 
     def test_resumed_complete_shard_still_logs_input_checksum(self) -> None:
         work = self.root / "work-resume"
@@ -336,15 +338,16 @@ class PrepareQwen38ChecksumTests(unittest.TestCase):
         logger = prepare.ChecksumLogger(log_path)
 
         got = prepare.download(shard_name, work, expected_size=len(raw), logger=logger)
-        self.assertEqual(got, work / shard_name)
+        check.equal(got, work / shard_name)
         entries = parse_checksum_log(log_path)
-        self.assertEqual(len(entries), 1)
+        check.equal(len(entries), 1)
         stamp, stage, digest, size, name = entries[0]
-        self.assertRegex(stamp, UTC_RE)
-        self.assertEqual(stage, "INPUT")
-        self.assertEqual(digest, sha256_bytes(raw))
-        self.assertEqual(size, len(raw))
-        self.assertEqual(name, shard_name)
+        if UTC_RE.search(stamp) is None:
+            self.fail(f"Invalid stamp: {stamp!r}")
+        check.equal(stage, "INPUT")
+        check.equal(digest, sha256_bytes(raw))
+        check.equal(size, len(raw))
+        check.equal(name, shard_name)
 
     def test_checksum_logger_is_thread_safe_and_utc_under_berlin_tz(self) -> None:
         import time as _time
@@ -366,12 +369,15 @@ class PrepareQwen38ChecksumTests(unittest.TestCase):
                 t.join()
 
             entries = parse_checksum_log(log_path)
-            self.assertEqual(len(entries), 16)
+            check.equal(len(entries), 16)
             for stamp, stage, digest, _size, name in entries:
-                self.assertRegex(stamp, UTC_RE)
-                self.assertEqual(stage, "INPUT")
-                self.assertRegex(digest, SHA256_RE)
-                self.assertTrue(name.startswith("shard-"))
+                if UTC_RE.search(stamp) is None:
+                    self.fail(f"Invalid stamp: {stamp!r}")
+                check.equal(stage, "INPUT")
+                if SHA256_RE.search(digest) is None:
+                    self.fail(f"Invalid digest: {digest!r}")
+                if not name.startswith("shard-"):
+                    self.fail(f"Invalid shard name {name!r}")
         finally:
             if saved_tz is None:
                 os.environ.pop("TZ", None)

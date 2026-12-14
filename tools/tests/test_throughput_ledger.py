@@ -5,6 +5,12 @@ import tempfile
 import unittest
 
 
+if __package__:
+    from . import ttdd_checks as check
+else:
+    import ttdd_checks as check
+
+
 class ThroughputLedgerTests(unittest.TestCase):
     def test_ledger_requests_full_warmup_window_and_reports_slowest_rank_rate(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -56,17 +62,14 @@ else:
                 timeout=15,
                 check=False,
             )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(result.stdout.count("2.331"), 4, result.stdout)
-            self.assertNotIn("2.244", result.stdout)
-            self.assertEqual(result.stdout.count("windowComplete=True"), 4, result.stdout)
-            launches = [
-                line for line in ssh_log.read_text(encoding="utf-8").splitlines()
-                if "nohup" in line
-            ]
-            self.assertEqual(len(launches), 4)
+            check.equal(result.returncode, 0, result.stdout + result.stderr)
+            check.equal(result.stdout.count("2.331"), 4, result.stdout)
+            check.contains("2.244", result.stdout, absent=True)
+            check.equal(result.stdout.count("windowComplete=True"), 4, result.stdout)
+            launches = [line for line in ssh_log.read_text(encoding="utf-8").splitlines() if "nohup" in line]
+            check.equal(len(launches), 4)
             for launch in launches:
-                self.assertIn("--max-tokens 64 --decode-warmup 16 --decode-window 47", launch)
+                check.contains("--max-tokens 64 --decode-warmup 16 --decode-window 47", launch)
 
 
 if __name__ == "__main__":

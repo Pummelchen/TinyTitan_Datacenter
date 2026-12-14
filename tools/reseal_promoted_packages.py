@@ -38,9 +38,7 @@ PACKAGE_DOMAIN = "TTDD.node-package-identity.v2"
 
 
 def canonical(value) -> bytes:
-    return json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
 def digest(domain: str, content: bytes) -> str:
@@ -73,13 +71,12 @@ def node_identity(manifest: dict, receipt: dict) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", required=True, type=pathlib.Path,
-                        help="directory containing node1..node4 package dirs")
+    parser.add_argument(
+        "--root", required=True, type=pathlib.Path, help="directory containing node1..node4 package dirs"
+    )
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--verify", action="store_true",
-                       help="recompute and compare with the stored digests")
-    group.add_argument("--write", action="store_true",
-                       help="rewrite every manifest's nodePackageDigests map")
+    group.add_argument("--verify", action="store_true", help="recompute and compare with the stored digests")
+    group.add_argument("--write", action="store_true", help="rewrite every manifest's nodePackageDigests map")
     args = parser.parse_args()
 
     nodes = [f"node{i}" for i in range(1, 5)]
@@ -92,16 +89,12 @@ def main() -> int:
         receipts[node] = json.loads((directory / "receipt.json").read_text())
         computed[node] = node_identity(manifests[node], receipts[node])
 
-    stored = {
-        entry["node"]: entry["digest"]
-        for entry in manifests["node1"]["clusterIdentity"]["nodePackageDigests"]
-    }
+    stored = {entry["node"]: entry["digest"] for entry in manifests["node1"]["clusterIdentity"]["nodePackageDigests"]}
     ok = True
     for node in nodes:
         match = stored[node] == computed[node]
         ok = ok and match
-        print(f"{node}: stored={stored[node]} computed={computed[node]} "
-              f"{'match' if match else 'MISMATCH'}")
+        print(f"{node}: stored={stored[node]} computed={computed[node]} {'match' if match else 'MISMATCH'}")
 
     if args.verify:
         return 0 if ok else 1
@@ -111,9 +104,7 @@ def main() -> int:
         manifest["clusterIdentity"]["nodePackageDigests"] = [
             {"node": other, "digest": computed[other]} for other in nodes
         ]
-        (args.root / node / "manifest.json").write_text(
-            json.dumps(manifest, sort_keys=True, indent=2) + "\n"
-        )
+        (args.root / node / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
         print(f"{node}: resealed -> {computed[node]}")
     # Re-verify after writing.
     for node in nodes:

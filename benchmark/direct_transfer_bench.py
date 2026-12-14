@@ -31,13 +31,11 @@ def main():
     host = f"node{args.destination}@{destination_host}"
     known_hosts = f"/Users/node{args.source}/Downloads/TTDD/config/known_hosts"
     ssh_options = (
-        f"-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes "
-        f"-o UserKnownHostsFile={known_hosts}"
+        f"-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o UserKnownHostsFile={known_hosts}"
     )
     if args.protocol == "rsync":
         command = (
-            f"rsync -a --inplace --timeout=55 --contimeout=10 "
-            f"-e 'ssh {ssh_options}' {source} {host}:{destination}"
+            f"rsync -a --inplace --timeout=55 --contimeout=10 -e 'ssh {ssh_options}' {source} {host}:{destination}"
         )
     else:
         command = f"printf 'put {source} {destination}\\n' | sftp -b - {ssh_options} {host}"
@@ -48,7 +46,10 @@ def main():
     try:
         result = subprocess.run(
             ["ssh", f"node{args.source}@node{args.source}.local", command],
-            capture_output=True, text=True, timeout=60, check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
         )
         diagnostic = (result.stdout + result.stderr)[-4000:]
         if result.returncode != 0:

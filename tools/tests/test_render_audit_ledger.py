@@ -8,6 +8,12 @@ from pathlib import Path
 import tempfile
 import unittest
 
+if __package__:
+    from . import ttdd_checks as check
+else:
+    import ttdd_checks as check
+
+
 SCRIPT = Path(__file__).resolve().parents[1] / "render_audit_ledger.py"
 spec = importlib.util.spec_from_file_location("render_audit_ledger", SCRIPT)
 if spec is None or spec.loader is None:
@@ -71,7 +77,7 @@ class RenderAuditLedgerTests(unittest.TestCase):
 
     def test_blocked_without_owner_or_options_is_rejected(self) -> None:
         payload = {"tasks": [_sample_task("0001", "S1", "BLOCKED", "missing metadata")]}
-        with self.assertRaises(ledger_mod.LedgerValidationError):
+        with check.raises(ledger_mod.LedgerValidationError):
             ledger_mod.validate_ledger(payload)
 
     def test_non_decreasing_milestone_open_counts_are_rejected(self) -> None:
@@ -79,7 +85,7 @@ class RenderAuditLedgerTests(unittest.TestCase):
             "milestone_non_terminal_counts": [3, 3],
             "tasks": [_sample_task("0001", "S0", "OPEN")],
         }
-        with self.assertRaises(ledger_mod.LedgerValidationError):
+        with check.raises(ledger_mod.LedgerValidationError):
             ledger_mod.validate_ledger(payload)
 
 

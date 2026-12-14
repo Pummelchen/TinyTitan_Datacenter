@@ -52,7 +52,8 @@ def main() -> int:
         export_ane_gdn_aux.export(args.source_root, LAYER, package, stage)
         subprocess.run(
             ["xcrun", "coremlcompiler", "compile", str(package), str(work)],
-            check=True, stdout=subprocess.DEVNULL,
+            check=True,
+            stdout=subprocess.DEVNULL,
         )
         compiled = package.with_suffix(".mlmodelc")
         metadata = json.loads((compiled / "metadata.json").read_text())[0]
@@ -63,16 +64,18 @@ def main() -> int:
         expected_suffix = export_ane_gdn_aux.PROJECTION_SPECS[stage]
         if tensor != f"model.language_model.layers.{LAYER}.{expected_suffix}":
             raise ValueError(f"tensor mismatch in {compiled}")
-        entries.append({
-            "tensor": tensor,
-            "layer": LAYER,
-            "stage": expected_suffix,
-            "inputCols": 2 * export_ane_gdn_aux.COLUMNS,
-            "outputRows": export_ane_gdn_aux.ROWS,
-            "batchSize": export_ane_gdn_aux.BATCH,
-            "rank": args.rank,
-            "packageDigest": digest,
-        })
+        entries.append(
+            {
+                "tensor": tensor,
+                "layer": LAYER,
+                "stage": expected_suffix,
+                "inputCols": 2 * export_ane_gdn_aux.COLUMNS,
+                "outputRows": export_ane_gdn_aux.ROWS,
+                "batchSize": export_ane_gdn_aux.BATCH,
+                "rank": args.rank,
+                "packageDigest": digest,
+            }
+        )
         destinations.append((compiled, f"{LAYER}-{expected_suffix}.mlmodelc"))
 
     rank_dir = args.output_root / f"rank{args.rank}"

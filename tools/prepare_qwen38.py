@@ -294,9 +294,7 @@ def quantize_affine(value: np.ndarray, bits: int) -> tuple[np.ndarray, ...]:
     scale = scale.astype(ml_dtypes.bfloat16)
     bias = bias.astype(ml_dtypes.bfloat16)
     quantized = (
-        np.rint(
-            (grouped - bias.astype(np.float32)[..., None]) / scale.astype(np.float32)[..., None]
-        )
+        np.rint((grouped - bias.astype(np.float32)[..., None]) / scale.astype(np.float32)[..., None])
         .clip(0, levels)
         .astype(np.uint32)
         .reshape(value.shape)
@@ -665,9 +663,7 @@ def fetch_header(shard: str) -> dict:
     this tool at all, and the first read's length is how that is detected.
     """
     url = f"{BASE}/{shard}"
-    raw = subprocess.run(
-        ["curl", "-sfL", "--max-time", "60", "-r", "0-7", url], capture_output=True, check=True
-    ).stdout
+    raw = subprocess.run(["curl", "-sfL", "--max-time", "60", "-r", "0-7", url], capture_output=True, check=True).stdout
     if len(raw) != 8:
         raise RuntimeError(
             f"{url}: asked for 8 bytes and got {len(raw)}; the endpoint does not "
@@ -682,8 +678,7 @@ def fetch_header(shard: str) -> dict:
     ).stdout
     if len(body) != size:
         raise RuntimeError(
-            f"{url}: asked for the {size}-byte header and got {len(body)}; the "
-            "endpoint does not honour range requests"
+            f"{url}: asked for the {size}-byte header and got {len(body)}; the endpoint does not honour range requests"
         )
     return json.loads(body)
 
@@ -798,9 +793,7 @@ def download(
         stop_watch = threading.Event()
         watcher = None
         if progress is not None:
-            watcher = threading.Thread(
-                target=watch_size, args=(dest, progress, base, stop_watch), daemon=True
-            )
+            watcher = threading.Thread(target=watch_size, args=(dest, progress, base, stop_watch), daemon=True)
             watcher.start()
         try:
             result = subprocess.run(
@@ -836,10 +829,7 @@ def download(
                 progress.set(base + dest.stat().st_size)
             return dest
         if result.returncode == 33 and dest.exists():
-            tell(
-                f"    {shard}: the endpoint will not serve a range request; "
-                "downloading it from the start"
-            )
+            tell(f"    {shard}: the endpoint will not serve a range request; downloading it from the start")
             dest.unlink()
         tell(
             f"    [download {attempt}/{DOWNLOAD_ATTEMPTS}] {shard} failed "
@@ -997,9 +987,7 @@ class OutputWriter:
         os.replace(partial, self.out / name)
         for key in self.block:
             self.index[key] = name
-        print(
-            f"    wrote {name} ({self.bytes / 1e9:.2f} GB, {len(self.block)} tensors)", flush=True
-        )
+        print(f"    wrote {name} ({self.bytes / 1e9:.2f} GB, {len(self.block)} tensors)", flush=True)
         self.block.clear()
         self.bytes = 0
 
@@ -1019,9 +1007,7 @@ class OutputWriter:
         )
 
 
-def convert_shard(
-    path: Path, writer: OutputWriter, ngram: "NgramTable", width: int = BITS_4
-) -> None:
+def convert_shard(path: Path, writer: OutputWriter, ngram: "NgramTable", width: int = BITS_4) -> None:
     with safe_open(path, framework="np") as src:
         for name in src.keys():
             if is_multimodal(name):
@@ -1054,9 +1040,7 @@ def convert_shard(
                 writer.add(stem + ".biases", biases)
 
 
-def convert_local_tensors(
-    directory: Path, writer: OutputWriter, width: int, only_promoted: bool = False
-) -> int:
+def convert_local_tensors(directory: Path, writer: OutputWriter, width: int, only_promoted: bool = False) -> int:
     """Convert a locally cached subset of checkpoint tensors.
 
     `--local-tensors DIR` reads `DIR/index.json`, the manifest written by the
@@ -1097,14 +1081,10 @@ def convert_local_tensors(
             raise SystemExit(f"unsupported local dtype {entry['dtype']} for {name}")
         raw = (directory / entry["file"]).read_bytes()
         if len(raw) != entry["bytes"]:
-            raise SystemExit(
-                f"{entry['file']} is {len(raw)} bytes, manifest says {entry['bytes']}"
-            )
+            raise SystemExit(f"{entry['file']} is {len(raw)} bytes, manifest says {entry['bytes']}")
         value = np.frombuffer(raw, dtype=dtype).reshape(entry["shape"])
         outputs = outputs_for(name, list(value.shape))
-        if only_promoted and not any(
-            promoted_to_bf16(out_name, width) for out_name, _ in outputs
-        ):
+        if only_promoted and not any(promoted_to_bf16(out_name, width) for out_name, _ in outputs):
             skipped_unpromoted.append(name)
             continue
         for out_name, _ in outputs:
@@ -1120,14 +1100,10 @@ def convert_local_tensors(
                 piece = value
             bits = quant_bits(out_name, width)
             if bits is None:
-                writer.add(
-                    out_name, np.ascontiguousarray(fold_unit_offset(out_name, piece))
-                )
+                writer.add(out_name, np.ascontiguousarray(fold_unit_offset(out_name, piece)))
             else:
                 stem = out_name[: -len(".weight")]
-                packed, scales, biases = quantize_affine(
-                    np.ascontiguousarray(piece), bits
-                )
+                packed, scales, biases = quantize_affine(np.ascontiguousarray(piece), bits)
                 writer.add(stem + ".weight", packed)
                 writer.add(stem + ".scales", scales)
                 writer.add(stem + ".biases", biases)
@@ -1135,9 +1111,7 @@ def convert_local_tensors(
     if skipped_mtp:
         print(f"skipped {len(skipped_mtp)} mtp.* tensors (the TTDD base is MTP-free)")
     if skipped_unsupported:
-        print(
-            f"skipped {len(skipped_unsupported)} multimodal/ngram/PLE-buffer tensors"
-        )
+        print(f"skipped {len(skipped_unsupported)} multimodal/ngram/PLE-buffer tensors")
     if skipped_unpromoted:
         print(f"skipped {len(skipped_unpromoted)} cached tensors not named by --promote")
     return converted
@@ -1291,8 +1265,7 @@ class NgramTable:
         self.next_index = index
         if consumed:
             print(
-                f"  resuming the n-gram table at {consumed} rows "
-                f"({index} of {len(self.sizes)} index blocks)",
+                f"  resuming the n-gram table at {consumed} rows ({index} of {len(self.sizes)} index blocks)",
                 flush=True,
             )
 
@@ -1341,8 +1314,7 @@ class NgramTable:
                 finite = np.isfinite(as_f32.astype(np.float16))
                 if not finite.all():
                     raise ValueError(
-                        f"{name}: bf16 -> fp16 overflows on "
-                        f"{(~finite).sum()} values; the table format is fp16"
+                        f"{name}: bf16 -> fp16 overflows on {(~finite).sum()} values; the table format is fp16"
                     )
                 block = as_f32.astype(np.float16)
             self.handle.write(np.ascontiguousarray(block).tobytes())
@@ -1359,10 +1331,7 @@ class NgramTable:
     def summary(self) -> str:
         """What the table cost this build, in the mode it actually ran."""
         if self.reused:
-            return (
-                f"linked, {self.expected_rows} rows "
-                f"({self.expected_rows * self.dim * 2 / 1e9:.1f} GB not written)"
-            )
+            return f"linked, {self.expected_rows} rows ({self.expected_rows * self.dim * 2 / 1e9:.1f} GB not written)"
         padding = self.expected_rows - self.rows
         if padding > 0:
             return f"{self.rows} rows + {padding} padding"
@@ -1373,15 +1342,10 @@ class NgramTable:
             if self.pending:
                 raise ValueError("n-gram shards arrived while reusing a table")
             if self.skipped:
-                print(
-                    f"  {self.skipped} n-gram tensors in mixed shards ignored "
-                    f"(already in the linked table)"
-                )
+                print(f"  {self.skipped} n-gram tensors in mixed shards ignored (already in the linked table)")
             return
         if self.pending:
-            raise ValueError(
-                f"n-gram shards never became contiguous: {sorted(self.pending)[:5]} still pending"
-            )
+            raise ValueError(f"n-gram shards never became contiguous: {sorted(self.pending)[:5]} still pending")
         # The *addressable* count, not the padded one: `ngram_heads_offsets`
         # ends at this row, and the rows beyond it are padding the reference
         # writes to align the file. Comparing against the padded count -- as the
@@ -1428,14 +1392,10 @@ def fetch_tokenizer(out: Path, logger: ChecksumLogger | None = None) -> None:
     """Copy the tokenizer beside the weights, so the snapshot stands alone."""
     for name, required in TOKENIZER_FILES:
         url = f"{BASE}/{name}"
-        result = subprocess.run(
-            ["curl", "-sfL", "--max-time", "300", url], capture_output=True, check=False
-        )
+        result = subprocess.run(["curl", "-sfL", "--max-time", "300", url], capture_output=True, check=False)
         if result.returncode != 0 or not result.stdout:
             if required:
-                raise SystemExit(
-                    f"cannot fetch {name} from {REPO}; the snapshot would be rejected at repack"
-                )
+                raise SystemExit(f"cannot fetch {name} from {REPO}; the snapshot would be rejected at repack")
             continue
         if logger is not None:
             logger.log_bytes("INPUT", result.stdout, name)
@@ -1449,14 +1409,10 @@ def plan(index: dict, width: int = BITS_4) -> None:
     text = {n: s for n, s in wm.items() if not is_multimodal(n)}
     ngram = [n for n in text if is_ngram(n)]
     print(f"repo     : {REPO}")
-    print(
-        f"shards   : {len(shards)}   tensors: {len(wm)} ({len(wm) - len(text)} multimodal skipped)"
-    )
+    print(f"shards   : {len(shards)}   tensors: {len(wm)} ({len(wm) - len(text)} multimodal skipped)")
     print(f"declared : {index['metadata']['total_size'] / 1e9:.1f} GB")
     print(f"n-gram   : {len(ngram)} table shards")
-    probe = [s for s in shards if any(".mlp.experts." in n for n, sh in text.items() if sh == s)][
-        :1
-    ]
+    probe = [s for s in shards if any(".mlp.experts." in n for n, sh in text.items() if sh == s)][:1]
     problems: list[str] = []
     for shard in probe:
         for name, meta in fetch_header(shard).items():
@@ -1470,11 +1426,7 @@ def plan(index: dict, width: int = BITS_4) -> None:
                     f"  {name} {meta['shape']}\n     -> {out_name} {out_shape} "
                     f"{'q' + str(bits) if bits else 'passthrough'}"
                 )
-    print(
-        "\nPROBLEMS: " + "; ".join(problems)
-        if problems
-        else "\nplan validates against the checkpoint's own headers"
-    )
+    print("\nPROBLEMS: " + "; ".join(problems) if problems else "\nplan validates against the checkpoint's own headers")
 
 
 # The PLE constants a table is addressed by. The file is a hash table: its
@@ -1649,8 +1601,7 @@ def main() -> int:
         "--promote",
         default="",
         metavar="GROUP[,GROUP...]",
-        help="keep these families at bf16 regardless of --bits/--rest-*: "
-        + ", ".join(sorted(PROMOTE_GROUPS)),
+        help="keep these families at bf16 regardless of --bits/--rest-*: " + ", ".join(sorted(PROMOTE_GROUPS)),
     )
     ap.add_argument(
         "--local-tensors",
@@ -1665,9 +1616,7 @@ def main() -> int:
         help="with --local-tensors, skip cached tensors that --promote does not "
         "lift; the rest is already in the node packages at its slot width",
     )
-    ap.add_argument(
-        "--rewrite-config", type=Path, help="regenerate config.json for an existing snapshot"
-    )
+    ap.add_argument("--rewrite-config", type=Path, help="regenerate config.json for an existing snapshot")
     ap.add_argument("--output", type=Path)
     ap.add_argument("--work", type=Path, help="scratch for in-flight shards")
     ap.add_argument(
@@ -1710,19 +1659,14 @@ def main() -> int:
     groups = [g.strip() for g in args.promote.split(",") if g.strip()]
     unknown = [g for g in groups if g not in PROMOTE_GROUPS]
     if unknown:
-        ap.error(
-            f"unknown --promote group(s): {', '.join(unknown)}; "
-            f"choose from {', '.join(sorted(PROMOTE_GROUPS))}"
-        )
+        ap.error(f"unknown --promote group(s): {', '.join(unknown)}; choose from {', '.join(sorted(PROMOTE_GROUPS))}")
     PROMOTED_STEMS = tuple(stem for g in groups for stem in PROMOTE_GROUPS[g])
 
     if args.local_tensors is not None:
         if args.output is None:
             ap.error("--local-tensors requires --output")
         writer = OutputWriter(args.output.resolve())
-        count = convert_local_tensors(
-            args.local_tensors.resolve(), writer, args.bits, args.only_promoted
-        )
+        count = convert_local_tensors(args.local_tensors.resolve(), writer, args.bits, args.only_promoted)
         writer.finish()
         print(
             f"converted {count} tensors from {args.local_tensors} into {args.output} "
@@ -1805,8 +1749,7 @@ def main() -> int:
             ) from exc
         if rebuilt is not None:
             print(
-                f"{args.output} already held a finished snapshot; rebuilt "
-                "model.safetensors.index.json from its shards",
+                f"{args.output} already held a finished snapshot; rebuilt model.safetensors.index.json from its shards",
                 flush=True,
             )
             return 0
@@ -1888,15 +1831,9 @@ def main() -> int:
             # than an error.
             (args.output / "ngram_table.bin.partial").unlink(missing_ok=True)
 
-    reuse = (
-        None
-        if args.reuse_ngram_table is None
-        else reusable_table_path(args.reuse_ngram_table, constants)
-    )
+    reuse = None if args.reuse_ngram_table is None else reusable_table_path(args.reuse_ngram_table, constants)
 
-    ngram = NgramTable(
-        args.output, padded, constants["ple_head_dim"], reuse, constants["ngram_heads_vocab_sizes"]
-    )
+    ngram = NgramTable(args.output, padded, constants["ple_head_dim"], reuse, constants["ngram_heads_vocab_sizes"])
 
     if reuse is not None:
         # Skip the shards that carry nothing else. Two of the 131 hold n-gram
@@ -1930,9 +1867,7 @@ def main() -> int:
     if writer.index:
         # The shards a previous run finished are converted already; the
         # checkpoint sources of those can be skipped. This is the resume.
-        converted = {
-            s for s in shards if checkpoint_shard_is_converted(by_shard[s], writer.index, args.bits)
-        }
+        converted = {s for s in shards if checkpoint_shard_is_converted(by_shard[s], writer.index, args.bits)}
         # ... unless they still owe the n-gram table rows. The table writes its
         # indices in order, so a shard carrying a high index can have all its
         # *weights* adopted while its rows have never been written (they were in
@@ -1942,10 +1877,7 @@ def main() -> int:
         owed = {
             s
             for s in converted
-            if any(
-                is_ngram(name) and NgramTable.index_of(name) >= ngram.durable_index()
-                for name in by_shard[s]
-            )
+            if any(is_ngram(name) and NgramTable.index_of(name) >= ngram.durable_index() for name in by_shard[s])
         }
         converted -= owed
         if converted:
@@ -1956,8 +1888,7 @@ def main() -> int:
             for stale in converted:
                 (work / stale).unlink(missing_ok=True)
             print(
-                f"  {len(converted)} checkpoint shards already converted; "
-                f"{len(shards)} left to fetch and convert",
+                f"  {len(converted)} checkpoint shards already converted; {len(shards)} left to fetch and convert",
                 flush=True,
             )
 
@@ -2083,11 +2014,7 @@ def main() -> int:
     fetch_tokenizer(args.output, logger=logger)
     if logger is not None:
         for item in sorted(args.output.iterdir()):
-            if (
-                item.is_file()
-                and not item.name.startswith(".")
-                and not item.name.endswith((".partial", ".tmp"))
-            ):
+            if item.is_file() and not item.name.startswith(".") and not item.name.endswith((".partial", ".tmp")):
                 logger.log_file("OUTPUT", item, item.name)
     print(f"\naffine snapshot written to {args.output}")
     print(f"  {writer.shard_no} shards, {writer.total / 1e9:.1f} GB")

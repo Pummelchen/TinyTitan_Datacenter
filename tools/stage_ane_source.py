@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Extract only placements required by the 15 qualified ANE projections."""
+
 import argparse
 import json
 from pathlib import Path

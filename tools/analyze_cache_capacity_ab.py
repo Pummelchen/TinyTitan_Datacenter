@@ -28,11 +28,70 @@ PHYSICAL_FOOTPRINT_LIMIT_BYTES = 5_476_083_302
 MEASURED_STEPS = 47
 GENERATED_TOKENS = 64
 FROZEN_TOKENS = [
-    5513, 6, 220, 220, 104980, 109120, 112723, 271, 248068, 198, 760, 1156,
-    369, 9859, 728, 1092, 264, 1248, 886, 314, 7132, 36412, 1414, 3254, 13,
-    6558, 728, 22903, 411, 1414, 15060, 13, 271, 21765, 506, 279, 1414, 11,
-    424, 7701, 310, 381, 264, 6379, 4055, 492, 22026, 314, 5587, 494, 5081,
-    4237, 5757, 321, 15005, 9238, 3658, 440, 15019, 3665, 11, 4055, 4105, 11,
+    5513,
+    6,
+    220,
+    220,
+    104980,
+    109120,
+    112723,
+    271,
+    248068,
+    198,
+    760,
+    1156,
+    369,
+    9859,
+    728,
+    1092,
+    264,
+    1248,
+    886,
+    314,
+    7132,
+    36412,
+    1414,
+    3254,
+    13,
+    6558,
+    728,
+    22903,
+    411,
+    1414,
+    15060,
+    13,
+    271,
+    21765,
+    506,
+    279,
+    1414,
+    11,
+    424,
+    7701,
+    310,
+    381,
+    264,
+    6379,
+    4055,
+    492,
+    22026,
+    314,
+    5587,
+    494,
+    5081,
+    4237,
+    5757,
+    321,
+    15005,
+    9238,
+    3658,
+    440,
+    15019,
+    3665,
+    11,
+    4055,
+    4105,
+    11,
 ]
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SUMMARIES = ROOT / ".runtime/agents/cache-capacity-ab/run-summaries.jsonl"
@@ -131,18 +190,14 @@ def _validate_run(run, position, errors):
             errors.append(f"{context}: expected arm {expected_arm!r}, got {arm!r}")
         capacity = _required(run, "cacheCapacity", context, errors)
         if capacity != expected_capacity or not _integer(capacity):
-            errors.append(
-                f"{context}: expected cacheCapacity {expected_capacity}, got {capacity!r}"
-            )
+            errors.append(f"{context}: expected cacheCapacity {expected_capacity}, got {capacity!r}")
     else:
         _required(run, "arm", context, errors)
         _required(run, "cacheCapacity", context, errors)
         errors.append(f"{context}: unexpected run beyond the seven-arm experiment")
 
     binary_sha = _required(run, "binarySha256", context, errors)
-    if binary_sha is not None and (
-        not isinstance(binary_sha, str) or not SHA256_PATTERN.fullmatch(binary_sha)
-    ):
+    if binary_sha is not None and (not isinstance(binary_sha, str) or not SHA256_PATTERN.fullmatch(binary_sha)):
         errors.append(f"{context}: binarySha256 must be 64 lowercase hexadecimal characters")
     binary_commit = _required(run, "binaryCommit", context, errors)
     if binary_commit is not None and (
@@ -160,10 +215,7 @@ def _validate_run(run, position, errors):
         elif (
             not isinstance(retry_reason, str)
             or not retry_reason.startswith(RETRY_REASON_PREFIX)
-            or any(
-                f"rank {rank}: run failed:" not in retry_reason
-                for rank in range(4)
-            )
+            or any(f"rank {rank}: run failed:" not in retry_reason for rank in range(4))
         ):
             errors.append(f"{context}: attempt 2 requires failed-attempt-1 retryReason evidence")
     elif "retryReason" in run:
@@ -174,9 +226,7 @@ def _validate_run(run, position, errors):
         if preflight is not None:
             errors.append(f"{context}: binaryPreflight must be an object")
     else:
-        expected_label = (
-            f"run{run_number}-attempt2" if attempt == 2 else f"run{run_number}"
-        )
+        expected_label = f"run{run_number}-attempt2" if attempt == 2 else f"run{run_number}"
         expected_labels = {expected_label, f"run{run_number}-attempt1"} if attempt == 1 else {expected_label}
         if preflight.get("label") not in expected_labels:
             errors.append(f"{context}: binaryPreflight label does not match run and attempt")
@@ -282,9 +332,7 @@ def _validate_run(run, position, errors):
     if len(measured_ns_values) == 4:
         actual_max_ns = max(measured_ns_values)
         if max_ns != actual_max_ns:
-            errors.append(
-                f"{context}: maxMeasuredNanoseconds {max_ns!r} != rank maximum {actual_max_ns}"
-            )
+            errors.append(f"{context}: maxMeasuredNanoseconds {max_ns!r} != rank maximum {actual_max_ns}")
         if _finite_number(rate, 0) and rate > 0:
             expected_rate = MEASURED_STEPS * 1_000_000_000 / actual_max_ns
             if not math.isclose(rate, expected_rate, rel_tol=1e-12, abs_tol=1e-12):
@@ -293,16 +341,11 @@ def _validate_run(run, position, errors):
                     "from 47 steps and the slowest rank"
                 )
     if len(footprint_values) == 4 and max_footprint != max(footprint_values):
-        errors.append(
-            f"{context}: maxPhysicalFootprintBytes {max_footprint!r} != "
-            f"rank maximum {max(footprint_values)}"
-        )
+        errors.append(f"{context}: maxPhysicalFootprintBytes {max_footprint!r} != rank maximum {max(footprint_values)}")
     if len(expert_values) == 4 and _finite_number(mean_experts, 0):
         actual_mean = math.fsum(expert_values) / 4
         if not math.isclose(mean_experts, actual_mean, rel_tol=1e-12, abs_tol=1e-12):
-            errors.append(
-                f"{context}: meanExpertsLoadSeconds {mean_experts} != rank mean {actual_mean}"
-            )
+            errors.append(f"{context}: meanExpertsLoadSeconds {mean_experts} != rank mean {actual_mean}")
 
 
 def _validate_tokens(runs, errors):
@@ -337,9 +380,7 @@ def _validate_repeated_arm_digests(runs, errors):
             and SHA256_PATTERN.fullmatch(rank["runDigest"])
         }
         if len(digests) > 1:
-            errors.append(
-                f"repeated {arm} arm at cacheCapacity {capacity}: runDigest values differ"
-            )
+            errors.append(f"repeated {arm} arm at cacheCapacity {capacity}: runDigest values differ")
 
 
 def analyze_file(path):
@@ -389,17 +430,19 @@ def analyze_file(path):
         b_rate = b["slowestRankTokensPerSecond"]
         a_experts = a["meanExpertsLoadSeconds"]
         b_experts = b["meanExpertsLoadSeconds"]
-        pairs.append({
-            "aRun": a_index,
-            "bRun": b_index,
-            "aTokensPerSecond": a_rate,
-            "bTokensPerSecond": b_rate,
-            "deltaBMinusATokensPerSecond": b_rate - a_rate,
-            "deltaBMinusAPercent": (b_rate - a_rate) / a_rate * 100,
-            "aMeanExpertsLoadSeconds": a_experts,
-            "bMeanExpertsLoadSeconds": b_experts,
-            "deltaBMinusAMeanExpertsLoadSeconds": b_experts - a_experts,
-        })
+        pairs.append(
+            {
+                "aRun": a_index,
+                "bRun": b_index,
+                "aTokensPerSecond": a_rate,
+                "bTokensPerSecond": b_rate,
+                "deltaBMinusATokensPerSecond": b_rate - a_rate,
+                "deltaBMinusAPercent": (b_rate - a_rate) / a_rate * 100,
+                "aMeanExpertsLoadSeconds": a_experts,
+                "bMeanExpertsLoadSeconds": b_experts,
+                "deltaBMinusAMeanExpertsLoadSeconds": b_experts - a_experts,
+            }
+        )
 
     deltas = [pair["deltaBMinusATokensPerSecond"] for pair in pairs]
     expert_deltas = [pair["deltaBMinusAMeanExpertsLoadSeconds"] for pair in pairs]
@@ -410,11 +453,7 @@ def analyze_file(path):
     b_repeat_span = max(rates_b) - min(rates_b)
     decision_span = max(REPEAT_SPAN_TOKENS_PER_SECOND, a_repeat_span, b_repeat_span)
     all_expert_pairs_improve = all(delta < 0 for delta in expert_deltas)
-    if (
-        all(delta > 0 for delta in deltas)
-        and mean_delta > decision_span
-        and all_expert_pairs_improve
-    ):
+    if all(delta > 0 for delta in deltas) and mean_delta > decision_span and all_expert_pairs_improve:
         verdict = "wins"
         reason = (
             "all three interleaved deltas are positive, their mean exceeds the historical "
@@ -436,10 +475,7 @@ def analyze_file(path):
         "schemaVersion": 1,
         "source": str(path),
         "configuration": {
-            "order": [
-                {"run": index, "arm": arm, "cacheCapacity": capacity}
-                for index, arm, capacity in EXPECTED
-            ],
+            "order": [{"run": index, "arm": arm, "cacheCapacity": capacity} for index, arm, capacity in EXPECTED],
             "binarySha256": next(iter(binaries))[0],
             "binaryCommit": next(iter(binaries))[1],
             "promptTokenCount": 256,
@@ -471,10 +507,7 @@ def analyze_file(path):
                 "attempt": run["attempt"],
                 "binaryCommit": run["binaryCommit"],
                 "binaryPreflight": run["binaryPreflight"],
-                **(
-                    {"retryReason": run["retryReason"]}
-                    if run["attempt"] == 2 else {}
-                ),
+                **({"retryReason": run["retryReason"]} if run["attempt"] == 2 else {}),
                 "slowestRankTokensPerSecond": run["slowestRankTokensPerSecond"],
                 "meanExpertsLoadSeconds": run["meanExpertsLoadSeconds"],
                 "maxPhysicalFootprintBytes": run["maxPhysicalFootprintBytes"],

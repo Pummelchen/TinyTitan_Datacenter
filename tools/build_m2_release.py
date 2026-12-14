@@ -54,11 +54,7 @@ def build_command(scratch: pathlib.Path) -> list[str]:
 
 
 def passed_flags(command: list[str], language_flag: str) -> list[str]:
-    return [
-        command[index + 1]
-        for index, value in enumerate(command[:-1])
-        if value == language_flag
-    ]
+    return [command[index + 1] for index, value in enumerate(command[:-1]) if value == language_flag]
 
 
 def _compiler_kind(words: list[str]) -> str | None:
@@ -74,8 +70,7 @@ def _compiler_kind(words: list[str]) -> str | None:
 
 def _require_sequence(words: list[str], flag: str, value: str, label: str) -> None:
     if not any(
-        word == flag and index + 1 < len(words) and words[index + 1] == value
-        for index, word in enumerate(words)
+        word == flag and index + 1 < len(words) and words[index + 1] == value for index, word in enumerate(words)
     ):
         raise BuildVerificationError(f"{label} compiler invocation lacks {flag} {value}")
 
@@ -113,42 +108,28 @@ def verify_compiler_log(log: str) -> dict[str, int]:
             if any("/TinyTitanDatacenter.build/" in word for word in words):
                 ttdd_swift += 1
                 if "-warnings-as-errors" not in words:
-                    raise BuildVerificationError(
-                        "TTDD Swift compiler invocation lacks -warnings-as-errors"
-                    )
+                    raise BuildVerificationError("TTDD Swift compiler invocation lacks -warnings-as-errors")
             if not any(
-                word == "-target"
-                and index + 1 < len(words)
-                and words[index + 1] in {TARGET, "arm64-apple-macos26.0"}
+                word == "-target" and index + 1 < len(words) and words[index + 1] in {TARGET, "arm64-apple-macos26.0"}
                 for index, word in enumerate(words)
             ):
-                raise BuildVerificationError(
-                    "Swift compiler invocation lacks the native arm64 target"
-                )
+                raise BuildVerificationError("Swift compiler invocation lacks the native arm64 target")
         else:
             words = expand_response_files(words)
             if "-O2" not in words:
                 raise BuildVerificationError(f"{kind.upper()} compiler invocation lacks -O2")
             if "-mcpu=apple-m2" not in words:
-                raise BuildVerificationError(
-                    f"{kind.upper()} compiler invocation lacks -mcpu=apple-m2"
-                )
+                raise BuildVerificationError(f"{kind.upper()} compiler invocation lacks -mcpu=apple-m2")
             has_arm64_arch = any(
-                word == "-arch"
-                and index + 1 < len(words)
-                and words[index + 1] == "arm64"
+                word == "-arch" and index + 1 < len(words) and words[index + 1] == "arm64"
                 for index, word in enumerate(words)
             )
             has_arm64_target = any(
-                word == "-target"
-                and index + 1 < len(words)
-                and words[index + 1] in {TARGET, "arm64-apple-macos26.0"}
+                word == "-target" and index + 1 < len(words) and words[index + 1] in {TARGET, "arm64-apple-macos26.0"}
                 for index, word in enumerate(words)
             )
             if not (has_arm64_arch or has_arm64_target):
-                raise BuildVerificationError(
-                    f"{kind.upper()} compiler invocation lacks the native arm64 architecture"
-                )
+                raise BuildVerificationError(f"{kind.upper()} compiler invocation lacks the native arm64 architecture")
     if counts["swift"] == 0:
         raise BuildVerificationError("build log contains no Swift compiler invocations")
     if ttdd_swift == 0:
@@ -159,9 +140,7 @@ def verify_compiler_log(log: str) -> dict[str, int]:
 def parse_lipo_archs(output: str) -> list[str]:
     architectures = output.split()
     if architectures != ["arm64"]:
-        raise BuildVerificationError(
-            f"artifact architectures must be exactly arm64, got {architectures!r}"
-        )
+        raise BuildVerificationError(f"artifact architectures must be exactly arm64, got {architectures!r}")
     return architectures
 
 
@@ -221,8 +200,7 @@ def run_capture(command: list[str], cwd: pathlib.Path = ROOT) -> str:
     )
     if completed.returncode != 0:
         raise BuildVerificationError(
-            f"command failed ({completed.returncode}): {shlex.join(command)}\n"
-            f"{completed.stdout}{completed.stderr}"
+            f"command failed ({completed.returncode}): {shlex.join(command)}\n{completed.stdout}{completed.stderr}"
         )
     return completed.stdout.strip()
 
@@ -329,14 +307,12 @@ def main() -> int:
         compiler_invocations=compiler_invocations,
         products=products,
     )
-    receipt["source_commit_time"] = datetime.datetime.fromtimestamp(
-        int(commit_time), datetime.timezone.utc
-    ).isoformat().replace("+00:00", "Z")
+    receipt["source_commit_time"] = (
+        datetime.datetime.fromtimestamp(int(commit_time), datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    )
     receipt["source_date_epoch"] = int(commit_time)
     temporary_receipt = OUTPUT_DIR / ".ttdd.build-receipt.json.tmp"
-    temporary_receipt.write_text(
-        json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    temporary_receipt.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(temporary_receipt, RECEIPT)
     print(f"artifact: {ARTIFACT}")
     print(f"receipt: {RECEIPT}")

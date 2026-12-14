@@ -10,9 +10,21 @@ def download(url: str, *, timeout: int, span: tuple[int, int] | None = None) -> 
     if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
         raise ValueError("model downloads require an HTTPS URL without embedded credentials")
     command = [
-        "curl", "--disable", "--fail", "--silent", "--location", "--globoff",
-        "--proto", "=https", "--proto-redir", "=https", "--retry", "4",
-        "--retry-all-errors", "--max-time", str(timeout),
+        "curl",
+        "--disable",
+        "--fail",
+        "--silent",
+        "--location",
+        "--globoff",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--retry",
+        "4",
+        "--retry-all-errors",
+        "--max-time",
+        str(timeout),
     ]
     if span is not None:
         start, end = span
