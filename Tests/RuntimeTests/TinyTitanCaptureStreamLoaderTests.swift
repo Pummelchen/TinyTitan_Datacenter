@@ -80,11 +80,12 @@ final class TinyTitanCaptureStreamLoaderTests: XCTestCase {
     func testRejectsIncompleteTensorProbeCapture() throws {
         let root = try makeValidCapture()
         defer { try? FileManager.default.removeItem(at: root) }
-        try Data([0, 0]).write(to: root.appendingPathComponent("pos1/embed.f16"))
+        try Data([0]).write(to: root.appendingPathComponent("pos1/embed.f16"))
+        try Data("11\n".utf8).write(to: root.appendingPathComponent("pos1/token.txt"))
         try rewriteManifest(root: root, activationPositions: [1])
 
         XCTAssertThrowsError(try TinyTitanCaptureStreamLoader.open(root: root)) {
-            XCTAssertEqual($0 as? TinyTitanCaptureLoaderError, .invalidArtifact("pos1/token.txt"))
+            XCTAssertEqual($0 as? TinyTitanCaptureLoaderError, .invalidTensor("pos1/embed.f16"))
         }
     }
 

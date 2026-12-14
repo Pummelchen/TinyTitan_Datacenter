@@ -332,14 +332,30 @@ final class PrefillExecutionTests: XCTestCase {
 
     private func makeExpert(expert: Int, columns: Int, channels: Int) -> UnshardedRawExpert {
         var tensors: [String: Data] = [:]
-        for stem in ["gate", "up"] {
-            tensors[stem] = Data(repeating: 0, count: channels * columns / 2)
-            tensors["\(stem)_scales"] = Data(repeating: 0, count: channels * (columns / 64) * 2)
-            tensors["\(stem)_biases"] = Data(repeating: 0, count: channels * (columns / 64) * 2)
+        let groups = columns / 64
+        let downGroups = channels / 64
+        func weights(_ count: Int, seed: Int) -> Data {
+            Data((0..<count).map { UInt8((seed + $0 * 7) & 0xFF) })
         }
-        tensors["down"] = Data(repeating: 0, count: columns * channels / 2)
-        tensors["down_scales"] = Data(repeating: 0, count: columns * (channels / 64) * 2)
-        tensors["down_biases"] = Data(repeating: 0, count: columns * (channels / 64) * 2)
+        func bf16Values(_ count: Int, base: Float, step: Float) -> Data {
+            var data = Data(repeating: 0, count: count * 2)
+            for index in 0..<count {
+                putBF16(base + Float(index) * step, into: &data, at: index * 2)
+            }
+            return data
+        }
+        for (stem, seed) in [("gate", expert * 3 + 1), ("up", expert * 3 + 2)] {
+            tensors[stem] = weights(channels * columns / 2, seed: seed)
+            tensors["\(stem)_scales"] = bf16Values(
+                channels * groups, base: 0.002 + Float(expert) * 0.0001, step: 0.00001)
+            tensors["\(stem)_biases"] = bf16Values(
+                channels * groups, base: -0.01, step: 0.00002)
+        }
+        tensors["down"] = weights(columns * channels / 2, seed: expert * 3 + 3)
+        tensors["down_scales"] = bf16Values(
+            columns * downGroups, base: 0.002 + Float(expert) * 0.0001, step: 0.00001)
+        tensors["down_biases"] = bf16Values(
+            columns * downGroups, base: -0.01, step: 0.00002)
         return UnshardedRawExpert(layer: 0, expert: expert, tensors: tensors)
     }
 

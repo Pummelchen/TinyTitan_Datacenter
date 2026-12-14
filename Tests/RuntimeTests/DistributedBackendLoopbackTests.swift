@@ -17,6 +17,9 @@ final class DistributedBackendLoopbackTests: XCTestCase {
         }
         let transports = try Self.connect(basePort: 46320)
         defer { for transport in transports { transport.close() } }
+        let coordinated = DistributedCoordinatedTransport(
+            transport: transports[0], reconnect: { transports[0] })
+        XCTAssertTrue(coordinated.validatesFiniteReductionOutput)
         let caches = (0..<4).map { _ in SynchronizedGlobalExpertCache(capacity: 16) }
         let executors = (0..<4).map {
             DistributedLayerExecutor(rank: fixtures[$0].rank, backend: backends[$0], allReduce: transports[$0], cache: caches[$0])

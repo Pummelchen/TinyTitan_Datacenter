@@ -1591,11 +1591,23 @@ static void *wt_receiver_main(void *argument) {
       }
       ssize_t offset = 0;
       while (offset + (ssize_t)sizeof(struct bpf_hdr) <= length) {
+        if (channel->closed) break;
         const struct bpf_hdr *bpf = (const struct bpf_hdr *)(l2_buffer + offset);
+        size_t header_length = bpf->bh_hdrlen;
         size_t captured = bpf->bh_caplen;
-        if (captured >= WTB4_L2_HEADER_SIZE + WTB4_HDR_SIZE &&
-            offset + (ssize_t)bpf->bh_hdrlen + (ssize_t)captured <= length) {
-          const uint8_t *frame = l2_buffer + offset + bpf->bh_hdrlen;
+        size_t remaining = (size_t)(length - offset);
+        if (header_length < sizeof(struct bpf_hdr) || header_length > remaining ||
+            captured > remaining - header_length) {
+          receiver_error = EPROTO;
+          goto finished;
+        }
+        size_t record_length = BPF_WORDALIGN(header_length + captured);
+        if (record_length == 0 || record_length > remaining) {
+          receiver_error = EPROTO;
+          goto finished;
+        }
+        if (captured >= WTB4_L2_HEADER_SIZE + WTB4_HDR_SIZE) {
+          const uint8_t *frame = l2_buffer + offset + header_length;
           uint16_t ethertype = (uint16_t)(((uint16_t)frame[12] << 8) | frame[13]);
           if (ethertype == WTB4_L2_ETHERTYPE && memcmp(frame, channel->local_mac, 6U) == 0 &&
               wt_source_is_peer(channel, frame + 6)) {
@@ -1622,7 +1634,7 @@ static void *wt_receiver_main(void *argument) {
                     frame[10], frame[11]);
           }
         }
-        offset += BPF_WORDALIGN(bpf->bh_hdrlen + bpf->bh_caplen);
+        offset += (ssize_t)record_length;
       }
       if (saw_inbound_data) {
         spin_until_us = channel->bpf_spin_us ? wt_now_us() + channel->bpf_spin_us : 0ULL;

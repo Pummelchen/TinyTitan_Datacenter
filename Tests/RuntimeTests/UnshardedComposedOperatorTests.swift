@@ -357,18 +357,24 @@ final class UnshardedComposedOperatorTests: XCTestCase {
                     } / sqrt(Float(geometry.hiddenDim))))
             let root = sqrt(max(abs(score), 1e-6))
             let gate = Float(Float16(1 / (1 + exp(-(score < 0 ? -root : root)))))
-            for column in [0, 1, 127, 2559] {
+            var expectedGated = [Float](repeating: 0, count: wide)
+            for column in 0..<geometry.hiddenDim {
                 let index = stream * geometry.hiddenDim + column
-                let expectedGated = Float(Float16(value[column] * gate))
-                XCTAssertEqual(result.gated[index], expectedGated, accuracy: 0)
+                expectedGated[index] = Float(Float16(value[column] * gate))
+            }
+            for column in 0..<geometry.hiddenDim {
+                let index = stream * geometry.hiddenDim + column
+                let expectedNormalized = normalized(expectedGated, normConv, stream, column)
+                XCTAssertEqual(result.gated[index], expectedGated[index], accuracy: 0)
+                XCTAssertEqual(result.normalized[index], expectedNormalized, accuracy: 0)
                 let convolutionAccumulator =
                     conv[index * 4] * Float(history[0][index])
                     + conv[index * 4 + 1] * Float(history[3][index])
                     + conv[index * 4 + 2] * Float(history[6][index])
-                    + conv[index * 4 + 3] * result.normalized[index]
+                    + conv[index * 4 + 3] * expectedNormalized
                 let expectedConvolution = Float(Float16(convolutionAccumulator / (1 + exp(-convolutionAccumulator))))
                 XCTAssertEqual(result.convolution[index], expectedConvolution, accuracy: 0)
-                let firstAddition = Float16(Float(residual[index]) + expectedGated)
+                let firstAddition = Float16(Float(residual[index]) + expectedGated[index])
                 let expected = Float16(Float(firstAddition) + expectedConvolution)
                 XCTAssertEqual(result.residual[index], expected)
             }
