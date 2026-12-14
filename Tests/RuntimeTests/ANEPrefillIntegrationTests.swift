@@ -39,7 +39,7 @@ final class ANEPrefillIntegrationTests: XCTestCase {
             ),
             layers: [0, 3]
         )
-        XCTAssertEqual(registry.count, 15)
+        XCTAssertEqual(registry.count, 16)
         XCTAssertNotNil(registry.partition(layer: 3, stage: .hcMLPUp))
         XCTAssertEqual(registry.partition(layer: 3, stage: .hcMLPUp)?.descriptor.batchSize, 8)
         XCTAssertEqual(registry.partition(layer: 3, stage: .hcMLPUp)?.descriptor.inputCols, 4096)

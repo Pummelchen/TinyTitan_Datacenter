@@ -42,6 +42,11 @@ public final class PipelineStageBatchScratch: @unchecked Sendable {
     let qsaIQBuf: MTLBuffer
     let qsaIKBuf: MTLBuffer
     let qsaQIdxFP16Buf: MTLBuffer
+    /// Per-token snapshot of the raw indexer ring as it exists at that token's
+    /// position. The batch indexer kernel reads `rawCurrentKeys[b]`, so tokens
+    /// sharing a stream (sequential prompt tokens) must not observe a ring that
+    /// later tokens in the same batch have already overwritten.
+    let qsaRawSnapshotBuffers: [MTLBuffer]
     let qsaScoresBuf: MTLBuffer
     let qsaKeepBuf: MTLBuffer
     let qsaAttnBuf: MTLBuffer
@@ -115,6 +120,10 @@ public final class PipelineStageBatchScratch: @unchecked Sendable {
         self.qsaIQBuf = try context.makeSharedBuffer(byteCount: B * iqRows * 4)
         self.qsaIKBuf = try context.makeSharedBuffer(byteCount: B * ikRows * 4)
         self.qsaQIdxFP16Buf = try context.makeSharedBuffer(byteCount: B * iqRows * 2)
+        let rawIndexBytes = PipelineStageFullEngine.indexerCompressRatio * PipelineStageFullEngine.indexerHeadDim * 2
+        self.qsaRawSnapshotBuffers = try (0..<B).map { _ in
+            try context.makeSharedBuffer(byteCount: rawIndexBytes)
+        }
         self.qsaScoresBuf = try context.makeSharedBuffer(byteCount: B * scoreStride)
         self.qsaKeepBuf = try context.makeSharedBuffer(byteCount: B * keepStride)
         self.qsaAttnBuf = try context.makeSharedBuffer(
@@ -329,9 +338,14 @@ extension PipelineStageFullEngine {
                     try applyPLEBatchInPlace(scratch: scratchA, streamIndices: sA, gatheredPLEs: pA_ple)
                 }
                 // GPU runs CB1(A, layer+1) while NVMe is still streaming/finishing B's misses!
-                // Reset pin generation on layer+1 so pinned slots never accumulate across layers.
+                // Reset pin generation on layer+1 so pinned slots never accumulate across layers, but
+                // B(layer)'s phase 2 has not been encoded yet. Re-pin B's experts at the new generation
+                // before A's misses can evict them. They are guaranteed present, so this resolve is
+                // all-hits and starts no NVMe I/O.
+                let carryoverExpertIDs = scratchB.expertBatchBuffers.plan.slices.map { Int($0.expertID) }
                 waitA = try executeLayerPhase1AndStartIO(
-                    scratch: scratchA, streamIndices: sA, layer: layer + 1, positions: pA, resetPin: true)
+                    scratch: scratchA, streamIndices: sA, layer: layer + 1, positions: pA, resetPin: true,
+                    carryoverLayer: layer, carryoverExpertIDs: carryoverExpertIDs)
             }
             try executeLayerPhase2MoE(
                 scratch: scratchB, batchSize: half, layer: layer, ioWaitVal: waitB,
@@ -396,7 +410,9 @@ extension PipelineStageFullEngine {
         streamIndices: [Int],
         layer: Int,
         positions: [Int],
-        resetPin: Bool
+        resetPin: Bool,
+        carryoverLayer: Int? = nil,
+        carryoverExpertIDs: [Int] = []
     ) throws -> UInt64? {
         let B = streamIndices.count
         let D = Self.hiddenDim
@@ -437,6 +453,7 @@ extension PipelineStageFullEngine {
             let localV = Self.gdnValueHeads * Self.gdnValueDim
             let qkvCount = localQ * 2 + localV
             let repeatFactor = Self.gdnValueHeads / Self.gdnKeyHeads
+            let hasDuplicateStream = Set(streamIndices).count != streamIndices.count
 
             // Fused Single-CB GDN: Attn HC Read + QKV/Z/A/B + Conv + PrepQK + Delta + PerHeadNorm + OutProj + Attn HC Write + MLP HC Read + Router!
             let convStates = streamIndices.map { streams[$0].gdnConvStates[gdnIdx] }
@@ -471,17 +488,49 @@ extension PipelineStageFullEngine {
                 try MetalOps.encodeInlineQ8GEMM(
                     context: context, commandBuffer: cb, tiles: bW, x: scratch.hcOutBuf, y: scratch.gdnBBuf, rows: Self.gdnValueHeads,
                     cols: D, tokenCount: B)
-                try MetalOps.encodeGDNConvDecodeBatch(
-                    context: context, commandBuffer: cb, x: scratch.gdnQKVBuf, states: convStates, weightBF16: convW,
-                    out: scratch.gdnConvOutBuf, channels: qkvCount, roundToFP16: true)
+                if hasDuplicateStream {
+                    // Sequential prompt tokens share one conv state MTLBuffer. Encode each token as its
+                    // own serial compute encoder in batch order so token b+1 observes token b's state,
+                    // rather than the concurrent batch encoder racing on the shared state.
+                    for b in 0..<B {
+                        try MetalOps.encodeGDNConvDecode(
+                            context: context, commandBuffer: cb,
+                            x: scratch.gdnQKVBuf, xOffset: b * qkvCount * 4,
+                            state: convStates[b], weightBF16: convW,
+                            out: scratch.gdnConvOutBuf, outOffset: b * qkvCount * 4,
+                            channels: qkvCount, roundToFP16: true)
+                    }
+                } else {
+                    try MetalOps.encodeGDNConvDecodeBatch(
+                        context: context, commandBuffer: cb, x: scratch.gdnQKVBuf, states: convStates, weightBF16: convW,
+                        out: scratch.gdnConvOutBuf, channels: qkvCount, roundToFP16: true)
+                }
                 try MetalOps.encodeGDNPrepQKDecayBetaBatch(
                     context: context, commandBuffer: cb, convOut: scratch.gdnConvOutBuf, a: scratch.gdnABuf, b: scratch.gdnBBuf,
                     aLogBF16: aLogW, dtBiasBF16: dtBiasW, decay: scratch.gdnDecayBuf, beta: scratch.gdnBetaBuf, qkvCount: qkvCount,
                     keyHeads: Self.gdnKeyHeads, valueHeads: Self.gdnValueHeads, keyDim: Self.gdnKeyDim, batchSize: B)
-                try MetalOps.encodeGDNDeltaDecodeBatch(
-                    context: context, commandBuffer: cb, convOut: scratch.gdnConvOutBuf, qkvCount: qkvCount, localQ: localQ,
-                    decay: scratch.gdnDecayBuf, beta: scratch.gdnBetaBuf, states: recStates, y: scratch.gdnYBuf,
-                    localHeads: Self.gdnValueHeads, keyDim: Self.gdnKeyDim, valueDim: Self.gdnValueDim, qkRepeat: repeatFactor)
+                if hasDuplicateStream {
+                    // Same ordering requirement for the recurrent state: serialize per-stream tokens.
+                    for b in 0..<B {
+                        let qkvOffset = b * qkvCount * 4
+                        let headOffset = b * Self.gdnValueHeads * 4
+                        try MetalOps.encodeGDNDeltaDecode(
+                            context: context, commandBuffer: cb,
+                            q: scratch.gdnConvOutBuf, qOffset: qkvOffset,
+                            k: scratch.gdnConvOutBuf, kOffset: qkvOffset + localQ * 4,
+                            v: scratch.gdnConvOutBuf, vOffset: qkvOffset + localQ * 2 * 4,
+                            decay: scratch.gdnDecayBuf, decayOffset: headOffset,
+                            beta: scratch.gdnBetaBuf, betaOffset: headOffset,
+                            state: recStates[b], y: scratch.gdnYBuf, yOffset: b * localV * 4,
+                            localHeads: Self.gdnValueHeads, keyDim: Self.gdnKeyDim,
+                            valueDim: Self.gdnValueDim, qkRepeat: repeatFactor)
+                    }
+                } else {
+                    try MetalOps.encodeGDNDeltaDecodeBatch(
+                        context: context, commandBuffer: cb, convOut: scratch.gdnConvOutBuf, qkvCount: qkvCount, localQ: localQ,
+                        decay: scratch.gdnDecayBuf, beta: scratch.gdnBetaBuf, states: recStates, y: scratch.gdnYBuf,
+                        localHeads: Self.gdnValueHeads, keyDim: Self.gdnKeyDim, valueDim: Self.gdnValueDim, qkRepeat: repeatFactor)
+                }
                 try MetalOps.encodeGDNPerHeadNormBatch(
                     context: context, commandBuffer: cb, y: scratch.gdnYBuf, z: scratch.gdnZBuf, weightBF16: gdnNormW,
                     out: scratch.gdnGatedBuf, vHeads: Self.gdnValueHeads, headDim: Self.gdnValueDim, batchSize: B, roundToFP16: true)
@@ -619,6 +668,10 @@ extension PipelineStageFullEngine {
                         pooledDst[col] = Float16(sum / Float(Self.indexerCompressRatio))
                     }
                 }
+                guard scratch.qsaRawSnapshotBuffers[b].length >= rawBuf.length else {
+                    throw PipelineFullEngineError.invalidShape("QSA raw indexer snapshot buffer is too small")
+                }
+                memcpy(scratch.qsaRawSnapshotBuffers[b].contents(), rawBuf.contents(), rawBuf.length)
             }
 
             // CB 2: Per-token Indexer + SparseAttn + Batched O_proj GEMM + Attn HC Write + MLP HC Read + Router GEMM
@@ -636,7 +689,7 @@ extension PipelineStageFullEngine {
                 let vScales = streamIndices.map { streams[$0].qsaVScales[qsaIdx] }
                 let vBiases = streamIndices.map { streams[$0].qsaVBiases[qsaIdx] }
                 let pooledKeys = streamIndices.map { streams[$0].qsaPooledIndexKeys[qsaIdx] }
-                let rawKeys = streamIndices.map { streams[$0].qsaRawIndexKeys[qsaIdx] }
+                let rawKeys = scratch.qsaRawSnapshotBuffers
                 try MetalOps.encodeQSAIndexerAndAttentionBatch(
                     context: context, commandBuffer: cb,
                     qIdx: scratch.qsaQIdxFP16Buf, iqBytes: iqRows * 2,
@@ -725,7 +778,21 @@ extension PipelineStageFullEngine {
                 uniqueExperts.append(r.expertID)
             }
         }
-        let (slots, ioWaitVal) = try resolveAndLoadExpertsAsync(layer: UInt8(layer), expertIDs: uniqueExperts, resetPin: resetPin)
+        var carryoverPinConsumed = false
+        if resetPin, !carryoverExpertIDs.isEmpty {
+            guard let carryLayer = carryoverLayer else {
+                throw PipelineFullEngineError.invalidShape("expert pin carry-over requires a layer")
+            }
+            let carried = try resolveAndLoadExpertsAsync(
+                layer: UInt8(carryLayer), expertIDs: carryoverExpertIDs, resetPin: true)
+            guard carried.waitEventValue == nil else {
+                throw PipelineFullEngineError.invalidShape(
+                    "expert pin carry-over on layer \(carryLayer) unexpectedly required NVMe I/O")
+            }
+            carryoverPinConsumed = true
+        }
+        let (slots, ioWaitVal) = try resolveAndLoadExpertsAsync(
+            layer: UInt8(layer), expertIDs: uniqueExperts, resetPin: resetPin && !carryoverPinConsumed)
         let gateUpBytes = UInt64(640 * 2 * (D / 64) * 36)
         var availableSlices: [PrefillExpertSliceDescriptor] = []
         availableSlices.reserveCapacity(uniqueExperts.count)
@@ -754,6 +821,9 @@ extension PipelineStageFullEngine {
         let D = Self.hiddenDim
         let W = Self.wideDim
         let S = Self.hcStreams
+        if let ioWaitVal {
+            try waitForAsyncExpertIO(ioWaitVal)
+        }
         let mlpInject = try denseBuffer(named: "model.language_model.layers.\(layer).mlp_hyper_connection.block_inject_weight.weight")
         let batchBuffers = scratch.expertBatchBuffers
 

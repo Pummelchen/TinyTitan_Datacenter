@@ -62,49 +62,47 @@ final class OpenAIServiceTransportTests: XCTestCase {
     }
 
     func testObservedNonMonotonicTokenBoundaryRemainsExact() async throws {
-        let root = FileManager.default.homeDirectoryForCurrentUser
-            .appending(path: "Downloads/TTDD/models/qwen38-flash-next-hybrid/tokenizer")
-        guard FileManager.default.fileExists(atPath: root.appendingPathComponent("tokenizer.json").path) else {
-            throw XCTSkip("installed model tokenizer is unavailable")
-        }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-openai-byte-tokenizer-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeByteLevelTokenizerFixture(at: root)
         let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
-        let observed = [17397, 488, 198, 1112, 830, 25, 1286, 283, 220, 18, 13, 24, 950, 434, 49684, 234]
+        // Partial UTF-8 byte tokens decode to a replacement character alone and
+        // to the completed scalar once the following byte token arrives, so the
+        // incremental window cannot be extended monotonically.
+        let observed = [0, 1, 0, 1, 0, 1]
         var decoder = QwenIncrementalDetokenizer(tokenizer: tokenizer)
-        do {
-            for token in observed { _ = try decoder.append(token) }
-        } catch {
-            print("DETOKENIZER emitted=\(String(reflecting: decoder.text))")
-            print("DETOKENIZER canonical=\(String(reflecting: tokenizer.decode(observed)))")
-            throw error
+        XCTAssertNoThrow(try decoder.append(0))
+        for token in observed.dropFirst() {
+            XCTAssertNoThrow(try decoder.append(token))
         }
         XCTAssertEqual(decoder.text, tokenizer.decode(observed))
         XCTAssertEqual(try decoder.finish(), "")
     }
 
     func testNonMonotonicTokenStreamNeverFailsAndFinishesExact() async throws {
-        let root = FileManager.default.homeDirectoryForCurrentUser
-            .appending(path: "Downloads/TTDD/models/qwen38-flash-next-hybrid/tokenizer")
-        guard FileManager.default.fileExists(atPath: root.appendingPathComponent("tokenizer.json").path) else {
-            throw XCTSkip("installed model tokenizer is unavailable")
-        }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-openai-byte-stream-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeByteLevelTokenizerFixture(at: root)
         let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
-        // Tail of the sequence that aborted an 8,205-token promoted-weight answer
-        // with `nonMonotonicDetokenization(token: 29545)`.
-        let observed = [8553, 8, 735, 189551, 318, 28767, 8, 735, 198, 91, 5342, 735, 2765, 248, 254, 29545]
+        // Long enough to exercise the rolling-window re-anchor as well as the
+        // partial code-point hold-back.
+        let observed = [0, 1, 0, 1, 0, 1, 0, 1, 0, 1]
         var decoder = QwenIncrementalDetokenizer(tokenizer: tokenizer)
         for token in observed {
             XCTAssertNoThrow(try decoder.append(token))
         }
-        _ = try decoder.finish()
+        XCTAssertEqual(decoder.text, tokenizer.decode(observed, skipSpecialTokens: true))
+        XCTAssertEqual(try decoder.finish(), "")
         XCTAssertEqual(decoder.text, tokenizer.decode(observed, skipSpecialTokens: true))
     }
 
     func testChatTemplateHonoursReasoningEffortAndThinkingSwitch() async throws {
-        let root = FileManager.default.homeDirectoryForCurrentUser
-            .appending(path: "Downloads/TTDD/models/qwen38-flash-next-hybrid/tokenizer")
-        guard FileManager.default.fileExists(atPath: root.appendingPathComponent("tokenizer.json").path) else {
-            throw XCTSkip("installed model tokenizer is unavailable")
-        }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-openai-reasoning-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeTokenizerFixture(at: root, template: Self.reasoningTemplate)
         let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
         let messages = [
             QwenChatMessage(role: "system", content: "Be brief."),
@@ -141,11 +139,10 @@ final class OpenAIServiceTransportTests: XCTestCase {
     }
 
     func testPreserveThinkingRendersPriorReasoningIntoThePrompt() async throws {
-        let root = FileManager.default.homeDirectoryForCurrentUser
-            .appending(path: "Downloads/TTDD/models/qwen38-flash-next-hybrid/tokenizer")
-        guard FileManager.default.fileExists(atPath: root.appendingPathComponent("tokenizer.json").path) else {
-            throw XCTSkip("installed model tokenizer is unavailable")
-        }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-openai-preserve-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeTokenizerFixture(at: root, template: Self.reasoningTemplate)
         let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
         let history = [
             QwenChatMessage(role: "user", content: "hi"),
@@ -283,24 +280,110 @@ final class OpenAIServiceTransportTests: XCTestCase {
         XCTAssertEqual(received.data, payload)
     }
 
-    private static func makeTokenizerFixture(at root: URL) throws {
+    private static let chatMLTemplate =
+        "{%- for message in messages %}{{ '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}{% endfor %}{{ '<|im_start|>assistant\\n' }}"
+
+    private static let reasoningTemplate = [
+        "{%- for message in messages -%}",
+        "{%- if message.role == 'system' -%}",
+        "{{- '<|im_start|>system\\n' -}}",
+        "{%- if enable_thinking is undefined or enable_thinking is true -%}",
+        "{{- 'Reasoning effort is set to ' -}}",
+        "{{- reasoning_effort | default('xhigh') -}}",
+        "{{- '.\\n\\n' -}}",
+        "{%- endif -%}",
+        "{%- else -%}",
+        "{{- '<|im_start|>' + message.role + '\\n' -}}",
+        "{%- endif -%}",
+        "{%- if message.role == 'assistant' and message.reasoning_content is defined and preserve_thinking is defined and preserve_thinking is true -%}",
+        "{{- '<think>\\n' + message.reasoning_content + '\\n</think>\\n\\n' -}}",
+        "{%- endif -%}",
+        "{{- message.content + '<|im_end|>\\n' -}}",
+        "{%- endfor -%}",
+        "{%- if add_generation_prompt -%}",
+        "{{- '<|im_start|>assistant\\n' -}}",
+        "{%- if enable_thinking is defined and enable_thinking is false -%}",
+        "{{- '<think>\\n\\n</think>\\n\\n' -}}",
+        "{%- else -%}",
+        "{{- '<think>\\n' -}}",
+        "{%- endif -%}",
+        "{%- endif -%}"
+    ].joined()
+
+    private static func makeTokenizerFixture(at root: URL, template: String? = nil) throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        // A lossless character-level BPE vocabulary keeps arbitrary chat content
+        // (spaces, punctuation, newlines) intact across the template encode/decode.
+        var vocab: [String: Int] = ["a": 0, "b": 1, "ab": 2]
+        let printable =
+            " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+        var nextID = 8
+        for character in printable {
+            let token = String(character)
+            if vocab[token] == nil {
+                vocab[token] = nextID
+                nextID += 1
+            }
+        }
+        if vocab["\n"] == nil {
+            vocab["\n"] = nextID
+            nextID += 1
+        }
+        let addedTokens: [[String: Any]] = [
+            [
+                "id": 3, "content": "<|im_start|>system\n", "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
+            ],
+            [
+                "id": 4, "content": "<|im_start|>user\n", "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
+            ],
+            [
+                "id": 5, "content": "<|im_start|>assistant\n", "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
+            ],
+            [
+                "id": 6, "content": "<|im_end|>\n", "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
+            ],
+            [
+                "id": 7, "content": " a", "special": false,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
+            ]
+        ]
+        let model: [String: Any] = [
+            "type": "BPE", "dropout": NSNull(), "unk_token": NSNull(),
+            "continuing_subword_prefix": "", "end_of_word_suffix": "",
+            "fuse_unk": false, "byte_fallback": false,
+            "vocab": vocab, "merges": ["a b"]
+        ]
+        let tokenizerJSON: [String: Any] = [
+            "version": "1.0", "truncation": NSNull(), "padding": NSNull(),
+            "added_tokens": addedTokens, "normalizer": NSNull(),
+            "pre_tokenizer": NSNull(), "post_processor": NSNull(),
+            "decoder": NSNull(), "model": model
+        ]
+        try JSONSerialization.data(withJSONObject: tokenizerJSON, options: [.sortedKeys])
+            .write(to: root.appendingPathComponent("tokenizer.json"))
+        try Data("{\"tokenizer_class\":\"PreTrainedTokenizerFast\"}".utf8)
+            .write(to: root.appendingPathComponent("tokenizer_config.json"))
+        try Data((template ?? chatMLTemplate).utf8)
+            .write(to: root.appendingPathComponent("chat_template.jinja"))
+    }
+
+    private static func makeByteLevelTokenizerFixture(at root: URL) throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        // GPT-2 byte-level tokens for the two UTF-8 bytes of a single non-ASCII
+        // scalar: each token alone is an incomplete byte sequence.
         let tokenizerJSON = """
-            {"version":"1.0","truncation":null,"padding":null,"added_tokens":[
-            {"id":3,"content":"<|im_start|>system\\n","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},
-            {"id":4,"content":"<|im_start|>user\\n","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},
-            {"id":5,"content":"<|im_start|>assistant\\n","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},
-            {"id":6,"content":"<|im_end|>\\n","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},
-            {"id":7,"content":" a","special":false,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false}],
-            "normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,
-            "model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false,"vocab":{"a":0,"b":1,"ab":2},"merges":["a b"]}}
+            {"version":"1.0","truncation":null,"padding":null,"added_tokens":[],
+            "normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,
+            "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false},
+            "model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false,"vocab":{"\\u00c3":0,"\\u00a9":1},"merges":[]}}
             """
         try Data(tokenizerJSON.utf8).write(to: root.appendingPathComponent("tokenizer.json"))
         try Data("{\"tokenizer_class\":\"PreTrainedTokenizerFast\"}".utf8)
             .write(to: root.appendingPathComponent("tokenizer_config.json"))
-        let template =
-            "{%- for message in messages %}{{ '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}{% endfor %}{{ '<|im_start|>assistant\\n' }}"
-        try Data(template.utf8).write(to: root.appendingPathComponent("chat_template.jinja"))
     }
 
     private static func connect(port: UInt16) throws -> Int32 {

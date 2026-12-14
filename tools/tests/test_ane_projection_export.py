@@ -109,21 +109,29 @@ class ANEProjectionPlacementTests(unittest.TestCase):
                 if not tensor.endswith(suffix):
                     self.fail(f"Expected {suffix!r} suffix on {tensor!r}")
 
-    def test_shared_stage_cluster_assembles_full_up_and_down(self) -> None:
+    def test_shared_stage_cluster_assembles_full_gate_up_and_down(self) -> None:
         cluster = CLUSTER_ROOT
-        for stage, shape in (("moeSharedUp", (640, 40, 68)), ("moeSharedDown", (2560, 10, 68))):
+        for stage, shape in (
+            ("moeSharedUp", (640, 40, 68)),
+            ("moeSharedGateProj", (640, 40, 68)),
+            ("moeSharedDown", (2560, 10, 68)),
+        ):
             with self.subTest(stage=stage):
                 full, rank, tensor, _ = exporter.load_shared_stage_cluster(cluster, 0, stage)
                 check.equal(rank, 0)
                 check.equal(full.shape, shape)
-                suffix = "shared_expert.up_proj.weight" if stage == "moeSharedUp" else "shared_expert.down_proj.weight"
+                suffix = {
+                    "moeSharedUp": "shared_expert.up_proj.weight",
+                    "moeSharedGateProj": "shared_expert.gate_proj.weight",
+                    "moeSharedDown": "shared_expert.down_proj.weight",
+                }[stage]
                 if not tensor.endswith(suffix):
                     self.fail(f"Expected {suffix!r} suffix on {tensor!r}")
                 for rank_index in range(4):
                     local, _, _, _ = exporter.load_shared_stage(cluster / f"node{rank_index + 1}", 0, stage)
                     start = exporter.shared_channel_start(0, rank_index)
                     channels = exporter.shared_channels(0, rank_index)
-                    if stage == "moeSharedUp":
+                    if stage in ("moeSharedUp", "moeSharedGateProj"):
                         assembled = full[start : start + channels]
                     else:
                         assembled = full[:, start // 64 : (start + channels) // 64]

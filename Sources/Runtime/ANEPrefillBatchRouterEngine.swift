@@ -33,7 +33,7 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
     private var dispatchedLayers: UInt64 = 0
     private var hwActiveLayers: UInt64 = 0
 
-    public static func loadIfAvailable(packageRoot: URL, rank: Rank) -> ANEPrefillBatchRouterEngine? {
+    public static func loadIfAvailable(packageRoot: URL, rank: Rank) throws -> ANEPrefillBatchRouterEngine? {
         guard isEnabled else { return nil }
         let candidates: [URL] = [
             packageRoot.deletingLastPathComponent().deletingLastPathComponent()
@@ -50,58 +50,31 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
         else {
             return nil
         }
-        return try? ANEPrefillBatchRouterEngine(modelsDirectory: dir, rank: rank)
+        return try ANEPrefillBatchRouterEngine(modelsDirectory: dir, rank: rank)
     }
 
     public init(modelsDirectory: URL, rank: Rank) throws {
         let cfg = MLModelConfiguration()
         cfg.computeUnits = .cpuAndNeuralEngine
 
-        // Strictly verify `.neuralEngine` placement on layer_0 via MLComputePlan before loading!
-        let l0URL = modelsDirectory.appending(path: "layer_0.mlmodelc", directoryHint: .isDirectory)
-        let sem = DispatchSemaphore(value: 0)
-        final class PlanResultBox: @unchecked Sendable { var error: (any Error)? }
-        let box = PlanResultBox()
-        Task.detached {
-            do {
-                let innerCfg = MLModelConfiguration()
-                innerCfg.computeUnits = .cpuAndNeuralEngine
-                let plan = try await MLComputePlan.load(contentsOf: l0URL, configuration: innerCfg)
-                guard case .program(let program) = plan.modelStructure,
-                    let main = program.functions["main"]
-                else {
-                    throw ANEPrefillError.invalidModel("ane-prefill-b64 main")
-                }
-                for op in main.block.operations {
-                    let opName = op.operatorName.split(separator: ".").last ?? ""
-                    if opName == "const"
-                        || opName.hasPrefix("constexpr_")
-                        || opName == "cast"
-                    {
-                        continue
-                    }
-                    guard let usage = plan.deviceUsage(for: op),
-                        case .neuralEngine = usage.preferred
-                    else {
-                        throw ANEPrefillError.unqualifiedOperation(op.operatorName)
-                    }
-                }
-            } catch {
-                box.error = error
-            }
-            sem.signal()
-        }
-        sem.wait()
-        if let err = box.error { throw err }
-
-        var loaded: [Int: MLModel] = [:]
-        loaded.reserveCapacity(48)
+        // Strictly verify `.neuralEngine` placement on EVERY layer via
+        // MLComputePlan before loading any model into memory.
+        var urls: [URL] = []
+        urls.reserveCapacity(48)
         for layer in 0..<48 {
             let url = modelsDirectory.appending(path: "layer_\(layer).mlmodelc", directoryHint: .isDirectory)
             guard FileManager.default.fileExists(atPath: url.path) else {
                 throw ANEPrefillError.invalidModel("missing layer_\(layer).mlmodelc")
             }
-            loaded[layer] = try MLModel(contentsOf: url, configuration: cfg)
+            urls.append(url)
+        }
+        try ANEPlacementVerifier.validateSynchronously(urls)
+        var loaded: [Int: MLModel] = [:]
+        loaded.reserveCapacity(48)
+        for (layer, url) in urls.enumerated() {
+            let model = try MLModel(contentsOf: url, configuration: cfg)
+            try Self.validateModelDescription(model.modelDescription, layer: layer, rank: rank)
+            loaded[layer] = model
         }
 
         let B = Self.batchCapacity
@@ -132,6 +105,46 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
         self.options = opts
         print("[ANE-PREFILL-B64 rank=\(rank.rawValue)] loaded 48/48 verified neuralEngine prefill router+HCUp models (B=\(B))")
         fflush(stdout)
+    }
+
+    /// Verifies the fixed-shape batch-router model description (inputs,
+    /// outputs, FP16 data types) and any `ttdd.*` binding metadata present.
+    private static func validateModelDescription(
+        _ description: MLModelDescription, layer: Int, rank: Rank
+    ) throws {
+        func shape(_ feature: MLFeatureDescription?) -> (values: [Int], type: MLMultiArrayDataType)? {
+            guard let constraint = feature?.multiArrayConstraint else { return nil }
+            return (constraint.shape.map(\.intValue), constraint.dataType)
+        }
+        let B = batchCapacity
+        guard let act = shape(description.inputDescriptionsByName["act"]),
+            act.values == [1, 320, 1, B], act.type == .float16
+        else {
+            throw ANEPrefillError.invalidModel("ane-prefill-b64 act schema layer \(layer)")
+        }
+        guard let norm = shape(description.inputDescriptionsByName["norm_wide"]),
+            norm.values == [1, 10_240, 1, B], norm.type == .float16
+        else {
+            throw ANEPrefillError.invalidModel("ane-prefill-b64 norm_wide schema layer \(layer)")
+        }
+        guard let hcOut = shape(description.outputDescriptionsByName["hc_out"]),
+            hcOut.values == [1, 2_560, 1, B], hcOut.type == .float16
+        else {
+            throw ANEPrefillError.invalidModel("ane-prefill-b64 hc_out schema layer \(layer)")
+        }
+        guard let logits = shape(description.outputDescriptionsByName["logits"]),
+            logits.values == [1, 512, 1, B], logits.type == .float16
+        else {
+            throw ANEPrefillError.invalidModel("ane-prefill-b64 logits schema layer \(layer)")
+        }
+        if let metadata = description.metadata[.creatorDefinedKey] as? [String: String] {
+            if let layerText = metadata["ttdd.layer"], layerText != String(layer) {
+                throw ANEPrefillError.invalidModel("ane-prefill-b64 layer metadata \(layerText) != \(layer)")
+            }
+            if let rankText = metadata["ttdd.rank"], rankText != String(rank.rawValue) {
+                throw ANEPrefillError.invalidModel("ane-prefill-b64 rank metadata \(rankText) != \(rank.rawValue)")
+            }
+        }
     }
 
     public var telemetryDispatchedLayers: UInt64 {

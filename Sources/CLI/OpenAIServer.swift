@@ -344,18 +344,48 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
                 case "image_url", "input_image":
                     if let raw = part.image_url?.url ?? part.url {
                         let (mime, data) = try Self.decodeMediaPayload(raw, defaultMime: "image/png")
-                        if mime.contains("pdf") {
-                            media.append(.pdf(data))
-                        } else {
+                        guard let category = Self.mimeCategory(mime) else {
+                            throw DecodingError.dataCorrupted(
+                                .init(
+                                    codingPath: [CodingKeys.content],
+                                    debugDescription:
+                                        "unsupported image media type; send an image or PDF"))
+                        }
+                        switch category {
+                        case "image":
                             media.append(.image(data))
+                        case "pdf":
+                            media.append(.pdf(data))
+                        default:
+                            throw DecodingError.dataCorrupted(
+                                .init(
+                                    codingPath: [CodingKeys.content],
+                                    debugDescription:
+                                        "unsupported image media type; send an image or PDF"))
                         }
                         pieces.append("<|vision_start|><|image_pad|><|vision_end|>")
+                    } else {
+                        throw DecodingError.dataCorrupted(
+                            .init(
+                                codingPath: [CodingKeys.content],
+                                debugDescription: "image part is missing image_url"))
                     }
                 case "video_url", "input_video":
                     if let raw = part.video_url?.url ?? part.url {
-                        let (_, data) = try Self.decodeMediaPayload(raw, defaultMime: "video/mp4")
+                        let (mime, data) = try Self.decodeMediaPayload(raw, defaultMime: "video/mp4")
+                        guard Self.mimeCategory(mime) == "video" else {
+                            throw DecodingError.dataCorrupted(
+                                .init(
+                                    codingPath: [CodingKeys.content],
+                                    debugDescription: "unsupported video media type"))
+                        }
                         media.append(.video(data))
                         pieces.append("<|vision_start|><|video_pad|><|vision_end|>")
+                    } else {
+                        throw DecodingError.dataCorrupted(
+                            .init(
+                                codingPath: [CodingKeys.content],
+                                debugDescription: "video part is missing video_url"))
                     }
                 case "file", "input_file":
                     if let raw = part.file?.file_data ?? part.file?.data
@@ -367,16 +397,29 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
                             ?? part.mediaType ?? part.mimeType
                             ?? "application/pdf"
                         let (mime, data) = try Self.decodeMediaPayload(raw, defaultMime: defaultMime)
-                        if mime.contains("video") {
+                        guard let category = Self.mimeCategory(mime) else {
+                            throw DecodingError.dataCorrupted(
+                                .init(
+                                    codingPath: [CodingKeys.content],
+                                    debugDescription:
+                                        "unsupported file media type; send an image, PDF, or video"))
+                        }
+                        switch category {
+                        case "video":
                             media.append(.video(data))
                             pieces.append("<|vision_start|><|video_pad|><|vision_end|>")
-                        } else if mime.contains("image") {
+                        case "image":
                             media.append(.image(data))
                             pieces.append("<|vision_start|><|image_pad|><|vision_end|>")
-                        } else {
+                        default:
                             media.append(.pdf(data))
                             pieces.append("<|vision_start|><|image_pad|><|vision_end|>")
                         }
+                    } else {
+                        throw DecodingError.dataCorrupted(
+                            .init(
+                                codingPath: [CodingKeys.content],
+                                debugDescription: "file part is missing media data"))
                     }
                 case "input_audio", "audio_url", "input_audio_url":
                     throw DecodingError.dataCorrupted(
@@ -402,12 +445,26 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
         try container.encode(content, forKey: .content)
     }
 
+    private static func mimeCategory(_ mime: String) -> String? {
+        let normalized = mime.lowercased().split(separator: ";").first.map(String.init) ?? ""
+        if normalized.hasPrefix("image/") { return "image" }
+        if normalized.hasPrefix("video/") { return "video" }
+        if normalized.contains("pdf") { return "pdf" }
+        return nil
+    }
+
+    private static func decodeBase64(_ raw: String) -> Data? {
+        let stripped = raw.components(separatedBy: .whitespacesAndNewlines).joined()
+        guard !stripped.isEmpty else { return nil }
+        return Data(base64Encoded: stripped)
+    }
+
     private static func decodeMediaPayload(_ raw: String, defaultMime: String) throws -> (mime: String, data: Data) {
         if raw.hasPrefix("data:"), let comma = raw.firstIndex(of: ",") {
             let meta = String(raw[raw.index(raw.startIndex, offsetBy: 5)..<comma]).lowercased()
             let mime = meta.split(separator: ";").first.map(String.init) ?? defaultMime
             let b64 = String(raw[raw.index(after: comma)...])
-            guard let decoded = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else {
+            guard let decoded = decodeBase64(b64), !decoded.isEmpty else {
                 throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "invalid base64 media data URL"))
             }
             return (mime, decoded)
@@ -419,7 +476,7 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
                     debugDescription:
                         "remote media URLs are not fetched; send a data: base64 URL"))
         }
-        if let decoded = Data(base64Encoded: raw, options: .ignoreUnknownCharacters) {
+        if let decoded = decodeBase64(raw), !decoded.isEmpty {
             return (defaultMime, decoded)
         }
         throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "unsupported media URL (expected data: base64 URL)"))
@@ -953,7 +1010,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         do {
             prompt = try chatPromptFormatter(req.messages, templateOptions)
         } catch {
-            return errorResponse(400, "Bad Request", "unable to render chat prompt: \(bounded(error))")
+            return errorResponse(400, "Bad Request", "unable to render chat prompt")
         }
         let attachments = req.messages.flatMap(\.attachments)
         return performGeneration(
@@ -1091,7 +1148,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 }
                 var content = split.content
                 if !stopSequences.isEmpty {
-                    if stream {
+                    if stream, !buffered {
                         let tail = stopFilter.finish()
                         if !tail.isEmpty {
                             if isChat {
@@ -1470,12 +1527,12 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         return OpenAIHTTPResponse(statusCode: code, statusText: text, body: Data(payload.utf8))
     }
 
-    private func bounded(_ error: any Error) -> String {
-        bounded(String(describing: error))
-    }
-
     private func bounded(_ value: String) -> String {
         String(value.prefix(512))
+    }
+
+    private func bounded(_ error: any Error) -> String {
+        bounded(String(describing: error))
     }
 
     private func jsonString(_ value: String) -> String {

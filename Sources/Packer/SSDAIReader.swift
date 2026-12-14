@@ -90,6 +90,7 @@ public final class SSDAIReader: Sendable {
             manifest.arch.numExperts == manifest.expertsPerLayer,
             manifest.hiddenSize > 0,
             manifest.intermediateSize > 0,
+            manifest.quant.values.allSatisfy({ $0.groupSize > 0 && $0.weightBits > 0 }),
             manifest.arch.quantGroupSize(manifest.quant) == 64
         else {
             throw SSDAIReaderError.invalidManifest("unsupported identity or geometry")
@@ -203,11 +204,15 @@ public final class SSDAIReader: Sendable {
 
     public func readSourceFile(atRelativePath path: String) throws -> Data {
         let packagePath = try PackagePath(rawValue: path)
-        _ = try PathContainment.resolveContainedFile(relativePath: packagePath, under: rootURL)
         guard let expected = manifest.files[path], expected.size <= 128 * 1024 * 1024 else {
             throw SSDAIReaderError.invalidManifest("source metadata missing or too large: \(path)")
         }
-        return try Self.readRange(path: path, offset: 0, length: expected.size, root: rootURL)
+        return try PathContainment.withContainedFile(relativePath: packagePath, under: rootURL) { fd, _, size in
+            guard size == expected.size else {
+                throw SSDAIReaderError.invalidManifest("source metadata size mismatch: \(path)")
+            }
+            return try Self.readExact(fd: fd, offset: 0, length: size, label: path)
+        }
     }
 
     public func packedExpert(layer: Int, expert: Int) throws -> SSDAIPackedExpert {
@@ -238,13 +243,23 @@ public final class SSDAIReader: Sendable {
 
     @discardableResult
     public func verifySource(onFileVerified: ((String) throws -> Void)? = nil) throws -> Digest {
-        let receiptURL = rootURL.appendingPathComponent("verified-install.json")
+        let receiptPath = try PackagePath(rawValue: "verified-install.json")
+        let receiptData: Data
+        do {
+            receiptData = try PathContainment.withContainedFile(
+                relativePath: receiptPath, under: rootURL
+            ) { fd, _, size in
+                guard size <= 16 * 1024 * 1024 else {
+                    throw SSDAIReaderError.invalidHeader("verified-install.json exceeds size cap")
+                }
+                return try Self.readExact(fd: fd, offset: 0, length: size, label: receiptPath.rawValue)
+            }
+        } catch {
+            throw SSDAIReaderError.unverifiedSource("missing or invalid verified-install.json: \(error)")
+        }
         let receipt: SSDAIInstallReceipt
         do {
-            receipt = try JSONDecoder().decode(
-                SSDAIInstallReceipt.self,
-                from: Self.readMetadata(at: receiptURL, maximumBytes: 16 * 1024 * 1024)
-            )
+            receipt = try JSONDecoder().decode(SSDAIInstallReceipt.self, from: receiptData)
         } catch {
             throw SSDAIReaderError.unverifiedSource("missing or invalid verified-install.json: \(error)")
         }
@@ -261,9 +276,12 @@ public final class SSDAIReader: Sendable {
         guard Set(receipt.files.keys) == Set(expectedFiles.keys) else {
             throw SSDAIReaderError.unverifiedSource("receipt and manifest file inventories differ")
         }
-        let actualManifestDigest = try StreamingFileSHA256.digest(
-            ofFile: rootURL.appendingPathComponent("manifest.json")
-        )
+        let manifestPath = try PackagePath(rawValue: "manifest.json")
+        let actualManifestDigest = try PathContainment.withContainedFile(
+            relativePath: manifestPath, under: rootURL
+        ) { fd, _, _ in
+            try StreamingFileSHA256.digest(fileDescriptor: fd)
+        }
         guard actualManifestDigest.hex == receipt.manifestSha256 else {
             throw SSDAIReaderError.sourceDigestMismatch(
                 path: "manifest.json",
@@ -274,23 +292,33 @@ public final class SSDAIReader: Sendable {
         for path in receipt.files.keys.sorted() {
             guard let expected = receipt.files[path] else { continue }
             let packagePath = try PackagePath(rawValue: path)
-            let url = try PathContainment.resolveContainedFile(relativePath: packagePath, under: rootURL)
-            guard let size = try Self.regularFileSize(at: url), size == expected.size else {
-                throw SSDAIReaderError.unverifiedSource("size mismatch for \(path)")
+            let actual = try PathContainment.withContainedFile(
+                relativePath: packagePath, under: rootURL
+            ) { fd, _, size -> String in
+                guard size == expected.size else {
+                    throw SSDAIReaderError.unverifiedSource("size mismatch for \(path)")
+                }
+                return try StreamingFileSHA256.digest(fileDescriptor: fd).hex
             }
             if path == "manifest.json" {
+                guard actual == receipt.manifestSha256 else {
+                    throw SSDAIReaderError.sourceDigestMismatch(
+                        path: path,
+                        expected: receipt.manifestSha256,
+                        actual: actual
+                    )
+                }
                 try onFileVerified?(path)
                 continue
             }
             guard let manifestEntry = manifest.files[path], manifestEntry == expected else {
                 throw SSDAIReaderError.unverifiedSource("receipt disagrees with manifest for \(path)")
             }
-            let actual = try StreamingFileSHA256.digest(ofFile: url)
-            guard actual.hex == expected.sha256 else {
+            guard actual == expected.sha256 else {
                 throw SSDAIReaderError.sourceDigestMismatch(
                     path: path,
                     expected: expected.sha256,
-                    actual: actual.hex
+                    actual: actual
                 )
             }
             try onFileVerified?(path)
@@ -364,7 +392,8 @@ public final class SSDAIReader: Sendable {
             }
             let stem = name.hasSuffix(".weight") ? String(name.dropLast(7)) : name
             if dtype == 0, let quant = manifest.quant[stem] {
-                guard shape.count == 2, shape[1] % quant.groupSize == 0,
+                guard quant.groupSize > 0, quant.weightBits > 0, quant.weightBits <= 64,
+                    shape.count == 2, shape[1] % quant.groupSize == 0,
                     quant.scheme == "affine", quant.scaleType == "BF16", quant.biasType == "BF16"
                 else {
                     throw SSDAIReaderError.invalidHeader("invalid quantization geometry for \(name)")
@@ -451,7 +480,9 @@ public final class SSDAIReader: Sendable {
                     guard end <= expert.size else { throw SSDAIReaderError.invalidLayout("packed tensor exceeds expert") }
                     tensorRanges.append((tensor.offset, end))
                     if tensor.dtype == "U32", let bits = tensor.bits {
-                        guard tensor.shape.count == 2, tensor.shape[1].isMultiple(of: 64) else {
+                        guard bits > 0, bits <= 64,
+                            tensor.shape.count == 2, tensor.shape[1].isMultiple(of: 64)
+                        else {
                             throw SSDAIReaderError.invalidLayout("invalid quantized expert shape")
                         }
                         let elements = try checkedMultiply(UInt64(tensor.shape[0]), UInt64(tensor.shape[1]), field: "expert shape")
@@ -501,12 +532,22 @@ public final class SSDAIReader: Sendable {
     }
 
     private static func readMetadata(at url: URL, maximumBytes: UInt64) throws -> Data {
-        guard let size = try regularFileSize(at: url), size <= maximumBytes else {
-            throw SSDAIReaderError.invalidHeader("metadata missing or exceeds size cap at \(url.path)")
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw SSDAIReaderError.invalidHeader("metadata missing or unreadable at \(url.path)")
         }
-        let fd = open(url.path, O_RDONLY)
-        guard fd >= 0 else { throw SSDAIReaderError.readFailed(url.path, errno) }
         defer { close(fd) }
+        var status = stat()
+        guard fstat(fd, &status) == 0 else {
+            throw SSDAIReaderError.readFailed(url.path, errno)
+        }
+        guard (status.st_mode & S_IFMT) == S_IFREG, status.st_size >= 0 else {
+            throw SSDAIReaderError.invalidHeader("metadata is not a regular file at \(url.path)")
+        }
+        let size = UInt64(status.st_size)
+        guard size <= maximumBytes else {
+            throw SSDAIReaderError.invalidHeader("metadata exceeds size cap at \(url.path)")
+        }
         return try readExact(fd: fd, offset: 0, length: size, label: url.path)
     }
 
@@ -516,7 +557,7 @@ public final class SSDAIReader: Sendable {
 
     private static func readRange(path: String, offset: UInt64, length: UInt64, root: URL) throws -> Data {
         let url = root.appendingPathComponent(path)
-        let fd = open(url.path, O_RDONLY)
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw SSDAIReaderError.readFailed(url.path, errno) }
         defer { close(fd) }
         return try readExact(fd: fd, offset: offset, length: length, label: path)
@@ -550,7 +591,7 @@ public final class SSDAIReader: Sendable {
     }
 
     private static func regularFileSize(at url: URL) throws -> UInt64? {
-        let fd = open(url.path, O_RDONLY)
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         var status = stat()

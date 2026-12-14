@@ -27,13 +27,18 @@ private enum CacheUndoOp: Sendable {
 
 public struct CacheReservation: Sendable {
     public let lookups: [CacheLookupResult]
+    /// Non-nil when the whole plan was refused without changing the cache.
+    public let failure: GlobalExpertCacheError?
     fileprivate let undoOps: [CacheUndoOp]
     fileprivate let oldHits: UInt64
     fileprivate let oldMisses: UInt64
+
+    public var isAdmitted: Bool { failure == nil }
 }
 
 public enum GlobalExpertCacheError: Error, Equatable, Sendable {
     case incompatibleCheckpoint
+    case capacityExhausted
 }
 
 private struct ExpertSlotEntry: Codable {
@@ -296,7 +301,47 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
         if n >= 0 { lruPrev[Int(n)] = s } else { setTail(pool, s) }
     }
 
-    private func accessInternal(_ key: ExpertKey, undoLog: inout [CacheUndoOp]?) -> CacheLookupResult {
+    /// Oldest unpinned victim in LRU order, preserving the Clock-LFU shield
+    /// while never returning a slot pinned by the caller's reservation.
+    private func selectVictim(
+        from head: Int32, pinnedSlots: Set<Int32>, matchingPool: Int?
+    ) -> Int32? {
+        guard head >= 0 else { return nil }
+        if !Self.lfuShieldEnabled {
+            var current = head
+            while current >= 0 {
+                if !pinnedSlots.contains(current),
+                    matchingPool == nil || poolForSlot(current) == matchingPool
+                {
+                    return current
+                }
+                current = lruNext[Int(current)]
+            }
+            return nil
+        }
+        var current = head
+        var firstMatch: Int32 = -1
+        var scanned = 0
+        while current >= 0 {
+            let matchesPool =
+                matchingPool == nil || poolForSlot(current) == matchingPool
+            if matchesPool && !pinnedSlots.contains(current) {
+                if firstMatch < 0 { firstMatch = current }
+                if slotHitCount[Int(current)] == 0 || scanned >= 16 {
+                    return scanned >= 16 ? firstMatch : current
+                }
+                slotHitCount[Int(current)] &-= 1
+                scanned += 1
+            }
+            current = lruNext[Int(current)]
+        }
+        return firstMatch >= 0 ? firstMatch : nil
+    }
+
+    private func accessInternal(
+        _ key: ExpertKey, undoLog: inout [CacheUndoOp]?,
+        pinnedSlots: Set<Int32> = []
+    ) -> CacheLookupResult? {
         let physPool = poolForKey(key)
         let lruPool = lruListForPool(physPool)
         let existing = lookupSlot(key)
@@ -326,21 +371,9 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             } else if hasFreeInTarget {
                 // Evict from the single rank-independent unified LRU list (lruPool == 0), then allocate
                 // a matching physical slot from `physPool` (reusing `victim` directly if same physical pool).
-                let head = getHead(0)
-                var victim = head
-                if Self.lfuShieldEnabled {
-                    var cur = head
-                    var scanned = 0
-                    while cur >= 0 && scanned < 16 {
-                        if slotHitCount[Int(cur)] == 0 {
-                            victim = cur
-                            break
-                        }
-                        slotHitCount[Int(cur)] &-= 1
-                        cur = lruNext[Int(cur)]
-                        scanned += 1
-                    }
-                }
+                guard let victim = selectVictim(
+                    from: getHead(0), pinnedSlots: pinnedSlots, matchingPool: nil)
+                else { return nil }
                 unlink(victim, pool: 0)
                 let vPool = poolForSlot(victim)
                 if let evicted = slotToKey[Int(victim)] {
@@ -362,23 +395,10 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                 }
             } else {
                 // Target physical pool exhausted its slack: evict oldest slot belonging to `physPool`.
-                var cur = getHead(0)
-                var victim: Int32 = -1
-                var firstMatch: Int32 = -1
-                var scannedMatch = 0
-                while cur >= 0 {
-                    if poolForSlot(cur) == physPool {
-                        if firstMatch < 0 { firstMatch = cur }
-                        if !Self.lfuShieldEnabled || slotHitCount[Int(cur)] == 0 || scannedMatch >= 16 {
-                            victim = (Self.lfuShieldEnabled && scannedMatch >= 16) ? firstMatch : cur
-                            break
-                        }
-                        slotHitCount[Int(cur)] &-= 1
-                        scannedMatch += 1
-                    }
-                    cur = lruNext[Int(cur)]
-                }
-                if victim < 0 { victim = firstMatch }
+                guard let victim = selectVictim(
+                    from: getHead(0), pinnedSlots: pinnedSlots,
+                    matchingPool: physPool)
+                else { return nil }
                 slot = victim
                 unlink(slot, pool: 0)
                 if let evicted = slotToKey[Int(slot)] {
@@ -402,21 +422,10 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             occupiedCount += 1
             undoLog?.append(.missFromFree(slot: slot, key: key))
         } else {
-            let head = getHead(lruPool)
-            var victim = head
-            if Self.lfuShieldEnabled {
-                var cur = head
-                var scanned = 0
-                while cur >= 0 && scanned < 16 {
-                    if slotHitCount[Int(cur)] == 0 {
-                        victim = cur
-                        break
-                    }
-                    slotHitCount[Int(cur)] &-= 1
-                    cur = lruNext[Int(cur)]
-                    scanned += 1
-                }
-            }
+            guard let victim = selectVictim(
+                from: getHead(lruPool), pinnedSlots: pinnedSlots,
+                matchingPool: nil)
+            else { return nil }
             slot = victim
             unlink(slot, pool: lruPool)
             if let evicted = slotToKey[Int(slot)] {
@@ -445,7 +454,10 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
         var noLog: [CacheUndoOp]? = nil
-        return accessInternal(key, undoLog: &noLog)
+        guard let result = accessInternal(key, undoLog: &noLog) else {
+            return CacheLookupResult(slotIndex: -1, isHit: false)
+        }
+        return result
     }
 
     /// Read-only O(1) residency check (never mutates LRU order or hit/miss counters).
@@ -467,14 +479,70 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
         defer { os_unfair_lock_unlock(&lock) }
         let oldH = hits
         let oldM = misses
+        var pinnedSlots = Set<Int32>()
+        pinnedSlots.reserveCapacity(plan.slots.count)
+        for s in plan.slots {
+            let existing = lookupSlot(ExpertKey(layer: plan.layer, expert: s.expertID))
+            if existing >= 0 { pinnedSlots.insert(existing) }
+        }
+        guard reservationFeasible(plan: plan, pinnedSlots: pinnedSlots) else {
+            return failedReservation(oldHits: oldH, oldMisses: oldM)
+        }
         var log: [CacheUndoOp]? = []
         log?.reserveCapacity(plan.slots.count)
         var lookups: [CacheLookupResult] = []
         lookups.reserveCapacity(plan.slots.count)
         for s in plan.slots {
-            lookups.append(accessInternal(ExpertKey(layer: plan.layer, expert: s.expertID), undoLog: &log))
+            let key = ExpertKey(layer: plan.layer, expert: s.expertID)
+            guard let lookup = accessInternal(key, undoLog: &log, pinnedSlots: pinnedSlots)
+            else {
+                rollbackLocked(
+                    CacheReservation(
+                        lookups: lookups, undoOps: log ?? [], oldHits: oldH,
+                        oldMisses: oldM, failure: nil))
+                return failedReservation(oldHits: oldH, oldMisses: oldM)
+            }
+            lookups.append(lookup)
+            pinnedSlots.insert(Int32(lookup.slotIndex))
         }
-        return CacheReservation(lookups: lookups, undoOps: log ?? [], oldHits: oldH, oldMisses: oldM)
+        return CacheReservation(
+            lookups: lookups, undoOps: log ?? [], oldHits: oldH, oldMisses: oldM,
+            failure: nil)
+    }
+
+    private func reservationFeasible(
+        plan: RoutePlan, pinnedSlots: Set<Int32>
+    ) -> Bool {
+        var pinnedByPool = [0, 0]
+        var missesByPool = [0, 0]
+        for slot in pinnedSlots where slot >= 0 && Int(slot) < capacity {
+            pinnedByPool[poolForSlot(slot)] += 1
+        }
+        for s in plan.slots {
+            let key = ExpertKey(layer: plan.layer, expert: s.expertID)
+            if lookupSlot(key) < 0 {
+                missesByPool[poolForKey(key)] += 1
+            }
+        }
+        let narrow = partitionedRank == nil ? capacity : narrowCapacity
+        let wide = partitionedRank == nil ? 0 : wideCapacity
+        guard pinnedByPool[0] + missesByPool[0] <= narrow,
+            pinnedByPool[1] + missesByPool[1] <= wide
+        else { return false }
+        if unifiedDualLRU {
+            let total =
+                pinnedByPool[0] + pinnedByPool[1] + missesByPool[0] + missesByPool[1]
+            guard total <= maxResidentLogicalCount else { return false }
+        }
+        return true
+    }
+
+    private func failedReservation(
+        oldHits: UInt64, oldMisses: UInt64
+    ) -> CacheReservation {
+        CacheReservation(
+            lookups: [], undoOps: [], oldHits: oldHits, oldMisses: oldMisses,
+            failure: .capacityExhausted)
     }
 
     /// Non-LRU-polluting prefill reservation (PDScope arXiv:2610.39216):
@@ -501,6 +569,16 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             if existing >= 0 {
                 layerPinnedSlots.insert(existing)
             }
+        }
+        guard reservationFeasible(plan: plan, pinnedSlots: layerPinnedSlots) else {
+            return failedReservation(oldHits: oldH, oldMisses: oldM)
+        }
+        func rollBackAndFail() -> CacheReservation {
+            rollbackLocked(
+                CacheReservation(
+                    lookups: lookups, undoOps: log ?? [], oldHits: oldH,
+                    oldMisses: oldM, failure: nil))
+            return failedReservation(oldHits: oldH, oldMisses: oldM)
         }
 
         var evictCursors: (Int32, Int32) = (lruHeads.0, lruHeads.1)
@@ -533,8 +611,16 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                     while cur >= 0 && layerPinnedSlots.contains(cur) {
                         cur = lruNext[Int(cur)]
                     }
-                    let victim = cur >= 0 ? cur : getHead(0)
-                    if cur >= 0 { cur = lruNext[Int(cur)] }
+                    if cur < 0 {
+                        var scan = getHead(0)
+                        while scan >= 0 && layerPinnedSlots.contains(scan) {
+                            scan = lruNext[Int(scan)]
+                        }
+                        cur = scan
+                    }
+                    guard cur >= 0 else { return rollBackAndFail() }
+                    let victim = cur
+                    cur = lruNext[Int(cur)]
                     evictCursors.0 = cur
                     unlink(victim, pool: 0)
                     let vPool = poolForSlot(victim)
@@ -566,12 +652,7 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                     while scan >= 0 && (layerPinnedSlots.contains(scan) || poolForSlot(scan) != physPool) {
                         scan = lruNext[Int(scan)]
                     }
-                    if scan < 0 {
-                        scan = getHead(0)
-                        while scan >= 0 && poolForSlot(scan) != physPool {
-                            scan = lruNext[Int(scan)]
-                        }
-                    }
+                    guard scan >= 0 else { return rollBackAndFail() }
                     let victim = scan
                     unlink(victim, pool: 0)
                     if let evicted = slotToKey[Int(victim)] {
@@ -604,10 +685,9 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             while evictCursor >= 0 && layerPinnedSlots.contains(evictCursor) {
                 evictCursor = lruNext[Int(evictCursor)]
             }
-            let victim = evictCursor >= 0 ? evictCursor : getHead(lruPool)
-            if evictCursor >= 0 {
-                evictCursor = lruNext[Int(evictCursor)]
-            }
+            guard evictCursor >= 0 else { return rollBackAndFail() }
+            let victim = evictCursor
+            evictCursor = lruNext[Int(evictCursor)]
             if physPool == 0 { evictCursors.0 = evictCursor } else { evictCursors.1 = evictCursor }
             unlink(victim, pool: lruPool)
             if let evicted = slotToKey[Int(victim)] {
@@ -625,7 +705,9 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             layerPinnedSlots.insert(victim)
             lookups.append(CacheLookupResult(slotIndex: Int(victim), isHit: false))
         }
-        return CacheReservation(lookups: lookups, undoOps: log ?? [], oldHits: oldH, oldMisses: oldM)
+        return CacheReservation(
+            lookups: lookups, undoOps: log ?? [], oldHits: oldH, oldMisses: oldM,
+            failure: nil)
     }
 
     public func commit(_ reservation: CacheReservation) {
@@ -635,6 +717,10 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
     public func rollback(_ reservation: CacheReservation) {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
+        rollbackLocked(reservation)
+    }
+
+    private func rollbackLocked(_ reservation: CacheReservation) {
         for op in reservation.undoOps.reversed() {
             switch op {
             case .hit(let s, let oldP, let oldN):

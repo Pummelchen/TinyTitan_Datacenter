@@ -256,10 +256,29 @@ final class KV8QualificationTests: XCTestCase {
         XCTAssertLessThan(totalKV8Bytes, 256 * 1024 * 1024, "32K KV8 must fit within 256 MiB/node SessionState budget")
 
         // Verify live 32K single-layer Metal KV8 buffer allocation succeeds cleanly
-        let kBuf = try ctx.makeSharedBuffer(byteCount: kv8DataBytesPerLayer / 2)
-        let sBuf = try ctx.makeSharedBuffer(byteCount: kv8MetaBytesPerLayer / 4)
-        XCTAssertGreaterThanOrEqual(kBuf.length, kv8DataBytesPerLayer / 2)
-        XCTAssertGreaterThanOrEqual(sBuf.length, kv8MetaBytesPerLayer / 4)
+        // with the complete production per-layer geometry: K and V caches plus
+        // per-cache scale and bias buffers at the full 32K sequence length.
+        let dataBytesPerCache = maxContext * localKVHeads * headDim
+        let metadataBytesPerCache = maxContext * localKVHeads * groups * 2
+        XCTAssertEqual(2 * dataBytesPerCache, kv8DataBytesPerLayer)
+        XCTAssertEqual(4 * metadataBytesPerCache, kv8MetaBytesPerLayer)
+        let kBuf = try ctx.makeSharedBuffer(byteCount: dataBytesPerCache)
+        let vBuf = try ctx.makeSharedBuffer(byteCount: dataBytesPerCache)
+        let kScales = try ctx.makeSharedBuffer(byteCount: metadataBytesPerCache)
+        let kBiases = try ctx.makeSharedBuffer(byteCount: metadataBytesPerCache)
+        let vScales = try ctx.makeSharedBuffer(byteCount: metadataBytesPerCache)
+        let vBiases = try ctx.makeSharedBuffer(byteCount: metadataBytesPerCache)
+        XCTAssertEqual(kBuf.length, dataBytesPerCache)
+        XCTAssertEqual(vBuf.length, dataBytesPerCache)
+        XCTAssertEqual(kScales.length, metadataBytesPerCache)
+        XCTAssertEqual(kBiases.length, metadataBytesPerCache)
+        XCTAssertEqual(vScales.length, metadataBytesPerCache)
+        XCTAssertEqual(vBiases.length, metadataBytesPerCache)
+        XCTAssertEqual(kBuf.length + vBuf.length, kv8DataBytesPerLayer)
+        XCTAssertEqual(
+            kScales.length + kBiases.length + vScales.length + vBiases.length,
+            kv8MetaBytesPerLayer
+        )
     }
 
     private func makeBuffer<T>(_ values: [T]) throws -> MTLBuffer {

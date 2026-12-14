@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import Darwin
 import Core
 @testable import Transport
 import TB4Net
@@ -44,7 +45,7 @@ final class RingTransportTests: XCTestCase {
 
     func testFourRankLoopbackAllReduceBroadcastAllGatherAndArgmax() throws {
         let digest = Digest.sha256(Data("loopback-ring-v3".utf8))
-        let topology = RingTopology.loopback(basePort: 46100)
+        let topology = try ephemeralLoopbackTopology()
         let transports = try connectLoopbackCluster(topology: topology, digests: Array(repeating: digest, count: 4))
         defer { for transport in transports { transport.close() } }
 
@@ -121,7 +122,7 @@ final class RingTransportTests: XCTestCase {
     func testAllReduceFP32ReducesArbitraryNonVectorCountExactly() throws {
         let digest = Digest.sha256(Data("loopback-ring-fp32-scalar".utf8))
         let transports = try connectLoopbackCluster(
-            topology: RingTopology.loopback(basePort: 46160),
+            topology: try ephemeralLoopbackTopology(),
             digests: Array(repeating: digest, count: 4)
         )
         defer { for transport in transports { transport.close() } }
@@ -151,7 +152,7 @@ final class RingTransportTests: XCTestCase {
     func testCheckpointBarrierRequiresSamePositionOnAllFourRanks() throws {
         let digest = Digest.sha256(Data("checkpoint-barrier-v3".utf8))
         let transports = try connectLoopbackCluster(
-            topology: RingTopology.loopback(basePort: 46140), digests: Array(repeating: digest, count: 4)
+            topology: try ephemeralLoopbackTopology(), digests: Array(repeating: digest, count: 4)
         )
         defer { for transport in transports { transport.close() } }
 
@@ -172,8 +173,67 @@ final class RingTransportTests: XCTestCase {
     func testHandshakeRejectsMismatchedClusterDigest() throws {
         let good = Digest.sha256(Data("good-cluster".utf8))
         let bad = Digest.sha256(Data("bad-cluster".utf8))
-        let topology = RingTopology.loopback(basePort: 46120)
+        let topology = try ephemeralLoopbackTopology()
         XCTAssertThrowsError(try connectLoopbackCluster(topology: topology, digests: [good, good, bad, good]))
+    }
+
+    /// Reserves eight distinct ephemeral loopback ports for one four-rank ring so
+    /// parallel test runs never compete for hardcoded ports.
+    private func ephemeralLoopbackTopology() throws -> RingTopology {
+        var sockets: [Int32] = []
+        defer { for descriptor in sockets { Darwin.close(descriptor) } }
+        var ports: [UInt16] = []
+        for _ in 0..<8 {
+            let descriptor = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard descriptor >= 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            var address = sockaddr_in()
+            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            address.sin_family = sa_family_t(AF_INET)
+            address.sin_port = 0
+            guard inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) == 1 else {
+                Darwin.close(descriptor)
+                throw POSIXError(.EINVAL)
+            }
+            let bindResult = withUnsafePointer(to: &address) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPointer in
+                    Darwin.bind(descriptor, sockaddrPointer, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bindResult == 0 else {
+                Darwin.close(descriptor)
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            var bound = sockaddr_in()
+            var boundLength = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let nameResult = withUnsafeMutablePointer(to: &bound) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPointer in
+                    Darwin.getsockname(descriptor, sockaddrPointer, &boundLength)
+                }
+            }
+            guard nameResult == 0 else {
+                Darwin.close(descriptor)
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            ports.append(UInt16(bigEndian: bound.sin_port))
+            sockets.append(descriptor)
+        }
+        let nextPorts = Array(ports[0..<4])
+        let previousPorts = Array(ports[4..<8])
+        let endpoints = try (0..<4).map { rank -> RankEndpoints in
+            let previousRank = (rank + 3) & 3
+            return RankEndpoints(
+                rank: try XCTUnwrap(Rank(rawValue: UInt8(rank))),
+                bindPrevIP: "127.0.0.1",
+                bindPrevPort: previousPorts[previousRank],
+                bindNextIP: "127.0.0.1",
+                bindNextPort: nextPorts[rank],
+                connectNextIP: "127.0.0.1",
+                connectNextPort: previousPorts[rank]
+            )
+        }
+        return RingTopology(endpoints: endpoints)
     }
 
     private func connectLoopbackCluster(

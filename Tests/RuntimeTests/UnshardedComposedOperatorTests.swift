@@ -70,78 +70,122 @@ final class UnshardedComposedOperatorTests: XCTestCase {
     func testGDNCompositionMatchesIndependentStateAndExpansionOracle() throws {
         let geometry = try UnshardedGeometryTests.validGeometry()
         let state = UnshardedGDNState(geometry: geometry)
-        let channels = 16 * 128 * 2 + 48 * 128
-        var qkv = [Float](repeating: 0, count: channels)
-        qkv[0] = 0.75
-        qkv[16 * 128] = -0.5
-        qkv[2 * 16 * 128] = 2
-        qkv[2 * 16 * 128 + 128] = 3
-        for keyHead in [1, 15] {
-            qkv[keyHead * 128] = 0.625 + Float(keyHead) * 0.01
-            qkv[16 * 128 + keyHead * 128] = -0.375
+        let hk = geometry.gdnKeyHeads, hv = geometry.gdnValueHeads
+        let dk = geometry.gdnKeyDim, dv = geometry.gdnValueDim
+        let convKernel = geometry.gdnConvKernelSize
+        let channels = hk * dk * 2 + hv * dv
+        func dense(_ index: Int, _ step: Int, _ scale: Float, _ offset: Float) -> Float {
+            let residue = Float((index &* step &+ 11) % 29 - 14)
+            return residue * scale + offset
         }
-        qkv[2 * 16 * 128 + 3 * 128] = 1.5
-        qkv[2 * 16 * 128 + 47 * 128] = 2.5
-        var z = (0..<(48 * 128)).map { Float($0 % 9) * 0.1 - 0.4 }
-        var a = (0..<48).map { Float($0) * 0.01 - 0.2 }
-        var b = (0..<48).map { Float($0) * -0.02 + 0.3 }
-        let conv = (0..<(channels * 4)).map { Float($0 % 11) * 0.01 - 0.05 }
-        let aLog = (0..<48).map { Float($0) * 0.02 - 0.5 }
-        let dtBias = (0..<48).map { Float($0) * -0.01 + 0.1 }
-        let norm = (0..<128).map { Float($0 % 8) * 0.1 + 0.5 }
+        var qkv = (0..<channels).map { dense($0, 37, 0.012, 0.001) }
+        var z = (0..<(hv * dv)).map { dense($0, 19, 0.02, -0.004) }
+        var a = (0..<hv).map { dense($0, 13, 0.03, -0.02) }
+        var b = (0..<hv).map { dense($0, 7, 0.02, 0.001) }
+        let conv = (0..<(channels * convKernel)).map { dense($0, 29, 0.003, 0.0005) }
+        let aLog = (0..<hv).map { dense($0, 11, 0.05, 0.01) }
+        let dtBias = (0..<hv).map { dense($0, 17, 0.04, 0.005) }
+        let norm = (0..<dv).map { 0.7 + Float($0 % 11) * 0.02 }
         qkv = qkv.map { Float(Float16($0)) }
         z = z.map { Float(Float16($0)) }
         a = a.map { Float(Float16($0)) }
         b = b.map { Float(Float16($0)) }
-        state.recurrence[0] = 0.75
-        state.recurrence[128 * 128] = -0.25
-        state.recurrence[3 * 128 * 128] = 0.5
-        state.recurrence[47 * 128 * 128] = -0.75
-        let before = state.recurrence
+        let recurrenceCount = hv * dk * dv
+        state.recurrence = (0..<recurrenceCount).map { dense($0, 41, 0.0007, 0.00003) }
+        state.convolution = (0..<(channels * (convKernel - 1))).map {
+            Float16(dense($0, 23, 0.001, 0.0005))
+        }
+        let beforeRecurrence = state.recurrence
+        let beforeConvolution = state.convolution
         let result = try UnshardedOperators.gdn(
             qkv: qkv, z: z, a: a, b: b, convolutionWeight: conv,
             aLog: aLog, dtBias: dtBias, normWeight: norm,
             state: state, geometry: geometry
         )
-        for head in [0, 1, 3, 47] {
-            let hk = head / 3
-            let qBase = hk * 128, kBase = 16 * 128 + hk * 128, vBase = 2 * 16 * 128 + head * 128
-            func activated(_ source: Int) -> Float {
-                let value = qkv[source] * conv[source * 4 + 3]
-                return Float(Float16(value / (1 + exp(-value))))
+
+        // Independent convolution oracle over every channel (dense state and weights).
+        var expectedConvolutionState = beforeConvolution
+        var convolved = [Float](repeating: 0, count: channels)
+        for channel in 0..<channels {
+            let stateBase = channel * (convKernel - 1)
+            let weightBase = channel * convKernel
+            var value = Float(beforeConvolution[stateBase]) * conv[weightBase]
+            for tap in 1..<(convKernel - 1) {
+                value += Float(beforeConvolution[stateBase + tap]) * conv[weightBase + tap]
             }
-            let qActivated = (0..<128).map { activated(qBase + $0) }
-            let kActivated = (0..<128).map { activated(kBase + $0) }
-            let qScale = 1 / sqrt(qActivated.reduce(0) { $0 + $1 * $1 } / 128 + 1e-6) / 128
-            let kScale = 1 / sqrt(kActivated.reduce(0) { $0 + $1 * $1 } / 128 + 1e-6) / sqrt(128)
-            let expectedQ = qActivated.map { Float(Float16($0 * qScale)) }
-            let expectedK = kActivated.map { Float(Float16($0 * kScale)) }
-            let expectedV = (0..<128).map { activated(vBase + $0) }
-            let softplus = log(1 + exp(a[head] + dtBias[head]))
+            value += qkv[channel] * conv[weightBase + convKernel - 1]
+            convolved[channel] = Float(Float16(value / (1 + exp(-value))))
+            for tap in 0..<(convKernel - 2) {
+                expectedConvolutionState[stateBase + tap] = beforeConvolution[stateBase + tap + 1]
+            }
+            expectedConvolutionState[stateBase + convKernel - 2] = Float16(qkv[channel])
+        }
+        XCTAssertEqual(state.convolution, expectedConvolutionState)
+
+        for keyHead in 0..<hk {
+            for isQuery in [true, false] {
+                let base = isQuery ? keyHead * dk : hk * dk + keyHead * dk
+                var sum: Float = 0
+                for column in 0..<dk {
+                    let value = convolved[base + column]
+                    sum += value * value
+                }
+                let rms = 1 / sqrt(sum / Float(dk) + 1e-6)
+                let scale = isQuery ? 1 / Float(dk) : 1 / sqrt(Float(dk))
+                for column in 0..<dk {
+                    convolved[base + column] = Float(Float16(convolved[base + column] * rms * scale))
+                }
+            }
+        }
+        assertApproximately(result.convolution, convolved, accuracy: 2e-6, "convolution")
+
+        // Independent recurrence oracle indexed (head * dk + key) * dv + value.
+        var expectedRecurrence = beforeRecurrence
+        var expectedReadout = [Float](repeating: 0, count: hv * dv)
+        for head in 0..<hv {
+            let keyHead = head / (hv / hk)
+            let qBase = keyHead * dk
+            let kBase = hk * dk + keyHead * dk
+            let vBase = 2 * hk * dk + head * dv
+            let x = a[head] + dtBias[head]
+            let softplus = x > 20 ? x : log(1 + exp(x))
             let decay = exp(-exp(aLog[head]) * softplus)
             let beta = 1 / (1 + exp(-b[head]))
-            var prediction: Float = 0
-            for key in 0..<128 {
-                let index = (head * 128) * 128 + key
-                prediction += before[index] * decay * expectedK[key]
+            for valueColumn in 0..<dv {
+                var prediction: Float = 0
+                for keyColumn in 0..<dk {
+                    let index = (head * dk + keyColumn) * dv + valueColumn
+                    expectedRecurrence[index] *= decay
+                    prediction += expectedRecurrence[index] * convolved[kBase + keyColumn]
+                }
+                let delta = (convolved[vBase + valueColumn] - prediction) * beta
+                var output: Float = 0
+                for keyColumn in 0..<dk {
+                    let index = (head * dk + keyColumn) * dv + valueColumn
+                    expectedRecurrence[index] += convolved[kBase + keyColumn] * delta
+                    output += expectedRecurrence[index] * convolved[qBase + keyColumn]
+                }
+                expectedReadout[head * dv + valueColumn] = Float(Float16(output))
             }
-            let delta = (expectedV[0] - prediction) * beta
-            var output: Float = 0
-            for key in 0..<128 {
-                let index = (head * 128) * 128 + key
-                let expectedState = before[index] * decay + expectedK[key] * delta
-                XCTAssertEqual(state.recurrence[index], expectedState, accuracy: 2e-6)
-                output += expectedState * expectedQ[key]
-            }
-            output = Float(Float16(output))
-            let sum = (0..<128).reduce(Float(0)) {
-                let value = Float(Float16(result.recurrenceOutput[head * 128 + $1]))
-                return $0 + value * value
-            }
-            let expected = output / sqrt(sum / 128 + 1e-6) * norm[0] / (1 + exp(-z[head * 128]))
-            XCTAssertEqual(result.output[head * 128], Float(Float16(expected)), accuracy: 2e-6)
         }
-        XCTAssertEqual(state.convolution[2], Float16(qkv[0]))
+        assertApproximately(state.recurrence, expectedRecurrence, accuracy: 2e-6, "recurrence")
+        assertApproximately(result.recurrenceOutput, expectedReadout, accuracy: 2e-6, "readout")
+
+        var expectedOutput = [Float](repeating: 0, count: hv * dv)
+        for head in 0..<hv {
+            var sum: Float = 0
+            for column in 0..<dv {
+                let value = expectedReadout[head * dv + column]
+                sum += value * value
+            }
+            let scale = 1 / sqrt(sum / Float(dv) + 1e-6)
+            for column in 0..<dv {
+                let index = head * dv + column
+                let value = expectedReadout[index] * scale * norm[column] / (1 + exp(-z[index]))
+                expectedOutput[index] = Float(Float16(value))
+            }
+        }
+        assertApproximately(result.output, expectedOutput, accuracy: 2e-6, "output")
     }
 
     func testQSAFP16HistorySparseSelectionAndGateMatchIndependentOracle() throws {
@@ -439,6 +483,19 @@ final class UnshardedComposedOperatorTests: XCTestCase {
     private func assertClose(_ actual: [Float], _ expected: [Float], accuracy: Float = 2e-4) {
         XCTAssertEqual(actual.count, expected.count)
         for index in actual.indices { XCTAssertEqual(actual[index], expected[index], accuracy: accuracy, "index \(index)") }
+    }
+
+    private func assertApproximately(
+        _ actual: [Float], _ expected: [Float], accuracy: Float, _ label: String,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertEqual(actual.count, expected.count, label, file: file, line: line)
+        guard actual.count == expected.count else { return }
+        if let index = actual.indices.first(where: { !(abs(actual[$0] - expected[$0]) <= accuracy) }) {
+            XCTFail(
+                "\(label)[\(index)]: \(actual[index]) != \(expected[index]) (accuracy \(accuracy))",
+                file: file, line: line)
+        }
     }
 }
 

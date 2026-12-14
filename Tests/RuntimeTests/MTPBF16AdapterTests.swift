@@ -129,7 +129,16 @@ final class MTPBF16AdapterTests: XCTestCase {
 
     func testPrimitiveAdapterRunsPreFCWithRealBF16MatrixReads() throws {
         let shapes = MTPAdapterFixture.preFCShapes
-        let fixture = try MTPAdapterFixture.source(shapes: shapes, identityMatrices: true)
+        let hiddenNorm = adapterDenseVector(
+            count: MTPPreFC.hiddenWidth, seed: 3, base: 0.4, step: 0.02)
+        let embeddingNorm = adapterDenseVector(
+            count: MTPPreFC.hiddenDim, seed: 7, base: 0.5, step: 0.03)
+        let fixture = try MTPAdapterFixture.source(
+            shapes: shapes, identityMatrices: true,
+            overrides: [
+                "mtp.pre_fc_norm_hidden.weight": hiddenNorm,
+                "mtp.pre_fc_norm_embedding.weight": embeddingNorm
+            ])
         defer { fixture.cleanup() }
         let adapter = try MTPBF16TensorAdapter(sourceRoot: fixture.root, expectedShapes: shapes)
         XCTAssertEqual(
@@ -137,65 +146,145 @@ final class MTPBF16AdapterTests: XCTestCase {
             fixture.payload(name: "mtp.fc_hidden.weight").prefix(5_120))
         XCTAssertEqual(try adapter.gemv(named: "mtp.fc_embedding.weight", input: [1] + [Float](repeating: 0, count: 2_559)).first, 1)
         let primitives = MTPDraftPrimitiveAdapter(tensors: adapter)
-        var hidden = [Float](repeating: 0, count: 10_240)
-        var embedding = [Float](repeating: 0, count: 2_560)
-        hidden[0] = 1
-        embedding[0] = 2
+        let hidden = (0..<MTPPreFC.hiddenWidth).map {
+            Float((($0 * 13) % 23) - 11) * 0.02
+        }
+        let embedding = (0..<MTPPreFC.hiddenDim).map {
+            Float((($0 * 7) % 17) - 8) * 0.03
+        }
 
         let result = try primitives.preFC(hidden: hidden, embedding: embedding)
 
-        let embeddingScale = 1 / sqrt(Float(4) / 2_560 + 1e-6)
-        let expectedEmbedding = independentAdapterFP16(4 * embeddingScale)
-        let collapsed = independentAdapterFP16(result.normalizedHidden[0] / 4)
-        let fused = independentAdapterFP16(collapsed + expectedEmbedding)
-        for stream in 0..<4 {
-            XCTAssertEqual(result.residual[stream * 2_560], fused)
+        let hiddenNorms = adapterNormValues(
+            fixture.payload(name: "mtp.pre_fc_norm_hidden.weight"))
+        let embeddingNorms = adapterNormValues(
+            fixture.payload(name: "mtp.pre_fc_norm_embedding.weight"))
+        let normalizedHidden = (0..<MTPPreFC.streams).flatMap { stream -> [Float] in
+            let base = stream * MTPPreFC.hiddenDim
+            let slice = Array(hidden[base..<(base + MTPPreFC.hiddenDim)])
+            let weights = Array(hiddenNorms[base..<(base + MTPPreFC.hiddenDim)])
+            let sum = slice.reduce(Float.zero) { $0 + $1 * $1 }
+            let scale = 1 / sqrt(sum / Float(MTPPreFC.hiddenDim) + 1e-6)
+            return (0..<MTPPreFC.hiddenDim).map {
+                independentAdapterFP16(slice[$0] * scale * weights[$0])
+            }
         }
+        let roundedEmbedding = embedding.map { Float(Float16($0)) }
+        let embeddingSum = roundedEmbedding.reduce(Float.zero) { $0 + $1 * $1 }
+        let embeddingScale = 1 / sqrt(embeddingSum / Float(MTPPreFC.hiddenDim) + 1e-6)
+        let normalizedEmbedding = (0..<MTPPreFC.hiddenDim).map {
+            independentAdapterFP16(roundedEmbedding[$0] * embeddingScale * embeddingNorms[$0])
+        }
+        let projectedEmbedding = adapterGemvOracle(
+            fixture.payload(name: "mtp.fc_embedding.weight"),
+            rows: MTPPreFC.hiddenDim, columns: MTPPreFC.hiddenDim,
+            input: normalizedEmbedding)
+        let collapsed = (0..<MTPPreFC.hiddenDim).map { column -> Float in
+            var sum: Float = 0
+            for stream in 0..<MTPPreFC.streams {
+                sum += normalizedHidden[stream * MTPPreFC.hiddenDim + column]
+            }
+            return independentAdapterFP16(sum / Float(MTPPreFC.streams))
+        }
+        let projectedHidden = adapterGemvOracle(
+            fixture.payload(name: "mtp.fc_hidden.weight"),
+            rows: MTPPreFC.hiddenDim, columns: MTPPreFC.hiddenDim,
+            input: collapsed)
+        let fused = zip(projectedHidden, projectedEmbedding).map {
+            independentAdapterFP16($0 + $1)
+        }
+        let expectedResidual = (0..<MTPPreFC.streams).flatMap { _ in fused }
+
+        assertAdapterClose(result.normalizedHidden, normalizedHidden, accuracy: 1e-4, "normalizedHidden")
+        assertAdapterClose(result.residual, expectedResidual, accuracy: 1e-4, "pre-FC residual")
         XCTAssertEqual(result.residual.count, 10_240)
     }
 
     func testPrimitiveAdapterConnectsAllThreeHyperConnectionReads() throws {
         let shapes = MTPAdapterFixture.hyperConnectionShapes
-        let fixture = try MTPAdapterFixture.source(shapes: shapes)
+        let prefixes = [
+            "mtp.hyper_connection_mixer",
+            "mtp.layers.0.attn_hyper_connection",
+            "mtp.layers.0.mlp_hyper_connection"
+        ]
+        var overrides: [String: Data] = [:]
+        for (index, prefix) in prefixes.enumerated() {
+            let seed = 11 + index * 7
+            overrides[prefix + ".hc_norm.weight"] = adapterDenseVector(
+                count: 10_240, seed: seed, base: 0.3 + Float(index) * 0.1, step: 0.02)
+            overrides[prefix + ".input_mix_weight_down.weight"] = adapterDenseMatrix(
+                rows: 320, columns: 10_240, seed: seed)
+            overrides[prefix + ".input_mix_weight_up.weight"] = adapterDenseMatrix(
+                rows: 10_240, columns: 320, seed: seed + 3)
+        }
+        let fixture = try MTPAdapterFixture.source(shapes: shapes, overrides: overrides)
         defer { fixture.cleanup() }
         let adapter = try MTPBF16TensorAdapter(sourceRoot: fixture.root, expectedShapes: shapes)
         let primitives = MTPDraftPrimitiveAdapter(tensors: adapter)
-        var residual = [Float](repeating: 0, count: 10_240)
-        for stream in 0..<4 { residual[stream * 2_560] = Float(stream + 1) }
+        let residual = (0..<10_240).map {
+            Float((($0 * 11) % 29) - 14) * 0.03 + 0.02
+        }
 
-        let expected = expectedAdapterHCRead(fixture: fixture, residual: residual)
-        for part in [MTPHyperConnectionPart.mixer, .attention, .mlp] {
+        var inputs: [[Float]] = []
+        for (part, prefix) in zip(
+            [MTPHyperConnectionPart.mixer, .attention, .mlp], prefixes
+        ) {
+            let expected = expectedAdapterHCRead(
+                fixture: fixture, prefix: prefix, residual: residual)
             let result = try primitives.hyperConnectionRead(part, residual: residual)
-            XCTAssertEqual(result.input[0], expected)
+            assertAdapterClose(result.input, expected.input, accuracy: 2e-3, prefix + " input")
+            XCTAssertEqual(result.normalized, expected.normalized)
             XCTAssertEqual(result.input.count, 2_560)
             XCTAssertEqual(result.normalized.count, 10_240)
+            inputs.append(result.input)
         }
+        XCTAssertNotEqual(inputs[0], inputs[1])
+        XCTAssertNotEqual(inputs[1], inputs[2])
     }
 
     func testPrimitiveAdapterWritesBothLayerHyperConnectionsWithRealBF16Injection() throws {
-        let shapes = [
-            "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight": [4, 10_240],
-            "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight": [4, 10_240]
+        let prefixes = [
+            "mtp.layers.0.attn_hyper_connection",
+            "mtp.layers.0.mlp_hyper_connection"
         ]
-        let fixture = try MTPAdapterFixture.source(shapes: shapes)
+        let shapes: [String: [Int]] = Dictionary(
+            uniqueKeysWithValues: prefixes.map {
+                ($0 + ".block_inject_weight.weight", [4, 10_240])
+            })
+        let overrides = [
+            prefixes[0] + ".block_inject_weight.weight": adapterDenseMatrix(
+                rows: 4, columns: 10_240, seed: 21),
+            prefixes[1] + ".block_inject_weight.weight": adapterDenseMatrix(
+                rows: 4, columns: 10_240, seed: 29)
+        ]
+        let fixture = try MTPAdapterFixture.source(shapes: shapes, overrides: overrides)
         defer { fixture.cleanup() }
         let adapter = try MTPBF16TensorAdapter(sourceRoot: fixture.root, expectedShapes: shapes)
         let primitives = MTPDraftPrimitiveAdapter(tensors: adapter)
-        var residual = [Float](repeating: 1, count: 10_240)
-        var block = [Float](repeating: 0, count: 2_560)
-        residual[2_560] = 2
-        block[0] = 0.5
-
-        for part in [MTPHyperConnectionPart.attention, .mlp] {
-            let result = try primitives.hyperConnectionWrite(
-                part, residual: residual,
-                normalized: [Float](repeating: 1, count: 10_240), blockOutput: block
-            )
-            XCTAssertEqual(result.count, 10_240)
-            for stream in 0..<4 {
-                XCTAssertEqual(result[stream * 2_560], stream == 1 ? 2.5 : 1.5)
-            }
+        let residual = (0..<10_240).map {
+            Float(Float16(Float((($0 * 5) % 19) - 9) * 0.04 + 0.03))
         }
+        let normalized = (0..<10_240).map {
+            Float(Float16(0.25 + Float($0 % 7) * 0.01))
+        }
+        let block = (0..<2_560).map {
+            Float(Float16(Float((($0 * 3) % 11) - 5) * 0.03 + 0.005))
+        }
+
+        var outputs: [[Float]] = []
+        for (part, prefix) in zip(
+            [MTPHyperConnectionPart.attention, .mlp], prefixes
+        ) {
+            let result = try primitives.hyperConnectionWrite(
+                part, residual: residual, normalized: normalized, blockOutput: block)
+            let expected = expectedAdapterHCWrite(
+                fixture: fixture, prefix: prefix, residual: residual,
+                normalized: normalized, blockOutput: block)
+            assertAdapterClose(result, expected, accuracy: 2e-3, prefix + " write")
+            XCTAssertEqual(result.count, 10_240)
+            outputs.append(result)
+        }
+        XCTAssertNotEqual(outputs[0], outputs[1])
     }
 
     func testPrimitiveAdapterQSAUsesFusedIndexProjectionAndDraftKVState() throws {
@@ -344,45 +433,139 @@ final class MTPBF16AdapterTests: XCTestCase {
     }
 }
 
-private func expectedAdapterHCRead(fixture: MTPAdapterFixture, residual: [Float]) -> Float {
-    let prefix = "mtp.hyper_connection_mixer"
-    let norms = adapterDecodedBF16(fixture.payload(name: "\(prefix).hc_norm.weight")).map {
-        independentAdapterBF16($0 + 1)
+private func adapterNormValues(_ data: Data) -> [Float] {
+    adapterDecodedBF16(data).map { independentAdapterBF16($0 + 1) }
+}
+
+private func adapterGemvOracle(
+    _ data: Data, rows: Int, columns: Int, input: [Float]
+) -> [Float] {
+    let weights = adapterDecodedBF16(data)
+    return (0..<rows).map { row in
+        var total: Float = 0
+        for column in 0..<columns {
+            total += weights[row * columns + column] * input[column]
+        }
+        return independentAdapterFP16(total)
     }
-    let down = adapterDecodedBF16(fixture.payload(name: "\(prefix).input_mix_weight_down.weight"))
-    let up = adapterDecodedBF16(fixture.payload(name: "\(prefix).input_mix_weight_up.weight"))
+}
+
+private func expectedAdapterHCRead(
+    fixture: MTPAdapterFixture, prefix: String, residual: [Float]
+) -> (input: [Float], normalized: [Float]) {
+    let norms = adapterNormValues(fixture.payload(name: "\(prefix).hc_norm.weight"))
+    let down = adapterDecodedBF16(
+        fixture.payload(name: "\(prefix).input_mix_weight_down.weight"))
+    let up = adapterDecodedBF16(
+        fixture.payload(name: "\(prefix).input_mix_weight_up.weight"))
     var normalized = [Float](repeating: 0, count: 10_240)
     for stream in 0..<4 {
         let base = stream * 2_560
         let slice = Array(residual[base..<(base + 2_560)])
-        let scale = 1 / sqrt(slice.reduce(Float.zero) { $0 + $1 * $1 } / 2_560 + 1e-6)
+        let sum = slice.reduce(Float.zero) { $0 + $1 * $1 }
+        let scale = 1 / sqrt(sum / 2_560 + 1e-6)
         for column in 0..<2_560 {
             normalized[base + column] = independentAdapterFP16(
-                slice[column] * scale * norms[base + column]
-            )
+                slice[column] * scale * norms[base + column])
         }
     }
     let low = (0..<320).map { row in
-        independentAdapterFP16(
-            (0..<10_240).reduce(Float.zero) { $0 + down[row * 10_240 + $1] * normalized[$1] }
-        )
+        var total: Float = 0
+        for column in 0..<10_240 {
+            total += down[row * 10_240 + column] * normalized[column]
+        }
+        return independentAdapterFP16(total)
     }
     let activated = low.map { value in
         let scaled = value / 4
         return independentAdapterFP16(scaled / (1 + exp(-scaled)))
     }
     let mixed = (0..<10_240).map { row in
-        independentAdapterFP16(
-            (0..<320).reduce(Float.zero) { $0 + up[row * 320 + $1] * activated[$1] }
-        )
+        var total: Float = 0
+        for column in 0..<320 {
+            total += up[row * 320 + column] * activated[column]
+        }
+        return independentAdapterFP16(total)
     }
-    let column = 0
-    return independentAdapterFP16(
-        (0..<4).reduce(Float.zero) { sum, stream in
+    var input = [Float](repeating: 0, count: 2_560)
+    for stream in 0..<4 {
+        for column in 0..<2_560 {
             let index = stream * 2_560 + column
             let gate = independentAdapterFP16(1 / (1 + exp(-mixed[index])))
-            return sum + gate * normalized[index]
-        } / 4)
+            input[column] += gate * normalized[index]
+        }
+    }
+    input = input.map { independentAdapterFP16($0 / 4) }
+    return (input, normalized)
+}
+
+private func expectedAdapterHCWrite(
+    fixture: MTPAdapterFixture, prefix: String, residual: [Float],
+    normalized: [Float], blockOutput: [Float]
+) -> [Float] {
+    let inject = adapterDecodedBF16(
+        fixture.payload(name: "\(prefix).block_inject_weight.weight"))
+    let block = blockOutput.map(independentAdapterFP16)
+    let projection = (0..<4).map { row in
+        var total: Float = 0
+        for column in 0..<10_240 {
+            total += inject[row * 10_240 + column] * normalized[column]
+        }
+        return independentAdapterFP16(total)
+    }
+    var output = [Float](repeating: 0, count: 10_240)
+    for stream in 0..<4 {
+        let gate = independentAdapterFP16(2 / (1 + exp(-projection[stream] / 4)))
+        for column in 0..<2_560 {
+            let index = stream * 2_560 + column
+            output[index] = independentAdapterFP16(
+                residual[index] + block[column] * gate)
+        }
+    }
+    return output.map(independentAdapterFP16)
+}
+
+private func adapterDenseVector(
+    count: Int, seed: Int, base: Float, step: Float
+) -> Data {
+    var data = Data(count: count * 2)
+    for index in 0..<count {
+        let value = base + Float(((index * 17 + seed) % 13)) * step
+        let bits = UInt16(independentAdapterBF16(value).bitPattern >> 16)
+        data[index * 2] = UInt8(truncatingIfNeeded: bits)
+        data[index * 2 + 1] = UInt8(truncatingIfNeeded: bits >> 8)
+    }
+    return data
+}
+
+private func adapterDenseMatrix(
+    rows: Int, columns: Int, seed: Int, scale: Float = 0.001
+) -> Data {
+    var data = Data(count: rows * columns * 2)
+    for row in 0..<rows {
+        for column in 0..<columns {
+            let residue = Float(((row * 131 + column * 17 + seed) % 19) - 9)
+            let value = (residue + 0.25) * scale
+            let bits = UInt16(independentAdapterBF16(value).bitPattern >> 16)
+            let offset = (row * columns + column) * 2
+            data[offset] = UInt8(truncatingIfNeeded: bits)
+            data[offset + 1] = UInt8(truncatingIfNeeded: bits >> 8)
+        }
+    }
+    return data
+}
+
+private func assertAdapterClose(
+    _ actual: [Float], _ expected: [Float], accuracy: Float, _ label: String,
+    file: StaticString = #filePath, line: UInt = #line
+) {
+    XCTAssertEqual(actual.count, expected.count, label, file: file, line: line)
+    guard actual.count == expected.count else { return }
+    if let index = actual.indices.first(where: { !(abs(actual[$0] - expected[$0]) <= accuracy) }) {
+        XCTFail(
+            "\(label)[\(index)]: \(actual[index]) != \(expected[index]) (accuracy \(accuracy))",
+            file: file, line: line)
+    }
 }
 
 private func adapterDecodedBF16(_ data: Data) -> [Float] {
@@ -465,9 +648,6 @@ private struct MTPAdapterFixture {
                 identity: identityMatrices && (name == "mtp.fc_hidden.weight" || name == "mtp.fc_embedding.weight"),
                 norm: name.hasSuffix("norm.weight") || name.contains("norm_hidden") || name.contains("norm_embedding")
             )
-            if name.contains("input_mix_weight") || name.contains("block_inject_weight") {
-                payloads[name] = Data(count: shape.reduce(1, *) * 2)
-            }
             if let override = overrides[name] {
                 precondition(override.count == shape.reduce(1, *) * 2)
                 payloads[name] = override

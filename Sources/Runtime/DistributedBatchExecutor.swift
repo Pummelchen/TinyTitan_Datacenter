@@ -165,6 +165,13 @@ public final class DistributedBatchExecutor {
             usePDScopePrefillBypass
             ? cache.reservePrefillTail(plan: batchPlan)
             : cache.reserve(plan: batchPlan)
+        guard reservation.isAdmitted else {
+            if let pending = pendingSharedCB {
+                _ = try? backend.finishSharedBatchPartial(
+                    batchSize: batchSize, pendingShared: pending)
+            }
+            throw GlobalExpertCacheError.capacityExhausted
+        }
         let uniqueSlices = try zip(uniqueExpertIDs, reservation.lookups).map { eid, lookup in
             DistributedRoutedSlice(
                 route: UnshardedRoute(expertID: Int(eid), weight: 1.0),
@@ -183,7 +190,7 @@ public final class DistributedBatchExecutor {
         )
         let sharedOutputs: [[Float]]
         if let pending = pendingSharedCB {
-            sharedOutputs = backend.finishSharedBatchPartial(batchSize: batchSize, pendingShared: pending)
+            sharedOutputs = try backend.finishSharedBatchPartial(batchSize: batchSize, pendingShared: pending)
         } else {
             sharedOutputs = try backend.sharedBatchPartial(
                 layer: layer, inputs: mlpReads.map(\.input), sharedSlice: sharedSlice

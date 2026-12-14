@@ -31,7 +31,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import pathlib
+import tempfile
 
 MANIFEST_DOMAIN = "TTDD.node-package-authenticated-manifest.v2"
 PACKAGE_DOMAIN = "TTDD.node-package-identity.v2"
@@ -69,6 +71,24 @@ def node_identity(manifest: dict, receipt: dict) -> str:
     return digest(PACKAGE_DOMAIN, canonical(package))
 
 
+def write_manifest(path: pathlib.Path, manifest: dict) -> None:
+    """Replace a manifest atomically so an interrupted reseal is not a torn file."""
+    text = json.dumps(manifest, sort_keys=True, indent=2) + "\n"
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -89,12 +109,42 @@ def main() -> int:
         receipts[node] = json.loads((directory / "receipt.json").read_text())
         computed[node] = node_identity(manifests[node], receipts[node])
 
-    stored = {entry["node"]: entry["digest"] for entry in manifests["node1"]["clusterIdentity"]["nodePackageDigests"]}
+    # Every node carries the same cluster-wide map. Checking only node1's copy
+    # would accept a set where node2..node4 still name stale digests.
+    stored_maps: dict[str, dict[str, str]] = {}
     ok = True
     for node in nodes:
-        match = stored[node] == computed[node]
+        entries = manifests[node].get("clusterIdentity", {}).get("nodePackageDigests")
+        mapping: dict[str, str] = {}
+        if not isinstance(entries, list):
+            ok = False
+            entries = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                ok = False
+                continue
+            other = entry.get("node")
+            value = entry.get("digest")
+            if (
+                not isinstance(other, str)
+                or other not in nodes
+                or other in mapping
+                or not isinstance(value, str)
+            ):
+                ok = False
+                continue
+            mapping[other] = value
+        if set(mapping) != set(nodes):
+            ok = False
+        stored_maps[node] = mapping
+    expected_map = {other: computed[other] for other in nodes}
+    for node in nodes:
+        match = stored_maps[node] == expected_map
         ok = ok and match
-        print(f"{node}: stored={stored[node]} computed={computed[node]} {'match' if match else 'MISMATCH'}")
+        print(
+            f"{node}: stored={stored_maps[node].get(node)} computed={computed[node]} "
+            f"{'match' if match else 'MISMATCH'}"
+        )
 
     if args.verify:
         return 0 if ok else 1
@@ -104,7 +154,7 @@ def main() -> int:
         manifest["clusterIdentity"]["nodePackageDigests"] = [
             {"node": other, "digest": computed[other]} for other in nodes
         ]
-        (args.root / node / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
+        write_manifest(args.root / node / "manifest.json", manifest)
         print(f"{node}: resealed -> {computed[node]}")
     # Re-verify after writing.
     for node in nodes:

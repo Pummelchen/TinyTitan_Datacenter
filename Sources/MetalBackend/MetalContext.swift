@@ -48,6 +48,7 @@ public enum MetalBackendError: Error, Sendable {
     case bufferAllocationFailed(Int)
     case encoderCreationFailed
     case invalidShape(String)
+    case commandBufferFailed(String)
 }
 
 private final class TicketBufferLifetime: @unchecked Sendable {
@@ -943,12 +944,13 @@ public final class MetalContext: @unchecked Sendable {
         }
     }
 
+    @discardableResult
     @inline(__always)
     public func waitCompletionTicket(
         _ ticket: UInt64,
         fallbackCommandBuffer: MTLCommandBuffer,
         spinNanoseconds: UInt64 = 8_000_000
-    ) {
+    ) -> Bool {
         let cp = CausalProfiler.shared
         let prof = cp.enabled && cp.currentDecodeToken != 0xFFFF_FFFF
         if prof {
@@ -961,27 +963,34 @@ public final class MetalContext: @unchecked Sendable {
         }
         if syncMode == .statusSpin {
             statusSpinWaitCount.wrappingAdd(1, ordering: .relaxed)
-            if fallbackCommandBuffer.status.rawValue >= MTLCommandBufferStatus.completed.rawValue {
+            if fallbackCommandBuffer.status == .completed {
                 memoryAcquireFence()
-                return
+                return true
+            }
+            if fallbackCommandBuffer.status == .error {
+                memoryAcquireFence()
+                return false
             }
             if spinNanoseconds == 0 {
                 timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
                 fallbackCommandBuffer.waitUntilCompleted()
-                return
+                return fallbackCommandBuffer.status == .completed
             }
             let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
             var iter = 0
-            while fallbackCommandBuffer.status.rawValue < MTLCommandBufferStatus.completed.rawValue {
+            while fallbackCommandBuffer.status != .completed
+                && fallbackCommandBuffer.status != .error
+            {
                 iter &+= 1
                 if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
                     timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
                     fallbackCommandBuffer.waitUntilCompleted()
-                    return
+                    return fallbackCommandBuffer.status == .completed
                 }
             }
-            memoryAcquireFence()
-            return
+            let completed = fallbackCommandBuffer.status == .completed
+            if completed { memoryAcquireFence() }
+            return completed
         }
         let tag = ticket >> 56
         if syncMode == .ticketBuffer && tag == 0 {
@@ -994,7 +1003,11 @@ public final class MetalContext: @unchecked Sendable {
                     fallbackCommandBuffer: fallbackCommandBuffer,
                     spinNanoseconds: spinNanoseconds
                 )
-                return
+                // A host-visible ticket/event can precede the driver's status
+                // transition; completion must be observed before reporting
+                // success to a consumer that reads the output buffer.
+                fallbackCommandBuffer.waitUntilCompleted()
+                return fallbackCommandBuffer.status == .completed
             }
         }
         sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
@@ -1002,24 +1015,30 @@ public final class MetalContext: @unchecked Sendable {
         let rawTicket = (tag == 0xFD || tag == 0xFE) ? (ticket & 0x00FF_FFFF_FFFF_FFFF) : ticket
         if ev.signaledValue >= rawTicket {
             memoryAcquireFence()
-            return
+            fallbackCommandBuffer.waitUntilCompleted()
+            return fallbackCommandBuffer.status == .completed
         }
         if spinNanoseconds == 0 {
             timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
             fallbackCommandBuffer.waitUntilCompleted()
-            return
+            return fallbackCommandBuffer.status == .completed
         }
         let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
         var iter = 0
         while ev.signaledValue < rawTicket {
+            if fallbackCommandBuffer.status == .error {
+                return false
+            }
             iter &+= 1
             if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
                 timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
                 fallbackCommandBuffer.waitUntilCompleted()
-                return
+                return fallbackCommandBuffer.status == .completed
             }
         }
         memoryAcquireFence()
+        fallbackCommandBuffer.waitUntilCompleted()
+        return fallbackCommandBuffer.status == .completed
     }
 
     /// Commits `commandBuffer` and spin-waits with an ARM64 acquire fence.
@@ -1270,16 +1289,17 @@ public final class MetalContext: @unchecked Sendable {
         return true
     }
 
+    @discardableResult
     @inline(__always)
     public func waitPreCommitRouterTicket(
         _ target: UInt64,
         fallbackCommandBuffer: MTLCommandBuffer,
         spinNanoseconds: UInt64 = 8_000_000
-    ) {
+    ) -> Bool {
         sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
         if preCommitRouterDoneEvent.signaledValue >= target {
             memoryAcquireFence()
-            return
+            return true
         }
         let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
         var iter = 0
@@ -1288,14 +1308,19 @@ public final class MetalContext: @unchecked Sendable {
             if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
                 timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
                 while preCommitRouterDoneEvent.signaledValue < target {
-                    if fallbackCommandBuffer.status == .error || fallbackCommandBuffer.status == .completed { break }
+                    if fallbackCommandBuffer.status == .error {
+                        memoryAcquireFence()
+                        return false
+                    }
+                    if fallbackCommandBuffer.status == .completed { break }
                     usleep(10)
                 }
                 memoryAcquireFence()
-                return
+                return preCommitRouterDoneEvent.signaledValue >= target
             }
         }
         memoryAcquireFence()
+        return true
     }
 
     @inline(__always)

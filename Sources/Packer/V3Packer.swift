@@ -147,6 +147,10 @@ public enum V3Packer {
         try packPLE(reader: reader, writers: writers)
         try packMetadata(reader: reader, writers: writers)
         for writer in writers { try writer.closeFiles() }
+        let packedSourceDigest = try reader.verifySource()
+        guard packedSourceDigest == sourceDigest else {
+            throw V3PackerError.invalidSourceGeometry("source changed during packing")
+        }
         try progress?(V3PackProgress(stage: "payloadHashing", completed: 0, total: 4))
 
         let hasMTP = reader.tensors.keys.contains { $0.hasPrefix("mtp.") || $0.contains(".mtp.") }
@@ -285,9 +289,13 @@ public enum V3Packer {
         placements: [TensorPlacement]
     ) throws -> VerifiedNodePackage {
         var fileDigests: [PackagePath: Core.Digest] = [:]
+        var fileSizes: [PackagePath: UInt64] = [:]
         for relPath in Set(placements.map(\.payloadPath)) {
-            let url = try PathContainment.resolveContainedFile(relativePath: relPath, under: nodeDirectory)
-            fileDigests[relPath] = try sha256Digest(ofFile: url)
+            let result = try PathContainment.withContainedFile(relativePath: relPath, under: nodeDirectory) { fd, _, size in
+                (try StreamingFileSHA256.digest(fileDescriptor: fd), size)
+            }
+            fileDigests[relPath] = result.0
+            fileSizes[relPath] = result.1
         }
         let receipt = PackageReceipt(sourceDigest: config.sourceDigest, fileDigests: fileDigests)
         let provisional = try NodePackageManifest(
@@ -298,6 +306,7 @@ public enum V3Packer {
             verificationState: .verified,
             placements: placements
         )
+        try provisional.validatePayloadRanges(fileSizes: fileSizes)
         var packageDigests = config.clusterIdentity.nodePackageDigests
         packageDigests[node] = try V3PackageIdentity.digest(manifest: provisional, receipt: receipt)
         let identity = try ClusterIdentity(
@@ -315,6 +324,7 @@ public enum V3Packer {
             verificationState: .verified,
             placements: placements
         )
+        try manifest.validatePayloadRanges(fileSizes: fileSizes)
         try manifest.canonicalEncoding().write(to: nodeDirectory.appendingPathComponent("manifest.json"), options: .atomic)
         try CanonicalJSON.encode(receipt).write(to: nodeDirectory.appendingPathComponent("receipt.json"), options: .atomic)
         return try PackageLoader.loadVerifiedNodePackage(root: nodeDirectory)

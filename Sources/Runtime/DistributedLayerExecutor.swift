@@ -316,6 +316,7 @@ public final class DistributedLayerExecutor {
     private var preEncodedNextGDNCB: (layer: Int, position: Int, cb: MTLCommandBuffer)? = nil
     private var preEncodedNextQSACB: (layer: Int, position: Int, cb: MTLCommandBuffer)? = nil
     private var preCommittedNextLayerCB: PreCommittedLayerAttnRouterCB? = nil
+    private var activePreCommittedLayerCB: PreCommittedLayerAttnRouterCB? = nil
     private var activeMegaChunk: PreCommittedDecodeMegaChunk? = nil
     private var nextMegaChunk: PreCommittedDecodeMegaChunk? = nil
     public static let fastAuditEnabled =
@@ -351,6 +352,64 @@ public final class DistributedLayerExecutor {
         cacheHitTotal = 0
         cacheMissTotal = 0
         cacheMissBytesTotal = 0
+    }
+
+    /// Releases every pre-committed speculative command buffer held by the
+    /// executor. Committed buffers are drained by satisfying their remaining
+    /// host tickets; uncommitted buffers are dropped. Called on layer-0 reset
+    /// and on any decode error so a stale buffer can never execute against
+    /// later state.
+    private func discardPendingSpeculativeCommandBuffers() {
+        let gdn = preEncodedNextGDNCB
+        let qsa = preEncodedNextQSACB
+        let layerCB = preCommittedNextLayerCB
+        let activeLayerCB = activePreCommittedLayerCB
+        let active = activeMegaChunk
+        let next = nextMegaChunk
+        preEncodedNextGDNCB = nil
+        preEncodedNextQSACB = nil
+        preCommittedNextLayerCB = nil
+        activePreCommittedLayerCB = nil
+        activeMegaChunk = nil
+        nextMegaChunk = nil
+        guard let concrete = backend as? DistributedBackend else { return }
+        var maxHostTicket: UInt64 = 0
+        if let layerCB, layerCB.commandBuffer.status != .notEnqueued {
+            maxHostTicket = max(
+                maxHostTicket, layerCB.hostAttnReady, layerCB.hostRouterReady
+            )
+        }
+        if let activeLayerCB, activeLayerCB.commandBuffer.status != .notEnqueued {
+            maxHostTicket = max(
+                maxHostTicket, activeLayerCB.hostAttnReady, activeLayerCB.hostRouterReady
+            )
+        }
+        for chunk in [active, next].compactMap({ $0 }) where chunk.commandBuffer.status != .notEnqueued {
+            for ticket in chunk.layers {
+                maxHostTicket = max(
+                    maxHostTicket, ticket.hostAttnReady, ticket.hostRouterReady,
+                    ticket.hostMoE1Ready, ticket.hostMoE2Ready
+                )
+            }
+        }
+        if maxHostTicket > 0 {
+            concrete.context.signalHostToGPU(maxHostTicket)
+        }
+        if let gdn, gdn.cb.status != .notEnqueued {
+            gdn.cb.waitUntilCompleted()
+        }
+        if let qsa, qsa.cb.status != .notEnqueued {
+            qsa.cb.waitUntilCompleted()
+        }
+        if let layerCB, layerCB.commandBuffer.status != .notEnqueued {
+            layerCB.commandBuffer.waitUntilCompleted()
+        }
+        if let activeLayerCB, activeLayerCB.commandBuffer.status != .notEnqueued {
+            activeLayerCB.commandBuffer.waitUntilCompleted()
+        }
+        for chunk in [active, next].compactMap({ $0 }) where chunk.commandBuffer.status != .notEnqueued {
+            chunk.commandBuffer.waitUntilCompleted()
+        }
     }
 
     func recordFastAuditLayerMisses(layer: Int, count: Int) {
@@ -564,6 +623,9 @@ public final class DistributedLayerExecutor {
         let (reservation, routedSlices) = try perform(.cacheResolve, trace: &trace) {
             let plan = try RoutePlan(layer: layerID, expertIDs: routes.map { UInt16($0.expertID) })
             let reservation = cache.reserve(plan: plan)
+            guard reservation.isAdmitted else {
+                throw GlobalExpertCacheError.capacityExhausted
+            }
             cacheReservation = reservation
             let slices = try zip(routes, reservation.lookups).map { route, lookup in
                 DistributedRoutedSlice(
@@ -686,6 +748,30 @@ public final class DistributedLayerExecutor {
         pendingMLPWriteLayer: Int?,
         pendingMOEBuf: MTLBuffer?
     ) throws -> MTLBuffer {
+        do {
+            return try executeDecodeGPUBufferImpl(
+                layer: layer, position: position, kind: kind,
+                pendingMLPWriteLayer: pendingMLPWriteLayer, pendingMOEBuf: pendingMOEBuf
+            )
+        } catch {
+            if let concrete = backend as? DistributedBackend {
+                _ = try? concrete.drainPendingClaimedIO()
+            }
+            discardPendingSpeculativeCommandBuffers()
+            if let concrete = backend as? DistributedBackend {
+                concrete.discardPendingPrecommittedCommandBuffers()
+            }
+            throw error
+        }
+    }
+
+    private func executeDecodeGPUBufferImpl(
+        layer: Int,
+        position: Int,
+        kind: Qwen38Geometry.LayerKind,
+        pendingMLPWriteLayer: Int?,
+        pendingMOEBuf: MTLBuffer?
+    ) throws -> MTLBuffer {
         guard layer >= 0 && layer < Int(SlicedExpertLayout.layerCount) else {
             throw DistributedLayerError.invalidLayer(layer)
         }
@@ -702,9 +788,7 @@ public final class DistributedLayerExecutor {
             let fa = Self.fastAuditEnabled
             let megaChunkCfg = DistributedBackend.megaCBChunkSize
             if layer == 0 {
-                activeMegaChunk = nil
-                nextMegaChunk = nil
-                preCommittedNextLayerCB = nil
+                discardPendingSpeculativeCommandBuffers()
             } else if !prof && megaChunkCfg >= 2 {
                 // Promote `nextMegaChunk` if we just crossed a chunk boundary!
                 if let active = activeMegaChunk,
@@ -896,6 +980,7 @@ public final class DistributedLayerExecutor {
                     activePreCommittedLayer = preN
                 }
                 preCommittedNextLayerCB = nil
+                activePreCommittedLayerCB = activePreCommittedLayer
             }
             let attnBuf: MTLBuffer
             do {
@@ -1124,9 +1209,10 @@ public final class DistributedLayerExecutor {
             let t6 = fa ? DispatchTime.now().uptimeNanoseconds : 0
             if fa { fastMoEARNs &+= t6 &- t5 }
             if let asyncSpecProbe {
-                concrete.harvestAsyncSpecProbeAndPrefetch(layer: layer, probe: asyncSpecProbe, cache: cache)
+                try concrete.harvestAsyncSpecProbeAndPrefetch(layer: layer, probe: asyncSpecProbe, cache: cache)
             }
             if fa { fastSpecHarvNs &+= DispatchTime.now().uptimeNanoseconds &- t6 }
+            activePreCommittedLayerCB = nil
             return moeBuf
         }
         var trace: [DistributedLayerTraceEntry] = []
@@ -1163,6 +1249,9 @@ public final class DistributedLayerExecutor {
         let (reservation, routedSlices) = try perform(.cacheResolve, trace: &trace) {
             let plan = try RoutePlan(layer: layerID, expertIDs: routes.map { UInt16($0.expertID) })
             let reservation = cache.reserve(plan: plan)
+            guard reservation.isAdmitted else {
+                throw GlobalExpertCacheError.capacityExhausted
+            }
             cacheReservation = reservation
             let slices = try zip(routes, reservation.lookups).map { route, lookup in
                 DistributedRoutedSlice(
@@ -1217,7 +1306,7 @@ public final class DistributedLayerExecutor {
         }
         try reduceBufferInPlace(moeBuf, count: Self.hiddenDim, layer: layerID, phase: .moe, trace: &trace)
         if let asyncSpecProbe {
-            concrete.harvestAsyncSpecProbeAndPrefetch(layer: layer, probe: asyncSpecProbe, cache: cache)
+            try concrete.harvestAsyncSpecProbeAndPrefetch(layer: layer, probe: asyncSpecProbe, cache: cache)
         }
         backend.commitExpertSlices()
         cache.commit(reservation)
@@ -1272,6 +1361,9 @@ public final class DistributedLayerExecutor {
         let (reservation, routedSlices) = try perform(.cacheResolve, trace: &trace) {
             let plan = try RoutePlan(layer: layerID, expertIDs: routes.map { UInt16($0.expertID) })
             let reservation = cache.reserve(plan: plan)
+            guard reservation.isAdmitted else {
+                throw GlobalExpertCacheError.capacityExhausted
+            }
             cacheReservation = reservation
             let slices = try zip(routes, reservation.lookups).map { route, lookup in
                 DistributedRoutedSlice(
@@ -1372,6 +1464,7 @@ public final class DistributedLayerExecutor {
 
     public func restoreCheckpointState(from data: Data) throws {
         try validateCheckpointState(data)
+        discardPendingSpeculativeCommandBuffers()
         let saved = try JSONDecoder().decode(DistributedLayerExecutorState.self, from: data)
         let savedCacheState = cache.captureFullState()
         do {
@@ -1385,6 +1478,7 @@ public final class DistributedLayerExecutor {
 
     public func restoreFullState(from data: Data) throws {
         try validateFullState(data)
+        discardPendingSpeculativeCommandBuffers()
         let saved = try JSONDecoder().decode(DistributedLayerExecutorState.self, from: data)
         guard let backendState = saved.backendState else {
             throw DistributedLayerError.invalidCheckpoint

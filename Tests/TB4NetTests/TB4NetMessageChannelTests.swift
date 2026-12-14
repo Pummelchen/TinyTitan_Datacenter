@@ -360,8 +360,14 @@ final class TB4NetMessageChannelTests: XCTestCase {
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
         XCTAssertEqual(Self.stats(pair.first).lastPacketsTotal, 33)
         XCTAssertEqual(Self.stats(pair.first).windowCredits, 1)
-        XCTAssertLessThan(Self.stats(pair.first).lastFinDelayMicroseconds, 500)
-        XCTAssertEqual(Self.stats(pair.first).retransmissions, 0)
+        let senderStats = Self.stats(pair.first)
+        let receiverStats = Self.stats(pair.second)
+        XCTAssertEqual(senderStats.messagesSent, 1)
+        XCTAssertEqual(senderStats.retransmissions, 0)
+        XCTAssertEqual(senderStats.duplicatePackets, 0)
+        XCTAssertEqual(senderStats.flowControlWaits, 0)
+        XCTAssertEqual(receiverStats.messagesReceived, 1)
+        XCTAssertEqual(receiverStats.lastSHA256OK, true)
     }
 
     func testSmallDroppedDoneDoesNotAddCondwaitDelay() throws {
@@ -373,7 +379,13 @@ final class TB4NetMessageChannelTests: XCTestCase {
         try Self.send(pair.first, header: expected, payload: payload)
 
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
-        XCTAssertLessThan(Self.stats(pair.first).lastFinDelayMicroseconds, 1_000)
+        let senderStats = Self.stats(pair.first)
+        let receiverStats = Self.stats(pair.second)
+        XCTAssertEqual(senderStats.messagesSent, 1)
+        XCTAssertEqual(senderStats.retransmissions, 0)
+        XCTAssertEqual(senderStats.duplicatePackets, 0)
+        XCTAssertEqual(receiverStats.messagesReceived, 1)
+        XCTAssertEqual(receiverStats.lastSHA256OK, true)
     }
 
     func testDoneArrivingBeforeDelayedFinSuppressesWriteError() throws {

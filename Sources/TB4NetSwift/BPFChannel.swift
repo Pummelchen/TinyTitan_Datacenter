@@ -26,8 +26,10 @@ public final class BPFChannel: @unchecked Sendable {
     private let localMAC: [UInt8]
     private let peerMAC: [UInt8]
     private let etherType: UInt16
-    private let closeLock = NSLock()
+    private let lifetimeLock = NSCondition()
     private var closed = false
+    private var closing = false
+    private var activeOperations = 0
     private let receiveLock = NSLock()
     private var pendingFrames: ArraySlice<Data> = []
 
@@ -64,6 +66,7 @@ public final class BPFChannel: @unchecked Sendable {
         etherType: UInt16 = 0x88B5
     ) throws -> BPFChannel {
         guard localMAC.count == 6, peerMAC.count == 6 else { throw BPFChannelError.invalidFrame }
+        try validateInterfaceName(interface)
         let descriptor = try openDescriptor(interface: interface) { index in
             "/dev/bpf\(index)".withCString { path in
                 let fd = Darwin.open(path, O_RDWR)
@@ -74,7 +77,7 @@ public final class BPFChannel: @unchecked Sendable {
         do {
             var bufferLength = UInt32(512 * 1024)
             try ioctlRequired(descriptor, bpfSetBufferLength, &bufferLength, "bpfSetBufferLength")
-            var request = interfaceRequest(interface)
+            var request = try interfaceRequest(interface)
             try ioctlRequired(descriptor, bpfSetInterface, &request, "bpfSetInterface")
             var one = UInt32(1)
             var zero = UInt32(0)
@@ -107,10 +110,12 @@ public final class BPFChannel: @unchecked Sendable {
 
     public func send(frame: Data, timeoutMilliseconds: UInt32 = 3000) throws {
         guard frame.count >= 46, frame.count <= 9014 else { throw BPFChannelError.invalidFrame }
+        try beginOperation()
+        defer { endOperation() }
         let deadline = Self.deadline(milliseconds: timeoutMilliseconds)
         try frame.withUnsafeBytes { raw in
             while true {
-                try ensureOpen()
+                if isClosed() { throw BPFChannelError.closed }
                 let written = Darwin.write(descriptor, raw.baseAddress, raw.count)
                 if written >= 0 {
                     try Self.validateWrite(written, requested: raw.count)
@@ -137,16 +142,20 @@ public final class BPFChannel: @unchecked Sendable {
             guard receiveLock.lock(before: lockDeadline) else { throw BPFChannelError.timeout }
         }
         defer { receiveLock.unlock() }
-        try ensureOpen()
+        try beginOperation()
+        defer { endOperation() }
         if let frame = pendingFrames.popFirst() { return frame }
         var buffer = [UInt8](repeating: 0, count: 512 * 1024)
         while true {
-            try ensureOpen()
+            if isClosed() { throw BPFChannelError.closed }
             let now = Self.nowMicroseconds()
             if Self.deadlineHasExpired(deadline: deadline, now: now) { throw BPFChannelError.timeout }
             var descriptor = pollfd(fd: self.descriptor, events: Int16(POLLIN), revents: 0)
             let remaining = Int(deadline - now)
-            let result = poll(&descriptor, 1, Int32(min(remaining / 1000, Int(Int32.max))))
+            // Poll in short slices so a concurrent close is observed promptly
+            // instead of waiting for the entire receive deadline.
+            let sliceMilliseconds = min(max(remaining / 1000, 0), 50)
+            let result = poll(&descriptor, 1, Int32(sliceMilliseconds))
             if result < 0 {
                 if errno == EINTR { continue }
                 throw BPFChannelError.readFailed(errno)
@@ -170,19 +179,41 @@ public final class BPFChannel: @unchecked Sendable {
     }
 
     public func close() {
-        closeLock.lock()
-        if !closed {
-            Darwin.close(descriptor)
-            closed = true
+        lifetimeLock.lock()
+        if closed {
+            // Another thread is closing; wait until the descriptor is really
+            // closed so every caller observes a completed close.
+            while closing { lifetimeLock.wait() }
+            lifetimeLock.unlock()
+            return
         }
-        closeLock.unlock()
+        closed = true
+        closing = true
+        while activeOperations > 0 { lifetimeLock.wait() }
+        Darwin.close(descriptor)
+        closing = false
+        lifetimeLock.broadcast()
+        lifetimeLock.unlock()
     }
 
-    private func ensureOpen() throws {
-        closeLock.lock()
-        let isClosed = closed
-        closeLock.unlock()
-        if isClosed { throw BPFChannelError.closed }
+    private func beginOperation() throws {
+        lifetimeLock.lock()
+        defer { lifetimeLock.unlock() }
+        guard !closed else { throw BPFChannelError.closed }
+        activeOperations += 1
+    }
+
+    private func endOperation() {
+        lifetimeLock.lock()
+        activeOperations -= 1
+        if activeOperations == 0 { lifetimeLock.broadcast() }
+        lifetimeLock.unlock()
+    }
+
+    private func isClosed() -> Bool {
+        lifetimeLock.lock()
+        defer { lifetimeLock.unlock() }
+        return closed
     }
 
     public static func parseRecords(_ data: Data) throws -> [Data] {
@@ -236,12 +267,26 @@ public final class BPFChannel: @unchecked Sendable {
         return UInt64(value.tv_sec) * 1_000_000 + UInt64(value.tv_nsec) / 1000
     }
 
-    private static func interfaceRequest(_ interface: String) -> ifreq {
+    static func validateInterfaceName(_ interface: String) throws {
+        let bytes = Array(interface.utf8)
+        guard !bytes.isEmpty else {
+            throw BPFChannelError.ioctlFailed("bpfSetInterface", EINVAL)
+        }
+        guard !bytes.contains(0) else {
+            throw BPFChannelError.ioctlFailed("bpfSetInterface", EINVAL)
+        }
+        guard bytes.count < Int(IFNAMSIZ) else {
+            throw BPFChannelError.ioctlFailed("bpfSetInterface", ENAMETOOLONG)
+        }
+    }
+
+    private static func interfaceRequest(_ interface: String) throws -> ifreq {
+        try validateInterfaceName(interface)
         var request = ifreq()
         memset(&request, 0, MemoryLayout<ifreq>.size)
         let bytes = Array(interface.utf8)
         withUnsafeMutableBytes(of: &request) { raw in
-            for index in 0..<min(bytes.count, Int(IFNAMSIZ) - 1) {
+            for index in 0..<bytes.count {
                 raw[index] = bytes[index]
             }
         }

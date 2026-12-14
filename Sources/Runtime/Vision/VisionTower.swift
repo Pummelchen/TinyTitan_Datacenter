@@ -13,6 +13,11 @@ import Foundation
 /// forward pass never holds more than one block's float copy (~60 MB) even
 /// though the full tower is ~1.8 GB in float32.
 package final class VisionTower {
+    /// Upper bound on patch tokens processed by one forward pass. Attention
+    /// scores are `tokens × tokens` floats per head, so an unbounded input can
+    /// allocate gigabytes and take the node down.
+    package static let maximumTokens = 4_096
+
     private struct BlockNames {
         let norm1Weight: String
         let norm1Bias: String
@@ -141,6 +146,10 @@ package final class VisionTower {
         positionIndices: [Int32], positionWeights: [Float],
         positionIDs: [Int32], segmentLengths: [Int]? = nil
     ) throws -> [Float] {
+        guard tokens > 0, tokens <= Self.maximumTokens else {
+            throw VisionTowerError.badGeometry(
+                "vision token count \(tokens) exceeds the limit of \(Self.maximumTokens)")
+        }
         guard patches.count == tokens * config.patchElements,
             positionIndices.count == tokens * config.mergeUnit,
             positionWeights.count == tokens * config.mergeUnit,

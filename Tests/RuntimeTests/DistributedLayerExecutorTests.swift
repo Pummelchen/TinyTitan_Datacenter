@@ -40,9 +40,34 @@ final class DistributedLayerExecutorTests: XCTestCase {
         XCTAssertEqual(result.routes.count, 10)
     }
 
-    func testAllReduceFiniteValidationCapabilityDefaultsFalseAndIsTrueOnCoordinatedRingWrapper() {
+    func testAllReduceFiniteValidationCapabilityDefaultsFalseAndOptInReducerIsTrue() {
         let synthetic = SyntheticAllReducer()
         XCTAssertFalse(synthetic.validatesFiniteReductionOutput)
+        let validating = SyntheticAllReducer()
+        validating.validatesFiniteReductionOutput = true
+        XCTAssertTrue(validating.validatesFiniteReductionOutput)
+    }
+
+    func testValidatingReducerMapsCanonicalNonFiniteTransportErrorToStageFailure() throws {
+        let backend = SyntheticDistributedBackend()
+        let reducer = SyntheticAllReducer { _, _, _ in
+            throw TransportError.ioFailed(operation: "allReduceFP32.nonFinite", errno: 0)
+        }
+        reducer.validatesFiniteReductionOutput = true
+        let executor = DistributedLayerExecutor(
+            rank: Rank.zero, backend: backend, allReduce: reducer, cacheCapacity: 32
+        )
+
+        XCTAssertThrowsError(
+            try executor.execute(
+                layer: 0, position: 0, kind: .gdn,
+                residual: [Float16](repeating: 0, count: 4 * 2560)
+            )
+        ) { error in
+            XCTAssertEqual(error as? DistributedLayerError, .nonFiniteOutput(.attentionAllReduce))
+        }
+        XCTAssertEqual(executor.lastTrace.last?.step, .attentionAllReduce)
+        XCTAssertEqual(executor.lastTrace.last?.outcome, .failed)
     }
 
     func testFastAuditSnapshotReportsPerLayerMisses() throws {
@@ -290,7 +315,7 @@ final class DistributedLayerExecutorTests: XCTestCase {
     func testFourLoopbackTransportAdaptersReduceDistinctNonassociativeInputs() throws {
         let digest = Digest.sha256(Data("distributed-layer-loopback-v3".utf8))
         let transports = try connectDistributedLoopbackCluster(
-            topology: RingTopology.loopback(basePort: 46200),
+            topology: try DistributedLoopbackPortAllocator.topology(),
             digest: digest,
             forceFP32Wire: true
         )
@@ -345,7 +370,7 @@ final class DistributedLayerExecutorTests: XCTestCase {
     func testRankDivergentMoEOverflowCoordinatesAllReduceFailureTrace() throws {
         let digest = Digest.sha256(Data("distributed-layer-nonfinite-loopback-v3".utf8))
         let transports = try connectDistributedLoopbackCluster(
-            topology: RingTopology.loopback(basePort: 46210), digest: digest,
+            topology: try DistributedLoopbackPortAllocator.topology(), digest: digest,
             forceFP32Wire: true
         )
         defer { for transport in transports { transport.close() } }
@@ -444,6 +469,7 @@ final class DistributedLayerExecutorTests: XCTestCase {
 final class SyntheticAllReducer: DistributedFP32AllReducing {
     var widths: [Int] = []
     var phases: [DistributedReductionPhase] = []
+    var validatesFiniteReductionOutput = false
     private let body: (inout [Float], UInt8, DistributedReductionPhase) throws -> Void
 
     init(body: @escaping (inout [Float], UInt8, DistributedReductionPhase) throws -> Void = { _, _, _ in }) {
@@ -592,16 +618,15 @@ private func connectDistributedLoopbackCluster(
                 Result {
                     try BidirectionalRingTransport.connect(
                         rank: XCTUnwrap(Rank(rawValue: UInt8(rank))), topology: topology,
-                        clusterDigest: digest, timeoutSeconds: 3,
-                        forceFP32Wire: forceFP32Wire
+                        clusterDigest: digest, forceFP32Wire: forceFP32Wire
                     )
                 })
             group.leave()
         }
     }
-    guard group.wait(timeout: .now() + 15) == .success else {
-        throw POSIXError(.ETIMEDOUT)
-    }
+    // Each connect is bounded by its transport handshake timeout; wait for the
+    // explicit worker completions rather than a second wall-clock deadline.
+    group.wait()
     return try results.getAll()
 }
 
@@ -650,10 +675,7 @@ private func runDistributedLayer(
             group.leave()
         }
     }
-    guard group.wait(timeout: .now() + 15) == .success else {
-        XCTFail("distributed layer execution timed out")
-        return []
-    }
+    group.wait()
     return try results.getAll()
 }
 

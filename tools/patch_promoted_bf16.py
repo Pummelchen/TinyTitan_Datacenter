@@ -26,6 +26,7 @@ import json
 import os
 import pathlib
 import shutil
+import tempfile
 
 import ml_dtypes
 import numpy as np
@@ -100,83 +101,97 @@ def main() -> int:
     dense.sort(key=lambda p: p["payloadRange"]["offset"])
     others = [p for p in manifest["placements"] if p["payloadPath"] != PAYLOAD]
 
-    source = (package / PAYLOAD).open("rb")
     plan = []
     cursor = 0
     promoted = 0
-    for entry in dense:
-        old_offset = entry["payloadRange"]["offset"]
-        old_length = entry["payloadRange"]["length"]
-        if is_promoted(entry["tensor"]):
-            name = entry["tensor"]
-            if name not in snapshot:
-                raise SystemExit(f"snapshot is missing promoted tensor {name}")
-            data = slice_for(entry, snapshot[name]).astype(ml_dtypes.bfloat16).tobytes()
-            length = padded(len(data))
-            plan.append((entry, data, length, "BF16"))
-            promoted += 1
-        else:
-            source.seek(old_offset)
-            data = source.read(old_length)
-            if len(data) != old_length:
-                raise SystemExit(f"short read for {entry['tensor']}")
-            plan.append((entry, data, old_length, None))
-        cursor += plan[-1][2]
+    with (package / PAYLOAD).open("rb") as source:
+        for entry in dense:
+            old_offset = entry["payloadRange"]["offset"]
+            old_length = entry["payloadRange"]["length"]
+            if is_promoted(entry["tensor"]):
+                name = entry["tensor"]
+                if name not in snapshot:
+                    raise SystemExit(f"snapshot is missing promoted tensor {name}")
+                data = slice_for(entry, snapshot[name]).astype(ml_dtypes.bfloat16).tobytes()
+                length = padded(len(data))
+                plan.append((entry, data, length, "BF16"))
+                promoted += 1
+            else:
+                source.seek(old_offset)
+                data = source.read(old_length)
+                if len(data) != old_length:
+                    raise SystemExit(f"short read for {entry['tensor']}")
+                plan.append((entry, data, old_length, None))
+            cursor += plan[-1][2]
 
     old_size = (package / PAYLOAD).stat().st_size
     print(f"dense placements : {len(dense)} ({promoted} promoted to bf16)")
     print(f"dense.bin        : {old_size / 2**20:.1f} MiB -> {cursor / 2**20:.1f} MiB")
     print(f"delta            : {(cursor - old_size) / 2**20:+.1f} MiB")
     if args.dry_run:
-        source.close()
         print("dry run: nothing written")
         return 0
 
-    args.output.mkdir(parents=True, exist_ok=True)
-    (args.output / "payloads").mkdir(parents=True, exist_ok=True)
+    if output.is_symlink() or output.exists():
+        if output.is_symlink() or not output.is_dir() or any(output.iterdir()):
+            raise SystemExit("--output already exists and is not empty; choose a new package directory")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    staging = pathlib.Path(tempfile.mkdtemp(prefix=f".{output.name}.", suffix=".tmp", dir=output.parent))
+    published = False
+    try:
+        (staging / "payloads").mkdir(parents=True)
+        digest = hashlib.sha256()
+        offset = 0
+        with (staging / PAYLOAD).open("wb") as sink:
+            for entry, data, length, precision in plan:
+                sink.write(data)
+                if length > len(data):
+                    sink.write(b"\0" * (length - len(data)))
+                digest.update(data)
+                if length > len(data):
+                    digest.update(b"\0" * (length - len(data)))
+                entry["payloadRange"] = {"offset": offset, "length": length}
+                if precision:
+                    entry["precision"] = precision
+                offset += length
 
-    digest = hashlib.sha256()
-    offset = 0
-    with (args.output / PAYLOAD).open("wb") as sink:
-        for entry, data, length, precision in plan:
-            sink.write(data)
-            if length > len(data):
-                sink.write(b"\0" * (length - len(data)))
-            digest.update(data)
-            if length > len(data):
-                digest.update(b"\0" * (length - len(data)))
-            entry["payloadRange"] = {"offset": offset, "length": length}
-            if precision:
-                entry["precision"] = precision
-            offset += length
+        for name in (
+            "payloads/embed_tokens.bin",
+            "payloads/ple_ngram.bin",
+            "payloads/routed_experts.bin",
+            "capabilities.json",
+            "audit.jsonl",
+        ):
+            src = package / name
+            if not src.exists():
+                continue
+            dst = staging / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                # Hardlink the untouched payloads: the n-gram table alone is 24 GiB
+                # and a node does not have room for a second copy of the package.
+                os.link(src, dst)
+            except OSError:
+                shutil.copy2(src, dst)
 
-    for name in (
-        "payloads/embed_tokens.bin",
-        "payloads/ple_ngram.bin",
-        "payloads/routed_experts.bin",
-        "capabilities.json",
-        "audit.jsonl",
-    ):
-        src = package / name
-        if not src.exists():
-            continue
-        dst = args.output / name
-        try:
-            # Hardlink the untouched payloads: the n-gram table alone is 24 GiB
-            # and a node does not have room for a second copy of the package.
-            os.link(src, dst)
-        except OSError:
-            shutil.copy2(src, dst)
+        manifest["placements"] = dense + others
+        (staging / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
 
-    manifest["placements"] = dense + others
-    (args.output / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
+        for item in receipt["fileDigests"]:
+            if item["path"] == PAYLOAD:
+                item["digest"] = digest.hexdigest()
+        (staging / "receipt.json").write_text(json.dumps(receipt, sort_keys=True))
 
-    for item in receipt["fileDigests"]:
-        if item["path"] == PAYLOAD:
-            item["digest"] = digest.hexdigest()
-    (args.output / "receipt.json").write_text(json.dumps(receipt, sort_keys=True))
+        if output.is_symlink() or output.exists():
+            if output.is_symlink() or not output.is_dir() or any(output.iterdir()):
+                raise SystemExit("--output already exists and is not empty; choose a new package directory")
+            output.rmdir()
+        os.replace(staging, output)
+        published = True
+    finally:
+        if not published:
+            shutil.rmtree(staging, ignore_errors=True)
 
-    source.close()
     print(f"wrote {args.output}")
     return 0
 

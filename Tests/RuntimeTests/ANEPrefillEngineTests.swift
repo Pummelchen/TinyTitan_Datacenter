@@ -35,7 +35,7 @@ final class ANEPrefillEngineTests: XCTestCase {
             ANEPrefillStage.gdnInProjB.tensorName(layer: 0),
             "model.language_model.layers.0.linear_attn.in_proj_b.weight"
         )
-        XCTAssertEqual(ANEPrefillStage.allCases.count, 19)
+        XCTAssertEqual(ANEPrefillStage.allCases.count, 20)
     }
 
     func testEmptyRegistryReturnsNilAndZeroCount() {

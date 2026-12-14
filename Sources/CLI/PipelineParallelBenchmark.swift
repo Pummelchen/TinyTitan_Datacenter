@@ -19,6 +19,11 @@ public struct PipelineBenchmarkReport: Codable, Sendable {
     public let swapUsedBytes: UInt64
 }
 
+private enum PipelineBenchmarkError: Error, Equatable, Sendable {
+    case invalidConfiguration(String)
+    case missingWeights(String)
+}
+
 /// Plan V4 Stage 1: Physical 4-stage Pipeline Parallelism microbenchmark over TB4Net L2 (`pipelineShift`).
 /// Measures 1-hop clockwise 20 KiB residual shifts (`rank -> (rank + 1) % 4`) with 4 concurrent
 /// micro-batch streams across `node1`–`node4`.
@@ -31,6 +36,10 @@ public enum PipelineParallelBenchmark {
         payloadBytes: Int = 20_480,
         timeoutSeconds: Int = 30
     ) throws -> PipelineBenchmarkReport {
+        guard rounds > 0, warmup >= 0, streams > 0, payloadBytes > 0, timeoutSeconds > 0 else {
+            throw PipelineBenchmarkError.invalidConfiguration(
+                "rounds and payloadBytes must be positive; warmup must be >= 0 and timeout must be positive")
+        }
         let digest = Digest.sha256(Data("TTDD-PlanV4-Pipeline-Benchmark-v1".utf8))
         let ring = try BidirectionalRingTransport.connect(
             rank: rank,
@@ -66,12 +75,16 @@ public enum PipelineParallelBenchmark {
             } else if exactQ4Batch > 0 {
                 let q4URL = FileManager.default.homeDirectoryForCurrentUser
                     .appending(path: "Downloads/TTDD/models/qwen38-flash-next-hybrid/node\(rank.rawValue + 1)/experts_l00_l11.bin")
-                wholeReader = try? NVMeSliceReader(fileURL: q4URL, metalDevice: ctx.device)
+                wholeReader = try NVMeSliceReader(fileURL: q4URL, metalDevice: ctx.device)
                 q3Store = nil
             } else {
                 let pkgRoot = FileManager.default.homeDirectoryForCurrentUser
                     .appending(path: "Downloads/TTDD/models/qwen38-flash-next-hybrid/node\(rank.rawValue + 1)", directoryHint: .isDirectory)
-                q3Store = ExpertQ3Store(packageRoot: pkgRoot, metalDevice: ctx.device)
+                guard let store = ExpertQ3Store(packageRoot: pkgRoot, metalDevice: ctx.device) else {
+                    throw PipelineBenchmarkError.missingWeights(
+                        "expert Q3 store not found at \(pkgRoot.path)")
+                }
+                q3Store = store
                 wholeReader = nil
             }
             slabBuf = try ctx.makeSharedBuffer(byteCount: 12 * slotStride)
@@ -107,7 +120,11 @@ public enum PipelineParallelBenchmark {
         func runLocal12LayerStage(step: Int) throws {
             guard let ctx = metalCtx, let slab = slabBuf, let desc = descBuf,
                 let x = xBuf, let h = hiddenBuf, let out = outBuf
-            else { return }
+            else {
+                if metalCtx == nil { return }
+                throw PipelineBenchmarkError.missingWeights(
+                    "pipeline benchmark compute buffers or weights are unavailable")
+            }
             for l in 0..<12 {
                 if let wReader = wholeReader {
                     // ~1.5 misses/layer at 85% hit rate (exact Q4 or Q3 whole experts)
@@ -129,9 +146,11 @@ public enum PipelineParallelBenchmark {
                     for m in 0..<missCount {
                         let expID = UInt16((step * 31 + l * 13 + m * 7) % 512)
                         let layerID = UInt8(Int(rank.rawValue) * 12 + l)
-                        if let e = store.entry(layer: layerID, expert: expID) {
-                            reqs.append((entry: e, bufferOffset: (m % 10) * slotStride))
+                        guard let e = store.entry(layer: layerID, expert: expID) else {
+                            throw PipelineBenchmarkError.missingWeights(
+                                "missing expert \(expID) in layer \(layerID)")
                         }
+                        reqs.append((entry: e, bufferOffset: (m % 10) * slotStride))
                     }
                     try store.loadBatch(into: slab, requests: reqs)
                 }

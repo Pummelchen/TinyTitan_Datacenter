@@ -53,7 +53,9 @@ public final class MTPQ4ExpertStore: @unchecked Sendable {
             FileManager.default.fileExists(atPath: binURL.path),
             let data = try? Data(contentsOf: manifestURL),
             let decoded = try? JSONDecoder().decode(MTPQ4ExpertManifest.self, from: data),
-            decoded.formatVersion == 1
+            decoded.formatVersion == 1,
+            decoded.expertCount > 0,
+            decoded.gateUpExpertBytes > 0, decoded.downExpertBytes > 0
         else { return nil }
         let opened = open(binURL.path, O_RDONLY)
         guard opened >= 0 else { return nil }
@@ -74,17 +76,33 @@ public final class MTPQ4ExpertStore: @unchecked Sendable {
     }
 
     public func readExpert(named tensorName: String, expert: Int, into destination: UnsafeMutableRawPointer) throws {
+        guard expert >= 0, expert < manifest.expertCount else {
+            throw MTPQ4ExpertStoreError.invalidManifest
+        }
         let baseOffset: UInt64
         let byteCount: Int
         switch tensorName {
         case Self.gateUpTensorName:
-            baseOffset = manifest.gateUpOffset + UInt64(expert) * UInt64(manifest.gateUpExpertBytes)
+            let (relative, overflow) = UInt64(expert)
+                .multipliedReportingOverflow(by: UInt64(manifest.gateUpExpertBytes))
+            let (offset, addOverflow) = manifest.gateUpOffset.addingReportingOverflow(relative)
+            guard !overflow, !addOverflow else { throw MTPQ4ExpertStoreError.invalidManifest }
+            baseOffset = offset
             byteCount = manifest.gateUpExpertBytes
         case Self.downTensorName:
-            baseOffset = manifest.downOffset + UInt64(expert) * UInt64(manifest.downExpertBytes)
+            let (relative, overflow) = UInt64(expert)
+                .multipliedReportingOverflow(by: UInt64(manifest.downExpertBytes))
+            let (offset, addOverflow) = manifest.downOffset.addingReportingOverflow(relative)
+            guard !overflow, !addOverflow else { throw MTPQ4ExpertStoreError.invalidManifest }
+            baseOffset = offset
             byteCount = manifest.downExpertBytes
         default:
             throw MTPQ4ExpertStoreError.unsupportedTensor(tensorName)
+        }
+        guard byteCount > 0, baseOffset <= UInt64(Int64.max),
+            baseOffset <= UInt64(Int64.max) - UInt64(byteCount)
+        else {
+            throw MTPQ4ExpertStoreError.invalidManifest
         }
         var total = 0
         while total < byteCount {

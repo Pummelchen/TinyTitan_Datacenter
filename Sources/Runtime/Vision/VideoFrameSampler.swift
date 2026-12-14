@@ -1,4 +1,5 @@
 import AVFoundation
+import Darwin
 import Foundation
 
 /// Samples frames from a video file into RGB images and their presentation
@@ -32,6 +33,11 @@ package enum VideoFrameSampler {
         minFrames: Int = 4, maxFrames: Int = 768,
         maxPixels: Int = VideoPreprocessor.defaultMaxPixels
     ) async throws -> Sampled {
+        guard fps.isFinite, fps > 0, minFrames > 0, maxFrames >= minFrames,
+            maxPixels > 0
+        else {
+            throw Failure.unreadable("invalid video sampling bounds")
+        }
         do {
             return try await sampleOnce(
                 video: data, fps: fps, minFrames: minFrames, maxFrames: maxFrames,
@@ -70,6 +76,11 @@ package enum VideoFrameSampler {
         video data: Data, fps: Double, minFrames: Int, maxFrames: Int,
         maxPixels: Int
     ) async throws -> Sampled {
+        guard fps.isFinite, fps > 0, minFrames > 0, maxFrames >= minFrames,
+            maxPixels > 0
+        else {
+            throw Failure.unreadable("invalid video sampling bounds")
+        }
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("tinytitan-video-\(UUID().uuidString)")
         try FileManager.default.createDirectory(
@@ -88,7 +99,7 @@ package enum VideoFrameSampler {
         } catch {
             throw Failure.unreadable("cannot read the video duration: \(error)")
         }
-        guard duration > 0 else {
+        guard duration.isFinite, duration > 0 else {
             throw Failure.unreadable("the video has no duration")
         }
         let tracks: [AVAssetTrack]
@@ -99,11 +110,15 @@ package enum VideoFrameSampler {
         }
         guard let track = tracks.first else { throw Failure.noVideoTrack }
         let nominal = (try? await track.load(.nominalFrameRate)) ?? 24
-        let sourceFPS = nominal > 0 ? Double(nominal) : 24
-        let totalFrames = max(1, Int((duration * sourceFPS).rounded()))
-        let count = min(
-            max(Int((duration * fps).rounded()), minFrames),
-            maxFrames, totalFrames)
+        let sourceFPS =
+            nominal.isFinite && nominal > 0 ? Double(nominal) : 24
+        guard let rawTotalFrames = roundedInt(duration * sourceFPS),
+            let rawFrames = roundedInt(duration * fps)
+        else {
+            throw Failure.unreadable("the video duration or frame rate is out of range")
+        }
+        let totalFrames = max(1, rawTotalFrames)
+        let count = min(max(rawFrames, minFrames), maxFrames, totalFrames)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         let bounded = Self.boundedFrameEdge(maxPixels: maxPixels, frameCount: count)
@@ -138,7 +153,7 @@ package enum VideoFrameSampler {
     /// fallback for clips the system exporter also refuses. The output is
     /// bounded by the same 512 MiB ceiling as a media body.
     private static func transcode(_ data: Data) throws -> Data {
-        guard data.count <= 512 * 1024 * 1024 else {
+        guard data.count <= maximumTranscodeBytes else {
             throw Failure.unreadable("the clip is too large to transcode")
         }
         let directory = FileManager.default.temporaryDirectory
@@ -154,7 +169,16 @@ package enum VideoFrameSampler {
             let output = directory.appendingPathComponent("output-\(tool).mp4")
             do {
                 try run(tool: tool, input: input, output: output)
-                return try Data(contentsOf: output)
+                let size =
+                    (try? output.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                guard size > 0, size <= maximumTranscodeBytes else {
+                    throw Failure.unreadable("\(tool) output exceeded the size limit")
+                }
+                let transcoded = try Data(contentsOf: output)
+                guard transcoded.count <= maximumTranscodeBytes else {
+                    throw Failure.unreadable("\(tool) output exceeded the size limit")
+                }
+                return transcoded
             } catch {
                 failures.append("\(tool): \(error)")
             }
@@ -177,15 +201,21 @@ package enum VideoFrameSampler {
                 "--source", input.path,
                 "--output", output.path
             ]
-        default:
-            executable = "/usr/bin/env"
+        case "ffmpeg":
+            guard let ffmpeg = ffmpegExecutable() else {
+                throw Failure.unreadable(
+                    "ffmpeg is not installed at a fixed system path")
+            }
+            executable = ffmpeg
             arguments = [
-                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-hide_banner", "-loglevel", "error", "-y", "-nostdin",
                 "-i", input.path,
                 "-c:v", "libx264", "-preset", "veryfast",
                 "-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart",
                 output.path
             ]
+        default:
+            throw Failure.unreadable("\(tool) is not a supported transcoder")
         }
         guard FileManager.default.isExecutableFile(atPath: executable) else {
             throw Failure.unreadable("\(executable) is not available")
@@ -200,7 +230,35 @@ package enum VideoFrameSampler {
         } catch {
             throw Failure.unreadable("cannot start \(executable): \(error)")
         }
+        let timeoutNanoseconds = UInt64(maximumTranscodeSeconds * 1_000_000_000)
+        let deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
+        var timedOut = false
+        var outputTooLarge = false
+        while process.isRunning {
+            if DispatchTime.now().uptimeNanoseconds >= deadline {
+                timedOut = true
+                break
+            }
+            let size =
+                (try? output.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            if size > maximumTranscodeBytes {
+                outputTooLarge = true
+                break
+            }
+            usleep(20_000)
+        }
+        if timedOut || outputTooLarge {
+            terminate(process)
+        }
         process.waitUntilExit()
+        if timedOut {
+            throw Failure.unreadable(
+                "\(tool) timed out after \(maximumTranscodeSeconds) seconds")
+        }
+        if outputTooLarge {
+            throw Failure.unreadable(
+                "\(tool) output exceeded the \(maximumTranscodeBytes)-byte limit")
+        }
         guard process.terminationStatus == 0 else {
             throw Failure.unreadable(
                 "\(tool) exited \(process.terminationStatus)")
@@ -211,6 +269,43 @@ package enum VideoFrameSampler {
         let size = (try? output.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
         guard size > 0 else {
             throw Failure.unreadable("\(tool) produced no output")
+        }
+        guard size <= maximumTranscodeBytes else {
+            throw Failure.unreadable(
+                "\(tool) output exceeded the \(maximumTranscodeBytes)-byte limit")
+        }
+    }
+
+    private static let maximumTranscodeBytes = 512 * 1024 * 1024
+    private static let maximumTranscodeSeconds = 60
+
+    private static func roundedInt(_ value: Double) -> Int? {
+        guard value.isFinite else { return nil }
+        let rounded = value.rounded()
+        guard rounded.isFinite, rounded >= Double(Int.min),
+            rounded < Double(Int.max)
+        else { return nil }
+        return Int(rounded)
+    }
+
+    private static func ffmpegExecutable() -> String? {
+        let candidates = [
+            "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"
+        ]
+        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+            return path
+        }
+        return nil
+    }
+
+    private static func terminate(_ process: Process) {
+        if process.isRunning { process.terminate() }
+        let grace = DispatchTime.now().uptimeNanoseconds + 200_000_000
+        while process.isRunning && DispatchTime.now().uptimeNanoseconds < grace {
+            usleep(10_000)
+        }
+        if process.isRunning {
+            _ = kill(process.processIdentifier, SIGKILL)
         }
     }
 }

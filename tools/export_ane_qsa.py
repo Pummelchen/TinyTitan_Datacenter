@@ -35,7 +35,7 @@ def bf16(parts):
     return (words << 16).view(np.float32).reshape(parts.shape[:-1])
 
 
-SHARED_STAGES = {"moeSharedUp": "up", "moeSharedDown": "down"}
+SHARED_STAGES = {"moeSharedUp": "up", "moeSharedGateProj": "gate", "moeSharedDown": "down"}
 
 
 def shared_channels(layer, rank):
@@ -60,7 +60,8 @@ def load_shared_stage(root, layer, stage):
         raise ValueError("requires a V3 package")
     if stage not in SHARED_STAGES or layer not in range(48):
         raise ValueError("not a shared-expert stage")
-    hf_suffix = "up_proj" if SHARED_STAGES[stage] == "up" else "down_proj"
+    kind = SHARED_STAGES[stage]
+    hf_suffix = {"up": "up_proj", "gate": "gate_proj", "down": "down_proj"}[kind]
     tensor = f"model.language_model.layers.{layer}.mlp.shared_expert.{hf_suffix}.weight"
     placements = [p for p in manifest["placements"] if p["tensor"] == f"shared.layer.{layer}"]
     if len(placements) != 1:
@@ -98,8 +99,10 @@ def load_shared_stage(root, layer, stage):
     if len(data) != byte_count:
         raise ValueError("truncated shared-expert record")
     chunk = np.frombuffer(data, np.uint8)
-    if SHARED_STAGES[stage] == "up":
+    if kind == "up":
         tiles = chunk[:gate_up_bytes].reshape(channels, 2, groups, 68)[:, 1]
+    elif kind == "gate":
+        tiles = chunk[:gate_up_bytes].reshape(channels, 2, groups, 68)[:, 0]
     else:
         tiles = chunk[gate_up_bytes:].reshape(2560, channels // 64, 68)
     return tiles.copy(), rank, tensor, manifest["clusterIdentity"]
@@ -109,7 +112,7 @@ def load_shared_stage_cluster(root, layer, stage, rank=0):
     if rank not in range(4):
         raise ValueError("invalid artifact rank")
     root = root.resolve()
-    if stage == "moeSharedUp":
+    if stage in ("moeSharedUp", "moeSharedGateProj"):
         full = np.empty((640, 40, 68), dtype=np.uint8)
     elif stage == "moeSharedDown":
         full = np.empty((2560, 10, 68), dtype=np.uint8)
@@ -126,7 +129,7 @@ def load_shared_stage_cluster(root, layer, stage, rank=0):
             raise ValueError("shared-expert cluster identity mismatch")
         start = shared_channel_start(layer, index)
         channels = shared_channels(layer, index)
-        if stage == "moeSharedUp":
+        if stage in ("moeSharedUp", "moeSharedGateProj"):
             full[start : start + channels] = local
         else:
             full[:, start // 64 : (start + channels) // 64] = local
@@ -142,21 +145,47 @@ def _bf16_effective(placements, root, rows, global_columns, dimension, rank):
     """
     if dimension != 0:
         raise ValueError("promoted bf16 records are row-sliced only")
+    root = root.resolve()
     parts = []
+    coverage_start = None
+    expected_start = 0
     for p in placements:
         span = p.get("logicalRange") or {"offset": 0, "length": rows}
-        count = span["length"]
-        if count <= 0 or count > rows:
+        if not isinstance(span, dict):
+            raise ValueError("invalid bf16 logical range")
+        count = span.get("length")
+        start = span.get("offset", 0)
+        if not isinstance(count, int) or not isinstance(start, int):
+            raise ValueError("invalid bf16 logical range")
+        if start < 0 or count <= 0 or count > rows:
             raise ValueError("invalid bf16 slice length")
-        relative = Path(p["payloadPath"])
-        if relative.is_absolute() or ".." in relative.parts:
+        if coverage_start is None:
+            coverage_start = start
+            expected_start = start
+        if start != expected_start:
+            raise ValueError("non-contiguous bf16 logical coverage")
+        payload_path = p.get("payloadPath")
+        if not isinstance(payload_path, str):
+            raise ValueError("invalid bf16 payload path")
+        relative = Path(payload_path)
+        if relative.is_absolute() or not relative.parts or ".." in relative.parts:
             raise ValueError("payload path escapes rank package")
         path = root
         for part in relative.parts:
             path = path / part
+            if path.is_symlink():
+                raise ValueError("symlink in rank payload path")
+        if not path.is_relative_to(root):
+            raise ValueError("payload path escapes rank package")
         need = count * global_columns * 2
-        offset = p["payloadRange"]["offset"]
-        if not path.is_file() or need > p["payloadRange"]["length"]:
+        payload_range = p.get("payloadRange")
+        if not isinstance(payload_range, dict):
+            raise ValueError("invalid bf16 payload extent")
+        offset = payload_range.get("offset")
+        length = payload_range.get("length")
+        if not isinstance(offset, int) or not isinstance(length, int):
+            raise ValueError("invalid bf16 payload extent")
+        if not path.is_file() or offset < 0 or need > length:
             raise ValueError("invalid bf16 payload extent")
         with path.open("rb") as handle:
             handle.seek(offset)
@@ -165,8 +194,13 @@ def _bf16_effective(placements, root, rows, global_columns, dimension, rank):
             raise ValueError("truncated bf16 payload")
         words = np.frombuffer(data, dtype="<u2").reshape(count, global_columns)
         parts.append((words.astype(np.uint32) << 16).view(np.float32))
+        expected_start += count
     effective = np.concatenate(parts, axis=0)
-    if effective.shape[0] != rows:
+    if (
+        coverage_start is None
+        or effective.shape[0] != rows
+        or expected_start - coverage_start != rows
+    ):
         raise ValueError("incomplete bf16 logical coverage")
     return effective
 
@@ -285,7 +319,7 @@ def export(root, layer, output, stage="qsaQProj", cluster=False):
         base_stage = stage
     if (stream_partition or three_way) and base_stage not in ("hcAttnDown", "hcMLPDown"):
         raise ValueError("HC variants exist only for the HC-down stages")
-    if pad256 and base_stage not in SHARED_STAGES:
+    if pad256 and base_stage not in ("moeSharedUp", "moeSharedDown"):
         raise ValueError("Pad256 exists only for the shared-expert stages")
     if base_stage in SHARED_STAGES:
         if cluster:

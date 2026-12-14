@@ -19,11 +19,78 @@ public enum ANEPrefillStage: String, CaseIterable, Codable, Sendable {
     case hcMLPUp = "mlp_hyper_connection.input_mix_weight_up.weight"
     case moeRouterGate = "mlp.gate.weight"
     case moeSharedGate = "mlp.shared_expert_gate.weight"
+    case moeSharedGateProj = "mlp.shared_expert.gate_proj.weight"
     case moeSharedUp = "mlp.shared_expert.up_proj.weight"
     case moeSharedDown = "mlp.shared_expert.down_proj.weight"
 
     public func tensorName(layer: Int) -> String {
         "model.language_model.layers.\(layer).\(rawValue)"
+    }
+}
+
+/// Routed-expert gate/up stages are selected per `(layer, expert)` and are not
+/// part of the layer-indexed `ANEPrefillStage` set. They still belong to the
+/// owner-required ANE placement contract; callers that cannot resolve a
+/// verified partition for them must fail closed rather than run Metal.
+public enum ANERoutedExpertStage: String, CaseIterable, Codable, Sendable {
+    case gate
+    case up
+
+    public func tensorName(layer: Int, expert: Int) -> String {
+        "routed.layer.\(layer).expert.\(expert)"
+    }
+}
+
+/// Shared strict all-operation `MLComputePlan` verification used by the
+/// router engines as well as the partition loader. Every executable operation
+/// must prefer the neural engine; no CPU/GPU fallback is accepted.
+enum ANEPlacementVerifier {
+    static func validateSynchronously(_ urls: [URL]) throws {
+        guard !urls.isEmpty else { return }
+        let semaphore = DispatchSemaphore(value: 0)
+        final class ResultBox: @unchecked Sendable {
+            var error: (any Error)?
+        }
+        let box = ResultBox()
+        Task.detached {
+            do {
+                for url in urls {
+                    try await validate(url)
+                }
+            } catch {
+                box.error = error
+            }
+            semaphore.signal()
+        }
+        semaphore.wait()
+        if let error = box.error { throw error }
+    }
+
+    private static func validate(_ url: URL) async throws {
+        let config = MLModelConfiguration()
+        config.computeUnits = .cpuAndNeuralEngine
+        let plan = try await MLComputePlan.load(contentsOf: url, configuration: config)
+        guard case .program(let program) = plan.modelStructure,
+            let main = program.functions["main"]
+        else {
+            throw ANEPrefillError.invalidModel("\(url.lastPathComponent) main")
+        }
+        var executableOperations = 0
+        for op in main.block.operations {
+            let opName = op.operatorName.split(separator: ".").last ?? ""
+            if opName == "const" || opName.hasPrefix("constexpr_") || opName == "cast" {
+                continue
+            }
+            guard let usage = plan.deviceUsage(for: op),
+                case .neuralEngine = usage.preferred
+            else {
+                throw ANEPrefillError.unqualifiedOperation(op.operatorName)
+            }
+            executableOperations += 1
+        }
+        guard executableOperations > 0 else {
+            throw ANEPrefillError.invalidModel("empty graph \(url.lastPathComponent)")
+        }
     }
 }
 
@@ -223,9 +290,19 @@ public enum ANEPrefillArtifactIndex {
         }
         let entries = try JSONDecoder().decode([Entry].self, from: data)
         let known = Dictionary(uniqueKeysWithValues: ANEPrefillStage.allCases.map { ($0.rawValue, $0) })
+        var seenStages = Set<String>()
         for entry in entries {
             guard let stage = known[entry.stage], layers.contains(entry.layer) else {
                 throw ANEPrefillError.invalidModel("unmapped artifact stage \(entry.stage) layer \(entry.layer)")
+            }
+            guard entry.tensor == stage.tensorName(layer: entry.layer) else {
+                throw ANEPrefillError.invalidModel(
+                    "artifact tensor \(entry.tensor) != \(stage.tensorName(layer: entry.layer))"
+                )
+            }
+            let stageKey = "\(entry.layer):\(stage.rawValue)"
+            guard seenStages.insert(stageKey).inserted else {
+                throw ANEPrefillError.invalidModel("duplicate artifact stage \(entry.stage) layer \(entry.layer)")
             }
             guard !skipStages.contains(stage) else { continue }
             let batch = entry.batchSize ?? batchSizeByStage[stage] ?? 8

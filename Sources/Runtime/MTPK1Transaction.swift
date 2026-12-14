@@ -8,7 +8,17 @@ public final class MTPK1Transaction {
     private var verified = false
     private var failed = false
     private var emittedToken: Int?
+    private var postRejectStateAdvanced = false
     public private(set) var accepted = false
+
+    /// After a rejected verification the emitted target token has not been
+    /// folded into the draft state by this transaction, because its target
+    /// hidden state is not available here. Callers must advance the state for
+    /// that token (for example through `MTPDraftExecutor.commit`) before a
+    /// subsequent draft; this flag records whether that explicit advance ran.
+    public var requiresPostRejectStateAdvance: Bool {
+        verified && !accepted && emittedToken != nil && !postRejectStateAdvanced
+    }
 
     public init(state: MTPDraftState) {
         self.state = state
@@ -58,7 +68,9 @@ public final class MTPK1Transaction {
             emittedToken = targetToken
             accepted = draftResult.token == targetToken
             if !accepted {
-                state.restore(checkpoint)
+                // Restore the pre-draft model state and explicitly advance its
+                // revision; the caller owns advancing the emitted target token.
+                state.restore(checkpoint, advanceRevision: true)
                 expectedRevision = state.revision
             }
             verified = true
@@ -71,6 +83,34 @@ public final class MTPK1Transaction {
             emittedToken = nil
             throw error
         }
+    }
+
+    /// Explicitly advance the restored post-reject state for the emitted target
+    /// token. `advance` must mutate `state` (for example by running the target
+    /// token's MTP commit) and advance its revision at least once.
+    public func advanceRejectedState(_ advance: (MTPDraftState) throws -> Void) throws {
+        guard verified, !accepted, !failed, emittedToken != nil,
+            !postRejectStateAdvanced
+        else {
+            throw MTPError.invalidTransaction("no rejected target to advance")
+        }
+        try checkRevision()
+        let before = MTPDraftStateSnapshot(state: state)
+        do {
+            try advance(state)
+        } catch {
+            let failure = error
+            state.restore(before)
+            expectedRevision = state.revision
+            throw failure
+        }
+        guard state.revision > before.revision else {
+            state.restore(before)
+            expectedRevision = state.revision
+            throw MTPError.invalidTransaction("post-reject advance did not advance state")
+        }
+        expectedRevision = state.revision
+        postRejectStateAdvanced = true
     }
 
     public func commit() throws -> Int {

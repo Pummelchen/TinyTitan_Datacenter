@@ -16,8 +16,22 @@ import Runtime
 extension OpenAIClusterRouter {
     // MARK: - Shared helpers
 
+    private enum ProtocolMediaError: Error, Equatable {
+        case invalidBase64
+        case emptyMedia
+        case remoteURLNotFetched
+        case unsupportedMedia
+        case missingMediaSource
+    }
+
+    private enum MediaKind: Equatable {
+        case image
+        case pdf
+        case video
+    }
+
     private struct MediaPayload {
-        let mime: String
+        let kind: MediaKind
         let data: Data
     }
 
@@ -35,29 +49,78 @@ extension OpenAIClusterRouter {
         }
     }
 
-    private func decodeMedia(_ raw: String, defaultMime: String) -> MediaPayload? {
-        if raw.hasPrefix("data:"), let comma = raw.firstIndex(of: ",") {
-            let meta = String(raw[raw.startIndex..<comma].dropFirst(5)).lowercased()
-            let mime = meta.split(separator: ";").first.map(String.init) ?? defaultMime
-            guard
-                let data = Data(
-                    base64Encoded: String(raw[raw.index(after: comma)...]),
-                    options: .ignoreUnknownCharacters)
-            else { return nil }
-            return MediaPayload(mime: mime, data: data)
-        }
-        if raw.contains("://") { return nil }
-        if let data = Data(base64Encoded: raw, options: .ignoreUnknownCharacters) {
-            return MediaPayload(mime: defaultMime, data: data)
-        }
+    private func mediaKind(for mime: String) -> MediaKind? {
+        let normalized = mime.lowercased().split(separator: ";").first.map(String.init) ?? ""
+        if normalized.hasPrefix("image/") { return .image }
+        if normalized.contains("pdf") { return .pdf }
+        if normalized.hasPrefix("video/") { return .video }
         return nil
     }
 
-    private func attachment(for payload: MediaPayload) -> OpenAIMediaAttachment? {
-        let mime = payload.mime.lowercased()
-        if mime.contains("pdf") { return .pdf(payload.data) }
-        if mime.contains("video") { return .video(payload.data) }
-        return .image(payload.data)
+    private func decodeBase64(_ raw: String) -> Data? {
+        let stripped = raw.components(separatedBy: .whitespacesAndNewlines).joined()
+        guard !stripped.isEmpty else { return nil }
+        return Data(base64Encoded: stripped)
+    }
+
+    private func decodeMedia(_ raw: String, defaultMime: String) throws -> MediaPayload {
+        let mime: String
+        let data: Data
+        if raw.hasPrefix("data:") {
+            guard let comma = raw.firstIndex(of: ",") else {
+                throw ProtocolMediaError.invalidBase64
+            }
+            let meta = String(raw[raw.startIndex..<comma].dropFirst(5)).lowercased()
+            mime = meta.split(separator: ";").first.map(String.init) ?? defaultMime
+            guard let decoded = decodeBase64(String(raw[raw.index(after: comma)...])) else {
+                throw ProtocolMediaError.invalidBase64
+            }
+            data = decoded
+        } else if raw.contains("://") {
+            throw ProtocolMediaError.remoteURLNotFetched
+        } else {
+            guard let decoded = decodeBase64(raw) else {
+                throw ProtocolMediaError.invalidBase64
+            }
+            mime = defaultMime
+            data = decoded
+        }
+        guard !data.isEmpty else { throw ProtocolMediaError.emptyMedia }
+        guard let kind = mediaKind(for: mime) else {
+            throw ProtocolMediaError.unsupportedMedia
+        }
+        return MediaPayload(kind: kind, data: data)
+    }
+
+    private func attachment(for payload: MediaPayload) -> OpenAIMediaAttachment {
+        switch payload.kind {
+        case .image: return .image(payload.data)
+        case .pdf: return .pdf(payload.data)
+        case .video: return .video(payload.data)
+        }
+    }
+
+    private func mediaErrorMessage(_ error: any Error) -> String {
+        if let mediaError = error as? ProtocolMediaError,
+            mediaError == .remoteURLNotFetched
+        {
+            return "remote media URLs are not fetched; send base64 media data"
+        }
+        return "unsupported or invalid media input"
+    }
+
+    private func defaultMime(forFilename filename: String?, fallback: String) -> String {
+        guard let filename else { return fallback }
+        let name = filename.lowercased()
+        if name.hasSuffix(".pdf") { return "application/pdf" }
+        if name.hasSuffix(".png") { return "image/png" }
+        if name.hasSuffix(".jpg") || name.hasSuffix(".jpeg") { return "image/jpeg" }
+        if name.hasSuffix(".webp") { return "image/webp" }
+        if name.hasSuffix(".gif") { return "image/gif" }
+        if name.hasSuffix(".mp4") { return "video/mp4" }
+        if name.hasSuffix(".mov") { return "video/quicktime" }
+        if name.hasSuffix(".webm") { return "video/webm" }
+        return fallback
     }
 
     private func frame(event: String, object: [String: Any]) -> Data {
@@ -279,7 +342,9 @@ extension OpenAIClusterRouter {
         }
     }
 
-    private func responsesContent(_ content: ResponsesRequest.Content?) -> (String, [OpenAIMediaAttachment]) {
+    private func responsesContent(
+        _ content: ResponsesRequest.Content?
+    ) throws -> (String, [OpenAIMediaAttachment]) {
         guard let content else { return ("", []) }
         switch content {
         case .text(let text):
@@ -292,33 +357,39 @@ extension OpenAIClusterRouter {
                 case "input_text", "text", "output_text":
                     text += part.text ?? ""
                 case "input_image":
-                    if let raw = part.imageURL?.url,
-                        let payload = decodeMedia(raw, defaultMime: "image/png"),
-                        let attachment = attachment(for: payload)
-                    {
-                        attachments.append(attachment)
-                        text += Self.mediaMarker(for: attachment)
+                    guard let raw = part.imageURL?.url else {
+                        throw ProtocolMediaError.missingMediaSource
                     }
+                    let payload = try decodeMedia(raw, defaultMime: "image/png")
+                    guard payload.kind == .image else {
+                        throw ProtocolMediaError.unsupportedMedia
+                    }
+                    let attachment = attachment(for: payload)
+                    attachments.append(attachment)
+                    text += Self.mediaMarker(for: attachment)
                 case "input_file":
-                    let raw = part.fileData ?? part.fileURL
-                    if let raw,
-                        let payload = decodeMedia(
-                            raw,
-                            defaultMime: part.filename?.lowercased().hasSuffix(".pdf") == true
-                                ? "application/pdf" : "application/octet-stream"),
-                        let attachment = attachment(for: payload)
-                    {
-                        attachments.append(attachment)
-                        text += Self.mediaMarker(for: attachment)
+                    guard let raw = part.fileData ?? part.fileURL else {
+                        throw ProtocolMediaError.missingMediaSource
                     }
+                    let fallback = defaultMime(
+                        forFilename: part.filename, fallback: "application/octet-stream")
+                    let payload = try decodeMedia(raw, defaultMime: fallback)
+                    let attachment = attachment(for: payload)
+                    attachments.append(attachment)
+                    text += Self.mediaMarker(for: attachment)
                 case "input_video":
-                    if let raw = part.videoURL?.url,
-                        let payload = decodeMedia(raw, defaultMime: "video/mp4"),
-                        let attachment = attachment(for: payload)
-                    {
-                        attachments.append(attachment)
-                        text += Self.mediaMarker(for: attachment)
+                    guard let raw = part.videoURL?.url else {
+                        throw ProtocolMediaError.missingMediaSource
                     }
+                    let payload = try decodeMedia(raw, defaultMime: "video/mp4")
+                    guard payload.kind == .video else {
+                        throw ProtocolMediaError.unsupportedMedia
+                    }
+                    let attachment = attachment(for: payload)
+                    attachments.append(attachment)
+                    text += Self.mediaMarker(for: attachment)
+                case "input_audio", "audio_url", "input_audio_url":
+                    throw ProtocolMediaError.unsupportedMedia
                 default:
                     break
                 }
@@ -354,34 +425,38 @@ extension OpenAIClusterRouter {
         if let instructions = request.instructions, !instructions.isEmpty {
             messages.append(OpenAIChatMessage(role: "system", content: instructions))
         }
-        switch request.input {
-        case .text(let text):
-            messages.append(OpenAIChatMessage(role: "user", content: text))
-        case .items(let items):
-            for item in items {
-                switch item.type {
-                case "function_call_output":
-                    let (text, _) = responsesContent(item.output)
-                    if !text.isEmpty {
+        do {
+            switch request.input {
+            case .text(let text):
+                messages.append(OpenAIChatMessage(role: "user", content: text))
+            case .items(let items):
+                for item in items {
+                    switch item.type {
+                    case "function_call_output":
+                        let (text, _) = try responsesContent(item.output)
+                        if !text.isEmpty {
+                            messages.append(
+                                OpenAIChatMessage(role: "user", content: "Tool result: \(text)"))
+                        }
+                    case "function_call", "reasoning", "item_reference":
+                        continue
+                    default:
+                        let role: String
+                        switch item.role {
+                        case "developer": role = "system"
+                        case "system", "assistant", "user": role = item.role ?? "user"
+                        default: role = "user"
+                        }
+                        let (text, attachments) = try responsesContent(item.content)
                         messages.append(
-                            OpenAIChatMessage(role: "user", content: "Tool result: \(text)"))
+                            OpenAIChatMessage(role: role, content: text, attachments: attachments))
                     }
-                case "function_call", "reasoning", "item_reference":
-                    continue
-                default:
-                    let role: String
-                    switch item.role {
-                    case "developer": role = "system"
-                    case "system", "assistant", "user": role = item.role ?? "user"
-                    default: role = "user"
-                    }
-                    let (text, attachments) = responsesContent(item.content)
-                    messages.append(
-                        OpenAIChatMessage(role: role, content: text, attachments: attachments))
                 }
+            case nil:
+                break
             }
-        case nil:
-            break
+        } catch {
+            return openAIError(mediaErrorMessage(error))
         }
         if messages.isEmpty {
             return openAIError("input is required")
@@ -604,7 +679,7 @@ extension OpenAIClusterRouter {
 
     private func anthropicContent(
         _ value: AnthropicRequest.ContentValue
-    ) -> (String, [OpenAIMediaAttachment]) {
+    ) throws -> (String, [OpenAIMediaAttachment]) {
         switch value {
         case .text(let text):
             return (text, [])
@@ -616,33 +691,63 @@ extension OpenAIClusterRouter {
                 case "text":
                     text += block.text ?? ""
                 case "image":
-                    if let source = block.source, source.type == "base64",
-                        let raw = source.data,
-                        let data = Data(base64Encoded: raw, options: .ignoreUnknownCharacters)
-                    {
-                        let attachment = OpenAIMediaAttachment.image(data)
-                        attachments.append(attachment)
-                        text += Self.mediaMarker(for: attachment)
+                    guard let source = block.source else {
+                        throw ProtocolMediaError.missingMediaSource
                     }
+                    guard source.type == "base64" else {
+                        if source.type == "url" {
+                            throw ProtocolMediaError.remoteURLNotFetched
+                        }
+                        throw ProtocolMediaError.unsupportedMedia
+                    }
+                    guard let raw = source.data else {
+                        throw ProtocolMediaError.missingMediaSource
+                    }
+                    guard let mime = source.mediaType, mediaKind(for: mime) == .image else {
+                        throw ProtocolMediaError.unsupportedMedia
+                    }
+                    guard let data = decodeBase64(raw) else {
+                        throw ProtocolMediaError.invalidBase64
+                    }
+                    guard !data.isEmpty else { throw ProtocolMediaError.emptyMedia }
+                    let attachment = OpenAIMediaAttachment.image(data)
+                    attachments.append(attachment)
+                    text += Self.mediaMarker(for: attachment)
                 case "document":
-                    if let source = block.source, source.type == "base64",
-                        let raw = source.data,
-                        let data = Data(base64Encoded: raw, options: .ignoreUnknownCharacters)
-                    {
-                        let mime = source.mediaType ?? "application/pdf"
-                        let attachment: OpenAIMediaAttachment = mime.contains("pdf") ? .pdf(data) : .image(data)
-                        attachments.append(attachment)
-                        text += Self.mediaMarker(for: attachment)
-                    } else if let source = block.source, source.type == "text" {
-                        text += source.data ?? ""
+                    if let source = block.source {
+                        if source.type == "base64" {
+                            guard let raw = source.data else {
+                                throw ProtocolMediaError.missingMediaSource
+                            }
+                            let mime = source.mediaType ?? "application/pdf"
+                            guard let kind = mediaKind(for: mime), kind == .pdf || kind == .image else {
+                                throw ProtocolMediaError.unsupportedMedia
+                            }
+                            guard let data = decodeBase64(raw) else {
+                                throw ProtocolMediaError.invalidBase64
+                            }
+                            guard !data.isEmpty else { throw ProtocolMediaError.emptyMedia }
+                            let attachment: OpenAIMediaAttachment =
+                                kind == .pdf ? .pdf(data) : .image(data)
+                            attachments.append(attachment)
+                            text += Self.mediaMarker(for: attachment)
+                        } else if source.type == "text" {
+                            text += source.data ?? ""
+                        } else if source.type == "url" {
+                            throw ProtocolMediaError.remoteURLNotFetched
+                        } else {
+                            throw ProtocolMediaError.unsupportedMedia
+                        }
                     } else if let nested = block.content {
-                        let (nestedText, nestedAttachments) = anthropicContent(nested)
+                        let (nestedText, nestedAttachments) = try anthropicContent(nested)
                         text += nestedText
                         attachments.append(contentsOf: nestedAttachments)
+                    } else {
+                        throw ProtocolMediaError.missingMediaSource
                     }
                 case "tool_result":
                     if let nested = block.content {
-                        let (toolText, toolAttachments) = anthropicContent(nested)
+                        let (toolText, toolAttachments) = try anthropicContent(nested)
                         text += toolText
                         attachments.append(contentsOf: toolAttachments)
                     }
@@ -690,7 +795,14 @@ extension OpenAIClusterRouter {
             guard ["user", "assistant"].contains(message.role) else {
                 return anthropicError("messages: role must be user or assistant")
             }
-            let (text, attachments) = anthropicContent(message.content)
+            let content: (String, [OpenAIMediaAttachment])
+            do {
+                content = try anthropicContent(message.content)
+            } catch {
+                return anthropicError(mediaErrorMessage(error))
+            }
+            let text = content.0
+            let attachments = content.1
             messages.append(
                 OpenAIChatMessage(role: message.role, content: text, attachments: attachments))
         }
@@ -910,7 +1022,14 @@ extension OpenAIClusterRouter {
         var text = anthropicSystem(request.system)
         var mediaTokens = 0
         for message in request.messages ?? [] {
-            let (messageText, attachments) = anthropicContent(message.content)
+            let content: (String, [OpenAIMediaAttachment])
+            do {
+                content = try anthropicContent(message.content)
+            } catch {
+                return anthropicError(mediaErrorMessage(error))
+            }
+            let messageText = content.0
+            let attachments = content.1
             let stripped =
                 messageText
                 .replacingOccurrences(of: "<|vision_start|><|image_pad|><|vision_end|>", with: "")

@@ -176,6 +176,41 @@ internal struct DistributedSharedWeights {
     let rowBytes: Int
 }
 
+/// Tracks the asynchronous wait/fallback phase of claimed prefetch slots.
+/// The background waiter only waits and performs fallback reads; the main
+/// thread applies the slot results (and propagates failures) in
+/// `drainPendingClaimedIO()` before any GPU consumption.
+private final class PendingClaimedIOBatch: @unchecked Sendable {
+    struct Claim {
+        let slot: Int
+        let key: ExpertKey
+    }
+
+    let eventValue: UInt64
+    let claims: [Claim]
+    let group = DispatchGroup()
+    private let lock = NSLock()
+    private var firstError: Error?
+
+    init(eventValue: UInt64, claims: [Claim]) {
+        self.eventValue = eventValue
+        self.claims = claims
+    }
+
+    func record(_ error: Error) {
+        lock.lock()
+        if firstError == nil { firstError = error }
+        lock.unlock()
+    }
+
+    var error: Error? {
+        lock.lock()
+        let value = firstError
+        lock.unlock()
+        return value
+    }
+}
+
 internal struct DecodeMLPAndRouterHandles {
     let attnInject: MTLBuffer
     let attnInjectIsBF16: Bool
@@ -384,6 +419,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     internal let scratchMoEDescriptors: MTLBuffer
     private var ioEventCounter: UInt64 = 0
     private var pendingClaimedIOEventValue: UInt64 = 0
+    private var pendingClaimedIOBatch: PendingClaimedIOBatch?
     private var embedFdCache: [URL: Int32] = [:]
     private static let embedCacheSlots = 1024
     private static let embedCacheEnabled =
@@ -987,11 +1023,15 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         } else {
             self.routedExpertsReader = nil
         }
-        self.aneSpecRouter = ANESpeculativeRouterEngine.loadIfAvailable(packageRoot: packageRoot, rank: rank)
-        self.anePrefillBatchRouter = ANEPrefillBatchRouterEngine.loadIfAvailable(packageRoot: packageRoot, rank: rank)
+        self.aneSpecRouter = try ANESpeculativeRouterEngine.loadIfAvailable(packageRoot: packageRoot, rank: rank)
+        self.anePrefillBatchRouter = try ANEPrefillBatchRouterEngine.loadIfAvailable(packageRoot: packageRoot, rank: rank)
     }
 
     deinit {
+        try? drainPendingClaimedIO()
+        prefetchLaunchQueue.sync {}
+        prefetchPool.clearAll()
+        discardPendingPrecommittedCommandBuffers()
         for reader in readers.values { reader.close() }
         expertLZMESHStore?.reader.close()
         expertLZMESHDecodeStore?.reader.close()
@@ -1955,9 +1995,14 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     public func finishSpeculativeRouterProbeAndPrefetch(
         layer: Int, probe: (cb: MTLCommandBuffer, ticket: UInt64),
         isStage1: Bool = false, cache: SynchronizedGlobalExpertCache
-    ) {
+    ) throws {
         if Self.gpuProfilingEnabled {
             probe.cb.waitUntilCompleted()
+            guard probe.cb.status == .completed else {
+                throw MetalBackendError.commandBufferFailed(
+                    probe.cb.error?.localizedDescription ?? "status=\(probe.cb.status.rawValue)"
+                )
+            }
             let s = probe.cb.gpuStartTime, e = probe.cb.gpuEndTime
             let gNs = s > 0 && e >= s ? UInt64((e - s) * 1_000_000_000) : 0
             var entry = gpuProfileEntries["spec.router_overlapped"] ?? DistributedGPUProfileEntry()
@@ -1965,7 +2010,11 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             entry.gpuNanoseconds &+= gNs
             gpuProfileEntries["spec.router_overlapped"] = entry
         } else {
-            context.waitCompletionTicket(probe.ticket, fallbackCommandBuffer: probe.cb)
+            guard context.waitCompletionTicket(probe.ticket, fallbackCommandBuffer: probe.cb) else {
+                throw MetalBackendError.commandBufferFailed(
+                    probe.cb.error?.localizedDescription ?? "status=\(probe.cb.status.rawValue)"
+                )
+            }
         }
         let basePtr = scratchSpecRouterOut.contents().assumingMemoryBound(to: Float.self)
         let k1 = isStage1 ? Self.specRouterStage1TopK : Self.specRouterTopK
@@ -1981,6 +2030,32 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 topK: Self.specRouterL2TopK, maxInFlight: 4, cache: cache
             )
         }
+    }
+
+    /// Waits for the asynchronous claimed-prefetch waiter and applies its
+    /// results. Slots are marked populated only after the prefetch or its
+    /// fallback read has succeeded; failures are thrown to the caller before
+    /// the GPU can consume the slab.
+    internal func drainPendingClaimedIO() throws -> UInt64 {
+        guard let batch = pendingClaimedIOBatch else {
+            pendingClaimedIOEventValue = 0
+            return 0
+        }
+        batch.group.wait()
+        let failure = batch.error
+        if failure == nil {
+            for claim in batch.claims {
+                expertSlotKeys[claim.slot] = claim.key
+            }
+        } else {
+            for claim in batch.claims {
+                expertSlotKeys[claim.slot] = nil
+            }
+        }
+        pendingClaimedIOBatch = nil
+        pendingClaimedIOEventValue = 0
+        if let failure { throw failure }
+        return batch.eventValue
     }
 
     /// Satisfies completed (and optionally all-in-flight) prefetched expert slices for `layer` via zero-`memcpy`
@@ -2087,6 +2162,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             Self.zeroCopyPrefetchEnabled,
             !Self.gpuProfilingEnabled,
             !enableTimingLedger,
+            pendingClaimedIOBatch == nil,
             unresolved.count <= Self.asyncIOEventClaimedMax,
             let rdr = routedExpertsReader,
             unresolved.allSatisfy({ u in
@@ -2122,7 +2198,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 if remainingForPool.isEmpty { return 0 }
                 if prefetchPool.containsAll(remainingForPool.map { (key: $0.key, expectedBytes: $0.expected) }) {
                     var asyncClaims:
-                        [(poolSlot: Int, fallbackReq: SliceReadRequest, reader: NVMeSliceReader, key: ExpertKey, expected: Int)] = []
+                        [(
+                            slot: Int, poolSlot: Int, fallbackReq: SliceReadRequest, reader: NVMeSliceReader,
+                            key: ExpertKey, expected: Int
+                        )] = []
                     asyncClaims.reserveCapacity(remainingForPool.count)
                     var claimFailed = false
                     for u in remainingForPool {
@@ -2135,7 +2214,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                             evictedL1: evictedMeta
                         ) {
                             logicalToPhysicalSlot[u.slot] = c.targetPhysicalSlot
-                            expertSlotKeys[u.slot] = u.key
+                            // Populated only after `drainPendingClaimedIO()` confirms the
+                            // prefetch or its fallback read succeeded.
+                            expertSlotKeys[u.slot] = nil
                             let dest = slabBase.advanced(by: physicalSlabOffset(c.targetPhysicalSlot))
                             let fbReader: NVMeSliceReader
                             let fbOffset: UInt64
@@ -2177,6 +2258,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                             }
                             asyncClaims.append(
                                 (
+                                    slot: u.slot,
                                     poolSlot: c.poolSlot,
                                     fallbackReq: SliceReadRequest(
                                         fileOffset: fbOffset,
@@ -2199,24 +2281,54 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     if !claimFailed {
                         ioEventCounter &+= 1
                         let evVal = ioEventCounter
+                        let batch = PendingClaimedIOBatch(
+                            eventValue: evVal,
+                            claims: asyncClaims.map {
+                                PendingClaimedIOBatch.Claim(slot: $0.slot, key: $0.key)
+                            }
+                        )
+                        batch.group.enter()
+                        pendingClaimedIOBatch = batch
                         pendingClaimedIOEventValue = evVal
                         let pool = prefetchPool
                         let ioEv = context.ioSharedEvent
                         let claimsSnapshot = asyncClaims
                         DispatchQueue.global(qos: .userInteractive).async {
                             for item in claimsSnapshot {
-                                if !pool.waitClaimed(slot: item.poolSlot), item.fallbackReq.byteCount > 0 {
-                                    try? item.reader.readBatch([item.fallbackReq])
+                                if pool.waitClaimed(slot: item.poolSlot) { continue }
+                                guard item.fallbackReq.byteCount > 0 else {
+                                    batch.record(
+                                        NVMeReaderError.invalidRequest(
+                                            "claimed prefetch failed without fallback layer=\(item.key.layer) expert=\(item.key.expert)"
+                                        ))
+                                    continue
+                                }
+                                do {
+                                    try item.reader.readBatch([item.fallbackReq])
+                                } catch {
+                                    batch.record(error)
                                 }
                             }
                             ioEv.signaledValue = evVal
+                            batch.group.leave()
                         }
                         return 0
                     }
                     // If a concurrent race prevented claiming all slots, finish any already-claimed slots synchronously
                     for item in asyncClaims {
-                        if !prefetchPool.waitClaimed(slot: item.poolSlot), item.fallbackReq.byteCount > 0 {
-                            try? item.reader.readBatch([item.fallbackReq])
+                        var confirmed = prefetchPool.waitClaimed(slot: item.poolSlot)
+                        if !confirmed, item.fallbackReq.byteCount > 0 {
+                            do {
+                                try item.reader.readBatch([item.fallbackReq])
+                                confirmed = true
+                            } catch {
+                                confirmed = false
+                            }
+                        }
+                        if confirmed {
+                            expertSlotKeys[item.slot] = item.key
+                        } else {
+                            expertSlotKeys[item.slot] = nil
                         }
                     }
                 }
@@ -2932,6 +3044,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
         pendingShared.waitUntilCompleted()
         if let error = pendingShared.error { throw error }
+        guard pendingShared.status == .completed else {
+            throw DistributedBackendError.gpuExecutionFailed("shared status=\(pendingShared.status.rawValue)")
+        }
         if Self.gpuProfilingEnabled {
             let start = pendingShared.gpuStartTime, end = pendingShared.gpuEndTime
             let gNs = start > 0 && end >= start ? UInt64((end - start) * 1_000_000_000) : 0
@@ -2951,6 +3066,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     public func beginSharedPartialGPU(
         layer: Int, sharedSlice: ExpertSlice
     ) throws -> MTLCommandBuffer {
+        _ = try drainPendingClaimedIO()
         let weights = try loadShared(layer: layer, slice: sharedSlice)
         guard let command = context.commandQueue.makeCommandBuffer(),
             let enc = context.makeDecodeComputeEncoder(command)
@@ -2985,6 +3101,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     public func finishRoutedWithPendingSharedGPU(
         layer: Int, slices: [DistributedRoutedSlice], pendingShared: MTLCommandBuffer
     ) throws -> [Float] {
+        _ = try drainPendingClaimedIO()
         guard !slices.isEmpty, slices.count <= 10 else {
             throw DistributedBackendError.invalidShape("finishRoutedWithPendingSharedGPU")
         }
@@ -3025,6 +3142,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
         pendingShared.waitUntilCompleted()
         if let error = pendingShared.error { throw error }
+        guard pendingShared.status == .completed else {
+            throw DistributedBackendError.gpuExecutionFailed("shared status=\(pendingShared.status.rawValue)")
+        }
         if Self.gpuProfilingEnabled {
             let start = pendingShared.gpuStartTime, end = pendingShared.gpuEndTime
             let gNs = start > 0 && end >= start ? UInt64((end - start) * 1_000_000_000) : 0
@@ -3061,12 +3181,59 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         prefetchPool.clearAll()
     }
 
+    /// Cancels/drains every pre-committed speculative command buffer held by
+    /// the backend. Metal has no command-buffer cancel API, so any committed
+    /// buffer is released by satisfying its remaining host tickets and then
+    /// awaited; uncommitted buffers are simply dropped. Pending claimed I/O is
+    /// also drained so no reader can outlive a reset/restore.
+    public func discardPendingPrecommittedCommandBuffers() {
+        try? drainPendingClaimedIO()
+        let pendingFused = additionalState.pendingFusedPLEAndGDN1CB
+        let pendingLayer = additionalState.pendingPreCommittedLayer1
+        let pendingChunk = additionalState.pendingDecodeMegaChunk1
+        additionalState.pendingFusedPLEAndGDN1CB = nil
+        additionalState.pendingPreCommittedLayer1 = nil
+        additionalState.pendingDecodeMegaChunk1 = nil
+
+        var maxHostTicket: UInt64 = 0
+        if let pendingLayer, pendingLayer.commandBuffer.status != .notEnqueued {
+            maxHostTicket = max(
+                maxHostTicket, pendingLayer.hostAttnReady, pendingLayer.hostRouterReady
+            )
+        }
+        if let pendingChunk, pendingChunk.commandBuffer.status != .notEnqueued {
+            for ticket in pendingChunk.layers {
+                maxHostTicket = max(
+                    maxHostTicket, ticket.hostAttnReady, ticket.hostRouterReady,
+                    ticket.hostMoE1Ready, ticket.hostMoE2Ready
+                )
+            }
+        }
+        if maxHostTicket > 0 {
+            context.signalHostToGPU(maxHostTicket)
+        }
+        if let pendingFused, pendingFused.status != .notEnqueued {
+            pendingFused.waitUntilCompleted()
+        }
+        if let pendingLayer, pendingLayer.commandBuffer.status != .notEnqueued {
+            pendingLayer.commandBuffer.waitUntilCompleted()
+        }
+        if let pendingChunk, pendingChunk.commandBuffer.status != .notEnqueued {
+            pendingChunk.commandBuffer.waitUntilCompleted()
+        }
+    }
+
     public func harvestAsyncSpecProbeAndPrefetch(
         layer: Int, probe: (cb: MTLCommandBuffer, ticket: UInt64),
         cache: SynchronizedGlobalExpertCache
-    ) {
+    ) throws {
         if Self.gpuProfilingEnabled {
             probe.cb.waitUntilCompleted()
+            guard probe.cb.status == .completed else {
+                throw MetalBackendError.commandBufferFailed(
+                    probe.cb.error?.localizedDescription ?? "status=\(probe.cb.status.rawValue)"
+                )
+            }
             let s = probe.cb.gpuStartTime, e = probe.cb.gpuEndTime
             let gNs = s > 0 && e >= s ? UInt64((e - s) * 1_000_000_000) : 0
             var entry = gpuProfileEntries["spec.router_overlapped"] ?? DistributedGPUProfileEntry()
@@ -3074,7 +3241,11 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             entry.gpuNanoseconds &+= gNs
             gpuProfileEntries["spec.router_overlapped"] = entry
         } else {
-            context.waitCompletionTicket(probe.ticket, fallbackCommandBuffer: probe.cb)
+            guard context.waitCompletionTicket(probe.ticket, fallbackCommandBuffer: probe.cb) else {
+                throw MetalBackendError.commandBufferFailed(
+                    probe.cb.error?.localizedDescription ?? "status=\(probe.cb.status.rawValue)"
+                )
+            }
         }
         launchAsyncLayerPrefetch(
             targetLayer: layer + 1, routerSlot: layer & 3,
@@ -3103,6 +3274,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         guard !slices.isEmpty, slices.count <= 10 else {
             throw DistributedBackendError.invalidShape("routedAndSharedPartialGPU")
         }
+        let pendingIOVal = try drainPendingClaimedIO()
         prefetchPool.cancelUnclaimedQueued(forLayer: UInt8(layer))
         let descPtr = scratchMoEDescriptors.contents().assumingMemoryBound(to: FusedSliceDescriptor.self)
         var hiddenOffset: UInt32 = 0
@@ -3139,9 +3311,6 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let fuseSpecInline = !fuseSpecMidSignal && asyncSpec && !asyncSpecL2 && Self.fuseHitSpecEnabled && !Self.gpuProfilingEnabled
         if asyncSpec { _ = try ensureDecodeMLPHandles(layer: layer + 1) }
         if asyncSpecL2 { _ = try ensureDecodeMLPHandles(layer: layer + 2) }
-
-        let pendingIOVal = pendingClaimedIOEventValue
-        pendingClaimedIOEventValue = 0
 
         if fuseSpecMidSignal {
             let cp = CausalProfiler.shared
@@ -3542,6 +3711,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         guard !slices.isEmpty, slices.count <= 10 else {
             throw DistributedBackendError.invalidShape("executeDecodeMoEWithAsyncMissesGPUBuffer")
         }
+        _ = try drainPendingClaimedIO()
         if expertQ3Store != nil || enableExpertRollbackBackups {
             let pending = try beginSharedPartialGPU(layer: layer, sharedSlice: sharedSlice)
             let misses = slices.filter { !$0.cache.isHit }
@@ -4007,7 +4177,11 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 let anyPendingClaim = claimedPrefetches.contains { !prefetchPool.isClaimedCompleted(slot: $0.poolSlot) }
                 let anyPendingDemand = !diskRequests.isEmpty && !asyncNVMe.isCompleted
                 if anyPendingClaim || anyPendingDemand {
-                    context.waitCompletionTicket(cb1Ticket, fallbackCommandBuffer: cb1)
+                    guard context.waitCompletionTicket(cb1Ticket, fallbackCommandBuffer: cb1) else {
+                        throw DistributedBackendError.gpuExecutionFailed(
+                            cb1.error?.localizedDescription ?? "status=\(cb1.status.rawValue)"
+                        )
+                    }
                     launchAsyncLayerPrefetch(
                         targetLayer: layer + 1, routerSlot: routerSlot,
                         topK: Self.specRouterTopK,
@@ -4073,7 +4247,11 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             }
             // 1) Wait for CB1 (or check readiness) and launch L+1 speculative prefetches if enabled.
             if let cb1 = cb1Opt {
-                context.waitCompletionTicket(cb1Ticket, fallbackCommandBuffer: cb1)
+                guard context.waitCompletionTicket(cb1Ticket, fallbackCommandBuffer: cb1) else {
+                    throw DistributedBackendError.gpuExecutionFailed(
+                        cb1.error?.localizedDescription ?? "status=\(cb1.status.rawValue)"
+                    )
+                }
                 if canEarlyHarvestSpec {
                     launchAsyncLayerPrefetch(
                         targetLayer: layer + 1, routerSlot: routerSlot,
@@ -4304,7 +4482,11 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 whileWaiting: { [self] in
                     if !specPrefetchLaunchedEarly {
                         if gpuInlineSpec, let cb1 = cb1Opt {
-                            context.waitCompletionTicket(cb1Ticket, fallbackCommandBuffer: cb1)
+                            guard context.waitCompletionTicket(cb1Ticket, fallbackCommandBuffer: cb1) else {
+                                throw DistributedBackendError.gpuExecutionFailed(
+                                    cb1.error?.localizedDescription ?? "status=\(cb1.status.rawValue)"
+                                )
+                            }
                             launchAsyncLayerPrefetch(
                                 targetLayer: layer + 1, routerSlot: routerSlot,
                                 topK: Self.specRouterTopK,
@@ -4389,9 +4571,19 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         uniqueSlices: [DistributedRoutedSlice],
         skipInputCopy: Bool = false
     ) throws -> [[Float]] {
+        _ = try drainPendingClaimedIO()
         let batchSize = inputs.count
         guard batchSize > 0, batchSize == allRoutes.count else {
             throw DistributedBackendError.invalidShape("routedQ4BatchPartial")
+        }
+        if anePrefillActive, anePrefillRegistry != nil {
+            // Routed-expert gate/up are owner-required ANE stages. There is no
+            // verified per-(layer, expert) partition interface in this path yet,
+            // so refuse the Metal Q4 fallback instead of silently violating the
+            // placement contract.
+            throw DistributedBackendError.anePartitionMissing(
+                layer: layer, stage: "routed.expert.gate/up"
+            )
         }
         if expertQ3Store != nil {
             var sliceByExpert: [Int: DistributedRoutedSlice] = [:]
@@ -4484,6 +4676,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     public func beginSharedBatchPartial(
         layer: Int, inputs: [[Float]], sharedSlice: ExpertSlice
     ) throws -> MTLCommandBuffer? {
+        _ = try drainPendingClaimedIO()
         guard !anePrefillActive || anePrefillRegistry == nil else { return nil }
         let batchSize = inputs.count
         guard batchSize > 0, batchSize <= Self.maxBatchTokens else { return nil }
@@ -4533,8 +4726,13 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     /// Reads back the result of a previously committed `beginSharedBatchPartial` command buffer.
     public func finishSharedBatchPartial(
         batchSize: Int, pendingShared: MTLCommandBuffer
-    ) -> [[Float]] {
+    ) throws -> [[Float]] {
         pendingShared.waitUntilCompleted()
+        guard pendingShared.status == .completed else {
+            throw DistributedBackendError.gpuExecutionFailed(
+                pendingShared.error?.localizedDescription ?? "shared status=\(pendingShared.status.rawValue)"
+            )
+        }
         guard let pb = prefillBatchScratchBuffers else { return [] }
         let dPtr = pb.expertDown.contents().bindMemory(to: Float.self, capacity: batchSize * configuration.hiddenDim)
         let lPtr = pb.scalar.contents().bindMemory(to: Float.self, capacity: batchSize)
@@ -4554,6 +4752,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     public func sharedBatchPartial(
         layer: Int, inputs: [[Float]], sharedSlice: ExpertSlice
     ) throws -> [[Float]] {
+        _ = try drainPendingClaimedIO()
         let batchSize = inputs.count
         guard batchSize > 0 else { return [] }
         guard batchSize <= Self.maxBatchTokens else {
@@ -4579,22 +4778,28 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let downBuf = pb.expertDown
         let useANE = anePrefillActive && anePrefillRegistry != nil
         if useANE {
+            // Shared-expert gate/up and the scalar shared gate are all ANE-only
+            // for this path; a missing partition fails closed in `aneProjectBatch`.
             let sharedGateOutput = try aneProjectBatch(
                 layer: layer, stage: .moeSharedGate, inputs: inputs
             )
             let upOutput = try aneProjectBatch(
                 layer: layer, stage: .moeSharedUp, inputs: inputs
             )
+            let sharedGateProjOutput = try aneProjectBatch(
+                layer: layer, stage: .moeSharedGateProj, inputs: inputs
+            )
+            try copy(sharedGateProjOutput.flatMap { $0 }.map(Float.init), to: gateBuf)
             try copy(sharedGateOutput.flatMap { $0 }.map(Float.init), to: scalarBuf)
             try copy(upOutput.flatMap { $0 }.map(Float.init), to: upBuf)
         }
         try gpu("shared.batch_gemm") { command in
-            try MetalOps.encodeInlineQ8GEMM(
-                context: context, commandBuffer: command,
-                tiles: weights.fusedGateUpScalar, tilesOffset: 0, x: xBuf, y: gateBuf,
-                rows: weights.channels, cols: configuration.hiddenDim, tokenCount: batchSize
-            )
             if !useANE {
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: command,
+                    tiles: weights.fusedGateUpScalar, tilesOffset: 0, x: xBuf, y: gateBuf,
+                    rows: weights.channels, cols: configuration.hiddenDim, tokenCount: batchSize
+                )
                 try MetalOps.encodeInlineQ8GEMM(
                     context: context, commandBuffer: command,
                     tiles: weights.fusedGateUpScalar, tilesOffset: weights.channels * weights.rowBytes,
@@ -4900,6 +5105,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     public func routedQ4Partial(
         layer: Int, input: [Float], slices: [DistributedRoutedSlice]
     ) throws -> [Float] {
+        _ = try drainPendingClaimedIO()
         guard !slices.isEmpty, slices.count <= 10,
             input.count == configuration.hiddenDim
         else { throw DistributedBackendError.invalidShape("routed Q4") }
@@ -6592,6 +6798,11 @@ extension DistributedBackend {
             )
             cb.commit()
             cb.waitUntilCompleted()
+            guard cb.status == .completed else {
+                throw DistributedBackendError.gpuExecutionFailed(
+                    cb.error?.localizedDescription ?? "lmHead status=\(cb.status.rawValue)"
+                )
+            }
             if !samplingConfiguration.isGreedy {
                 return try sampledDecision(
                     logits: yBuf.contents().assumingMemoryBound(to: Float.self),
@@ -6821,9 +7032,11 @@ extension DistributedBackend {
     /// serving request while keeping all dense weights and the expert cache warm in RAM.
     public func resetForNewRequest() {
         timingLedger.removeAll(keepingCapacity: true)
+        try? drainPendingClaimedIO()
+        prefetchLaunchQueue.sync {}
         prefetchPool.clearAll()
         anePrefillBatchRouter?.resetTelemetry()
-        additionalState.pendingFusedPLEAndGDN1CB = nil
+        discardPendingPrecommittedCommandBuffers()
         additionalState.attnInjectPrecomputedLayer = -1
         additionalState.mlpInjectPrecomputedLayer = -1
         state.currentPosition = 0
@@ -6873,9 +7086,11 @@ extension DistributedBackend {
             return 0
         }
         timingLedger.removeAll(keepingCapacity: true)
+        try? drainPendingClaimedIO()
+        prefetchLaunchQueue.sync {}
         prefetchPool.clearAll()
         anePrefillBatchRouter?.resetTelemetry()
-        additionalState.pendingFusedPLEAndGDN1CB = nil
+        discardPendingPrecommittedCommandBuffers()
         additionalState.attnInjectPrecomputedLayer = -1
         additionalState.mlpInjectPrecomputedLayer = -1
         state.currentPosition = snap.currentPosition
@@ -6911,6 +7126,10 @@ extension DistributedBackend {
     }
 
     public func restoreSpeculativeSnapshot(_ snapshot: SpeculativeSnapshot) {
+        try? drainPendingClaimedIO()
+        prefetchLaunchQueue.sync {}
+        prefetchPool.clearAll()
+        discardPendingPrecommittedCommandBuffers()
         state.currentPosition = snapshot.currentPosition
         additionalState.gdnPositions = snapshot.gdnPositions
         additionalState.qsaPositions = snapshot.qsaPositions
@@ -6960,6 +7179,9 @@ extension DistributedBackend {
 
     public func restoreFullState(from data: Data) throws {
         try validateFullState(data)
+        try drainPendingClaimedIO()
+        prefetchLaunchQueue.sync {}
+        discardPendingPrecommittedCommandBuffers()
         let saved = try PropertyListDecoder().decode(DistributedBackendFullState.self, from: data)
         state.currentPosition = saved.currentPosition
         additionalState.gdnPositions = saved.gdnPositions

@@ -26,8 +26,22 @@ WORK="${TINYTITAN_WORK_DIR:-$ROOT/.build}"
 
 # The install menu's list of models, labels and sizes comes from the shared
 # catalogue so this file and the installer cannot disagree about what exists.
+# The clean-sheet checkout retired those pre-redesign helpers. Refuse clearly
+# before sourcing them instead of continuing with an unbound function and an
+# empty catalogue; if the helpers are restored the rest of this file still runs.
+missing_helpers=()
+for helper in "$ROOT/tools/tinytitan_models.sh" "$ROOT/tools/lib/python.sh"; do
+  [[ -r "$helper" ]] || missing_helpers+=("$helper")
+done
+if (( ${#missing_helpers[@]} > 0 )); then
+  echo "tools/install_models.sh is a retired pre-redesign installer and cannot run:" >&2
+  printf '  missing shared helper: %s\n' "${missing_helpers[@]}" >&2
+  echo "  The clean-sheet Qwen 3.8 converter is tools/prepare_qwen38.py." >&2
+  echo "  The retired helpers are preserved under legacy/pre-redesign/tools/." >&2
+  exit 2
+fi
 # shellcheck source=tools/tinytitan_models.sh
-source "$ROOT/tools/tinytitan_models.sh"
+source "$ROOT/tools/tinytitan_models.sh" || { echo "cannot load tools/tinytitan_models.sh" >&2; exit 2; }
 
 # Checksum logging: persistent record outside any .ssdai install directory (so
 # TinyTitanRepack --verify-install never sees an unattested file inside
@@ -78,7 +92,14 @@ log_install_outputs() {
 # stock macOS and lacks the packages, while a pinned `python3.13` fails on a
 # machine whose stack lives under another version. See tools/lib/python.sh.
 # shellcheck source=tools/lib/python.sh
-source "$ROOT/tools/lib/python.sh"
+source "$ROOT/tools/lib/python.sh" || { echo "cannot load tools/lib/python.sh" >&2; exit 2; }
+if ! declare -F tinytitan_install_target >/dev/null 2>&1 ||
+   ! declare -F tinytitan_resolve_python >/dev/null 2>&1 ||
+   [[ -z ${TINYTITAN_MODEL_CHOICES+x} ]]; then
+  echo "tools/install_models.sh is stale: its helpers do not provide the model catalogue this installer needs" >&2
+  echo "  (tinytitan_install_target, tinytitan_resolve_python, TINYTITAN_MODEL_CHOICES)" >&2
+  exit 2
+fi
 
 # --- disk space and staging hygiene -----------------------------------------
 #
@@ -584,6 +605,10 @@ install_one() {
         esac
         local snap="$WORK/${preset}-affine-${width}bit"
         if [[ ! -f "$snap/model.safetensors.index.json" ]]; then
+          [[ -f "$ROOT/tools/prepare_agentworld.py" ]] || {
+            echo "missing converter tools/prepare_agentworld.py; cannot convert $name" >&2
+            return 1
+          }
           echo "downloading and converting $preset (~70 GB fetch) -> $snap"
           "$python" "$ROOT/tools/prepare_agentworld.py" --model "$preset" --bits "$width" \
               --output "$snap" \

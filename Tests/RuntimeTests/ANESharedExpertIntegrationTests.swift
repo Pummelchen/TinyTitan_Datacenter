@@ -27,14 +27,18 @@ final class ANESharedExpertIntegrationTests: XCTestCase {
         XCTAssertEqual(
             registry.partition(layer: 0, stage: .moeSharedGate)?.descriptor.outputRows, 1
         )
+        let sharedSlice = try SlicedExpertLayout().sharedSlice(
+            layer: 0, rank: package.manifest.rank
+        )
+        XCTAssertEqual(
+            registry.partition(layer: 0, stage: .moeSharedGateProj)?.descriptor.outputRows,
+            Int(sharedSlice.channelCount)
+        )
         XCTAssertNil(registry.partition(layer: 0, stage: .moeSharedDown))
 
         let backend = try DistributedBackend(package: package)
         backend.anePrefillRegistry = registry
         backend.anePrefillActive = false
-        let sharedSlice = try SlicedExpertLayout().sharedSlice(
-            layer: 0, rank: package.manifest.rank
-        )
         XCTAssertEqual(
             registry.partition(layer: 0, stage: .moeSharedUp)?.descriptor.outputRows,
             Int(sharedSlice.channelCount)
@@ -76,6 +80,20 @@ final class ANESharedExpertIntegrationTests: XCTestCase {
             XCTAssertEqual(
                 error as? DistributedBackendError,
                 .anePartitionMissing(layer: 0, stage: ANEPrefillStage.moeSharedUp.rawValue)
+            )
+        }
+
+        let gateAndUpRegistry = ANEPrefillRegistry()
+        gateAndUpRegistry.register(try XCTUnwrap(registry.partition(layer: 0, stage: .moeSharedGate)))
+        gateAndUpRegistry.register(try XCTUnwrap(registry.partition(layer: 0, stage: .moeSharedUp)))
+        backend.anePrefillRegistry = gateAndUpRegistry
+        XCTAssertThrowsError(
+            try backend.sharedBatchPartial(layer: 0, inputs: inputs, sharedSlice: sharedSlice)
+        ) { error in
+            XCTAssertEqual(
+                error as? DistributedBackendError,
+                .anePartitionMissing(
+                    layer: 0, stage: ANEPrefillStage.moeSharedGateProj.rawValue)
             )
         }
     }

@@ -439,6 +439,10 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         for tok in clampedDraft { try validateToken(tok) }
 
         let inputTokens = [currentToken] + clampedDraft
+        // Capture the complete runner state, not just the transient speculative
+        // positions: a verification failure may have touched caches, QSA KV
+        // state, PLE history and layer-executor state before it was detected.
+        let fullSnapshot = try captureLocalCheckpoint()
         let lightSnapshot = batch.backend.captureSpeculativeSnapshot()
         do {
             let startPos = nextPosition
@@ -545,8 +549,21 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             if hitStop { phase = .finished }
             return acceptedResults
         } catch {
-            batch.backend.restoreSpeculativeSnapshot(lightSnapshot)
-            try failOperation(error, rollbackTo: nil)
+            let originalError = error
+            do {
+                try abort()
+            } catch {
+                throw DistributedModelRunnerError.abortFailed(
+                    "original=\(originalError); abort=\(error)")
+            }
+            do {
+                try applyRestore(fullSnapshot)
+            } catch {
+                batch.backend.restoreSpeculativeSnapshot(lightSnapshot)
+                throw DistributedModelRunnerError.rollbackFailed(
+                    "original=\(originalError); rollback=\(error)")
+            }
+            throw originalError
         }
     }
 

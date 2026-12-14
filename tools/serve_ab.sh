@@ -50,6 +50,7 @@ for h in $HOSTS; do
 done
 
 echo "== launch ($LABEL, max_tokens=$MAX_TOKENS) =="
+cleanup_required=0
 stop_launched_ranks() {
   local r h pid failed=0
   for ((r=0; r<${#rank_pids[@]}; r++)); do
@@ -64,8 +65,13 @@ stop_launched_ranks() {
   return "$failed"
 }
 
-# Until the request starts, a failed launch or readiness check owns no in-flight work.
-trap 'rc=$?; stop_launched_ranks || echo "startup cleanup failed" >&2; exit "$rc"' EXIT
+# A failed launch, readiness check, response verification or fast-audit wait
+# owns the launched ranks and stops them. A failed request transport is the one
+# exception: generation may still be running in the ranks, and the documented
+# contract is that ranks are never terminated mid-run. The operator stops them
+# after inspecting the logs.
+trap 'rc=$?; if (( cleanup_required )); then stop_launched_ranks || echo "rank cleanup failed" >&2; fi; exit "$rc"' EXIT
+cleanup_required=1
 for r in 0 1 2 3; do
   h=$HOSTS[$((r+1))]
   # --packages is the parent: loadAndConnect appends node<rank+1> itself.
@@ -83,7 +89,7 @@ for _ in {1..120}; do
 done
 [[ $ready == 1 ]] || { echo "cluster never became ready; inspect benchmark-results/$LABEL-rank*.log" >&2; exit 1 }
 
-trap - EXIT
+cleanup_required=0
 echo "== request =="
 # Raw /v1/completions keeps the 12-token canonical prompt, matching the 12 tok/s
 # campaign workload; the chat path templates it to 64 tokens and is not comparable.
@@ -95,6 +101,9 @@ if [[ -n ${TTDD_AB_CHAT:-} ]]; then
   BODY="{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"$PROMPT\"}],\"max_tokens\":$MAX_TOKENS,\"stream\":false}"
 fi
 ssh -o BatchMode=yes node1 "curl -s -X POST http://127.0.0.1:8080$ENDPOINT -H 'Content-Type: application/json' -d '$BODY' > \$HOME/Downloads/TTDD/benchmark-results/$LABEL-response.json"
+# The request returned: generation is complete, so a later verification or
+# fast-audit failure no longer risks terminating active work.
+cleanup_required=1
 # The response envelope carries a per-run id and timestamp, so invariance is checked
 # on the generated text rather than the raw JSON.
 HASH_CMD='import json,sys,hashlib; d=json.load(open(sys.argv[1])); c=d["choices"][0]; t=c.get("text") or c["message"]["content"]; print("content_sha256=" + hashlib.sha256(t.encode()).hexdigest()[:32] + " chars=" + str(len(t)))'
@@ -112,6 +121,7 @@ done
 [[ $fast == 1 ]] || { echo "no TP4-FAST line; run did not complete cleanly" >&2; exit 1 }
 
 echo "== stop ranks (run complete) =="
+cleanup_required=0
 stop_launched_ranks
 sleep 5
 for h in $HOSTS; do

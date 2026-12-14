@@ -76,16 +76,22 @@ enum ANEQSAQualification {
         case "gdnInProjQKV": stage = .gdnInProjQKV
         case "gdnInProjZ": stage = .gdnInProjZ
         case "gdnOutProj": stage = .gdnOutProj
+        case "gdnInProjA": stage = .gdnInProjA
+        case "gdnInProjB": stage = .gdnInProjB
         case "hcAttnDown": stage = .hcAttnDown
         case "hcAttnUp": stage = .hcAttnUp
         case "hcMLPDown": stage = .hcMLPDown
         case "hcMLPUp": stage = .hcMLPUp
         case "moeRouterGate": stage = .moeRouterGate
         case "moeSharedGate": stage = .moeSharedGate
+        case "moeSharedGateProj": stage = .moeSharedGateProj
         case "moeSharedUp": stage = .moeSharedUp
         case "moeSharedDown": stage = .moeSharedDown
         default: throw Failure.usage
         }
+        // Only the shared-down projection pads its `sharedChannels` columns to
+        // 512; the shared-up `Pad256` artifact keeps its 2,560-column model.
+        let paddedSharedDown = paddedDown && stage == .moeSharedDown
         guard
             (baseStageName.hasPrefix("qsa") && layer % 4 == 3)
                 || (baseStageName.hasPrefix("gdn") && layer % 4 == 0)
@@ -108,7 +114,8 @@ enum ANEQSAQualification {
         let pairwise: Bool
         let fullReplica: Bool
         let contiguous: Bool
-        let isShared = stage == .moeSharedUp || stage == .moeSharedDown
+        let isShared =
+            stage == .moeSharedUp || stage == .moeSharedGateProj || stage == .moeSharedDown
         let sharedChannels = Self.sharedChannels(layer: layer, rank: rank)
         switch stage {
         case .qsaQProj:
@@ -143,6 +150,10 @@ enum ANEQSAQualification {
             (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
                 2_560, 6_144, 2_560, 1_536, 1, false, false, true
             )
+        case .gdnInProjA, .gdnInProjB:
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
+                48, 2_560, 12, 5_120, 0, false, false, true
+            )
         case .hcAttnDown, .hcMLPDown:
             (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
                 320, 10_240, 320, threeWay ? 30_720 : 20_480, 0, false, true, true
@@ -163,9 +174,13 @@ enum ANEQSAQualification {
             (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
                 640, 2_560, sharedChannels, 2_560, 0, false, false, false
             )
+        case .moeSharedGateProj:
+            (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
+                640, 2_560, sharedChannels, 2_560, 0, false, false, false
+            )
         case .moeSharedDown:
             (globalRows, globalColumns, rows, inputCols, logicalDimension, pairwise, fullReplica, contiguous) = (
-                640, 2_560, 2_560, paddedDown ? 256 : sharedChannels, 1, false, false, false
+                640, 2_560, 2_560, paddedSharedDown ? 512 : sharedChannels, 1, false, false, false
             )
         }
         let batch: Int
@@ -187,8 +202,9 @@ enum ANEQSAQualification {
         )
         let width = inputCols
         let isHC = stage == .hcAttnDown || stage == .hcAttnUp || stage == .hcMLPDown || stage == .hcMLPUp
-        let residualInput = isHC || stage == .moeRouterGate
-        let generatedWidth = residualInput ? width / (threeWay ? 3 : 2) : paddedDown ? sharedChannels : width
+        let residualInput =
+            isHC || stage == .moeRouterGate || stage == .gdnInProjA || stage == .gdnInProjB
+        let generatedWidth = residualInput ? width / (threeWay ? 3 : 2) : paddedSharedDown ? sharedChannels : width
         var state: UInt64 = 0x515341
         // `activation` is the true projection input (x, width generatedWidth) used by
         // the source and GPU oracles. `fed` is what the Core ML partition receives:
@@ -202,7 +218,7 @@ enum ANEQSAQualification {
             }
         }
         let input: [[Float16]] = activation.map { row in
-            if paddedDown { return row + [Float16](repeating: 0, count: inputCols - row.count) }
+            if paddedSharedDown { return row + [Float16](repeating: 0, count: inputCols - row.count) }
             guard residualInput else { return row }
             if streamPartitioned {
                 let streams = 4
@@ -233,10 +249,16 @@ enum ANEQSAQualification {
             ? 320
             : stage == .hcAttnDown || stage == .hcMLPDown
                 ? 10_240
-                : stage == .moeRouterGate ? 2_560 : width
+                : stage == .moeRouterGate
+                    ? 2_560
+                    : stage == .gdnInProjA || stage == .gdnInProjB
+                        ? 2_560
+                        : stage == .moeSharedDown ? sharedChannels : width
         let groups = sourceWidth / 64
         let tolerance = ReferenceTolerance.fp16
-        let localLength = logicalDimension == 0 ? rows : width
+        // Pad256 models receive `sharedChannels` real columns plus zero padding;
+        // coverage and source parity still span exactly the shared channels.
+        let localLength = logicalDimension == 0 ? rows : paddedSharedDown ? sharedChannels : width
         let logicalBase = fullReplica ? 0 : pairwise ? (rank / 2) * rows : rank * localLength
         for p in placements {
             let range = p.logicalRange
@@ -279,15 +301,20 @@ enum ANEQSAQualification {
             // then the down section [2560, C/64, 68]; other stages read
             // `count` contiguous tiles from the placement start.
             let sectionOffset = stage == .moeSharedDown ? UInt64(sharedChannels) * 5_440 : 0
-            let readCount = stage == .moeSharedUp ? sharedChannels * 5_440 : count
+            let readsInterleavedGateUp =
+                stage == .moeSharedUp || stage == .moeSharedGateProj
+            let readCount = readsInterleavedGateUp ? sharedChannels * 5_440 : count
             try file.seek(toOffset: p.payloadRange.offset + sectionOffset)
             guard let raw = try file.read(upToCount: readCount), raw.count == readCount
             else { throw Failure.sourceExtent }
             let data: Data
-            if stage == .moeSharedUp {
+            if readsInterleavedGateUp {
                 var compact = Data(capacity: count)
+                let halfStart = stage == .moeSharedUp ? 2_720 : 0
                 for r in 0..<sharedChannels {
-                    compact.append(raw.subdata(in: (r * 5_440 + 2_720)..<(r * 5_440 + 5_440)))
+                    compact.append(
+                        raw.subdata(
+                            in: (r * 5_440 + halfStart)..<(r * 5_440 + halfStart + 2_720)))
                 }
                 data = compact
             } else {
@@ -383,10 +410,9 @@ enum ANEQSAQualification {
             gpuOracleMismatches: useGPUOracle ? gpuMismatches : nil,
             gpuOracleMaxAbsoluteError: useGPUOracle ? gpuLargest : nil)
         print(String(decoding: try JSONEncoder().encode(report), as: UTF8.self))
+        guard mismatches == 0 else { throw Failure.parity(mismatches) }
         if useGPUOracle {
             guard gpuMismatches == 0 else { throw Failure.gpuParity(gpuMismatches) }
-        } else {
-            guard mismatches == 0 else { throw Failure.parity(mismatches) }
         }
     }
 }

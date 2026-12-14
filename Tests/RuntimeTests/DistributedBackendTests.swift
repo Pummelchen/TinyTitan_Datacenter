@@ -313,8 +313,19 @@ final class DistributedBackendTests: XCTestCase {
 
         // Verify zero-copy prefetch swap keeps narrow physical slots < narrowPhysicalSlotCount
         // and wide physical slots >= narrowPhysicalSlotCount!
-        backend.prefetchExpertKeys([ExpertKey(layer: 0, expert: 2), ExpertKey(layer: 0, expert: 3)])
-        usleep(25_000)
+        let prefetchKeys = [
+            ExpertKey(layer: 0, expert: 2), ExpertKey(layer: 0, expert: 3)
+        ]
+        backend.prefetchExpertKeys(prefetchKeys)
+        let prefetchedSlices = [narrowSlice2, wideSlice3]
+        for (key, slice) in zip(prefetchKeys, prefetchedSlices) {
+            waitForPrefetchReady(
+                backend, key: key,
+                expectedBytes: backend.alignedExpertBytes(
+                    channels: Int(slice.channelCount), tileBytes: 36))
+        }
+        XCTAssertEqual(backend.prefetchTelemetry.scheduled, 2)
+        XCTAssertEqual(backend.prefetchTelemetry.served, 0)
         let plan2 = try RoutePlan(layer: 0, expertIDs: [2, 3])
         let resv2 = cache.reserve(plan: plan2)
         let routed2 = [
@@ -322,6 +333,8 @@ final class DistributedBackendTests: XCTestCase {
             DistributedRoutedSlice(route: UnshardedRoute(expertID: 3, weight: 0.5), cache: resv2.lookups[1], slice: wideSlice3)
         ]
         let remaining = backend.trySatisfyCompletedPrefetches(layer: 0, slices: routed2)
+        XCTAssertEqual(remaining, 0, "completed prefetches must supply every miss without a fallback read")
+        XCTAssertEqual(backend.prefetchTelemetry.served, 2)
         if remaining > 0 {
             try backend.loadExpertSlices(routed2.filter { !$0.cache.isHit })
         }
@@ -525,8 +538,10 @@ final class DistributedBackendTests: XCTestCase {
         let inputX = (0..<64).map { Float(($0 % 11) - 5) * 0.05 }
         let wideVals = (0..<256).map { Float(($0 % 13) - 6) * 0.03 }
 
-        func runCase(wave: Bool, earlyPF: Bool, stallDemandWorkersMs: UInt32) throws -> (
-            out: [Float], tel: (earlyPrefetchLaunches: UInt64, wave1Dispatches: UInt64, wave1Slices: UInt64)
+        func runCase(wave: Bool, earlyPF: Bool, stallDemandWorkers: Bool) throws -> (
+            out: [Float],
+            tel: (earlyPrefetchLaunches: UInt64, wave1Dispatches: UInt64, wave1Slices: UInt64),
+            prefetch: (scheduled: Int, served: Int)
         ) {
             let b = try fixture.makeBackend(cacheCapacity: 8)
             b.enableExpertRollbackBackups = false
@@ -545,23 +560,42 @@ final class DistributedBackendTests: XCTestCase {
             try b.loadExpertSlices([hitSlice])
             cache.commit(hitResv)
 
-            // Prestage expert 1 in prefetch pool so it is ready immediately in memory!
-            b.prefetchExpertKeys([ExpertKey(layer: 0, expert: 1)])
-            usleep(25_000)
+            // Prestage expert 1 in the prefetch pool and wait for its read handle to complete.
+            let prefetchedKey = ExpertKey(layer: 0, expert: 1)
+            b.prefetchExpertKeys([prefetchedKey])
+            waitForPrefetchReady(
+                b, key: prefetchedKey,
+                expectedBytes: b.alignedExpertBytes(
+                    channels: Int(expertSlices[1].channelCount), tileBytes: 36))
+            XCTAssertEqual(b.prefetchTelemetry.scheduled, 1)
+            XCTAssertEqual(b.prefetchTelemetry.served, 0)
 
-            // Deterministic wave-split trigger: if stallDemandWorkersMs > 0, occupy expert 2's NVMe reader
-            // worker queues briefly so expert 2 & 3 remain in-flight when CB1 completes while expert 1 is ready!
-            if stallDemandWorkersMs > 0 {
-                let plc2 = try b.routedExpertPlacement(layer: 0, expert: 2, slice: expertSlices[2])
-                let rdr2 = try b.reader(path: plc2.payloadPath, url: XCTUnwrap(b.resolvedPayloads[plc2.payloadPath]))
-                for q in rdr2.workers {
-                    q.async { usleep(stallDemandWorkersMs * 1_000) }
+            // Deterministic wave-split trigger: hold the demand reader workers on an explicit gate
+            // until the backend reports the wave (or early prefetch) transition. No wall-clock stall.
+            let demandGate = DispatchSemaphoreBox()
+            var stalledWorkers = 0
+            if stallDemandWorkers {
+                for expert in 2...3 {
+                    let placement = try b.routedExpertPlacement(
+                        layer: 0, expert: expert, slice: expertSlices[expert])
+                    let reader = try b.reader(
+                        path: placement.payloadPath,
+                        url: XCTUnwrap(b.resolvedPayloads[placement.payloadPath]))
+                    for queue in reader.workers {
+                        queue.async { demandGate.wait() }
+                        stalledWorkers += 1
+                    }
                 }
-                let plc3 = try b.routedExpertPlacement(layer: 0, expert: 3, slice: expertSlices[3])
-                let rdr3 = try b.reader(path: plc3.payloadPath, url: XCTUnwrap(b.resolvedPayloads[plc3.payloadPath]))
-                for q in rdr3.workers {
-                    q.async { usleep(stallDemandWorkersMs * 1_000) }
-                }
+            }
+            let gate = stalledWorkers > 0
+                ? DistributedTelemetryGate(
+                    backend: b, gate: demandGate, releaseCount: stalledWorkers,
+                    condition: wave ? .wave1Dispatches : .earlyPrefetchLaunches)
+                : nil
+            gate?.start()
+            defer {
+                gate?.cancel()
+                gate?.waitForCompletion()
             }
 
             try b.copy(inputX, to: b.scratchHCOut)
@@ -585,27 +619,55 @@ final class DistributedBackendTests: XCTestCase {
                 specPrefetchCache: cache
             )
             cache.commit(resv)
-            return (b.floats(outBuf, count: 64), b.missSchedulerTelemetry)
+            if let gate {
+                gate.waitForCompletion()
+                XCTAssertTrue(gate.didObserve, gate.failure ?? "telemetry transition was not observed")
+                XCTAssertFalse(gate.timedOut, "timed out waiting for the scheduler telemetry transition")
+            }
+            return (
+                b.floats(outBuf, count: 64), b.missSchedulerTelemetry, b.prefetchTelemetry
+            )
         }
 
-        let baseline = try runCase(wave: false, earlyPF: false, stallDemandWorkersMs: 0)
+        let baseline = try runCase(wave: false, earlyPF: false, stallDemandWorkers: false)
         XCTAssertEqual(baseline.tel.earlyPrefetchLaunches, 0)
         XCTAssertEqual(baseline.tel.wave1Dispatches, 0)
         XCTAssertEqual(baseline.tel.wave1Slices, 0)
+        XCTAssertEqual(baseline.prefetch.scheduled, 1)
+        XCTAssertEqual(baseline.prefetch.served, 1, "the pre-staged expert must be supplied by the prefetch pool")
 
-        let waveRun = try runCase(wave: true, earlyPF: false, stallDemandWorkersMs: 12)
+        let waveRun = try runCase(wave: true, earlyPF: false, stallDemandWorkers: true)
         XCTAssertEqual(waveRun.out, baseline.out, "Wave dispatch must preserve bit-exact canonical FP32 accumulation")
         XCTAssertEqual(waveRun.tel.wave1Dispatches, 1, "Pre-completed claimed prefetch + delayed demand reads must trigger Wave 1 dispatch")
         XCTAssertEqual(waveRun.tel.wave1Slices, 1)
+        XCTAssertGreaterThanOrEqual(waveRun.prefetch.served, 1)
 
-        let earlyPFRun = try runCase(wave: false, earlyPF: true, stallDemandWorkersMs: 12)
+        let earlyPFRun = try runCase(wave: false, earlyPF: true, stallDemandWorkers: true)
         XCTAssertEqual(earlyPFRun.out, baseline.out, "Early miss-layer L+1 prefetch launch must preserve bit-exact output")
         XCTAssertEqual(earlyPFRun.tel.earlyPrefetchLaunches, 1)
+        XCTAssertGreaterThanOrEqual(earlyPFRun.prefetch.served, 1)
 
-        let combinedRun = try runCase(wave: true, earlyPF: true, stallDemandWorkersMs: 12)
+        let combinedRun = try runCase(wave: true, earlyPF: true, stallDemandWorkers: true)
         XCTAssertEqual(combinedRun.out, baseline.out, "Combined wave + early prefetch must preserve bit-exact output")
         XCTAssertEqual(combinedRun.tel.earlyPrefetchLaunches, 1)
         XCTAssertEqual(combinedRun.tel.wave1Dispatches, 1)
+        XCTAssertGreaterThanOrEqual(combinedRun.prefetch.served, 1)
+    }
+
+    private func waitForPrefetchReady(
+        _ backend: DistributedBackend, key: ExpertKey, expectedBytes: Int,
+        timeoutSeconds: Double = 10, file: StaticString = #filePath, line: UInt = #line
+    ) {
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ UInt64(timeoutSeconds * 1_000_000_000)
+        while !backend.prefetchPool.isReadyToCopy(key: key, expectedBytes: expectedBytes) {
+            guard DispatchTime.now().uptimeNanoseconds < deadline else {
+                XCTFail(
+                    "prefetch for layer \(key.layer) expert \(key.expert) did not complete",
+                    file: file, line: line)
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.0001)
+        }
     }
 
     private func putBF16(_ value: Float, into data: inout [UInt8], at offset: Int) {
@@ -954,5 +1016,131 @@ extension DistributedBackendFixture {
             }
         }
         return rows
+    }
+}
+
+private final class DispatchSemaphoreBox: @unchecked Sendable {
+    private let semaphore = DispatchSemaphore(value: 0)
+    func wait() { semaphore.wait() }
+    func signal(_ count: Int = 1) { for _ in 0..<count { semaphore.signal() } }
+}
+
+private final class DistributedBackendBox: @unchecked Sendable {
+    let backend: DistributedBackend
+    init(_ backend: DistributedBackend) { self.backend = backend }
+}
+
+/// Releases an explicitly gated demand-reader worker set only after the scheduler
+/// telemetry reports the transition under test. Completion is observed by polling
+/// state rather than assuming a wall-clock delay was long enough.
+private final class DistributedTelemetryGate: @unchecked Sendable {
+    enum Condition: Sendable {
+        case wave1Dispatches
+        case earlyPrefetchLaunches
+    }
+
+    private let backend: DistributedBackendBox
+    private let gate: DispatchSemaphoreBox
+    private let releaseCount: Int
+    private let condition: Condition
+    private let lock = NSLock()
+    private let done = DispatchSemaphore(value: 0)
+    private var released = false
+    private var cancelled = false
+    private var finished = false
+    private var observed = false
+    private var didTimeout = false
+
+    init(
+        backend: DistributedBackend, gate: DispatchSemaphoreBox, releaseCount: Int,
+        condition: Condition
+    ) {
+        self.backend = DistributedBackendBox(backend)
+        self.gate = gate
+        self.releaseCount = releaseCount
+        self.condition = condition
+    }
+
+    var didObserve: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return observed
+    }
+
+    var timedOut: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return didTimeout
+    }
+
+    var failure: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        if observed { return nil }
+        return didTimeout ? "scheduler telemetry transition timed out" : "gate cancelled before transition"
+    }
+
+    func start() {
+        Thread.detachNewThread { [self] in run() }
+    }
+
+    func waitForCompletion() {
+        lock.lock()
+        let completed = finished
+        lock.unlock()
+        if completed { return }
+        done.wait()
+        lock.lock()
+        finished = true
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+        releaseGate()
+    }
+
+    private func releaseGate() {
+        lock.lock()
+        if released {
+            lock.unlock()
+            return
+        }
+        released = true
+        lock.unlock()
+        gate.signal(releaseCount)
+    }
+
+    private func run() {
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ 30_000_000_000
+        while true {
+            lock.lock()
+            let stop = cancelled
+            lock.unlock()
+            if stop { break }
+            let telemetry = backend.backend.missSchedulerTelemetry
+            let matched: Bool
+            switch condition {
+            case .wave1Dispatches: matched = telemetry.wave1Dispatches > 0
+            case .earlyPrefetchLaunches: matched = telemetry.earlyPrefetchLaunches > 0
+            }
+            if matched {
+                lock.lock()
+                if !cancelled { observed = true }
+                lock.unlock()
+                break
+            }
+            if DispatchTime.now().uptimeNanoseconds >= deadline {
+                lock.lock()
+                didTimeout = !cancelled
+                lock.unlock()
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.0001)
+        }
+        releaseGate()
+        done.signal()
     }
 }

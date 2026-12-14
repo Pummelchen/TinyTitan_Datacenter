@@ -8,10 +8,12 @@ import Synchronization
 
 public enum NVMeReaderError: Error, Equatable, Sendable {
     case openFailed(path: String, errno: Int32)
+    case statFailed(errno: Int32)
     case fcntlNoCacheFailed(errno: Int32)
     case shortRead(offset: UInt64, expected: Int, actual: Int)
     case lzmeshDecodeFailed(offset: UInt64, expected: Int, actual: Int)
     case metalIOFailed(String)
+    case invalidRequest(String)
 }
 
 public struct MetalBufferReadRequest: @unchecked Sendable {
@@ -35,6 +37,9 @@ public struct SliceReadRequest: @unchecked Sendable {
     public let causalLayer: UInt8
     public let causalExpertID: UInt16
     public let causalFlags: UInt8
+    /// Optional capacity of `destination`. When supplied, the reader verifies
+    /// that the write (compressed or decompressed length) fits before issuing I/O.
+    public let destinationCapacityBytes: Int?
 
     public init(
         fileOffset: UInt64,
@@ -44,7 +49,8 @@ public struct SliceReadRequest: @unchecked Sendable {
         lzmeshRawOutputBytes: Int = 0,
         causalLayer: UInt8 = 0xFF,
         causalExpertID: UInt16 = 0,
-        causalFlags: UInt8 = 0
+        causalFlags: UInt8 = 0,
+        destinationCapacityBytes: Int? = nil
     ) {
         self.fileOffset = fileOffset
         self.byteCount = byteCount
@@ -54,6 +60,7 @@ public struct SliceReadRequest: @unchecked Sendable {
         self.causalLayer = causalLayer
         self.causalExpertID = causalExpertID
         self.causalFlags = causalFlags
+        self.destinationCapacityBytes = destinationCapacityBytes
     }
 }
 
@@ -67,6 +74,7 @@ public final class NVMeSliceReader: @unchecked Sendable {
         ProcessInfo.processInfo.environment["TTDD_DEMAND_IO_PRIORITY"] != "0"
 
     private let fd: Int32
+    private let fileSize: UInt64
     private let activeDemandReads = Atomic<Int32>(0)
     internal let workers: [DispatchQueue]
     private let prefetchWorkers: [DispatchQueue]
@@ -84,10 +92,56 @@ public final class NVMeSliceReader: @unchecked Sendable {
     private var demandWorkerCursor: Int = 0
     private var prefetchWorkerCursor: Int = 0
     private var decompWorkerCursor: Int = 0
+    private let lifetimeCondition = NSCondition()
+    private var activeFileOperations = 0
+    private var closing = false
     private var closed = false
-    private let closeLock = NSLock()
     private let ioQueue: (any MTLIOCommandQueue)?
     private let ioHandle: (any MTLIOFileHandle)?
+    private final class PendingMetalIO: @unchecked Sendable {
+        let commandBuffer: any MTLIOCommandBuffer
+        private let condition = NSCondition()
+        private var completed = false
+
+        init(_ commandBuffer: any MTLIOCommandBuffer) {
+            self.commandBuffer = commandBuffer
+        }
+
+        var isCompleted: Bool {
+            condition.lock()
+            defer { condition.unlock() }
+            return completed
+        }
+
+        func markCompleted() {
+            condition.lock()
+            completed = true
+            condition.broadcast()
+            condition.unlock()
+        }
+
+        func waitUntilCompleted() {
+            condition.lock()
+            while !completed {
+                condition.wait()
+            }
+            condition.unlock()
+        }
+    }
+    private final class CompletionSignal: @unchecked Sendable {
+        private let condition: NSCondition
+
+        init(_ condition: NSCondition) {
+            self.condition = condition
+        }
+
+        func broadcast() {
+            condition.lock()
+            condition.broadcast()
+            condition.unlock()
+        }
+    }
+    private var pendingMetalIO: [UInt64: PendingMetalIO] = [:]
 
     public init(
         fileURL: URL,
@@ -108,7 +162,18 @@ public final class NVMeSliceReader: @unchecked Sendable {
                 throw NVMeReaderError.fcntlNoCacheFailed(errno: err)
             }
         }
+        var fileStatus = stat()
+        guard Darwin.fstat(descriptor, &fileStatus) == 0 else {
+            let err = errno
+            Darwin.close(descriptor)
+            throw NVMeReaderError.statFailed(errno: err)
+        }
+        guard fileStatus.st_size >= 0 else {
+            Darwin.close(descriptor)
+            throw NVMeReaderError.invalidRequest("negative file size")
+        }
         self.fd = descriptor
+        self.fileSize = UInt64(fileStatus.st_size)
         self.workers = (0..<workerCount).map {
             DispatchQueue(label: "ttdd.nvme.worker.\($0)", qos: .userInteractive)
         }
@@ -176,10 +241,84 @@ public final class NVMeSliceReader: @unchecked Sendable {
         ioQueue != nil && ioHandle != nil
     }
 
+    private func validateReadRange(offset: UInt64, byteCount: Int) throws {
+        guard byteCount >= 0 else {
+            throw NVMeReaderError.invalidRequest("negative byte count")
+        }
+        guard offset <= UInt64(Int64.max) else {
+            throw NVMeReaderError.invalidRequest("file offset exceeds off_t")
+        }
+        let length = UInt64(byteCount)
+        guard length <= fileSize, offset <= fileSize - length else {
+            throw NVMeReaderError.invalidRequest("read range exceeds file size")
+        }
+    }
+
+    private func validate(_ req: SliceReadRequest) throws {
+        try validateReadRange(offset: req.fileOffset, byteCount: req.byteCount)
+        if let capacity = req.destinationCapacityBytes {
+            guard capacity >= 0 else {
+                throw NVMeReaderError.invalidRequest("negative destination capacity")
+            }
+            let required = req.lzmeshCompressedBytes > 0 ? req.lzmeshRawOutputBytes : req.byteCount
+            guard required >= 0, required <= capacity else {
+                throw NVMeReaderError.invalidRequest("destination capacity exceeded")
+            }
+        }
+        guard req.lzmeshCompressedBytes >= 0, req.lzmeshRawOutputBytes >= 0 else {
+            throw NVMeReaderError.invalidRequest("negative lzmesh length")
+        }
+        if req.lzmeshCompressedBytes > 0 || req.lzmeshRawOutputBytes > 0 {
+            guard req.lzmeshCompressedBytes > 0, req.lzmeshRawOutputBytes > 0 else {
+                throw NVMeReaderError.invalidRequest("incomplete lzmesh request")
+            }
+            guard compStagingBase != nil, syncCompStage != nil else {
+                throw NVMeReaderError.invalidRequest("lzmesh request without decompression staging")
+            }
+            guard req.lzmeshCompressedBytes <= req.byteCount, req.byteCount <= Self.compStagingStride else {
+                throw NVMeReaderError.invalidRequest("lzmesh staging stride exceeded")
+            }
+        }
+    }
+
+    private func validate(_ req: MetalBufferReadRequest, bufferLength: Int) throws {
+        guard req.fileOffset >= 0, req.byteCount >= 0, req.bufferOffset >= 0 else {
+            throw NVMeReaderError.invalidRequest("negative Metal I/O range")
+        }
+        guard bufferLength >= 0 else {
+            throw NVMeReaderError.invalidRequest("negative destination buffer length")
+        }
+        try validateReadRange(offset: UInt64(req.fileOffset), byteCount: req.byteCount)
+        guard req.byteCount <= bufferLength, req.bufferOffset <= bufferLength - req.byteCount else {
+            throw NVMeReaderError.invalidRequest("Metal I/O destination capacity exceeded")
+        }
+    }
+
+    private func beginFileOperation() throws {
+        lifetimeCondition.lock()
+        defer { lifetimeCondition.unlock() }
+        if closing || closed {
+            throw NVMeReaderError.invalidRequest("reader is closed")
+        }
+        activeFileOperations += 1
+    }
+
+    private func endFileOperation() {
+        lifetimeCondition.lock()
+        activeFileOperations -= 1
+        if activeFileOperations == 0 {
+            lifetimeCondition.broadcast()
+        }
+        lifetimeCondition.unlock()
+    }
+
     /// Streams slices directly from NVMe into a Metal buffer via Metal Fast Resource Loading (`MTLIOCommandQueue`).
     /// Requests are sorted by ascending fileOffset for optimal NVMe LBA coalescing.
     public func readIntoMetalBuffer(_ buffer: MTLBuffer, requests: [MetalBufferReadRequest]) throws {
         if requests.isEmpty { return }
+        for req in requests {
+            try validate(req, bufferLength: buffer.length)
+        }
         let sorted = requests.count > 1 ? requests.sorted { $0.fileOffset < $1.fileOffset } : requests
         guard let ioQueue, let ioHandle else {
             let ptr = buffer.contents()
@@ -221,12 +360,15 @@ public final class NVMeSliceReader: @unchecked Sendable {
         value: UInt64
     ) throws -> Bool {
         if requests.isEmpty { return false }
+        for req in requests {
+            try validate(req, bufferLength: buffer.length)
+        }
         let sorted = requests.count > 1 ? requests.sorted { $0.fileOffset < $1.fileOffset } : requests
         guard let ioQueue, let ioHandle else {
             try readIntoMetalBuffer(buffer, requests: sorted)
             return false
         }
-        autoreleasepool {
+        try autoreleasepool {
             let cmd = ioQueue.makeCommandBuffer()
             for req in sorted {
                 cmd.load(
@@ -238,9 +380,49 @@ public final class NVMeSliceReader: @unchecked Sendable {
                 )
             }
             cmd.signalEvent(signalEvent, value: value)
+            let box = PendingMetalIO(cmd)
+            lifetimeCondition.lock()
+            if closing || closed {
+                lifetimeCondition.unlock()
+                throw NVMeReaderError.invalidRequest("reader is closed")
+            }
+            guard pendingMetalIO[value] == nil else {
+                lifetimeCondition.unlock()
+                throw NVMeReaderError.invalidRequest("duplicate Metal I/O event value")
+            }
+            pendingMetalIO[value] = box
+            lifetimeCondition.unlock()
+            let signal = CompletionSignal(lifetimeCondition)
+            cmd.addCompletedHandler { _ in
+                box.markCompleted()
+                signal.broadcast()
+            }
             cmd.commit()
         }
         return true
+    }
+
+    /// Waits for one async Metal I/O submission and surfaces its completion
+    /// error before the caller hands the destination buffer to the GPU.
+    public func waitForAsyncRead(value: UInt64) throws {
+        lifetimeCondition.lock()
+        guard let box = pendingMetalIO[value] else {
+            lifetimeCondition.unlock()
+            throw NVMeReaderError.invalidRequest("unknown Metal I/O event value")
+        }
+        lifetimeCondition.unlock()
+        box.waitUntilCompleted()
+        box.commandBuffer.waitUntilCompleted()
+        let status = box.commandBuffer.status
+        let error = box.commandBuffer.error
+        lifetimeCondition.lock()
+        pendingMetalIO.removeValue(forKey: value)
+        lifetimeCondition.unlock()
+        guard status == .complete, error == nil else {
+            throw NVMeReaderError.metalIOFailed(
+                error?.localizedDescription ?? "status=\(status.rawValue)"
+            )
+        }
     }
 
     deinit {
@@ -254,12 +436,28 @@ public final class NVMeSliceReader: @unchecked Sendable {
     }
 
     public func close() {
-        closeLock.lock()
-        defer { closeLock.unlock() }
-        if !closed {
-            Darwin.close(fd)
-            closed = true
+        lifetimeCondition.lock()
+        if closed {
+            lifetimeCondition.unlock()
+            return
         }
+        if closing {
+            while !closed {
+                lifetimeCondition.wait()
+            }
+            lifetimeCondition.unlock()
+            return
+        }
+        closing = true
+        while activeFileOperations > 0
+            || pendingMetalIO.values.contains(where: { !$0.isCompleted })
+        {
+            lifetimeCondition.wait()
+        }
+        Darwin.close(fd)
+        closed = true
+        lifetimeCondition.broadcast()
+        lifetimeCondition.unlock()
     }
 
     /// Dispatches sorted `F_NOCACHE` `pread` requests non-blockingly across the 4 `.userInteractive`
@@ -267,6 +465,13 @@ public final class NVMeSliceReader: @unchecked Sendable {
     /// Buffer Cache completely (`0` `File-backed pages`, `0` WKdm compressor thrash, `0` swapouts)
     /// while overlapping NVMe DMA with concurrent GPU compute.
     public func beginSingleSliceAsync(_ req: SliceReadRequest, into handle: NVMeAsyncReadHandle) {
+        do {
+            try validate(req)
+            try beginFileOperation()
+        } catch {
+            handle.record(error)
+            return
+        }
         cursorLock.lock()
         let lane = demandWorkerCursor % workers.count
         demandWorkerCursor = (demandWorkerCursor &+ 1) % workers.count
@@ -288,6 +493,7 @@ public final class NVMeSliceReader: @unchecked Sendable {
         handle.group.enter()
         activeDemandReads.wrappingAdd(1, ordering: .acquiringAndReleasing)
         queue.async { [self] in
+            defer { self.endFileOperation() }
             defer { _ = activeDemandReads.wrappingSubtract(1, ordering: .acquiringAndReleasing) }
             if prof {
                 cp.record(
@@ -361,6 +567,13 @@ public final class NVMeSliceReader: @unchecked Sendable {
         demandWorkerCursor = (demandWorkerCursor &+ sorted.count) % workers.count
         cursorLock.unlock()
         for (index, req) in sorted.enumerated() {
+            do {
+                try validate(req)
+                try beginFileOperation()
+            } catch {
+                handle.record(error)
+                continue
+            }
             let queue = workers[(base + index) % workers.count]
             let cp = CausalProfiler.shared
             let prof = cp.enabled && req.causalLayer != 0xFF
@@ -378,6 +591,7 @@ public final class NVMeSliceReader: @unchecked Sendable {
             handle.group.enter()
             activeDemandReads.wrappingAdd(1, ordering: .acquiringAndReleasing)
             queue.async { [self] in
+                defer { self.endFileOperation() }
                 defer { _ = activeDemandReads.wrappingSubtract(1, ordering: .acquiringAndReleasing) }
                 if prof {
                     cp.record(
@@ -455,6 +669,14 @@ public final class NVMeSliceReader: @unchecked Sendable {
     /// Dispatches a speculative prefetch slice read whose `handle.enter()` has ALREADY been recorded
     /// under `PrefetchStagingPool`'s lock (guaranteeing `handle.isCompleted == false` before publication).
     public func beginPrefetchSlicePreEnteredAsync(_ req: SliceReadRequest, into handle: NVMeAsyncReadHandle) {
+        do {
+            try validate(req)
+            try beginFileOperation()
+        } catch {
+            handle.record(error)
+            handle.group.leave()
+            return
+        }
         let cp = CausalProfiler.shared
         let prof = cp.enabled && req.causalLayer != 0xFF
         let enqTok = prof ? cp.currentDecodeToken : 0
@@ -474,6 +696,7 @@ public final class NVMeSliceReader: @unchecked Sendable {
         cursorLock.unlock()
         let queue = prefetchWorkers[lane]
         queue.async { [self] in
+            defer { self.endFileOperation() }
             if Self.demandPriorityEnabled {
                 var yielded = 0
                 while activeDemandReads.load(ordering: .acquiring) > 0 && yielded < 60 {
@@ -556,6 +779,11 @@ public final class NVMeSliceReader: @unchecked Sendable {
     /// 2-stage decoupled `NVMe pread(b+1) || CPU LZMESH decode(b)` pipeline!
     public func readBatch(_ requests: [SliceReadRequest]) throws {
         if requests.isEmpty { return }
+        for req in requests {
+            try validate(req)
+        }
+        try beginFileOperation()
+        defer { endFileOperation() }
         if requests.count == 1 {
             activeDemandReads.wrappingAdd(1, ordering: .acquiringAndReleasing)
             defer { _ = activeDemandReads.wrappingSubtract(1, ordering: .acquiringAndReleasing) }
@@ -668,13 +896,22 @@ public final class NVMeSliceReader: @unchecked Sendable {
     }
 
     private func preadRaw(offset: UInt64, byteCount: Int, into dst: UnsafeMutableRawPointer) throws {
+        try validateReadRange(offset: offset, byteCount: byteCount)
+        guard offset <= UInt64(Int64.max) else {
+            throw NVMeReaderError.invalidRequest("file offset exceeds off_t")
+        }
+        let base = off_t(offset)
         var done = 0
         while done < byteCount {
+            let position = base + off_t(done)
+            guard position <= base else {
+                throw NVMeReaderError.invalidRequest("off_t overflow")
+            }
             let n = Darwin.pread(
                 fd,
                 dst.advanced(by: done),
                 byteCount - done,
-                off_t(offset) + off_t(done)
+                position
             )
             if n < 0 {
                 if errno == EINTR { continue }
@@ -688,6 +925,7 @@ public final class NVMeSliceReader: @unchecked Sendable {
     }
 
     private func readOne(_ req: SliceReadRequest) throws {
+        try validate(req)
         if req.lzmeshCompressedBytes > 0,
             let syncStage = syncCompStage,
             let syncScratch = syncDecompScratch

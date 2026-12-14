@@ -42,20 +42,70 @@ public enum PipelineFullRunnerCLI {
         var timeoutSeconds = 60
 
         var idx = 0
-        while idx + 1 < arguments.count {
-            switch arguments[idx] {
-            case "--rank": rankVal = UInt8(arguments[idx + 1])
-            case "--stage-dir": stageDir = arguments[idx + 1]
-            case "--tp-dir": tpDir = arguments[idx + 1]
+        var seenOptions = Set<String>()
+        while idx < arguments.count {
+            let option = arguments[idx]
+            guard idx + 1 < arguments.count else {
+                throw RunModelCLIError.invalidOptionValue(option, "missing value")
+            }
+            let value = arguments[idx + 1]
+            guard seenOptions.insert(option).inserted else {
+                throw RunModelCLIError.invalidOptionValue(option, "duplicate option")
+            }
+            switch option {
+            case "--rank":
+                guard let raw = UInt8(value), Rank(rawValue: raw) != nil else {
+                    throw RunModelCLIError.invalidOptionValue(option, "expected 0...3")
+                }
+                rankVal = raw
+            case "--stage-dir": stageDir = value
+            case "--tp-dir": tpDir = value
             case "--prompt-tokens":
-                promptTokens = arguments[idx + 1].split(separator: ",").compactMap { Int($0) }
-            case "--decode-steps": decodeSteps = Int(arguments[idx + 1]) ?? 16
-            case "--warmup": warmupStepsOverride = Int(arguments[idx + 1])
-            case "--streams": streamCount = Int(arguments[idx + 1]) ?? 1
-            case "--slots": cacheSlots = Int(arguments[idx + 1]) ?? 960
-            case "--max-seq": maxSeqLen = Int(arguments[idx + 1]) ?? 512
-            case "--timeout": timeoutSeconds = Int(arguments[idx + 1]) ?? 60
-            default: break
+                let parts = value.split(separator: ",", omittingEmptySubsequences: false)
+                guard !parts.isEmpty else {
+                    throw RunModelCLIError.invalidOptionValue(option, "expected comma-separated token ids")
+                }
+                var parsedTokens: [Int] = []
+                parsedTokens.reserveCapacity(parts.count)
+                for part in parts {
+                    guard let token = Int(part), (0..<248_320).contains(token) else {
+                        throw RunModelCLIError.invalidOptionValue(option, "expected comma-separated token ids")
+                    }
+                    parsedTokens.append(token)
+                }
+                promptTokens = parsedTokens
+            case "--decode-steps":
+                guard let parsed = Int(value), parsed > 0 else {
+                    throw RunModelCLIError.invalidOptionValue(option, "expected positive integer")
+                }
+                decodeSteps = parsed
+            case "--warmup":
+                guard let parsed = Int(value), parsed >= 0 else {
+                    throw RunModelCLIError.invalidOptionValue(option, "expected nonnegative integer")
+                }
+                warmupStepsOverride = parsed
+            case "--streams":
+                guard let parsed = Int(value) else {
+                    throw RunModelCLIError.invalidOptionValue(option, "expected integer")
+                }
+                streamCount = parsed
+            case "--slots":
+                guard let parsed = Int(value), parsed > 0 else {
+                    throw RunModelCLIError.invalidOptionValue(option, "expected positive integer")
+                }
+                cacheSlots = parsed
+            case "--max-seq":
+                guard let parsed = Int(value), parsed > 0 else {
+                    throw RunModelCLIError.invalidOptionValue(option, "expected positive integer")
+                }
+                maxSeqLen = parsed
+            case "--timeout":
+                guard let parsed = Int(value), parsed > 0 else {
+                    throw RunModelCLIError.invalidOptionValue(option, "expected positive integer")
+                }
+                timeoutSeconds = parsed
+            default:
+                throw RunModelCLIError.unknownOption(option)
             }
             idx += 2
         }
@@ -211,7 +261,11 @@ public enum PipelineFullRunnerCLI {
         }
 
         // Prefill prompt
-        var nextToken = promptTokens[0]
+        guard let firstToken = promptTokens.first else {
+            throw RunModelCLIError.invalidOptionValue(
+                "--prompt-tokens", "at least one prompt token is required")
+        }
+        var nextToken = firstToken
         for (i, tok) in promptTokens.enumerated() {
             let outTok = try stepToken(tok)
             if i == promptTokens.count - 1 {

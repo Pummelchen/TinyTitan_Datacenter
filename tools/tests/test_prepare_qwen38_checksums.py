@@ -42,6 +42,8 @@ except ImportError as exc:  # pragma: no cover - environment, not logic
     ml_dtypes = np = save_file = None
     DEPS_ERROR = str(exc)
 
+THIRD_PARTY_DEPENDENCIES = {"ml_dtypes", "numpy", "safetensors"}
+IMPORT_FAILURE = ""
 try:
     with mock.patch.object(sys, "path", [str(pathlib.Path(__file__).resolve().parents[2]), *sys.path]):
         from tools import prepare_qwen38 as prepare
@@ -49,7 +51,17 @@ try:
     PREPARE_ERROR = ""
 except SystemExit as exc:
     prepare = None
-    PREPARE_ERROR = str(exc)
+    message = str(exc)
+    missing = re.match(r"^missing dependency: No module named ['\"]?([A-Za-z0-9_.]+)", message)
+    if missing is not None and missing.group(1).split(".")[0] in THIRD_PARTY_DEPENDENCIES:
+        PREPARE_ERROR = message
+    else:
+        PREPARE_ERROR = ""
+        IMPORT_FAILURE = f"prepare_qwen38 import raised SystemExit: {message}"
+except Exception as exc:
+    prepare = None
+    PREPARE_ERROR = ""
+    IMPORT_FAILURE = f"prepare_qwen38 import failed: {exc!r}"
 
 UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -58,6 +70,12 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 def requires_deps(obj):
     reason = DEPS_ERROR or PREPARE_ERROR
     return unittest.skipIf(reason, f"prepare_qwen38 or deps unavailable: {reason}")(obj)
+
+
+class PrepareQwen38ImportTests(unittest.TestCase):
+    @unittest.skipUnless(IMPORT_FAILURE, "prepare_qwen38 imported cleanly")
+    def test_prepare_module_import_failure_is_reported(self) -> None:
+        self.fail(IMPORT_FAILURE)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -407,6 +425,26 @@ class PrepareQwen38ChecksumTests(unittest.TestCase):
             prepare.validated_shard_name("model-00001-of-00002.safetensors"),
             "model-00001-of-00002.safetensors",
         )
+
+    def test_partial_n_of_m_publication_is_rejected(self) -> None:
+        out = self.root / "publication"
+        out.mkdir()
+        save_file(
+            {"tensor.one": np.arange(4, dtype=np.float32)},
+            str(out / "model-00001-of-00002.safetensors"),
+        )
+        with self.assertRaises(ValueError):
+            prepare.rebuild_finished_index(out)
+
+        save_file(
+            {"tensor.two": np.arange(4, dtype=np.float32)},
+            str(out / "model-00002-of-00002.safetensors"),
+        )
+        index = prepare.rebuild_finished_index(out)
+        check.equal(set(index["weight_map"]), {"tensor.one", "tensor.two"})
+
+        (out / "model-00002-of-00002.safetensors").unlink()
+        self.assertIsNotNone(prepare.snapshot_completion_problem(out, index))
 
 
 if __name__ == "__main__":

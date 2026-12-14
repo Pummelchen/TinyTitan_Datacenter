@@ -26,6 +26,8 @@ public struct QwenChatMessage: Equatable, Sendable {
 public enum QwenRawTokenizerError: Error, Equatable, Sendable {
     case nonMonotonicDetokenization(token: Int, recentTokens: [Int])
     case unsupportedReasoningEffort(String)
+    case invalidChatTemplateOption(String)
+    case invalidToolShape
 }
 
 /// A scalar that can be handed to the Jinja chat template.
@@ -81,6 +83,9 @@ public struct ChatTemplateOptions: Equatable, Sendable {
     /// Spellings other servers accept for "do not think": the sister project
     /// sends `off`, and OpenAI-style clients send `none`.
     public static let thinkingOffEfforts = ["off", "none", "disabled"]
+    private static let typedOptionKeys: Set<String> = [
+        "enable_thinking", "reasoning_effort", "preserve_thinking"
+    ]
 
     public var enableThinking: Bool?
     public var reasoningEffort: String?
@@ -124,6 +129,9 @@ public struct ChatTemplateOptions: Equatable, Sendable {
     }
 
     public func additionalContext() throws -> [String: any Sendable] {
+        for key in extra.keys where Self.typedOptionKeys.contains(key) {
+            throw QwenRawTokenizerError.invalidChatTemplateOption(key)
+        }
         var context: [String: any Sendable] = [:]
         if let reasoningEffort {
             if Self.turnsThinkingOff(reasoningEffort) {
@@ -173,7 +181,15 @@ public struct QwenRawTokenizer: Sendable {
         messages: [QwenChatMessage],
         options: ChatTemplateOptions = ChatTemplateOptions()
     ) throws -> String {
-        let templateMessages: [Tokenizers.Message] = messages.map { message in
+        let templateTools: [Tokenizers.ToolSpec]?
+        if let tools = options.tools {
+            templateTools = try tools.map { tool in
+                try Self.toolSpec(from: tool)
+            }
+        } else {
+            templateTools = nil
+        }
+        let templateMessages: [Tokenizers.Message] = try messages.map { message in
             var rendered: Tokenizers.Message = [
                 "role": message.role, "content": message.content
             ]
@@ -181,6 +197,11 @@ public struct QwenRawTokenizer: Sendable {
                 rendered["reasoning_content"] = reasoning
             }
             if let calls = message.toolCalls, !calls.isEmpty {
+                for call in calls {
+                    guard case .object = call else {
+                        throw QwenRawTokenizerError.invalidToolShape
+                    }
+                }
                 rendered["tool_calls"] = calls.map(\.renderValue)
             }
             if let id = message.toolCallID, !id.isEmpty {
@@ -195,10 +216,37 @@ public struct QwenRawTokenizer: Sendable {
             addGenerationPrompt: true,
             truncation: false,
             maxLength: nil,
-            tools: options.tools?.map { $0.renderValue as? Tokenizers.ToolSpec ?? [:] },
+            tools: templateTools,
             additionalContext: additionalContext.isEmpty ? nil : additionalContext
         )
         return decode(ids, skipSpecialTokens: false)
+    }
+
+    private static func toolSpec(from tool: SendableJSON) throws -> Tokenizers.ToolSpec {
+        guard case .object(let fields) = tool else {
+            throw QwenRawTokenizerError.invalidToolShape
+        }
+        let hasDirectName: Bool
+        if case .string(let name)? = fields["name"], !name.isEmpty {
+            hasDirectName = true
+        } else {
+            hasDirectName = false
+        }
+        let hasFunctionName: Bool
+        if case .object(let function)? = fields["function"],
+            case .string(let name)? = function["name"], !name.isEmpty
+        {
+            hasFunctionName = true
+        } else {
+            hasFunctionName = false
+        }
+        guard hasDirectName || hasFunctionName else {
+            throw QwenRawTokenizerError.invalidToolShape
+        }
+        guard let spec = tool.renderValue as? Tokenizers.ToolSpec else {
+            throw QwenRawTokenizerError.invalidToolShape
+        }
+        return spec
     }
 }
 

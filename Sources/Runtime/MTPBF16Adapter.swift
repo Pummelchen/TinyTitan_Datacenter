@@ -569,7 +569,18 @@ public final class MTPBF16TensorAdapter {
                     copied += len
                 }
             }
-            if let err = box.firstError { throw err }
+            if let err = box.firstError {
+                // A failed parallel read leaves partially written buffers. Remove
+                // every key added by this batch so a later lookup cannot reuse
+                // a poisoned or incomplete weight buffer.
+                for miss in misses {
+                    expertWeightCache.removeValue(forKey: miss.key)
+                    if let index = expertWeightLRU.firstIndex(of: miss.key) {
+                        expertWeightLRU.remove(at: index)
+                    }
+                }
+                throw err
+            }
         }
         let resolvedWeightBufs = weightBufs.compactMap { $0 }
         let xBuf = try ensureScratchBuffer(&scratchXBuf, context: context, byteCount: experts.count * columns * 4)
