@@ -50,6 +50,22 @@ for h in $HOSTS; do
 done
 
 echo "== launch ($LABEL, max_tokens=$MAX_TOKENS) =="
+stop_launched_ranks() {
+  local r h pid failed=0
+  for ((r=0; r<${#rank_pids[@]}; r++)); do
+    h=$HOSTS[$((r+1))]
+    pid=$rank_pids[$((r+1))]
+    ssh -o BatchMode=yes $h "case \$(ps -p $pid -o command=) in
+      'bin/ttdd serve --rank $r '*) kill -TERM $pid ;;
+      '') exit 0 ;;
+      *) echo 'refusing to stop a different process' >&2; exit 1 ;;
+    esac" || failed=1
+  done
+  return "$failed"
+}
+
+# Until the request starts, a failed launch or readiness check owns no in-flight work.
+trap 'rc=$?; stop_launched_ranks || echo "startup cleanup failed" >&2; exit "$rc"' EXIT
 for r in 0 1 2 3; do
   h=$HOSTS[$((r+1))]
   # --packages is the parent: loadAndConnect appends node<rank+1> itself.
@@ -67,6 +83,7 @@ for _ in {1..120}; do
 done
 [[ $ready == 1 ]] || { echo "cluster never became ready; inspect benchmark-results/$LABEL-rank*.log" >&2; exit 1 }
 
+trap - EXIT
 echo "== request =="
 # Raw /v1/completions keeps the 12-token canonical prompt, matching the 12 tok/s
 # campaign workload; the chat path templates it to 64 tokens and is not comparable.
@@ -95,15 +112,7 @@ done
 [[ $fast == 1 ]] || { echo "no TP4-FAST line; run did not complete cleanly" >&2; exit 1 }
 
 echo "== stop ranks (run complete) =="
-for r in 0 1 2 3; do
-  h=$HOSTS[$((r+1))]
-  pid=$rank_pids[$((r+1))]
-  ssh -o BatchMode=yes $h "case \$(ps -p $pid -o command=) in
-    'bin/ttdd serve --rank $r '*) kill -TERM $pid ;;
-    '') exit 0 ;;
-    *) echo 'refusing to stop a different process' >&2; exit 1 ;;
-  esac"
-done
+stop_launched_ranks
 sleep 5
 for h in $HOSTS; do
   stray=$(ssh -o BatchMode=yes $h 'pgrep -x ttdd | wc -l | tr -d " "')
