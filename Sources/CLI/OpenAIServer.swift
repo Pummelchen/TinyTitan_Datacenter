@@ -655,6 +655,11 @@ public struct OpenAICompletionRequest: Codable, Equatable, Sendable {
     }
 }
 
+extension String {
+    var containsHTTPLineBreak: Bool { utf8.contains(13) || utf8.contains(10) }
+    var routePath: String { String(prefix { $0 != "?" }) }
+}
+
 public struct OpenAIHTTPResponse: Equatable, Sendable {
     public let statusCode: Int
     public let statusText: String
@@ -663,8 +668,8 @@ public struct OpenAIHTTPResponse: Equatable, Sendable {
 
     public init(statusCode: Int, statusText: String, contentType: String = "application/json", body: Data) {
         self.statusCode = statusCode
-        self.statusText = statusText
-        self.contentType = contentType
+        self.statusText = statusText.containsHTTPLineBreak ? "Invalid Status" : statusText
+        self.contentType = contentType.containsHTTPLineBreak ? "application/octet-stream" : contentType
         self.body = body
     }
 
@@ -780,6 +785,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         body: Data,
         streamEventWriter: ((Data) throws -> Void)? = nil
     ) -> OpenAIHTTPResponse {
+        let path = path.routePath
         if body.count > Self.maxRequestBytes {
             return errorResponse(413, "Payload Too Large", "request body exceeds \(Self.maxRequestBytes) bytes")
         }

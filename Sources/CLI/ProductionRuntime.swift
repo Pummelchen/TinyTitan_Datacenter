@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Core
 import Package
 import Packer
@@ -292,20 +293,17 @@ final class ProductionRuntime {
     }
 }
 
-private final class ExecutionResultBox<Value: Sendable>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var result: Result<Value, any Error>?
+final class ExecutionResultBox<Value: Sendable>: Sendable {
+    enum Failure: Error { case missingResult }
+    private let result = Mutex<Result<Value, any Error>?>(nil)
 
-    func set(_ result: Result<Value, any Error>) {
-        lock.lock()
-        self.result = result
-        lock.unlock()
+    func set(_ value: Result<Value, any Error>) {
+        result.withLock { $0 = value }
     }
 
     func get() throws -> Value {
-        lock.lock()
-        defer { lock.unlock() }
-        return try result!.get()
+        guard let value = result.withLock({ $0 }) else { throw Failure.missingResult }
+        return try value.get()
     }
 }
 

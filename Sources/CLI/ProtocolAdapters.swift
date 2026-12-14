@@ -62,6 +62,7 @@ extension OpenAIClusterRouter {
     private func frame(event: String, object: [String: Any]) -> Data {
         let body = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
             ?? Data("{}".utf8)
+        let event = event.containsHTTPLineBreak ? "error" : event
         var data = Data("event: \(event)\ndata: ".utf8)
         data.append(body)
         data.append(Data("\n\n".utf8))
@@ -158,12 +159,12 @@ extension OpenAIClusterRouter {
             result.text, startsInScratchpad: QwenReasoningSplitter.opensScratchpad(prompt))
         var text = split.content
         var stop = result.finishReason == .length ? "max_tokens" : "end_turn"
-        for sequence in stopSequences where !sequence.isEmpty {
-            if let range = text.range(of: sequence) {
-                text = String(text[..<range.lowerBound])
-                stop = "stop_sequence"
-                break
-            }
+        let earliest = stopSequences.compactMap { sequence in
+            sequence.isEmpty ? nil : text.range(of: sequence)?.lowerBound
+        }.min()
+        if let earliest {
+            text = String(text[..<earliest])
+            stop = "stop_sequence"
         }
         return (result, text, split.optionalReasoning, stop)
     }
@@ -394,7 +395,7 @@ extension OpenAIClusterRouter {
                 templateOptions: templateOptions)
         } catch {
             return openAIError(
-                "generation failed: \(error)", status: 500,
+                "generation failed", status: 500,
                 statusText: "Internal Server Error", type: "server_error")
         }
         let responseID = "resp_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
@@ -703,7 +704,7 @@ extension OpenAIClusterRouter {
                 templateOptions: templateOptions)
         } catch {
             return anthropicError(
-                "generation failed: \(error)", type: "api_error", status: 500,
+                "generation failed", type: "api_error", status: 500,
                 statusText: "Internal Server Error")
         }
         let messageID = "msg_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")

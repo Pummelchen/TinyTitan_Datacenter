@@ -908,7 +908,7 @@ public enum ServeCommand {
                         continue
                     case .request(let request):
                         let mediaEmbeddings = try broadcastMediaEmbeddings(
-                            positions: [], rows: [],
+                            positions: [], rows: [], promptCount: request.promptIDs.count,
                             transport: runtime.coordinatedTransport, root: rootRank
                         )
                         _ = try withRequestWatchdog(
@@ -1002,7 +1002,7 @@ public enum ServeCommand {
                             try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
                         }
                         let mediaEmbeddings = try broadcastMediaEmbeddings(
-                            positions: mediaPositions, rows: mediaRows,
+                            positions: mediaPositions, rows: mediaRows, promptCount: promptIDs.count,
                             transport: runtime.coordinatedTransport, root: rootRank
                         )
                         return try executeRequest(
@@ -1092,20 +1092,32 @@ public enum ServeCommand {
     private static func broadcastMediaEmbeddings(
         positions: [Int],
         rows: [[Float]],
+        promptCount: Int,
         transport: any DistributedRunnerTransporting,
         root: Rank
     ) throws -> [Int: [Float16]] {
+        guard (1...maxPromptTokens).contains(promptCount), positions.count <= promptCount,
+            positions.count == rows.count, rows.allSatisfy({ $0.count == 2_560 })
+        else { throw OpenAIServerError.invalidRequest("invalid media geometry") }
         var header = [Float](repeating: 0, count: controlFrameLength)
         header[0] = Float(positions.count)
         let inlineCount = min(positions.count, controlFrameLength - 1)
         for i in 0..<inlineCount { header[1 + i] = Float(positions[i]) }
         try transport.broadcastFP32(&header, root: root)
-        let total = Int(header[0])
+        guard let total = Int(exactly: header[0]), (0...promptCount).contains(total) else {
+            throw OpenAIServerError.invalidRequest("invalid media count")
+        }
         guard total > 0 else { return [:] }
+        func position(_ value: Float) throws -> Int {
+            guard let index = Int(exactly: value), (0..<promptCount).contains(index) else {
+                throw OpenAIServerError.invalidRequest("invalid media position")
+            }
+            return index
+        }
         var allPositions: [Int] = []
         allPositions.reserveCapacity(total)
         let firstChunk = min(total, controlFrameLength - 1)
-        for i in 0..<firstChunk { allPositions.append(Int(header[1 + i])) }
+        for i in 0..<firstChunk { allPositions.append(try position(header[1 + i])) }
         var offset = firstChunk
         while offset < total {
             var posFrame = [Float](repeating: 0, count: controlFrameLength)
@@ -1114,8 +1126,11 @@ public enum ServeCommand {
                 for i in 0..<chunk { posFrame[i] = Float(positions[offset + i]) }
             }
             try transport.broadcastFP32(&posFrame, root: root)
-            for i in 0..<chunk { allPositions.append(Int(posFrame[i])) }
+            for i in 0..<chunk { allPositions.append(try position(posFrame[i])) }
             offset += chunk
+        }
+        guard Set(allPositions).count == total else {
+            throw OpenAIServerError.invalidRequest("duplicate media position")
         }
         var result: [Int: [Float16]] = [:]
         result.reserveCapacity(total)
@@ -1184,21 +1199,18 @@ public enum ServeCommand {
                     tokens.append(veID)
                 }
             case .video(let data):
-                final class Box: @unchecked Sendable {
-                    var result: Result<EncodedVideo, Error>?
-                }
-                let box = Box()
+                let box = ExecutionResultBox<EncodedVideo>()
                 let sem = DispatchSemaphore(value: 0)
                 Task.detached {
                     do {
-                        box.result = .success(try await Qwen38VisionEncoder.encode(video: data, packagesRoot: packagesRoot))
+                        box.set(.success(try await Qwen38VisionEncoder.encode(video: data, packagesRoot: packagesRoot)))
                     } catch {
-                        box.result = .failure(error)
+                        box.set(.failure(error))
                     }
                     sem.signal()
                 }
                 sem.wait()
-                let video = try box.result!.get()
+                let video = try box.get()
                 for g in 0..<video.groupCount {
                     let ts = String(format: "<%.1f seconds>", video.timestamps[g])
                     tokens.append(contentsOf: tokenizer.encode(ts))

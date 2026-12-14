@@ -5,6 +5,49 @@ import XCTest
 @testable import Runtime
 
 final class OpenAIServerTests: XCTestCase {
+    func testRoutesWithQueryAndUsesEarliestStop() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("helloFIRSTlaterLAST", 1, 1) }
+        )
+        let body = Data("""
+        {"model":"qwen3.8-flash-next","max_tokens":16,"stop_sequences":["LAST","FIRST"],
+         "messages":[{"role":"user","content":"hello"}]}
+        """.utf8)
+        for path in ["/v1/messages", "/v1/messages?beta=true"] {
+            let response = router.handle(method: "POST", path: path, body: body)
+            XCTAssertEqual(response.statusCode, 200)
+            let json = try jsonObject(response)
+            let content = try XCTUnwrap(json["content"] as? [[String: Any]])
+            XCTAssertEqual(content.first?["text"] as? String, "hello")
+        }
+    }
+
+    func testHeaderValuesStayOnOneLine() {
+        let response = OpenAIHTTPResponse(
+            statusCode: 200, statusText: "OK\r\nUnexpected: value",
+            contentType: "text/plain\nUnexpected: value", body: Data())
+        for data in [response.serialize(), response.serializeStreamingHeaders()] {
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("Unexpected:"))
+        }
+    }
+
+    func testAdapterErrorsHideInternalDetails() {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in throw OpenAIServerError.socketFailed("internal detail", EIO) }
+        )
+        let body = Data("""
+        {"model":"qwen3.8-flash-next","max_tokens":16,"input":"hello",
+         "messages":[{"role":"user","content":"hello"}]}
+        """.utf8)
+        for path in ["/v1/messages", "/v1/responses"] {
+            let response = router.handle(method: "POST", path: path, body: body)
+            XCTAssertEqual(response.statusCode, 500)
+            XCTAssertFalse(String(decoding: response.body, as: UTF8.self).contains("internal detail"))
+        }
+    }
+
     func testHealthReadyAndModelsEndpoints() throws {
         var ready = false
         let router = OpenAIClusterRouter(
@@ -377,6 +420,13 @@ final class OpenAIServerTests: XCTestCase {
         wait(for: [exp], timeout: 5.0)
         let decoded = try JSONDecoder().decode(OpenAIModelList.self, from: data)
         XCTAssertEqual(decoded.data.first?.id, OpenAIModelIdentity.current)
+    }
+
+    func testEmptyExecutionResultThrows() throws {
+        let box = ExecutionResultBox<Int>()
+        XCTAssertThrowsError(try box.get())
+        box.set(.success(7))
+        XCTAssertEqual(try box.get(), 7)
     }
 
     func testMalformedContentLengthReturnsExplicit400() throws {
