@@ -332,22 +332,21 @@ def export(root, layer, output, stage="qsaQProj", cluster=False):
         _, effective = tiles
         rows, columns = effective.shape
         groups = columns // 64
-        scale = bias = None
     else:
         rows, groups = tiles.shape[:2]
         columns = groups * 64
-    stage = base_stage
-    model_columns = 2048 if stage in ("hcAttnUp", "hcMLPUp") else 512 if pad256 and columns < 512 else columns
-    batch = 16 if stage in ("qsaOProj", "gdnOutProj") else 8
-    if scale is not None:
         q8 = tiles[:, :, :64].reshape((rows, columns)).copy()
         scale = bf16(tiles[:, :, 64:66])
         bias = bf16(tiles[:, :, 66:68])
         if not np.isfinite(scale).all() or not np.isfinite(bias).all():
             raise ValueError("nonfinite affine metadata")
-        effective = (q8.reshape(rows, groups, 64).astype(np.float32) * scale[:, :, None] + bias[:, :, None]).reshape(
-            rows, columns
-        )
+        effective = (
+            q8.reshape(rows, groups, 64).astype(np.float32) * scale[:, :, None]
+            + bias[:, :, None]
+        ).reshape(rows, columns)
+    stage = base_stage
+    model_columns = 2048 if stage in ("hcAttnUp", "hcMLPUp") else 512 if pad256 and columns < 512 else columns
+    batch = 16 if stage in ("qsaOProj", "gdnOutProj") else 8
     weight = effective.astype(np.float16)
     residual = (
         (effective - weight.astype(np.float32)).astype(np.float16)

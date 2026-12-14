@@ -446,6 +446,18 @@ class PrepareQwen38ChecksumTests(unittest.TestCase):
         (out / "model-00002-of-00002.safetensors").unlink()
         self.assertIsNotNone(prepare.snapshot_completion_problem(out, index))
 
+    def test_shipped_manifest_covers_the_pinned_checkpoint(self) -> None:
+        manifest = json.loads(
+            pathlib.Path(prepare.__file__).resolve().with_name("qwen38_shards.sha256.json").read_text()
+        )
+        expected = {
+            f"model-{index:05d}-of-00131.safetensors" for index in range(1, 132)
+        }
+        check.equal(set(manifest), expected)
+        for name, digest in manifest.items():
+            if SHA256_RE.match(digest) is None:
+                self.fail(f"invalid manifest digest for {name}: {digest!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

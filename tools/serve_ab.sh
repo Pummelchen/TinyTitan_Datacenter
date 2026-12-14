@@ -7,8 +7,8 @@
 #   [ENV=VALUE]   extra environment applied to every rank, e.g. TTDD_MISS_EARLY_PF=1
 #
 # Starts the four ranks, waits for readiness, sends the canonical benchmark prompt,
-# captures the response and the TP4 fast-audit line, then stops the ranks after the
-# run has completed. Ranks are never terminated mid-run.
+# captures the response and the TP4 fast-audit line, then stops the ranks. A launch,
+# request, verification or fast-audit failure owns the launched ranks and stops them.
 
 set -e
 LABEL="${1:?usage: serve_ab.sh <label> [max-tokens] [ENV=VALUE ...]}"
@@ -65,11 +65,8 @@ stop_launched_ranks() {
   return "$failed"
 }
 
-# A failed launch, readiness check, response verification or fast-audit wait
-# owns the launched ranks and stops them. A failed request transport is the one
-# exception: generation may still be running in the ranks, and the documented
-# contract is that ranks are never terminated mid-run. The operator stops them
-# after inspecting the logs.
+# A failed launch, readiness check, request transport, response verification or
+# fast-audit wait owns the launched ranks and stops them via this trap.
 trap 'rc=$?; if (( cleanup_required )); then stop_launched_ranks || echo "rank cleanup failed" >&2; fi; exit "$rc"' EXIT
 cleanup_required=1
 for r in 0 1 2 3; do
@@ -89,7 +86,6 @@ for _ in {1..120}; do
 done
 [[ $ready == 1 ]] || { echo "cluster never became ready; inspect benchmark-results/$LABEL-rank*.log" >&2; exit 1 }
 
-cleanup_required=0
 echo "== request =="
 # Raw /v1/completions keeps the 12-token canonical prompt, matching the 12 tok/s
 # campaign workload; the chat path templates it to 64 tokens and is not comparable.
@@ -101,8 +97,8 @@ if [[ -n ${TTDD_AB_CHAT:-} ]]; then
   BODY="{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"$PROMPT\"}],\"max_tokens\":$MAX_TOKENS,\"stream\":false}"
 fi
 ssh -o BatchMode=yes node1 "curl -s -X POST http://127.0.0.1:8080$ENDPOINT -H 'Content-Type: application/json' -d '$BODY' > \$HOME/Downloads/TTDD/benchmark-results/$LABEL-response.json"
-# The request returned: generation is complete, so a later verification or
-# fast-audit failure no longer risks terminating active work.
+# The request returned: generation is complete, so the remaining verification
+# and fast-audit failures still own and stop the launched ranks.
 cleanup_required=1
 # The response envelope carries a per-run id and timestamp, so invariance is checked
 # on the generated text rather than the raw JSON.
@@ -122,7 +118,10 @@ done
 
 echo "== stop ranks (run complete) =="
 cleanup_required=0
-stop_launched_ranks
+if ! stop_launched_ranks; then
+  echo "rank cleanup failed" >&2
+  exit 1
+fi
 sleep 5
 for h in $HOSTS; do
   stray=$(ssh -o BatchMode=yes $h 'pgrep -x ttdd | wc -l | tr -d " "')

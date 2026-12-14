@@ -74,10 +74,14 @@ class ServeABTests(unittest.TestCase):
             self.fail("shutdown failure was hidden")
         check.equal(sum("kill -TERM 12345" in command for command in commands), 4)
 
-    def test_request_disconnect_does_not_terminate_active_work(self):
+    def test_request_transport_failure_stops_launched_ranks(self):
         result, commands = self.run_harness("trial", fail_match="/v1/completions")
         check.equal(result.returncode, 42)
-        check.equal(sum("kill -TERM" in command for command in commands), 0)
+        stops = [command for command in commands if "kill -TERM 12345" in command]
+        check.equal(len(stops), 4)
+        for rank, command in enumerate(stops):
+            check.contains(f"node{rank + 1}", command)
+            check.contains(f"serve --rank {rank} ", command)
 
     def test_shutdown_is_specific_to_each_launched_rank(self):
         result, commands = self.run_harness("trial", "128", "TTDD_TEST_OPTION=1")

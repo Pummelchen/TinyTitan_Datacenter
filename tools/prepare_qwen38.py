@@ -37,9 +37,11 @@ lets this run without any dependency on the third-party repack.
 
 Usage:
     tools/prepare_qwen38.py --plan                    # validate, download nothing
+    tools/prepare_qwen38.py --output DIR --work DIR   # convert; the pinned
+                                                      # network revision uses the
+                                                      # shipped shard manifest
     tools/prepare_qwen38.py --output DIR --work DIR --sha256-manifest FILE
-                                                      # convert; network weight
-                                                      # downloads must be verified
+                                                      # custom revision/mirror
 """
 
 from __future__ import annotations
@@ -88,6 +90,9 @@ REPO = "Qwen/Qwen3.8-Flash-Next"
 # loopback HTTP fixtures (the test suite) keep using `main` because they do not
 # serve revision-addressed paths; every network endpoint defaults to this pin.
 DEFAULT_REVISION = "812d96e10a0dd82b69d749e68693698cf6c36daa"
+# `lfs.oid` values from the Hub tree API at the pinned revision (131 shards).
+# Custom revisions still require an explicit --sha256-manifest.
+DEFAULT_SHA256_MANIFEST = Path(__file__).resolve().with_name("qwen38_shards.sha256.json")
 # `HF_ENDPOINT` (the Hub's own variable) and `--endpoint` point every fetch at a
 # mirror. The path below the host is the Hub's -- `/<repo>/resolve/main/<file>`
 # for weights and `/<repo>/raw/main/<file>` for the small JSON ones -- so a
@@ -1836,7 +1841,9 @@ def main() -> int:
         "--sha256-manifest",
         type=Path,
         help="JSON object mapping checkpoint shard names to expected SHA-256 "
-        "digests; every resumed, downloaded and already-present shard is verified",
+        "digests; every resumed, downloaded and already-present shard is verified. "
+        "For the pinned network revision this defaults to the shipped "
+        "tools/qwen38_shards.sha256.json",
     )
     args = ap.parse_args()
 
@@ -1851,6 +1858,12 @@ def main() -> int:
         selected_revision = "main" if is_loopback_endpoint(HF_ENDPOINT) else DEFAULT_REVISION
     HF_REVISION = validated_revision(selected_revision)
     BASE = endpoint_base(HF_ENDPOINT)
+    if (
+        args.sha256_manifest is None
+        and HF_REVISION == DEFAULT_REVISION
+        and not is_loopback_endpoint(HF_ENDPOINT)
+    ):
+        args.sha256_manifest = DEFAULT_SHA256_MANIFEST
 
     groups = [g.strip() for g in args.promote.split(",") if g.strip()]
     unknown = [g for g in groups if g not in PROMOTE_GROUPS]

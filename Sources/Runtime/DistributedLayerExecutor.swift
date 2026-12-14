@@ -866,17 +866,13 @@ public final class DistributedLayerExecutor {
                         if kind == .gdn { fastGdnNs &+= t1 &- t0 } else { fastQsaNs &+= t1 &- t0 }
                     }
                     let attnPtr = attnBuf.contents().assumingMemoryBound(to: Float.self)
-                    let isRingAR = allReduce.validatesFiniteReductionOutput
                     do {
                         try allReduce.allReduceFP32Buffer(inPlace: attnPtr, count: Self.hiddenDim, layer: layerID, phase: .attention)
                     } catch TransportError.ioFailed(let op, _) where op == "allReduceFP32.nonFinite" {
                         throw DistributedLayerError.nonFiniteOutput(.attentionAllReduce)
                     }
-                    if !isRingAR {
-                        for i in 0..<Self.hiddenDim where !attnPtr[i].isFinite {
-                            throw DistributedLayerError.nonFiniteOutput(.attentionAllReduce)
-                        }
-                    }
+                    try validateFiniteReductionOutput(
+                        attnPtr, count: Self.hiddenDim, step: .attentionAllReduce)
                     let t2 = fa ? DispatchTime.now().uptimeNanoseconds : 0
                     if fa { fastAttnARNs &+= t2 &- t1 }
 
@@ -941,11 +937,8 @@ public final class DistributedLayerExecutor {
                     } catch TransportError.ioFailed(let op, _) where op == "allReduceFP32.nonFinite" {
                         throw DistributedLayerError.nonFiniteOutput(.moeAllReduce)
                     }
-                    if !isRingAR {
-                        for i in 0..<Self.hiddenDim where !moePtr[i].isFinite {
-                            throw DistributedLayerError.nonFiniteOutput(.moeAllReduce)
-                        }
-                    }
+                    try validateFiniteReductionOutput(
+                        moePtr, count: Self.hiddenDim, step: .moeAllReduce)
                     let t6 = fa ? DispatchTime.now().uptimeNanoseconds : 0
                     if fa { fastMoEARNs &+= t6 &- t5 }
                     if remainingMisses == 0 {
@@ -1066,17 +1059,13 @@ public final class DistributedLayerExecutor {
                 cp.record(op: .ringLocalComputeDone, flags: CausalEventFlags.instant | CausalEventFlags.ringPhaseAttn, layer: layerID)
             }
             let attnPtr = attnBuf.contents().assumingMemoryBound(to: Float.self)
-            let isRingAR = allReduce.validatesFiniteReductionOutput
             do {
                 try allReduce.allReduceFP32Buffer(inPlace: attnPtr, count: Self.hiddenDim, layer: layerID, phase: .attention)
             } catch TransportError.ioFailed(let op, _) where op == "allReduceFP32.nonFinite" {
                 throw DistributedLayerError.nonFiniteOutput(.attentionAllReduce)
             }
-            if !isRingAR {
-                for i in 0..<Self.hiddenDim where !attnPtr[i].isFinite {
-                    throw DistributedLayerError.nonFiniteOutput(.attentionAllReduce)
-                }
-            }
+            try validateFiniteReductionOutput(
+                attnPtr, count: Self.hiddenDim, step: .attentionAllReduce)
             let t2 = fa ? DispatchTime.now().uptimeNanoseconds : 0
             if fa { fastAttnARNs &+= t2 &- t1 }
             let (routes, sharedAlreadyDispatched): ([UnshardedRoute], Bool)
@@ -1201,11 +1190,8 @@ public final class DistributedLayerExecutor {
             } catch TransportError.ioFailed(let op, _) where op == "allReduceFP32.nonFinite" {
                 throw DistributedLayerError.nonFiniteOutput(.moeAllReduce)
             }
-            if !isRingAR {
-                for i in 0..<Self.hiddenDim where !moePtr[i].isFinite {
-                    throw DistributedLayerError.nonFiniteOutput(.moeAllReduce)
-                }
-            }
+            try validateFiniteReductionOutput(
+                moePtr, count: Self.hiddenDim, step: .moeAllReduce)
             let t6 = fa ? DispatchTime.now().uptimeNanoseconds : 0
             if fa { fastMoEARNs &+= t6 &- t5 }
             if let asyncSpecProbe {
@@ -1564,11 +1550,20 @@ public final class DistributedLayerExecutor {
             } catch TransportError.ioFailed(let op, _) where op == "allReduceFP32.nonFinite" {
                 throw DistributedLayerError.nonFiniteOutput(step)
             }
-            if !allReduce.validatesFiniteReductionOutput {
-                for i in 0..<count where !ptr[i].isFinite {
-                    throw DistributedLayerError.nonFiniteOutput(step)
-                }
-            }
+            try validateFiniteReductionOutput(ptr, count: count, step: step)
+        }
+    }
+
+    /// Applies the fallback finite scan only when the reducer cannot guarantee
+    /// finite output itself. Kept internal so the skip branch is directly testable.
+    func validateFiniteReductionOutput(
+        _ pointer: UnsafeMutablePointer<Float>,
+        count: Int,
+        step: DistributedLayerStep
+    ) throws {
+        guard !allReduce.validatesFiniteReductionOutput else { return }
+        for index in 0..<count where !pointer[index].isFinite {
+            throw DistributedLayerError.nonFiniteOutput(step)
         }
     }
 

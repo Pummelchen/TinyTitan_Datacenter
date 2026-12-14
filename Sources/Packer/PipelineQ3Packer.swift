@@ -80,11 +80,17 @@ public enum PipelineQ3Packer {
         }
         let layerStart = stage * 12
         let layerEnd = layerStart + 12
-        try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        let parentDirectory = outputDirectory.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parentDirectory, withIntermediateDirectories: true)
+        let stagingDirectory = parentDirectory.appendingPathComponent(
+            ".\(outputDirectory.lastPathComponent).staging-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: stagingDirectory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: stagingDirectory) }
 
         let reader = try SSDAIReader(rootDirectory: sourceDirectory)
-        let expertOutput = try StagedFile(directory: outputDirectory, fileName: expertsFileName)
-        let denseOutput = try StagedFile(directory: outputDirectory, fileName: denseFileName)
+        let expertOutput = try StagedFile(directory: stagingDirectory, fileName: expertsFileName)
+        let denseOutput = try StagedFile(directory: stagingDirectory, fileName: denseFileName)
 
         var expertEntries: [PipelineStageExpertEntry] = []
         var expOffset: UInt64 = 0
@@ -190,22 +196,40 @@ public enum PipelineQ3Packer {
             experts: expertEntries, dense: denseEntries
         )
         let data = try JSONEncoder().encode(manifest)
-        let manifestOutput = try StagedFile(directory: outputDirectory, fileName: manifestFileName)
+        let manifestOutput = try StagedFile(directory: stagingDirectory, fileName: manifestFileName)
         try manifestOutput.write(data)
-        do {
-            try expertOutput.seal()
-            try denseOutput.seal()
-            try manifestOutput.seal()
-            try expertOutput.publish()
-            try denseOutput.publish()
-            try manifestOutput.publish()
-        } catch {
-            manifestOutput.rollbackPublished()
-            denseOutput.rollbackPublished()
-            expertOutput.rollbackPublished()
-            throw error
+        try expertOutput.seal()
+        try denseOutput.seal()
+        try manifestOutput.seal()
+        try expertOutput.publish()
+        try denseOutput.publish()
+        try manifestOutput.publish()
+        try syncDirectory(stagingDirectory)
+
+        // Publish the complete generation as one directory swap. Consumers see
+        // either the old bin/manifest set or the new one, never a mixed pair.
+        var isDirectory: ObjCBool = false
+        let outputExists = FileManager.default.fileExists(
+            atPath: outputDirectory.path, isDirectory: &isDirectory)
+        if outputExists, !isDirectory.boolValue {
+            throw V3PackerError.ioFailed(
+                "output path is not a directory: \(outputDirectory.path)")
         }
-        try syncDirectory(outputDirectory)
+        if outputExists {
+            guard Darwin.renamex_np(
+                stagingDirectory.path, outputDirectory.path, UInt32(RENAME_SWAP)) == 0
+            else {
+                throw V3PackerError.ioFailed(
+                    "atomic stage swap failed for \(outputDirectory.path): errno=\(errno)")
+            }
+            try? FileManager.default.removeItem(at: stagingDirectory)
+        } else {
+            guard Darwin.rename(stagingDirectory.path, outputDirectory.path) == 0 else {
+                throw V3PackerError.ioFailed(
+                    "atomic stage publish failed for \(outputDirectory.path): errno=\(errno)")
+            }
+        }
+        try syncDirectory(parentDirectory)
         return manifest
     }
 
@@ -291,12 +315,6 @@ public enum PipelineQ3Packer {
                 throw V3PackerError.ioFailed("atomic replace failed for \(finalURL.path): errno=\(errno)")
             }
             isPublished = true
-        }
-
-        func rollbackPublished() {
-            guard isPublished else { return }
-            _ = Darwin.unlink(finalURL.path)
-            isPublished = false
         }
 
         deinit {

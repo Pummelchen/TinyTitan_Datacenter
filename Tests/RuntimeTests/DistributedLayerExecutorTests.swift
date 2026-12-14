@@ -48,6 +48,43 @@ final class DistributedLayerExecutorTests: XCTestCase {
         XCTAssertTrue(validating.validatesFiniteReductionOutput)
     }
 
+    func testFiniteValidationSkipBranchHonorsReducerCapability() {
+        var values = [Float](repeating: 1, count: 16)
+        values[3] = .nan
+
+        let validating = SyntheticAllReducer()
+        validating.validatesFiniteReductionOutput = true
+        let validatingExecutor = DistributedLayerExecutor(
+            rank: Rank.zero, backend: SyntheticDistributedBackend(),
+            allReduce: validating, cacheCapacity: 32
+        )
+        XCTAssertNoThrow(
+            try values.withUnsafeMutableBufferPointer { buffer in
+                guard let base = buffer.baseAddress else {
+                    return XCTFail("missing finite-validation buffer")
+                }
+                try validatingExecutor.validateFiniteReductionOutput(
+                    base, count: buffer.count, step: .attentionAllReduce)
+            })
+
+        let scanning = SyntheticAllReducer()
+        let scanningExecutor = DistributedLayerExecutor(
+            rank: Rank.zero, backend: SyntheticDistributedBackend(),
+            allReduce: scanning, cacheCapacity: 32
+        )
+        XCTAssertThrowsError(
+            try values.withUnsafeMutableBufferPointer { buffer in
+                guard let base = buffer.baseAddress else {
+                    return XCTFail("missing finite-validation buffer")
+                }
+                try scanningExecutor.validateFiniteReductionOutput(
+                    base, count: buffer.count, step: .attentionAllReduce)
+            }
+        ) { error in
+            XCTAssertEqual(error as? DistributedLayerError, .nonFiniteOutput(.attentionAllReduce))
+        }
+    }
+
     func testValidatingReducerMapsCanonicalNonFiniteTransportErrorToStageFailure() throws {
         let backend = SyntheticDistributedBackend()
         let reducer = SyntheticAllReducer { _, _, _ in
