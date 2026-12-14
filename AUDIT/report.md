@@ -11,24 +11,26 @@ No repository code, executable, script, test, benchmark, build, compiler, saniti
 
 ## 2. Findings and dispositions
 
-The prior runtime-assisted audit ledger (tasks 0001–0043) is preserved. This static cycle added **68 tasks** (0044–0111), all with static evidence:
+The prior runtime-assisted audit ledger (tasks 0001–0043) is preserved. This static cycle added **69 tasks** (0044–0112), all with static evidence:
 
 | Severity | Tasks | DONE (STATIC) | OPEN | REPORTED (OWNER ACTION) |
 |---|---:|---:|---:|---:|
 | S0 | 0 | 0 | 0 | 0 |
-| S1 | 13 | 9 | 4 | 0 |
+| S1 | 14 | 10 | 3 | 1 |
 | S2 | 39 | 6 | 31 | 2 |
 | S3 | 16 | 1 | 15 | 0 |
-| **Total** | **68** | **16** | **50** | **2** |
+| **Total** | **69** | **17** | **49** | **3** |
 
-Confidence for the new tasks: 59 `PROVEN STATIC`, 9 `HIGH CONFIDENCE`, 0 `SUSPECTED`. The prior ledger additionally retains 42 `DONE` (legacy runtime-assisted) and 1 `BLOCKED` item (legacy `swift-nio` advisories, task 0009).
+Confidence for the new tasks: 60 `PROVEN STATIC`, 9 `HIGH CONFIDENCE`, 0 `SUSPECTED`. The prior ledger additionally retains 42 `DONE` (legacy runtime-assisted) and 1 `BLOCKED` item (legacy `swift-nio` advisories, task 0009).
 
 ### Unresolved S0/S1 items (must be handled first)
 
 1. **0049 S1 — Batch prefill dispatches concurrent GDN kernels against duplicate per-stream state.** `Sources/Runtime/PipelineStageBatchExecutor.swift:442-484`; multiple tokens of one stream share the same in-place GDN conv/recurrent `MTLBuffer` while kernels run concurrently. Consequence: lost updates/wrong GDN outputs for `microBatch > 1`. Runtime verification required on nodes with a frozen parity gate.
 2. **0050 S1 — Batch QSA raw indexer state is overwritten before earlier tokens consume it.** `PipelineStageBatchExecutor.swift:601-655`. A batch crossing an `indexerCompressRatio` boundary can give earlier tokens slots already overwritten by later tokens; wrong keep masks, sparse attention and logits.
 3. **0051 S1/S2 — Expert slab pin generation is advanced before the prior half completes.** `PipelineStageBatchExecutor.swift:316-338,694-763`. Saturated caches can evict/overwrite experts still needed by an in-flight half.
-4. **0087 S1 — L2 open does not fail closed when interface identity/MAC checks fail.** `Sources/TB4NetC/TB4NetMessageChannel.c:1683-1698,1915-1920`. Nonfatal MAC mismatch and no endpoint-IP-on-interface check can let a wrong/renamed NIC open a ring link.
+4. **0112 S1 (REPORTED OWNER ACTION) — Non-root L2 MAC-unavailable fallback.** `Sources/TB4NetC/TB4NetMessageChannel.c:1675-1708,1915-1935`. Verified MAC mismatch and missing endpoint-IP-on-interface now fail, but `getifaddrs` returning no link-layer address (-1, documented as possible for non-root) is still accepted via the hardcoded table. Owner must decide whether to require MAC visibility/root or explicitly authorize the fallback.
+
+- **0087 (now DONE (STATIC)):** verified MAC mismatch and endpoint IPv4-on-interface are now fail-closed; the non-root MAC-unavailable fallback is split to owner-action S1 task 0112.
 
 The prior task 0009 remains blocked: 3 advisories in the frozen legacy `swift-nio 2.99.0` pin. It is not in the active release build; owner waiver or authorization is still needed.
 
@@ -39,11 +41,12 @@ The ledger records 31 open S2 tasks (including follow-up 0110 for atomic Q3 publ
 ### Owner-action items
 
 - **0056:** `start-ttdd.sh` uses substring `pgrep` and does not verify process identity before TERM/KILL or confirm the launched process survived. The file is uncommitted user work in this worktree, so it was not edited.
+- **0112:** Non-root MAC-unavailable L2 identity fallback remains an owner decision (see S1 item above and task 0112).
 - **0079:** The HTTP API is intentionally unauthenticated per `configs/opencode/README.md`; `start-ttdd.sh` binds `0.0.0.0` and `serve-pipeline` defaults to `0.0.0.0`. Owner must confirm trusted-network deployment or add firewall/auth/TLS/loopback policy.
 
 ## 3. Static corrections made in this cycle (all DONE (STATIC), runtime NOT RUN)
 
-Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d524391337630395f013`** and **`c5a29b825c9990c5a10079ee0217e3feea9db528`** on `audit/2026-12-14` (not pushed). The audit evidence is committed separately.
+Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d524391337630395f013`**, **`c5a29b825c9990c5a10079ee0217e3feea9db528`** and **`e10d5866d548d6bcbdcc49dfafb93a123c970a7d`** on `audit/2026-12-14` (not pushed). The audit evidence is committed separately.
 
 | ID | Correction |
 |---|---|
@@ -63,6 +66,7 @@ Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d52
 | 0098 | Route validation now requires a destination field; regression test source added. |
 | 0052 | LZMESH sidecar entries are validated against SlicedExpertLayout geometry, staging limits and bin file size before reader creation; regression test source added. |
 | 0053 | Q3 manifest stride/entry geometry, channel counts, duplicate IDs, byte ranges and slab bounds are validated before reads; regression test source added. Atomic publication remains task 0110. |
+| 0087 | L2 open now rejects verified MAC mismatches and requires the permanent-table endpoint IPv4 address on its named interface; non-root MAC-unavailable behavior remains task 0112. |
 
 ### Tests edited or added as source (NEVER EXECUTED)
 
@@ -85,11 +89,11 @@ The expected before/after outcomes above are reasoned predictions, not observed 
 1. Reconcile/fetch `main` and resolve the untracked `start-ttdd.sh` ownership before publishing any audit commit; do not force-push or merge from this branch.
 2. Run the Swift build (Debug/Release), full test suites, strict SwiftLint/swift-format, strict C99 compilation and sanitizers, Python/Ruff tests, and the existing Semgrep/OSV/gitleaks baselines.
 3. Exercise the corrected HTTP/SSE disconnect paths, invalid host/CLI parsing, pipeline prompt length limits, QSA batch binding, speculative-router high-layer chunks, route validation and prepare-snapshot path rejection.
-4. Reproduce and fix the four open S1 items (0049–0051, 0087) with frozen-parity, Metal-validation and NIC-mismatch tests; resolve or explicitly waive owner items 0056/0079, open S2 0110/0111 and legacy advisory 0009.
+4. Reproduce and fix the three open S1 items (0049–0051) with frozen-parity and Metal-validation tests; resolve owner items 0056/0079/0112, open S2 0110/0111 and legacy advisory 0009.
 5. Re-review every static correction after compilation and with targeted integration tests; update the ledger statuses and GitHub wiki/tracker only after those are green.
 
 ## 6. Conclusion
 
-**STATIC REVIEW INCOMPLETE.** The active source tree was substantially reviewed and 16 static corrections were made, but coverage gaps remain and 50 findings are still open (including four S1 items). **Release readiness is NOT VERIFIED.** Static evidence alone does not establish successful builds, passing tests, zero vulnerabilities, runtime correctness or safe deployment.
+**STATIC REVIEW INCOMPLETE.** The active source tree was substantially reviewed and 17 static corrections were made, but coverage gaps remain and 49 findings are still open (including three open S1 items and one owner-action S1 item). **Release readiness is NOT VERIFIED.** Static evidence alone does not establish successful builds, passing tests, zero vulnerabilities, runtime correctness or safe deployment.
 
 **NO APPLICATION, BUILD OR TEST EXECUTION PERFORMED.**
