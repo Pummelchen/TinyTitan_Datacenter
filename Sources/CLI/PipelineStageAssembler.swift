@@ -11,6 +11,36 @@ import TB4Net
 /// directly over the 40 Gbps TB4Net L2 ring from the 4 nodes' existing local `experts_q3.bin` 1/4 slices.
 /// Eliminates transferring 56 GiB over Wi-Fi.
 public enum PipelineStageAssembler {
+    /// Complete a rank's entire slice before allowing it into the collective.
+    /// Only the unused tail of the fixed-size transfer buffer may be zero-padded.
+    static func readSlice(
+        fd: Int32, offset: UInt64, length: Int, into slice: inout [UInt8],
+        read: (Int32, UnsafeMutableRawPointer, Int, off_t) -> Int = { Darwin.pread($0, $1, $2, $3) }
+    ) throws {
+        guard length > 0, length <= slice.count,
+              let start = off_t(exactly: offset), start <= off_t.max - off_t(length)
+        else { throw V3PackerError.invalidSourceGeometry("invalid expert slice range") }
+        try slice.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { throw V3PackerError.ioFailed("missing expert slice buffer") }
+            var done = 0
+            while done < length {
+                let count = read(fd, base.advanced(by: done), length - done, start + off_t(done))
+                if count < 0 {
+                    let code = errno
+                    if code == EINTR { continue }
+                    throw V3PackerError.ioFailed("expert slice pread failed errno=\(code)")
+                }
+                guard count > 0, count <= length - done else {
+                    throw V3PackerError.ioFailed("incomplete expert slice: \(done) of \(length) bytes")
+                }
+                done += count
+            }
+            if length < raw.count {
+                memset(base.advanced(by: length), 0, raw.count - length)
+            }
+        }
+    }
+
     public static func assemble(
         rank: Rank,
         sourcePackageRoot: URL,
@@ -62,15 +92,7 @@ public enum PipelineStageAssembler {
                 guard let e = q3Store.entry(layer: UInt8(layer), expert: UInt16(exp)) else {
                     throw V3PackerError.missingExpertTensors(layer: layer, expert: exp)
                 }
-                localSlice.withUnsafeMutableBytes { raw in
-                    memset(raw.baseAddress!, 0, maxSliceBytes)
-                    var done = 0
-                    while done < e.byteLength {
-                        let n = Darwin.pread(srcFd, raw.baseAddress!.advanced(by: done), e.byteLength - done, off_t(e.byteOffset) + off_t(done))
-                        if n <= 0 { break }
-                        done += n
-                    }
-                }
+                try readSlice(fd: srcFd, offset: e.byteOffset, length: e.byteLength, into: &localSlice)
                 for c in 0..<chunksPerSlice {
                     try localSlice.withUnsafeBytes { sRaw in
                         try gatheredChunk.withUnsafeMutableBytes { gRaw in
@@ -236,15 +258,7 @@ public enum PipelineStageAssembler {
                     openInFds[info.path] = fd
                     inFd = fd
                 }
-                localSlice.withUnsafeMutableBytes { raw in
-                    memset(raw.baseAddress!, 0, maxSliceBytes)
-                    var done = 0
-                    while done < info.length {
-                        let n = Darwin.pread(inFd, raw.baseAddress!.advanced(by: done), info.length - done, off_t(info.offset) + off_t(done))
-                        if n <= 0 { break }
-                        done += n
-                    }
-                }
+                try readSlice(fd: inFd, offset: info.offset, length: info.length, into: &localSlice)
                 for c in 0..<chunksPerSlice {
                     try localSlice.withUnsafeBytes { sRaw in
                         try gatheredChunk.withUnsafeMutableBytes { gRaw in
