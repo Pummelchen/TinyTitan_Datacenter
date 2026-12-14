@@ -663,34 +663,10 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
 
     private func handleClient(_ fd: Int32) {
         defer { Darwin.close(fd) }
-        var buffer = Data()
-        var chunk = [UInt8](repeating: 0, count: 16_384)
-        var headerEnd: Int?
-        var contentLength = 0
-        while true {
-            let n = Darwin.read(fd, &chunk, chunk.count)
-            if n <= 0 { return }
-            buffer.append(chunk, count: n)
-            if headerEnd == nil, let range = buffer.range(of: Data("\r\n\r\n".utf8)) {
-                headerEnd = range.upperBound
-                let hdrStr = String(decoding: buffer[..<range.lowerBound], as: UTF8.self)
-                for line in hdrStr.split(separator: "\r\n") {
-                    if line.lowercased().hasPrefix("content-length:") {
-                        contentLength = Int(line.split(separator: ":", maxSplits: 1)[1].trimmingCharacters(in: .whitespaces)) ?? 0
-                    }
-                }
-            }
-            if let hEnd = headerEnd, buffer.count >= hEnd + contentLength { break }
+        var enabled: Int32 = 1
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            return
         }
-        guard let hEnd = headerEnd else { return }
-        let hdrStr = String(decoding: buffer[..<(hEnd - 4)], as: UTF8.self)
-        let firstLine = hdrStr.split(separator: "\r\n").first.map(String.init) ?? ""
-        let parts = firstLine.split(separator: " ")
-        guard parts.count >= 2 else { return }
-        let method = String(parts[0]).uppercased()
-        let path = String(parts[1])
-        let body = buffer[hEnd..<(hEnd + contentLength)]
-
         let writeAll: @Sendable (Data) -> Void = { data in
             data.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }
@@ -703,6 +679,22 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
             }
         }
 
+        let request: OpenAIHTTPRequest
+        do {
+            request = try OpenAIHTTPServer.readRequest(fd, readTimeoutSeconds: 30)
+        } catch let error as OpenAIHTTPRequestError {
+            writeAll(OpenAIHTTPServer.response(for: error).serialize())
+            return
+        } catch OpenAIServerError.readTimeout {
+            let body = Data(#"{"error":{"message":"request read timed out"}}"#.utf8)
+            writeAll(OpenAIHTTPResponse(statusCode: 408, statusText: "Request Timeout", body: body).serialize())
+            return
+        } catch {
+            FileHandle.standardError.write(Data("pipeline client read failed\n".utf8))
+            return
+        }
+        let method = request.method.uppercased()
+        let path = request.path
         if method == "GET" && (path == "/health" || path == "/ready") {
             let payload = Data("{\"status\":\"ok\"}".utf8)
             writeAll(Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n".utf8) + payload)
@@ -719,7 +711,7 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
             return
         }
         do {
-            let req = try JSONDecoder().decode(OpenAIChatCompletionRequest.self, from: Data(body))
+            let req = try JSONDecoder().decode(OpenAIChatCompletionRequest.self, from: request.body)
             let baseMessages = req.messages.map { QwenChatMessage(role: $0.role, content: $0.content) }
             let basePrompt = try tokenizer.formatChatPrompt(messages: baseMessages)
             let basePromptIDs = tokenizer.encode(basePrompt)
@@ -829,7 +821,7 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
                 writeAll(Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n".utf8) + payload)
             }
         } catch {
-            let payload = Data("{\"error\":{\"message\":\"\(error)\"}}".utf8)
+            let payload = Data(#"{"error":{"message":"request failed"}}"#.utf8)
             writeAll(Data("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n".utf8) + payload)
         }
     }

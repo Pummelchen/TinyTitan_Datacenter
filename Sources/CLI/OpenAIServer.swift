@@ -1540,7 +1540,7 @@ struct OpenAIHTTPRequest: Equatable {
         guard parts.count == 3, !parts[0].isEmpty, parts[1].hasPrefix("/"),
               parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0"
         else { throw OpenAIHTTPRequestError.malformedRequest }
-        return (String(parts[0]), String(parts[1]))
+        return (String(parts[0]), String(parts[1]).routePath)
     }
 }
 
@@ -1640,9 +1640,9 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
 
         let request: OpenAIHTTPRequest
         do {
-            request = try readRequest(client)
+            request = try Self.readRequest(client, readTimeoutSeconds: readTimeoutSeconds)
         } catch let error as OpenAIHTTPRequestError {
-            try Self.writeAll(to: client, data: response(for: error).serialize())
+            try Self.writeAll(to: client, data: Self.response(for: error).serialize())
             return
         } catch OpenAIServerError.readTimeout {
             let body = Data("{\"error\":{\"message\":\"request read timed out\",\"type\":\"invalid_request_error\"}}".utf8)
@@ -1680,7 +1680,7 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         }
     }
 
-    private func readRequest(_ client: Int32) throws -> OpenAIHTTPRequest {
+    static func readRequest(_ client: Int32, readTimeoutSeconds: Double) throws -> OpenAIHTTPRequest {
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(readTimeoutSeconds * 1_000_000_000)
         var raw = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
@@ -1715,7 +1715,7 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         return try OpenAIHTTPRequest.parse(raw)
     }
 
-    private func waitReadable(_ client: Int32, deadline: UInt64) throws {
+    private static func waitReadable(_ client: Int32, deadline: UInt64) throws {
         while true {
             let now = DispatchTime.now().uptimeNanoseconds
             guard now < deadline else { throw OpenAIServerError.readTimeout }
@@ -1730,7 +1730,7 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         }
     }
 
-    private func response(for error: OpenAIHTTPRequestError) -> OpenAIHTTPResponse {
+    static func response(for error: OpenAIHTTPRequestError) -> OpenAIHTTPResponse {
         let message: String
         let status: Int
         switch error {
@@ -1775,7 +1775,7 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         }
     }
 
-    private func jsonString(_ value: String) -> String {
+    private static func jsonString(_ value: String) -> String {
         guard let data = try? JSONEncoder().encode(value),
               let encoded = String(data: data, encoding: .utf8)
         else { return "\"\"" }

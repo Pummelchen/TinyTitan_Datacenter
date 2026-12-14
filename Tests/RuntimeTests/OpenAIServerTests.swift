@@ -422,6 +422,22 @@ final class OpenAIServerTests: XCTestCase {
         XCTAssertEqual(decoded.data.first?.id, OpenAIModelIdentity.current)
     }
 
+    func testSharedReaderRejectsInvalidLengthsAndStripsQuery() throws {
+        for length in ["-1", "", "1\r\nContent-Length: 1", "999999999999999999999999"] {
+            let header = Data("POST /v1/messages HTTP/1.1\r\nContent-Length: \(length)".utf8)
+            XCTAssertThrowsError(try OpenAIHTTPRequest.bodyLength(header: header)) { error in
+                XCTAssertEqual(error as? OpenAIHTTPRequestError, .invalidContentLength)
+            }
+        }
+        let bytes = OpenAIClusterRouter.maxRequestBytes + 1
+        let header = Data("POST /v1/messages HTTP/1.1\r\nContent-Length: \(bytes)".utf8)
+        XCTAssertThrowsError(try OpenAIHTTPRequest.bodyLength(header: header)) { error in
+            XCTAssertEqual(error as? OpenAIHTTPRequestError, .payloadTooLarge)
+        }
+        let request = try OpenAIHTTPRequest.parse(Data("GET /health?check=true HTTP/1.1\r\n\r\n".utf8))
+        XCTAssertEqual(request.path, "/health")
+    }
+
     func testEmptyExecutionResultThrows() throws {
         let box = ExecutionResultBox<Int>()
         XCTAssertThrowsError(try box.get())
