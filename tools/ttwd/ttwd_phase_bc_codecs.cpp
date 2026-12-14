@@ -33,7 +33,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -134,12 +133,13 @@ struct RansTable {
     }
     cum[0] = 0;
     for (int i = 0; i < 256; ++i) {
+      if (freq[i] > SCALE - cum[i]) throw std::invalid_argument("invalid frequency total");
       cum[i + 1] = cum[i] + freq[i];
       for (uint16_t k = cum[i]; k < cum[i + 1]; ++k) {
         sym_lookup[k] = static_cast<uint8_t>(i);
       }
     }
-    assert(cum[256] == SCALE);
+    if (cum[256] != SCALE) throw std::invalid_argument("incomplete frequency table");
   }
 
   void serialize(std::vector<uint8_t> &out) const {
@@ -810,7 +810,7 @@ struct TTWDHybridContext {
     size_t bound = ZSTD_compressBound(len);
     std::vector<uint8_t> out(bound);
     size_t csize = ZSTD_compress(out.data(), bound, src, len, level);
-    assert(!ZSTD_isError(csize));
+    if (ZSTD_isError(csize)) throw std::runtime_error(ZSTD_getErrorName(csize));
     out.resize(csize);
     return out;
   }
@@ -1031,7 +1031,7 @@ static int run_codecs(int argc, char **argv) {
     size_t len = (slice_channels(l, e, r) == 192) ? ALIGNED_192 : ALIGNED_128;
     std::vector<uint8_t> b(len);
     ssize_t n = ::pread(fds[r], b.data(), len, static_cast<off_t>(offsets[l * 512 + e][r]));
-    assert(n == static_cast<ssize_t>(len));
+    if (n != static_cast<ssize_t>(len)) throw std::runtime_error("incomplete expert slice");
     return b;
   };
 
@@ -1217,7 +1217,7 @@ static int run_codecs(int argc, char **argv) {
           size_t bound = ZSTD_compressBound(unpadded);
           std::vector<uint8_t> out(bound);
           size_t n = ZSTD_compress(out.data(), bound, es.raw_aligned.data(), unpadded, lvl);
-          assert(!ZSTD_isError(n));
+          if (ZSTD_isError(n)) throw std::runtime_error(ZSTD_getErrorName(n));
           out.resize(n);
           return out;
         },
@@ -1896,6 +1896,9 @@ static int run_codecs(int argc, char **argv) {
 int main(int argc, char **argv) {
   try {
     return run_codecs(argc, argv);
+  } catch (const std::runtime_error &error) {
+    std::cerr << "Codec operation failed: " << error.what() << '\n';
+    return 1;
   } catch (const std::invalid_argument &error) {
     std::cerr << "Invalid codec input: " << error.what() << '\n';
     return 1;
