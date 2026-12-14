@@ -1028,7 +1028,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     }
 
     deinit {
-        try? drainPendingClaimedIO()
+        _ = try? drainPendingClaimedIO()
         prefetchLaunchQueue.sync {}
         prefetchPool.clearAll()
         discardPendingPrecommittedCommandBuffers()
@@ -3187,7 +3187,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     /// awaited; uncommitted buffers are simply dropped. Pending claimed I/O is
     /// also drained so no reader can outlive a reset/restore.
     public func discardPendingPrecommittedCommandBuffers() {
-        try? drainPendingClaimedIO()
+        _ = try? drainPendingClaimedIO()
         let pendingFused = additionalState.pendingFusedPLEAndGDN1CB
         let pendingLayer = additionalState.pendingPreCommittedLayer1
         let pendingChunk = additionalState.pendingDecodeMegaChunk1
@@ -7032,7 +7032,7 @@ extension DistributedBackend {
     /// serving request while keeping all dense weights and the expert cache warm in RAM.
     public func resetForNewRequest() {
         timingLedger.removeAll(keepingCapacity: true)
-        try? drainPendingClaimedIO()
+        _ = try? drainPendingClaimedIO()
         prefetchLaunchQueue.sync {}
         prefetchPool.clearAll()
         anePrefillBatchRouter?.resetTelemetry()
@@ -7086,7 +7086,7 @@ extension DistributedBackend {
             return 0
         }
         timingLedger.removeAll(keepingCapacity: true)
-        try? drainPendingClaimedIO()
+        _ = try? drainPendingClaimedIO()
         prefetchLaunchQueue.sync {}
         prefetchPool.clearAll()
         anePrefillBatchRouter?.resetTelemetry()
@@ -7126,7 +7126,7 @@ extension DistributedBackend {
     }
 
     public func restoreSpeculativeSnapshot(_ snapshot: SpeculativeSnapshot) {
-        try? drainPendingClaimedIO()
+        _ = try? drainPendingClaimedIO()
         prefetchLaunchQueue.sync {}
         prefetchPool.clearAll()
         discardPendingPrecommittedCommandBuffers()
@@ -7179,7 +7179,7 @@ extension DistributedBackend {
 
     public func restoreFullState(from data: Data) throws {
         try validateFullState(data)
-        try drainPendingClaimedIO()
+        _ = try drainPendingClaimedIO()
         prefetchLaunchQueue.sync {}
         discardPendingPrecommittedCommandBuffers()
         let saved = try PropertyListDecoder().decode(DistributedBackendFullState.self, from: data)

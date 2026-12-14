@@ -498,16 +498,15 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             else {
                 rollbackLocked(
                     CacheReservation(
-                        lookups: lookups, undoOps: log ?? [], oldHits: oldH,
-                        oldMisses: oldM, failure: nil))
+                        lookups: lookups, failure: nil, undoOps: log ?? [], oldHits: oldH,
+                        oldMisses: oldM))
                 return failedReservation(oldHits: oldH, oldMisses: oldM)
             }
             lookups.append(lookup)
             pinnedSlots.insert(Int32(lookup.slotIndex))
         }
         return CacheReservation(
-            lookups: lookups, undoOps: log ?? [], oldHits: oldH, oldMisses: oldM,
-            failure: nil)
+            lookups: lookups, failure: nil, undoOps: log ?? [], oldHits: oldH, oldMisses: oldM)
     }
 
     private func reservationFeasible(
@@ -541,8 +540,8 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
         oldHits: UInt64, oldMisses: UInt64
     ) -> CacheReservation {
         CacheReservation(
-            lookups: [], undoOps: [], oldHits: oldHits, oldMisses: oldMisses,
-            failure: .capacityExhausted)
+            lookups: [], failure: .capacityExhausted, undoOps: [], oldHits: oldHits,
+            oldMisses: oldMisses)
     }
 
     /// Non-LRU-polluting prefill reservation (PDScope arXiv:2610.39216):
@@ -576,8 +575,8 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
         func rollBackAndFail() -> CacheReservation {
             rollbackLocked(
                 CacheReservation(
-                    lookups: lookups, undoOps: log ?? [], oldHits: oldH,
-                    oldMisses: oldM, failure: nil))
+                    lookups: lookups, failure: nil, undoOps: log ?? [], oldHits: oldH,
+                    oldMisses: oldM))
             return failedReservation(oldHits: oldH, oldMisses: oldM)
         }
 
@@ -706,8 +705,7 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             lookups.append(CacheLookupResult(slotIndex: Int(victim), isHit: false))
         }
         return CacheReservation(
-            lookups: lookups, undoOps: log ?? [], oldHits: oldH, oldMisses: oldM,
-            failure: nil)
+            lookups: lookups, failure: nil, undoOps: log ?? [], oldHits: oldH, oldMisses: oldM)
     }
 
     public func commit(_ reservation: CacheReservation) {

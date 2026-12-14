@@ -1,5 +1,6 @@
 import Darwin
 import CryptoKit
+import Core
 import Foundation
 import Metal
 import MetalBackend
@@ -446,8 +447,8 @@ public final class ExpertQ3Store: @unchecked Sendable {
             binarySHA256: binarySHA256,
             binaryByteLength: Int(currentOffset)
         )
-        let manifestData = try JSONEncoder().encode(manifest)
-        try Self.writeStagedFile(data: manifestData, to: temporaryManifestURL)
+        let manifestJSON = try JSONEncoder().encode(manifest)
+        try Self.writeStagedFile(data: manifestJSON, to: temporaryManifestURL)
         manifestStaged = true
         guard Darwin.rename(temporaryBinURL.path, binURL.path) == 0 else {
             throw ExpertQ3StoreError.writeFailed(binURL.path)
