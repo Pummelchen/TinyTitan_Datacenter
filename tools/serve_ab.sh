@@ -18,7 +18,17 @@ if [[ $1 == <-> ]]; then
   MAX_TOKENS=$1
   shift
 fi
-EXTRA_ENV="$*"
+[[ $LABEL =~ '^[a-zA-Z0-9][a-zA-Z0-9._-]*$' ]] || { echo "invalid run label" >&2; exit 2 }
+[[ $MAX_TOKENS =~ '^[1-9][0-9]{0,5}$' ]] && (( MAX_TOKENS <= 262144 )) || {
+  echo "invalid token count" >&2
+  exit 2
+}
+EXTRA_ENV=""
+for assignment in "$@"; do
+  [[ $assignment =~ '^[a-zA-Z_][a-zA-Z0-9_]*=' ]] || { echo "expected NAME=VALUE" >&2; exit 2 }
+  EXTRA_ENV+=" ${(qq)assignment}"
+done
+typeset -a rank_pids
 
 HOSTS=(node1 node2 node3 node4)
 MODEL='qwen3.8-flash-next-hybrid'
@@ -39,11 +49,13 @@ for h in $HOSTS; do
   [[ $bpf == ok ]] || { echo "BPF access denied on $h" >&2; exit 1 }
 done
 
-echo "== launch ($LABEL, max_tokens=$MAX_TOKENS, env=[$EXTRA_ENV]) =="
+echo "== launch ($LABEL, max_tokens=$MAX_TOKENS) =="
 for r in 0 1 2 3; do
   h=$HOSTS[$((r+1))]
   # --packages is the parent: loadAndConnect appends node<rank+1> itself.
-  ssh -o BatchMode=yes $h "cd \$HOME/Downloads/TTDD && TTDD_FAST_AUDIT=1 $EXTRA_ENV nohup bin/ttdd serve --rank $r --packages \$HOME/Downloads/TTDD/models/qwen38-flash-next-hybrid --cache-capacity $CAPACITY --timeout 600 > benchmark-results/$LABEL-rank$r.log 2>&1 &"
+  pid=$(ssh -o BatchMode=yes $h "cd \$HOME/Downloads/TTDD || exit 1; nohup env TTDD_FAST_AUDIT=1$EXTRA_ENV bin/ttdd serve --rank $r --packages \$HOME/Downloads/TTDD/models/qwen38-flash-next-hybrid --cache-capacity $CAPACITY --timeout 600 > benchmark-results/$LABEL-rank$r.log 2>&1 </dev/null & echo \$!")
+  [[ $pid == <2-> ]] || { echo "missing rank PID from $h" >&2; exit 1 }
+  rank_pids+=("$pid")
 done
 
 echo "== wait for readiness =="
@@ -83,8 +95,14 @@ done
 [[ $fast == 1 ]] || { echo "no TP4-FAST line; run did not complete cleanly" >&2; exit 1 }
 
 echo "== stop ranks (run complete) =="
-for h in $HOSTS; do
-  ssh -o BatchMode=yes $h 'pkill -x ttdd || true'
+for r in 0 1 2 3; do
+  h=$HOSTS[$((r+1))]
+  pid=$rank_pids[$((r+1))]
+  ssh -o BatchMode=yes $h "case \$(ps -p $pid -o command=) in
+    'bin/ttdd serve --rank $r '*) kill -TERM $pid ;;
+    '') exit 0 ;;
+    *) echo 'refusing to stop a different process' >&2; exit 1 ;;
+  esac"
 done
 sleep 5
 for h in $HOSTS; do
