@@ -115,7 +115,7 @@ final class RuntimeTests: XCTestCase {
     }
 
     func testDualPoolGlobalExpertCacheIsolatesNarrowAndWidePoolsAndCheckpoints() throws {
-        let rank0 = Rank(rawValue: 0)!
+        let rank0 = Rank.zero
         let cache = SynchronizedGlobalExpertCache(narrowCapacity: 2, wideCapacity: 2, rank: rank0)
         XCTAssertTrue(cache.isDualPoolPartitioned)
         XCTAssertEqual(cache.capacity, 4)
@@ -233,23 +233,23 @@ final class RuntimeTests: XCTestCase {
         let kn2 = ExpertKey(layer: 1, expert: 2)
         let kw0 = ExpertKey(layer: 0, expert: 0)
 
-        n0.withUnsafeBytes { l2.insert(key: kn0, source: $0.baseAddress!, byteCount: n0.count) }
-        n1.withUnsafeBytes { l2.insert(key: kn1, source: $0.baseAddress!, byteCount: n1.count) }
-        w0.withUnsafeBytes { l2.insert(key: kw0, source: $0.baseAddress!, byteCount: w0.count) }
+        try n0.withUnsafeBytes { try l2.insert(key: kn0, source: XCTUnwrap($0.baseAddress), byteCount: n0.count) }
+        try n1.withUnsafeBytes { try l2.insert(key: kn1, source: XCTUnwrap($0.baseAddress), byteCount: n1.count) }
+        try w0.withUnsafeBytes { try l2.insert(key: kw0, source: XCTUnwrap($0.baseAddress), byteCount: w0.count) }
         XCTAssertTrue(l2.contains(kn0))
         XCTAssertTrue(l2.contains(kn1))
         XCTAssertTrue(l2.contains(kw0))
 
         // Inserting a 3rd narrow slice must evict kn0 (oldest narrow) while leaving kw0 intact!
-        n2.withUnsafeBytes { l2.insert(key: kn2, source: $0.baseAddress!, byteCount: n2.count) }
+        try n2.withUnsafeBytes { try l2.insert(key: kn2, source: XCTUnwrap($0.baseAddress), byteCount: n2.count) }
         XCTAssertFalse(l2.contains(kn0))
         XCTAssertTrue(l2.contains(kn1))
         XCTAssertTrue(l2.contains(kn2))
         XCTAssertTrue(l2.contains(kw0))
 
         var outN = [UInt8](repeating: 0, count: 16_384)
-        let hitN = outN.withUnsafeMutableBytes {
-            l2.tryTakeAndCopy(key: kn2, destination: $0.baseAddress!, expectedBytes: 16_384)
+        let hitN = try outN.withUnsafeMutableBytes {
+            try l2.tryTakeAndCopy(key: kn2, destination: XCTUnwrap($0.baseAddress), expectedBytes: 16_384)
         }
         XCTAssertTrue(hitN)
         XCTAssertEqual(outN, n2)
@@ -257,8 +257,8 @@ final class RuntimeTests: XCTestCase {
         XCTAssertFalse(l2.contains(kn2))
 
         var outW = [UInt8](repeating: 0, count: 32_768)
-        let hitW = outW.withUnsafeMutableBytes {
-            l2.tryTakeAndCopy(key: kw0, destination: $0.baseAddress!, expectedBytes: 32_768)
+        let hitW = try outW.withUnsafeMutableBytes {
+            try l2.tryTakeAndCopy(key: kw0, destination: XCTUnwrap($0.baseAddress), expectedBytes: 32_768)
         }
         XCTAssertTrue(hitW)
         XCTAssertEqual(outW, w0)
@@ -269,11 +269,11 @@ final class RuntimeTests: XCTestCase {
         // 4 ranks with dual-stride physical pools (narrowCapacity = 16, wideCapacity = 16, total = 32)
         // and unifiedLogicalLimit = 20 (+6 physical slack slots per class).
         // Even with heavily skewed routing sequences, all 4 ranks must agree 100% on isHit for every slot!
-        let caches = (0..<4).map { r in
+        let caches = Rank.allCases.map { rank in
             SynchronizedGlobalExpertCache(
                 narrowCapacity: 16,
                 wideCapacity: 16,
-                rank: Rank(rawValue: UInt8(r))!,
+                rank: rank,
                 unifiedLogicalLimit: 20
             )
         }
@@ -314,7 +314,7 @@ final class RuntimeTests: XCTestCase {
             }
             // Verify every assigned physical slot matches rank's narrow/wide stride class!
             for r in 0..<4 {
-                let rank = Rank(rawValue: UInt8(r))!
+                let rank = try XCTUnwrap(Rank(rawValue: UInt8(r)))
                 for (eid, lookup) in zip(experts, reservations[r].lookups) {
                     let isWide = SlicedExpertLayout.isWideRoutedSlice(layer: layer, expert: eid, rank: rank)
                     if isWide {
@@ -331,10 +331,10 @@ final class RuntimeTests: XCTestCase {
         // Checkpoint round-trip in unifiedDualLRU mode
         for r in 0..<4 {
             let saved = caches[r].captureFullState()
-            let restored = SynchronizedGlobalExpertCache(
+            let restored = try SynchronizedGlobalExpertCache(
                 narrowCapacity: 16,
                 wideCapacity: 16,
-                rank: Rank(rawValue: UInt8(r))!,
+                rank: XCTUnwrap(Rank(rawValue: UInt8(r))),
                 unifiedLogicalLimit: 20
             )
             try restored.restoreFullState(from: saved)

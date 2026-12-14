@@ -264,9 +264,10 @@ public enum V3Packer {
         identity: ClusterIdentity
     ) throws -> [NodePackageManifest] {
         try writers.enumerated().map { index, writer in
-            try NodePackageManifest(
-                node: NodeID(name: "node\(index + 1)"),
-                rank: Rank(rawValue: UInt8(index))!,
+            let node = try NodeID(name: "node\(index + 1)")
+            return try NodePackageManifest(
+                node: node,
+                rank: node.rank,
                 clusterIdentity: identity,
                 verificationState: .verified,
                 placements: writer.placements
@@ -360,26 +361,28 @@ public enum V3Packer {
                         try reader.readPackedExpertTensor(layer: layer, expert: expert, tensor: "\(name)_biases")
                     )
                 }
+                guard let gateSource = whole["gate"], let upSource = whole["up"], let downSource = whole["down"] else {
+                    throw V3PackerError.missingExpertTensors(layer: layer, expert: expert)
+                }
                 let gate = try TilePacker.packQ4Inline(
-                    packedWeights: whole["gate"]!.weights, scalesBF16: whole["gate"]!.scales,
-                    biasesBF16: whole["gate"]!.biases, rows: intermediate, cols: hidden
+                    packedWeights: gateSource.weights, scalesBF16: gateSource.scales,
+                    biasesBF16: gateSource.biases, rows: intermediate, cols: hidden
                 )
                 let up = try TilePacker.packQ4Inline(
-                    packedWeights: whole["up"]!.weights, scalesBF16: whole["up"]!.scales,
-                    biasesBF16: whole["up"]!.biases, rows: intermediate, cols: hidden
+                    packedWeights: upSource.weights, scalesBF16: upSource.scales,
+                    biasesBF16: upSource.biases, rows: intermediate, cols: hidden
                 )
                 let down = try TilePacker.packQ4Inline(
-                    packedWeights: whole["down"]!.weights, scalesBF16: whole["down"]!.scales,
-                    biasesBF16: whole["down"]!.biases, rows: hidden, cols: intermediate
+                    packedWeights: downSource.weights, scalesBF16: downSource.scales,
+                    biasesBF16: downSource.biases, rows: hidden, cols: intermediate
                 )
-                for rawRank in UInt8(0)..<UInt8(4) {
-                    let rank = Rank(rawValue: rawRank)!
+                for rank in Rank.allCases {
                     let slice = try SlicedExpertLayout().routedSlice(layer: UInt8(layer), expert: UInt16(expert), rank: rank)
                     let record = try TilePacker.packSlicedExpertRecord(
                         layer: UInt8(layer), expert: UInt16(expert), rank: rank,
                         gateTiles: gate, upTiles: up, downTiles: down, hiddenDim: hidden
                     )
-                    try writers[Int(rawRank)].write(
+                    try writers[Int(rank.rawValue)].write(
                         record,
                         tensor: "routed.layer.\(layer).expert.\(expert)",
                         shape: [UInt64(intermediate), UInt64(hidden)],
@@ -439,7 +442,7 @@ public enum V3Packer {
             $0.hasPrefix("tokenizer/") || $0 == "ple_constants.json"
         }.sorted()
         guard !paths.isEmpty else { throw V3PackerError.invalidSourceGeometry("tokenizer metadata missing") }
-        let owner = Rank(rawValue: 0)!
+        let owner = Rank.zero
         let replicas = Array(V3PackageWriter.allRanks.dropFirst())
         for path in paths {
             let data = try reader.readSourceFile(atRelativePath: path)

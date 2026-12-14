@@ -367,9 +367,10 @@ struct CLI {
         case "pack-mtp-overlay":
             do {
                 let options = try parseMTPOverlayOptions(Array(args.dropFirst()), requireMTP: true)
+                guard let mtp = options.mtp else { throw V3PackerError.ioFailed("missing MTP file") }
                 let overlays = try MTPOverlayPacker.pack(
                     basePackagesDirectory: URL(fileURLWithPath: options.basePackages),
-                    mtpFile: URL(fileURLWithPath: options.mtp!),
+                    mtpFile: URL(fileURLWithPath: mtp),
                     outputRootDirectory: URL(fileURLWithPath: options.output)
                 )
                 for overlay in overlays {

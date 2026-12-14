@@ -23,25 +23,22 @@ final class PersistentStateJournalTests: XCTestCase {
         var contentDigest: Core.Digest
     }
 
-    private var base: URL!
-    private var nodeRoot: URL!
-    private var outside: URL!
+    // TTDD_TEST_ROOT only relocates the per-test scratch tree.
+    private let base = URL(
+        fileURLWithPath: ProcessInfo.processInfo.environment["TTDD_TEST_ROOT"]
+            ?? FileManager.default.temporaryDirectory.path,
+        isDirectory: true
+    ).appendingPathComponent("persistent-journal-\(UUID().uuidString)", isDirectory: true)
+    private var nodeRoot: URL { base.appendingPathComponent("node", isDirectory: true) }
+    private var outside: URL { base.appendingPathComponent("outside", isDirectory: true) }
 
     override func setUpWithError() throws {
-        // The suite is hermetic without a harness: TTDD_TEST_ROOT only
-        // relocates the scratch tree (e.g. onto a node-local disk).
-        let testRoot = ProcessInfo.processInfo.environment["TTDD_TEST_ROOT"]
-            ?? FileManager.default.temporaryDirectory.path
-        base = URL(fileURLWithPath: testRoot, isDirectory: true)
-            .appendingPathComponent("persistent-journal-\(UUID().uuidString)", isDirectory: true)
-        nodeRoot = base.appendingPathComponent("node", isDirectory: true)
-        outside = base.appendingPathComponent("outside", isDirectory: true)
         try FileManager.default.createDirectory(at: nodeRoot, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
     }
 
     override func tearDownWithError() throws {
-        if let base { try? FileManager.default.removeItem(at: base) }
+        try FileManager.default.removeItem(at: base)
     }
 
     private var journalURL: URL {

@@ -464,8 +464,8 @@ final class CLIRunLayerTests: XCTestCase {
             logicalDimension: 0,
             payloadPath: PackagePath(rawValue: "\(name)-\(offset).bin"),
             payloadRange: ByteRange(offset: 0, length: 16 * 1024),
-            authoritativeOwner: Rank(rawValue: 0)!,
-            physicalReplicas: [], consumers: [Rank(rawValue: 0)!]
+            authoritativeOwner: Rank.zero,
+            physicalReplicas: [], consumers: [Rank.zero]
         )
     }
 
@@ -513,7 +513,7 @@ private final class FakeProductionTransport: ProductionRuntimeTransporting {
 }
 
 private final class FakeRunLayerRuntime: RunLayerRuntime {
-    let rank = Rank(rawValue: 0)!
+    let rank = Rank.zero
     var pleError: TestFailure?
     var executionError: TestFailure?
     var abortError: TestFailure?

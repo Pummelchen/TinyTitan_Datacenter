@@ -441,7 +441,7 @@ final class DistributedModelRunnerTests: XCTestCase {
         let layerBackend = SyntheticDistributedBackend()
         layerBackend.checkpointPayload = [UInt8](repeating: 0x5a, count: 1024 * 1024)
         let executor = DistributedLayerExecutor(
-            rank: Rank(rawValue: 0)!, backend: layerBackend,
+            rank: Rank.zero, backend: layerBackend,
             allReduce: SyntheticAllReducer(), cacheCapacity: 32
         )
         let fixture = SyntheticRunnerFixture()
@@ -569,9 +569,15 @@ private final class SyntheticRunnerState {
         let saved = try JSONDecoder().decode(SyntheticRunnerSnapshot.self, from: data)
         events = saved.events
         embeddedTokens = saved.embeddedTokens
-        pleTokens = saved.pleEvents.map { Int($0.split(separator: ".")[0])! }
-        plePositions = saved.pleEvents.map { Int($0.split(separator: ".")[1])! }
-        pleEvents = Array(zip(pleTokens, plePositions))
+        pleEvents = try saved.pleEvents.map { event in
+            let fields = event.split(separator: ".", omittingEmptySubsequences: false)
+            guard fields.count == 2, let token = Int(fields[0]), let position = Int(fields[1]) else {
+                throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Invalid PLE event"))
+            }
+            return (token, position)
+        }
+        pleTokens = pleEvents.map(\.0)
+        plePositions = pleEvents.map(\.1)
         layerUpdates = saved.layerUpdates
         forcedOutputToken = saved.forcedOutputToken
     }
@@ -667,6 +673,7 @@ private final class SyntheticBatchExecutor: DistributedModelBatchExecuting {
 }
 
 private final class SyntheticRunnerBackend: DistributedModelRunnerBackend {
+    var anePrefillActive = false
     let state: SyntheticRunnerState
     var vocabularySize = 248320
     var logitsOverride: [Float]?

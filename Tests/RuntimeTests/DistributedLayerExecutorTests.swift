@@ -11,7 +11,7 @@ final class DistributedLayerExecutorTests: XCTestCase {
         let backend = SyntheticDistributedBackend()
         let reducer = SyntheticAllReducer()
         let executor = DistributedLayerExecutor(
-            rank: Rank(rawValue: 0)!, backend: backend, allReduce: reducer, cacheCapacity: 32
+            rank: Rank.zero, backend: backend, allReduce: reducer, cacheCapacity: 32
         )
 
         let result = try executor.execute(
@@ -43,7 +43,7 @@ final class DistributedLayerExecutorTests: XCTestCase {
 
     func testFastAuditSnapshotReportsPerLayerMisses() throws {
         let executor = DistributedLayerExecutor(
-            rank: Rank(rawValue: 0)!, backend: SyntheticDistributedBackend(),
+            rank: Rank.zero, backend: SyntheticDistributedBackend(),
             allReduce: SyntheticAllReducer(), cacheCapacity: 32
         )
         executor.recordFastAuditLayerMisses(layer: 5, count: 3)
@@ -57,7 +57,7 @@ final class DistributedLayerExecutorTests: XCTestCase {
     func testQSALayerUsesLocalQSAStateAtSuppliedPosition() throws {
         let backend = SyntheticDistributedBackend()
         let executor = DistributedLayerExecutor(
-            rank: Rank(rawValue: 3)!, backend: backend,
+            rank: Rank.three, backend: backend,
             allReduce: SyntheticAllReducer(), cacheCapacity: 32
         )
 
@@ -74,7 +74,7 @@ final class DistributedLayerExecutorTests: XCTestCase {
         let backend = SyntheticDistributedBackend()
         let cache = SynchronizedGlobalExpertCache(capacity: 16)
         let executor = DistributedLayerExecutor(
-            rank: Rank(rawValue: 2)!, backend: backend,
+            rank: Rank.two, backend: backend,
             allReduce: SyntheticAllReducer(), cache: cache
         )
         let residual = [Float16](repeating: 0, count: 4 * 2560)
@@ -103,7 +103,7 @@ final class DistributedLayerExecutorTests: XCTestCase {
         let cache = SynchronizedGlobalExpertCache(capacity: 16)
         backend.loadFailure = LoadFailure.failedOnce
         let executor = DistributedLayerExecutor(
-            rank: Rank(rawValue: 2)!, backend: backend,
+            rank: Rank.two, backend: backend,
             allReduce: SyntheticAllReducer(), cache: cache
         )
         let residual = [Float16](repeating: 0, count: 4 * 2560)
@@ -141,7 +141,7 @@ final class DistributedLayerExecutorTests: XCTestCase {
         backend.routedFailure = RoutedFailure.failedOnce
         let cache = SynchronizedGlobalExpertCache(capacity: 16)
         let executor = DistributedLayerExecutor(
-            rank: Rank(rawValue: 2)!, backend: backend,
+            rank: Rank.two, backend: backend,
             allReduce: SyntheticAllReducer(), cache: cache
         )
         let residual = [Float16](repeating: 0, count: 4 * 2560)
@@ -168,7 +168,7 @@ final class DistributedLayerExecutorTests: XCTestCase {
         let backend = SyntheticDistributedBackend()
         let cache = SynchronizedGlobalExpertCache(capacity: 32)
         let executor = DistributedLayerExecutor(
-            rank: Rank(rawValue: 2)!, backend: backend,
+            rank: Rank.two, backend: backend,
             allReduce: SyntheticAllReducer(), cache: cache
         )
         let residual = [Float16](repeating: 0, count: 4 * 2560)
@@ -202,7 +202,7 @@ final class DistributedLayerExecutorTests: XCTestCase {
         let backend = SyntheticDistributedBackend()
         let cache = SynchronizedGlobalExpertCache(capacity: 32)
         let executor = DistributedLayerExecutor(
-            rank: Rank(rawValue: 2)!, backend: backend,
+            rank: Rank.two, backend: backend,
             allReduce: SyntheticAllReducer(), cache: cache
         )
         let residual = [Float16](repeating: 0, count: 4 * 2560)
@@ -227,7 +227,7 @@ final class DistributedLayerExecutorTests: XCTestCase {
         backend.logits = [Float](repeating: -50, count: 512)
         for id in 0..<12 { backend.logits[id] = id < 2 ? 4 : Float(12 - id) }
         let executor = DistributedLayerExecutor(
-            rank: Rank(rawValue: 0)!, backend: backend,
+            rank: Rank.zero, backend: backend,
             allReduce: SyntheticAllReducer(), cacheCapacity: 32
         )
 
@@ -250,7 +250,7 @@ final class DistributedLayerExecutorTests: XCTestCase {
         backend.routed = [Float](repeating: 1.25, count: 2560)
         backend.shared = [Float](repeating: 0.75, count: 2560)
         let executor = DistributedLayerExecutor(
-            rank: Rank(rawValue: 3)!, backend: backend,
+            rank: Rank.three, backend: backend,
             allReduce: SyntheticAllReducer(), cacheCapacity: 32
         )
 
@@ -265,15 +265,15 @@ final class DistributedLayerExecutorTests: XCTestCase {
         XCTAssertEqual(sharedIndex, routeIndex.map { $0 + 1 })
         XCTAssertEqual(result.moeOutput, Array(repeating: 2, count: 2560))
         let layout = SlicedExpertLayout()
-        let shared = try layout.sharedSlice(layer: 6, rank: Rank(rawValue: 3)!)
+        let shared = try layout.sharedSlice(layer: 6, rank: Rank.three)
         XCTAssertEqual(backend.sharedSlices, [shared])
         XCTAssertEqual(backend.routedSlices[0].map(\.slice), try backend.routedSlices[0].map {
-            try layout.routedSlice(layer: 6, expert: UInt16($0.route.expertID), rank: Rank(rawValue: 3)!)
+            try layout.routedSlice(layer: 6, expert: UInt16($0.route.expertID), rank: Rank.three)
         })
         for routed in backend.routedSlices[0] {
             XCTAssertTrue(routed.slice.channelCount == 128 || routed.slice.channelCount == 192)
             XCTAssertEqual(routed.slice.channelCount % 64, 0)
-            XCTAssertEqual(routed.slice.rank, Rank(rawValue: 3)!)
+            XCTAssertEqual(routed.slice.rank, Rank.three)
         }
     }
 
@@ -304,9 +304,9 @@ final class DistributedLayerExecutorTests: XCTestCase {
             backend.shared = [Float](repeating: 0, count: 2560)
             return backend
         }
-        let executors = (0..<4).map { rank in
-            DistributedLayerExecutor(
-                rank: Rank(rawValue: UInt8(rank))!, backend: backends[rank],
+        let executors = try (0..<4).map { rank in
+            try DistributedLayerExecutor(
+                rank: XCTUnwrap(Rank(rawValue: UInt8(rank))), backend: backends[rank],
                 allReduce: transports[rank], cacheCapacity: 32
             )
         }
@@ -342,14 +342,14 @@ final class DistributedLayerExecutorTests: XCTestCase {
         let backends = (0..<4).map { _ in SyntheticDistributedBackend() }
         backends[0].routed = [Float](repeating: .greatestFiniteMagnitude, count: 2560)
         backends[0].shared = [Float](repeating: .greatestFiniteMagnitude, count: 2560)
-        let executors = (0..<4).map { rank in
-            DistributedLayerExecutor(
-                rank: Rank(rawValue: UInt8(rank))!, backend: backends[rank],
+        let executors = try (0..<4).map { rank in
+            try DistributedLayerExecutor(
+                rank: XCTUnwrap(Rank(rawValue: UInt8(rank))), backend: backends[rank],
                 allReduce: transports[rank], cacheCapacity: 32
             )
         }
 
-        let results = runDistributedLayer(executors)
+        let results = try runDistributedLayer(executors)
         for rank in 0..<4 {
             guard case .failure(let error) = results[rank] else {
                 XCTFail("Rank \(rank) unexpectedly succeeded")
@@ -367,7 +367,7 @@ final class DistributedLayerExecutorTests: XCTestCase {
             let backend = SyntheticDistributedBackend()
             backend.nonFiniteHCWrite = phase
             let executor = DistributedLayerExecutor(
-                rank: Rank(rawValue: 0)!, backend: backend,
+                rank: Rank.zero, backend: backend,
                 allReduce: SyntheticAllReducer(), cacheCapacity: 32
             )
             let expectedStep: DistributedLayerStep = phase == .attention ? .attentionHCWrite : .mlpHCWrite
@@ -390,7 +390,7 @@ final class DistributedLayerExecutorTests: XCTestCase {
             if phase == .moe { throw SyntheticFailure.disconnected }
         }
         let executor = DistributedLayerExecutor(
-            rank: Rank(rawValue: 0)!, backend: backend, allReduce: reducer, cacheCapacity: 32
+            rank: Rank.zero, backend: backend, allReduce: reducer, cacheCapacity: 32
         )
 
         XCTAssertThrowsError(try executor.execute(
@@ -412,7 +412,7 @@ final class DistributedLayerExecutorTests: XCTestCase {
     func testInvalidShapeFailsBeforeAnyBackendOrStateTransition() throws {
         let backend = SyntheticDistributedBackend()
         let executor = DistributedLayerExecutor(
-            rank: Rank(rawValue: 0)!, backend: backend,
+            rank: Rank.zero, backend: backend,
             allReduce: SyntheticAllReducer(), cacheCapacity: 32
         )
         XCTAssertThrowsError(try executor.execute(layer: 0, position: 0, kind: .gdn, residual: [])) { error in
@@ -575,7 +575,7 @@ private func connectDistributedLoopbackCluster(
         Thread.detachNewThread {
             results.set(rank, Result {
                 try BidirectionalRingTransport.connect(
-                    rank: Rank(rawValue: UInt8(rank))!, topology: topology,
+                    rank: XCTUnwrap(Rank(rawValue: UInt8(rank))), topology: topology,
                     clusterDigest: digest, timeoutSeconds: 3,
                     forceFP32Wire: forceFP32Wire
                 )
@@ -606,7 +606,7 @@ private final class SyncTransportResultArray: @unchecked Sendable {
     func getAll() throws -> [BidirectionalRingTransport] {
         lock.lock()
         defer { lock.unlock() }
-        return try storage.map { try $0!.get() }
+        return try storage.map { try XCTUnwrap($0).get() }
     }
 }
 
@@ -616,7 +616,7 @@ private struct DistributedExecutorBox: @unchecked Sendable {
 
 private func runDistributedLayer(
     _ executors: [DistributedLayerExecutor]
-) -> [Result<DistributedLayerResult, Error>] {
+) throws -> [Result<DistributedLayerResult, Error>] {
     let group = DispatchGroup()
     let results = SyncLayerResultArray(count: executors.count)
     for (rank, executor) in executors.enumerated() {
@@ -636,7 +636,7 @@ private func runDistributedLayer(
         XCTFail("distributed layer execution timed out")
         return []
     }
-    return results.getAll()
+    return try results.getAll()
 }
 
 private final class SyncLayerResultArray: @unchecked Sendable {
@@ -653,9 +653,9 @@ private final class SyncLayerResultArray: @unchecked Sendable {
         lock.unlock()
     }
 
-    func getAll() -> [Result<DistributedLayerResult, Error>] {
+    func getAll() throws -> [Result<DistributedLayerResult, Error>] {
         lock.lock()
         defer { lock.unlock() }
-        return storage.map { $0! }
+        return try storage.map { try XCTUnwrap($0) }
     }
 }

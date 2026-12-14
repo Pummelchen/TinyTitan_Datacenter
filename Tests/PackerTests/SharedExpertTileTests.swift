@@ -15,7 +15,7 @@ final class SharedExpertTileTests: XCTestCase {
         let records = try (UInt8(0)..<UInt8(4)).map { rawRank in
             try TilePacker.packSharedExpertRecord(
                 layer: 3,
-                rank: Rank(rawValue: rawRank)!,
+                rank: XCTUnwrap(Rank(rawValue: rawRank)),
                 gateTiles: gate,
                 upTiles: up,
                 downTiles: down,
@@ -47,7 +47,7 @@ final class SharedExpertTileTests: XCTestCase {
         XCTAssertThrowsError(try TilePacker.packSlicedExpertRecord(
             layer: 0,
             expert: 0,
-            rank: Rank(rawValue: 0)!,
+            rank: Rank.zero,
             gateTiles: Data(),
             upTiles: Data(),
             downTiles: Data()

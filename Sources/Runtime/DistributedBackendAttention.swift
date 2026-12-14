@@ -14,8 +14,11 @@ extension BidirectionalRingTransport: DistributedPLEAllGathering {
         var output = [Float16](repeating: 0, count: local.count * 4)
         try local.withUnsafeBytes { source in
             try output.withUnsafeMutableBytes { destination in
+                guard let sourceBase = source.baseAddress, let destinationBase = destination.baseAddress else {
+                    throw TransportError.invalidElementCount(0)
+                }
                 try allGather(
-                    local: source.baseAddress!, output: destination.baseAddress!,
+                    local: sourceBase, output: destinationBase,
                     chunkBytes: source.count, layer: 1
                 )
             }
@@ -438,7 +441,10 @@ final class DistributedBackendAdditionalState {
 
     private func restore(_ data: [UInt8]?, to buffer: MTLBuffer, offset: Int = 0) {
         guard let data else { return }
-        _ = data.withUnsafeBytes { memcpy(buffer.contents().advanced(by: offset), $0.baseAddress!, $0.count) }
+        data.withUnsafeBytes { raw in
+            UnsafeMutableRawBufferPointer(start: buffer.contents().advanced(by: offset), count: buffer.length - offset)
+                .copyMemory(from: raw)
+        }
     }
 }
 
@@ -895,10 +901,11 @@ extension DistributedBackend: DistributedQSAObserving {
         let queryNormedPtr = additionalState.pleDecodeScratch.advanced(by: wide)
         let gatedPtr = additionalState.pleDecodeScratch.advanced(by: 2 * wide)
 
-        normKey.withUnsafeBufferPointer { nkBuf in
-            normQuery.withUnsafeBufferPointer { nqBuf in
-                let nk = nkBuf.baseAddress!
-                let nq = nqBuf.baseAddress!
+        try normKey.withUnsafeBufferPointer { nkBuf in
+            try normQuery.withUnsafeBufferPointer { nqBuf in
+                guard nkBuf.count == wide, nqBuf.count == wide,
+                      let nk = nkBuf.baseAddress, let nq = nqBuf.baseAddress
+                else { throw DistributedBackendError.invalidShape("PLE key/query norm") }
                 for s in 0..<streams {
                     let base = s * dim
                     var sumK: Float = 0
@@ -933,10 +940,11 @@ extension DistributedBackend: DistributedQSAObserving {
         // Shift rows 1..<9 -> 0..<8 in one C memcpy!
         memcpy(nextHistPtr, histPtr.advanced(by: wide), 8 * wide * MemoryLayout<Float>.stride)
         let lastHistRow = nextHistPtr.advanced(by: 8 * wide)
-        normConv.withUnsafeBufferPointer { ncBuf in
-            convWeight.withUnsafeBufferPointer { cwBuf in
-                let nc = ncBuf.baseAddress!
-                let cw = cwBuf.baseAddress!
+        try normConv.withUnsafeBufferPointer { ncBuf in
+            try convWeight.withUnsafeBufferPointer { cwBuf in
+                guard ncBuf.count == wide, cwBuf.count == wide * 4,
+                      let nc = ncBuf.baseAddress, let cw = cwBuf.baseAddress
+                else { throw DistributedBackendError.invalidShape("PLE convolution") }
                 for s in 0..<streams {
                     let base = s * dim
                     var sumG: Float = 0

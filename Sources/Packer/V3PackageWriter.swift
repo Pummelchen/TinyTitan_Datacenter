@@ -156,5 +156,5 @@ final class V3PackageWriter {
         }
     }
 
-    static let allRanks = (UInt8(0)..<UInt8(4)).map { Rank(rawValue: $0)! }
+    static let allRanks = Rank.allCases
 }

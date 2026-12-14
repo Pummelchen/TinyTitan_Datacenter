@@ -125,8 +125,11 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         var gathered = [UInt32](repeating: 0, count: 4)
         try withUnsafeBytes(of: &local) { source in
             try gathered.withUnsafeMutableBytes { output in
+                guard let sourceBase = source.baseAddress, let outputBase = output.baseAddress else {
+                    throw TransportError.invalidElementCount(0)
+                }
                 try allGather(
-                    local: source.baseAddress!, output: output.baseAddress!,
+                    local: sourceBase, output: outputBase,
                     chunkBytes: 4, layer: 0xFF
                 )
             }
@@ -578,9 +581,9 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             local: local, byteCount: chunkBytes, messageType: .allGather,
             layer: layer, causalPhaseFlags: phaseFlags
         )
-        for r in UInt8(0)..<UInt8(4) {
-            let src = sourcePointer(forRank: Rank(rawValue: r)!, selfPtr: local)
-            memcpy(output.advanced(by: Int(r) * chunkBytes), src, chunkBytes)
+        for rank in Rank.allCases {
+            let src = sourcePointer(forRank: rank, selfPtr: local)
+            memcpy(output.advanced(by: Int(rank.rawValue) * chunkBytes), src, chunkBytes)
         }
         if prof {
             cp.record(op: .ringCollectiveReturn, flags: CausalEventFlags.instant | phaseFlags, layer: layer, auxID: seqUsed)
@@ -691,9 +694,12 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         var gathered = [UInt8](repeating: 0, count: 32)
         try withUnsafeBytes(of: &localPair) { localRaw in
             try gathered.withUnsafeMutableBytes { outRaw in
+                guard let localRawBase = localRaw.baseAddress, let outRawBase = outRaw.baseAddress else {
+                    throw TransportError.invalidElementCount(0)
+                }
                 try allGather(
-                    local: localRaw.baseAddress!,
-                    output: outRaw.baseAddress!,
+                    local: localRawBase,
+                    output: outRawBase,
                     chunkBytes: 8,
                     layer: 0xFF
                 )

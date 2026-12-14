@@ -55,7 +55,7 @@ final class UnshardedWeightStoreTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         _ = try SSDAITestFixture.make(root: root)
         let constantsURL = root.appendingPathComponent("ple_constants.json")
-        var constants = try JSONSerialization.jsonObject(with: Data(contentsOf: constantsURL)) as! [String: Any]
+        var constants = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: constantsURL)) as? [String: Any])
         constants["ngram_heads_offsets"] = (0..<16).map { $0 * 4 }
         constants["ngram_heads_vocab_sizes"] = Array(repeating: 4, count: 16)
         try JSONSerialization.data(withJSONObject: constants).write(to: constantsURL)
@@ -101,4 +101,3 @@ final class UnshardedWeightStoreTests: XCTestCase {
         try? SSDAIReader(rootDirectory: root).readPackedExpertTensor(layer: layer, expert: expert, tensor: tensor)
     }
 }
-

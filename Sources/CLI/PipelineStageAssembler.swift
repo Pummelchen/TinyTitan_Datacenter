@@ -96,9 +96,12 @@ public enum PipelineStageAssembler {
                 for c in 0..<chunksPerSlice {
                     try localSlice.withUnsafeBytes { sRaw in
                         try gatheredChunk.withUnsafeMutableBytes { gRaw in
+                            guard let sRawBase = sRaw.baseAddress, let gRawBase = gRaw.baseAddress else {
+                                throw TransportError.invalidElementCount(0)
+                            }
                             try ring.allGather(
-                                local: sRaw.baseAddress!.advanced(by: c * chunkBytes),
-                                output: gRaw.baseAddress!,
+                                local: sRawBase.advanced(by: c * chunkBytes),
+                                output: gRawBase,
                                 chunkBytes: chunkBytes,
                                 layer: UInt8(layer)
                             )
@@ -117,25 +120,29 @@ public enum PipelineStageAssembler {
                     // Concatenate the 4 rank slices (128, 128, 192, 192 = 640 channels rotated by (layer+exp)%4)
                     // into wholeRecord [gate_up (1280 * 40 * 28), down (2560 * 10 * 28)]
                     try wholeRecord.withUnsafeMutableBytes { dst in
-                        memset(dst.baseAddress!, 0, PipelineQ3Packer.wholeExpertQ3Stride)
+                        guard let dstBase = dst.baseAddress else { throw V3PackerError.ioFailed("empty expert record") }
+                        memset(dstBase, 0, PipelineQ3Packer.wholeExpertQ3Stride)
                         let guRowBytes = (2560 / 64) * 28
                         let dnBase = 1280 * guRowBytes
                         let dnFullRowBytes = (640 / 64) * 28
                         let layout = SlicedExpertLayout()
                         var chanOffset = 0
-                        for r in 0..<4 {
-                            let sliceCh = Int(try layout.routedSlice(layer: UInt8(layer), expert: UInt16(exp), rank: Rank(rawValue: UInt8(r))!).channelCount)
+                        for (r, rank) in Rank.allCases.enumerated() {
+                            let sliceCh = Int(try layout.routedSlice(layer: UInt8(layer), expert: UInt16(exp), rank: rank).channelCount)
                             let sliceGUBytes = 2 * sliceCh * guRowBytes
                             let sliceDNRowBytes = (sliceCh / 64) * 28
-                            allSlices[r].withUnsafeBytes { src in
+                            try allSlices[r].withUnsafeBytes { src in
+                                guard let srcBase = src.baseAddress, sliceGUBytes + 2560 * sliceDNRowBytes <= src.count else {
+                                    throw V3PackerError.invalidSourceGeometry("incomplete gathered expert slice")
+                                }
                                 // Copy gate_up rows
-                                memcpy(dst.baseAddress!.advanced(by: 2 * chanOffset * guRowBytes), src.baseAddress!, sliceGUBytes)
+                                memcpy(dstBase.advanced(by: 2 * chanOffset * guRowBytes), srcBase, sliceGUBytes)
                                 // Copy down columns for each of 2560 output rows
-                                let srcDN = src.baseAddress!.advanced(by: sliceGUBytes)
+                                let srcDN = srcBase.advanced(by: sliceGUBytes)
                                 let dstDNColOff = (chanOffset / 64) * 28
                                 for row in 0..<2560 {
                                     memcpy(
-                                        dst.baseAddress!.advanced(by: dnBase + row * dnFullRowBytes + dstDNColOff),
+                                        dstBase.advanced(by: dnBase + row * dnFullRowBytes + dstDNColOff),
                                         srcDN.advanced(by: row * sliceDNRowBytes),
                                         sliceDNRowBytes
                                     )
@@ -145,9 +152,10 @@ public enum PipelineStageAssembler {
                         }
                     }
                     try wholeRecord.withUnsafeBytes { raw in
+                        guard let base = raw.baseAddress else { throw V3PackerError.ioFailed("empty expert record") }
                         var written = 0
                         while written < PipelineQ3Packer.wholeExpertQ3Stride {
-                            let n = Darwin.write(outFd, raw.baseAddress!.advanced(by: written), PipelineQ3Packer.wholeExpertQ3Stride - written)
+                            let n = Darwin.write(outFd, base.advanced(by: written), PipelineQ3Packer.wholeExpertQ3Stride - written)
                             guard n > 0 else { throw V3PackerError.ioFailed("write failed errno=\(errno)") }
                             written += n
                         }
@@ -262,9 +270,12 @@ public enum PipelineStageAssembler {
                 for c in 0..<chunksPerSlice {
                     try localSlice.withUnsafeBytes { sRaw in
                         try gatheredChunk.withUnsafeMutableBytes { gRaw in
+                            guard let sRawBase = sRaw.baseAddress, let gRawBase = gRaw.baseAddress else {
+                                throw TransportError.invalidElementCount(0)
+                            }
                             try ring.allGather(
-                                local: sRaw.baseAddress!.advanced(by: c * chunkBytes),
-                                output: gRaw.baseAddress!,
+                                local: sRawBase.advanced(by: c * chunkBytes),
+                                output: gRawBase,
                                 chunkBytes: chunkBytes,
                                 layer: UInt8(layer)
                             )
@@ -281,23 +292,27 @@ public enum PipelineStageAssembler {
 
                 if ownerStage == stage {
                     try wholeRecord.withUnsafeMutableBytes { dst in
-                        memset(dst.baseAddress!, 0, Self.wholeExpertQ4Stride)
+                        guard let dstBase = dst.baseAddress else { throw V3PackerError.ioFailed("empty expert record") }
+                        memset(dstBase, 0, Self.wholeExpertQ4Stride)
                         let guRowBytes = (2560 / 64) * 36
                         let dnBase = 1280 * guRowBytes
                         let dnFullRowBytes = (640 / 64) * 36
                         let layout = SlicedExpertLayout()
                         var chanOffset = 0
-                        for r in 0..<4 {
-                            let sliceCh = Int(try layout.routedSlice(layer: UInt8(layer), expert: UInt16(exp), rank: Rank(rawValue: UInt8(r))!).channelCount)
+                        for (r, rank) in Rank.allCases.enumerated() {
+                            let sliceCh = Int(try layout.routedSlice(layer: UInt8(layer), expert: UInt16(exp), rank: rank).channelCount)
                             let sliceGUBytes = 2 * sliceCh * guRowBytes
                             let sliceDNRowBytes = (sliceCh / 64) * 36
-                            allSlices[r].withUnsafeBytes { src in
-                                memcpy(dst.baseAddress!.advanced(by: 2 * chanOffset * guRowBytes), src.baseAddress!, sliceGUBytes)
-                                let srcDN = src.baseAddress!.advanced(by: sliceGUBytes)
+                            try allSlices[r].withUnsafeBytes { src in
+                                guard let srcBase = src.baseAddress, sliceGUBytes + 2560 * sliceDNRowBytes <= src.count else {
+                                    throw V3PackerError.invalidSourceGeometry("incomplete gathered expert slice")
+                                }
+                                memcpy(dstBase.advanced(by: 2 * chanOffset * guRowBytes), srcBase, sliceGUBytes)
+                                let srcDN = srcBase.advanced(by: sliceGUBytes)
                                 let dstDNColOff = (chanOffset / 64) * 36
                                 for row in 0..<2560 {
                                     memcpy(
-                                        dst.baseAddress!.advanced(by: dnBase + row * dnFullRowBytes + dstDNColOff),
+                                        dstBase.advanced(by: dnBase + row * dnFullRowBytes + dstDNColOff),
                                         srcDN.advanced(by: row * sliceDNRowBytes),
                                         sliceDNRowBytes
                                     )
@@ -307,9 +322,10 @@ public enum PipelineStageAssembler {
                         }
                     }
                     try wholeRecord.withUnsafeBytes { raw in
+                        guard let base = raw.baseAddress else { throw V3PackerError.ioFailed("empty expert record") }
                         var written = 0
                         while written < Self.wholeExpertQ4Stride {
-                            let n = Darwin.write(outFd, raw.baseAddress!.advanced(by: written), Self.wholeExpertQ4Stride - written)
+                            let n = Darwin.write(outFd, base.advanced(by: written), Self.wholeExpertQ4Stride - written)
                             guard n > 0 else { throw V3PackerError.ioFailed("write failed errno=\(errno)") }
                             written += n
                         }

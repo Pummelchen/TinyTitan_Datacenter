@@ -18,7 +18,7 @@ public struct CacheLookupResult: Equatable, Sendable {
     public let isHit: Bool
 }
 
-fileprivate enum CacheUndoOp: Sendable {
+private enum CacheUndoOp: Sendable {
     case hit(slot: Int32, oldPrev: Int32, oldNext: Int32)
     case missFromFree(slot: Int32, key: ExpertKey)
     case missEvicted(slot: Int32, newKey: ExpertKey, evictedKey: ExpertKey)
@@ -320,7 +320,7 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             let slot: Int32
             let hasFreeInTarget = physPool == 0 ? !freeSlots0.isEmpty : !freeSlots1.isEmpty
             if occupiedCount < maxResidentLogicalCount && hasFreeInTarget {
-                slot = popFreeSlot(physPool)!
+                slot = physPool == 0 ? freeSlots0.removeLast() : freeSlots1.removeLast()
                 occupiedCount += 1
                 undoLog?.append(.missFromFree(slot: slot, key: key))
             } else if hasFreeInTarget {
@@ -353,7 +353,7 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                     } else {
                         pushFreeSlot(vPool, victim)
                         undoLog?.append(.missEvictedFromSlot(evictedSlot: victim, evictedKey: evicted))
-                        slot = popFreeSlot(physPool)!
+                        slot = physPool == 0 ? freeSlots0.removeLast() : freeSlots1.removeLast()
                         undoLog?.append(.missFromFree(slot: slot, key: key))
                     }
                 } else {
@@ -518,7 +518,7 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             if unifiedDualLRU {
                 let hasFreeInTarget = physPool == 0 ? !freeSlots0.isEmpty : !freeSlots1.isEmpty
                 if occupiedCount < maxResidentLogicalCount && hasFreeInTarget {
-                    let free = popFreeSlot(physPool)!
+                    let free = physPool == 0 ? freeSlots0.removeLast() : freeSlots1.removeLast()
                     occupiedCount += 1
                     slotToKey[Int(free)] = key
                     setLookup(key, slot: free)
@@ -548,7 +548,7 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                         } else {
                             pushFreeSlot(vPool, victim)
                             log?.append(.missEvictedFromSlot(evictedSlot: victim, evictedKey: evicted))
-                            slot = popFreeSlot(physPool)!
+                            slot = physPool == 0 ? freeSlots0.removeLast() : freeSlots1.removeLast()
                             log?.append(.missFromFree(slot: slot, key: key))
                         }
                     } else {
@@ -802,7 +802,7 @@ public final class POSIXExpertVictimCache: @unchecked Sendable {
     public let maxResidentLogicalCount: Int
     public let unifiedDualLRU: Bool
 
-    private let basePtr: UnsafeMutableRawPointer?
+    private let basePtr: UnsafeMutableRawPointer
     private let wideRegionOffset: Int
     private var lock = os_unfair_lock()
     private static let directLayers = 64
@@ -891,17 +891,17 @@ public final class POSIXExpertVictimCache: @unchecked Sendable {
     }
 
     deinit {
-        if let ptr = basePtr, totalMappedBytes > 0 {
-            _ = Darwin.munmap(ptr, totalMappedBytes)
+        if totalMappedBytes > 0 {
+            _ = Darwin.munmap(basePtr, totalMappedBytes)
         }
     }
 
     @inline(__always)
     private func slotPointer(_ slot: Int) -> UnsafeMutableRawPointer {
         if slot < narrowCapacity {
-            return basePtr!.advanced(by: slot * narrowByteStride)
+            return basePtr.advanced(by: slot * narrowByteStride)
         } else {
-            return basePtr!.advanced(by: wideRegionOffset + (slot - narrowCapacity) * wideByteStride)
+            return basePtr.advanced(by: wideRegionOffset + (slot - narrowCapacity) * wideByteStride)
         }
     }
 
@@ -1035,7 +1035,7 @@ public final class POSIXExpertVictimCache: @unchecked Sendable {
         if unifiedDualLRU {
             let hasFreeInTarget = physPool == 0 ? !freeSlots0.isEmpty : !freeSlots1.isEmpty
             if occupiedCount < maxResidentLogicalCount && hasFreeInTarget {
-                slot = (physPool == 0 ? freeSlots0.popLast() : freeSlots1.popLast())!
+                slot = physPool == 0 ? freeSlots0.removeLast() : freeSlots1.removeLast()
                 occupiedCount += 1
             } else if hasFreeInTarget {
                 var victim = getHead(0)
@@ -1057,7 +1057,7 @@ public final class POSIXExpertVictimCache: @unchecked Sendable {
                     slot = victim
                 } else {
                     if vPool == 0 { freeSlots0.append(victim) } else { freeSlots1.append(victim) }
-                    slot = (physPool == 0 ? freeSlots0.popLast() : freeSlots1.popLast())!
+                    slot = physPool == 0 ? freeSlots0.removeLast() : freeSlots1.removeLast()
                 }
             } else {
                 var cur = getHead(0)

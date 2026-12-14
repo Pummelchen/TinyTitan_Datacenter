@@ -4,13 +4,14 @@ import XCTest
 @testable import MetalBackend
 
 final class PLEKernelTests: XCTestCase {
-    private var ctx: MetalContext!
+    private var context: MetalContext?
 
     override func setUpWithError() throws {
-        ctx = try MetalContext()
+        context = try MetalContext()
     }
 
     func testFullPLECompositionAndNineRowStateMatchIndependentCPUOracle() throws {
+        let ctx = try XCTUnwrap(context)
         let dim = 2560
         let streams = 4
         let embedDim = 16 * 160
@@ -66,7 +67,7 @@ final class PLEKernelTests: XCTestCase {
             expectedWide = nextWide
             expectedHistory = Array(window.dropFirst())
 
-            let cb = ctx.commandQueue.makeCommandBuffer()!
+            let cb = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
             try MetalOps.encodePLEBlock(
                 context: ctx, commandBuffer: cb,
                 gatheredFP16: try buffer(rows.flatMap { $0 }),
@@ -148,13 +149,14 @@ final class PLEKernelTests: XCTestCase {
     }
 
     private func buffer<T>(_ values: [T]) throws -> MTLBuffer {
+        let ctx = try XCTUnwrap(context)
         let result = try ctx.makeSharedBuffer(byteCount: values.count * MemoryLayout<T>.stride)
-        values.withUnsafeBytes { _ = memcpy(result.contents(), $0.baseAddress!, $0.count) }
+        try values.withUnsafeBytes { _ = try memcpy(result.contents(), XCTUnwrap($0.baseAddress), $0.count) }
         return result
     }
 
     private func copy<T>(_ values: [T], to buffer: MTLBuffer) throws {
-        values.withUnsafeBytes { _ = memcpy(buffer.contents(), $0.baseAddress!, $0.count) }
+        try values.withUnsafeBytes { _ = try memcpy(buffer.contents(), XCTUnwrap($0.baseAddress), $0.count) }
     }
 
     private func floats(_ buffer: MTLBuffer, count: Int) throws -> [Float] {

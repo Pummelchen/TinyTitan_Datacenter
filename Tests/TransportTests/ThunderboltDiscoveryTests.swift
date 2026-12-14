@@ -11,7 +11,7 @@ final class ThunderboltDiscoveryTests: XCTestCase {
     func testNonLoopbackNextBindingAlsoRequiresThunderboltValidation() {
         let topology = RingTopology.loopback(basePort: 47000)
         let endpoint = RankEndpoints(
-            rank: Rank(rawValue: 0)!,
+            rank: Rank.zero,
             bindPrevIP: "127.0.0.1",
             bindPrevPort: 47000,
             bindNextIP: "192.0.2.1",

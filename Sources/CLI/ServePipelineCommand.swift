@@ -187,7 +187,7 @@ public enum ServePipelineCommand {
         microBatch: Int,
         queue: RequestQueue
     ) throws {
-        let rootRank = Rank(rawValue: 0)!
+        let rootRank = Rank.zero
         let slots = (0..<streamCount).map { _ in SlotState() }
         let scratch = try PipelineStageBatchScratch(context: engine.context, stage: stage, batchSize: microBatch, maxSeqLen: engine.maxSeqLen)
         let enablePingPong = (ProcessInfo.processInfo.environment["TTDD_PINGPONG"] != "0") && microBatch >= 2 && microBatch % 2 == 0
@@ -331,8 +331,11 @@ public enum ServePipelineCommand {
                     var gatheredPLEFlat = [Float16](repeating: 0, count: microBatch * pleFullDim)
                     try localPLEFlat.withUnsafeBytes { sRaw in
                         try gatheredPLEFlat.withUnsafeMutableBytes { gRaw in
+                            guard let sRawBase = sRaw.baseAddress, let gRawBase = gRaw.baseAddress else {
+                                throw TransportError.invalidElementCount(0)
+                            }
                             try ring.allGather(
-                                local: sRaw.baseAddress!, output: gRaw.baseAddress!,
+                                local: sRawBase, output: gRawBase,
                                 chunkBytes: microBatch * pleLocalDim * 2, layer: UInt8(stepCounter & 0x7F)
                             )
                         }
@@ -375,8 +378,11 @@ public enum ServePipelineCommand {
                         if passStage < 3 {
                             try sendFlat.withUnsafeBytes { sRaw in
                                 try recvFlat.withUnsafeMutableBytes { rRaw in
+                                    guard let sRawBase = sRaw.baseAddress, let rRawBase = rRaw.baseAddress else {
+                                        throw TransportError.invalidElementCount(0)
+                                    }
                                     try ring.pipelineShiftOpenChain(
-                                        send: sRaw.baseAddress!, recv: rRaw.baseAddress!,
+                                        send: sRawBase, recv: rRawBase,
                                         byteCount: mbBytes, layer: UInt8(64 + passStage)
                                     )
                                 }
@@ -424,8 +430,11 @@ public enum ServePipelineCommand {
                 var gatheredPLEFlat = [Float16](repeating: 0, count: microBatch * pleFullDim)
                 try localPLEFlat.withUnsafeBytes { sRaw in
                     try gatheredPLEFlat.withUnsafeMutableBytes { gRaw in
+                        guard let sRawBase = sRaw.baseAddress, let gRawBase = gRaw.baseAddress else {
+                            throw TransportError.invalidElementCount(0)
+                        }
                         try ring.allGather(
-                            local: sRaw.baseAddress!, output: gRaw.baseAddress!,
+                            local: sRawBase, output: gRawBase,
                             chunkBytes: microBatch * pleLocalDim * 2, layer: tagBase
                         )
                     }
@@ -477,8 +486,11 @@ public enum ServePipelineCommand {
                 }
                 try sendFlat.withUnsafeBytes { sRaw in
                     try recvFlat.withUnsafeMutableBytes { rRaw in
+                        guard let sRawBase = sRaw.baseAddress, let rRawBase = rRaw.baseAddress else {
+                            throw TransportError.invalidElementCount(0)
+                        }
                         try ring.pipelineShiftOpenChain(
-                            send: sRaw.baseAddress!, recv: rRaw.baseAddress!,
+                            send: sRawBase, recv: rRawBase,
                             byteCount: mbBytes, layer: UInt8(subTick)
                         )
                     }
@@ -501,7 +513,7 @@ public enum ServePipelineCommand {
                     let h16 = try engine.computeStage3MixerHidden(scratch: scratch, batchSize: microBatch)
                     for i in 0..<hiddenCount { stage3Hidden[i] = Float(h16[i]) }
                 }
-                try ring.broadcastFP32(&stage3Hidden, root: Rank(rawValue: 3)!)
+                try ring.broadcastFP32(&stage3Hidden, root: Rank.three)
                 let hiddenFP16 = stage3Hidden.map(Float16.init)
                 let localPairs = try engine.computeShardedLMHeadArgmax(
                     scratch: scratch, hiddenFP16: hiddenFP16, batchSize: microBatch
@@ -516,8 +528,11 @@ public enum ServePipelineCommand {
                 var gatheredBytes = [UInt8](repeating: 0, count: microBatch * 8 * 4)
                 try localBytes.withUnsafeBytes { sRaw in
                     try gatheredBytes.withUnsafeMutableBytes { gRaw in
+                        guard let sRawBase = sRaw.baseAddress, let gRawBase = gRaw.baseAddress else {
+                            throw TransportError.invalidElementCount(0)
+                        }
                         try ring.allGather(
-                            local: sRaw.baseAddress!, output: gRaw.baseAddress!,
+                            local: sRawBase, output: gRawBase,
                             chunkBytes: microBatch * 8, layer: UInt8(128 + subTick)
                         )
                     }

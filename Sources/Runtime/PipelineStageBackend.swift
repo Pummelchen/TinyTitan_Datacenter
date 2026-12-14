@@ -188,8 +188,8 @@ public final class PipelineStageBackend: @unchecked Sendable {
                 routingWeight: weights[idx]
             ))
         }
-        _ = descs.withUnsafeBytes { raw in
-            memcpy(moeDescBuf.contents(), raw.baseAddress!, raw.count)
+        descs.withUnsafeBytes { raw in
+            UnsafeMutableRawBufferPointer(start: moeDescBuf.contents(), count: raw.count).copyMemory(from: raw)
         }
         try autoreleasepool {
             guard let cb = context.commandQueue.makeCommandBuffer() else {

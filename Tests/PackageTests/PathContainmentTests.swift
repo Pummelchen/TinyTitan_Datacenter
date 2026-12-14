@@ -3,22 +3,18 @@ import XCTest
 @testable import Package
 
 final class PathContainmentTests: XCTestCase {
-    private var tempRoot: URL!
-    private var outsideDir: URL!
+    private let base = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ttdd-containment-\(UUID().uuidString)", isDirectory: true)
+    private var tempRoot: URL { base.appendingPathComponent("root", isDirectory: true) }
+    private var outsideDir: URL { base.appendingPathComponent("outside", isDirectory: true) }
 
     override func setUpWithError() throws {
-        let base = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ttdd-containment-\(UUID().uuidString)", isDirectory: true)
-        tempRoot = base.appendingPathComponent("root", isDirectory: true)
-        outsideDir = base.appendingPathComponent("outside", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
     }
 
     override func tearDownWithError() throws {
-        if let base = tempRoot?.deletingLastPathComponent() {
-            try? FileManager.default.removeItem(at: base)
-        }
+        try FileManager.default.removeItem(at: base)
     }
 
     func testResolvesContainedNestedRegularFile() throws {

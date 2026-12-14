@@ -49,8 +49,8 @@ final class TB4NetMessageChannelTests: XCTestCase {
 
         let payloadAB = Self.bytes(1031, salt: 7)
         let payloadBA = Self.bytes(777, salt: 19)
-        let headerAB = Self.header(sender: 1, sequence: 41, layer: 8, payloadLength: payloadAB.count)
-        let headerBA = Self.header(sender: 2, sequence: 42, layer: 9, payloadLength: payloadBA.count)
+        let headerAB = Self.header(sender: .one, sequence: 41, layer: 8, payloadLength: payloadAB.count)
+        let headerBA = Self.header(sender: .two, sequence: 42, layer: 9, payloadLength: payloadBA.count)
         let sends = AsyncResults(count: 2)
         let group = DispatchGroup()
         group.enter()
@@ -83,8 +83,8 @@ final class TB4NetMessageChannelTests: XCTestCase {
         defer { pair.close() }
         let payloadAB = Self.bytes(80 * 128 - WireFrameHeader.byteCount, salt: 61)
         let payloadBA = Self.bytes(80 * 128 - WireFrameHeader.byteCount, salt: 67)
-        let headerAB = Self.header(sender: 1, sequence: 43, layer: 8, payloadLength: payloadAB.count)
-        let headerBA = Self.header(sender: 2, sequence: 44, layer: 9, payloadLength: payloadBA.count)
+        let headerAB = Self.header(sender: .one, sequence: 43, layer: 8, payloadLength: payloadAB.count)
+        let headerBA = Self.header(sender: .two, sequence: 44, layer: 9, payloadLength: payloadBA.count)
         let sends = AsyncResults(count: 2)
         let group = DispatchGroup()
         group.enter()
@@ -111,7 +111,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         defer { pair.close() }
         try pair.second.injectPacketFault(.dropReady, packetIndex: 1)
         let payload = Self.bytes(80 * 128 - WireFrameHeader.byteCount, salt: 71)
-        let expected = Self.header(sender: 1, sequence: 45, layer: 0, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 45, layer: 0, payloadLength: payload.count)
         try Self.send(pair.first, header: expected, payload: payload)
 
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
@@ -123,7 +123,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         defer { pair.close() }
         try pair.second.injectPacketFault(.dropDone, packetIndex: 1)
         let payload = Self.bytes(80 * 128 - WireFrameHeader.byteCount, salt: 73)
-        let expected = Self.header(sender: 1, sequence: 46, layer: 0, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 46, layer: 0, payloadLength: payload.count)
         try Self.send(pair.first, header: expected, payload: payload)
 
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
@@ -135,14 +135,14 @@ final class TB4NetMessageChannelTests: XCTestCase {
         let pair = try Self.makePair()
         defer { pair.close() }
         let payload: [UInt8] = [0x10, 0x20, 0x30, 0x40]
-        let expected = Self.header(sender: 1, sequence: 9, layer: 3, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 9, layer: 3, payloadLength: payload.count)
         try Self.send(pair.first, header: expected, payload: payload)
 
         let destination = UnsafeMutableRawPointer.allocate(byteCount: payload.count, alignment: 1)
         defer { destination.deallocate() }
         destination.initializeMemory(as: UInt8.self, repeating: 0xCC, count: payload.count)
         XCTAssertThrowsError(try pair.second.recvFrame(
-            expectedType: expected.wireType,
+            expectedType: XCTUnwrap(WireMessageType(rawValue: expected.messageType)),
             expectedSequenceID: expected.sequenceID,
             expectedDigestPrefix: expected.clusterDigestPrefix,
             expectedLayer: expected.layer,
@@ -160,7 +160,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         let pair = try Self.makePair()
         defer { pair.close() }
         let payload: [UInt8] = [0x10, 0x20, 0x30, 0x40]
-        let sent = Self.header(sender: 1, sequence: 10, layer: 3, payloadLength: payload.count)
+        let sent = Self.header(sender: .one, sequence: 10, layer: 3, payloadLength: payload.count)
         try Self.send(pair.first, header: sent, payload: payload)
         let destination = UnsafeMutableRawPointer.allocate(byteCount: payload.count, alignment: 1)
         defer { destination.deallocate() }
@@ -189,7 +189,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         let payload: [UInt8] = [0x10, 0x20, 0x30, 0x40]
         let sent = WireFrameHeader(
             messageType: .allGather,
-            senderRank: Rank(rawValue: 1)!,
+            senderRank: Rank.one,
             hopIndex: 1,
             layer: 3,
             payloadLength: 4,
@@ -222,7 +222,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 16 * 1024)
         defer { pair.close() }
         let payload = Self.bytes(80 * 128 + 32, salt: 43)
-        let expected = Self.header(sender: 1, sequence: 49, layer: 0, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 49, layer: 0, payloadLength: payload.count)
         try Self.send(pair.first, header: expected, payload: payload)
 
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
@@ -236,7 +236,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
             defer { pair.close() }
             let payload = Self.bytes(Int(packets) * 128 - WireFrameHeader.byteCount, salt: UInt8(packets))
             let expected = Self.header(
-                sender: 1,
+                sender: .one,
                 sequence: UInt64(200 + packets),
                 layer: 0,
                 payloadLength: payload.count
@@ -258,7 +258,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
             try pair.first.injectPacketFault(.dropParity, packetIndex: packetIndex / 4)
             let payload = Self.bytes(80 * 128 - WireFrameHeader.byteCount, salt: UInt8(packetIndex))
             let expected = Self.header(
-                sender: 1,
+                sender: .one,
                 sequence: UInt64(100 + packetIndex),
                 layer: 0,
                 payloadLength: payload.count
@@ -278,7 +278,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         try pair.first.injectPacketFault(.dropData, packetIndex: 30)
         try pair.first.injectPacketFault(.dropParity, packetIndex: 6)
         let payload = Self.bytes(80 * 128 - WireFrameHeader.byteCount, salt: 59)
-        let expected = Self.header(sender: 1, sequence: 193, layer: 0, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 193, layer: 0, payloadLength: payload.count)
         try Self.send(pair.first, header: expected, payload: payload)
 
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
@@ -293,7 +293,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         try pair.first.injectPacketFault(.dropFin, packetIndex: 1)
         try pair.second.injectPacketFault(.dropNack, packetIndex: 1)
         let payload = Self.bytes(80 * 128 - WireFrameHeader.byteCount, salt: 51)
-        let expected = Self.header(sender: 1, sequence: 190, layer: 0, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 190, layer: 0, payloadLength: payload.count)
         try Self.send(pair.first, header: expected, payload: payload)
 
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
@@ -308,7 +308,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         try pair.first.injectPacketFault(.dropParity, packetIndex: 8)
         try pair.second.injectPacketFault(.dropNack, packetIndex: 1)
         let payload = Self.bytes(80 * 128 - WireFrameHeader.byteCount, salt: 53)
-        let expected = Self.header(sender: 1, sequence: 191, layer: 0, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 191, layer: 0, payloadLength: payload.count)
         try Self.send(pair.first, header: expected, payload: payload)
 
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
@@ -321,7 +321,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         defer { pair.close() }
         try pair.second.injectPacketFault(.duplicateNack, packetIndex: 1)
         let payload = Self.bytes(80 * 128 - WireFrameHeader.byteCount, salt: 57)
-        let expected = Self.header(sender: 1, sequence: 192, layer: 0, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 192, layer: 0, payloadLength: payload.count)
         try Self.send(pair.first, header: expected, payload: payload)
 
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
@@ -336,7 +336,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         try pair.first.injectPacketFault(.dropParity, packetIndex: 0)
         try pair.first.injectPacketFault(.sendErrorReplay, packetIndex: UInt32(EADDRINUSE))
         let payload = Self.bytes(900, salt: 107)
-        let expected = Self.header(sender: 1, sequence: 260, layer: 0, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 260, layer: 0, payloadLength: payload.count)
         let start = Date()
         XCTAssertThrowsError(try Self.send(pair.first, header: expected, payload: payload)) {
             XCTAssertEqual($0 as? TB4NetFrameChannelError, .ioFailed(EADDRINUSE))
@@ -348,7 +348,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 16 * 1024)
         defer { pair.close() }
         let payload = Self.bytes(33 * 128 - WireFrameHeader.byteCount, salt: 109)
-        let expected = Self.header(sender: 1, sequence: 261, layer: 0, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 261, layer: 0, payloadLength: payload.count)
         try Self.send(pair.first, header: expected, payload: payload)
 
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
@@ -363,7 +363,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         defer { pair.close() }
         try pair.second.injectPacketFault(.dropDone, packetIndex: 1)
         let payload = Self.bytes(900, salt: 113)
-        let expected = Self.header(sender: 1, sequence: 262, layer: 0, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 262, layer: 0, payloadLength: payload.count)
         try Self.send(pair.first, header: expected, payload: payload)
 
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
@@ -377,7 +377,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         try pair.first.injectPacketFault(.delayFin, packetIndex: 100_000)
         try pair.first.injectPacketFault(.sendErrorFin, packetIndex: UInt32(EADDRINUSE))
         let payload = Self.bytes(900, salt: 127)
-        let expected = Self.header(sender: 1, sequence: 263, layer: 0, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 263, layer: 0, payloadLength: payload.count)
         try Self.send(pair.first, header: expected, payload: payload)
 
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
@@ -389,7 +389,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         let pair = try Self.makePair(chunkSize: 128, fecK: 4, maxMessageBytes: 4096)
         defer { pair.close() }
         let payload = Self.bytes(900, salt: 131)
-        let expected = Self.header(sender: 1, sequence: 264, layer: 0, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 264, layer: 0, payloadLength: payload.count)
         try Self.send(pair.first, header: expected, payload: payload)
 
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
@@ -402,7 +402,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         try pair.first.injectPacketFault(.dropData, packetIndex: 1)
         try pair.first.injectPacketFault(.dropParity, packetIndex: 0)
         let payload = Self.bytes(900, salt: 11)
-        let expected = Self.header(sender: 1, sequence: 50, layer: 0, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 50, layer: 0, payloadLength: payload.count)
         try Self.send(pair.first, header: expected, payload: payload)
 
         let actual = try Self.receive(pair.second, matching: expected)
@@ -416,7 +416,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         defer { pair.close() }
         try pair.first.injectPacketFault(.sendError, packetIndex: UInt32(EADDRNOTAVAIL))
         let payload = Self.bytes(700, salt: 12)
-        let expected = Self.header(sender: 1, sequence: 51, layer: 1, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 51, layer: 1, payloadLength: payload.count)
         try Self.send(pair.first, header: expected, payload: payload)
 
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
@@ -429,7 +429,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         defer { pair.close() }
         try pair.first.injectPacketFault(.sendError, packetIndex: 65)
         let payload = Self.bytes(700, salt: 13)
-        let expected = Self.header(sender: 1, sequence: 52, layer: 1, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 52, layer: 1, payloadLength: payload.count)
         try Self.send(pair.first, header: expected, payload: payload)
 
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
@@ -446,7 +446,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         let start = Date()
         XCTAssertThrowsError(try Self.send(
             pair.first,
-            header: Self.header(sender: 1, sequence: 52, layer: 1, payloadLength: payload.count),
+            header: Self.header(sender: .one, sequence: 52, layer: 1, payloadLength: payload.count),
             payload: payload
         )) {
             XCTAssertEqual($0 as? TB4NetFrameChannelError, .ioFailed(EADDRNOTAVAIL))
@@ -470,7 +470,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
             pending.set(0, Result {
                 try Self.send(
                     channel,
-                    header: Self.header(sender: 1, sequence: 53, layer: 1, payloadLength: 1),
+                    header: Self.header(sender: .one, sequence: 53, layer: 1, payloadLength: 1),
                     payload: [0xAA]
                 )
             })
@@ -494,7 +494,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         let start = Date()
         XCTAssertThrowsError(try Self.send(
             pair.first,
-            header: Self.header(sender: 1, sequence: 54, layer: 1, payloadLength: payload.count),
+            header: Self.header(sender: .one, sequence: 54, layer: 1, payloadLength: payload.count),
             payload: payload
         )) {
             XCTAssertEqual($0 as? TB4NetFrameChannelError, .ioFailed(EADDRINUSE))
@@ -507,7 +507,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         defer { pair.close() }
         try pair.first.injectPacketFault(.dropData, packetIndex: 1)
         let payload = Self.bytes(700, salt: 13)
-        let expected = Self.header(sender: 1, sequence: 51, layer: 1, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 51, layer: 1, payloadLength: payload.count)
         try Self.send(pair.first, header: expected, payload: payload)
 
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
@@ -521,7 +521,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         try pair.first.injectPacketFault(.holdData, packetIndex: 0)
         try pair.first.injectPacketFault(.duplicateData, packetIndex: 1)
         let payload = Self.bytes(800, salt: 17)
-        let expected = Self.header(sender: 1, sequence: 52, layer: 2, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 52, layer: 2, payloadLength: payload.count)
         try Self.send(pair.first, header: expected, payload: payload)
 
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
@@ -537,7 +537,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         defer { pair.close() }
         try pair.first.injectPacketFault(.wrongTransferData, packetIndex: 0)
         let payload = Self.bytes(600, salt: 23)
-        let expected = Self.header(sender: 1, sequence: 53, layer: 4, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 53, layer: 4, payloadLength: payload.count)
         try Self.send(pair.first, header: expected, payload: payload)
 
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
@@ -550,7 +550,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         try pair.first.injectPacketFault(.corruptData, packetIndex: 0)
         try pair.first.injectPacketFault(.truncateData, packetIndex: 1)
         let payload = Self.bytes(650, salt: 29)
-        let expected = Self.header(sender: 1, sequence: 54, layer: 5, payloadLength: payload.count)
+        let expected = Self.header(sender: .one, sequence: 54, layer: 5, payloadLength: payload.count)
         try Self.send(pair.first, header: expected, payload: payload)
 
         XCTAssertEqual(try Self.receive(pair.second, matching: expected).payload, payload)
@@ -562,8 +562,8 @@ final class TB4NetMessageChannelTests: XCTestCase {
         defer { pair.close() }
         let firstPayload = Self.bytes(200, salt: 31)
         let secondPayload = Self.bytes(220, salt: 37)
-        let first = Self.header(sender: 1, sequence: 60, layer: 0, payloadLength: firstPayload.count)
-        let second = Self.header(sender: 1, sequence: 61, layer: 0, payloadLength: secondPayload.count)
+        let first = Self.header(sender: .one, sequence: 60, layer: 0, payloadLength: firstPayload.count)
+        let second = Self.header(sender: .one, sequence: 61, layer: 0, payloadLength: secondPayload.count)
         try Self.send(pair.first, header: first, payload: firstPayload)
 
         let pending = AsyncResults(count: 1)
@@ -590,7 +590,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         let pair = try Self.makePair(maxMessageBytes: 128)
         defer { pair.close() }
         let payload = Self.bytes(200, salt: 41)
-        let tooLarge = Self.header(sender: 1, sequence: 70, layer: 0, payloadLength: payload.count)
+        let tooLarge = Self.header(sender: .one, sequence: 70, layer: 0, payloadLength: payload.count)
         XCTAssertThrowsError(try Self.send(pair.first, header: tooLarge, payload: payload)) {
             XCTAssertEqual($0 as? TB4NetFrameChannelError, .messageTooLarge)
         }
@@ -660,7 +660,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         )) {
             XCTAssertEqual($0 as? TB4NetFrameChannelError, .ioFailed(EADDRINUSE))
         }
-        let frame = Self.header(sender: 1, sequence: 17, layer: 0, payloadLength: 1)
+        let frame = Self.header(sender: .one, sequence: 17, layer: 0, payloadLength: 1)
         try Self.send(pair.second, header: frame, payload: [0xA7])
         XCTAssertEqual(try Self.receive(pair.first, matching: frame).payload, [0xA7])
     }
@@ -683,7 +683,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
     func testReceiveTimeoutReturnsWithoutAMessage() throws {
         let pair = try Self.makePair(timeoutMilliseconds: 60)
         defer { pair.close() }
-        let expected = Self.header(sender: 1, sequence: 80, layer: 0, payloadLength: 1)
+        let expected = Self.header(sender: .one, sequence: 80, layer: 0, payloadLength: 1)
         let start = Date()
         XCTAssertThrowsError(try Self.receive(pair.second, matching: expected)) {
             XCTAssertEqual($0 as? TB4NetFrameChannelError, .timeout)
@@ -703,14 +703,14 @@ final class TB4NetMessageChannelTests: XCTestCase {
         group.enter()
         DispatchQueue.global().async {
             pending.set(0, Result {
-                _ = try Self.receive(channel, matching: Self.header(sender: 2, sequence: 90, layer: 0, payloadLength: 1))
+                _ = try Self.receive(channel, matching: Self.header(sender: .two, sequence: 90, layer: 0, payloadLength: 1))
             })
             group.leave()
         }
         group.enter()
         DispatchQueue.global().async {
             pending.set(1, Result {
-                try Self.send(channel, header: Self.header(sender: 1, sequence: 91, layer: 0, payloadLength: 1), payload: [0xAA])
+                try Self.send(channel, header: Self.header(sender: .one, sequence: 91, layer: 0, payloadLength: 1), payload: [0xAA])
             })
             group.leave()
         }
@@ -759,10 +759,10 @@ final class TB4NetMessageChannelTests: XCTestCase {
         }
     }
 
-    private static func header(sender: UInt8, sequence: UInt64, layer: UInt8, payloadLength: Int) -> WireFrameHeader {
+    private static func header(sender: Rank, sequence: UInt64, layer: UInt8, payloadLength: Int) -> WireFrameHeader {
         WireFrameHeader(
             messageType: .allGather,
-            senderRank: Rank(rawValue: sender)!,
+            senderRank: sender,
             hopIndex: 0,
             layer: layer,
             payloadLength: UInt32(payloadLength),
@@ -791,7 +791,7 @@ final class TB4NetMessageChannelTests: XCTestCase {
         let destination = UnsafeMutableRawPointer.allocate(byteCount: max(1, count), alignment: 1)
         defer { destination.deallocate() }
         let actual = try channel.recvFrame(
-            expectedType: expected.wireType,
+            expectedType: XCTUnwrap(WireMessageType(rawValue: expected.messageType)),
             expectedSequenceID: expected.sequenceID,
             expectedDigestPrefix: expected.clusterDigestPrefix,
             expectedLayer: expected.layer,
@@ -833,10 +833,6 @@ final class TB4NetMessageChannelTests: XCTestCase {
     private static func stats(_ channel: TB4NetFrameChannel) -> TB4NetMessageChannelStats {
         channel.statistics
     }
-}
-
-private extension WireFrameHeader {
-    var wireType: WireMessageType { WireMessageType(rawValue: messageType)! }
 }
 
 private final class AsyncResults: @unchecked Sendable {

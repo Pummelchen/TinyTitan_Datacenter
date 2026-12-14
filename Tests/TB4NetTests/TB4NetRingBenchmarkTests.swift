@@ -16,7 +16,7 @@ final class TB4NetRingBenchmarkTests: XCTestCase {
                 results.set(rank, Result {
                     try TB4NetRingBenchmark.run(
                         configuration: TB4NetRingBenchmarkConfiguration(
-                            rank: Rank(rawValue: UInt8(rank))!,
+                            rank: XCTUnwrap(Rank(rawValue: UInt8(rank))),
                             topology: topology,
                             clusterDigest: digest,
                             rounds: 3,

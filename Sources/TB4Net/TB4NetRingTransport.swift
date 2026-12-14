@@ -67,7 +67,7 @@ public enum TB4NetRingConnector {
             guard topology == validated else { throw ThunderboltDiscoveryError.topologyMismatch }
         }
         let endpoint = topology.endpoints(for: rank)
-        let previousRank = Rank(rawValue: (rank.rawValue + 3) & 3)!
+        let previousRank = Rank.allCases[Int((rank.rawValue + 3) & 3)]
         let previous = topology.endpoints(for: previousRank)
         let timeoutMilliseconds = UInt32(timeoutSeconds) * 1_000
         let maxMessageBytes = UInt32(max(maxPayloadBytes, 32)) + UInt32(WireFrameHeader.byteCount)

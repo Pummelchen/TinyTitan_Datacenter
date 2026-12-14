@@ -78,7 +78,7 @@ public final class PrefetchStagingPool: @unchecked Sendable {
     private let narrowPhysicalSlotCount: Int
     private let wideRegionByteOffset: Int
     private let externalSlabBase: UnsafeMutableRawPointer?
-    private let storage: UnsafeMutableRawPointer?
+    private let storage: UnsafeMutableRawPointer
     private let lock = NSLock()
     private var slotPhysicalIndices: [Int]
     private var slotKeys: [ExpertKey?]
@@ -114,7 +114,7 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         self.wideRegionByteOffset = 0
         if let extBase = externalSlabBase, initialPhysicalSlots.count == maxSlots {
             self.externalSlabBase = extBase
-            self.storage = nil
+            self.storage = extBase
             self.slotPhysicalIndices = initialPhysicalSlots
         } else {
             self.externalSlabBase = nil
@@ -158,7 +158,7 @@ public final class PrefetchStagingPool: @unchecked Sendable {
            initialWidePhysicalSlots.count == wideSlots
         {
             self.externalSlabBase = extBase
-            self.storage = nil
+            self.storage = extBase
             self.narrowPhysicalSlotCount = narrowPhysicalSlotCount
             self.wideRegionByteOffset = wideRegionByteOffset
             self.slotPhysicalIndices = initialNarrowPhysicalSlots + initialWidePhysicalSlots
@@ -182,7 +182,7 @@ public final class PrefetchStagingPool: @unchecked Sendable {
     deinit {
         for h in slotHandles { try? h?.wait() }
         for h in claimedHandles { try? h?.wait() }
-        storage?.deallocate()
+        if externalSlabBase == nil { storage.deallocate() }
     }
 
     @inline(__always)
@@ -196,9 +196,9 @@ public final class PrefetchStagingPool: @unchecked Sendable {
             }
         }
         if slot < narrowSlots {
-            return storage!.advanced(by: slot * narrowByteStride)
+            return storage.advanced(by: slot * narrowByteStride)
         } else {
-            return storage!.advanced(by: narrowSlots * narrowByteStride + (slot - narrowSlots) * wideByteStride)
+            return storage.advanced(by: narrowSlots * narrowByteStride + (slot - narrowSlots) * wideByteStride)
         }
     }
 

@@ -204,14 +204,14 @@ public final class PrefillExpertBatchBuffers: @unchecked Sendable {
 
     private static func copy<T>(_ values: [T], into buffer: MTLBuffer) {
         values.withUnsafeBytes {
-            if !$0.isEmpty { _ = memcpy(buffer.contents(), $0.baseAddress!, $0.count) }
+            UnsafeMutableRawBufferPointer(start: buffer.contents(), count: buffer.length).copyMemory(from: $0)
         }
     }
 
     private static func buffer<T>(_ values: [T], context: MetalContext) throws -> MTLBuffer {
         let result = try context.makeSharedBuffer(byteCount: max(4, values.count * MemoryLayout<T>.stride))
         values.withUnsafeBytes {
-            if !$0.isEmpty { _ = memcpy(result.contents(), $0.baseAddress!, $0.count) }
+            UnsafeMutableRawBufferPointer(start: result.contents(), count: result.length).copyMemory(from: $0)
         }
         return result
     }

@@ -254,8 +254,8 @@ public final class MTPBF16TensorAdapter {
                 while copied < totalBytes {
                     let len = min(chunkSize, totalBytes - copied)
                     let data = try read(named: name, offset: UInt64(copied), length: UInt64(len))
-                    _ = data.withUnsafeBytes { raw in
-                        memcpy(buf.contents().advanced(by: copied), raw.baseAddress!, len)
+                    data.withUnsafeBytes { raw in
+                        UnsafeMutableRawBufferPointer(start: buf.contents().advanced(by: copied), count: raw.count).copyMemory(from: raw)
                     }
                     copied += len
                 }
@@ -267,8 +267,8 @@ public final class MTPBF16TensorAdapter {
         }
         let xBuf = try ensureScratchBuffer(&scratchXBuf, context: context, byteCount: columns * 4)
         let yBuf = try ensureScratchBuffer(&scratchYBuf, context: context, byteCount: totalRows * 4)
-        _ = input.withUnsafeBytes { raw in
-            memcpy(xBuf.contents(), raw.baseAddress!, columns * 4)
+        input.withUnsafeBytes { raw in
+            UnsafeMutableRawBufferPointer(start: xBuf.contents(), count: raw.count).copyMemory(from: raw)
         }
         try autoreleasepool {
             guard let cb = context.commandQueue.makeCommandBuffer() else {
@@ -318,8 +318,8 @@ public final class MTPBF16TensorAdapter {
                 while copied < totalBytes {
                     let len = min(chunkSize, totalBytes - copied)
                     let data = try read(named: name, offset: UInt64(copied), length: UInt64(len))
-                    _ = data.withUnsafeBytes { raw in
-                        memcpy(buf.contents().advanced(by: copied), raw.baseAddress!, len)
+                    data.withUnsafeBytes { raw in
+                        UnsafeMutableRawBufferPointer(start: buf.contents().advanced(by: copied), count: raw.count).copyMemory(from: raw)
                     }
                     copied += len
                 }
@@ -328,8 +328,8 @@ public final class MTPBF16TensorAdapter {
             }
             let xBuf = try ensureScratchBuffer(&scratchXBuf, context: context, byteCount: columns * 4)
             let yBuf = try ensureScratchBuffer(&scratchYBuf, context: context, byteCount: rows * 4)
-            _ = input.withUnsafeBytes { raw in
-                memcpy(xBuf.contents(), raw.baseAddress!, columns * 4)
+            input.withUnsafeBytes { raw in
+                UnsafeMutableRawBufferPointer(start: xBuf.contents(), count: raw.count).copyMemory(from: raw)
             }
             try autoreleasepool {
                 guard let cb = context.commandQueue.makeCommandBuffer() else {
@@ -399,8 +399,8 @@ public final class MTPBF16TensorAdapter {
                 named: name, expert: expert,
                 offset: startOffset + UInt64(copied), length: UInt64(len)
             )
-            _ = data.withUnsafeBytes { raw in
-                memcpy(buf.contents().advanced(by: copied), raw.baseAddress!, len)
+            data.withUnsafeBytes { raw in
+                UnsafeMutableRawBufferPointer(start: buf.contents().advanced(by: copied), count: raw.count).copyMemory(from: raw)
             }
             copied += len
         }
@@ -463,8 +463,8 @@ public final class MTPBF16TensorAdapter {
             let xBuf = try ensureScratchBuffer(&scratchXBuf, context: context, byteCount: experts.count * columns * 4)
             let yBuf = try ensureScratchBuffer(&scratchYBuf, context: context, byteCount: experts.count * rows * 4)
             for (i, inp) in inputs.enumerated() {
-                _ = inp.withUnsafeBytes { raw in
-                    memcpy(xBuf.contents().advanced(by: i * columns * 4), raw.baseAddress!, columns * 4)
+                inp.withUnsafeBytes { raw in
+                    UnsafeMutableRawBufferPointer(start: xBuf.contents().advanced(by: i * columns * 4), count: raw.count).copyMemory(from: raw)
                 }
             }
             try autoreleasepool {
@@ -554,8 +554,8 @@ public final class MTPBF16TensorAdapter {
                     let len = min(chunkSize, totalBytes - copied)
                     do {
                         let data = try box.readBody(name, expertOffset + UInt64(copied), UInt64(len))
-                        _ = data.withUnsafeBytes { raw in
-                            memcpy(miss.buf.contents().advanced(by: copied), raw.baseAddress!, len)
+                        data.withUnsafeBytes { raw in
+                            UnsafeMutableRawBufferPointer(start: miss.buf.contents().advanced(by: copied), count: raw.count).copyMemory(from: raw)
                         }
                     } catch {
                         box.lock.lock()
@@ -572,8 +572,8 @@ public final class MTPBF16TensorAdapter {
         let xBuf = try ensureScratchBuffer(&scratchXBuf, context: context, byteCount: experts.count * columns * 4)
         let yBuf = try ensureScratchBuffer(&scratchYBuf, context: context, byteCount: experts.count * rows * 4)
         for (i, inp) in inputs.enumerated() {
-            _ = inp.withUnsafeBytes { raw in
-                memcpy(xBuf.contents().advanced(by: i * columns * 4), raw.baseAddress!, columns * 4)
+            inp.withUnsafeBytes { raw in
+                UnsafeMutableRawBufferPointer(start: xBuf.contents().advanced(by: i * columns * 4), count: raw.count).copyMemory(from: raw)
             }
         }
         try autoreleasepool {
@@ -653,8 +653,8 @@ public final class MTPBF16TensorAdapter {
                         named: name, expert: expert,
                         offset: startOffset + UInt64(copied), length: UInt64(len)
                     )
-                    _ = data.withUnsafeBytes { raw in
-                        memcpy(buf.contents().advanced(by: copied), raw.baseAddress!, len)
+                    data.withUnsafeBytes { raw in
+                        UnsafeMutableRawBufferPointer(start: buf.contents().advanced(by: copied), count: raw.count).copyMemory(from: raw)
                     }
                     copied += len
                 }
@@ -664,8 +664,8 @@ public final class MTPBF16TensorAdapter {
             }
             let xBuf = try ensureScratchBuffer(&scratchXBuf, context: context, byteCount: columns * 4)
             let yBuf = try ensureScratchBuffer(&scratchYBuf, context: context, byteCount: totalRows * 4)
-            _ = input.withUnsafeBytes { raw in
-                memcpy(xBuf.contents(), raw.baseAddress!, columns * 4)
+            input.withUnsafeBytes { raw in
+                UnsafeMutableRawBufferPointer(start: xBuf.contents(), count: raw.count).copyMemory(from: raw)
             }
             try autoreleasepool {
                 guard let cb = context.commandQueue.makeCommandBuffer() else {

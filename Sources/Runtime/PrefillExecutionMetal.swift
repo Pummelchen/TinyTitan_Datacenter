@@ -161,7 +161,7 @@ extension PrefillExecution {
     private func buffer<T>(_ values: [T], context: MetalContext) throws -> MTLBuffer {
         let result = try context.makeSharedBuffer(byteCount: values.count * MemoryLayout<T>.stride, allowHeap: false)
         values.withUnsafeBytes {
-            if !$0.isEmpty { _ = memcpy(result.contents(), $0.baseAddress!, $0.count) }
+            UnsafeMutableRawBufferPointer(start: result.contents(), count: result.length).copyMemory(from: $0)
         }
         return result
     }

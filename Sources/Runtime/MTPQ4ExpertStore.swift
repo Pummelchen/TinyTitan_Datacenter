@@ -106,7 +106,6 @@ public final class MTPQ4ExpertStore: @unchecked Sendable {
         bf16Bytes.withUnsafeBytes { rawIn in
             let inU16 = rawIn.bindMemory(to: UInt16.self)
             out.withUnsafeMutableBytes { rawOut in
-                let dst = rawOut.baseAddress!.assumingMemoryBound(to: UInt8.self)
                 for r in 0..<rows {
                     let rowInBase = r * cols
                     let rowOutBase = r * groupsPerRow * 36
@@ -123,18 +122,18 @@ public final class MTPQ4ExpertStore: @unchecked Sendable {
                         }
                         let scale = (maxVal > minVal) ? (maxVal - minVal) / 15.0 : 0.0
                         let invScale = (scale > 0) ? (1.0 / scale) : 0.0
-                        let tileDst = dst.advanced(by: rowOutBase + g * 36)
+                        let tileOffset = rowOutBase + g * 36
                         for j in 0..<32 {
                             let q0 = UInt8(min(15, max(0, Int(((vals[j * 2] - minVal) * invScale).rounded()))))
                             let q1 = UInt8(min(15, max(0, Int(((vals[j * 2 + 1] - minVal) * invScale).rounded()))))
-                            tileDst[j] = q0 | (q1 << 4)
+                            rawOut[tileOffset + j] = q0 | (q1 << 4)
                         }
                         let scaleBF16 = UInt16(scale.bitPattern >> 16)
                         let biasBF16 = UInt16(minVal.bitPattern >> 16)
-                        tileDst[32] = UInt8(scaleBF16 & 0xFF)
-                        tileDst[33] = UInt8(scaleBF16 >> 8)
-                        tileDst[34] = UInt8(biasBF16 & 0xFF)
-                        tileDst[35] = UInt8(biasBF16 >> 8)
+                        rawOut[tileOffset + 32] = UInt8(scaleBF16 & 0xFF)
+                        rawOut[tileOffset + 33] = UInt8(scaleBF16 >> 8)
+                        rawOut[tileOffset + 34] = UInt8(biasBF16 & 0xFF)
+                        rawOut[tileOffset + 35] = UInt8(biasBF16 >> 8)
                     }
                 }
             }
@@ -163,7 +162,8 @@ public final class MTPQ4ExpertStore: @unchecked Sendable {
             try data.withUnsafeBytes { raw in
                 var written = 0
                 while written < data.count {
-                    let n = Darwin.write(outFD, raw.baseAddress!.advanced(by: written), data.count - written)
+                    guard let base = raw.baseAddress else { throw MTPQ4ExpertStoreError.writeFailed(binURL.path, EINVAL) }
+                    let n = Darwin.write(outFD, base.advanced(by: written), data.count - written)
                     if n <= 0 { throw MTPQ4ExpertStoreError.writeFailed(binURL.path, errno) }
                     written += n
                 }

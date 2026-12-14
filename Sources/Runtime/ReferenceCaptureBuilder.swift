@@ -16,7 +16,7 @@ public extension ReferenceCapture {
     ) throws {
         let expectedTokens = promptTokenIDs + generatedTokenIDs.dropLast()
         guard !expectedTokens.isEmpty else { throw ReferenceCaptureBuilderError.positionCoverage }
-        var builders = Dictionary<Int, PositionBuilder>(
+        var builders = [Int: PositionBuilder](
             minimumCapacity: expectedTokens.count)
         for entry in trace.layers {
             guard let position = entry.position else { continue }

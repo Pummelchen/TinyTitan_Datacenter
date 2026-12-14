@@ -4,19 +4,20 @@ import XCTest
 @testable import MetalBackend
 
 final class QSAKernelTests: XCTestCase {
-    private var ctx: MetalContext!
+    private var context: MetalContext?
 
     override func setUpWithError() throws {
-        ctx = try MetalContext()
+        context = try MetalContext()
     }
 
     func testWeightedNormNeoXRoPEKV8AndOutputGateMatchCPUOracle() throws {
+        let ctx = try XCTUnwrap(context)
         let heads = 2
         let kvHeads = 1
         let dim = 256
         let rotary = 64
         let positions = [0, 3]
-        let cacheRows = positions.max()! + 1
+        let cacheRows = try XCTUnwrap(positions.max()) + 1
         let groups = dim / 64
         var rng = SplitMix64(seed: 0xA11CE)
         let qNorm = (0..<dim).map { BF16.fromFloat(0.4 + Float($0 % 7) * 0.17) }
@@ -55,7 +56,7 @@ final class QSAKernelTests: XCTestCase {
             finalQueryGateBuffer = qgB
             let kB = try buffer(keys)
             let vB = try buffer(values)
-            let cb = ctx.commandQueue.makeCommandBuffer()!
+            let cb = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
             try MetalOps.encodeQSANormRoPEAndKV8Write(
                 context: ctx, commandBuffer: cb,
                 queryGate: qgB, k: kB, v: vB,
@@ -73,11 +74,11 @@ final class QSAKernelTests: XCTestCase {
             for d in 0..<dim {
                 XCTAssertEqual(Double(actualK[d]), expectedK[d], accuracy: 2e-5)
             }
-            let expectedKQuant = Self.affine(expectedK.map(Float.init), groups: groups)
+            let expectedKQuant = try Self.affine(expectedK.map(Float.init), groups: groups)
             let actualKQ = kCache.contents().bindMemory(to: UInt8.self, capacity: cacheRows * dim)
             let actualKS = Self.halves(kScales, count: cacheRows * groups)
             let actualKB = Self.halves(kBiases, count: cacheRows * groups)
-            let expectedVQuant = Self.affine(values, groups: groups)
+            let expectedVQuant = try Self.affine(values, groups: groups)
             let actualVQ = vCache.contents().bindMemory(to: UInt8.self, capacity: cacheRows * dim)
             let actualVS = Self.halves(vScales, count: cacheRows * groups)
             let actualVB = Self.halves(vBiases, count: cacheRows * groups)
@@ -105,7 +106,7 @@ final class QSAKernelTests: XCTestCase {
         let keep: [UInt8] = (0..<cacheRows).map { positions.contains($0) ? 1 : 0 }
         let keepB = try buffer(keep)
         let outB = try ctx.makeSharedBuffer(byteCount: heads * dim * 4)
-        let cb = ctx.commandQueue.makeCommandBuffer()!
+        let cb = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
         try MetalOps.encodeQSASparseAttentionDecode(
             context: ctx, commandBuffer: cb,
             queryGate: try XCTUnwrap(finalQueryGateBuffer),
@@ -119,8 +120,8 @@ final class QSAKernelTests: XCTestCase {
         cb.waitUntilCompleted()
         XCTAssertEqual(cb.status, .completed)
         let actualOut = floats(outB, count: heads * dim)
-        let quantizedKeys = referenceKeys.map { Self.affine($0.map(Float.init), groups: groups) }
-        let quantizedValues = referenceValues.map { Self.affine($0.map(Float.init), groups: groups) }
+        let quantizedKeys = try referenceKeys.map { try Self.affine($0.map(Float.init), groups: groups) }
+        let quantizedValues = try referenceValues.map { try Self.affine($0.map(Float.init), groups: groups) }
         for h in 0..<heads {
             let query = Array(referenceQueries.suffix(heads))[h]
             let scores = positions.indices.map { t in
@@ -131,7 +132,7 @@ final class QSAKernelTests: XCTestCase {
                 }
                 return dot / sqrt(Double(dim))
             }
-            let maximum = scores.max()!
+            let maximum = try XCTUnwrap(scores.max())
             let weights = scores.map { exp($0 - maximum) }
             let denominator = weights.reduce(0, +)
             for d in 0..<dim {
@@ -147,10 +148,11 @@ final class QSAKernelTests: XCTestCase {
     }
 
     func testSparseAttentionSingleLiteralKVRow() throws {
+        let ctx = try XCTUnwrap(context)
         let dim = 64
         let queryGate = [Float](repeating: 0.5, count: dim) + [Float](repeating: 0, count: dim)
         let outB = try ctx.makeSharedBuffer(byteCount: dim * 4)
-        let cb = ctx.commandQueue.makeCommandBuffer()!
+        let cb = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
         try MetalOps.encodeQSASparseAttentionDecode(
             context: ctx, commandBuffer: cb,
             queryGate: try buffer(queryGate),
@@ -173,13 +175,14 @@ final class QSAKernelTests: XCTestCase {
     }
 
     func testSparseAttentionTwoLiteralRowsUsesNormalizedSoftmax() throws {
+        let ctx = try XCTUnwrap(context)
         let dim = 64
         let queryGate = [Float](repeating: 1, count: dim) + [Float](repeating: 0, count: dim)
         let keyScale = Float16(0.05 / 255)
         let firstValueScale = Float16(2.0 / 255)
         let secondValueScale = Float16(4.0 / 255)
         let outB = try ctx.makeSharedBuffer(byteCount: dim * 4)
-        let cb = ctx.commandQueue.makeCommandBuffer()!
+        let cb = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
         try MetalOps.encodeQSASparseAttentionDecode(
             context: ctx, commandBuffer: cb,
             queryGate: try buffer(queryGate),
@@ -206,6 +209,7 @@ final class QSAKernelTests: XCTestCase {
     }
 
     func testAffineKV8HandlesNegativeConstantZeroScaleAndPartialGroups() throws {
+        let ctx = try XCTUnwrap(context)
         let dim = 70
         let groups = 2
         var keys = (0..<dim).map { Float($0 % 17) * 0.31 - 2.4 }
@@ -216,8 +220,8 @@ final class QSAKernelTests: XCTestCase {
         }
         let ones = [UInt16](repeating: BF16.fromFloat(1), count: dim)
         let normalizedKeys = Self.normRoPE([keys], weights: ones, position: 0, rotary: 0)[0].map(Float.init)
-        let expectedK = Self.affine(normalizedKeys, groups: groups)
-        let expectedV = Self.affine(values, groups: groups)
+        let expectedK = try Self.affine(normalizedKeys, groups: groups)
+        let expectedV = try Self.affine(values, groups: groups)
         let qg = [Float](repeating: 0, count: 2 * dim)
         let kCache = try ctx.makeSharedBuffer(byteCount: dim)
         let vCache = try ctx.makeSharedBuffer(byteCount: dim)
@@ -225,7 +229,7 @@ final class QSAKernelTests: XCTestCase {
         let kBiases = try ctx.makeSharedBuffer(byteCount: groups * 2)
         let vScales = try ctx.makeSharedBuffer(byteCount: groups * 2)
         let vBiases = try ctx.makeSharedBuffer(byteCount: groups * 2)
-        let cb = ctx.commandQueue.makeCommandBuffer()!
+        let cb = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
         try MetalOps.encodeQSANormRoPEAndKV8Write(
             context: ctx, commandBuffer: cb,
             queryGate: try buffer(qg), k: try buffer(keys), v: try buffer(values),
@@ -251,6 +255,7 @@ final class QSAKernelTests: XCTestCase {
     }
 
     func testIndexerPoolsRawKeysAndSumsFourIndependentReLUHeads() throws {
+        let ctx = try XCTUnwrap(context)
         let count = 10
         let heads = 4
         let dim = 128
@@ -262,7 +267,7 @@ final class QSAKernelTests: XCTestCase {
         let kNorm = (0..<dim).map { BF16.fromFloat(0.7 + Float($0 % 6) * 0.09) }
         let blocks = (count + ratio - 1) / ratio
         let scoresB = try ctx.makeSharedBuffer(byteCount: blocks * 4)
-        let cb = ctx.commandQueue.makeCommandBuffer()!
+        let cb = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
         try MetalOps.encodeQSAIndexerPoolScore(
             context: ctx, commandBuffer: cb,
             qIdx: try buffer(query), rawKeys: try buffer(raw),
@@ -300,6 +305,7 @@ final class QSAKernelTests: XCTestCase {
     }
 
     func testFinalizedPooledAndRaggedIndexerBlocksMatchLongContextSelectionReference() throws {
+        let ctx = try XCTUnwrap(context)
         let finalized = 514
         let rawCount = 3
         let visible = finalized * 4 + rawCount
@@ -316,7 +322,7 @@ final class QSAKernelTests: XCTestCase {
         let blockCount = finalized + 1
         let scoresB = try ctx.makeSharedBuffer(byteCount: blockCount * 4)
         let keepB = try ctx.makeSharedBuffer(byteCount: visible)
-        let cb = ctx.commandQueue.makeCommandBuffer()!
+        let cb = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
         try MetalOps.encodeQSAIndexerPooledScore(
             context: ctx, commandBuffer: cb,
             qIdx: try buffer(query), pooledKeys: try buffer(pooled), rawCurrentKeys: try buffer(raw),
@@ -386,11 +392,12 @@ final class QSAKernelTests: XCTestCase {
     }
 
     func testIndexerSelectionMatchesDenseBoundaryTiesPartialBudgetAndRaggedTail() throws {
+        let ctx = try XCTUnwrap(context)
         for visible in [2051, 2052, 2055] {
             let blocks = (visible + 3) / 4
             let scoresB = try buffer([Float](repeating: 2, count: blocks))
             let keepB = try ctx.makeSharedBuffer(byteCount: visible)
-            let cb = ctx.commandQueue.makeCommandBuffer()!
+            let cb = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
             try MetalOps.encodeQSAIndexerSelect(
                 context: ctx, commandBuffer: cb,
                 scores: scoresB, keep: keepB,
@@ -422,12 +429,13 @@ final class QSAKernelTests: XCTestCase {
 
 
     func testIndexerSelectionRanksDistinctScoresDescending() throws {
+        let ctx = try XCTUnwrap(context)
         let visible = 2055
         let blockCount = (visible + 3) / 4
         let scores = (0..<blockCount).map { Float(($0 * 37) % blockCount) }
         let scoresB = try buffer(scores)
         let keepB = try ctx.makeSharedBuffer(byteCount: visible)
-        let cb = ctx.commandQueue.makeCommandBuffer()!
+        let cb = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
         try MetalOps.encodeQSAIndexerSelect(
             context: ctx, commandBuffer: cb,
             scores: scoresB, keep: keepB,
@@ -456,6 +464,7 @@ final class QSAKernelTests: XCTestCase {
     }
 
     func testQSAVTileDecodeMatchesBaseKernelZeroULP() throws {
+        let ctx = try XCTUnwrap(context)
         let hq = 6
         let hkv = 1
         let dim = 256
@@ -485,9 +494,9 @@ final class QSAKernelTests: XCTestCase {
         for visible in [1, 7, 12, 64, 129, 320, 576] {
             memset(outRefB.contents(), 0, hq * dim * 4)
             memset(outVTileB.contents(), 0, hq * dim * 4)
-            let cb = ctx.commandQueue.makeCommandBuffer()!
+            let cb = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
             do {
-                let enc = cb.makeComputeCommandEncoder()!
+                let enc = try XCTUnwrap(cb.makeComputeCommandEncoder())
                 var hqU = UInt32(hq)
                 var hkvU = UInt32(hkv)
                 var hdU = UInt32(dim)
@@ -564,15 +573,15 @@ final class QSAKernelTests: XCTestCase {
         }
     }
 
-    private static func affine(_ source: [Float], groups: Int) -> (q: [UInt8], scale: [Float16], bias: [Float16]) {
+    private static func affine(_ source: [Float], groups: Int) throws -> (q: [UInt8], scale: [Float16], bias: [Float16]) {
         var q = [UInt8](repeating: 0, count: source.count)
         var scales = [Float16](repeating: 0, count: groups)
         var biases = [Float16](repeating: 0, count: groups)
         for group in 0..<groups {
             let first = group * 64
             let last = min(first + 64, source.count)
-            let lo = source[first..<last].min()!
-            let hi = source[first..<last].max()!
+            let lo = try XCTUnwrap(source[first..<last].min())
+            let hi = try XCTUnwrap(source[first..<last].max())
             let scale = Float16(hi > lo ? (hi - lo) / 255 : 0)
             let bias = Float16(lo)
             scales[group] = scale
@@ -606,8 +615,9 @@ final class QSAKernelTests: XCTestCase {
     }
 
     private func buffer<T>(_ values: [T]) throws -> MTLBuffer {
+        let ctx = try XCTUnwrap(context)
         let result = try ctx.makeSharedBuffer(byteCount: values.count * MemoryLayout<T>.stride)
-        values.withUnsafeBytes { _ = memcpy(result.contents(), $0.baseAddress!, $0.count) }
+        try values.withUnsafeBytes { _ = try memcpy(result.contents(), XCTUnwrap($0.baseAddress), $0.count) }
         return result
     }
 

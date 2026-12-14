@@ -196,10 +196,6 @@ public protocol DistributedModelRunnerBackend: AnyObject {
 }
 
 extension DistributedModelRunnerBackend {
-    public var anePrefillActive: Bool {
-        get { false }
-        set {}
-    }
     public func rewindPLEPreviousTokens(to count: Int) {}
     public func checkpointDescriptor() throws -> DistributedCheckpointDescriptor { .unspecified }
     public var requiresCompleteCheckpointIdentity: Bool { true }
@@ -672,8 +668,9 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                 prevLayer = layer
                 prevMOEBuf = moeBuf
             }
+            guard let prevLayer, let prevMOEBuf else { throw DistributedModelRunnerError.missingGeneratedToken }
             decision = try prodBackend.finalDecisionFromGPUBuffer(
-                pendingMLPWriteLayer: 47, pendingMOEBuf: prevMOEBuf!
+                pendingMLPWriteLayer: prevLayer, pendingMOEBuf: prevMOEBuf
             )
             gpuResidualDirty = true
         } else {

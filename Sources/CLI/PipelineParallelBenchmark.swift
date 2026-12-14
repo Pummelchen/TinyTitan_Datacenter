@@ -75,7 +75,8 @@ public enum PipelineParallelBenchmark {
                 wholeReader = nil
             }
             slabBuf = try ctx.makeSharedBuffer(byteCount: 12 * slotStride)
-            descBuf = try ctx.makeSharedBuffer(byteCount: 10 * MemoryLayout<FusedSliceDescriptor>.stride)
+            let descriptors = try ctx.makeSharedBuffer(byteCount: 10 * MemoryLayout<FusedSliceDescriptor>.stride)
+            descBuf = descriptors
             xBuf = try ctx.makeSharedBuffer(byteCount: 2560 * 4)
             hiddenBuf = try ctx.makeSharedBuffer(byteCount: 10 * channelCount * 4)
             outBuf = try ctx.makeSharedBuffer(byteCount: 2560 * 4)
@@ -88,8 +89,9 @@ public enum PipelineParallelBenchmark {
                     channelCount: UInt32(channelCount), hiddenOffset: UInt32(s * channelCount), routingWeight: 0.1
                 ))
             }
-            _ = descs.withUnsafeBytes { raw in
-                memcpy(descBuf!.contents(), raw.baseAddress!, raw.count)
+            descs.withUnsafeBytes { raw in
+                UnsafeMutableRawBufferPointer(start: descriptors.contents(), count: descriptors.length)
+                    .copyMemory(from: raw)
             }
         } else {
             q3Store = nil; wholeReader = nil; slabBuf = nil; descBuf = nil; xBuf = nil; hiddenBuf = nil; outBuf = nil
@@ -149,9 +151,12 @@ public enum PipelineParallelBenchmark {
             try runLocal12LayerStage(step: step)
             try sendBuf.withUnsafeBytes { sRaw in
                 try recvBuf.withUnsafeMutableBytes { rRaw in
+                    guard let sRawBase = sRaw.baseAddress, let rRawBase = rRaw.baseAddress else {
+                        throw TransportError.invalidElementCount(0)
+                    }
                     try ring.pipelineShift(
-                        send: sRaw.baseAddress!,
-                        recv: rRaw.baseAddress!,
+                        send: sRawBase,
+                        recv: rRawBase,
                         byteCount: effectivePayloadBytes,
                         layer: UInt8(step & 0xFF)
                     )
@@ -167,9 +172,12 @@ public enum PipelineParallelBenchmark {
             let s0 = DispatchTime.now().uptimeNanoseconds
             try sendBuf.withUnsafeBytes { sRaw in
                 try recvBuf.withUnsafeMutableBytes { rRaw in
+                    guard let sRawBase = sRaw.baseAddress, let rRawBase = rRaw.baseAddress else {
+                        throw TransportError.invalidElementCount(0)
+                    }
                     try ring.pipelineShift(
-                        send: sRaw.baseAddress!,
-                        recv: rRaw.baseAddress!,
+                        send: sRawBase,
+                        recv: rRawBase,
                         byteCount: effectivePayloadBytes,
                         layer: UInt8(step & 0xFF)
                     )

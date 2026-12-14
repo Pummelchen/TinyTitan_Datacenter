@@ -126,7 +126,7 @@ final class OpenAIServerTests: XCTestCase {
          "image_url":{"url":"data:image/gif;base64,\(gif)"}}]}
         """.utf8)
         let message = try JSONDecoder().decode(OpenAIChatMessage.self, from: body)
-        XCTAssertEqual(message.attachments, [.image(Data(base64Encoded: gif)!)])
+        XCTAssertEqual(message.attachments, [.image(try XCTUnwrap(Data(base64Encoded: gif)))])
     }
 
     func testTextOnlyModelAdvertisesNoMedia() throws {
@@ -415,7 +415,7 @@ final class OpenAIServerTests: XCTestCase {
             try? server.acceptOne()
             exp.fulfill()
         }
-        let url = URL(string: "http://127.0.0.1:\(server.port)/v1/models")!
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(server.port)/v1/models"))
         let data = try Data(contentsOf: url)
         wait(for: [exp], timeout: 5.0)
         let decoded = try JSONDecoder().decode(OpenAIModelList.self, from: data)
@@ -1354,8 +1354,8 @@ final class OpenAIServerTests: XCTestCase {
         let bytes = [UInt8](request)
         var offset = 0
         while offset < bytes.count {
-            let written = bytes.withUnsafeBytes { pointer in
-                Darwin.write(client, pointer.baseAddress! + offset, bytes.count - offset)
+            let written = try bytes.withUnsafeBytes { pointer in
+                try Darwin.write(client, XCTUnwrap(pointer.baseAddress) + offset, bytes.count - offset)
             }
             XCTAssertGreaterThan(written, 0)
             offset += written

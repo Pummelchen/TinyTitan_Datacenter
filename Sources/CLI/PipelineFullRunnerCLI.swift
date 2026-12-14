@@ -125,9 +125,12 @@ public enum PipelineFullRunnerCLI {
         var gathered = [Float16](repeating: 0, count: localHeads.count * 4) // 2,560 Float16
         try localHeads.withUnsafeBytes { sRaw in
             try gathered.withUnsafeMutableBytes { gRaw in
+                guard let sRawBase = sRaw.baseAddress, let gRawBase = gRaw.baseAddress else {
+                    throw TransportError.invalidElementCount(0)
+                }
                 try ring.allGather(
-                    local: sRaw.baseAddress!,
-                    output: gRaw.baseAddress!,
+                    local: sRawBase,
+                    output: gRawBase,
                     chunkBytes: localBytes,
                     layer: layerTag
                 )
@@ -146,7 +149,10 @@ public enum PipelineFullRunnerCLI {
         var gathered = [Int32](repeating: 0, count: 4)
         try withUnsafeBytes(of: &sendVal) { sRaw in
             try gathered.withUnsafeMutableBytes { gRaw in
-                try ring.allGather(local: sRaw.baseAddress!, output: gRaw.baseAddress!, chunkBytes: 4, layer: layerTag)
+                guard let sRawBase = sRaw.baseAddress, let gRawBase = gRaw.baseAddress else {
+                    throw TransportError.invalidElementCount(0)
+                }
+                try ring.allGather(local: sRawBase, output: gRawBase, chunkBytes: 4, layer: layerTag)
             }
         }
         return Int(gathered[3]) // Stage 3 owns lm_head argmax
@@ -184,8 +190,11 @@ public enum PipelineFullRunnerCLI {
                 if activeStage < 3 {
                     try sendBuf.withUnsafeBytes { sRaw in
                         try recvBuf.withUnsafeMutableBytes { rRaw in
+                            guard let sRawBase = sRaw.baseAddress, let rRawBase = rRaw.baseAddress else {
+                                throw TransportError.invalidElementCount(0)
+                            }
                             try ring.pipelineShift(
-                                send: sRaw.baseAddress!, recv: rRaw.baseAddress!,
+                                send: sRawBase, recv: rRawBase,
                                 byteCount: wideBytes, layer: UInt8(activeStage)
                             )
                         }
@@ -330,7 +339,10 @@ public enum PipelineFullRunnerCLI {
             var gatheredPLEBatch = [Float16](repeating: 0, count: microBatch * 16 * 160)
             try localPLEBatch.withUnsafeBytes { sRaw in
                 try gatheredPLEBatch.withUnsafeMutableBytes { gRaw in
-                    try ring.allGather(local: sRaw.baseAddress!, output: gRaw.baseAddress!, chunkBytes: pleChunkBytes, layer: UInt8(step & 0xFF))
+                    guard let sRawBase = sRaw.baseAddress, let gRawBase = gRaw.baseAddress else {
+                        throw TransportError.invalidElementCount(0)
+                    }
+                    try ring.allGather(local: sRawBase, output: gRawBase, chunkBytes: pleChunkBytes, layer: UInt8(step & 0xFF))
                 }
             }
             pleNs &+= DispatchTime.now().uptimeNanoseconds - tPLE0
@@ -381,9 +393,12 @@ public enum PipelineFullRunnerCLI {
                 }
                 let tRing0 = DispatchTime.now().uptimeNanoseconds
                 try mixerHidden.withUnsafeMutableBytes { mRaw in
+                    guard let mRawBase = mRaw.baseAddress else {
+                        throw TransportError.invalidElementCount(0)
+                    }
                     try ring.broadcastFast(
-                        root: Rank(rawValue: 3)!,
-                        buffer: mRaw.baseAddress!,
+                        root: Rank.three,
+                        buffer: mRawBase,
                         byteCount: microBatch * PipelineStageFullEngine.hiddenDim * 2,
                         layer: UInt8((step + 96) & 0xFF)
                     )
@@ -409,7 +424,10 @@ public enum PipelineFullRunnerCLI {
                 let tGather0 = DispatchTime.now().uptimeNanoseconds
                 try localPairBytes.withUnsafeBytes { sRaw in
                     try allPairBytes.withUnsafeMutableBytes { gRaw in
-                        try ring.allGather(local: sRaw.baseAddress!, output: gRaw.baseAddress!, chunkBytes: microBatch * 8, layer: UInt8((step + 128) & 0xFF))
+                        guard let sRawBase = sRaw.baseAddress, let gRawBase = gRaw.baseAddress else {
+                            throw TransportError.invalidElementCount(0)
+                        }
+                        try ring.allGather(local: sRawBase, output: gRawBase, chunkBytes: microBatch * 8, layer: UInt8((step + 128) & 0xFF))
                     }
                 }
                 let dtGather = DispatchTime.now().uptimeNanoseconds - tGather0
@@ -419,13 +437,16 @@ public enum PipelineFullRunnerCLI {
                 let tShift0 = DispatchTime.now().uptimeNanoseconds
                 try sendResiduals.withUnsafeBytes { sRaw in
                     try recvResiduals.withUnsafeMutableBytes { rRaw in
+                        guard let sRawBase = sRaw.baseAddress, let rRawBase = rRaw.baseAddress else {
+                            throw TransportError.invalidElementCount(0)
+                        }
                         var off = 0
                         var cIdx = 0
                         while off < shiftPayloadBytes {
                             let len = min(maxChunk, shiftPayloadBytes - off)
                             try ring.pipelineShiftOpenChain(
-                                send: sRaw.baseAddress!.advanced(by: off),
-                                recv: rRaw.baseAddress!.advanced(by: off),
+                                send: sRawBase.advanced(by: off),
+                                recv: rRawBase.advanced(by: off),
                                 byteCount: len,
                                 layer: UInt8((step + 64 + cIdx) & 0xFF)
                             )
@@ -497,13 +518,16 @@ public enum PipelineFullRunnerCLI {
             if !shiftAlreadyDone {
                 try sendResiduals.withUnsafeBytes { sRaw in
                     try recvResiduals.withUnsafeMutableBytes { rRaw in
+                        guard let sRawBase = sRaw.baseAddress, let rRawBase = rRaw.baseAddress else {
+                            throw TransportError.invalidElementCount(0)
+                        }
                         var off = 0
                         var cIdx = 0
                         while off < shiftPayloadBytes {
                             let len = min(maxChunk, shiftPayloadBytes - off)
                             try ring.pipelineShiftOpenChain(
-                                send: sRaw.baseAddress!.advanced(by: off),
-                                recv: rRaw.baseAddress!.advanced(by: off),
+                                send: sRawBase.advanced(by: off),
+                                recv: rRawBase.advanced(by: off),
                                 byteCount: len,
                                 layer: UInt8((step + 64 + cIdx) & 0xFF)
                             )
@@ -521,7 +545,10 @@ public enum PipelineFullRunnerCLI {
             } else {
                 try stage3NextTokens.withUnsafeBytes { sRaw in
                     try gatheredToks.withUnsafeMutableBytes { gRaw in
-                        try ring.allGather(local: sRaw.baseAddress!, output: gRaw.baseAddress!, chunkBytes: microBatch * 4, layer: UInt8((step + 128) & 0xFF))
+                        guard let sRawBase = sRaw.baseAddress, let gRawBase = gRaw.baseAddress else {
+                            throw TransportError.invalidElementCount(0)
+                        }
+                        try ring.allGather(local: sRawBase, output: gRawBase, chunkBytes: microBatch * 4, layer: UInt8((step + 128) & 0xFF))
                     }
                 }
                 let dtBcast = DispatchTime.now().uptimeNanoseconds - tRing0

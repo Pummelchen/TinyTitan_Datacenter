@@ -628,7 +628,21 @@ public final class NVMeSliceReader: @unchecked Sendable {
         cursorLock.unlock()
 
         decompWorkers[dLane].async { [self] in
-            let slotPtr = self.compStagingBase!.advanced(by: stageSlot * Self.compStagingStride)
+            // The queue retains the reader and owns this staging slot until release.
+            defer {
+                self.compLock.lock()
+                self.compFreeSlots.append(stageSlot)
+                self.compLock.unlock()
+                compSem.signal()
+                handle.group.leave()
+            }
+            guard let base = self.compStagingBase else {
+                handle.record(NVMeReaderError.lzmeshDecodeFailed(
+                    offset: req.fileOffset, expected: req.lzmeshRawOutputBytes, actual: 0
+                ))
+                return
+            }
+            let slotPtr = base.advanced(by: stageSlot * Self.compStagingStride)
             let scratch = self.decompScratches[dLane]
             let decoded = compression_decode_buffer(
                 req.destination.assumingMemoryBound(to: UInt8.self),
@@ -638,11 +652,6 @@ public final class NVMeSliceReader: @unchecked Sendable {
                 scratch,
                 Self.lzmeshAlgorithm
             )
-            self.compLock.lock()
-            self.compFreeSlots.append(stageSlot)
-            self.compLock.unlock()
-            compSem.signal()
-
             if decoded != req.lzmeshRawOutputBytes {
                 handle.record(NVMeReaderError.lzmeshDecodeFailed(
                     offset: req.fileOffset,
@@ -650,7 +659,6 @@ public final class NVMeSliceReader: @unchecked Sendable {
                     actual: decoded
                 ))
             }
-            handle.group.leave()
         }
     }
 

@@ -46,7 +46,7 @@ final class MTPOverlayTests: XCTestCase {
                 XCTAssertEqual(placement.shape.dimensions, tensor.shape.map(UInt64.init))
                 XCTAssertNil(placement.logicalRange)
                 XCTAssertEqual(placement.authoritativeOwner, Rank(rawValue: 0))
-                XCTAssertEqual(placement.physicalReplicas, [1, 2, 3].map { Rank(rawValue: UInt8($0))! })
+                XCTAssertEqual(placement.physicalReplicas, [Rank.one, Rank.two, Rank.three])
                 let data = try read(
                     overlay.root.appendingPathComponent(placement.payloadPath.rawValue),
                     offset: placement.payloadRange.offset,
@@ -148,7 +148,7 @@ final class MTPOverlayTests: XCTestCase {
     }
 
     private func directoryContents(_ root: URL) throws -> [String: Data] {
-        let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)!
+        let enumerator = try XCTUnwrap(FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil))
         var result: [String: Data] = [:]
         for case let url as URL in enumerator {
             var directory: ObjCBool = false
@@ -168,8 +168,8 @@ final class MTPOverlayTests: XCTestCase {
     }
 
     private func writeTamperedManifest(_ manifest: MTPOverlayManifest, to root: URL) throws {
-        var object = try JSONSerialization.jsonObject(with: manifest.canonicalEncoding()) as! [String: Any]
-        var placements = object["placements"] as! [[String: Any]]
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: manifest.canonicalEncoding()) as? [String: Any])
+        var placements = try XCTUnwrap(object["placements"] as? [[String: Any]])
         placements.append(placements[0])
         object["placements"] = placements
         try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])

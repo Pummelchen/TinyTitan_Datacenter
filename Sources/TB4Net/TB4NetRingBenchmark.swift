@@ -161,8 +161,11 @@ public enum TB4NetRingBenchmark {
             var reduced = reduceInput(rank: Int(configuration.rank.rawValue), round: round, payloadSize: configuration.payloadSizeBytes)
             let reduceStart = DispatchTime.now().uptimeNanoseconds
             try reduced.withUnsafeMutableBufferPointer { buffer in
+                guard let bufferBase = buffer.baseAddress else {
+                    throw TransportError.invalidElementCount(0)
+                }
                 try connection.transport.allReduceFP32(
-                    inPlace: buffer.baseAddress!,
+                    inPlace: bufferBase,
                     count: buffer.count,
                     layer: UInt8(truncatingIfNeeded: round)
                 )
@@ -179,9 +182,12 @@ public enum TB4NetRingBenchmark {
             let gatherStart = DispatchTime.now().uptimeNanoseconds
             try gathered.withUnsafeBytes { source in
                 try gatherOutput.withUnsafeMutableBytes { output in
+                    guard let sourceBase = source.baseAddress, let outputBase = output.baseAddress else {
+                        throw TransportError.invalidElementCount(0)
+                    }
                     try connection.transport.allGather(
-                        local: source.baseAddress!,
-                        output: output.baseAddress!,
+                        local: sourceBase,
+                        output: outputBase,
                         chunkBytes: configuration.payloadSizeBytes,
                         layer: UInt8(truncatingIfNeeded: round)
                     )

@@ -26,9 +26,9 @@ final class MTPQ4ExpertStoreTests: XCTestCase {
         for c in 0..<cols { x[c] = Float((c % 7) - 3) * 0.25 }
 
         let tilesBuf = try context.makeSharedBuffer(byteCount: q4.count)
-        _ = q4.withUnsafeBytes { memcpy(tilesBuf.contents(), $0.baseAddress!, q4.count) }
+        _ = try q4.withUnsafeBytes { try memcpy(tilesBuf.contents(), XCTUnwrap($0.baseAddress), q4.count) }
         let xBuf = try context.makeSharedBuffer(byteCount: cols * 4)
-        _ = x.withUnsafeBytes { memcpy(xBuf.contents(), $0.baseAddress!, cols * 4) }
+        _ = try x.withUnsafeBytes { try memcpy(xBuf.contents(), XCTUnwrap($0.baseAddress), cols * 4) }
         let yBuf = try context.makeSharedBuffer(byteCount: rows * 4)
 
         guard let cb = context.commandQueue.makeCommandBuffer() else {

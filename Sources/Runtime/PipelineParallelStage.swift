@@ -76,9 +76,12 @@ public final class PipelineParallelCoordinator {
         }
         try sendBuffer.withUnsafeBytes { sRaw in
             try recvBuffer.withUnsafeMutableBytes { rRaw in
+                guard let sRawBase = sRaw.baseAddress, let rRawBase = rRaw.baseAddress else {
+                    throw TransportError.invalidElementCount(0)
+                }
                 try transport.pipelineShift(
-                    send: sRaw.baseAddress!,
-                    recv: rRaw.baseAddress!,
+                    send: sRawBase,
+                    recv: rRawBase,
                     byteCount: PipelineStageAssignment.residualBytesFP16,
                     layer: tickID
                 )

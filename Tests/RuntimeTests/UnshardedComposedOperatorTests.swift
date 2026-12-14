@@ -184,8 +184,8 @@ final class UnshardedComposedOperatorTests: XCTestCase {
         XCTAssertEqual(last?.scores.count, 2)
     }
 
-    func testQSASelectionMatchesTailBoundaryAndLowerBlockTies() {
-        let geometry = try! UnshardedGeometryTests.validGeometry()
+    func testQSASelectionMatchesTailBoundaryAndLowerBlockTies() throws {
+        let geometry = try UnshardedGeometryTests.validGeometry()
         XCTAssertEqual(
             UnshardedOperators.select(scores: [Float](repeating: 1, count: 513), visible: 2051, geometry: geometry),
             Array(0..<2051)

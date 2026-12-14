@@ -231,12 +231,13 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
         let status: Int32
         if messageLength <= 8_832 && wtIsL2InlineCapable(channel) != 0 {
             var hdrBuf = (UInt64(0), UInt64(0), UInt64(0), UInt64(0))
-            status = withUnsafeMutableBytes(of: &hdrBuf) { rawHdr in
-                header.encode(into: rawHdr.baseAddress!)
+            status = withUnsafeMutablePointer(to: &hdrBuf) { pointer in
+                let rawHdr = UnsafeMutableRawPointer(pointer)
+                header.encode(into: rawHdr)
                 return wtSendParts(
                     channel,
                     tid,
-                    rawHdr.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                    rawHdr.assumingMemoryBound(to: UInt8.self),
                     WireFrameHeader.byteCount,
                     payload?.assumingMemoryBound(to: UInt8.self),
                     payloadLength

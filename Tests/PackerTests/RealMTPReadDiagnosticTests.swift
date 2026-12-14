@@ -87,7 +87,7 @@ final class RealMTPReadDiagnosticTests: XCTestCase {
             shape: entry.shape.map(UInt64.init),
             logicalRange: nil,
             payloadPath: "payloads/dense.bin",
-            owner: Rank(rawValue: 0)!
+            owner: Rank.zero
         )
         try writer.closeFiles()
         let writtenURL = writeRoot.appendingPathComponent("payloads/dense.bin")

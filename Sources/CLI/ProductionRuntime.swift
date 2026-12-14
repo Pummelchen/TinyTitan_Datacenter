@@ -193,7 +193,7 @@ final class ProductionRuntime {
                 throw PackageError.inconsistentLogicalGeometry(tensor.rawValue)
             }
             let whole = placements.filter { $0.logicalRange == nil }
-            let ranged = placements.filter { $0.logicalRange != nil }
+            let ranged = placements.compactMap(\.logicalRange)
             guard whole.isEmpty || ranged.isEmpty else {
                 throw PackageError.mixedLogicalCoverage(tensor.rawValue)
             }
@@ -205,11 +205,8 @@ final class ProductionRuntime {
             guard !ranged.isEmpty else { continue }
             let extent = first.shape.dimensions[first.logicalDimension]
             var previousEnd: UInt64?
-            for placement in ranged.sorted(by: {
-                ($0.logicalRange!.offset, $0.logicalRange!.length)
-                    < ($1.logicalRange!.offset, $1.logicalRange!.length)
-            }) {
-                guard let range = placement.logicalRange, range.length > 0, range.end <= extent else {
+            for range in ranged.sorted(by: { ($0.offset, $0.length) < ($1.offset, $1.length) }) {
+                guard range.length > 0, range.end <= extent else {
                     throw DistributedBackendError.invalidPlacement(
                         "invalid local logical coverage for \(tensor.rawValue)"
                     )
@@ -228,7 +225,7 @@ final class ProductionRuntime {
     ) throws {
         let maxManifestBytes = 32 * 1024 * 1024
         let localData = try JSONEncoder().encode(localManifest)
-        guard localData.count > 0, localData.count <= maxManifestBytes else {
+        guard !localData.isEmpty, localData.count <= maxManifestBytes else {
             throw DistributedBackendError.invalidPlacement("local manifest size out of bounds")
         }
 

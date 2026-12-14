@@ -174,7 +174,7 @@ public enum MTPOverlayPacker {
         let staging = finals.map { output.appendingPathComponent(".\($0.lastPathComponent).staging-\(runID)") }
         let writers = try staging.map { try V3PackageWriter(root: $0) }
         do {
-            let owner = Rank(rawValue: 0)!
+            let owner = Rank.zero
             let replicas = Array(V3PackageWriter.allRanks.dropFirst())
             for tensor in tensors {
                 for rank in V3PackageWriter.allRanks {
@@ -285,8 +285,9 @@ public enum MTPOverlayPacker {
         writers: [V3PackageWriter], identity: MTPOverlayClusterIdentity
     ) throws -> [MTPOverlayManifest] {
         try writers.enumerated().map { index, writer in
-            try MTPOverlayManifest(
-                node: NodeID(name: "node\(index + 1)"), rank: Rank(rawValue: UInt8(index))!,
+            let node = try NodeID(name: "node\(index + 1)")
+            return try MTPOverlayManifest(
+                node: node, rank: node.rank,
                 clusterIdentity: identity, capabilities: V3PackageCapabilities(mtpStatus: .presentPacked),
                 placements: writer.placements
             )

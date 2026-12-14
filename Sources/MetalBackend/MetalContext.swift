@@ -914,21 +914,21 @@ public final class MetalContext: @unchecked Sendable {
                 commandBuffer.commit()
                 return (UInt64(slot) << 32) | UInt64(t32)
             }
-            fallthrough
         case .sharedEvent:
-            if onSeparateSpecQueue {
-                asyncSpecEventCounter &+= 1
-                let ticket = asyncSpecEventCounter
-                commandBuffer.encodeSignalEvent(specCompletionEvent, value: ticket)
-                commandBuffer.commit()
-                return (UInt64(0xFE) << 56) | (ticket & 0x00FF_FFFF_FFFF_FFFF)
-            } else {
-                asyncMainEventCounter &+= 1
-                let ticket = asyncMainEventCounter
-                commandBuffer.encodeSignalEvent(asyncMainCompletionEvent, value: ticket)
-                commandBuffer.commit()
-                return (UInt64(0xFD) << 56) | (ticket & 0x00FF_FFFF_FFFF_FFFF)
-            }
+            break
+        }
+        if onSeparateSpecQueue {
+            asyncSpecEventCounter &+= 1
+            let ticket = asyncSpecEventCounter
+            commandBuffer.encodeSignalEvent(specCompletionEvent, value: ticket)
+            commandBuffer.commit()
+            return (UInt64(0xFE) << 56) | (ticket & 0x00FF_FFFF_FFFF_FFFF)
+        } else {
+            asyncMainEventCounter &+= 1
+            let ticket = asyncMainEventCounter
+            commandBuffer.encodeSignalEvent(asyncMainCompletionEvent, value: ticket)
+            commandBuffer.commit()
+            return (UInt64(0xFD) << 56) | (ticket & 0x00FF_FFFF_FFFF_FFFF)
         }
     }
 
@@ -1065,38 +1065,37 @@ public final class MetalContext: @unchecked Sendable {
                     spinNanoseconds: spinNanoseconds
                 )
             }
-            fallthrough
-
         case .sharedEvent:
-            sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
-            completionCounter &+= 1
-            let ticket = completionCounter
-            commandBuffer.encodeSignalEvent(gpuCompletionEvent, value: ticket)
-            if prof { cp.record(op: .cpuGPUSubmit, flags: CausalEventFlags.instant) }
-            commandBuffer.commit()
-            if prof { cp.record(op: .cpuSyncWait, flags: CausalEventFlags.start, auxID: 0) }
-            if gpuCompletionEvent.signaledValue >= ticket {
-                memoryAcquireFence()
-                return true
-            }
-            if spinNanoseconds == 0 {
+            break
+        }
+        sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
+        completionCounter &+= 1
+        let ticket = completionCounter
+        commandBuffer.encodeSignalEvent(gpuCompletionEvent, value: ticket)
+        if prof { cp.record(op: .cpuGPUSubmit, flags: CausalEventFlags.instant) }
+        commandBuffer.commit()
+        if prof { cp.record(op: .cpuSyncWait, flags: CausalEventFlags.start, auxID: 0) }
+        if gpuCompletionEvent.signaledValue >= ticket {
+            memoryAcquireFence()
+            return true
+        }
+        if spinNanoseconds == 0 {
+            timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
+            commandBuffer.waitUntilCompleted()
+            return false
+        }
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
+        var iter = 0
+        while gpuCompletionEvent.signaledValue < ticket {
+            iter &+= 1
+            if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
                 timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
                 commandBuffer.waitUntilCompleted()
                 return false
             }
-            let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
-            var iter = 0
-            while gpuCompletionEvent.signaledValue < ticket {
-                iter &+= 1
-                if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
-                    timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
-                    commandBuffer.waitUntilCompleted()
-                    return false
-                }
-            }
-            memoryAcquireFence()
-            return true
         }
+        memoryAcquireFence()
+        return true
     }
 
     /// Commits `commandBuffer`, runs `whileWaiting` on the CPU while the GPU executes, and spin-waits.
@@ -1163,42 +1162,41 @@ public final class MetalContext: @unchecked Sendable {
                     spinNanoseconds: spinNanoseconds
                 )
             }
-            fallthrough
-
         case .sharedEvent:
-            sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
-            completionCounter &+= 1
-            let ticket = completionCounter
-            commandBuffer.encodeSignalEvent(gpuCompletionEvent, value: ticket)
-            if prof { cp.record(op: .cpuGPUSubmit, flags: CausalEventFlags.instant) }
-            commandBuffer.commit()
-            try whileWaiting()
-            if prof {
-                waitStarted = true
-                cp.record(op: .cpuSyncWait, flags: CausalEventFlags.start, auxID: 0)
-            }
-            if gpuCompletionEvent.signaledValue >= ticket {
-                memoryAcquireFence()
-                return true
-            }
-            if spinNanoseconds == 0 {
+            break
+        }
+        sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
+        completionCounter &+= 1
+        let ticket = completionCounter
+        commandBuffer.encodeSignalEvent(gpuCompletionEvent, value: ticket)
+        if prof { cp.record(op: .cpuGPUSubmit, flags: CausalEventFlags.instant) }
+        commandBuffer.commit()
+        try whileWaiting()
+        if prof {
+            waitStarted = true
+            cp.record(op: .cpuSyncWait, flags: CausalEventFlags.start, auxID: 0)
+        }
+        if gpuCompletionEvent.signaledValue >= ticket {
+            memoryAcquireFence()
+            return true
+        }
+        if spinNanoseconds == 0 {
+            timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
+            commandBuffer.waitUntilCompleted()
+            return false
+        }
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
+        var iter = 0
+        while gpuCompletionEvent.signaledValue < ticket {
+            iter &+= 1
+            if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
                 timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
                 commandBuffer.waitUntilCompleted()
                 return false
             }
-            let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
-            var iter = 0
-            while gpuCompletionEvent.signaledValue < ticket {
-                iter &+= 1
-                if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
-                    timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
-                    commandBuffer.waitUntilCompleted()
-                    return false
-                }
-            }
-            memoryAcquireFence()
-            return true
         }
+        memoryAcquireFence()
+        return true
     }
 
     private var hostToGPUCounter: UInt64 = 0

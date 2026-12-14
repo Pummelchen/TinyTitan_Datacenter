@@ -231,8 +231,11 @@ extension BidirectionalRingTransport: DistributedRoutedActivationAllGathering {
         var output = [Float16](repeating: 0, count: local.count * 4)
         try local.withUnsafeBytes { source in
             try output.withUnsafeMutableBytes { destination in
+                guard let sourceBase = source.baseAddress, let destinationBase = destination.baseAddress else {
+                    throw TransportError.invalidElementCount(0)
+                }
                 try allGather(
-                    local: source.baseAddress!, output: destination.baseAddress!,
+                    local: sourceBase, output: destinationBase,
                     chunkBytes: source.count, layer: layer
                 )
             }
@@ -1416,12 +1419,12 @@ public final class DistributedLayerExecutor {
         let intermediateWidth = Int(SlicedExpertLayout.intermediateWidth)
         var output = [Float16](repeating: 0, count: Self.topK * intermediateWidth)
         for (routeSlot, routed) in slices.enumerated() {
-            for sourceRank in UInt8(0)..<4 {
+            for sourceRank in Rank.allCases {
                 let slice = try layout.routedSlice(
-                    layer: layer, expert: UInt16(routed.route.expertID), rank: Rank(rawValue: sourceRank)!
+                    layer: layer, expert: UInt16(routed.route.expertID), rank: sourceRank
                 )
                 let count = Int(slice.channelCount)
-                let source = Int(sourceRank) * rankValueCount + routeSlot * sliceStride
+                let source = Int(sourceRank.rawValue) * rankValueCount + routeSlot * sliceStride
                 let destination = routeSlot * intermediateWidth + Int(slice.channelStart)
                 output.replaceSubrange(
                     destination..<(destination + count),

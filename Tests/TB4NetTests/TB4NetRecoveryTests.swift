@@ -15,7 +15,7 @@ final class TB4NetRecoveryTests: XCTestCase {
         let stopped = expectation(description: "send cancelled")
         Thread.detachNewThread {
             let header = WireFrameHeader(
-                messageType: .allGather, senderRank: Rank(rawValue: 1)!, hopIndex: 0,
+                messageType: .allGather, senderRank: Rank.one, hopIndex: 0,
                 layer: 0, payloadLength: 1, sequenceID: 1, clusterDigestPrefix: 0
             )
             do {
@@ -118,7 +118,7 @@ final class TB4NetRecoveryTests: XCTestCase {
         let payload = [UInt8](0..<200).map { UInt8(truncatingIfNeeded: $0 &* 29 &+ 3) }
         let header = WireFrameHeader(
             messageType: .allGather,
-            senderRank: Rank(rawValue: 1)!,
+            senderRank: Rank.one,
             hopIndex: 0,
             layer: 9,
             payloadLength: UInt32(payload.count),
@@ -137,7 +137,7 @@ final class TB4NetRecoveryTests: XCTestCase {
                 expectedLayer: 9,
                 expectedHop: 0,
                 expectedLength: UInt32(payload.count),
-                payloadBuffer: bytes.baseAddress!,
+                payloadBuffer: XCTUnwrap(bytes.baseAddress),
                 expectedSenderRank: 1
             )
         }
@@ -288,7 +288,7 @@ final class TB4NetRecoveryTests: XCTestCase {
     ) throws {
         let header = WireFrameHeader(
             messageType: .allGather,
-            senderRank: Rank(rawValue: 1)!,
+            senderRank: Rank.one,
             hopIndex: 0,
             layer: 0,
             payloadLength: UInt32(payload.count),

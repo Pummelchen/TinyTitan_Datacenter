@@ -196,8 +196,8 @@ final class V3PackerDriverTests: XCTestCase {
 
         let ngramPlacements = try authoritativePlacements(tensor: "ngram_table", packages: packages)
         var ngram = Data()
-        for (package, placement) in ngramPlacements.sorted(by: { $0.1.logicalRange!.offset < $1.1.logicalRange!.offset }) {
-            let count = Int(placement.logicalRange!.length) * reader.pleConstants.pleHeadDim * 2
+        for (package, placement) in try ngramPlacements.sorted(by: { try XCTUnwrap($0.1.logicalRange).offset < XCTUnwrap($1.1.logicalRange).offset }) {
+            let count = Int(try XCTUnwrap(placement.logicalRange).length) * reader.pleConstants.pleHeadDim * 2
             ngram.append(try read(placement: placement, package: package).prefix(count))
         }
         XCTAssertEqual(ngram, try Data(contentsOf: source.root.appendingPathComponent("ngram_table.bin")))

@@ -21,7 +21,8 @@ public enum UnshardedMath {
         guard logits.count >= topK, topK > 0 else { throw UnshardedMathError.invalidShape }
         if topK <= 16 {
             return try logits.withUnsafeBufferPointer { buf in
-                try routeFromPointer(buf.baseAddress!, count: buf.count, topK: topK)
+                guard let base = buf.baseAddress else { throw UnshardedMathError.invalidShape }
+                return try routeFromPointer(base, count: buf.count, topK: topK)
             }
         }
         guard logits.allSatisfy(\.isFinite) else { throw UnshardedMathError.nonFiniteInput }

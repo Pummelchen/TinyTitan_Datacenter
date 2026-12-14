@@ -55,10 +55,13 @@ public final class PipelineStageBatchScratch: @unchecked Sendable {
     // Reusable MoE batch buffers (zero per-layer MTLBuffer allocs)
     let expertBatchBuffers: PrefillExpertBatchBuffers
     // Cached Stage 0 PLE BF16 weights
-    var pleNormKey: [Float]?
-    var pleNormQuery: [Float]?
-    var pleNormConv: [Float]?
-    var pleConvW: [Float]?
+    struct PLEWeights {
+        let key: [Float]
+        let query: [Float]
+        let conv: [Float]
+        let convWeights: [Float]
+    }
+    var pleWeights: PLEWeights?
 
     public init(context: MetalContext, stage: Int, batchSize B: Int, maxSeqLen: Int) throws {
         self.batchSize = B
@@ -816,16 +819,22 @@ extension PipelineStageFullEngine {
             let ptr = buf.contents().bindMemory(to: UInt16.self, capacity: count)
             return (0..<count).map { BF16.toFloat(ptr[$0]) }
         }
-        if scratch.pleNormKey == nil {
-            scratch.pleNormKey = try loadBF16("\(prefix).norm_key")
-            scratch.pleNormQuery = try loadBF16("\(prefix).norm_query")
-            scratch.pleNormConv = try loadBF16("\(prefix).norm_conv")
-            scratch.pleConvW = try loadBF16("\(prefix).conv1d")
+        let weights: PipelineStageBatchScratch.PLEWeights
+        if let cached = scratch.pleWeights {
+            weights = cached
+        } else {
+            weights = try PipelineStageBatchScratch.PLEWeights(
+                key: loadBF16("\(prefix).norm_key"),
+                query: loadBF16("\(prefix).norm_query"),
+                conv: loadBF16("\(prefix).norm_conv"),
+                convWeights: loadBF16("\(prefix).conv1d")
+            )
+            scratch.pleWeights = weights
         }
-        let normKey = scratch.pleNormKey!
-        let normQuery = scratch.pleNormQuery!
-        let normConv = scratch.pleNormConv!
-        let convW = scratch.pleConvW!
+        let normKey = weights.key
+        let normQuery = weights.query
+        let normConv = weights.conv
+        let convW = weights.convWeights
 
         let inPtr = scratch.hcOutBuf.contents().bindMemory(to: Float.self, capacity: B * D)
         for b in 0..<B {

@@ -55,9 +55,9 @@ public struct RingTopology: Equatable, Sendable {
         let prevBindIPs = ["10.44.41.1", "10.44.12.2", "10.44.23.2", "10.44.34.2"]
         let nextLocalIPs = ["10.44.12.1", "10.44.23.1", "10.44.34.1", "10.44.41.2"]
         let nextPeerIPs = ["10.44.12.2", "10.44.23.2", "10.44.34.2", "10.44.41.1"]
-        return RingTopology(endpoints: (0..<4).map { r in
+        return RingTopology(endpoints: Rank.allCases.enumerated().map { r, rank in
             RankEndpoints(
-                rank: Rank(rawValue: UInt8(r))!,
+                rank: rank,
                 bindPrevIP: prevBindIPs[r],
                 bindPrevPort: port,
                 bindNextIP: nextLocalIPs[r],
@@ -84,10 +84,10 @@ public struct RingTopology: Equatable, Sendable {
 
     /// Local 4-rank `127.0.0.1` loopback ring for deterministic unit & integration testing.
     public static func loopback(basePort: UInt16) -> RingTopology {
-        RingTopology(endpoints: (0..<4).map { r in
+        RingTopology(endpoints: Rank.allCases.enumerated().map { r, rank in
             let nextR = (r + 1) & 3
             return RankEndpoints(
-                rank: Rank(rawValue: UInt8(r))!,
+                rank: rank,
                 bindPrevIP: "127.0.0.1",
                 bindPrevPort: basePort + UInt16(r),
                 bindNextPort: basePort + 4 + UInt16(r),

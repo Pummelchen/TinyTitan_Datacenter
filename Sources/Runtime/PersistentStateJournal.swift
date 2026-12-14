@@ -81,7 +81,8 @@ public final class PersistentStateJournal {
             throw PackageError.invalidContainmentRoot(nodeRoot.path)
         }
         defer { Self.closeDirectories(directories) }
-        _ = try validateLeaf(in: directories.last!)
+        guard let parent = directories.last else { throw PackageError.invalidContainmentRoot(nodeRoot.path) }
+        _ = try validateLeaf(in: parent)
     }
 
     public var count: Int { journal.count }
@@ -208,13 +209,12 @@ public final class PersistentStateJournal {
             if common?.isEmpty == true { return nil }
         }
 
-        guard let common, !common.isEmpty else { return nil }
-        let highestPosition = common.values.max()!
+        guard let common, let highestPosition = common.values.max() else { return nil }
         let candidates = common.filter { $0.value == highestPosition }
-        guard candidates.count == 1 else {
+        guard candidates.count == 1, let winner = candidates.first else {
             throw PersistentStateJournalError.ambiguousClusterCheckpoint(position: highestPosition)
         }
-        return candidates.first!.key
+        return winner.key
     }
 
     private func copyOfCurrentJournal() throws -> BoundedStateJournal {
@@ -253,7 +253,7 @@ public final class PersistentStateJournal {
     private func readEnvelope() throws -> DiskEnvelope? {
         guard let directories = try openDirectories(createIfMissing: false) else { return nil }
         defer { Self.closeDirectories(directories) }
-        let parent = directories.last!
+        guard let parent = directories.last else { throw PackageError.invalidContainmentRoot(nodeRoot.path) }
         guard try validateLeaf(in: parent) else { return nil }
         try beforeLeafOperation?()
         let data = try readData(in: parent)
@@ -278,7 +278,7 @@ public final class PersistentStateJournal {
             throw PackageError.invalidContainmentRoot(nodeRoot.path)
         }
         defer { Self.closeDirectories(directories) }
-        let parent = directories.last!
+        guard let parent = directories.last else { throw PackageError.invalidContainmentRoot(nodeRoot.path) }
         _ = try validateLeaf(in: parent)
         try beforeLeafOperation?()
 
@@ -332,7 +332,7 @@ public final class PersistentStateJournal {
 
         do {
             for component in components {
-                let parent = directories.last!
+                guard let parent = directories.last else { throw PackageError.invalidContainmentRoot(nodeRoot.path) }
                 relativeComponents.append(component)
                 let relative = relativeComponents.joined(separator: "/")
                 let path = parent.path + "/" + component

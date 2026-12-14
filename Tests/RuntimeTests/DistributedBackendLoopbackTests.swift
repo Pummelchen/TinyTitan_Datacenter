@@ -8,8 +8,8 @@ import TB4Net
 
 final class DistributedBackendLoopbackTests: XCTestCase {
     func testFourProductionBackendsExecuteTwoRealCollectivesAndWarmCache() throws {
-        let fixtures = (0..<4).map {
-            DistributedBackendFixture(configuration: .fullGDN, rank: UInt8($0))
+        let fixtures = try (0..<4).map {
+            try DistributedBackendFixture(configuration: .fullGDN, rank: UInt8($0))
         }
         let backends = try fixtures.map { fixture in
             try fixture.addZeroFullGDNTensors()
@@ -19,7 +19,7 @@ final class DistributedBackendLoopbackTests: XCTestCase {
         defer { transports.forEach { $0.close() } }
         let caches = (0..<4).map { _ in SynchronizedGlobalExpertCache(capacity: 16) }
         let executors = (0..<4).map {
-            DistributedLayerExecutor(rank: Rank(rawValue: UInt8($0))!, backend: backends[$0], allReduce: transports[$0], cache: caches[$0])
+            DistributedLayerExecutor(rank: fixtures[$0].rank, backend: backends[$0], allReduce: transports[$0], cache: caches[$0])
         }
 
         let cold = try Self.run(backends: backends, executors: executors, position: 0).map { try $0.get() }
@@ -49,11 +49,11 @@ final class DistributedBackendLoopbackTests: XCTestCase {
 
     func testAttentionCollectiveFailureRollsBackRecurrentPosition() throws {
         enum Failure: Error { case disconnected }
-        let fixture = DistributedBackendFixture(configuration: .fullGDN)
+        let fixture = try DistributedBackendFixture(configuration: .fullGDN)
         try fixture.addZeroFullGDNTensors()
         let backend = try fixture.makeBackend(cacheCapacity: 16)
         let executor = DistributedLayerExecutor(
-            rank: Rank(rawValue: 0)!, backend: backend,
+            rank: Rank.zero, backend: backend,
             allReduce: DistributedFailingReducer(), cacheCapacity: 16
         )
         XCTAssertThrowsError(try backend.execute(
@@ -77,7 +77,7 @@ final class DistributedBackendLoopbackTests: XCTestCase {
             Thread.detachNewThread {
                 results.set(rank, Result {
                     try BidirectionalRingTransport.connect(
-                        rank: Rank(rawValue: UInt8(rank))!,
+                        rank: XCTUnwrap(Rank(rawValue: UInt8(rank))),
                         topology: .loopback(basePort: basePort),
                         clusterDigest: Digest.sha256(Data("distributed-backend-loopback".utf8)),
                         timeoutSeconds: 3
@@ -94,7 +94,7 @@ final class DistributedBackendLoopbackTests: XCTestCase {
 
     private static func run(
         backends: [DistributedBackend], executors: [DistributedLayerExecutor], position: Int
-    ) -> [Result<DistributedBackendExecution, Error>] {
+    ) throws -> [Result<DistributedBackendExecution, Error>] {
         let group = DispatchGroup()
         let results = DistributedExecutionResults()
         for rank in 0..<4 {
@@ -114,7 +114,7 @@ final class DistributedBackendLoopbackTests: XCTestCase {
             XCTFail("distributed backend execution timed out")
             return []
         }
-        return results.get()
+        return try results.get()
     }
 }
 
@@ -139,7 +139,7 @@ private final class DistributedTransportResults: @unchecked Sendable {
     }
     func get() throws -> [BidirectionalRingTransport] {
         lock.lock(); defer { lock.unlock() }
-        return try values.map { try $0!.get() }
+        return try values.map { try XCTUnwrap($0).get() }
     }
 }
 
@@ -149,9 +149,9 @@ private final class DistributedExecutionResults: @unchecked Sendable {
     func set(_ index: Int, _ value: Result<DistributedBackendExecution, Error>) {
         lock.lock(); values[index] = value; lock.unlock()
     }
-    func get() -> [Result<DistributedBackendExecution, Error>] {
+    func get() throws -> [Result<DistributedBackendExecution, Error>] {
         lock.lock(); defer { lock.unlock() }
-        return values.map { $0! }
+        return try values.map { try XCTUnwrap($0) }
     }
 }
 

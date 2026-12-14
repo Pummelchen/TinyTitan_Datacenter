@@ -161,7 +161,8 @@ private func sendTCP(_ descriptor: Int32, _ message: [UInt8]) throws {
     try message.withUnsafeBytes { raw in
         var sent = 0
         while sent < raw.count {
-            let count = Darwin.send(descriptor, raw.baseAddress!.advanced(by: sent), raw.count - sent, 0)
+            guard let base = raw.baseAddress else { throw ProbeError.invalidMessage }
+            let count = Darwin.send(descriptor, base.advanced(by: sent), raw.count - sent, 0)
             if count < 0, errno == EINTR { continue }
             guard count > 0 else { throw ProbeError.posix("send TCP", errno) }
             sent += count
@@ -173,8 +174,9 @@ private func receiveTCP(_ descriptor: Int32) throws -> [UInt8] {
     var message = [UInt8](repeating: 0, count: messageBytes)
     var received = 0
     while received < messageBytes {
-        let count = message.withUnsafeMutableBytes { raw in
-            Darwin.recv(descriptor, raw.baseAddress!.advanced(by: received), raw.count - received, 0)
+        let count = try message.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { throw ProbeError.invalidMessage }
+            return Darwin.recv(descriptor, base.advanced(by: received), raw.count - received, 0)
         }
         if count < 0, errno == EINTR { continue }
         guard count > 0 else { throw ProbeError.posix("recv TCP", errno) }

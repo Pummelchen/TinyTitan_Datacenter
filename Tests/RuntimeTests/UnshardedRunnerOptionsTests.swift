@@ -15,7 +15,7 @@ final class UnshardedRunnerOptionsTests: XCTestCase {
         ], ttddRoot: root)
         XCTAssertEqual(options.prompt, "raw prompt")
         XCTAssertNil(options.tokenIDs)
-        XCTAssertEqual(options.traceOutput.path, Self.canonical(root) + "/traces/reference.json")
+        XCTAssertEqual(options.traceOutput.path, try Self.canonical(root) + "/traces/reference.json")
         var isDirectory: ObjCBool = false
         XCTAssertTrue(FileManager.default.fileExists(atPath: options.traceOutput.deletingLastPathComponent().path, isDirectory: &isDirectory))
         XCTAssertTrue(isDirectory.boolValue)
@@ -53,7 +53,7 @@ final class UnshardedRunnerOptionsTests: XCTestCase {
         )
         let regular = root.appendingPathComponent("safe/existing.json")
         try Data("trace".utf8).write(to: regular)
-        XCTAssertEqual(try Self.parse(trace: "safe/existing.json", root: root).traceOutput.path, Self.canonical(regular))
+        XCTAssertEqual(try Self.parse(trace: "safe/existing.json", root: root).traceOutput.path, try Self.canonical(regular))
     }
 
 
@@ -65,7 +65,7 @@ final class UnshardedRunnerOptionsTests: XCTestCase {
         let args = ["--capture-stream", "captures/output.jsonl", "--trace-mode", "bounded", "--trace-positions", "0"]
         let options = try ReferenceCommandOptions.parse(base + args, ttddRoot: root)
         XCTAssertTrue(options.streamsCapture)
-        XCTAssertEqual(options.traceOutput.path, Self.canonical(root) + "/captures/output.jsonl")
+        XCTAssertEqual(options.traceOutput.path, try Self.canonical(root) + "/captures/output.jsonl")
         for conflicting in [["--trace", "trace.json"], ["--capture", "capture.json"]] {
             XCTAssertThrowsError(try ReferenceCommandOptions.parse(base + args + conflicting, ttddRoot: root))
         }
@@ -90,7 +90,7 @@ final class UnshardedRunnerOptionsTests: XCTestCase {
         ], ttddRoot: root)
         XCTAssertEqual(options.maxNewTokens, 2)
         XCTAssertEqual(options.captureOutput?.lastPathComponent, "reference.json")
-        XCTAssertTrue(options.captureOutput?.path.hasPrefix(Self.canonical(root)) == true)
+        XCTAssertTrue(options.captureOutput?.path.hasPrefix(try Self.canonical(root)) == true)
         XCTAssertThrowsError(try ReferenceCommandOptions.parse([
             "--source", "source", "--token-ids", "1", "--trace", "trace.json",
             "--capture", "/tmp/reference.json",
@@ -120,7 +120,7 @@ final class UnshardedRunnerOptionsTests: XCTestCase {
                 maxEntries: 7, maxBytes: 8192, maxSelections: 32, maxSelectedPositions: 3
             )
         ))
-        XCTAssertTrue(bounded.traceOutput.path.hasPrefix(Self.canonical(root)))
+        XCTAssertTrue(bounded.traceOutput.path.hasPrefix(try Self.canonical(root)))
         for chunk in ["0", "-1", "abc"] {
             XCTAssertThrowsError(try ReferenceCommandOptions.parse([
                 "--source", "source", "--token-ids", "1", "--trace", "trace.json", "--chunk-size", chunk,
@@ -149,8 +149,8 @@ final class UnshardedRunnerOptionsTests: XCTestCase {
         ], ttddRoot: root))
     }
 
-    private static func canonical(_ url: URL) -> String {
-        let pointer = realpath(url.path, nil)!
+    private static func canonical(_ url: URL) throws -> String {
+        let pointer = try XCTUnwrap(realpath(url.path, nil))
         defer { free(pointer) }
         return String(cString: pointer)
     }

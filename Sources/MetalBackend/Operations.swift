@@ -2210,9 +2210,7 @@ public enum MetalOps {
         enc.setBuffer(perSlotOut, offset: 0, index: 0)
         enc.setBuffer(sharedDown, offset: 0, index: 1)
         enc.setBuffer(outVec, offset: 0, index: 2)
-        routingWeights.withUnsafeBytes { raw in
-            enc.setBytes(raw.baseAddress!, length: raw.count, index: 3)
-        }
+        enc.setBytes(routingWeights, length: routingWeights.count * MemoryLayout<Float>.stride, index: 3)
         enc.setBytes(&totalU, length: 4, index: 4)
         enc.setBytes(&dimU, length: 4, index: 5)
         enc.dispatchThreads(

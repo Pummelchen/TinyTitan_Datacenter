@@ -6,12 +6,12 @@ import Transport
 final class TB4NetIntegrationTests: XCTestCase {
     func testCollectivesRejectInvalidLengthsBeforeUsingChannels() throws {
         let transport = BidirectionalRingTransport(
-            rank: Rank(rawValue: 0)!, clusterDigest: Digest.sha256(Data()),
+            rank: Rank.zero, clusterDigest: Digest.sha256(Data()),
             sockNext: UnusedFrameChannel(), sockPrev: UnusedFrameChannel(), maxPayloadBytes: 128
         )
         var vector = [Float](repeating: 1, count: 2560)
         try vector.withUnsafeMutableBufferPointer { buffer in
-            let ptr = buffer.baseAddress!
+            let ptr = try XCTUnwrap(buffer.baseAddress)
             for count in [-1, Int.max] {
                 XCTAssertThrowsError(try transport.allReduceFP32(inPlace: ptr, count: count)) {
                     XCTAssertEqual($0 as? TransportError, .invalidElementCount(count))
@@ -32,7 +32,7 @@ final class TB4NetIntegrationTests: XCTestCase {
         let next = UnusedFrameChannel()
         let previous = UnusedFrameChannel()
         let transport = BidirectionalRingTransport(
-            rank: Rank(rawValue: 0)!,
+            rank: Rank.zero,
             clusterDigest: Digest.sha256(Data("tb4net-composition".utf8)),
             sockNext: next,
             sockPrev: previous,

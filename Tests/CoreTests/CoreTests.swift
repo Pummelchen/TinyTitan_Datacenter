@@ -12,7 +12,7 @@ final class CoreTests: XCTestCase {
     }
 
     func testRankCodableIsAValidatedInteger() throws {
-        XCTAssertEqual(try canonicalEncode(Rank(rawValue: 3)!), Data("3".utf8))
+        XCTAssertEqual(try canonicalEncode(Rank.three), Data("3".utf8))
         XCTAssertEqual(try JSONDecoder().decode(Rank.self, from: Data("0".utf8)), Rank(rawValue: 0))
         XCTAssertThrowsError(try JSONDecoder().decode(Rank.self, from: Data("4".utf8)))
     }
@@ -22,14 +22,14 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(nodes.map(\.name), ["node1", "node2", "node3", "node4"])
         XCTAssertEqual(nodes.map(\.rank.rawValue), [0, 1, 2, 3])
         XCTAssertEqual(Set(nodes.map(\.rank)).count, 4)
-        XCTAssertEqual(try NodeID(name: "node3", rank: Rank(rawValue: 2)!), nodes[2])
+        XCTAssertEqual(try NodeID(name: "node3", rank: Rank.two), nodes[2])
     }
 
     func testNodeIDRejectsInvalidNamesAndRankMismatch() {
         for name in ["", "Node1", "node_1", "node5", "node1.local", " node1", "node1 "] {
             XCTAssertThrowsError(try NodeID(name: name), "accepted invalid node name: \(name)")
         }
-        XCTAssertThrowsError(try NodeID(name: "node1", rank: Rank(rawValue: 1)!))
+        XCTAssertThrowsError(try NodeID(name: "node1", rank: Rank.one))
     }
 
     func testNodeIDCodableUsesCanonicalNameAndValidatesIt() throws {
@@ -68,8 +68,8 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(identity.nodePackageDigests.count, 4)
 
         for count in 0..<4 {
-            let entries = (0..<count).map {
-                (try! NodeID(name: "node\($0 + 1)"), try! Digest(bytes: Data(repeating: UInt8($0), count: 32)))
+            let entries = try (0..<count).map {
+                (try NodeID(name: "node\($0 + 1)"), try Digest(bytes: Data(repeating: UInt8($0), count: 32)))
             }
             XCTAssertThrowsError(try makeIdentity(entries: entries))
         }

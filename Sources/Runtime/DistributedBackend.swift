@@ -511,8 +511,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             if penaltyScratch.count != shardSize {
                 penaltyScratch = [Float](repeating: 0, count: shardSize)
             }
-            penaltyScratch.withUnsafeMutableBufferPointer { destination in
-                destination.baseAddress!.update(from: logits, count: shardSize)
+            try penaltyScratch.withUnsafeMutableBufferPointer { destination in
+                guard let base = destination.baseAddress else { throw DistributedBackendError.invalidShape("empty penalty shard") }
+                base.update(from: logits, count: shardSize)
             }
             for (token, occurrences) in samplingSeenTokens {
                 let index = token - offset
@@ -529,9 +530,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 guard index >= 0, index < shardSize else { continue }
                 penaltyScratch[index] += bias
             }
-            local = penaltyScratch.withUnsafeBufferPointer {
-                TokenSampler.localTopK(
-                    logits: $0.baseAddress!, count: shardSize, idOffset: offset,
+            local = try penaltyScratch.withUnsafeBufferPointer { buffer in
+                guard let base = buffer.baseAddress else { throw DistributedBackendError.invalidShape("empty penalty shard") }
+                return TokenSampler.localTopK(
+                    logits: base, count: shardSize, idOffset: offset,
                     k: samplingConfiguration.effectiveLocalTopK)
             }
         } else {
@@ -554,9 +556,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let chosen = (choice.logit, Int(choice.token))
         if samplingConfiguration.captureLogprobs {
             if samplingConfiguration.appliesPenalties, !penaltyScratch.isEmpty {
-                try penaltyScratch.withUnsafeBufferPointer {
+                try penaltyScratch.withUnsafeBufferPointer { buffer in
+                    guard let base = buffer.baseAddress else { throw DistributedBackendError.invalidShape("empty penalty shard") }
                     try captureLogprobs(
-                        logits: $0.baseAddress!, shardSize: shardSize, offset: offset,
+                        logits: base, shardSize: shardSize, offset: offset,
                         chosenLogit: choice.logit, transport: transport)
                 }
             } else {
@@ -798,8 +801,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         self.placementsByTensor = denseIndexed
         self.routedPlacements = routedGrid
         self.lmHeadBlocks = (denseIndexed["lm_head.weight"] ?? [])
-            .filter { $0.logicalRange != nil }
-            .sorted { $0.logicalRange!.offset < $1.logicalRange!.offset }
+            .compactMap { placement in placement.logicalRange.map { ($0.offset, placement) } }
+            .sorted { $0.0 < $1.0 }
+            .map { $0.1 }
         self.rank = manifest.rank
         self.packageRoot = packageRoot
         self.resolvedPayloads = resolvedPayloads
@@ -1106,11 +1110,14 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let streams = configuration.hcStreams
         let hiddenDim = configuration.hiddenDim
         var injects = [Float](repeating: 0, count: streams)
-        weights.withUnsafeBufferPointer { wPtr in
-            normRounded.withUnsafeBufferPointer { xPtr in
+        try weights.withUnsafeBufferPointer { wPtr in
+            try normRounded.withUnsafeBufferPointer { xPtr in
+                guard wPtr.count == streams * wide, let weightBase = wPtr.baseAddress, let normBase = xPtr.baseAddress else {
+                    throw DistributedBackendError.invalidShape("HC inject weights")
+                }
                 for s in 0..<streams {
                     var dot: Float = 0
-                    vDSP_dotpr(wPtr.baseAddress! + s * wide, 1, xPtr.baseAddress!, 1, &dot, vDSP_Length(wide))
+                    vDSP_dotpr(weightBase + s * wide, 1, normBase, 1, &dot, vDSP_Length(wide))
                     let v = Float(Float16(dot)) / Float(streams)
                     injects[s] = Float(Float16(2.0 / (1.0 + exp(-v))))
                 }
@@ -1167,8 +1174,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 normPtr[wBase + i] = Float(Float16(n[i]))
             }
         }
-        _ = flatBlockOutput.withUnsafeBytes { raw in
-            memcpy(outPtr, raw.baseAddress!, raw.count)
+        flatBlockOutput.withUnsafeBytes { raw in
+            UnsafeMutableRawBufferPointer(start: outPtr, count: raw.count).copyMemory(from: raw)
         }
         try gpu("hc.write_batch") { command in
             try encodeDenseGEMM(
@@ -2759,8 +2766,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let weights = try loadShared(layer: layer, slice: sharedSlice)
         let inDst = state.blockIn.contents().bindMemory(to: Float.self, capacity: configuration.hiddenDim)
         for i in 0..<configuration.hiddenDim { inDst[i] = Float(Float16(input[i])) }
-        _ = descriptors.withUnsafeBytes { raw in
-            memcpy(scratchMoEDescriptors.contents(), raw.baseAddress!, raw.count)
+        descriptors.withUnsafeBytes { raw in
+            UnsafeMutableRawBufferPointer(start: scratchMoEDescriptors.contents(), count: raw.count).copyMemory(from: raw)
         }
         try gpu("moe.routed_and_shared") { command in
             guard let enc = context.makeDecodeComputeEncoder(command) else {
@@ -2869,8 +2876,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             hiddenOffset += UInt32(channels)
             maximumChannels = max(maximumChannels, channels)
         }
-        _ = descriptors.withUnsafeBytes { raw in
-            memcpy(scratchMoEDescriptors.contents(), raw.baseAddress!, raw.count)
+        descriptors.withUnsafeBytes { raw in
+            UnsafeMutableRawBufferPointer(start: scratchMoEDescriptors.contents(), count: raw.count).copyMemory(from: raw)
         }
         try gpu("moe.routed_overlapped") { command in
             try MetalOps.encodeFusedSlicedMoE(
@@ -2961,8 +2968,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             hiddenOffset += UInt32(channels)
             maximumChannels = max(maximumChannels, channels)
         }
-        _ = descriptors.withUnsafeBytes { raw in
-            memcpy(scratchMoEDescriptors.contents(), raw.baseAddress!, raw.count)
+        descriptors.withUnsafeBytes { raw in
+            UnsafeMutableRawBufferPointer(start: scratchMoEDescriptors.contents(), count: raw.count).copyMemory(from: raw)
         }
         try gpu("moe.routed_overlapped") { command in
             try MetalOps.encodeFusedSlicedMoE(
@@ -4898,8 +4905,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         logicalRange: (offset: UInt64, length: UInt64)? = nil,
         logicalDimension: Int = 0
     ) throws -> [Float] {
-        let localRows = logicalDimension == 0 && logicalRange != nil ? Int(logicalRange!.length) : rows
-        let localColumns = logicalDimension == 1 && logicalRange != nil ? Int(logicalRange!.length) : columns
+        let localRows = logicalDimension == 0 ? logicalRange.map { Int($0.length) } ?? rows : rows
+        let localColumns = logicalDimension == 1 ? logicalRange.map { Int($0.length) } ?? columns : columns
         let weight = try q8WeightBuffer(
             named: name, shape: [UInt64(rows), UInt64(columns)],
             logicalRange: logicalRange, logicalDimension: logicalDimension,
@@ -4916,8 +4923,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         logicalRange: (offset: UInt64, length: UInt64)? = nil,
         logicalDimension: Int = 0
     ) throws -> [Float] {
-        let localRows = logicalDimension == 0 && logicalRange != nil ? Int(logicalRange!.length) : rows
-        let localColumns = logicalDimension == 1 && logicalRange != nil ? Int(logicalRange!.length) : columns
+        let localRows = logicalDimension == 0 ? logicalRange.map { Int($0.length) } ?? rows : rows
+        let localColumns = logicalDimension == 1 ? logicalRange.map { Int($0.length) } ?? columns : columns
         let record = try denseWeightBuffer(
             named: name, shape: [UInt64(rows), UInt64(columns)],
             logicalRange: logicalRange, logicalDimension: logicalDimension,
@@ -5421,10 +5428,13 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
         let ordered: [TensorPlacement]
         if let logicalRange {
-            ordered = matches.filter {
-                guard let range = $0.logicalRange else { return false }
-                return range.offset >= logicalRange.offset && range.end <= logicalRange.offset + logicalRange.length
-            }.sorted { $0.logicalRange!.offset < $1.logicalRange!.offset }
+            let wanted = try ByteRange(offset: logicalRange.offset, length: logicalRange.length)
+            ordered = matches.compactMap { placement -> (UInt64, TensorPlacement)? in
+                guard let range = placement.logicalRange, range.offset >= wanted.offset, range.end <= wanted.end else {
+                    return nil
+                }
+                return (range.offset, placement)
+            }.sorted { $0.0 < $1.0 }.map { $0.1 }
         } else {
             ordered = matches.filter { $0.logicalRange == nil }
         }
@@ -5460,7 +5470,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             )
             written += chunk
         }
-        guard written == expectedBytes, logicalRange == nil || nextOffset == logicalRange!.offset + logicalRange!.length
+        guard written == expectedBytes, nextOffset == logicalRange.map({ $0.offset + $0.length })
         else { throw DistributedBackendError.invalidPlacement(name) }
     }
 
@@ -5771,8 +5781,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         if isBF16Weight(named: gateName, logicalRange: nil, logicalDimension: 0) {
             fusedBuf = try context.makeImmutableWeightBuffer(byteCount: 2 * channels * rowBytes)
             let fusedDst = fusedBuf.contents()
-            record.withUnsafeBytes { raw in
-                let src = raw.baseAddress!
+            try record.withUnsafeBytes { raw in
+                guard raw.count >= 2 * channels * rowBytes, let src = raw.baseAddress else {
+                    throw DistributedBackendError.invalidShape("shared expert gate/up")
+                }
                 for row in 0..<channels {
                     let base = row * 2 * rowBytes
                     memcpy(fusedDst.advanced(by: row * rowBytes), src.advanced(by: base), rowBytes)
@@ -5786,8 +5798,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         } else {
             fusedBuf = try context.makeImmutableWeightBuffer(byteCount: (2 * channels + 1) * rowBytes)
             let fusedDst = fusedBuf.contents()
-            record.withUnsafeBytes { raw in
-                let src = raw.baseAddress!
+            try record.withUnsafeBytes { raw in
+                guard raw.count >= 2 * channels * rowBytes, let src = raw.baseAddress else {
+                    throw DistributedBackendError.invalidShape("shared expert gate/up")
+                }
                 for row in 0..<channels {
                     let base = row * 2 * rowBytes
                     memcpy(fusedDst.advanced(by: row * rowBytes), src.advanced(by: base), rowBytes)
@@ -5830,7 +5844,7 @@ extension DistributedBackend {
             throw DistributedBackendError.invalidShape("embedding token")
         }
         let shardSize = vocabularySize / 4
-        let root = Rank(rawValue: UInt8(token / shardSize))!
+        let root = Rank.allCases[token / shardSize]
         guard rank == root else { return [] }
         let rowBytes = (configuration.hiddenDim / 64) * 68
         let name = "model.language_model.embed_tokens.weight"
@@ -5838,8 +5852,8 @@ extension DistributedBackend {
         if let block = manifestPlacements(named: name).first(where: { p in
             guard let lr = p.logicalRange else { return false }
             return UInt64(token) >= lr.offset && UInt64(token) < lr.end
-        }), let url = resolvedPayloads[block.payloadPath] {
-            let rowInBlock = token - Int(block.logicalRange!.offset)
+        }), let range = block.logicalRange, let url = resolvedPayloads[block.payloadPath] {
+            let rowInBlock = token - Int(range.offset)
             let fileOffset = off_t(block.payloadRange.offset) + off_t(rowInBlock * rowBytes)
             let fd: Int32
             if let cachedFd = embedFdCache[url] {
@@ -5876,7 +5890,7 @@ extension DistributedBackend {
             data = Self.stateData(tiles)
         }
         return data.withUnsafeBytes { raw in
-            let ptr = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            let ptr = raw.bindMemory(to: UInt8.self)
             return [Float](unsafeUninitializedCapacity: configuration.hiddenDim) { out, outCount in
                 for g in 0..<(configuration.hiddenDim / 64) {
                     let base = g * 68
@@ -5900,7 +5914,7 @@ extension DistributedBackend {
             throw DistributedBackendError.invalidShape("embedding token")
         }
         let shardSize = vocabularySize / 4
-        let root = Rank(rawValue: UInt8(token / shardSize))!
+        let root = Rank.allCases[token / shardSize]
         let hiddenDim = configuration.hiddenDim
         var fp16Values: [Float16]
         if rank == root {
@@ -5920,11 +5934,7 @@ extension DistributedBackend {
                     }
                     embedCacheKeys[slot] = token
                     let base = slot * hiddenDim
-                    embedCacheValues.withUnsafeMutableBufferPointer { dst in
-                        fp16Values.withUnsafeBufferPointer { src in
-                            _ = memcpy(dst.baseAddress! + base, src.baseAddress!, hiddenDim * 2)
-                        }
-                    }
+                    embedCacheValues.replaceSubrange(base..<(base + hiddenDim), with: fp16Values)
                 }
             }
             if let prev = previousTokensForPLE {
@@ -5943,16 +5953,19 @@ extension DistributedBackend {
         let dst = state.wideResidual.contents().bindMemory(
             to: Float.self, capacity: configuration.hcStreams * hiddenDim
         )
-        fp16Values.withUnsafeMutableBufferPointer { src in
+        try fp16Values.withUnsafeMutableBufferPointer { src in
+            guard let base = src.baseAddress else { throw DistributedBackendError.invalidShape("empty embedding") }
             var srcImg = vImage_Buffer(
-                data: UnsafeMutableRawPointer(src.baseAddress!),
+                data: UnsafeMutableRawPointer(base),
                 height: 1, width: vImagePixelCount(hiddenDim), rowBytes: hiddenDim * 2
             )
             var dstImg = vImage_Buffer(
                 data: UnsafeMutableRawPointer(dst),
                 height: 1, width: vImagePixelCount(hiddenDim), rowBytes: hiddenDim * 4
             )
-            _ = vImageConvert_Planar16FtoPlanarF(&srcImg, &dstImg, 0)
+            guard vImageConvert_Planar16FtoPlanarF(&srcImg, &dstImg, 0) == kvImageNoError else {
+                throw DistributedBackendError.invalidShape("embedding conversion")
+            }
         }
         let streamBytes = hiddenDim * MemoryLayout<Float>.stride
         for s in 1..<configuration.hcStreams {
@@ -6462,8 +6475,9 @@ extension DistributedBackend {
         }
         if !samplingConfiguration.isGreedy {
             return try logits.withUnsafeBufferPointer { buffer in
-                try sampledDecision(
-                    logits: buffer.baseAddress!, shardSize: shardSize, offset: offset,
+                guard let base = buffer.baseAddress else { throw DistributedBackendError.invalidShape("empty LM head") }
+                return try sampledDecision(
+                    logits: base, shardSize: shardSize, offset: offset,
                     transport: transport)
             }
         }
@@ -6472,9 +6486,10 @@ extension DistributedBackend {
         let chosen = try transport.globalArgmax(
             localLogit: logits[localIndex], localToken: offset + localIndex
         )
-        try logits.withUnsafeBufferPointer {
+        try logits.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { throw DistributedBackendError.invalidShape("empty LM head") }
             try captureLogprobs(
-                logits: $0.baseAddress!, shardSize: shardSize, offset: offset,
+                logits: base, shardSize: shardSize, offset: offset,
                 chosenLogit: chosen.logit, transport: transport)
         }
         return chosen

@@ -128,7 +128,7 @@ public enum TinyTitanCaptureLoader {
         guard !numberedPaths.isEmpty else { throw TinyTitanCaptureLoaderError.invalidDecision("no decisions") }
         var positions: [ReferencePosition] = []
         for (position, path) in numberedPaths {
-            let decision = try JSONDecoder().decode(Decision.self, from: artifacts[path]!)
+            let decision = try JSONDecoder().decode(Decision.self, from: required(path, artifacts: artifacts))
             guard decision.runID == identity.runID, decision.position == position,
                   decision.inputTokenID >= 0
             else { throw TinyTitanCaptureLoaderError.invalidDecision(path) }
@@ -241,7 +241,7 @@ public enum TinyTitanCaptureLoader {
             }
             return ReferenceTensor(
                 name: mapped, quantity: stage == "logits" ? .logits : .fp16,
-                values: try floats16(artifacts[path]!, path: path))
+                values: try floats16(required(path, artifacts: artifacts), path: path))
         }
         for route in decision.routes.sorted(by: { $0.layer < $1.layer }) {
             let base = "\(prefix)router_layer\(route.layer)"

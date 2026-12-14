@@ -494,7 +494,8 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
         try data.withUnsafeMutableBytes { raw in
             var done = 0
             while done < rowBytes {
-                let n = Darwin.pread(denseFd, raw.baseAddress!.advanced(by: done), rowBytes - done, offset + off_t(done))
+                guard let base = raw.baseAddress else { throw PipelineFullEngineError.invalidShape("embedding row") }
+                let n = Darwin.pread(denseFd, base.advanced(by: done), rowBytes - done, offset + off_t(done))
                 guard n > 0 else { throw PipelineFullEngineError.missingFile("embed_tokens row \(token)") }
                 done += n
             }
@@ -569,7 +570,8 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
             try tmp.withUnsafeMutableBytes { raw in
                 var done = 0
                 while done < rowBytes {
-                    let n = Darwin.pread(fd, raw.baseAddress!.advanced(by: done), rowBytes - done, fileOff + off_t(done))
+                    guard let base = raw.baseAddress else { throw PipelineFullEngineError.invalidShape("PLE row") }
+                    let n = Darwin.pread(fd, base.advanced(by: done), rowBytes - done, fileOff + off_t(done))
                     guard n > 0 else { throw PipelineFullEngineError.missingFile("ple row \(r)") }
                     done += n
                 }
@@ -1161,8 +1163,8 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
                 routingWeight: routes[idx].weight
             ))
         }
-        _ = descs.withUnsafeBytes { raw in
-            memcpy(moeDescBuf.contents(), raw.baseAddress!, raw.count)
+        descs.withUnsafeBytes { raw in
+            UnsafeMutableRawBufferPointer(start: moeDescBuf.contents(), count: raw.count).copyMemory(from: raw)
         }
 
         // 3. Exact-Q4 Routed MoE + Exact-Q8 Shared Expert

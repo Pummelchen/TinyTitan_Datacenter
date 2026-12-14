@@ -128,8 +128,8 @@ final class PrefillExecutionTests: XCTestCase {
         let columns = 64
         var tensors = makeExpert(expert: 0, columns: columns, channels: 128).tensors
         for stem in ["gate", "up", "down"] {
-            tensors[stem] = Data(repeating: 0x11, count: tensors[stem]!.count)
-            var scales = Data(repeating: 0, count: tensors["\(stem)_scales"]!.count)
+            tensors[stem] = Data(repeating: 0x11, count: try XCTUnwrap(tensors[stem]).count)
+            var scales = Data(repeating: 0, count: try XCTUnwrap(tensors["\(stem)_scales"]).count)
             for offset in stride(from: 0, to: scales.count, by: 2) { putBF16(0.01, into: &scales, at: offset) }
             tensors["\(stem)_scales"] = scales
         }
@@ -262,7 +262,7 @@ final class PrefillExecutionTests: XCTestCase {
         var output = [Float](repeating: 0, count: columns)
         for route in routes {
             guard let expert = experts[route.expertID] else { continue }
-            let channels = expert.tensors["gate_scales"]!.count / ((columns / 64) * 2)
+            let channels = try XCTUnwrap(expert.tensors["gate_scales"]).count / ((columns / 64) * 2)
             var hidden = [Float](repeating: 0, count: channels)
             for channel in 0..<channels {
                 let gate = try q4Dot(expert, "gate", row: channel, columns: columns, input: input)

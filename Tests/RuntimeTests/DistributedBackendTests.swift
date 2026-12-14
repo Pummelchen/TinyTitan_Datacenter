@@ -7,7 +7,7 @@ import MetalBackend
 
 final class DistributedBackendTests: XCTestCase {
     func testHCReadWriteUsePackageWeightsAndMatchIndependentFP16Oracle() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
         let prefix = "model.language_model.layers.0.attn_hyper_connection"
         let wide = fixture.configuration.hcStreams * fixture.configuration.hiddenDim
         let norm = (0..<wide).map { BF16.fromFloat(0.75 + Float($0 % 5) * 0.1) }
@@ -62,7 +62,7 @@ final class DistributedBackendTests: XCTestCase {
     }
 
     func testMissingAndMalformedPlacementsFailClosedBeforeMetalExecution() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
         let backend = try fixture.makeBackend()
         XCTAssertThrowsError(try backend.hcRead(
             layer: 0, phase: .attention,
@@ -74,7 +74,7 @@ final class DistributedBackendTests: XCTestCase {
             XCTAssertTrue(name.contains("hc_norm"))
         }
 
-        let malformed = DistributedBackendFixture(configuration: .parity)
+        let malformed = try DistributedBackendFixture(configuration: .parity)
         try malformed.addRaw(
             named: "model.language_model.layers.0.attn_hyper_connection.hc_norm",
             shape: [255], data: Data(count: 510)
@@ -92,8 +92,8 @@ final class DistributedBackendTests: XCTestCase {
     }
 
     func testCacheMissesReadExactRoutedPlacementAndShortReadIsRetryable() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
-        let slice = try SlicedExpertLayout().routedSlice(layer: 0, expert: 0, rank: Rank(rawValue: 0)!)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
+        let slice = try SlicedExpertLayout().routedSlice(layer: 0, expert: 0, rank: Rank.zero)
         let record = DistributedBackendFixture.q4Record(slice: slice, hiddenDim: 64, seed: 21)
         try fixture.addExpert(layer: 0, expert: 0, slice: slice, record: record)
         let backend = try fixture.makeBackend(cacheCapacity: 2)
@@ -112,7 +112,7 @@ final class DistributedBackendTests: XCTestCase {
         }
         XCTAssertEqual(backend.timingLedger.filter { $0.resource == .nvme }.count, 1)
 
-        let broken = DistributedBackendFixture(configuration: .parity)
+        let broken = try DistributedBackendFixture(configuration: .parity)
         let truncated = try broken.addExpert(layer: 0, expert: 1, slice: slice, record: record, truncate: true)
         let failing = try broken.makeBackend(cacheCapacity: 2)
         let missing = DistributedRoutedSlice(
@@ -127,8 +127,8 @@ final class DistributedBackendTests: XCTestCase {
         XCTAssertNoThrow(try failing.loadExpertSlices([missing]))
     }
     func testEvictingShortReadPreservesCommittedSlotBytesForRetry() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
-        let slice = try SlicedExpertLayout().routedSlice(layer: 0, expert: 0, rank: Rank(rawValue: 0)!)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
+        let slice = try SlicedExpertLayout().routedSlice(layer: 0, expert: 0, rank: Rank.zero)
         let firstRecord = DistributedBackendFixture.q4Record(slice: slice, hiddenDim: 64, seed: 81)
         let secondRecord = DistributedBackendFixture.q4Record(slice: slice, hiddenDim: 64, seed: 82)
         try fixture.addExpert(layer: 0, expert: 0, slice: slice, record: firstRecord)
@@ -189,7 +189,7 @@ final class DistributedBackendTests: XCTestCase {
             DistributedRoutedSlice(
                 route: UnshardedRoute(expertID: expert, weight: 0.5),
                 cache: CacheLookupResult(slotIndex: expert, isHit: true),
-                slice: try layout.routedSlice(layer: 0, expert: UInt16(expert), rank: Rank(rawValue: 0)!)
+                slice: try layout.routedSlice(layer: 0, expert: UInt16(expert), rank: Rank.zero)
             )
         }
         XCTAssertEqual(slices.map { Int($0.slice.channelCount) }, [192, 128])
@@ -203,8 +203,8 @@ final class DistributedBackendTests: XCTestCase {
     }
 
     func testSharedQ8SliceMatchesIndependentSwiGLUAndSigmoidGateOracle() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
-        let slice = try SlicedExpertLayout().sharedSlice(layer: 0, rank: Rank(rawValue: 0)!)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
+        let slice = try SlicedExpertLayout().sharedSlice(layer: 0, rank: Rank.zero)
         let channels = Int(slice.channelCount)
         let gate = DistributedBackendFixture.q8(rows: channels, columns: 64, seed: 61)
         let up = DistributedBackendFixture.q8(rows: channels, columns: 64, seed: 62)
@@ -238,9 +238,9 @@ final class DistributedBackendTests: XCTestCase {
     }
 
     func testDualStrideExpertSlabPacksNarrowAndWideSlicesWithoutOverlapAndRejectsMismatchedSlot() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity, rank: 0)
+        let fixture = try DistributedBackendFixture(configuration: .parity, rank: 0)
         let layout = SlicedExpertLayout()
-        let rank0 = Rank(rawValue: 0)!
+        let rank0 = Rank.zero
         // On rank 0 at layer 0: expert 0 -> 192 ch (32 KiB in parity hiddenDim=64), expert 1 -> 128 ch (16 KiB)
         let wideSlice0 = try layout.routedSlice(layer: 0, expert: 0, rank: rank0)
         let narrowSlice1 = try layout.routedSlice(layer: 0, expert: 1, rank: rank0)
@@ -363,7 +363,7 @@ final class DistributedBackendTests: XCTestCase {
     }
 
     func testRouterUsesRawFP32Q8OutputForNearTieWithoutChangingOrdinaryProjection() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
         let name = "model.language_model.layers.0.mlp.gate.weight"
         var tiles = [UInt8](repeating: 0, count: 512 * 68)
         for lane in 0..<31 { tiles[lane] = 255 }
@@ -454,8 +454,8 @@ final class DistributedBackendTests: XCTestCase {
     }
 
     func testExecuteDecodeMoEWithAsyncMissesWaveAndEarlyPrefetchMatchBaselineBitExactly() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity, rank: 0)
-        let rank0 = Rank(rawValue: 0)!
+        let fixture = try DistributedBackendFixture(configuration: .parity, rank: 0)
+        let rank0 = Rank.zero
         let layout = SlicedExpertLayout()
         let sharedSlice = try layout.sharedSlice(layer: 0, rank: rank0)
 
@@ -536,12 +536,12 @@ final class DistributedBackendTests: XCTestCase {
             // worker queues briefly so expert 2 & 3 remain in-flight when CB1 completes while expert 1 is ready!
             if stallDemandWorkersMs > 0 {
                 let plc2 = try b.routedExpertPlacement(layer: 0, expert: 2, slice: expertSlices[2])
-                let rdr2 = try b.reader(path: plc2.payloadPath, url: b.resolvedPayloads[plc2.payloadPath]!)
+                let rdr2 = try b.reader(path: plc2.payloadPath, url: XCTUnwrap(b.resolvedPayloads[plc2.payloadPath]))
                 for q in rdr2.workers {
                     q.async { usleep(stallDemandWorkersMs * 1_000) }
                 }
                 let plc3 = try b.routedExpertPlacement(layer: 0, expert: 3, slice: expertSlices[3])
-                let rdr3 = try b.reader(path: plc3.payloadPath, url: b.resolvedPayloads[plc3.payloadPath]!)
+                let rdr3 = try b.reader(path: plc3.payloadPath, url: XCTUnwrap(b.resolvedPayloads[plc3.payloadPath]))
                 for q in rdr3.workers {
                     q.async { usleep(stallDemandWorkersMs * 1_000) }
                 }
@@ -607,13 +607,13 @@ final class DistributedBackendFixture {
     private var resolved: [PackagePath: URL] = [:]
     private var nextPayload = 0
 
-    init(configuration: DistributedBackendConfiguration, rank: UInt8 = 0) {
+    init(configuration: DistributedBackendConfiguration, rank: UInt8 = 0) throws {
         self.configuration = configuration
-        self.rank = Rank(rawValue: rank)!
+        self.rank = try XCTUnwrap(Rank(rawValue: rank))
         let candidate = FileManager.default.temporaryDirectory
             .appendingPathComponent("ttdd-distributed-backend-\(UUID().uuidString)", isDirectory: true)
-        try! FileManager.default.createDirectory(at: candidate, withIntermediateDirectories: true)
-        let canonical = realpath(candidate.path, nil)!
+        try FileManager.default.createDirectory(at: candidate, withIntermediateDirectories: true)
+        let canonical = try XCTUnwrap(realpath(candidate.path, nil))
         defer { free(canonical) }
         root = URL(fileURLWithPath: String(cString: canonical), isDirectory: true)
     }

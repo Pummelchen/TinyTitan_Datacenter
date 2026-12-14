@@ -228,7 +228,7 @@ final class MTPDraftPrimitiveTests: XCTestCase {
 
     func testMTPRouterUsesFP32SoftmaxAndFP16RouteWeights() throws {
         let logits: [Float] = [1.0001, 1, -100]
-        let maximum = logits.max()!
+        let maximum = try XCTUnwrap(logits.max())
         let probabilities = logits.map { exp($0 - maximum) }
         let selectedSum = probabilities[0] + probabilities[1]
         let expected = [probabilities[0] / selectedSum, probabilities[1] / selectedSum]

@@ -7,13 +7,14 @@ import XCTest
 /// Proves affine group-64 KV8 reconstruction accuracy, FP16-vs-KV8 attention parity,
 /// downstream argmax token agreement with no near-tie inversions, and 32K memory budget compliance.
 final class KV8QualificationTests: XCTestCase {
-    private var ctx: MetalContext!
+    private var context: MetalContext?
 
     override func setUpWithError() throws {
-        ctx = try MetalContext()
+        context = try MetalContext()
     }
 
     func testAffineKV8ReconstructionAccuracyAcrossDistributions() throws {
+        let ctx = try XCTUnwrap(context)
         let dim = 256
         let groups = dim / 64
         let heads = 1
@@ -45,7 +46,7 @@ final class KV8QualificationTests: XCTestCase {
             let qgB = try makeBuffer(qg)
             let kB = try makeBuffer(values)
             let vB = try makeBuffer(values)
-            let cb = ctx.commandQueue.makeCommandBuffer()!
+            let cb = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
             try MetalOps.encodeQSANormRoPEAndKV8Write(
                 context: ctx, commandBuffer: cb,
                 queryGate: qgB, k: kB, v: vB,
@@ -82,6 +83,7 @@ final class KV8QualificationTests: XCTestCase {
     }
 
     func testKV8vsFP16AttentionParityAndTokenAgreement() throws {
+        let ctx = try XCTUnwrap(context)
         // Production 1/4-rank QSA shard geometry: 6 Q heads, 1 KV head, 256 headDim, 64 rotaryDim.
         let heads = 6
         let kvHeads = 1
@@ -107,7 +109,7 @@ final class KV8QualificationTests: XCTestCase {
         var refValues: [[Double]] = []
         var finalQ: [[Double]] = []
         var finalGates: [[Double]] = []
-        var finalQGBuf: MTLBuffer!
+        var finalQGBuf: MTLBuffer?
 
         for pos in 0..<seqLen {
             let qg = (0..<(heads * 2 * dim)).map { _ in Float(rng.nextUnit() - 0.5) * 2.5 }
@@ -117,7 +119,7 @@ final class KV8QualificationTests: XCTestCase {
             let qgB = try makeBuffer(qg)
             let kB = try makeBuffer(k)
             let vB = try makeBuffer(v)
-            let cb = ctx.commandQueue.makeCommandBuffer()!
+            let cb = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
             try MetalOps.encodeQSANormRoPEAndKV8Write(
                 context: ctx, commandBuffer: cb,
                 queryGate: qgB, k: kB, v: vB,
@@ -151,10 +153,10 @@ final class KV8QualificationTests: XCTestCase {
         // Run GPU KV8 sparse attention selecting all seqLen positions
         let keepBuf = try makeBuffer([UInt8](repeating: 1, count: seqLen))
         let outBuf = try ctx.makeSharedBuffer(byteCount: heads * dim * 4)
-        let cb = ctx.commandQueue.makeCommandBuffer()!
+        let cb = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
         try MetalOps.encodeQSASparseAttentionDecode(
             context: ctx, commandBuffer: cb,
-            queryGate: finalQGBuf,
+            queryGate: XCTUnwrap(finalQGBuf),
             kCache: kCache, kScales: kScales, kBiases: kBiases,
             vCache: vCache, vScales: vScales, vBiases: vBiases,
             keep: keepBuf,
@@ -225,12 +227,13 @@ final class KV8QualificationTests: XCTestCase {
             refLogits[v] = rSum
             kv8Logits[v] = kSum
         }
-        let refBest = refLogits.indices.max(by: { refLogits[$0] < refLogits[$1] })!
-        let kv8Best = kv8Logits.indices.max(by: { kv8Logits[$0] < kv8Logits[$1] })!
+        let refBest = try XCTUnwrap(refLogits.indices.max(by: { refLogits[$0] < refLogits[$1] }))
+        let kv8Best = try XCTUnwrap(kv8Logits.indices.max(by: { kv8Logits[$0] < kv8Logits[$1] }))
         XCTAssertEqual(kv8Best, refBest, "KV8 downstream argmax token disagreed with FP16 reference")
     }
 
     func testKV832KMemoryFootprintWithinSessionBudget() throws {
+        let ctx = try XCTUnwrap(context)
         // 12 QSA layers, 32,768 positions, 1 local KV head/rank (2 global / 2 or 4-way), 256 headDim, K+V
         let qsaLayers = 12
         let maxContext = 32_768
@@ -260,10 +263,11 @@ final class KV8QualificationTests: XCTestCase {
     }
 
     private func makeBuffer<T>(_ values: [T]) throws -> MTLBuffer {
+        let ctx = try XCTUnwrap(context)
         let byteCount = max(1, values.count * MemoryLayout<T>.stride)
         let buf = try ctx.makeSharedBuffer(byteCount: byteCount)
-        _ = values.withUnsafeBytes { raw in
-            memcpy(buf.contents(), raw.baseAddress!, values.count * MemoryLayout<T>.stride)
+        _ = try values.withUnsafeBytes { raw in
+            try memcpy(buf.contents(), XCTUnwrap(raw.baseAddress), values.count * MemoryLayout<T>.stride)
         }
         return buf
     }
