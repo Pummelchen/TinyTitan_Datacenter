@@ -11,7 +11,7 @@ final class CLIIntegrateMTPTests: XCTestCase {
         XCTAssertTrue(missing.stderr.contains("--output"), missing.stderr)
 
         let duplicate = try runCLI([
-            "integrate-mtp", "--base", "/a", "--base", "/b", "--mtp", "/m", "--output", "/o",
+            "integrate-mtp", "--base", "/a", "--base", "/b", "--mtp", "/m", "--output", "/o"
         ])
         XCTAssertNotEqual(duplicate.status, 0)
         XCTAssertTrue(duplicate.stdout.isEmpty, duplicate.stdout)
@@ -27,7 +27,7 @@ final class CLIIntegrateMTPTests: XCTestCase {
         let result = try runCLI([
             "integrate-mtp", "--base", root.appendingPathComponent("missing-base").path,
             "--mtp", root.appendingPathComponent("missing-mtp").path,
-            "--output", output.path,
+            "--output", output.path
         ])
 
         XCTAssertNotEqual(result.status, 0)

@@ -30,7 +30,7 @@ enum MTPSafetensorsReader {
             guard name.hasPrefix("mtp.") else { throw MTPIntegrationError.rejected("non-MTP tensor: \(name)") }
             guard tensor.dtype == "BF16" else { throw MTPIntegrationError.rejected("non-BF16 MTP tensor: \(name)") }
             guard let expectedShape = expectedShapes[name], tensor.shape == expectedShape,
-                  !tensor.shape.isEmpty, tensor.shape.count <= 4, tensor.shape.allSatisfy({ $0 > 0 })
+                !tensor.shape.isEmpty, tensor.shape.count <= 4, tensor.shape.allSatisfy({ $0 > 0 })
             else {
                 throw MTPIntegrationError.rejected("wrong MTP shape: \(name)")
             }
@@ -61,12 +61,13 @@ enum MTPSafetensorsReader {
             guard try checkedMultiply(elements, 2, field: "MTP BF16 bytes") == length else {
                 throw MTPIntegrationError.rejected("MTP shape and payload size disagree: \(positionedTensor.name)")
             }
-            result.append(MTPSourceTensor(
-                name: positionedTensor.name,
-                shape: positionedTensor.shape,
-                payloadOffset: try checkedAdd(dataStart, start, field: "MTP absolute payload offset"),
-                byteLength: length
-            ))
+            result.append(
+                MTPSourceTensor(
+                    name: positionedTensor.name,
+                    shape: positionedTensor.shape,
+                    payloadOffset: try checkedAdd(dataStart, start, field: "MTP absolute payload offset"),
+                    byteLength: length
+                ))
             payloadCursor = end
         }
         guard try checkedAdd(dataStart, payloadCursor, field: "safetensors file size") == fileSize else {
@@ -141,7 +142,10 @@ private struct UniqueJSONKeyValidator {
         position += 1
         whitespace()
         var keys: Set<String> = []
-        if current == UInt8(ascii: "}") { position += 1; return }
+        if current == UInt8(ascii: "}") {
+            position += 1
+            return
+        }
         while true {
             whitespace()
             let key = try string()
@@ -150,7 +154,10 @@ private struct UniqueJSONKeyValidator {
             try expect(UInt8(ascii: ":"))
             try value()
             whitespace()
-            if current == UInt8(ascii: "}") { position += 1; return }
+            if current == UInt8(ascii: "}") {
+                position += 1
+                return
+            }
             try expect(UInt8(ascii: ","))
         }
     }
@@ -158,11 +165,17 @@ private struct UniqueJSONKeyValidator {
     private mutating func array() throws {
         position += 1
         whitespace()
-        if current == UInt8(ascii: "]") { position += 1; return }
+        if current == UInt8(ascii: "]") {
+            position += 1
+            return
+        }
         while true {
             try value()
             whitespace()
-            if current == UInt8(ascii: "]") { position += 1; return }
+            if current == UInt8(ascii: "]") {
+                position += 1
+                return
+            }
             try expect(UInt8(ascii: ","))
         }
     }
@@ -194,7 +207,8 @@ private struct UniqueJSONKeyValidator {
         while let byte = current {
             if byte == UInt8(ascii: ",") || byte == UInt8(ascii: "]") || byte == UInt8(ascii: "}")
                 || byte == UInt8(ascii: " ") || byte == UInt8(ascii: "\n")
-                || byte == UInt8(ascii: "\r") || byte == UInt8(ascii: "\t") {
+                || byte == UInt8(ascii: "\r") || byte == UInt8(ascii: "\t")
+            {
                 return
             }
             position += 1
@@ -202,8 +216,10 @@ private struct UniqueJSONKeyValidator {
     }
 
     private mutating func whitespace() {
-        while let byte = current, byte == UInt8(ascii: " ") || byte == UInt8(ascii: "\n")
-            || byte == UInt8(ascii: "\r") || byte == UInt8(ascii: "\t") {
+        while let byte = current,
+            byte == UInt8(ascii: " ") || byte == UInt8(ascii: "\n")
+                || byte == UInt8(ascii: "\r") || byte == UInt8(ascii: "\t")
+        {
             position += 1
         }
     }

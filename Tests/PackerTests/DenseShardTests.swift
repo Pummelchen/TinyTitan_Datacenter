@@ -16,7 +16,10 @@ final class DenseShardTests: XCTestCase {
         let extra = names.enumerated().map { q8($1, 4, 2_560, UInt8($0 + 80)) }
         _ = try SSDAITestFixture.packFixture(root: sourceRoot, extraResident: extra)
         let output = temporaryURL()
-        defer { try? FileManager.default.removeItem(at: sourceRoot); try? FileManager.default.removeItem(at: output) }
+        defer {
+            try? FileManager.default.removeItem(at: sourceRoot)
+            try? FileManager.default.removeItem(at: output)
+        }
 
         let packages = try V3Packer.pack(sourceDirectory: sourceRoot, outputRootDirectory: output)
         for name in names {
@@ -32,7 +35,10 @@ final class DenseShardTests: XCTestCase {
         let extra = [q8("model.language_model.layers.0.self_attn.k_proj.weight", 512, 2_560, 90)]
         _ = try SSDAITestFixture.packFixture(root: sourceRoot, extraResident: extra)
         let output = temporaryURL()
-        defer { try? FileManager.default.removeItem(at: sourceRoot); try? FileManager.default.removeItem(at: output) }
+        defer {
+            try? FileManager.default.removeItem(at: sourceRoot)
+            try? FileManager.default.removeItem(at: output)
+        }
 
         let packages = try V3Packer.pack(sourceDirectory: sourceRoot, outputRootDirectory: output)
         let placements = packages.flatMap { $0.manifest.placements.filter { $0.tensor.rawValue == extra[0].name } }
@@ -47,17 +53,21 @@ final class DenseShardTests: XCTestCase {
         let tensor = markedQSAQueryProjection()
         _ = try SSDAITestFixture.packFixture(root: sourceRoot, extraResident: [tensor])
         let output = temporaryURL()
-        defer { try? FileManager.default.removeItem(at: sourceRoot); try? FileManager.default.removeItem(at: output) }
+        defer {
+            try? FileManager.default.removeItem(at: sourceRoot)
+            try? FileManager.default.removeItem(at: output)
+        }
 
         let packages = try V3Packer.pack(sourceDirectory: sourceRoot, outputRootDirectory: output)
         let groups = 2_560 / 64
         for rank in 0..<4 {
-            let placements = authoritative(tensor.name, packages: packages)
+            let placements = try authoritative(tensor.name, packages: packages)
                 .filter { $0.1.authoritativeOwner.rawValue == UInt8(rank) }
-                .sorted { $0.1.logicalRange!.offset < $1.1.logicalRange!.offset }
+                .sorted { try XCTUnwrap($0.1.logicalRange).offset < XCTUnwrap($1.1.logicalRange).offset }
             let expectedStart = UInt64(rank * 6 * 2 * 256)
-            XCTAssertEqual(placements.map(\.1.logicalRange!.offset).first, expectedStart)
-            XCTAssertEqual(placements.map(\.1.logicalRange!.length).reduce(0, +), 6 * 2 * 256)
+            let ranges = try placements.map { try XCTUnwrap($0.1.logicalRange) }
+            XCTAssertEqual(ranges.first?.offset, expectedStart)
+            XCTAssertEqual(ranges.map(\.length).reduce(0, +), 6 * 2 * 256)
             var next = expectedStart
             for (package, placement) in placements {
                 let range = try XCTUnwrap(placement.logicalRange)
@@ -93,22 +103,30 @@ final class DenseShardTests: XCTestCase {
             q8("model.language_model.layers.0.self_attn.q_proj.weight", 12_288, 2_560, 39),
             q8("model.language_model.layers.0.self_attn.k_proj.weight", 512, 2_560, 40),
             q8("model.language_model.layers.0.self_attn.v_proj.weight", 512, 2_560, 41),
-            q8("model.language_model.layers.0.self_attn.o_proj.weight", 2_560, 6_144, 42),
+            q8("model.language_model.layers.0.self_attn.o_proj.weight", 2_560, 6_144, 42)
         ]
         _ = try SSDAITestFixture.packFixture(root: sourceRoot, extraResident: extra)
         let output = temporaryURL()
-        defer { try? FileManager.default.removeItem(at: sourceRoot); try? FileManager.default.removeItem(at: output) }
+        defer {
+            try? FileManager.default.removeItem(at: sourceRoot)
+            try? FileManager.default.removeItem(at: output)
+        }
 
         let packages = try V3Packer.pack(sourceDirectory: sourceRoot, outputRootDirectory: output)
         try NodePackageManifest.validateCluster(packages.map(\.manifest))
         for tensor in extra {
             let placements = authoritative(tensor.name, packages: packages)
             let expectedPlacementCount: Int
-            if tensor.name.contains("in_proj_qkv") || tensor.name.contains("conv1d") { expectedPlacementCount = 12 }
-            else if tensor.name.contains(".k_proj") || tensor.name.contains(".v_proj") { expectedPlacementCount = 2 }
-            else if tensor.name.contains(".q_proj") { expectedPlacementCount = 4 }
-            else { expectedPlacementCount = 4 }
-            XCTAssertEqual(logicalRanges(placements).count, expectedPlacementCount, tensor.name)
+            if tensor.name.contains("in_proj_qkv") || tensor.name.contains("conv1d") {
+                expectedPlacementCount = 12
+            } else if tensor.name.contains(".k_proj") || tensor.name.contains(".v_proj") {
+                expectedPlacementCount = 2
+            } else if tensor.name.contains(".q_proj") {
+                expectedPlacementCount = 4
+            } else {
+                expectedPlacementCount = 4
+            }
+            XCTAssertEqual(try logicalRanges(placements).count, expectedPlacementCount, tensor.name)
             let expectedDimension = tensor.name.contains(".out_proj.weight") || tensor.name.contains(".o_proj.weight") ? 1 : 0
             XCTAssertTrue(placements.allSatisfy { $0.1.logicalDimension == expectedDimension }, tensor.name)
             if tensor.dtype == 0 {
@@ -117,7 +135,7 @@ final class DenseShardTests: XCTestCase {
                 try assertRawRoundTrip(tensor, placements: placements)
             }
         }
-        let kv = logicalRanges(authoritative("model.language_model.layers.0.self_attn.k_proj.weight", packages: packages))
+        let kv = try logicalRanges(authoritative("model.language_model.layers.0.self_attn.k_proj.weight", packages: packages))
         XCTAssertEqual(kv[0].placement.physicalReplicas.map(\.rawValue), [1])
         XCTAssertEqual(kv[1].placement.physicalReplicas.map(\.rawValue), [3])
     }
@@ -136,14 +154,17 @@ final class DenseShardTests: XCTestCase {
         )
         _ = try SSDAITestFixture.packFixture(root: sourceRoot, extraResident: [tensor])
         let output = temporaryURL()
-        defer { try? FileManager.default.removeItem(at: sourceRoot); try? FileManager.default.removeItem(at: output) }
+        defer {
+            try? FileManager.default.removeItem(at: sourceRoot)
+            try? FileManager.default.removeItem(at: output)
+        }
         let packages = try V3Packer.pack(sourceDirectory: sourceRoot, outputRootDirectory: output)
         let package = packages[0]
         let placements = package.manifest.placements.filter {
             $0.tensor.rawValue == tensor.name && $0.logicalRange != nil
-        }.sorted { $0.logicalRange!.offset < $1.logicalRange!.offset }
+        }
         XCTAssertEqual(placements.count, 192)
-        XCTAssertTrue(placements.allSatisfy { $0.logicalRange!.length == 16 })
+        XCTAssertTrue(placements.allSatisfy { $0.logicalRange?.length == 16 })
 
         let configuration = DistributedBackendConfiguration(
             hiddenDim: 2_560, hcStreams: 4, hcLowRank: 320,
@@ -228,7 +249,9 @@ final class DenseShardTests: XCTestCase {
                     copy(unpacked.biases, to: &biases, sourceOffset: sourceScale, destinationOffset: destinationScale, count: byteCount)
                 }
             } else {
-                copy(unpacked.weights, to: &weights, sourceOffset: 0, destinationOffset: Int(range.offset) * columns, count: unpacked.weights.count)
+                copy(
+                    unpacked.weights, to: &weights, sourceOffset: 0, destinationOffset: Int(range.offset) * columns,
+                    count: unpacked.weights.count)
                 let destination = Int(range.offset) * (columns / 64) * 2
                 copy(unpacked.scales, to: &scales, sourceOffset: 0, destinationOffset: destination, count: unpacked.scales.count)
                 copy(unpacked.biases, to: &biases, sourceOffset: 0, destinationOffset: destination, count: unpacked.biases.count)
@@ -282,15 +305,16 @@ final class DenseShardTests: XCTestCase {
 
     private func logicalRanges(
         _ placements: [(VerifiedNodePackage, TensorPlacement)]
-    ) -> [(range: (offset: UInt64, end: UInt64), placement: TensorPlacement)] {
-        let sorted = placements.sorted { $0.1.logicalRange!.offset < $1.1.logicalRange!.offset }
+    ) throws -> [(range: (offset: UInt64, end: UInt64), placement: TensorPlacement)] {
+        let sorted = try placements.sorted { try XCTUnwrap($0.1.logicalRange).offset < XCTUnwrap($1.1.logicalRange).offset }
         var result: [(range: (offset: UInt64, end: UInt64), placement: TensorPlacement)] = []
         for (_, placement) in sorted {
-            guard let range = placement.logicalRange else { continue }
+            let range = try XCTUnwrap(placement.logicalRange)
             if var previous = result.last,
-               previous.range.end == range.offset,
-               previous.placement.authoritativeOwner == placement.authoritativeOwner,
-               previous.placement.physicalReplicas == placement.physicalReplicas {
+                previous.range.end == range.offset,
+                previous.placement.authoritativeOwner == placement.authoritativeOwner,
+                previous.placement.physicalReplicas == placement.physicalReplicas
+            {
                 previous.range = (previous.range.offset, range.end)
                 result[result.count - 1] = previous
             } else {

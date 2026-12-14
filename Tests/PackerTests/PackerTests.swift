@@ -30,7 +30,7 @@ final class PackerTests: XCTestCase {
             try TilePacker.packSlicedExpertRecord(
                 layer: 5,
                 expert: 42,
-                rank: Rank(rawValue: r)!,
+                rank: XCTUnwrap(Rank(rawValue: r)),
                 gateTiles: gate,
                 upTiles: up,
                 downTiles: down,
@@ -64,9 +64,10 @@ final class PackerTests: XCTestCase {
             packageFormatVersion: NodePackageManifest.currentFormatVersion,
             modelIdentity: "qwen38-test",
             topologyIdentity: "tb4-ring",
-            nodePackageDigests: Dictionary(uniqueKeysWithValues: (1...4).map {
-                (try! NodeID(name: "node\($0)"), Digest.sha256(Data("n\($0)".utf8)))
-            })
+            nodePackageDigests: Dictionary(
+                uniqueKeysWithValues: (1...4).map {
+                    (try NodeID(name: "node\($0)"), Digest.sha256(Data("n\($0)".utf8)))
+                })
         )
         let placement = try TensorPlacement(
             tensor: TensorID(rawValue: "dense"),
@@ -74,9 +75,9 @@ final class PackerTests: XCTestCase {
             logicalRange: nil,
             payloadPath: relPath,
             payloadRange: ByteRange(offset: 0, length: 16 * 1024),
-            authoritativeOwner: Rank(rawValue: 0)!,
+            authoritativeOwner: Rank.zero,
             physicalReplicas: [],
-            consumers: [Rank(rawValue: 0)!]
+            consumers: [Rank.zero]
         )
         let receipt = PackageReceipt(
             sourceDigest: Digest.sha256(Data("ssdai-source".utf8)),
@@ -85,7 +86,7 @@ final class PackerTests: XCTestCase {
         try CanonicalJSON.encode(receipt).write(to: root.appendingPathComponent("receipt.json"))
         let provisional = try NodePackageManifest(
             node: NodeID(name: "node1"),
-            rank: Rank(rawValue: 0)!,
+            rank: Rank.zero,
             clusterIdentity: identity,
             verificationState: .verified,
             placements: [placement]
@@ -103,7 +104,7 @@ final class PackerTests: XCTestCase {
         // 1. Verified manifest succeeds
         let verifiedManifest = try NodePackageManifest(
             node: NodeID(name: "node1"),
-            rank: Rank(rawValue: 0)!,
+            rank: Rank.zero,
             clusterIdentity: identity,
             verificationState: .verified,
             placements: [placement]

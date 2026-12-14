@@ -14,7 +14,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
     // MARK: - Fail-closed invariant
 
     func testPromotedRecordIsRejectedByInlineQ8Reader() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
         let name = "model.language_model.layers.0.linear_attn.in_proj_a.weight"
         let values = DistributedBackendFixture.bf16Matrix(rows: 1, columns: 64, seed: 91)
         try fixture.addRaw(
@@ -43,7 +43,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
                 tensor: tensor,
                 shape: TensorShape(dimensions: [512, 2560]), logicalRange: nil,
                 payloadPath: path, payloadRange: range,
-                authoritativeOwner: Rank(rawValue: 0)!, physicalReplicas: [], consumers: [],
+                authoritativeOwner: Rank.zero, physicalReplicas: [], consumers: [],
                 precision: "F16"
             )
         ) { error in
@@ -54,7 +54,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
     // MARK: - GDN in_proj_a/b
 
     func testGDNFusedInProjSplitsPromotedABRows() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
         let prefix = "model.language_model.layers.0.linear_attn"
         try fixture.addGDNInProj(prefix: prefix, promoteAB: true)
         let backend = try fixture.makeBackend()
@@ -72,7 +72,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
     }
 
     func testGDNFusedInProjKeepsSingleQ8DispatchWhenUnpromoted() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
         let prefix = "model.language_model.layers.0.linear_attn"
         try fixture.addGDNInProj(prefix: prefix, promoteAB: false)
         let backend = try fixture.makeBackend()
@@ -87,7 +87,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
     }
 
     func testGDNRejectsMixedPrecisionPair() throws {
-        let mixed = DistributedBackendFixture(configuration: .parity)
+        let mixed = try DistributedBackendFixture(configuration: .parity)
         let prefix = "model.language_model.layers.0.linear_attn"
         try mixed.addGDNInProj(prefix: prefix, promoteAB: true, omitB: true)
         let backend = try mixed.makeBackend()
@@ -102,7 +102,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
     // MARK: - QSA indexer
 
     func testQSAFusedInProjSplitsPromotedIndexerRows() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
         let prefix = "model.language_model.layers.0.self_attn"
         try fixture.addQSAInProj(prefix: prefix, promoteIndexer: true)
         let backend = try fixture.makeBackend()
@@ -119,7 +119,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
     }
 
     func testQSAFusedInProjKeepsSingleQ8DispatchWhenUnpromoted() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
         let prefix = "model.language_model.layers.0.self_attn"
         try fixture.addQSAInProj(prefix: prefix, promoteIndexer: false)
         let backend = try fixture.makeBackend()
@@ -136,7 +136,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
     // MARK: - PLE key projection
 
     func testPLEFusedProjSplitsPromotedKeyRows() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
         let prefix = "model.language_model.layers.1.ple"
         try fixture.addPLEProj(prefix: prefix, promoteKey: true)
         let backend = try fixture.makeBackend()
@@ -155,7 +155,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
     }
 
     func testPLEFusedProjKeepsSingleQ8DispatchWhenUnpromoted() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
         let prefix = "model.language_model.layers.1.ple"
         try fixture.addPLEProj(prefix: prefix, promoteKey: false)
         let backend = try fixture.makeBackend()
@@ -181,9 +181,9 @@ final class PromotedBF16WeightsTests: XCTestCase {
         let weights = DistributedBackendFixture.bf16Matrix(rows: rows, columns: cols, seed: 701)
         let x = (0..<cols).map { Float((($0 * 7) % 13) - 6) * 0.0078125 }
         let wBuf = try context.makeSharedBuffer(byteCount: weights.count * 2)
-        weights.withUnsafeBytes { wBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        try weights.withUnsafeBytes { try wBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
         let xBuf = try context.makeSharedBuffer(byteCount: x.count * 4)
-        x.withUnsafeBytes { xBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        try x.withUnsafeBytes { try xBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
         let ySmall = try context.makeSharedBuffer(byteCount: rows * 4)
         let yFour = try context.makeSharedBuffer(byteCount: rows * 4)
         let cmd = try XCTUnwrap(context.commandQueue.makeCommandBuffer())
@@ -220,9 +220,9 @@ final class PromotedBF16WeightsTests: XCTestCase {
             let weights = DistributedBackendFixture.bf16Matrix(rows: rows, columns: cols, seed: UInt64(rows * 31 + cols))
             let x = (0..<cols).map { Float((($0 * 5) % 11) - 5) * 0.015625 }
             let wBuf = try context.makeSharedBuffer(byteCount: weights.count * 2)
-            weights.withUnsafeBytes { wBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+            try weights.withUnsafeBytes { try wBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
             let xBuf = try context.makeSharedBuffer(byteCount: x.count * 4)
-            x.withUnsafeBytes { xBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+            try x.withUnsafeBytes { try xBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
             let yBuf = try context.makeSharedBuffer(byteCount: rows * 4)
             let cmd = try XCTUnwrap(context.commandQueue.makeCommandBuffer())
             try MetalOps.encodeBF16GEMV(
@@ -245,14 +245,14 @@ final class PromotedBF16WeightsTests: XCTestCase {
 
     func testQSAFusedInProjOmitsIndexQWhenRequestedWhileKeepingIndexKExact() throws {
         for promoteIndexer in [true, false] {
-            let fixture = DistributedBackendFixture(configuration: .parity)
+            let fixture = try DistributedBackendFixture(configuration: .parity)
             let prefix = "model.language_model.layers.0.self_attn"
             try fixture.addQSAInProj(prefix: prefix, promoteIndexer: promoteIndexer)
             let backend = try fixture.makeBackend()
             let weights = try backend.ensureQSAFusedInProjWeight(layer: 0)
             let x = (0..<64).map { Float(($0 % 5) + 1) * 0.03125 }
             let xBuffer = try backend.context.makeSharedBuffer(byteCount: x.count * 4)
-            x.withUnsafeBytes { xBuffer.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+            try x.withUnsafeBytes { try xBuffer.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
             let yBuffer = try backend.context.makeSharedBuffer(byteCount: 384 * 4)
             let sentinel = Float(-777.25)
             let yPtr = yBuffer.contents().bindMemory(to: Float.self, capacity: 384)
@@ -311,23 +311,23 @@ final class PromotedBF16WeightsTests: XCTestCase {
         let sparseKeep = (0..<visible).map { UInt8((($0 * 7 + 3) % 5 != 0) ? 1 : 0) }
 
         let qBuf = try context.makeSharedBuffer(byteCount: qGate.count * 4)
-        qGate.withUnsafeBytes { qBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        try qGate.withUnsafeBytes { try qBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
         let kBuf = try context.makeSharedBuffer(byteCount: kCache.count)
-        kCache.withUnsafeBytes { kBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        try kCache.withUnsafeBytes { try kBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
         let vBuf = try context.makeSharedBuffer(byteCount: vCache.count)
-        vCache.withUnsafeBytes { vBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        try vCache.withUnsafeBytes { try vBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
         let ksBuf = try context.makeSharedBuffer(byteCount: kScales.count * 2)
-        kScales.withUnsafeBytes { ksBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        try kScales.withUnsafeBytes { try ksBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
         let kbBuf = try context.makeSharedBuffer(byteCount: kBiases.count * 2)
-        kBiases.withUnsafeBytes { kbBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        try kBiases.withUnsafeBytes { try kbBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
         let vsBuf = try context.makeSharedBuffer(byteCount: vScales.count * 2)
-        vScales.withUnsafeBytes { vsBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        try vScales.withUnsafeBytes { try vsBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
         let vbBuf = try context.makeSharedBuffer(byteCount: vBiases.count * 2)
-        vBiases.withUnsafeBytes { vbBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        try vBiases.withUnsafeBytes { try vbBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
 
         for (keepArr, flagsRef, flagsFast) in [(denseKeep, UInt32(0), UInt32(3)), (sparseKeep, UInt32(0), UInt32(2))] {
             let keepBuf = try context.makeSharedBuffer(byteCount: keepArr.count)
-            keepArr.withUnsafeBytes { keepBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+            try keepArr.withUnsafeBytes { try keepBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
             let outRef = try context.makeSharedBuffer(byteCount: Hq * headDim * 4)
             let outFast = try context.makeSharedBuffer(byteCount: Hq * headDim * 4)
 
@@ -350,16 +350,19 @@ final class PromotedBF16WeightsTests: XCTestCase {
                 enc.setBytes(&hdU, length: 4, index: 11)
                 enc.setBytes(&visU, length: 4, index: 12)
                 enc.setBytes(&flU, length: 4, index: 13)
-                enc.dispatchThreadgroups(MTLSize(width: Hq, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                enc.dispatchThreadgroups(
+                    MTLSize(width: Hq, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                 enc.endEncoding()
                 cmd.commit()
                 cmd.waitUntilCompleted()
-                return Array(UnsafeBufferPointer(start: out.contents().bindMemory(to: Float.self, capacity: Hq * headDim), count: Hq * headDim))
+                return Array(
+                    UnsafeBufferPointer(start: out.contents().bindMemory(to: Float.self, capacity: Hq * headDim), count: Hq * headDim))
             }
 
             let refVals = try run(flags: flagsRef, out: outRef)
             let fastVals = try run(flags: flagsFast, out: outFast)
-            XCTAssertEqual(fastVals, refVals, "8-way QSA sparse attention decode (flags=\(flagsFast)) must be 0-ULP bit-identical to 4-way reference")
+            XCTAssertEqual(
+                fastVals, refVals, "8-way QSA sparse attention decode (flags=\(flagsFast)) must be 0-ULP bit-identical to 4-way reference")
         }
     }
 
@@ -397,7 +400,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
 
             let xVals = (0..<K).map { i -> Float in Float(Float16(Float(((i * 31 + 3) % 41) - 20) * 0.0625)) }
             let xBuf = try context.makeSharedBuffer(byteCount: K * 4)
-            xVals.withUnsafeBytes { xBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+            try xVals.withUnsafeBytes { try xBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
 
             let totalOut = q8Rows + bf0Rows + bf1Rows
             let yRef = try context.makeSharedBuffer(byteCount: totalOut * 4)
@@ -452,7 +455,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
             // Deliberately non-FP16-rounded FP32 numbers!
             let xVals = (0..<K).map { i -> Float in Float(i + 1) * 0.0012345679 - 0.7777777 }
             let xBuf = try context.makeSharedBuffer(byteCount: K * 4)
-            xVals.withUnsafeBytes { xBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+            try xVals.withUnsafeBytes { try xBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
             let yRef = try context.makeSharedBuffer(byteCount: M * 4)
             let yFast = try context.makeSharedBuffer(byteCount: M * 4)
 
@@ -466,7 +469,8 @@ final class PromotedBF16WeightsTests: XCTestCase {
             enc.setBytes(&mU, length: 4, index: 3)
             enc.setBytes(&kU, length: 4, index: 4)
             enc.setBytes(&rU, length: 4, index: 5)
-            enc.dispatchThreadgroups(MTLSize(width: (M + 7) / 8, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.dispatchThreadgroups(
+                MTLSize(width: (M + 7) / 8, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
             MetalOps.dispatchInlineQ8GEMV(
                 context: context, encoder: enc,
@@ -492,7 +496,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
             (192, 0.375, 0),
             (128, 0.250, 1),
             (192, 0.200, 2),
-            (130, 0.175, 3), // also exercises non-multiple-of-4 channel tail!
+            (130, 0.175, 3) // also exercises non-multiple-of-4 channel tail!
         ]
         let slotStride = 851_968
         let slab = try context.makeSharedBuffer(byteCount: slots.count * slotStride)
@@ -517,23 +521,24 @@ final class PromotedBF16WeightsTests: XCTestCase {
                 slabPtr[metaBase + 2 * nt + t] = UInt8(biBits & 0xFF)
                 slabPtr[metaBase + 3 * nt + t] = UInt8(biBits >> 8)
             }
-            descs.append(FusedSliceDescriptor(
-                gateUpByteOffset: UInt64(base),
-                downByteOffset: UInt64(base + ntGU * 32),
-                channelCount: UInt32(s.channels),
-                hiddenOffset: hiddenOff,
-                routingWeight: s.weight,
-                pad: s.pad
-            ))
+            descs.append(
+                FusedSliceDescriptor(
+                    gateUpByteOffset: UInt64(base),
+                    downByteOffset: UInt64(base + ntGU * 32),
+                    channelCount: UInt32(s.channels),
+                    hiddenOffset: hiddenOff,
+                    routingWeight: s.weight,
+                    pad: s.pad
+                ))
             hiddenOff += UInt32(s.channels)
             maxCh = max(maxCh, s.channels)
         }
         let descBuf = try context.makeSharedBuffer(byteCount: descs.count * MemoryLayout<FusedSliceDescriptor>.stride)
-        descs.withUnsafeBytes { descBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        try descs.withUnsafeBytes { try descBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
         // Exact FP16-rounded input X (matching scratchHCOut)
         let xVals = (0..<K).map { Float(Float16(Float((($0 * 7) % 19) - 9) * 0.0625)) }
         let xBuf = try context.makeSharedBuffer(byteCount: K * 4)
-        xVals.withUnsafeBytes { xBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        try xVals.withUnsafeBytes { try xBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
 
         let totalH = Int(hiddenOff)
         let hidRef = try context.makeSharedBuffer(byteCount: totalH * 4)
@@ -554,7 +559,8 @@ final class PromotedBF16WeightsTests: XCTestCase {
         enc.setBuffer(hidRef, offset: 0, index: 3)
         enc.setBytes(&slotsU, length: 4, index: 4)
         enc.setBytes(&kU, length: 4, index: 5)
-        enc.dispatchThreadgroups(MTLSize(width: (maxCh + 7) / 8, height: slots.count, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.dispatchThreadgroups(
+            MTLSize(width: (maxCh + 7) / 8, height: slots.count, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
         enc.setComputePipelineState(context.moeFusedDownAccumPlanarPSO)
         enc.setBuffer(slab, offset: 0, index: 0)
@@ -563,7 +569,8 @@ final class PromotedBF16WeightsTests: XCTestCase {
         enc.setBuffer(outRef, offset: 0, index: 3)
         enc.setBytes(&slotsU, length: 4, index: 4)
         enc.setBytes(&kU, length: 4, index: 5)
-        enc.dispatchThreadgroups(MTLSize(width: (K + 15) / 16, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.dispatchThreadgroups(
+            MTLSize(width: (K + 15) / 16, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
         enc.setComputePipelineState(context.moePerSlotDownQ4PlanarPSO)
         enc.setBuffer(slab, offset: 0, index: 0)
@@ -572,7 +579,8 @@ final class PromotedBF16WeightsTests: XCTestCase {
         enc.setBuffer(perRef, offset: 0, index: 3)
         enc.setBytes(&slotsU, length: 4, index: 4)
         enc.setBytes(&kU, length: 4, index: 5)
-        enc.dispatchThreadgroups(MTLSize(width: (K + 15) / 16, height: slots.count, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.dispatchThreadgroups(
+            MTLSize(width: (K + 15) / 16, height: slots.count, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
         // Fast 4-row sxh + SRAM + simd8 metadata broadcast planar
         enc.setComputePipelineState(context.moeFusedGateUpSwiGLU4RowSXHPlanarPSO)
@@ -582,7 +590,9 @@ final class PromotedBF16WeightsTests: XCTestCase {
         enc.setBuffer(hidFast, offset: 0, index: 3)
         enc.setBytes(&slotsU, length: 4, index: 4)
         enc.setBytes(&kU, length: 4, index: 5)
-        enc.dispatchThreadgroups(MTLSize(width: (maxCh + 15) / 16, height: slots.count, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.dispatchThreadgroups(
+            MTLSize(width: (maxCh + 15) / 16, height: slots.count, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
         enc.setComputePipelineState(context.moeFusedDownAccumPlanarSRAMPSO)
         enc.setBuffer(slab, offset: 0, index: 0)
@@ -591,7 +601,8 @@ final class PromotedBF16WeightsTests: XCTestCase {
         enc.setBuffer(outFast, offset: 0, index: 3)
         enc.setBytes(&slotsU, length: 4, index: 4)
         enc.setBytes(&kU, length: 4, index: 5)
-        enc.dispatchThreadgroups(MTLSize(width: (K + 15) / 16, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.dispatchThreadgroups(
+            MTLSize(width: (K + 15) / 16, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
         enc.setComputePipelineState(context.moePerSlotDownQ4PlanarSRAMPSO)
         enc.setBuffer(slab, offset: 0, index: 0)
@@ -600,7 +611,8 @@ final class PromotedBF16WeightsTests: XCTestCase {
         enc.setBuffer(perFast, offset: 0, index: 3)
         enc.setBytes(&slotsU, length: 4, index: 4)
         enc.setBytes(&kU, length: 4, index: 5)
-        enc.dispatchThreadgroups(MTLSize(width: (K + 15) / 16, height: slots.count, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.dispatchThreadgroups(
+            MTLSize(width: (K + 15) / 16, height: slots.count, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
         enc.endEncoding()
         cmd.commit()
@@ -614,8 +626,10 @@ final class PromotedBF16WeightsTests: XCTestCase {
         let oF = Array(UnsafeBufferPointer(start: outFast.contents().bindMemory(to: Float.self, capacity: K), count: K))
         XCTAssertEqual(oF, oR, "SRAM planar down_accum must be 0-ULP bit-identical to planar reference")
 
-        let pR = Array(UnsafeBufferPointer(start: perRef.contents().bindMemory(to: Float.self, capacity: slots.count * K), count: slots.count * K))
-        let pF = Array(UnsafeBufferPointer(start: perFast.contents().bindMemory(to: Float.self, capacity: slots.count * K), count: slots.count * K))
+        let pR = Array(
+            UnsafeBufferPointer(start: perRef.contents().bindMemory(to: Float.self, capacity: slots.count * K), count: slots.count * K))
+        let pF = Array(
+            UnsafeBufferPointer(start: perFast.contents().bindMemory(to: Float.self, capacity: slots.count * K), count: slots.count * K))
         XCTAssertEqual(pF, pR, "SRAM planar per_slot_down must be 0-ULP bit-identical to planar reference")
     }
 
@@ -649,27 +663,28 @@ final class PromotedBF16WeightsTests: XCTestCase {
             }
             let w = 0.1 + Float(idx) * 0.05
             weights.append(w)
-            descs.append(FusedSliceDescriptor(
-                gateUpByteOffset: UInt64(base),
-                downByteOffset: UInt64(base + ntGU * 32),
-                channelCount: UInt32(ch),
-                hiddenOffset: hidOff,
-                routingWeight: w,
-                pad: UInt32(idx)
-            ))
+            descs.append(
+                FusedSliceDescriptor(
+                    gateUpByteOffset: UInt64(base),
+                    downByteOffset: UInt64(base + ntGU * 32),
+                    channelCount: UInt32(ch),
+                    hiddenOffset: hidOff,
+                    routingWeight: w,
+                    pad: UInt32(idx)
+                ))
             hidOff += UInt32(ch)
         }
         let totalH = Int(hidOff)
         let descBuf = try context.makeSharedBuffer(byteCount: descs.count * MemoryLayout<FusedSliceDescriptor>.stride)
-        descs.withUnsafeBytes { descBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        try descs.withUnsafeBytes { try descBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
 
         let xVals: [Float] = (0..<K).map { Float(Float16(Float(($0 % 23) - 11) * 0.125)) }
         let xBuf = try context.makeSharedBuffer(byteCount: K * 4)
-        xVals.withUnsafeBytes { xBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        try xVals.withUnsafeBytes { try xBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
 
         let sharedVals: [Float] = (0..<K).map { Float(($0 % 19) - 9) * 0.03 }
         let sharedBuf = try context.makeSharedBuffer(byteCount: K * 4)
-        sharedVals.withUnsafeBytes { sharedBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        try sharedVals.withUnsafeBytes { try sharedBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
 
         let hidDirect = try context.makeSharedBuffer(byteCount: totalH * 4)
         let outHitDirect = try context.makeSharedBuffer(byteCount: K * 4)
@@ -687,15 +702,31 @@ final class PromotedBF16WeightsTests: XCTestCase {
         let downTGs = UInt32((K + 15) / 16)
         let addTGs = UInt32((K + 255) / 256)
         // Hit grids
-        indPtr[0] = guWidth; indPtr[1] = UInt32(slots.count); indPtr[2] = 1
-        indPtr[3] = downTGs; indPtr[4] = 1; indPtr[5] = 1
-        indPtr[6] = addTGs;  indPtr[7] = 1; indPtr[8] = 1
+        indPtr[0] = guWidth
+        indPtr[1] = UInt32(slots.count)
+        indPtr[2] = 1
+        indPtr[3] = downTGs
+        indPtr[4] = 1
+        indPtr[5] = 1
+        indPtr[6] = addTGs
+        indPtr[7] = 1
+        indPtr[8] = 1
         // Miss Wave1 (3 slots) + Wave2 (2 slots) + Reduce
-        indPtr[9]  = guWidth; indPtr[10] = 3; indPtr[11] = 1
-        indPtr[12] = downTGs; indPtr[13] = 3; indPtr[14] = 1
-        indPtr[15] = guWidth; indPtr[16] = 2; indPtr[17] = 1
-        indPtr[18] = downTGs; indPtr[19] = 2; indPtr[20] = 1
-        indPtr[21] = addTGs;  indPtr[22] = 1; indPtr[23] = 1
+        indPtr[9] = guWidth
+        indPtr[10] = 3
+        indPtr[11] = 1
+        indPtr[12] = downTGs
+        indPtr[13] = 3
+        indPtr[14] = 1
+        indPtr[15] = guWidth
+        indPtr[16] = 2
+        indPtr[17] = 1
+        indPtr[18] = downTGs
+        indPtr[19] = 2
+        indPtr[20] = 1
+        indPtr[21] = addTGs
+        indPtr[22] = 1
+        indPtr[23] = 1
         // Zero-TG skip grids (8..9)
         for z in 24..<30 { indPtr[z] = 0 }
 
@@ -705,7 +736,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
         slotCntPtr[1] = 0
 
         let wBuf = try context.makeSharedBuffer(byteCount: weights.count * 4)
-        weights.withUnsafeBytes { wBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        try weights.withUnsafeBytes { try wBuf.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
 
         let cmd = try XCTUnwrap(context.commandQueue.makeCommandBuffer())
         let enc = try XCTUnwrap(cmd.makeComputeCommandEncoder())
@@ -861,8 +892,10 @@ final class PromotedBF16WeightsTests: XCTestCase {
 
         let gotWide = Array(UnsafeBufferPointer(start: wPrePtr, count: 4 * count))
         let expWide = Array(UnsafeBufferPointer(start: wRefPtr, count: 4 * count))
-        let gotNorm = Array(UnsafeBufferPointer(start: normPre.contents().bindMemory(to: Float.self, capacity: 4 * count), count: 4 * count))
-        let expNorm = Array(UnsafeBufferPointer(start: normRef.contents().bindMemory(to: Float.self, capacity: 4 * count), count: 4 * count))
+        let gotNorm = Array(
+            UnsafeBufferPointer(start: normPre.contents().bindMemory(to: Float.self, capacity: 4 * count), count: 4 * count))
+        let expNorm = Array(
+            UnsafeBufferPointer(start: normRef.contents().bindMemory(to: Float.self, capacity: 4 * count), count: 4 * count))
         XCTAssertEqual(gotWide, expWide, "Pre-committed Stage 2 must observe exact CPU in-place AllReduce updates")
         XCTAssertEqual(gotNorm, expNorm, "Pre-committed Stage 2 normedWide must match separate-CB reference at 0.0 ULP")
     }
@@ -913,7 +946,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
         backend: DistributedBackend, weights: GDNFusedInProjWeight, x: [Float]
     ) throws -> [Float] {
         let xBuffer = try backend.context.makeSharedBuffer(byteCount: x.count * 4)
-        x.withUnsafeBytes { xBuffer.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        try x.withUnsafeBytes { try xBuffer.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
         let yBuffer = try backend.context.makeSharedBuffer(byteCount: 260 * 4)
         let command = try XCTUnwrap(backend.context.commandQueue.makeCommandBuffer())
         let enc = try XCTUnwrap(command.makeComputeCommandEncoder())
@@ -933,7 +966,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
         backend: DistributedBackend, weights: QSAFusedInProjWeight, x: [Float]
     ) throws -> [Float] {
         let xBuffer = try backend.context.makeSharedBuffer(byteCount: x.count * 4)
-        x.withUnsafeBytes { xBuffer.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        try x.withUnsafeBytes { try xBuffer.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
         let yBuffer = try backend.context.makeSharedBuffer(byteCount: 384 * 4)
         let command = try XCTUnwrap(backend.context.commandQueue.makeCommandBuffer())
         let enc = try XCTUnwrap(command.makeComputeCommandEncoder())
@@ -954,7 +987,7 @@ final class PromotedBF16WeightsTests: XCTestCase {
         wide: Int, dim: Int, embeddingDim: Int, roundFP16AllRows: Bool
     ) throws -> [Float] {
         let xBuffer = try backend.context.makeSharedBuffer(byteCount: x.count * 4)
-        x.withUnsafeBytes { xBuffer.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        try x.withUnsafeBytes { try xBuffer.contents().copyMemory(from: XCTUnwrap($0.baseAddress), byteCount: $0.count) }
         let yBuffer = try backend.context.makeSharedBuffer(byteCount: (wide + dim) * 4)
         let command = try XCTUnwrap(backend.context.commandQueue.makeCommandBuffer())
         let enc = try XCTUnwrap(command.makeComputeCommandEncoder())
@@ -1231,11 +1264,13 @@ extension DistributedBackendFixture {
 
     // MARK: Stored tiles for the oracles
 
-    func gdnQkvTiles() -> [[UInt8]] { [
-        DistributedBackendFixture.q8(rows: 64, columns: 64, seed: 41),
-        DistributedBackendFixture.q8(rows: 64, columns: 64, seed: 42),
-        DistributedBackendFixture.q8(rows: 64, columns: 64, seed: 43),
-    ] }
+    func gdnQkvTiles() -> [[UInt8]] {
+        [
+            DistributedBackendFixture.q8(rows: 64, columns: 64, seed: 41),
+            DistributedBackendFixture.q8(rows: 64, columns: 64, seed: 42),
+            DistributedBackendFixture.q8(rows: 64, columns: 64, seed: 43)
+        ]
+    }
     func gdnZTiles() -> [UInt8] { DistributedBackendFixture.q8(rows: 64, columns: 64, seed: 44) }
     func gdnATiles() -> [UInt8] { DistributedBackendFixture.q8(rows: 1, columns: 64, seed: 45) }
     func gdnBTiles() -> [UInt8] { DistributedBackendFixture.q8(rows: 1, columns: 64, seed: 46) }

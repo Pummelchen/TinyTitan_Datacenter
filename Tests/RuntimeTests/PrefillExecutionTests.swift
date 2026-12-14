@@ -35,7 +35,7 @@ final class PrefillExecutionTests: XCTestCase {
         let columns = 64
         let experts = [
             0: makeExpert(expert: 0, columns: columns, channels: 128),
-            1: makeExpert(expert: 1, columns: columns, channels: 128),
+            1: makeExpert(expert: 1, columns: columns, channels: 128)
         ]
         let inputs = (0..<4).map { token in
             (0..<columns).map { column in Float((token + column) % 7 - 3) / 32 }
@@ -44,7 +44,7 @@ final class PrefillExecutionTests: XCTestCase {
             [UnshardedRoute(expertID: 0, weight: 0.25), UnshardedRoute(expertID: 1, weight: 0.5)],
             [UnshardedRoute(expertID: 1, weight: 0.75)],
             [UnshardedRoute(expertID: 0, weight: 0.5)],
-            [UnshardedRoute(expertID: 1, weight: 0.25), UnshardedRoute(expertID: 0, weight: 0.75)],
+            [UnshardedRoute(expertID: 1, weight: 0.25), UnshardedRoute(expertID: 0, weight: 0.75)]
         ]
 
         let output = try execution.executeQ4(
@@ -128,8 +128,8 @@ final class PrefillExecutionTests: XCTestCase {
         let columns = 64
         var tensors = makeExpert(expert: 0, columns: columns, channels: 128).tensors
         for stem in ["gate", "up", "down"] {
-            tensors[stem] = Data(repeating: 0x11, count: tensors[stem]!.count)
-            var scales = Data(repeating: 0, count: tensors["\(stem)_scales"]!.count)
+            tensors[stem] = Data(repeating: 0x11, count: try XCTUnwrap(tensors[stem]).count)
+            var scales = Data(repeating: 0, count: try XCTUnwrap(tensors["\(stem)_scales"]).count)
             for offset in stride(from: 0, to: scales.count, by: 2) { putBF16(0.01, into: &scales, at: offset) }
             tensors["\(stem)_scales"] = scales
         }
@@ -156,16 +156,18 @@ final class PrefillExecutionTests: XCTestCase {
         var committed: [[Float]] = []
         var calls = 0
 
-        XCTAssertThrowsError(try execution.executeQ8(
-            tiles: tiles, rows: rows, columns: columns,
-            inputs: [[Float](repeating: 1, count: columns), [Float](repeating: 2, count: columns)],
-            sequential: { token, _ in
-                calls += 1
-                if token == 1 { throw UnshardedOperatorError.missingTensor("injected") }
-                return [Float(token)]
-            },
-            consume: { committed = $0.values }
-        )) { XCTAssertEqual($0 as? UnshardedOperatorError, .missingTensor("injected")) }
+        XCTAssertThrowsError(
+            try execution.executeQ8(
+                tiles: tiles, rows: rows, columns: columns,
+                inputs: [[Float](repeating: 1, count: columns), [Float](repeating: 2, count: columns)],
+                sequential: { token, _ in
+                    calls += 1
+                    if token == 1 { throw UnshardedOperatorError.missingTensor("injected") }
+                    return [Float(token)]
+                },
+                consume: { committed = $0.values }
+            )
+        ) { XCTAssertEqual($0 as? UnshardedOperatorError, .missingTensor("injected")) }
         XCTAssertEqual(calls, 2)
         XCTAssertTrue(committed.isEmpty)
     }
@@ -189,10 +191,15 @@ final class PrefillExecutionTests: XCTestCase {
     func testInvalidRequestFailsBeforeOracleOrMutation() throws {
         let execution = try PrefillExecution(context: nil, maximumChunkSize: 2)
         var calls = 0
-        XCTAssertThrowsError(try execution.executeQ8(
-            tiles: Data(), rows: 1, columns: 64, inputs: [],
-            sequential: { _, _ in calls += 1; return [0] }
-        )) { XCTAssertEqual($0 as? PrefillExecutionError, .emptyInput) }
+        XCTAssertThrowsError(
+            try execution.executeQ8(
+                tiles: Data(), rows: 1, columns: 64, inputs: [],
+                sequential: { _, _ in
+                    calls += 1
+                    return [0]
+                }
+            )
+        ) { XCTAssertEqual($0 as? PrefillExecutionError, .emptyInput) }
         XCTAssertEqual(calls, 0)
         XCTAssertThrowsError(try PrefillExecution(context: nil, maximumChunkSize: 0)) {
             XCTAssertEqual($0 as? PrefillExecutionError, .invalidMaximumChunkSize(0))
@@ -202,9 +209,11 @@ final class PrefillExecutionTests: XCTestCase {
     func testMalformedQ4TensorFallsBackInsteadOfTrapping() throws {
         let execution = try PrefillExecution(context: MetalContext(), maximumChunkSize: 2)
         var expert = makeExpert(expert: 0, columns: 64, channels: 128)
-        expert = UnshardedRawExpert(layer: 0, expert: 0, tensors: expert.tensors.merging(
-            ["gate": Data(repeating: 0, count: 1)], uniquingKeysWith: { _, new in new }
-        ))
+        expert = UnshardedRawExpert(
+            layer: 0, expert: 0,
+            tensors: expert.tensors.merging(
+                ["gate": Data(repeating: 0, count: 1)], uniquingKeysWith: { _, new in new }
+            ))
         let expected = [Float](repeating: 0.125, count: 64)
         let output = try execution.executeQ4(
             inputs: [[Float](repeating: 1, count: 64)],
@@ -218,22 +227,32 @@ final class PrefillExecutionTests: XCTestCase {
     func testInvalidQ4ExpertIdentifierFailsBeforeOracle() throws {
         let execution = try PrefillExecution(context: nil)
         var calls = 0
-        XCTAssertThrowsError(try execution.executeQ4(
-            inputs: [[Float](repeating: 0, count: 64)],
-            routes: [[UnshardedRoute(expertID: -1, weight: 1)]], experts: [:],
-            sequential: { _, _, _ in calls += 1; return [Float](repeating: 0, count: 64) }
-        )) { XCTAssertEqual($0 as? PrefillExecutionError, .invalidShape("Q4 expert identifier")) }
+        XCTAssertThrowsError(
+            try execution.executeQ4(
+                inputs: [[Float](repeating: 0, count: 64)],
+                routes: [[UnshardedRoute(expertID: -1, weight: 1)]], experts: [:],
+                sequential: { _, _, _ in
+                    calls += 1
+                    return [Float](repeating: 0, count: 64)
+                }
+            )
+        ) { XCTAssertEqual($0 as? PrefillExecutionError, .invalidShape("Q4 expert identifier")) }
         XCTAssertEqual(calls, 0)
     }
 
     func testQ8DimensionOverflowFailsBeforeOracle() throws {
         let execution = try PrefillExecution(context: nil)
         var calls = 0
-        XCTAssertThrowsError(try execution.executeQ8(
-            tiles: Data(), rows: Int.max, columns: 64,
-            inputs: [[Float](repeating: 0, count: 64)],
-            sequential: { _, _ in calls += 1; return [] }
-        )) { XCTAssertEqual($0 as? PrefillExecutionError, .invalidShape("Q8 tiles")) }
+        XCTAssertThrowsError(
+            try execution.executeQ8(
+                tiles: Data(), rows: Int.max, columns: 64,
+                inputs: [[Float](repeating: 0, count: 64)],
+                sequential: { _, _ in
+                    calls += 1
+                    return []
+                }
+            )
+        ) { XCTAssertEqual($0 as? PrefillExecutionError, .invalidShape("Q8 tiles")) }
         XCTAssertEqual(calls, 0)
     }
 
@@ -262,7 +281,7 @@ final class PrefillExecutionTests: XCTestCase {
         var output = [Float](repeating: 0, count: columns)
         for route in routes {
             guard let expert = experts[route.expertID] else { continue }
-            let channels = expert.tensors["gate_scales"]!.count / ((columns / 64) * 2)
+            let channels = try XCTUnwrap(expert.tensors["gate_scales"]).count / ((columns / 64) * 2)
             var hidden = [Float](repeating: 0, count: channels)
             for channel in 0..<channels {
                 let gate = try q4Dot(expert, "gate", row: channel, columns: columns, input: input)

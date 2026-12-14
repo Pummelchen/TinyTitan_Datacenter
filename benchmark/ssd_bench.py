@@ -66,9 +66,7 @@ def measure(path, record_size, offsets, threads):
                 latencies.append(latency)
         else:
             with ThreadPoolExecutor(max_workers=threads) as executor:
-                values = executor.map(
-                    lambda offset: timed_read(source.fileno(), offset, record_size), offsets
-                )
+                values = executor.map(lambda offset: timed_read(source.fileno(), offset, record_size), offsets)
                 for value, latency in values:
                     checksum ^= value
                     latencies.append(latency)
@@ -118,23 +116,26 @@ def main():
     results = []
     try:
         create_file(path, size)
-        offsets = random.Random(SEED).sample(
-            range(0, size - args.record_bytes + 1, args.record_bytes), required
-        )
+        offsets = random.Random(SEED).sample(range(0, size - args.record_bytes + 1, args.record_bytes), required)
         for arm, threads in enumerate(thread_counts):
-            arm_offsets = offsets[arm * args.reads:(arm + 1) * args.reads]
+            arm_offsets = offsets[arm * args.reads : (arm + 1) * args.reads]
             results.append(measure(path, args.record_bytes, arm_offsets, threads))
-        print(json.dumps({
-            "started_utc": started,
-            "finished_utc": datetime.now(timezone.utc).isoformat(),
-            "path": str(path),
-            "file_bytes": size,
-            "cache_policy": "F_NOCACHE",
-            "alignment_bytes": ALIGNMENT,
-            "seed": SEED,
-            "offset_policy": "one random sample partitioned into disjoint arms without replacement",
-            "results": results,
-        }, indent=2))
+        print(
+            json.dumps(
+                {
+                    "started_utc": started,
+                    "finished_utc": datetime.now(timezone.utc).isoformat(),
+                    "path": str(path),
+                    "file_bytes": size,
+                    "cache_policy": "F_NOCACHE",
+                    "alignment_bytes": ALIGNMENT,
+                    "seed": SEED,
+                    "offset_policy": "one random sample partitioned into disjoint arms without replacement",
+                    "results": results,
+                },
+                indent=2,
+            )
+        )
     finally:
         if not args.keep:
             path.unlink(missing_ok=True)

@@ -47,17 +47,20 @@ final class UnshardedFP16ReviewTests: XCTestCase {
         }
         XCTAssertEqual(state.residual, [Float16](repeating: expectedResidual, count: 4 * 2560))
         for layer in 0...3 {
-            let entry = try XCTUnwrap(trace.layers.first {
-                $0.layer == layer && $0.position == 0 && $0.name == "entry"
-            })
+            let entry = try XCTUnwrap(
+                trace.layers.first {
+                    $0.layer == layer && $0.position == 0 && $0.name == "entry"
+                })
             XCTAssertEqual(entry.values.count, 4 * 2560)
-            let attention = try XCTUnwrap(trace.layers.first {
-                $0.layer == layer && $0.position == 0 && $0.name == "attention.output"
-            })
+            let attention = try XCTUnwrap(
+                trace.layers.first {
+                    $0.layer == layer && $0.position == 0 && $0.name == "attention.output"
+                })
             XCTAssertEqual(attention.values, [Float](repeating: Float(Float16(0.001)), count: 2560))
-            let mlp = try XCTUnwrap(trace.layers.first {
-                $0.layer == layer && $0.position == 0 && $0.name == "mlp.output"
-            })
+            let mlp = try XCTUnwrap(
+                trace.layers.first {
+                    $0.layer == layer && $0.position == 0 && $0.name == "mlp.output"
+                })
             XCTAssertEqual(mlp.values, [Float](repeating: Float(Float16(0.001)), count: 2560))
         }
         let residual = Float(expectedResidual)
@@ -87,7 +90,8 @@ final class NonzeroWeights: ScriptedWeights {
         } else if name.hasSuffix("mlp.shared_expert.down_proj.weight") {
             value = 0.002
         } else if name.contains("input_mix_weight") || name.hasSuffix("block_inject_weight.weight")
-                    || name.hasSuffix("mlp.shared_expert_gate.weight") {
+            || name.hasSuffix("mlp.shared_expert_gate.weight")
+        {
             value = 0
         } else {
             value = 0.01

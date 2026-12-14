@@ -44,8 +44,9 @@ public final class UnshardedModelRunner {
         trace: inout ReferenceTrace,
         consume: ((UnshardedForwardResult) throws -> Void)? = nil
     ) throws -> [Int] {
-        try prefill(tokens: tokens, chunkSize: chunkSize, state: state, trace: &trace,
-                    drainTrace: nil, consume: consume)
+        try prefill(
+            tokens: tokens, chunkSize: chunkSize, state: state, trace: &trace,
+            drainTrace: nil, consume: consume)
     }
 
     func prefill(
@@ -221,7 +222,7 @@ public final class UnshardedModelRunner {
         guard !tokens.isEmpty else { throw UnshardedModelRunnerError.emptyPrefill }
         guard chunkSize > 0 else { throw UnshardedModelRunnerError.invalidChunkSize(chunkSize) }
         guard state.nextPosition >= 0,
-              tokens.count <= Self.maximumContextLength - state.nextPosition
+            tokens.count <= Self.maximumContextLength - state.nextPosition
         else { throw UnshardedModelRunnerError.contextOverflow }
         for token in tokens {
             guard token >= 0, token < geometry.vocabSize else { throw UnshardedModelRunnerError.invalidToken(token) }
@@ -244,7 +245,7 @@ public final class UnshardedModelRunner {
     ) throws {
         let gather = try weights.pleGather(token: token, previousTokens: state.pleTokens)
         guard gather.rows.count == geometry.pleHeads,
-              gather.values.count == geometry.pleHeads * geometry.pleHeadDim
+            gather.values.count == geometry.pleHeads * geometry.pleHeadDim
         else { throw UnshardedOperatorError.invalidShape("PLE gather") }
         let embedding = gather.values.map(Float.init)
         let key = try project(weights, prefix + ".ple.key_proj.weight", geometry.hcStreams * geometry.hiddenDim, embedding.count, embedding)
@@ -359,10 +360,12 @@ public final class UnshardedModelRunner {
         try UnshardedOperators.hcWrite(
             residual: state.residual, normalized: normalized, blockOutput: blockOutput,
             hiddenDim: geometry.hiddenDim, streams: geometry.hcStreams,
-            inject: { try project(
-                weights, prefix + ".block_inject_weight.weight", geometry.hcStreams,
-                geometry.hcStreams * geometry.hiddenDim, $0
-            ) }
+            inject: {
+                try project(
+                    weights, prefix + ".block_inject_weight.weight", geometry.hcStreams,
+                    geometry.hcStreams * geometry.hiddenDim, $0
+                )
+            }
         )
     }
 

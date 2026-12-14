@@ -10,8 +10,17 @@ import sys
 import types
 import unittest
 
-ROOT = pathlib.Path.home() / "Downloads/TTDD/models/qwen38-flash-next-hybrid/node3"
-CLUSTER_ROOT = pathlib.Path(os.environ.get("TTDD_TEST_CLUSTER_ROOT", str(ROOT.parent)))
+if __package__:
+    from . import ttdd_checks as check
+else:
+    import ttdd_checks as check
+
+
+# The tile assertions below exercise the preserved Q8 layout.
+CLUSTER_ROOT = pathlib.Path(
+    os.environ.get("TTDD_TEST_CLUSTER_ROOT", pathlib.Path.home() / "Downloads/TTDD/models/qwen38-flash-next-hybrid-q8")
+)
+ROOT = CLUSTER_ROOT / "node3"
 EXPORTER = pathlib.Path(__file__).resolve().parents[1] / "export_ane_qsa.py"
 
 # The placement reader does not use Core ML. Stub only that unused import so the
@@ -37,23 +46,26 @@ spec.loader.exec_module(exporter)
 class ANEProjectionPlacementTests(unittest.TestCase):
     def test_query_projection_preserves_rank_shard(self) -> None:
         tiles, rank, tensor, _ = exporter.load_shard(ROOT, 3, "qsaQProj")
-        self.assertEqual(rank, 2)
-        self.assertEqual(tiles.shape, (3072, 40, 68))
-        self.assertTrue(tensor.endswith("q_proj.weight"))
+        check.equal(rank, 2)
+        check.equal(tiles.shape, (3072, 40, 68))
+        if not tensor.endswith("q_proj.weight"):
+            self.fail(f"Expected q_proj.weight suffix on {tensor!r}")
 
     def test_key_and_value_projections_use_pairwise_kv_shard(self) -> None:
         for stage, suffix in (("qsaKProj", "k_proj.weight"), ("qsaVProj", "v_proj.weight")):
             with self.subTest(stage=stage):
                 tiles, rank, tensor, _ = exporter.load_shard(ROOT, 3, stage)
-                self.assertEqual(rank, 2)
-                self.assertEqual(tiles.shape, (256, 40, 68))
-                self.assertTrue(tensor.endswith(suffix))
+                check.equal(rank, 2)
+                check.equal(tiles.shape, (256, 40, 68))
+                if not tensor.endswith(suffix):
+                    self.fail(f"Expected {suffix!r} suffix on {tensor!r}")
 
     def test_output_projection_uses_column_shard(self) -> None:
         tiles, rank, tensor, _ = exporter.load_shard(ROOT, 3, "qsaOProj")
-        self.assertEqual(rank, 2)
-        self.assertEqual(tiles.shape, (2560, 24, 68))
-        self.assertTrue(tensor.endswith("o_proj.weight"))
+        check.equal(rank, 2)
+        check.equal(tiles.shape, (2560, 24, 68))
+        if not tensor.endswith("o_proj.weight"):
+            self.fail(f"Expected o_proj.weight suffix on {tensor!r}")
 
     def test_index_projections_use_complete_replica(self) -> None:
         for stage, suffix, rows in (
@@ -62,9 +74,10 @@ class ANEProjectionPlacementTests(unittest.TestCase):
         ):
             with self.subTest(stage=stage):
                 tiles, rank, tensor, _ = exporter.load_shard(ROOT, 3, stage)
-                self.assertEqual(rank, 2)
-                self.assertEqual(tiles.shape, (rows, 40, 68))
-                self.assertTrue(tensor.endswith(suffix))
+                check.equal(rank, 2)
+                check.equal(tiles.shape, (rows, 40, 68))
+                if not tensor.endswith(suffix):
+                    self.fail(f"Expected {suffix!r} suffix on {tensor!r}")
 
     def test_gdn_projections_use_rank_shards(self) -> None:
         for stage, suffix, rows, groups in (
@@ -74,9 +87,10 @@ class ANEProjectionPlacementTests(unittest.TestCase):
         ):
             with self.subTest(stage=stage):
                 tiles, rank, tensor, _ = exporter.load_shard(ROOT, 0, stage)
-                self.assertEqual(rank, 2)
-                self.assertEqual(tiles.shape, (rows, groups, 68))
-                self.assertTrue(tensor.endswith(suffix))
+                check.equal(rank, 2)
+                check.equal(tiles.shape, (rows, groups, 68))
+                if not tensor.endswith(suffix):
+                    self.fail(f"Expected {suffix!r} suffix on {tensor!r}")
 
     def test_hc_and_router_projections_use_complete_replicas(self) -> None:
         cases = (
@@ -90,32 +104,36 @@ class ANEProjectionPlacementTests(unittest.TestCase):
         for stage, layer, suffix, rows, groups in cases:
             with self.subTest(stage=stage):
                 tiles, rank, tensor, _ = exporter.load_shard(ROOT, layer, stage)
-                self.assertEqual(rank, 2)
-                self.assertEqual(tiles.shape, (rows, groups, 68))
-                self.assertTrue(tensor.endswith(suffix))
+                check.equal(rank, 2)
+                check.equal(tiles.shape, (rows, groups, 68))
+                if not tensor.endswith(suffix):
+                    self.fail(f"Expected {suffix!r} suffix on {tensor!r}")
 
     def test_shared_stage_cluster_assembles_full_up_and_down(self) -> None:
         cluster = CLUSTER_ROOT
         for stage, shape in (("moeSharedUp", (640, 40, 68)), ("moeSharedDown", (2560, 10, 68))):
             with self.subTest(stage=stage):
                 full, rank, tensor, _ = exporter.load_shared_stage_cluster(cluster, 0, stage)
-                self.assertEqual(rank, 0)
-                self.assertEqual(full.shape, shape)
-                self.assertTrue(tensor.endswith("shared_expert.up_proj.weight" if stage == "moeSharedUp" else "shared_expert.down_proj.weight"))
+                check.equal(rank, 0)
+                check.equal(full.shape, shape)
+                suffix = "shared_expert.up_proj.weight" if stage == "moeSharedUp" else "shared_expert.down_proj.weight"
+                if not tensor.endswith(suffix):
+                    self.fail(f"Expected {suffix!r} suffix on {tensor!r}")
                 for rank_index in range(4):
                     local, _, _, _ = exporter.load_shared_stage(cluster / f"node{rank_index + 1}", 0, stage)
                     start = exporter.shared_channel_start(0, rank_index)
                     channels = exporter.shared_channels(0, rank_index)
                     if stage == "moeSharedUp":
-                        assembled = full[start:start + channels]
+                        assembled = full[start : start + channels]
                     else:
-                        assembled = full[:, start // 64:(start + channels) // 64]
-                    self.assertTrue((assembled == local).all(), f"rank {rank_index} shard mismatch")
+                        assembled = full[:, start // 64 : (start + channels) // 64]
+                    if not (assembled == local).all():
+                        self.fail(f"rank {rank_index} shard mismatch")
 
     def test_projection_stage_is_rejected_for_wrong_layer_family(self) -> None:
-        with self.assertRaises(ValueError):
+        with check.raises(ValueError):
             exporter.load_shard(ROOT, 0, "qsaKProj")
-        with self.assertRaises(ValueError):
+        with check.raises(ValueError):
             exporter.load_shard(ROOT, 3, "gdnInProjQKV")
 
 

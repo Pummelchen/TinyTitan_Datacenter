@@ -8,7 +8,8 @@ private let doneFlags: UInt32 = 0x20
 private let finishFlags: UInt32 = 0x40
 private let transferTimeoutMilliseconds: UInt32 = 5200
 private let receiveInactivityLimitMilliseconds: UInt64 = 30_000
-private let usage = "usage: ttdd-swift-saturation sender|receiver --link <0..3> [--reverse] --file <path> --bytes <positive> --chunk <1..8000>"
+private let usage =
+    "usage: ttdd-swift-saturation sender|receiver --link <0..3> [--reverse] --file <path> --bytes <positive> --chunk <1..8000>"
 
 private enum Role: String {
     case sender
@@ -66,7 +67,7 @@ private let links = [
         firstMAC: [0x36, 0xC7, 0x10, 0xC0, 0x16, 0x04],
         secondInterface: "en2",
         secondMAC: [0x36, 0x8F, 0xA6, 0x58, 0x89, 0x40]
-    ),
+    )
 ]
 
 private enum ProbeError: Error, CustomStringConvertible {
@@ -103,8 +104,8 @@ private enum ProbeError: Error, CustomStringConvertible {
 
 private func parseDecimal(_ value: String, option: String) throws -> Int {
     guard !value.isEmpty,
-          value.allSatisfy({ $0.isASCII && $0.isNumber }),
-          let parsed = Int(value)
+        value.allSatisfy({ $0.isASCII && $0.isNumber }),
+        let parsed = Int(value)
     else {
         throw ProbeError.invalidArguments("\(option) requires a decimal integer")
     }
@@ -245,11 +246,12 @@ private func sendFrame(
     source: [UInt8],
     frame: SwiftL2Frame
 ) throws {
-    try channel.send(frame: ethernetFrame(
-        destination: destination,
-        source: source,
-        body: SwiftL2FrameCodec.encode(frame)
-    ))
+    try channel.send(
+        frame: ethernetFrame(
+            destination: destination,
+            source: source,
+            body: SwiftL2FrameCodec.encode(frame)
+        ))
 }
 
 private func controlFrame(flags: UInt32, transferID: UInt32, payloadLength: Int) -> SwiftL2Frame {
@@ -376,7 +378,7 @@ private func runReceiver(
         }
         let timeout = UInt32(min(remaining, 1000))
         guard let frame = try receiveFrame(channel: channel, timeoutMilliseconds: timeout),
-              let decoded = decodeFrame(frame)
+            let decoded = decodeFrame(frame)
         else { continue }
 
         if let finalData {
@@ -388,7 +390,7 @@ private func runReceiver(
             guard decoded == finalData else { continue }
         } else {
             guard decoded.flags == dataFlags, decoded.transferID != 0,
-                  decoded.packetIndex == 0, decoded.stripePosition == 0, decoded.stripeID == 0
+                decoded.packetIndex == 0, decoded.stripePosition == 0, decoded.stripeID == 0
             else { continue }
             switch queue.enqueue(decoded) {
             case .enqueued:
@@ -443,9 +445,9 @@ private func printSummary(
     let elapsedText = String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), elapsed)
     let sha256 = digest.map { String(format: "%02x", $0) }.joined()
     print(
-        "SWIFT-SATURATION role=\(configuration.role.rawValue) link=\(configuration.link) " +
-        "direction=\(configuration.direction) bytes=\(configuration.bytes) chunks=\(chunks) " +
-        "elapsed=\(elapsedText) SHA256=\(sha256) retries=\(retries)"
+        "SWIFT-SATURATION role=\(configuration.role.rawValue) link=\(configuration.link) "
+            + "direction=\(configuration.direction) bytes=\(configuration.bytes) chunks=\(chunks) "
+            + "elapsed=\(elapsedText) SHA256=\(sha256) retries=\(retries)"
     )
 }
 

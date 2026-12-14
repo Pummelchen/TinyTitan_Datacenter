@@ -12,13 +12,11 @@ public enum CoreError: Error, Equatable, Sendable {
     case duplicateClusterRank(UInt8)
 }
 
-public struct Rank: RawRepresentable, Hashable, Comparable, Sendable {
-    public let rawValue: UInt8
-
-    public init?(rawValue: UInt8) {
-        guard rawValue <= 3 else { return nil }
-        self.rawValue = rawValue
-    }
+public enum Rank: UInt8, CaseIterable, Hashable, Comparable, Sendable {
+    case zero = 0
+    case one = 1
+    case two = 2
+    case three = 3
 
     public static func < (lhs: Rank, rhs: Rank) -> Bool {
         lhs.rawValue < rhs.rawValue
@@ -49,7 +47,7 @@ public struct NodeID: Hashable, Sendable {
         "node1": 0,
         "node2": 1,
         "node3": 2,
-        "node4": 3,
+        "node4": 3
     ]
 
     public init(name: String) throws {
@@ -101,7 +99,8 @@ public struct Digest: Hashable, Sendable {
         bytes.reserveCapacity(SHA256.byteCount)
         for index in stride(from: 0, to: characters.count, by: 2) {
             guard let high = Self.hexNibble(characters[index]),
-                  let low = Self.hexNibble(characters[index + 1]) else {
+                let low = Self.hexNibble(characters[index + 1])
+            else {
                 throw CoreError.invalidDigestHex
             }
             bytes.append(high << 4 | low)
@@ -113,8 +112,18 @@ public struct Digest: Hashable, Sendable {
         bytes.map { String(format: "%02x", $0) }.joined()
     }
 
+    private init(hash: SHA256.Digest) {
+        self.bytes = Data(hash)
+    }
+
+    /// Fixed-width SHA-256 constants in network byte order.
+    package init(sha256Words: (UInt64, UInt64, UInt64, UInt64)) {
+        let words = [sha256Words.0, sha256Words.1, sha256Words.2, sha256Words.3]
+        self.bytes = words.map(\.bigEndian).withUnsafeBytes { Data($0) }
+    }
+
     public static func sha256(_ content: Data) -> Digest {
-        try! Digest(bytes: Data(SHA256.hash(data: content)))
+        Digest(hash: SHA256.hash(data: content))
     }
 
     public static func sha256(domain: String, content: Data) -> Digest {
@@ -234,7 +243,8 @@ extension ClusterIdentity: Codable {
         try container.encode(packageFormatVersion, forKey: .packageFormatVersion)
         try container.encode(modelIdentity, forKey: .modelIdentity)
         try container.encode(topologyIdentity, forKey: .topologyIdentity)
-        let entries = nodePackageDigests
+        let entries =
+            nodePackageDigests
             .sorted { $0.key.rank < $1.key.rank }
             .map { NodePackageDigest(node: $0.key, digest: $0.value) }
         try container.encode(entries, forKey: .nodePackageDigests)

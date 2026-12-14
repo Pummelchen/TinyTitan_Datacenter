@@ -25,7 +25,12 @@ import json
 import pathlib
 import re
 import struct
-import urllib.request
+
+
+if __package__:
+    from .hub_transport import download, metadata
+else:
+    from hub_transport import download, metadata
 
 REPO = "Qwen/Qwen3.8-Flash-Next"
 REVISION = "main"
@@ -49,14 +54,7 @@ SANITIZE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def fetch(url: str, start: int, end: int) -> bytes:
-    request = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
-    with urllib.request.urlopen(request, timeout=180) as response:
-        if response.status not in (200, 206):
-            raise SystemExit(f"{url}: HTTP {response.status} for bytes {start}-{end}")
-        data = response.read()
-    if len(data) != end - start + 1:
-        raise SystemExit(f"{url}: short read {len(data)} of {end - start + 1}")
-    return data
+    return download(url, timeout=180, span=(start, end))
 
 
 def shard_header(url: str) -> tuple[int, dict]:
@@ -92,8 +90,7 @@ def main() -> int:
 
     endpoint = args.endpoint.rstrip("/")
     index_url = f"{endpoint}/{args.repo}/raw/{args.revision}/model.safetensors.index.json"
-    with urllib.request.urlopen(index_url, timeout=120) as response:
-        weight_map = json.load(response)["weight_map"]
+    weight_map = metadata(index_url, timeout=120)["weight_map"]
 
     wanted = selected(weight_map)
     if not wanted:
@@ -101,9 +98,9 @@ def main() -> int:
     print(f"{len(wanted)} promoted tensors across {len(set(wanted.values()))} shard(s)")
 
     total = 0
-    entries: list[dict] = []
 
-    def plan(shard: str) -> tuple[str, list[list[tuple[str, int, int]]], int]:
+    def plan(shard: str) -> tuple[str, list[list[tuple[str, int, int]]], int, list[dict]]:
+        entries: list[dict] = []
         url = f"{endpoint}/{args.repo}/resolve/{args.revision}/{shard}"
         header_len, header = shard_header(url)
         names = sorted(
@@ -139,46 +136,49 @@ def main() -> int:
             else:
                 groups.append([(name, start, end)])
         print(f"  {shard}: {len(names)} tensors, {len(groups)} range(s)", flush=True)
-        return shard, groups, 8 + header_len
+        return shard, groups, 8 + header_len, entries
 
     shards = sorted(set(wanted.values()))
-    plans = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        plans = list(pool.map(plan, shards))
+    entries = [item for _, _, _, items in plans for item in items]
+    files = {item["tensor"]: item["file"] for item in entries}
+    if len(set(files.values())) != len(entries):
+        raise ValueError("duplicate promoted tensor filename")
     if args.dry_run:
-        for shard in shards:
-            shard, groups, data_start = plan(shard)
-            plans[shard] = (groups, data_start)
         total = sum(entry["bytes"] for entry in entries)
     else:
-        # Each Hub connection is throttled, so shards are fetched concurrently.
-        def transfer(shard: str) -> int:
-            _, groups, data_start = plan(shard)
+        args.output.mkdir(parents=True, exist_ok=True)
+
+        def transfer(planned) -> int:
+            shard, groups, data_start, _ = planned
             url = f"{endpoint}/{args.repo}/resolve/{args.revision}/{shard}"
             written = 0
 
             def get(group):
                 first, last = group[0][1], group[-1][2]
-                return group, fetch(url, data_start + first, data_start + last)
+                return group, fetch(url, data_start + first, data_start + last - 1)
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 for group, block in pool.map(get, groups):
                     for name, start, end in group:
                         piece = block[start - group[0][1] : end - group[0][1]]
-                        entry = next(item for item in entries if item["tensor"] == name)
-                        (args.output / entry["file"]).write_bytes(piece)
+                        if len(piece) != end - start:
+                            raise ValueError("incomplete promoted tensor")
+                        (args.output / files[name]).write_bytes(piece)
                         written += len(piece)
             return written
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
-            total = sum(pool.map(transfer, shards))
+            total = sum(pool.map(transfer, plans))
 
     print(f"total {total / 2**20:.1f} MiB")
     if args.dry_run:
         print("dry run: nothing written")
         return 0
 
-    args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "index.json").write_text(
-        json.dumps({"tensors": entries}, indent=2, sort_keys=True)
+        json.dumps({"tensors": entries}, indent=2, sort_keys=True), encoding="utf-8"
     )
     print(f"wrote {args.output}")
     return 0

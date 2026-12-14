@@ -258,7 +258,8 @@ public enum RunModelCommand {
     ) -> Int {
         var accepted = 0
         while accepted < drafts.count, accepted < emitted.count,
-              emitted[accepted].outputToken == drafts[accepted] {
+            emitted[accepted].outputToken == drafts[accepted]
+        {
             accepted += 1
         }
         return accepted
@@ -371,7 +372,7 @@ public enum RunModelCommand {
             maxTotalBytes: options.maxJournalBytes
         )
 
-        return try CoordinatedAbort.run(abort: { try runtimeBox.abort() }) {
+        return try CoordinatedAbort.run(abort: runtimeBox.abort) {
             let runner = try DistributedModelRunner(
                 backend: runtime.backend,
                 transport: runtime.coordinatedTransport,
@@ -454,7 +455,9 @@ public enum RunModelCommand {
             var mtpDraftNs: UInt64 = 0
             var mtpFirstDraftFields: [(name: String, values: [Float])] = []
             var mtpDraftFieldSink: ((String, [Float]) -> Void)? =
-                options.mtpDraftFieldsDir == nil ? nil : { name, values in
+                options.mtpDraftFieldsDir == nil
+                ? nil
+                : { name, values in
                     mtpFirstDraftFields.append((name, values))
                 }
             runtime.backend.resetTimingTelemetry()
@@ -466,7 +469,7 @@ public enum RunModelCommand {
                     let stepStart = DispatchTime.now().uptimeNanoseconds
                     let emitted: [DistributedModelStepResult]
                     if let mtpAdapter, let mtpState, options.mtpK > 0, let lastTok = runner.lastOutputToken,
-                       options.maxTokens - generated.count > 1
+                        options.maxTokens - generated.count > 1
                     {
                         let k = min(options.mtpK, options.maxTokens - generated.count - 1)
                         var drafts: [Int] = []
@@ -568,8 +571,9 @@ public enum RunModelCommand {
                                 _ = try journal.record(cp)
                             }
                         }
-                        window.record(step: decodeSteps, position: step.position, startedAt: stepStart,
-                                      finishedAt: stepEnd)
+                        window.record(
+                            step: decodeSteps, position: step.position, startedAt: stepStart,
+                            finishedAt: stepEnd)
                         if step.shouldStop {
                             stopped = true
                             break
@@ -594,24 +598,30 @@ public enum RunModelCommand {
                 let cacheCapacity: Int
                 let checkpointInterval: Int
             }
-            let identity = RunIdentity(prompt: options.promptTokens, generated: generated, maxTokens: options.maxTokens,
-                                       warmup: options.decodeWarmup, window: options.decodeWindow,
-                                       cacheCapacity: options.cacheCapacity, checkpointInterval: options.checkpointInterval)
+            let identity = RunIdentity(
+                prompt: options.promptTokens, generated: generated, maxTokens: options.maxTokens,
+                warmup: options.decodeWarmup, window: options.decodeWindow,
+                cacheCapacity: options.cacheCapacity, checkpointInterval: options.checkpointInterval)
             let local = RankDecodeMeasurement(
-                rank: options.rank.rawValue, runDigest: .sha256(domain: "ttdd.decode.measurement.v1",
-                                                               content: try CanonicalJSON.encode(identity)),
+                rank: options.rank.rawValue,
+                runDigest: .sha256(
+                    domain: "ttdd.decode.measurement.v1",
+                    content: try CanonicalJSON.encode(identity)),
                 window: window, prefillLifetimePeakBytes: prefillPeak, lifetimePeakBytes: peakFootprint,
                 initialSwapUsedBytes: initialSwap.usedBytes, finalSwapUsedBytes: finalSwap.usedBytes,
                 hostPagesSwappedOut: finalSwap.pagesOut - initialSwap.pagesOut
             )
-            let measurement = try ClusterDecodeMeasurement(warmup: options.decodeWarmup, limit: options.decodeWindow,
-                                                            ranks: runtime.coordinatedTransport.gatherRunMeasurements(local))
+            let measurement = try ClusterDecodeMeasurement(
+                warmup: options.decodeWarmup, limit: options.decodeWindow,
+                ranks: runtime.coordinatedTransport.gatherRunMeasurements(local))
             try validateQualification(measurement: measurement, required: options.requireQualification)
 
             let ledger = runtime.backend.timingLedger
             let gpuSec = Double(ledger.filter { $0.resource == .gpu }.reduce(UInt64(0)) { $0 + $1.durationNanoseconds }) / 1_000_000_000.0
             let nvmeSec = Double(ledger.filter { $0.resource == .nvme }.reduce(UInt64(0)) { $0 + $1.durationNanoseconds }) / 1_000_000_000.0
-            let otherSec = Double(ledger.filter { $0.resource != .gpu && $0.resource != .nvme }.reduce(UInt64(0)) { $0 + $1.durationNanoseconds }) / 1_000_000_000.0
+            let otherSec =
+                Double(ledger.filter { $0.resource != .gpu && $0.resource != .nvme }.reduce(UInt64(0)) { $0 + $1.durationNanoseconds })
+                / 1_000_000_000.0
             var breakdownNs: [String: UInt64] = [:]
             for entry in ledger {
                 breakdownNs[entry.operation, default: 0] += entry.durationNanoseconds

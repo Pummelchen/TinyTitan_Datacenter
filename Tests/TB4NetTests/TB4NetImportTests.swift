@@ -22,9 +22,11 @@ final class TB4NetImportTests: XCTestCase {
     /// Source-inventory checks are meaningful only when the checked-out source tree
     /// sits at the compile-time #filePath. Node-side test bundles run without it.
     private func requireSourceCheckout() throws {
-        guard FileManager.default.fileExists(
-            atPath: repositoryRoot.appending(path: "Vendor/TB4Net").path
-        ) else {
+        guard
+            FileManager.default.fileExists(
+                atPath: repositoryRoot.appending(path: "Vendor/TB4Net").path
+            )
+        else {
             throw XCTSkip("source inventory requires the source checkout")
         }
     }
@@ -35,7 +37,7 @@ final class TB4NetImportTests: XCTestCase {
         let required = [
             "README.md", "c99/tb4_ring_router.h", "c99/tb4_bulk.c",
             "c99/wt-tb4-collective.c", "swift/WebTransportTB4BulkShim.c",
-            "swift/WebTransportTB4RingTopology.swift", "PROVENANCE.json",
+            "swift/WebTransportTB4RingTopology.swift", "PROVENANCE.json"
         ]
         for path in required {
             XCTAssertTrue(FileManager.default.fileExists(atPath: vendor.appending(path: path).path), path)
@@ -78,6 +80,6 @@ final class TB4NetImportTests: XCTestCase {
         XCTAssertTrue(manifest.contains(#".target(name: "TB4NetC""#))
         XCTAssertTrue(manifest.contains(#".target(name: "TB4Net""#))
         XCTAssertTrue(manifest.contains(#"dependencies: ["TB4NetC", "Transport"]"#))
-        XCTAssertTrue(manifest.contains(#".target(name: "TB4NetC", cSettings: [.unsafeFlags(["-O2"])])"#))
+        XCTAssertTrue(manifest.contains(#".target(name: "TB4NetC", cSettings: [.unsafeFlags(["-O2"] + strictC99Flags)])"#))
     }
 }

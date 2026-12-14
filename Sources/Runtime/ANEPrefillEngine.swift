@@ -78,7 +78,7 @@ public final class ANEPrefillPartition: @unchecked Sendable {
         config.computeUnits = .cpuAndNeuralEngine
         let plan = try await MLComputePlan.load(contentsOf: compiledModel, configuration: config)
         guard case .program(let program) = plan.modelStructure,
-              program.functions.count == 1, let main = program.functions["main"]
+            program.functions.count == 1, let main = program.functions["main"]
         else { throw ANEPrefillError.invalidModel("main") }
 
         var operations: [String] = []
@@ -86,8 +86,8 @@ public final class ANEPrefillPartition: @unchecked Sendable {
             let name = op.operatorName.split(separator: ".").last
             if name == "const" || name == "constexpr_blockwise_shift_scale" { continue }
             guard op.blocks.isEmpty,
-                  let usage = plan.deviceUsage(for: op),
-                  case .neuralEngine = usage.preferred
+                let usage = plan.deviceUsage(for: op),
+                case .neuralEngine = usage.preferred
             else { throw ANEPrefillError.unqualifiedOperation(op.operatorName) }
             operations.append(op.operatorName)
         }
@@ -96,9 +96,9 @@ public final class ANEPrefillPartition: @unchecked Sendable {
         let loaded = try MLModel(contentsOf: compiledModel, configuration: config)
         let desc = loaded.modelDescription
         guard let metadata = desc.metadata[.creatorDefinedKey] as? [String: String],
-              metadata["ttdd.tensor"] == descriptor.stage.tensorName(layer: descriptor.layer),
-              metadata["ttdd.rank"] == String(descriptor.rank),
-              metadata["ttdd.packageDigest"] == descriptor.packageDigest
+            metadata["ttdd.tensor"] == descriptor.stage.tensorName(layer: descriptor.layer),
+            metadata["ttdd.rank"] == String(descriptor.rank),
+            metadata["ttdd.packageDigest"] == descriptor.packageDigest
         else { throw ANEPrefillError.invalidModel("package binding") }
 
         func dims(_ feature: MLFeatureDescription?) -> [Int]? {
@@ -106,9 +106,10 @@ public final class ANEPrefillPartition: @unchecked Sendable {
             return c.shape.map(\.intValue)
         }
         let splitCols = descriptor.inputCols / featureNames.count
-        guard featureNames.allSatisfy({ name in
-            dims(desc.inputDescriptionsByName[name]) == [descriptor.batchSize, splitCols]
-        }), dims(desc.outputDescriptionsByName[outputFeatureName]) == [descriptor.batchSize, descriptor.outputRows]
+        guard
+            featureNames.allSatisfy({ name in
+                dims(desc.inputDescriptionsByName[name]) == [descriptor.batchSize, splitCols]
+            }), dims(desc.outputDescriptionsByName[outputFeatureName]) == [descriptor.batchSize, descriptor.outputRows]
         else { throw ANEPrefillError.invalidModel("projection dimensions") }
 
         self.descriptor = descriptor
@@ -123,7 +124,7 @@ public final class ANEPrefillPartition: @unchecked Sendable {
         let cols = descriptor.inputCols
         let rows = descriptor.outputRows
         guard (1...B).contains(hidden.count),
-              hidden.allSatisfy({ $0.count == cols && $0.allSatisfy(\.isFinite) })
+            hidden.allSatisfy({ $0.count == cols && $0.allSatisfy(\.isFinite) })
         else { throw ANEPrefillError.invalidInput }
 
         let splitCols = cols / inputFeatureNames.count
@@ -146,8 +147,8 @@ public final class ANEPrefillPartition: @unchecked Sendable {
         let provider = try MLDictionaryFeatureProvider(dictionary: features)
         let result = try model.prediction(from: provider)
         guard let output = result.featureValue(for: outputFeatureName)?.multiArrayValue,
-              output.shape.map(\.intValue) == [B, rows],
-              output.dataType == .float16
+            output.shape.map(\.intValue) == [B, rows],
+            output.dataType == .float16
         else { throw ANEPrefillError.invalidOutput }
 
         let outRows: [[Float16]] = output.withUnsafeBytes { bytes in

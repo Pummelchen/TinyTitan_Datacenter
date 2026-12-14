@@ -267,17 +267,17 @@ public final class MetalContext: @unchecked Sendable {
         }
         let ticketBufBytes = Self.ticketSlotCount * Self.ticketSlotStride
         guard let queue = dev.makeCommandQueue(),
-              let specQueue = dev.makeCommandQueue(),
-              let sharedEv = dev.makeSharedEvent(),
-              let hostEv = dev.makeSharedEvent(),
-              let completionEv = dev.makeSharedEvent(),
-              let preAttnEv = dev.makeSharedEvent(),
-              let asyncMainEv = dev.makeSharedEvent(),
-              let specEv = dev.makeSharedEvent(),
-              let routerEv = dev.makeSharedEvent(),
-              let preRouterEv = dev.makeSharedEvent(),
-              let hitMoEEv = dev.makeSharedEvent(),
-              let ticketBuf = dev.makeBuffer(length: ticketBufBytes, options: .storageModeShared)
+            let specQueue = dev.makeCommandQueue(),
+            let sharedEv = dev.makeSharedEvent(),
+            let hostEv = dev.makeSharedEvent(),
+            let completionEv = dev.makeSharedEvent(),
+            let preAttnEv = dev.makeSharedEvent(),
+            let asyncMainEv = dev.makeSharedEvent(),
+            let specEv = dev.makeSharedEvent(),
+            let routerEv = dev.makeSharedEvent(),
+            let preRouterEv = dev.makeSharedEvent(),
+            let hitMoEEv = dev.makeSharedEvent(),
+            let ticketBuf = dev.makeBuffer(length: ticketBufBytes, options: .storageModeShared)
         else {
             throw MetalBackendError.commandQueueCreationFailed
         }
@@ -396,7 +396,8 @@ public final class MetalContext: @unchecked Sendable {
         self.hcUpAndReadMixQ8K64PSO = try Self.makePSO(dev: dev, lib: lib, name: "hc_up_and_read_mix_q8")
         self.pleExactDecodeFP16PSO = try Self.makePSO(dev: dev, lib: lib, name: "ple_exact_decode_fp16")
         self.moeFusedGateUpSwiGLU2RowPlanarPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_gate_up_swiglu_q4_2row_planar")
-        self.moeFusedGateUpSwiGLU4RowSXHPlanarPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_gate_up_swiglu_q4_4row_sxh_planar")
+        self.moeFusedGateUpSwiGLU4RowSXHPlanarPSO = try Self.makePSO(
+            dev: dev, lib: lib, name: "moe_fused10_gate_up_swiglu_q4_4row_sxh_planar")
         self.moeFusedDownAccumPlanarPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_down_accum_q4_planar")
         self.moeFusedDownAccumPlanarSRAMPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_fused10_down_accum_q4_planar_sram")
         self.moePerSlotDownQ4PlanarPSO = try Self.makePSO(dev: dev, lib: lib, name: "moe_per_slot_down_q4_planar")
@@ -424,7 +425,8 @@ public final class MetalContext: @unchecked Sendable {
 
     @inline(__always)
     public func makeDecodeComputeEncoder(_ commandBuffer: MTLCommandBuffer, concurrent: Bool = false) -> MTLComputeCommandEncoder? {
-        let enc = concurrent
+        let enc =
+            concurrent
             ? commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent)
             : commandBuffer.makeComputeCommandEncoder()
         if let enc, Self.useHeapEncoderResidency {
@@ -492,7 +494,8 @@ public final class MetalContext: @unchecked Sendable {
 
     public func makeSharedBuffer(byteCount: Int, pinResident: Bool = true, allowHeap: Bool = true) throws -> MTLBuffer {
         let aligned = max(16, (byteCount + 15) & ~15)
-        let opts: MTLResourceOptions = Self.useUntrackedBuffers
+        let opts: MTLResourceOptions =
+            Self.useUntrackedBuffers
             ? [.storageModeShared, .hazardTrackingModeUntracked]
             : .storageModeShared
         if allowHeap, aligned <= 512 * 1024 * 1024, let h = sharedHeap {
@@ -914,21 +917,21 @@ public final class MetalContext: @unchecked Sendable {
                 commandBuffer.commit()
                 return (UInt64(slot) << 32) | UInt64(t32)
             }
-            fallthrough
         case .sharedEvent:
-            if onSeparateSpecQueue {
-                asyncSpecEventCounter &+= 1
-                let ticket = asyncSpecEventCounter
-                commandBuffer.encodeSignalEvent(specCompletionEvent, value: ticket)
-                commandBuffer.commit()
-                return (UInt64(0xFE) << 56) | (ticket & 0x00FF_FFFF_FFFF_FFFF)
-            } else {
-                asyncMainEventCounter &+= 1
-                let ticket = asyncMainEventCounter
-                commandBuffer.encodeSignalEvent(asyncMainCompletionEvent, value: ticket)
-                commandBuffer.commit()
-                return (UInt64(0xFD) << 56) | (ticket & 0x00FF_FFFF_FFFF_FFFF)
-            }
+            break
+        }
+        if onSeparateSpecQueue {
+            asyncSpecEventCounter &+= 1
+            let ticket = asyncSpecEventCounter
+            commandBuffer.encodeSignalEvent(specCompletionEvent, value: ticket)
+            commandBuffer.commit()
+            return (UInt64(0xFE) << 56) | (ticket & 0x00FF_FFFF_FFFF_FFFF)
+        } else {
+            asyncMainEventCounter &+= 1
+            let ticket = asyncMainEventCounter
+            commandBuffer.encodeSignalEvent(asyncMainCompletionEvent, value: ticket)
+            commandBuffer.commit()
+            return (UInt64(0xFD) << 56) | (ticket & 0x00FF_FFFF_FFFF_FFFF)
         }
     }
 
@@ -1065,38 +1068,37 @@ public final class MetalContext: @unchecked Sendable {
                     spinNanoseconds: spinNanoseconds
                 )
             }
-            fallthrough
-
         case .sharedEvent:
-            sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
-            completionCounter &+= 1
-            let ticket = completionCounter
-            commandBuffer.encodeSignalEvent(gpuCompletionEvent, value: ticket)
-            if prof { cp.record(op: .cpuGPUSubmit, flags: CausalEventFlags.instant) }
-            commandBuffer.commit()
-            if prof { cp.record(op: .cpuSyncWait, flags: CausalEventFlags.start, auxID: 0) }
-            if gpuCompletionEvent.signaledValue >= ticket {
-                memoryAcquireFence()
-                return true
-            }
-            if spinNanoseconds == 0 {
+            break
+        }
+        sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
+        completionCounter &+= 1
+        let ticket = completionCounter
+        commandBuffer.encodeSignalEvent(gpuCompletionEvent, value: ticket)
+        if prof { cp.record(op: .cpuGPUSubmit, flags: CausalEventFlags.instant) }
+        commandBuffer.commit()
+        if prof { cp.record(op: .cpuSyncWait, flags: CausalEventFlags.start, auxID: 0) }
+        if gpuCompletionEvent.signaledValue >= ticket {
+            memoryAcquireFence()
+            return true
+        }
+        if spinNanoseconds == 0 {
+            timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
+            commandBuffer.waitUntilCompleted()
+            return false
+        }
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
+        var iter = 0
+        while gpuCompletionEvent.signaledValue < ticket {
+            iter &+= 1
+            if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
                 timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
                 commandBuffer.waitUntilCompleted()
                 return false
             }
-            let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
-            var iter = 0
-            while gpuCompletionEvent.signaledValue < ticket {
-                iter &+= 1
-                if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
-                    timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
-                    commandBuffer.waitUntilCompleted()
-                    return false
-                }
-            }
-            memoryAcquireFence()
-            return true
         }
+        memoryAcquireFence()
+        return true
     }
 
     /// Commits `commandBuffer`, runs `whileWaiting` on the CPU while the GPU executes, and spin-waits.
@@ -1163,42 +1165,41 @@ public final class MetalContext: @unchecked Sendable {
                     spinNanoseconds: spinNanoseconds
                 )
             }
-            fallthrough
-
         case .sharedEvent:
-            sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
-            completionCounter &+= 1
-            let ticket = completionCounter
-            commandBuffer.encodeSignalEvent(gpuCompletionEvent, value: ticket)
-            if prof { cp.record(op: .cpuGPUSubmit, flags: CausalEventFlags.instant) }
-            commandBuffer.commit()
-            try whileWaiting()
-            if prof {
-                waitStarted = true
-                cp.record(op: .cpuSyncWait, flags: CausalEventFlags.start, auxID: 0)
-            }
-            if gpuCompletionEvent.signaledValue >= ticket {
-                memoryAcquireFence()
-                return true
-            }
-            if spinNanoseconds == 0 {
+            break
+        }
+        sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
+        completionCounter &+= 1
+        let ticket = completionCounter
+        commandBuffer.encodeSignalEvent(gpuCompletionEvent, value: ticket)
+        if prof { cp.record(op: .cpuGPUSubmit, flags: CausalEventFlags.instant) }
+        commandBuffer.commit()
+        try whileWaiting()
+        if prof {
+            waitStarted = true
+            cp.record(op: .cpuSyncWait, flags: CausalEventFlags.start, auxID: 0)
+        }
+        if gpuCompletionEvent.signaledValue >= ticket {
+            memoryAcquireFence()
+            return true
+        }
+        if spinNanoseconds == 0 {
+            timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
+            commandBuffer.waitUntilCompleted()
+            return false
+        }
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
+        var iter = 0
+        while gpuCompletionEvent.signaledValue < ticket {
+            iter &+= 1
+            if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
                 timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
                 commandBuffer.waitUntilCompleted()
                 return false
             }
-            let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
-            var iter = 0
-            while gpuCompletionEvent.signaledValue < ticket {
-                iter &+= 1
-                if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
-                    timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
-                    commandBuffer.waitUntilCompleted()
-                    return false
-                }
-            }
-            memoryAcquireFence()
-            return true
         }
+        memoryAcquireFence()
+        return true
     }
 
     private var hostToGPUCounter: UInt64 = 0

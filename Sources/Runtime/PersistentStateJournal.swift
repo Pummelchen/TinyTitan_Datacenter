@@ -72,7 +72,7 @@ public final class PersistentStateJournal {
         let withEntries = doubled.partialValue.addingReportingOverflow(entryOverhead.partialValue)
         let withEnvelope = withEntries.partialValue.addingReportingOverflow(64 * 1024)
         guard !doubled.overflow, !entryOverhead.overflow,
-              !withEntries.overflow, !withEnvelope.overflow
+            !withEntries.overflow, !withEnvelope.overflow
         else {
             throw PersistentStateJournalError.invalidMetadata("serialized byte limit overflow")
         }
@@ -81,7 +81,8 @@ public final class PersistentStateJournal {
             throw PackageError.invalidContainmentRoot(nodeRoot.path)
         }
         defer { Self.closeDirectories(directories) }
-        _ = try validateLeaf(in: directories.last!)
+        guard let parent = directories.last else { throw PackageError.invalidContainmentRoot(nodeRoot.path) }
+        _ = try validateLeaf(in: parent)
     }
 
     public var count: Int { journal.count }
@@ -136,10 +137,10 @@ public final class PersistentStateJournal {
             throw PersistentStateJournalError.malformedRecord(fileURL.path)
         }
         guard content.formatVersion == Self.formatVersion,
-              content.maxEntries == maxEntries,
-              content.maxTotalBytes == maxTotalBytes,
-              content.evictedCount >= 0,
-              content.records.count <= maxEntries
+            content.maxEntries == maxEntries,
+            content.maxTotalBytes == maxTotalBytes,
+            content.evictedCount >= 0,
+            content.records.count <= maxEntries
         else {
             throw PersistentStateJournalError.invalidMetadata(fileURL.path)
         }
@@ -208,13 +209,12 @@ public final class PersistentStateJournal {
             if common?.isEmpty == true { return nil }
         }
 
-        guard let common, !common.isEmpty else { return nil }
-        let highestPosition = common.values.max()!
+        guard let common, let highestPosition = common.values.max() else { return nil }
         let candidates = common.filter { $0.value == highestPosition }
-        guard candidates.count == 1 else {
+        guard candidates.count == 1, let winner = candidates.first else {
             throw PersistentStateJournalError.ambiguousClusterCheckpoint(position: highestPosition)
         }
-        return candidates.first!.key
+        return winner.key
     }
 
     private func copyOfCurrentJournal() throws -> BoundedStateJournal {
@@ -253,7 +253,7 @@ public final class PersistentStateJournal {
     private func readEnvelope() throws -> DiskEnvelope? {
         guard let directories = try openDirectories(createIfMissing: false) else { return nil }
         defer { Self.closeDirectories(directories) }
-        let parent = directories.last!
+        guard let parent = directories.last else { throw PackageError.invalidContainmentRoot(nodeRoot.path) }
         guard try validateLeaf(in: parent) else { return nil }
         try beforeLeafOperation?()
         let data = try readData(in: parent)
@@ -278,7 +278,7 @@ public final class PersistentStateJournal {
             throw PackageError.invalidContainmentRoot(nodeRoot.path)
         }
         defer { Self.closeDirectories(directories) }
-        let parent = directories.last!
+        guard let parent = directories.last else { throw PackageError.invalidContainmentRoot(nodeRoot.path) }
         _ = try validateLeaf(in: parent)
         try beforeLeafOperation?()
 
@@ -332,15 +332,16 @@ public final class PersistentStateJournal {
 
         do {
             for component in components {
-                let parent = directories.last!
+                guard let parent = directories.last else { throw PackageError.invalidContainmentRoot(nodeRoot.path) }
                 relativeComponents.append(component)
                 let relative = relativeComponents.joined(separator: "/")
                 let path = parent.path + "/" + component
                 do {
                     let descriptor = try Self.openDirectory(at: parent.descriptor, component: component, path: path)
-                    directories.append(OpenDirectory(
-                        descriptor: descriptor, relativePath: relative, path: path
-                    ))
+                    directories.append(
+                        OpenDirectory(
+                            descriptor: descriptor, relativePath: relative, path: path
+                        ))
                 } catch PackageError.missingContainedFile {
                     guard createIfMissing else {
                         Self.closeDirectories(directories)
@@ -352,9 +353,10 @@ public final class PersistentStateJournal {
                         )
                     }
                     let descriptor = try Self.openDirectory(at: parent.descriptor, component: component, path: path)
-                    directories.append(OpenDirectory(
-                        descriptor: descriptor, relativePath: relative, path: path
-                    ))
+                    directories.append(
+                        OpenDirectory(
+                            descriptor: descriptor, relativePath: relative, path: path
+                        ))
                 }
             }
             return directories
@@ -404,7 +406,7 @@ public final class PersistentStateJournal {
             case ENOTDIR:
                 var st = stat()
                 if fstatat(parent, component, &st, AT_SYMLINK_NOFOLLOW) == 0,
-                   (st.st_mode & S_IFMT) == S_IFLNK
+                    (st.st_mode & S_IFMT) == S_IFLNK
                 {
                     throw PackageError.symlinkNotAllowed(path)
                 }

@@ -19,7 +19,7 @@ public enum UnshardedLayerExecutor {
         result.append(kind == .gdn ? .gdn : .qsa)
         result.append(contentsOf: [
             .attentionHCWrite, .mlpHCRead, .routerTop10,
-            .orderedRoutedSlots, .sigmoidGatedShared, .mlpHCWrite,
+            .orderedRoutedSlots, .sigmoidGatedShared, .mlpHCWrite
         ])
         return result
     }

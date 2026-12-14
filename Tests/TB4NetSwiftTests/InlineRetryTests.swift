@@ -8,7 +8,12 @@ final class InlineRetryTests: XCTestCase {
         let writes = Mutex(0)
         let retry = DispatchSemaphore(value: 0)
         let count = try InlineRetry.exchange(timeoutMilliseconds: 1000) { _ in
-            if writes.withLock({ $0 += 1; return $0 }) == 2 { retry.signal() }
+            if writes.withLock({
+                $0 += 1
+                return $0
+            }) == 2 {
+                retry.signal()
+            }
         } receiveAcknowledgement: { budget in
             retry.wait(timeout: .now() + .milliseconds(Int(budget))) == .success
         }
@@ -50,25 +55,35 @@ final class InlineRetryTests: XCTestCase {
     func testBackgroundWriteErrorPropagatesDuringReceive() {
         let first = Mutex(true)
         let failed = DispatchSemaphore(value: 0)
-        XCTAssertThrowsError(try InlineRetry.exchange(timeoutMilliseconds: 1000) { _ in
-            if first.withLock({ let wasFirst = $0; $0 = false; return wasFirst }) { return }
-            failed.signal()
-            throw BPFChannelError.closed
-        } receiveAcknowledgement: { budget in
-            _ = failed.wait(timeout: .now() + .milliseconds(Int(budget)))
-            return false
-        }) { error in
+        XCTAssertThrowsError(
+            try InlineRetry.exchange(timeoutMilliseconds: 1000) { _ in
+                if first.withLock({
+                    let wasFirst = $0
+                    $0 = false
+                    return wasFirst
+                }) {
+                    return
+                }
+                failed.signal()
+                throw BPFChannelError.closed
+            } receiveAcknowledgement: { budget in
+                _ = failed.wait(timeout: .now() + .milliseconds(Int(budget)))
+                return false
+            }
+        ) { error in
             guard case BPFChannelError.closed = error else { return XCTFail("Unexpected error: \(error)") }
         }
     }
 
     func testUnacknowledgedSendExpires() {
         let silent = DispatchSemaphore(value: 0)
-        XCTAssertThrowsError(try InlineRetry.exchange(timeoutMilliseconds: 30) { _ in }
-            receiveAcknowledgement: { budget in
+        XCTAssertThrowsError(
+            try InlineRetry.exchange(timeoutMilliseconds: 30) { _ in
+            } receiveAcknowledgement: { budget in
                 _ = silent.wait(timeout: .now() + .milliseconds(Int(budget)))
                 throw BPFChannelError.timeout
-            }) { error in
+            }
+        ) { error in
             guard case BPFChannelError.timeout = error else { return XCTFail("Unexpected error: \(error)") }
         }
     }

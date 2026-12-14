@@ -12,12 +12,12 @@ package final class VisionWeightStore: @unchecked Sendable {
     private let descriptor: Int32
     private let base: UnsafeMutableRawPointer
     private let length: Int
-    private let dataOffset: Int
     private let metadata: [String: TensorInfo]
 
     private struct TensorInfo: Sendable {
         let dtype: String
         let shape: [Int]
+        let elements: Int
         let start: Int
         let end: Int
     }
@@ -40,24 +40,23 @@ package final class VisionWeightStore: @unchecked Sendable {
             close(fd)
             throw VisionTowerError.io("cannot map \(path.path)")
         }
-        let bytes = mapped.assumingMemoryBound(to: UInt8.self)
-        var headerLength: UInt64 = 0
-        withUnsafeMutableBytes(of: &headerLength) { target in
-            target.copyMemory(from: UnsafeRawBufferPointer(start: bytes, count: 8))
+        var ownsMapping = false
+        defer {
+            if !ownsMapping {
+                munmap(mapped, size)
+                close(fd)
+            }
         }
-        let headerBytes = Int(headerLength)
-        guard headerBytes > 0, 8 + headerBytes <= size else {
-            munmap(mapped, size)
-            close(fd)
+        let lengthWord = mapped.loadUnaligned(as: UInt64.self)
+        guard let headerBytes = Int(exactly: UInt64(littleEndian: lengthWord)),
+            headerBytes > 0, headerBytes <= size - 8, headerBytes <= 100_000_000
+        else {
             throw VisionTowerError.io("invalid safetensors header in \(path.path)")
         }
-        let headerData = Data(bytes: bytes + 8, count: headerBytes)
-        guard
-            let object = try JSONSerialization.jsonObject(with: headerData) as? [String: Any]
-        else {
-            munmap(mapped, size)
-            close(fd)
-            throw VisionTowerError.io("safetensors header is not JSON")
+        let dataStart = 8 + headerBytes
+        let headerData = Data(bytes: mapped.advanced(by: 8), count: headerBytes)
+        guard let object = try JSONSerialization.jsonObject(with: headerData) as? [String: Any] else {
+            throw VisionTowerError.io("safetensors header is not a JSON object")
         }
         var info: [String: TensorInfo] = [:]
         info.reserveCapacity(object.count)
@@ -65,25 +64,27 @@ package final class VisionWeightStore: @unchecked Sendable {
             guard let dict = value as? [String: Any],
                 let dtype = dict["dtype"] as? String,
                 let shape = dict["shape"] as? [Int],
-                let offsets = dict["data_offsets"] as? [Int], offsets.count == 2
+                let offsets = dict["data_offsets"] as? [Int], offsets.count == 2,
+                offsets[0] >= 0, offsets[0] <= offsets[1], offsets[1] <= size - dataStart
             else {
-                munmap(mapped, size)
-                close(fd)
                 throw VisionTowerError.io("invalid tensor metadata for \(name)")
             }
-            let start = 8 + headerBytes + offsets[0]
-            let end = 8 + headerBytes + offsets[1]
-            guard start >= 8 + headerBytes, end <= size, start <= end else {
-                munmap(mapped, size)
-                close(fd)
-                throw VisionTowerError.io("tensor \(name) lies outside the file")
+            var elements = 1
+            for dimension in shape {
+                let (product, overflow) = elements.multipliedReportingOverflow(by: dimension)
+                guard dimension >= 0, !overflow else {
+                    throw VisionTowerError.io("invalid tensor shape for \(name)")
+                }
+                elements = product
             }
-            info[name] = TensorInfo(dtype: dtype, shape: shape, start: start, end: end)
+            let start = dataStart + offsets[0]
+            let end = dataStart + offsets[1]
+            info[name] = TensorInfo(dtype: dtype, shape: shape, elements: elements, start: start, end: end)
         }
+        ownsMapping = true
         self.descriptor = fd
         self.base = mapped
         self.length = size
-        self.dataOffset = 8 + headerBytes
         self.metadata = info
     }
 
@@ -113,32 +114,33 @@ package final class VisionWeightStore: @unchecked Sendable {
         guard let info = metadata[name] ?? metadata["model.visual." + name] else {
             throw VisionTowerError.missingTensor(name)
         }
-        let elements = info.shape.reduce(1, *)
+        let elements = info.elements
         let bytes = info.end - info.start
-        let source = base.advanced(by: info.start).assumingMemoryBound(to: UInt8.self)
+        let source = UnsafeRawPointer(base.advanced(by: info.start))
+        func word(at index: Int) -> UInt16 {
+            UInt16(littleEndian: source.loadUnaligned(fromByteOffset: index * 2, as: UInt16.self))
+        }
         switch info.dtype {
         case "BF16":
-            guard bytes == elements * 2 else {
+            guard bytes % 2 == 0, elements == bytes / 2, elements <= Int.max / MemoryLayout<Float>.stride else {
                 throw VisionTowerError.io("BF16 size mismatch for \(name)")
             }
             var result = [Float](repeating: 0, count: elements)
-            let words = UnsafeRawPointer(source).assumingMemoryBound(to: UInt16.self)
             for index in 0..<elements {
-                result[index] = Float(bitPattern: UInt32(words[index]) << 16)
+                result[index] = Float(bitPattern: UInt32(word(at: index)) << 16)
             }
             return result
         case "F16":
-            guard bytes == elements * 2 else {
+            guard bytes % 2 == 0, elements == bytes / 2, elements <= Int.max / MemoryLayout<Float>.stride else {
                 throw VisionTowerError.io("F16 size mismatch for \(name)")
             }
             var result = [Float](repeating: 0, count: elements)
-            let words = UnsafeRawPointer(source).assumingMemoryBound(to: UInt16.self)
             for index in 0..<elements {
-                result[index] = Float(Float16(bitPattern: words[index]))
+                result[index] = Float(Float16(bitPattern: word(at: index)))
             }
             return result
         case "F32":
-            guard bytes == elements * 4 else {
+            guard bytes % 4 == 0, elements == bytes / 4, elements <= Int.max / MemoryLayout<Float>.stride else {
                 throw VisionTowerError.io("F32 size mismatch for \(name)")
             }
             var result = [Float](repeating: 0, count: elements)

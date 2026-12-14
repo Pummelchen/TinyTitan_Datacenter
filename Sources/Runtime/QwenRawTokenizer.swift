@@ -175,7 +175,7 @@ public struct QwenRawTokenizer: Sendable {
     ) throws -> String {
         let templateMessages: [Tokenizers.Message] = messages.map { message in
             var rendered: Tokenizers.Message = [
-                "role": message.role, "content": message.content,
+                "role": message.role, "content": message.content
             ]
             if let reasoning = message.reasoningContent, !reasoning.isEmpty {
                 rendered["reasoning_content"] = reasoning

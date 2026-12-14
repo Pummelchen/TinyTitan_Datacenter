@@ -29,20 +29,24 @@ package enum VisionImage {
     package static func decode(
         _ data: Data, maxPixelSize: Int = 8_192
     ) throws -> RGB {
+        guard (1...8_192).contains(maxPixelSize) else {
+            throw VisionTowerError.badGeometry("image limit must be within 1...8192")
+        }
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
             throw VisionTowerError.io("image data is not a decodable image")
         }
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+        let properties =
+            CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
             as? [CFString: Any]
         let sourceWidth = properties?[kCGImagePropertyPixelWidth] as? Int ?? 0
         let sourceHeight = properties?[kCGImagePropertyPixelHeight] as? Int ?? 0
         let image: CGImage?
-        if max(sourceWidth, sourceHeight) > maxPixelSize {
+        if sourceWidth <= 0 || sourceHeight <= 0 || max(sourceWidth, sourceHeight) > maxPixelSize {
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: false,
                 kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceShouldCacheImmediately: true
             ]
             image = CGImageSourceCreateThumbnailAtIndex(
                 source, 0, options as CFDictionary)
@@ -54,8 +58,8 @@ package enum VisionImage {
         }
         let width = image.width
         let height = image.height
-        guard width > 0, height > 0 else {
-            throw VisionTowerError.badGeometry("decoded image has no pixels")
+        guard (1...maxPixelSize).contains(width), (1...maxPixelSize).contains(height) else {
+            throw VisionTowerError.badGeometry("decoded image dimensions outside requested limit")
         }
         var rgba = [UInt8](repeating: 0, count: width * height * 4)
         guard

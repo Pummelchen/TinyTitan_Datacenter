@@ -6,15 +6,16 @@ import Package
 @testable import MetalBackend
 
 final class MetalKernelTests: XCTestCase {
-    private var ctx: MetalContext!
+    private var context: MetalContext?
 
     override func setUpWithError() throws {
-        ctx = try MetalContext()
+        context = try MetalContext()
     }
 
     // MARK: - M2-1: Inline Q8 GEMV vs FP64 CPU Oracle
 
     func testInlineQ8GEMVMatchesCPUOracle() throws {
+        let ctx = try XCTUnwrap(context)
         let M = 128
         let K = 256
         let groups = K / 64
@@ -48,10 +49,10 @@ final class MetalKernelTests: XCTestCase {
         let tilesBuf = try ctx.makeSharedBuffer(byteCount: tileBytes.count)
         let xBuf = try ctx.makeSharedBuffer(byteCount: K * 4)
         let yBuf = try ctx.makeSharedBuffer(byteCount: M * 4)
-        tileBytes.withUnsafeBytes { _ = memcpy(tilesBuf.contents(), $0.baseAddress!, tileBytes.count) }
-        x.withUnsafeBytes { _ = memcpy(xBuf.contents(), $0.baseAddress!, K * 4) }
+        try tileBytes.withUnsafeBytes { _ = try memcpy(tilesBuf.contents(), XCTUnwrap($0.baseAddress), tileBytes.count) }
+        try x.withUnsafeBytes { _ = try memcpy(xBuf.contents(), XCTUnwrap($0.baseAddress), K * 4) }
 
-        let cb = ctx.commandQueue.makeCommandBuffer()!
+        let cb = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
         try MetalOps.encodeInlineQ8GEMV(
             context: ctx, commandBuffer: cb,
             tiles: tilesBuf, x: xBuf, y: yBuf, rows: M, cols: K
@@ -72,6 +73,7 @@ final class MetalKernelTests: XCTestCase {
     // MARK: - M2-2: 4-Way Sliced Fused 10-Expert MoE vs Un-sliced Whole-Expert CPU Oracle
 
     func testFourWaySlicedFused10MoEMatchesUnslicedCPUOracle() throws {
+        let ctx = try XCTUnwrap(context)
         let K = 256 // multiple of 64 (faster test than 2560, identical kernel math)
         let intermediate = 640
         let numSlots = 10
@@ -87,7 +89,7 @@ final class MetalKernelTests: XCTestCase {
         // Generate 10 whole experts in Q4 inline tiles + FP64 reference
         struct WholeExpert {
             var gateTiles: [UInt8] // [640, kGroups * 36]
-            var upTiles: [UInt8]   // [640, kGroups * 36]
+            var upTiles: [UInt8] // [640, kGroups * 36]
             var downTiles: [UInt8] // [K, cGroups * 36]
             var gateRef: [Double]
             var upRef: [Double]
@@ -156,11 +158,11 @@ final class MetalKernelTests: XCTestCase {
 
         // Now run each of the 4 ranks on Metal using exact Plan V3 192/192/128/128 slices
         let xBuf = try ctx.makeSharedBuffer(byteCount: K * 4)
-        x.withUnsafeBytes { _ = memcpy(xBuf.contents(), $0.baseAddress!, K * 4) }
+        try x.withUnsafeBytes { _ = try memcpy(xBuf.contents(), XCTUnwrap($0.baseAddress), K * 4) }
 
         var rankPartials: [[Float]] = []
         for r in UInt8(0)..<UInt8(4) {
-            let rank = Rank(rawValue: r)!
+            let rank = try XCTUnwrap(Rank(rawValue: r))
             var slabData = Data()
             var descs: [FusedSliceDescriptor] = []
             var hiddenOff: UInt32 = 0
@@ -186,24 +188,25 @@ final class MetalKernelTests: XCTestCase {
                     let rowStart = outRow * fullDownRowBytes + gStart * 36
                     slabData.append(contentsOf: experts[s].downTiles[rowStart..<(rowStart + gCount * 36)])
                 }
-                descs.append(FusedSliceDescriptor(
-                    gateUpByteOffset: gateUpOff,
-                    downByteOffset: downOff,
-                    channelCount: UInt32(cCount),
-                    hiddenOffset: hiddenOff,
-                    routingWeight: weights[s]
-                ))
+                descs.append(
+                    FusedSliceDescriptor(
+                        gateUpByteOffset: gateUpOff,
+                        downByteOffset: downOff,
+                        channelCount: UInt32(cCount),
+                        hiddenOffset: hiddenOff,
+                        routingWeight: weights[s]
+                    ))
                 hiddenOff += UInt32(cCount)
             }
 
             let slabBuf = try ctx.makeSharedBuffer(byteCount: slabData.count)
             slabData.copyBytes(to: slabBuf.contents().assumingMemoryBound(to: UInt8.self), count: slabData.count)
             let descBuf = try ctx.makeSharedBuffer(byteCount: descs.count * MemoryLayout<FusedSliceDescriptor>.stride)
-            descs.withUnsafeBytes { _ = memcpy(descBuf.contents(), $0.baseAddress!, $0.count) }
+            try descs.withUnsafeBytes { _ = try memcpy(descBuf.contents(), XCTUnwrap($0.baseAddress), $0.count) }
             let hiddenBuf = try ctx.makeSharedBuffer(byteCount: Int(hiddenOff) * 4)
             let outBuf = try ctx.makeSharedBuffer(byteCount: K * 4)
 
-            let cb = ctx.commandQueue.makeCommandBuffer()!
+            let cb = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
             try MetalOps.encodeFusedSlicedMoE(
                 context: ctx, commandBuffer: cb,
                 slab: slabBuf, descriptors: descBuf,
@@ -229,6 +232,7 @@ final class MetalKernelTests: XCTestCase {
     // MARK: - M2-3: GDN Per-Head [128] Gated RMSNorm vs CPU Oracle
 
     func testGDNPerHeadRMSNormMatchesCPUOracle() throws {
+        let ctx = try XCTUnwrap(context)
         let hv = 12
         let dv = 128
         let eps: Float = 1e-6
@@ -242,11 +246,11 @@ final class MetalKernelTests: XCTestCase {
         let zBuf = try ctx.makeSharedBuffer(byteCount: z.count * 4)
         let wBuf = try ctx.makeSharedBuffer(byteCount: wBF16.count * 2)
         let outBuf = try ctx.makeSharedBuffer(byteCount: y.count * 4)
-        y.withUnsafeBytes { _ = memcpy(yBuf.contents(), $0.baseAddress!, $0.count) }
-        z.withUnsafeBytes { _ = memcpy(zBuf.contents(), $0.baseAddress!, $0.count) }
-        wBF16.withUnsafeBytes { _ = memcpy(wBuf.contents(), $0.baseAddress!, $0.count) }
+        try y.withUnsafeBytes { _ = try memcpy(yBuf.contents(), XCTUnwrap($0.baseAddress), $0.count) }
+        try z.withUnsafeBytes { _ = try memcpy(zBuf.contents(), XCTUnwrap($0.baseAddress), $0.count) }
+        try wBF16.withUnsafeBytes { _ = try memcpy(wBuf.contents(), XCTUnwrap($0.baseAddress), $0.count) }
 
-        let cb = ctx.commandQueue.makeCommandBuffer()!
+        let cb = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
         try MetalOps.encodeGDNPerHeadNorm(
             context: ctx, commandBuffer: cb,
             y: yBuf, z: zBuf, weightBF16: wBuf, out: outBuf,
@@ -278,6 +282,7 @@ final class MetalKernelTests: XCTestCase {
     // MARK: - M2-3: HC Grouped RMSNorm & Write Inject
 
     func testHCGroupedRMSNormAndWriteInjectMatchCPUOracle() throws {
+        let ctx = try XCTUnwrap(context)
         let D = 2560
         let eps: Float = 1e-6
         var rng = SplitMix64(seed: 0x4444)
@@ -292,12 +297,12 @@ final class MetalKernelTests: XCTestCase {
         let normBuf = try ctx.makeSharedBuffer(byteCount: wide.count * 4)
         let blockBuf = try ctx.makeSharedBuffer(byteCount: D * 4)
         let injectBuf = try ctx.makeSharedBuffer(byteCount: 16)
-        wide.withUnsafeBytes { _ = memcpy(wideBuf.contents(), $0.baseAddress!, $0.count) }
-        gamma.withUnsafeBytes { _ = memcpy(gammaBuf.contents(), $0.baseAddress!, $0.count) }
-        blockOut.withUnsafeBytes { _ = memcpy(blockBuf.contents(), $0.baseAddress!, $0.count) }
-        inject.withUnsafeBytes { _ = memcpy(injectBuf.contents(), $0.baseAddress!, $0.count) }
+        try wide.withUnsafeBytes { _ = try memcpy(wideBuf.contents(), XCTUnwrap($0.baseAddress), $0.count) }
+        try gamma.withUnsafeBytes { _ = try memcpy(gammaBuf.contents(), XCTUnwrap($0.baseAddress), $0.count) }
+        try blockOut.withUnsafeBytes { _ = try memcpy(blockBuf.contents(), XCTUnwrap($0.baseAddress), $0.count) }
+        try inject.withUnsafeBytes { _ = try memcpy(injectBuf.contents(), XCTUnwrap($0.baseAddress), $0.count) }
 
-        let cb = ctx.commandQueue.makeCommandBuffer()!
+        let cb = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
         try MetalOps.encodeHCGroupedRMSNorm(
             context: ctx, commandBuffer: cb,
             wide: wideBuf, gammaBF16: gammaBuf, out: normBuf, hiddenDim: D, eps: eps
@@ -333,6 +338,7 @@ final class MetalKernelTests: XCTestCase {
     }
 
     func testGDNConvAndDeltaDecodeMatchCPUOracle() throws {
+        let ctx = try XCTUnwrap(context)
         var rng = SplitMix64(seed: 0x5555)
         let channels = 512
         let x = (0..<channels).map { _ in Float(rng.nextUnit() - 0.5) * 2.0 }
@@ -343,11 +349,11 @@ final class MetalKernelTests: XCTestCase {
         let sBuf = try ctx.makeSharedBuffer(byteCount: initState.count * 4)
         let wBuf = try ctx.makeSharedBuffer(byteCount: wBF16.count * 2)
         let outBuf = try ctx.makeSharedBuffer(byteCount: channels * 4)
-        x.withUnsafeBytes { _ = memcpy(xBuf.contents(), $0.baseAddress!, $0.count) }
-        initState.withUnsafeBytes { _ = memcpy(sBuf.contents(), $0.baseAddress!, $0.count) }
-        wBF16.withUnsafeBytes { _ = memcpy(wBuf.contents(), $0.baseAddress!, $0.count) }
+        try x.withUnsafeBytes { _ = try memcpy(xBuf.contents(), XCTUnwrap($0.baseAddress), $0.count) }
+        try initState.withUnsafeBytes { _ = try memcpy(sBuf.contents(), XCTUnwrap($0.baseAddress), $0.count) }
+        try wBF16.withUnsafeBytes { _ = try memcpy(wBuf.contents(), XCTUnwrap($0.baseAddress), $0.count) }
 
-        let cb1 = ctx.commandQueue.makeCommandBuffer()!
+        let cb1 = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
         try MetalOps.encodeGDNConvDecode(
             context: ctx, commandBuffer: cb1,
             x: xBuf, state: sBuf, weightBF16: wBuf, out: outBuf, channels: channels
@@ -358,10 +364,11 @@ final class MetalKernelTests: XCTestCase {
         let outPtr = outBuf.contents().assumingMemoryBound(to: Float.self)
         var maxConvErr = 0.0
         for c in 0..<channels {
-            let acc = Double(initState[c * 3 + 0]) * Double(BF16.toFloat(wBF16[c * 4 + 0]))
-                    + Double(initState[c * 3 + 1]) * Double(BF16.toFloat(wBF16[c * 4 + 1]))
-                    + Double(initState[c * 3 + 2]) * Double(BF16.toFloat(wBF16[c * 4 + 2]))
-                    + Double(x[c]) * Double(BF16.toFloat(wBF16[c * 4 + 3]))
+            let acc =
+                Double(initState[c * 3 + 0]) * Double(BF16.toFloat(wBF16[c * 4 + 0]))
+                + Double(initState[c * 3 + 1]) * Double(BF16.toFloat(wBF16[c * 4 + 1]))
+                + Double(initState[c * 3 + 2]) * Double(BF16.toFloat(wBF16[c * 4 + 2]))
+                + Double(x[c]) * Double(BF16.toFloat(wBF16[c * 4 + 3]))
             let expected = acc / (1.0 + exp(-acc))
             maxConvErr = max(maxConvErr, abs(Double(outPtr[c]) - expected))
         }
@@ -383,14 +390,14 @@ final class MetalKernelTests: XCTestCase {
         let bB = try ctx.makeSharedBuffer(byteCount: beta.count * 4)
         let stB = try ctx.makeSharedBuffer(byteCount: cpuState.count * 4)
         let yB = try ctx.makeSharedBuffer(byteCount: H * Dv * 4)
-        q.withUnsafeBytes { _ = memcpy(qB.contents(), $0.baseAddress!, $0.count) }
-        k.withUnsafeBytes { _ = memcpy(kB.contents(), $0.baseAddress!, $0.count) }
-        v.withUnsafeBytes { _ = memcpy(vB.contents(), $0.baseAddress!, $0.count) }
-        decay.withUnsafeBytes { _ = memcpy(dB.contents(), $0.baseAddress!, $0.count) }
-        beta.withUnsafeBytes { _ = memcpy(bB.contents(), $0.baseAddress!, $0.count) }
-        cpuState.withUnsafeBytes { _ = memcpy(stB.contents(), $0.baseAddress!, $0.count) }
+        try q.withUnsafeBytes { _ = try memcpy(qB.contents(), XCTUnwrap($0.baseAddress), $0.count) }
+        try k.withUnsafeBytes { _ = try memcpy(kB.contents(), XCTUnwrap($0.baseAddress), $0.count) }
+        try v.withUnsafeBytes { _ = try memcpy(vB.contents(), XCTUnwrap($0.baseAddress), $0.count) }
+        try decay.withUnsafeBytes { _ = try memcpy(dB.contents(), XCTUnwrap($0.baseAddress), $0.count) }
+        try beta.withUnsafeBytes { _ = try memcpy(bB.contents(), XCTUnwrap($0.baseAddress), $0.count) }
+        try cpuState.withUnsafeBytes { _ = try memcpy(stB.contents(), XCTUnwrap($0.baseAddress), $0.count) }
 
-        let cb2 = ctx.commandQueue.makeCommandBuffer()!
+        let cb2 = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
         try MetalOps.encodeGDNDeltaDecode(
             context: ctx, commandBuffer: cb2,
             q: qB, k: kB, v: vB, decay: dB, beta: bB, state: stB, y: yB,

@@ -135,12 +135,13 @@ public enum TB4NetRingBenchmark {
         configuration: TB4NetRingBenchmarkConfiguration
     ) throws -> TB4NetRingBenchmarkReport {
         guard configuration.rounds > 0,
-              configuration.warmupRounds >= 0,
-              configuration.warmupRounds <= Int.max - configuration.rounds,
-              configuration.payloadSizeBytes > 0,
-              configuration.payloadSizeBytes % MemoryLayout<Float>.size == 0,
-              configuration.payloadSizeBytes <= Int(WireFrameHeader.maxPayloadBytes),
-              configuration.timeoutSeconds > 0 else {
+            configuration.warmupRounds >= 0,
+            configuration.warmupRounds <= Int.max - configuration.rounds,
+            configuration.payloadSizeBytes > 0,
+            configuration.payloadSizeBytes % MemoryLayout<Float>.size == 0,
+            configuration.payloadSizeBytes <= Int(WireFrameHeader.maxPayloadBytes),
+            configuration.timeoutSeconds > 0
+        else {
             throw TB4NetRingBenchmarkError.invalidConfiguration("invalid rounds, warmup, payload, or timeout")
         }
         let connection = try TB4NetRingConnector.connectForBenchmark(
@@ -161,8 +162,11 @@ public enum TB4NetRingBenchmark {
             var reduced = reduceInput(rank: Int(configuration.rank.rawValue), round: round, payloadSize: configuration.payloadSizeBytes)
             let reduceStart = DispatchTime.now().uptimeNanoseconds
             try reduced.withUnsafeMutableBufferPointer { buffer in
+                guard let bufferBase = buffer.baseAddress else {
+                    throw TransportError.invalidElementCount(0)
+                }
                 try connection.transport.allReduceFP32(
-                    inPlace: buffer.baseAddress!,
+                    inPlace: bufferBase,
                     count: buffer.count,
                     layer: UInt8(truncatingIfNeeded: round)
                 )
@@ -179,9 +183,12 @@ public enum TB4NetRingBenchmark {
             let gatherStart = DispatchTime.now().uptimeNanoseconds
             try gathered.withUnsafeBytes { source in
                 try gatherOutput.withUnsafeMutableBytes { output in
+                    guard let sourceBase = source.baseAddress, let outputBase = output.baseAddress else {
+                        throw TransportError.invalidElementCount(0)
+                    }
                     try connection.transport.allGather(
-                        local: source.baseAddress!,
-                        output: output.baseAddress!,
+                        local: sourceBase,
+                        output: outputBase,
                         chunkBytes: configuration.payloadSizeBytes,
                         layer: UInt8(truncatingIfNeeded: round)
                     )
@@ -235,7 +242,7 @@ public enum TB4NetRingBenchmark {
             ),
             links: [
                 linkMetrics(.next, before: nextBefore, after: connection.next.statistics),
-                linkMetrics(.previous, before: previousBefore, after: connection.previous.statistics),
+                linkMetrics(.previous, before: previousBefore, after: connection.previous.statistics)
             ]
         )
     }

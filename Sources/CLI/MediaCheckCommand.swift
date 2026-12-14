@@ -128,9 +128,9 @@ public enum MediaCheckCommand {
         }
         print(
             "media-check: \(results.count - failures)/\(results.count) ok, "
-            + "sidecar=\(available ? "present" : "missing"), "
-            + "backend=\(Qwen38VisionEncoder.backend), "
-            + "encode=\(options.encode ? "requested" : "off")")
+                + "sidecar=\(available ? "present" : "missing"), "
+                + "backend=\(Qwen38VisionEncoder.backend), "
+                + "encode=\(options.encode ? "requested" : "off")")
         if failures > 0 { exit(1) }
         if options.requireEncode && !available { exit(1) }
     }
@@ -186,7 +186,8 @@ public enum MediaCheckCommand {
                     Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
                 if options.encode && available {
                     let encoded = try Qwen38VisionEncoder.encode(
-                        image: data, packagesRoot: URL(
+                        image: data,
+                        packagesRoot: URL(
                             fileURLWithPath: options.packagesRoot, isDirectory: true))
                     result.encodedTokenCount = encoded.tokenCount
                     result.hiddenSize = encoded.hiddenSize
@@ -233,7 +234,8 @@ public enum MediaCheckCommand {
                 let preprocessed = try VideoPreprocessor.patches(
                     frames: sampled.frames, config: Qwen38VisionEncoder.config)
                 result.groups = preprocessed.gridT
-                result.tokenCount = preprocessed.gridT * preprocessed.gridH
+                result.tokenCount =
+                    preprocessed.gridT * preprocessed.gridH
                     * preprocessed.gridW / Qwen38VisionEncoder.config.mergeUnit
                 result.width = preprocessed.gridW * Qwen38VisionEncoder.config.patchSize
                 result.height = preprocessed.gridH * Qwen38VisionEncoder.config.patchSize
@@ -354,16 +356,17 @@ public enum MediaCheckCommand {
     }
 
     static func printUsage() {
-        print("""
-        Usage: ttdd media-check [options]
-          --corpus <dir>      Media corpus root (default: media_test)
-          --packages <dir>    Package root holding vision/vision_weights.safetensors
-          --encode            Run the vision tower (requires the sidecar)
-          --require-encode    Fail if the sidecar is missing
-          --parity            Compare the GPU tower against the CPU oracle (images)
-          --json <path>       Write the JSON report instead of stdout
-          --max-edge <px>     PDF render longest edge (default: 1024, or TTDD_PDF_PAGE_EDGE)
-          --shard <i>/<n>     Process only every n-th sorted file starting at i
-        """)
+        print(
+            """
+            Usage: ttdd media-check [options]
+              --corpus <dir>      Media corpus root (default: media_test)
+              --packages <dir>    Package root holding vision/vision_weights.safetensors
+              --encode            Run the vision tower (requires the sidecar)
+              --require-encode    Fail if the sidecar is missing
+              --parity            Compare the GPU tower against the CPU oracle (images)
+              --json <path>       Write the JSON report instead of stdout
+              --max-edge <px>     PDF render longest edge (default: 1024, or TTDD_PDF_PAGE_EDGE)
+              --shard <i>/<n>     Process only every n-th sorted file starting at i
+            """)
     }
 }

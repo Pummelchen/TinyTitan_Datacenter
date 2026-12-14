@@ -163,11 +163,20 @@ staging_size() {
   [[ -n "$kb" ]] && human_kb "$kb"
 }
 
+# Keep path arguments intact, including spaces, without changing shell splitting.
+join_staging_paths() {
+  local separator='' item
+  for item in "$@"; do
+    printf '%s%s' "$separator" "$item"
+    separator=','
+  done
+}
+
 # The staging paths, comma-separated, for a hint that says what is kept.
 staging_names() {
   local dir names=()
   while IFS= read -r dir; do names+=("${dir#"$WORK"/}"); done < <(staging_paths)
-  (( ${#names[@]} > 0 )) && printf '%s' "$(IFS=', '; printf '%s' "${names[*]+"${names[*]}"}")"
+  (( ${#names[@]} > 0 )) && printf '%s' "$(join_staging_paths "${names[@]}")"
 }
 
 # The staging one catalogue row owns, one absolute path per line. `repack` rows
@@ -245,7 +254,7 @@ cleanup_staging() {
   done < <(row_staging_paths "$name")
   if (( ${#removed[@]} > 0 )); then
     printf '  staging cleaned (%s freed): %s\n' \
-      "$(human_kb "$freed")" "$(IFS=', '; printf '%s' "${removed[*]+"${removed[*]}"}")"
+      "$(human_kb "$freed")" "$(join_staging_paths "${removed[@]}")"
   fi
   return 0
 }
@@ -272,7 +281,7 @@ cmd_clean() {
   done < <(legacy_staging_paths)
   if (( ${#removed[@]} > 0 )); then
     printf '  staging cleaned (%s freed): %s\n' \
-      "$(human_kb "$freed")" "$(IFS=', '; printf '%s' "${removed[*]+"${removed[*]}"}")"
+      "$(human_kb "$freed")" "$(join_staging_paths "${removed[@]}")"
   fi
   for dir in "$WORK"/*-shards; do
     [[ -d "$dir" && -z "$(ls -A "$dir" 2>/dev/null)" ]] && rmdir "$dir" 2>/dev/null

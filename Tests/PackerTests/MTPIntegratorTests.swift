@@ -78,7 +78,9 @@ final class MTPIntegratorTests: XCTestCase {
     }
 
     func testGrowsAlignedIndexAndMovesOriginalPayloadWithoutChangingBytes() throws {
-        let residents = (0..<200).map { SSDAITestTensor.bf16(name: "t\(String(format: "%03d", $0))", shape: [1], seed: UInt8(truncatingIfNeeded: $0)) }
+        let residents = (0..<200).map {
+            SSDAITestTensor.bf16(name: "t\(String(format: "%03d", $0))", shape: [1], seed: UInt8(truncatingIfNeeded: $0))
+        }
         let test = try makeCase(resident: residents)
         defer { test.cleanup() }
         let baseReader = try SSDAIReader(rootDirectory: test.base)
@@ -107,11 +109,13 @@ final class MTPIntegratorTests: XCTestCase {
     func testCanonicalOutputRepeatsAtSamePathWithInjectedTimestamp() throws {
         let test = try makeCase()
         defer { test.cleanup() }
-        _ = try MTPIntegrator.integrate(baseDirectory: test.base, mtpFile: test.mtp.url, outputDirectory: test.output, configuration: test.configuration)
+        _ = try MTPIntegrator.integrate(
+            baseDirectory: test.base, mtpFile: test.mtp.url, outputDirectory: test.output, configuration: test.configuration)
         let first = try fileContents(under: test.output)
         try FileManager.default.removeItem(at: test.output)
 
-        _ = try MTPIntegrator.integrate(baseDirectory: test.base, mtpFile: test.mtp.url, outputDirectory: test.output, configuration: test.configuration)
+        _ = try MTPIntegrator.integrate(
+            baseDirectory: test.base, mtpFile: test.mtp.url, outputDirectory: test.output, configuration: test.configuration)
 
         XCTAssertEqual(try fileContents(under: test.output), first)
     }
@@ -172,16 +176,17 @@ final class MTPIntegratorTests: XCTestCase {
         let baseFixture = try SSDAITestFixture.make(root: base)
         let duplicate = MTPTestFixture.rawHeader([
             MTPTestFixture.descriptor(name: "mtp.fc_hidden.weight"),
-            MTPTestFixture.descriptor(name: "mtp.fc_hidden.weight"),
+            MTPTestFixture.descriptor(name: "mtp.fc_hidden.weight")
         ])
         let mtp = try MTPTestFixture.make(url: mtpURL, rawHeader: duplicate)
 
-        XCTAssertThrowsError(try MTPIntegrator.integrate(
-            baseDirectory: base,
-            mtpFile: mtp.url,
-            outputDirectory: output,
-            configuration: MTPTestFixture.configuration(digest: mtp.digest, baseTensorCount: baseFixture.resident.count)
-        ))
+        XCTAssertThrowsError(
+            try MTPIntegrator.integrate(
+                baseDirectory: base,
+                mtpFile: mtp.url,
+                outputDirectory: output,
+                configuration: MTPTestFixture.configuration(digest: mtp.digest, baseTensorCount: baseFixture.resident.count)
+            ))
         XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
     }
 
@@ -196,11 +201,12 @@ final class MTPIntegratorTests: XCTestCase {
             let shape = index == 0 ? [UInt32.max, UInt32.max, UInt32.max, UInt32.max] : tensor.shape
             let length = index == 0 ? 0 : tensor.payload.count
             expectedShapes[tensor.name] = shape
-            descriptors.append(MTPTestFixture.descriptor(
-                name: tensor.name,
-                shape: shape,
-                offsets: "\(cursor),\(cursor + length)"
-            ))
+            descriptors.append(
+                MTPTestFixture.descriptor(
+                    name: tensor.name,
+                    shape: shape,
+                    offsets: "\(cursor),\(cursor + length)"
+                ))
             cursor += length
         }
         let mtp = try MTPTestFixture.make(
@@ -236,11 +242,12 @@ final class MTPIntegratorTests: XCTestCase {
         try handle.close()
         let baseFiles = try MTPFileIO.regularFiles(under: test.base)
 
-        XCTAssertThrowsError(try MTPIntegrator.verifyOtherFiles(
-            base: test.base,
-            output: test.output,
-            baseFiles: baseFiles
-        ))
+        XCTAssertThrowsError(
+            try MTPIntegrator.verifyOtherFiles(
+                base: test.base,
+                output: test.output,
+                baseFiles: baseFiles
+            ))
     }
 
     func testRefusesExistingOutputSymlinksAndNonregularInputs() throws {
@@ -339,7 +346,8 @@ final class MTPIntegratorTests: XCTestCase {
         XCTAssertEqual(inventory.count, 31)
         XCTAssertEqual(inventory["mtp.layers.0.mlp.experts.gate_up_proj"], [512, 1280, 2560])
         XCTAssertEqual(inventory["mtp.layers.0.mlp.experts.down_proj"], [512, 2560, 640])
-        XCTAssertEqual(MTPIntegrationConfiguration.officialMTPDigest.hex, "fc2df58dee2bfa2d7e3e73c0f0b2b7ef403501d4441886d5bb7c82f1b73f623b")
+        XCTAssertEqual(
+            MTPIntegrationConfiguration.officialMTPDigest.hex, "fc2df58dee2bfa2d7e3e73c0f0b2b7ef403501d4441886d5bb7c82f1b73f623b")
     }
 
     private struct TestCase {
@@ -363,10 +371,12 @@ final class MTPIntegratorTests: XCTestCase {
         let root = temporaryRoot("case")
         let base = root.appendingPathComponent("base")
         let output = root.appendingPathComponent("output")
-        let fixture = try SSDAITestFixture.make(root: base, resident: resident ?? [
-            .quantized(name: "small.weight", rows: 2, columns: 64, bits: 8, seed: 3),
-            .bf16(name: "norm", shape: [4], seed: 9),
-        ])
+        let fixture = try SSDAITestFixture.make(
+            root: base,
+            resident: resident ?? [
+                .quantized(name: "small.weight", rows: 2, columns: 64, bits: 8, seed: 3),
+                .bf16(name: "norm", shape: [4], seed: 9)
+            ])
         let mtp = try MTPTestFixture.make(
             url: root.appendingPathComponent("mtp.safetensors"),
             tensors: mtpTensors,

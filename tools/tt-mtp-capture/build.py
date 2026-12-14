@@ -24,12 +24,19 @@ def digest(path: pathlib.Path) -> str:
 def run(arguments: list[str], *, cwd: pathlib.Path | None = None, timeout: int = 600) -> str:
     environment = os.environ.copy()
     environment["GIT_ALLOW_PROTOCOL"] = "file"
-    result = subprocess.run(
-        arguments, cwd=cwd, env=environment, text=True,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout,
-    )
-    if result.returncode:
-        raise RuntimeError(f"command failed ({result.returncode}): {arguments}\n{result.stdout}")
+    try:
+        result = subprocess.run(
+            arguments,
+            cwd=cwd,
+            env=environment,
+            text=True,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=timeout,
+        )
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(f"command failed ({error.returncode}): {arguments}\n{error.stdout}") from error
     return result.stdout
 
 
@@ -47,7 +54,8 @@ def prepared_reference(explicit: pathlib.Path | None = None) -> tuple[pathlib.Pa
     if not source.is_dir() or not build.is_dir():
         raise ValueError(f"attested prepared TT reference is missing: {source}")
     for relative in (
-        "Package.swift", "Package.resolved",
+        "Package.swift",
+        "Package.resolved",
         "sources/Engines/Qwen38FlashNext/Runtime/Inference/RealForwardRunner+MTP38.swift",
         "sources/Engines/Qwen38FlashNext/ModelIO/ResidentBuffer.swift",
     ):
@@ -65,24 +73,33 @@ def stage_source(
     source.mkdir(parents=True)
     if tt_repo is not None:
         tt_repo = tt_repo.resolve()
-        run(["git", "-C", str(tt_repo), "cat-file", "-e", PIN + "^{commit}"] , timeout=30)
-        archive = subprocess.Popen(
+        run(["git", "-C", str(tt_repo), "cat-file", "-e", PIN + "^{commit}"], timeout=30)
+        with subprocess.Popen(
             ["git", "-C", str(tt_repo), "archive", PIN],
             stdout=subprocess.PIPE,
             env={**os.environ, "GIT_ALLOW_PROTOCOL": "file"},
-        )
-        assert archive.stdout is not None
-        extract = subprocess.run(
-            ["tar", "-xf", "-", "-C", str(source)], stdin=archive.stdout,
-            capture_output=True, text=True, timeout=60,
-        )
-        archive.stdout.close()
-        archive_status = archive.wait(timeout=30)
-        if extract.returncode or archive_status:
-            raise ValueError(f"cannot archive pinned TT revision: {extract.stderr}")
-        run([
-            "patch", "-s", "-p1", "-i", str(REFERENCE / "tensor-windows.patch")
-        ], cwd=source, timeout=30)
+        ) as archive:
+            if archive.stdout is None:
+                raise RuntimeError("git archive did not provide a stdout pipe")
+            try:
+                with archive.stdout:
+                    subprocess.run(
+                        ["tar", "-xf", "-", "-C", str(source)],
+                        stdin=archive.stdout,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        check=True,
+                    )
+                archive_status = archive.wait(timeout=30)
+            except subprocess.CalledProcessError as error:
+                raise ValueError(f"cannot extract pinned TT revision: {error.stderr}") from error
+            except subprocess.TimeoutExpired:
+                archive.kill()
+                raise
+        if archive_status:
+            raise ValueError(f"cannot archive pinned TT revision: git exited {archive_status}")
+        run(["patch", "-s", "-p1", "-i", str(REFERENCE / "tensor-windows.patch")], cwd=source, timeout=30)
         model_io = source / "sources/Engines/Qwen38FlashNext/ModelIO"
         shutil.copy2(REFERENCE / "TensorWindow.swift", model_io / "TensorWindow.swift")
         shutil.copy2(REFERENCE / "ResidentBuffer.swift", model_io / "ResidentBuffer.swift")
@@ -109,7 +126,9 @@ def seed_dependencies(build: pathlib.Path, reference_build: pathlib.Path) -> Non
         if source.exists() and not destination.exists():
             subprocess.run(
                 ["cp", "-Rc", str(source), str(destination)],
-                check=True, capture_output=True, timeout=120,
+                check=True,
+                capture_output=True,
+                timeout=120,
             )
     state = reference_build / "workspace-state.json"
     if state.exists() and not (build / "workspace-state.json").exists():
@@ -124,8 +143,11 @@ def main() -> int:
     arguments = parser.parse_args()
     identity = hashlib.sha256()
     for path in (
-        TOOL / "capture.patch", TOOL / "swift/TTMTPCapture.swift", TOOL / "swift/main.swift",
-        REFERENCE / "tensor-windows.patch", REFERENCE / "TensorWindow.swift",
+        TOOL / "capture.patch",
+        TOOL / "swift/TTMTPCapture.swift",
+        TOOL / "swift/main.swift",
+        REFERENCE / "tensor-windows.patch",
+        REFERENCE / "TensorWindow.swift",
         REFERENCE / "ResidentBuffer.swift",
     ):
         identity.update(digest(path).encode())
@@ -139,10 +161,10 @@ def main() -> int:
         _, reference_build = prepared_reference(arguments.prepared_reference)
         receipt = json.loads(receipt_path.read_text())
     else:
-        source, reference_build, provenance = stage_source(
-            work, arguments.tt_repo, arguments.prepared_reference)
+        source, reference_build, provenance = stage_source(work, arguments.tt_repo, arguments.prepared_reference)
         receipt = {
-            "tt_revision": PIN, "source": provenance,
+            "tt_revision": PIN,
+            "source": provenance,
             "capture_patch_sha256": digest(TOOL / "capture.patch"),
             "capture_source_sha256": digest(TOOL / "swift/TTMTPCapture.swift"),
         }
@@ -158,23 +180,52 @@ def main() -> int:
     environment["TMPDIR"] = str(temporary)
     environment["GIT_ALLOW_PROTOCOL"] = "file"
     for product in ("TinyTitanRepack", "TTMTPCapture"):
-        result = subprocess.run([
-            "swift", "build", "--package-path", str(source),
-            "--scratch-path", str(build), "--configuration", "release",
-            "--disable-automatic-resolution", "--skip-update", "-j", "2",
-            "--product", product,
-        ], env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900)
+        result = subprocess.run(
+            [
+                "swift",
+                "build",
+                "--package-path",
+                str(source),
+                "--scratch-path",
+                str(build),
+                "--configuration",
+                "release",
+                "--disable-automatic-resolution",
+                "--skip-update",
+                "-j",
+                "2",
+                "--product",
+                product,
+            ],
+            env=environment,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=900,
+            check=False,
+        )  # Always save the build log before raising on a failed build.
         (work / (product + ".build.log")).write_text(result.stdout)
         if result.returncode:
             raise RuntimeError(f"{product} build failed; see {work / (product + '.build.log')}")
-    bin_output = run([
-        "swift", "build", "--package-path", str(source), "--scratch-path", str(build),
-        "--configuration", "release", "--disable-automatic-resolution", "--skip-update",
-        "--show-bin-path",
-    ], timeout=60)
-    bin_path = pathlib.Path([
-        line for line in bin_output.splitlines() if line.strip() and not line.startswith("warning:")
-    ][-1].strip())
+    bin_output = run(
+        [
+            "swift",
+            "build",
+            "--package-path",
+            str(source),
+            "--scratch-path",
+            str(build),
+            "--configuration",
+            "release",
+            "--disable-automatic-resolution",
+            "--skip-update",
+            "--show-bin-path",
+        ],
+        timeout=60,
+    )
+    bin_path = pathlib.Path(
+        [line for line in bin_output.splitlines() if line.strip() and not line.startswith("warning:")][-1].strip()
+    )
     products = {}
     for product in ("TinyTitanRepack", "TTMTPCapture"):
         binary = bin_path / product

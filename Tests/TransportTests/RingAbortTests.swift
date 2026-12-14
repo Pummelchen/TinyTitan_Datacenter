@@ -5,7 +5,7 @@ import XCTest
 
 final class RingAbortTests: XCTestCase {
     func testWatchdogClosesBothLinksDuringBlockedCollective() {
-        let rank = Rank(rawValue: 0)!
+        let rank = Rank.zero
         let next = AbortTestChannel(stallBroadcast: true)
         let previous = AbortTestChannel(stallBroadcast: false)
         let ring = BidirectionalRingTransport(

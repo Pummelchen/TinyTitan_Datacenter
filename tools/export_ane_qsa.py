@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build TTDD rank-local fixed-shape QSA projection sidecars."""
+
 import argparse
 import json
 from pathlib import Path
@@ -68,9 +69,13 @@ def load_shared_stage(root, layer, stage):
     span = p.get("logicalRange") or {}
     channels, start = span.get("length", 0), span.get("offset", 0)
     expected_start = shared_channel_start(layer, rank)
-    if (p["shape"]["dimensions"] != [640, 2560] or p["logicalDimension"] != 0
-            or (rank != p["authoritativeOwner"] and rank not in p.get("physicalReplicas", []))
-            or channels != shared_channels(layer, rank) or start != expected_start):
+    if (
+        p["shape"]["dimensions"] != [640, 2560]
+        or p["logicalDimension"] != 0
+        or (rank != p["authoritativeOwner"] and rank not in p.get("physicalReplicas", []))
+        or channels != shared_channels(layer, rank)
+        or start != expected_start
+    ):
         raise ValueError("invalid shared-expert placement or channel slice")
     relative = Path(p["payloadPath"])
     if relative.is_absolute() or ".." in relative.parts:
@@ -85,8 +90,7 @@ def load_shared_stage(root, layer, stage):
     down_bytes = 2560 * (channels // 64) * 68
     byte_count = gate_up_bytes + down_bytes
     offset = p["payloadRange"]["offset"]
-    if (not path.is_relative_to(root) or not path.is_file() or offset < 0
-            or byte_count > p["payloadRange"]["length"]):
+    if not path.is_relative_to(root) or not path.is_file() or offset < 0 or byte_count > p["payloadRange"]["length"]:
         raise ValueError("invalid shared-expert payload extent")
     with path.open("rb") as handle:
         handle.seek(offset)
@@ -114,9 +118,7 @@ def load_shared_stage_cluster(root, layer, stage, rank=0):
     tensor = None
     identity = None
     for index in range(4):
-        local, _, local_tensor, local_identity = load_shared_stage(
-            root / f"node{index + 1}", layer, stage
-        )
+        local, _, local_tensor, local_identity = load_shared_stage(root / f"node{index + 1}", layer, stage)
         if index == 0:
             tensor = local_tensor
             identity = local_identity
@@ -125,11 +127,10 @@ def load_shared_stage_cluster(root, layer, stage, rank=0):
         start = shared_channel_start(layer, index)
         channels = shared_channels(layer, index)
         if stage == "moeSharedUp":
-            full[start:start + channels] = local
+            full[start : start + channels] = local
         else:
-            full[:, start // 64:(start + channels) // 64] = local
+            full[:, start // 64 : (start + channels) // 64] = local
     return full, rank, tensor, identity
-
 
 
 def _bf16_effective(placements, root, rows, global_columns, dimension, rank):
@@ -169,6 +170,7 @@ def _bf16_effective(placements, root, rows, global_columns, dimension, rank):
         raise ValueError("incomplete bf16 logical coverage")
     return effective
 
+
 def load_shard(root, layer, stage="qsaQProj"):
     manifest = json.loads((root / "manifest.json").read_bytes())
     rank = manifest["rank"]
@@ -186,19 +188,26 @@ def load_shard(root, layer, stage="qsaQProj"):
         valid_layer = layer in range(48)
     if not valid_layer:
         raise ValueError(f"layer {layer} is incompatible with {stage}")
-    suffix, global_rows, global_columns, rows, groups, dimension, pairwise, full_replica, contiguous = PROJECTION_SPECS[stage]
+    suffix, global_rows, global_columns, rows, groups, dimension, pairwise, full_replica, contiguous = PROJECTION_SPECS[
+        stage
+    ]
     tensor = f"model.language_model.layers.{layer}.{suffix}"
-    placements = sorted((p for p in manifest["placements"] if p["tensor"] == tensor),
-                        key=lambda p: (p.get("logicalRange") or {"offset": 0})["offset"])
+    placements = sorted(
+        (p for p in manifest["placements"] if p["tensor"] == tensor),
+        key=lambda p: (p.get("logicalRange") or {"offset": 0})["offset"],
+    )
     if full_replica:
         if len(placements) != 1 or placements[0].get("logicalRange") is not None:
             raise ValueError(f"expected one complete replica in {tensor}")
         placements = [dict(placements[0])]
         placements[0]["logicalRange"] = {"offset": 0, "length": rows}
     if placements and all(p.get("precision") == "BF16" for p in placements):
-        return (("effective",
-                 _bf16_effective(placements, root, rows, global_columns, dimension, rank)),
-                rank, tensor, manifest["clusterIdentity"])
+        return (
+            ("effective", _bf16_effective(placements, root, rows, global_columns, dimension, rank)),
+            rank,
+            tensor,
+            manifest["clusterIdentity"],
+        )
     tiles = np.empty((rows, groups, 68), dtype=np.uint8)
     local_length = rows if dimension == 0 else groups * 64
     logical_base = (rank // 2) * rows if pairwise else 0 if full_replica else rank * local_length
@@ -209,13 +218,19 @@ def load_shard(root, layer, stage="qsaQProj"):
         count = span["length"]
         replica = p.get("physicalReplicas", [])
         global_length = global_rows if dimension == 0 else global_columns
-        valid_range = (span["offset"] == logical_base + consumed if contiguous
-                       else previous_end <= span["offset"] and span["offset"] + count <= global_length)
-        if (p["shape"]["dimensions"] != [global_rows, global_columns] or p["logicalDimension"] != dimension
-                or (rank != p["authoritativeOwner"] and rank not in replica)
-                or not valid_range
-                or not 0 < count <= local_length - consumed
-                or (dimension == 1 and count % 64 != 0)):
+        valid_range = (
+            span["offset"] == logical_base + consumed
+            if contiguous
+            else previous_end <= span["offset"] and span["offset"] + count <= global_length
+        )
+        if (
+            p["shape"]["dimensions"] != [global_rows, global_columns]
+            or p["logicalDimension"] != dimension
+            or (rank != p["authoritativeOwner"] and rank not in replica)
+            or not valid_range
+            or not 0 < count <= local_length - consumed
+            or (dimension == 1 and count % 64 != 0)
+        ):
             raise ValueError(f"invalid ownership, shape or logical coverage in {tensor}")
         previous_end = span["offset"] + count
         relative = Path(p["payloadPath"])
@@ -229,8 +244,12 @@ def load_shard(root, layer, stage="qsaQProj"):
         tile_count = count * groups if dimension == 0 else rows * (count // 64)
         byte_count = tile_count * 68
         offset = p["payloadRange"]["offset"]
-        if (not path.is_relative_to(root) or not path.is_file() or offset < 0
-                or byte_count > p["payloadRange"]["length"]):
+        if (
+            not path.is_relative_to(root)
+            or not path.is_file()
+            or offset < 0
+            or byte_count > p["payloadRange"]["length"]
+        ):
             raise ValueError(f"invalid payload extent in {tensor}")
         with path.open("rb") as handle:
             handle.seek(offset)
@@ -239,11 +258,11 @@ def load_shard(root, layer, stage="qsaQProj"):
             raise ValueError(f"truncated payload for {tensor}")
         chunk = np.frombuffer(data, np.uint8)
         if dimension == 0:
-            tiles[consumed:consumed + count] = chunk.reshape((count, groups, 68))
+            tiles[consumed : consumed + count] = chunk.reshape((count, groups, 68))
         else:
             group_base = consumed // 64
             group_count = count // 64
-            tiles[:, group_base:group_base + group_count] = chunk.reshape((rows, group_count, 68))
+            tiles[:, group_base : group_base + group_count] = chunk.reshape((rows, group_count, 68))
         consumed += count
     if consumed != local_length:
         raise ValueError(f"incomplete logical coverage in {tensor}")
@@ -284,8 +303,7 @@ def export(root, layer, output, stage="qsaQProj", cluster=False):
         rows, groups = tiles.shape[:2]
         columns = groups * 64
     stage = base_stage
-    model_columns = (2048 if stage in ("hcAttnUp", "hcMLPUp")
-                     else 512 if pad256 and columns < 512 else columns)
+    model_columns = 2048 if stage in ("hcAttnUp", "hcMLPUp") else 512 if pad256 and columns < 512 else columns
     batch = 16 if stage in ("qsaOProj", "gdnOutProj") else 8
     if scale is not None:
         q8 = tiles[:, :, :64].reshape((rows, columns)).copy()
@@ -293,26 +311,33 @@ def export(root, layer, output, stage="qsaQProj", cluster=False):
         bias = bf16(tiles[:, :, 66:68])
         if not np.isfinite(scale).all() or not np.isfinite(bias).all():
             raise ValueError("nonfinite affine metadata")
-        effective = (q8.reshape(rows, groups, 64).astype(np.float32) * scale[:, :, None]
-                     + bias[:, :, None]).reshape(rows, columns)
+        effective = (q8.reshape(rows, groups, 64).astype(np.float32) * scale[:, :, None] + bias[:, :, None]).reshape(
+            rows, columns
+        )
     weight = effective.astype(np.float16)
-    residual = ((effective - weight.astype(np.float32)).astype(np.float16)
-                if stage.startswith("hc") or stage == "moeRouterGate" else None)
+    residual = (
+        (effective - weight.astype(np.float32)).astype(np.float16)
+        if stage.startswith("hc") or stage == "moeRouterGate"
+        else None
+    )
     residual2 = None
     if three_way and residual is not None:
-        residual2 = (effective - weight.astype(np.float32) - residual.astype(np.float32)
-                     ).astype(np.float16)
+        residual2 = (effective - weight.astype(np.float32) - residual.astype(np.float32)).astype(np.float16)
     if model_columns != columns:
+
         def pad(value):
             padded = np.zeros((rows, model_columns), dtype=np.float16)
             padded[:, :columns] = value
             return padded
+
         weight = pad(weight)
         if residual is not None:
             residual = pad(residual)
-    if (not np.isfinite(weight).all()
-            or (residual is not None and not np.isfinite(residual).all())
-            or (residual2 is not None and not np.isfinite(residual2).all())):
+    if (
+        not np.isfinite(weight).all()
+        or (residual is not None and not np.isfinite(residual).all())
+        or (residual2 is not None and not np.isfinite(residual2).all())
+    ):
         raise ValueError("projection weights exceed the ANE FP16 range")
     if residual2 is not None:
         combined_weight = np.concatenate((weight, residual, residual2), axis=1)
@@ -328,12 +353,15 @@ def export(root, layer, output, stage="qsaQProj", cluster=False):
         stream_cols = model_columns // streams
         per_stream = [
             np.concatenate(
-                (weight[:, s * stream_cols:(s + 1) * stream_cols],
-                 residual[:, s * stream_cols:(s + 1) * stream_cols]), axis=1)
+                (
+                    weight[:, s * stream_cols : (s + 1) * stream_cols],
+                    residual[:, s * stream_cols : (s + 1) * stream_cols],
+                ),
+                axis=1,
+            )
             for s in range(streams)
         ]
-        specs = [mb.TensorSpec(shape=(batch, 2 * stream_cols), dtype=types.fp16)
-                 for _ in range(streams)]
+        specs = [mb.TensorSpec(shape=(batch, 2 * stream_cols), dtype=types.fp16) for _ in range(streams)]
 
         @mb.program(input_specs=specs, opset_version=ct.target.macOS13)
         def projection(h0, h1, h2, h3):
@@ -345,20 +373,30 @@ def export(root, layer, output, stage="qsaQProj", cluster=False):
             a1 = mb.add(x=l2, y=l3, name="spa1")
             return mb.add(x=a0, y=a1, name="query_gate")
     else:
-        @mb.program(input_specs=[mb.TensorSpec(shape=(batch, input_columns), dtype=types.fp16)],
-                    opset_version=ct.target.macOS13)
+
+        @mb.program(
+            input_specs=[mb.TensorSpec(shape=(batch, input_columns), dtype=types.fp16)], opset_version=ct.target.macOS13
+        )
         def projection(hidden):
             return mb.linear(x=hidden, weight=combined_weight, name="query_gate")
 
-    model = ct.convert(projection, convert_to="mlprogram", minimum_deployment_target=ct.target.macOS13,
-                       compute_precision=ct.precision.FLOAT16, skip_model_load=True)
-    digests = [item["digest"] for item in identity["nodePackageDigests"]
-               if item["node"] == f"node{rank + 1}"]
+    model = ct.convert(
+        projection,
+        convert_to="mlprogram",
+        minimum_deployment_target=ct.target.macOS13,
+        compute_precision=ct.precision.FLOAT16,
+        skip_model_load=True,
+    )
+    digests = [item["digest"] for item in identity["nodePackageDigests"] if item["node"] == f"node{rank + 1}"]
     if len(digests) != 1 or len(digests[0]) != 64:
         raise ValueError("missing rank package digest")
-    model.user_defined_metadata.update({
-        "ttdd.tensor": tensor, "ttdd.rank": str(rank), "ttdd.packageDigest": digests[0],
-    })
+    model.user_defined_metadata.update(
+        {
+            "ttdd.tensor": tensor,
+            "ttdd.rank": str(rank),
+            "ttdd.packageDigest": digests[0],
+        }
+    )
     model.short_description = f"TTDD Qwen 3.8 {'cluster-wide' if cluster else 'rank-local'} {stage} projection"
     model.save(str(output))
 
@@ -368,12 +406,15 @@ if __name__ == "__main__":
     parser.add_argument("rank_package", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--layer", type=int, required=True)
-    parser.add_argument("--stage",
-                        choices=sorted(list(PROJECTION_SPECS) + list(SHARED_STAGES)
-                                       + ["hcAttnDownSP", "hcMLPDownSP",
-                                          "hcAttnDown3", "hcMLPDown3",
-                                          "moeSharedUpPad256", "moeSharedDownPad256"]),
-                        default="qsaQProj")
+    parser.add_argument(
+        "--stage",
+        choices=sorted(
+            list(PROJECTION_SPECS)
+            + list(SHARED_STAGES)
+            + ["hcAttnDownSP", "hcMLPDownSP", "hcAttnDown3", "hcMLPDown3", "moeSharedUpPad256", "moeSharedDownPad256"]
+        ),
+        default="qsaQProj",
+    )
     parser.add_argument("--cluster", action="store_true")
     args = parser.parse_args()
     export(args.rank_package, args.layer, args.output, args.stage, cluster=args.cluster)

@@ -8,7 +8,7 @@ final class ANEPrefillIntegrationTests: XCTestCase {
     func testHCWriteReadRouterBatchMatchesMetalOnQualifiedStages() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let packagePath = environment["TTDD_ANE_TEST_PACKAGE"],
-              let artifactsPath = environment["TTDD_ANE_TEST_ARTIFACTS"]
+            let artifactsPath = environment["TTDD_ANE_TEST_ARTIFACTS"]
         else { throw XCTSkip("real ANE package paths were not supplied") }
         let packageRoot = URL(fileURLWithPath: packagePath, isDirectory: true)
         let package = try PackageLoader.loadVerifiedNodePackage(root: packageRoot)
@@ -157,7 +157,7 @@ final class ANEPrefillIntegrationTests: XCTestCase {
     func testGDNAuxiliaryArtifactsLoadStrictly() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let packagePath = environment["TTDD_ANE_TEST_PACKAGE"],
-              let artifactsPath = environment["TTDD_ANE_TEST_GDN_AUX"]
+            let artifactsPath = environment["TTDD_ANE_TEST_GDN_AUX"]
         else { throw XCTSkip("GDN auxiliary artifact paths were not supplied") }
         let package = try PackageLoader.loadVerifiedNodePackage(
             root: URL(fileURLWithPath: packagePath, isDirectory: true)
@@ -184,7 +184,7 @@ final class ANEPrefillIntegrationTests: XCTestCase {
     private func makeAttentionBackend() async throws -> (DistributedBackend, ANEPrefillRegistry) {
         let environment = ProcessInfo.processInfo.environment
         guard let packagePath = environment["TTDD_ANE_TEST_PACKAGE"],
-              let artifactsPath = environment["TTDD_ANE_TEST_ARTIFACTS"]
+            let artifactsPath = environment["TTDD_ANE_TEST_ARTIFACTS"]
         else { throw XCTSkip("real ANE package paths were not supplied") }
         let package = try PackageLoader.loadVerifiedNodePackage(
             root: URL(fileURLWithPath: packagePath, isDirectory: true)

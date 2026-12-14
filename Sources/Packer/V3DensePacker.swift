@@ -42,7 +42,7 @@ final class V3DensePacker {
         let hidden = reader.manifest.hiddenSize
         let intermediate = reader.manifest.intermediateSize
         guard tensors[0].shape == [intermediate, hidden], tensors[1].shape == [intermediate, hidden],
-              tensors[2].shape == [hidden, intermediate]
+            tensors[2].shape == [hidden, intermediate]
         else { throw V3PackerError.invalidSourceGeometry("shared expert shape mismatch at layer \(layer)") }
         let gate = try TilePacker.packQ8Inline(
             packedWeights: reader.readTensorBytes(named: names[0]),
@@ -65,13 +65,12 @@ final class V3DensePacker {
             rows: hidden,
             cols: intermediate
         )
-        for rawRank in UInt8(0)..<UInt8(4) {
-            let rank = Rank(rawValue: rawRank)!
+        for rank in Rank.allCases {
             let slice = try SlicedExpertLayout().sharedSlice(layer: UInt8(layer), rank: rank)
             let record = try TilePacker.packSharedExpertRecord(
                 layer: UInt8(layer), rank: rank, gateTiles: gate, upTiles: up, downTiles: down, hiddenDim: hidden
             )
-            try writers[Int(rawRank)].write(
+            try writers[Int(rank.rawValue)].write(
                 record,
                 tensor: "shared.layer.\(layer)",
                 shape: [UInt64(intermediate), UInt64(hidden)],
@@ -136,7 +135,8 @@ final class V3DensePacker {
         if isReplicated(tensor.name) || !tensor.name.contains(".linear_attn.") {
             let data = try reader.readTensorBytes(named: tensor.name)
             for rank in V3PackageWriter.allRanks {
-                try writeRaw(data, tensor: tensor, rank: rank, owner: .init(rawValue: 0)!, replicas: Array(V3PackageWriter.allRanks.dropFirst()), range: nil)
+                try writeRaw(
+                    data, tensor: tensor, rank: rank, owner: .zero, replicas: Array(V3PackageWriter.allRanks.dropFirst()), range: nil)
             }
             return
         }
@@ -148,7 +148,8 @@ final class V3DensePacker {
         } else {
             let data = try reader.readTensorBytes(named: tensor.name)
             for rank in V3PackageWriter.allRanks {
-                try writeRaw(data, tensor: tensor, rank: rank, owner: .init(rawValue: 0)!, replicas: Array(V3PackageWriter.allRanks.dropFirst()), range: nil)
+                try writeRaw(
+                    data, tensor: tensor, rank: rank, owner: .zero, replicas: Array(V3PackageWriter.allRanks.dropFirst()), range: nil)
             }
             return
         }
@@ -165,7 +166,7 @@ final class V3DensePacker {
 
     private func replicateQ8(_ tensor: SSDAITensorEntry) throws {
         let data = try readQ8Rows(tensor, start: 0, count: UInt64(tensor.shape[0]))
-        let owner = Rank(rawValue: 0)!
+        let owner = Rank.zero
         let replicas = Array(V3PackageWriter.allRanks.dropFirst())
         for rank in V3PackageWriter.allRanks {
             try writers[Int(rank.rawValue)].write(
@@ -269,7 +270,7 @@ final class V3DensePacker {
             let queryRows = UInt64(reader.manifest.arch.numHeads * reader.manifest.arch.fullHeadDim)
             let gated = reader.manifest.arch.attnOutputGate ?? false
             guard reader.manifest.arch.numHeads % 4 == 0,
-                  rows == queryRows * (gated ? 2 : 1)
+                rows == queryRows * (gated ? 2 : 1)
             else { throw V3PackerError.invalidSourceGeometry("QSA q_proj shape") }
             return (.rows, try balancedShards(total: rows, parts: 4))
         }
@@ -278,16 +279,19 @@ final class V3DensePacker {
                 throw V3PackerError.invalidSourceGeometry("QSA KV shape")
             }
             let headRows = UInt64(reader.manifest.arch.fullHeadDim)
-            return (.rows, try (UInt8(0)..<UInt8(2)).map { head in
-                let assignment = try QSAPlacement.assignment(forKVHead: head)
-                return Shard(
-                    offset: UInt64(head) * headRows,
-                    length: headRows,
-                    owner: assignment.authoritativeOwner,
-                    replicas: assignment.physicalReplicas,
-                    consumers: assignment.consumers
-                )
-            })
+            return (
+                .rows,
+                try (UInt8(0)..<UInt8(2)).map { head in
+                    let assignment = try QSAPlacement.assignment(forKVHead: head)
+                    return Shard(
+                        offset: UInt64(head) * headRows,
+                        length: headRows,
+                        owner: assignment.authoritativeOwner,
+                        replicas: assignment.physicalReplicas,
+                        consumers: assignment.consumers
+                    )
+                }
+            )
         }
         if name.contains(".self_attn.o_proj.weight") {
             let expected = UInt64(reader.manifest.arch.numHeads * reader.manifest.arch.fullHeadDim)
@@ -315,8 +319,8 @@ final class V3DensePacker {
     private func gdnQKVShards(rows: UInt64) throws -> [Shard] {
         let arch = reader.manifest.arch
         guard let keyHeads = arch.linearNumKHeads, let valueHeads = arch.linearNumVHeads,
-              let keyDim = arch.linearKeyHeadDim, let valueDim = arch.linearValueHeadDim,
-              keyHeads % 4 == 0, valueHeads % 4 == 0
+            let keyDim = arch.linearKeyHeadDim, let valueDim = arch.linearValueHeadDim,
+            keyHeads % 4 == 0, valueHeads % 4 == 0
         else { throw V3PackerError.invalidSourceGeometry("missing GDN geometry") }
         let queryRows = UInt64(keyHeads * keyDim)
         let valueRows = UInt64(valueHeads * valueDim)
@@ -331,20 +335,18 @@ final class V3DensePacker {
     }
 
     private func balancedShards(total: UInt64, parts: UInt64) throws -> [Shard] {
-        guard total > 0, total % parts == 0 else { throw V3PackerError.invalidSourceGeometry("dimension \(total) is not divisible by \(parts)") }
+        guard parts > 0, parts <= UInt64(Rank.allCases.count), total > 0, total % parts == 0 else {
+            throw V3PackerError.invalidSourceGeometry("dimension \(total) is not divisible by \(parts)")
+        }
         let count = total / parts
         return (UInt64(0)..<parts).map { index in
-            Shard(offset: index * count, length: count, owner: Rank(rawValue: UInt8(index))!, replicas: [])
+            Shard(offset: index * count, length: count, owner: Rank.allCases[Int(index)], replicas: [])
         }
     }
 
     private func isReplicated(_ name: String) -> Bool {
-        name.contains(".hyper_connection") ||
-        name.contains("_hyper_connection.") ||
-        name.contains(".mlp.gate.weight") ||
-        name.contains(".mlp.shared_expert_gate.weight") ||
-        name.contains(".self_attn.indexer.") ||
-        name.contains(".ple.")
+        name.contains(".hyper_connection") || name.contains("_hyper_connection.") || name.contains(".mlp.gate.weight")
+            || name.contains(".mlp.shared_expert_gate.weight") || name.contains(".self_attn.indexer.") || name.contains(".ple.")
     }
 
     private func payloadPath(for name: String) -> String {

@@ -27,8 +27,10 @@ final class UnshardedPrefillTests: XCTestCase {
         let routes = try XCTUnwrap(trace.layers.first { $0.name == "router.top10" }?.routes)
         for name in ["mlp.routed.gate", "mlp.routed.up"] {
             let entry = try XCTUnwrap(trace.layers.first { $0.name == name })
-            XCTAssertEqual(entry.values, [Float](
-                repeating: 0, count: routes.count * geometry.expertIntermediate))
+            XCTAssertEqual(
+                entry.values,
+                [Float](
+                    repeating: 0, count: routes.count * geometry.expertIntermediate))
         }
     }
 
@@ -156,12 +158,14 @@ final class UnshardedPrefillTests: XCTestCase {
             ([1], -2, .invalidChunkSize(-2)),
             ([-1], 1, .invalidToken(-1)),
             ([geometry.vocabSize], 1, .invalidToken(geometry.vocabSize)),
-            ([1, 2], 1, .contextOverflow),
+            ([1, 2], 1, .contextOverflow)
         ]
         for (tokens, chunkSize, expected) in invalid {
-            XCTAssertThrowsError(try runner.prefill(
-                tokens: tokens, chunkSize: chunkSize, state: state, trace: &trace
-            )) { XCTAssertEqual($0 as? UnshardedModelRunnerError, expected) }
+            XCTAssertThrowsError(
+                try runner.prefill(
+                    tokens: tokens, chunkSize: chunkSize, state: state, trace: &trace
+                )
+            ) { XCTAssertEqual($0 as? UnshardedModelRunnerError, expected) }
             XCTAssertEqual(state.snapshot(), savedState)
             XCTAssertEqual(trace, savedTrace)
         }
@@ -235,11 +239,13 @@ final class UnshardedPrefillTests: XCTestCase {
         )
         var trace = try ReferenceTrace(policy: .bounded(selectedPositions: [0, 1], limits: limits))
         let routes = [UnshardedRoute(expertID: 0, weight: 1), UnshardedRoute(expertID: 1, weight: 0)]
-        XCTAssertThrowsError(try {
-            for position in 0..<32768 {
-                try trace.record(layer: 0, position: position, name: "router.top10", values: [1, 0], routes: routes)
-            }
-        }()) { XCTAssertEqual($0 as? ReferenceTraceError, .entryLimitExceeded) }
+        XCTAssertThrowsError(
+            try {
+                for position in 0..<32768 {
+                    try trace.record(layer: 0, position: position, name: "router.top10", values: [1, 0], routes: routes)
+                }
+            }()
+        ) { XCTAssertEqual($0 as? ReferenceTraceError, .entryLimitExceeded) }
         XCTAssertEqual(trace.layers.count, 64)
         XCTAssertEqual(trace.usage.entryCount, 64)
         XCTAssertEqual(trace.usage.selectionCount, 128)
@@ -252,9 +258,11 @@ final class UnshardedPrefillTests: XCTestCase {
             maxEntries: 10, maxBytes: 256, maxSelections: 100, maxSelectedPositions: 1
         )
         var byteTrace = try ReferenceTrace(policy: .bounded(selectedPositions: [0], limits: byteLimits))
-        XCTAssertThrowsError(try byteTrace.record(
-            layer: 0, position: 0, name: "attention.output", values: [Float](repeating: 1, count: 256)
-        )) { XCTAssertEqual($0 as? ReferenceTraceError, .byteLimitExceeded) }
+        XCTAssertThrowsError(
+            try byteTrace.record(
+                layer: 0, position: 0, name: "attention.output", values: [Float](repeating: 1, count: 256)
+            )
+        ) { XCTAssertEqual($0 as? ReferenceTraceError, .byteLimitExceeded) }
         XCTAssertTrue(byteTrace.layers.isEmpty)
         XCTAssertEqual(byteTrace.usage, .zero)
 
@@ -264,19 +272,27 @@ final class UnshardedPrefillTests: XCTestCase {
         var selectionTrace = try ReferenceTrace(policy: .bounded(selectedPositions: [], limits: selectionLimits))
         let routes = (0..<4).map { UnshardedRoute(expertID: $0, weight: 0.25) }
         try selectionTrace.record(layer: 0, position: 0, name: "router.top10", values: [0.25], routes: routes)
-        XCTAssertThrowsError(try selectionTrace.record(
-            layer: 3, position: 0, name: "qsa.selection", values: [1], qsaSelections: [0, 1, 2]
-        )) { XCTAssertEqual($0 as? ReferenceTraceError, .selectionLimitExceeded) }
+        XCTAssertThrowsError(
+            try selectionTrace.record(
+                layer: 3, position: 0, name: "qsa.selection", values: [1], qsaSelections: [0, 1, 2]
+            )
+        ) { XCTAssertEqual($0 as? ReferenceTraceError, .selectionLimitExceeded) }
         XCTAssertEqual(selectionTrace.layers.count, 1)
         XCTAssertEqual(selectionTrace.usage.selectionCount, 4)
-        XCTAssertThrowsError(try ReferenceTrace(policy: .bounded(
-            selectedPositions: [0, 1],
-            limits: ReferenceTrace.TraceLimits(maxEntries: 1, maxBytes: 1, maxSelections: 1, maxSelectedPositions: 1)
-        ))) { XCTAssertEqual($0 as? ReferenceTraceError, .selectedPositionLimitExceeded) }
-        XCTAssertThrowsError(try ReferenceTrace(policy: .bounded(
-            selectedPositions: [],
-            limits: ReferenceTrace.TraceLimits(maxEntries: -1, maxBytes: 1, maxSelections: 1, maxSelectedPositions: 1)
-        ))) { XCTAssertEqual($0 as? ReferenceTraceError, .invalidLimits) }
+        XCTAssertThrowsError(
+            try ReferenceTrace(
+                policy: .bounded(
+                    selectedPositions: [0, 1],
+                    limits: ReferenceTrace.TraceLimits(maxEntries: 1, maxBytes: 1, maxSelections: 1, maxSelectedPositions: 1)
+                ))
+        ) { XCTAssertEqual($0 as? ReferenceTraceError, .selectedPositionLimitExceeded) }
+        XCTAssertThrowsError(
+            try ReferenceTrace(
+                policy: .bounded(
+                    selectedPositions: [],
+                    limits: ReferenceTrace.TraceLimits(maxEntries: -1, maxBytes: 1, maxSelections: 1, maxSelectedPositions: 1)
+                ))
+        ) { XCTAssertEqual($0 as? ReferenceTraceError, .invalidLimits) }
     }
 
     private func assertExactResult(
@@ -312,20 +328,25 @@ final class UnshardedPrefillTests: XCTestCase {
         XCTAssertEqual(left.pleHistory.map { $0.map(\.bitPattern) }, right.pleHistory.map { $0.map(\.bitPattern) }, file: file, line: line)
         XCTAssertEqual(Set(left.gdn.keys), Set(right.gdn.keys), file: file, line: line)
         for layer in left.gdn.keys {
-            XCTAssertEqual(left.gdn[layer]?.recurrence.map(\.bitPattern), right.gdn[layer]?.recurrence.map(\.bitPattern), file: file, line: line)
-            XCTAssertEqual(left.gdn[layer]?.convolution.map(\.bitPattern), right.gdn[layer]?.convolution.map(\.bitPattern), file: file, line: line)
+            XCTAssertEqual(
+                left.gdn[layer]?.recurrence.map(\.bitPattern), right.gdn[layer]?.recurrence.map(\.bitPattern), file: file, line: line)
+            XCTAssertEqual(
+                left.gdn[layer]?.convolution.map(\.bitPattern), right.gdn[layer]?.convolution.map(\.bitPattern), file: file, line: line)
         }
         XCTAssertEqual(Set(left.qsa.keys), Set(right.qsa.keys), file: file, line: line)
         for layer in left.qsa.keys {
             XCTAssertEqual(left.qsa[layer]?.keys.map(\.bitPattern), right.qsa[layer]?.keys.map(\.bitPattern), file: file, line: line)
             XCTAssertEqual(left.qsa[layer]?.values.map(\.bitPattern), right.qsa[layer]?.values.map(\.bitPattern), file: file, line: line)
-            XCTAssertEqual(left.qsa[layer]?.rawCurrentBlock.map { $0.map(\.bitPattern) }, right.qsa[layer]?.rawCurrentBlock.map { $0.map(\.bitPattern) }, file: file, line: line)
-            XCTAssertEqual(left.qsa[layer]?.pooledIndexerKeys.map { $0.map(\.bitPattern) }, right.qsa[layer]?.pooledIndexerKeys.map { $0.map(\.bitPattern) }, file: file, line: line)
+            XCTAssertEqual(
+                left.qsa[layer]?.rawCurrentBlock.map { $0.map(\.bitPattern) },
+                right.qsa[layer]?.rawCurrentBlock.map { $0.map(\.bitPattern) }, file: file, line: line)
+            XCTAssertEqual(
+                left.qsa[layer]?.pooledIndexerKeys.map { $0.map(\.bitPattern) },
+                right.qsa[layer]?.pooledIndexerKeys.map { $0.map(\.bitPattern) }, file: file, line: line)
             XCTAssertEqual(left.qsa[layer]?.finalizedPositions, right.qsa[layer]?.finalizedPositions, file: file, line: line)
         }
     }
 }
-
 
 final class LateFailWeights: ScriptedWeights {
     var matchingCalls = 0

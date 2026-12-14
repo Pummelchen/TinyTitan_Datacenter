@@ -18,7 +18,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-static _Atomic int injected;
+static atomic_int injected;
 
 static int is_bpf(int fd) {
   unsigned int data_link_type;
@@ -38,10 +38,14 @@ static ssize_t test_read(int fd, void *data, size_t count) {
   const char *fault = getenv("TTDD_TEST_BPF_READ");
   if (!inject_once(fd, "read", fault)) return read(fd, data, count);
   if (!strcmp(fault, "EOF")) return 0;
-  if (!strcmp(fault, "EAGAIN")) errno = EAGAIN;
-  else if (!strcmp(fault, "EINTR")) errno = EINTR;
-  else if (!strcmp(fault, "ENXIO")) errno = ENXIO;
-  else abort();
+  if (!strcmp(fault, "EAGAIN"))
+    errno = EAGAIN;
+  else if (!strcmp(fault, "EINTR"))
+    errno = EINTR;
+  else if (!strcmp(fault, "ENXIO"))
+    errno = ENXIO;
+  else
+    abort();
   return -1;
 }
 
@@ -53,15 +57,20 @@ static int test_poll(struct pollfd *fds, nfds_t n, int timeout) {
     return -1;
   }
   for (nfds_t i = 0; i < n; i++) fds[i].revents = 0;
-  if (!strcmp(fault, "HUP")) fds[0].revents = POLLHUP;
-  else if (!strcmp(fault, "NVAL")) fds[0].revents = POLLNVAL;
-  else if (!strcmp(fault, "ERR")) fds[0].revents = POLLERR;
-  else abort();
+  if (!strcmp(fault, "HUP"))
+    fds[0].revents = POLLHUP;
+  else if (!strcmp(fault, "NVAL"))
+    fds[0].revents = POLLNVAL;
+  else if (!strcmp(fault, "ERR"))
+    fds[0].revents = POLLERR;
+  else
+    abort();
   return 1;
 }
 
-__attribute__((used, section("__DATA,__interpose")))
-static const struct { const void *replacement, *original; } interpose[] = {
-  {(const void *)test_read, (const void *)read},
-  {(const void *)test_poll, (const void *)poll},
+__attribute__((used, section("__DATA,__interpose"))) static const struct {
+  const void *replacement, *original;
+} interpose[] = {
+    {(const void *)test_read, (const void *)read},
+    {(const void *)test_poll, (const void *)poll},
 };

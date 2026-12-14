@@ -55,9 +55,9 @@ public enum TB4NetRingConnector {
         forceFP32Wire: Bool = false
     ) throws -> TB4NetBenchmarkConnection {
         guard maxPayloadBytes >= 0,
-              maxPayloadBytes <= Int(WireFrameHeader.maxPayloadBytes),
-              timeoutSeconds > 0,
-              timeoutSeconds <= Int(UInt32.max) / 1_000
+            maxPayloadBytes <= Int(WireFrameHeader.maxPayloadBytes),
+            timeoutSeconds > 0,
+            timeoutSeconds <= Int(UInt32.max) / 1_000
         else { throw TB4NetFrameChannelError.invalidArgument }
         if topology.requiresThunderboltValidation {
             let validated = try RingTopology.validatedProductionThunderbolt(
@@ -67,7 +67,7 @@ public enum TB4NetRingConnector {
             guard topology == validated else { throw ThunderboltDiscoveryError.topologyMismatch }
         }
         let endpoint = topology.endpoints(for: rank)
-        let previousRank = Rank(rawValue: (rank.rawValue + 3) & 3)!
+        let previousRank = Rank.allCases[Int((rank.rawValue + 3) & 3)]
         let previous = topology.endpoints(for: previousRank)
         let timeoutMilliseconds = UInt32(timeoutSeconds) * 1_000
         let maxMessageBytes = UInt32(max(maxPayloadBytes, 32)) + UInt32(WireFrameHeader.byteCount)

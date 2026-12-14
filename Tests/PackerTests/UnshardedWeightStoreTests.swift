@@ -42,7 +42,9 @@ final class UnshardedWeightStoreTests: XCTestCase {
         XCTAssertEqual(normValues.count, 2)
 
         let expert = try store.readWholeExpert(layer: 0, expert: 0)
-        XCTAssertEqual(Set(expert.tensors.keys), ["gate", "gate_scales", "gate_biases", "up", "up_scales", "up_biases", "down", "down_scales", "down_biases"])
+        XCTAssertEqual(
+            Set(expert.tensors.keys),
+            ["gate", "gate_scales", "gate_biases", "up", "up_scales", "up_biases", "down", "down_scales", "down_biases"])
         XCTAssertEqual(expert.tensors["gate"], fixtureBytes(root: root, layer: 0, expert: 0, tensor: "gate"))
         XCTAssertEqual(store.packedExpertReads, 1)
         _ = try store.readWholeExpert(layer: 0, expert: 0)
@@ -55,7 +57,7 @@ final class UnshardedWeightStoreTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         _ = try SSDAITestFixture.make(root: root)
         let constantsURL = root.appendingPathComponent("ple_constants.json")
-        var constants = try JSONSerialization.jsonObject(with: Data(contentsOf: constantsURL)) as! [String: Any]
+        var constants = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: constantsURL)) as? [String: Any])
         constants["ngram_heads_offsets"] = (0..<16).map { $0 * 4 }
         constants["ngram_heads_vocab_sizes"] = Array(repeating: 4, count: 16)
         try JSONSerialization.data(withJSONObject: constants).write(to: constantsURL)
@@ -101,4 +103,3 @@ final class UnshardedWeightStoreTests: XCTestCase {
         try? SSDAIReader(rootDirectory: root).readPackedExpertTensor(layer: layer, expert: expert, tensor: tensor)
     }
 }
-

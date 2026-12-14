@@ -60,7 +60,10 @@ extension BidirectionalRingTransport: DistributedRunnerTransporting {
         var members = Data(count: 4 * local.count)
         try local.withUnsafeBytes { source in
             try members.withUnsafeMutableBytes { destination in
-                try allGather(local: source.baseAddress!, output: destination.baseAddress!, chunkBytes: local.count)
+                guard let sourceBase = source.baseAddress, let destinationBase = destination.baseAddress else {
+                    throw TransportError.invalidElementCount(0)
+                }
+                try allGather(local: sourceBase, output: destinationBase, chunkBytes: local.count)
             }
         }
         return members
@@ -168,7 +171,9 @@ extension BidirectionalRingTransport: DistributedRunnerTransporting {
     }
 }
 
-public final class DistributedCoordinatedTransport: DistributedRunnerTransporting, DistributedFP32AllReducing, DistributedRoutedActivationAllGathering, @unchecked Sendable {
+public final class DistributedCoordinatedTransport: DistributedRunnerTransporting, DistributedFP32AllReducing,
+    DistributedRoutedActivationAllGathering, @unchecked Sendable
+{
     private let lock = NSLock()
     private var transport: BidirectionalRingTransport?
     private let reconnect: () throws -> BidirectionalRingTransport

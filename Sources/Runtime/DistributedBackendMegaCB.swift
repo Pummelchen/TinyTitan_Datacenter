@@ -38,22 +38,22 @@ extension DistributedBackend {
     public func canUseDecodeMegaChunk(startLayer: Int, count: Int, position: Int) -> Bool {
         let chunkCfg = Self.megaCBChunkSize
         guard chunkCfg >= 2,
-              count >= 1,
-              startLayer >= 1,
-              startLayer + count <= 48,
-              !enableTimingLedger,
-              !Self.gpuProfilingEnabled,
-              !Self.splitGPUProfileEnabled,
-              !enableExpertRollbackBackups,
-              !enableQSAObservation,
-              expertQ3Store == nil,
-              expertBits == 4,
-              context.syncMode == .sharedEvent,
-              Self.routerSharedFusedEnabled,
-              !MetalContext.useSeparateSpecQueue,
-              aneSpecRouter == nil,
-              Self.specRouterL2TopK == 0,
-              position + 1 <= configuration.indexerBudget
+            count >= 1,
+            startLayer >= 1,
+            startLayer + count <= 48,
+            !enableTimingLedger,
+            !Self.gpuProfilingEnabled,
+            !Self.splitGPUProfileEnabled,
+            !enableExpertRollbackBackups,
+            !enableQSAObservation,
+            expertQ3Store == nil,
+            expertBits == 4,
+            context.syncMode == .sharedEvent,
+            Self.routerSharedFusedEnabled,
+            !MetalContext.useSeparateSpecQueue,
+            aneSpecRouter == nil,
+            Self.specRouterL2TopK == 0,
+            position + 1 <= configuration.indexerBudget
         else {
             return false
         }
@@ -75,9 +75,10 @@ extension DistributedBackend {
         try state.ensureSeqCapacity(position + 1, context: context)
         try additionalState.ensureSeqCapacity(position + 1, context: context)
         let useUnretainedRing = ProcessInfo.processInfo.environment["TTDD_PRECOMMIT_UNRETAINED"] != "0"
-        guard let command = useUnretainedRing
-            ? (context.commandQueue.makeCommandBufferWithUnretainedReferences() ?? context.commandQueue.makeCommandBuffer())
-            : context.commandQueue.makeCommandBuffer()
+        guard
+            let command = useUnretainedRing
+                ? (context.commandQueue.makeCommandBufferWithUnretainedReferences() ?? context.commandQueue.makeCommandBuffer())
+                : context.commandQueue.makeCommandBuffer()
         else {
             return nil
         }
@@ -374,21 +375,22 @@ extension DistributedBackend {
             m2Enc.endEncoding()
             command.encodeSignalEvent(context.preCommitAttnDoneEvent, value: gMoE2)
 
-            tickets.append(PreCommittedDecodeMegaChunk.LayerTickets(
-                layer: layer,
-                kind: kind,
-                hostAttnReady: hAttn,
-                gpuAttnDone: gAttn,
-                hostRouterReady: hRouter,
-                routerDoneTicket: rDoneTicket,
-                hostMoE1Ready: hMoE1,
-                gpuMoE1Done: gMoE1,
-                gpuSpecDone: gSpec,
-                hostMoE2Ready: hMoE2,
-                gpuMoE2Done: gMoE2,
-                hasInlineSpec: hasSpec,
-                specRouterSlot: specSlot
-            ))
+            tickets.append(
+                PreCommittedDecodeMegaChunk.LayerTickets(
+                    layer: layer,
+                    kind: kind,
+                    hostAttnReady: hAttn,
+                    gpuAttnDone: gAttn,
+                    hostRouterReady: hRouter,
+                    routerDoneTicket: rDoneTicket,
+                    hostMoE1Ready: hMoE1,
+                    gpuMoE1Done: gMoE1,
+                    gpuSpecDone: gSpec,
+                    hostMoE2Ready: hMoE2,
+                    gpuMoE2Done: gMoE2,
+                    hasInlineSpec: hasSpec,
+                    specRouterSlot: specSlot
+                ))
         }
 
         // Pre-commit to Metal / IOGPU NOW while the previous chunk is still running on GPU + TB4 ring!
@@ -810,7 +812,7 @@ extension DistributedBackend {
             let channels = Int(routed.slice.channelCount)
             let slot = routed.cache.slotIndex
             guard slot >= 0, slot < cacheCapacity,
-                  alignedExpertBytes(channels: channels, tileBytes: expertTileBytes) <= slotCapacityBytes(forLogicalSlot: slot)
+                alignedExpertBytes(channels: channels, tileBytes: expertTileBytes) <= slotCapacityBytes(forLogicalSlot: slot)
             else {
                 throw DistributedBackendError.invalidCacheSlot(slot)
             }
@@ -825,9 +827,7 @@ extension DistributedBackend {
             maxChannels = max(maxChannels, channels)
         }
 
-        let use4RowSXH = configuration.hiddenDim <= 2560 && (
-            isPlanarQ4 ? MetalContext.usePlanarMoE4RowSXH : MetalContext.useMoE4RowSXH
-        )
+        let use4RowSXH = configuration.hiddenDim <= 2560 && (isPlanarQ4 ? MetalContext.usePlanarMoE4RowSXH : MetalContext.useMoE4RowSXH)
         let use2Row = !use4RowSXH && (isPlanarQ4 || MetalContext.useMoE2Row)
         let guWidth = UInt32(use4RowSXH ? (maxChannels + 15) / 16 : (use2Row ? (maxChannels + 7) / 8 : (maxChannels + 3) / 4))
         let downTGs = UInt32((configuration.hiddenDim + 15) / 16)
@@ -837,11 +837,17 @@ extension DistributedBackend {
             .assumingMemoryBound(to: UInt32.self)
             .advanced(by: layer * Self.megaIndirectGridsPerLayer * 3)
         // Grid 0: Hit GateUp = (guWidth, slices.count, 1)
-        indPtr[0] = guWidth; indPtr[1] = UInt32(slices.count); indPtr[2] = 1
+        indPtr[0] = guWidth
+        indPtr[1] = UInt32(slices.count)
+        indPtr[2] = 1
         // Grid 1: Hit DownAccum = (downTGs, 1, 1)
-        indPtr[3] = downTGs; indPtr[4] = 1; indPtr[5] = 1
+        indPtr[3] = downTGs
+        indPtr[4] = 1
+        indPtr[5] = 1
         // Grid 2: Hit AddShared = (addTGs, 1, 1)
-        indPtr[6] = addTGs; indPtr[7] = 1; indPtr[8] = 1
+        indPtr[6] = addTGs
+        indPtr[7] = 1
+        indPtr[8] = 1
         // Grids 3..7 (Miss Wave 1 + Miss Wave 2 + CanonicalReduce) = (0, 0, 0) -> 0-TG instant skip!
         for k in 9..<(Self.megaIndirectGridsPerLayer * 3) {
             indPtr[k] = 0
@@ -852,8 +858,8 @@ extension DistributedBackend {
             .advanced(by: layer * 4)
         slotPtr[0] = UInt32(slices.count) // Hit FusedDown numSlots
         slotPtr[1] = 0
-        slotPtr[2] = 0                    // CanonicalReduce disabled
-        slotPtr[3] = 0xFFFF_FFFF          // Hit mode sentinel for optional spec lookahead
+        slotPtr[2] = 0 // CanonicalReduce disabled
+        slotPtr[3] = 0xFFFF_FFFF // Hit mode sentinel for optional spec lookahead
 
         if Self.preMLPInjectEnabled {
             additionalState.mlpInjectPrecomputedLayer = layer
@@ -910,7 +916,7 @@ extension DistributedBackend {
             let slot = routed.cache.slotIndex
             let channels = Int(routed.slice.channelCount)
             guard slot >= 0, slot < cacheCapacity,
-                  alignedExpertBytes(channels: channels, tileBytes: expertTileBytes) <= slotCapacityBytes(forLogicalSlot: slot)
+                alignedExpertBytes(channels: channels, tileBytes: expertTileBytes) <= slotCapacityBytes(forLogicalSlot: slot)
             else {
                 throw DistributedBackendError.invalidCacheSlot(slot)
             }
@@ -931,9 +937,14 @@ extension DistributedBackend {
         var missingCount = 0
         var maxMissingChannels = 0
         var diskRequests: [(rdr: NVMeSliceReader, req: SliceReadRequest)] = []
-        var claimedPrefetches: [(key: ExpertKey, poolSlot: Int, isZeroCopy: Bool, logicalSlot: Int, expected: Int, reader: NVMeSliceReader, fallbackReq: SliceReadRequest)] = []
+        var claimedPrefetches:
+            [(
+                key: ExpertKey, poolSlot: Int, isZeroCopy: Bool, logicalSlot: Int, expected: Int, reader: NVMeSliceReader,
+                fallbackReq: SliceReadRequest
+            )] = []
         var loadedSlots: [(Int, ExpertKey)] = []
-        var deferredL2Restores: [(slot: Int, prevPhys: Int, key: ExpertKey, expected: Int, rdr: NVMeSliceReader, fallbackReq: SliceReadRequest)] = []
+        var deferredL2Restores:
+            [(slot: Int, prevPhys: Int, key: ExpertKey, expected: Int, rdr: NVMeSliceReader, fallbackReq: SliceReadRequest)] = []
         let slabBasePtr = expertSlab.contents()
 
         for (canonicalSlot, routed) in slices.enumerated() {
@@ -970,59 +981,63 @@ extension DistributedBackend {
             let prevPhys = logicalToPhysicalSlot[slot]
             if let l2 = l2VictimCache, l2.contains(key) {
                 let l2Dest = slabBasePtr.advanced(by: physicalSlabOffset(prevPhys))
-                deferredL2Restores.append((
-                    slot: slot, prevPhys: prevPhys, key: key, expected: expected, rdr: rdr,
-                    fallbackReq: SliceReadRequest(
-                        fileOffset: readOffset, byteCount: physBytes, destination: l2Dest,
-                        lzmeshCompressedBytes: lzCompBytes, lzmeshRawOutputBytes: lzRawBytes
-                    )
-                ))
+                deferredL2Restores.append(
+                    (
+                        slot: slot, prevPhys: prevPhys, key: key, expected: expected, rdr: rdr,
+                        fallbackReq: SliceReadRequest(
+                            fileOffset: readOffset, byteCount: physBytes, destination: l2Dest,
+                            lzmeshCompressedBytes: lzCompBytes, lzmeshRawOutputBytes: lzRawBytes
+                        )
+                    ))
             } else if Self.zeroCopyPrefetchEnabled,
-                      let claim = prefetchPool.tryClaimScheduledForSwap(
-                          key: key,
-                          callerPhysicalSlot: prevPhys,
-                          expectedBytes: expected,
-                          evictedL1: evictedL1Metadata(forSlot: slot, replacingWith: key)
-                      )
+                let claim = prefetchPool.tryClaimScheduledForSwap(
+                    key: key,
+                    callerPhysicalSlot: prevPhys,
+                    expectedBytes: expected,
+                    evictedL1: evictedL1Metadata(forSlot: slot, replacingWith: key)
+                )
             {
                 expertSlotKeys[slot] = nil
                 logicalToPhysicalSlot[slot] = claim.targetPhysicalSlot
                 let dest = slabBasePtr.advanced(by: slabOffset(forLogicalSlot: slot))
-                claimedPrefetches.append((
-                    key: key, poolSlot: claim.poolSlot, isZeroCopy: true, logicalSlot: slot, expected: expected,
-                    reader: rdr,
-                    fallbackReq: SliceReadRequest(
-                        fileOffset: readOffset, byteCount: physBytes, destination: dest,
-                        lzmeshCompressedBytes: lzCompBytes, lzmeshRawOutputBytes: lzRawBytes
-                    )
-                ))
+                claimedPrefetches.append(
+                    (
+                        key: key, poolSlot: claim.poolSlot, isZeroCopy: true, logicalSlot: slot, expected: expected,
+                        reader: rdr,
+                        fallbackReq: SliceReadRequest(
+                            fileOffset: readOffset, byteCount: physBytes, destination: dest,
+                            lzmeshCompressedBytes: lzCompBytes, lzmeshRawOutputBytes: lzRawBytes
+                        )
+                    ))
             } else if let poolSlot = prefetchPool.tryClaimScheduled(key: key, expectedBytes: expected) {
                 if let oldKey = expertSlotKeys[slot], oldKey != key {
                     saveEvictedPhysicalSlotToL2(slot: slot, physicalSlot: prevPhys)
                     expertSlotKeys[slot] = nil
                 }
                 let dest = slabBasePtr.advanced(by: slabOffset(forLogicalSlot: slot))
-                claimedPrefetches.append((
-                    key: key, poolSlot: poolSlot, isZeroCopy: false, logicalSlot: slot, expected: expected,
-                    reader: rdr,
-                    fallbackReq: SliceReadRequest(
-                        fileOffset: readOffset, byteCount: physBytes, destination: dest,
-                        lzmeshCompressedBytes: lzCompBytes, lzmeshRawOutputBytes: lzRawBytes
-                    )
-                ))
+                claimedPrefetches.append(
+                    (
+                        key: key, poolSlot: poolSlot, isZeroCopy: false, logicalSlot: slot, expected: expected,
+                        reader: rdr,
+                        fallbackReq: SliceReadRequest(
+                            fileOffset: readOffset, byteCount: physBytes, destination: dest,
+                            lzmeshCompressedBytes: lzCompBytes, lzmeshRawOutputBytes: lzRawBytes
+                        )
+                    ))
             } else {
                 if let oldKey = expertSlotKeys[slot], oldKey != key {
                     saveEvictedPhysicalSlotToL2(slot: slot, physicalSlot: prevPhys)
                     expertSlotKeys[slot] = nil
                 }
                 let dest = slabBasePtr.advanced(by: slabOffset(forLogicalSlot: slot))
-                diskRequests.append((
-                    rdr: rdr,
-                    req: SliceReadRequest(
-                        fileOffset: readOffset, byteCount: physBytes, destination: dest,
-                        lzmeshCompressedBytes: lzCompBytes, lzmeshRawOutputBytes: lzRawBytes
-                    )
-                ))
+                diskRequests.append(
+                    (
+                        rdr: rdr,
+                        req: SliceReadRequest(
+                            fileOffset: readOffset, byteCount: physBytes, destination: dest,
+                            lzmeshCompressedBytes: lzCompBytes, lzmeshRawOutputBytes: lzRawBytes
+                        )
+                    ))
             }
             let base = slabOffset(forLogicalSlot: slot)
             let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertGateUpNibbleTileBytes
@@ -1050,17 +1065,18 @@ extension DistributedBackend {
         }
 
         // 2) Populate indirect grids for Stage 3a (Wave 1 Resident + SpecRouter) & Stage 3b (Wave 2 Missing + Reduce)!
-        let use4RowSXH = configuration.hiddenDim <= 2560 && (
-            isPlanarQ4 ? MetalContext.usePlanarMoE4RowSXH : MetalContext.useMoE4RowSXH
-        )
+        let use4RowSXH = configuration.hiddenDim <= 2560 && (isPlanarQ4 ? MetalContext.usePlanarMoE4RowSXH : MetalContext.useMoE4RowSXH)
         let use2Row = !use4RowSXH && (isPlanarQ4 || MetalContext.useMoE2Row)
         let downTGs = UInt32((configuration.hiddenDim + 15) / 16)
         let reduceTGs = UInt32((configuration.hiddenDim + 255) / 256)
 
-        let w1GUWidth = residentCount > 0
-            ? UInt32(use4RowSXH ? (maxResidentChannels + 15) / 16 : (use2Row ? (maxResidentChannels + 7) / 8 : (maxResidentChannels + 3) / 4))
+        let w1GUWidth =
+            residentCount > 0
+            ? UInt32(
+                use4RowSXH ? (maxResidentChannels + 15) / 16 : (use2Row ? (maxResidentChannels + 7) / 8 : (maxResidentChannels + 3) / 4))
             : 0
-        let w2GUWidth = missingCount > 0
+        let w2GUWidth =
+            missingCount > 0
             ? UInt32(use4RowSXH ? (maxMissingChannels + 15) / 16 : (use2Row ? (maxMissingChannels + 7) / 8 : (maxMissingChannels + 3) / 4))
             : 0
 
@@ -1071,20 +1087,30 @@ extension DistributedBackend {
         for k in 0..<9 { indPtr[k] = 0 }
         // Grid 3..4: Miss Wave 1 Resident PerSlot
         if residentCount > 0 {
-            indPtr[9] = w1GUWidth; indPtr[10] = UInt32(residentCount); indPtr[11] = 1
-            indPtr[12] = downTGs;  indPtr[13] = UInt32(residentCount); indPtr[14] = 1
+            indPtr[9] = w1GUWidth
+            indPtr[10] = UInt32(residentCount)
+            indPtr[11] = 1
+            indPtr[12] = downTGs
+            indPtr[13] = UInt32(residentCount)
+            indPtr[14] = 1
         } else {
             for k in 9..<15 { indPtr[k] = 0 }
         }
         // Grid 5..6: Miss Wave 2 Missing PerSlot
         if missingCount > 0 {
-            indPtr[15] = w2GUWidth; indPtr[16] = UInt32(missingCount); indPtr[17] = 1
-            indPtr[18] = downTGs;   indPtr[19] = UInt32(missingCount); indPtr[20] = 1
+            indPtr[15] = w2GUWidth
+            indPtr[16] = UInt32(missingCount)
+            indPtr[17] = 1
+            indPtr[18] = downTGs
+            indPtr[19] = UInt32(missingCount)
+            indPtr[20] = 1
         } else {
             for k in 15..<21 { indPtr[k] = 0 }
         }
         // Grid 7: CanonicalReduceShared
-        indPtr[21] = reduceTGs; indPtr[22] = 1; indPtr[23] = 1
+        indPtr[21] = reduceTGs
+        indPtr[22] = 1
+        indPtr[23] = 1
 
         let slotPtr = scratchMegaSlotCounts.contents()
             .assumingMemoryBound(to: UInt32.self)
@@ -1125,17 +1151,18 @@ extension DistributedBackend {
         //    and enqueue L+1 prefetches onto idle SSD workers while Layer L's NVMe reads are still in flight!
         var specLaunchedEarly = false
         var preEncodedDuringIOWait = false
-        let anyPendingIO = (!diskRequests.isEmpty && !asyncNVMe.isCompleted)
+        let anyPendingIO =
+            (!diskRequests.isEmpty && !asyncNVMe.isCompleted)
             || claimedPrefetches.contains { !prefetchPool.isClaimedCompleted(slot: $0.poolSlot) }
         if anyPendingIO, Self.earlyMissPrefetchEnabled, ticket.hasInlineSpec {
             _ = context.waitPreCommitAttnDoneEventValue(ticket.gpuSpecDone, fallbackCommandBuffer: commandBuffer)
             launchMegaSpecPrefetch(targetLayer: layer + 1, routerSlot: ticket.specRouterSlot, cache: specPrefetchCache)
             specLaunchedEarly = true
         }
-        if ((!diskRequests.isEmpty && !asyncNVMe.isCompleted)
-            || claimedPrefetches.contains { !prefetchPool.isClaimedCompleted(slot: $0.poolSlot) }),
-           let whileGPUWaiting
-        {
+        let stillWaitingForIO =
+            (!diskRequests.isEmpty && !asyncNVMe.isCompleted)
+            || claimedPrefetches.contains { !prefetchPool.isClaimedCompleted(slot: $0.poolSlot) }
+        if stillWaitingForIO, let whileGPUWaiting {
             try whileGPUWaiting()
             preEncodedDuringIOWait = true
         }
@@ -1143,7 +1170,8 @@ extension DistributedBackend {
         // 6) Wait for all missing slices to land in `expertSlab`!
         for item in claimedPrefetches {
             let dest = slabBasePtr.advanced(by: slabOffset(forLogicalSlot: item.logicalSlot))
-            let ok = item.isZeroCopy
+            let ok =
+                item.isZeroCopy
                 ? prefetchPool.waitClaimed(slot: item.poolSlot)
                 : prefetchPool.waitAndCopyClaimed(slot: item.poolSlot, destination: dest, expectedBytes: item.expected)
             if !ok {
@@ -1231,18 +1259,18 @@ public struct PreCommittedLayerAttnRouterCB {
 extension DistributedBackend {
     public func canPreCommitLayerAttnRouter(layer: Int, position: Int) -> Bool {
         guard Self.preCommitAttnRouterEnabled,
-              layer >= 1,
-              layer < 48,
-              Self.megaCBChunkSize == 0,
-              !enableTimingLedger,
-              !Self.gpuProfilingEnabled,
-              !Self.splitGPUProfileEnabled,
-              !enableExpertRollbackBackups,
-              !enableQSAObservation,
-              expertQ3Store == nil,
-              context.syncMode == .sharedEvent,
-              Self.routerSharedFusedEnabled,
-              position + 1 <= configuration.indexerBudget
+            layer >= 1,
+            layer < 48,
+            Self.megaCBChunkSize == 0,
+            !enableTimingLedger,
+            !Self.gpuProfilingEnabled,
+            !Self.splitGPUProfileEnabled,
+            !enableExpertRollbackBackups,
+            !enableQSAObservation,
+            expertQ3Store == nil,
+            context.syncMode == .sharedEvent,
+            Self.routerSharedFusedEnabled,
+            position + 1 <= configuration.indexerBudget
         else {
             return false
         }
@@ -1261,9 +1289,10 @@ extension DistributedBackend {
             try additionalState.ensureSeqCapacity(position + 1, context: context)
         }
         let useUnretainedRing = ProcessInfo.processInfo.environment["TTDD_PRECOMMIT_UNRETAINED"] != "0"
-        guard let command = useUnretainedRing
-            ? (context.commandQueue.makeCommandBufferWithUnretainedReferences() ?? context.commandQueue.makeCommandBuffer())
-            : context.commandQueue.makeCommandBuffer()
+        guard
+            let command = useUnretainedRing
+                ? (context.commandQueue.makeCommandBufferWithUnretainedReferences() ?? context.commandQueue.makeCommandBuffer())
+                : context.commandQueue.makeCommandBuffer()
         else {
             return nil
         }
@@ -1355,7 +1384,8 @@ extension DistributedBackend {
         guard let rEnc = context.makeDecodeComputeEncoder(command) else {
             throw MetalBackendError.encoderCreationFailed
         }
-        let attnOutBuf = useUnretainedRing
+        let attnOutBuf =
+            useUnretainedRing
             ? additionalState.attnReducedRingBuf
             : (isQSA ? additionalState.qsaOutBuf : additionalState.gdnOutBuf)
         let attnOutOff = useUnretainedRing ? reducedByteOff : 0

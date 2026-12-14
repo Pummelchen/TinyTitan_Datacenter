@@ -85,11 +85,12 @@ final class MTPDraftPrimitiveTests: XCTestCase {
             independentFP16(row.indices.reduce(Float.zero) { $0 + row[$1] * activated[$1] })
         }
         let expectedInput = (0..<2).map { column in
-            independentFP16((0..<2).reduce(Float.zero) { sum, stream in
-                let index = stream * 2 + column
-                let gate = independentFP16(1 / (1 + exp(-mixed[index])))
-                return sum + gate * normalized[index]
-            } / 2)
+            independentFP16(
+                (0..<2).reduce(Float.zero) { sum, stream in
+                    let index = stream * 2 + column
+                    let gate = independentFP16(1 / (1 + exp(-mixed[index])))
+                    return sum + gate * normalized[index]
+                } / 2)
         }
         XCTAssertEqual(observedDown, normalized)
         XCTAssertEqual(observedUp, activated)
@@ -104,21 +105,25 @@ final class MTPDraftPrimitiveTests: XCTestCase {
         )
 
         let secondGate = independentFP16(2 / (1 + exp(-1)))
-        XCTAssertEqual(result, [
-            1.5, 1,
-            independentFP16(3 + 0.5 * secondGate), independentFP16(4 - secondGate),
-        ])
+        XCTAssertEqual(
+            result,
+            [
+                1.5, 1,
+                independentFP16(3 + 0.5 * secondGate), independentFP16(4 - secondGate)
+            ])
     }
 
     func testHyperConnectionWriteRejectsMalformedAndNonfiniteValues() throws {
-        XCTAssertThrowsError(try MTPHyperConnectionMixer.write(
-            residual: [1], normalized: [1], blockOutput: [1], hiddenDim: 2, streams: 2,
-            inject: { _ in [0, 0] }
-        ))
-        XCTAssertThrowsError(try MTPHyperConnectionMixer.write(
-            residual: [1, 2, 3, 4], normalized: [1, 2, 3, .infinity], blockOutput: [0.5, -1],
-            hiddenDim: 2, streams: 2, inject: { _ in [0, 0] }
-        ))
+        XCTAssertThrowsError(
+            try MTPHyperConnectionMixer.write(
+                residual: [1], normalized: [1], blockOutput: [1], hiddenDim: 2, streams: 2,
+                inject: { _ in [0, 0] }
+            ))
+        XCTAssertThrowsError(
+            try MTPHyperConnectionMixer.write(
+                residual: [1, 2, 3, 4], normalized: [1, 2, 3, .infinity], blockOutput: [0.5, -1],
+                hiddenDim: 2, streams: 2, inject: { _ in [0, 0] }
+            ))
     }
 
     func testDraftRunsFullQSAMoEWithBothHCAndSeparateHiddenStates() throws {
@@ -166,10 +171,12 @@ final class MTPDraftPrimitiveTests: XCTestCase {
 
         let result = try Self.runDraft(state: state, token: 1, operations: operations)
 
-        XCTAssertEqual(events, [
-            "attentionHCRead", "qsa", "attentionHCWrite", "mlpHCRead",
-            "moe", "mlpHCWrite", "mixerHCRead", "lmHead",
-        ])
+        XCTAssertEqual(
+            events,
+            [
+                "attentionHCRead", "qsa", "attentionHCWrite", "mlpHCRead",
+                "moe", "mlpHCWrite", "mixerHCRead", "lmHead"
+            ])
         XCTAssertEqual(observedDraftPosition, 0)
         XCTAssertEqual(result.token, 1)
         XCTAssertEqual(result.multiHidden, [Float](repeating: 11, count: 2_560))
@@ -228,7 +235,7 @@ final class MTPDraftPrimitiveTests: XCTestCase {
 
     func testMTPRouterUsesFP32SoftmaxAndFP16RouteWeights() throws {
         let logits: [Float] = [1.0001, 1, -100]
-        let maximum = logits.max()!
+        let maximum = try XCTUnwrap(logits.max())
         let probabilities = logits.map { exp($0 - maximum) }
         let selectedSum = probabilities[0] + probabilities[1]
         let expected = [probabilities[0] / selectedSum, probabilities[1] / selectedSum]
@@ -245,9 +252,11 @@ final class MTPDraftPrimitiveTests: XCTestCase {
         var embedding = [Float](repeating: 0, count: 2_560)
         embedding[0] = 1.0005
         let roundedEmbedding = embedding.map { Float(Float16($0)) }
-        let scale = 1 / sqrt(
-            roundedEmbedding.reduce(Float.zero) { $0 + $1 * $1 } / 2_560 + 1e-6
-        )
+        let scale =
+            1
+            / sqrt(
+                roundedEmbedding.reduce(Float.zero) { $0 + $1 * $1 } / 2_560 + 1e-6
+            )
         let expected = Float(Float16(roundedEmbedding[0] * scale))
 
         let result = try MTPPreFC.combine(

@@ -4,13 +4,14 @@ import XCTest
 @testable import MetalBackend
 
 final class PLEKernelTests: XCTestCase {
-    private var ctx: MetalContext!
+    private var context: MetalContext?
 
     override func setUpWithError() throws {
-        ctx = try MetalContext()
+        context = try MetalContext()
     }
 
     func testFullPLECompositionAndNineRowStateMatchIndependentCPUOracle() throws {
+        let ctx = try XCTUnwrap(context)
         let dim = 2560
         let streams = 4
         let embedDim = 16 * 160
@@ -47,9 +48,10 @@ final class PLEKernelTests: XCTestCase {
             let query = Self.groupedNorm(expectedWide, gamma: normQuery, dim: dim, streams: streams)
             var gated = [Double](repeating: 0, count: wideCount)
             for stream in 0..<streams {
-                let score = (0..<dim).reduce(0.0) {
-                    $0 + keyNormed[stream * dim + $1] * query[stream * dim + $1]
-                } / sqrt(Double(dim))
+                let score =
+                    (0..<dim).reduce(0.0) {
+                        $0 + keyNormed[stream * dim + $1] * query[stream * dim + $1]
+                    } / sqrt(Double(dim))
                 let root = sqrt(max(abs(score), 1e-6))
                 let gate = 1 / (1 + exp(-(score < 0 ? -root : root)))
                 for d in 0..<dim { gated[stream * dim + d] = value[d] * gate }
@@ -66,7 +68,7 @@ final class PLEKernelTests: XCTestCase {
             expectedWide = nextWide
             expectedHistory = Array(window.dropFirst())
 
-            let cb = ctx.commandQueue.makeCommandBuffer()!
+            let cb = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
             try MetalOps.encodePLEBlock(
                 context: ctx, commandBuffer: cb,
                 gatheredFP16: try buffer(rows.flatMap { $0 }),
@@ -148,13 +150,14 @@ final class PLEKernelTests: XCTestCase {
     }
 
     private func buffer<T>(_ values: [T]) throws -> MTLBuffer {
+        let ctx = try XCTUnwrap(context)
         let result = try ctx.makeSharedBuffer(byteCount: values.count * MemoryLayout<T>.stride)
-        values.withUnsafeBytes { _ = memcpy(result.contents(), $0.baseAddress!, $0.count) }
+        try values.withUnsafeBytes { _ = try memcpy(result.contents(), XCTUnwrap($0.baseAddress), $0.count) }
         return result
     }
 
     private func copy<T>(_ values: [T], to buffer: MTLBuffer) throws {
-        values.withUnsafeBytes { _ = memcpy(buffer.contents(), $0.baseAddress!, $0.count) }
+        try values.withUnsafeBytes { _ = try memcpy(buffer.contents(), XCTUnwrap($0.baseAddress), $0.count) }
     }
 
     private func floats(_ buffer: MTLBuffer, count: Int) throws -> [Float] {

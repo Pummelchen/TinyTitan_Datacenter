@@ -130,7 +130,8 @@ public struct QwenReasoningSplitter: Sendable {
                 // A whitespace-only preamble is usually the lead-in to
                 // `"\n<think>"`; hold it until the next delta decides, because a
                 // partial tag also forces this early flush.
-                let possibleTagLead = state == .preamble && content.isEmpty && !final
+                let possibleTagLead =
+                    state == .preamble && content.isEmpty && !final
                     && slice.allSatisfy(\.isWhitespace)
                 if !possibleTagLead {
                     if !slice.isEmpty {

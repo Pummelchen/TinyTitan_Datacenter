@@ -46,9 +46,11 @@ public struct RankDecodeMeasurement: Codable, Equatable, Sendable {
     public let finalSwapUsedBytes: UInt64
     public let hostPagesSwappedOut: UInt64
 
-    public init(rank: UInt8, runDigest: Core.Digest, window: DecodeMeasurementWindow,
-                prefillLifetimePeakBytes: UInt64, lifetimePeakBytes: UInt64,
-                initialSwapUsedBytes: UInt64, finalSwapUsedBytes: UInt64, hostPagesSwappedOut: UInt64) {
+    public init(
+        rank: UInt8, runDigest: Core.Digest, window: DecodeMeasurementWindow,
+        prefillLifetimePeakBytes: UInt64, lifetimePeakBytes: UInt64,
+        initialSwapUsedBytes: UInt64, finalSwapUsedBytes: UInt64, hostPagesSwappedOut: UInt64
+    ) {
         self.rank = rank
         self.runDigest = runDigest
         self.measuredSteps = window.count
@@ -77,10 +79,10 @@ public struct ClusterDecodeMeasurement: Codable, Equatable, Sendable {
 
     public init(warmup: Int, limit: Int?, ranks: [RankDecodeMeasurement]) throws {
         guard ranks.count == 4, let first = ranks.first,
-              ranks.enumerated().allSatisfy({ index, rank in
-                  Int(rank.rank) == index && rank.runDigest == first.runDigest
-                      && rank.measuredSteps == first.measuredSteps && rank.firstMeasuredPosition == first.firstMeasuredPosition
-              })
+            ranks.enumerated().allSatisfy({ index, rank in
+                Int(rank.rank) == index && rank.runDigest == first.runDigest
+                    && rank.measuredSteps == first.measuredSteps && rank.firstMeasuredPosition == first.firstMeasuredPosition
+            })
         else { throw DecodeMeasurementError.rankDisagreement }
         self.ranks = ranks
         self.warmupStepsRequested = warmup

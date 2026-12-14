@@ -80,9 +80,9 @@ private struct TensorWindowTests {
             biasOffset: 9000, biasSize: 2
         )
         guard first.key.fileOffset == 4096, first.key.length == 8192,
-              first.fileRelativeOffset == 4,
-              first.scaleRelativeOffset == 4096,
-              first.biasRelativeOffset == 4904
+            first.fileRelativeOffset == 4,
+            first.scaleRelativeOffset == 4096,
+            first.biasRelativeOffset == 4904
         else { throw TensorWindowTestError.invalidPlanAccepted }
 
         let overlapping = try window(
@@ -91,7 +91,7 @@ private struct TensorWindowTests {
             biasOffset: 9000, biasSize: 2
         )
         guard overlapping.key == first.key,
-              overlapping.fileRelativeOffset == 104
+            overlapping.fileRelativeOffset == 104
         else { throw TensorWindowTestError.invalidPlanAccepted }
 
         func mapped(_ plan: ResidentTensorWindow) throws -> MappedFixture {
@@ -124,7 +124,7 @@ private struct TensorWindowTests {
 
         let disjoint = try window(fileOffset: 13_000, sizeBytes: 16)
         guard disjoint.key.fileOffset == 12_288, disjoint.key.length == 4096,
-              disjoint.fileRelativeOffset == 712
+            disjoint.fileRelativeOffset == 712
         else { throw TensorWindowTestError.invalidPlanAccepted }
         let disjointMapping = try mapped(disjoint)
         guard disjointMapping !== firstMapping, mappings == 2 else {

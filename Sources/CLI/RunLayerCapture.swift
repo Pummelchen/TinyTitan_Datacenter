@@ -61,7 +61,9 @@ struct RunLayerOptions {
                 "run-layer requires --rank <0...3>, --layer <0...47>, and --expected <capture>"
             )
         }
-        let packageRoot = packages ?? FileManager.default.homeDirectoryForCurrentUser
+        let packageRoot =
+            packages
+            ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Downloads/TTDD/models/qwen38-flash-next-hybrid", isDirectory: true)
             .path
         return RunLayerOptions(
@@ -105,7 +107,9 @@ struct RunLayerReport: Codable {
     let ledger: [DistributedBackendLedgerEntry]
 }
 
-protocol ProductionRuntimeTransporting: AnyObject, DistributedFP32AllReducing, DistributedPLEAllGathering, DistributedRoutedActivationAllGathering {
+protocol ProductionRuntimeTransporting: AnyObject, DistributedFP32AllReducing, DistributedPLEAllGathering,
+    DistributedRoutedActivationAllGathering
+{
     func abort() throws
 }
 
@@ -157,7 +161,7 @@ enum RunLayerCapture {
         plan: Plan, output: URL?, runtime: any RunLayerRuntime,
         writeCapture: (ReferenceCapture, URL) throws -> Void = write
     ) throws -> RunLayerReport {
-        try CoordinatedAbort.run(abort: { try runtime.abort() }) {
+        try CoordinatedAbort.run(abort: runtime.abort) {
             let kind: Qwen38Geometry.LayerKind = plan.layer % 4 == 3 ? .qsa : .gdn
             var actualPositions: [ReferencePosition] = []
             var ledger: [DistributedBackendLedgerEntry] = []
@@ -182,11 +186,12 @@ enum RunLayerCapture {
                 guard let observation = execution.result.observation else {
                     throw RunLayerCaptureError.missingObservation("layer \(plan.layer)")
                 }
-                actualPositions.append(try plan.actualPosition(
-                    expected: expectedPosition, observation: observation,
-                    entry: entry, pleOutput: pleOutput,
-                    pleObservation: runtime.lastPLEObservation
-                ))
+                actualPositions.append(
+                    try plan.actualPosition(
+                        expected: expectedPosition, observation: observation,
+                        entry: entry, pleOutput: pleOutput,
+                        pleObservation: runtime.lastPLEObservation
+                    ))
             }
             let actual = ReferenceCapture(
                 promptTokenIDs: plan.expected.promptTokenIDs,
@@ -236,10 +241,11 @@ struct Plan {
                 )
             }
         }
-        let inputRequirement = "contiguous positions 0..<\(tokens.count) with layer\(layer).entry at every position; sparse bounded captures cannot execute sequential GDN/QSA/PLE history"
+        let inputRequirement =
+            "contiguous positions 0..<\(tokens.count) with layer\(layer).entry at every position; sparse bounded captures cannot execute sequential GDN/QSA/PLE history"
         guard !tokens.isEmpty, tokens.allSatisfy({ $0 >= 0 }),
-              positions.map(\.position) == Array(tokens.indices),
-              positions.map(\.inputTokenID) == tokens
+            positions.map(\.position) == Array(tokens.indices),
+            positions.map(\.inputTokenID) == tokens
         else {
             throw RunLayerCaptureError.invalidExpectedCapture("run-layer requires \(inputRequirement)")
         }
@@ -271,7 +277,7 @@ struct Plan {
             }
             let entryName = prefix + "entry"
             guard let expectedEntry = tensors.first(where: { $0.name == entryName }),
-                  expectedEntry.values.count == 4 * 2560, expectedEntry.values.allSatisfy(\.isFinite)
+                expectedEntry.values.count == 4 * 2560, expectedEntry.values.allSatisfy(\.isFinite)
             else {
                 throw RunLayerCaptureError.invalidExpectedCapture(
                     "run-layer requires \(entryName) at every position; missing or invalid at position \(position.position); \(inputRequirement)"
@@ -284,13 +290,14 @@ struct Plan {
                 )
             }
             entries[position.position] = converted
-            selectedPositions.append(ReferencePosition(
-                position: position.position, inputTokenID: position.inputTokenID,
-                tensors: tensors,
-                routes: position.routes[layer].map { [layer: $0] } ?? [:],
-                qsa: position.qsa[layer].map { [layer: $0] } ?? [:],
-                ple: layer == 1 ? position.ple : nil
-            ))
+            selectedPositions.append(
+                ReferencePosition(
+                    position: position.position, inputTokenID: position.inputTokenID,
+                    tensors: tensors,
+                    routes: position.routes[layer].map { [layer: $0] } ?? [:],
+                    qsa: position.qsa[layer].map { [layer: $0] } ?? [:],
+                    ple: layer == 1 ? position.ple : nil
+                ))
         }
         expected = ReferenceCapture(
             promptTokenIDs: loaded.promptTokenIDs,
@@ -325,12 +332,13 @@ struct Plan {
         tensors.reserveCapacity(expected.tensors.count)
         for tensor in expected.tensors {
             let surface = try TensorSurface(name: tensor.name, layer: layer)
-            tensors.append(ReferenceTensor(
-                name: tensor.name, quantity: surface.quantity,
-                values: try surface.values(
-                    observation: observation, entry: entry, pleOutput: pleOutput
-                )
-            ))
+            tensors.append(
+                ReferenceTensor(
+                    name: tensor.name, quantity: surface.quantity,
+                    values: try surface.values(
+                        observation: observation, entry: entry, pleOutput: pleOutput
+                    )
+                ))
         }
         var routes: [Int: [UInt32]] = [:]
         if expected.routes[layer] != nil {

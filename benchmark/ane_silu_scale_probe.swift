@@ -35,14 +35,14 @@ enum ANESiLUScaleQualification {
             config.computeUnits = .cpuAndNeuralEngine
             let plan = try await MLComputePlan.load(contentsOf: compiledModel, configuration: config)
             guard case .program(let program) = plan.modelStructure,
-                  program.functions.count == 1, let main = program.functions["main"]
+                program.functions.count == 1, let main = program.functions["main"]
             else { throw Failure.invalidModel("main") }
             let expected = [
                 (kind: "mul", output: "scale"),
                 (kind: "mul", output: "neg"),
                 (kind: "exp", output: "exp"),
                 (kind: "add", output: "den"),
-                (kind: "real_div", output: "y"),
+                (kind: "real_div", output: "y")
             ]
             var operations: [String] = []
             for op in main.block.operations {
@@ -53,7 +53,7 @@ enum ANESiLUScaleQualification {
                 }
                 let wanted = expected[operations.count]
                 guard kind == wanted.kind, op.outputs.count == 1,
-                      op.outputs[0].name == wanted.output
+                    op.outputs[0].name == wanted.output
                 else { throw Failure.invalidModel("operation graph at \(wanted.output)") }
                 guard op.blocks.isEmpty, let usage = plan.deviceUsage(for: op)
                 else { throw Failure.unqualifiedOperation(op.operatorName, "unknown") }
@@ -70,17 +70,18 @@ enum ANESiLUScaleQualification {
             let loaded = try MLModel(contentsOf: compiledModel, configuration: config)
             let desc = loaded.modelDescription
             guard let metadata = desc.metadata[.creatorDefinedKey] as? [String: String],
-                  metadata["ttdd.graph"] == "hcSiLUScale",
-                  metadata["ttdd.streams"] == "4",
-                  metadata["ttdd.shape"] == "128,320"
+                metadata["ttdd.graph"] == "hcSiLUScale",
+                metadata["ttdd.streams"] == "4",
+                metadata["ttdd.shape"] == "128,320"
             else { throw Failure.invalidModel("probe identity") }
             func dims(_ feature: MLFeatureDescription?) -> [Int]? {
                 guard let constraint = feature?.multiArrayConstraint,
-                      constraint.dataType == .float16 else { return nil }
+                    constraint.dataType == .float16
+                else { return nil }
                 return constraint.shape.map(\.intValue)
             }
             guard dims(desc.inputDescriptionsByName["x"]) == [128, 320],
-                  dims(desc.outputDescriptionsByName["y"]) == [128, 320]
+                dims(desc.outputDescriptionsByName["y"]) == [128, 320]
             else { throw Failure.invalidModel("shape or precision") }
             operationNames = operations
             model = loaded
@@ -88,7 +89,7 @@ enum ANESiLUScaleQualification {
 
         func evaluate(_ input: [[Float16]]) throws -> [[Float16]] {
             guard (1...128).contains(input.count),
-                  input.allSatisfy({ $0.count == 320 && $0.allSatisfy(\.isFinite) })
+                input.allSatisfy({ $0.count == 320 && $0.allSatisfy(\.isFinite) })
             else { throw Failure.invalidModel("input") }
             let array = try MLMultiArray(shape: [128, 320], dataType: .float16)
             array.withUnsafeMutableBytes { bytes, strides in
@@ -101,11 +102,11 @@ enum ANESiLUScaleQualification {
                 }
             }
             let provider = try MLDictionaryFeatureProvider(dictionary: [
-                "x": MLFeatureValue(multiArray: array),
+                "x": MLFeatureValue(multiArray: array)
             ])
             let result = try model.prediction(from: provider)
             guard let output = result.featureValue(for: "y")?.multiArrayValue,
-                  output.shape.map(\.intValue) == [128, 320], output.dataType == .float16
+                output.shape.map(\.intValue) == [128, 320], output.dataType == .float16
             else { throw Failure.invalidModel("output") }
             let rows: [[Float16]] = output.withUnsafeBytes { bytes in
                 let strides = output.strides.map(\.intValue)
@@ -123,8 +124,7 @@ enum ANESiLUScaleQualification {
     }
 
     static func main() async {
-        do { try await qualify() }
-        catch {
+        do { try await qualify() } catch {
             FileHandle.standardError.write(Data("ANE HC SiLU-scale qualification failed: \(error)\n".utf8))
             exit(EXIT_FAILURE)
         }
@@ -165,11 +165,13 @@ enum ANESiLUScaleQualification {
                 let delta = abs(expected - observed)
                 largest = max(largest, delta)
                 if !delta.isFinite
-                    || delta > tolerance.absolute + tolerance.relative * max(abs(expected), abs(observed)) {
+                    || delta > tolerance.absolute + tolerance.relative * max(abs(expected), abs(observed))
+                {
                     mismatches += 1
                     if mismatches <= 16 {
-                        FileHandle.standardError.write(Data(
-                            "mismatch row=\(row) column=\(column) expected=\(expected) observed=\(observed) delta=\(delta)\n".utf8))
+                        FileHandle.standardError.write(
+                            Data(
+                                "mismatch row=\(row) column=\(column) expected=\(expected) observed=\(observed) delta=\(delta)\n".utf8))
                     }
                 }
             }

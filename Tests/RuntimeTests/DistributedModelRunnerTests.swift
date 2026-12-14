@@ -7,10 +7,11 @@ import Package
 final class DistributedModelRunnerTests: XCTestCase {
     func testPrefillRunsAll48LayersInOrderAndHandsStateToDecode() throws {
         let fixture = SyntheticRunnerFixture()
-        let runner = try fixture.makeRunner(configuration: DistributedModelRunConfiguration(
-            maxContextLength: 8, prefillChunkSize: 2, vocabularySize: 8,
-            stoppingTokenIDs: [6, 7]
-        ))
+        let runner = try fixture.makeRunner(
+            configuration: DistributedModelRunConfiguration(
+                maxContextLength: 8, prefillChunkSize: 2, vocabularySize: 8,
+                stoppingTokenIDs: [6, 7]
+            ))
 
         let prefill = try runner.prefill(tokens: [1, 2])
         XCTAssertEqual(prefill.map(\.position), [0, 1])
@@ -85,10 +86,11 @@ final class DistributedModelRunnerTests: XCTestCase {
 
     func testCapacityAndInputValidationHappenBeforeMutation() throws {
         let fixture = SyntheticRunnerFixture()
-        let runner = try fixture.makeRunner(configuration: DistributedModelRunConfiguration(
-            maxContextLength: 2, prefillChunkSize: 1, vocabularySize: 8,
-            stoppingTokenIDs: [6, 7]
-        ))
+        let runner = try fixture.makeRunner(
+            configuration: DistributedModelRunConfiguration(
+                maxContextLength: 2, prefillChunkSize: 1, vocabularySize: 8,
+                stoppingTokenIDs: [6, 7]
+            ))
 
         XCTAssertThrowsError(try runner.prefill(tokens: [])) {
             XCTAssertEqual($0 as? DistributedModelRunnerError, .emptyPrefill)
@@ -117,10 +119,13 @@ final class DistributedModelRunnerTests: XCTestCase {
 
     func testInvalidChunkSizeIsRejectedAtConfigurationBoundary() {
         let fixture = SyntheticRunnerFixture()
-        XCTAssertThrowsError(try fixture.makeRunner(configuration: DistributedModelRunConfiguration(
-            maxContextLength: 8, prefillChunkSize: 0, vocabularySize: 8,
-            stoppingTokenIDs: [6, 7]
-        ))) {
+        XCTAssertThrowsError(
+            try fixture.makeRunner(
+                configuration: DistributedModelRunConfiguration(
+                    maxContextLength: 8, prefillChunkSize: 0, vocabularySize: 8,
+                    stoppingTokenIDs: [6, 7]
+                ))
+        ) {
             XCTAssertEqual($0 as? DistributedModelRunnerError, .invalidChunkSize(0))
         }
     }
@@ -259,13 +264,15 @@ final class DistributedModelRunnerTests: XCTestCase {
             fixture.backend.barrierFailureAtCall = 1
             fixture.backend.abortFailure = SyntheticRunnerFailure.injected
 
-            XCTAssertThrowsError(try {
-                switch operation {
-                case "prefill": _ = try runner.prefill(tokens: [2])
-                case "decode": _ = try runner.decode()
-                default: try runner.restore(target)
-                }
-            }()) {
+            XCTAssertThrowsError(
+                try {
+                    switch operation {
+                    case "prefill": _ = try runner.prefill(tokens: [2])
+                    case "decode": _ = try runner.decode()
+                    default: try runner.restore(target)
+                    }
+                }()
+            ) {
                 guard case DistributedModelRunnerError.abortFailed(let message) = $0 else {
                     return XCTFail("Missing fatal abort failure for \(operation): \($0)")
                 }
@@ -315,7 +322,7 @@ final class DistributedModelRunnerTests: XCTestCase {
             valid.replacing(nextPosition: 0),
             valid.replacing(clearLastOutputToken: true),
             valid.replacing(phase: .finished),
-            valid.replacing(nextPosition: 0, clearLastOutputToken: true, phase: .finished),
+            valid.replacing(nextPosition: 0, clearLastOutputToken: true, phase: .finished)
         ]
 
         for checkpoint in invalid {
@@ -338,16 +345,17 @@ final class DistributedModelRunnerTests: XCTestCase {
         let valid = try runner.checkpoint()
         let invalid = [
             valid.replacing(schemaVersion: 2),
-            valid.replacing(backendDescriptor: DistributedCheckpointDescriptor(
-                rank: 0, clusterIdentity: "cluster", modelIdentity: "model", packageIdentity: "package",
-                position: 2, cacheCapacity: 32
-            )),
+            valid.replacing(
+                backendDescriptor: DistributedCheckpointDescriptor(
+                    rank: 0, clusterIdentity: "cluster", modelIdentity: "model", packageIdentity: "package",
+                    position: 2, cacheCapacity: 32
+                )),
             valid.replacing(backendDescriptor: DistributedCheckpointDescriptor(rank: 1)),
             valid.replacing(backendDescriptor: DistributedCheckpointDescriptor(clusterIdentity: "other")),
             valid.replacing(backendDescriptor: DistributedCheckpointDescriptor(modelIdentity: "other")),
             valid.replacing(backendDescriptor: DistributedCheckpointDescriptor(packageIdentity: "other")),
             valid.replacing(layerDescriptor: DistributedCheckpointDescriptor(rank: 1)),
-            valid.replacing(layerDescriptor: DistributedCheckpointDescriptor(cacheCapacity: 16)),
+            valid.replacing(layerDescriptor: DistributedCheckpointDescriptor(cacheCapacity: 16))
         ]
 
         for checkpoint in invalid {
@@ -441,7 +449,7 @@ final class DistributedModelRunnerTests: XCTestCase {
         let layerBackend = SyntheticDistributedBackend()
         layerBackend.checkpointPayload = [UInt8](repeating: 0x5a, count: 1024 * 1024)
         let executor = DistributedLayerExecutor(
-            rank: Rank(rawValue: 0)!, backend: layerBackend,
+            rank: Rank.zero, backend: layerBackend,
             allReduce: SyntheticAllReducer(), cacheCapacity: 32
         )
         let fixture = SyntheticRunnerFixture()
@@ -505,10 +513,11 @@ final class DistributedModelRunnerTests: XCTestCase {
     func testBatchedPrefillRollbackRestoresStateAndRetryReturnsActualTokens() throws {
         let fixture = SyntheticRunnerFixture()
         fixture.state.outputByInput = [1: 11, 2: 22, 3: 23, 4: 24]
-        let runner = try fixture.makeRunner(configuration: DistributedModelRunConfiguration(
-            maxContextLength: 8, prefillChunkSize: 3, vocabularySize: 128,
-            stoppingTokenIDs: [127]
-        ))
+        let runner = try fixture.makeRunner(
+            configuration: DistributedModelRunConfiguration(
+                maxContextLength: 8, prefillChunkSize: 3, vocabularySize: 128,
+                stoppingTokenIDs: [127]
+            ))
         runner.batchExecutorOverride = SyntheticBatchExecutor(layer: fixture.layer)
         _ = try runner.prefill(tokens: [1])
         let saved = try runner.checkpoint()
@@ -552,13 +561,14 @@ private final class SyntheticRunnerState {
     func snapshot() throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        return try encoder.encode(SyntheticRunnerSnapshot(
-            events: events,
-            embeddedTokens: embeddedTokens,
-            pleEvents: zip(pleTokens, plePositions).map { "\($0).\($1)" },
-            layerUpdates: layerUpdates,
-            forcedOutputToken: forcedOutputToken
-        ))
+        return try encoder.encode(
+            SyntheticRunnerSnapshot(
+                events: events,
+                embeddedTokens: embeddedTokens,
+                pleEvents: zip(pleTokens, plePositions).map { "\($0).\($1)" },
+                layerUpdates: layerUpdates,
+                forcedOutputToken: forcedOutputToken
+            ))
     }
 
     func validate(_ data: Data) throws {
@@ -569,9 +579,15 @@ private final class SyntheticRunnerState {
         let saved = try JSONDecoder().decode(SyntheticRunnerSnapshot.self, from: data)
         events = saved.events
         embeddedTokens = saved.embeddedTokens
-        pleTokens = saved.pleEvents.map { Int($0.split(separator: ".")[0])! }
-        plePositions = saved.pleEvents.map { Int($0.split(separator: ".")[1])! }
-        pleEvents = Array(zip(pleTokens, plePositions))
+        pleEvents = try saved.pleEvents.map { event in
+            let fields = event.split(separator: ".", omittingEmptySubsequences: false)
+            guard fields.count == 2, let token = Int(fields[0]), let position = Int(fields[1]) else {
+                throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Invalid PLE event"))
+            }
+            return (token, position)
+        }
+        pleTokens = pleEvents.map(\.0)
+        plePositions = pleEvents.map(\.1)
         layerUpdates = saved.layerUpdates
         forcedOutputToken = saved.forcedOutputToken
     }
@@ -628,9 +644,10 @@ private final class SyntheticLayerExecutor: DistributedModelLayerExecuting {
     func captureFullState() throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        return try encoder.encode(SyntheticLayerExecutorState(
-            recurrentState: recurrentState, indexerState: indexerState, cacheState: cacheState
-        ))
+        return try encoder.encode(
+            SyntheticLayerExecutorState(
+                recurrentState: recurrentState, indexerState: indexerState, cacheState: cacheState
+            ))
     }
 
     func validateFullState(_ data: Data) throws {
@@ -667,6 +684,7 @@ private final class SyntheticBatchExecutor: DistributedModelBatchExecuting {
 }
 
 private final class SyntheticRunnerBackend: DistributedModelRunnerBackend {
+    var anePrefillActive = false
     let state: SyntheticRunnerState
     var vocabularySize = 248320
     var logitsOverride: [Float]?

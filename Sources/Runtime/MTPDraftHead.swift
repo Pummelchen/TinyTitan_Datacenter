@@ -40,7 +40,8 @@ public final class MTPDraftHead {
 
     public static func defaultOverlayDirectory(rank: Rank) -> URL {
         FileManager.default.homeDirectoryForCurrentUser
-            .appending(path: "Downloads/TTDD/models/qwen3.8-flash-next-v3-mtp1-overlay/node\(Int(rank.rawValue) + 1)", directoryHint: .isDirectory)
+            .appending(
+                path: "Downloads/TTDD/models/qwen3.8-flash-next-v3-mtp1-overlay/node\(Int(rank.rawValue) + 1)", directoryHint: .isDirectory)
     }
 
     public init(context: MetalContext, overlayDirectory: URL) throws {
@@ -83,7 +84,8 @@ public final class MTPDraftHead {
         let byteCount = Int(length)
         var data = Data(count: byteCount)
         try data.withUnsafeMutableBytes { ptr in
-            try readExact(offset: p.offset + offset, byteCount: byteCount, destination: ptr.baseAddress!)
+            guard let base = ptr.baseAddress else { throw MTPDraftHeadError.readFailed(name) }
+            try readExact(offset: p.offset + offset, byteCount: byteCount, destination: base)
         }
         return data
     }
@@ -104,8 +106,9 @@ public final class MTPDraftHead {
         let w = try denseWeightBuffer(named: weightName)
         let xBuf = try context.makeSharedBuffer(byteCount: cols * 4)
         let yBuf = try context.makeSharedBuffer(byteCount: rows * 4)
-        _ = input.withUnsafeBytes { raw in
-            memcpy(xBuf.contents(), raw.baseAddress!, cols * 4)
+        guard input.count == cols else { throw MTPDraftHeadError.invalidManifest(weightName) }
+        input.withUnsafeBytes { raw in
+            UnsafeMutableRawBufferPointer(start: xBuf.contents(), count: xBuf.length).copyMemory(from: raw)
         }
         guard let cb = context.commandQueue.makeCommandBuffer() else {
             throw MetalBackendError.encoderCreationFailed
@@ -128,7 +131,8 @@ public final class MTPDraftHead {
         let byteCount = count * 2
         var raw = Data(count: byteCount)
         try raw.withUnsafeMutableBytes { ptr in
-            try readExact(offset: p.offset, byteCount: byteCount, destination: ptr.baseAddress!)
+            guard let base = ptr.baseAddress else { throw MTPDraftHeadError.readFailed(name) }
+            try readExact(offset: p.offset, byteCount: byteCount, destination: base)
         }
         return raw.withUnsafeBytes { ptr -> [Float] in
             let u16 = ptr.bindMemory(to: UInt16.self)

@@ -10,7 +10,7 @@ final class RingTransportTests: XCTestCase {
         let prefix = WireFrameHeader.digestPrefix(from: digest)
         let original = WireFrameHeader(
             messageType: .allReduce,
-            senderRank: Rank(rawValue: 2)!,
+            senderRank: Rank.two,
             hopIndex: 1,
             layer: 17,
             flags: 3,
@@ -20,33 +20,33 @@ final class RingTransportTests: XCTestCase {
         )
 
         var bytes = [UInt8](repeating: 0, count: WireFrameHeader.byteCount)
-        bytes.withUnsafeMutableBytes { original.encode(into: $0.baseAddress!) }
-        let decoded = try bytes.withUnsafeBytes { try WireFrameHeader.decode(from: $0.baseAddress!) }
+        try bytes.withUnsafeMutableBytes { try original.encode(into: XCTUnwrap($0.baseAddress)) }
+        let decoded = try bytes.withUnsafeBytes { try WireFrameHeader.decode(from: XCTUnwrap($0.baseAddress)) }
         XCTAssertEqual(decoded, original)
 
         // Corrupt magic
         var badMagic = bytes
         badMagic[0] ^= 0xFF
-        XCTAssertThrowsError(try badMagic.withUnsafeBytes { try WireFrameHeader.decode(from: $0.baseAddress!) })
+        XCTAssertThrowsError(try badMagic.withUnsafeBytes { try WireFrameHeader.decode(from: XCTUnwrap($0.baseAddress)) })
 
         // Wrong protocol version
         var badVer = bytes
         badVer[4] = 99
-        XCTAssertThrowsError(try badVer.withUnsafeBytes { try WireFrameHeader.decode(from: $0.baseAddress!) })
+        XCTAssertThrowsError(try badVer.withUnsafeBytes { try WireFrameHeader.decode(from: XCTUnwrap($0.baseAddress)) })
 
         // Oversized payload
         var huge = bytes
         huge.withUnsafeMutableBytes {
             $0.storeBytes(of: (WireFrameHeader.maxPayloadBytes + 1).littleEndian, toByteOffset: 12, as: UInt32.self)
         }
-        XCTAssertThrowsError(try huge.withUnsafeBytes { try WireFrameHeader.decode(from: $0.baseAddress!) })
+        XCTAssertThrowsError(try huge.withUnsafeBytes { try WireFrameHeader.decode(from: XCTUnwrap($0.baseAddress)) })
     }
 
     func testFourRankLoopbackAllReduceBroadcastAllGatherAndArgmax() throws {
         let digest = Digest.sha256(Data("loopback-ring-v3".utf8))
         let topology = RingTopology.loopback(basePort: 46100)
         let transports = try connectLoopbackCluster(topology: topology, digests: Array(repeating: digest, count: 4))
-        defer { transports.forEach { $0.close() } }
+        defer { for transport in transports { transport.close() } }
 
         // 1. Bit-identical FP32 2560-element (10 KiB) allReduce across all 4 ranks
         let count = 2560
@@ -67,7 +67,7 @@ final class RingTransportTests: XCTestCase {
         let reduced = try runOnAllFour(transports) { r, t in
             var vec = initialVectors[r]
             try vec.withUnsafeMutableBufferPointer { buf in
-                try t.allReduceFP32(inPlace: buf.baseAddress!, count: count, layer: 5)
+                try t.allReduceFP32(inPlace: XCTUnwrap(buf.baseAddress), count: count, layer: 5)
             }
             return vec
         }
@@ -81,7 +81,7 @@ final class RingTransportTests: XCTestCase {
         let bcast = try runOnAllFour(transports) { r, t in
             var buf = r == 2 ? payload : [UInt8](repeating: 0, count: 10240)
             try buf.withUnsafeMutableBytes { raw in
-                try t.broadcast(root: Rank(rawValue: 2)!, buffer: raw.baseAddress!, byteCount: 10240)
+                try t.broadcast(root: Rank.two, buffer: XCTUnwrap(raw.baseAddress), byteCount: 10240)
             }
             return buf
         }
@@ -95,7 +95,7 @@ final class RingTransportTests: XCTestCase {
             var out = [UInt8](repeating: 0, count: 5120)
             try local.withUnsafeBytes { lRaw in
                 try out.withUnsafeMutableBytes { oRaw in
-                    try t.allGather(local: lRaw.baseAddress!, output: oRaw.baseAddress!, chunkBytes: 1280)
+                    try t.allGather(local: XCTUnwrap(lRaw.baseAddress), output: XCTUnwrap(oRaw.baseAddress), chunkBytes: 1280)
                 }
             }
             return out
@@ -124,7 +124,7 @@ final class RingTransportTests: XCTestCase {
             topology: RingTopology.loopback(basePort: 46160),
             digests: Array(repeating: digest, count: 4)
         )
-        defer { transports.forEach { $0.close() } }
+        defer { for transport in transports { transport.close() } }
 
         // A count that is not a hidden-vector multiple stays on the exact FP32 path.
         let count = 1001
@@ -139,7 +139,7 @@ final class RingTransportTests: XCTestCase {
         let reduced = try runOnAllFour(transports) { rank, transport in
             var values = vectors[rank]
             try values.withUnsafeMutableBufferPointer { buffer in
-                try transport.allReduceFP32(inPlace: buffer.baseAddress!, count: count, layer: 6)
+                try transport.allReduceFP32(inPlace: XCTUnwrap(buffer.baseAddress), count: count, layer: 6)
             }
             return values
         }
@@ -153,11 +153,12 @@ final class RingTransportTests: XCTestCase {
         let transports = try connectLoopbackCluster(
             topology: RingTopology.loopback(basePort: 46140), digests: Array(repeating: digest, count: 4)
         )
-        defer { transports.forEach { $0.close() } }
+        defer { for transport in transports { transport.close() } }
 
-        XCTAssertNoThrow(try runOnAllFour(transports) { _, transport in
-            try transport.checkpointBarrier(position: 32768)
-        })
+        XCTAssertNoThrow(
+            try runOnAllFour(transports) { _, transport in
+                try transport.checkpointBarrier(position: 32768)
+            })
         let mismatches = try runOnAllFour(transports) { rank, transport in
             Result { try transport.checkpointBarrier(position: rank == 2 ? 8 : 7) }
         }
@@ -187,7 +188,7 @@ final class RingTransportTests: XCTestCase {
                 let res: Result<BidirectionalRingTransport, Error>
                 do {
                     let t = try TB4NetRingConnector.connect(
-                        rank: Rank(rawValue: UInt8(r))!,
+                        rank: XCTUnwrap(Rank(rawValue: UInt8(r))),
                         topology: topology,
                         clusterDigest: digests[r],
                         timeoutSeconds: 3
@@ -241,6 +242,6 @@ private final class SyncResultArray<T>: @unchecked Sendable {
         lock.lock()
         let copy = storage
         lock.unlock()
-        return try copy.map { try $0!.get() }
+        return try copy.map { try XCTUnwrap($0).get() }
     }
 }

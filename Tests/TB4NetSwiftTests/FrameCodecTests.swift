@@ -59,14 +59,15 @@ final class FrameCodecTests: XCTestCase {
     }
 
     private func makeEncodedFrame() -> Data {
-        SwiftL2FrameCodec.encode(SwiftL2Frame(
-            transferID: 1,
-            packetIndex: 0,
-            stripeID: 0,
-            stripePosition: 0,
-            flags: 1,
-            reserved: 0,
-            payload: Data([10, 20, 30])
-        ))
+        SwiftL2FrameCodec.encode(
+            SwiftL2Frame(
+                transferID: 1,
+                packetIndex: 0,
+                stripeID: 0,
+                stripePosition: 0,
+                flags: 1,
+                reserved: 0,
+                payload: Data([10, 20, 30])
+            ))
     }
 }

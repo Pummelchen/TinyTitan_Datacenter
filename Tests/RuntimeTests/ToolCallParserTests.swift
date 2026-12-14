@@ -4,17 +4,17 @@ import XCTest
 final class ToolCallParserTests: XCTestCase {
     func testParsesASingleCallWithParameters() {
         let text = """
-        <tool_call>
-        <function=get_weather>
-        <parameter=city>
-        Paris
-        </parameter>
-        <parameter=units>
-        metric
-        </parameter>
-        </function>
-        </tool_call>
-        """
+            <tool_call>
+            <function=get_weather>
+            <parameter=city>
+            Paris
+            </parameter>
+            <parameter=units>
+            metric
+            </parameter>
+            </function>
+            </tool_call>
+            """
         let parsed = QwenToolCallParser.parse(text)
         XCTAssertEqual(parsed.content.trimmingCharacters(in: .whitespacesAndNewlines), "")
         XCTAssertEqual(parsed.calls.count, 1)

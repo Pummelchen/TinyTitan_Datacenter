@@ -15,7 +15,7 @@ final class TB4NetRecoveryTests: XCTestCase {
         let stopped = expectation(description: "send cancelled")
         Thread.detachNewThread {
             let header = WireFrameHeader(
-                messageType: .allGather, senderRank: Rank(rawValue: 1)!, hopIndex: 0,
+                messageType: .allGather, senderRank: Rank.one, hopIndex: 0,
                 layer: 0, payloadLength: 1, sequenceID: 1, clusterDigestPrefix: 0
             )
             do {
@@ -118,7 +118,7 @@ final class TB4NetRecoveryTests: XCTestCase {
         let payload = [UInt8](0..<200).map { UInt8(truncatingIfNeeded: $0 &* 29 &+ 3) }
         let header = WireFrameHeader(
             messageType: .allGather,
-            senderRank: Rank(rawValue: 1)!,
+            senderRank: Rank.one,
             hopIndex: 0,
             layer: 9,
             payloadLength: UInt32(payload.count),
@@ -137,7 +137,7 @@ final class TB4NetRecoveryTests: XCTestCase {
                 expectedLayer: 9,
                 expectedHop: 0,
                 expectedLength: UInt32(payload.count),
-                payloadBuffer: bytes.baseAddress!,
+                payloadBuffer: XCTUnwrap(bytes.baseAddress),
                 expectedSenderRank: 1
             )
         }
@@ -209,13 +209,15 @@ final class TB4NetRecoveryTests: XCTestCase {
     private static func makeWindowPeer() throws -> LoopbackTestPeer {
         let peer = try LoopbackTestPeer()
         var receiveSpace: Int32 = 65_536
-        guard setsockopt(
-            peer.descriptor,
-            SOL_SOCKET,
-            SO_RCVBUF,
-            &receiveSpace,
-            socklen_t(MemoryLayout<Int32>.size)
-        ) == 0 else {
+        guard
+            setsockopt(
+                peer.descriptor,
+                SOL_SOCKET,
+                SO_RCVBUF,
+                &receiveSpace,
+                socklen_t(MemoryLayout<Int32>.size)
+            ) == 0
+        else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         return peer
@@ -257,9 +259,9 @@ final class TB4NetRecoveryTests: XCTestCase {
                         peerPort: peer.port
                     )
                     readySent = true
-                } else if flags == 0x40 && transferID == 1 &&
-                            load(at: 8, in: packet) == 0 && load(at: 12, in: packet) == 32 &&
-                            load(at: 28, in: packet) == 1 {
+                } else if flags == 0x40 && transferID == 1 && load(at: 8, in: packet) == 0 && load(at: 12, in: packet) == 32
+                    && load(at: 28, in: packet) == 1
+                {
                     finCount += 1
                 }
             }
@@ -288,7 +290,7 @@ final class TB4NetRecoveryTests: XCTestCase {
     ) throws {
         let header = WireFrameHeader(
             messageType: .allGather,
-            senderRank: Rank(rawValue: 1)!,
+            senderRank: Rank.one,
             hopIndex: 0,
             layer: 0,
             payloadLength: UInt32(payload.count),

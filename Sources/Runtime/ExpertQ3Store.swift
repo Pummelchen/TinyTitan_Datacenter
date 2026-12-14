@@ -56,11 +56,11 @@ public final class ExpertQ3Store: @unchecked Sendable {
         let manifestURL = packageRoot.appendingPathComponent(Self.manifestFileName)
         let binURL = packageRoot.appendingPathComponent(Self.binaryFileName)
         guard FileManager.default.fileExists(atPath: manifestURL.path),
-              FileManager.default.fileExists(atPath: binURL.path),
-              let data = try? Data(contentsOf: manifestURL),
-              let decoded = try? JSONDecoder().decode(ExpertQ3Manifest.self, from: data),
-              decoded.formatVersion == 1,
-              let r = try? NVMeSliceReader(fileURL: binURL, metalDevice: metalDevice)
+            FileManager.default.fileExists(atPath: binURL.path),
+            let data = try? Data(contentsOf: manifestURL),
+            let decoded = try? JSONDecoder().decode(ExpertQ3Manifest.self, from: data),
+            decoded.formatVersion == 1,
+            let r = try? NVMeSliceReader(fileURL: binURL, metalDevice: metalDevice)
         else { return nil }
         self.manifest = decoded
         self.slotByteStride = decoded.slotByteStride
@@ -165,8 +165,8 @@ public final class ExpertQ3Store: @unchecked Sendable {
             guard name.hasPrefix("routed.layer.") else { continue }
             let parts = name.split(separator: ".")
             guard parts.count == 5,
-                  let layer = UInt8(parts[2]),
-                  let expert = UInt16(parts[4])
+                let layer = UInt8(parts[2]),
+                let expert = UInt16(parts[4])
             else { continue }
             let q4Len = Int(p.payloadRange.length)
             let channels: Int
@@ -194,7 +194,8 @@ public final class ExpertQ3Store: @unchecked Sendable {
             try q4Buf.withUnsafeMutableBytes { raw in
                 var done = 0
                 while done < q4Len {
-                    let n = Darwin.pread(inFd, raw.baseAddress!.advanced(by: done), q4Len - done, off_t(p.payloadRange.offset) + off_t(done))
+                    guard let base = raw.baseAddress else { throw ExpertQ3StoreError.readFailed(name) }
+                    let n = Darwin.pread(inFd, base.advanced(by: done), q4Len - done, off_t(p.payloadRange.offset) + off_t(done))
                     guard n > 0 else { throw ExpertQ3StoreError.readFailed(name) }
                     done += n
                 }
@@ -202,13 +203,19 @@ public final class ExpertQ3Store: @unchecked Sendable {
 
             let q3Len = alignedExpertBytesQ3(channels: channels)
             let numTiles = (2 * channels * (2560 / 64)) + (2560 * (channels / 64))
-            q3Buf.withUnsafeMutableBytes { dstRaw in
-                memset(dstRaw.baseAddress!, 0, q3Len)
-                q4Buf.withUnsafeBytes { srcRaw in
+            try q3Buf.withUnsafeMutableBytes { dstRaw in
+                guard let dst = dstRaw.baseAddress, q3Len <= dstRaw.count, numTiles * 28 <= q3Len else {
+                    throw ExpertQ3StoreError.writeFailed(name)
+                }
+                memset(dst, 0, q3Len)
+                try q4Buf.withUnsafeBytes { srcRaw in
+                    guard let src = srcRaw.baseAddress, numTiles * 36 <= q4Len else {
+                        throw ExpertQ3StoreError.readFailed(name)
+                    }
                     for t in 0..<numTiles {
                         requantizeQ4TileToQ3(
-                            src: srcRaw.baseAddress!.advanced(by: t * 36),
-                            dst: dstRaw.baseAddress!.advanced(by: t * 28)
+                            src: src.advanced(by: t * 36),
+                            dst: dst.advanced(by: t * 28)
                         )
                     }
                 }
@@ -217,16 +224,18 @@ public final class ExpertQ3Store: @unchecked Sendable {
             try q3Buf.withUnsafeBytes { raw in
                 var written = 0
                 while written < q3Len {
-                    let n = Darwin.write(outFd, raw.baseAddress!.advanced(by: written), q3Len - written)
+                    guard let base = raw.baseAddress else { throw ExpertQ3StoreError.writeFailed(name) }
+                    let n = Darwin.write(outFd, base.advanced(by: written), q3Len - written)
                     guard n > 0 else { throw ExpertQ3StoreError.writeFailed(name) }
                     written += n
                 }
             }
 
-            entries.append(ExpertQ3Entry(
-                layer: layer, expert: expert, channelCount: channels,
-                byteOffset: currentOffset, byteLength: q3Len
-            ))
+            entries.append(
+                ExpertQ3Entry(
+                    layer: layer, expert: expert, channelCount: channels,
+                    byteOffset: currentOffset, byteLength: q3Len
+                ))
             currentOffset += UInt64(q3Len)
         }
 

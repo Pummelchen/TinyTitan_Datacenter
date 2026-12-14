@@ -43,14 +43,14 @@ final class TwoHopRelayTests: XCTestCase {
             peer.oppositePayload = rankPayloads[2]
         }
         let transport = BidirectionalRingTransport(
-            rank: Rank(rawValue: 0)!, clusterDigest: digest, sockNext: next,
+            rank: Rank.zero, clusterDigest: digest, sockNext: next,
             sockPrev: previous, maxPayloadBytes: bytes
         )
         if performHandshake { try transport.performHandshake() }
         var result = Data(count: 4 * bytes)
         try rankPayloads[0].withUnsafeBytes { source in
             try result.withUnsafeMutableBytes { destination in
-                try transport.allGather(local: source.baseAddress!, output: destination.baseAddress!, chunkBytes: bytes)
+                try transport.allGather(local: XCTUnwrap(source.baseAddress), output: XCTUnwrap(destination.baseAddress), chunkBytes: bytes)
             }
         }
         XCTAssertEqual(result, rankPayloads.reduce(Data(), +))
@@ -146,8 +146,8 @@ private final class RelayPeer: FrameChannel, @unchecked Sendable {
         }
         XCTAssertEqual(payload.count, Int(expectedLength))
         payload.copyBytes(to: payloadBuffer.assumingMemoryBound(to: UInt8.self), count: payload.count)
-        return WireFrameHeader(
-            messageType: expectedType, senderRank: Rank(rawValue: rank)!, hopIndex: expectedHop,
+        return try WireFrameHeader(
+            messageType: expectedType, senderRank: XCTUnwrap(Rank(rawValue: rank)), hopIndex: expectedHop,
             layer: expectedLayer, flags: flags, payloadLength: expectedLength,
             sequenceID: expectedSequenceID, clusterDigestPrefix: expectedDigestPrefix
         )

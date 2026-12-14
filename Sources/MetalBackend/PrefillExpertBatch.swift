@@ -100,9 +100,10 @@ public struct PrefillExpertBatchPlan: Sendable {
                     throw MetalBackendError.invalidShape("Q4 duplicate token route expert")
                 }
                 guard let descriptor = available[route.expertID] else {
-                    tokenDescriptors.append(PrefillTokenRouteDescriptor(
-                        expertIndex: .max, routingWeight: route.routingWeight, hiddenOffset: .max
-                    ))
+                    tokenDescriptors.append(
+                        PrefillTokenRouteDescriptor(
+                            expertIndex: .max, routingWeight: route.routingWeight, hiddenOffset: .max
+                        ))
                     continue
                 }
                 let expertIndex: UInt32
@@ -122,15 +123,17 @@ public struct PrefillExpertBatchPlan: Sendable {
                 guard hiddenCount <= Int(UInt32.max) else {
                     throw MetalBackendError.invalidShape("Q4 hidden offset overflow")
                 }
-                hitsByExpert[Int(expertIndex)].append(PrefillExpertHit(
-                    tokenIndex: UInt32(token), expertIndex: expertIndex, hiddenOffset: UInt32(hiddenOffset),
-                    pad: UInt32(tokenDescriptors.count)
-                ))
-                tokenDescriptors.append(PrefillTokenRouteDescriptor(
-                    expertIndex: expertIndex,
-                    routingWeight: route.routingWeight,
-                    hiddenOffset: UInt32(hiddenOffset)
-                ))
+                hitsByExpert[Int(expertIndex)].append(
+                    PrefillExpertHit(
+                        tokenIndex: UInt32(token), expertIndex: expertIndex, hiddenOffset: UInt32(hiddenOffset),
+                        pad: UInt32(tokenDescriptors.count)
+                    ))
+                tokenDescriptors.append(
+                    PrefillTokenRouteDescriptor(
+                        expertIndex: expertIndex,
+                        routingWeight: route.routingWeight,
+                        hiddenOffset: UInt32(hiddenOffset)
+                    ))
                 maximumChannels = max(maximumChannels, Int(descriptor.channelCount))
             }
             guard tokenDescriptors.count <= Int(UInt32.max) else {
@@ -204,14 +207,14 @@ public final class PrefillExpertBatchBuffers: @unchecked Sendable {
 
     private static func copy<T>(_ values: [T], into buffer: MTLBuffer) {
         values.withUnsafeBytes {
-            if !$0.isEmpty { _ = memcpy(buffer.contents(), $0.baseAddress!, $0.count) }
+            UnsafeMutableRawBufferPointer(start: buffer.contents(), count: buffer.length).copyMemory(from: $0)
         }
     }
 
     private static func buffer<T>(_ values: [T], context: MetalContext) throws -> MTLBuffer {
         let result = try context.makeSharedBuffer(byteCount: max(4, values.count * MemoryLayout<T>.stride))
         values.withUnsafeBytes {
-            if !$0.isEmpty { _ = memcpy(result.contents(), $0.baseAddress!, $0.count) }
+            UnsafeMutableRawBufferPointer(start: result.contents(), count: result.length).copyMemory(from: $0)
         }
         return result
     }

@@ -98,86 +98,72 @@ public enum PipelineQ3Packer {
         var expertEntries: [PipelineStageExpertEntry] = []
         var expOffset: UInt64 = 0
         if !denseOnly {
-        expertEntries.reserveCapacity(12 * 512)
-        var q3Record = [UInt8](repeating: 0, count: wholeExpertQ3Stride)
+            expertEntries.reserveCapacity(12 * 512)
+            var q3Record = [UInt8](repeating: 0, count: wholeExpertQ3Stride)
 
-        // 1. Pack 12 layers x 512 whole routed experts (640 channels) into 8-level Q3 inline
-        for layer in layerStart..<layerEnd {
-            let rowGroups = 2560 / 64
-            let rowQ3Bytes = rowGroups * 28
-            let dnBase = 1280 * rowQ3Bytes
-            let dnGroups = 640 / 64
-            let dnRowQ3Bytes = dnGroups * 28
+            // 1. Pack 12 layers x 512 whole routed experts (640 channels) into 8-level Q3 inline
+            for layer in layerStart..<layerEnd {
+                let rowGroups = 2560 / 64
+                let rowQ3Bytes = rowGroups * 28
+                let dnBase = 1280 * rowQ3Bytes
+                let dnGroups = 640 / 64
+                let dnRowQ3Bytes = dnGroups * 28
 
-            for exp in 0..<512 {
-                let gW = try reader.readPackedExpertTensor(layer: layer, expert: exp, tensor: "gate")
-                let gS = try reader.readPackedExpertTensor(layer: layer, expert: exp, tensor: "gate_scales")
-                let gB = try reader.readPackedExpertTensor(layer: layer, expert: exp, tensor: "gate_biases")
-                let uW = try reader.readPackedExpertTensor(layer: layer, expert: exp, tensor: "up")
-                let uS = try reader.readPackedExpertTensor(layer: layer, expert: exp, tensor: "up_scales")
-                let uB = try reader.readPackedExpertTensor(layer: layer, expert: exp, tensor: "up_biases")
-                let dW = try reader.readPackedExpertTensor(layer: layer, expert: exp, tensor: "down")
-                let dS = try reader.readPackedExpertTensor(layer: layer, expert: exp, tensor: "down_scales")
-                let dB = try reader.readPackedExpertTensor(layer: layer, expert: exp, tensor: "down_biases")
+                for exp in 0..<512 {
+                    let gW = try reader.readPackedExpertTensor(layer: layer, expert: exp, tensor: "gate")
+                    let gS = try reader.readPackedExpertTensor(layer: layer, expert: exp, tensor: "gate_scales")
+                    let gB = try reader.readPackedExpertTensor(layer: layer, expert: exp, tensor: "gate_biases")
+                    let uW = try reader.readPackedExpertTensor(layer: layer, expert: exp, tensor: "up")
+                    let uS = try reader.readPackedExpertTensor(layer: layer, expert: exp, tensor: "up_scales")
+                    let uB = try reader.readPackedExpertTensor(layer: layer, expert: exp, tensor: "up_biases")
+                    let dW = try reader.readPackedExpertTensor(layer: layer, expert: exp, tensor: "down")
+                    let dS = try reader.readPackedExpertTensor(layer: layer, expert: exp, tensor: "down_scales")
+                    let dB = try reader.readPackedExpertTensor(layer: layer, expert: exp, tensor: "down_biases")
 
-                q3Record.withUnsafeMutableBytes { dst in
-                    memset(dst.baseAddress!, 0, wholeExpertQ3Stride)
-                    gW.withUnsafeBytes { gwP in
-                        gS.withUnsafeBytes { gsP in
-                            gB.withUnsafeBytes { gbP in
-                                for r in 0..<640 {
-                                    packQ4RowToQ3(
-                                        wSrc: gwP.baseAddress!.advanced(by: r * rowGroups * 32),
-                                        sSrc: gsP.baseAddress!.advanced(by: r * rowGroups * 2),
-                                        bSrc: gbP.baseAddress!.advanced(by: r * rowGroups * 2),
-                                        dst: dst.baseAddress!.advanced(by: (2 * r) * rowQ3Bytes),
-                                        groups: rowGroups
-                                    )
+                    try q3Record.withUnsafeMutableBytes { dst in
+                        guard let base = dst.baseAddress else { throw V3PackerError.ioFailed("empty Q3 expert record") }
+                        memset(base, 0, wholeExpertQ3Stride)
+
+                        func packRows(
+                            _ weights: Data, _ scales: Data, _ biases: Data,
+                            rows: Int, groups: Int, offset: Int, stride: Int
+                        ) throws {
+                            try weights.withUnsafeBytes { w in
+                                try scales.withUnsafeBytes { s in
+                                    try biases.withUnsafeBytes { b in
+                                        let tiles = rows * groups
+                                        guard w.count == tiles * 32, s.count == tiles * 2, b.count == tiles * 2,
+                                            let wBase = w.baseAddress, let sBase = s.baseAddress, let bBase = b.baseAddress,
+                                            offset + (rows - 1) * stride + groups * 28 <= dst.count
+                                        else { throw V3PackerError.invalidSourceGeometry("Q3 expert tensor size mismatch") }
+                                        for row in 0..<rows {
+                                            packQ4RowToQ3(
+                                                wSrc: wBase.advanced(by: row * groups * 32),
+                                                sSrc: sBase.advanced(by: row * groups * 2),
+                                                bSrc: bBase.advanced(by: row * groups * 2),
+                                                dst: base.advanced(by: offset + row * stride), groups: groups
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
+
+                        try packRows(gW, gS, gB, rows: 640, groups: rowGroups, offset: 0, stride: 2 * rowQ3Bytes)
+                        try packRows(uW, uS, uB, rows: 640, groups: rowGroups, offset: rowQ3Bytes, stride: 2 * rowQ3Bytes)
+                        try packRows(dW, dS, dB, rows: 2560, groups: dnGroups, offset: dnBase, stride: dnRowQ3Bytes)
                     }
-                    uW.withUnsafeBytes { uwP in
-                        uS.withUnsafeBytes { usP in
-                            uB.withUnsafeBytes { ubP in
-                                for r in 0..<640 {
-                                    packQ4RowToQ3(
-                                        wSrc: uwP.baseAddress!.advanced(by: r * rowGroups * 32),
-                                        sSrc: usP.baseAddress!.advanced(by: r * rowGroups * 2),
-                                        bSrc: ubP.baseAddress!.advanced(by: r * rowGroups * 2),
-                                        dst: dst.baseAddress!.advanced(by: (2 * r + 1) * rowQ3Bytes),
-                                        groups: rowGroups
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    dW.withUnsafeBytes { dwP in
-                        dS.withUnsafeBytes { dsP in
-                            dB.withUnsafeBytes { dbP in
-                                for r in 0..<2560 {
-                                    packQ4RowToQ3(
-                                        wSrc: dwP.baseAddress!.advanced(by: r * dnGroups * 32),
-                                        sSrc: dsP.baseAddress!.advanced(by: r * dnGroups * 2),
-                                        bSrc: dbP.baseAddress!.advanced(by: r * dnGroups * 2),
-                                        dst: dst.baseAddress!.advanced(by: dnBase + r * dnRowQ3Bytes),
-                                        groups: dnGroups
-                                    )
-                                }
-                            }
-                        }
-                    }
+
+                    try writeAll(fd: expFd, data: q3Record)
+                    expertEntries.append(
+                        PipelineStageExpertEntry(
+                            layer: UInt8(layer), expert: UInt16(exp),
+                            byteOffset: expOffset, byteLength: wholeExpertQ3Stride
+                        ))
+                    expOffset += UInt64(wholeExpertQ3Stride)
                 }
-
-                try writeAll(fd: expFd, data: q3Record)
-                expertEntries.append(PipelineStageExpertEntry(
-                    layer: UInt8(layer), expert: UInt16(exp),
-                    byteOffset: expOffset, byteLength: wholeExpertQ3Stride
-                ))
-                expOffset += UInt64(wholeExpertQ3Stride)
+                print("  stage \(stage): packed layer \(layer) (512 whole Q3 experts)")
             }
-            print("  stage \(stage): packed layer \(layer) (512 whole Q3 experts)")
-        }
         }
 
         // 2. Pack dense weights for layers in stage (plus embed/PLE on stage 0, mixer/lm_head on stage 3)
@@ -199,10 +185,11 @@ public enum PipelineQ3Packer {
                 raw = try reader.readTensorBytes(named: name)
             }
             try writeAll(fd: denseFd, data: raw)
-            denseEntries.append(PipelineStageDenseEntry(
-                name: name, dtype: info.bits == 8 ? "Q8_INLINE" : info.dtype, shape: info.shape,
-                byteOffset: denseOffset, byteLength: raw.count
-            ))
+            denseEntries.append(
+                PipelineStageDenseEntry(
+                    name: name, dtype: info.bits == 8 ? "Q8_INLINE" : info.dtype, shape: info.shape,
+                    byteOffset: denseOffset, byteLength: raw.count
+                ))
             denseOffset += UInt64(raw.count)
         }
 
@@ -285,7 +272,8 @@ public enum PipelineQ3Packer {
         try data.withUnsafeBytes { raw in
             var written = 0
             while written < data.count {
-                let n = Darwin.write(fd, raw.baseAddress!.advanced(by: written), data.count - written)
+                guard let base = raw.baseAddress else { throw V3PackerError.ioFailed("missing write buffer") }
+                let n = Darwin.write(fd, base.advanced(by: written), data.count - written)
                 guard n > 0 else { throw V3PackerError.ioFailed("write failed errno=\(errno)") }
                 written += n
             }
@@ -296,7 +284,8 @@ public enum PipelineQ3Packer {
         try data.withUnsafeBytes { raw in
             var written = 0
             while written < data.count {
-                let n = Darwin.write(fd, raw.baseAddress!.advanced(by: written), data.count - written)
+                guard let base = raw.baseAddress else { throw V3PackerError.ioFailed("missing write buffer") }
+                let n = Darwin.write(fd, base.advanced(by: written), data.count - written)
                 guard n > 0 else { throw V3PackerError.ioFailed("write failed errno=\(errno)") }
                 written += n
             }

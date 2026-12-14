@@ -60,8 +60,10 @@ def validate_capture(root: pathlib.Path) -> dict:
         descriptor = tensors[field]
         relative = descriptor.get("path")
         if (
-            descriptor.get("dtype") != dtype or descriptor.get("count") != count
-            or not isinstance(relative, str) or pathlib.PurePath(relative).name != relative
+            descriptor.get("dtype") != dtype
+            or descriptor.get("count") != count
+            or not isinstance(relative, str)
+            or pathlib.PurePath(relative).name != relative
         ):
             raise ValueError(f"invalid descriptor for {field}")
         path = root / relative

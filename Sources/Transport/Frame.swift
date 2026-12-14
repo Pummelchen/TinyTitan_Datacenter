@@ -144,7 +144,8 @@ public struct WireFrameHeader: Equatable, Sendable {
         let prefix = UInt64(littleEndian: src.loadUnaligned(fromByteOffset: 24, as: UInt64.self))
 
         guard let rank = Rank(rawValue: sender),
-              let wireType = WireMessageType(rawValue: msgType) else {
+            let wireType = WireMessageType(rawValue: msgType)
+        else {
             throw TransportError.unexpectedMessageType(expected: 0, actual: msgType)
         }
         return WireFrameHeader(

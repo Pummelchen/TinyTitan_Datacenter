@@ -88,7 +88,8 @@ public struct ServeOptions: Equatable, Sendable {
         guard let rank else { throw RunModelCLIError.missingRequiredOption("--rank") }
         guard let packages else { throw RunModelCLIError.missingRequiredOption("--packages") }
         let pkgURL = URL(fileURLWithPath: packages)
-        let tokURL = tokenizer.map(URL.init(fileURLWithPath:))
+        let tokURL =
+            tokenizer.map(URL.init(fileURLWithPath:))
             ?? pkgURL.appendingPathComponent("tokenizer", isDirectory: true)
         return ServeOptions(
             rank: rank,
@@ -216,12 +217,13 @@ public struct ServeControlAssembler: Sendable {
                 }
                 logitBias[token] = bias
             }
-            return .sampling(SamplingConfiguration(
-                temperature: temperature, topP: topP, topK: topK,
-                minP: minP, presencePenalty: presence, repetitionPenalty: repetition,
-                frequencyPenalty: frequency, logitBias: logitBias,
-                captureLogprobs: captureLogprobs, topLogprobs: topLogprobs,
-                seed: (high << 32) | low))
+            return .sampling(
+                SamplingConfiguration(
+                    temperature: temperature, topP: topP, topK: topK,
+                    minP: minP, presencePenalty: presence, repetitionPenalty: repetition,
+                    frequencyPenalty: frequency, logitBias: logitBias,
+                    captureLogprobs: captureLogprobs, topLogprobs: topLogprobs,
+                    seed: (high << 32) | low))
         }
         guard kind == 1 else { throw ServeControlError.invalidFrame("unknown frame kind \(kind)") }
         let values = try (1...6).map { index -> Int in
@@ -239,12 +241,12 @@ public struct ServeControlAssembler: Sendable {
         if !active {
             guard chunkIndex == 0 else { throw ServeControlError.invalidFrame("request does not start at chunk zero") }
             guard incomingRequest >= 0, incomingRequest <= ServeCommand.maxControlRequestID,
-                  incomingChunks == (incomingPromptCount + ServeCommand.controlTokensPerFrame - 1)
+                incomingChunks == (incomingPromptCount + ServeCommand.controlTokensPerFrame - 1)
                     / ServeCommand.controlTokensPerFrame,
-                  incomingPromptCount > 0,
-                  incomingPromptCount <= ServeCommand.maxPromptTokens,
-                  incomingMaxTokens > 0,
-                  incomingMaxTokens <= OpenAIClusterRouter.maxGenerationTokens
+                incomingPromptCount > 0,
+                incomingPromptCount <= ServeCommand.maxPromptTokens,
+                incomingMaxTokens > 0,
+                incomingMaxTokens <= OpenAIClusterRouter.maxGenerationTokens
             else { throw ServeControlError.invalidFrame("invalid request bounds") }
             requestID = incomingRequest
             chunkCount = incomingChunks
@@ -255,9 +257,9 @@ public struct ServeControlAssembler: Sendable {
             active = true
         } else {
             guard incomingRequest == requestID,
-                  incomingChunks == chunkCount,
-                  incomingPromptCount == promptCount,
-                  incomingMaxTokens == maxTokens
+                incomingChunks == chunkCount,
+                incomingPromptCount == promptCount,
+                incomingMaxTokens == maxTokens
             else { throw ServeControlError.invalidFrame("request identity changed between chunks") }
         }
         let expectedIndex = promptIDs.count / ServeCommand.controlTokensPerFrame
@@ -446,8 +448,8 @@ public enum ServeCommand {
         guard promptCount > 0 else { throw OpenAIServerError.invalidRequest("prompt produced no tokens") }
         guard promptCount <= maxPromptTokens else { throw OpenAIServerError.payloadTooLarge(promptCount) }
         guard promptCount <= maxContextLength,
-              maxTokens > 0,
-              maxTokens <= maxContextLength - promptCount
+            maxTokens > 0,
+            maxTokens <= maxContextLength - promptCount
         else {
             throw OpenAIServerError.invalidRequest(
                 "prompt tokens plus max_tokens exceed the \(maxContextLength)-token context"
@@ -486,9 +488,11 @@ public enum ServeCommand {
         let fastAudit = DistributedLayerExecutor.fastAuditEnabled
         runtime.backend.enableTimingLedger = profileDecode
         try validateContext(promptCount: promptIDs.count, maxTokens: maxTokens, maxContextLength: config.maxContextLength)
-        let prefixCacheEnabled = ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] == "1"
+        let prefixCacheEnabled =
+            ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] == "1"
             && mediaEmbeddings.isEmpty && mtpDraftK == 0 && promptIDs.count >= 2
-        let cachedPrefixLen = prefixCacheEnabled
+        let cachedPrefixLen =
+            prefixCacheEnabled
             ? runtime.backend.tryRestorePrefixCache(matching: promptIDs)
             : 0
         if cachedPrefixLen == 0 {
@@ -574,10 +578,11 @@ public enum ServeCommand {
         }
         let prefillWallMs = Double(DispatchTime.now().uptimeNanoseconds &- prefillWallStart) / 1_000_000.0
         if fastAudit && runtime.rank.rawValue == 0 {
-            print(String(
-                format: "[TP4-TTFT rank=0] prompt_tok=%d prefill_ms=%.2f ane_pf=%llu",
-                promptIDs.count, prefillWallMs, runtime.backend.anePrefillBatchTelemetry
-            ))
+            print(
+                String(
+                    format: "[TP4-TTFT rank=0] prompt_tok=%d prefill_ms=%.2f ane_pf=%llu",
+                    promptIDs.count, prefillWallMs, runtime.backend.anePrefillBatchTelemetry
+                ))
             fflush(stdout)
         }
         try append(last)
@@ -602,7 +607,9 @@ public enum ServeCommand {
         while !stopped, generated.count < maxTokens {
             if causalEnabled {
                 cp.setCurrentDecodeToken(decodeStepOrdinal)
-                cp.record(op: .tokenStep, flags: CausalEventFlags.start, layer: 0xFF, tokenPos: UInt32(decodeStepOrdinal), auxID: UInt32(runner.nextPosition))
+                cp.record(
+                    op: .tokenStep, flags: CausalEventFlags.start, layer: 0xFF, tokenPos: UInt32(decodeStepOrdinal),
+                    auxID: UInt32(runner.nextPosition))
             }
             let emitted: [DistributedModelStepResult]
             let draftCount = mtpDraftCount(
@@ -713,7 +720,9 @@ public enum ServeCommand {
                 emitted = [try runner.decode()]
             }
             if causalEnabled {
-                cp.record(op: .tokenStep, flags: CausalEventFlags.end, layer: 0xFF, tokenPos: UInt32(decodeStepOrdinal), auxID: UInt32(emitted.first?.outputToken ?? 0))
+                cp.record(
+                    op: .tokenStep, flags: CausalEventFlags.end, layer: 0xFF, tokenPos: UInt32(decodeStepOrdinal),
+                    auxID: UInt32(emitted.first?.outputToken ?? 0))
                 decodeStepOrdinal += 1
             }
             for step in emitted {
@@ -740,10 +749,11 @@ public enum ServeCommand {
             let tag = ProcessInfo.processInfo.environment["TTDD_CAUSAL_TAG"] ?? "causal"
             let outDir = ttddRoot.appending(path: relDir, directoryHint: .isDirectory)
             try cp.serialize(toDirectory: outDir, tag: tag)
-            print(String(
-                format: "[TP4-CAUSAL rank=%d] events=%d ts_overhead=%.2f ns dir=%@ tag=%@",
-                runtime.rank.rawValue, cp.recordedEventCount, cp.measuredTimestampOverheadNs, outDir.path, tag
-            ))
+            print(
+                String(
+                    format: "[TP4-CAUSAL rank=%d] events=%d ts_overhead=%.2f ns dir=%@ tag=%@",
+                    runtime.rank.rawValue, cp.recordedEventCount, cp.measuredTimestampOverheadNs, outDir.path, tag
+                ))
             fflush(stdout)
         }
         if fastAudit && !profileDecode {
@@ -757,22 +767,25 @@ public enum ServeCommand {
             let aneCount = runtime.backend.aneSpecTelemetry
             let syncTel = runtime.backend.gpuSyncTelemetry
             let missTel = runtime.backend.missSchedulerTelemetry
-            let activeSyncWaits: UInt64 = switch syncTel.mode {
-            case .ticketBuffer: syncTel.ticketBufferWaits
-            case .sharedEvent: syncTel.sharedEventWaits
-            case .statusSpin: syncTel.statusSpinWaits
-            }
+            let activeSyncWaits: UInt64 =
+                switch syncTel.mode {
+                case .ticketBuffer: syncTel.ticketBufferWaits
+                case .sharedEvent: syncTel.sharedEventWaits
+                case .statusSpin: syncTel.statusSpinWaits
+                }
             let snap = runtime.executor.fastAuditSnapshot(decToks: decToks)
-            print(String(
-                format: "[TP4-FAST rank=%d] wall=%.2f ms/tok (%.2f tok/s) hits=%llu/%llu l2=%llu/%llu(ins=%llu) pf=%d/%d(-%d) ane=%llu sync=%@:%llu(to=%llu) missSched=epf:%llu,w1:%llu/%llu | %@",
-                runtime.rank.rawValue, wallMs, 1000.0 / wallMs,
-                cacheTel.hits, max(1, cacheTel.hits + cacheTel.misses),
-                l2Tel.hits, max(1, l2Tel.hits + l2Tel.misses), l2Tel.inserts,
-                pfTel.served, pfTel.scheduled, pfCanc, aneCount,
-                syncTel.mode.rawValue, activeSyncWaits, syncTel.timeoutFallbacks,
-                missTel.earlyPrefetchLaunches, missTel.wave1Dispatches, missTel.wave1Slices,
-                snap
-            ))
+            print(
+                String(
+                    format:
+                        "[TP4-FAST rank=%d] wall=%.2f ms/tok (%.2f tok/s) hits=%llu/%llu l2=%llu/%llu(ins=%llu) pf=%d/%d(-%d) ane=%llu sync=%@:%llu(to=%llu) missSched=epf:%llu,w1:%llu/%llu | %@",
+                    runtime.rank.rawValue, wallMs, 1000.0 / wallMs,
+                    cacheTel.hits, max(1, cacheTel.hits + cacheTel.misses),
+                    l2Tel.hits, max(1, l2Tel.hits + l2Tel.misses), l2Tel.inserts,
+                    pfTel.served, pfTel.scheduled, pfCanc, aneCount,
+                    syncTel.mode.rawValue, activeSyncWaits, syncTel.timeoutFallbacks,
+                    missTel.earlyPrefetchLaunches, missTel.wave1Dispatches, missTel.wave1Slices,
+                    snap
+                ))
             fflush(stdout)
         }
         if profileDecode {
@@ -790,11 +803,13 @@ public enum ServeCommand {
             }
             var lines: [String] = []
             let pfTel = runtime.backend.prefetchTelemetry
-            lines.append(String(
-                format: "[TP4-AUDIT rank=%d] dec_tok=%d wall=%.2f ms/tok (%.2f tok/s) cache_hit=%.1f%% (%llu/%llu) miss_mb=%.2f MB/tok prefetch=%d/%d",
-                runtime.rank.rawValue, decToks, wallMsPerTok, 1000.0 / wallMsPerTok,
-                hitPct, cacheTel.hits, totalLookups, missMBPerTok, pfTel.served, pfTel.scheduled
-            ))
+            lines.append(
+                String(
+                    format:
+                        "[TP4-AUDIT rank=%d] dec_tok=%d wall=%.2f ms/tok (%.2f tok/s) cache_hit=%.1f%% (%llu/%llu) miss_mb=%.2f MB/tok prefetch=%d/%d",
+                    runtime.rank.rawValue, decToks, wallMsPerTok, 1000.0 / wallMsPerTok,
+                    hitPct, cacheTel.hits, totalLookups, missMBPerTok, pfTel.served, pfTel.scheduled
+                ))
             let stepSummary = steps.sorted { $0.value > $1.value }
                 .map { String(format: "%@=%.2f", $0.key, $0.value * 1000.0 / Double(decToks)) }
                 .joined(separator: " ")
@@ -818,18 +833,21 @@ public enum ServeCommand {
                 }.joined(separator: " ")
                 let tw = Double(totalWall) / 1_000_000.0 / Double(decToks)
                 let tg = Double(totalGPU) / 1_000_000.0 / Double(decToks)
-                lines.append(String(
-                    format: "[TP4-GPU rank=%d ms/tok] total_calls=%.1f total_gpu=%.2f total_wall=%.2f total_host_ovh=%.2f | %@",
-                    runtime.rank.rawValue, Double(totalCalls) / Double(decToks), tg, tw, tw - tg, gpuSummary
-                ))
+                lines.append(
+                    String(
+                        format: "[TP4-GPU rank=%d ms/tok] total_calls=%.1f total_gpu=%.2f total_wall=%.2f total_host_ovh=%.2f | %@",
+                        runtime.rank.rawValue, Double(totalCalls) / Double(decToks), tg, tw, tw - tg, gpuSummary
+                    ))
             }
             print(lines.joined(separator: "\n"))
             fflush(stdout)
         }
         if promptLookupK > 0 && runtime.rank.rawValue == 0 && lookupRounds > 0 {
             let pct = lookupProposed > 0 ? Double(lookupAccepted) * 100.0 / Double(lookupProposed) : 0.0
-            print(String(format: "[prompt-lookup] rounds=%d accepted=%d/%d (%.1f%%) total_gen=%d",
-                         lookupRounds, lookupAccepted, lookupProposed, pct, generated.count))
+            print(
+                String(
+                    format: "[prompt-lookup] rounds=%d accepted=%d/%d (%.1f%%) total_gen=%d",
+                    lookupRounds, lookupAccepted, lookupProposed, pct, generated.count))
             fflush(stdout)
         }
         return (generated, stopped ? .stop : .length)
@@ -866,10 +884,11 @@ public enum ServeCommand {
             heapParts.append(String(format: "heap=%.1f/%.1f MiB", Double(h.usedSize) / 1_048_576.0, Double(h.size) / 1_048_576.0))
         }
         let heapInfo = heapParts.isEmpty ? "" : ", " + heapParts.joined(separator: ", ")
-        print(String(
-            format: "[serve rank=%d] dense + %d expert slices prewarmed in %.1f ms (mtl_alloc=%.1f/%.1f MiB%@)",
-            options.rank.rawValue, prewarmedExperts, prewarmMs, mtlMiB, maxWsMiB, heapInfo
-        ))
+        print(
+            String(
+                format: "[serve rank=%d] dense + %d expert slices prewarmed in %.1f ms (mtl_alloc=%.1f/%.1f MiB%@)",
+                options.rank.rawValue, prewarmedExperts, prewarmMs, mtlMiB, maxWsMiB, heapInfo
+            ))
         fflush(stdout)
         guard let rootRank = Rank(rawValue: 0) else {
             throw RunModelCLIError.invalidOptionValue("--rank", "invalid root rank")
@@ -908,7 +927,7 @@ public enum ServeCommand {
                         continue
                     case .request(let request):
                         let mediaEmbeddings = try broadcastMediaEmbeddings(
-                            positions: [], rows: [],
+                            positions: [], rows: [], promptCount: request.promptIDs.count,
                             transport: runtime.coordinatedTransport, root: rootRank
                         )
                         _ = try withRequestWatchdog(
@@ -1002,7 +1021,7 @@ public enum ServeCommand {
                             try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
                         }
                         let mediaEmbeddings = try broadcastMediaEmbeddings(
-                            positions: mediaPositions, rows: mediaRows,
+                            positions: mediaPositions, rows: mediaRows, promptCount: promptIDs.count,
                             transport: runtime.coordinatedTransport, root: rootRank
                         )
                         return try executeRequest(
@@ -1092,20 +1111,32 @@ public enum ServeCommand {
     private static func broadcastMediaEmbeddings(
         positions: [Int],
         rows: [[Float]],
+        promptCount: Int,
         transport: any DistributedRunnerTransporting,
         root: Rank
     ) throws -> [Int: [Float16]] {
+        guard (1...maxPromptTokens).contains(promptCount), positions.count <= promptCount,
+            positions.count == rows.count, rows.allSatisfy({ $0.count == 2_560 })
+        else { throw OpenAIServerError.invalidRequest("invalid media geometry") }
         var header = [Float](repeating: 0, count: controlFrameLength)
         header[0] = Float(positions.count)
         let inlineCount = min(positions.count, controlFrameLength - 1)
         for i in 0..<inlineCount { header[1 + i] = Float(positions[i]) }
         try transport.broadcastFP32(&header, root: root)
-        let total = Int(header[0])
+        guard let total = Int(exactly: header[0]), (0...promptCount).contains(total) else {
+            throw OpenAIServerError.invalidRequest("invalid media count")
+        }
         guard total > 0 else { return [:] }
+        func position(_ value: Float) throws -> Int {
+            guard let index = Int(exactly: value), (0..<promptCount).contains(index) else {
+                throw OpenAIServerError.invalidRequest("invalid media position")
+            }
+            return index
+        }
         var allPositions: [Int] = []
         allPositions.reserveCapacity(total)
         let firstChunk = min(total, controlFrameLength - 1)
-        for i in 0..<firstChunk { allPositions.append(Int(header[1 + i])) }
+        for i in 0..<firstChunk { allPositions.append(try position(header[1 + i])) }
         var offset = firstChunk
         while offset < total {
             var posFrame = [Float](repeating: 0, count: controlFrameLength)
@@ -1114,8 +1145,11 @@ public enum ServeCommand {
                 for i in 0..<chunk { posFrame[i] = Float(positions[offset + i]) }
             }
             try transport.broadcastFP32(&posFrame, root: root)
-            for i in 0..<chunk { allPositions.append(Int(posFrame[i])) }
+            for i in 0..<chunk { allPositions.append(try position(posFrame[i])) }
             offset += chunk
+        }
+        guard Set(allPositions).count == total else {
+            throw OpenAIServerError.invalidRequest("duplicate media position")
         }
         var result: [Int: [Float16]] = [:]
         result.reserveCapacity(total)
@@ -1146,9 +1180,9 @@ public enum ServeCommand {
         let imagePadIDs = tokenizer.encode(Qwen38VisionEncoder.imagePadToken)
         let videoPadIDs = tokenizer.encode(Qwen38VisionEncoder.videoPadToken)
         guard let vsID = visionStartIDs.first,
-              let veID = visionEndIDs.first,
-              let imgPadID = imagePadIDs.first,
-              let vidPadID = videoPadIDs.first
+            let veID = visionEndIDs.first,
+            let imgPadID = imagePadIDs.first,
+            let vidPadID = videoPadIDs.first
         else {
             throw OpenAIServerError.invalidRequest("tokenizer missing Qwen vision special tokens")
         }
@@ -1184,21 +1218,18 @@ public enum ServeCommand {
                     tokens.append(veID)
                 }
             case .video(let data):
-                final class Box: @unchecked Sendable {
-                    var result: Result<EncodedVideo, Error>?
-                }
-                let box = Box()
+                let box = ExecutionResultBox<EncodedVideo>()
                 let sem = DispatchSemaphore(value: 0)
                 Task.detached {
                     do {
-                        box.result = .success(try await Qwen38VisionEncoder.encode(video: data, packagesRoot: packagesRoot))
+                        box.set(.success(try await Qwen38VisionEncoder.encode(video: data, packagesRoot: packagesRoot)))
                     } catch {
-                        box.result = .failure(error)
+                        box.set(.failure(error))
                     }
                     sem.signal()
                 }
                 sem.wait()
-                let video = try box.result!.get()
+                let video = try box.get()
                 for g in 0..<video.groupCount {
                     let ts = String(format: "<%.1f seconds>", video.timestamps[g])
                     tokens.append(contentsOf: tokenizer.encode(ts))

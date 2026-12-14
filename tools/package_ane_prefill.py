@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Package qualified ANE prefill models and their rank-local artifact index."""
+
 import argparse
 import json
 from pathlib import Path
@@ -27,22 +28,31 @@ SOURCES = {
     ".runtime/ane-prefill/shared-up-l0.mlmodelc": (0, "mlp.shared_expert.up_proj.weight"),
 }
 STAGE_VALUES = {
-    "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight",
-    "self_attn.o_proj.weight", "self_attn.indexer.index_q_proj.weight",
-    "self_attn.indexer.index_k_proj.weight", "linear_attn.in_proj_qkv.weight",
-    "linear_attn.in_proj_z.weight", "linear_attn.out_proj.weight",
+    "self_attn.q_proj.weight",
+    "self_attn.k_proj.weight",
+    "self_attn.v_proj.weight",
+    "self_attn.o_proj.weight",
+    "self_attn.indexer.index_q_proj.weight",
+    "self_attn.indexer.index_k_proj.weight",
+    "linear_attn.in_proj_qkv.weight",
+    "linear_attn.in_proj_z.weight",
+    "linear_attn.out_proj.weight",
     "attn_hyper_connection.input_mix_weight_down.weight",
     "attn_hyper_connection.input_mix_weight_up.weight",
     "mlp_hyper_connection.input_mix_weight_down.weight",
     "mlp_hyper_connection.input_mix_weight_up.weight",
-    "mlp.gate.weight", "mlp.shared_expert_gate.weight",
-    "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight",
+    "mlp.gate.weight",
+    "mlp.shared_expert_gate.weight",
+    "mlp.shared_expert.up_proj.weight",
+    "mlp.shared_expert.down_proj.weight",
 }
 EXPORT_STAGES = {spec[0]: name for name, spec in export_ane_qsa.PROJECTION_SPECS.items()}
-EXPORT_STAGES.update({
-    "mlp.shared_expert.up_proj.weight": "moeSharedUp",
-    "mlp.shared_expert.down_proj.weight": "moeSharedDown",
-})
+EXPORT_STAGES.update(
+    {
+        "mlp.shared_expert.up_proj.weight": "moeSharedUp",
+        "mlp.shared_expert.down_proj.weight": "moeSharedDown",
+    }
+)
 LAYER_PATTERN = re.compile(r"^model\.language_model\.layers\.(\d+)\.")
 SHAPE_PATTERN = re.compile(r"^\[(\d+),\s*(\d+)\]$")
 
@@ -108,14 +118,16 @@ def main():
         output_batch, output_rows = schema_dimensions(output_schema)
         if batch != output_batch or input_schema["dataType"] != "Float16" or output_schema["dataType"] != "Float16":
             raise ValueError(f"invalid model schema in {source}")
-        entries.append({
-            "tensor": tensor,
-            "layer": expected_layer,
-            "stage": stage,
-            "inputCols": input_cols,
-            "outputRows": output_rows,
-            "batchSize": batch,
-        })
+        entries.append(
+            {
+                "tensor": tensor,
+                "layer": expected_layer,
+                "stage": stage,
+                "inputCols": input_cols,
+                "outputRows": output_rows,
+                "batchSize": batch,
+            }
+        )
         destinations.append((source, f"{expected_layer}-{stage}.mlmodelc"))
     args.output_root.mkdir(parents=True, exist_ok=True)
     rank_dir = args.output_root / f"rank{args.rank}"
@@ -123,9 +135,7 @@ def main():
     for source, name in destinations:
         shutil.copytree(source, rank_dir / name)
     entries.sort(key=lambda entry: (entry["layer"], entry["stage"]))
-    (args.output_root / f"rank{args.rank}.json").write_text(
-        json.dumps(entries, indent=2, sort_keys=True) + "\n"
-    )
+    (args.output_root / f"rank{args.rank}.json").write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n")
     print(json.dumps({"rank": args.rank, "packageDigest": digest, "artifacts": len(entries)}))
 
 

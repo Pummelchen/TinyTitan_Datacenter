@@ -8,7 +8,7 @@ import MetalBackend
 
 final class DistributedProductionRunnerTests: XCTestCase {
     func testFullScaleRunnerCheckpointHasSingleBoundedBackendState() throws {
-        let fixture = DistributedBackendFixture(configuration: .fullScale)
+        let fixture = try DistributedBackendFixture(configuration: .fullScale)
         let configuration = fixture.configuration
         let backend = try fixture.makeBackend(cacheCapacity: 2240)
         // KV8 is growable: the state allocates the initial window and grows on
@@ -51,8 +51,8 @@ final class DistributedProductionRunnerTests: XCTestCase {
     }
 
     func testBatchAndScalarPrefillUseTheCheckpointedExpertCache() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
-        let slice = try SlicedExpertLayout().routedSlice(layer: 0, expert: 0, rank: Rank(rawValue: 0)!)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
+        let slice = try SlicedExpertLayout().routedSlice(layer: 0, expert: 0, rank: Rank.zero)
         let record = DistributedBackendFixture.q4Record(slice: slice, hiddenDim: 64, seed: 33)
         try fixture.addExpert(layer: 0, expert: 0, slice: slice, record: record)
         let backend = try fixture.makeBackend(cacheCapacity: 32)
@@ -132,7 +132,8 @@ final class DistributedProductionRunnerTests: XCTestCase {
                     layerExecutor: executor, backend: runnerBackend
                 )
                 let saved = try runner.checkpoint()
-                let descriptor = component == "backend"
+                let descriptor =
+                    component == "backend"
                     ? saved.backendDescriptor : saved.layerDescriptor
                 let incomplete = DistributedCheckpointDescriptor(
                     rank: missingField == "rank" ? nil : descriptor.rank,
@@ -176,9 +177,10 @@ final class DistributedProductionRunnerTests: XCTestCase {
         let runnerBackend = DistributedProductionRunnerBackend(
             backend: backend, transport: SyntheticRunnerTransport()
         )
-        var object = try PropertyListSerialization.propertyList(
-            from: runnerBackend.captureFullState(), options: [], format: nil
-        ) as! [String: Any]
+        var object = try XCTUnwrap(
+            PropertyListSerialization.propertyList(
+                from: runnerBackend.captureFullState(), options: [], format: nil
+            ) as? [String: Any])
         backend.state.currentPosition = 1
         object["backendState"] = try backend.captureFullState()
         let malformed = try PropertyListSerialization.data(
@@ -189,7 +191,7 @@ final class DistributedProductionRunnerTests: XCTestCase {
     }
 
     func testProductionEmbeddingReadsOwnerRowAndBroadcastsFP32() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity, rank: 1)
+        let fixture = try DistributedBackendFixture(configuration: .parity, rank: 1)
         let tiles = DistributedBackendFixture.q8(rows: 1, columns: 64, seed: 91)
         try fixture.addQ8(
             named: "model.language_model.embed_tokens.weight", rows: 1, columns: 64,
@@ -206,7 +208,7 @@ final class DistributedProductionRunnerTests: XCTestCase {
 
         let output = try backend.embedding(token: 3)
 
-        XCTAssertEqual(transport.broadcastRoots, [Rank(rawValue: 1)!])
+        XCTAssertEqual(transport.broadcastRoots, [Rank.one])
         XCTAssertEqual(output.count, 256)
         for column in 0..<64 {
             let group = column / 64
@@ -219,7 +221,7 @@ final class DistributedProductionRunnerTests: XCTestCase {
     }
 
     func testProductionPLEUsesPreviousTokenHistoryAcrossSteps() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
         let prefix = "model.language_model.layers.1.ple"
         try fixture.addQ8(
             named: prefix + ".key_proj.weight", rows: 256, columns: 2560,
@@ -274,7 +276,7 @@ final class DistributedProductionRunnerTests: XCTestCase {
     }
 
     func testProductionFinalDecisionUsesFinalHCAndShardedGlobalArgmax() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
         let prefix = "model.language_model.hyper_connection_mixer"
         let wide = 256
         let norm = (0..<wide).map { BF16.fromFloat(0.8 + Float($0 % 5) * 0.02) }

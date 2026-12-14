@@ -16,13 +16,15 @@ final class ResidentBuffer: @unchecked Sendable {
         fileURL: URL, fileOffset: UInt64, residentSize: UInt64,
         device: MTLDevice, fileDescriptor: Int32? = nil
     ) throws {
-        let handle = fileDescriptor.map { fcntl($0, F_DUPFD_CLOEXEC, 0) }
+        let handle =
+            fileDescriptor.map { fcntl($0, F_DUPFD_CLOEXEC, 0) }
             ?? open(fileURL.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
         guard handle >= 0 else { throw ModelError.posixFailed(call: "open resident weights", errno: errno) }
         var info = stat()
         let (end, overflow) = fileOffset.addingReportingOverflow(residentSize)
         guard fstat(handle, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-              info.st_size >= 0, residentSize > 0, !overflow, end <= UInt64(info.st_size) else {
+            info.st_size >= 0, residentSize > 0, !overflow, end <= UInt64(info.st_size)
+        else {
             close(handle)
             throw ModelError.indexCorrupt(detail: "resident range exceeds the weights file")
         }
@@ -57,10 +59,12 @@ final class ResidentBuffer: @unchecked Sendable {
                 throw ModelError.posixFailed(call: "mmap resident tensor", errno: errno)
             }
             _ = posix_madvise(address, byteCount, POSIX_MADV_RANDOM)
-            guard let buffer = device.makeBuffer(
-                bytesNoCopy: address, length: byteCount, options: .storageModeShared,
-                deallocator: { pointer, count in munmap(pointer, count) }
-            ) else {
+            guard
+                let buffer = device.makeBuffer(
+                    bytesNoCopy: address, length: byteCount, options: .storageModeShared,
+                    deallocator: { pointer, count in munmap(pointer, count) }
+                )
+            else {
                 munmap(address, byteCount)
                 throw ModelError.residentBufferWrapFailed
             }

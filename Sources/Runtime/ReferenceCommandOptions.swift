@@ -36,7 +36,13 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
         var index = 0
         while index < arguments.count {
             let flag = arguments[index]
-            guard ["--source", "--prompt", "--token-ids", "--trace", "--capture-stream", "--capture", "--max-new", "--chunk-size", "--trace-mode", "--trace-positions", "--trace-max-entries", "--trace-max-bytes", "--trace-max-selections", "--trace-max-selected-positions"].contains(flag), index + 1 < arguments.count else {
+            guard
+                [
+                    "--source", "--prompt", "--token-ids", "--trace", "--capture-stream", "--capture", "--max-new", "--chunk-size",
+                    "--trace-mode", "--trace-positions", "--trace-max-entries", "--trace-max-bytes", "--trace-max-selections",
+                    "--trace-max-selected-positions"
+                ].contains(flag), index + 1 < arguments.count
+            else {
                 throw ReferenceCommandError.invalidArguments("unknown or incomplete option")
             }
             let value = arguments[index + 1]
@@ -93,7 +99,8 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
             index += 2
         }
         guard let source, let trace, (prompt == nil) != (tokenText == nil) else {
-            throw ReferenceCommandError.invalidArguments("require --source, --trace or --capture-stream, and exactly one of --prompt or --token-ids")
+            throw ReferenceCommandError.invalidArguments(
+                "require --source, --trace or --capture-stream, and exactly one of --prompt or --token-ids")
         }
         let tokenIDs: [Int]?
         if let tokenText {
@@ -104,7 +111,9 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
                 return token
             }
             guard tokenIDs?.isEmpty == false else { throw ReferenceCommandError.invalidArguments("empty token IDs") }
-        } else { tokenIDs = nil }
+        } else {
+            tokenIDs = nil
+        }
         if streamsCapture, traceMode != "bounded" || capture != nil {
             throw ReferenceCommandError.invalidArguments("--capture-stream requires bounded tracing and is the sole output")
         }
@@ -113,7 +122,8 @@ public struct ReferenceCommandOptions: Equatable, Sendable {
                 throw ReferenceCommandError.invalidArguments("trace positions and budgets require bounded mode")
             }
         }
-        let tracePolicy: ReferenceTrace.RetentionPolicy = traceMode == "bounded"
+        let tracePolicy: ReferenceTrace.RetentionPolicy =
+            traceMode == "bounded"
             ? .bounded(
                 selectedPositions: selectedPositions ?? [0, 1, 2, 3],
                 limits: ReferenceTrace.TraceLimits(

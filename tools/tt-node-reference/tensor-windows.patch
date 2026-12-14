@@ -1,6 +1,6 @@
 --- a/sources/Engines/Qwen38FlashNext/ModelIO/ResidentBuffer.swift
 +++ b/sources/Engines/Qwen38FlashNext/ModelIO/ResidentBuffer.swift
-@@ -3,100 +3,69 @@
+@@ -3,100 +3,73 @@
  import Metal
  import TinyTitanCore
  
@@ -36,13 +36,19 @@
 +        device: MTLDevice, fileDescriptor: Int32? = nil
      ) throws {
 -        let pageSize = Int(getpagesize())
-+        let handle = fileDescriptor.map { fcntl($0, F_DUPFD_CLOEXEC, 0) }
-+            ?? open(fileURL.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+-
+-        let fd =
++        let handle =
+             fileDescriptor.map { fcntl($0, F_DUPFD_CLOEXEC, 0) }
+             ?? open(fileURL.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+-        guard fd >= 0 else { throw ModelError.posixFailed(call: "open(\(fileURL.path))", errno: errno) }
+-        defer { close(fd) }
 +        guard handle >= 0 else { throw ModelError.posixFailed(call: "open resident weights", errno: errno) }
 +        var info = stat()
 +        let (end, overflow) = fileOffset.addingReportingOverflow(residentSize)
 +        guard fstat(handle, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-+              info.st_size >= 0, residentSize > 0, !overflow, end <= UInt64(info.st_size) else {
++            info.st_size >= 0, residentSize > 0, !overflow, end <= UInt64(info.st_size)
++        else {
 +            close(handle)
 +            throw ModelError.indexCorrupt(detail: "resident range exceeds the weights file")
 +        }
@@ -52,12 +58,6 @@
 +        self.device = device
 +    }
  
--        let fd =
--            fileDescriptor.map { fcntl($0, F_DUPFD_CLOEXEC, 0) }
--            ?? open(fileURL.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
--        guard fd >= 0 else { throw ModelError.posixFailed(call: "open(\(fileURL.path))", errno: errno) }
--        defer { close(fd) }
--
 -        var info = stat()
 -        guard fstat(fd, &info) == 0 else {
 -            throw ModelError.posixFailed(call: "fstat(\(fileURL.path))", errno: errno)
@@ -116,7 +116,11 @@
 -        if ProcessInfo.processInfo.environment["TINYTITAN_NO_PIN"] == nil {
 -            if mlock(base, mappedLen) != 0 {
 -                // ignore — the pin is best-effort
--            }
++        let buffer = try windows.value(for: window) {
++            let mapping = mmap(nil, byteCount, PROT_READ, MAP_PRIVATE, fd, off_t(window.key.fileOffset))
++            guard mapping != MAP_FAILED, let address = mapping else {
++                throw ModelError.posixFailed(call: "mmap resident tensor", errno: errno)
+             }
 -        }
 -
 -        let sliceStart = base.advanced(by: sliceShift)
@@ -136,16 +140,13 @@
 -            )
 -        else {
 -            munmap(base, mappedLen)
-+        let buffer = try windows.value(for: window) {
-+            let mapping = mmap(nil, byteCount, PROT_READ, MAP_PRIVATE, fd, off_t(window.key.fileOffset))
-+            guard mapping != MAP_FAILED, let address = mapping else {
-+                throw ModelError.posixFailed(call: "mmap resident tensor", errno: errno)
-+            }
 +            _ = posix_madvise(address, byteCount, POSIX_MADV_RANDOM)
-+            guard let buffer = device.makeBuffer(
-+                bytesNoCopy: address, length: byteCount, options: .storageModeShared,
-+                deallocator: { pointer, count in munmap(pointer, count) }
-+            ) else {
++            guard
++                let buffer = device.makeBuffer(
++                    bytesNoCopy: address, length: byteCount, options: .storageModeShared,
++                    deallocator: { pointer, count in munmap(pointer, count) }
++                )
++            else {
 +                munmap(address, byteCount)
                  throw ModelError.residentBufferWrapFailed
              }

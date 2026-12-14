@@ -16,7 +16,7 @@ extension MetalOps {
         tokenCount N: Int
     ) throws {
         guard M > 0, M <= Int(UInt32.max), K > 0, K % 64 == 0, K <= Int(UInt32.max),
-              N > 0, N <= Int(UInt32.max)
+            N > 0, N <= Int(UInt32.max)
         else { throw MetalBackendError.invalidShape("Q8 GEMM dimensions") }
         let tileBytes = try PrefillValidation.product(M, K / 64, 68, label: "Q8 GEMM tiles")
         let inputBytes = try PrefillValidation.product(N, K, 4, label: "Q8 GEMM input")
@@ -73,7 +73,7 @@ extension MetalOps {
         tokenCount N: Int
     ) throws {
         guard M > 0, M <= Int(UInt32.max), K > 0, K % 4 == 0, K <= Int(UInt32.max),
-              N > 0, N <= Int(UInt32.max)
+            N > 0, N <= Int(UInt32.max)
         else { throw MetalBackendError.invalidShape("BF16 GEMM dimensions") }
         let weightBytes = try PrefillValidation.product(M, K, 2, label: "BF16 GEMM weights")
         let inputBytes = try PrefillValidation.product(N, K, 4, label: "BF16 GEMM input")
@@ -131,10 +131,13 @@ extension MetalOps {
         try PrefillValidation.buffer(out, offset: outOffset, byteCount: outputBytes, alignment: 4, label: "Q4 expert output")
         try PrefillValidation.buffer(batch.hidden, offset: 0, byteCount: hiddenBytes, alignment: 4, label: "Q4 expert hidden")
         try PrefillValidation.buffer(batch.slices, offset: 0, byteCount: plan.slices.count * 24, alignment: 4, label: "Q4 slices")
-        try PrefillValidation.buffer(batch.expertHitOffsets, offset: 0, byteCount: plan.expertHitOffsets.count * 4, alignment: 4, label: "Q4 expert offsets")
+        try PrefillValidation.buffer(
+            batch.expertHitOffsets, offset: 0, byteCount: plan.expertHitOffsets.count * 4, alignment: 4, label: "Q4 expert offsets")
         try PrefillValidation.buffer(batch.hits, offset: 0, byteCount: plan.hits.count * 16, alignment: 4, label: "Q4 hits")
-        try PrefillValidation.buffer(batch.tokenRouteOffsets, offset: 0, byteCount: plan.tokenRouteOffsets.count * 4, alignment: 4, label: "Q4 token offsets")
-        try PrefillValidation.buffer(batch.tokenRoutes, offset: 0, byteCount: plan.tokenRoutes.count * 16, alignment: 4, label: "Q4 token routes")
+        try PrefillValidation.buffer(
+            batch.tokenRouteOffsets, offset: 0, byteCount: plan.tokenRouteOffsets.count * 4, alignment: 4, label: "Q4 token offsets")
+        try PrefillValidation.buffer(
+            batch.tokenRoutes, offset: 0, byteCount: plan.tokenRoutes.count * 16, alignment: 4, label: "Q4 token routes")
 
         for descriptor in plan.slices {
             let gateUpOffset = try PrefillValidation.offset(slabOffset, descriptor.gateUpByteOffset, label: "Q4 gate/up offset")
@@ -248,7 +251,7 @@ enum PrefillValidation {
         label: String
     ) throws {
         guard offset >= 0, offset % alignment == 0, byteCount >= 0,
-              offset <= buffer.length, byteCount <= buffer.length - offset
+            offset <= buffer.length, byteCount <= buffer.length - offset
         else { throw MetalBackendError.invalidShape("\(label) buffer range") }
     }
 }

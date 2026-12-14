@@ -9,7 +9,7 @@ final class PackageWriterTests: XCTestCase {
             .appendingPathComponent("ttdd-writer-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let writer = try V3PackageWriter(root: root)
-        let owner = Rank(rawValue: 0)!
+        let owner = Rank.zero
         try writer.write(
             Data([1]), tensor: "first", shape: [1], logicalRange: nil,
             payloadPath: "payloads/dense.bin", owner: owner

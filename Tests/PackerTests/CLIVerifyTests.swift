@@ -14,10 +14,11 @@ final class CLIVerifyTests: XCTestCase {
 
         XCTAssertEqual(result.status, 0, result.stderr)
         XCTAssertTrue(result.stderr.isEmpty, result.stderr)
-        let expected = try manifests.map { manifest in
-            let digest = try XCTUnwrap(manifest.clusterIdentity.nodePackageDigests[manifest.node])
-            return "verified \(manifest.node.name) rank=\(manifest.rank.rawValue) package=\(digest.hex)"
-        } + ["cluster digest=\(try manifests[0].clusterIdentity.canonicalDigest().hex)"]
+        let expected =
+            try manifests.map { manifest in
+                let digest = try XCTUnwrap(manifest.clusterIdentity.nodePackageDigests[manifest.node])
+                return "verified \(manifest.node.name) rank=\(manifest.rank.rawValue) package=\(digest.hex)"
+            } + ["cluster digest=\(try manifests[0].clusterIdentity.canonicalDigest().hex)"]
         XCTAssertEqual(result.stdout, expected.joined(separator: "\n") + "\n", result.stdout)
     }
 
@@ -28,7 +29,7 @@ final class CLIVerifyTests: XCTestCase {
             ["--packages", "--other"],
             ["--packages", "/tmp/a", "--packages", "/tmp/b"],
             ["--package", "/tmp/a"],
-            ["--packages", "/tmp/a", "extra"],
+            ["--packages", "/tmp/a", "extra"]
         ]
         for arguments in cases {
             let result = try runCLI(["verify"] + arguments)

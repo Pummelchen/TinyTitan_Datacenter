@@ -90,8 +90,8 @@ package final class VisionMetal: @unchecked Sendable {
             for row in 0..<rows {
                 let base = row * out
                 for index in 0..<out { y[base + index] += bias[index] }
-        }
-        return y
+            }
+            return y
         }
     }
 

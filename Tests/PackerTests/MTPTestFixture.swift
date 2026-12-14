@@ -53,7 +53,7 @@ struct MTPTestFixture {
         "mtp.layers.0.self_attn.q_proj.weight",
         "mtp.layers.0.self_attn.v_proj.weight",
         "mtp.pre_fc_norm_embedding.weight",
-        "mtp.pre_fc_norm_hidden.weight",
+        "mtp.pre_fc_norm_hidden.weight"
     ]
 
     static var tensors: [MTPTestTensor] {
@@ -86,7 +86,7 @@ struct MTPTestFixture {
                 object[tensor.name] = [
                     "dtype": tensor.dtype,
                     "shape": tensor.shape,
-                    "data_offsets": [cursor, end],
+                    "data_offsets": [cursor, end]
                 ]
                 cursor = end
             }

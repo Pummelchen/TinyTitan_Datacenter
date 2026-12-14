@@ -99,8 +99,8 @@ public final class UnshardedSessionState {
     public func appendQSA(layer: Int, keys: [Float], values: [Float], indexerKeys: [Float]) throws {
         guard geometry.qsaLayers.contains(layer) else { throw UnshardedStateError.invalidLayer(layer) }
         guard keys.count == geometry.qsaKVHeads * geometry.qsaHeadDim,
-              values.count == keys.count,
-              indexerKeys.count == geometry.indexerHeadDim
+            values.count == keys.count,
+            indexerKeys.count == geometry.indexerHeadDim
         else { throw UnshardedStateError.invalidShape("QSA layer \(layer)") }
         let state = qsa(layer: layer)
         state.keys.append(contentsOf: keys.map { Float16($0) })

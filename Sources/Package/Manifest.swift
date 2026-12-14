@@ -57,7 +57,7 @@ public struct NodePackageManifest: Equatable, Sendable {
         for placement in placements {
             if placement.logicalRange != nil {
                 guard placement.logicalDimension >= 0,
-                      placement.logicalDimension < placement.shape.dimensions.count
+                    placement.logicalDimension < placement.shape.dimensions.count
                 else { throw PackageError.invalidLogicalDimension(placement.logicalDimension) }
             }
             guard placement.payloadRange.isPayloadAligned else {
@@ -153,7 +153,8 @@ public struct NodePackageManifest: Equatable, Sendable {
             for entry in entries where entry.manifest.rank != entry.placement.authoritativeOwner {
                 let owner = byRange[entry.placement.logicalRange]?.first?.placement
                 guard owner?.authoritativeOwner == entry.placement.authoritativeOwner,
-                      owner?.physicalReplicas.contains(entry.manifest.rank) == true else {
+                    owner?.physicalReplicas.contains(entry.manifest.rank) == true
+                else {
                     throw PackageError.mismatchedPhysicalReplica(
                         tensor: tensor.rawValue, rank: entry.manifest.rank.rawValue
                     )
@@ -175,11 +176,12 @@ public struct NodePackageManifest: Equatable, Sendable {
                     }
                     let replica = replicaEntry.placement
                     guard matchingOnRank.count == 1,
-                          replica.shape == auth.shape,
-                          replica.logicalDimension == auth.logicalDimension,
-                          replica.authoritativeOwner == auth.authoritativeOwner,
-                          replica.physicalReplicas == auth.physicalReplicas,
-                          replica.consumers == auth.consumers else {
+                        replica.shape == auth.shape,
+                        replica.logicalDimension == auth.logicalDimension,
+                        replica.authoritativeOwner == auth.authoritativeOwner,
+                        replica.physicalReplicas == auth.physicalReplicas,
+                        replica.consumers == auth.consumers
+                    else {
                         throw PackageError.mismatchedPhysicalReplica(
                             tensor: tensor.rawValue,
                             rank: replicaRank.rawValue

@@ -47,10 +47,7 @@ def quantize_affine(value: np.ndarray, bits: int) -> tuple[np.ndarray, ...]:
     scale = scale.astype(ml_dtypes.bfloat16)
     bias = bias.astype(ml_dtypes.bfloat16)
     quantized = (
-        np.rint(
-            (grouped - bias.astype(np.float32)[..., None])
-            / scale.astype(np.float32)[..., None]
-        )
+        np.rint((grouped - bias.astype(np.float32)[..., None]) / scale.astype(np.float32)[..., None])
         .clip(0, levels)
         .astype(np.uint32)
         .reshape(value.shape)

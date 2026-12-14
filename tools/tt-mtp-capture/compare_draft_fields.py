@@ -21,19 +21,36 @@ import pathlib
 import struct
 
 ORDER = [
-    "target_hidden", "prefc_fused", "attention_input", "qpacked", "vraw",
-    "attention_output", "mlp_input", "route_ids", "route_weights",
-    "moe_output", "draft_residual", "mixer_output",
+    "target_hidden",
+    "prefc_fused",
+    "attention_input",
+    "qpacked",
+    "vraw",
+    "attention_output",
+    "mlp_input",
+    "route_ids",
+    "route_weights",
+    "moe_output",
+    "draft_residual",
+    "mixer_output",
 ]
 WIDTHS = {
-    "target_hidden": 10240, "prefc_fused": 2560, "attention_input": 2560,
-    "qpacked": 12288, "vraw": 512, "attention_output": 2560, "mlp_input": 2560,
-    "route_ids": 10, "route_weights": 10, "moe_output": 2560,
-    "draft_residual": 10240, "mixer_output": 2560,
+    "target_hidden": 10240,
+    "prefc_fused": 2560,
+    "attention_input": 2560,
+    "qpacked": 12288,
+    "vraw": 512,
+    "attention_output": 2560,
+    "mlp_input": 2560,
+    "route_ids": 10,
+    "route_weights": 10,
+    "moe_output": 2560,
+    "draft_residual": 10240,
+    "mixer_output": 2560,
 }
 TTDD_NAMES = {"qpacked": "qsa_q_raw", "vraw": "qsa_v_raw", "mixer_output": "mixer_input"}
-ATOL = 2 ** -10
-RTOL = 2 ** -8
+ATOL = 2**-10
+RTOL = 2**-8
 
 
 def read_f16(path: pathlib.Path, count: int) -> list[float]:
@@ -48,13 +65,14 @@ def read_f32(path: pathlib.Path, count: int) -> list[float]:
 
 def compare(name: str, expected: list[float], actual: list[float]) -> dict:
     if len(expected) != len(actual):
-        return {"field": name, "status": "lengthMismatch",
-                "expectedCount": len(expected), "actualCount": len(actual)}
+        return {"field": name, "status": "lengthMismatch", "expectedCount": len(expected), "actualCount": len(actual)}
     exact = 0
     worst = 0.0
     worst_index = -1
     first_over = -1
-    for i, (e, a) in enumerate(zip(expected, actual)):
+    for i, (e, a) in enumerate(zip(expected, actual, strict=True)):
+        if not math.isfinite(e) or not math.isfinite(a):
+            return {"field": name, "status": "nonFinite", "count": len(expected), "firstNonFiniteIndex": i}
         if e == a:
             exact += 1
         budget = ATOL + RTOL * max(abs(e), abs(a))
@@ -64,20 +82,34 @@ def compare(name: str, expected: list[float], actual: list[float]) -> dict:
         if delta > budget and first_over < 0:
             first_over = i
     if name == "route_ids":
-        mismatches = [i for i, (e, a) in enumerate(zip(expected, actual))
-                      if int(e) != int(a)]
+        mismatches = [
+            i
+            for i, (e, a) in enumerate(zip(expected, actual, strict=True))
+            if e != a or not 0 <= e <= 0xFFFF_FFFF or e != math.trunc(e)
+        ]
         status = "exact" if not mismatches else "routeMismatch"
-        return {"field": name, "status": status, "exact": len(expected) - len(mismatches),
-                "count": len(expected), "firstMismatchIndex": mismatches[0] if mismatches else None}
+        return {
+            "field": name,
+            "status": status,
+            "exact": len(expected) - len(mismatches),
+            "count": len(expected),
+            "firstMismatchIndex": mismatches[0] if mismatches else None,
+        }
     if first_over >= 0:
         status = "overTolerance"
     elif worst > 0:
         status = "inTolerance"
     else:
         status = "exact"
-    return {"field": name, "status": status, "exact": exact, "count": len(expected),
-            "maxAbsError": worst, "maxAbsErrorIndex": worst_index,
-            "firstOverToleranceIndex": first_over}
+    return {
+        "field": name,
+        "status": status,
+        "exact": exact,
+        "count": len(expected),
+        "maxAbsError": worst,
+        "maxAbsErrorIndex": worst_index,
+        "firstOverToleranceIndex": first_over,
+    }
 
 
 def main() -> int:
@@ -102,23 +134,20 @@ def main() -> int:
     for name in ORDER:
         tt_file = arguments.tt / (name + "." + ("u32" if name == "route_ids" else "f16"))
         if name == "route_ids":
-            expected = [float(v) for v in struct.unpack(
-                "<10I", tt_file.read_bytes()[:40])]
+            expected = [float(v) for v in struct.unpack("<10I", tt_file.read_bytes()[:40])]
         else:
             expected = read_f16(tt_file, WIDTHS[name])
         ttdd_name = TTDD_NAMES.get(name, name)
         ttdd_file = arguments.ttdd / (ttdd_name + ".f32")
         if not ttdd_file.exists():
-            report["fields"].append({"field": name, "status": "missingTTDDField",
-                                     "expectedFile": str(ttdd_file)})
+            report["fields"].append({"field": name, "status": "missingTTDDField", "expectedFile": str(ttdd_file)})
             if first_unequal is None:
                 first_unequal = name
             continue
         actual = read_f32(ttdd_file, WIDTHS[name])
         entry = compare(name, expected, actual)
         report["fields"].append(entry)
-        if first_unequal is None and entry["status"] in ("routeMismatch", "overTolerance",
-                                                          "lengthMismatch", "missingTTDDField"):
+        if first_unequal is None and entry["status"] not in ("exact", "inTolerance"):
             first_unequal = name
     report["firstUnequalField"] = first_unequal
     print(json.dumps(report, indent=2, sort_keys=True))

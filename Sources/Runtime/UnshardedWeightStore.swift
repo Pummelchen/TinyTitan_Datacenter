@@ -43,7 +43,7 @@ public final class UnshardedWeightStore: UnshardedWeightProviding {
 
     public func bf16Vector(named name: String, expectedCount: Int) throws -> [Float] {
         guard let entry = reader.tensors[name], entry.dtype == "BF16",
-              entry.shape.reduce(1, *) == expectedCount, entry.byteLength == UInt64(expectedCount * 2)
+            entry.shape.reduce(1, *) == expectedCount, entry.byteLength == UInt64(expectedCount * 2)
         else { throw UnshardedWeightStoreError.invalidTensor(name) }
         let data = try reader.readTensorBytes(named: name)
         return (0..<expectedCount).map { index in
@@ -164,7 +164,7 @@ public final class UnshardedWeightStore: UnshardedWeightProviding {
 
     private func quantizedEntry(named name: String, bits: Int) throws -> SSDAITensorEntry {
         guard let entry = reader.tensors[name], entry.dtype == "U32", entry.bits == bits,
-              entry.shape.count == 2, entry.shape[1].isMultiple(of: 64)
+            entry.shape.count == 2, entry.shape[1].isMultiple(of: 64)
         else { throw UnshardedWeightStoreError.invalidTensor(name) }
         return entry
     }

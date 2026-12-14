@@ -88,16 +88,17 @@ public final class ExpertLZMESHStore: @unchecked Sendable {
         // LZMESH artifacts are separate from the verified package: they are a
         // derived, lossless sidecar. TTDD_LZMESH_DIR points at a directory
         // outside the package so repacking never touches the current weights.
-        let root = rootOverride
+        let root =
+            rootOverride
             ?? ProcessInfo.processInfo.environment["TTDD_LZMESH_DIR"]
-                .map { URL(fileURLWithPath: $0, isDirectory: true) }
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? packageRoot
         let idxURL = root.appendingPathComponent(Self.indexFileName)
         let binURL = root.appendingPathComponent(Self.binaryFileName)
         guard FileManager.default.fileExists(atPath: idxURL.path),
-              FileManager.default.fileExists(atPath: binURL.path),
-              let idxData = try? Data(contentsOf: idxURL),
-              idxData.count == 16 + Self.expectedEntries * 24
+            FileManager.default.fileExists(atPath: binURL.path),
+            let idxData = try? Data(contentsOf: idxURL),
+            idxData.count == 16 + Self.expectedEntries * 24
         else { return nil }
 
         let parsed: (rank: UInt8, entries: [ExpertLZMESHEntry])? = idxData.withUnsafeBytes { raw in
@@ -117,33 +118,37 @@ public final class ExpertLZMESHStore: @unchecked Sendable {
                 let comp = UInt32(littleEndian: base.loadUnaligned(fromByteOffset: off + 12, as: UInt32.self))
                 let rawLen = UInt32(littleEndian: base.loadUnaligned(fromByteOffset: off + 16, as: UInt32.self))
                 let ch = UInt16(littleEndian: base.loadUnaligned(fromByteOffset: off + 20, as: UInt16.self))
-                list.append(ExpertLZMESHEntry(
-                    fileOffset: fOff,
-                    physAlignedBytes: Int(phys),
-                    compressedBytes: Int(comp),
-                    rawUnpaddedBytes: Int(rawLen),
-                    channelCount: ch
-                ))
+                list.append(
+                    ExpertLZMESHEntry(
+                        fileOffset: fOff,
+                        physAlignedBytes: Int(phys),
+                        compressedBytes: Int(comp),
+                        rawUnpaddedBytes: Int(rawLen),
+                        channelCount: ch
+                    ))
             }
             return (r, list)
         }
         guard let parsed else { return nil }
         let needsLZMESHDecode = parsed.entries.contains { $0.compressedBytes > 0 }
-        guard let rdr = try? NVMeSliceReader(
-                  fileURL: binURL,
-                  workerCount: 4,
-                  useNoCache: true,
-                  metalDevice: nil,
-                  enableLZMESHDecompression: needsLZMESHDecode
-              )
+        guard
+            let rdr = try? NVMeSliceReader(
+                fileURL: binURL,
+                workerCount: 4,
+                useNoCache: true,
+                metalDevice: nil,
+                enableLZMESHDecompression: needsLZMESHDecode
+            )
         else { return nil }
 
         self.rank = parsed.rank
         self.entries = parsed.entries
         self.reader = rdr
-        FileHandle.standardError.write(Data(
-            "[lzmesh rank=\(parsed.rank)] PlanarZeroScatter + Apple LZMESH store active (\(Self.expectedEntries) slices, 2-stage async NVMe||Decompress)\n".utf8
-        ))
+        FileHandle.standardError.write(
+            Data(
+                "[lzmesh rank=\(parsed.rank)] PlanarZeroScatter + Apple LZMESH store active (\(Self.expectedEntries) slices, 2-stage async NVMe||Decompress)\n"
+                    .utf8
+            ))
     }
 
     @inline(__always)

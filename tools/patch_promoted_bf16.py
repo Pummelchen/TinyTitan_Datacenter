@@ -146,8 +146,13 @@ def main() -> int:
                 entry["precision"] = precision
             offset += length
 
-    for name in ("payloads/embed_tokens.bin", "payloads/ple_ngram.bin",
-                 "payloads/routed_experts.bin", "capabilities.json", "audit.jsonl"):
+    for name in (
+        "payloads/embed_tokens.bin",
+        "payloads/ple_ngram.bin",
+        "payloads/routed_experts.bin",
+        "capabilities.json",
+        "audit.jsonl",
+    ):
         src = package / name
         if not src.exists():
             continue

@@ -13,10 +13,11 @@ final class PackageTests: XCTestCase {
         XCTAssertEqual(shape.dimensions, [2, 3, 4])
         XCTAssertEqual(try JSONDecoder().decode(TensorShape.self, from: canonicalEncode(shape)), shape)
         XCTAssertThrowsError(try TensorShape(dimensions: [2, 0, 4]))
-        XCTAssertThrowsError(try JSONDecoder().decode(
-            TensorShape.self,
-            from: Data("{\"dimensions\":[2,0,4]}".utf8)
-        ))
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(
+                TensorShape.self,
+                from: Data("{\"dimensions\":[2,0,4]}".utf8)
+            ))
     }
 
     func testByteRangeRejectsOverflowBeforeComputingItsEnd() throws {
@@ -25,23 +26,30 @@ final class PackageTests: XCTestCase {
         XCTAssertEqual(try ByteRange(offset: UInt64.max, length: 0).end, UInt64.max)
         XCTAssertThrowsError(try ByteRange(offset: UInt64.max, length: 1))
         XCTAssertThrowsError(try ByteRange(offset: UInt64.max - 1, length: 2))
-        XCTAssertThrowsError(try JSONDecoder().decode(
-            ByteRange.self,
-            from: Data("{\"length\":1,\"offset\":\(UInt64.max)}".utf8)
-        ))
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(
+                ByteRange.self,
+                from: Data("{\"length\":1,\"offset\":\(UInt64.max)}".utf8)
+            ))
     }
 
     func testPayloadRangesRequireNonZero16KiBAlignmentButLogicalRangesDoNot() throws {
-        XCTAssertNoThrow(try makeManifest(placements: [makePlacement(
-            logicalRange: ByteRange(offset: 1, length: 127),
-            payloadOffset: 16 * 1024,
-            payloadLength: 32 * 1024
-        )]))
+        XCTAssertNoThrow(
+            try makeManifest(placements: [
+                makePlacement(
+                    logicalRange: ByteRange(offset: 1, length: 127),
+                    payloadOffset: 16 * 1024,
+                    payloadLength: 32 * 1024
+                )
+            ]))
         for (offset, length) in [(UInt64(1), UInt64(16 * 1024)), (UInt64(0), UInt64(1)), (UInt64(0), UInt64(0))] {
-            XCTAssertThrowsError(try makeManifest(placements: [makePlacement(
-                payloadOffset: offset,
-                payloadLength: length
-            )]))
+            XCTAssertThrowsError(
+                try makeManifest(placements: [
+                    makePlacement(
+                        payloadOffset: offset,
+                        payloadLength: length
+                    )
+                ]))
         }
     }
 
@@ -51,7 +59,7 @@ final class PackageTests: XCTestCase {
         }
         for path in [
             "", "/tmp/payload.bin", "../payload.bin", "a/../payload.bin", "a/../../payload.bin",
-            "a/./b", "a//b", "dir/", ".", "a\\b", "payload\0.bin",
+            "a/./b", "a//b", "dir/", ".", "a\\b", "payload\0.bin"
         ] {
             XCTAssertThrowsError(try PackagePath(rawValue: path), "accepted invalid path: \(path)")
         }
@@ -60,25 +68,25 @@ final class PackageTests: XCTestCase {
 
     func testPlacementSeparatesAuthoritativeOwnerReplicasAndConsumers() throws {
         let placement = try makePlacement(
-            owner: rank(0),
-            replicas: [rank(1), rank(2)],
-            consumers: [rank(1), rank(3)]
+            owner: Rank.zero,
+            replicas: [Rank.one, Rank.two],
+            consumers: [Rank.one, Rank.three]
         )
-        XCTAssertEqual(placement.authoritativeOwner, rank(0))
-        XCTAssertEqual(placement.physicalReplicas, [rank(1), rank(2)])
-        XCTAssertEqual(placement.consumers, [rank(1), rank(3)])
-        XCTAssertEqual(Set(placement.physicalRanks), Set([rank(0), rank(1), rank(2)]))
+        XCTAssertEqual(placement.authoritativeOwner, Rank.zero)
+        XCTAssertEqual(placement.physicalReplicas, [Rank.one, Rank.two])
+        XCTAssertEqual(placement.consumers, [Rank.one, Rank.three])
+        XCTAssertEqual(Set(placement.physicalRanks), Set([Rank.zero, Rank.one, Rank.two]))
 
         let manifest = try makeManifest(nodeIndex: 2, placements: [placement])
         XCTAssertNoThrow(try manifest.validate())
         XCTAssertThrowsError(try makeManifest(nodeIndex: 4, placements: [placement]))
-        XCTAssertThrowsError(try makePlacement(replicas: [rank(1), rank(1)]))
-        XCTAssertThrowsError(try makePlacement(owner: rank(1), replicas: [rank(1)]))
-        XCTAssertThrowsError(try makePlacement(consumers: [rank(1), rank(1)]))
+        XCTAssertThrowsError(try makePlacement(replicas: [Rank.one, Rank.one]))
+        XCTAssertThrowsError(try makePlacement(owner: Rank.one, replicas: [Rank.one]))
+        XCTAssertThrowsError(try makePlacement(consumers: [Rank.one, Rank.one]))
     }
 
     func testManifestRejectsNodeRankFormatVersionAndOverlappingPayloads() throws {
-        XCTAssertThrowsError(try makeManifest(nodeIndex: 1, rank: rank(1)))
+        XCTAssertThrowsError(try makeManifest(nodeIndex: 1, rank: Rank.one))
         XCTAssertThrowsError(try makeManifest(formatVersion: 1))
 
         let first = try makePlacement(
@@ -129,7 +137,7 @@ final class PackageTests: XCTestCase {
             ByteRange(offset: 0, length: 256),
             ByteRange(offset: 256, length: 256),
             ByteRange(offset: 512, length: 256),
-            ByteRange(offset: 768, length: 256),
+            ByteRange(offset: 768, length: 256)
         ])
         XCTAssertNoThrow(try NodePackageManifest.validateCluster(manifests))
     }
@@ -139,7 +147,7 @@ final class PackageTests: XCTestCase {
             ByteRange(offset: 0, length: 256),
             ByteRange(offset: 0, length: 256),
             ByteRange(offset: 512, length: 256),
-            ByteRange(offset: 768, length: 256),
+            ByteRange(offset: 768, length: 256)
         ])
         XCTAssertThrowsError(try NodePackageManifest.validateCluster(manifests))
 
@@ -155,7 +163,7 @@ final class PackageTests: XCTestCase {
             ByteRange(offset: 0, length: 256),
             ByteRange(offset: 256, length: 256),
             nil,
-            nil,
+            nil
         ])
         XCTAssertThrowsError(try NodePackageManifest.validateCluster(manifests)) { error in
             XCTAssertEqual(error as? PackageError, .logicalCoverageExtentMismatch(tensor: "covered", expected: 1_024, actual: 512))
@@ -163,22 +171,24 @@ final class PackageTests: XCTestCase {
     }
 
     func testGlobalCoverageRejectsGaps() throws {
-        let manifests = try makeClusterManifests(ranges: [
-            ByteRange(offset: 0, length: 512),
-            ByteRange(offset: 768, length: 256),
-            nil,
-            nil,
-        ], tensorPrefix: "gapped")
+        let manifests = try makeClusterManifests(
+            ranges: [
+                ByteRange(offset: 0, length: 512),
+                ByteRange(offset: 768, length: 256),
+                nil,
+                nil
+            ], tensorPrefix: "gapped")
         XCTAssertThrowsError(try NodePackageManifest.validateCluster(manifests))
     }
 
     func testGlobalCoverageRejectsOverlaps() throws {
-        let manifests = try makeClusterManifests(ranges: [
-            ByteRange(offset: 0, length: 768),
-            ByteRange(offset: 512, length: 512),
-            nil,
-            nil,
-        ], tensorPrefix: "overlapping")
+        let manifests = try makeClusterManifests(
+            ranges: [
+                ByteRange(offset: 0, length: 768),
+                ByteRange(offset: 512, length: 512),
+                nil,
+                nil
+            ], tensorPrefix: "overlapping")
         XCTAssertThrowsError(try NodePackageManifest.validateCluster(manifests))
     }
 
@@ -187,21 +197,21 @@ final class PackageTests: XCTestCase {
         let authoritative = try makePlacement(
             tensor: "replicated",
             logicalRange: sharedRange,
-            owner: rank(0),
-            replicas: [rank(1)]
+            owner: Rank.zero,
+            replicas: [Rank.one]
         )
         let replica = try makePlacement(
             tensor: "replicated",
             logicalRange: sharedRange,
-            owner: rank(0),
-            replicas: [rank(1)]
+            owner: Rank.zero,
+            replicas: [Rank.one]
         )
         let manifests = try makeClusterManifests(placements: [[authoritative], [replica], [], []])
         XCTAssertNoThrow(try NodePackageManifest.validateCluster(manifests))
 
         let undeclared = try makePlacement(
             tensor: "replicated", logicalRange: sharedRange,
-            owner: rank(0), replicas: [rank(2)]
+            owner: Rank.zero, replicas: [Rank.two]
         )
         let extraReplica = try makeClusterManifests(placements: [[authoritative], [replica], [undeclared], []])
         XCTAssertThrowsError(try NodePackageManifest.validateCluster(extraReplica)) { error in
@@ -216,9 +226,9 @@ final class PackageTests: XCTestCase {
         let mismatchedReplica = try makePlacement(
             tensor: "replicated",
             logicalRange: sharedRange,
-            owner: rank(0),
-            replicas: [rank(1)],
-            consumers: [rank(1)]
+            owner: Rank.zero,
+            replicas: [Rank.one],
+            consumers: [Rank.one]
         )
         let mismatchedCluster = try makeClusterManifests(placements: [[authoritative], [mismatchedReplica], [], []])
         XCTAssertThrowsError(try NodePackageManifest.validateCluster(mismatchedCluster))
@@ -256,7 +266,7 @@ final class PackageTests: XCTestCase {
 
     func testPLEAssignsFourOfSixteenHeadsPerRank() throws {
         for head in UInt8(0)..<UInt8(16) {
-            XCTAssertEqual(try PLEAssignment.owner(ofHead: head), rank(head / 4))
+            XCTAssertEqual(try PLEAssignment.owner(ofHead: head), try rank(head / 4))
         }
         for value in UInt8(0)..<UInt8(4) {
             let heads = try PLEAssignment.heads(for: rank(value))
@@ -269,18 +279,18 @@ final class PackageTests: XCTestCase {
         let kv0 = try QSAPlacement.assignment(forKVHead: 0)
         XCTAssertEqual(kv0.queryHeadStart, 0)
         XCTAssertEqual(kv0.queryHeadEnd, 11)
-        XCTAssertEqual(kv0.authoritativeOwner, rank(0))
-        XCTAssertEqual(kv0.physicalReplicas, [rank(1)])
-        XCTAssertEqual(kv0.physicalRanks, [rank(0), rank(1)])
-        XCTAssertEqual(kv0.consumers, [rank(0), rank(1)])
+        XCTAssertEqual(kv0.authoritativeOwner, Rank.zero)
+        XCTAssertEqual(kv0.physicalReplicas, [Rank.one])
+        XCTAssertEqual(kv0.physicalRanks, [Rank.zero, Rank.one])
+        XCTAssertEqual(kv0.consumers, [Rank.zero, Rank.one])
 
         let kv1 = try QSAPlacement.assignment(forKVHead: 1)
         XCTAssertEqual(kv1.queryHeadStart, 12)
         XCTAssertEqual(kv1.queryHeadEnd, 23)
-        XCTAssertEqual(kv1.authoritativeOwner, rank(2))
-        XCTAssertEqual(kv1.physicalReplicas, [rank(3)])
-        XCTAssertEqual(kv1.physicalRanks, [rank(2), rank(3)])
-        XCTAssertEqual(kv1.consumers, [rank(2), rank(3)])
+        XCTAssertEqual(kv1.authoritativeOwner, Rank.two)
+        XCTAssertEqual(kv1.physicalReplicas, [Rank.three])
+        XCTAssertEqual(kv1.physicalRanks, [Rank.two, Rank.three])
+        XCTAssertEqual(kv1.consumers, [Rank.two, Rank.three])
 
         for head in UInt8(0)..<UInt8(24) {
             let assignment = try QSAPlacement.assignment(forQueryHead: head)
@@ -311,7 +321,7 @@ final class PackageTests: XCTestCase {
             for expert in UInt16(0)..<SlicedExpertLayout.expertsPerLayer {
                 let slices = try layout.routedSlices(layer: layer, expert: expert)
                 for rawRank in UInt8(0)..<UInt8(4) {
-                    let r = rank(rawRank)
+                    let r = try rank(rawRank)
                     let isWide = SlicedExpertLayout.isWideRoutedSlice(layer: layer, expert: expert, rank: r)
                     XCTAssertEqual(isWide, slices[Int(rawRank)].channelCount == 192)
                     if isWide {
@@ -328,7 +338,7 @@ final class PackageTests: XCTestCase {
 
     func testDualPoolCacheConfigurationReclaimsExactPaddingWithinUniformByteBudget() {
         let narrowStride = Int(SlicedExpertLayout.aligned128ChannelBytes) // 557,056 B (544 KiB)
-        let wideStride = Int(SlicedExpertLayout.aligned192ChannelBytes)   // 835,584 B (816 KiB)
+        let wideStride = Int(SlicedExpertLayout.aligned192ChannelBytes) // 835,584 B (816 KiB)
 
         let dp3800 = DualPoolCacheConfiguration.forUniformBudgetSlots(3_800)
         XCTAssertEqual(dp3800.narrowCapacity, 2_280)
@@ -351,7 +361,8 @@ final class PackageTests: XCTestCase {
 
         for budget in stride(from: 10, through: 4_000, by: 17) {
             let dp = DualPoolCacheConfiguration.forUniformBudgetSlots(budget)
-            let dualBytes = Int64(dp.narrowCapacity) * Int64(narrowStride)
+            let dualBytes =
+                Int64(dp.narrowCapacity) * Int64(narrowStride)
                 + Int64(dp.wideCapacity) * Int64(wideStride)
             let uniformBytes = Int64(budget) * Int64(wideStride)
             XCTAssertLessThanOrEqual(dualBytes, uniformBytes)
@@ -360,16 +371,16 @@ final class PackageTests: XCTestCase {
     }
 }
 
-private func rank(_ value: UInt8) -> Rank {
-    Rank(rawValue: value)!
+private func rank(_ value: UInt8) throws -> Rank {
+    try XCTUnwrap(Rank(rawValue: value))
 }
 
-private func node(_ index: Int) -> NodeID {
-    try! NodeID(name: "node\(index)")
+private func node(_ index: Int) throws -> NodeID {
+    try NodeID(name: "node\(index)")
 }
 
-private func digest(_ value: UInt8) -> Digest {
-    try! Digest(bytes: Data(repeating: value, count: 32))
+private func digest(_ value: UInt8) throws -> Digest {
+    try Digest(bytes: Data(repeating: value, count: 32))
 }
 
 private func makeIdentity() throws -> ClusterIdentity {
@@ -378,9 +389,10 @@ private func makeIdentity() throws -> ClusterIdentity {
         packageFormatVersion: NodePackageManifest.currentFormatVersion,
         modelIdentity: "synthetic-model",
         topologyIdentity: "synthetic-ring",
-        nodePackageDigests: Dictionary(uniqueKeysWithValues: (1...4).map {
-            (node($0), digest(UInt8($0)))
-        })
+        nodePackageDigests: Dictionary(
+            uniqueKeysWithValues: (1...4).map {
+                (try node($0), try digest(UInt8($0)))
+            })
     )
 }
 
@@ -388,7 +400,7 @@ private func makePlacement(
     tensor: String = "tensor",
     shape: [UInt64] = [1_024],
     logicalRange: ByteRange? = nil,
-    owner: Rank = rank(0),
+    owner: Rank = Rank.zero,
     replicas: [Rank] = [],
     consumers: [Rank] = [],
     payloadPath: String? = nil,
@@ -413,7 +425,7 @@ private func makeManifest(
     formatVersion: UInt16 = NodePackageManifest.currentFormatVersion,
     placements: [TensorPlacement]? = nil
 ) throws -> NodePackageManifest {
-    let node = node(nodeIndex)
+    let node = try node(nodeIndex)
     return try NodePackageManifest(
         formatVersion: formatVersion,
         node: node,
@@ -430,11 +442,13 @@ private func makeClusterManifests(
 ) throws -> [NodePackageManifest] {
     let placements = try ranges.enumerated().map { index, range in
         if let range {
-            return [try makePlacement(
-                tensor: tensorPrefix,
-                logicalRange: range,
-                owner: rank(UInt8(index))
-            )]
+            return [
+                try makePlacement(
+                    tensor: tensorPrefix,
+                    logicalRange: range,
+                    owner: rank(UInt8(index))
+                )
+            ]
         }
         return []
     }

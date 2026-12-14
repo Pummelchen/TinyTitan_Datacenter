@@ -153,8 +153,9 @@ public final class SessionState: @unchecked Sendable {
         }
         let offset = MemoryLayout<task_vm_info_data_t>.offset(of: \.ledger_phys_footprint_peak)
         guard status == KERN_SUCCESS, let offset,
-              Int(count) * MemoryLayout<natural_t>.stride >= offset + MemoryLayout<Int64>.size,
-              info.ledger_phys_footprint_peak > 0 else {
+            Int(count) * MemoryLayout<natural_t>.stride >= offset + MemoryLayout<Int64>.size,
+            info.ledger_phys_footprint_peak > 0
+        else {
             throw DecodeMeasurementError.unavailableCounter("ledger_phys_footprint_peak")
         }
         return UInt64(info.ledger_phys_footprint_peak)
@@ -165,7 +166,7 @@ public final class SessionState: @unchecked Sendable {
         var swap = xsw_usage()
         var size = MemoryLayout.size(ofValue: swap)
         guard sysctlbyname("vm.swapusage", &swap, &size, nil, 0) == 0,
-              size == MemoryLayout.size(ofValue: swap)
+            size == MemoryLayout.size(ofValue: swap)
         else { throw DecodeMeasurementError.unavailableCounter("vm.swapusage") }
 
         var info = vm_statistics64_data_t()
@@ -180,7 +181,7 @@ public final class SessionState: @unchecked Sendable {
         }
         let offset = MemoryLayout<vm_statistics64_data_t>.offset(of: \.swapouts)
         guard status == KERN_SUCCESS, let offset,
-              Int(count) * MemoryLayout<integer_t>.stride >= offset + MemoryLayout<UInt64>.size
+            Int(count) * MemoryLayout<integer_t>.stride >= offset + MemoryLayout<UInt64>.size
         else { throw DecodeMeasurementError.unavailableCounter("vm.swapouts") }
         return (swap.xsu_used, info.swapouts)
     }

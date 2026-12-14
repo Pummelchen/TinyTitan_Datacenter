@@ -49,9 +49,10 @@ struct MTPIntegrationConfiguration: Sendable {
     var mtpSource: String
     var verificationTimestamp: String?
 
-    static let officialMTPDigest = try! Core.Digest(
-        hex: "fc2df58dee2bfa2d7e3e73c0f0b2b7ef403501d4441886d5bb7c82f1b73f623b"
-    )
+    static let officialMTPDigest = Core.Digest(
+        sha256Words: (
+            0xfc2df58dee2bfa2d, 0x7e3e73c0f0b2b7ef, 0x403501d4441886d5, 0xbb7c82f1b73f623b
+        ))
 
     static let production = MTPIntegrationConfiguration(
         expectedMTPDigest: officialMTPDigest,
@@ -104,7 +105,7 @@ struct MTPIntegrationConfiguration: Sendable {
             "mtp.layers.0.self_attn.q_proj.weight": [12288, 2560],
             "mtp.layers.0.self_attn.v_proj.weight": [512, 2560],
             "mtp.pre_fc_norm_embedding.weight": [2560],
-            "mtp.pre_fc_norm_hidden.weight": [10240],
+            "mtp.pre_fc_norm_hidden.weight": [10240]
         ],
         mtpSource: "Qwen/Qwen3.8-Flash-Next",
         verificationTimestamp: nil

@@ -1,0 +1,57 @@
+rules:
+  - id: ttdd-c-unsafe-string-copy
+    languages: [c]
+    severity: ERROR
+    message: "Unbounded C string copy/format function ($FUNC); use bounded snprintf/memcpy with explicit capacity check."
+    patterns:
+      - pattern-either:
+          - pattern: strcpy(...)
+          - pattern: strcat(...)
+          - pattern: sprintf(...)
+          - pattern: gets(...)
+
+  - id: ttdd-c-nonliteral-printf-format
+    languages: [c]
+    severity: ERROR
+    message: "Variable format string passed to printf-family function; pass a format literal such as \"%s\"."
+    patterns:
+      - pattern-either:
+          - pattern: printf($FMT, ...)
+          - pattern: fprintf($STREAM, $FMT, ...)
+          - pattern: snprintf($BUF, $LEN, $FMT, ...)
+      - metavariable-regex:
+          metavariable: $FMT
+          regex: ^[A-Za-z_][A-Za-z0-9_.*>\[\]-]*$
+
+  - id: ttdd-c-system-popen
+    languages: [c]
+    severity: ERROR
+    message: "Shell execution via system()/popen() is forbidden in C transport/runtime code."
+    patterns:
+      - pattern-either:
+          - pattern: system(...)
+          - pattern: popen(...)
+
+  - id: ttdd-swift-shell-command-execution
+    languages: [swift]
+    severity: ERROR
+    message: "Shell interpreter invocation (/bin/sh or /bin/zsh -c) via Foundation.Process risks command injection; invoke fixed binary paths with argument arrays."
+    patterns:
+      - pattern-either:
+          - pattern: '$P.executableURL = URL(fileURLWithPath: "/bin/sh")'
+          - pattern: '$P.executableURL = URL(fileURLWithPath: "/bin/zsh")'
+          - pattern: '$P.executableURL = URL(fileURLWithPath: "/bin/bash")'
+          - pattern: '$P.launchPath = "/bin/sh"'
+          - pattern: '$P.launchPath = "/bin/zsh"'
+          - pattern: '$P.launchPath = "/bin/bash"'
+
+  - id: ttdd-swift-insecure-md5-sha1
+    languages: [swift]
+    severity: ERROR
+    message: "Weak cryptographic digest (Insecure.MD5 / Insecure.SHA1) used; use SHA256."
+    patterns:
+      - pattern-either:
+          - pattern: Insecure.MD5.hash(...)
+          - pattern: Insecure.SHA1.hash(...)
+          - pattern: CC_MD5(...)
+          - pattern: CC_SHA1(...)

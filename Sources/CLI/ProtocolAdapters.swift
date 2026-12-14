@@ -39,9 +39,10 @@ extension OpenAIClusterRouter {
         if raw.hasPrefix("data:"), let comma = raw.firstIndex(of: ",") {
             let meta = String(raw[raw.startIndex..<comma].dropFirst(5)).lowercased()
             let mime = meta.split(separator: ";").first.map(String.init) ?? defaultMime
-            guard let data = Data(
-                base64Encoded: String(raw[raw.index(after: comma)...]),
-                options: .ignoreUnknownCharacters)
+            guard
+                let data = Data(
+                    base64Encoded: String(raw[raw.index(after: comma)...]),
+                    options: .ignoreUnknownCharacters)
             else { return nil }
             return MediaPayload(mime: mime, data: data)
         }
@@ -60,8 +61,10 @@ extension OpenAIClusterRouter {
     }
 
     private func frame(event: String, object: [String: Any]) -> Data {
-        let body = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
+        let body =
+            (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
             ?? Data("{}".utf8)
+        let event = event.containsHTTPLineBreak ? "error" : event
         var data = Data("event: \(event)\ndata: ".utf8)
         data.append(body)
         data.append(Data("\n\n".utf8))
@@ -71,7 +74,8 @@ extension OpenAIClusterRouter {
     private func jsonResponse(
         _ object: [String: Any], status: Int = 200, statusText: String = "OK"
     ) -> OpenAIHTTPResponse {
-        let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
+        let data =
+            (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
             ?? Data("{}".utf8)
         return OpenAIHTTPResponse(statusCode: status, statusText: statusText, body: data)
     }
@@ -81,10 +85,12 @@ extension OpenAIClusterRouter {
         type: String = "invalid_request_error", code: String? = nil
     ) -> OpenAIHTTPResponse {
         jsonResponse(
-            ["error": [
-                "message": message, "type": type,
-                "param": NSNull(), "code": code.map { $0 as Any } ?? NSNull(),
-            ]],
+            [
+                "error": [
+                    "message": message, "type": type,
+                    "param": NSNull(), "code": code.map { $0 as Any } ?? NSNull()
+                ]
+            ],
             status: status, statusText: statusText)
     }
 
@@ -142,15 +148,18 @@ extension OpenAIClusterRouter {
         }
         let trace = ProcessInfo.processInfo.environment["TTDD_ADAPTER_TRACE"] == "1"
         if trace {
-            FileHandle.standardError.write(Data(
-                "adapter prompt chars=\(prompt.count) messages=\(messages.count) attachments=\(attachments.count) max=\(maxTokens)\n".utf8))
+            FileHandle.standardError.write(
+                Data(
+                    "adapter prompt chars=\(prompt.count) messages=\(messages.count) attachments=\(attachments.count) max=\(maxTokens)\n"
+                        .utf8))
         }
         let started = DispatchTime.now().uptimeNanoseconds
         let result = try generateText(prompt, attachments, maxTokens) { _ in }
         if trace {
             let ms = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
-            FileHandle.standardError.write(Data(
-                "adapter done ms=\(Int(ms)) prompt_tokens=\(result.promptTokens) completion=\(result.completionTokens)\n".utf8))
+            FileHandle.standardError.write(
+                Data(
+                    "adapter done ms=\(Int(ms)) prompt_tokens=\(result.promptTokens) completion=\(result.completionTokens)\n".utf8))
         }
         // The adapters surface the answer only; the scratchpad is dropped here
         // rather than leaking `<think>` into a protocol's text field.
@@ -158,12 +167,12 @@ extension OpenAIClusterRouter {
             result.text, startsInScratchpad: QwenReasoningSplitter.opensScratchpad(prompt))
         var text = split.content
         var stop = result.finishReason == .length ? "max_tokens" : "end_turn"
-        for sequence in stopSequences where !sequence.isEmpty {
-            if let range = text.range(of: sequence) {
-                text = String(text[..<range.lowerBound])
-                stop = "stop_sequence"
-                break
-            }
+        let earliest = stopSequences.compactMap { sequence in
+            sequence.isEmpty ? nil : text.range(of: sequence)?.lowerBound
+        }.min()
+        if let earliest {
+            text = String(text[..<earliest])
+            stop = "stop_sequence"
         }
         return (result, text, split.optionalReasoning, stop)
     }
@@ -294,7 +303,8 @@ extension OpenAIClusterRouter {
                     let raw = part.fileData ?? part.fileURL
                     if let raw,
                         let payload = decodeMedia(
-                            raw, defaultMime: part.filename?.lowercased().hasSuffix(".pdf") == true
+                            raw,
+                            defaultMime: part.filename?.lowercased().hasSuffix(".pdf") == true
                                 ? "application/pdf" : "application/octet-stream"),
                         let attachment = attachment(for: payload)
                     {
@@ -394,25 +404,25 @@ extension OpenAIClusterRouter {
                 templateOptions: templateOptions)
         } catch {
             return openAIError(
-                "generation failed: \(error)", status: 500,
+                "generation failed", status: 500,
                 statusText: "Internal Server Error", type: "server_error")
         }
         let responseID = "resp_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
         let messageID = "msg_" + String(responseID.dropFirst(5))
         let created = Int(Date().timeIntervalSince1970)
         let outputText: [String: Any] = [
-            "type": "output_text", "text": generated.text, "annotations": [],
+            "type": "output_text", "text": generated.text, "annotations": []
         ]
         let outputItem: [String: Any] = [
             "id": messageID, "type": "message", "status": "completed",
-            "role": "assistant", "content": [outputText],
+            "role": "assistant", "content": [outputText]
         ]
         let usage: [String: Any] = [
             "input_tokens": generated.result.promptTokens,
             "input_tokens_details": ["cached_tokens": 0, "cache_write_tokens": 0],
             "output_tokens": generated.result.completionTokens,
             "output_tokens_details": ["reasoning_tokens": 0],
-            "total_tokens": generated.result.promptTokens + generated.result.completionTokens,
+            "total_tokens": generated.result.promptTokens + generated.result.completionTokens
         ]
         let response: [String: Any] = [
             "id": responseID,
@@ -428,8 +438,10 @@ extension OpenAIClusterRouter {
             "output": [outputItem],
             "parallel_tool_calls": request.parallelToolCalls ?? true,
             "previous_response_id": request.previousResponseID.map { $0 as Any } ?? NSNull(),
-            "reasoning": ["effort": request.reasoning?.effort.map { $0 as Any } ?? NSNull(),
-                          "summary": NSNull()],
+            "reasoning": [
+                "effort": request.reasoning?.effort.map { $0 as Any } ?? NSNull(),
+                "summary": NSNull()
+            ],
             "store": request.store ?? true,
             "temperature": request.temperature ?? 1.0,
             "text": ["format": ["type": "text"], "verbosity": "medium"],
@@ -439,7 +451,7 @@ extension OpenAIClusterRouter {
             "truncation": "disabled",
             "usage": usage,
             "metadata": request.metadata ?? [:],
-            "user": NSNull(),
+            "user": NSNull()
         ]
         if request.stream == true {
             var streamBody = Data()
@@ -464,20 +476,28 @@ extension OpenAIClusterRouter {
                 try send("response.output_item.added", ["output_index": 0, "item": outputItem])
                 try send(
                     "response.content_part.added",
-                    ["item_id": messageID, "output_index": 0, "content_index": 0,
-                     "part": ["type": "output_text", "text": "", "annotations": []]])
+                    [
+                        "item_id": messageID, "output_index": 0, "content_index": 0,
+                        "part": ["type": "output_text", "text": "", "annotations": []]
+                    ])
                 try send(
                     "response.output_text.delta",
-                    ["item_id": messageID, "output_index": 0, "content_index": 0,
-                     "delta": generated.text])
+                    [
+                        "item_id": messageID, "output_index": 0, "content_index": 0,
+                        "delta": generated.text
+                    ])
                 try send(
                     "response.output_text.done",
-                    ["item_id": messageID, "output_index": 0, "content_index": 0,
-                     "text": generated.text])
+                    [
+                        "item_id": messageID, "output_index": 0, "content_index": 0,
+                        "text": generated.text
+                    ])
                 try send(
                     "response.content_part.done",
-                    ["item_id": messageID, "output_index": 0, "content_index": 0,
-                     "part": outputText])
+                    [
+                        "item_id": messageID, "output_index": 0, "content_index": 0,
+                        "part": outputText
+                    ])
                 try send("response.output_item.done", ["output_index": 0, "item": outputItem])
                 try send("response.completed", ["response": response])
             } catch {
@@ -693,7 +713,7 @@ extension OpenAIClusterRouter {
                 let function: [String: SendableJSON] = [
                     "name": fields["name"] ?? .string(""),
                     "description": fields["description"] ?? .string(""),
-                    "parameters": fields["input_schema"] ?? .object([:]),
+                    "parameters": fields["input_schema"] ?? .object([:])
                 ]
                 return .object(["type": .string("function"), "function": .object(function)])
             }
@@ -703,7 +723,7 @@ extension OpenAIClusterRouter {
                 templateOptions: templateOptions)
         } catch {
             return anthropicError(
-                "generation failed: \(error)", type: "api_error", status: 500,
+                "generation failed", type: "api_error", status: 500,
                 statusText: "Internal Server Error")
         }
         let messageID = "msg_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
@@ -714,9 +734,10 @@ extension OpenAIClusterRouter {
             "cache_creation_input_tokens": 0,
             "cache_read_input_tokens": 0,
             "server_tool_use": NSNull(),
-            "service_tier": NSNull(),
+            "service_tier": NSNull()
         ]
-        let parsed = request.tools == nil
+        let parsed =
+            request.tools == nil
             ? (content: generated.text, calls: [] as [ParsedToolCall])
             : QwenToolCallParser.parse(generated.text)
         let resolvedTools: [(id: String, name: String, arguments: String, input: Any)] = parsed.calls.map { call in
@@ -737,7 +758,7 @@ extension OpenAIClusterRouter {
                 "type": "tool_use",
                 "id": call.id,
                 "name": call.name,
-                "input": call.input,
+                "input": call.input
             ])
         }
         if content.isEmpty {
@@ -751,7 +772,7 @@ extension OpenAIClusterRouter {
             "content": content,
             "stop_reason": stopReason,
             "stop_sequence": NSNull(),
-            "usage": usage,
+            "usage": usage
         ]
         if request.stream == true {
             var streamBody = Data()
@@ -761,63 +782,95 @@ extension OpenAIClusterRouter {
                     "id": messageID, "type": "message", "role": "assistant",
                     "model": modelID, "content": [], "stop_reason": NSNull(),
                     "stop_sequence": NSNull(),
-                    "usage": ["input_tokens": generated.result.promptTokens, "output_tokens": 0],
-                ],
+                    "usage": ["input_tokens": generated.result.promptTokens, "output_tokens": 0]
+                ]
             ]
             var events: [(String, [String: Any])] = [("message_start", start)]
             var blockIndex = 0
             if !reasoning.isEmpty {
-                events.append(("content_block_start", [
-                    "type": "content_block_start", "index": blockIndex,
-                    "content_block": ["type": "thinking", "thinking": "", "signature": ""],
-                ]))
-                events.append(("content_block_delta", [
-                    "type": "content_block_delta", "index": blockIndex,
-                    "delta": ["type": "thinking_delta", "thinking": reasoning],
-                ]))
-                events.append(("content_block_delta", [
-                    "type": "content_block_delta", "index": blockIndex,
-                    "delta": ["type": "signature_delta", "signature": ""],
-                ]))
+                events.append(
+                    (
+                        "content_block_start",
+                        [
+                            "type": "content_block_start", "index": blockIndex,
+                            "content_block": ["type": "thinking", "thinking": "", "signature": ""]
+                        ]
+                    ))
+                events.append(
+                    (
+                        "content_block_delta",
+                        [
+                            "type": "content_block_delta", "index": blockIndex,
+                            "delta": ["type": "thinking_delta", "thinking": reasoning]
+                        ]
+                    ))
+                events.append(
+                    (
+                        "content_block_delta",
+                        [
+                            "type": "content_block_delta", "index": blockIndex,
+                            "delta": ["type": "signature_delta", "signature": ""]
+                        ]
+                    ))
                 events.append(("content_block_stop", ["type": "content_block_stop", "index": blockIndex]))
                 blockIndex += 1
             }
             if !parsed.content.isEmpty || (reasoning.isEmpty && resolvedTools.isEmpty) {
                 let emittedText = parsed.content.isEmpty ? generated.text : parsed.content
-                events.append(("content_block_start", [
-                    "type": "content_block_start", "index": blockIndex,
-                    "content_block": ["type": "text", "text": ""],
-                ]))
-                events.append(("content_block_delta", [
-                    "type": "content_block_delta", "index": blockIndex,
-                    "delta": ["type": "text_delta", "text": emittedText],
-                ]))
+                events.append(
+                    (
+                        "content_block_start",
+                        [
+                            "type": "content_block_start", "index": blockIndex,
+                            "content_block": ["type": "text", "text": ""]
+                        ]
+                    ))
+                events.append(
+                    (
+                        "content_block_delta",
+                        [
+                            "type": "content_block_delta", "index": blockIndex,
+                            "delta": ["type": "text_delta", "text": emittedText]
+                        ]
+                    ))
                 events.append(("content_block_stop", ["type": "content_block_stop", "index": blockIndex]))
                 blockIndex += 1
             }
             for call in resolvedTools {
-                events.append(("content_block_start", [
-                    "type": "content_block_start", "index": blockIndex,
-                    "content_block": [
-                        "type": "tool_use", "id": call.id, "name": call.name, "input": [:] as [String: Any],
-                    ],
-                ]))
-                events.append(("content_block_delta", [
-                    "type": "content_block_delta", "index": blockIndex,
-                    "delta": ["type": "input_json_delta", "partial_json": call.arguments],
-                ]))
+                events.append(
+                    (
+                        "content_block_start",
+                        [
+                            "type": "content_block_start", "index": blockIndex,
+                            "content_block": [
+                                "type": "tool_use", "id": call.id, "name": call.name, "input": [:] as [String: Any]
+                            ]
+                        ]
+                    ))
+                events.append(
+                    (
+                        "content_block_delta",
+                        [
+                            "type": "content_block_delta", "index": blockIndex,
+                            "delta": ["type": "input_json_delta", "partial_json": call.arguments]
+                        ]
+                    ))
                 events.append(("content_block_stop", ["type": "content_block_stop", "index": blockIndex]))
                 blockIndex += 1
             }
-            events.append(("message_delta", [
-                "type": "message_delta",
-                "delta": ["stop_reason": stopReason, "stop_sequence": NSNull()],
-                "usage": [
-                    "output_tokens": generated.result.completionTokens,
-                    "cache_creation_input_tokens": 0,
-                    "cache_read_input_tokens": 0,
-                ],
-            ]))
+            events.append(
+                (
+                    "message_delta",
+                    [
+                        "type": "message_delta",
+                        "delta": ["stop_reason": stopReason, "stop_sequence": NSNull()],
+                        "usage": [
+                            "output_tokens": generated.result.completionTokens,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 0
+                        ]
+                    ]
+                ))
             events.append(("message_stop", ["type": "message_stop"]))
             do {
                 for (type, object) in events {
@@ -841,7 +894,10 @@ extension OpenAIClusterRouter {
 
     func handleAnthropicCountTokens(body: Data) -> OpenAIHTTPResponse {
         struct CountRequest: Decodable {
-            struct Message: Decodable { let role: String; let content: AnthropicRequest.ContentValue }
+            struct Message: Decodable {
+                let role: String
+                let content: AnthropicRequest.ContentValue
+            }
             let model: String?
             let messages: [Message]?
             let system: AnthropicRequest.ContentValue?
@@ -849,13 +905,14 @@ extension OpenAIClusterRouter {
         guard let request = try? JSONDecoder().decode(CountRequest.self, from: body) else {
             return anthropicError("invalid count_tokens request JSON")
         }
-            // Text is estimated from characters (no tokenizer is held by the HTTP
-            // layer); media uses the processor's representative row counts.
+        // Text is estimated from characters (no tokenizer is held by the HTTP
+        // layer); media uses the processor's representative row counts.
         var text = anthropicSystem(request.system)
         var mediaTokens = 0
         for message in request.messages ?? [] {
             let (messageText, attachments) = anthropicContent(message.content)
-            let stripped = messageText
+            let stripped =
+                messageText
                 .replacingOccurrences(of: "<|vision_start|><|image_pad|><|vision_end|>", with: "")
                 .replacingOccurrences(of: "<|vision_start|><|video_pad|><|vision_end|>", with: "")
             text += stripped

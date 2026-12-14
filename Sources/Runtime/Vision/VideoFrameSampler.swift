@@ -175,7 +175,7 @@ package enum VideoFrameSampler {
                 // own processor downsizes to at most 32x32x768 anyway.
                 "--preset", "Preset640x480",
                 "--source", input.path,
-                "--output", output.path,
+                "--output", output.path
             ]
         default:
             executable = "/usr/bin/env"
@@ -184,7 +184,7 @@ package enum VideoFrameSampler {
                 "-i", input.path,
                 "-c:v", "libx264", "-preset", "veryfast",
                 "-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart",
-                output.path,
+                output.path
             ]
         }
         guard FileManager.default.isExecutableFile(atPath: executable) else {

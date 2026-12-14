@@ -25,6 +25,22 @@ final class MediaInputTests: XCTestCase {
         return found.sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
+    func testDecodeEnforcesLongEdgeLimit() throws {
+        let photo = try XCTUnwrap(files("photos", "jpg").first)
+        let data = try Data(contentsOf: photo)
+        for limit in [-1, 0, 8_193] {
+            XCTAssertThrowsError(try VisionImage.decode(data, maxPixelSize: limit)) { error in
+                guard case VisionTowerError.badGeometry = error else {
+                    return XCTFail("Expected invalid geometry for limit \(limit)")
+                }
+            }
+        }
+        let decoded = try VisionImage.decode(data, maxPixelSize: 64)
+        XCTAssertLessThanOrEqual(max(decoded.width, decoded.height), 64)
+        XCTAssertGreaterThan(min(decoded.width, decoded.height), 0)
+        XCTAssertEqual(decoded.bytes.count, decoded.width * decoded.height * 3)
+    }
+
     func testAllCorpusPhotosPreprocess() throws {
         let photos = try files("photos", "jpg")
         XCTAssertEqual(photos.count, 25)

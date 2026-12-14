@@ -68,7 +68,7 @@ enum ANERoutedExpertQualification {
             config.computeUnits = .cpuAndNeuralEngine
             let plan = try await MLComputePlan.load(contentsOf: compiledModel, configuration: config)
             guard case .program(let program) = plan.modelStructure,
-                  program.functions.count == 1, let main = program.functions["main"]
+                program.functions.count == 1, let main = program.functions["main"]
             else { throw Failure.invalidModel("main") }
             var operations: [String] = []
             for op in main.block.operations {
@@ -88,26 +88,27 @@ enum ANERoutedExpertQualification {
             let loaded = try MLModel(contentsOf: compiledModel, configuration: config)
             let desc = loaded.modelDescription
             guard let metadata = desc.metadata[.creatorDefinedKey] as? [String: String],
-                  metadata["ttdd.tensor"] == tensor,
-                  metadata["ttdd.rank"] == String(rank),
-                  metadata["ttdd.layer"] == String(layer),
-                  metadata["ttdd.expert"] == String(expert),
-                  metadata["ttdd.stage"] == stage.rawValue,
-                  metadata["ttdd.channelStart"] == String(channelStart),
-                  metadata["ttdd.channelCount"] == String(channelCount),
-                  metadata["ttdd.batchSize"] == "8",
-                  metadata["ttdd.sourceTileBytes"] == "36",
-                  metadata["ttdd.weightEncoding"] == "q4-g64-bf16-affine-fp16-high-residual",
-                  metadata["ttdd.packageDigest"] == packageDigest
+                metadata["ttdd.tensor"] == tensor,
+                metadata["ttdd.rank"] == String(rank),
+                metadata["ttdd.layer"] == String(layer),
+                metadata["ttdd.expert"] == String(expert),
+                metadata["ttdd.stage"] == stage.rawValue,
+                metadata["ttdd.channelStart"] == String(channelStart),
+                metadata["ttdd.channelCount"] == String(channelCount),
+                metadata["ttdd.batchSize"] == "8",
+                metadata["ttdd.sourceTileBytes"] == "36",
+                metadata["ttdd.weightEncoding"] == "q4-g64-bf16-affine-fp16-high-residual",
+                metadata["ttdd.packageDigest"] == packageDigest
             else { throw Failure.invalidModel("package binding") }
 
             func dims(_ feature: MLFeatureDescription?) -> [Int]? {
                 guard let constraint = feature?.multiArrayConstraint,
-                      constraint.dataType == .float16 else { return nil }
+                    constraint.dataType == .float16
+                else { return nil }
                 return constraint.shape.map(\.intValue)
             }
             guard dims(desc.inputDescriptionsByName["hidden"]) == [8, inputColumns],
-                  dims(desc.outputDescriptionsByName["query_gate"]) == [8, outputRows]
+                dims(desc.outputDescriptionsByName["query_gate"]) == [8, outputRows]
             else { throw Failure.invalidModel("projection dimensions") }
             operationNames = operations
             model = loaded
@@ -115,7 +116,7 @@ enum ANERoutedExpertQualification {
 
         func project(_ hidden: [[Float16]]) throws -> [[Float16]] {
             guard (1...8).contains(hidden.count),
-                  hidden.allSatisfy({ $0.count == inputColumns && $0.allSatisfy(\.isFinite) })
+                hidden.allSatisfy({ $0.count == inputColumns && $0.allSatisfy(\.isFinite) })
             else { throw Failure.invalidModel("input") }
             let input = try MLMultiArray(
                 shape: [NSNumber(value: 8), NSNumber(value: inputColumns)], dataType: .float16)
@@ -129,11 +130,11 @@ enum ANERoutedExpertQualification {
                 }
             }
             let provider = try MLDictionaryFeatureProvider(dictionary: [
-                "hidden": MLFeatureValue(multiArray: input),
+                "hidden": MLFeatureValue(multiArray: input)
             ])
             let result = try model.prediction(from: provider)
             guard let output = result.featureValue(for: "query_gate")?.multiArrayValue,
-                  output.shape.map(\.intValue) == [8, outputRows], output.dataType == .float16
+                output.shape.map(\.intValue) == [8, outputRows], output.dataType == .float16
             else { throw Failure.invalidModel("output") }
             let rows: [[Float16]] = output.withUnsafeBytes { bytes in
                 let strides = output.strides.map(\.intValue)
@@ -168,10 +169,10 @@ enum ANERoutedExpertQualification {
     }
 
     static func main() async {
-        do { try await qualify() }
-        catch {
-            FileHandle.standardError.write(Data(
-                "ANE routed-expert qualification failed: \(error)\n".utf8))
+        do { try await qualify() } catch {
+            FileHandle.standardError.write(
+                Data(
+                    "ANE routed-expert qualification failed: \(error)\n".utf8))
             exit(EXIT_FAILURE)
         }
     }
@@ -179,16 +180,16 @@ enum ANERoutedExpertQualification {
     static func qualify() async throws {
         let args = CommandLine.arguments
         guard args.count == 6, let layer = Int(args[3]), (0..<48).contains(layer),
-              let expert = Int(args[4]), (0..<512).contains(expert),
-              let stage = Stage(rawValue: args[5])
+            let expert = Int(args[4]), (0..<512).contains(expert),
+            let stage = Stage(rawValue: args[5])
         else { throw Failure.usage }
         let root = URL(fileURLWithPath: args[2], isDirectory: true)
         let manifest = try JSONDecoder().decode(
             NodePackageManifest.self,
             from: Data(contentsOf: root.appending(path: "manifest.json")))
         guard manifest.formatVersion == NodePackageManifest.currentFormatVersion,
-              let digest = manifest.clusterIdentity.nodePackageDigests[manifest.node]?.hex,
-              digest.count == 64
+            let digest = manifest.clusterIdentity.nodePackageDigests[manifest.node]?.hex,
+            digest.count == 64
         else { throw Failure.packageIdentity }
         let rank = Int(manifest.rank.rawValue)
         let channels = channelCount(layer: layer, expert: expert, rank: rank)
@@ -222,15 +223,15 @@ enum ANERoutedExpertQualification {
 
         let placements = manifest.placements.filter { $0.tensor.rawValue == tensor }
         guard placements.count == 1, let placement = placements.first,
-              placement.shape.dimensions == [640, 2_560], placement.logicalDimension == 0,
-              placement.logicalRange?.offset == UInt64(start),
-              placement.logicalRange?.length == UInt64(channels),
-              placement.authoritativeOwner == manifest.rank
-                    || placement.physicalReplicas.contains(manifest.rank)
+            placement.shape.dimensions == [640, 2_560], placement.logicalDimension == 0,
+            placement.logicalRange?.offset == UInt64(start),
+            placement.logicalRange?.length == UInt64(channels),
+            placement.authoritativeOwner == manifest.rank
+                || placement.physicalReplicas.contains(manifest.rank)
         else { throw Failure.sourceExtent }
         let counts = recordByteCounts(channels: channels)
         guard placement.payloadRange.offset.isMultiple(of: 16_384),
-              placement.payloadRange.length == UInt64(counts.aligned)
+            placement.payloadRange.length == UInt64(counts.aligned)
         else { throw Failure.sourceExtent }
         let url = try PathContainment.resolveContainedFile(
             relativePath: placement.payloadPath, under: root)
@@ -238,7 +239,7 @@ enum ANERoutedExpertQualification {
         defer { try? file.close() }
         try file.seek(toOffset: placement.payloadRange.offset)
         guard let data = try file.read(upToCount: counts.aligned), data.count == counts.aligned,
-              data[counts.raw...].allSatisfy({ $0 == 0 })
+            data[counts.raw...].allSatisfy({ $0 == 0 })
         else { throw Failure.sourceExtent }
 
         let outputRows = stage == .down ? 2_560 : channels
@@ -261,8 +262,9 @@ enum ANERoutedExpertQualification {
                         base = counts.gateUp + (row * groups + group) * 36
                     }
                     func bf16(_ offset: Int) -> Float {
-                        Float(bitPattern: UInt32(tiles[offset]) << 16
-                              | UInt32(tiles[offset + 1]) << 24)
+                        Float(
+                            bitPattern: UInt32(tiles[offset]) << 16
+                                | UInt32(tiles[offset + 1]) << 24)
                     }
                     let scale = bf16(base + 32)
                     let bias = bf16(base + 34)
@@ -282,11 +284,13 @@ enum ANERoutedExpertQualification {
                     largest = max(largest, delta)
                     if !delta.isFinite
                         || delta > tolerance.absolute
-                            + tolerance.relative * max(abs(expected), abs(observed)) {
+                            + tolerance.relative * max(abs(expected), abs(observed))
+                    {
                         mismatches += 1
                         if mismatches <= 16 {
-                            FileHandle.standardError.write(Data(
-                                "mismatch token=\(token) row=\(row) expected=\(expected) observed=\(observed) delta=\(delta)\n".utf8))
+                            FileHandle.standardError.write(
+                                Data(
+                                    "mismatch token=\(token) row=\(row) expected=\(expected) observed=\(observed) delta=\(delta)\n".utf8))
                         }
                     }
                 }

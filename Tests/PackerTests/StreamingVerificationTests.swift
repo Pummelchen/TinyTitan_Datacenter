@@ -32,7 +32,7 @@ final class StreamingVerificationTests: XCTestCase {
             sourceDigest: try Digest(hex: zero),
             fileDigests: [
                 try PackagePath(rawValue: "payloads/z.bin"): try Digest(hex: one),
-                try PackagePath(rawValue: "payloads/a.bin"): try Digest(hex: zero),
+                try PackagePath(rawValue: "payloads/a.bin"): try Digest(hex: zero)
             ]
         )
 

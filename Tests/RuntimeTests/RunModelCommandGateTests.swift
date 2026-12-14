@@ -9,12 +9,14 @@ final class RunModelCommandGateTests: XCTestCase {
         let plain = try RunModelOptions.parse(["--rank", "0", "--prompt-tokens", "100"])
         XCTAssertNil(plain.targetHiddenDump)
         let withDump = try RunModelOptions.parse([
-            "--rank", "0", "--prompt-tokens", "100", "--dump-target-hidden", "tmp/target.f16",
+            "--rank", "0", "--prompt-tokens", "100", "--dump-target-hidden", "tmp/target.f16"
         ])
         XCTAssertEqual(withDump.targetHiddenDump?.path.hasSuffix("tmp/target.f16"), true)
-        XCTAssertThrowsError(try RunModelOptions.parse([
-            "--rank", "0", "--prompt-tokens", "100", "--dump-target-hidden", "",
-        ])) { error in
+        XCTAssertThrowsError(
+            try RunModelOptions.parse([
+                "--rank", "0", "--prompt-tokens", "100", "--dump-target-hidden", ""
+            ])
+        ) { error in
             guard case RunModelCLIError.invalidOptionValue(let flag, _) = error else {
                 return XCTFail("unexpected \(error)")
             }
@@ -48,16 +50,18 @@ final class RunModelCommandGateTests: XCTestCase {
             XCTAssertEqual(operationFinished.wait(timeout: .now() + 2), .success)
         }
 
-        XCTAssertThrowsError(try ProductionRuntime.withWholeExecutionWatchdog(
-            timeoutSeconds: 1,
-            abort: { try abort.abort() },
-            operation: {
-                operationStarted.signal()
-                _ = releaseOperation.wait(timeout: .now() + 10)
-                operationFinished.signal()
-                return 0
-            }
-        )) { error in
+        XCTAssertThrowsError(
+            try ProductionRuntime.withWholeExecutionWatchdog(
+                timeoutSeconds: 1,
+                abort: { try abort.abort() },
+                operation: {
+                    operationStarted.signal()
+                    _ = releaseOperation.wait(timeout: .now() + 10)
+                    operationFinished.signal()
+                    return 0
+                }
+            )
+        ) { error in
             XCTAssertEqual(error as? RunModelGateError, .executionTimedOut(seconds: 1))
         }
         XCTAssertEqual(operationStarted.wait(timeout: .now()), .success)
@@ -90,14 +94,18 @@ final class RunModelCommandGateTests: XCTestCase {
 
     func testStrictQualificationRejectsIncompleteWindow() throws {
         let incomplete = try measurement(complete: false)
-        XCTAssertThrowsError(try RunModelCommand.validateQualification(
-            measurement: incomplete, required: true
-        )) { error in
+        XCTAssertThrowsError(
+            try RunModelCommand.validateQualification(
+                measurement: incomplete, required: true
+            )
+        ) { error in
             XCTAssertEqual(error as? RunModelGateError, .incompleteMeasurementWindow)
         }
-        XCTAssertThrowsError(try RunModelCommand.validateQualification(
-            measurement: nil, required: true
-        )) { error in
+        XCTAssertThrowsError(
+            try RunModelCommand.validateQualification(
+                measurement: nil, required: true
+            )
+        ) { error in
             XCTAssertEqual(error as? RunModelGateError, .incompleteMeasurementWindow)
         }
     }
@@ -107,43 +115,49 @@ final class RunModelCommandGateTests: XCTestCase {
             record(rank: 3, peak: 5_476_083_303),
             record(rank: 3, initialSwap: 1),
             record(rank: 3, finalSwap: 1),
-            record(rank: 3, pagesOut: 1),
+            record(rank: 3, pagesOut: 1)
         ]
         for rejectedRank in rejectedRanks {
             let failed = try measurement(lastRank: rejectedRank)
-            XCTAssertThrowsError(try RunModelCommand.validateQualification(
-                measurement: failed, required: true
-            )) { error in
+            XCTAssertThrowsError(
+                try RunModelCommand.validateQualification(
+                    measurement: failed, required: true
+                )
+            ) { error in
                 XCTAssertEqual(error as? RunModelGateError, .resourceOrSwapLimitsExceeded)
             }
         }
     }
 
     func testStrictQualificationAcceptsCompleteCleanWindow() throws {
-        XCTAssertNoThrow(try RunModelCommand.validateQualification(
-            measurement: measurement(), required: true
-        ))
+        XCTAssertNoThrow(
+            try RunModelCommand.validateQualification(
+                measurement: measurement(), required: true
+            ))
     }
 
     func testDiagnosticRunAllowsIncompleteWindowAndResourceFailures() throws {
         let incomplete = try measurement(complete: false)
         let resourceFailure = try measurement(lastRank: record(rank: 3, finalSwap: 1))
-        XCTAssertNoThrow(try RunModelCommand.validateQualification(
-            measurement: incomplete, required: false
-        ))
-        XCTAssertNoThrow(try RunModelCommand.validateQualification(
-            measurement: resourceFailure, required: false
-        ))
-        XCTAssertNoThrow(try RunModelCommand.validateQualification(
-            measurement: nil, required: false
-        ))
+        XCTAssertNoThrow(
+            try RunModelCommand.validateQualification(
+                measurement: incomplete, required: false
+            ))
+        XCTAssertNoThrow(
+            try RunModelCommand.validateQualification(
+                measurement: resourceFailure, required: false
+            ))
+        XCTAssertNoThrow(
+            try RunModelCommand.validateQualification(
+                measurement: nil, required: false
+            ))
     }
 
     func testANEPrefillOptionParsesAndDefaultsToNil() throws {
         let plain = try RunModelOptions.parse(["--rank", "0", "--prompt-tokens", "100"])
         XCTAssertNil(plain.anePrefillRoot)
         let withANE = try RunModelOptions.parse([
-            "--rank", "0", "--prompt-tokens", "100", "--ane-prefill", "models/ane-prefill-test",
+            "--rank", "0", "--prompt-tokens", "100", "--ane-prefill", "models/ane-prefill-test"
         ])
         XCTAssertEqual(withANE.anePrefillRoot?.path.hasSuffix("models/ane-prefill-test"), true)
     }

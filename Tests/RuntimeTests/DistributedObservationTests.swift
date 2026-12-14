@@ -17,7 +17,7 @@ final class DistributedObservationTests: XCTestCase {
             }
         }
         let executor = DistributedLayerExecutor(
-            rank: Rank(rawValue: 0)!, backend: backend, allReduce: reducer, cacheCapacity: 32
+            rank: Rank.zero, backend: backend, allReduce: reducer, cacheCapacity: 32
         )
         let entry = (0..<(4 * 2560)).map { Float16(Float($0 % 17) * 0.125 - 1) }
 
@@ -49,7 +49,7 @@ final class DistributedObservationTests: XCTestCase {
         let layout = SlicedExpertLayout()
 
         for rawRank in UInt8(0)..<4 {
-            let rank = Rank(rawValue: rawRank)!
+            let rank = try XCTUnwrap(Rank(rawValue: rawRank))
             let backend = ObservationBackend(routeOrder: routeOrder)
             let gatherer = SyntheticRoutedActivationGatherer { local, observedLayer in
                 XCTAssertEqual(observedLayer, UInt8(layer))
@@ -57,7 +57,7 @@ final class DistributedObservationTests: XCTestCase {
                 for sourceRank in UInt8(0)..<4 {
                     for (routeSlot, expert) in routeOrder.enumerated() {
                         let slice = try layout.routedSlice(
-                            layer: UInt8(layer), expert: UInt16(expert), rank: Rank(rawValue: sourceRank)!
+                            layer: UInt8(layer), expert: UInt16(expert), rank: XCTUnwrap(Rank(rawValue: sourceRank))
                         )
                         for localChannel in 0..<Int(slice.channelCount) {
                             gathered[Int(sourceRank) * 1920 + routeSlot * 192 + localChannel] =
@@ -84,12 +84,14 @@ final class DistributedObservationTests: XCTestCase {
             XCTAssertEqual(result.routes.map(\.expertID), routeOrder)
             XCTAssertEqual(result.observation?.routedActivations, expected, "rank \(rawRank)")
             XCTAssertEqual(backend.routedActivationRequests.count, 1)
-            XCTAssertEqual(result.trace.map(\.step), [
-                .attentionHCRead, .gdn, .attentionAllReduce, .attentionHCWrite,
-                .mlpHCRead, .routerTop10, .cacheResolve, .cacheLoad,
-                .routedQ4Partial, .routedActivationObservation, .sharedPartial,
-                .moeAllReduce, .mlpHCWrite,
-            ])
+            XCTAssertEqual(
+                result.trace.map(\.step),
+                [
+                    .attentionHCRead, .gdn, .attentionAllReduce, .attentionHCWrite,
+                    .mlpHCRead, .routerTop10, .cacheResolve, .cacheLoad,
+                    .routedQ4Partial, .routedActivationObservation, .sharedPartial,
+                    .moeAllReduce, .mlpHCWrite
+                ])
         }
     }
 
@@ -97,23 +99,27 @@ final class DistributedObservationTests: XCTestCase {
         let backend = ObservationBackend()
         let gatherer = SyntheticRoutedActivationGatherer { local, _ in local }
         let executor = DistributedLayerExecutor(
-            rank: Rank(rawValue: 2)!, backend: backend, allReduce: gatherer,
+            rank: Rank.two, backend: backend, allReduce: gatherer,
             cacheCapacity: 32, observeRoutedActivations: true
         )
 
-        XCTAssertThrowsError(try executor.execute(
-            layer: 0, position: 0, kind: .gdn,
-            residual: [Float16](repeating: 0, count: 4 * 2560)
-        )) { error in
-            XCTAssertEqual(error as? DistributedLayerError, .invalidShape(
-                step: .routedActivationObservation, expected: 4 * 10 * 192, actual: 10 * 192
-            ))
+        XCTAssertThrowsError(
+            try executor.execute(
+                layer: 0, position: 0, kind: .gdn,
+                residual: [Float16](repeating: 0, count: 4 * 2560)
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? DistributedLayerError,
+                .invalidShape(
+                    step: .routedActivationObservation, expected: 4 * 10 * 192, actual: 10 * 192
+                ))
         }
         XCTAssertFalse(backend.calls.contains("shared"))
     }
 
     func testRealQSAObservationReadsScoresAndMetalKeepMask() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
         let prefix = "model.language_model.layers.3.self_attn"
         let q = DistributedBackendFixture.q8(rows: 128, columns: 64, seed: 141)
         let k = DistributedBackendFixture.q8(rows: 64, columns: 64, seed: 142)
@@ -144,7 +150,7 @@ final class DistributedObservationTests: XCTestCase {
         let backend = try fixture.makeBackend()
         let inputs: [[Float]] = [
             (0..<64).map { Float($0 % 11) * 0.025 - 0.1 },
-            (0..<64).map { Float($0 % 7) * -0.035 + 0.15 },
+            (0..<64).map { Float($0 % 7) * -0.035 + 0.15 }
         ]
 
         for position in 0..<12 {
@@ -157,7 +163,7 @@ final class DistributedObservationTests: XCTestCase {
     }
 
     func testPLEObservationExposesExactComputedRowIDs() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
         let prefix = "model.language_model.layers.1.ple"
         try fixture.addQ8(
             named: prefix + ".key_proj.weight", rows: 256, columns: 2560,

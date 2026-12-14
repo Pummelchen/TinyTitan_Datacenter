@@ -113,9 +113,11 @@ final class MTPVerificationStateTests: XCTestCase {
             state: state
         )
 
-        XCTAssertEqual(events, [
-            "attentionRead", "qsa", "attentionWrite", "mlpRead", "moe", "mlpWrite",
-        ])
+        XCTAssertEqual(
+            events,
+            [
+                "attentionRead", "qsa", "attentionWrite", "mlpRead", "moe", "mlpWrite"
+            ])
         XCTAssertEqual(observedPosition, 0)
         XCTAssertEqual(state.residual, [Float](repeating: 0.75, count: 10_240))
         XCTAssertEqual(state.multiHidden, [Float](repeating: 0.5, count: 2_560))
@@ -147,16 +149,18 @@ final class MTPVerificationStateTests: XCTestCase {
             lmHead: { _ in [0] }
         )
 
-        XCTAssertThrowsError(try MTPDraftExecutor.commit(
-            hidden: [Float](repeating: 0, count: 10_240),
-            embedding: [Float](repeating: 0, count: 2_560),
-            hiddenNorm: [Float](repeating: 1, count: 10_240),
-            embeddingNorm: [Float](repeating: 1, count: 2_560),
-            fcHidden: { _ in [Float](repeating: 0, count: 2_560) },
-            fcEmbedding: { _ in [Float](repeating: 0, count: 2_560) },
-            operations: operations,
-            state: state
-        )) { XCTAssertEqual($0 as? Failure, .forced) }
+        XCTAssertThrowsError(
+            try MTPDraftExecutor.commit(
+                hidden: [Float](repeating: 0, count: 10_240),
+                embedding: [Float](repeating: 0, count: 2_560),
+                hiddenNorm: [Float](repeating: 1, count: 10_240),
+                embeddingNorm: [Float](repeating: 1, count: 2_560),
+                fcHidden: { _ in [Float](repeating: 0, count: 2_560) },
+                fcEmbedding: { _ in [Float](repeating: 0, count: 2_560) },
+                operations: operations,
+                state: state
+            )
+        ) { XCTAssertEqual($0 as? Failure, .forced) }
 
         try assert(state, matches: checkpoint)
         XCTAssertEqual(state.revision, checkpoint.revision + 1)
@@ -170,21 +174,23 @@ final class MTPVerificationStateTests: XCTestCase {
         )
         let emitted = [
             DistributedModelStepResult(outputToken: 41, position: 5, shouldStop: false),
-            DistributedModelStepResult(outputToken: 42, position: 6, shouldStop: false),
+            DistributedModelStepResult(outputToken: 42, position: 6, shouldStop: false)
         ]
 
-        let commit = try XCTUnwrap(RunModelCommand.acceptedK1Commit(
-            emitted: emitted,
-            proposalCount: 1,
-            residual: commitResidual
-        ))
+        let commit = try XCTUnwrap(
+            RunModelCommand.acceptedK1Commit(
+                emitted: emitted,
+                proposalCount: 1,
+                residual: commitResidual
+            ))
 
         XCTAssertEqual(commit.token, 41)
         XCTAssertEqual(commit.hidden, [11, 12])
-        XCTAssertNil(DistributedModelRunner<DistributedProductionRunnerBackend>.acceptedSpeculativeResidual(
-            residuals: verificationRows,
-            acceptedResultCount: 1
-        ))
+        XCTAssertNil(
+            DistributedModelRunner<DistributedProductionRunnerBackend>.acceptedSpeculativeResidual(
+                residuals: verificationRows,
+                acceptedResultCount: 1
+            ))
     }
 
     func testTerminalDraftAcceptanceUsesTokenMatchNotBonusCount() throws {

@@ -8,7 +8,7 @@ import MetalBackend
 
 final class DistributedBackendAttentionTests: XCTestCase {
     func testGDNMatchesIndependentStateOracleAndRejectsDuplicatePosition() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
         let prefix = "model.language_model.layers.0.linear_attn"
         let q = DistributedBackendFixture.q8(rows: 64, columns: 64, seed: 31)
         let k = DistributedBackendFixture.q8(rows: 64, columns: 64, seed: 32)
@@ -252,7 +252,7 @@ final class DistributedBackendAttentionTests: XCTestCase {
         let twenty = Float16(20)
         let targetX: [Float] = [
             -32, -4, -1, 0, 1, 4, 19,
-            Float(twenty.nextDown), 20, Float(twenty.nextUp), 24, 32,
+            Float(twenty.nextDown), 20, Float(twenty.nextUp), 24, 32
         ]
         let dtValues: [Float] = [0.125, -0.25, 0.5, -0.5, 0.25, -0.125, 0.125, 0, 0, 0, -0.25, 0.5]
         let dt = dtValues.map(BF16.fromFloat)
@@ -308,7 +308,7 @@ final class DistributedBackendAttentionTests: XCTestCase {
         }
         let actualDecay = values(decay), actualBeta = values(beta)
         for (name, actual, expected) in [
-            ("decay", actualDecay, expectedDecay), ("beta", actualBeta, expectedBeta),
+            ("decay", actualDecay, expectedDecay), ("beta", actualBeta, expectedBeta)
         ] {
             var details = [String]()
             var differenceCount = 0
@@ -317,8 +317,8 @@ final class DistributedBackendAttentionTests: XCTestCase {
                 let ulp = abs(Int(actual[head].bitPattern) - Int(expected[head].bitPattern))
                 details.append(
                     "\(name)[\(head)] x=\(actualX[head]) actual=\(actual[head]) "
-                    + "(0x\(String(actual[head].bitPattern, radix: 16))) expected=\(expected[head]) "
-                    + "(0x\(String(expected[head].bitPattern, radix: 16))) ULP=\(ulp)"
+                        + "(0x\(String(actual[head].bitPattern, radix: 16))) expected=\(expected[head]) "
+                        + "(0x\(String(expected[head].bitPattern, radix: 16))) ULP=\(ulp)"
                 )
             }
             XCTAssertEqual(differenceCount, 0, details.joined(separator: "\n"))
@@ -388,7 +388,7 @@ final class DistributedBackendAttentionTests: XCTestCase {
 
         let inputs: [(a: Float, b: Float, aLog: Float, dt: Float)] = [
             (Float(Float16(20).nextUp), 2, 0.25, 0),
-            (-1, -2, -0.5, 0),
+            (-1, -2, -0.5, 0)
         ]
         var initial = [Float](repeating: 0, count: dim * dim)
         for row in 0..<dim {
@@ -454,7 +454,7 @@ final class DistributedBackendAttentionTests: XCTestCase {
     }
 
     func testQSATwoPositionsMatchIndependentAffineKV8AttentionOracle() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
         let prefix = "model.language_model.layers.3.self_attn"
         let q = DistributedBackendFixture.q8(rows: 128, columns: 64, seed: 41)
         let k = DistributedBackendFixture.q8(rows: 64, columns: 64, seed: 42)
@@ -482,7 +482,7 @@ final class DistributedBackendAttentionTests: XCTestCase {
         let backend = try fixture.makeBackend()
         let inputs: [[Float]] = [
             (0..<64).map { Float($0 % 11) * 0.025 - 0.1 },
-            (0..<64).map { Float($0 % 7) * -0.035 + 0.15 },
+            (0..<64).map { Float($0 % 7) * -0.035 + 0.15 }
         ]
         _ = try backend.localQSA(layer: 3, position: 0, input: inputs[0])
         let actual = try backend.localQSA(layer: 3, position: 1, input: inputs[1])
@@ -496,7 +496,7 @@ final class DistributedBackendAttentionTests: XCTestCase {
         var decodedValues = [[Double]]()
         for position in 0..<2 {
             let normalizedK = Self.normRoPE(keys[position], gamma: kNorm, position: position, rotary: 64)
-            let quantizedK = Self.affine(normalizedK), quantizedV = Self.affine(values[position])
+            let quantizedK = try Self.affine(normalizedK), quantizedV = try Self.affine(values[position])
             let decodedK: [Double] = quantizedK.q.enumerated().map {
                 Double($0.element) * Double(quantizedK.scale[$0.offset / 64]) + Double(quantizedK.bias[$0.offset / 64])
             }
@@ -506,7 +506,7 @@ final class DistributedBackendAttentionTests: XCTestCase {
             decodedValues.append(decodedV)
             logits.append((0..<64).reduce(0.0) { $0 + Double(normalizedQ[$1]) * decodedK[$1] } / 8)
         }
-        let maximum = logits.max()!
+        let maximum = try XCTUnwrap(logits.max())
         let weights = logits.map { exp($0 - maximum) }
         let denominator = weights.reduce(0, +)
         for column in 0..<64 {
@@ -540,7 +540,7 @@ final class DistributedBackendAttentionTests: XCTestCase {
     }
 
     func testQSAIndexerCheckpointRestoresFinalizedAndRaggedRows() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
         let backend = try fixture.makeBackend()
         let additional = backend.additionalState
         let index = DistributedBackendAdditionalState.qsaIndex(3)
@@ -567,7 +567,7 @@ final class DistributedBackendAttentionTests: XCTestCase {
     }
 
     func testPLEMultipleStepsMatchIndependentFixedFP16ResidualAndHistory() throws {
-        let fixture = DistributedBackendFixture(configuration: .parity)
+        let fixture = try DistributedBackendFixture(configuration: .parity)
         let prefix = "model.language_model.layers.1.ple"
         let key = DistributedBackendFixture.q8(rows: 256, columns: 2560, seed: 51)
         let value = DistributedBackendFixture.q8(rows: 64, columns: 2560, seed: 52)
@@ -655,7 +655,6 @@ final class DistributedBackendAttentionTests: XCTestCase {
         XCTAssertEqual(gatherer.calls, 2)
     }
 
-
     private static func write(_ values: [Float16], to buffer: MTLBuffer, offset: Int) {
         _ = values.withUnsafeBytes { memcpy(buffer.contents().advanced(by: offset), $0.baseAddress, $0.count) }
     }
@@ -705,8 +704,8 @@ final class DistributedBackendAttentionTests: XCTestCase {
         return result
     }
 
-    private static func affine(_ values: [Float]) -> (q: [UInt8], scale: [Float16], bias: [Float16]) {
-        let lo = values.min()!, hi = values.max()!
+    private static func affine(_ values: [Float]) throws -> (q: [UInt8], scale: [Float16], bias: [Float16]) {
+        let lo = try XCTUnwrap(values.min()), hi = try XCTUnwrap(values.max())
         let scale = Float16(hi > lo ? (hi - lo) / 255 : 0), bias = Float16(lo)
         let q = values.map {
             scale > 0 ? UInt8(min(255, max(0, (Double($0) - Double(Float(bias))) / Double(Float(scale))).rounded(.toNearestOrEven))) : 0

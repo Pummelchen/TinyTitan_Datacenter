@@ -79,18 +79,18 @@ public final class SSDAIReader: Sendable {
             throw SSDAIReaderError.invalidManifest("\(error)")
         }
         guard manifest.magic == "SSDAI" || manifest.magic == "GTURBO",
-              manifest.versionMajor == 1,
-              manifest.versionMinor >= 0,
-              !manifest.modelID.isEmpty,
-              manifest.numLayers > 0,
-              manifest.expertsPerLayer > 0,
-              manifest.expertStride > 0,
-              manifest.expertStride.isMultiple(of: 16_384),
-              manifest.arch.numLayers == manifest.numLayers,
-              manifest.arch.numExperts == manifest.expertsPerLayer,
-              manifest.hiddenSize > 0,
-              manifest.intermediateSize > 0,
-              manifest.arch.quantGroupSize(manifest.quant) == 64
+            manifest.versionMajor == 1,
+            manifest.versionMinor >= 0,
+            !manifest.modelID.isEmpty,
+            manifest.numLayers > 0,
+            manifest.expertsPerLayer > 0,
+            manifest.expertStride > 0,
+            manifest.expertStride.isMultiple(of: 16_384),
+            manifest.arch.numLayers == manifest.numLayers,
+            manifest.arch.numExperts == manifest.expertsPerLayer,
+            manifest.hiddenSize > 0,
+            manifest.intermediateSize > 0,
+            manifest.arch.quantGroupSize(manifest.quant) == 64
         else {
             throw SSDAIReaderError.invalidManifest("unsupported identity or geometry")
         }
@@ -105,11 +105,11 @@ public final class SSDAIReader: Sendable {
             throw SSDAIReaderError.invalidManifest("invalid ple_constants.json: \(error)")
         }
         guard pleConstants.pleNHeads == 16,
-              pleConstants.pleHeadDim > 0,
-              pleConstants.ngramHeadsOffsets.count == 16,
-              pleConstants.ngramHeadsVocabSizes.count == 16,
-              pleConstants.tableFile == "ngram_table.bin",
-              pleConstants.tableDtype == "float16"
+            pleConstants.pleHeadDim > 0,
+            pleConstants.ngramHeadsOffsets.count == 16,
+            pleConstants.ngramHeadsVocabSizes.count == 16,
+            pleConstants.tableFile == "ngram_table.bin",
+            pleConstants.tableDtype == "float16"
         else {
             throw SSDAIReaderError.invalidManifest("invalid PLE table geometry")
         }
@@ -249,10 +249,10 @@ public final class SSDAIReader: Sendable {
             throw SSDAIReaderError.unverifiedSource("missing or invalid verified-install.json: \(error)")
         }
         guard receipt.schemaVersion == 1,
-              !receipt.toolVersion.isEmpty,
-              !receipt.verificationTimestamp.isEmpty,
-              receipt.modelDirectoryPath == rootURL.path,
-              receipt.sourceRevision == manifest.sourceSnapshotHash
+            !receipt.toolVersion.isEmpty,
+            !receipt.verificationTimestamp.isEmpty,
+            receipt.modelDirectoryPath == rootURL.path,
+            receipt.sourceRevision == manifest.sourceSnapshotHash
         else {
             throw SSDAIReaderError.unverifiedSource("receipt identity, path, or source revision mismatch")
         }
@@ -315,9 +315,9 @@ public final class SSDAIReader: Sendable {
         let tableEnd = try checkedAdd(24, tableBytes, field: "resident entry table")
         let residentEnd = try checkedAdd(indexSize, residentSize, field: "resident payload")
         guard indexSize.isMultiple(of: 16_384), indexSize >= tableEnd,
-              indexSize <= 64 * 1024 * 1024,
-              entryCount <= 1_000_000,
-              residentEnd == fileSize
+            indexSize <= 64 * 1024 * 1024,
+            entryCount <= 1_000_000,
+            residentEnd == fileSize
         else {
             throw SSDAIReaderError.invalidHeader("invalid resident index geometry")
         }
@@ -334,9 +334,9 @@ public final class SSDAIReader: Sendable {
             }
             let nameEnd = try checkedAdd(UInt64(nameOffset), UInt64(nameLength), field: "resident name")
             guard UInt64(nameOffset) >= tableEnd, nameEnd <= indexSize,
-                  let nameData = dataSlice(index, offset: UInt64(nameOffset), length: UInt64(nameLength)),
-                  let name = String(data: nameData, encoding: .utf8),
-                  !name.isEmpty, result[name] == nil
+                let nameData = dataSlice(index, offset: UInt64(nameOffset), length: UInt64(nameLength)),
+                let name = String(data: nameData, encoding: .utf8),
+                !name.isEmpty, result[name] == nil
             else {
                 throw SSDAIReaderError.invalidHeader("invalid or duplicate resident name")
             }
@@ -365,7 +365,7 @@ public final class SSDAIReader: Sendable {
             let stem = name.hasSuffix(".weight") ? String(name.dropLast(7)) : name
             if dtype == 0, let quant = manifest.quant[stem] {
                 guard shape.count == 2, shape[1] % quant.groupSize == 0,
-                      quant.scheme == "affine", quant.scaleType == "BF16", quant.biasType == "BF16"
+                    quant.scheme == "affine", quant.scaleType == "BF16", quant.biasType == "BF16"
                 else {
                     throw SSDAIReaderError.invalidHeader("invalid quantization geometry for \(name)")
                 }
@@ -407,10 +407,10 @@ public final class SSDAIReader: Sendable {
         root: URL
     ) throws -> [Int: (file: String, experts: [Int: SSDAIExpertLayoutEntry])] {
         guard layout.compression == nil,
-              layout.numLayers == manifest.numLayers,
-              layout.expertsPerLayer == manifest.expertsPerLayer,
-              layout.expertStride == manifest.expertStride,
-              layout.layers.count == layout.numLayers
+            layout.numLayers == manifest.numLayers,
+            layout.expertsPerLayer == manifest.expertsPerLayer,
+            layout.expertStride == manifest.expertStride,
+            layout.layers.count == layout.numLayers
         else {
             throw SSDAIReaderError.invalidLayout("manifest/layout geometry mismatch or unsupported compression")
         }
@@ -419,17 +419,17 @@ public final class SSDAIReader: Sendable {
             let layerID = layer.layer
             let expertCount = layer.expertsPerLayer ?? layout.expertsPerLayer
             guard layerID >= 0, layerID < layout.numLayers, result[layerID] == nil,
-                  expertCount == layout.expertsPerLayer,
-                  layer.experts.count == expertCount,
-                  !layer.file.isEmpty,
-                  layer.file == URL(fileURLWithPath: layer.file).lastPathComponent
+                expertCount == layout.expertsPerLayer,
+                layer.experts.count == expertCount,
+                !layer.file.isEmpty,
+                layer.file == URL(fileURLWithPath: layer.file).lastPathComponent
             else {
                 throw SSDAIReaderError.invalidLayout("invalid layer or expert count")
             }
             let filePath = "packed_experts/\(layer.file)"
             let expectedSize = try checkedMultiply(UInt64(expertCount), layout.expertStride, field: "layer file size")
             guard manifest.files[filePath]?.size == expectedSize,
-                  try regularFileSize(at: root.appendingPathComponent(filePath)) == expectedSize
+                try regularFileSize(at: root.appendingPathComponent(filePath)) == expectedSize
             else {
                 throw SSDAIReaderError.invalidLayout("wrong size for \(filePath)")
             }
@@ -437,8 +437,8 @@ public final class SSDAIReader: Sendable {
             for (position, expert) in layer.experts.enumerated() {
                 let expertID = expert.expert ?? position
                 guard expertID >= 0, expertID < expertCount, experts[expertID] == nil,
-                      expert.offset == (try rawExpertOffset(expertID: expertID, stride: layout.expertStride)),
-                      expert.size > 0, expert.size <= layout.expertStride
+                    expert.offset == (try rawExpertOffset(expertID: expertID, stride: layout.expertStride)),
+                    expert.size > 0, expert.size <= layout.expertStride
                 else {
                     throw SSDAIReaderError.invalidLayout("invalid raw expert mapping")
                 }
@@ -475,7 +475,9 @@ public final class SSDAIReader: Sendable {
         guard shape.first ?? 0 > 0 else { throw SSDAIReaderError.invalidHeader("empty tensor shape") }
         var sawZero = false
         for dimension in shape {
-            if dimension == 0 { sawZero = true } else if sawZero {
+            if dimension == 0 {
+                sawZero = true
+            } else if sawZero {
                 throw SSDAIReaderError.invalidHeader("non-trailing zero shape dimension")
             }
         }

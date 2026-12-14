@@ -10,10 +10,10 @@ final class LZMESHSelectionTests: XCTestCase {
     private let outsidePackageRoot = URL(fileURLWithPath: "/tmp/ttdd-package", isDirectory: true)
     private let home = URL(fileURLWithPath: "/Users/node1", isDirectory: true)
 
-    private func resolve(_ env: [String: String], rank: UInt8 = 2) -> LZMESHSelection {
+    private func resolve(_ env: [String: String], rank: Rank = .two) -> LZMESHSelection {
         LZMESHSelection.resolve(
             packageRoot: packageRoot,
-            rank: Rank(rawValue: rank)!,
+            rank: rank,
             env: env,
             home: home
         )
@@ -31,8 +31,8 @@ final class LZMESHSelectionTests: XCTestCase {
     }
 
     func testRankSelectsTheNodeSidecarDirectory() {
-        XCTAssertTrue(resolve([:], rank: 0).compressedRoot.path.hasSuffix("lzmesh/rank0"))
-        XCTAssertTrue(resolve([:], rank: 3).rawRoot.path.hasSuffix("lzmesh-raw/rank3"))
+        XCTAssertTrue(resolve([:], rank: .zero).compressedRoot.path.hasSuffix("lzmesh/rank0"))
+        XCTAssertTrue(resolve([:], rank: .three).rawRoot.path.hasSuffix("lzmesh-raw/rank3"))
     }
 
     func testOptOutDisablesLZMESH() {
@@ -51,7 +51,7 @@ final class LZMESHSelectionTests: XCTestCase {
         // A test fixture or an out-of-tree repack must not pair with the
         // production sidecar: it was not built for that package.
         let selection = LZMESHSelection.resolve(
-            packageRoot: outsidePackageRoot, rank: Rank(rawValue: 0)!,
+            packageRoot: outsidePackageRoot, rank: Rank.zero,
             env: [:], home: home)
         XCTAssertFalse(selection.enabled)
         XCTAssertFalse(selection.explicitlyRequested)
@@ -59,7 +59,7 @@ final class LZMESHSelectionTests: XCTestCase {
 
     func testExplicitEnableStillWorksForAnOutOfTreePackage() {
         let selection = LZMESHSelection.resolve(
-            packageRoot: outsidePackageRoot, rank: Rank(rawValue: 0)!,
+            packageRoot: outsidePackageRoot, rank: Rank.zero,
             env: ["TTDD_EXPERT_LZMESH": "1"], home: home)
         XCTAssertTrue(selection.enabled)
         XCTAssertTrue(selection.explicitlyRequested)
@@ -77,7 +77,7 @@ final class LZMESHSelectionTests: XCTestCase {
     func testExplicitDirectoriesOverrideTheDefaultsAndAreStrict() {
         let selection = resolve([
             "TTDD_LZMESH_DIR": "/tmp/compressed",
-            "TTDD_LZMESH_RAW_DIR": "/tmp/raw",
+            "TTDD_LZMESH_RAW_DIR": "/tmp/raw"
         ])
         XCTAssertTrue(selection.explicitlyRequested)
         XCTAssertEqual(selection.compressedRoot.path, "/tmp/compressed")

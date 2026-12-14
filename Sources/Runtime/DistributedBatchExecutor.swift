@@ -161,7 +161,8 @@ public final class DistributedBatchExecutor {
         }
         let batchPlan = try RoutePlan(layer: layerID, expertIDs: uniqueExpertIDs)
         let usePDScopePrefillBypass = ProcessInfo.processInfo.environment["TTDD_PDSCOPE_PREFILL_BYPASS"] != "0"
-        let reservation = usePDScopePrefillBypass
+        let reservation =
+            usePDScopePrefillBypass
             ? cache.reservePrefillTail(plan: batchPlan)
             : cache.reserve(plan: batchPlan)
         let uniqueSlices = try zip(uniqueExpertIDs, reservation.lookups).map { eid, lookup in

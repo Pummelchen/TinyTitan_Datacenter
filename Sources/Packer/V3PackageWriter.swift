@@ -40,17 +40,18 @@ final class V3PackageWriter {
         consumers: [Rank] = V3PackageWriter.allRanks
     ) throws {
         let range = try append(data, payloadPath: payloadPath)
-        placements.append(try TensorPlacement(
-            tensor: TensorID(rawValue: tensor),
-            shape: TensorShape(dimensions: shape),
-            logicalRange: logicalRange.map { try ByteRange(offset: $0.offset, length: $0.length) },
-            logicalDimension: logicalDimension,
-            payloadPath: PackagePath(rawValue: payloadPath),
-            payloadRange: range,
-            authoritativeOwner: owner,
-            physicalReplicas: replicas,
-            consumers: consumers
-        ))
+        placements.append(
+            try TensorPlacement(
+                tensor: TensorID(rawValue: tensor),
+                shape: TensorShape(dimensions: shape),
+                logicalRange: logicalRange.map { try ByteRange(offset: $0.offset, length: $0.length) },
+                logicalDimension: logicalDimension,
+                payloadPath: PackagePath(rawValue: payloadPath),
+                payloadRange: range,
+                authoritativeOwner: owner,
+                physicalReplicas: replicas,
+                consumers: consumers
+            ))
     }
 
     func copy(
@@ -88,18 +89,20 @@ final class V3PackageWriter {
             moved += UInt64(count)
         }
         if range.length > byteCount {
-            try writeBytes([UInt8](repeating: 0, count: Int(range.length - byteCount)), count: Int(range.length - byteCount), to: destinationFD)
+            try writeBytes(
+                [UInt8](repeating: 0, count: Int(range.length - byteCount)), count: Int(range.length - byteCount), to: destinationFD)
         }
-        placements.append(try TensorPlacement(
-            tensor: TensorID(rawValue: tensor),
-            shape: TensorShape(dimensions: shape),
-            logicalRange: try logicalRange.map { try ByteRange(offset: $0.offset, length: $0.length) },
-            payloadPath: PackagePath(rawValue: payloadPath),
-            payloadRange: range,
-            authoritativeOwner: owner,
-            physicalReplicas: replicas,
-            consumers: Self.allRanks
-        ))
+        placements.append(
+            try TensorPlacement(
+                tensor: TensorID(rawValue: tensor),
+                shape: TensorShape(dimensions: shape),
+                logicalRange: try logicalRange.map { try ByteRange(offset: $0.offset, length: $0.length) },
+                payloadPath: PackagePath(rawValue: payloadPath),
+                payloadRange: range,
+                authoritativeOwner: owner,
+                physicalReplicas: replicas,
+                consumers: Self.allRanks
+            ))
     }
 
     private func append(_ data: Data, payloadPath: String) throws -> ByteRange {
@@ -156,5 +159,5 @@ final class V3PackageWriter {
         }
     }
 
-    static let allRanks = (UInt8(0)..<UInt8(4)).map { Rank(rawValue: $0)! }
+    static let allRanks = Rank.allCases
 }

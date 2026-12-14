@@ -6,20 +6,20 @@ final class SamplingTests: XCTestCase {
         logits.map { SamplingCandidate(logit: $0.0, token: $0.1) }
     }
 
-    func testLocalTopKKeepsTheLargestWithAbsoluteTokenIDs() {
+    func testLocalTopKKeepsTheLargestWithAbsoluteTokenIDs() throws {
         let logits: [Float] = [0.5, 9.0, -1.0, 3.0, 7.5]
-        let top = logits.withUnsafeBufferPointer {
-            TokenSampler.localTopK(
-                logits: $0.baseAddress!, count: $0.count, idOffset: 100, k: 3)
+        let top = try logits.withUnsafeBufferPointer {
+            try TokenSampler.localTopK(
+                logits: XCTUnwrap($0.baseAddress), count: $0.count, idOffset: 100, k: 3)
         }
         XCTAssertEqual(top.map(\.token), [101, 104, 103])
         XCTAssertEqual(top.map(\.logit), [9.0, 7.5, 3.0])
     }
 
-    func testLocalTopKIsBoundedByKAndTheShard() {
+    func testLocalTopKIsBoundedByKAndTheShard() throws {
         let logits: [Float] = (0..<50).map { Float($0) }
-        let top = logits.withUnsafeBufferPointer {
-            TokenSampler.localTopK(logits: $0.baseAddress!, count: $0.count, idOffset: 0, k: 4)
+        let top = try logits.withUnsafeBufferPointer {
+            try TokenSampler.localTopK(logits: XCTUnwrap($0.baseAddress), count: $0.count, idOffset: 0, k: 4)
         }
         XCTAssertEqual(top.count, 4)
         XCTAssertEqual(top.map(\.token), [49, 48, 47, 46])
@@ -87,8 +87,9 @@ final class SamplingTests: XCTestCase {
         for draw in 0..<32 {
             XCTAssertEqual(TokenSampler.pick(pool, configuration: configuration, draw: UInt64(draw))?.token, 2)
         }
-        XCTAssertNil(TokenSampler.pick(
-            candidates([(-.infinity, 1)]), configuration: configuration, draw: 0))
+        XCTAssertNil(
+            TokenSampler.pick(
+                candidates([(-.infinity, 1)]), configuration: configuration, draw: 0))
     }
 
     func testMinPDropsEverythingBelowThePeak() {
@@ -137,13 +138,13 @@ final class SamplingTests: XCTestCase {
             TokenSampler.penalize(-2.0, seen: true, configuration: configuration), -4.0)
     }
 
-    func testPenaltyCanChangeWhichTokenWins() {
+    func testPenaltyCanChangeWhichTokenWins() throws {
         var logits: [Float] = [1.0, 2.0, 0.0]
         let configuration = SamplingConfiguration(repetitionPenalty: 3)
         // The seen token 1 normally wins; a 3x penalty drops it below token 0.
         logits[1] = TokenSampler.penalize(logits[1], seen: true, configuration: configuration)
-        let top = logits.withUnsafeBufferPointer {
-            TokenSampler.localTopK(logits: $0.baseAddress!, count: $0.count, idOffset: 0, k: 1)
+        let top = try logits.withUnsafeBufferPointer {
+            try TokenSampler.localTopK(logits: XCTUnwrap($0.baseAddress), count: $0.count, idOffset: 0, k: 1)
         }
         XCTAssertEqual(top.first?.token, 0)
     }

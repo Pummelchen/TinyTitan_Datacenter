@@ -59,7 +59,7 @@ package struct VisionTowerConfig: Sendable, Equatable, Hashable {
         [
             depth, hiddenSize, numHeads, intermediateSize, inChannels,
             patchSize, temporalPatchSize, spatialMergeSize, positionEmbeddings,
-            outHiddenSize,
+            outHiddenSize
         ].map(String.init).joined(separator: ",")
             + ",\(ropeTheta),\(layerNormEps),\(positionAlignCorners)"
     }

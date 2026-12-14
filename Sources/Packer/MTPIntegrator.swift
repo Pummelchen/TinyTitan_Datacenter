@@ -131,24 +131,24 @@ public enum MTPIntegrator {
         let manifest = reader.manifest
         let arch = manifest.arch
         guard manifest.modelID == expectation.modelID,
-              manifest.modelID != outputModelID,
-              arch.family == expectation.family,
-              manifest.numLayers == expectation.numLayers,
-              manifest.expertsPerLayer == expectation.expertsPerLayer,
-              manifest.hiddenSize == expectation.hiddenSize,
-              manifest.intermediateSize == expectation.intermediateSize,
-              manifest.expertStride == expectation.expertStride,
-              arch.vocabSize == expectation.vocabSize,
-              arch.numHeads == expectation.numHeads,
-              arch.numKVHeads == expectation.numKVHeads,
-              arch.fullHeadDim == expectation.fullHeadDim,
-              arch.linearNumKHeads == expectation.linearNumKHeads,
-              arch.linearNumVHeads == expectation.linearNumVHeads,
-              arch.linearKeyHeadDim == expectation.linearKeyHeadDim,
-              arch.linearValueHeadDim == expectation.linearValueHeadDim,
-              reader.tensors.count == expectation.residentTensorCount,
-              !reader.tensors.keys.contains(where: { $0.hasPrefix("mtp.") || $0.contains(".mtp.") }),
-              !manifest.quant.keys.contains(where: { $0.hasPrefix("mtp.") || $0.contains(".mtp.") })
+            manifest.modelID != outputModelID,
+            arch.family == expectation.family,
+            manifest.numLayers == expectation.numLayers,
+            manifest.expertsPerLayer == expectation.expertsPerLayer,
+            manifest.hiddenSize == expectation.hiddenSize,
+            manifest.intermediateSize == expectation.intermediateSize,
+            manifest.expertStride == expectation.expertStride,
+            arch.vocabSize == expectation.vocabSize,
+            arch.numHeads == expectation.numHeads,
+            arch.numKVHeads == expectation.numKVHeads,
+            arch.fullHeadDim == expectation.fullHeadDim,
+            arch.linearNumKHeads == expectation.linearNumKHeads,
+            arch.linearNumVHeads == expectation.linearNumVHeads,
+            arch.linearKeyHeadDim == expectation.linearKeyHeadDim,
+            arch.linearValueHeadDim == expectation.linearValueHeadDim,
+            reader.tensors.count == expectation.residentTensorCount,
+            !reader.tensors.keys.contains(where: { $0.hasPrefix("mtp.") || $0.contains(".mtp.") }),
+            !manifest.quant.keys.contains(where: { $0.hasPrefix("mtp.") || $0.contains(".mtp.") })
         else {
             throw MTPIntegrationError.rejected("wrong base identity, geometry, or resident inventory")
         }
@@ -219,13 +219,15 @@ public enum MTPIntegrator {
         for entry in plan.entries {
             for payload in [entry.data, entry.scales, entry.biases] {
                 guard let payload else { continue }
-                guard try MTPFileIO.rangesEqual(
-                    payload.source,
-                    payload.sourceOffset,
-                    temporary,
-                    payload.destinationOffset,
-                    length: payload.length
-                ) else {
+                guard
+                    try MTPFileIO.rangesEqual(
+                        payload.source,
+                        payload.sourceOffset,
+                        temporary,
+                        payload.destinationOffset,
+                        length: payload.length
+                    )
+                else {
                     throw MTPIntegrationError.rejected("temporary payload readback differs: \(entry.name)")
                 }
             }
@@ -247,14 +249,14 @@ public enum MTPIntegrator {
     ) throws -> Core.Digest {
         let manifestURL = staging.appendingPathComponent("manifest.json")
         guard var manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any],
-              var files = manifest["files"] as? [String: Any]
+            var files = manifest["files"] as? [String: Any]
         else {
             throw MTPIntegrationError.rejected("cannot update cloned manifest")
         }
         let weightsURL = staging.appendingPathComponent("model_weights.bin")
         files["model_weights.bin"] = [
             "size": try MTPFileIO.requireRegularFile(weightsURL),
-            "sha256": try StreamingFileSHA256.digest(ofFile: weightsURL).hex,
+            "sha256": try StreamingFileSHA256.digest(ofFile: weightsURL).hex
         ]
         manifest["files"] = files
         manifest["modelID"] = outputModelID
@@ -265,7 +267,7 @@ public enum MTPIntegrator {
             "baseManifestSHA256": baseManifestDigest.hex,
             "baseSourceRevision": baseReader.manifest.sourceSnapshotHash.map { $0 as Any } ?? NSNull(),
             "mtpSHA256": mtpDigest.hex,
-            "mtpSource": mtpSource,
+            "mtpSource": mtpSource
         ]
         let data = try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys])
         try MTPFileIO.atomicWrite(data, to: manifestURL)
@@ -285,7 +287,7 @@ public enum MTPIntegrator {
     ) throws {
         let manifestURL = staging.appendingPathComponent("manifest.json")
         guard let manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any],
-              let manifestFiles = manifest["files"] as? [String: Any]
+            let manifestFiles = manifest["files"] as? [String: Any]
         else {
             throw MTPIntegrationError.rejected("cannot build receipt inventory")
         }
@@ -294,12 +296,12 @@ public enum MTPIntegrator {
             let url = staging.appendingPathComponent(path)
             receiptFiles[path] = [
                 "size": try MTPFileIO.requireRegularFile(url),
-                "sha256": try StreamingFileSHA256.digest(ofFile: url).hex,
+                "sha256": try StreamingFileSHA256.digest(ofFile: url).hex
             ]
         }
         receiptFiles["manifest.json"] = [
             "size": try MTPFileIO.requireRegularFile(manifestURL),
-            "sha256": manifestDigest.hex,
+            "sha256": manifestDigest.hex
         ]
         let receipt: [String: Any] = [
             "schemaVersion": 1,
@@ -308,7 +310,7 @@ public enum MTPIntegrator {
             "sourceRevision": sourceRevision,
             "modelDirectoryPath": finalOutput.path,
             "manifestSha256": manifestDigest.hex,
-            "files": receiptFiles,
+            "files": receiptFiles
         ]
         try MTPFileIO.atomicWrite(
             JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys]),
@@ -330,34 +332,36 @@ public enum MTPIntegrator {
         let outputWeights = outputReader.rootURL.appendingPathComponent("model_weights.bin")
         for original in baseReader.tensors.values {
             guard let output = outputReader.tensors[original.name],
-                  output.dtype == original.dtype, output.shape == original.shape,
-                  output.byteLength == original.byteLength,
-                  output.scaleByteLength == original.scaleByteLength,
-                  output.biasByteLength == original.biasByteLength
+                output.dtype == original.dtype, output.shape == original.shape,
+                output.byteLength == original.byteLength,
+                output.scaleByteLength == original.scaleByteLength,
+                output.biasByteLength == original.biasByteLength
             else {
                 throw MTPIntegrationError.rejected("original tensor metadata changed: \(original.name)")
             }
             for (sourceOffset, outputOffset, length) in [
                 (original.dataOffset, output.dataOffset, original.byteLength),
                 (original.scaleOffset, output.scaleOffset, original.scaleByteLength),
-                (original.biasOffset, output.biasOffset, original.biasByteLength),
+                (original.biasOffset, output.biasOffset, original.biasByteLength)
             ] where length > 0 {
-                guard try MTPFileIO.rangesEqual(
-                    baseWeights, sourceOffset, outputWeights, outputOffset, length: length
-                ) else {
+                guard
+                    try MTPFileIO.rangesEqual(
+                        baseWeights, sourceOffset, outputWeights, outputOffset, length: length
+                    )
+                else {
                     throw MTPIntegrationError.rejected("original tensor bytes changed: \(original.name)")
                 }
             }
         }
         for source in mtpTensors {
             guard let output = outputReader.tensors[source.name],
-                  output.dtype == "BF16", output.shape == source.shape.map(Int.init),
-                  output.byteLength == source.byteLength,
-                  output.scaleOffset == 0, output.scaleByteLength == 0,
-                  output.biasOffset == 0, output.biasByteLength == 0,
-                  try MTPFileIO.rangesEqual(
+                output.dtype == "BF16", output.shape == source.shape.map(Int.init),
+                output.byteLength == source.byteLength,
+                output.scaleOffset == 0, output.scaleByteLength == 0,
+                output.biasOffset == 0, output.biasByteLength == 0,
+                try MTPFileIO.rangesEqual(
                     mtpFile, source.payloadOffset, outputWeights, output.dataOffset, length: source.byteLength
-                  )
+                )
             else {
                 throw MTPIntegrationError.rejected("MTP output verification failed: \(source.name)")
             }
@@ -375,11 +379,13 @@ public enum MTPIntegrator {
             guard try MTPFileIO.requireRegularFile(outputURL) == size else {
                 throw MTPIntegrationError.rejected("unrelated source file size changed: \(path)")
             }
-            guard try MTPFileIO.rangesEqual(
-                baseURL, 0,
-                outputURL, 0,
-                length: size
-            ) else {
+            guard
+                try MTPFileIO.rangesEqual(
+                    baseURL, 0,
+                    outputURL, 0,
+                    length: size
+                )
+            else {
                 throw MTPIntegrationError.rejected("unrelated source file changed: \(path)")
             }
         }
@@ -428,36 +434,39 @@ private struct ResidentRebuildPlan {
                     destinationOffset: 0,
                     length: tensor.byteLength
                 ),
-                scales: tensor.scaleByteLength > 0 ? PlannedPayload(
-                    source: baseWeights,
-                    sourceOffset: tensor.scaleOffset,
-                    destinationOffset: 0,
-                    length: tensor.scaleByteLength
-                ) : nil,
-                biases: tensor.biasByteLength > 0 ? PlannedPayload(
-                    source: baseWeights,
-                    sourceOffset: tensor.biasOffset,
-                    destinationOffset: 0,
-                    length: tensor.biasByteLength
-                ) : nil
+                scales: tensor.scaleByteLength > 0
+                    ? PlannedPayload(
+                        source: baseWeights,
+                        sourceOffset: tensor.scaleOffset,
+                        destinationOffset: 0,
+                        length: tensor.scaleByteLength
+                    ) : nil,
+                biases: tensor.biasByteLength > 0
+                    ? PlannedPayload(
+                        source: baseWeights,
+                        sourceOffset: tensor.biasOffset,
+                        destinationOffset: 0,
+                        length: tensor.biasByteLength
+                    ) : nil
             )
         }
-        entries.append(contentsOf: mtpTensors.map { tensor in
-            PlannedResidentEntry(
-                name: tensor.name,
-                dtype: 1,
-                shape: Self.wireShape(tensor.shape.map(Int.init)),
-                nameOffset: 0,
-                data: PlannedPayload(
-                    source: mtpFile,
-                    sourceOffset: tensor.payloadOffset,
-                    destinationOffset: 0,
-                    length: tensor.byteLength
-                ),
-                scales: nil,
-                biases: nil
-            )
-        })
+        entries.append(
+            contentsOf: mtpTensors.map { tensor in
+                PlannedResidentEntry(
+                    name: tensor.name,
+                    dtype: 1,
+                    shape: Self.wireShape(tensor.shape.map(Int.init)),
+                    nameOffset: 0,
+                    data: PlannedPayload(
+                        source: mtpFile,
+                        sourceOffset: tensor.payloadOffset,
+                        destinationOffset: 0,
+                        length: tensor.byteLength
+                    ),
+                    scales: nil,
+                    biases: nil
+                )
+            })
         entries.sort { $0.name < $1.name }
         guard Set(entries.map(\.name)).count == entries.count else {
             throw MTPIntegrationError.rejected("duplicate resident tensor name")

@@ -55,10 +55,13 @@ public final class PipelineStageBatchScratch: @unchecked Sendable {
     // Reusable MoE batch buffers (zero per-layer MTLBuffer allocs)
     let expertBatchBuffers: PrefillExpertBatchBuffers
     // Cached Stage 0 PLE BF16 weights
-    var pleNormKey: [Float]?
-    var pleNormQuery: [Float]?
-    var pleNormConv: [Float]?
-    var pleConvW: [Float]?
+    struct PLEWeights {
+        let key: [Float]
+        let query: [Float]
+        let conv: [Float]
+        let convWeights: [Float]
+    }
+    var pleWeights: PLEWeights?
 
     public init(context: MetalContext, stage: Int, batchSize B: Int, maxSeqLen: Int) throws {
         self.batchSize = B
@@ -83,7 +86,8 @@ public final class PipelineStageBatchScratch: @unchecked Sendable {
         self.sharedHiddenBuf = try context.makeSharedBuffer(byteCount: B * 640 * 4)
         self.sharedDownBuf = try context.makeSharedBuffer(byteCount: B * D * 4)
 
-        let qkvCount = PipelineStageFullEngine.gdnKeyHeads * PipelineStageFullEngine.gdnKeyDim * 2
+        let qkvCount =
+            PipelineStageFullEngine.gdnKeyHeads * PipelineStageFullEngine.gdnKeyDim * 2
             + PipelineStageFullEngine.gdnValueHeads * PipelineStageFullEngine.gdnValueDim
         let vCount = PipelineStageFullEngine.gdnValueHeads * PipelineStageFullEngine.gdnValueDim
         let vHeads = PipelineStageFullEngine.gdnValueHeads
@@ -113,7 +117,8 @@ public final class PipelineStageBatchScratch: @unchecked Sendable {
         self.qsaQIdxFP16Buf = try context.makeSharedBuffer(byteCount: B * iqRows * 2)
         self.qsaScoresBuf = try context.makeSharedBuffer(byteCount: B * scoreStride)
         self.qsaKeepBuf = try context.makeSharedBuffer(byteCount: B * keepStride)
-        self.qsaAttnBuf = try context.makeSharedBuffer(byteCount: B * PipelineStageFullEngine.qsaQHeads * PipelineStageFullEngine.qsaHeadDim * 4)
+        self.qsaAttnBuf = try context.makeSharedBuffer(
+            byteCount: B * PipelineStageFullEngine.qsaQHeads * PipelineStageFullEngine.qsaHeadDim * 4)
 
         self.lmHeadXBuf = try context.makeSharedBuffer(byteCount: B * D * 4)
         self.lmHeadYBuf = try context.makeSharedBuffer(byteCount: B * (PipelineStageFullEngine.vocabSize / 4) * 4)
@@ -316,16 +321,21 @@ extension PipelineStageFullEngine {
             // GPU runs CB1(B, layer) while NVMe streams A's misses for `layer`!
             let waitB = try executeLayerPhase1AndStartIO(scratch: scratchB, streamIndices: sB, layer: layer, positions: pB, resetPin: false)
             // GPU runs CB3(A, layer) while NVMe streams B's misses for `layer`!
-            try executeLayerPhase2MoE(scratch: scratchA, batchSize: half, layer: layer, ioWaitVal: waitA, waitForCompletion: (layer == lastLayer || (stage == 0 && layer == 0)))
+            try executeLayerPhase2MoE(
+                scratch: scratchA, batchSize: half, layer: layer, ioWaitVal: waitA,
+                waitForCompletion: (layer == lastLayer || (stage == 0 && layer == 0)))
             if layer + 1 < layerRange.upperBound {
                 if layer + 1 == 1, let pA_ple = pleA {
                     try applyPLEBatchInPlace(scratch: scratchA, streamIndices: sA, gatheredPLEs: pA_ple)
                 }
                 // GPU runs CB1(A, layer+1) while NVMe is still streaming/finishing B's misses!
                 // Reset pin generation on layer+1 so pinned slots never accumulate across layers.
-                waitA = try executeLayerPhase1AndStartIO(scratch: scratchA, streamIndices: sA, layer: layer + 1, positions: pA, resetPin: true)
+                waitA = try executeLayerPhase1AndStartIO(
+                    scratch: scratchA, streamIndices: sA, layer: layer + 1, positions: pA, resetPin: true)
             }
-            try executeLayerPhase2MoE(scratch: scratchB, batchSize: half, layer: layer, ioWaitVal: waitB, waitForCompletion: (layer == lastLayer || (stage == 0 && layer == 0)))
+            try executeLayerPhase2MoE(
+                scratch: scratchB, batchSize: half, layer: layer, ioWaitVal: waitB,
+                waitForCompletion: (layer == lastLayer || (stage == 0 && layer == 0)))
         }
 
         for b in 0..<B {
@@ -374,8 +384,11 @@ extension PipelineStageFullEngine {
         layer: Int,
         positions: [Int]
     ) throws {
-        let ioWaitVal = try executeLayerPhase1AndStartIO(scratch: scratch, streamIndices: streamIndices, layer: layer, positions: positions, resetPin: true)
-        try executeLayerPhase2MoE(scratch: scratch, batchSize: streamIndices.count, layer: layer, ioWaitVal: ioWaitVal, waitForCompletion: (layer == layerRange.upperBound - 1 || (stage == 0 && layer == 0)))
+        let ioWaitVal = try executeLayerPhase1AndStartIO(
+            scratch: scratch, streamIndices: streamIndices, layer: layer, positions: positions, resetPin: true)
+        try executeLayerPhase2MoE(
+            scratch: scratch, batchSize: streamIndices.count, layer: layer, ioWaitVal: ioWaitVal,
+            waitForCompletion: (layer == layerRange.upperBound - 1 || (stage == 0 && layer == 0)))
     }
 
     private func executeLayerPhase1AndStartIO(
@@ -433,29 +446,71 @@ extension PipelineStageFullEngine {
                 guard let cb = context.commandQueue.makeCommandBuffer() else {
                     throw PipelineFullEngineError.commandBufferFailed
                 }
-                try MetalOps.encodeHCGroupedRMSNormBatch(context: context, commandBuffer: cb, wide: scratch.wideBuf, gammaBF16: attnNorm, out: scratch.normedWideBuf, hiddenDim: D, streams: S, batchSize: B, roundToFP16: true)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: attnDown, x: scratch.normedWideBuf, y: scratch.hcDownBuf, rows: R, cols: W, tokenCount: B)
+                try MetalOps.encodeHCGroupedRMSNormBatch(
+                    context: context, commandBuffer: cb, wide: scratch.wideBuf, gammaBF16: attnNorm, out: scratch.normedWideBuf,
+                    hiddenDim: D, streams: S, batchSize: B, roundToFP16: true)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: attnDown, x: scratch.normedWideBuf, y: scratch.hcDownBuf, rows: R, cols: W,
+                    tokenCount: B)
                 try MetalOps.encodeHCSiLUScaleFP16(context: context, commandBuffer: cb, data: scratch.hcDownBuf, count: B * R, streams: S)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: attnUp, x: scratch.hcDownBuf, y: scratch.hcMixedBuf, rows: W, cols: R, tokenCount: B)
-                try MetalOps.encodeHCReadMixFP16Batch(context: context, commandBuffer: cb, normalized: scratch.normedWideBuf, mixed: scratch.hcMixedBuf, out: scratch.hcOutBuf, hiddenDim: D, streams: S, batchSize: B)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: qkvW, x: scratch.hcOutBuf, y: scratch.gdnQKVBuf, rows: qkvCount, cols: D, tokenCount: B)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: zW, x: scratch.hcOutBuf, y: scratch.gdnZBuf, rows: localV, cols: D, tokenCount: B)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: aW, x: scratch.hcOutBuf, y: scratch.gdnABuf, rows: Self.gdnValueHeads, cols: D, tokenCount: B)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: bW, x: scratch.hcOutBuf, y: scratch.gdnBBuf, rows: Self.gdnValueHeads, cols: D, tokenCount: B)
-                try MetalOps.encodeGDNConvDecodeBatch(context: context, commandBuffer: cb, x: scratch.gdnQKVBuf, states: convStates, weightBF16: convW, out: scratch.gdnConvOutBuf, channels: qkvCount, roundToFP16: true)
-                try MetalOps.encodeGDNPrepQKDecayBetaBatch(context: context, commandBuffer: cb, convOut: scratch.gdnConvOutBuf, a: scratch.gdnABuf, b: scratch.gdnBBuf, aLogBF16: aLogW, dtBiasBF16: dtBiasW, decay: scratch.gdnDecayBuf, beta: scratch.gdnBetaBuf, qkvCount: qkvCount, keyHeads: Self.gdnKeyHeads, valueHeads: Self.gdnValueHeads, keyDim: Self.gdnKeyDim, batchSize: B)
-                try MetalOps.encodeGDNDeltaDecodeBatch(context: context, commandBuffer: cb, convOut: scratch.gdnConvOutBuf, qkvCount: qkvCount, localQ: localQ, decay: scratch.gdnDecayBuf, beta: scratch.gdnBetaBuf, states: recStates, y: scratch.gdnYBuf, localHeads: Self.gdnValueHeads, keyDim: Self.gdnKeyDim, valueDim: Self.gdnValueDim, qkRepeat: repeatFactor)
-                try MetalOps.encodeGDNPerHeadNormBatch(context: context, commandBuffer: cb, y: scratch.gdnYBuf, z: scratch.gdnZBuf, weightBF16: gdnNormW, out: scratch.gdnGatedBuf, vHeads: Self.gdnValueHeads, headDim: Self.gdnValueDim, batchSize: B, roundToFP16: true)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: outProjW, x: scratch.gdnGatedBuf, y: scratch.blockOutBuf, rows: D, cols: localV, tokenCount: B)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: attnUp, x: scratch.hcDownBuf, y: scratch.hcMixedBuf, rows: W, cols: R,
+                    tokenCount: B)
+                try MetalOps.encodeHCReadMixFP16Batch(
+                    context: context, commandBuffer: cb, normalized: scratch.normedWideBuf, mixed: scratch.hcMixedBuf,
+                    out: scratch.hcOutBuf, hiddenDim: D, streams: S, batchSize: B)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: qkvW, x: scratch.hcOutBuf, y: scratch.gdnQKVBuf, rows: qkvCount, cols: D,
+                    tokenCount: B)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: zW, x: scratch.hcOutBuf, y: scratch.gdnZBuf, rows: localV, cols: D,
+                    tokenCount: B)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: aW, x: scratch.hcOutBuf, y: scratch.gdnABuf, rows: Self.gdnValueHeads,
+                    cols: D, tokenCount: B)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: bW, x: scratch.hcOutBuf, y: scratch.gdnBBuf, rows: Self.gdnValueHeads,
+                    cols: D, tokenCount: B)
+                try MetalOps.encodeGDNConvDecodeBatch(
+                    context: context, commandBuffer: cb, x: scratch.gdnQKVBuf, states: convStates, weightBF16: convW,
+                    out: scratch.gdnConvOutBuf, channels: qkvCount, roundToFP16: true)
+                try MetalOps.encodeGDNPrepQKDecayBetaBatch(
+                    context: context, commandBuffer: cb, convOut: scratch.gdnConvOutBuf, a: scratch.gdnABuf, b: scratch.gdnBBuf,
+                    aLogBF16: aLogW, dtBiasBF16: dtBiasW, decay: scratch.gdnDecayBuf, beta: scratch.gdnBetaBuf, qkvCount: qkvCount,
+                    keyHeads: Self.gdnKeyHeads, valueHeads: Self.gdnValueHeads, keyDim: Self.gdnKeyDim, batchSize: B)
+                try MetalOps.encodeGDNDeltaDecodeBatch(
+                    context: context, commandBuffer: cb, convOut: scratch.gdnConvOutBuf, qkvCount: qkvCount, localQ: localQ,
+                    decay: scratch.gdnDecayBuf, beta: scratch.gdnBetaBuf, states: recStates, y: scratch.gdnYBuf,
+                    localHeads: Self.gdnValueHeads, keyDim: Self.gdnKeyDim, valueDim: Self.gdnValueDim, qkRepeat: repeatFactor)
+                try MetalOps.encodeGDNPerHeadNormBatch(
+                    context: context, commandBuffer: cb, y: scratch.gdnYBuf, z: scratch.gdnZBuf, weightBF16: gdnNormW,
+                    out: scratch.gdnGatedBuf, vHeads: Self.gdnValueHeads, headDim: Self.gdnValueDim, batchSize: B, roundToFP16: true)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: outProjW, x: scratch.gdnGatedBuf, y: scratch.blockOutBuf, rows: D,
+                    cols: localV, tokenCount: B)
                 try MetalOps.encodeRoundFP16Inplace(context: context, commandBuffer: cb, buffer: scratch.blockOutBuf, count: B * D)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: attnInject, x: scratch.normedWideBuf, y: scratch.hcLogitsBuf, rows: S, cols: W, tokenCount: B)
-                try MetalOps.encodeHCWriteInjectLogitsBatch(context: context, commandBuffer: cb, wide: scratch.wideBuf, blockOut: scratch.blockOutBuf, logits: scratch.hcLogitsBuf, hiddenDim: D, streams: S, batchSize: B)
-                try MetalOps.encodeHCGroupedRMSNormBatch(context: context, commandBuffer: cb, wide: scratch.wideBuf, gammaBF16: mlpNorm, out: scratch.normedWideBuf, hiddenDim: D, streams: S, batchSize: B, roundToFP16: false)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: mlpDown, x: scratch.normedWideBuf, y: scratch.hcDownBuf, rows: R, cols: W, tokenCount: B)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: attnInject, x: scratch.normedWideBuf, y: scratch.hcLogitsBuf, rows: S,
+                    cols: W, tokenCount: B)
+                try MetalOps.encodeHCWriteInjectLogitsBatch(
+                    context: context, commandBuffer: cb, wide: scratch.wideBuf, blockOut: scratch.blockOutBuf, logits: scratch.hcLogitsBuf,
+                    hiddenDim: D, streams: S, batchSize: B)
+                try MetalOps.encodeHCGroupedRMSNormBatch(
+                    context: context, commandBuffer: cb, wide: scratch.wideBuf, gammaBF16: mlpNorm, out: scratch.normedWideBuf,
+                    hiddenDim: D, streams: S, batchSize: B, roundToFP16: false)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: mlpDown, x: scratch.normedWideBuf, y: scratch.hcDownBuf, rows: R, cols: W,
+                    tokenCount: B)
                 try MetalOps.encodeHCSiLUScaleFP16(context: context, commandBuffer: cb, data: scratch.hcDownBuf, count: B * R, streams: S)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: mlpUp, x: scratch.hcDownBuf, y: scratch.hcMixedBuf, rows: W, cols: R, tokenCount: B)
-                try MetalOps.encodeHCReadMixFP16Batch(context: context, commandBuffer: cb, normalized: scratch.normedWideBuf, mixed: scratch.hcMixedBuf, out: scratch.hcOutBuf, hiddenDim: D, streams: S, batchSize: B)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: routerBuf, x: scratch.hcOutBuf, y: scratch.routerOutBuf, rows: 512, cols: D, tokenCount: B)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: mlpUp, x: scratch.hcDownBuf, y: scratch.hcMixedBuf, rows: W, cols: R,
+                    tokenCount: B)
+                try MetalOps.encodeHCReadMixFP16Batch(
+                    context: context, commandBuffer: cb, normalized: scratch.normedWideBuf, mixed: scratch.hcMixedBuf,
+                    out: scratch.hcOutBuf, hiddenDim: D, streams: S, batchSize: B)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: routerBuf, x: scratch.hcOutBuf, y: scratch.routerOutBuf, rows: 512, cols: D,
+                    tokenCount: B)
                 cb.commit()
                 cb.waitUntilCompleted()
             }
@@ -485,16 +540,34 @@ extension PipelineStageFullEngine {
                 guard let cb = context.commandQueue.makeCommandBuffer() else {
                     throw PipelineFullEngineError.commandBufferFailed
                 }
-                try MetalOps.encodeHCGroupedRMSNormBatch(context: context, commandBuffer: cb, wide: scratch.wideBuf, gammaBF16: attnNorm, out: scratch.normedWideBuf, hiddenDim: D, streams: S, batchSize: B, roundToFP16: true)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: attnDown, x: scratch.normedWideBuf, y: scratch.hcDownBuf, rows: R, cols: W, tokenCount: B)
+                try MetalOps.encodeHCGroupedRMSNormBatch(
+                    context: context, commandBuffer: cb, wide: scratch.wideBuf, gammaBF16: attnNorm, out: scratch.normedWideBuf,
+                    hiddenDim: D, streams: S, batchSize: B, roundToFP16: true)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: attnDown, x: scratch.normedWideBuf, y: scratch.hcDownBuf, rows: R, cols: W,
+                    tokenCount: B)
                 try MetalOps.encodeHCSiLUScaleFP16(context: context, commandBuffer: cb, data: scratch.hcDownBuf, count: B * R, streams: S)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: attnUp, x: scratch.hcDownBuf, y: scratch.hcMixedBuf, rows: W, cols: R, tokenCount: B)
-                try MetalOps.encodeHCReadMixFP16Batch(context: context, commandBuffer: cb, normalized: scratch.normedWideBuf, mixed: scratch.hcMixedBuf, out: scratch.hcOutBuf, hiddenDim: D, streams: S, batchSize: B)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: qW, x: scratch.hcOutBuf, y: scratch.qsaQBuf, rows: qRows, cols: D, tokenCount: B)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: kW, x: scratch.hcOutBuf, y: scratch.qsaKBuf, rows: kvRows, cols: D, tokenCount: B)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: vW, x: scratch.hcOutBuf, y: scratch.qsaVBuf, rows: kvRows, cols: D, tokenCount: B)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: iqW, x: scratch.hcOutBuf, y: scratch.qsaIQBuf, rows: iqRows, cols: D, tokenCount: B)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: ikW, x: scratch.hcOutBuf, y: scratch.qsaIKBuf, rows: ikRows, cols: D, tokenCount: B)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: attnUp, x: scratch.hcDownBuf, y: scratch.hcMixedBuf, rows: W, cols: R,
+                    tokenCount: B)
+                try MetalOps.encodeHCReadMixFP16Batch(
+                    context: context, commandBuffer: cb, normalized: scratch.normedWideBuf, mixed: scratch.hcMixedBuf,
+                    out: scratch.hcOutBuf, hiddenDim: D, streams: S, batchSize: B)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: qW, x: scratch.hcOutBuf, y: scratch.qsaQBuf, rows: qRows, cols: D,
+                    tokenCount: B)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: kW, x: scratch.hcOutBuf, y: scratch.qsaKBuf, rows: kvRows, cols: D,
+                    tokenCount: B)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: vW, x: scratch.hcOutBuf, y: scratch.qsaVBuf, rows: kvRows, cols: D,
+                    tokenCount: B)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: iqW, x: scratch.hcOutBuf, y: scratch.qsaIQBuf, rows: iqRows, cols: D,
+                    tokenCount: B)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: ikW, x: scratch.hcOutBuf, y: scratch.qsaIKBuf, rows: ikRows, cols: D,
+                    tokenCount: B)
                 try MetalOps.encodeRoundFP16Inplace(context: context, commandBuffer: cb, buffer: scratch.qsaQBuf, count: B * qRows)
                 try MetalOps.encodeRoundFP16Inplace(context: context, commandBuffer: cb, buffer: scratch.qsaKBuf, count: B * kvRows)
                 try MetalOps.encodeRoundFP16Inplace(context: context, commandBuffer: cb, buffer: scratch.qsaVBuf, count: B * kvRows)
@@ -580,16 +653,32 @@ extension PipelineStageFullEngine {
                     blockRatio: Self.indexerCompressRatio, budget: Self.indexerBudget,
                     numQHeads: Self.qsaQHeads, numKVHeads: Self.qsaKVHeads, headDim: Self.qsaHeadDim
                 )
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: oProjW, x: scratch.qsaAttnBuf, y: scratch.blockOutBuf, rows: D, cols: oCols, tokenCount: B)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: oProjW, x: scratch.qsaAttnBuf, y: scratch.blockOutBuf, rows: D, cols: oCols,
+                    tokenCount: B)
                 try MetalOps.encodeRoundFP16Inplace(context: context, commandBuffer: cb, buffer: scratch.blockOutBuf, count: B * D)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: attnInject, x: scratch.normedWideBuf, y: scratch.hcLogitsBuf, rows: S, cols: W, tokenCount: B)
-                try MetalOps.encodeHCWriteInjectLogitsBatch(context: context, commandBuffer: cb, wide: scratch.wideBuf, blockOut: scratch.blockOutBuf, logits: scratch.hcLogitsBuf, hiddenDim: D, streams: S, batchSize: B)
-                try MetalOps.encodeHCGroupedRMSNormBatch(context: context, commandBuffer: cb, wide: scratch.wideBuf, gammaBF16: mlpNorm, out: scratch.normedWideBuf, hiddenDim: D, streams: S, batchSize: B, roundToFP16: false)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: mlpDown, x: scratch.normedWideBuf, y: scratch.hcDownBuf, rows: R, cols: W, tokenCount: B)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: attnInject, x: scratch.normedWideBuf, y: scratch.hcLogitsBuf, rows: S,
+                    cols: W, tokenCount: B)
+                try MetalOps.encodeHCWriteInjectLogitsBatch(
+                    context: context, commandBuffer: cb, wide: scratch.wideBuf, blockOut: scratch.blockOutBuf, logits: scratch.hcLogitsBuf,
+                    hiddenDim: D, streams: S, batchSize: B)
+                try MetalOps.encodeHCGroupedRMSNormBatch(
+                    context: context, commandBuffer: cb, wide: scratch.wideBuf, gammaBF16: mlpNorm, out: scratch.normedWideBuf,
+                    hiddenDim: D, streams: S, batchSize: B, roundToFP16: false)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: mlpDown, x: scratch.normedWideBuf, y: scratch.hcDownBuf, rows: R, cols: W,
+                    tokenCount: B)
                 try MetalOps.encodeHCSiLUScaleFP16(context: context, commandBuffer: cb, data: scratch.hcDownBuf, count: B * R, streams: S)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: mlpUp, x: scratch.hcDownBuf, y: scratch.hcMixedBuf, rows: W, cols: R, tokenCount: B)
-                try MetalOps.encodeHCReadMixFP16Batch(context: context, commandBuffer: cb, normalized: scratch.normedWideBuf, mixed: scratch.hcMixedBuf, out: scratch.hcOutBuf, hiddenDim: D, streams: S, batchSize: B)
-                try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: routerBuf, x: scratch.hcOutBuf, y: scratch.routerOutBuf, rows: 512, cols: D, tokenCount: B)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: mlpUp, x: scratch.hcDownBuf, y: scratch.hcMixedBuf, rows: W, cols: R,
+                    tokenCount: B)
+                try MetalOps.encodeHCReadMixFP16Batch(
+                    context: context, commandBuffer: cb, normalized: scratch.normedWideBuf, mixed: scratch.hcMixedBuf,
+                    out: scratch.hcOutBuf, hiddenDim: D, streams: S, batchSize: B)
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: cb, tiles: routerBuf, x: scratch.hcOutBuf, y: scratch.routerOutBuf, rows: 512, cols: D,
+                    tokenCount: B)
                 cb.commit()
                 cb.waitUntilCompleted()
             }
@@ -604,12 +693,23 @@ extension PipelineStageFullEngine {
         guard let sharedCB = context.commandQueue.makeCommandBuffer() else {
             throw PipelineFullEngineError.commandBufferFailed
         }
-        try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: sharedCB, tiles: sharedGateW, x: scratch.hcOutBuf, y: scratch.sharedGateBuf, rows: 640, cols: D, tokenCount: B)
-        try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: sharedCB, tiles: sharedUpW, x: scratch.hcOutBuf, y: scratch.sharedUpBuf, rows: 640, cols: D, tokenCount: B)
-        try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: sharedCB, tiles: sharedScalarW, x: scratch.hcOutBuf, y: scratch.sharedScalarBuf, rows: 1, cols: D, tokenCount: B)
-        try MetalOps.encodeSharedSwiGLUFP16(context: context, commandBuffer: sharedCB, gate: scratch.sharedGateBuf, up: scratch.sharedUpBuf, out: scratch.sharedHiddenBuf, count: B * 640)
-        try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: sharedCB, tiles: sharedDownW, x: scratch.sharedHiddenBuf, y: scratch.sharedDownBuf, rows: D, cols: 640, tokenCount: B)
-        try MetalOps.encodeSharedScalarScaleBatch(context: context, commandBuffer: sharedCB, data: scratch.sharedDownBuf, logit: scratch.sharedScalarBuf, count: D, batchSize: B)
+        try MetalOps.encodeInlineQ8GEMM(
+            context: context, commandBuffer: sharedCB, tiles: sharedGateW, x: scratch.hcOutBuf, y: scratch.sharedGateBuf, rows: 640,
+            cols: D, tokenCount: B)
+        try MetalOps.encodeInlineQ8GEMM(
+            context: context, commandBuffer: sharedCB, tiles: sharedUpW, x: scratch.hcOutBuf, y: scratch.sharedUpBuf, rows: 640, cols: D,
+            tokenCount: B)
+        try MetalOps.encodeInlineQ8GEMM(
+            context: context, commandBuffer: sharedCB, tiles: sharedScalarW, x: scratch.hcOutBuf, y: scratch.sharedScalarBuf, rows: 1,
+            cols: D, tokenCount: B)
+        try MetalOps.encodeSharedSwiGLUFP16(
+            context: context, commandBuffer: sharedCB, gate: scratch.sharedGateBuf, up: scratch.sharedUpBuf, out: scratch.sharedHiddenBuf,
+            count: B * 640)
+        try MetalOps.encodeInlineQ8GEMM(
+            context: context, commandBuffer: sharedCB, tiles: sharedDownW, x: scratch.sharedHiddenBuf, y: scratch.sharedDownBuf, rows: D,
+            cols: 640, tokenCount: B)
+        try MetalOps.encodeSharedScalarScaleBatch(
+            context: context, commandBuffer: sharedCB, data: scratch.sharedDownBuf, logit: scratch.sharedScalarBuf, count: D, batchSize: B)
         sharedCB.commit() // Runs on GPU IN PARALLEL with CPU routing + NVMe MTLIO below!
 
         let logitsPtr = scratch.routerOutBuf.contents().bindMemory(to: Float.self, capacity: B * 512)
@@ -631,12 +731,13 @@ extension PipelineStageFullEngine {
         availableSlices.reserveCapacity(uniqueExperts.count)
         for (idx, eid) in uniqueExperts.enumerated() {
             let base = UInt64(slots[idx] * expertSlotStride)
-            availableSlices.append(PrefillExpertSliceDescriptor(
-                gateUpByteOffset: base,
-                downByteOffset: base + gateUpBytes,
-                expertID: UInt32(eid),
-                channelCount: 640
-            ))
+            availableSlices.append(
+                PrefillExpertSliceDescriptor(
+                    gateUpByteOffset: base,
+                    downByteOffset: base + gateUpBytes,
+                    expertID: UInt32(eid),
+                    channelCount: 640
+                ))
         }
         let plan = try PrefillExpertBatchPlan(tokenRoutes: tokenRoutes, availableSlices: availableSlices)
         scratch.expertBatchBuffers.update(plan: plan)
@@ -672,11 +773,16 @@ extension PipelineStageFullEngine {
                 hiddenDim: D
             )
             // Fused CB 3+4: sum routed + shared (FP16), round wide & normedWide to FP16, MLP HC Write, round exit wide to FP16!
-            try MetalOps.encodeAddRoundFP16(context: context, commandBuffer: cb, a: scratch.moeOutBuf, b: scratch.sharedDownBuf, out: scratch.blockOutBuf, count: B * D)
+            try MetalOps.encodeAddRoundFP16(
+                context: context, commandBuffer: cb, a: scratch.moeOutBuf, b: scratch.sharedDownBuf, out: scratch.blockOutBuf, count: B * D)
             try MetalOps.encodeRoundFP16Inplace(context: context, commandBuffer: cb, buffer: scratch.wideBuf, count: B * W)
             try MetalOps.encodeRoundFP16Inplace(context: context, commandBuffer: cb, buffer: scratch.normedWideBuf, count: B * W)
-            try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: mlpInject, x: scratch.normedWideBuf, y: scratch.hcLogitsBuf, rows: S, cols: W, tokenCount: B)
-            try MetalOps.encodeHCWriteInjectLogitsBatch(context: context, commandBuffer: cb, wide: scratch.wideBuf, blockOut: scratch.blockOutBuf, logits: scratch.hcLogitsBuf, hiddenDim: D, streams: S, batchSize: B)
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: cb, tiles: mlpInject, x: scratch.normedWideBuf, y: scratch.hcLogitsBuf, rows: S, cols: W,
+                tokenCount: B)
+            try MetalOps.encodeHCWriteInjectLogitsBatch(
+                context: context, commandBuffer: cb, wide: scratch.wideBuf, blockOut: scratch.blockOutBuf, logits: scratch.hcLogitsBuf,
+                hiddenDim: D, streams: S, batchSize: B)
             try MetalOps.encodeRoundFP16Inplace(context: context, commandBuffer: cb, buffer: scratch.wideBuf, count: B * W)
             cb.commit()
             if waitForCompletion {
@@ -708,13 +814,25 @@ extension PipelineStageFullEngine {
             guard let cb = context.commandQueue.makeCommandBuffer() else {
                 throw PipelineFullEngineError.commandBufferFailed
             }
-            try MetalOps.encodeHCGroupedRMSNormBatch(context: context, commandBuffer: cb, wide: scratch.wideBuf, gammaBF16: normBuf, out: scratch.normedWideBuf, hiddenDim: D, streams: S, batchSize: B, roundToFP16: true)
-            try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: downBuf, x: scratch.normedWideBuf, y: scratch.hcDownBuf, rows: R, cols: W, tokenCount: B)
+            try MetalOps.encodeHCGroupedRMSNormBatch(
+                context: context, commandBuffer: cb, wide: scratch.wideBuf, gammaBF16: normBuf, out: scratch.normedWideBuf, hiddenDim: D,
+                streams: S, batchSize: B, roundToFP16: true)
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: cb, tiles: downBuf, x: scratch.normedWideBuf, y: scratch.hcDownBuf, rows: R, cols: W,
+                tokenCount: B)
             try MetalOps.encodeHCSiLUScaleFP16(context: context, commandBuffer: cb, data: scratch.hcDownBuf, count: B * R, streams: S)
-            try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: upBuf, x: scratch.hcDownBuf, y: scratch.hcMixedBuf, rows: W, cols: R, tokenCount: B)
-            try MetalOps.encodeHCReadMixFP16Batch(context: context, commandBuffer: cb, normalized: scratch.normedWideBuf, mixed: scratch.hcMixedBuf, out: scratch.lmHeadXBuf, hiddenDim: D, streams: S, batchSize: B)
-            try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: lmHeadBuf, x: scratch.lmHeadXBuf, y: scratch.lmHeadYBuf, rows: V, cols: D, tokenCount: B)
-            try MetalOps.encodeArgmaxRows(context: context, commandBuffer: cb, logits: scratch.lmHeadYBuf, outIds: scratch.sharedScalarBuf, vocabSize: V, batchSize: B)
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: cb, tiles: upBuf, x: scratch.hcDownBuf, y: scratch.hcMixedBuf, rows: W, cols: R,
+                tokenCount: B)
+            try MetalOps.encodeHCReadMixFP16Batch(
+                context: context, commandBuffer: cb, normalized: scratch.normedWideBuf, mixed: scratch.hcMixedBuf, out: scratch.lmHeadXBuf,
+                hiddenDim: D, streams: S, batchSize: B)
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: cb, tiles: lmHeadBuf, x: scratch.lmHeadXBuf, y: scratch.lmHeadYBuf, rows: V, cols: D,
+                tokenCount: B)
+            try MetalOps.encodeArgmaxRows(
+                context: context, commandBuffer: cb, logits: scratch.lmHeadYBuf, outIds: scratch.sharedScalarBuf, vocabSize: V, batchSize: B
+            )
             cb.commit()
             cb.waitUntilCompleted()
         }
@@ -744,11 +862,19 @@ extension PipelineStageFullEngine {
             guard let cb = context.commandQueue.makeCommandBuffer() else {
                 throw PipelineFullEngineError.commandBufferFailed
             }
-            try MetalOps.encodeHCGroupedRMSNormBatch(context: context, commandBuffer: cb, wide: scratch.wideBuf, gammaBF16: normBuf, out: scratch.normedWideBuf, hiddenDim: D, streams: S, batchSize: B, roundToFP16: true)
-            try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: downBuf, x: scratch.normedWideBuf, y: scratch.hcDownBuf, rows: R, cols: W, tokenCount: B)
+            try MetalOps.encodeHCGroupedRMSNormBatch(
+                context: context, commandBuffer: cb, wide: scratch.wideBuf, gammaBF16: normBuf, out: scratch.normedWideBuf, hiddenDim: D,
+                streams: S, batchSize: B, roundToFP16: true)
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: cb, tiles: downBuf, x: scratch.normedWideBuf, y: scratch.hcDownBuf, rows: R, cols: W,
+                tokenCount: B)
             try MetalOps.encodeHCSiLUScaleFP16(context: context, commandBuffer: cb, data: scratch.hcDownBuf, count: B * R, streams: S)
-            try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: upBuf, x: scratch.hcDownBuf, y: scratch.hcMixedBuf, rows: W, cols: R, tokenCount: B)
-            try MetalOps.encodeHCReadMixFP16Batch(context: context, commandBuffer: cb, normalized: scratch.normedWideBuf, mixed: scratch.hcMixedBuf, out: scratch.lmHeadXBuf, hiddenDim: D, streams: S, batchSize: B)
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: cb, tiles: upBuf, x: scratch.hcDownBuf, y: scratch.hcMixedBuf, rows: W, cols: R,
+                tokenCount: B)
+            try MetalOps.encodeHCReadMixFP16Batch(
+                context: context, commandBuffer: cb, normalized: scratch.normedWideBuf, mixed: scratch.hcMixedBuf, out: scratch.lmHeadXBuf,
+                hiddenDim: D, streams: S, batchSize: B)
             cb.commit()
             cb.waitUntilCompleted()
         }
@@ -777,8 +903,12 @@ extension PipelineStageFullEngine {
             guard let cb = context.commandQueue.makeCommandBuffer() else {
                 throw PipelineFullEngineError.commandBufferFailed
             }
-            try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: lmShard, x: scratch.lmHeadXBuf, y: scratch.lmHeadYBuf, rows: shardV, cols: D, tokenCount: B)
-            try MetalOps.encodeArgmaxRowsPair(context: context, commandBuffer: cb, logits: scratch.lmHeadYBuf, outPairs: scratch.lmHeadPairsBuf, shardVocabSize: shardV, idOffset: idOffset, batchSize: B)
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: cb, tiles: lmShard, x: scratch.lmHeadXBuf, y: scratch.lmHeadYBuf, rows: shardV, cols: D,
+                tokenCount: B)
+            try MetalOps.encodeArgmaxRowsPair(
+                context: context, commandBuffer: cb, logits: scratch.lmHeadYBuf, outPairs: scratch.lmHeadPairsBuf, shardVocabSize: shardV,
+                idOffset: idOffset, batchSize: B)
             cb.commit()
             cb.waitUntilCompleted()
         }
@@ -816,16 +946,22 @@ extension PipelineStageFullEngine {
             let ptr = buf.contents().bindMemory(to: UInt16.self, capacity: count)
             return (0..<count).map { BF16.toFloat(ptr[$0]) }
         }
-        if scratch.pleNormKey == nil {
-            scratch.pleNormKey = try loadBF16("\(prefix).norm_key")
-            scratch.pleNormQuery = try loadBF16("\(prefix).norm_query")
-            scratch.pleNormConv = try loadBF16("\(prefix).norm_conv")
-            scratch.pleConvW = try loadBF16("\(prefix).conv1d")
+        let weights: PipelineStageBatchScratch.PLEWeights
+        if let cached = scratch.pleWeights {
+            weights = cached
+        } else {
+            weights = try PipelineStageBatchScratch.PLEWeights(
+                key: loadBF16("\(prefix).norm_key"),
+                query: loadBF16("\(prefix).norm_query"),
+                conv: loadBF16("\(prefix).norm_conv"),
+                convWeights: loadBF16("\(prefix).conv1d")
+            )
+            scratch.pleWeights = weights
         }
-        let normKey = scratch.pleNormKey!
-        let normQuery = scratch.pleNormQuery!
-        let normConv = scratch.pleNormConv!
-        let convW = scratch.pleConvW!
+        let normKey = weights.key
+        let normQuery = weights.query
+        let normConv = weights.conv
+        let convW = weights.convWeights
 
         let inPtr = scratch.hcOutBuf.contents().bindMemory(to: Float.self, capacity: B * D)
         for b in 0..<B {
@@ -837,8 +973,12 @@ extension PipelineStageFullEngine {
             guard let cb = context.commandQueue.makeCommandBuffer() else {
                 throw PipelineFullEngineError.commandBufferFailed
             }
-            try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: keyBuf, x: scratch.hcOutBuf, y: scratch.hcMixedBuf, rows: W, cols: D, tokenCount: B)
-            try MetalOps.encodeInlineQ8GEMM(context: context, commandBuffer: cb, tiles: valBuf, x: scratch.hcOutBuf, y: scratch.blockOutBuf, rows: D, cols: D, tokenCount: B)
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: cb, tiles: keyBuf, x: scratch.hcOutBuf, y: scratch.hcMixedBuf, rows: W, cols: D,
+                tokenCount: B)
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: cb, tiles: valBuf, x: scratch.hcOutBuf, y: scratch.blockOutBuf, rows: D, cols: D,
+                tokenCount: B)
             cb.commit()
             cb.waitUntilCompleted()
         }

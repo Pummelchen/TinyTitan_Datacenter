@@ -80,8 +80,9 @@ public enum QwenToolCallParser {
         for (key, value) in arguments where !key.isEmpty {
             object[key] = value
         }
-        let encoded = (try? JSONSerialization.data(
-            withJSONObject: object, options: [.sortedKeys]))
+        let encoded =
+            (try? JSONSerialization.data(
+                withJSONObject: object, options: [.sortedKeys]))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         return ParsedToolCall(name: name, arguments: encoded)
     }

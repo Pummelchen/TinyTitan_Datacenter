@@ -46,7 +46,7 @@ package enum VisionPositions {
         }
         let perFrame = plane.height * plane.width
         let blocksWide = plane.width / merge
-        let taps = 2  // bilinear: floor, floor + 1
+        let taps = 2 // bilinear: floor, floor + 1
         var indices = [Int32]()
         var weights = [Float]()
         var positionIDs = [Int32]()

@@ -59,39 +59,54 @@ final class BoundedStateJournalTests: XCTestCase {
         let originalID = try BoundedStateJournalEntry.computeIdentity(for: original)
         let backend = original.backendDescriptor
         let variants: [(String, DistributedModelCheckpoint)] = [
-            ("configuration", replacing(
-                original,
-                configuration: DistributedModelRunConfiguration(
-                    stoppingTokenIDs: [], perTokenRollbackCheckpoint: false
+            (
+                "configuration",
+                replacing(
+                    original,
+                    configuration: DistributedModelRunConfiguration(
+                        stoppingTokenIDs: [], perTokenRollbackCheckpoint: false
+                    )
                 )
-            )),
+            ),
             ("schema", replacing(original, schemaVersion: 2)),
-            ("backend position", replacing(
-                original,
-                backendDescriptor: DistributedCheckpointDescriptor(
-                    rank: backend.rank, clusterIdentity: backend.clusterIdentity,
-                    modelIdentity: backend.modelIdentity, packageIdentity: backend.packageIdentity,
-                    position: 2, cacheCapacity: backend.cacheCapacity
+            (
+                "backend position",
+                replacing(
+                    original,
+                    backendDescriptor: DistributedCheckpointDescriptor(
+                        rank: backend.rank, clusterIdentity: backend.clusterIdentity,
+                        modelIdentity: backend.modelIdentity, packageIdentity: backend.packageIdentity,
+                        position: 2, cacheCapacity: backend.cacheCapacity
+                    )
                 )
-            )),
-            ("backend cache capacity", replacing(
-                original,
-                backendDescriptor: DistributedCheckpointDescriptor(
-                    rank: backend.rank, clusterIdentity: backend.clusterIdentity,
-                    modelIdentity: backend.modelIdentity, packageIdentity: backend.packageIdentity,
-                    position: backend.position, cacheCapacity: 17
+            ),
+            (
+                "backend cache capacity",
+                replacing(
+                    original,
+                    backendDescriptor: DistributedCheckpointDescriptor(
+                        rank: backend.rank, clusterIdentity: backend.clusterIdentity,
+                        modelIdentity: backend.modelIdentity, packageIdentity: backend.packageIdentity,
+                        position: backend.position, cacheCapacity: 17
+                    )
                 )
-            )),
-            ("layer descriptor", replacing(
-                original,
-                layerDescriptor: DistributedCheckpointDescriptor(
-                    rank: 0, clusterIdentity: "cluster-a", modelIdentity: "qwen3.8",
-                    packageIdentity: "pkg-0", position: 1, cacheCapacity: 16
+            ),
+            (
+                "layer descriptor",
+                replacing(
+                    original,
+                    layerDescriptor: DistributedCheckpointDescriptor(
+                        rank: 0, clusterIdentity: "cluster-a", modelIdentity: "qwen3.8",
+                        packageIdentity: "pkg-0", position: 1, cacheCapacity: 16
+                    )
                 )
-            )),
-            ("cluster certificate", replacing(
-                original, clusterCheckpointID: .sha256(Data([42]))
-            )),
+            ),
+            (
+                "cluster certificate",
+                replacing(
+                    original, clusterCheckpointID: .sha256(Data([42]))
+                )
+            )
         ]
 
         for (name, checkpoint) in variants {
