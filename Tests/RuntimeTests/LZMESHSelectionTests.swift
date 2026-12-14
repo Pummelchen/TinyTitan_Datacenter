@@ -83,4 +83,32 @@ final class LZMESHSelectionTests: XCTestCase {
         XCTAssertEqual(selection.compressedRoot.path, "/tmp/compressed")
         XCTAssertEqual(selection.rawRoot.path, "/tmp/raw")
     }
+
+    func testStoreRejectsSidecarEntriesWithInvalidGeometry() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-lzmesh-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data().write(to: root.appendingPathComponent(ExpertLZMESHStore.binaryFileName))
+
+        var index = Data("TTLZMSH1".utf8)
+        func append<T: FixedWidthInteger>(_ value: T) {
+            withUnsafeBytes(of: value.littleEndian) { index.append(contentsOf: $0) }
+        }
+        append(UInt16(1))
+        append(UInt8(0))
+        append(UInt8(0))
+        append(UInt32(ExpertLZMESHStore.expectedEntries))
+        for _ in 0..<ExpertLZMESHStore.expectedEntries {
+            append(UInt64(0))
+            append(UInt32(0))
+            append(UInt32(0))
+            append(UInt32(0))
+            append(UInt16(0))
+            append(UInt16(0))
+        }
+        try index.write(to: root.appendingPathComponent(ExpertLZMESHStore.indexFileName))
+
+        XCTAssertNil(ExpertLZMESHStore(packageRoot: root, expectedRank: .zero, rootOverride: root))
+    }
 }

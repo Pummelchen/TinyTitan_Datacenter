@@ -51,6 +51,7 @@ public final class ExpertQ3Store: @unchecked Sendable {
     public let slotByteStride: Int
     private let lookup: [UInt32: ExpertQ3Entry]
     private let reader: NVMeSliceReader
+    private let fileSize: UInt64
 
     public init?(packageRoot: URL, metalDevice: (any MTLDevice)?) {
         let manifestURL = packageRoot.appendingPathComponent(Self.manifestFileName)
@@ -60,8 +61,34 @@ public final class ExpertQ3Store: @unchecked Sendable {
             let data = try? Data(contentsOf: manifestURL),
             let decoded = try? JSONDecoder().decode(ExpertQ3Manifest.self, from: data),
             decoded.formatVersion == 1,
-            let r = try? NVMeSliceReader(fileURL: binURL, metalDevice: metalDevice)
+            let rank = Rank(rawValue: decoded.rank),
+            let attributes = try? FileManager.default.attributesOfItem(atPath: binURL.path),
+            let sizeNumber = attributes[.size] as? NSNumber
         else { return nil }
+        let fileSize = sizeNumber.uint64Value
+        let expectedStride = Self.alignedExpertBytesQ3(channels: 192)
+        guard decoded.slotByteStride > 0, decoded.slotByteStride == expectedStride,
+            decoded.entries.count <= Int(SlicedExpertLayout.layerCount) * Int(SlicedExpertLayout.expertsPerLayer)
+        else { return nil }
+        let layout = SlicedExpertLayout()
+        var seen = Set<UInt32>()
+        for entry in decoded.entries {
+            let key = (UInt32(entry.layer) << 16) | UInt32(entry.expert)
+            guard entry.layer < SlicedExpertLayout.layerCount,
+                entry.expert < SlicedExpertLayout.expertsPerLayer,
+                entry.channelCount == 128 || entry.channelCount == 192,
+                entry.byteLength > 0,
+                entry.byteLength == Self.alignedExpertBytesQ3(channels: entry.channelCount),
+                entry.byteLength <= decoded.slotByteStride,
+                entry.byteOffset <= fileSize,
+                entry.byteOffset <= UInt64(Int.max),
+                UInt64(entry.byteLength) <= fileSize - entry.byteOffset,
+                seen.insert(key).inserted,
+                let slice = try? layout.routedSlice(layer: entry.layer, expert: entry.expert, rank: rank),
+                Int(slice.channelCount) == entry.channelCount
+            else { return nil }
+        }
+        guard let r = try? NVMeSliceReader(fileURL: binURL, metalDevice: metalDevice) else { return nil }
         self.manifest = decoded
         self.slotByteStride = decoded.slotByteStride
         var map: [UInt32: ExpertQ3Entry] = [:]
@@ -71,6 +98,7 @@ public final class ExpertQ3Store: @unchecked Sendable {
         }
         self.lookup = map
         self.reader = r
+        self.fileSize = fileSize
     }
 
     public func entry(layer: UInt8, expert: UInt16) -> ExpertQ3Entry? {
@@ -79,6 +107,20 @@ public final class ExpertQ3Store: @unchecked Sendable {
 
     public func loadBatch(into slab: MTLBuffer, requests: [(entry: ExpertQ3Entry, bufferOffset: Int)]) throws {
         if requests.isEmpty { return }
+        for request in requests {
+            let entry = request.entry
+            guard request.bufferOffset >= 0,
+                request.bufferOffset <= slab.length,
+                entry.channelCount == 128 || entry.channelCount == 192,
+                entry.byteLength > 0,
+                entry.byteLength == Self.alignedExpertBytesQ3(channels: entry.channelCount),
+                entry.byteLength <= slotByteStride,
+                entry.byteLength <= slab.length - request.bufferOffset,
+                entry.byteOffset <= fileSize,
+                entry.byteOffset <= UInt64(Int.max),
+                UInt64(entry.byteLength) <= fileSize - entry.byteOffset
+            else { throw ExpertQ3StoreError.readFailed("invalid Q3 read bounds") }
+        }
         try reader.readIntoMetalBuffer(
             slab,
             requests: requests.map {
