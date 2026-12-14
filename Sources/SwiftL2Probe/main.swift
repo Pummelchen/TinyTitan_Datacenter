@@ -112,6 +112,14 @@ private func runServer(_ channel: BPFChannel) throws {
         if expected == UInt32(rounds),
             verifiedSequence(in: payload, operation: 3, patternBytes: 8960) == 1000
         {
+            try channel.send(
+                frame: makeFrame(
+                    destination: clientMAC,
+                    source: serverMAC,
+                    operation: 4,
+                    sequence: 1000,
+                    payloadBytes: 0
+                ), timeoutMilliseconds: remainingMilliseconds(until: deadline))
             break
         }
         guard let sequence = verifiedSequence(in: payload, operation: 1, patternBytes: 128),
@@ -162,14 +170,26 @@ private func runClient(_ channel: BPFChannel) throws {
             }
         )
     }
-    try channel.send(
-        frame: makeFrame(
-            destination: serverMAC,
-            source: clientMAC,
-            operation: 3,
-            sequence: 1000,
-            payloadBytes: 8960
-        ))
+    let jumbo = makeFrame(
+        destination: serverMAC,
+        source: clientMAC,
+        operation: 3,
+        sequence: 1000,
+        payloadBytes: 8960
+    )
+    retries += try InlineRetry.exchange(
+        timeoutMilliseconds: responseTimeoutMilliseconds,
+        send: { timeout in try channel.send(frame: jumbo, timeoutMilliseconds: timeout) },
+        receiveAcknowledgement: { timeout in
+            let response = try channel.receive(timeoutMilliseconds: timeout)
+            guard let payload = try probePayload(in: response, from: serverIP, to: clientIP) else {
+                return false
+            }
+            guard let acknowledged = verifiedSequence(in: payload, operation: 4, patternBytes: 128)
+            else { throw SwiftL2FrameError.invalidFrame }
+            return acknowledged == 1000
+        }
+    )
     let elapsed = DispatchTime.now().uptimeNanoseconds - started
     print("SWIFT-L2 client verified \(rounds) matched responses in \(elapsed) ns and sent one jumbo payload, retries=\(retries)")
 }

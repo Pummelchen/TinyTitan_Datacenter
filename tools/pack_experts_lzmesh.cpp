@@ -110,6 +110,10 @@ int main(int argc, char **argv) {
   }
   const bool no_compress = argc == 6 && std::strcmp(argv[5], "--no-compress") == 0;
   int rank = std::atoi(argv[1]);
+  if (rank < 0 || rank > 3) {
+    std::fprintf(stderr, "rank must be in 0..3\n");
+    return 1;
+  }
   std::string in_bin_path = argv[2];
   std::string spec_path = argv[3];
   std::string out_dir = argv[4];
@@ -125,6 +129,22 @@ int main(int argc, char **argv) {
     return 1;
   }
   ::close(spec_fd);
+  for (size_t i = 0; i < NUM_SLICES; ++i) {
+    const auto &sp = specs[i];
+    if (sp.channelCount != 128 && sp.channelCount != 192) {
+      std::fprintf(stderr, "spec %zu has invalid channelCount %u\n", i,
+                   static_cast<unsigned>(sp.channelCount));
+      return 1;
+    }
+    size_t ch = sp.channelCount;
+    size_t nt = 2 * ch * (2560 / 64) + 2560 * (ch / 64);
+    size_t raw_unpadded = nt * 36;
+    if (sp.srcAlignedBytes != round_up_16k(raw_unpadded)) {
+      std::fprintf(stderr, "spec %zu has aligned size %u, expected %zu\n", i,
+                   static_cast<unsigned>(sp.srcAlignedBytes), round_up_16k(raw_unpadded));
+      return 1;
+    }
+  }
 
   int in_fd = ::open(in_bin_path.c_str(), O_RDONLY);
   if (in_fd < 0) {
@@ -200,8 +220,8 @@ int main(int argc, char **argv) {
         std::memcpy(dst.alignedPayload.data(), comp.data(), clen);
         dst.physAlignedBytes = static_cast<uint32_t>(pal);
         dst.compressedBytes = static_cast<uint32_t>(clen);
-        // Verify round-trip on every 64th slice for fail-closed integrity!
-        if ((idx & 63) == 0) {
+        // Verify the round trip of every compressed slice for fail-closed integrity.
+        {
           std::vector<uint8_t> dscratch(std::max<size_t>(1, dec_scratch_sz));
           std::vector<uint8_t> check(raw_unpadded);
           size_t dlen =

@@ -78,6 +78,7 @@ private enum ProbeError: Error, CustomStringConvertible {
     case acknowledgementTimeout(transferID: UInt32)
     case receiveInactivityTimeout
     case finishTimeout
+    case outputWriteFailed(String)
     case invalidPayloadLength(transferID: UInt32, expected: Int, actual: Int)
     case missingQueuedFrame
 
@@ -97,6 +98,8 @@ private enum ProbeError: Error, CustomStringConvertible {
             return "receiver made no progress for \(receiveInactivityLimitMilliseconds / 1000) seconds"
         case .finishTimeout:
             return "receiver did not observe the final finish frame"
+        case .outputWriteFailed(let path):
+            return "cannot write receiver output: \(path)"
         case .invalidPayloadLength(let transferID, let expected, let actual):
             return "transfer \(transferID) payload has \(actual) bytes; expected \(expected)"
         case .missingQueuedFrame:
@@ -367,6 +370,14 @@ private func runReceiver(
 ) throws {
     var queue = InlineReceiveQueue()
     var hasher = SHA256()
+    let outputURL = URL(fileURLWithPath: configuration.file)
+    do {
+        try Data().write(to: outputURL)
+    } catch {
+        throw ProbeError.outputWriteFailed(outputURL.path)
+    }
+    let outputHandle = try FileHandle(forWritingTo: outputURL)
+    defer { try? outputHandle.close() }
     var receivedBytes = 0
     var chunks = 0
     let started = DispatchTime.now().uptimeNanoseconds
@@ -410,6 +421,7 @@ private func runReceiver(
                     )
                 }
                 hasher.update(data: queued.payload)
+                try outputHandle.write(contentsOf: queued.payload)
                 receivedBytes += queued.payload.count
                 chunks += 1
                 if receivedBytes == configuration.bytes {

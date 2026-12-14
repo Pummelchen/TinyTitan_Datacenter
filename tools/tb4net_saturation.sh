@@ -90,6 +90,17 @@ PY
       echo "FAILED ${labels[$index]}"
     fi
   done
+
+  for link in 0 1 2 3; do
+    sender_log="$result_root/$direction-link$link-sender.log"
+    receiver_log="$result_root/$direction-link$link-receiver.log"
+    sender_sha=$(sed -n 's/.*SHA256=\([0-9a-f]\{64\}\).*/\1/p' "$sender_log" | tail -n 1)
+    receiver_sha=$(sed -n 's/.*SHA256=\([0-9a-f]\{64\}\).*/\1/p' "$receiver_log" | tail -n 1)
+    if [ -z "$sender_sha" ] || [ -z "$receiver_sha" ] || [ "$sender_sha" != "$receiver_sha" ]; then
+      failures=$((failures + 1))
+      echo "HASH MISMATCH $direction link=$link"
+    fi
+  done
 done
 
 for log in "$result_root"/*.log; do

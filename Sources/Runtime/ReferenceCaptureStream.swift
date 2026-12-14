@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct ReferenceCaptureStreamLimits: Equatable, Sendable {
@@ -56,6 +57,7 @@ public enum ReferenceCaptureStreamError: Error, Equatable, Sendable {
     case nonFiniteValue(position: Int, tensor: String, index: Int)
     case destinationExists(String)
     case writerFinished
+    case directorySyncFailed(String)
 }
 
 public final class ReferenceCaptureStreamWriter {
@@ -154,8 +156,20 @@ public final class ReferenceCaptureStreamWriter {
         try handle.close()
         closed = true
         try FileManager.default.moveItem(at: temporaryURL, to: url)
+        try syncDirectory(url.deletingLastPathComponent())
         finished = true
         return summary
+    }
+
+    private func syncDirectory(_ directory: URL) throws {
+        let descriptor = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            throw ReferenceCaptureStreamError.directorySyncFailed(directory.path)
+        }
+        defer { Darwin.close(descriptor) }
+        guard Darwin.fsync(descriptor) == 0 else {
+            throw ReferenceCaptureStreamError.directorySyncFailed(directory.path)
+        }
     }
 
     private func write<Value: Encodable>(_ value: Value) throws {

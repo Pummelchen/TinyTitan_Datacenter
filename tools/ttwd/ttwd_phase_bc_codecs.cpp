@@ -998,6 +998,10 @@ static int run_codecs(int argc, char **argv) {
     else if (arg == "--full-verify")
       full_pkg_verify = true;
   }
+  if (single_rank < -1 || single_rank > 3) {
+    std::cerr << "--single-rank must be in 0..3\n";
+    return 2;
+  }
 
   std::cout << std::unitbuf;
 

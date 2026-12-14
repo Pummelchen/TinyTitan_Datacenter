@@ -284,6 +284,14 @@ int main(int argc, char** argv) {
       else if (a == "--experts" && i + 1 < argc)
         num_experts = std::atoi(argv[++i]);
     }
+    if (rank < 0 || rank > 3) {
+      std::cerr << "--rank must be in 0..3\n";
+      return 2;
+    }
+    if (num_experts < 512 || num_experts > 48 * 512) {
+      std::cerr << "--experts must be in 512..24576\n";
+      return 2;
+    }
 
     uint64_t swap_start = current_swap_used_bytes();
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();

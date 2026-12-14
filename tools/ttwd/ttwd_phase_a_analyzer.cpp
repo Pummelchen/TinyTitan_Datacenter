@@ -347,6 +347,10 @@ int main(int argc, char **argv) {
     else if (arg == "--ranks" && i + 1 < argc)
       max_ranks = std::atoi(argv[++i]);
   }
+  if (max_ranks < 1 || max_ranks > 4) {
+    std::cerr << "--ranks must be in 1..4\n";
+    return 2;
+  }
 
   auto t_start = std::chrono::steady_clock::now();
   std::cout << "[TTWD Phase A] Opening " << max_ranks << " node packages from " << pkg_root

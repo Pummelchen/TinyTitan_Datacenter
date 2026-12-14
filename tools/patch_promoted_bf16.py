@@ -87,7 +87,11 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
-    package = args.package
+    package = args.package.resolve()
+    output = args.output.resolve()
+    if package == output:
+        raise SystemExit("--output must not resolve to --package; the source package must stay intact")
+    args.output = output
     manifest = json.loads((package / "manifest.json").read_text())
     receipt = json.loads((package / "receipt.json").read_text())
     snapshot = load_snapshot(args.snapshot)

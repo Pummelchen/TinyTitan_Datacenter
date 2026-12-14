@@ -399,6 +399,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     /// Reused across layers for the batched HC/router block. Allocating these
     /// per call cost ~2 ms of host time at every layer.
     static let maxBatchTokens = 64
+    static let maximumVocabularySize = 248_320
     private static let specRouterOutSlots = 60
     internal static let megaIndirectGridsPerLayer = 8
     let scratchSpecMLPNorm: MTLBuffer
@@ -843,7 +844,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         self.scratchMegaRoutingWeights = try context.makeSharedBuffer(byteCount: 48 * 12 * 4)
         self.prefillBatchScratchBuffers = nil
         self.scratchLMHeadX = try context.makeSharedBuffer(byteCount: configuration.hiddenDim * 4)
-        self.scratchLMHeadY = try context.makeSharedBuffer(byteCount: (248_320 / 4) * 4)
+        self.scratchLMHeadY = try context.makeSharedBuffer(byteCount: (Self.maximumVocabularySize / 4) * 4)
         self.scratchLMHeadPairs = try context.makeSharedBuffer(byteCount: 8)
         self.scratchExpertBatchBuffers = nil
         let q3Enabled = ProcessInfo.processInfo.environment["TTDD_EXPERT_Q3"] == "1"
@@ -5965,7 +5966,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
 
 extension DistributedBackend {
     public func embeddingRow(token: Int, vocabularySize: Int) throws -> [Float] {
-        guard vocabularySize > 0, vocabularySize % 4 == 0, token >= 0, token < vocabularySize else {
+        guard vocabularySize > 0, vocabularySize <= Self.maximumVocabularySize,
+            vocabularySize % 4 == 0, token >= 0, token < vocabularySize
+        else {
             throw DistributedBackendError.invalidShape("embedding token")
         }
         let shardSize = vocabularySize / 4
@@ -6035,7 +6038,9 @@ extension DistributedBackend {
         token: Int, vocabularySize: Int, transport: any DistributedRunnerTransporting,
         previousTokensForPLE: [Int]? = nil
     ) throws {
-        guard vocabularySize > 0, vocabularySize % 4 == 0, token >= 0, token < vocabularySize else {
+        guard vocabularySize > 0, vocabularySize <= Self.maximumVocabularySize,
+            vocabularySize % 4 == 0, token >= 0, token < vocabularySize
+        else {
             throw DistributedBackendError.invalidShape("embedding token")
         }
         let shardSize = vocabularySize / 4
@@ -6126,7 +6131,9 @@ extension DistributedBackend {
         pendingMLPWriteLayer: Int, pendingMOEBuf: MTLBuffer,
         vocabularySize: Int, transport: any DistributedRunnerTransporting
     ) throws -> (logit: Float, token: Int) {
-        guard vocabularySize > 0, vocabularySize % 4 == 0 else {
+        guard vocabularySize > 0, vocabularySize <= Self.maximumVocabularySize,
+            vocabularySize % 4 == 0
+        else {
             throw DistributedBackendError.invalidShape("vocabulary")
         }
         if lmHeadBlocks.count <= 1 {
@@ -6500,6 +6507,11 @@ extension DistributedBackend {
     }
 
     private func ensureCachedLMHeadBuffer(vocabularySize: Int) throws -> MTLBuffer {
+        guard vocabularySize > 0, vocabularySize <= Self.maximumVocabularySize,
+            vocabularySize % 4 == 0
+        else {
+            throw DistributedBackendError.invalidShape("vocabulary")
+        }
         if let existing = cachedLMHeadBuffer { return existing }
         let shardSize = vocabularySize / 4
         let offset = Int(rank.rawValue) * shardSize
@@ -6551,7 +6563,9 @@ extension DistributedBackend {
     public func finalDecisionFromHidden(
         hidden: [Float], vocabularySize: Int, transport: any DistributedRunnerTransporting
     ) throws -> (logit: Float, token: Int) {
-        guard vocabularySize > 0, vocabularySize % 4 == 0 else {
+        guard vocabularySize > 0, vocabularySize <= Self.maximumVocabularySize,
+            vocabularySize % 4 == 0
+        else {
             throw DistributedBackendError.invalidShape("vocabulary")
         }
         let shardSize = vocabularySize / 4
