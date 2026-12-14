@@ -189,9 +189,16 @@ public final class ExpertQ3Store: @unchecked Sendable {
         let nodeManifest = try JSONDecoder().decode(NodePackageManifest.self, from: manifestData)
         let binURL = packageRoot.appendingPathComponent(Self.binaryFileName)
         let manifestURL = packageRoot.appendingPathComponent(Self.manifestFileName)
-        let outFd = Darwin.open(binURL.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
-        guard outFd >= 0 else { throw ExpertQ3StoreError.openFailed(binURL.path, errno) }
-        defer { Darwin.close(outFd) }
+        let temporaryBinURL = packageRoot.appendingPathComponent(
+            ".\(Self.binaryFileName).\(UUID().uuidString).tmp")
+        let outFd = Darwin.open(temporaryBinURL.path, O_CREAT | O_EXCL | O_WRONLY, 0o644)
+        guard outFd >= 0 else { throw ExpertQ3StoreError.openFailed(temporaryBinURL.path, errno) }
+        var outputOpen = true
+        var published = false
+        defer {
+            if outputOpen { _ = Darwin.close(outFd) }
+            if !published { _ = Darwin.unlink(temporaryBinURL.path) }
+        }
 
         let maxStride = alignedExpertBytesQ3(channels: 192)
         var entries: [ExpertQ3Entry] = []
@@ -280,6 +287,18 @@ public final class ExpertQ3Store: @unchecked Sendable {
                 ))
             currentOffset += UInt64(q3Len)
         }
+
+        guard Darwin.fsync(outFd) == 0 else {
+            throw ExpertQ3StoreError.writeFailed(temporaryBinURL.path)
+        }
+        guard Darwin.close(outFd) == 0 else {
+            throw ExpertQ3StoreError.writeFailed(temporaryBinURL.path)
+        }
+        outputOpen = false
+        guard Darwin.rename(temporaryBinURL.path, binURL.path) == 0 else {
+            throw ExpertQ3StoreError.writeFailed(binURL.path)
+        }
+        published = true
 
         let manifest = ExpertQ3Manifest(
             rank: nodeManifest.rank.rawValue,
