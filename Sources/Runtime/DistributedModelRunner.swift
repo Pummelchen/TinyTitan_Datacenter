@@ -452,7 +452,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             // Capture per-token GDN (zero-alloc preallocated pool), QSA raw index key, and PLE states
             // for indices 0..<(inputTokens.count - 1) so a mismatch rolls back in O(1) memcpy with zero heap churn.
             let snapshotSlots = inputTokens.count - 1
-            batch.backend.ensureGDNSnapshotSlots(snapshotSlots)
+            try batch.backend.ensureGDNSnapshotSlots(snapshotSlots)
             var qsaRawSnapshots: [[(Int, Data)]] = Array(
                 repeating: [], count: snapshotSlots
             )

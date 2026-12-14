@@ -6704,20 +6704,29 @@ extension DistributedBackend {
         let convState: Data
     }
 
-    /// Ensures `slotCount` reusable preallocated GDN snapshot slots exist (zero per-step heap allocs).
-    public func ensureGDNSnapshotSlots(_ slotCount: Int) {
+    static func makeGDNSnapshotRow<Buffer>(
+        layers: Int, allocate: (Int) throws -> (Buffer, Buffer)
+    ) rethrows -> ([Buffer], [Buffer]) {
+        var recurrent: [Buffer] = []
+        var convolution: [Buffer] = []
+        recurrent.reserveCapacity(layers)
+        convolution.reserveCapacity(layers)
+        for layer in 0..<layers {
+            let pair = try allocate(layer)
+            recurrent.append(pair.0)
+            convolution.append(pair.1)
+        }
+        return (recurrent, convolution)
+    }
+
+    /// Publish only complete snapshot rows so allocation failure can be retried.
+    public func ensureGDNSnapshotSlots(_ slotCount: Int) throws {
         let gdnLayers = state.gdnRecurrentStates.count
         while gdnSnapshotRecurrent.count < slotCount {
-            var recRow: [MTLBuffer] = []
-            var convRow: [MTLBuffer] = []
-            recRow.reserveCapacity(gdnLayers)
-            convRow.reserveCapacity(gdnLayers)
-            for i in 0..<gdnLayers {
-                guard let rb = try? context.makeSharedBuffer(byteCount: state.gdnRecurrentStates[i].length),
-                    let cb = try? context.makeSharedBuffer(byteCount: state.gdnConvStates[i].length)
-                else { fatalError("Failed to allocate GDN snapshot MTLBuffer") }
-                recRow.append(rb)
-                convRow.append(cb)
+            let (recRow, convRow) = try Self.makeGDNSnapshotRow(layers: gdnLayers) { i in
+                let recurrent = try context.makeSharedBuffer(byteCount: state.gdnRecurrentStates[i].length)
+                let convolution = try context.makeSharedBuffer(byteCount: state.gdnConvStates[i].length)
+                return (recurrent, convolution)
             }
             gdnSnapshotRecurrent.append(recRow)
             gdnSnapshotConv.append(convRow)
