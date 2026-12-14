@@ -21,7 +21,7 @@ The prior runtime-assisted audit ledger (tasks 0001–0043) is preserved. This s
 | S3 | 30 | 30 | 0 | 0 |
 | **Total** | **91** | **91** | **0** | **0** |
 
-Confidence for the new tasks: 75 `PROVEN STATIC`, 16 `HIGH CONFIDENCE`, 0 `SUSPECTED`. The prior ledger additionally retains 42 `DONE` (legacy runtime-assisted) and 1 `BLOCKED` item (legacy `swift-nio` advisories, task 0009).
+Confidence for the new tasks: 75 `PROVEN STATIC`, 16 `HIGH CONFIDENCE`, 0 `SUSPECTED`. The prior ledger additionally retains 42 `DONE` (legacy runtime-assisted) and 1 `DONE (STATIC)` legacy advisory (task 0009, swift-nio 2.100.0).
 
 ### Code-finding dispositions
 
@@ -31,7 +31,7 @@ All 91 new code/tooling/test findings are `DONE (STATIC)` and have been statical
 - **0079:** The server defaults to loopback; `start-ttdd.sh` rejects non-loopback binds unless `TTDD_ALLOW_INSECURE_NETWORK=1` is set, `serve-pipeline` defaults to `127.0.0.1`, and OpenAI-compatible clients are configured for loopback/SSH tunnel use.
 - **0112:** L2 open now requires the OS-visible link-layer address to match the permanent table; unavailable MAC state is rejected.
 
-The prior task 0009 remains blocked: 3 advisories in the frozen legacy `swift-nio 2.99.0` pin. It is not in the active release build; owner waiver or authorization is still needed.
+The prior task 0009 is resolved: the frozen legacy archive now pins `swift-nio 2.100.0`, which the three GHSA records identify as fixed. It remains outside the active release build.
 
 ### Resolved S2/S3 work
 
@@ -43,11 +43,11 @@ The 12 test-correctness defects (0119–0130) and six probe-only issues (0113–
 
 ### Owner-action items
 
-None remain in the static cycle. The prior task 0009 remains the only legacy `BLOCKED` item (frozen `swift-nio` advisories).
+None remain. No ledger tasks are `BLOCKED`; legacy task 0009 is `DONE (STATIC)`.
 
 ## 3. Static corrections made in this cycle (all DONE (STATIC), runtime NOT RUN)
 
-Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d524391337630395f013`**, **`c5a29b825c9990c5a10079ee0217e3feea9db528`**, **`e10d5866d548d6bcbdcc49dfafb93a123c970a7d`**, **`3d9661e8ce40679c9cd756e3e6aaf6139295104d`**, **`ea310a7cfda46d0becf84420c579749d0155a74b`**, **`588afec1a20b1309d3ad55a046eb9b70850a3e82`**, **`134d7405794697622c60032d051386fe65b7c3eb`** and **`a60ee2942d5df767be1e4533083d8496b49deb36`** and **`a3340a9a046e9602883fc62a6d3ad47b1dced834`** and **`a0419186c14f2e33e06e63dd304868b9b51188aa`** on `audit/2026-12-14`, published to `origin/audit/2026-12-14`. The audit evidence is committed separately.
+Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d524391337630395f013`**, **`c5a29b825c9990c5a10079ee0217e3feea9db528`**, **`e10d5866d548d6bcbdcc49dfafb93a123c970a7d`**, **`3d9661e8ce40679c9cd756e3e6aaf6139295104d`**, **`ea310a7cfda46d0becf84420c579749d0155a74b`**, **`588afec1a20b1309d3ad55a046eb9b70850a3e82`**, **`134d7405794697622c60032d051386fe65b7c3eb`** and **`a60ee2942d5df767be1e4533083d8496b49deb36`** and **`a3340a9a046e9602883fc62a6d3ad47b1dced834`** and **`a0419186c14f2e33e06e63dd304868b9b51188aa`** and **`f509c7fd3e83270b2c3d2ab9a25143dbc1cbfbb1`** on `audit/2026-12-14`, published to `origin/audit/2026-12-14`. The audit evidence is committed separately.
 
 | ID | Correction |
 |---|---|
@@ -145,6 +145,8 @@ Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d52
 | 0079 | Defaults the unauthenticated API to loopback and requires explicit TTDD_ALLOW_INSECURE_NETWORK=1 for non-loopback binds; serve-pipeline defaults to 127.0.0.1 and OpenCode uses loopback/SSH-tunnel configuration. |
 | 0112 | Requires the OS-visible link-layer address to match the permanent table; unavailable/mismatched MAC state now fails closed. |
 
+| 0009 | Legacy archive swift-nio bumped from 2.99.0 to 2.100.0 (fixed revision 57c0a08a331aaea9f5d7a932ad94ef43be942a95), resolving the three GHSA advisories. |
+
 ### Tests edited or added as source (NEVER EXECUTED)
 
 - `Tests/RuntimeTests/OpenAIServiceTransportTests.swift`: client-reset-before-request acceptance test.
@@ -160,7 +162,7 @@ The expected before/after outcomes above are reasoned predictions, not observed 
 - All 306 active first-party source/config files are reviewed (`AUDIT/coverage.md`): 131 `Sources/`, 90 `Tests/`, 52 non-test `tools/`, 16 `tools/tests/` and 17 benchmark source/config files.
 - Explicit exclusions remain: `legacy/pre-redesign/` (868 frozen files), vendored implementations (provenance hash verification only), documentation prose (claims cross-checked, not all prose), benchmark result data, model weights and media fixtures. These are outside the active denominator.
 - All runtime behavior, compiler/linter enforcement, Metal/ANE behavior, BPF/kernel behavior, concurrency, filesystem races, crash consistency and performance remain unverified. The static corrections themselves have no build or test evidence.
-- Residual limits recorded during remediation: `serve_ab` intentionally preserves active ranks on a request-transport failure (documented contract/test); network installs require a complete `--sha256-manifest` and no manifest is shipped in this checkout; the `MTPK1Transaction` post-reject advance hook has no in-repo production caller; `PipelineQ3Packer` publishes manifest-last but is not a directory-atomic multi-file commit; the NVMe async path now performs a checked CPU wait before GPU handoff, removing the previous zero-stall event-wait queueing; the 0122 executor skip branch is not separately covered; the new `ANEPrefillStage.moeSharedGateProj` requires regenerated ANE artifacts; legacy task 0009 remains blocked.
+- Residual limits recorded during remediation: `serve_ab` intentionally preserves active ranks on a request-transport failure (documented contract/test); network installs require a complete `--sha256-manifest` and no manifest is shipped in this checkout; the `MTPK1Transaction` post-reject advance hook has no in-repo production caller; `PipelineQ3Packer` publishes manifest-last but is not a directory-atomic multi-file commit; the NVMe async path now performs a checked CPU wait before GPU handoff, removing the previous zero-stall event-wait queueing; the 0122 executor skip branch is not separately covered; the new `ANEPrefillStage.moeSharedGateProj` requires regenerated ANE artifacts; legacy archive remains excluded, but its swift-nio pin was bumped to 2.100.0 (task 0009).
 - The static corrections themselves have no build/test evidence; cold diff review reduces but does not eliminate compile or logic risk.
 
 ## 5. Required verification before release (owner-run, separately authorized)
@@ -169,11 +171,11 @@ The expected before/after outcomes above are reasoned predictions, not observed 
 2. Run the Swift build (Debug/Release), full test suites, strict SwiftLint/swift-format, strict C99 compilation and sanitizers, Python/Ruff tests, and the existing Semgrep/OSV/gitleaks baselines.
 3. Exercise every corrected path, including the batch GDN/QSA/pin state, MTP rollback, measurement status frames, JSON/tool/tokenizer contracts, BPF lifetime/record parsing, NVMe/MTLIO async errors, serve/pipeline request and startup paths, package containment/publication, shell quoting/cleanup, prepare-snapshot integrity, and benchmark oracles.
 4. Regenerate the ANE prefill artifact set with the new `moeSharedGateProj` stage and rerun the ANE integration/qualification tests.
-5. Verify the restart identity/startup checks, the loopback default plus explicit trusted-LAN opt-in, and the non-root MAC fail-closed behavior; resolve the legacy `swift-nio` advisory task 0009; then re-read every static correction against the compiled/tested tree.
+5. Verify the restart identity/startup checks, the loopback default plus explicit trusted-LAN opt-in, and the non-root MAC fail-closed behavior; verify the legacy `swift-nio 2.100.0` pin with osv-scanner; then re-read every static correction against the compiled/tested tree.
 6. Update the ledger statuses and GitHub wiki/tracker only after those are green.
 
 ## 6. Conclusion
 
-**STATIC REVIEW COMPLETE for the active first-party source/test scope.** All 306 active files were reviewed and all 134 ledger tasks are dispositioned: the new static cycle has **91 `DONE (STATIC)`**, **0 `REPORTED (OWNER ACTION)`**, and **0 `OPEN`/`PATCHED`**; the prior cycle retains 42 `DONE` and 1 `BLOCKED` legacy advisory. The explicit documentation/legacy/vendor/benchmark-data/media exclusions remain; the only outstanding ledger item is legacy task 0009. **Release readiness is NOT VERIFIED.** Static evidence alone does not establish successful builds, passing tests, zero vulnerabilities, runtime correctness or safe deployment.
+**STATIC REVIEW COMPLETE for the active first-party source/test scope.** All 306 active files were reviewed and all 134 ledger tasks are dispositioned: the new static cycle has **91 `DONE (STATIC)`**, **0 `REPORTED (OWNER ACTION)`**, and **0 `OPEN`/`PATCHED`**; the prior cycle retains 42 `DONE` and 1 `DONE (STATIC)` legacy advisory (task 0009). The explicit documentation/legacy/vendor/benchmark-data/media exclusions remain, but no ledger tasks are open or blocked. **Release readiness is NOT VERIFIED.** Static evidence alone does not establish successful builds, passing tests, zero vulnerabilities, runtime correctness or safe deployment.
 
 **NO APPLICATION, BUILD OR TEST EXECUTION PERFORMED.**

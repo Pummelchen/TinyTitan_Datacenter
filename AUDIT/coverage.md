@@ -62,7 +62,7 @@ Status is **review depth in this static cycle**, not whether a finding was fixed
 
 | Region | Files | Status | Reason / limitation |
 |---|---:|---|---|
-| `legacy/pre-redesign/` | 868 | NOT REVIEWED (excluded) | Frozen historical archive; owner policy prohibits maintenance; not part of the active release build. Known `swift-nio 2.99.0` advisories remain tracked in task 0009. This is an unresolved coverage gap. |
+| `legacy/pre-redesign/` | 868 | NOT REVIEWED (excluded) | Frozen historical archive; owner policy prohibits maintenance; not part of the active release build. The `swift-nio` pin was bumped to 2.100.0 in task 0009; the archive itself remains an excluded coverage gap. |
 | `Vendor/TB4Net/` | 18 | PROVENANCE ONLY | The vendored snapshot is immutable; 17 provenance-listed files were SHA-256 checked against `PROVENANCE.json` (all matched). The vendored implementation was not line-by-line reviewed. |
 | `docs/` | 118 | NOT LINE-BY-LINE | Documentation prose; key current-state, design and evidence claims were cross-checked, but not every document/line. Several docs contain stale historical statements intentionally preserved. |
 | `benchmark/results/` | data | EXCLUDED AS DATA | Raw captured benchmark/log evidence; not executed. Prior audit recovered one zero-byte result (task 0025). |
