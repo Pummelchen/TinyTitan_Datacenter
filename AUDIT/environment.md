@@ -75,3 +75,18 @@ Target: arm64-apple-darwin27.2.0
 ### `node2` (Independent Verification Host)
 - Pre-existing verified base toolchain: `macOS 27.2.1 (26B131)`, `Xcode 27.2 (27B52)`, `Apple Swift 6.4.2`, `Apple clang 21.0.0`, `xcrun swift-format 6.4.4`.
 - Matching CLI scanner formulas (`swiftlint 0.65.1`, `clang-format 23.1.7`, `cppcheck 2.23.0`, `ruff 0.17.7`, `gitleaks 8.30.1`, `osv-scanner 2.7.1`, `semgrep 1.189.0`) and `~/Downloads/TTDD/.audit-venv` (`numpy`) are installed prior to the single clean Phase E run in `~/Downloads/TTDD/audit-verify-phase-e` and cleaned up post-verification.
+
+## Phase B resumption on 2026-12-14
+
+- With explicit owner approval, stopped the four serving processes after verifying their paths and rank PID files. Recovery arguments remain node-local under `~/Downloads/TTDD/logs`. The command log is in the ledger. Leave services stopped pending owner direction and full cluster preflight.
+- On node1 the interrupted mixed-sanitizer build had unsigned XCTest bundles. Used separate SwiftPM scratch directories under `~/Downloads/TTDD/audit-workspace/.build/` for TSan, ASan/UBSan and coverage. No installed model or executable was replaced.
+- Created a Python 3.15.3 virtual environment at `~/Downloads/TTDD/audit-workspace/.build/audit-python` on node1 with `python3 -m venv` and installed the NumPy 2.5.5 wheel with pip for placement tests. The test corpus uses the Q8 package layout.
+- Installed ml_dtypes 0.7.0 and safetensors 0.8.0 binary wheels with pip in the same isolated node1 environment to run the checksum tests. Temporary Python files use `.build/audit-tmp` in the audit workspace.
+
+### Independent host preflight correction
+
+The earlier “synced for Phase E” annotations described planned state. On 2026-12-14 node2 had Xcode 27.2 (27B52), Swift 6.4.2 and Homebrew Python 3.15.2, with seven audit commands missing from PATH. The following installations were made on node2 for verification.
+
+- Homebrew installed SwiftLint 0.65.1, clang-format 23.1.7, cppcheck 2.23.0 with tinyxml2 11.0.0, Ruff 0.17.7, osv-scanner 2.7.1 and Gitleaks 8.30.1. Auto-update, cleanup and dependent upgrades were disabled.
+- A Homebrew Semgrep installation would have upgraded five shared dependencies. Instead the preinstalled uv 0.12.15 bootstrapped uv 0.13.15 in `~/Downloads/TTDD/audit-verification-tools/bootstrap`. The latter installed managed CPython 3.15.3 in the same project-local tools directory. Virtual environment `checks` holds NumPy 2.5.5, ml_dtypes 0.7.0 and safetensors 0.8.0. Virtual environment `sast` holds Semgrep 1.189.0 and its dependencies. Install transcript is `tools-setup.log` in that directory. All seven commands and the audit Python version were verified independently.
+- For the Q8 placement suite, each source host verifies its installed dense file against the SHA-256 in its receipt before exporting its original manifest and a contiguous prefix through the last requested placement. The receiver checks the manifest and prefix digests. Rank 2 includes all dense records for layers 0 and 3. Other remote ranks need only shared layer 0. These are isolated test inputs, never installed packages. The four-rank placement tests verify the rank identities, dimensions and shared-stage assembly.
