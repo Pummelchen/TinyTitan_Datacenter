@@ -17,9 +17,9 @@ The prior runtime-assisted audit ledger (tasks 0001–0043) is preserved. This s
 |---|---:|---:|---:|---:|
 | S0 | 0 | 0 | 0 | 0 |
 | S1 | 14 | 10 | 3 | 1 |
-| S2 | 44 | 13 | 29 | 2 |
-| S3 | 30 | 13 | 17 | 0 |
-| **Total** | **88** | **36** | **49** | **3** |
+| S2 | 44 | 15 | 27 | 2 |
+| S3 | 30 | 15 | 15 | 0 |
+| **Total** | **88** | **40** | **45** | **3** |
 
 Confidence for the new tasks: 72 `PROVEN STATIC`, 16 `HIGH CONFIDENCE`, 0 `SUSPECTED`. The prior ledger additionally retains 42 `DONE` (legacy runtime-assisted) and 1 `BLOCKED` item (legacy `swift-nio` advisories, task 0009).
 
@@ -36,7 +36,7 @@ The prior task 0009 remains blocked: 3 advisories in the frozen legacy `swift-ni
 
 ### Notable unresolved S2 items
 
-The ledger records 29 open S2 tasks (including follow-up 0110 for atomic Q3 publication, 0111 for direct NVMe request bounds and 0131 for atomic patch output). High-risk classes include: `serve-pipeline` request validation/fan-out state (`0063`), blocking/unbounded pipeline clients (`0064`), ANE placement verification gaps (`0067`), MTP cache/state/rollback consistency (`0068`), vision duration/transcode/memory bounds (`0077`), async NVMe/Metal I/O status and descriptor lifetime (`0078`), package/path TOCTOU and manifest-range validation (`0088`, `0089`), remote-shell environment interpolation (`0057`), prepare-snapshot publication/transport integrity (`0059`, `0060`), standalone C++ argument bounds (`0061`), and unauthenticated network exposure (`0079`, owner decision).
+The ledger records 27 open S2 tasks (including follow-up 0110 for atomic Q3 publication, 0111 for direct NVMe request bounds and 0131 for atomic patch output). High-risk classes include: `serve-pipeline` request validation/fan-out state (`0063`), blocking/unbounded pipeline clients (`0064`), ANE placement verification gaps (`0067`), MTP cache/state/rollback consistency (`0068`), vision duration/transcode/memory bounds (`0077`), async NVMe/Metal I/O status and descriptor lifetime (`0078`), package/path TOCTOU and manifest-range validation (`0088`, `0089`), remote-shell environment interpolation (`0057`), prepare-snapshot publication/transport integrity (`0059`, `0060`), standalone C++ argument bounds (`0061`), and unauthenticated network exposure (`0079`, owner decision).
 
 ### Test and diagnostic gaps
 
@@ -50,7 +50,7 @@ The follow-up test-gap review records 12 test-correctness/coverage defects (0119
 
 ## 3. Static corrections made in this cycle (all DONE (STATIC), runtime NOT RUN)
 
-Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d524391337630395f013`**, **`c5a29b825c9990c5a10079ee0217e3feea9db528`**, **`e10d5866d548d6bcbdcc49dfafb93a123c970a7d`**, **`3d9661e8ce40679c9cd756e3e6aaf6139295104d`**, **`ea310a7cfda46d0becf84420c579749d0155a74b`**, **`588afec1a20b1309d3ad55a046eb9b70850a3e82`** and **`134d7405794697622c60032d051386fe65b7c3eb`** on `audit/2026-12-14` (not pushed). The audit evidence is committed separately.
+Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d524391337630395f013`**, **`c5a29b825c9990c5a10079ee0217e3feea9db528`**, **`e10d5866d548d6bcbdcc49dfafb93a123c970a7d`**, **`3d9661e8ce40679c9cd756e3e6aaf6139295104d`**, **`ea310a7cfda46d0becf84420c579749d0155a74b`**, **`588afec1a20b1309d3ad55a046eb9b70850a3e82`**, **`134d7405794697622c60032d051386fe65b7c3eb`** and **`a60ee2942d5df767be1e4533083d8496b49deb36`** on `audit/2026-12-14` (not pushed). The audit evidence is committed separately.
 
 | ID | Correction |
 |---|---|
@@ -90,6 +90,10 @@ Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d52
 | 0109 | Reference capture fsyncs the parent directory after the final rename. |
 | 0113 | Saturation receiver writes --file and the runner compares sender/receiver hashes. |
 | 0115 | L2 probe server acknowledges the jumbo frame and the client waits for that ack. |
+| 0096 | BPF record parser validates header/captured/aligned lengths and terminates on malformed input. |
+| 0119 | Prefill Q4 expert tests use deterministic nonzero weights, scales and biases. |
+| 0127 | Capture tensor test reaches the tensor parser and asserts the invalidTensor error. |
+| 0130 | PLE test computes expected normalization independently over all channels. |
 
 ### Tests edited or added as source (NEVER EXECUTED)
 
@@ -118,6 +122,6 @@ The expected before/after outcomes above are reasoned predictions, not observed 
 
 ## 6. Conclusion
 
-**STATIC REVIEW INCOMPLETE.** The active source tree was substantially reviewed and 36 static corrections were made; all active source/test files were reviewed, but documentation/legacy/vendor gaps remain and 49 findings are still open (including three open S1 items and one owner-action S1 item). **Release readiness is NOT VERIFIED.** Static evidence alone does not establish successful builds, passing tests, zero vulnerabilities, runtime correctness or safe deployment.
+**STATIC REVIEW INCOMPLETE.** The active source tree was substantially reviewed and 40 static corrections were made; all active source/test files were reviewed, but documentation/legacy/vendor gaps remain and 45 findings are still open (including three open S1 items and one owner-action S1 item). **Release readiness is NOT VERIFIED.** Static evidence alone does not establish successful builds, passing tests, zero vulnerabilities, runtime correctness or safe deployment.
 
 **NO APPLICATION, BUILD OR TEST EXECUTION PERFORMED.**
