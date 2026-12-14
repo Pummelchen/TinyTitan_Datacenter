@@ -16,26 +16,26 @@ The prior runtime-assisted audit ledger (tasks 0001–0043) is preserved. This s
 | Severity | Tasks | DONE (STATIC) | OPEN | REPORTED (OWNER ACTION) |
 |---|---:|---:|---:|---:|
 | S0 | 0 | 0 | 0 | 0 |
-| S1 | 14 | 13 | 0 | 1 |
-| S2 | 47 | 45 | 0 | 2 |
+| S1 | 14 | 14 | 0 | 0 |
+| S2 | 47 | 47 | 0 | 0 |
 | S3 | 30 | 30 | 0 | 0 |
-| **Total** | **91** | **88** | **0** | **3** |
+| **Total** | **91** | **91** | **0** | **0** |
 
 Confidence for the new tasks: 75 `PROVEN STATIC`, 16 `HIGH CONFIDENCE`, 0 `SUSPECTED`. The prior ledger additionally retains 42 `DONE` (legacy runtime-assisted) and 1 `BLOCKED` item (legacy `swift-nio` advisories, task 0009).
 
 ### Code-finding dispositions
 
-All 88 new code/tooling/test findings marked `DONE (STATIC)` have been addressed and statically re-read; there are no `OPEN`, `ANALYZE`, or `PATCHED` tasks remaining in the new cycle. The three remaining new dispositions are owner actions:
+All 91 new code/tooling/test findings are `DONE (STATIC)` and have been statically re-read; there are no `OPEN`, `ANALYZE`, or `PATCHED` tasks remaining in the new cycle. The owner-action items are now resolved:
 
-- **0056 S2 (owner action):** `start-ttdd.sh` uses substring `pgrep` and does not verify process identity before TERM/KILL or confirm the launched process survived. The file is uncommitted user work and was not edited.
-- **0079 S2 (owner action):** The HTTP API is intentionally unauthenticated per `configs/opencode/README.md`; `start-ttdd.sh` binds `0.0.0.0` and `serve-pipeline` defaults to `0.0.0.0`. Owner must confirm trusted-network deployment or add firewall/auth/TLS/loopback policy.
-- **0112 S1 (owner action):** Non-root L2 MAC-unavailable fallback remains an owner decision; verified MAC mismatches and missing endpoint IPv4-on-interface now fail closed.
+- **0056:** `start-ttdd.sh` now verifies candidate PIDs against the exact `ttdd serve --rank N` command line before stopping them and confirms the new process survives startup.
+- **0079:** The server defaults to loopback; `start-ttdd.sh` rejects non-loopback binds unless `TTDD_ALLOW_INSECURE_NETWORK=1` is set, `serve-pipeline` defaults to `127.0.0.1`, and OpenAI-compatible clients are configured for loopback/SSH tunnel use.
+- **0112:** L2 open now requires the OS-visible link-layer address to match the permanent table; unavailable MAC state is rejected.
 
 The prior task 0009 remains blocked: 3 advisories in the frozen legacy `swift-nio 2.99.0` pin. It is not in the active release build; owner waiver or authorization is still needed.
 
 ### Resolved S2/S3 work
 
-All 47 S2 and 30 S3 findings in the new cycle are now `DONE (STATIC)`; the only S2 owner actions are 0056 and 0079 above. The fixes cover the batch GDN/QSA/pin-lifetime paths (0049–0051), prepare/publish integrity and transport (0059, 0060, 0134), serve-pipeline validation/backpressure/startup (0063, 0064, 0066, 0107), ANE placement and shared-gate artifacts (0067), MTP state/cache handling (0068), symmetric measurement (0072), JSON/tool/tokenizer contracts (0073), benchmark correctness (0074–0076, 0083), vision and NVMe/Metal I/O bounds (0077, 0078, 0111), package/path containment and atomic publication (0088, 0089, 0105, 0110, 0131), claimed-I/O/GPU-status/precommit cleanup (0092, 0094, 0095, 0104), BPF lifetime/record parsing (0096, 0097), shell quoting/cleanup (0057, 0058), expert-cache admission (0108, 0132), ANE exporter coverage (0133), and the test-oracle defects (0119–0130).
+All 47 S2 and 30 S3 findings in the new cycle are now `DONE (STATIC)`; the former owner actions 0056 and 0079 are resolved above. The fixes cover the batch GDN/QSA/pin-lifetime paths (0049–0051), prepare/publish integrity and transport (0059, 0060, 0134), serve-pipeline validation/backpressure/startup (0063, 0064, 0066, 0107), ANE placement and shared-gate artifacts (0067), MTP state/cache handling (0068), symmetric measurement (0072), JSON/tool/tokenizer contracts (0073), benchmark correctness (0074–0076, 0083), vision and NVMe/Metal I/O bounds (0077, 0078, 0111), package/path containment and atomic publication (0088, 0089, 0105, 0110, 0131), claimed-I/O/GPU-status/precommit cleanup (0092, 0094, 0095, 0104), BPF lifetime/record parsing (0096, 0097), shell quoting/cleanup (0057, 0058), expert-cache admission (0108, 0132), ANE exporter coverage (0133), and the test-oracle defects (0119–0130).
 
 ### Test and diagnostic gaps
 
@@ -43,13 +43,11 @@ The 12 test-correctness defects (0119–0130) and six probe-only issues (0113–
 
 ### Owner-action items
 
-- **0056:** `start-ttdd.sh` uses substring `pgrep` and does not verify process identity before TERM/KILL or confirm the launched process survived. The file is uncommitted user work in this worktree, so it was not edited.
-- **0112:** Non-root MAC-unavailable L2 identity fallback remains an owner decision (the only owner-action S1 item).
-- **0079:** The HTTP API is intentionally unauthenticated per `configs/opencode/README.md`; `start-ttdd.sh` binds `0.0.0.0` and `serve-pipeline` defaults to `0.0.0.0`. Owner must confirm trusted-network deployment or add firewall/auth/TLS/loopback policy.
+None remain in the static cycle. The prior task 0009 remains the only legacy `BLOCKED` item (frozen `swift-nio` advisories).
 
 ## 3. Static corrections made in this cycle (all DONE (STATIC), runtime NOT RUN)
 
-Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d524391337630395f013`**, **`c5a29b825c9990c5a10079ee0217e3feea9db528`**, **`e10d5866d548d6bcbdcc49dfafb93a123c970a7d`**, **`3d9661e8ce40679c9cd756e3e6aaf6139295104d`**, **`ea310a7cfda46d0becf84420c579749d0155a74b`**, **`588afec1a20b1309d3ad55a046eb9b70850a3e82`**, **`134d7405794697622c60032d051386fe65b7c3eb`** and **`a60ee2942d5df767be1e4533083d8496b49deb36`** and **`a3340a9a046e9602883fc62a6d3ad47b1dced834`** on `audit/2026-12-14` (not pushed). The audit evidence is committed separately.
+Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d524391337630395f013`**, **`c5a29b825c9990c5a10079ee0217e3feea9db528`**, **`e10d5866d548d6bcbdcc49dfafb93a123c970a7d`**, **`3d9661e8ce40679c9cd756e3e6aaf6139295104d`**, **`ea310a7cfda46d0becf84420c579749d0155a74b`**, **`588afec1a20b1309d3ad55a046eb9b70850a3e82`**, **`134d7405794697622c60032d051386fe65b7c3eb`** and **`a60ee2942d5df767be1e4533083d8496b49deb36`** and **`a3340a9a046e9602883fc62a6d3ad47b1dced834`** and **`a0419186c14f2e33e06e63dd304868b9b51188aa`** on `audit/2026-12-14`, published to `origin/audit/2026-12-14`. The audit evidence is committed separately.
 
 | ID | Correction |
 |---|---|
@@ -143,6 +141,10 @@ Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d52
 | 0133 | Require contiguous coverage from the first placement offset through exactly rows, rejecting gaps/overlaps/global-offset assumptions. |
 | 0134 | Require every shard 1..M and require the index weight_map shard set to equal the directory’s finished N-of-M shards. |
 
+| 0056 | Verifies PID-file/pgrep candidates against the exact launched argv before TERM/KILL and checks the new process survives a startup grace period. |
+| 0079 | Defaults the unauthenticated API to loopback and requires explicit TTDD_ALLOW_INSECURE_NETWORK=1 for non-loopback binds; serve-pipeline defaults to 127.0.0.1 and OpenCode uses loopback/SSH-tunnel configuration. |
+| 0112 | Requires the OS-visible link-layer address to match the permanent table; unavailable/mismatched MAC state now fails closed. |
+
 ### Tests edited or added as source (NEVER EXECUTED)
 
 - `Tests/RuntimeTests/OpenAIServiceTransportTests.swift`: client-reset-before-request acceptance test.
@@ -158,20 +160,20 @@ The expected before/after outcomes above are reasoned predictions, not observed 
 - All 306 active first-party source/config files are reviewed (`AUDIT/coverage.md`): 131 `Sources/`, 90 `Tests/`, 52 non-test `tools/`, 16 `tools/tests/` and 17 benchmark source/config files.
 - Explicit exclusions remain: `legacy/pre-redesign/` (868 frozen files), vendored implementations (provenance hash verification only), documentation prose (claims cross-checked, not all prose), benchmark result data, model weights and media fixtures. These are outside the active denominator.
 - All runtime behavior, compiler/linter enforcement, Metal/ANE behavior, BPF/kernel behavior, concurrency, filesystem races, crash consistency and performance remain unverified. The static corrections themselves have no build or test evidence.
-- Residual limits recorded during remediation: `serve_ab` intentionally preserves active ranks on a request-transport failure (documented contract/test); network installs require a complete `--sha256-manifest` and no manifest is shipped in this checkout; the `MTPK1Transaction` post-reject advance hook has no in-repo production caller; `PipelineQ3Packer` publishes manifest-last but is not a directory-atomic multi-file commit; the NVMe async path now performs a checked CPU wait before GPU handoff, removing the previous zero-stall event-wait queueing; the 0122 executor skip branch is not separately covered; the new `ANEPrefillStage.moeSharedGateProj` requires regenerated ANE artifacts; and 0056/0079/0112/0009 remain owner/legacy items.
+- Residual limits recorded during remediation: `serve_ab` intentionally preserves active ranks on a request-transport failure (documented contract/test); network installs require a complete `--sha256-manifest` and no manifest is shipped in this checkout; the `MTPK1Transaction` post-reject advance hook has no in-repo production caller; `PipelineQ3Packer` publishes manifest-last but is not a directory-atomic multi-file commit; the NVMe async path now performs a checked CPU wait before GPU handoff, removing the previous zero-stall event-wait queueing; the 0122 executor skip branch is not separately covered; the new `ANEPrefillStage.moeSharedGateProj` requires regenerated ANE artifacts; legacy task 0009 remains blocked.
 - The static corrections themselves have no build/test evidence; cold diff review reduces but does not eliminate compile or logic risk.
 
 ## 5. Required verification before release (owner-run, separately authorized)
 
-1. Reconcile/fetch `main` and resolve the untracked `start-ttdd.sh` ownership before publishing any audit commit; do not force-push or merge from this branch.
+1. Reconcile/fetch `main`; this audit branch now includes the previously untracked `start-ttdd.sh` owner-action fix. Do not force-push or merge from this branch.
 2. Run the Swift build (Debug/Release), full test suites, strict SwiftLint/swift-format, strict C99 compilation and sanitizers, Python/Ruff tests, and the existing Semgrep/OSV/gitleaks baselines.
 3. Exercise every corrected path, including the batch GDN/QSA/pin state, MTP rollback, measurement status frames, JSON/tool/tokenizer contracts, BPF lifetime/record parsing, NVMe/MTLIO async errors, serve/pipeline request and startup paths, package containment/publication, shell quoting/cleanup, prepare-snapshot integrity, and benchmark oracles.
 4. Regenerate the ANE prefill artifact set with the new `moeSharedGateProj` stage and rerun the ANE integration/qualification tests.
-5. Resolve owner items 0056, 0079 and 0112, and the legacy `swift-nio` advisory task 0009; then re-read every static correction against the compiled/tested tree.
+5. Verify the restart identity/startup checks, the loopback default plus explicit trusted-LAN opt-in, and the non-root MAC fail-closed behavior; resolve the legacy `swift-nio` advisory task 0009; then re-read every static correction against the compiled/tested tree.
 6. Update the ledger statuses and GitHub wiki/tracker only after those are green.
 
 ## 6. Conclusion
 
-**STATIC REVIEW COMPLETE for the active first-party source/test scope.** All 306 active files were reviewed and all 134 ledger tasks are dispositioned: the new static cycle has **88 `DONE (STATIC)`**, **3 `REPORTED (OWNER ACTION)`**, and **0 `OPEN`/`PATCHED`**; the prior cycle retains 42 `DONE` and 1 `BLOCKED` legacy advisory. The explicit documentation/legacy/vendor/benchmark-data/media exclusions remain, and owner actions remain for 0056, 0079 and 0112. **Release readiness is NOT VERIFIED.** Static evidence alone does not establish successful builds, passing tests, zero vulnerabilities, runtime correctness or safe deployment.
+**STATIC REVIEW COMPLETE for the active first-party source/test scope.** All 306 active files were reviewed and all 134 ledger tasks are dispositioned: the new static cycle has **91 `DONE (STATIC)`**, **0 `REPORTED (OWNER ACTION)`**, and **0 `OPEN`/`PATCHED`**; the prior cycle retains 42 `DONE` and 1 `BLOCKED` legacy advisory. The explicit documentation/legacy/vendor/benchmark-data/media exclusions remain; the only outstanding ledger item is legacy task 0009. **Release readiness is NOT VERIFIED.** Static evidence alone does not establish successful builds, passing tests, zero vulnerabilities, runtime correctness or safe deployment.
 
 **NO APPLICATION, BUILD OR TEST EXECUTION PERFORMED.**
