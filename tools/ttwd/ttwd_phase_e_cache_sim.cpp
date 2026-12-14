@@ -153,31 +153,31 @@ struct ProductionLRUCache {
 };
 
 struct ConfigSpec {
-    int config_id;
+    int config_id{};
     std::string name;
-    size_t dict_or_base_ram_bytes_single;
-    size_t dict_or_base_ram_bytes_per_rank;
-    double ram_slot_compression_ratio; // 1.0 if uncompressed in RAM; >1.0 if stored compressed in RAM
-    double ssd_16k_ratio_192;          // physical 16K SSD bytes as fraction of 835,584 B
-    double ssd_16k_ratio_128;          // physical 16K SSD bytes as fraction of 557,056 B
-    double recon_ms_on_miss_per_slice; // CPU/GPU reconstruction cost on SSD miss (per slice)
-    double recon_ms_on_hit_per_slice;  // CPU/GPU decompression cost on RAM cache hit (0 if uncompressed cache!)
+    size_t dict_or_base_ram_bytes_single{};
+    size_t dict_or_base_ram_bytes_per_rank{};
+    double ram_slot_compression_ratio{}; // 1.0 if uncompressed in RAM; >1.0 if stored compressed in RAM
+    double ssd_16k_ratio_192{};          // physical 16K SSD bytes as fraction of 835,584 B
+    double ssd_16k_ratio_128{};          // physical 16K SSD bytes as fraction of 557,056 B
+    double recon_ms_on_miss_per_slice{}; // CPU/GPU reconstruction cost on SSD miss (per slice)
+    double recon_ms_on_hit_per_slice{};  // CPU/GPU decompression cost on RAM cache hit (0 if uncompressed cache!)
 };
 
 struct SimResult {
     std::string trace_name;
     std::string topology; // "distributed_4rank" or "single_device"
-    uint64_t budget_bytes; // per-node budget in distributed, or device budget in single_device
+    uint64_t budget_bytes{}; // per-node budget in distributed, or device budget in single_device
     std::string config_name;
-    size_t dict_ram_bytes;
-    int effective_cache_slots;
-    double hit_rate;
-    double ssd_misses_per_token;
-    double physical_ssd_mib_per_token_avg_rank;
-    double physical_ssd_mib_per_token_worst_rank;
-    double straggler_ratio_worst_over_avg;
-    double avg_recon_ms_per_token;
-    double estimated_decode_tok_s;
+    size_t dict_ram_bytes{};
+    int effective_cache_slots{};
+    double hit_rate{};
+    double ssd_misses_per_token{};
+    double physical_ssd_mib_per_token_avg_rank{};
+    double physical_ssd_mib_per_token_worst_rank{};
+    double straggler_ratio_worst_over_avg{};
+    double avg_recon_ms_per_token{};
+    double estimated_decode_tok_s{};
 };
 
 int main(int argc, char** argv) {

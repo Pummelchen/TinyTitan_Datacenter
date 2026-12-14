@@ -83,9 +83,9 @@ static std::string sha256_hex(const uint8_t* data, size_t len) {
 struct RansTable {
     static constexpr uint32_t SCALE_BITS = 12;
     static constexpr uint32_t SCALE = 1u << SCALE_BITS; // 4096
-    uint16_t freq[256];
-    uint16_t cum[257];
-    uint8_t sym_lookup[SCALE];
+    uint16_t freq[256]{};
+    uint16_t cum[257]{};
+    uint8_t sym_lookup[SCALE]{};
 
     void build_from_counts(const uint64_t counts[256], bool ensure_nonzero_floor = false) {
         uint64_t total = 0;
@@ -264,8 +264,8 @@ static bool rans4_decode_with_table(const uint8_t* comp, size_t comp_len, const 
 // Reconstructs exact 36B inline tiles + 16KiB zero alignment tail!
 // ============================================================================
 struct SeparatedExpertStreams {
-    uint32_t aligned_bytes;
-    uint32_t num_tiles;
+    uint32_t aligned_bytes{};
+    uint32_t num_tiles{};
     std::vector<uint8_t> q4;       // num_tiles * 32
     std::vector<uint8_t> sc_hi;    // num_tiles (BF16 sign+exponent+top mantissa)
     std::vector<uint8_t> sc_lo;    // num_tiles (BF16 low mantissa)
@@ -333,9 +333,9 @@ static void reconstruct_expert_from_streams(
 // Supports block_bytes in {2, 4, 8, 16, 32} and dict budgets 64KiB..64MiB
 // ============================================================================
 struct FixedPatternDict {
-    size_t block_bytes;
-    size_t num_entries;     // power of 2 or arbitrary <= (1 << ref_bits)
-    uint32_t ref_bits;
+    size_t block_bytes{};
+    size_t num_entries{};     // power of 2 or arbitrary <= (1 << ref_bits)
+    uint32_t ref_bits{};
     std::vector<uint8_t> table; // num_entries * block_bytes
     std::vector<std::pair<uint64_t, uint32_t>> sorted_lookup64; // flat sorted array for O(log N) binary search, zero hash-node malloc overhead!
     std::unordered_map<std::string, uint32_t> lookup_str;
@@ -539,7 +539,7 @@ struct FixedPatternDict {
 struct SparseExceptionDict8B {
     static constexpr size_t DICT_SIZE = 1024; // 10-bit ref, 8 KiB L1-resident!
     static constexpr uint32_t REF_BITS = 10;
-    uint64_t entries[DICT_SIZE];
+    uint64_t entries[DICT_SIZE]{};
 
     void build_centroids(const std::vector<const std::vector<uint8_t>*>& train_q4) {
         // Initialize from well-spaced real 8-byte blocks + high-frequency modes
@@ -994,9 +994,9 @@ int main(int argc, char** argv) {
     }
 
     struct EvalSlice {
-        int layer, expert, rank;
+        int layer{}, expert{}, rank{};
         std::vector<uint8_t> raw_aligned;
-        SeparatedExpertStreams sep;
+        SeparatedExpertStreams sep{};
         std::string sha256;
     };
     std::vector<EvalSlice> eval_set;
@@ -1329,8 +1329,8 @@ int main(int argc, char** argv) {
     // Let's evaluate B3 with raw scale/bias (isolating weight dictionary effect) AND in B6 with rANS metadata!
     struct B3Spec {
         std::string label;
-        size_t block_bytes;
-        size_t budget_bytes;
+        size_t block_bytes{};
+        size_t budget_bytes{};
     };
     std::vector<B3Spec> b3_specs = {
         // Sweep all 6 required RAM budgets at best-matching pattern granularities!

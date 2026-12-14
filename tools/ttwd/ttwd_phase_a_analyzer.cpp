@@ -170,21 +170,21 @@ struct BoundedFreqTracker {
 
 struct PatternSummary {
     std::string name;
-    size_t pattern_bytes;
-    uint64_t total_occurrences;
-    uint64_t unique_patterns;
-    bool exact_counted;
-    uint64_t duplicate_patterns;      // patterns with count >= 2
-    uint64_t duplicate_occurrences;   // sum of (count - 1) for count >= 2, i.e. redundant copies
-    uint64_t covered_occurrences;     // sum of count for count >= 2
-    double shannon_entropy_bits;
-    double raw_bytes;
-    double ideal_dict_bytes;          // unique_dup * pattern_bytes
-    uint32_t ref_bits_all;            // ceil(log2(unique_patterns))
-    double serialized_all_dict_bytes; // if all patterns in dictionary: unique*pattern_bytes + total*ceil(ref_bits/8)
-    double best_escaped_net_bytes;    // optimal top-K dictionary with 1-bit escape + raw fallback
-    size_t best_dict_entries;
-    double best_dict_ram_bytes;
+    size_t pattern_bytes{};
+    uint64_t total_occurrences{};
+    uint64_t unique_patterns{};
+    bool exact_counted{};
+    uint64_t duplicate_patterns{};      // patterns with count >= 2
+    uint64_t duplicate_occurrences{};   // sum of (count - 1) for count >= 2, i.e. redundant copies
+    uint64_t covered_occurrences{};     // sum of count for count >= 2
+    double shannon_entropy_bits{};
+    double raw_bytes{};
+    double ideal_dict_bytes{};          // unique_dup * pattern_bytes
+    uint32_t ref_bits_all{};            // ceil(log2(unique_patterns))
+    double serialized_all_dict_bytes{}; // if all patterns in dictionary: unique*pattern_bytes + total*ceil(ref_bits/8)
+    double best_escaped_net_bytes{};    // optimal top-K dictionary with 1-bit escape + raw fallback
+    size_t best_dict_entries{};
+    double best_dict_ram_bytes{};
 };
 
 static PatternSummary summarize_exact_counts_u32(
@@ -430,9 +430,9 @@ int main(int argc, char** argv) {
     // If (layer + expert) % 4 == 0: rank 0 has channelStart=0, channelCount=192! (128 experts per layer have the EXACT same channel slice [0..192) on rank 0!)
     // Let's capture all 128 experts in layer 0, 15, 31, 47 that have rotation == 0 on rank 0 (so exact same channel coordinates [0..192)) AND also test arbitrary experts!
     struct SampledExpert {
-        int layer;
-        int expert;
-        size_t num_tiles;
+        int layer{};
+        int expert{};
+        size_t num_tiles{};
         std::vector<uint8_t> packed_q4; // num_tiles * 32 bytes
         std::vector<uint32_t> sb_pairs; // num_tiles * 4 bytes
     };
