@@ -48,6 +48,16 @@
       "phase": "Owner narrowed verification to code bugs without LLM execution",
       "command": "kill -TERM 705 709 2819",
       "rollback": "cd ~/Downloads/TTDD/audit-workspace/.build/recheck-6b8587f4 && bash run.sh"
+    },
+    {
+      "phase": "After independent verification only: node1 disposable test output, scripts archived locally",
+      "command": "cd ~/Downloads/TTDD/audit-workspace && rm -r .build/focused-coverage .build/focused-checks .build/recheck-6b8587f4 .build/audit-includes",
+      "rollback": "cd ~/Downloads/TTDD/audit-workspace && mkdir -p .build/focused-checks && tar -xzf - -C .build/focused-checks (stream .build/audit-receipts-20261214/node1.tgz from the workstation). Regenerate build products with the recorded focused commands. Interrupted test output is not reusable."
+    },
+    {
+      "phase": "After verification only: node2 clean disposable clones and isolated fixture home, no live model edits",
+      "command": "cd ~/Downloads/TTDD && rm -r audit-final-b5350f0470 audit-final-a0283bb54f audit-final-ac677da874 .audit42 audit-verification-tools/check-home",
+      "rollback": "Clone audit/2026-12-13 from https://github.com/Pummelchen/TinyTitan_Datacenter.git under ~/Downloads/TTDD and check out b5350f04, a0283bb5 or ac677da8 detached in the corresponding verification copy. Recreate the isolated inputs per #0042 and #0043 and rerun the archived verify.sh. No deployed installation or upstream branch is removed."
     }
   ],
   "tasks": [
@@ -779,15 +789,18 @@
       "discovered-by": "Expanded offline checks",
       "evidence-before": "Second independent run: 165 passed, 43 failures with ENAMETOOLONG from the long Foundation-only home. C uses HOME. Require one short isolated root for both APIs.",
       "fix-summary": "Use the same short isolated test root for HOME and CFFIXED_USER_HOME. No source or test changes.",
-      "evidence-after": "The unchanged 208-test filter passed on node2 with no skips or warnings. The original socket path guards remain active.",
+      "evidence-after": "The unchanged 208-test filter passed on node2 with no skips or warnings. The original socket path guards remain active. Final independent run from ac677da8 exited 0 in a clean clone. Build and tests had zero warnings. Same 208 Swift test names as node1, no skips. Source coverage regions/functions/lines 14.76/13.32/11.80 percent. Both Python modes passed all 58 tests. Strict SwiftLint on 236 inputs, formatting, native checks and synthetic codec checks passed. Semgrep 341 rules on 913 files, zero findings, three known parser limitations per #0022. Root OSV scan reported no issues. Scope per #0026, no full-model certification. No new convergence tasks after the fixture corrections.",
       "blocked-reason": ""
     }
   ],
   "session_checkpoint": {
     "date": "2026-12-14",
-    "status": "All focused tests passed on node2. Clean independent rerun pending with #0043.",
+    "status": "Owner-directed code audit verified. Full-model suite and full-suite coverage gate not run per #0026.",
     "code_commit": "c728f993f5b4f615c6f8bf168cda9c2d92a45639",
     "owner_exception": "Owner requested code checks without full model execution. Explicit focused filters replace the full-suite gate. Full-suite and equivalent coverage claims are unavailable. No test source changes.",
-    "convergence": "The first sweep reopened #0040 and #0041. Repeating on c728f993 added zero tasks. All 1006 inputs verified. No production facade found. Protocol default no-ops have concrete production implementations. Localhost is a real server bind or test topology. API change: external callers of ensureGDNSnapshotSlots must now handle errors."
+    "convergence": "The first sweep reopened #0040 and #0041. Repeating on c728f993 added zero tasks. All 1006 inputs verified. No production facade found. Protocol default no-ops have concrete production implementations. Localhost is a real server bind or test topology. API change: external callers of ensureGDNSnapshotSlots must now handle errors.",
+    "independent_commit": "ac677da87407f27c60afb67ca8519668d1741cfb",
+    "verification": "Fresh independent node2 clone, clean focused run exit 0. No deployment, merge or service change.",
+    "cleanup": "Removed the three disposable verification clones, isolated tokenizer home and node1 focused build outputs after archiving verification scripts and coverage in the workstation project. Prior workspaces and pinned tool installations retained."
   }
 }
