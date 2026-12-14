@@ -95,7 +95,7 @@ The earlier “synced for Phase E” annotations described planned state. On 202
 
 All four Macs acknowledged shutdown and were unreachable over SSH afterward. The active sanitizer run and its queued follow-ups were stopped. No deployment, service restart, or independent Phase E run occurred. The node1 and node2 workspaces retain the isolated tools, fixtures and logs for resumption. The integrated ASan log is at `~/Downloads/TTDD/audit-workspace/.build/resume-full-asan.log` on node1. The first coverage run predates subsequent edits and is not a final qualification. Use the ledger for the remaining gates.
 
-The audit is based on `1313b080`. GitHub main advanced separately to `4f4b4b66` during the audit. The change to `start-ttdd.sh` is outside this checkpoint. Review that delta before any eventual integration.
+The audit is based on `1313b080`. GitHub main advanced separately to `4f4b4b66` during the audit. The `start-ttdd.sh` owner-action fix is included on this audit branch; review that delta before any eventual integration.
 
 ### Focused verification after the 2026-12-14 restart
 
