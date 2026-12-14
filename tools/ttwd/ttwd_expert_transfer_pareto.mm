@@ -57,11 +57,20 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+
+// I/O and codec calls must execute even in release builds.
+#define TTWD_REQUIRE(condition) \
+    do { \
+        if (!(condition)) { \
+            std::fprintf(stderr, "%s:%d: benchmark check failed: %s\n", __FILE__, __LINE__, #condition); \
+            std::exit(EXIT_FAILURE); \
+        } \
+    } while (false)
+
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -208,7 +217,7 @@ struct GlobalPalette10 {
         for (int id : sample_ids) {
             uint32_t alen = lens[id];
             size_t nt = (alen == ALIGNED_192 ? RAW_192 : RAW_128) / 36;
-            assert(::pread(fd, buf.data(), alen, offs[id]) == (ssize_t)alen);
+            TTWD_REQUIRE(::pread(fd, buf.data(), alen, offs[id]) == (ssize_t)alen);
             for (size_t t = 0; t < nt; ++t) {
                 uint16_t sc, bi;
                 std::memcpy(&sc, buf.data() + t * 36 + 32, 2);
@@ -228,7 +237,7 @@ struct GlobalPalette10 {
 
     // Packs N (scale, bias) pairs into 20 bits/tile (5 bytes per 2 tiles!)
     std::vector<uint8_t> encode_meta(const uint8_t* inline_src, size_t nt) const {
-        assert(nt % 2 == 0);
+        TTWD_REQUIRE(nt % 2 == 0);
         std::vector<uint8_t> out((nt / 2) * 5);
         for (size_t t = 0; t < nt; t += 2) {
             uint16_t s0, b0, s1, b1;
@@ -607,7 +616,7 @@ int main(int argc, char** argv) {
             // Phase 1: OFFLINE PRE-COMPRESSION (Not counted in inference read/decode!)
             // ----------------------------------------------------------------
             int fdw = ::open(tmp_container.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
-            assert(fdw >= 0);
+            TTWD_REQUIRE(fdw >= 0);
             ::fcntl(fdw, F_NOCACHE, 1);
 
             std::vector<SliceIndexEntry> idx_tab(num_experts);
@@ -624,7 +633,7 @@ int main(int argc, char** argv) {
                 uint32_t alen = slice_len[id];
                 uint32_t ulen = (alen == ALIGNED_192) ? RAW_192 : RAW_128;
                 size_t nt = ulen / 36;
-                assert(::pread(fd_routed, raw_in.data(), alen, slice_off[id]) == (ssize_t)alen);
+                TTWD_REQUIRE(::pread(fd_routed, raw_in.data(), alen, slice_off[id]) == (ssize_t)alen);
 
                 std::vector<uint8_t> payload;
                 uint32_t meta_clen = 0;
@@ -634,12 +643,12 @@ int main(int argc, char** argv) {
                     if (sp.codec == CodecKind::RAW_NONE) {
                         payload.assign(raw_in.begin(), raw_in.begin() + alen);
                     } else {
-                        assert(encode_raw_buffer(sp.codec, sp.level, raw_in.data(), ulen, payload));
+                        TTWD_REQUIRE(encode_raw_buffer(sp.codec, sp.level, raw_in.data(), ulen, payload));
                     }
                     if (i == 0) first_expected_metal.assign(raw_in.begin(), raw_in.begin() + alen);
                 } else if (sp.layout == LayoutKind::PLANAR_ZERO_SCATTER || sp.layout == LayoutKind::PLANAR_NEON_SCATTER) {
                     inline36_to_planar(raw_in.data(), nt, planar_in.data());
-                    assert(encode_raw_buffer(sp.codec, sp.level, planar_in.data(), ulen, payload));
+                    TTWD_REQUIRE(encode_raw_buffer(sp.codec, sp.level, planar_in.data(), ulen, payload));
                     if (i == 0) {
                         if (sp.layout == LayoutKind::PLANAR_NEON_SCATTER) {
                             first_expected_metal.assign(raw_in.begin(), raw_in.begin() + alen);
@@ -656,7 +665,7 @@ int main(int argc, char** argv) {
                     if (sp.codec == CodecKind::PALETTE10_META) {
                         c_meta = pal10.encode_meta(raw_in.data(), nt);
                     } else {
-                        assert(encode_raw_buffer(sp.codec, sp.level, planar_in.data() + q4_bytes, meta_bytes, c_meta));
+                        TTWD_REQUIRE(encode_raw_buffer(sp.codec, sp.level, planar_in.data() + q4_bytes, meta_bytes, c_meta));
                     }
                     meta_clen = static_cast<uint32_t>(c_meta.size());
                     payload.resize(q4_bytes + meta_clen);
@@ -679,7 +688,7 @@ int main(int argc, char** argv) {
                 uint32_t p16 = static_cast<uint32_t>(round_up(payload.size(), PAGE_16K));
                 uint32_t p4  = static_cast<uint32_t>(round_up(payload.size(), 4096));
                 payload.resize(p16, 0);
-                assert(::write(fdw, payload.data(), p16) == (ssize_t)p16);
+                TTWD_REQUIRE(::write(fdw, payload.data(), p16) == (ssize_t)p16);
 
                 idx_tab[i] = {cur_file_off, p16, p4, lcomp, meta_clen, alen, ulen};
                 cur_file_off += p16;
@@ -695,7 +704,7 @@ int main(int argc, char** argv) {
             evict_nvme_cache();
 
             int fdr = ::open(tmp_container.c_str(), O_RDONLY);
-            assert(fdr >= 0);
+            TTWD_REQUIRE(fdr >= 0);
             ::fcntl(fdr, F_NOCACHE, 1);
 
             auto decode_one_expert = [&](int idx, int w_slot, uint8_t* dst_metal) -> bool {
@@ -747,7 +756,7 @@ int main(int argc, char** argv) {
                 const auto& e0 = idx_tab[0];
                 bool direct_into_slab = (sp.codec == CodecKind::RAW_NONE || sp.layout == LayoutKind::META_ONLY_PLANAR);
                 uint8_t* rdst = direct_into_slab ? slab_base : worker_comp_buf[0].data();
-                assert(::pread(fdr, rdst, e0.phys_bytes_16k, e0.file_off_16k) == (ssize_t)e0.phys_bytes_16k);
+                TTWD_REQUIRE(::pread(fdr, rdst, e0.phys_bytes_16k, e0.file_off_16k) == (ssize_t)e0.phys_bytes_16k);
                 exact_ok = decode_one_expert(0, 0, slab_base) && (std::memcmp(slab_base, first_expected_metal.data(), e0.raw_aligned_bytes) == 0);
             }
 
@@ -759,7 +768,7 @@ int main(int argc, char** argv) {
                 std::array<std::vector<uint8_t>, 8> ram_comp;
                 for (int k = 0; k < 8; ++k) {
                     ram_comp[k].resize(idx_tab[k].phys_bytes_16k);
-                    assert(::pread(fdr, ram_comp[k].data(), idx_tab[k].phys_bytes_16k, idx_tab[k].file_off_16k) == (ssize_t)idx_tab[k].phys_bytes_16k);
+                    TTWD_REQUIRE(::pread(fdr, ram_comp[k].data(), idx_tab[k].phys_bytes_16k, idx_tab[k].file_off_16k) == (ssize_t)idx_tab[k].phys_bytes_16k);
                 }
                 int n_warm = (sp.codec == CodecKind::XZ_LZMA_L6) ? 16 : 64;
                 auto td0 = std::chrono::steady_clock::now();
@@ -771,10 +780,10 @@ int main(int argc, char** argv) {
                     } else if (sp.layout == LayoutKind::META_ONLY_PLANAR) {
                         size_t q4_b = (idx_tab[k].raw_unpadded_bytes / 36) * 32;
                         std::memcpy(dst + q4_b, ram_comp[k].data() + q4_b, idx_tab[k].meta_comp_bytes);
-                        assert(decode_one_expert(k, 0, dst));
+                        TTWD_REQUIRE(decode_one_expert(k, 0, dst));
                     } else {
                         std::memcpy(worker_comp_buf[0].data(), ram_comp[k].data(), idx_tab[k].logical_comp_bytes);
-                        assert(decode_one_expert(k, 0, dst));
+                        TTWD_REQUIRE(decode_one_expert(k, 0, dst));
                     }
                     pure_dec_log_bytes += idx_tab[k].raw_unpadded_bytes;
                 }
@@ -804,10 +813,10 @@ int main(int argc, char** argv) {
 
                 auto t0 = std::chrono::steady_clock::now();
                 ssize_t nr = ::pread(fdr, rdst, e.phys_bytes_16k, e.file_off_16k);
-                assert(nr == (ssize_t)e.phys_bytes_16k);
+                TTWD_REQUIRE(nr == (ssize_t)e.phys_bytes_16k);
                 auto t1 = std::chrono::steady_clock::now();
                 bool ok = decode_one_expert(idx, 0, dst);
-                assert(ok);
+                TTWD_REQUIRE(ok);
                 auto t2 = std::chrono::steady_clock::now();
 
                 qd1_ssd_sum += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -858,10 +867,10 @@ int main(int argc, char** argv) {
                         uint8_t* rdst = direct_into_slab ? dst : (*w_comp_ptr)[k].data();
                         auto r0 = std::chrono::steady_clock::now();
                         ssize_t nr = ::pread(fdr, rdst, p16, foff);
-                        assert(nr == (ssize_t)p16);
+                        TTWD_REQUIRE(nr == (ssize_t)p16);
                         auto r1 = std::chrono::steady_clock::now();
                         bool ok = (*dec_fn_ptr)(idx, k, dst);
-                        assert(ok);
+                        TTWD_REQUIRE(ok);
                         uint64_t rns = std::chrono::duration_cast<std::chrono::nanoseconds>(r1 - r0).count();
                         uint64_t prev = max_r_ptr->load();
                         while (rns > prev && !max_r_ptr->compare_exchange_weak(prev, rns)) {}
@@ -916,7 +925,7 @@ int main(int argc, char** argv) {
                     uint64_t foff = idx_tab[idx].file_off_16k;
                     dispatch_group_async(io_grp, workers[k], ^{
                         uint8_t* rdst = direct_into_slab ? (slab_base + k * ALIGNED_192) : (*dbl_ptr)[0][k].data();
-                        assert(::pread(fdr, rdst, p16, foff) == (ssize_t)p16);
+                        TTWD_REQUIRE(::pread(fdr, rdst, p16, foff) == (ssize_t)p16);
                     });
                 }
                 dispatch_group_wait(io_grp, DISPATCH_TIME_FOREVER);
@@ -939,7 +948,7 @@ int main(int argc, char** argv) {
                             uint64_t foff = idx_tab[nidx].file_off_16k;
                             dispatch_group_async(step_grp, workers[k], ^{
                                 uint8_t* rdst = direct_into_slab ? (slab_base + (nxt_ping * 4 + k) * ALIGNED_192) : (*dbl_ptr)[nxt_ping][k].data();
-                                assert(::pread(fdr, rdst, p16, foff) == (ssize_t)p16);
+                                TTWD_REQUIRE(::pread(fdr, rdst, p16, foff) == (ssize_t)p16);
                             });
                         }
                     }
@@ -951,7 +960,7 @@ int main(int argc, char** argv) {
                                 if (!direct_into_slab) {
                                     std::memcpy((*w_comp_ptr)[k].data(), (*dbl_ptr)[cur_ping][k].data(), (*idx_tab_ptr)[cidx].logical_comp_bytes);
                                 }
-                                assert((*dec_fn_ptr)(cidx, k, dst));
+                                TTWD_REQUIRE((*dec_fn_ptr)(cidx, k, dst));
                             });
                         }
                     }
@@ -1039,8 +1048,8 @@ int main(int argc, char** argv) {
                         int id = exp_ids[i];
                         uint32_t alen = slice_len[id];
                         uint32_t ulen = (alen == ALIGNED_192) ? RAW_192 : RAW_128;
-                        assert(::pread(fd_routed, raw_in.data(), alen, slice_off[id]) == (ssize_t)alen);
-                        assert(::write(fw, raw_in.data(), alen) == (ssize_t)alen);
+                        TTWD_REQUIRE(::pread(fd_routed, raw_in.data(), alen, slice_off[id]) == (ssize_t)alen);
+                        TTWD_REQUIRE(::write(fw, raw_in.data(), alen) == (ssize_t)alen);
                         if (i == 0) exp0_gold.assign(raw_in.begin(), raw_in.begin() + alen);
                         logical_offs[i] = lcur; logical_lens[i] = alen;
                         lcur += alen; sum_log += ulen; sum_raw_al += alen;
@@ -1054,7 +1063,7 @@ int main(int argc, char** argv) {
                         uint32_t alen = slice_len[id];
                         uint32_t ulen = (alen == ALIGNED_192) ? RAW_192 : RAW_128;
                         size_t nt = ulen / 36;
-                        assert(::pread(fd_routed, raw_in.data(), alen, slice_off[id]) == (ssize_t)alen);
+                        TTWD_REQUIRE(::pread(fd_routed, raw_in.data(), alen, slice_off[id]) == (ssize_t)alen);
                         if (msp.planar) {
                             inline36_to_planar(raw_in.data(), nt, planar_in.data());
                             std::memset(planar_in.data() + ulen, 0, alen - ulen);

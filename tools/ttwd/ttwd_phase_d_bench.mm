@@ -28,11 +28,20 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+
+// I/O and codec calls must execute even in release builds.
+#define TTWD_REQUIRE(condition) \
+    do { \
+        if (!(condition)) { \
+            std::fprintf(stderr, "%s:%d: benchmark check failed: %s\n", __FILE__, __LINE__, #condition); \
+            std::exit(EXIT_FAILURE); \
+        } \
+    } while (false)
+
 #include <cstring>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -459,7 +468,7 @@ int main(int argc, char** argv) {
             for (int e = 0; e < 32; ++e) {
                 uint32_t len = slice_len[e];
                 size_t nt = (len == ALIGNED_192 ? RAW_192 : RAW_128) / 36;
-                assert(::pread(fd_nocache, tmp.data(), len, slice_off[e]) == (ssize_t)len);
+                TTWD_REQUIRE(::pread(fd_nocache, tmp.data(), len, slice_off[e]) == (ssize_t)len);
                 for (size_t t = 0; t < nt; ++t) {
                     const uint8_t* tp = tmp.data() + t * 36;
                     for (int b = 0; b < 32; ++b) cq[tp[b]]++;
@@ -503,7 +512,7 @@ int main(int argc, char** argv) {
         int fd_zstd_w = ::open(zstd_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
         int fd_rans_w = ::open(rans_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
         int fd_rans4_w = ::open(rans4k_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
-        assert(fd_zstd_w >= 0 && fd_rans_w >= 0 && fd_rans4_w >= 0);
+        TTWD_REQUIRE(fd_zstd_w >= 0 && fd_rans_w >= 0 && fd_rans4_w >= 0);
         ::fcntl(fd_zstd_w, F_NOCACHE, 1);
         ::fcntl(fd_rans_w, F_NOCACHE, 1);
         ::fcntl(fd_rans4_w, F_NOCACHE, 1);
@@ -521,7 +530,7 @@ int main(int argc, char** argv) {
                 uint32_t alen = slice_len[id];
                 uint32_t ulen = (alen == ALIGNED_192) ? RAW_192 : RAW_128;
                 size_t nt = ulen / 36;
-                assert(::pread(fd_nocache, raw_buf.data(), alen, slice_off[id]) == (ssize_t)alen);
+                TTWD_REQUIRE(::pread(fd_nocache, raw_buf.data(), alen, slice_off[id]) == (ssize_t)alen);
                 sum_raw_aligned += alen;
                 sum_raw_logical += ulen;
 
@@ -536,10 +545,10 @@ int main(int argc, char** argv) {
                 size_t zbound = ZSTD_compressBound(ulen);
                 std::vector<uint8_t> zc(zbound);
                 size_t zn = ZSTD_compress(zc.data(), zbound, flat.data(), ulen, 3);
-                assert(!ZSTD_isError(zn));
+                TTWD_REQUIRE(!ZSTD_isError(zn));
                 size_t zp16 = round_up(zn, SSD_ALIGN_16K);
                 zc.resize(zp16, 0);
-                assert(::write(fd_zstd_w, zc.data(), zp16) == (ssize_t)zp16);
+                TTWD_REQUIRE(::write(fd_zstd_w, zc.data(), zp16) == (ssize_t)zp16);
                 zstd_entries[i] = {z_off16, (uint32_t)zp16, 0, (uint32_t)round_up(zn, SSD_ALIGN_4K), (uint32_t)zn, alen, {0}};
                 z_off16 += zp16;
                 sum_zstd_logical += zn;
@@ -567,10 +576,10 @@ int main(int argc, char** argv) {
 
                 std::vector<uint8_t> rc4 = rc;
                 rc4.resize(rp4, 0);
-                assert(::write(fd_rans4_w, rc4.data(), rp4) == (ssize_t)rp4);
+                TTWD_REQUIRE(::write(fd_rans4_w, rc4.data(), rp4) == (ssize_t)rp4);
 
                 rc.resize(rp16, 0);
-                assert(::write(fd_rans_w, rc.data(), rp16) == (ssize_t)rp16);
+                TTWD_REQUIRE(::write(fd_rans_w, rc.data(), rp16) == (ssize_t)rp16);
 
                 rans_entries[i] = {r_off16, (uint32_t)rp16, r_off4, (uint32_t)rp4, (uint32_t)rn, alen,
                                    {ls[0], ls[1], ls[2], ls[3], ls[4]}};
@@ -656,14 +665,14 @@ int main(int argc, char** argv) {
         // First: Byte-for-byte & Metal GPU output verification on physical M2 GPU!
         {
             uint8_t* slab_ptr = static_cast<uint8_t*>([expertSlab contents]);
-            assert(::pread(fd_nocache, slab_ptr, slice_len[bench_ids[0]], slice_off[bench_ids[0]]) == (ssize_t)slice_len[bench_ids[0]]);
-            assert(::pread(fd_rans_nc, comp_scratch[0].data(), rans_entries[0].phys_16k, rans_entries[0].off_16k) == (ssize_t)rans_entries[0].phys_16k);
-            assert(decode_rans_into_slot(0, 0, slab_ptr + ALIGNED_192));
-            assert(std::memcmp(slab_ptr, slab_ptr + ALIGNED_192, slice_len[bench_ids[0]]) == 0);
+            TTWD_REQUIRE(::pread(fd_nocache, slab_ptr, slice_len[bench_ids[0]], slice_off[bench_ids[0]]) == (ssize_t)slice_len[bench_ids[0]]);
+            TTWD_REQUIRE(::pread(fd_rans_nc, comp_scratch[0].data(), rans_entries[0].phys_16k, rans_entries[0].off_16k) == (ssize_t)rans_entries[0].phys_16k);
+            TTWD_REQUIRE(decode_rans_into_slot(0, 0, slab_ptr + ALIGNED_192));
+            TTWD_REQUIRE(std::memcmp(slab_ptr, slab_ptr + ALIGNED_192, slice_len[bench_ids[0]]) == 0);
 
-            assert(::pread(fd_zstd_nc, comp_scratch[1].data(), zstd_entries[0].phys_16k, zstd_entries[0].off_16k) == (ssize_t)zstd_entries[0].phys_16k);
-            assert(decode_zstd_into_slot(0, 1, slab_ptr + 2 * ALIGNED_192));
-            assert(std::memcmp(slab_ptr, slab_ptr + 2 * ALIGNED_192, slice_len[bench_ids[0]]) == 0);
+            TTWD_REQUIRE(::pread(fd_zstd_nc, comp_scratch[1].data(), zstd_entries[0].phys_16k, zstd_entries[0].off_16k) == (ssize_t)zstd_entries[0].phys_16k);
+            TTWD_REQUIRE(decode_zstd_into_slot(0, 1, slab_ptr + 2 * ALIGNED_192));
+            TTWD_REQUIRE(std::memcmp(slab_ptr, slab_ptr + 2 * ALIGNED_192, slice_len[bench_ids[0]]) == 0);
         }
 
         // Helper to run Metal MoE Gate+Up+Down for `num_slots` experts in `expertSlab` and measure exact GPU hardware time
@@ -773,10 +782,10 @@ int main(int argc, char** argv) {
 
                 auto s0 = std::chrono::steady_clock::now();
                 if (mode == 0) {
-                    assert(::pread(fd_nocache, slab_ptr, alen, slice_off[id]) == (ssize_t)alen);
+                    TTWD_REQUIRE(::pread(fd_nocache, slab_ptr, alen, slice_off[id]) == (ssize_t)alen);
                     phys_bytes += alen;
                 } else if (mode == 1) {
-                    assert(::pread(fd_warm, slab_ptr, alen, slice_off[id]) == (ssize_t)alen);
+                    TTWD_REQUIRE(::pread(fd_warm, slab_ptr, alen, slice_off[id]) == (ssize_t)alen);
                     phys_bytes += alen;
                 } else if (mode == 2 && mtlIOQueue && mtlIOHandle) {
                     @autoreleasepool {
@@ -788,27 +797,27 @@ int main(int argc, char** argv) {
                     phys_bytes += alen;
                 } else if (mode == 3) {
                     uint32_t p16 = zstd_entries[idx].phys_16k;
-                    assert(::pread(fd_zstd_nc, comp_scratch[0].data(), p16, zstd_entries[idx].off_16k) == (ssize_t)p16);
+                    TTWD_REQUIRE(::pread(fd_zstd_nc, comp_scratch[0].data(), p16, zstd_entries[idx].off_16k) == (ssize_t)p16);
                     phys_bytes += p16;
                 } else if (mode == 4) {
                     uint32_t p16 = rans_entries[idx].phys_16k;
-                    assert(::pread(fd_rans_nc, comp_scratch[0].data(), p16, rans_entries[idx].off_16k) == (ssize_t)p16);
+                    TTWD_REQUIRE(::pread(fd_rans_nc, comp_scratch[0].data(), p16, rans_entries[idx].off_16k) == (ssize_t)p16);
                     phys_bytes += p16;
                 } else if (mode == 5) {
                     uint32_t p4 = rans_entries[idx].phys_4k;
-                    assert(::pread(fd_rans4_nc, comp_scratch[0].data(), p4, rans_entries[idx].off_4k) == (ssize_t)p4);
+                    TTWD_REQUIRE(::pread(fd_rans4_nc, comp_scratch[0].data(), p4, rans_entries[idx].off_4k) == (ssize_t)p4);
                     phys_bytes += p4;
                 } else if (mode == 6) {
                     uint32_t p16 = rans_entries[idx].phys_16k;
-                    assert(::pread(fd_rans_warm, comp_scratch[0].data(), p16, rans_entries[idx].off_16k) == (ssize_t)p16);
+                    TTWD_REQUIRE(::pread(fd_rans_warm, comp_scratch[0].data(), p16, rans_entries[idx].off_16k) == (ssize_t)p16);
                     phys_bytes += p16;
                 }
                 auto s1 = std::chrono::steady_clock::now();
 
                 if (mode == 3) {
-                    assert(decode_zstd_into_slot(idx, 0, slab_ptr));
+                    TTWD_REQUIRE(decode_zstd_into_slot(idx, 0, slab_ptr));
                 } else if (mode == 4 || mode == 5 || mode == 6) {
-                    assert(decode_rans_into_slot(idx, 0, slab_ptr));
+                    TTWD_REQUIRE(decode_rans_into_slot(idx, 0, slab_ptr));
                 }
                 auto s2 = std::chrono::steady_clock::now();
 
@@ -897,7 +906,7 @@ int main(int argc, char** argv) {
                         dispatch_group_async(grp, workers[k], ^{
                             auto r0 = std::chrono::steady_clock::now();
                             ssize_t n = ::pread(fd_nocache, slab_ptr + k * ALIGNED_192, alen, foff);
-                            assert(n == (ssize_t)alen);
+                            TTWD_REQUIRE(n == (ssize_t)alen);
                             uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - r0).count();
                             uint64_t prev = max_read_ptr->load();
                             while (ns > prev && !max_read_ptr->compare_exchange_weak(prev, ns)) {}
@@ -921,10 +930,10 @@ int main(int argc, char** argv) {
                         dispatch_group_async(grp, workers[k], ^{
                             auto r0 = std::chrono::steady_clock::now();
                             ssize_t n = ::pread(fd, (*comp_scratch_ptr)[k].data(), p16, foff);
-                            assert(n == (ssize_t)p16);
+                            TTWD_REQUIRE(n == (ssize_t)p16);
                             auto r1 = std::chrono::steady_clock::now();
-                            if (mode == 1) assert((*dec_zstd_ptr)(bidx, k, slab_ptr + k * ALIGNED_192));
-                            else assert((*dec_rans_ptr)(bidx, k, slab_ptr + k * ALIGNED_192));
+                            if (mode == 1) TTWD_REQUIRE((*dec_zstd_ptr)(bidx, k, slab_ptr + k * ALIGNED_192));
+                            else TTWD_REQUIRE((*dec_rans_ptr)(bidx, k, slab_ptr + k * ALIGNED_192));
                             auto r2 = std::chrono::steady_clock::now();
                             uint64_t rns = std::chrono::duration_cast<std::chrono::nanoseconds>(r1 - r0).count();
                             uint64_t dns = std::chrono::duration_cast<std::chrono::nanoseconds>(r2 - r1).count();
@@ -1011,7 +1020,7 @@ int main(int argc, char** argv) {
             uint8_t* slab_ptr = static_cast<uint8_t*>([expertSlab contents]);
             for (int s = 0; s < 7; ++s) {
                 int id = bench_ids[s];
-                assert(::pread(fd_nocache, slab_ptr + s * ALIGNED_192, slice_len[id], slice_off[id]) == (ssize_t)slice_len[id]);
+                TTWD_REQUIRE(::pread(fd_nocache, slab_ptr + s * ALIGNED_192, slice_len[id], slice_off[id]) == (ssize_t)slice_len[id]);
             }
         }
 
@@ -1049,7 +1058,7 @@ int main(int argc, char** argv) {
                             acc_ovl[m].phys += alen;
                             dispatch_group_async(grp, workers[k], ^{
                                 ssize_t n = ::pread(fd_nocache, slab_ptr + (7 + k) * ALIGNED_192, alen, foff);
-                                assert(n == (ssize_t)alen);
+                                TTWD_REQUIRE(n == (ssize_t)alen);
                             });
                         } else {
                             uint32_t p16 = (m == 1) ? zstd_entries[bidx].phys_16k : rans_entries[bidx].phys_16k;
@@ -1058,9 +1067,9 @@ int main(int argc, char** argv) {
                             acc_ovl[m].phys += p16;
                             dispatch_group_async(grp, workers[k], ^{
                                 ssize_t n = ::pread(fd, (*comp_scratch_ptr)[k].data(), p16, foff);
-                                assert(n == (ssize_t)p16);
-                                if (m == 1) assert((*dec_zstd_ptr)(bidx, k, slab_ptr + (7 + k) * ALIGNED_192));
-                                else assert((*dec_rans_ptr)(bidx, k, slab_ptr + (7 + k) * ALIGNED_192));
+                                TTWD_REQUIRE(n == (ssize_t)p16);
+                                if (m == 1) TTWD_REQUIRE((*dec_zstd_ptr)(bidx, k, slab_ptr + (7 + k) * ALIGNED_192));
+                                else TTWD_REQUIRE((*dec_rans_ptr)(bidx, k, slab_ptr + (7 + k) * ALIGNED_192));
                             });
                         }
                     }

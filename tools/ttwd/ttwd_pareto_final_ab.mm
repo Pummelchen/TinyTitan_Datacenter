@@ -35,11 +35,20 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+
+// I/O and codec calls must execute even in release builds.
+#define TTWD_REQUIRE(condition) \
+    do { \
+        if (!(condition)) { \
+            std::fprintf(stderr, "%s:%d: benchmark check failed: %s\n", __FILE__, __LINE__, #condition); \
+            std::exit(EXIT_FAILURE); \
+        } \
+    } while (false)
+
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -109,7 +118,7 @@ struct GlobalPalette10 {
         for (int id : ids) {
             uint32_t alen = lens[id];
             size_t nt = (alen == ALIGNED_192 ? RAW_192 : RAW_128) / 36;
-            assert(::pread(fd, buf.data(), alen, offs[id]) == (ssize_t)alen);
+            TTWD_REQUIRE(::pread(fd, buf.data(), alen, offs[id]) == (ssize_t)alen);
             for (size_t t = 0; t < nt; ++t) {
                 uint16_t sc, bi;
                 std::memcpy(&sc, buf.data() + t * 36 + 32, 2);
@@ -350,8 +359,8 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < mtl_experts; ++i) {
                         int id = exp_ids[i];
                         uint32_t alen = slice_len[id];
-                        assert(::pread(fd_routed, raw_in.data(), alen, slice_off[id]) == (ssize_t)alen);
-                        assert(::write(fw, raw_in.data(), alen) == (ssize_t)alen);
+                        TTWD_REQUIRE(::pread(fd_routed, raw_in.data(), alen, slice_off[id]) == (ssize_t)alen);
+                        TTWD_REQUIRE(::write(fw, raw_in.data(), alen) == (ssize_t)alen);
                         if (i == 0) gold0.assign(raw_in.begin(), raw_in.begin() + alen);
                         if (i == 7) gold7.assign(raw_in.begin(), raw_in.begin() + alen);
                         loffs[i] = lcur; llens[i] = alen;
@@ -375,7 +384,7 @@ int main(int argc, char** argv) {
                             int id = exp_ids[i];
                             uint32_t alen = slice_len[id];
                             uint32_t ulen = (alen == ALIGNED_192) ? RAW_192 : RAW_128;
-                            assert(::pread(fd_routed, raw_in.data(), alen, slice_off[id]) == (ssize_t)alen);
+                            TTWD_REQUIRE(::pread(fd_routed, raw_in.data(), alen, slice_off[id]) == (ssize_t)alen);
                             auto& sp = retained_slices[i - i_beg];
                             sp.assign(alen, 0);
                             inline36_to_planar(raw_in.data(), ulen / 36, sp.data());
@@ -386,7 +395,7 @@ int main(int argc, char** argv) {
                             f_lcur += alen; sum_raw_al += alen;
                         }
                         MTLIOCompressionStatus st = MTLIOFlushAndDestroyCompressionContext(ctx);
-                        assert(st == MTLIOCompressionStatusComplete);
+                        TTWD_REQUIRE(st == MTLIOCompressionStatusComplete);
                         FILE* fp = std::fopen(abs_paths[fi].c_str(), "rb");
                         std::fseek(fp, 0, SEEK_END);
                         pack_bytes += static_cast<uint64_t>(std::ftell(fp));
@@ -632,7 +641,7 @@ int main(int argc, char** argv) {
         for (size_t c = 0; c < K; ++c) {
             c_paths[c] = work_dir + "/tmp_ab_cand_" + std::to_string(c) + ".bin";
             int fw = ::open(c_paths[c].c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
-            assert(fw >= 0);
+            TTWD_REQUIRE(fw >= 0);
             ::fcntl(fw, F_NOCACHE, 1);
 
             uint64_t foff = 0, sum_raw_al = 0, sum_log_c = 0, sum_16k_c = 0, sum_ulen = 0;
@@ -643,7 +652,7 @@ int main(int argc, char** argv) {
                 uint32_t alen = slice_len[id];
                 uint32_t ulen = (alen == ALIGNED_192) ? RAW_192 : RAW_128;
                 size_t nt = ulen / 36;
-                assert(::pread(fd_routed, raw_in.data(), alen, slice_off[id]) == (ssize_t)alen);
+                TTWD_REQUIRE(::pread(fd_routed, raw_in.data(), alen, slice_off[id]) == (ssize_t)alen);
 
                 std::vector<uint8_t> payload;
                 uint32_t q4_clen = 0, meta_clen = 0;
@@ -653,15 +662,15 @@ int main(int argc, char** argv) {
                     if (i == 0) gold0.assign(raw_in.begin(), raw_in.begin() + alen);
                 } else if (cands[c].unified_planar) {
                     inline36_to_planar(raw_in.data(), nt, planar_in.data());
-                    assert(encode_sub(cands[c].q4_codec, planar_in.data(), ulen, payload));
+                    TTWD_REQUIRE(encode_sub(cands[c].q4_codec, planar_in.data(), ulen, payload));
                     q4_clen = (uint32_t)payload.size();
                     if (i == 0) { gold0.assign(planar_in.begin(), planar_in.begin() + ulen); gold0.resize(alen, 0); }
                 } else {
                     inline36_to_planar(raw_in.data(), nt, planar_in.data());
                     size_t q4_raw = nt * 32, meta_raw = nt * 4;
                     std::vector<uint8_t> cq4, cmeta;
-                    assert(encode_sub(cands[c].q4_codec, planar_in.data(), q4_raw, cq4));
-                    assert(encode_sub(cands[c].meta_codec, planar_in.data() + q4_raw, meta_raw, cmeta, &pal10, nt));
+                    TTWD_REQUIRE(encode_sub(cands[c].q4_codec, planar_in.data(), q4_raw, cq4));
+                    TTWD_REQUIRE(encode_sub(cands[c].meta_codec, planar_in.data() + q4_raw, meta_raw, cmeta, &pal10, nt));
                     q4_clen = (uint32_t)cq4.size();
                     meta_clen = (uint32_t)cmeta.size();
                     payload.resize(q4_clen + meta_clen);
@@ -673,7 +682,7 @@ int main(int argc, char** argv) {
                 uint32_t lcomp = cands[c].raw_inline_passthru ? ulen : (uint32_t)payload.size();
                 uint32_t p16 = (uint32_t)round_up(payload.size(), PAGE_16K);
                 payload.resize(p16, 0);
-                assert(::write(fw, payload.data(), p16) == (ssize_t)p16);
+                TTWD_REQUIRE(::write(fw, payload.data(), p16) == (ssize_t)p16);
 
                 c_idx[c][i] = {foff, p16, q4_clen, meta_clen, alen, ulen};
                 foff += p16;
@@ -686,7 +695,7 @@ int main(int argc, char** argv) {
             ::close(fw);
 
             c_fds[c] = ::open(c_paths[c].c_str(), O_RDONLY);
-            assert(c_fds[c] >= 0);
+            TTWD_REQUIRE(c_fds[c] >= 0);
             ::fcntl(c_fds[c], F_NOCACHE, 1);
 
             c_log_sav[c] = 100.0 * (1.0 - (double)sum_log_c / (double)sum_raw_al);
@@ -720,14 +729,14 @@ int main(int argc, char** argv) {
             std::memset(slab_base, 0xBB, ALIGNED_192);
             bool direct_dma = (cands[c].raw_inline_passthru || (!cands[c].unified_planar && cands[c].q4_codec == SubCodec::RAW));
             uint8_t* rdst = direct_dma ? slab_base : w_comp[0].data();
-            assert(::pread(c_fds[c], rdst, c_idx[c][0].phys_16k, c_idx[c][0].file_off_16k) == (ssize_t)c_idx[c][0].phys_16k);
+            TTWD_REQUIRE(::pread(c_fds[c], rdst, c_idx[c][0].phys_16k, c_idx[c][0].file_off_16k) == (ssize_t)c_idx[c][0].phys_16k);
             c_exact[c] = dec_one(c, 0, 0, w_comp[0].data(), slab_base) && (std::memcmp(slab_base, gold0.data(), c_idx[c][0].raw_aligned) == 0);
 
             // Pure 1-core RAM decompression speed (128 warm iterations)
             std::array<std::vector<uint8_t>, 8> ram8;
             for (int k = 0; k < 8; ++k) {
                 ram8[k].resize(c_idx[c][k].phys_16k);
-                assert(::pread(c_fds[c], ram8[k].data(), c_idx[c][k].phys_16k, c_idx[c][k].file_off_16k) == (ssize_t)c_idx[c][k].phys_16k);
+                TTWD_REQUIRE(::pread(c_fds[c], ram8[k].data(), c_idx[c][k].phys_16k, c_idx[c][k].file_off_16k) == (ssize_t)c_idx[c][k].phys_16k);
             }
             uint64_t rbytes = 0;
             auto td0 = std::chrono::steady_clock::now();
@@ -738,9 +747,9 @@ int main(int argc, char** argv) {
                     if (direct_dma) {
                         size_t q4_b = (c_idx[c][k].raw_unpadded / 36) * 32;
                         std::memcpy(dst + q4_b, ram8[k].data() + q4_b, c_idx[c][k].meta_comp_len);
-                        assert(dec_one(c, k, 0, nullptr, dst));
+                        TTWD_REQUIRE(dec_one(c, k, 0, nullptr, dst));
                     } else {
-                        assert(dec_one(c, k, 0, ram8[k].data(), dst));
+                        TTWD_REQUIRE(dec_one(c, k, 0, ram8[k].data(), dst));
                     }
                 }
                 rbytes += c_idx[c][k].raw_unpadded;
@@ -825,8 +834,8 @@ int main(int argc, char** argv) {
                         dispatch_group_async(grp, io_workers[k], ^{
                             uint8_t* dst = slab_base + k * ALIGNED_192;
                             uint8_t* rdst = direct_dma ? dst : (*w_comp_p)[k].data();
-                            assert(::pread(fdr, rdst, p16, foff) == (ssize_t)p16);
-                            assert(decode_block_fn(ci, idx, k, (*w_comp_p)[k].data(), dst));
+                            TTWD_REQUIRE(::pread(fdr, rdst, p16, foff) == (ssize_t)p16);
+                            TTWD_REQUIRE(decode_block_fn(ci, idx, k, (*w_comp_p)[k].data(), dst));
                         });
                     }
                     dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
@@ -856,7 +865,7 @@ int main(int argc, char** argv) {
                         uint64_t foff = c_idx[ci][idx].file_off_16k;
                         dispatch_group_async(g0, io_workers[k], ^{
                             uint8_t* rdst = direct_dma ? (slab_base + k * ALIGNED_192) : (*dbl_comp_p)[0][k].data();
-                            assert(::pread(fdr, rdst, p16, foff) == (ssize_t)p16);
+                            TTWD_REQUIRE(::pread(fdr, rdst, p16, foff) == (ssize_t)p16);
                         });
                     }
                     dispatch_group_wait(g0, DISPATCH_TIME_FOREVER);
@@ -871,7 +880,7 @@ int main(int argc, char** argv) {
                                 uint64_t foff = c_idx[ci][nidx].file_off_16k;
                                 dispatch_group_async(st, io_workers[k], ^{
                                     uint8_t* rdst = direct_dma ? (slab_base + (nxt_p * 4 + k) * ALIGNED_192) : (*dbl_comp_p)[nxt_p][k].data();
-                                    assert(::pread(fdr, rdst, p16, foff) == (ssize_t)p16);
+                                    TTWD_REQUIRE(::pread(fdr, rdst, p16, foff) == (ssize_t)p16);
                                 });
                             }
                         }
@@ -881,7 +890,7 @@ int main(int argc, char** argv) {
                                 dispatch_group_async(st, dec_workers[k], ^{
                                     uint8_t* dst = slab_base + (cur_p * 4 + k) * ALIGNED_192;
                                     const uint8_t* sbuf = direct_dma ? nullptr : (*dbl_comp_p)[cur_p][k].data();
-                                    assert(decode_block_fn(ci, cidx, k, sbuf, dst));
+                                    TTWD_REQUIRE(decode_block_fn(ci, cidx, k, sbuf, dst));
                                 });
                             }
                         }
