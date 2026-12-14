@@ -96,3 +96,16 @@ Per §2.4:
 | `tools/*.c` (`tb4net_layer_probe.c`, `tb4net_saturation.c`) | C99 | **Tier A** | Native C99 BPF diagnostic probes (classified Tier A under §2.4 C99 native memory rule). |
 | `tools/` remaining analysis/export scripts (`analyze_*.py`, `ane_*_probe.py`, `export_ane_*.py`, `make_lzmesh_spec.py`, `package_ane_*.py`, `replay_cache_policies.py`, `stage_ane_source.py`, `render_audit_ledger.py`, `*.sh`) | Python / Shell | **Tier C** | Non-production offline analysis, ANE experiment generators, and benchmark harness scripts (Ruff, Semgrep, secret scan). |
 | `Tests/*`, `tools/tests/*`, `benchmark/*`, `docs/*`, `Vendor/TB4Net/*`, `legacy/pre-redesign/*` | Swift / C / Python / MD | **Tier C** | Test suites, microbenchmarks, design docs, immutable vendored snapshot, and frozen pre-redesign archive (note: `Tests/*` is also compiled under Swift 6 strict concurrency + `-warnings-as-errors` + `SwiftLint --strict`, and `tools/tests/tb4net_bpf_fault.c` is compiled under strict C99 + ASan/UBSan). |
+
+---
+
+## 2026-12-14 static-review scope and tier reconciliation
+
+The earlier tier table used a runtime/tool-first schema. This cycle is **static only** and treats every active source file as requiring manual reading, regardless of scanner coverage. For this cycle:
+
+- **Tier A:** all 133 `Sources/` files (network, native/interop, GPU/ANE, concurrency, persistence, untrusted-input and LLM-output paths), plus the release/model-fetch/mutation/remote-benchmark tools listed as Tier A in `AUDIT/coverage.md`.
+- **Tier B/C:** tests, test helpers, benchmarks, non-mutating analysis tools, configuration and documentation, as recorded per file in `AUDIT/coverage.md`. Tier C still receives manual reading; scanners are not a substitute.
+- **Coverage denominator:** 307 active first-party code/config files = 133 Sources + 89 Tests + 52 tools (non-test) + 16 tools/tests + 17 benchmark source/config files. Of these, `AUDIT/coverage.md` records 287 complete, 7 partial and 13 not reviewed in this cycle.
+- **Explicit gaps:** `legacy/pre-redesign/` (868 files, frozen historical archive), `Vendor/TB4Net/` (provenance hash check only), documentation prose, benchmark result data, model files and media fixtures are not line-by-line reviewed. They are coverage limitations, not cleared areas.
+- **Reviewed revision:** working tree based on `4e8bd3015f03e5cb6f031b8bcb68e5764a760852` on local branch `audit/2026-12-14`, with the static-review edits and the pre-existing untracked `start-ttdd.sh` noted in `AUDIT/environment.md`.
+- **Trust-boundary note:** the HTTP servers intentionally have no authentication (documented in `configs/opencode/README.md`); `start-ttdd.sh` binds `0.0.0.0`. This is recorded as an owner security decision (task 0079), not silently accepted as safe.

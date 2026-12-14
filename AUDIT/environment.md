@@ -115,3 +115,32 @@ The first fresh node2 clone built successfully. Four tests in OpenAIServiceTrans
 ### Final independent harness configuration (#0043)
 
 The tokenizer-only check passed, but the next integrated attempt revealed that the long Foundation home exceeded the Unix socket path limit. Use a short isolated directory at `~/Downloads/TTDD/.audit42` with its Downloads link pointing to `~/Downloads/TTDD/audit-verification-tools/check-home/Downloads`. Resolve that short absolute directory before invoking SwiftPM. Set **both** HOME and CFFIXED_USER_HOME to the same short path for the Swift test invocation. This keeps the C and Swift peers in the same socket namespace. The unchanged 208-test selection passed on node2 after this correction. The setting is scoped to the audit command only.
+
+---
+
+## Static-only review cycle — 2026-12-14
+
+### Scope and revision
+
+- **Working branch:** local `audit/2026-12-14`, created from `4e8bd3015f03e5cb6f031b8bcb68e5764a760852` (the audited `audit/2026-12-13` tip and merge-base of `origin/main`).
+- **Worktree:** one pre-existing untracked user file, `start-ttdd.sh` (identical to the file committed on `origin/main`). It was read and reviewed but deliberately not modified, staged, or discarded.
+- **Active first-party code denominator:** 133 `Sources/` files, 89 `Tests/` files, 52 non-test `tools/` files, 16 `tools/tests/` files and 17 benchmark source/config files — 307 files. See `AUDIT/coverage.md`.
+- **Excluded from line-by-line review:** `legacy/pre-redesign/` (frozen historical archive; 868 files), vendored implementations (provenance hash check only), documentation prose, benchmark result data, model blobs and media fixtures. These exclusions are coverage gaps, not clean bills of health.
+
+### Method actually used
+
+- Manual source reading, cross-file symbol/reference tracing, and cold re-reading of every modified file.
+- Read-only Git metadata/history inspection (`git`, version `2.56.1`), text search (`grep`, BSD 2.6.0), line counting (`wc`) and SHA-256 verification of the 17 files listed in `Vendor/TB4Net/PROVENANCE.json`; all 17 matched.
+- A one-off Python 3.15.2 standard-library helper was used only to parse/write `AUDIT/ledger.json` and generate `AUDIT/ledger.md` and `AUDIT/coverage.md`. It imported no repository module and executed no repository code. The repository's own `tools/render_audit_ledger.py` and all other project scripts were **not** run.
+- A high-signal credential-pattern text/history sweep was performed for `github_pat_`, `ghp_`, `AKIA`, `sk-*`, private-key headers and common token prefixes. No high-confidence match was found in active tracked files or available history; this is a limited pattern sweep, not proof of secret absence. The legacy archive and binary media were not individually audited for secrets.
+- No SSH, network, node, container, VM, service, deployment, package installer, compiler, linker, sanitizer, linter, formatter, test runner, benchmark, emulator, debugger or profiler was used.
+
+### Execution ban compliance
+
+**No application, compiler, build, test, sanitizer, script, benchmark or runtime verification was performed in this cycle.** All pre-existing build/test/coverage/scanner figures in earlier sections are historical artifacts of the prior runtime-assisted cycle and are not re-verified here. Every new runtime-verification item in `AUDIT/ledger.json` is **NOT RUN**.
+
+### Static-only limitations
+
+- Declared Swift/C/Python configuration was inspected as text; effective compiler enforcement and warning counts are unverified.
+- Metal/ANE behavior, BPF/kernel behavior, concurrency timing, filesystem races, command-buffer error states and media behavior remain runtime obligations.
+- The reviewers read the assigned source fully where marked `COMPLETE`; unresolved gaps are enumerated in `AUDIT/coverage.md`.
