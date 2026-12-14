@@ -381,7 +381,7 @@ public enum ServePipelineCommand {
         var stageDir: String?
         var tpDir: String?
         var tokenizerPath: String?
-        var host = "0.0.0.0"
+        var host = "127.0.0.1"
         var port: UInt16 = 8080
         var streamCount = 32
         var cacheSlots = 1150
@@ -445,7 +445,7 @@ public enum ServePipelineCommand {
         guard let rv = rankVal, let rank = Rank(rawValue: rv), let sDir = stageDir, let tDir = tpDir else {
             throw RunModelCLIError.invalidOptionValue(
                 "serve-pipeline",
-                "usage: ttdd serve-pipeline --rank <0..3> --stage-dir <dir> --tp-dir <dir> [--tokenizer <dir>] [--host 0.0.0.0] [--port 8080] [--streams 16] [--slots 800] [--max-context 262144]"
+                "usage: ttdd serve-pipeline --rank <0..3> --stage-dir <dir> --tp-dir <dir> [--tokenizer <dir>] [--host 127.0.0.1] [--port 8080] [--streams 16] [--slots 800] [--max-context 262144]"
             )
         }
         guard streamCount >= 4 && streamCount % 4 == 0 else {

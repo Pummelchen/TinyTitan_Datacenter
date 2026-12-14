@@ -5,8 +5,9 @@
 // Copy it to `~/.config/opencode/opencode.jsonc` (or `$XDG_CONFIG_HOME/opencode/`)
 // and restart the service only if it was already running: `opencode service restart`.
 //
-// `baseURL` is the node1 address this cluster was tested against. `node1.local`
-// resolves to the same host over mDNS; use whichever is stable on your LAN.
+// `baseURL` is the loopback endpoint started by default. For a remote client,
+// forward node1:8080 over SSH (`ssh -N -L 8080:127.0.0.1:8080 node1`) rather
+// than exposing the unauthenticated API on a LAN interface.
 // `apiKey` is arbitrary — the server does not authenticate requests.
 {
   "$schema": "https://opencode.ai/config.json",
@@ -15,7 +16,7 @@
       "name": "TinyTitan Datacenter",
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
-        "baseURL": "http://10.43.1.103:8080/v1",
+        "baseURL": "http://127.0.0.1:8080/v1",
         "apiKey": "ttdd",
         // A generation on this cluster is slow and its prefill can outlast any
         // sane header timeout (a 6.5K-token agent prompt is ~8.6 minutes at

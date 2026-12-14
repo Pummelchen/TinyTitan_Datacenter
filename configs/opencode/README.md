@@ -33,6 +33,10 @@ opencode models | grep ttdd        # -> ttdd/qwen3.8-flash-next
   replacing it — other providers typically live there too.
 - `apiKey` is arbitrary: the server does not authenticate. Never commit real
   provider keys; this file is the only one that belongs in the repository.
+- The server binds `127.0.0.1` by default. Remote clients must use an SSH tunnel
+  (`ssh -N -L 8080:127.0.0.1:8080 node1`). Exposing it on a LAN interface
+  requires an explicit trusted-network opt-in (`TTDD_BIND_HOST=0.0.0.0` and
+  `TTDD_ALLOW_INSECURE_NETWORK=1`), because the API has no authentication or TLS.
 
 ## Using it
 

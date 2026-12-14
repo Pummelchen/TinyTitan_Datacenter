@@ -1691,14 +1691,14 @@ static int wt_open_io_failure(wt_tb4_message_channel_t *channel, int error) {
   return wt_io_failure(error);
 }
 
-/// Returns 1 on a verified match, 0 on a verified mismatch, and -1 when the OS
-/// withholds the link-layer address from a non-root process. In the -1 case the
-/// permanent hardcoded NIC table remains authoritative; the fail-closed
-/// Thunderbolt discovery has already validated the address/peer binding.
+/// Returns 1 only when the interface's visible link-layer address matches the
+/// permanent table. Missing or unavailable link-layer state is a failure: the
+/// production ring must establish identity from the OS, never from an
+/// unverified fallback table.
 static int wt_interface_mac_matches(const char *ifname, const uint8_t expected[6]) {
   struct ifaddrs *entries = NULL;
-  if (getifaddrs(&entries) != 0) return -1;
-  int result = -1;
+  if (getifaddrs(&entries) != 0) return 0;
+  int result = 0;
   for (struct ifaddrs *entry = entries; entry != NULL; entry = entry->ifa_next) {
     if (entry->ifa_addr == NULL || entry->ifa_addr->sa_family != AF_LINK) continue;
     if (strncmp(entry->ifa_name, ifname, IFNAMSIZ) != 0) continue;
@@ -1950,10 +1950,10 @@ int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
       return wt_open_io_failure(channel, EINVAL);
     }
     int mac_check = wt_interface_mac_matches(local_endpoint->ifname, local_endpoint->mac);
-    if (mac_check == 0) {
+    if (mac_check != 1) {
       if (getenv("TTDD_TB4_TRACE_IO") != NULL) {
-        fprintf(stderr, "TB4IO NIC identity mismatch ifname=%s ip=%s\n", local_endpoint->ifname,
-                local_host);
+        fprintf(stderr, "TB4IO NIC identity unavailable or mismatched ifname=%s ip=%s\n",
+                local_endpoint->ifname, local_host);
       }
       return wt_open_io_failure(channel, EINVAL);
     }
