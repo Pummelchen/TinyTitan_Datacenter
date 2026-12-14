@@ -936,7 +936,7 @@ struct FormatResult {
     std::string notes;
 };
 
-int main(int argc, char** argv) {
+static int run_codecs(int argc, char** argv) {
     std::string pkg_root = "models/qwen38-flash-next-hybrid";
     std::string out_json = "docs/research/ttwd/data/phase_bc_results.json";
     bool full_pkg_verify = false;
@@ -1789,4 +1789,13 @@ int main(int argc, char** argv) {
                   << " | exact=" << (r.exact_verified ? "YES" : "NO") << "\n";
     }
     return 0;
+}
+
+int main(int argc, char** argv) {
+    try {
+        return run_codecs(argc, argv);
+    } catch (const std::invalid_argument& error) {
+        std::cerr << "Invalid codec input: " << error.what() << '\n';
+        return 1;
+    }
 }
