@@ -6705,16 +6705,22 @@ extension DistributedBackend {
     }
 
     static func makeGDNSnapshotRow<Buffer>(
-        layers: Int, allocate: (Int) throws -> (Buffer, Buffer)
+        layers: Int, recurrentBuffer: (Int) throws -> Buffer,
+        convolutionBuffer: (Int) throws -> Buffer, release: ([Buffer]) -> Void
     ) rethrows -> ([Buffer], [Buffer]) {
         var recurrent: [Buffer] = []
         var convolution: [Buffer] = []
         recurrent.reserveCapacity(layers)
         convolution.reserveCapacity(layers)
-        for layer in 0..<layers {
-            let pair = try allocate(layer)
-            recurrent.append(pair.0)
-            convolution.append(pair.1)
+        do {
+            for layer in 0..<layers {
+                recurrent.append(try recurrentBuffer(layer))
+                convolution.append(try convolutionBuffer(layer))
+            }
+        } catch {
+            // Standalone buffers may already be registered with the Metal residency set.
+            release(recurrent + convolution)
+            throw error
         }
         return (recurrent, convolution)
     }
@@ -6723,11 +6729,12 @@ extension DistributedBackend {
     public func ensureGDNSnapshotSlots(_ slotCount: Int) throws {
         let gdnLayers = state.gdnRecurrentStates.count
         while gdnSnapshotRecurrent.count < slotCount {
-            let (recRow, convRow) = try Self.makeGDNSnapshotRow(layers: gdnLayers) { i in
-                let recurrent = try context.makeSharedBuffer(byteCount: state.gdnRecurrentStates[i].length)
-                let convolution = try context.makeSharedBuffer(byteCount: state.gdnConvStates[i].length)
-                return (recurrent, convolution)
-            }
+            let (recRow, convRow) = try Self.makeGDNSnapshotRow(
+                layers: gdnLayers,
+                recurrentBuffer: { try context.makeSharedBuffer(byteCount: state.gdnRecurrentStates[$0].length) },
+                convolutionBuffer: { try context.makeSharedBuffer(byteCount: state.gdnConvStates[$0].length) },
+                release: context.removeFromResidencySet
+            )
             gdnSnapshotRecurrent.append(recRow)
             gdnSnapshotConv.append(convRow)
             gdnSnapshotPositions.append([Int](repeating: 0, count: 48))
