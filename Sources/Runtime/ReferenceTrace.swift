@@ -107,7 +107,7 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
             pleRowIDs = try container.decodeIfPresent([UInt32].self, forKey: .pleRowIDs)
             if let pleRowIDs {
                 guard name == "ple.rows", !valuesOmitted, pleRows == pleRowIDs.count,
-                      shape == [pleRowIDs.count], values == pleRowIDs.map({ Float($0) })
+                    shape == [pleRowIDs.count], values == pleRowIDs.map({ Float($0) })
                 else { throw ReferenceTraceError.invalidEntryShape(layer: layer, name: name) }
             }
         }
@@ -185,8 +185,9 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
         qsaSelections: [Int] = [],
         pleRows: Int? = nil
     ) throws {
-        try append(layer: layer, position: position, name: name, values: values,
-                   routes: routes, qsaSelections: qsaSelections, pleRows: pleRows, pleRowIDs: nil)
+        try append(
+            layer: layer, position: position, name: name, values: values,
+            routes: routes, qsaSelections: qsaSelections, pleRows: pleRows, pleRowIDs: nil)
     }
 
     public mutating func recordPLERows(layer: Int, position: Int, rows: [Int]) throws {
@@ -196,8 +197,9 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
             }
             return id
         }
-        try append(layer: layer, position: position, name: "ple.rows", values: ids.map { Float($0) },
-                   routes: [], qsaSelections: [], pleRows: ids.count, pleRowIDs: ids)
+        try append(
+            layer: layer, position: position, name: "ple.rows", values: ids.map { Float($0) },
+            routes: [], qsaSelections: [], pleRows: ids.count, pleRowIDs: ids)
     }
 
     private mutating func append(
@@ -218,18 +220,20 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
         let omitted = isDiscreteOnly(position: position, name: name)
         let storedValues = omitted ? [] : values
         let selections = routes.count + qsaSelections.count + (pleRowIDs?.count ?? 0)
-        let bytes = Self.entryBytes(
-            name: name, shapeCount: 1, valueCount: storedValues.count,
-            routeCount: routes.count, qsaSelectionCount: qsaSelections.count,
-            hasPosition: position != nil, hasPLERows: pleRows != nil
-        ) + (pleRowIDs?.count ?? 0) * MemoryLayout<UInt32>.stride
+        let bytes =
+            Self.entryBytes(
+                name: name, shapeCount: 1, valueCount: storedValues.count,
+                routeCount: routes.count, qsaSelectionCount: qsaSelections.count,
+                hasPosition: position != nil, hasPLERows: pleRows != nil
+            ) + (pleRowIDs?.count ?? 0) * MemoryLayout<UInt32>.stride
         try validateAppend(bytes: bytes, selections: selections)
         entryIndex[key] = layers.count
-        layers.append(LayerEntry(
-            layer: layer, position: position, name: name, shape: [values.count],
-            values: storedValues, valuesOmitted: omitted,
-            routes: routes, qsaSelections: qsaSelections, pleRows: pleRows, pleRowIDs: pleRowIDs
-        ))
+        layers.append(
+            LayerEntry(
+                layer: layer, position: position, name: name, shape: [values.count],
+                values: storedValues, valuesOmitted: omitted,
+                routes: routes, qsaSelections: qsaSelections, pleRows: pleRows, pleRowIDs: pleRowIDs
+            ))
         usage = Usage(
             entryCount: usage.entryCount + 1, estimatedBytes: usage.estimatedBytes + bytes,
             selectionCount: usage.selectionCount + selections
@@ -240,7 +244,8 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
         guard values.count == vocabSize else {
             throw ReferenceTraceError.finalLogitShape(expected: vocabSize, actual: values.count)
         }
-        let bytes = usage.estimatedBytes - finalLogits.count * MemoryLayout<Float>.stride
+        let bytes =
+            usage.estimatedBytes - finalLogits.count * MemoryLayout<Float>.stride
             + values.count * MemoryLayout<Float>.stride
         try validateBytes(bytes)
         finalLogits = values
@@ -282,7 +287,7 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
             throw ReferenceTraceError.invalidSelectedPosition(invalid)
         }
         guard limits.maxEntries >= 0, limits.maxBytes >= 0,
-              limits.maxSelections >= 0, limits.maxSelectedPositions >= 0
+            limits.maxSelections >= 0, limits.maxSelectedPositions >= 0
         else { throw ReferenceTraceError.invalidLimits }
         guard selectedPositions.count <= limits.maxSelectedPositions else {
             throw ReferenceTraceError.selectedPositionLimitExceeded
@@ -361,8 +366,9 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
         for (left, right) in zip(expected.layers, actual.layers) {
             let prefix = "layer \(left.layer) \(left.name)"
             guard left.name == right.name, left.layer == right.layer,
-                  left.position == right.position, left.shape == right.shape,
-                  left.valuesOmitted == right.valuesOmitted else {
+                left.position == right.position, left.shape == right.shape,
+                left.valuesOmitted == right.valuesOmitted
+            else {
                 return "\(prefix): entry identity or shape differs"
             }
             if left.name == "ple.rows", try left.exactPLERowIDs() != right.exactPLERowIDs() {
@@ -401,9 +407,15 @@ public struct ReferenceTrace: Equatable, Codable, Sendable {
             var count = 1
             var valid = !entry.shape.isEmpty
             for dimension in entry.shape {
-                guard dimension > 0 else { valid = false; break }
+                guard dimension > 0 else {
+                    valid = false
+                    break
+                }
                 let result = count.multipliedReportingOverflow(by: dimension)
-                guard !result.overflow else { valid = false; break }
+                guard !result.overflow else {
+                    valid = false
+                    break
+                }
                 count = result.partialValue
             }
             guard valid, entry.valuesOmitted ? entry.values.isEmpty : count == entry.values.count else {

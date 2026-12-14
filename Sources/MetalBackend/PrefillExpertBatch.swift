@@ -100,9 +100,10 @@ public struct PrefillExpertBatchPlan: Sendable {
                     throw MetalBackendError.invalidShape("Q4 duplicate token route expert")
                 }
                 guard let descriptor = available[route.expertID] else {
-                    tokenDescriptors.append(PrefillTokenRouteDescriptor(
-                        expertIndex: .max, routingWeight: route.routingWeight, hiddenOffset: .max
-                    ))
+                    tokenDescriptors.append(
+                        PrefillTokenRouteDescriptor(
+                            expertIndex: .max, routingWeight: route.routingWeight, hiddenOffset: .max
+                        ))
                     continue
                 }
                 let expertIndex: UInt32
@@ -122,15 +123,17 @@ public struct PrefillExpertBatchPlan: Sendable {
                 guard hiddenCount <= Int(UInt32.max) else {
                     throw MetalBackendError.invalidShape("Q4 hidden offset overflow")
                 }
-                hitsByExpert[Int(expertIndex)].append(PrefillExpertHit(
-                    tokenIndex: UInt32(token), expertIndex: expertIndex, hiddenOffset: UInt32(hiddenOffset),
-                    pad: UInt32(tokenDescriptors.count)
-                ))
-                tokenDescriptors.append(PrefillTokenRouteDescriptor(
-                    expertIndex: expertIndex,
-                    routingWeight: route.routingWeight,
-                    hiddenOffset: UInt32(hiddenOffset)
-                ))
+                hitsByExpert[Int(expertIndex)].append(
+                    PrefillExpertHit(
+                        tokenIndex: UInt32(token), expertIndex: expertIndex, hiddenOffset: UInt32(hiddenOffset),
+                        pad: UInt32(tokenDescriptors.count)
+                    ))
+                tokenDescriptors.append(
+                    PrefillTokenRouteDescriptor(
+                        expertIndex: expertIndex,
+                        routingWeight: route.routingWeight,
+                        hiddenOffset: UInt32(hiddenOffset)
+                    ))
                 maximumChannels = max(maximumChannels, Int(descriptor.channelCount))
             }
             guard tokenDescriptors.count <= Int(UInt32.max) else {

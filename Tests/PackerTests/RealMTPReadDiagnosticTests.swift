@@ -7,14 +7,16 @@ import Core
 final class RealMTPReadDiagnosticTests: XCTestCase {
     func testRealBaseAndConvertedLargestOriginalTensorMatch() throws {
         let root = try realModelRoot()
-        let base = try SSDAIReader(rootDirectory: root.appendingPathComponent(
-            "qwen3.8-flash-next_125B_A6B_4E-8R-16N",
-            isDirectory: true
-        ))
-        let converted = try SSDAIReader(rootDirectory: root.appendingPathComponent(
-            "qwen3.8-flash-next_125B_A6B_4E-8R-16N-mtp1-bf16",
-            isDirectory: true
-        ))
+        let base = try SSDAIReader(
+            rootDirectory: root.appendingPathComponent(
+                "qwen3.8-flash-next_125B_A6B_4E-8R-16N",
+                isDirectory: true
+            ))
+        let converted = try SSDAIReader(
+            rootDirectory: root.appendingPathComponent(
+                "qwen3.8-flash-next_125B_A6B_4E-8R-16N-mtp1-bf16",
+                isDirectory: true
+            ))
         XCTAssertEqual(base.tensors.count, 1_079)
         XCTAssertEqual(converted.tensors.count, 1_110)
         let largestSize = try XCTUnwrap(base.tensors.values.map(\.byteLength).max())
@@ -33,10 +35,11 @@ final class RealMTPReadDiagnosticTests: XCTestCase {
 
     func testRealThreeDimensionalRawReadAboveInt32Limit() throws {
         let root = try realModelRoot()
-        let converted = try SSDAIReader(rootDirectory: root.appendingPathComponent(
-            "qwen3.8-flash-next_125B_A6B_4E-8R-16N-mtp1-bf16",
-            isDirectory: true
-        ))
+        let converted = try SSDAIReader(
+            rootDirectory: root.appendingPathComponent(
+                "qwen3.8-flash-next_125B_A6B_4E-8R-16N-mtp1-bf16",
+                isDirectory: true
+            ))
         let mtpURL = root.appendingPathComponent("qwen3.8-flash-next_mtp/mtp.safetensors")
         let mtp = try MTPSafetensorsReader.read(
             url: mtpURL,

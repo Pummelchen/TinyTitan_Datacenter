@@ -58,7 +58,7 @@ private func bind(_ descriptor: Int32, ip: String, port: UInt16) throws {
 private func setTimeouts(_ descriptor: Int32) throws {
     var timeout = timeval(tv_sec: 5, tv_usec: 0)
     guard setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0,
-          setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0
+        setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0
     else { throw ProbeError.posix("setsockopt", errno) }
 }
 
@@ -102,8 +102,8 @@ private func readUInt32(_ message: [UInt8], _ offset: Int) -> UInt32 {
 
 private func verify(_ message: [UInt8], operation: UInt32, sequence: UInt32) -> Bool {
     guard message.count == messageBytes,
-          readUInt32(message, 0) == operation,
-          readUInt32(message, 4) == sequence
+        readUInt32(message, 0) == operation,
+        readUInt32(message, 4) == sequence
     else { return false }
     for index in 8..<messageBytes where message[index] != UInt8(truncatingIfNeeded: index * 17 + Int(sequence) * 31) {
         return false
@@ -141,8 +141,7 @@ private func receiveDatagram(
 
 private func addressMatches(_ source: sockaddr_in, ip: String, port: UInt16?) throws -> Bool {
     let expected = try address(ip, port: port ?? 0)
-    return source.sin_addr.s_addr == expected.sin_addr.s_addr &&
-        (port == nil || source.sin_port == expected.sin_port)
+    return source.sin_addr.s_addr == expected.sin_addr.s_addr && (port == nil || source.sin_port == expected.sin_port)
 }
 
 private func nowMilliseconds() -> UInt64 {
@@ -335,11 +334,11 @@ private func runTCPClient(link: Int) throws {
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 guard arguments.count >= 3,
-      arguments[1] == "--link",
-      let link = Int(arguments[2]),
-      link >= 0,
-      link < 4,
-      ["udp-server", "udp-client", "tcp-server", "tcp-client"].contains(arguments[0])
+    arguments[1] == "--link",
+    let link = Int(arguments[2]),
+    link >= 0,
+    link < 4,
+    ["udp-server", "udp-client", "tcp-server", "tcp-client"].contains(arguments[0])
 else {
     fputs("usage: ttdd-swift-ring-ip udp-server|udp-client|tcp-server|tcp-client --link <0..3> [--bytes N] [--rounds N]\n", stderr)
     exit(2)
@@ -347,8 +346,8 @@ else {
 var optionIndex = 3
 while optionIndex < arguments.count {
     guard optionIndex + 1 < arguments.count,
-          let value = Int(arguments[optionIndex + 1]),
-          value > 0
+        let value = Int(arguments[optionIndex + 1]),
+        value > 0
     else {
         fputs("invalid size option\n", stderr)
         exit(2)

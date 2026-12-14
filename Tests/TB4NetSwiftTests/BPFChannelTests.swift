@@ -5,9 +5,11 @@ import XCTest
 
 final class BPFChannelTests: XCTestCase {
     func testPermissionFailureSurvivesMissingDevices() throws {
-        XCTAssertThrowsError(try BPFChannel.openDescriptor(interface: "test") { index in
-            (-1, index == 1 ? EACCES : ENOENT)
-        }) { error in
+        XCTAssertThrowsError(
+            try BPFChannel.openDescriptor(interface: "test") { index in
+                (-1, index == 1 ? EACCES : ENOENT)
+            }
+        ) { error in
             guard case BPFChannelError.openFailed("test", EACCES) = error else {
                 return XCTFail("Permission failure lost: \(error)")
             }

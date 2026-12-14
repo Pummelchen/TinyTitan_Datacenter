@@ -13,19 +13,21 @@ final class TB4NetRingBenchmarkTests: XCTestCase {
         for rank in 0..<4 {
             group.enter()
             DispatchQueue.global(qos: .userInteractive).async {
-                results.set(rank, Result {
-                    try TB4NetRingBenchmark.run(
-                        configuration: TB4NetRingBenchmarkConfiguration(
-                            rank: XCTUnwrap(Rank(rawValue: UInt8(rank))),
-                            topology: topology,
-                            clusterDigest: digest,
-                            rounds: 3,
-                            payloadSizeBytes: 256,
-                            warmupRounds: 1,
-                            timeoutSeconds: 3
+                results.set(
+                    rank,
+                    Result {
+                        try TB4NetRingBenchmark.run(
+                            configuration: TB4NetRingBenchmarkConfiguration(
+                                rank: XCTUnwrap(Rank(rawValue: UInt8(rank))),
+                                topology: topology,
+                                clusterDigest: digest,
+                                rounds: 3,
+                                payloadSizeBytes: 256,
+                                warmupRounds: 1,
+                                timeoutSeconds: 3
+                            )
                         )
-                    )
-                })
+                    })
                 group.leave()
             }
         }
@@ -105,10 +107,11 @@ final class TB4NetRingBenchmarkTests: XCTestCase {
             )
         )
         XCTAssertEqual(throughput, 200.0 / 0.00003 / 1_000_000, accuracy: 0.000001)
-        XCTAssertNil(TB4NetRingBenchmark.throughputMBPerSecond(
-            payloadSizeBytes: 100,
-            samplesMicroseconds: []
-        ))
+        XCTAssertNil(
+            TB4NetRingBenchmark.throughputMBPerSecond(
+                payloadSizeBytes: 100,
+                samplesMicroseconds: []
+            ))
     }
 
     func testLatencySummaryUsesNearestRankPercentiles() throws {

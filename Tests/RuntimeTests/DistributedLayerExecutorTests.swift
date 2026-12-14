@@ -19,15 +19,19 @@ final class DistributedLayerExecutorTests: XCTestCase {
             residual: [Float16](repeating: 0.25, count: 4 * 2560)
         )
 
-        XCTAssertEqual(backend.calls, [
-            "hcRead.attention", "gdn.0.7", "hcWrite.attention",
-            "hcRead.mlp", "router", "routed", "shared", "hcWrite.mlp",
-        ])
-        XCTAssertEqual(result.trace.map(\.step), [
-            .attentionHCRead, .gdn, .attentionAllReduce, .attentionHCWrite,
-            .mlpHCRead, .routerTop10, .cacheResolve, .cacheLoad,
-            .routedQ4Partial, .sharedPartial, .moeAllReduce, .mlpHCWrite,
-        ])
+        XCTAssertEqual(
+            backend.calls,
+            [
+                "hcRead.attention", "gdn.0.7", "hcWrite.attention",
+                "hcRead.mlp", "router", "routed", "shared", "hcWrite.mlp"
+            ])
+        XCTAssertEqual(
+            result.trace.map(\.step),
+            [
+                .attentionHCRead, .gdn, .attentionAllReduce, .attentionHCWrite,
+                .mlpHCRead, .routerTop10, .cacheResolve, .cacheLoad,
+                .routedQ4Partial, .sharedPartial, .moeAllReduce, .mlpHCWrite
+            ])
         XCTAssertTrue(result.trace.allSatisfy { $0.outcome == .succeeded })
         XCTAssertEqual(reducer.widths, [2560, 2560])
         XCTAssertEqual(reducer.phases, [.attention, .moe])
@@ -108,9 +112,11 @@ final class DistributedLayerExecutorTests: XCTestCase {
         )
         let residual = [Float16](repeating: 0, count: 4 * 2560)
 
-        XCTAssertThrowsError(try executor.execute(
-            layer: 5, position: 0, kind: .gdn, residual: residual
-        )) { error in
+        XCTAssertThrowsError(
+            try executor.execute(
+                layer: 5, position: 0, kind: .gdn, residual: residual
+            )
+        ) { error in
             guard case DistributedLayerError.stageFailed(let step, _) = error else {
                 return XCTFail("Unexpected error: \(error)")
             }
@@ -146,9 +152,11 @@ final class DistributedLayerExecutorTests: XCTestCase {
         )
         let residual = [Float16](repeating: 0, count: 4 * 2560)
 
-        XCTAssertThrowsError(try executor.execute(
-            layer: 5, position: 0, kind: .gdn, residual: residual
-        )) { error in
+        XCTAssertThrowsError(
+            try executor.execute(
+                layer: 5, position: 0, kind: .gdn, residual: residual
+            )
+        ) { error in
             guard case DistributedLayerError.stageFailed(let step, _) = error else {
                 return XCTFail("Unexpected error: \(error)")
             }
@@ -267,9 +275,11 @@ final class DistributedLayerExecutorTests: XCTestCase {
         let layout = SlicedExpertLayout()
         let shared = try layout.sharedSlice(layer: 6, rank: Rank.three)
         XCTAssertEqual(backend.sharedSlices, [shared])
-        XCTAssertEqual(backend.routedSlices[0].map(\.slice), try backend.routedSlices[0].map {
-            try layout.routedSlice(layer: 6, expert: UInt16($0.route.expertID), rank: Rank.three)
-        })
+        XCTAssertEqual(
+            backend.routedSlices[0].map(\.slice),
+            try backend.routedSlices[0].map {
+                try layout.routedSlice(layer: 6, expert: UInt16($0.route.expertID), rank: Rank.three)
+            })
         for routed in backend.routedSlices[0] {
             XCTAssertTrue(routed.slice.channelCount == 128 || routed.slice.channelCount == 192)
             XCTAssertEqual(routed.slice.channelCount % 64, 0)
@@ -284,18 +294,18 @@ final class DistributedLayerExecutorTests: XCTestCase {
             digest: digest,
             forceFP32Wire: true
         )
-        defer { transports.forEach { $0.close() } }
+        defer { for transport in transports { transport.close() } }
         let attentionPartials = [
             [Float](repeating: 1e20, count: 2560),
             [Float](repeating: 3, count: 2560),
             [Float](repeating: -1e20, count: 2560),
-            [Float](repeating: 5, count: 2560),
+            [Float](repeating: 5, count: 2560)
         ]
         let moePartials = [
             [Float](repeating: 1e20, count: 2560),
             [Float](repeating: 7, count: 2560),
             [Float](repeating: -1e20, count: 2560),
-            [Float](repeating: 11, count: 2560),
+            [Float](repeating: 11, count: 2560)
         ]
         let backends = (0..<4).map { rank in
             let backend = SyntheticDistributedBackend()
@@ -338,7 +348,7 @@ final class DistributedLayerExecutorTests: XCTestCase {
             topology: RingTopology.loopback(basePort: 46210), digest: digest,
             forceFP32Wire: true
         )
-        defer { transports.forEach { $0.close() } }
+        defer { for transport in transports { transport.close() } }
         let backends = (0..<4).map { _ in SyntheticDistributedBackend() }
         backends[0].routed = [Float](repeating: .greatestFiniteMagnitude, count: 2560)
         backends[0].shared = [Float](repeating: .greatestFiniteMagnitude, count: 2560)
@@ -372,10 +382,12 @@ final class DistributedLayerExecutorTests: XCTestCase {
             )
             let expectedStep: DistributedLayerStep = phase == .attention ? .attentionHCWrite : .mlpHCWrite
 
-            XCTAssertThrowsError(try executor.execute(
-                layer: 0, position: 0, kind: .gdn,
-                residual: [Float16](repeating: 0, count: 4 * 2560)
-            )) { error in
+            XCTAssertThrowsError(
+                try executor.execute(
+                    layer: 0, position: 0, kind: .gdn,
+                    residual: [Float16](repeating: 0, count: 4 * 2560)
+                )
+            ) { error in
                 XCTAssertEqual(error as? DistributedLayerError, .nonFiniteOutput(expectedStep))
             }
             XCTAssertEqual(executor.lastTrace.last?.step, expectedStep)
@@ -393,10 +405,12 @@ final class DistributedLayerExecutorTests: XCTestCase {
             rank: Rank.zero, backend: backend, allReduce: reducer, cacheCapacity: 32
         )
 
-        XCTAssertThrowsError(try executor.execute(
-            layer: 0, position: 0, kind: .gdn,
-            residual: [Float16](repeating: 0, count: 4 * 2560)
-        )) { error in
+        XCTAssertThrowsError(
+            try executor.execute(
+                layer: 0, position: 0, kind: .gdn,
+                residual: [Float16](repeating: 0, count: 4 * 2560)
+            )
+        ) { error in
             guard case DistributedLayerError.stageFailed(let step, let reason) = error else {
                 return XCTFail("Unexpected error: \(error)")
             }
@@ -471,7 +485,7 @@ final class SyntheticDistributedBackend: DistributedLayerBackend {
     var checkpointPayload: [UInt8] = []
     var nonFiniteHCWrite: DistributedHCPhase?
     var failureTrace: [DistributedLayerTraceEntry]? {
-        didSet { }
+        didSet {}
     }
 
     func hcRead(layer: Int, phase: DistributedHCPhase, residual: [Float16]) throws -> DistributedHCRead {
@@ -535,10 +549,11 @@ final class SyntheticDistributedBackend: DistributedLayerBackend {
     func captureFullState() throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        return try encoder.encode(SyntheticDistributedBackendState(
-            calls: calls, recurrentState: recurrentState, indexerState: indexerState,
-            checkpointPayload: checkpointPayload
-        ))
+        return try encoder.encode(
+            SyntheticDistributedBackendState(
+                calls: calls, recurrentState: recurrentState, indexerState: indexerState,
+                checkpointPayload: checkpointPayload
+            ))
     }
 
     func validateFullState(_ data: Data) throws {
@@ -562,7 +577,6 @@ final class SyntheticDistributedBackend: DistributedLayerBackend {
     }
 }
 
-
 private func connectDistributedLoopbackCluster(
     topology: RingTopology,
     digest: Digest,
@@ -573,13 +587,15 @@ private func connectDistributedLoopbackCluster(
     for rank in 0..<4 {
         group.enter()
         Thread.detachNewThread {
-            results.set(rank, Result {
-                try BidirectionalRingTransport.connect(
-                    rank: XCTUnwrap(Rank(rawValue: UInt8(rank))), topology: topology,
-                    clusterDigest: digest, timeoutSeconds: 3,
-                    forceFP32Wire: forceFP32Wire
-                )
-            })
+            results.set(
+                rank,
+                Result {
+                    try BidirectionalRingTransport.connect(
+                        rank: XCTUnwrap(Rank(rawValue: UInt8(rank))), topology: topology,
+                        clusterDigest: digest, timeoutSeconds: 3,
+                        forceFP32Wire: forceFP32Wire
+                    )
+                })
             group.leave()
         }
     }
@@ -623,12 +639,14 @@ private func runDistributedLayer(
         let box = DistributedExecutorBox(executor: executor)
         group.enter()
         Thread.detachNewThread {
-            results.set(rank, Result {
-                try box.executor.execute(
-                    layer: 0, position: 0, kind: .gdn,
-                    residual: [Float16](repeating: 0, count: 4 * 2560)
-                )
-            })
+            results.set(
+                rank,
+                Result {
+                    try box.executor.execute(
+                        layer: 0, position: 0, kind: .gdn,
+                        residual: [Float16](repeating: 0, count: 4 * 2560)
+                    )
+                })
             group.leave()
         }
     }

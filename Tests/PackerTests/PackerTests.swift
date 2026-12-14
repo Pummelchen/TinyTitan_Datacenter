@@ -64,9 +64,10 @@ final class PackerTests: XCTestCase {
             packageFormatVersion: NodePackageManifest.currentFormatVersion,
             modelIdentity: "qwen38-test",
             topologyIdentity: "tb4-ring",
-            nodePackageDigests: Dictionary(uniqueKeysWithValues: (1...4).map {
-                (try NodeID(name: "node\($0)"), Digest.sha256(Data("n\($0)".utf8)))
-            })
+            nodePackageDigests: Dictionary(
+                uniqueKeysWithValues: (1...4).map {
+                    (try NodeID(name: "node\($0)"), Digest.sha256(Data("n\($0)".utf8)))
+                })
         )
         let placement = try TensorPlacement(
             tensor: TensorID(rawValue: "dense"),

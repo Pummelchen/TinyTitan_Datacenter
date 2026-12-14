@@ -162,10 +162,14 @@ public enum ServePipelineCommand {
                 }
             )
             server.startInBackground()
-            print("TTDD Plan V4 pipeline server listening on http://\(host):\(port) (streams=\(streamCount), microBatch=\(microBatch), slots=\(cacheSlots), fanout=\(min(fanout, streamCount)), maxContext=\(maxContext))")
+            print(
+                "TTDD Plan V4 pipeline server listening on http://\(host):\(port) (streams=\(streamCount), microBatch=\(microBatch), slots=\(cacheSlots), fanout=\(min(fanout, streamCount)), maxContext=\(maxContext))"
+            )
             fflush(stdout)
         } else {
-            print("TTDD Plan V4 worker stage \(stage) ready (streams=\(streamCount), microBatch=\(microBatch), slots=\(cacheSlots), maxContext=\(maxContext))")
+            print(
+                "TTDD Plan V4 worker stage \(stage) ready (streams=\(streamCount), microBatch=\(microBatch), slots=\(cacheSlots), maxContext=\(maxContext))"
+            )
             fflush(stdout)
         }
 
@@ -189,10 +193,17 @@ public enum ServePipelineCommand {
     ) throws {
         let rootRank = Rank.zero
         let slots = (0..<streamCount).map { _ in SlotState() }
-        let scratch = try PipelineStageBatchScratch(context: engine.context, stage: stage, batchSize: microBatch, maxSeqLen: engine.maxSeqLen)
+        let scratch = try PipelineStageBatchScratch(
+            context: engine.context, stage: stage, batchSize: microBatch, maxSeqLen: engine.maxSeqLen)
         let enablePingPong = (ProcessInfo.processInfo.environment["TTDD_PINGPONG"] != "0") && microBatch >= 2 && microBatch % 2 == 0
-        let scratchA: PipelineStageBatchScratch? = enablePingPong ? try PipelineStageBatchScratch(context: engine.context, stage: stage, batchSize: microBatch / 2, maxSeqLen: engine.maxSeqLen) : nil
-        let scratchB: PipelineStageBatchScratch? = enablePingPong ? try PipelineStageBatchScratch(context: engine.context, stage: stage, batchSize: microBatch / 2, maxSeqLen: engine.maxSeqLen) : nil
+        let scratchA: PipelineStageBatchScratch? =
+            enablePingPong
+            ? try PipelineStageBatchScratch(context: engine.context, stage: stage, batchSize: microBatch / 2, maxSeqLen: engine.maxSeqLen)
+            : nil
+        let scratchB: PipelineStageBatchScratch? =
+            enablePingPong
+            ? try PipelineStageBatchScratch(context: engine.context, stage: stage, batchSize: microBatch / 2, maxSeqLen: engine.maxSeqLen)
+            : nil
         let wideDim = PipelineStageFullEngine.wideDim
         let wideBytes = wideDim * 2
         let mbBytes = microBatch * wideBytes
@@ -226,7 +237,10 @@ public enum ServePipelineCommand {
                                 if cLen > bestLen && cLen < req.promptIDs.count {
                                     var match = true
                                     for j in 0..<cLen {
-                                        if cached[j] != req.promptIDs[j] { match = false; break }
+                                        if cached[j] != req.promptIDs[j] {
+                                            match = false
+                                            break
+                                        }
                                     }
                                     if match {
                                         bestLen = cLen
@@ -237,7 +251,9 @@ public enum ServePipelineCommand {
                             if bestSlot >= 0 {
                                 effectiveCloneSrc = bestSlot
                                 effectivePrompt = Array(req.promptIDs[bestLen...])
-                                print("[prefix-cache HIT] reused \(bestLen)/\(req.promptIDs.count) tokens from slot \(bestSlot) (delta=\(effectivePrompt.count) tokens)")
+                                print(
+                                    "[prefix-cache HIT] reused \(bestLen)/\(req.promptIDs.count) tokens from slot \(bestSlot) (delta=\(effectivePrompt.count) tokens)"
+                                )
                                 fflush(stdout)
                             }
                         }
@@ -348,7 +364,8 @@ public enum ServePipelineCommand {
                             var row = [Float16](repeating: 0, count: pleFullDim)
                             for r in 0..<4 {
                                 let srcOff = (r * microBatch + b) * pleLocalDim
-                                row.replaceSubrange((r * pleLocalDim)..<((r + 1) * pleLocalDim), with: gatheredPLEFlat[srcOff..<(srcOff + pleLocalDim)])
+                                row.replaceSubrange(
+                                    (r * pleLocalDim)..<((r + 1) * pleLocalDim), with: gatheredPLEFlat[srcOff..<(srcOff + pleLocalDim)])
                             }
                             list.append(row)
                         }
@@ -447,7 +464,8 @@ public enum ServePipelineCommand {
                         var row = [Float16](repeating: 0, count: pleFullDim)
                         for r in 0..<4 {
                             let srcOff = (r * microBatch + b) * pleLocalDim
-                            row.replaceSubrange((r * pleLocalDim)..<((r + 1) * pleLocalDim), with: gatheredPLEFlat[srcOff..<(srcOff + pleLocalDim)])
+                            row.replaceSubrange(
+                                (r * pleLocalDim)..<((r + 1) * pleLocalDim), with: gatheredPLEFlat[srcOff..<(srcOff + pleLocalDim)])
                         }
                         list.append(row)
                     }
@@ -562,7 +580,8 @@ public enum ServePipelineCommand {
                         // so Turn 2+ (which formats historical assistant turns without <think>) gets a 100% exact prefix hit!
                         let snapPoint = max(1, st.promptIDs.count - 5)
                         if st.maxTokens > 0 && st.promptCursor + 1 == snapPoint,
-                           let snapSlot = (0..<streamCount).last(where: { $0 != s && !slots[$0].active }) {
+                            let snapSlot = (0..<streamCount).last(where: { $0 != s && !slots[$0].active })
+                        {
                             try engine.streams[snapSlot].clone(from: engine.streams[s], context: engine.context)
                             slots[snapSlot].position = st.position
                             slots[snapSlot].previousTokens = st.previousTokens
@@ -608,8 +627,10 @@ public enum ServePipelineCommand {
                 let cb1S = Double(engine.cb1Nanoseconds) / 1e9
                 let cb3S = Double(engine.cb3Nanoseconds) / 1e9
                 let lmS = Double(engine.lmHeadNanoseconds) / 1e9
-                print(String(format: "[step %llu] cache_hit=%.1f%% (%llu/%llu) nvme=%.2fs cb1=%.2fs cb3=%.2fs lm=%.2fs",
-                             stepCounter, hitPct, engine.cacheHits, totalAcc, nvmeS, cb1S, cb3S, lmS))
+                print(
+                    String(
+                        format: "[step %llu] cache_hit=%.1f%% (%llu/%llu) nvme=%.2fs cb1=%.2fs cb3=%.2fs lm=%.2fs",
+                        stepCounter, hitPct, engine.cacheHits, totalAcc, nvmeS, cb1S, cb3S, lmS))
                 fflush(stdout)
             }
         }
@@ -712,17 +733,26 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
         let path = request.path
         if method == "GET" && (path == "/health" || path == "/ready") {
             let payload = Data("{\"status\":\"ok\"}".utf8)
-            writeAll(Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n".utf8) + payload)
+            writeAll(
+                Data(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n"
+                        .utf8) + payload)
             return
         }
         if method == "GET" && path == "/v1/models" {
             let payload = Data("{\"object\":\"list\",\"data\":[{\"id\":\"\(modelID)\",\"object\":\"model\",\"owned_by\":\"ttdd\"}]}".utf8)
-            writeAll(Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n".utf8) + payload)
+            writeAll(
+                Data(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n"
+                        .utf8) + payload)
             return
         }
         guard method == "POST" && path == "/v1/chat/completions" else {
             let payload = Data("{\"error\":{\"message\":\"not found\"}}".utf8)
-            writeAll(Data("HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n".utf8) + payload)
+            writeAll(
+                Data(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n"
+                        .utf8) + payload)
             return
         }
         do {
@@ -739,12 +769,14 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
             let emitSSEChunk: @Sendable (String) -> Void = { content in
                 guard !content.isEmpty else { return }
                 let esc = (try? String(data: JSONEncoder().encode(content), encoding: .utf8)) ?? "\"\""
-                let line = "data: {\"id\":\"\(reqID)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\"\(modelIDCopy)\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\(esc)},\"finish_reason\":null}]}\n\n"
+                let line =
+                    "data: {\"id\":\"\(reqID)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\"\(modelIDCopy)\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\(esc)},\"finish_reason\":null}]}\n\n"
                 writeAll(Data(line.utf8))
             }
 
             if isStream {
-                writeAll(Data("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n".utf8))
+                writeAll(
+                    Data("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n".utf8))
             }
 
             let effectiveFanout = (fanout > 1 && maxTok >= 64) ? min(fanout, max(2, maxTok / 32)) : 1
@@ -797,16 +829,20 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
                     let subMax = min(perPartMax, max(1, maxContext - sharedPrefixIDs.count - suffixIDs.count))
                     let headingPrefix = "## \(angle)\n"
                     headings[p] = headingPrefix
-                    batchItems.append((suffixIDs, subMax, prefixSlot, { token in
-                        let delta = try detoks[p].append(token)
-                        if p == 0 && isStream {
-                            if !emittedPart0Heading {
-                                emittedPart0Heading = true
-                                emitSSEChunk(headingPrefix)
+                    batchItems.append(
+                        (
+                            suffixIDs, subMax, prefixSlot,
+                            { token in
+                                let delta = try detoks[p].append(token)
+                                if p == 0 && isStream {
+                                    if !emittedPart0Heading {
+                                        emittedPart0Heading = true
+                                        emitSSEChunk(headingPrefix)
+                                    }
+                                    emitSSEChunk(delta)
+                                }
                             }
-                            emitSSEChunk(delta)
-                        }
-                    }))
+                        ))
                 }
                 let waiters = self.enqueueBatch(batchItems)
 
@@ -828,16 +864,25 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
             }
 
             if isStream {
-                let end = "data: {\"id\":\"\(reqID)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\"\(modelID)\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"\(finalFinish.rawValue)\"}],\"usage\":{\"prompt_tokens\":\(basePromptIDs.count),\"completion_tokens\":\(totalCompletionTokens),\"total_tokens\":\(basePromptIDs.count + totalCompletionTokens)}}\n\ndata: [DONE]\n\n"
+                let end =
+                    "data: {\"id\":\"\(reqID)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\"\(modelID)\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"\(finalFinish.rawValue)\"}],\"usage\":{\"prompt_tokens\":\(basePromptIDs.count),\"completion_tokens\":\(totalCompletionTokens),\"total_tokens\":\(basePromptIDs.count + totalCompletionTokens)}}\n\ndata: [DONE]\n\n"
                 writeAll(Data(end.utf8))
             } else {
                 let esc = (try? String(data: JSONEncoder().encode(combinedText), encoding: .utf8)) ?? "\"\""
-                let payload = Data("{\"id\":\"\(reqID)\",\"object\":\"chat.completion\",\"created\":\(created),\"model\":\"\(modelID)\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\(esc)},\"finish_reason\":\"\(finalFinish.rawValue)\"}],\"usage\":{\"prompt_tokens\":\(basePromptIDs.count),\"completion_tokens\":\(totalCompletionTokens),\"total_tokens\":\(basePromptIDs.count + totalCompletionTokens)}}".utf8)
-                writeAll(Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n".utf8) + payload)
+                let payload = Data(
+                    "{\"id\":\"\(reqID)\",\"object\":\"chat.completion\",\"created\":\(created),\"model\":\"\(modelID)\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\(esc)},\"finish_reason\":\"\(finalFinish.rawValue)\"}],\"usage\":{\"prompt_tokens\":\(basePromptIDs.count),\"completion_tokens\":\(totalCompletionTokens),\"total_tokens\":\(basePromptIDs.count + totalCompletionTokens)}}"
+                        .utf8)
+                writeAll(
+                    Data(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n"
+                            .utf8) + payload)
             }
         } catch {
             let payload = Data(#"{"error":{"message":"request failed"}}"#.utf8)
-            writeAll(Data("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n".utf8) + payload)
+            writeAll(
+                Data(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n"
+                        .utf8) + payload)
         }
     }
 

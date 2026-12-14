@@ -59,14 +59,14 @@ private func readUInt32(at offset: Int, in frame: Data) -> UInt32 {
 private func probePayload(in frame: Data, from source: [UInt8], to destination: [UInt8]) throws -> Data? {
     guard useIP else { return frame.dropFirst(14) }
     guard frame.count >= 34, frame[23] == 253,
-          frame[26..<30].elementsEqual(source), frame[30..<34].elementsEqual(destination)
+        frame[26..<30].elementsEqual(source), frame[30..<34].elementsEqual(destination)
     else { return nil }
 
     let headerLength = Int(frame[14] & 0x0F) * 4
     let totalLength = Int(frame[16]) << 8 | Int(frame[17])
     let fragmentation = UInt16(frame[20]) << 8 | UInt16(frame[21])
     guard frame[14] >> 4 == 4, headerLength >= 20, headerLength <= totalLength,
-          14 + totalLength <= frame.count, fragmentation & 0xBFFF == 0
+        14 + totalLength <= frame.count, fragmentation & 0xBFFF == 0
     else { throw SwiftL2FrameError.invalidFrame }
     return frame[(14 + headerLength)..<(14 + totalLength)]
 }
@@ -75,7 +75,7 @@ private func verifiedSequence(in frame: Data, operation: UInt32, patternBytes: I
     let operationOffset = frame.startIndex
     let patternOffset = operationOffset + 8
     guard frame.endIndex == patternOffset + patternBytes,
-          readUInt32(at: operationOffset, in: frame) == operation
+        readUInt32(at: operationOffset, in: frame) == operation
     else { return nil }
     for index in 0..<patternBytes {
         guard frame[patternOffset + index] == UInt8(truncatingIfNeeded: index * 17 + 31) else { return nil }
@@ -102,20 +102,23 @@ private func runServer(_ channel: BPFChannel) throws {
         let frame = try channel.receive(timeoutMilliseconds: remainingMilliseconds(until: deadline))
         guard let payload = try probePayload(in: frame, from: clientIP, to: serverIP) else { continue }
         if expected == UInt32(rounds),
-           verifiedSequence(in: payload, operation: 3, patternBytes: 8960) == 1000 {
+            verifiedSequence(in: payload, operation: 3, patternBytes: 8960) == 1000
+        {
             break
         }
         guard let sequence = verifiedSequence(in: payload, operation: 1, patternBytes: 128),
-              sequence <= expected, sequence < UInt32(rounds) else {
+            sequence <= expected, sequence < UInt32(rounds)
+        else {
             throw SwiftL2FrameError.invalidFrame
         }
-        try channel.send(frame: makeFrame(
-            destination: clientMAC,
-            source: serverMAC,
-            operation: 2,
-            sequence: sequence,
-            payloadBytes: 0
-        ), timeoutMilliseconds: remainingMilliseconds(until: deadline))
+        try channel.send(
+            frame: makeFrame(
+                destination: clientMAC,
+                source: serverMAC,
+                operation: 2,
+                sequence: sequence,
+                payloadBytes: 0
+            ), timeoutMilliseconds: remainingMilliseconds(until: deadline))
         if sequence == expected {
             expected += 1
             deadline = receiveDeadline()
@@ -145,27 +148,29 @@ private func runClient(_ channel: BPFChannel) throws {
                 let response = try channel.receive(timeoutMilliseconds: timeout)
                 guard let payload = try probePayload(in: response, from: serverIP, to: clientIP) else { return false }
                 guard let acknowledged = verifiedSequence(in: payload, operation: 2, patternBytes: 128),
-                      acknowledged <= sequence else { throw SwiftL2FrameError.invalidFrame }
+                    acknowledged <= sequence
+                else { throw SwiftL2FrameError.invalidFrame }
                 return acknowledged == sequence
             }
         )
     }
-    try channel.send(frame: makeFrame(
-        destination: serverMAC,
-        source: clientMAC,
-        operation: 3,
-        sequence: 1000,
-        payloadBytes: 8960
-    ))
+    try channel.send(
+        frame: makeFrame(
+            destination: serverMAC,
+            source: clientMAC,
+            operation: 3,
+            sequence: 1000,
+            payloadBytes: 8960
+        ))
     let elapsed = DispatchTime.now().uptimeNanoseconds - started
     print("SWIFT-L2 client verified \(rounds) matched responses in \(elapsed) ns and sent one jumbo payload, retries=\(retries)")
 }
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 guard arguments.count == 3 || arguments.count == 4,
-      arguments[1] == "--link",
-      arguments[2] == "node1-node2",
-      arguments.count == 3 || arguments[3] == "--ip"
+    arguments[1] == "--link",
+    arguments[2] == "node1-node2",
+    arguments.count == 3 || arguments[3] == "--ip"
 else {
     fputs("usage: ttdd-swift-l2 server|client --link node1-node2 [--ip]\n", stderr)
     exit(2)

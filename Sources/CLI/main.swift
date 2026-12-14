@@ -24,12 +24,14 @@ struct CLI {
             print("  Package format version : \(NodePackageManifest.currentFormatVersion)")
             print("  Wire protocol version  : \(WireFrameHeader.protocolVersion)")
             print("  Expert slice channels  : \(sample.map(\.channelCount))")
-            print("  Aligned slice bytes    : \(SlicedExpertLayout.aligned128ChannelBytes) B (128 ch) / \(SlicedExpertLayout.aligned192ChannelBytes) B (192 ch)")
+            print(
+                "  Aligned slice bytes    : \(SlicedExpertLayout.aligned128ChannelBytes) B (128 ch) / \(SlicedExpertLayout.aligned192ChannelBytes) B (192 ch)"
+            )
         case "tb4-check":
             do {
                 let arguments = Array(args.dropFirst())
                 guard arguments.count == 2, arguments[0] == "--rank",
-                      let rawRank = UInt8(arguments[1]), let rank = Rank(rawValue: rawRank)
+                    let rawRank = UInt8(arguments[1]), let rank = Rank(rawValue: rawRank)
                 else { throw TransportError.invalidRank(UInt8(arguments[1]) ?? 255) }
                 let topology = try RingTopology.validatedProductionThunderbolt(rank: rank)
                 let endpoint = topology.endpoints(for: rank)
@@ -81,7 +83,8 @@ struct CLI {
                     idx += 2
                 }
                 guard let rv = rankVal, let rank = Rank(rawValue: rv), let s = source, let o = output else {
-                    throw RunModelCLIError.invalidOptionValue("assemble-pipeline-q3", "usage: ttdd assemble-pipeline-q3 --rank <0..3> --source <nodeDir> --output <stageDir>")
+                    throw RunModelCLIError.invalidOptionValue(
+                        "assemble-pipeline-q3", "usage: ttdd assemble-pipeline-q3 --rank <0..3> --source <nodeDir> --output <stageDir>")
                 }
                 try PipelineStageAssembler.assemble(
                     rank: rank,
@@ -109,7 +112,8 @@ struct CLI {
                     idx += 2
                 }
                 guard let rv = rankVal, let rank = Rank(rawValue: rv), let s = source, let o = output else {
-                    throw RunModelCLIError.invalidOptionValue("assemble-pipeline-q4", "usage: ttdd assemble-pipeline-q4 --rank <0..3> --source <nodeDir> --output <stageDir>")
+                    throw RunModelCLIError.invalidOptionValue(
+                        "assemble-pipeline-q4", "usage: ttdd assemble-pipeline-q4 --rank <0..3> --source <nodeDir> --output <stageDir>")
                 }
                 try PipelineStageAssembler.assembleQ4(
                     rank: rank,
@@ -144,7 +148,8 @@ struct CLI {
                     idx += 2
                 }
                 guard let s = source, let o = output, let st = stage else {
-                    throw RunModelCLIError.invalidOptionValue("pack-pipeline-q3", "usage: ttdd pack-pipeline-q3 --source <dir> --output <dir> --stage <0..3>")
+                    throw RunModelCLIError.invalidOptionValue(
+                        "pack-pipeline-q3", "usage: ttdd pack-pipeline-q3 --source <dir> --output <dir> --stage <0..3>")
                 }
                 let denseOnly = arguments.contains("--dense-only")
                 let manifest = try PipelineQ3Packer.packStage(
@@ -153,7 +158,9 @@ struct CLI {
                     stage: st,
                     denseOnly: denseOnly
                 )
-                print("Packed Plan V4 stage \(manifest.stage) (layers \(manifest.layerStart)..<\(manifest.layerEnd)): \(manifest.experts.count) whole Q3 experts, \(manifest.dense.count) dense tensors")
+                print(
+                    "Packed Plan V4 stage \(manifest.stage) (layers \(manifest.layerStart)..<\(manifest.layerEnd)): \(manifest.experts.count) whole Q3 experts, \(manifest.dense.count) dense tensors"
+                )
             } catch {
                 fputs("pack-pipeline-q3 failed: \(error)\n", stderr)
                 exit(1)
@@ -166,7 +173,9 @@ struct CLI {
                 }
                 let dir = URL(fileURLWithPath: arguments[1])
                 let manifest = try ExpertQ3Store.quantizePackage(packageRoot: dir)
-                print("Quantized \(manifest.entries.count) routed experts to Q3 inline (rank \(manifest.rank), stride=\(manifest.slotByteStride)B)")
+                print(
+                    "Quantized \(manifest.entries.count) routed experts to Q3 inline (rank \(manifest.rank), stride=\(manifest.slotByteStride)B)"
+                )
             } catch {
                 fputs("quantize-experts-q3 failed: \(error)\n", stderr)
                 exit(1)
@@ -179,7 +188,9 @@ struct CLI {
                 }
                 let dir = URL(fileURLWithPath: arguments[1])
                 let manifest = try MTPQ4ExpertStore.quantizeOverlay(overlayDirectory: dir)
-                print("Quantized \(manifest.expertCount) MTP experts to Q4 inline: gate_up=\(manifest.gateUpExpertBytes)B/exp down=\(manifest.downExpertBytes)B/exp")
+                print(
+                    "Quantized \(manifest.expertCount) MTP experts to Q4 inline: gate_up=\(manifest.gateUpExpertBytes)B/exp down=\(manifest.downExpertBytes)B/exp"
+                )
             } catch {
                 fputs("quantize-mtp-q4 failed: \(error)\n", stderr)
                 exit(1)
@@ -223,7 +234,8 @@ struct CLI {
                     outputRootDirectory: URL(fileURLWithPath: options.output),
                     progress: { progress in
                         if progress.completed == progress.total || progress.completed == 1
-                            || progress.completed % 128 == 0 {
+                            || progress.completed % 128 == 0
+                        {
                             fputs("pack \(progress.stage) \(progress.completed)/\(progress.total)\n", stderr)
                         }
                     }
@@ -542,7 +554,8 @@ struct CLI {
         while index < args.count {
             let flag = args[index]
             guard ["--base", "--mtp", "--output"].contains(flag), index + 1 < args.count else {
-                throw V3PackerError.ioFailed("usage: ttdd integrate-mtp --base <verified-base-ssdai> --mtp <mtp.safetensors> --output <new-source-directory>")
+                throw V3PackerError.ioFailed(
+                    "usage: ttdd integrate-mtp --base <verified-base-ssdai> --mtp <mtp.safetensors> --output <new-source-directory>")
             }
             let value = args[index + 1]
             guard !value.isEmpty, !value.hasPrefix("--") else {
@@ -597,7 +610,7 @@ struct CLI {
             }
             index += 2
         }
-        guard let basePackages, let output, (!requireMTP || mtp != nil) else {
+        guard let basePackages, let output, !requireMTP || mtp != nil else {
             throw V3PackerError.ioFailed("incomplete MTP overlay options")
         }
         return (basePackages, mtp, output)
@@ -654,22 +667,23 @@ struct CLI {
     }
 
     static func printUsage() {
-        print("""
-        Usage: ttdd <command>
-          info          Print Plan V3 geometry, format, and protocol versions
-          tb4-check     Validate direct Thunderbolt links for --rank <0...3>
-          bench-ring    Verify/benchmark TB4Net with --rank and optional rounds/payload/warmup/timeout
-          run           Execute full 48-layer distributed inference with --rank and --prompt-tokens
-          run-layer     Execute one layer against --expected with --rank and --layer
-          compare       Compare --expected and --actual TT, JSON, or JSONL captures
-          pack          Pack --source <verified-ssdai> into --output <local-root>
-          verify        Verify four packages under --packages <local-root>
-          integrate-mtp Clone --base with --mtp BF16 tensors into new --output source
-          pack-mtp-overlay Pack --mtp against --base-packages into --output/node1...node4
-          verify-mtp-overlay Verify --output overlays against --base-packages and print exact bytes
-          metal-check   Verify Metal device and compile Plan V3 shader pipelines
-          media-check   Decode/preprocess media (and optionally encode) with the vision tower
-          reference     Prefill raw --prompt/--token-ids with --chunk-size and --trace or bounded --capture-stream
-        """)
+        print(
+            """
+            Usage: ttdd <command>
+              info          Print Plan V3 geometry, format, and protocol versions
+              tb4-check     Validate direct Thunderbolt links for --rank <0...3>
+              bench-ring    Verify/benchmark TB4Net with --rank and optional rounds/payload/warmup/timeout
+              run           Execute full 48-layer distributed inference with --rank and --prompt-tokens
+              run-layer     Execute one layer against --expected with --rank and --layer
+              compare       Compare --expected and --actual TT, JSON, or JSONL captures
+              pack          Pack --source <verified-ssdai> into --output <local-root>
+              verify        Verify four packages under --packages <local-root>
+              integrate-mtp Clone --base with --mtp BF16 tensors into new --output source
+              pack-mtp-overlay Pack --mtp against --base-packages into --output/node1...node4
+              verify-mtp-overlay Verify --output overlays against --base-packages and print exact bytes
+              metal-check   Verify Metal device and compile Plan V3 shader pipelines
+              media-check   Decode/preprocess media (and optionally encode) with the vision tower
+              reference     Prefill raw --prompt/--token-ids with --chunk-size and --trace or bounded --capture-stream
+            """)
     }
 }

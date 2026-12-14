@@ -32,15 +32,18 @@ final class ReferenceGenerationTests: XCTestCase {
     }
 
     func testRejectsInvalidPrefillAndContextOverflow() throws {
-        XCTAssertThrowsError(try ReferenceGeneration.generate(
-            promptTokens: [10], maxNewTokens: 1, prefill: { [-1] },
-            decode: { _, _ in UnshardedForwardResult(outputToken: 1, finalLogits: []) }))
-        XCTAssertThrowsError(try ReferenceGeneration.generate(
-            promptTokens: [10], maxNewTokens: 1, prefill: { [] },
-            decode: { _, _ in UnshardedForwardResult(outputToken: 1, finalLogits: []) }))
-        XCTAssertThrowsError(try ReferenceGeneration.generate(
-            promptTokens: Array(repeating: 10, count: UnshardedModelRunner.maximumContextLength),
-            maxNewTokens: 2, prefill: { Array(repeating: 11, count: UnshardedModelRunner.maximumContextLength) },
-            decode: { _, _ in UnshardedForwardResult(outputToken: 1, finalLogits: []) }))
+        XCTAssertThrowsError(
+            try ReferenceGeneration.generate(
+                promptTokens: [10], maxNewTokens: 1, prefill: { [-1] },
+                decode: { _, _ in UnshardedForwardResult(outputToken: 1, finalLogits: []) }))
+        XCTAssertThrowsError(
+            try ReferenceGeneration.generate(
+                promptTokens: [10], maxNewTokens: 1, prefill: { [] },
+                decode: { _, _ in UnshardedForwardResult(outputToken: 1, finalLogits: []) }))
+        XCTAssertThrowsError(
+            try ReferenceGeneration.generate(
+                promptTokens: Array(repeating: 10, count: UnshardedModelRunner.maximumContextLength),
+                maxNewTokens: 2, prefill: { Array(repeating: 11, count: UnshardedModelRunner.maximumContextLength) },
+                decode: { _, _ in UnshardedForwardResult(outputToken: 1, finalLogits: []) }))
     }
 }

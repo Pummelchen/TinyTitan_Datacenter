@@ -31,7 +31,7 @@ final class KV8QualificationTests: XCTestCase {
             ("outlier_heavy", (0..<dim).map { i in i % 37 == 0 ? Float(i % 2 == 0 ? 48.0 : -45.0) : Float(rng.nextUnit() - 0.5) * 1.5 }),
             ("all_zeros", [Float](repeating: 0, count: dim)),
             ("negative_constant", [Float](repeating: -7.25, count: dim)),
-            ("near_zero", (0..<dim).map { _ in Float(rng.nextUnit() - 0.5) * 1e-3 }),
+            ("near_zero", (0..<dim).map { _ in Float(rng.nextUnit() - 0.5) * 1e-3 })
         ]
 
         let kCache = try ctx.makeSharedBuffer(byteCount: distributions.count * dim)

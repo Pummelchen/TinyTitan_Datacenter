@@ -77,7 +77,7 @@ final class LZMESHSelectionTests: XCTestCase {
     func testExplicitDirectoriesOverrideTheDefaultsAndAreStrict() {
         let selection = resolve([
             "TTDD_LZMESH_DIR": "/tmp/compressed",
-            "TTDD_LZMESH_RAW_DIR": "/tmp/raw",
+            "TTDD_LZMESH_RAW_DIR": "/tmp/raw"
         ])
         XCTAssertTrue(selection.explicitlyRequested)
         XCTAssertEqual(selection.compressedRoot.path, "/tmp/compressed")

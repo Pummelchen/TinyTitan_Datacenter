@@ -35,7 +35,8 @@ package enum VisionImage {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
             throw VisionTowerError.io("image data is not a decodable image")
         }
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+        let properties =
+            CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
             as? [CFString: Any]
         let sourceWidth = properties?[kCGImagePropertyPixelWidth] as? Int ?? 0
         let sourceHeight = properties?[kCGImagePropertyPixelHeight] as? Int ?? 0
@@ -45,7 +46,7 @@ package enum VisionImage {
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: false,
                 kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceShouldCacheImmediately: true
             ]
             image = CGImageSourceCreateThumbnailAtIndex(
                 source, 0, options as CFDictionary)

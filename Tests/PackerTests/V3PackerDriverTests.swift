@@ -10,7 +10,10 @@ final class V3PackerDriverTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: source.root) }
         let firstRoot = temporaryURL("first")
         let secondRoot = temporaryURL("second")
-        defer { try? FileManager.default.removeItem(at: firstRoot); try? FileManager.default.removeItem(at: secondRoot) }
+        defer {
+            try? FileManager.default.removeItem(at: firstRoot)
+            try? FileManager.default.removeItem(at: secondRoot)
+        }
 
         let first = try V3Packer.pack(sourceDirectory: source.root, outputRootDirectory: firstRoot)
         let second = try V3Packer.pack(sourceDirectory: source.root, outputRootDirectory: secondRoot)
@@ -27,10 +30,12 @@ final class V3PackerDriverTests: XCTestCase {
             }
         }
         let files = Set(first.flatMap { $0.manifest.placements.map(\.payloadPath.rawValue) })
-        XCTAssertEqual(files, Set([
-            "payloads/dense.bin", "payloads/embed_tokens.bin",
-            "payloads/routed_experts.bin", "payloads/ple_ngram.bin",
-        ]))
+        XCTAssertEqual(
+            files,
+            Set([
+                "payloads/dense.bin", "payloads/embed_tokens.bin",
+                "payloads/routed_experts.bin", "payloads/ple_ngram.bin"
+            ]))
         try assertRoundTrip(source: source, packages: first)
     }
 
@@ -41,18 +46,21 @@ final class V3PackerDriverTests: XCTestCase {
         let output = temporaryURL("atomic")
         defer { try? FileManager.default.removeItem(at: output) }
 
-        XCTAssertThrowsError(try V3Packer.pack(
-            sourceDirectory: source.root,
-            outputRootDirectory: output,
-            progress: { progress in
-                if progress.stage == "routedExperts" { throw Stop.requested }
-            }
-        ))
-        XCTAssertEqual((0..<4).filter { FileManager.default.fileExists(atPath: output.appendingPathComponent("node\($0 + 1)").path) }.count, 0)
+        XCTAssertThrowsError(
+            try V3Packer.pack(
+                sourceDirectory: source.root,
+                outputRootDirectory: output,
+                progress: { progress in
+                    if progress.stage == "routedExperts" { throw Stop.requested }
+                }
+            ))
+        XCTAssertEqual(
+            (0..<4).filter { FileManager.default.fileExists(atPath: output.appendingPathComponent("node\($0 + 1)").path) }.count, 0)
         let staging = try FileManager.default.contentsOfDirectory(atPath: output.path).filter { $0.contains(".staging-") }
         XCTAssertEqual(staging.count, 4)
         for name in staging {
-            XCTAssertFalse(FileManager.default.fileExists(atPath: output.appendingPathComponent(name).appendingPathComponent("manifest.json").path))
+            XCTAssertFalse(
+                FileManager.default.fileExists(atPath: output.appendingPathComponent(name).appendingPathComponent("manifest.json").path))
         }
 
         let packages = try V3Packer.pack(sourceDirectory: source.root, outputRootDirectory: output)
@@ -69,13 +77,14 @@ final class V3PackerDriverTests: XCTestCase {
         let output = temporaryURL("post-publication")
         defer { try? FileManager.default.removeItem(at: output) }
 
-        XCTAssertThrowsError(try V3Packer.pack(
-            sourceDirectory: source.root,
-            outputRootDirectory: output,
-            progress: { progress in
-                if progress.stage == "postPublicationVerification" { throw Stop.requested }
-            }
-        ))
+        XCTAssertThrowsError(
+            try V3Packer.pack(
+                sourceDirectory: source.root,
+                outputRootDirectory: output,
+                progress: { progress in
+                    if progress.stage == "postPublicationVerification" { throw Stop.requested }
+                }
+            ))
         for node in 1...4 {
             XCTAssertFalse(FileManager.default.fileExists(atPath: output.appendingPathComponent("node\(node)").path))
         }
@@ -178,7 +187,8 @@ final class V3PackerDriverTests: XCTestCase {
             let rebuilt = try TilePacker.reconstructWholeExpert(layer: 0, expert: 0, rankRecords: records)
             let whole = bits == 4 ? rebuilt.gateTiles : rebuilt.gateTiles
             let selected = name == "gate" ? whole : (name == "up" ? rebuilt.upTiles : rebuilt.downTiles)
-            let unpacked = unpackInline(selected, rows: name == "down" ? 2_560 : 640, columns: name == "down" ? 640 : 2_560, tileBytes: 36, packedBytes: 32)
+            let unpacked = unpackInline(
+                selected, rows: name == "down" ? 2_560 : 640, columns: name == "down" ? 640 : 2_560, tileBytes: 36, packedBytes: 32)
             XCTAssertEqual(unpacked.weights, source.expertBytes["0.0.\(name)"])
             XCTAssertEqual(unpacked.scales, source.expertBytes["0.0.\(name)_scales"])
             XCTAssertEqual(unpacked.biases, source.expertBytes["0.0.\(name)_biases"])
@@ -188,7 +198,8 @@ final class V3PackerDriverTests: XCTestCase {
         for (name, tiles) in [("gate_proj", shared.gateTiles), ("up_proj", shared.upTiles), ("down_proj", shared.downTiles)] {
             let sourceName = "model.language_model.layers.0.mlp.shared_expert.\(name).weight"
             let sourceTensor = try XCTUnwrap(source.resident.first { $0.name == sourceName })
-            let unpacked = unpackInline(tiles, rows: Int(sourceTensor.shape[0]), columns: Int(sourceTensor.shape[1]), tileBytes: 68, packedBytes: 64)
+            let unpacked = unpackInline(
+                tiles, rows: Int(sourceTensor.shape[0]), columns: Int(sourceTensor.shape[1]), tileBytes: 68, packedBytes: 64)
             XCTAssertEqual(unpacked.weights, sourceTensor.payload)
             XCTAssertEqual(unpacked.scales, sourceTensor.scales)
             XCTAssertEqual(unpacked.biases, sourceTensor.biases)
@@ -196,13 +207,18 @@ final class V3PackerDriverTests: XCTestCase {
 
         let ngramPlacements = try authoritativePlacements(tensor: "ngram_table", packages: packages)
         var ngram = Data()
-        for (package, placement) in try ngramPlacements.sorted(by: { try XCTUnwrap($0.1.logicalRange).offset < XCTUnwrap($1.1.logicalRange).offset }) {
+        for (package, placement) in try ngramPlacements.sorted(by: {
+            try XCTUnwrap($0.1.logicalRange).offset < XCTUnwrap($1.1.logicalRange).offset
+        }) {
             let count = Int(try XCTUnwrap(placement.logicalRange).length) * reader.pleConstants.pleHeadDim * 2
             ngram.append(try read(placement: placement, package: package).prefix(count))
         }
         XCTAssertEqual(ngram, try Data(contentsOf: source.root.appendingPathComponent("ngram_table.bin")))
 
-        for path in ["ple_constants.json", "tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json", "tokenizer/config.json", "tokenizer/chat_template.jinja"] {
+        for path in [
+            "ple_constants.json", "tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json", "tokenizer/config.json",
+            "tokenizer/chat_template.jinja"
+        ] {
             let (_, placement) = try XCTUnwrap(authoritativePlacements(tensor: "metadata:\(path)", packages: packages).first)
             let expected = try Data(contentsOf: source.root.appendingPathComponent(path))
             XCTAssertEqual(try read(placement: placement, package: packages[0]).prefix(expected.count), expected)
@@ -229,9 +245,15 @@ final class V3PackerDriverTests: XCTestCase {
             let part: Data
             let unit: Int
             switch companion {
-            case \.payload: part = unpacked.weights; unit = columns
-            case \.scales: part = unpacked.scales; unit = columns / 64 * 2
-            default: part = unpacked.biases; unit = columns / 64 * 2
+            case \.payload:
+                part = unpacked.weights
+                unit = columns
+            case \.scales:
+                part = unpacked.scales
+                unit = columns / 64 * 2
+            default:
+                part = unpacked.biases
+                unit = columns / 64 * 2
             }
             let start = Int(range?.offset ?? 0) * unit
             result.replaceSubrange(start..<(start + part.count), with: part)

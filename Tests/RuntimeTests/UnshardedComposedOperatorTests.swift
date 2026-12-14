@@ -238,8 +238,9 @@ final class UnshardedComposedOperatorTests: XCTestCase {
         let gateLogit: Float = 0.75
         let combined = UnshardedMath.addShared(
             routed: result.contribution, shared: result.contribution, gateLogit: gateLogit)
-        let expectedCombined = Float(Float16(
-            result.contribution[0] + result.contribution[0] / (1 + exp(-gateLogit))))
+        let expectedCombined = Float(
+            Float16(
+                result.contribution[0] + result.contribution[0] / (1 + exp(-gateLogit))))
         XCTAssertEqual(combined[0], expectedCombined, accuracy: 0)
     }
 
@@ -348,17 +349,20 @@ final class UnshardedComposedOperatorTests: XCTestCase {
             return Float(Float16(input[base + column] / sqrt(sum / Float(geometry.hiddenDim) + 1e-6) * weight[base + column]))
         }
         for stream in 0..<geometry.hcStreams {
-            let score = Float(Float16((0..<geometry.hiddenDim).reduce(Float(0)) {
-                $0 + normalized(key, normKey, stream, $1)
-                    * normalized(residual.map(Float.init), normQuery, stream, $1)
-            } / sqrt(Float(geometry.hiddenDim))))
+            let score = Float(
+                Float16(
+                    (0..<geometry.hiddenDim).reduce(Float(0)) {
+                        $0 + normalized(key, normKey, stream, $1)
+                            * normalized(residual.map(Float.init), normQuery, stream, $1)
+                    } / sqrt(Float(geometry.hiddenDim))))
             let root = sqrt(max(abs(score), 1e-6))
             let gate = Float(Float16(1 / (1 + exp(-(score < 0 ? -root : root)))))
             for column in [0, 1, 127, 2559] {
                 let index = stream * geometry.hiddenDim + column
                 let expectedGated = Float(Float16(value[column] * gate))
                 XCTAssertEqual(result.gated[index], expectedGated, accuracy: 0)
-                let convolutionAccumulator = conv[index * 4] * Float(history[0][index])
+                let convolutionAccumulator =
+                    conv[index * 4] * Float(history[0][index])
                     + conv[index * 4 + 1] * Float(history[3][index])
                     + conv[index * 4 + 2] * Float(history[6][index])
                     + conv[index * 4 + 3] * result.normalized[index]
@@ -466,10 +470,12 @@ class ScriptedWeights: UnshardedWeightProviding {
         expertReads += 1
         let gate = Data(count: 640 * 2560 / 2), gateScales = Data(count: 640 * (2560 / 64) * 2)
         let down = Data(count: 2560 * 640 / 2), downScales = Data(count: 2560 * (640 / 64) * 2)
-        return UnshardedRawExpert(layer: layer, expert: expert, tensors: [
-            "gate": gate, "gate_scales": gateScales, "gate_biases": gateScales,
-            "up": gate, "up_scales": gateScales, "up_biases": gateScales,
-            "down": down, "down_scales": downScales, "down_biases": downScales,
-        ])
+        return UnshardedRawExpert(
+            layer: layer, expert: expert,
+            tensors: [
+                "gate": gate, "gate_scales": gateScales, "gate_biases": gateScales,
+                "up": gate, "up_scales": gateScales, "up_biases": gateScales,
+                "down": down, "down_scales": downScales, "down_biases": downScales
+            ])
     }
 }

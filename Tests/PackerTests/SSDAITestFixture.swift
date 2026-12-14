@@ -59,7 +59,7 @@ struct SSDAITestFixture {
         root: URL,
         resident: [SSDAITestTensor] = [
             .quantized(name: "small.weight", rows: 2, columns: 64, bits: 8, seed: 3),
-            .bf16(name: "norm", shape: [4], seed: 9),
+            .bf16(name: "norm", shape: [4], seed: 9)
         ],
         layerCount: Int = 1,
         expertsPerLayer: Int = 1,
@@ -144,14 +144,14 @@ struct SSDAITestFixture {
                     for (suffix, data, bits) in [
                         ("", tensor.payload, tensor.bits),
                         ("_scales", tensor.scales, nil),
-                        ("_biases", tensor.biases, nil),
+                        ("_biases", tensor.biases, nil)
                     ] {
                         let name = tensor.name + suffix
                         var descriptor: [String: Any] = [
                             "offset": subtensorOffset,
                             "size": data.count,
                             "dtype": suffix.isEmpty ? "U32" : "BF16",
-                            "shape": suffix.isEmpty ? Array(tensor.shape.prefix { $0 > 0 }) : [tensor.shape[0], tensor.shape[1] / 64],
+                            "shape": suffix.isEmpty ? Array(tensor.shape.prefix { $0 > 0 }) : [tensor.shape[0], tensor.shape[1] / 64]
                         ]
                         if let bits { descriptor["bits"] = bits }
                         tensors[name] = descriptor
@@ -165,7 +165,7 @@ struct SSDAITestFixture {
                     "expert": expert,
                     "offset": expertOffset,
                     "size": rawExpertSize,
-                    "tensors": tensors,
+                    "tensors": tensors
                 ])
             }
             let file = String(format: "layer_%02d.bin", layer)
@@ -174,7 +174,7 @@ struct SSDAITestFixture {
                 "layer": layer,
                 "file": file,
                 "expertsPerLayer": expertsPerLayer,
-                "experts": experts,
+                "experts": experts
             ])
         }
         for (path, data) in layerFiles { try data.write(to: root.appendingPathComponent(path)) }
@@ -182,7 +182,7 @@ struct SSDAITestFixture {
             "expertStride": expertStride,
             "numLayers": layerCount,
             "expertsPerLayer": expertsPerLayer,
-            "layers": layoutLayers,
+            "layers": layoutLayers
         ]
         let layoutData = try JSONSerialization.data(withJSONObject: layout, options: [.sortedKeys])
         try layoutData.write(to: root.appendingPathComponent("packed_experts/layout.json"))
@@ -198,7 +198,7 @@ struct SSDAITestFixture {
             "ple_n_heads": 16,
             "ple_head_dim": 2,
             "table_file": "ngram_table.bin",
-            "table_dtype": "float16",
+            "table_dtype": "float16"
         ]
         let pleData = try JSONSerialization.data(withJSONObject: pleConstants, options: [.sortedKeys])
         try pleData.write(to: root.appendingPathComponent("ple_constants.json"))
@@ -208,18 +208,20 @@ struct SSDAITestFixture {
             "tokenizer/tokenizer.json": Data("{}".utf8),
             "tokenizer/tokenizer_config.json": Data("{}".utf8),
             "tokenizer/config.json": Data("{}".utf8),
-            "tokenizer/chat_template.jinja": Data("synthetic".utf8),
+            "tokenizer/chat_template.jinja": Data("synthetic".utf8)
         ]
         for (path, data) in tokenizerFiles { try data.write(to: root.appendingPathComponent(path)) }
 
         var files: [String: [String: Any]] = [:]
         let fileData = try ["model_weights.bin": Data(contentsOf: root.appendingPathComponent("model_weights.bin"))]
             .merging(layerFiles, uniquingKeysWith: { _, last in last })
-            .merging([
-                "packed_experts/layout.json": layoutData,
-                "ple_constants.json": pleData,
-                "ngram_table.bin": ngram,
-            ], uniquingKeysWith: { _, last in last })
+            .merging(
+                [
+                    "packed_experts/layout.json": layoutData,
+                    "ple_constants.json": pleData,
+                    "ngram_table.bin": ngram
+                ], uniquingKeysWith: { _, last in last }
+            )
             .merging(tokenizerFiles, uniquingKeysWith: { _, last in last })
         for (path, data) in fileData {
             files[path] = ["size": data.count, "sha256": sha256(data)]
@@ -230,7 +232,9 @@ struct SSDAITestFixture {
         }
         quant["routedExpert"] = ["weightBits": 4, "scheme": "affine", "scaleType": "BF16", "biasType": "BF16", "groupSize": 64]
         for tensor in resident where tensor.dtype == 0 {
-            quant[tensor.stem] = ["weightBits": tensor.bits ?? 0, "scheme": "affine", "scaleType": "BF16", "biasType": "BF16", "groupSize": 64]
+            quant[tensor.stem] = [
+                "weightBits": tensor.bits ?? 0, "scheme": "affine", "scaleType": "BF16", "biasType": "BF16", "groupSize": 64
+            ]
         }
         let manifest: [String: Any] = [
             "magic": "SSDAI",
@@ -284,13 +288,13 @@ struct SSDAITestFixture {
                 "linearKeyHeadDim": 128,
                 "linearValueHeadDim": 128,
                 "linearConvKernelSize": 4,
-                "sharedExpertGated": true,
+                "sharedExpertGated": true
             ],
             "quant": quant,
             "files": files,
             "expertsPerLayer": expertsPerLayer,
             "numLayers": layerCount,
-            "expertStride": expertStride,
+            "expertStride": expertStride
         ]
         let manifestData = try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys])
         try manifestData.write(to: root.appendingPathComponent("manifest.json"))
@@ -305,7 +309,7 @@ struct SSDAITestFixture {
                 "sourceRevision": "synthetic-source",
                 "modelDirectoryPath": root.path,
                 "manifestSha256": manifestDigest,
-                "files": receiptFiles,
+                "files": receiptFiles
             ]
             try JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys])
                 .write(to: root.appendingPathComponent("verified-install.json"))
@@ -319,14 +323,17 @@ struct SSDAITestFixture {
         extraResident: [SSDAITestTensor] = []
     ) throws -> SSDAITestFixture {
         let base: [SSDAITestTensor] = [
-                .quantized(name: "model.language_model.embed_tokens.weight", rows: 16, columns: 2_560, bits: 8, seed: 1),
-                .quantized(name: "lm_head.weight", rows: 16, columns: 2_560, bits: 8, seed: 4),
-                .quantized(name: "model.language_model.layers.0.mlp.gate.weight", rows: 2, columns: 2_560, bits: 8, seed: 7),
-                .quantized(name: "model.language_model.layers.0.mlp.shared_expert_gate.weight", rows: 1, columns: 2_560, bits: 8, seed: 10),
-                .quantized(name: "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight", rows: 640, columns: 2_560, bits: 8, seed: 13),
-                .quantized(name: "model.language_model.layers.0.mlp.shared_expert.up_proj.weight", rows: 640, columns: 2_560, bits: 8, seed: 16),
-                .quantized(name: "model.language_model.layers.0.mlp.shared_expert.down_proj.weight", rows: 2_560, columns: 640, bits: 8, seed: 19),
-            .bf16(name: "model.language_model.layers.0.linear_attn.norm.weight", shape: [128], seed: 22),
+            .quantized(name: "model.language_model.embed_tokens.weight", rows: 16, columns: 2_560, bits: 8, seed: 1),
+            .quantized(name: "lm_head.weight", rows: 16, columns: 2_560, bits: 8, seed: 4),
+            .quantized(name: "model.language_model.layers.0.mlp.gate.weight", rows: 2, columns: 2_560, bits: 8, seed: 7),
+            .quantized(name: "model.language_model.layers.0.mlp.shared_expert_gate.weight", rows: 1, columns: 2_560, bits: 8, seed: 10),
+            .quantized(
+                name: "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight", rows: 640, columns: 2_560, bits: 8, seed: 13),
+            .quantized(
+                name: "model.language_model.layers.0.mlp.shared_expert.up_proj.weight", rows: 640, columns: 2_560, bits: 8, seed: 16),
+            .quantized(
+                name: "model.language_model.layers.0.mlp.shared_expert.down_proj.weight", rows: 2_560, columns: 640, bits: 8, seed: 19),
+            .bf16(name: "model.language_model.layers.0.linear_attn.norm.weight", shape: [128], seed: 22)
         ]
         return try make(
             root: root,

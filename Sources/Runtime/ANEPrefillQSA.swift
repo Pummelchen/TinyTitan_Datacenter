@@ -21,7 +21,7 @@ final class ANEPrefillQSA {
         config.computeUnits = .cpuAndNeuralEngine
         let plan = try await MLComputePlan.load(contentsOf: compiledModel, configuration: config)
         guard case .program(let program) = plan.modelStructure,
-              program.functions.count == 1, let main = program.functions["main"]
+            program.functions.count == 1, let main = program.functions["main"]
         else { throw ANEPrefillError.invalidModel("main") }
         var operations = [String]()
         for op in main.block.operations {
@@ -29,7 +29,7 @@ final class ANEPrefillQSA {
             // Constant materialization has no per-prediction device assignment.
             if name == "const" || name == "constexpr_blockwise_shift_scale" { continue }
             guard op.blocks.isEmpty, let usage = plan.deviceUsage(for: op),
-                  case .neuralEngine = usage.preferred
+                case .neuralEngine = usage.preferred
             else { throw ANEPrefillError.unqualifiedOperation(op.operatorName) }
             operations.append(op.operatorName)
         }
@@ -38,8 +38,8 @@ final class ANEPrefillQSA {
         let loaded = try MLModel(contentsOf: compiledModel, configuration: config)
         let description = loaded.modelDescription
         guard let metadata = description.metadata[.creatorDefinedKey] as? [String: String],
-              metadata["ttdd.tensor"] == "model.language_model.layers.\(layer).self_attn.q_proj.weight",
-              metadata["ttdd.rank"] == String(rank), metadata["ttdd.packageDigest"] == packageDigest
+            metadata["ttdd.tensor"] == "model.language_model.layers.\(layer).self_attn.q_proj.weight",
+            metadata["ttdd.rank"] == String(rank), metadata["ttdd.packageDigest"] == packageDigest
         else { throw ANEPrefillError.invalidModel("package binding") }
         func dimensions(_ feature: MLFeatureDescription?) -> [Int]? {
             guard let constraint = feature?.multiArrayConstraint, constraint.dataType == .float16
@@ -47,8 +47,8 @@ final class ANEPrefillQSA {
             return constraint.shape.map(\.intValue)
         }
         guard description.inputDescriptionsByName.count == 1, description.outputDescriptionsByName.count == 1,
-              dimensions(description.inputDescriptionsByName["hidden"]) == [Self.batchSize, Self.columns],
-              dimensions(description.outputDescriptionsByName["query_gate"]) == [Self.batchSize, Self.rows]
+            dimensions(description.inputDescriptionsByName["hidden"]) == [Self.batchSize, Self.columns],
+            dimensions(description.outputDescriptionsByName["query_gate"]) == [Self.batchSize, Self.rows]
         else { throw ANEPrefillError.invalidModel("projection dimensions") }
         model = loaded
     }
@@ -56,10 +56,11 @@ final class ANEPrefillQSA {
     /// Token-major input and result. Padded rows are discarded before state is updated.
     func project(_ hidden: [[Float16]]) throws -> [[Float16]] {
         guard (1...Self.batchSize).contains(hidden.count),
-              hidden.allSatisfy({ $0.count == Self.columns && $0.allSatisfy(\.isFinite) })
+            hidden.allSatisfy({ $0.count == Self.columns && $0.allSatisfy(\.isFinite) })
         else { throw ANEPrefillError.invalidInput }
-        let input = try MLMultiArray(shape: [NSNumber(value: Self.batchSize), NSNumber(value: Self.columns)],
-                                     dataType: .float16)
+        let input = try MLMultiArray(
+            shape: [NSNumber(value: Self.batchSize), NSNumber(value: Self.columns)],
+            dataType: .float16)
         input.withUnsafeMutableBytes { bytes, strides in
             let values = bytes.bindMemory(to: Float16.self)
             for row in 0..<Self.batchSize {
@@ -71,7 +72,7 @@ final class ANEPrefillQSA {
         let provider = try MLDictionaryFeatureProvider(dictionary: ["hidden": MLFeatureValue(multiArray: input)])
         let result = try model.prediction(from: provider)
         guard let output = result.featureValue(for: "query_gate")?.multiArrayValue,
-              output.shape.map(\.intValue) == [Self.batchSize, Self.rows], output.dataType == .float16
+            output.shape.map(\.intValue) == [Self.batchSize, Self.rows], output.dataType == .float16
         else { throw ANEPrefillError.invalidOutput }
         let rows: [[Float16]] = output.withUnsafeBytes { bytes in
             let strides = output.strides.map(\.intValue)

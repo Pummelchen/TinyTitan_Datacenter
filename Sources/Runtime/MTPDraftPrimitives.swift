@@ -97,7 +97,7 @@ public enum MTPMoE {
 
     public static func reduce(downs: [[Float]], weights: [Float], column: Int) throws -> Float {
         guard downs.count == weights.count, column >= 0,
-              downs.allSatisfy({ column < $0.count }), weights.allSatisfy(\.isFinite)
+            downs.allSatisfy({ column < $0.count }), weights.allSatisfy(\.isFinite)
         else { throw MTPError.invalidShape("MTP routed reduction") }
         var total = Float.zero
         for (down, weight) in zip(downs, weights) {
@@ -123,7 +123,7 @@ public enum MTPPreFC {
         branchSink: ((String, [Float]) -> Void)? = nil
     ) throws -> MTPPreFCOutput {
         guard hidden.count == hiddenWidth, hiddenNorm.count == hiddenWidth,
-              embedding.count == hiddenDim, embeddingNorm.count == hiddenDim
+            embedding.count == hiddenDim, embeddingNorm.count == hiddenDim
         else { throw MTPError.invalidShape("MTP pre-FC") }
         let embedding = embedding.map { Float(Float16($0)) }
         var normalizedHidden = [Float](repeating: 0, count: hiddenWidth)
@@ -142,11 +142,12 @@ public enum MTPPreFC {
         )
         branchSink?("normalized_embedding", normalizedEmbedding)
         branchSink?("projected_embedding", projectedEmbedding)
-        let collapsed = try MTPBF16.rounded((0..<hiddenDim).map { column in
-            var sum = Float.zero
-            for stream in 0..<streams { sum += normalizedHidden[stream * hiddenDim + column] }
-            return sum / Float(streams)
-        }, count: hiddenDim, "MTP hidden mean")
+        let collapsed = try MTPBF16.rounded(
+            (0..<hiddenDim).map { column in
+                var sum = Float.zero
+                for stream in 0..<streams { sum += normalizedHidden[stream * hiddenDim + column] }
+                return sum / Float(streams)
+            }, count: hiddenDim, "MTP hidden mean")
         let projectedHidden = try MTPBF16.rounded(
             fcHidden(collapsed), count: hiddenDim, "MTP fc_hidden"
         )
@@ -178,7 +179,7 @@ enum MTPHyperConnectionMixer {
     ) throws -> MTPHCRead {
         let wide = hiddenDim * streams
         guard hiddenDim > 0, streams > 0, lowRank > 0,
-              residual.count == wide, norm.count == wide
+            residual.count == wide, norm.count == wide
         else { throw MTPError.invalidShape("MTP mixer HC read") }
         var normalized = [Float](repeating: 0, count: wide)
         for stream in 0..<streams {
@@ -213,7 +214,7 @@ enum MTPHyperConnectionMixer {
     ) throws -> [Float] {
         let wide = hiddenDim * streams
         guard hiddenDim > 0, streams > 0,
-              residual.count == wide, normalized.count == wide, blockOutput.count == hiddenDim
+            residual.count == wide, normalized.count == wide, blockOutput.count == hiddenDim
         else { throw MTPError.invalidShape("MTP HC write") }
         _ = try MTPBF16.rounded(residual, count: wide, "MTP HC write residual")
         _ = try MTPBF16.rounded(normalized, count: wide, "MTP HC write normalized")
@@ -286,15 +287,15 @@ enum MTPDraftQSA {
         let qh = geometry.heads, kvh = geometry.kvHeads, dim = geometry.headDim
         let ih = geometry.indexerHeads, idim = geometry.indexerDim
         guard qh > 0, kvh > 0, dim > 0, ih > 0, idim > 0,
-              geometry.rotaryDim > 0, geometry.rotaryDim <= dim, geometry.rotaryDim % 2 == 0,
-              geometry.compressRatio > 0, geometry.budget > 0, position >= 0,
-              queryGate.count == qh * 2 * dim, keys.count == kvh * dim, values.count == keys.count,
-              indexQuery.count == ih * idim, indexKey.count == idim,
-              queryNorm.count == dim, keyNorm.count == dim,
-              indexQueryNorm.count == idim, indexKeyNorm.count == idim,
-              state.keys.count == position * kvh * dim,
-              state.values.count == state.keys.count,
-              state.indexerKeys.count == position * idim
+            geometry.rotaryDim > 0, geometry.rotaryDim <= dim, geometry.rotaryDim % 2 == 0,
+            geometry.compressRatio > 0, geometry.budget > 0, position >= 0,
+            queryGate.count == qh * 2 * dim, keys.count == kvh * dim, values.count == keys.count,
+            indexQuery.count == ih * idim, indexKey.count == idim,
+            queryNorm.count == dim, keyNorm.count == dim,
+            indexQueryNorm.count == idim, indexKeyNorm.count == idim,
+            state.keys.count == position * kvh * dim,
+            state.values.count == state.keys.count,
+            state.indexerKeys.count == position * idim
         else { throw MTPError.invalidShape("MTP QSA") }
         let checkpoint = state.copy()
         do {
@@ -379,7 +380,8 @@ enum MTPDraftQSA {
                 for column in 0..<dim {
                     var attention = Float.zero
                     for (slot, cell) in selections.enumerated() {
-                        attention += weights[slot] / denominator
+                        attention +=
+                            weights[slot] / denominator
                             * state.values[(cell * kvh + kvHead) * dim + column]
                     }
                     let gate = 1 / (1 + exp(-queries[queryBase + dim + column]))

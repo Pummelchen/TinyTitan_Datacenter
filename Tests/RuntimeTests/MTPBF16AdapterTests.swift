@@ -79,17 +79,19 @@ final class MTPBF16AdapterTests: XCTestCase {
         missing.removeValue(forKey: "mtp.fc_hidden.weight")
         let missingFixture = try MTPAdapterFixture.source(shapes: missing)
         defer { missingFixture.cleanup() }
-        XCTAssertThrowsError(try MTPBF16TensorAdapter(
-            sourceRoot: missingFixture.root, expectedShapes: MTPAdapterFixture.smallShapes
-        ))
+        XCTAssertThrowsError(
+            try MTPBF16TensorAdapter(
+                sourceRoot: missingFixture.root, expectedShapes: MTPAdapterFixture.smallShapes
+            ))
 
         let nonBF16Fixture = try MTPAdapterFixture.source(
             shapes: MTPAdapterFixture.smallShapes, nonBF16Name: "mtp.fc_hidden.weight"
         )
         defer { nonBF16Fixture.cleanup() }
-        XCTAssertThrowsError(try MTPBF16TensorAdapter(
-            sourceRoot: nonBF16Fixture.root, expectedShapes: MTPAdapterFixture.smallShapes
-        ))
+        XCTAssertThrowsError(
+            try MTPBF16TensorAdapter(
+                sourceRoot: nonBF16Fixture.root, expectedShapes: MTPAdapterFixture.smallShapes
+            ))
 
         let corruptFixture = try MTPAdapterFixture.source(shapes: MTPAdapterFixture.smallShapes)
         defer { corruptFixture.cleanup() }
@@ -97,9 +99,10 @@ final class MTPBF16AdapterTests: XCTestCase {
         var bytes = try Data(contentsOf: payload)
         bytes[bytes.count - 1] ^= 0xFF
         try bytes.write(to: payload)
-        XCTAssertThrowsError(try MTPBF16TensorAdapter(
-            sourceRoot: corruptFixture.root, expectedShapes: MTPAdapterFixture.smallShapes
-        ))
+        XCTAssertThrowsError(
+            try MTPBF16TensorAdapter(
+                sourceRoot: corruptFixture.root, expectedShapes: MTPAdapterFixture.smallShapes
+            ))
     }
 
     func testMissingAndDigestCorruptPackagesAreRejected() throws {
@@ -107,9 +110,10 @@ final class MTPBF16AdapterTests: XCTestCase {
         missing.removeValue(forKey: "mtp.fc_hidden.weight")
         let missingFixture = try MTPAdapterFixture.package(shapes: missing)
         defer { missingFixture.cleanup() }
-        XCTAssertThrowsError(try MTPBF16TensorAdapter(
-            packageRoot: missingFixture.root, expectedShapes: MTPAdapterFixture.smallShapes
-        ))
+        XCTAssertThrowsError(
+            try MTPBF16TensorAdapter(
+                packageRoot: missingFixture.root, expectedShapes: MTPAdapterFixture.smallShapes
+            ))
 
         let corruptFixture = try MTPAdapterFixture.package(shapes: MTPAdapterFixture.smallShapes)
         defer { corruptFixture.cleanup() }
@@ -117,9 +121,10 @@ final class MTPBF16AdapterTests: XCTestCase {
         var bytes = try Data(contentsOf: payload)
         bytes[0] ^= 0xFF
         try bytes.write(to: payload)
-        XCTAssertThrowsError(try MTPBF16TensorAdapter(
-            packageRoot: corruptFixture.root, expectedShapes: MTPAdapterFixture.smallShapes
-        ))
+        XCTAssertThrowsError(
+            try MTPBF16TensorAdapter(
+                packageRoot: corruptFixture.root, expectedShapes: MTPAdapterFixture.smallShapes
+            ))
     }
 
     func testPrimitiveAdapterRunsPreFCWithRealBF16MatrixReads() throws {
@@ -127,7 +132,9 @@ final class MTPBF16AdapterTests: XCTestCase {
         let fixture = try MTPAdapterFixture.source(shapes: shapes, identityMatrices: true)
         defer { fixture.cleanup() }
         let adapter = try MTPBF16TensorAdapter(sourceRoot: fixture.root, expectedShapes: shapes)
-        XCTAssertEqual(try adapter.read(named: "mtp.fc_hidden.weight", offset: 0, length: 5_120), fixture.payload(name: "mtp.fc_hidden.weight").prefix(5_120))
+        XCTAssertEqual(
+            try adapter.read(named: "mtp.fc_hidden.weight", offset: 0, length: 5_120),
+            fixture.payload(name: "mtp.fc_hidden.weight").prefix(5_120))
         XCTAssertEqual(try adapter.gemv(named: "mtp.fc_embedding.weight", input: [1] + [Float](repeating: 0, count: 2_559)).first, 1)
         let primitives = MTPDraftPrimitiveAdapter(tensors: adapter)
         var hidden = [Float](repeating: 0, count: 10_240)
@@ -168,7 +175,7 @@ final class MTPBF16AdapterTests: XCTestCase {
     func testPrimitiveAdapterWritesBothLayerHyperConnectionsWithRealBF16Injection() throws {
         let shapes = [
             "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight": [4, 10_240],
-            "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight": [4, 10_240],
+            "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight": [4, 10_240]
         ]
         let fixture = try MTPAdapterFixture.source(shapes: shapes)
         defer { fixture.cleanup() }
@@ -201,18 +208,22 @@ final class MTPBF16AdapterTests: XCTestCase {
             "mtp.layers.0.self_attn.k_norm.weight": [8],
             "mtp.layers.0.self_attn.indexer.index_qk_proj.weight": [8, 2],
             "mtp.layers.0.self_attn.indexer.q_layernorm.weight": [4],
-            "mtp.layers.0.self_attn.indexer.k_layernorm.weight": [4],
+            "mtp.layers.0.self_attn.indexer.k_layernorm.weight": [4]
         ]
         let overrides = [
             "mtp.layers.0.self_attn.q_proj.weight": Data(count: 16 * 2 * 2),
             "mtp.layers.0.self_attn.k_proj.weight": Data(count: 8 * 2 * 2),
             "mtp.layers.0.self_attn.indexer.index_qk_proj.weight": Data(count: 8 * 2 * 2),
-            "mtp.layers.0.self_attn.v_proj.weight": adapterMatrix(rows: 8, columns: 2, entries: [
-                (0, 0, 1), (1, 1, 1), (2, 0, 0.5),
-            ]),
-            "mtp.layers.0.self_attn.o_proj.weight": adapterMatrix(rows: 2, columns: 8, entries: [
-                (0, 0, 1), (1, 1, 1),
-            ]),
+            "mtp.layers.0.self_attn.v_proj.weight": adapterMatrix(
+                rows: 8, columns: 2,
+                entries: [
+                    (0, 0, 1), (1, 1, 1), (2, 0, 0.5)
+                ]),
+            "mtp.layers.0.self_attn.o_proj.weight": adapterMatrix(
+                rows: 2, columns: 8,
+                entries: [
+                    (0, 0, 1), (1, 1, 1)
+                ])
         ]
         let fixture = try MTPAdapterFixture.source(shapes: shapes, overrides: overrides)
         defer { fixture.cleanup() }
@@ -238,11 +249,13 @@ final class MTPBF16AdapterTests: XCTestCase {
             "mtp.layers.0.mlp.shared_expert.gate_proj.weight": [2, 2],
             "mtp.layers.0.mlp.shared_expert.up_proj.weight": [2, 2],
             "mtp.layers.0.mlp.shared_expert.down_proj.weight": [2, 2],
-            "mtp.layers.0.mlp.shared_expert_gate.weight": [1, 2],
+            "mtp.layers.0.mlp.shared_expert_gate.weight": [1, 2]
         ]
-        let gateUp = adapterMatrix(rows: 8, columns: 2, entries: [
-            (0, 0, 1), (2, 0, 2),
-        ])
+        let gateUp = adapterMatrix(
+            rows: 8, columns: 2,
+            entries: [
+                (0, 0, 1), (2, 0, 2)
+            ])
         let down = adapterMatrix(rows: 4, columns: 2, entries: [(0, 0, 1)])
         let router = adapterMatrix(rows: 2, columns: 2, entries: [(1, 0, -100)])
         let fixture = try MTPAdapterFixture.source(
@@ -254,7 +267,7 @@ final class MTPBF16AdapterTests: XCTestCase {
                 "mtp.layers.0.mlp.shared_expert.gate_proj.weight": Data(count: 2 * 2 * 2),
                 "mtp.layers.0.mlp.shared_expert.up_proj.weight": Data(count: 2 * 2 * 2),
                 "mtp.layers.0.mlp.shared_expert.down_proj.weight": Data(count: 2 * 2 * 2),
-                "mtp.layers.0.mlp.shared_expert_gate.weight": Data(count: 1 * 2 * 2),
+                "mtp.layers.0.mlp.shared_expert_gate.weight": Data(count: 1 * 2 * 2)
             ]
         )
         defer { fixture.cleanup() }
@@ -364,11 +377,12 @@ private func expectedAdapterHCRead(fixture: MTPAdapterFixture, residual: [Float]
         )
     }
     let column = 0
-    return independentAdapterFP16((0..<4).reduce(Float.zero) { sum, stream in
-        let index = stream * 2_560 + column
-        let gate = independentAdapterFP16(1 / (1 + exp(-mixed[index])))
-        return sum + gate * normalized[index]
-    } / 4)
+    return independentAdapterFP16(
+        (0..<4).reduce(Float.zero) { sum, stream in
+            let index = stream * 2_560 + column
+            let gate = independentAdapterFP16(1 / (1 + exp(-mixed[index])))
+            return sum + gate * normalized[index]
+        } / 4)
 }
 
 private func adapterDecodedBF16(_ data: Data) -> [Float] {
@@ -417,7 +431,7 @@ private struct MTPAdapterFixture {
         "mtp.fc_embedding.weight": [2560, 2560],
         "mtp.fc_hidden.weight": [2560, 2560],
         "mtp.pre_fc_norm_embedding.weight": [2560],
-        "mtp.pre_fc_norm_hidden.weight": [10240],
+        "mtp.pre_fc_norm_hidden.weight": [10240]
     ]
 
     static let hyperConnectionShapes: [String: [Int]] = [
@@ -429,7 +443,7 @@ private struct MTPAdapterFixture {
         "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight": [10240, 320],
         "mtp.layers.0.mlp_hyper_connection.hc_norm.weight": [10240],
         "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight": [320, 10240],
-        "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight": [10240, 320],
+        "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight": [10240, 320]
     ]
 
     func payload(name: String) -> Data { payloads[name] ?? Data() }
@@ -466,14 +480,16 @@ private struct MTPAdapterFixture {
         let tensors = [
             "gate": ["offset": 0, "size": 2048, "dtype": "U32", "shape": [64, 64], "bits": 4],
             "gate_scales": ["offset": 2048, "size": 128, "dtype": "BF16", "shape": [64, 1]],
-            "gate_biases": ["offset": 2176, "size": 128, "dtype": "BF16", "shape": [64, 1]],
+            "gate_biases": ["offset": 2176, "size": 128, "dtype": "BF16", "shape": [64, 1]]
         ]
         let layout: [String: Any] = [
             "expertStride": 16_384, "numLayers": 1, "expertsPerLayer": 1,
-            "layers": [[
-                "layer": 0, "file": "layer_00.bin", "expertsPerLayer": 1,
-                "experts": [["expert": 0, "offset": 0, "size": 2304, "tensors": tensors]],
-            ]],
+            "layers": [
+                [
+                    "layer": 0, "file": "layer_00.bin", "expertsPerLayer": 1,
+                    "experts": [["expert": 0, "offset": 0, "size": 2304, "tensors": tensors]]
+                ]
+            ]
         ]
         let layoutData = try JSONSerialization.data(withJSONObject: layout, options: [.sortedKeys])
         try layoutData.write(to: root.appendingPathComponent("packed_experts/layout.json"))
@@ -481,7 +497,7 @@ private struct MTPAdapterFixture {
             "layer_multipliers": [1, 2, 3], "ngram_heads_offsets": (0..<16).map { $0 },
             "ngram_heads_vocab_sizes": Array(repeating: 1, count: 16), "eos_token_id": 0,
             "ngram_size": 3, "heads_per_ngram": 8, "ple_n_heads": 16, "ple_head_dim": 2,
-            "table_file": "ngram_table.bin", "table_dtype": "float16",
+            "table_file": "ngram_table.bin", "table_dtype": "float16"
         ]
         let pleData = try JSONSerialization.data(withJSONObject: ple, options: [.sortedKeys])
         try pleData.write(to: root.appendingPathComponent("ple_constants.json"))
@@ -490,9 +506,11 @@ private struct MTPAdapterFixture {
         var fileData = [
             "model_weights.bin": model, "packed_experts/layer_00.bin": layer,
             "packed_experts/layout.json": layoutData, "ple_constants.json": pleData,
-            "ngram_table.bin": ngram,
+            "ngram_table.bin": ngram
         ]
-        for path in ["tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json", "tokenizer/config.json", "tokenizer/chat_template.jinja"] {
+        for path in [
+            "tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json", "tokenizer/config.json", "tokenizer/chat_template.jinja"
+        ] {
             let data = Data("{}".utf8)
             try data.write(to: root.appendingPathComponent(path))
             fileData[path] = data
@@ -506,15 +524,17 @@ private struct MTPAdapterFixture {
             "moeIntermediateSize": 64, "numLayers": 1, "numExperts": 1, "vocabSize": 16,
             "numHeads": 24, "numKVHeads": 2, "fullHeadDim": 256,
             "linearNumKHeads": 16, "linearNumVHeads": 48,
-            "linearKeyHeadDim": 128, "linearValueHeadDim": 128,
+            "linearKeyHeadDim": 128, "linearValueHeadDim": 128
         ]
         let manifest: [String: Any] = [
             "magic": "SSDAI", "versionMajor": 1, "versionMinor": 1,
             "modelID": "adapter-fixture", "sourceSnapshotHash": "adapter-source", "arch": arch,
-            "quant": ["routedExpert": [
-                "weightBits": 4, "scheme": "affine", "scaleType": "BF16", "biasType": "BF16", "groupSize": 64,
-            ]],
-            "files": files, "expertsPerLayer": 1, "numLayers": 1, "expertStride": 16_384,
+            "quant": [
+                "routedExpert": [
+                    "weightBits": 4, "scheme": "affine", "scaleType": "BF16", "biasType": "BF16", "groupSize": 64
+                ]
+            ],
+            "files": files, "expertsPerLayer": 1, "numLayers": 1, "expertStride": 16_384
         ]
         let manifestData = try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys])
         try manifestData.write(to: root.appendingPathComponent("manifest.json"))
@@ -522,7 +542,7 @@ private struct MTPAdapterFixture {
         let receipt: [String: Any] = [
             "schemaVersion": 1, "toolVersion": "fixture", "verificationTimestamp": "2026-11-30T00:00:00Z",
             "sourceRevision": "adapter-source", "modelDirectoryPath": root.path,
-            "manifestSha256": Core.Digest.sha256(manifestData).hex, "files": files,
+            "manifestSha256": Core.Digest.sha256(manifestData).hex, "files": files
         ]
         try JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys])
             .write(to: root.appendingPathComponent("verified-install.json"))
@@ -543,23 +563,27 @@ private struct MTPAdapterFixture {
             let offset = UInt64(dense.count)
             dense.append(data)
             dense.append(Data(count: Int(align(UInt64(dense.count), to: 16_384) - UInt64(dense.count))))
-            placements.append(try TensorPlacement(
-                tensor: TensorID(rawValue: name), shape: TensorShape(dimensions: shape.map(UInt64.init)),
-                logicalRange: nil, payloadPath: PackagePath(rawValue: "payloads/dense.bin"),
-                payloadRange: ByteRange(offset: offset, length: UInt64(dense.count) - offset),
-                authoritativeOwner: rank, physicalReplicas: [], consumers: [rank]
-            ))
+            placements.append(
+                try TensorPlacement(
+                    tensor: TensorID(rawValue: name), shape: TensorShape(dimensions: shape.map(UInt64.init)),
+                    logicalRange: nil, payloadPath: PackagePath(rawValue: "payloads/dense.bin"),
+                    payloadRange: ByteRange(offset: offset, length: UInt64(dense.count) - offset),
+                    authoritativeOwner: rank, physicalReplicas: [], consumers: [rank]
+                ))
         }
         try dense.write(to: root.appendingPathComponent("payloads/dense.bin"))
         let path = try PackagePath(rawValue: "payloads/dense.bin")
-        let receipt = PackageReceipt(sourceDigest: Core.Digest.sha256(Data("source".utf8)), fileDigests: [
-            path: Core.Digest.sha256(dense),
-        ])
+        let receipt = PackageReceipt(
+            sourceDigest: Core.Digest.sha256(Data("source".utf8)),
+            fileDigests: [
+                path: Core.Digest.sha256(dense)
+            ])
         let nodes = try (1...4).map { try NodeID(name: "node\($0)") }
         let node = nodes[0]
-        let placeholders = Dictionary(uniqueKeysWithValues: nodes.map {
-            ($0, Core.Digest.sha256(Data([UInt8($0.rank.rawValue)])))
-        })
+        let placeholders = Dictionary(
+            uniqueKeysWithValues: nodes.map {
+                ($0, Core.Digest.sha256(Data([UInt8($0.rank.rawValue)])))
+            })
         let provisionalIdentity = try ClusterIdentity(
             protocolVersion: 2, packageFormatVersion: NodePackageManifest.currentFormatVersion,
             modelIdentity: "adapter-fixture", topologyIdentity: "test",

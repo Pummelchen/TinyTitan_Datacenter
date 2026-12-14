@@ -42,7 +42,9 @@ final class UnshardedWeightStoreTests: XCTestCase {
         XCTAssertEqual(normValues.count, 2)
 
         let expert = try store.readWholeExpert(layer: 0, expert: 0)
-        XCTAssertEqual(Set(expert.tensors.keys), ["gate", "gate_scales", "gate_biases", "up", "up_scales", "up_biases", "down", "down_scales", "down_biases"])
+        XCTAssertEqual(
+            Set(expert.tensors.keys),
+            ["gate", "gate_scales", "gate_biases", "up", "up_scales", "up_biases", "down", "down_scales", "down_biases"])
         XCTAssertEqual(expert.tensors["gate"], fixtureBytes(root: root, layer: 0, expert: 0, tensor: "gate"))
         XCTAssertEqual(store.packedExpertReads, 1)
         _ = try store.readWholeExpert(layer: 0, expert: 0)

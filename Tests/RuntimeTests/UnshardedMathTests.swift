@@ -56,8 +56,10 @@ final class UnshardedMathTests: XCTestCase {
         for lane in 0..<64 { tile[lane] = UInt8(lane) }
         let scaleBits = UInt16(Float(0.03125).bitPattern >> 16)
         let biasBits = UInt16(Float(-0.125).bitPattern >> 16)
-        tile[64] = UInt8(scaleBits & 0xff); tile[65] = UInt8(scaleBits >> 8)
-        tile[66] = UInt8(biasBits & 0xff); tile[67] = UInt8(biasBits >> 8)
+        tile[64] = UInt8(scaleBits & 0xff)
+        tile[65] = UInt8(scaleBits >> 8)
+        tile[66] = UInt8(biasBits & 0xff)
+        tile[67] = UInt8(biasBits >> 8)
         let input = (0..<64).map { Float(Float16(Float($0 % 9) * 0.125 - 0.5)) }
         var lanes: [Float] = []
         for lane in 0..<32 {

@@ -78,9 +78,10 @@ final class MTPK1TransactionTests: XCTestCase {
         let state = MTPDraftState()
         let transaction = MTPK1Transaction(state: state)
 
-        XCTAssertThrowsError(try transaction.draft {
-            try Self.draft(state: state, token: 0, vocabularySize: 2, logits: [.infinity, 0])
-        })
+        XCTAssertThrowsError(
+            try transaction.draft {
+                try Self.draft(state: state, token: 0, vocabularySize: 2, logits: [.infinity, 0])
+            })
         XCTAssertEqual(state.nextPosition, 0)
         XCTAssertEqual(state.residual, [Float](repeating: 0, count: 10_240))
         XCTAssertEqual(state.qsa.keys, [])
@@ -91,7 +92,7 @@ final class MTPK1TransactionTests: XCTestCase {
         let invalidTargets: [[Float]] = [
             [], [0, 1], [0, 0, 0, 0, 0, 0, 0, .nan],
             [0, 0, 0, 0, 0, 0, 0, .infinity],
-            [0, 0, 0, 0, 0, 0, 0, -.infinity],
+            [0, 0, 0, 0, 0, 0, 0, -.infinity]
         ]
         for targetLogits in invalidTargets {
             let state = MTPDraftState()
@@ -128,10 +129,11 @@ final class MTPK1TransactionTests: XCTestCase {
         let state = MTPDraftState()
         let transaction = MTPK1Transaction(state: state)
 
-        XCTAssertThrowsError(try transaction.draft {
-            _ = try Self.draft(state: state, token: 7, vocabularySize: 8)
-            throw Failure.forced
-        })
+        XCTAssertThrowsError(
+            try transaction.draft {
+                _ = try Self.draft(state: state, token: 7, vocabularySize: 8)
+                throw Failure.forced
+            })
         XCTAssertEqual(state.nextPosition, 0)
         XCTAssertEqual(state.residual, [Float](repeating: 0, count: 10_240))
         XCTAssertEqual(state.qsa.keys, [])

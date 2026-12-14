@@ -47,14 +47,16 @@ extension PrefillExecution {
                 slab.append(q4Row(up, upScales, upBiases, row: row, columns: columns))
             }
             let downOffset = slab.count
-            slab.append(q4Matrix(
-                try tensor(expert, "down"), try tensor(expert, "down_scales"),
-                try tensor(expert, "down_biases"), rows: columns, columns: channels
-            ))
-            descriptors.append(PrefillExpertSliceDescriptor(
-                gateUpByteOffset: UInt64(gateUpOffset), downByteOffset: UInt64(downOffset),
-                expertID: UInt32(expertID), channelCount: UInt32(channels)
-            ))
+            slab.append(
+                q4Matrix(
+                    try tensor(expert, "down"), try tensor(expert, "down_scales"),
+                    try tensor(expert, "down_biases"), rows: columns, columns: channels
+                ))
+            descriptors.append(
+                PrefillExpertSliceDescriptor(
+                    gateUpByteOffset: UInt64(gateUpOffset), downByteOffset: UInt64(downOffset),
+                    expertID: UInt32(expertID), channelCount: UInt32(channels)
+                ))
         }
         let plan = try PrefillExpertBatchPlan(
             tokenRoutes: routes.map { tokenRoutes in
@@ -92,13 +94,13 @@ extension PrefillExecution {
         }
         for stem in ["gate", "up"] {
             guard expert.tensors[stem]?.count == gateUpWeights.partialValue,
-                  expert.tensors["\(stem)_scales"]?.count == gateUpAffine.partialValue,
-                  expert.tensors["\(stem)_biases"]?.count == gateUpAffine.partialValue
+                expert.tensors["\(stem)_scales"]?.count == gateUpAffine.partialValue,
+                expert.tensors["\(stem)_biases"]?.count == gateUpAffine.partialValue
             else { throw PrefillExecutionError.invalidShape("Q4 \(stem) tensor size") }
         }
         guard expert.tensors["down"]?.count == downWeights.partialValue,
-              expert.tensors["down_scales"]?.count == downAffine.partialValue,
-              expert.tensors["down_biases"]?.count == downAffine.partialValue
+            expert.tensors["down_scales"]?.count == downAffine.partialValue,
+            expert.tensors["down_biases"]?.count == downAffine.partialValue
         else { throw PrefillExecutionError.invalidShape("Q4 down tensor size") }
     }
 

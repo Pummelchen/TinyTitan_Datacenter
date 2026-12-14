@@ -199,7 +199,7 @@ public enum UnshardedMath {
     ) throws -> [Float] {
         let groups = columns / 64
         guard rows >= 0, columns > 0, columns % 64 == 0, input.count == columns,
-              tiles.count == rows * groups * 68
+            tiles.count == rows * groups * 68
         else { throw UnshardedMathError.invalidShape }
         let rounded = input.map { Float(Float16($0)) }
         return try (0..<rows).map { row in
@@ -212,7 +212,8 @@ public enum UnshardedMath {
                 for lane in 0..<32 {
                     let column = group * 64 + lane * 2
                     let x0 = rounded[column], x1 = rounded[column + 1]
-                    let dot = Float(tiles[base + lane * 2]) * x0
+                    let dot =
+                        Float(tiles[base + lane * 2]) * x0
                         + Float(tiles[base + lane * 2 + 1]) * x1
                     lanes[lane] = fma(bias, x0 + x1, fma(scale, dot, lanes[lane]))
                 }

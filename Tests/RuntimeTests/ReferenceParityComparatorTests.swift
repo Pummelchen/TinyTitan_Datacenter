@@ -47,7 +47,9 @@ final class ReferenceParityComparatorTests: XCTestCase {
         XCTAssertEqual(try ReferenceParityComparator.firstDivergence(expected: expected, actual: actual), "position coverage differs")
         actual = expected
         actual.positions[0].tensors.removeFirst()
-        XCTAssertTrue(try ReferenceParityComparator.firstDivergence(expected: expected, actual: actual)?.hasPrefix("position 1 tensor coverage differs") == true)
+        XCTAssertTrue(
+            try ReferenceParityComparator.firstDivergence(expected: expected, actual: actual)?.hasPrefix(
+                "position 1 tensor coverage differs") == true)
     }
 
     func testCoverageDiagnosticNamesMissingAndUnexpectedTensors() throws {
@@ -94,15 +96,17 @@ final class ReferenceParityComparatorTests: XCTestCase {
     private static func capture() -> ReferenceCapture {
         ReferenceCapture(
             promptTokenIDs: [10, 11], generatedTokenIDs: [12],
-            positions: [ReferencePosition(
-                position: 1, inputTokenID: 11,
-                tensors: [
-                    ReferenceTensor(name: "activation", quantity: .fp16, values: [1, 2]),
-                    ReferenceTensor(name: "logits", quantity: .logits, values: [1, 3]),
-                ],
-                routes: [2: [0, 1]], qsa: [3: [2, 4]],
-                ple: PLEParityDecision(inputTokenID: 11, rowIDs: [4, 8])
-            )]
+            positions: [
+                ReferencePosition(
+                    position: 1, inputTokenID: 11,
+                    tensors: [
+                        ReferenceTensor(name: "activation", quantity: .fp16, values: [1, 2]),
+                        ReferenceTensor(name: "logits", quantity: .logits, values: [1, 3])
+                    ],
+                    routes: [2: [0, 1]], qsa: [3: [2, 4]],
+                    ple: PLEParityDecision(inputTokenID: 11, rowIDs: [4, 8])
+                )
+            ]
         )
     }
 }

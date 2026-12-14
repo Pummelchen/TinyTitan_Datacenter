@@ -56,11 +56,11 @@ public final class ExpertQ3Store: @unchecked Sendable {
         let manifestURL = packageRoot.appendingPathComponent(Self.manifestFileName)
         let binURL = packageRoot.appendingPathComponent(Self.binaryFileName)
         guard FileManager.default.fileExists(atPath: manifestURL.path),
-              FileManager.default.fileExists(atPath: binURL.path),
-              let data = try? Data(contentsOf: manifestURL),
-              let decoded = try? JSONDecoder().decode(ExpertQ3Manifest.self, from: data),
-              decoded.formatVersion == 1,
-              let r = try? NVMeSliceReader(fileURL: binURL, metalDevice: metalDevice)
+            FileManager.default.fileExists(atPath: binURL.path),
+            let data = try? Data(contentsOf: manifestURL),
+            let decoded = try? JSONDecoder().decode(ExpertQ3Manifest.self, from: data),
+            decoded.formatVersion == 1,
+            let r = try? NVMeSliceReader(fileURL: binURL, metalDevice: metalDevice)
         else { return nil }
         self.manifest = decoded
         self.slotByteStride = decoded.slotByteStride
@@ -165,8 +165,8 @@ public final class ExpertQ3Store: @unchecked Sendable {
             guard name.hasPrefix("routed.layer.") else { continue }
             let parts = name.split(separator: ".")
             guard parts.count == 5,
-                  let layer = UInt8(parts[2]),
-                  let expert = UInt16(parts[4])
+                let layer = UInt8(parts[2]),
+                let expert = UInt16(parts[4])
             else { continue }
             let q4Len = Int(p.payloadRange.length)
             let channels: Int
@@ -231,10 +231,11 @@ public final class ExpertQ3Store: @unchecked Sendable {
                 }
             }
 
-            entries.append(ExpertQ3Entry(
-                layer: layer, expert: expert, channelCount: channels,
-                byteOffset: currentOffset, byteLength: q3Len
-            ))
+            entries.append(
+                ExpertQ3Entry(
+                    layer: layer, expert: expert, channelCount: channels,
+                    byteOffset: currentOffset, byteLength: q3Len
+                ))
             currentOffset += UInt64(q3Len)
         }
 

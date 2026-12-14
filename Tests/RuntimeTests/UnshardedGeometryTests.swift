@@ -45,21 +45,25 @@ final class UnshardedGeometryTests: XCTestCase {
     }
 
     func testGeometryRejectsMissingEOSAndInconsistentMask() throws {
-        XCTAssertThrowsError(try Qwen38Geometry(
-            manifestData: Self.manifest(),
-            tokenizerConfigData: Data("{}".utf8),
-            pleConstantsData: Self.pleConstants()
-        )) { XCTAssertEqual($0 as? Qwen38GeometryError, .missingTokenizerEOS) }
+        XCTAssertThrowsError(
+            try Qwen38Geometry(
+                manifestData: Self.manifest(),
+                tokenizerConfigData: Data("{}".utf8),
+                pleConstantsData: Self.pleConstants()
+            )
+        ) { XCTAssertEqual($0 as? Qwen38GeometryError, .missingTokenizerEOS) }
 
         var manifest = Self.manifestObject()
         var arch = try XCTUnwrap(manifest["arch"] as? [String: Any])
         arch["fullAttentionLayerMask"] = Array(repeating: 1, count: 48)
         manifest["arch"] = arch
-        XCTAssertThrowsError(try Qwen38Geometry(
-            manifestData: JSONSerialization.data(withJSONObject: manifest),
-            tokenizerConfigData: Data("{\"eos_token\":\"<|im_end|>\"}".utf8),
-            pleConstantsData: Self.pleConstants()
-        )) { XCTAssertEqual($0 as? Qwen38GeometryError, .inconsistentLayerMask) }
+        XCTAssertThrowsError(
+            try Qwen38Geometry(
+                manifestData: JSONSerialization.data(withJSONObject: manifest),
+                tokenizerConfigData: Data("{\"eos_token\":\"<|im_end|>\"}".utf8),
+                pleConstantsData: Self.pleConstants()
+            )
+        ) { XCTAssertEqual($0 as? Qwen38GeometryError, .inconsistentLayerMask) }
     }
 
     static func manifest() throws -> Data {
@@ -103,8 +107,8 @@ final class UnshardedGeometryTests: XCTestCase {
                 "pleNgramSize": 3,
                 "routerNormTopK": true,
                 "sharedExpertGated": true,
-                "tieWordEmbeddings": false,
-            ],
+                "tieWordEmbeddings": false
+            ]
         ]
     }
 

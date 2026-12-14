@@ -337,8 +337,16 @@ public final class DistributedLayerExecutor {
 
     public func resetStepDurations() {
         accumulatedStepNanoseconds.removeAll(keepingCapacity: true)
-        fastGdnNs = 0; fastQsaNs = 0; fastAttnARNs = 0; fastRouterNs = 0; fastCachePfNs = 0
-        fastMoEHitNs = 0; fastMoEMissNs = 0; fastMoEARNs = 0; fastSpecHarvNs = 0; fastMissLayers = 0
+        fastGdnNs = 0
+        fastQsaNs = 0
+        fastAttnARNs = 0
+        fastRouterNs = 0
+        fastCachePfNs = 0
+        fastMoEHitNs = 0
+        fastMoEMissNs = 0
+        fastMoEARNs = 0
+        fastSpecHarvNs = 0
+        fastMissLayers = 0
         fastLayerMisses = Array(repeating: 0, count: 48)
         cacheHitTotal = 0
         cacheMissTotal = 0
@@ -370,9 +378,10 @@ public final class DistributedLayerExecutor {
     }
 
     public func stepDurationSnapshot() -> [String: Double] {
-        Dictionary(uniqueKeysWithValues: accumulatedStepNanoseconds.map {
-            ($0.key.rawValue, Double($0.value) / 1_000_000_000.0)
-        })
+        Dictionary(
+            uniqueKeysWithValues: accumulatedStepNanoseconds.map {
+                ($0.key.rawValue, Double($0.value) / 1_000_000_000.0)
+            })
     }
 
     public init(
@@ -412,7 +421,8 @@ public final class DistributedLayerExecutor {
     ) {
         let slack = SynchronizedGlobalExpertCache.defaultUnifiedDualPoolSlack
         let total = dualPool.totalCapacity
-        let unifiedLimit = (slack > 0 && min(dualPool.narrowCapacity, dualPool.wideCapacity) > slack * 2)
+        let unifiedLimit =
+            (slack > 0 && min(dualPool.narrowCapacity, dualPool.wideCapacity) > slack * 2)
             ? (total - slack * 2)
             : nil
         self.init(
@@ -458,7 +468,8 @@ public final class DistributedLayerExecutor {
             let step: DistributedLayerStep = kind == .gdn ? .gdn : .qsa
             let fused = try perform(step, trace: &trace) {
                 try requireShape(residual, Self.hcStreams * Self.hiddenDim, step: .attentionHCRead)
-                let res = kind == .gdn
+                let res =
+                    kind == .gdn
                     ? try concrete.hcReadAndGDN(layer: layer, position: position, residual: residual)
                     : try concrete.hcReadAndQSA(layer: layer, position: position, residual: residual)
                 try requireHCRead(res.read, step: .attentionHCRead)
@@ -478,12 +489,13 @@ public final class DistributedLayerExecutor {
                 return read
             }
             localAttention = try perform(kind == .gdn ? .gdn : .qsa, trace: &trace) {
-                let output = switch kind {
-                case .gdn:
-                    try backend.localGDN(layer: layer, position: position, input: attentionRead.input)
-                case .qsa:
-                    try backend.localQSA(layer: layer, position: position, input: attentionRead.input)
-                }
+                let output =
+                    switch kind {
+                    case .gdn:
+                        try backend.localGDN(layer: layer, position: position, input: attentionRead.input)
+                    case .qsa:
+                        try backend.localQSA(layer: layer, position: position, input: attentionRead.input)
+                    }
                 try requireBlock(output, step: kind == .gdn ? .gdn : .qsa)
                 return output
             }
@@ -615,7 +627,8 @@ public final class DistributedLayerExecutor {
                 try requireBlock(output, step: .routedQ4Partial)
                 return output
             }
-            routedActivations = try observeRoutedActivations
+            routedActivations =
+                try observeRoutedActivations
                 ? perform(.routedActivationObservation, trace: &trace) {
                     try routedActivationObservation(layer: layerID, slices: routedSlices)
                 }
@@ -695,14 +708,14 @@ public final class DistributedLayerExecutor {
             } else if !prof && megaChunkCfg >= 2 {
                 // Promote `nextMegaChunk` if we just crossed a chunk boundary!
                 if let active = activeMegaChunk,
-                   (active.position != position || layer < active.startLayer || layer >= active.startLayer + active.count)
+                    active.position != position || layer < active.startLayer || layer >= active.startLayer + active.count
                 {
                     activeMegaChunk = nil
                 }
                 if activeMegaChunk == nil,
-                   let nextC = nextMegaChunk,
-                   nextC.position == position,
-                   nextC.startLayer == layer
+                    let nextC = nextMegaChunk,
+                    nextC.position == position,
+                    nextC.startLayer == layer
                 {
                     activeMegaChunk = nextC
                     nextMegaChunk = nil
@@ -711,12 +724,12 @@ public final class DistributedLayerExecutor {
                 // pre-committed during `ple.fused_l0_kv`, or build `[1..<min(48, 1+chunk)]`!
                 // On Layer 2 (when Layer 1 DID consume `pendingFusedPLEAndGDN1CB`), start MegaChunk at Layer 2!
                 if activeMegaChunk == nil,
-                   ((layer == 1 && concrete.additionalState.pendingFusedPLEAndGDN1CB == nil) || layer == 2)
+                    (layer == 1 && concrete.additionalState.pendingFusedPLEAndGDN1CB == nil) || layer == 2
                 {
                     if layer == 1,
-                       let pre1 = concrete.consumePendingDecodeMegaChunk1(),
-                       pre1.position == position,
-                       pre1.startLayer == 1
+                        let pre1 = concrete.consumePendingDecodeMegaChunk1(),
+                        pre1.position == position,
+                        pre1.startLayer == 1
                     {
                         activeMegaChunk = pre1
                     } else {
@@ -728,9 +741,9 @@ public final class DistributedLayerExecutor {
                 }
 
                 if let chunk = activeMegaChunk,
-                   chunk.position == position,
-                   layer >= chunk.startLayer,
-                   layer < chunk.startLayer + chunk.count
+                    chunk.position == position,
+                    layer >= chunk.startLayer,
+                    layer < chunk.startLayer + chunk.count
                 {
                     let idxInChunk = layer - chunk.startLayer
                     let ticket = chunk.layers[idxInChunk]
@@ -748,15 +761,16 @@ public final class DistributedLayerExecutor {
                             ticket: ticket,
                             position: position,
                             commandBuffer: chunk.commandBuffer,
-                            whileGPUWaiting: shouldPreCommitNextChunk ? {
-                                let nCount = min(megaChunkCfg, 48 - nextChunkStart)
-                                self.nextMegaChunk = try concrete.makeAndCommitDecodeMegaChunk(
-                                    startLayer: nextChunkStart,
-                                    count: nCount,
-                                    position: position,
-                                    firstPendingMLPWriteLayer: nextChunkStart - 1
-                                )
-                            } : nil
+                            whileGPUWaiting: shouldPreCommitNextChunk
+                                ? {
+                                    let nCount = min(megaChunkCfg, 48 - nextChunkStart)
+                                    self.nextMegaChunk = try concrete.makeAndCommitDecodeMegaChunk(
+                                        startLayer: nextChunkStart,
+                                        count: nCount,
+                                        position: position,
+                                        firstPendingMLPWriteLayer: nextChunkStart - 1
+                                    )
+                                } : nil
                         )
                     } catch let e as DistributedLayerError {
                         throw e
@@ -809,7 +823,8 @@ public final class DistributedLayerExecutor {
                     cacheMissTotal &+= UInt64(missCount)
                     if fa { recordFastAuditLayerMisses(layer: layer, count: missCount) }
 
-                    let remainingMisses = missCount > 0
+                    let remainingMisses =
+                        missCount > 0
                         ? concrete.trySatisfyCompletedPrefetches(layer: layer, slices: scratchRoutedSlices)
                         : 0
                     let t4 = fa ? DispatchTime.now().uptimeNanoseconds : 0
@@ -868,15 +883,15 @@ public final class DistributedLayerExecutor {
             var activePreCommittedLayer: PreCommittedLayerAttnRouterCB? = nil
             if !prof {
                 if layer == 1,
-                   concrete.additionalState.pendingFusedPLEAndGDN1CB == nil,
-                   let pre1 = concrete.consumePendingPreCommittedLayer1(),
-                   pre1.layer == 1,
-                   pre1.position == position
+                    concrete.additionalState.pendingFusedPLEAndGDN1CB == nil,
+                    let pre1 = concrete.consumePendingPreCommittedLayer1(),
+                    pre1.layer == 1,
+                    pre1.position == position
                 {
                     activePreCommittedLayer = pre1
                 } else if let preN = preCommittedNextLayerCB,
-                          preN.layer == layer,
-                          preN.position == position
+                    preN.layer == layer,
+                    preN.position == position
                 {
                     activePreCommittedLayer = preN
                 }
@@ -901,9 +916,9 @@ public final class DistributedLayerExecutor {
                         }
                     )
                 } else if kind == .gdn,
-                   let readyGDN = preEncodedNextGDNCB,
-                   readyGDN.layer == layer,
-                   readyGDN.position == position
+                    let readyGDN = preEncodedNextGDNCB,
+                    readyGDN.layer == layer,
+                    readyGDN.position == position
                 {
                     preEncodedNextGDNCB = nil
                     attnBuf = try concrete.commitPreEncodedGDNGPUBuffer(
@@ -915,9 +930,9 @@ public final class DistributedLayerExecutor {
                         }
                     )
                 } else if kind == .qsa,
-                          let readyQSA = preEncodedNextQSACB,
-                          readyQSA.layer == layer,
-                          readyQSA.position == position
+                    let readyQSA = preEncodedNextQSACB,
+                    readyQSA.layer == layer,
+                    readyQSA.position == position
                 {
                     preEncodedNextQSACB = nil
                     attnBuf = try concrete.commitPreEncodedQSAGPUBuffer(
@@ -931,7 +946,8 @@ public final class DistributedLayerExecutor {
                 } else {
                     preEncodedNextGDNCB = nil
                     preEncodedNextQSACB = nil
-                    attnBuf = kind == .gdn
+                    attnBuf =
+                        kind == .gdn
                         ? try concrete.hcReadAndGDNGPUBuffer(
                             layer: layer, position: position,
                             pendingMLPWriteLayer: pendingMLPWriteLayer, pendingMOEBuf: pendingMOEBuf,
@@ -1030,7 +1046,8 @@ public final class DistributedLayerExecutor {
             cacheMissTotal &+= UInt64(missCount)
             if fa { recordFastAuditLayerMisses(layer: layer, count: missCount) }
             let sharedSlice = try layout.sharedSlice(layer: layerID, rank: rank)
-            let remainingMisses = missCount > 0
+            let remainingMisses =
+                missCount > 0
                 ? concrete.trySatisfyCompletedPrefetches(layer: layer, slices: scratchRoutedSlices)
                 : 0
             let t4 = fa ? DispatchTime.now().uptimeNanoseconds : 0
@@ -1040,26 +1057,28 @@ public final class DistributedLayerExecutor {
             let canPreEncodeNext = layer >= 1 && (layer + 1 < 48)
             let moeOutTarget = concrete.state.moePartialOut
             var asyncSpecProbe: (cb: MTLCommandBuffer, ticket: UInt64)? = nil
-            let preEncodeNextClosure: (() throws -> Void)? = canPreEncodeNext ? {
-                let commitNow = remainingMisses == 0
-                if !prof,
-                   let preNext = try concrete.makeAndCommitLayerAttnRouterCB(
-                    layer: layer + 1, position: position, pendingMLPWriteLayer: layer,
-                    commitImmediately: commitNow
-                   )
-                {
-                    self.preCommittedNextLayerCB = preNext
-                } else if nextIsGDN {
-                    let nextCB = try concrete.makePreEncodedGDNCB(
-                        layer: layer + 1, pendingMLPWriteLayer: layer, pendingMOEBuf: moeOutTarget
-                    )
-                    self.preEncodedNextGDNCB = (layer: layer + 1, position: position, cb: nextCB)
-                } else if let nextQSA = try concrete.makePreEncodedQSACB(
-                    layer: layer + 1, position: position, pendingMLPWriteLayer: layer, pendingMOEBuf: moeOutTarget
-                ) {
-                    self.preEncodedNextQSACB = (layer: layer + 1, position: position, cb: nextQSA)
-                }
-            } : nil
+            let preEncodeNextClosure: (() throws -> Void)? =
+                canPreEncodeNext
+                ? {
+                    let commitNow = remainingMisses == 0
+                    if !prof,
+                        let preNext = try concrete.makeAndCommitLayerAttnRouterCB(
+                            layer: layer + 1, position: position, pendingMLPWriteLayer: layer,
+                            commitImmediately: commitNow
+                        )
+                    {
+                        self.preCommittedNextLayerCB = preNext
+                    } else if nextIsGDN {
+                        let nextCB = try concrete.makePreEncodedGDNCB(
+                            layer: layer + 1, pendingMLPWriteLayer: layer, pendingMOEBuf: moeOutTarget
+                        )
+                        self.preEncodedNextGDNCB = (layer: layer + 1, position: position, cb: nextCB)
+                    } else if let nextQSA = try concrete.makePreEncodedQSACB(
+                        layer: layer + 1, position: position, pendingMLPWriteLayer: layer, pendingMOEBuf: moeOutTarget
+                    ) {
+                        self.preEncodedNextQSACB = (layer: layer + 1, position: position, cb: nextQSA)
+                    }
+                } : nil
             if remainingMisses > 0 {
                 moeBuf = try concrete.executeDecodeMoEWithAsyncMissesGPUBuffer(
                     layer: layer, slices: scratchRoutedSlices, sharedSlice: sharedSlice,
@@ -1176,7 +1195,8 @@ public final class DistributedLayerExecutor {
             concrete.prefetchExpertKeys(predicted)
         }
         let moeBuf: MTLBuffer
-        let remainingMisses = missCount > 0
+        let remainingMisses =
+            missCount > 0
             ? concrete.trySatisfyCompletedPrefetches(layer: layer, slices: routedSlices)
             : 0
         var asyncSpecProbe: (cb: MTLCommandBuffer, ticket: UInt64)? = nil
@@ -1318,11 +1338,12 @@ public final class DistributedLayerExecutor {
     public func captureFullState() throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        return try encoder.encode(DistributedLayerExecutorState(
-            backendState: try backend.captureFullState(),
-            cacheState: cache.captureFullState(),
-            lastTrace: lastTrace
-        ))
+        return try encoder.encode(
+            DistributedLayerExecutorState(
+                backendState: try backend.captureFullState(),
+                cacheState: cache.captureFullState(),
+                lastTrace: lastTrace
+            ))
     }
 
     public func validateFullState(_ data: Data) throws {
@@ -1337,9 +1358,10 @@ public final class DistributedLayerExecutor {
     public func captureCheckpointState() throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        return try encoder.encode(DistributedLayerExecutorState(
-            backendState: nil, cacheState: cache.captureFullState(), lastTrace: lastTrace
-        ))
+        return try encoder.encode(
+            DistributedLayerExecutorState(
+                backendState: nil, cacheState: cache.captureFullState(), lastTrace: lastTrace
+            ))
     }
 
     public func validateCheckpointState(_ data: Data) throws {
@@ -1394,7 +1416,7 @@ public final class DistributedLayerExecutor {
         layer: UInt8, slices: [DistributedRoutedSlice]
     ) throws -> [Float16] {
         guard let observing = backend as? DistributedRoutedActivationObserving,
-              let gathering = allReduce as? DistributedRoutedActivationAllGathering
+            let gathering = allReduce as? DistributedRoutedActivationAllGathering
         else { throw DistributedLayerError.observationUnsupported(.routedActivationObservation) }
         let local = try observing.localRoutedActivationsFP16(slices: slices)
         let localValueCount = slices.reduce(0) { $0 + Int($1.slice.channelCount) }
@@ -1492,10 +1514,11 @@ public final class DistributedLayerExecutor {
         } catch {
             let duration = DispatchTime.now().uptimeNanoseconds &- start
             accumulatedStepNanoseconds[step, default: 0] &+= duration
-            trace.append(DistributedLayerTraceEntry(
-                step: step, outcome: .failed, durationNanoseconds: duration,
-                failure: String(describing: error)
-            ))
+            trace.append(
+                DistributedLayerTraceEntry(
+                    step: step, outcome: .failed, durationNanoseconds: duration,
+                    failure: String(describing: error)
+                ))
             if let distributed = error as? DistributedLayerError { throw distributed }
             throw DistributedLayerError.stageFailed(step, String(describing: error))
         }

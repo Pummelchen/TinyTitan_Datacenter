@@ -113,13 +113,15 @@ public final class NVMeSliceReader: @unchecked Sendable {
             DispatchQueue(label: "ttdd.nvme.worker.\($0)", qos: .userInteractive)
         }
         let pfQoSName = ProcessInfo.processInfo.environment["TTDD_PREFETCH_QOS"] ?? "utility"
-        let pfQoS: DispatchQoS = switch pfQoSName {
-        case "userInteractive": .userInteractive
-        case "userInitiated": .userInitiated
-        case "default": .default
-        default: .utility
-        }
-        let pfWorkerCount = min(8, max(1, Int(ProcessInfo.processInfo.environment["TTDD_PREFETCH_WORKERS"] ?? "\(workerCount)") ?? workerCount))
+        let pfQoS: DispatchQoS =
+            switch pfQoSName {
+            case "userInteractive": .userInteractive
+            case "userInitiated": .userInitiated
+            case "default": .default
+            default: .utility
+            }
+        let pfWorkerCount = min(
+            8, max(1, Int(ProcessInfo.processInfo.environment["TTDD_PREFETCH_WORKERS"] ?? "\(workerCount)") ?? workerCount))
         self.prefetchWorkers = (0..<pfWorkerCount).map {
             DispatchQueue(label: "ttdd.nvme.prefetch.\($0)", qos: pfQoS)
         }
@@ -156,7 +158,7 @@ public final class NVMeSliceReader: @unchecked Sendable {
             ioDesc.type = .concurrent
             ioDesc.priority = .high
             if let q = try? device.makeIOCommandQueue(descriptor: ioDesc),
-               let h = try? device.makeIOFileHandle(url: fileURL)
+                let h = try? device.makeIOFileHandle(url: fileURL)
             {
                 self.ioQueue = q
                 self.ioHandle = h
@@ -181,13 +183,14 @@ public final class NVMeSliceReader: @unchecked Sendable {
         let sorted = requests.count > 1 ? requests.sorted { $0.fileOffset < $1.fileOffset } : requests
         guard let ioQueue, let ioHandle else {
             let ptr = buffer.contents()
-            try readBatch(sorted.map {
-                SliceReadRequest(
-                    fileOffset: UInt64($0.fileOffset),
-                    byteCount: $0.byteCount,
-                    destination: ptr.advanced(by: $0.bufferOffset)
-                )
-            })
+            try readBatch(
+                sorted.map {
+                    SliceReadRequest(
+                        fileOffset: UInt64($0.fileOffset),
+                        byteCount: $0.byteCount,
+                        destination: ptr.advanced(by: $0.bufferOffset)
+                    )
+                })
             return
         }
         try autoreleasepool {
@@ -637,9 +640,10 @@ public final class NVMeSliceReader: @unchecked Sendable {
                 handle.group.leave()
             }
             guard let base = self.compStagingBase else {
-                handle.record(NVMeReaderError.lzmeshDecodeFailed(
-                    offset: req.fileOffset, expected: req.lzmeshRawOutputBytes, actual: 0
-                ))
+                handle.record(
+                    NVMeReaderError.lzmeshDecodeFailed(
+                        offset: req.fileOffset, expected: req.lzmeshRawOutputBytes, actual: 0
+                    ))
                 return
             }
             let slotPtr = base.advanced(by: stageSlot * Self.compStagingStride)
@@ -653,11 +657,12 @@ public final class NVMeSliceReader: @unchecked Sendable {
                 Self.lzmeshAlgorithm
             )
             if decoded != req.lzmeshRawOutputBytes {
-                handle.record(NVMeReaderError.lzmeshDecodeFailed(
-                    offset: req.fileOffset,
-                    expected: req.lzmeshRawOutputBytes,
-                    actual: decoded
-                ))
+                handle.record(
+                    NVMeReaderError.lzmeshDecodeFailed(
+                        offset: req.fileOffset,
+                        expected: req.lzmeshRawOutputBytes,
+                        actual: decoded
+                    ))
             }
         }
     }
@@ -684,8 +689,8 @@ public final class NVMeSliceReader: @unchecked Sendable {
 
     private func readOne(_ req: SliceReadRequest) throws {
         if req.lzmeshCompressedBytes > 0,
-           let syncStage = syncCompStage,
-           let syncScratch = syncDecompScratch
+            let syncStage = syncCompStage,
+            let syncScratch = syncDecompScratch
         {
             syncDecompLock.lock()
             defer { syncDecompLock.unlock() }

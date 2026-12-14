@@ -45,12 +45,12 @@ typedef struct wt_tb4_message_channel_stats {
 #define WT_TB4_FAULT_SEND_ERROR_FIN 18
 #define WT_TB4_FAULT_DELAY_DONE 19
 
-int32_t wt_tb4_message_channel_inline_transfer_is_next(uint32_t last_completed_id, uint32_t candidate_id);
+int32_t wt_tb4_message_channel_inline_transfer_is_next(uint32_t last_completed_id,
+                                                       uint32_t candidate_id);
 
 int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
-                                    const char *peer_host, uint16_t peer_port,
-                                    uint32_t chunk_size, uint32_t fec_k,
-                                    uint32_t timeout_ms, uint32_t max_message_bytes,
+                                    const char *peer_host, uint16_t peer_port, uint32_t chunk_size,
+                                    uint32_t fec_k, uint32_t timeout_ms, uint32_t max_message_bytes,
                                     uint32_t max_queued_messages,
                                     wt_tb4_message_channel_t **out_channel);
 
@@ -64,10 +64,9 @@ int32_t wt_tb4_message_channel_send_parts(wt_tb4_message_channel_t *channel, uin
 int32_t wt_tb4_message_channel_recv(wt_tb4_message_channel_t *channel, uint8_t *buffer,
                                     size_t capacity, size_t *out_length);
 
-int32_t wt_tb4_message_channel_recv_parts(wt_tb4_message_channel_t *channel,
-                                          uint8_t *out_header, size_t header_length,
-                                          uint8_t *out_payload, size_t payload_capacity,
-                                          size_t *out_payload_length);
+int32_t wt_tb4_message_channel_recv_parts(wt_tb4_message_channel_t *channel, uint8_t *out_header,
+                                          size_t header_length, uint8_t *out_payload,
+                                          size_t payload_capacity, size_t *out_payload_length);
 
 /* A synchronous validator may inspect the borrowed header and actual payload length.
  * Return nonzero to accept. Do not retain the pointer or re-enter the channel.
@@ -76,7 +75,8 @@ typedef int32_t (*wt_tb4_header_validator_t)(void *context, const uint8_t *heade
                                              size_t payload_length);
 int32_t wt_tb4_message_channel_recv_checked_parts(wt_tb4_message_channel_t *channel,
                                                   size_t header_length, uint8_t *payload,
-                                                  size_t capacity, wt_tb4_header_validator_t validate,
+                                                  size_t capacity,
+                                                  wt_tb4_header_validator_t validate,
                                                   void *context);
 
 int32_t wt_tb4_message_channel_is_l2_inline_capable(wt_tb4_message_channel_t *channel);

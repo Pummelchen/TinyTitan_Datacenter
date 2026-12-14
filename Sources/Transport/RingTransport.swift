@@ -103,8 +103,9 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         let errors = Mutex<[String]>([])
         for channel in [sockNext, sockPrev] {
             DispatchQueue.global(qos: .userInitiated).async(group: notices) {
-                do { try channel.sendFrame(header: header, payload: nil) }
-                catch { errors.withLock { $0.append(String(describing: error)) } }
+                do { try channel.sendFrame(header: header, payload: nil) } catch {
+                    errors.withLock { $0.append(String(describing: error)) }
+                }
             }
         }
         // A notice can be queued behind a send that only close() can release.
@@ -307,8 +308,11 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             }
             if prof {
                 let ts = CausalProfiler.nowNanoseconds()
-                cp.record(op: .ringReduceDone, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seqUsed, timestampNs: ts)
-                cp.record(op: .ringCollectiveReturn, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seqUsed, timestampNs: ts)
+                cp.record(
+                    op: .ringReduceDone, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seqUsed, timestampNs: ts)
+                cp.record(
+                    op: .ringCollectiveReturn, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seqUsed,
+                    timestampNs: ts)
             }
             return
         }
@@ -343,8 +347,11 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         }
         if prof {
             let ts = CausalProfiler.nowNanoseconds()
-            cp.record(op: .ringReduceDone, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seqUsed, timestampNs: ts)
-            cp.record(op: .ringCollectiveReturn, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seqUsed, timestampNs: ts)
+            cp.record(
+                op: .ringReduceDone, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seqUsed, timestampNs: ts)
+            cp.record(
+                op: .ringCollectiveReturn, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seqUsed, timestampNs: ts
+            )
         }
     }
 
@@ -373,8 +380,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         let pSNext = SendableRawPtr(send)
         grp.enter()
         qSendNext.async { [sockNext] in
-            do { try sockNext.sendFrame(header: hdr, payload: pSNext.ptr) }
-            catch { errBox.record(error) }
+            do { try sockNext.sendFrame(header: hdr, payload: pSNext.ptr) } catch { errBox.record(error) }
             grp.leave()
         }
         do {
@@ -419,8 +425,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         if rank.rawValue < 3 {
             grp.enter()
             qSendNext.async { [sockNext] in
-                do { try sockNext.sendFrame(header: hdr, payload: pSNext.ptr) }
-                catch { errBox.record(error) }
+                do { try sockNext.sendFrame(header: hdr, payload: pSNext.ptr) } catch { errBox.record(error) }
                 grp.leave()
             }
         }
@@ -487,9 +492,9 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 clusterDigestPrefix: digestPrefix
             )
             if Self.syncInlineEnabled,
-               byteCount <= Self.inlinePayloadLimit,
-               sockNext.supportsNonBlockingInlineSend,
-               sockPrev.supportsNonBlockingInlineSend
+                byteCount <= Self.inlinePayloadLimit,
+                sockNext.supportsNonBlockingInlineSend,
+                sockPrev.supportsNonBlockingInlineSend
             {
                 try sockNext.sendFrame(header: hdr, payload: bufPtr)
                 try sockPrev.sendFrame(header: hdr, payload: bufPtr)
@@ -569,7 +574,8 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         layer: UInt8 = 0xFF
     ) throws {
         try validatePayloadBytes(chunkBytes)
-        let phaseFlags = (chunkBytes == 8 && layer == 0xFF)
+        let phaseFlags =
+            (chunkBytes == 8 && layer == 0xFF)
             ? CausalEventFlags.ringPhaseDecision
             : CausalEventFlags.ringPhaseAux
         let cp = CausalProfiler.shared
@@ -666,13 +672,14 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             if rank.rawValue == initiator, !rtts.isEmpty {
                 let sorted = rtts.sorted()
                 let med = sorted[sorted.count / 2]
-                results.append(CausalClockLinkSample(
-                    neighborRank: nextRank,
-                    rttMinNs: minRtt,
-                    rttMedianNs: med,
-                    estimatedPeerMinusSelfNs: offsetsAtMin,
-                    halfRttBoundNs: minRtt / 2
-                ))
+                results.append(
+                    CausalClockLinkSample(
+                        neighborRank: nextRank,
+                        rttMinNs: minRtt,
+                        rttMedianNs: med,
+                        estimatedPeerMinusSelfNs: offsetsAtMin,
+                        halfRttBoundNs: minRtt / 2
+                    ))
                 CausalProfiler.shared.record(
                     op: .calibrationPing, flags: CausalEventFlags.instant,
                     layer: 0xFD, tokenPos: 0xFFFF_FFFE,
@@ -768,9 +775,9 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             clusterDigestPrefix: digestPrefix
         )
         if Self.syncInlineEnabled,
-           byteCount <= Self.inlinePayloadLimit,
-           sockNext.supportsNonBlockingInlineSend,
-           sockPrev.supportsNonBlockingInlineSend
+            byteCount <= Self.inlinePayloadLimit,
+            sockNext.supportsNonBlockingInlineSend,
+            sockPrev.supportsNonBlockingInlineSend
         {
             if prof {
                 cp.record(op: .ringSendInit, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32)
@@ -792,8 +799,10 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             )
             if prof {
                 let ts = CausalProfiler.nowNanoseconds()
-                cp.record(op: .ringHop1RecvPrev, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
-                cp.record(op: .ringRelaySend, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+                cp.record(
+                    op: .ringHop1RecvPrev, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+                cp.record(
+                    op: .ringRelaySend, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
             }
             // Pipeline Hop 1 TX immediately once `bPrev` arrives (before waiting on `sockNext` Hop 0 RX)!
             try sockNext.sendFrame(header: hdr2, payload: bPrev)
@@ -822,7 +831,8 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             )
             if prof {
                 let ts = CausalProfiler.nowNanoseconds()
-                cp.record(op: .ringHop2Recv, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+                cp.record(
+                    op: .ringHop2Recv, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
                 cp.record(op: .cpuRingPollWait, flags: CausalEventFlags.end | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
             }
             return seq32
@@ -833,9 +843,11 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         }
         let isBulk = byteCount > Self.inlinePayloadLimit
         let half = byteCount / 2
-        let split = stripedRelayNegotiated && isBulk && byteCount.isMultiple(of: 2)
+        let split =
+            stripedRelayNegotiated && isBulk && byteCount.isMultiple(of: 2)
             && half <= Self.inlinePayloadLimit
-        let pipelineForward = isBulk && !split
+        let pipelineForward =
+            isBulk && !split
             && sockNext.supportsNonBlockingInlineSend && sockPrev.supportsNonBlockingInlineSend
         if split {
             var halfHeader = hdr2
@@ -846,7 +858,8 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             )
             if prof {
                 let ts = CausalProfiler.nowNanoseconds()
-                cp.record(op: .ringHop2Recv, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+                cp.record(
+                    op: .ringHop2Recv, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
                 cp.record(op: .cpuRingPollWait, flags: CausalEventFlags.end | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
             }
             return seq32
@@ -860,15 +873,18 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         if pipelineForward {
             if prof {
                 let ts = CausalProfiler.nowNanoseconds()
-                cp.record(op: .ringHop2Recv, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+                cp.record(
+                    op: .ringHop2Recv, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
                 cp.record(op: .cpuRingPollWait, flags: CausalEventFlags.end | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
             }
             return seq32
         }
         if prof {
             let ts = CausalProfiler.nowNanoseconds()
-            cp.record(op: .ringHop1RecvPrev, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
-            cp.record(op: .ringHop1RecvNext, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+            cp.record(
+                op: .ringHop1RecvPrev, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
+            cp.record(
+                op: .ringHop1RecvNext, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
             cp.record(op: .ringRelaySend, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32, timestampNs: ts)
         }
         try uniExchange(
@@ -899,14 +915,12 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         grp.enter()
         qSendNext.async { [sockNext] in
             defer { grp.leave() }
-            do { try sockNext.sendFrame(header: firstHeader, payload: pLocal.ptr) }
-            catch { errBox.record(error) }
+            do { try sockNext.sendFrame(header: firstHeader, payload: pLocal.ptr) } catch { errBox.record(error) }
         }
         grp.enter()
         qSendPrev.async { [sockPrev] in
             defer { grp.leave() }
-            do { try sockPrev.sendFrame(header: firstHeader, payload: pLocal.ptr) }
-            catch { errBox.record(error) }
+            do { try sockPrev.sendFrame(header: firstHeader, payload: pLocal.ptr) } catch { errBox.record(error) }
         }
         grp.enter()
         qRecvNext.async { [self, sockNext, digestPrefix] in
@@ -922,8 +936,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 grp.enter()
                 qSendPrev.async { [sockPrev] in
                     defer { grp.leave() }
-                    do { try sockPrev.sendFrame(header: secondHeader, payload: relay.ptr) }
-                    catch { errBox.record(error) }
+                    do { try sockPrev.sendFrame(header: secondHeader, payload: relay.ptr) } catch { errBox.record(error) }
                 }
                 try errBox.throwIfPresent()
                 _ = try sockNext.recvFrame(
@@ -947,8 +960,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             grp.enter()
             qSendNext.async { [sockNext] in
                 defer { grp.leave() }
-                do { try sockNext.sendFrame(header: secondHeader, payload: relay.ptr) }
-                catch { errBox.record(error) }
+                do { try sockNext.sendFrame(header: secondHeader, payload: relay.ptr) } catch { errBox.record(error) }
             }
             try errBox.throwIfPresent()
             _ = try sockPrev.recvFrame(
@@ -970,9 +982,9 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         forwardHeader: WireFrameHeader? = nil
     ) throws {
         if Self.syncInlineEnabled,
-           Int(expectedLen) <= Self.inlinePayloadLimit,
-           sockNext.supportsNonBlockingInlineSend,
-           sockPrev.supportsNonBlockingInlineSend
+            Int(expectedLen) <= Self.inlinePayloadLimit,
+            sockNext.supportsNonBlockingInlineSend,
+            sockPrev.supportsNonBlockingInlineSend
         {
             try sockNext.sendFrame(header: hdrNext, payload: sNext)
             try sockPrev.sendFrame(header: hdrPrev, payload: sPrev)
@@ -1006,14 +1018,12 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
 
         grp.enter()
         qSendNext.async { [sockNext] in
-            do { try sockNext.sendFrame(header: hdrNext, payload: pSNext.ptr) }
-            catch { errBox.record(error) }
+            do { try sockNext.sendFrame(header: hdrNext, payload: pSNext.ptr) } catch { errBox.record(error) }
             grp.leave()
         }
         grp.enter()
         qSendPrev.async { [sockPrev] in
-            do { try sockPrev.sendFrame(header: hdrPrev, payload: pSPrev.ptr) }
-            catch { errBox.record(error) }
+            do { try sockPrev.sendFrame(header: hdrPrev, payload: pSPrev.ptr) } catch { errBox.record(error) }
             grp.leave()
         }
         grp.enter()
@@ -1077,8 +1087,8 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         rPrev: UnsafeMutableRawPointer
     ) throws {
         if Self.syncInlineEnabled,
-           Int(expectedLen) <= Self.inlinePayloadLimit,
-           sockNext.supportsNonBlockingInlineSend
+            Int(expectedLen) <= Self.inlinePayloadLimit,
+            sockNext.supportsNonBlockingInlineSend
         {
             try sockNext.sendFrame(header: hdrNext, payload: sNext)
             _ = try sockPrev.recvFrame(
@@ -1099,8 +1109,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
 
         grp.enter()
         qSendNext.async { [sockNext] in
-            do { try sockNext.sendFrame(header: hdrNext, payload: pSNext.ptr) }
-            catch { errBox.record(error) }
+            do { try sockNext.sendFrame(header: hdrNext, payload: pSNext.ptr) } catch { errBox.record(error) }
             grp.leave()
         }
         do {

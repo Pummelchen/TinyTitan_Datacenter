@@ -41,11 +41,12 @@ final class TinyTitanCaptureStreamLoaderTests: XCTestCase {
             if path.hasSuffix(".u32") {
                 try writeUInt32([3, 7], to: root.appendingPathComponent(path))
             } else if path.contains("qsa") {
-                try writeJSON([
-                    "layer": 3, "position": 1, "mask": [1, 1, 0],
-                    "compact_indices": [0, 2], "compact_count": 2,
-                    "scores": [3.5, -1], "tied_blocks": [],
-                ], to: root.appendingPathComponent(path))
+                try writeJSON(
+                    [
+                        "layer": 3, "position": 1, "mask": [1, 1, 0],
+                        "compact_indices": [0, 2], "compact_count": 2,
+                        "scores": [3.5, -1], "tied_blocks": []
+                    ], to: root.appendingPathComponent(path))
             } else {
                 try writeJSON(
                     ["input_token_id": 11, "row_ids": [4, 17]],
@@ -62,12 +63,13 @@ final class TinyTitanCaptureStreamLoaderTests: XCTestCase {
     func testRejectsRunTokenAndPositionCoverageMismatch() throws {
         let root = try makeValidCapture()
         defer { try? FileManager.default.removeItem(at: root) }
-        try writeJSON([
-            "run_id": "stale", "position": 1, "input_token_id": 11,
-            "routes": [["layer": 2, "expert_ids": [7, 3]]],
-            "qsa": [["layer": 3, "selected_cell_ids": [0, 2]]],
-            "ple": ["input_token_id": 11, "row_ids": [17, 4]],
-        ], to: root.appendingPathComponent("pos1/decisions.json"))
+        try writeJSON(
+            [
+                "run_id": "stale", "position": 1, "input_token_id": 11,
+                "routes": [["layer": 2, "expert_ids": [7, 3]]],
+                "qsa": [["layer": 3, "selected_cell_ids": [0, 2]]],
+                "ple": ["input_token_id": 11, "row_ids": [17, 4]]
+            ], to: root.appendingPathComponent("pos1/decisions.json"))
         try rewriteManifest(root: root)
 
         XCTAssertThrowsError(try TinyTitanCaptureStreamLoader.open(root: root)) {
@@ -99,7 +101,6 @@ final class TinyTitanCaptureStreamLoaderTests: XCTestCase {
         XCTAssertEqual(position.ple?.rowIDs, [17, 4])
     }
 
-
     func testRelativeArtifactPathSurvivesASymlinkedRootSpelling() throws {
         // The failure this guards: `/var` and `/private/var` name the same
         // directory, so counting characters off `root.path` yields a path
@@ -122,9 +123,10 @@ final class TinyTitanCaptureStreamLoaderTests: XCTestCase {
     }
 
     private func makeValidCapture() throws -> URL {
-        let base = ProcessInfo.processInfo.environment["TTDD_TEST_ROOT"].map {
-            URL(fileURLWithPath: $0, isDirectory: true)
-        } ?? FileManager.default.temporaryDirectory
+        let base =
+            ProcessInfo.processInfo.environment["TTDD_TEST_ROOT"].map {
+                URL(fileURLWithPath: $0, isDirectory: true)
+            } ?? FileManager.default.temporaryDirectory
         let root = base.appendingPathComponent(
             "ttdd-capture-stream-loader-tests/\(UUID().uuidString)", isDirectory: true
         )
@@ -134,18 +136,20 @@ final class TinyTitanCaptureStreamLoaderTests: XCTestCase {
             let token = position == 0 ? 10 : 11
             let directory = root.appendingPathComponent("pos\(position)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try writeJSON([
-                "run_id": "run-1", "position": position, "input_token_id": token,
-                "routes": [["layer": 2, "expert_ids": [7, 3]]],
-                "qsa": [["layer": 3, "selected_cell_ids": [0, 2]]],
-                "ple": ["input_token_id": token, "row_ids": [17, 4]],
-            ], to: directory.appendingPathComponent("decisions.json"))
+            try writeJSON(
+                [
+                    "run_id": "run-1", "position": position, "input_token_id": token,
+                    "routes": [["layer": 2, "expert_ids": [7, 3]]],
+                    "qsa": [["layer": 3, "selected_cell_ids": [0, 2]]],
+                    "ple": ["input_token_id": token, "row_ids": [17, 4]]
+                ], to: directory.appendingPathComponent("decisions.json"))
             try writeUInt32([7, 3], to: directory.appendingPathComponent("router_layer2.u32"))
-            try writeJSON([
-                "layer": 3, "position": position, "mask": [1, 0, 1],
-                "compact_indices": [0, 2], "compact_count": 2,
-                "scores": [3.5, -1], "tied_blocks": [],
-            ], to: directory.appendingPathComponent("qsa_layer3.json"))
+            try writeJSON(
+                [
+                    "layer": 3, "position": position, "mask": [1, 0, 1],
+                    "compact_indices": [0, 2], "compact_count": 2,
+                    "scores": [3.5, -1], "tied_blocks": []
+                ], to: directory.appendingPathComponent("qsa_layer3.json"))
             try writeJSON(
                 ["input_token_id": token, "row_ids": [17, 4]],
                 to: directory.appendingPathComponent("ple.json"))
@@ -155,20 +159,21 @@ final class TinyTitanCaptureStreamLoaderTests: XCTestCase {
     }
 
     private func rewriteManifest(root: URL, activationPositions: [Int] = []) throws {
-        try writeJSON([
-            "schema_version": 1,
-            "prompt_token_ids": [10, 11], "generated_token_ids": [12],
-            "generated_token_count": 1, "stop_position": 2,
-            "activation_positions": activationPositions,
-            "runtime": ["kv_cache_bits": 16],
-            "provenance": [
-                "engine": "TinyTitan", "source_revision": "fixture", "model_id": "synthetic",
-                "model_path": "/fixture/model",
-                "source_snapshot_hash": "sha256:" + String(repeating: "a", count: 64),
-                "install_manifest_sha256": String(repeating: "b", count: 64),
-            ],
-            "artifacts": try artifactList(root: root),
-        ], to: root.appendingPathComponent("manifest.json"))
+        try writeJSON(
+            [
+                "schema_version": 1,
+                "prompt_token_ids": [10, 11], "generated_token_ids": [12],
+                "generated_token_count": 1, "stop_position": 2,
+                "activation_positions": activationPositions,
+                "runtime": ["kv_cache_bits": 16],
+                "provenance": [
+                    "engine": "TinyTitan", "source_revision": "fixture", "model_id": "synthetic",
+                    "model_path": "/fixture/model",
+                    "source_snapshot_hash": "sha256:" + String(repeating: "a", count: 64),
+                    "install_manifest_sha256": String(repeating: "b", count: 64)
+                ],
+                "artifacts": try artifactList(root: root)
+            ], to: root.appendingPathComponent("manifest.json"))
     }
 
     private func writeJSON(_ object: Any, to url: URL) throws {
@@ -180,17 +185,19 @@ final class TinyTitanCaptureStreamLoaderTests: XCTestCase {
     }
 
     private func artifactList(root: URL) throws -> [[String: Any]] {
-        let enumerator = try XCTUnwrap(FileManager.default.enumerator(
-            at: root, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]))
+        let enumerator = try XCTUnwrap(
+            FileManager.default.enumerator(
+                at: root, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]))
         var result: [[String: Any]] = []
         for case let url as URL in enumerator {
             guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
-                  url.lastPathComponent != "manifest.json" else { continue }
+                url.lastPathComponent != "manifest.json"
+            else { continue }
             let data = try Data(contentsOf: url)
             result.append([
                 "relative_path": try XCTUnwrap(TinyTitanCapturePath.relative(url, under: root)),
                 "byte_count": data.count,
-                "sha256": SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
+                "sha256": SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             ])
         }
         return result.sorted {

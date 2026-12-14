@@ -17,7 +17,7 @@ final class LoopbackTestPeer {
             var sendspace: Int32 = 9_000
             let flags = fcntl(fd, F_GETFL, 0)
             guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0,
-                  setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sendspace, socklen_t(MemoryLayout<Int32>.size)) == 0
+                setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sendspace, socklen_t(MemoryLayout<Int32>.size)) == 0
             else { throw Self.socketError() }
             let start = Int.random(in: 0..<16_384)
             for offset in 0..<16_384 {

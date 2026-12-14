@@ -13,10 +13,11 @@ final class PackageTests: XCTestCase {
         XCTAssertEqual(shape.dimensions, [2, 3, 4])
         XCTAssertEqual(try JSONDecoder().decode(TensorShape.self, from: canonicalEncode(shape)), shape)
         XCTAssertThrowsError(try TensorShape(dimensions: [2, 0, 4]))
-        XCTAssertThrowsError(try JSONDecoder().decode(
-            TensorShape.self,
-            from: Data("{\"dimensions\":[2,0,4]}".utf8)
-        ))
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(
+                TensorShape.self,
+                from: Data("{\"dimensions\":[2,0,4]}".utf8)
+            ))
     }
 
     func testByteRangeRejectsOverflowBeforeComputingItsEnd() throws {
@@ -25,23 +26,30 @@ final class PackageTests: XCTestCase {
         XCTAssertEqual(try ByteRange(offset: UInt64.max, length: 0).end, UInt64.max)
         XCTAssertThrowsError(try ByteRange(offset: UInt64.max, length: 1))
         XCTAssertThrowsError(try ByteRange(offset: UInt64.max - 1, length: 2))
-        XCTAssertThrowsError(try JSONDecoder().decode(
-            ByteRange.self,
-            from: Data("{\"length\":1,\"offset\":\(UInt64.max)}".utf8)
-        ))
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(
+                ByteRange.self,
+                from: Data("{\"length\":1,\"offset\":\(UInt64.max)}".utf8)
+            ))
     }
 
     func testPayloadRangesRequireNonZero16KiBAlignmentButLogicalRangesDoNot() throws {
-        XCTAssertNoThrow(try makeManifest(placements: [makePlacement(
-            logicalRange: ByteRange(offset: 1, length: 127),
-            payloadOffset: 16 * 1024,
-            payloadLength: 32 * 1024
-        )]))
+        XCTAssertNoThrow(
+            try makeManifest(placements: [
+                makePlacement(
+                    logicalRange: ByteRange(offset: 1, length: 127),
+                    payloadOffset: 16 * 1024,
+                    payloadLength: 32 * 1024
+                )
+            ]))
         for (offset, length) in [(UInt64(1), UInt64(16 * 1024)), (UInt64(0), UInt64(1)), (UInt64(0), UInt64(0))] {
-            XCTAssertThrowsError(try makeManifest(placements: [makePlacement(
-                payloadOffset: offset,
-                payloadLength: length
-            )]))
+            XCTAssertThrowsError(
+                try makeManifest(placements: [
+                    makePlacement(
+                        payloadOffset: offset,
+                        payloadLength: length
+                    )
+                ]))
         }
     }
 
@@ -51,7 +59,7 @@ final class PackageTests: XCTestCase {
         }
         for path in [
             "", "/tmp/payload.bin", "../payload.bin", "a/../payload.bin", "a/../../payload.bin",
-            "a/./b", "a//b", "dir/", ".", "a\\b", "payload\0.bin",
+            "a/./b", "a//b", "dir/", ".", "a\\b", "payload\0.bin"
         ] {
             XCTAssertThrowsError(try PackagePath(rawValue: path), "accepted invalid path: \(path)")
         }
@@ -129,7 +137,7 @@ final class PackageTests: XCTestCase {
             ByteRange(offset: 0, length: 256),
             ByteRange(offset: 256, length: 256),
             ByteRange(offset: 512, length: 256),
-            ByteRange(offset: 768, length: 256),
+            ByteRange(offset: 768, length: 256)
         ])
         XCTAssertNoThrow(try NodePackageManifest.validateCluster(manifests))
     }
@@ -139,7 +147,7 @@ final class PackageTests: XCTestCase {
             ByteRange(offset: 0, length: 256),
             ByteRange(offset: 0, length: 256),
             ByteRange(offset: 512, length: 256),
-            ByteRange(offset: 768, length: 256),
+            ByteRange(offset: 768, length: 256)
         ])
         XCTAssertThrowsError(try NodePackageManifest.validateCluster(manifests))
 
@@ -155,7 +163,7 @@ final class PackageTests: XCTestCase {
             ByteRange(offset: 0, length: 256),
             ByteRange(offset: 256, length: 256),
             nil,
-            nil,
+            nil
         ])
         XCTAssertThrowsError(try NodePackageManifest.validateCluster(manifests)) { error in
             XCTAssertEqual(error as? PackageError, .logicalCoverageExtentMismatch(tensor: "covered", expected: 1_024, actual: 512))
@@ -163,22 +171,24 @@ final class PackageTests: XCTestCase {
     }
 
     func testGlobalCoverageRejectsGaps() throws {
-        let manifests = try makeClusterManifests(ranges: [
-            ByteRange(offset: 0, length: 512),
-            ByteRange(offset: 768, length: 256),
-            nil,
-            nil,
-        ], tensorPrefix: "gapped")
+        let manifests = try makeClusterManifests(
+            ranges: [
+                ByteRange(offset: 0, length: 512),
+                ByteRange(offset: 768, length: 256),
+                nil,
+                nil
+            ], tensorPrefix: "gapped")
         XCTAssertThrowsError(try NodePackageManifest.validateCluster(manifests))
     }
 
     func testGlobalCoverageRejectsOverlaps() throws {
-        let manifests = try makeClusterManifests(ranges: [
-            ByteRange(offset: 0, length: 768),
-            ByteRange(offset: 512, length: 512),
-            nil,
-            nil,
-        ], tensorPrefix: "overlapping")
+        let manifests = try makeClusterManifests(
+            ranges: [
+                ByteRange(offset: 0, length: 768),
+                ByteRange(offset: 512, length: 512),
+                nil,
+                nil
+            ], tensorPrefix: "overlapping")
         XCTAssertThrowsError(try NodePackageManifest.validateCluster(manifests))
     }
 
@@ -328,7 +338,7 @@ final class PackageTests: XCTestCase {
 
     func testDualPoolCacheConfigurationReclaimsExactPaddingWithinUniformByteBudget() {
         let narrowStride = Int(SlicedExpertLayout.aligned128ChannelBytes) // 557,056 B (544 KiB)
-        let wideStride = Int(SlicedExpertLayout.aligned192ChannelBytes)   // 835,584 B (816 KiB)
+        let wideStride = Int(SlicedExpertLayout.aligned192ChannelBytes) // 835,584 B (816 KiB)
 
         let dp3800 = DualPoolCacheConfiguration.forUniformBudgetSlots(3_800)
         XCTAssertEqual(dp3800.narrowCapacity, 2_280)
@@ -351,7 +361,8 @@ final class PackageTests: XCTestCase {
 
         for budget in stride(from: 10, through: 4_000, by: 17) {
             let dp = DualPoolCacheConfiguration.forUniformBudgetSlots(budget)
-            let dualBytes = Int64(dp.narrowCapacity) * Int64(narrowStride)
+            let dualBytes =
+                Int64(dp.narrowCapacity) * Int64(narrowStride)
                 + Int64(dp.wideCapacity) * Int64(wideStride)
             let uniformBytes = Int64(budget) * Int64(wideStride)
             XCTAssertLessThanOrEqual(dualBytes, uniformBytes)
@@ -378,9 +389,10 @@ private func makeIdentity() throws -> ClusterIdentity {
         packageFormatVersion: NodePackageManifest.currentFormatVersion,
         modelIdentity: "synthetic-model",
         topologyIdentity: "synthetic-ring",
-        nodePackageDigests: Dictionary(uniqueKeysWithValues: (1...4).map {
-            (try node($0), try digest(UInt8($0)))
-        })
+        nodePackageDigests: Dictionary(
+            uniqueKeysWithValues: (1...4).map {
+                (try node($0), try digest(UInt8($0)))
+            })
     )
 }
 
@@ -430,11 +442,13 @@ private func makeClusterManifests(
 ) throws -> [NodePackageManifest] {
     let placements = try ranges.enumerated().map { index, range in
         if let range {
-            return [try makePlacement(
-                tensor: tensorPrefix,
-                logicalRange: range,
-                owner: rank(UInt8(index))
-            )]
+            return [
+                try makePlacement(
+                    tensor: tensorPrefix,
+                    logicalRange: range,
+                    owner: rank(UInt8(index))
+                )
+            ]
         }
         return []
     }

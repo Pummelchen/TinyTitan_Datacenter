@@ -217,7 +217,8 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
     public func sendFrame(header: WireFrameHeader, payload: UnsafeRawPointer?) throws {
         let payloadLength = Int(header.payloadLength)
         guard header.payloadLength <= WireFrameHeader.maxPayloadBytes,
-              payloadLength == 0 || payload != nil else {
+            payloadLength == 0 || payload != nil
+        else {
             throw TB4NetFrameChannelError.invalidArgument
         }
         let messageLength = WireFrameHeader.byteCount + payloadLength
@@ -277,7 +278,8 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
         let status = withUnsafeMutablePointer(to: &frame) { pointer in
             wt_tb4_message_channel_recv_checked_parts(
                 channel, WireFrameHeader.byteCount, payloadBuffer.assumingMemoryBound(to: UInt8.self),
-                Int(expectedLength), { context, bytes, payloadLength in
+                Int(expectedLength),
+                { context, bytes, payloadLength in
                     guard let context, let bytes else { return 0 }
                     let frame = context.assumingMemoryBound(to: FrameExpectation.self)
                     do {

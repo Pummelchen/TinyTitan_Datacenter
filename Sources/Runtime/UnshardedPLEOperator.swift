@@ -8,9 +8,9 @@ extension UnshardedOperators {
     ) throws -> UnshardedPLEOutput {
         let dim = geometry.hiddenDim, streams = geometry.hcStreams, wide = dim * streams
         guard residual.count == wide, key.count == wide, value.count == dim,
-              normKey.count == wide, normQuery.count == wide, normConv.count == wide,
-              convolutionWeight.count == wide * geometry.pleConvKernelSize,
-              history.count == 9, history.allSatisfy({ $0.count == wide })
+            normKey.count == wide, normQuery.count == wide, normConv.count == wide,
+            convolutionWeight.count == wide * geometry.pleConvKernelSize,
+            history.count == 9, history.allSatisfy({ $0.count == wide })
         else { throw UnshardedOperatorError.invalidShape("PLE") }
         let key = key.map { Float(Float16($0)) }
         let value = value.map { Float(Float16($0)) }

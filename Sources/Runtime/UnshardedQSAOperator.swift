@@ -9,10 +9,10 @@ extension UnshardedOperators {
         let qh = geometry.qsaHeads, kvh = geometry.qsaKVHeads, dim = geometry.qsaHeadDim
         let ih = geometry.indexerHeads, idim = geometry.indexerHeadDim
         guard queryGate.count == qh * 2 * dim, keys.count == kvh * dim, values.count == keys.count,
-              indexQuery.count == ih * idim, indexKey.count == idim,
-              queryNorm.count == dim, keyNorm.count == dim,
-              indexQueryNorm.count == idim, indexKeyNorm.count == idim,
-              position >= 0
+            indexQuery.count == ih * idim, indexKey.count == idim,
+            queryNorm.count == dim, keyNorm.count == dim,
+            indexQueryNorm.count == idim, indexKeyNorm.count == idim,
+            position >= 0
         else { throw UnshardedOperatorError.invalidShape("QSA layer \(layer)") }
         let queryGate = queryGate.map { Float(Float16($0)) }
         let values = values.map { Float(Float16($0)) }

@@ -83,10 +83,11 @@ public struct ThunderboltLink: Equatable, Sendable {
         // connected `/30` subnet route instead. Both are the same direct, gateway-less link.
         let destination = fields["destination"]
         guard destination == nil || destination == link.peerAddress || destination == link.networkAddress,
-              fields["interface"] == link.interface
+            fields["interface"] == link.interface
         else { throw ThunderboltDiscoveryError.routeFailed(link.peerAddress) }
         if let gateway = fields["gateway"], !gateway.isEmpty,
-           gateway != link.peerAddress, !gateway.hasPrefix("link#") {
+            gateway != link.peerAddress, !gateway.hasPrefix("link#")
+        {
             throw ThunderboltDiscoveryError.routeFailed(link.peerAddress)
         }
     }
@@ -120,7 +121,7 @@ public enum ThunderboltLinkDiscoverer {
         var names: [String: String] = [:]
         for case let interface as SCNetworkInterface in rawInterfaces as NSArray {
             guard let rawName = SCNetworkInterfaceGetBSDName(interface),
-                  let rawDisplay = SCNetworkInterfaceGetLocalizedDisplayName(interface)
+                let rawDisplay = SCNetworkInterfaceGetLocalizedDisplayName(interface)
             else { continue }
             names[rawName as String] = rawDisplay as String
         }
@@ -135,10 +136,10 @@ public enum ThunderboltLinkDiscoverer {
             defer { cursor = entry.pointee.ifa_next }
             let name = String(cString: entry.pointee.ifa_name)
             guard let display = names[name], display.lowercased().contains("thunderbolt"),
-                  let addressPointer = entry.pointee.ifa_addr,
-                  let netmaskPointer = entry.pointee.ifa_netmask,
-                  addressPointer.pointee.sa_family == sa_family_t(AF_INET),
-                  netmaskPointer.pointee.sa_family == sa_family_t(AF_INET)
+                let addressPointer = entry.pointee.ifa_addr,
+                let netmaskPointer = entry.pointee.ifa_netmask,
+                addressPointer.pointee.sa_family == sa_family_t(AF_INET),
+                netmaskPointer.pointee.sa_family == sa_family_t(AF_INET)
             else { continue }
             let address = addressPointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
                 UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
@@ -147,15 +148,16 @@ public enum ThunderboltLinkDiscoverer {
                 UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
             }
             let flags = Int32(entry.pointee.ifa_flags)
-            links.append(try ThunderboltLink(
-                interface: name,
-                displayName: display,
-                localAddress: try ThunderboltLink.addressString(address),
-                prefixLength: Int(netmask.nonzeroBitCount),
-                mtu: try interfaceMTU(name),
-                isUp: flags & IFF_UP != 0,
-                isRunning: flags & IFF_RUNNING != 0
-            ))
+            links.append(
+                try ThunderboltLink(
+                    interface: name,
+                    displayName: display,
+                    localAddress: try ThunderboltLink.addressString(address),
+                    prefixLength: Int(netmask.nonzeroBitCount),
+                    mtu: try interfaceMTU(name),
+                    isUp: flags & IFF_UP != 0,
+                    isRunning: flags & IFF_RUNNING != 0
+                ))
         }
         return links
     }
@@ -191,7 +193,7 @@ public enum ThunderboltLinkDiscoverer {
         }
         let text = String(decoding: data, as: UTF8.self)
         guard let range = text.range(of: #"mtu ([0-9]+)"#, options: .regularExpression),
-              let mtu = Int(text[range].split(separator: " ").last ?? "")
+            let mtu = Int(text[range].split(separator: " ").last ?? "")
         else { throw ThunderboltDiscoveryError.routeFailed(name) }
         return mtu
     }

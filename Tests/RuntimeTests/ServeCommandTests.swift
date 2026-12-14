@@ -7,7 +7,7 @@ final class ServeCommandTests: XCTestCase {
     func testParseDefaultsAndCustomOptions() throws {
         let defaults = try ServeOptions.parse([
             "--rank", "0",
-            "--packages", "/tmp/pkg",
+            "--packages", "/tmp/pkg"
         ])
         XCTAssertEqual(defaults.rank.rawValue, 0)
         XCTAssertEqual(defaults.packagesDirectory.path, "/tmp/pkg")
@@ -27,7 +27,7 @@ final class ServeCommandTests: XCTestCase {
             "--port", "9090",
             "--cache-capacity", "1024",
             "--mtp-k", "2",
-            "--timeout", "120",
+            "--timeout", "120"
         ])
         XCTAssertEqual(custom.tokenizerPath.path, "/tmp/tok")
         XCTAssertEqual(custom.host, "0.0.0.0")
@@ -47,12 +47,14 @@ final class ServeCommandTests: XCTestCase {
     }
 
     func testPersistentServeSeparatesIdleChannelsFromActiveRequestTimeout() {
-        XCTAssertEqual(ProductionRuntime.resolvedChannelTimeoutSeconds(
-            configuredSeconds: 10, persistentChannels: false
-        ), 10)
-        XCTAssertEqual(ProductionRuntime.resolvedChannelTimeoutSeconds(
-            configuredSeconds: 10, persistentChannels: true
-        ), Int(UInt32.max) / 1_000)
+        XCTAssertEqual(
+            ProductionRuntime.resolvedChannelTimeoutSeconds(
+                configuredSeconds: 10, persistentChannels: false
+            ), 10)
+        XCTAssertEqual(
+            ProductionRuntime.resolvedChannelTimeoutSeconds(
+                configuredSeconds: 10, persistentChannels: true
+            ), Int(UInt32.max) / 1_000)
     }
 
     func testControlTransportPreservesMoreThan512PromptTokens() throws {
@@ -110,10 +112,11 @@ final class ServeCommandTests: XCTestCase {
         invalidToken[ServeCommand.controlHeaderLength] = 16_777_216
         var invalidTokenAssembler = ServeControlAssembler()
         XCTAssertThrowsError(try invalidTokenAssembler.accept(invalidToken))
-        XCTAssertThrowsError(try ServeCommand.encodeControlFrames(
-            promptIDs: Array(repeating: 0, count: ServeCommand.maxPromptTokens + 1),
-            maxTokens: 1, requestID: 1
-        ))
+        XCTAssertThrowsError(
+            try ServeCommand.encodeControlFrames(
+                promptIDs: Array(repeating: 0, count: ServeCommand.maxPromptTokens + 1),
+                maxTokens: 1, requestID: 1
+            ))
         XCTAssertThrowsError(try ServeCommand.encodeControlFrames(promptIDs: [], maxTokens: 1, requestID: 1))
     }
 
@@ -168,26 +171,31 @@ final class ServeCommandTests: XCTestCase {
     func testContextValidationSeparatesTheServerCapFromTheRequestWindow() {
         // Over the server's hard cap: 413, carrying the prompt size.
         let overCap = ServeCommand.maxPromptTokens + 1
-        XCTAssertThrowsError(try ServeCommand.validateContext(
-            promptCount: overCap, maxTokens: 1, maxContextLength: ServeCommand.maxPromptTokens
-        )) {
+        XCTAssertThrowsError(
+            try ServeCommand.validateContext(
+                promptCount: overCap, maxTokens: 1, maxContextLength: ServeCommand.maxPromptTokens
+            )
+        ) {
             XCTAssertEqual($0 as? OpenAIServerError, .payloadTooLarge(overCap))
         }
         // Inside the cap but past the request's own window: 400 with the reason,
         // because the same prompt is legal at a larger --context.
         for (prompt, tokens) in [(32_769, 1), (32_768, 1), (32_000, 769)] {
-            XCTAssertThrowsError(try ServeCommand.validateContext(
-                promptCount: prompt, maxTokens: tokens, maxContextLength: 32_768
-            )) { error in
+            XCTAssertThrowsError(
+                try ServeCommand.validateContext(
+                    promptCount: prompt, maxTokens: tokens, maxContextLength: 32_768
+                )
+            ) { error in
                 guard case .invalidRequest(let message) = error as? OpenAIServerError else {
                     return XCTFail("Unexpected error: \(error)")
                 }
                 XCTAssertTrue(message.contains("exceed the 32768-token context"), message)
             }
         }
-        XCTAssertNoThrow(try ServeCommand.validateContext(
-            promptCount: 32_767, maxTokens: 1, maxContextLength: 32_768
-        ))
+        XCTAssertNoThrow(
+            try ServeCommand.validateContext(
+                promptCount: 32_767, maxTokens: 1, maxContextLength: 32_768
+            ))
     }
 
     func testCollectiveFailureMarksNotReadyAndAbortsOnlyOnce() {

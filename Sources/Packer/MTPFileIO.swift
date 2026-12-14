@@ -57,7 +57,7 @@ enum MTPFileIO {
             var baseStatus = stat()
             var outputStatus = stat()
             guard lstat(base.appendingPathComponent(path).path, &baseStatus) == 0,
-                  lstat(output.appendingPathComponent(path).path, &outputStatus) == 0
+                lstat(output.appendingPathComponent(path).path, &outputStatus) == 0
             else {
                 throw MTPIntegrationError.ioFailed("cannot compare clone identities for \(path): \(errno)")
             }

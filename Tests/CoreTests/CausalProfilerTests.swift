@@ -37,7 +37,7 @@ final class CausalProfilerTests: XCTestCase {
                 rttMedianNs: 46_000,
                 estimatedPeerMinusSelfNs: -12_500,
                 halfRttBoundNs: 21_000
-            ),
+            )
         ])
 
         profiler.setCurrentDecodeToken(0)

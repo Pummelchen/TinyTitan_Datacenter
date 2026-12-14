@@ -48,9 +48,10 @@ final class PLEKernelTests: XCTestCase {
             let query = Self.groupedNorm(expectedWide, gamma: normQuery, dim: dim, streams: streams)
             var gated = [Double](repeating: 0, count: wideCount)
             for stream in 0..<streams {
-                let score = (0..<dim).reduce(0.0) {
-                    $0 + keyNormed[stream * dim + $1] * query[stream * dim + $1]
-                } / sqrt(Double(dim))
+                let score =
+                    (0..<dim).reduce(0.0) {
+                        $0 + keyNormed[stream * dim + $1] * query[stream * dim + $1]
+                    } / sqrt(Double(dim))
                 let root = sqrt(max(abs(score), 1e-6))
                 let gate = 1 / (1 + exp(-(score < 0 ? -root : root)))
                 for d in 0..<dim { gated[stream * dim + d] = value[d] * gate }

@@ -86,7 +86,7 @@ final class ReferenceCaptureStreamTests: XCTestCase {
         var duplicate = Self.position(0, token: 10)
         duplicate.tensors = [
             ReferenceTensor(name: "activation", quantity: .fp16, values: [1]),
-            ReferenceTensor(name: "activation", quantity: .fp16, values: [2]),
+            ReferenceTensor(name: "activation", quantity: .fp16, values: [2])
         ]
         XCTAssertThrowsError(try duplicateWriter.append(duplicate)) {
             XCTAssertEqual(
@@ -114,8 +114,9 @@ final class ReferenceCaptureStreamTests: XCTestCase {
         XCTAssertThrowsError(try missing.finish(generatedTokenIDs: [12])) {
             XCTAssertEqual($0 as? ReferenceCaptureStreamError, .tokenCoverage)
         }
-        XCTAssertFalse(FileManager.default.fileExists(
-            atPath: directory.appendingPathComponent("missing.jsonl").path))
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: directory.appendingPathComponent("missing.jsonl").path))
 
         let wrongToken = try ReferenceCaptureStreamWriter(
             url: directory.appendingPathComponent("wrong.jsonl"), promptTokenIDs: [10])
@@ -202,8 +203,10 @@ final class ReferenceCaptureStreamTests: XCTestCase {
         }
 
         try writeCapture(to: url, generatedTokenIDs: [], positions: [Self.position(0, token: 10)])
-        XCTAssertThrowsError(try ReferenceCaptureStreamReader(
-            url: url, limits: ReferenceCaptureStreamLimits(maxLineBytes: 16, maxPositions: 1))) {
+        XCTAssertThrowsError(
+            try ReferenceCaptureStreamReader(
+                url: url, limits: ReferenceCaptureStreamLimits(maxLineBytes: 16, maxPositions: 1))
+        ) {
             XCTAssertEqual($0 as? ReferenceCaptureStreamError, .oversizedRecord(limit: 16))
         }
 
@@ -250,11 +253,11 @@ final class ReferenceCaptureStreamTests: XCTestCase {
                 position: 1, inputTokenID: 11,
                 tensors: [
                     ReferenceTensor(name: "activation", quantity: .fp16, values: [1, 2]),
-                    ReferenceTensor(name: "logits", quantity: .logits, values: [1, 3]),
+                    ReferenceTensor(name: "logits", quantity: .logits, values: [1, 3])
                 ],
                 routes: [2: [0, 1]], qsa: [3: [2, 4]],
                 ple: PLEParityDecision(inputTokenID: 11, rowIDs: [4, 8])),
-            position(2, token: 12),
+            position(2, token: 12)
         ]
     }
 
@@ -279,9 +282,10 @@ final class ReferenceCaptureStreamTests: XCTestCase {
     }
 
     private func makeDirectory() throws -> URL {
-        let base = ProcessInfo.processInfo.environment["TTDD_TEST_ROOT"].map {
-            URL(fileURLWithPath: $0, isDirectory: true)
-        } ?? FileManager.default.temporaryDirectory
+        let base =
+            ProcessInfo.processInfo.environment["TTDD_TEST_ROOT"].map {
+                URL(fileURLWithPath: $0, isDirectory: true)
+            } ?? FileManager.default.temporaryDirectory
         let url = base.appendingPathComponent(
             "ttdd-capture-stream-tests/\(UUID().uuidString)", isDirectory: true
         )

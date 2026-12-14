@@ -16,7 +16,7 @@ final class DistributedBackendLoopbackTests: XCTestCase {
             return try fixture.makeBackend(cacheCapacity: 16)
         }
         let transports = try Self.connect(basePort: 46320)
-        defer { transports.forEach { $0.close() } }
+        defer { for transport in transports { transport.close() } }
         let caches = (0..<4).map { _ in SynchronizedGlobalExpertCache(capacity: 16) }
         let executors = (0..<4).map {
             DistributedLayerExecutor(rank: fixtures[$0].rank, backend: backends[$0], allReduce: transports[$0], cache: caches[$0])
@@ -28,10 +28,12 @@ final class DistributedBackendLoopbackTests: XCTestCase {
             XCTAssertEqual(execution.result.attentionOutput, [Float](repeating: 0, count: 2560))
             XCTAssertEqual(execution.result.moeOutput, [Float](repeating: 0, count: 2560))
             XCTAssertEqual(execution.result.routes.map(\.expertID), Array(0..<10))
-            XCTAssertEqual(execution.result.trace.map(\.step), [
-                .gdn, .attentionAllReduce, .routerTop10, .cacheResolve,
-                .cacheLoad, .routedQ4Partial, .moeAllReduce, .mlpHCWrite,
-            ])
+            XCTAssertEqual(
+                execution.result.trace.map(\.step),
+                [
+                    .gdn, .attentionAllReduce, .routerTop10, .cacheResolve,
+                    .cacheLoad, .routedQ4Partial, .moeAllReduce, .mlpHCWrite
+                ])
             XCTAssertEqual(execution.ledger.filter { $0.resource == .network }.count, 2)
             XCTAssertTrue(execution.ledger.contains { $0.resource == .gpu })
             XCTAssertTrue(execution.ledger.contains { $0.resource == .nvme })
@@ -56,10 +58,12 @@ final class DistributedBackendLoopbackTests: XCTestCase {
             rank: Rank.zero, backend: backend,
             allReduce: DistributedFailingReducer(), cacheCapacity: 16
         )
-        XCTAssertThrowsError(try backend.execute(
-            layer: 0, position: 0, kind: .gdn,
-            residual: [Float16](repeating: 0, count: 4 * 2560), executor: executor
-        )) { error in
+        XCTAssertThrowsError(
+            try backend.execute(
+                layer: 0, position: 0, kind: .gdn,
+                residual: [Float16](repeating: 0, count: 4 * 2560), executor: executor
+            )
+        ) { error in
             guard case DistributedLayerError.stageFailed(let step, _) = error else {
                 return XCTFail("Unexpected error: \(error)")
             }
@@ -75,14 +79,16 @@ final class DistributedBackendLoopbackTests: XCTestCase {
         for rank in 0..<4 {
             group.enter()
             Thread.detachNewThread {
-                results.set(rank, Result {
-                    try BidirectionalRingTransport.connect(
-                        rank: XCTUnwrap(Rank(rawValue: UInt8(rank))),
-                        topology: .loopback(basePort: basePort),
-                        clusterDigest: Digest.sha256(Data("distributed-backend-loopback".utf8)),
-                        timeoutSeconds: 3
-                    )
-                })
+                results.set(
+                    rank,
+                    Result {
+                        try BidirectionalRingTransport.connect(
+                            rank: XCTUnwrap(Rank(rawValue: UInt8(rank))),
+                            topology: .loopback(basePort: basePort),
+                            clusterDigest: Digest.sha256(Data("distributed-backend-loopback".utf8)),
+                            timeoutSeconds: 3
+                        )
+                    })
                 group.leave()
             }
         }
@@ -101,12 +107,14 @@ final class DistributedBackendLoopbackTests: XCTestCase {
             let box = DistributedExecutionInput(backend: backends[rank], executor: executors[rank], position: position)
             group.enter()
             Thread.detachNewThread {
-                results.set(rank, Result {
-                    try box.backend.execute(
-                        layer: 0, position: box.position, kind: .gdn,
-                        residual: [Float16](repeating: 0, count: 4 * 2560), executor: box.executor
-                    )
-                })
+                results.set(
+                    rank,
+                    Result {
+                        try box.backend.execute(
+                            layer: 0, position: box.position, kind: .gdn,
+                            residual: [Float16](repeating: 0, count: 4 * 2560), executor: box.executor
+                        )
+                    })
                 group.leave()
             }
         }
@@ -135,10 +143,13 @@ private final class DistributedTransportResults: @unchecked Sendable {
     private let lock = NSLock()
     private var values = [Result<BidirectionalRingTransport, Error>?](repeating: nil, count: 4)
     func set(_ index: Int, _ value: Result<BidirectionalRingTransport, Error>) {
-        lock.lock(); values[index] = value; lock.unlock()
+        lock.lock()
+        values[index] = value
+        lock.unlock()
     }
     func get() throws -> [BidirectionalRingTransport] {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         return try values.map { try XCTUnwrap($0).get() }
     }
 }
@@ -147,10 +158,13 @@ private final class DistributedExecutionResults: @unchecked Sendable {
     private let lock = NSLock()
     private var values = [Result<DistributedBackendExecution, Error>?](repeating: nil, count: 4)
     func set(_ index: Int, _ value: Result<DistributedBackendExecution, Error>) {
-        lock.lock(); values[index] = value; lock.unlock()
+        lock.lock()
+        values[index] = value
+        lock.unlock()
     }
     func get() throws -> [Result<DistributedBackendExecution, Error>] {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         return try values.map { try XCTUnwrap($0) }
     }
 }
@@ -178,16 +192,22 @@ extension DistributedBackendFixture {
         for phase in ["attn_hyper_connection", "mlp_hyper_connection"] {
             let prefix = "model.language_model.layers.0.\(phase)"
             try addBF16(named: prefix + ".hc_norm", shape: [UInt64(wide)], values: [UInt16](repeating: 0, count: wide))
-            try addQ8(named: prefix + ".input_mix_weight_down.weight", rows: low, columns: wide, tiles: [UInt8](repeating: 0, count: low * (wide / 64) * 68))
-            try addQ8(named: prefix + ".input_mix_weight_up.weight", rows: wide, columns: low, tiles: [UInt8](repeating: 0, count: wide * (low / 64) * 68))
-            try addQ8(named: prefix + ".block_inject_weight.weight", rows: 4, columns: wide, tiles: [UInt8](repeating: 0, count: 4 * (wide / 64) * 68))
+            try addQ8(
+                named: prefix + ".input_mix_weight_down.weight", rows: low, columns: wide,
+                tiles: [UInt8](repeating: 0, count: low * (wide / 64) * 68))
+            try addQ8(
+                named: prefix + ".input_mix_weight_up.weight", rows: wide, columns: low,
+                tiles: [UInt8](repeating: 0, count: wide * (low / 64) * 68))
+            try addQ8(
+                named: prefix + ".block_inject_weight.weight", rows: 4, columns: wide,
+                tiles: [UInt8](repeating: 0, count: 4 * (wide / 64) * 68))
         }
         let prefix = "model.language_model.layers.0.linear_attn"
         let localQ = 512, localV = 1536
         for (offset, rows) in [
             (Int(rank.rawValue) * localQ, localQ),
             (2048 + Int(rank.rawValue) * localQ, localQ),
-            (4096 + Int(rank.rawValue) * localV, localV),
+            (4096 + Int(rank.rawValue) * localV, localV)
         ] {
             try addRaw(
                 named: prefix + ".in_proj_qkv.weight", shape: [10240, 2560],
@@ -200,9 +220,12 @@ extension DistributedBackendFixture {
             )
         }
         let rankOffset = Int(rank.rawValue)
-        try addRaw(named: prefix + ".in_proj_z.weight", shape: [6144, 2560], data: Data(count: localV * 40 * 68), logicalRange: (UInt64(rankOffset * localV), UInt64(localV)))
+        try addRaw(
+            named: prefix + ".in_proj_z.weight", shape: [6144, 2560], data: Data(count: localV * 40 * 68),
+            logicalRange: (UInt64(rankOffset * localV), UInt64(localV)))
         for name in ["in_proj_a.weight", "in_proj_b.weight"] {
-            try addRaw(named: prefix + "." + name, shape: [48, 2560], data: Data(count: 12 * 40 * 68), logicalRange: (UInt64(rankOffset * 12), 12))
+            try addRaw(
+                named: prefix + "." + name, shape: [48, 2560], data: Data(count: 12 * 40 * 68), logicalRange: (UInt64(rankOffset * 12), 12))
         }
         for name in ["A_log", "dt_bias"] {
             try addRaw(named: prefix + "." + name, shape: [48], data: Data(count: 24), logicalRange: (UInt64(rankOffset * 12), 12))
@@ -212,8 +235,12 @@ extension DistributedBackendFixture {
             named: prefix + ".out_proj.weight", shape: [2560, 6144], data: Data(count: 2560 * 24 * 68),
             logicalRange: (UInt64(rankOffset * localV), UInt64(localV)), logicalDimension: 1
         )
-        try addQ8(named: "model.language_model.layers.0.mlp.gate.weight", rows: 512, columns: 2560, tiles: [UInt8](repeating: 0, count: 512 * 40 * 68))
-        try addQ8(named: "model.language_model.layers.0.mlp.shared_expert_gate.weight", rows: 1, columns: 2560, tiles: [UInt8](repeating: 0, count: 40 * 68))
+        try addQ8(
+            named: "model.language_model.layers.0.mlp.gate.weight", rows: 512, columns: 2560,
+            tiles: [UInt8](repeating: 0, count: 512 * 40 * 68))
+        try addQ8(
+            named: "model.language_model.layers.0.mlp.shared_expert_gate.weight", rows: 1, columns: 2560,
+            tiles: [UInt8](repeating: 0, count: 40 * 68))
         let layout = SlicedExpertLayout()
         for expert in 0..<10 {
             let slice = try layout.routedSlice(layer: 0, expert: UInt16(expert), rank: rank)

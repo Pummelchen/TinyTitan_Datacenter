@@ -43,32 +43,38 @@ final class ThunderboltDiscoveryTests: XCTestCase {
     }
 
     func testRejectsNonThunderboltInterface() {
-        XCTAssertThrowsError(try ThunderboltLink(
-            interface: "anri1", displayName: "USB Ethernet", localAddress: "10.44.12.1",
-            prefixLength: 30, mtu: 9000, isUp: true, isRunning: true
-        )) { XCTAssertEqual($0 as? ThunderboltDiscoveryError, .notThunderbolt("anri1")) }
+        XCTAssertThrowsError(
+            try ThunderboltLink(
+                interface: "anri1", displayName: "USB Ethernet", localAddress: "10.44.12.1",
+                prefixLength: 30, mtu: 9000, isUp: true, isRunning: true
+            )
+        ) { XCTAssertEqual($0 as? ThunderboltDiscoveryError, .notThunderbolt("anri1")) }
     }
 
     func testRejectsWrongMTUAndNonPointToPointNetwork() {
-        XCTAssertThrowsError(try ThunderboltLink(
-            interface: "en2", displayName: "Thunderbolt 1", localAddress: "10.44.12.1",
-            prefixLength: 24, mtu: 9000, isUp: true, isRunning: true
-        ))
-        XCTAssertThrowsError(try ThunderboltLink(
-            interface: "en2", displayName: "Thunderbolt 1", localAddress: "10.44.12.1",
-            prefixLength: 30, mtu: 1500, isUp: true, isRunning: true
-        ))
+        XCTAssertThrowsError(
+            try ThunderboltLink(
+                interface: "en2", displayName: "Thunderbolt 1", localAddress: "10.44.12.1",
+                prefixLength: 24, mtu: 9000, isUp: true, isRunning: true
+            ))
+        XCTAssertThrowsError(
+            try ThunderboltLink(
+                interface: "en2", displayName: "Thunderbolt 1", localAddress: "10.44.12.1",
+                prefixLength: 30, mtu: 1500, isUp: true, isRunning: true
+            ))
     }
 
     func testRejectsDownInterfaceAndInvalidAddress() {
-        XCTAssertThrowsError(try ThunderboltLink(
-            interface: "en2", displayName: "Thunderbolt 1", localAddress: "not-an-ip",
-            prefixLength: 30, mtu: 9000, isUp: true, isRunning: true
-        ))
-        XCTAssertThrowsError(try ThunderboltLink(
-            interface: "en2", displayName: "Thunderbolt 1", localAddress: "10.44.12.1",
-            prefixLength: 30, mtu: 9000, isUp: true, isRunning: false
-        ))
+        XCTAssertThrowsError(
+            try ThunderboltLink(
+                interface: "en2", displayName: "Thunderbolt 1", localAddress: "not-an-ip",
+                prefixLength: 30, mtu: 9000, isUp: true, isRunning: true
+            ))
+        XCTAssertThrowsError(
+            try ThunderboltLink(
+                interface: "en2", displayName: "Thunderbolt 1", localAddress: "10.44.12.1",
+                prefixLength: 30, mtu: 9000, isUp: true, isRunning: false
+            ))
     }
 
     func testRouteValidationRejectsWrongInterfaceOrIndirectGateway() throws {
@@ -80,9 +86,10 @@ final class ThunderboltDiscoveryTests: XCTestCase {
             "destination: 10.44.12.2\ninterface: en2\ngateway: 10.44.12.2\n", link: link
         )
         XCTAssertThrowsError(try ThunderboltLink.validateRoute("interface: en1\n", link: link))
-        XCTAssertThrowsError(try ThunderboltLink.validateRoute(
-            "interface: en2\ngateway: 10.43.0.1\n", link: link
-        ))
+        XCTAssertThrowsError(
+            try ThunderboltLink.validateRoute(
+                "interface: en2\ngateway: 10.43.0.1\n", link: link
+            ))
     }
 
     func testRouteValidationAcceptsConnectedSubnetRouteAfterARPExpiry() throws {
@@ -96,15 +103,18 @@ final class ThunderboltDiscoveryTests: XCTestCase {
             "   route to: 10.44.34.2\ndestination: 10.44.34.0\n       mask: 255.255.255.252\n  interface: en3\n      flags: <UP,DONE,CLONING>\n",
             link: link
         )
-        XCTAssertThrowsError(try ThunderboltLink.validateRoute(
-            "destination: 10.44.34.0\ninterface: en2\n", link: link
-        ))
-        XCTAssertThrowsError(try ThunderboltLink.validateRoute(
-            "destination: 10.44.0.0\ninterface: en3\n", link: link
-        ))
-        XCTAssertThrowsError(try ThunderboltLink.validateRoute(
-            "destination: 10.44.34.0\ninterface: en3\ngateway: 10.44.41.1\n", link: link
-        ))
+        XCTAssertThrowsError(
+            try ThunderboltLink.validateRoute(
+                "destination: 10.44.34.0\ninterface: en2\n", link: link
+            ))
+        XCTAssertThrowsError(
+            try ThunderboltLink.validateRoute(
+                "destination: 10.44.0.0\ninterface: en3\n", link: link
+            ))
+        XCTAssertThrowsError(
+            try ThunderboltLink.validateRoute(
+                "destination: 10.44.34.0\ninterface: en3\ngateway: 10.44.41.1\n", link: link
+            ))
     }
 
     func testExpectedPeerMustMatchTheDirectLink() throws {
@@ -119,9 +129,16 @@ final class ThunderboltDiscoveryTests: XCTestCase {
     }
 
     func testSelectionRejectsAmbiguousThunderboltLinks() {
-        XCTAssertThrowsError(try ThunderboltLink.select(from: [
-            ThunderboltLink(interface: "en2", displayName: "Thunderbolt 1", localAddress: "10.44.12.1", prefixLength: 30, mtu: 9000, isUp: true, isRunning: true),
-            ThunderboltLink(interface: "en3", displayName: "Thunderbolt 2", localAddress: "10.44.41.1", prefixLength: 30, mtu: 9000, isUp: true, isRunning: true),
-        ], localAddress: "10.44.23.1")) { XCTAssertEqual($0 as? ThunderboltDiscoveryError, .linkNotFound("10.44.23.1")) }
+        XCTAssertThrowsError(
+            try ThunderboltLink.select(
+                from: [
+                    ThunderboltLink(
+                        interface: "en2", displayName: "Thunderbolt 1", localAddress: "10.44.12.1", prefixLength: 30, mtu: 9000, isUp: true,
+                        isRunning: true),
+                    ThunderboltLink(
+                        interface: "en3", displayName: "Thunderbolt 2", localAddress: "10.44.41.1", prefixLength: 30, mtu: 9000, isUp: true,
+                        isRunning: true)
+                ], localAddress: "10.44.23.1")
+        ) { XCTAssertEqual($0 as? ThunderboltDiscoveryError, .linkNotFound("10.44.23.1")) }
     }
 }

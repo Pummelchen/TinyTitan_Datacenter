@@ -26,17 +26,18 @@ final class PipelineStageAssemblerTests: XCTestCase {
         for terminal in [0, -1] {
             var slice = [UInt8](repeating: 255, count: 6)
             var calls = 0
-            XCTAssertThrowsError(try PipelineStageAssembler.readSlice(
-                fd: -1, offset: 0, length: 4, into: &slice
-            ) { _, pointer, _, _ in
-                calls += 1
-                if calls == 1 {
-                    memset(pointer, 1, 2)
-                    return 2
-                }
-                errno = EIO
-                return terminal
-            })
+            XCTAssertThrowsError(
+                try PipelineStageAssembler.readSlice(
+                    fd: -1, offset: 0, length: 4, into: &slice
+                ) { _, pointer, _, _ in
+                    calls += 1
+                    if calls == 1 {
+                        memset(pointer, 1, 2)
+                        return 2
+                    }
+                    errno = EIO
+                    return terminal
+                })
             XCTAssertEqual(calls, 2)
         }
     }
@@ -44,12 +45,13 @@ final class PipelineStageAssemblerTests: XCTestCase {
     func testInvalidSliceNeverReachesRead() {
         var slice = [UInt8](repeating: 0, count: 4)
         for (offset, length) in [(UInt64(0), 0), (0, -1), (0, 5), (UInt64.max, 1), (UInt64(off_t.max), 2)] {
-            XCTAssertThrowsError(try PipelineStageAssembler.readSlice(
-                fd: -1, offset: offset, length: length, into: &slice
-            ) { _, _, _, _ in
-                XCTFail("invalid range reached pread")
-                return 0
-            })
+            XCTAssertThrowsError(
+                try PipelineStageAssembler.readSlice(
+                    fd: -1, offset: offset, length: length, into: &slice
+                ) { _, _, _, _ in
+                    XCTFail("invalid range reached pread")
+                    return 0
+                })
         }
     }
 }

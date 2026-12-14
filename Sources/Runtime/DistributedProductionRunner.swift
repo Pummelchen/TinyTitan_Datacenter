@@ -137,15 +137,16 @@ public final class DistributedProductionRunnerBackend: DistributedModelRunnerBac
     public func captureFullState() throws -> Data {
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
-        return try encoder.encode(DistributedProductionBackendState(
-            previousTokens: previousTokens, backendState: try backend.captureFullState()
-        ))
+        return try encoder.encode(
+            DistributedProductionBackendState(
+                previousTokens: previousTokens, backendState: try backend.captureFullState()
+            ))
     }
 
     public func validateFullState(_ data: Data) throws {
         let saved = try PropertyListDecoder().decode(DistributedProductionBackendState.self, from: data)
         guard saved.previousTokens.count <= configuration.maxContextLength,
-              saved.previousTokens.allSatisfy({ $0 >= 0 && $0 < configuration.vocabularySize })
+            saved.previousTokens.allSatisfy({ $0 >= 0 && $0 < configuration.vocabularySize })
         else { throw DistributedBackendError.invalidShape("previous-token history") }
         let backendDescriptor = try backend.checkpointDescriptor(for: saved.backendState)
         guard backendDescriptor.position == saved.previousTokens.count else {
@@ -236,7 +237,7 @@ public final class DistributedProductionRunnerBackend: DistributedModelRunnerBac
         let vote = Core.Digest.sha256(domain: "ttdd.checkpoint.vote.v1", content: voteBytes)
         let votes = try transport.gatherCheckpointDigests(vote)
         guard members.count == 4, votes.count == 4, votes.allSatisfy({ $0 == vote }),
-              !restoring || checkpoint.clusterCheckpointID == identity
+            !restoring || checkpoint.clusterCheckpointID == identity
         else { throw DistributedModelRunnerError.checkpointSetMismatch }
         return identity
     }

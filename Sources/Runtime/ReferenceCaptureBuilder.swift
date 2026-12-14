@@ -24,8 +24,10 @@ public extension ReferenceCapture {
                 throw ReferenceCaptureBuilderError.invalidPosition(position)
             }
             if position < promptTokenIDs.count - 1, entry.name == "final.mixer" { continue }
-            var builder = builders[position] ?? PositionBuilder(
-                position: position, inputTokenID: expectedTokens[position])
+            var builder =
+                builders[position]
+                ?? PositionBuilder(
+                    position: position, inputTokenID: expectedTokens[position])
             try builder.add(entry)
             builders[position] = builder
         }
@@ -35,16 +37,18 @@ public extension ReferenceCapture {
         for (position, logits) in logitsByPosition.sorted(by: { $0.key < $1.key }) {
             if position < promptTokenIDs.count - 1 { continue }
             guard expectedTokens.indices.contains(position), logits.count == trace.vocabSize,
-                  logits.allSatisfy(\.isFinite)
+                logits.allSatisfy(\.isFinite)
             else { throw ReferenceCaptureBuilderError.missingValues(position: position, name: "final.logits") }
-            builders[position]?.tensors.append(ReferenceTensor(
-                name: "final.logits", quantity: .logits, values: logits))
+            builders[position]?.tensors.append(
+                ReferenceTensor(
+                    name: "final.logits", quantity: .logits, values: logits))
         }
         if logitsByPosition.isEmpty, !trace.finalLogits.isEmpty, let last = expectedTokens.indices.last,
-           Self.shouldCaptureLastLogit(position: last, policy: trace.policy)
+            Self.shouldCaptureLastLogit(position: last, policy: trace.policy)
         {
-            builders[last]?.tensors.append(ReferenceTensor(
-                name: "final.logits", quantity: .logits, values: trace.finalLogits))
+            builders[last]?.tensors.append(
+                ReferenceTensor(
+                    name: "final.logits", quantity: .logits, values: trace.finalLogits))
         }
         self.init(
             promptTokenIDs: promptTokenIDs, generatedTokenIDs: generatedTokenIDs,
@@ -76,7 +80,7 @@ extension ReferencePosition {
         }
         guard !trace.layers.isEmpty else { throw ReferenceCaptureBuilderError.positionCoverage }
         if position >= finalPromptPosition,
-           ReferenceCapture.shouldCaptureLastLogit(position: position, policy: trace.policy)
+            ReferenceCapture.shouldCaptureLastLogit(position: position, policy: trace.policy)
         {
             guard trace.finalLogits.count == trace.vocabSize, trace.finalLogits.allSatisfy(\.isFinite) else {
                 throw ReferenceCaptureBuilderError.missingValues(position: position, name: "final.logits")
@@ -123,7 +127,7 @@ private struct PositionBuilder {
         }
         if entry.name == "ple.rows" {
             guard ple == nil, !entry.valuesOmitted,
-                  entry.values.allSatisfy({ $0.isFinite })
+                entry.values.allSatisfy({ $0.isFinite })
             else {
                 throw ReferenceCaptureBuilderError.missingValues(position: position, name: entry.name)
             }
@@ -136,11 +140,12 @@ private struct PositionBuilder {
             throw ReferenceCaptureBuilderError.duplicateEntry(position: position, name: name)
         }
         names.insert(name)
-        let quantity: ReferenceQuantity = switch entry.name {
-        case "qsa.selection": .qsaScore
-        case "router.logits", "mlp.routed.gate", "mlp.routed.up": .fp32
-        default: .fp16
-        }
+        let quantity: ReferenceQuantity =
+            switch entry.name {
+            case "qsa.selection": .qsaScore
+            case "router.logits", "mlp.routed.gate", "mlp.routed.up": .fp32
+            default: .fp16
+            }
         tensors.append(ReferenceTensor(name: name, quantity: quantity, values: entry.values))
     }
 
@@ -156,7 +161,7 @@ private struct PositionBuilder {
             "attention.residual", "mlp.hc_read", "mlp.output", "mlp.routed.activations",
             "mlp.routed.gate", "mlp.routed.up", "router.top10",
             "router.logits", "qsa.selection", "ple.gather", "ple.key", "ple.value",
-            "ple.gated", "ple.convolution", "final.mixer",
+            "ple.gated", "ple.convolution", "final.mixer"
         ]
         return exact.contains(name)
     }

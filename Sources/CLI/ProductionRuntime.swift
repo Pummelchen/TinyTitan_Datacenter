@@ -47,7 +47,8 @@ final class ProductionRuntime {
             transport: ring,
             reconnect: connect
         )
-        let useDualStrideSlab = ProcessInfo.processInfo.environment["TTDD_DUAL_STRIDE_SLAB"] != "0"
+        let useDualStrideSlab =
+            ProcessInfo.processInfo.environment["TTDD_DUAL_STRIDE_SLAB"] != "0"
             && ProcessInfo.processInfo.environment["TTDD_EXPERT_Q3"] != "1"
             && cacheCapacity >= 2
         // Cap L1 Metal slab budget at 3,140 uniform-budget slots (3,768 dual-stride slots = 2,502.2 MiB)
@@ -55,7 +56,8 @@ final class ProductionRuntime {
         // (strictly below M2 IOGPU's ~4,360-4,450 MiB command-buffer residency cliff, with 0.00M swap on 8 GB nodes).
         let l2SlotsRequested = Int(ProcessInfo.processInfo.environment["TTDD_L2_MMAP_SLOTS"] ?? "760") ?? 760
         let l1BudgetCap = Int(ProcessInfo.processInfo.environment["TTDD_L1_MAX_BUDGET"] ?? "3140") ?? 3140
-        let effectiveL1Budget = (useDualStrideSlab && l2SlotsRequested > 0 && l1BudgetCap > 0)
+        let effectiveL1Budget =
+            (useDualStrideSlab && l2SlotsRequested > 0 && l1BudgetCap > 0)
             ? min(cacheCapacity, l1BudgetCap)
             : cacheCapacity
         let dualPool = useDualStrideSlab ? DualPoolCacheConfiguration.forUniformBudgetSlots(effectiveL1Budget) : nil
@@ -63,13 +65,17 @@ final class ProductionRuntime {
         if let dp = dualPool {
             let narrowMiB = Double(dp.narrowCapacity) * Double(SlicedExpertLayout.aligned128ChannelBytes) / 1_048_576.0
             let wideMiB = Double(dp.wideCapacity) * Double(SlicedExpertLayout.aligned192ChannelBytes) / 1_048_576.0
-            let savedMiB = Double(dp.narrowCapacity)
+            let savedMiB =
+                Double(dp.narrowCapacity)
                 * Double(SlicedExpertLayout.aligned192ChannelBytes - SlicedExpertLayout.aligned128ChannelBytes) / 1_048_576.0
-            FileHandle.standardError.write(Data(String(
-                format: "[cache rank=%d] dual-stride 544/816 KiB slab enabled: req_budget=%d l1_budget=%d -> %d L1 slots (%dx544KiB=%.1fMiB + %dx816KiB=%.1fMiB, %.1fMiB padding reclaimed, l2_mmap_slots=%d)\n",
-                rank.rawValue, cacheCapacity, effectiveL1Budget, dp.totalCapacity,
-                dp.narrowCapacity, narrowMiB, dp.wideCapacity, wideMiB, savedMiB, max(0, l2SlotsRequested)
-            ).utf8))
+            FileHandle.standardError.write(
+                Data(
+                    String(
+                        format:
+                            "[cache rank=%d] dual-stride 544/816 KiB slab enabled: req_budget=%d l1_budget=%d -> %d L1 slots (%dx544KiB=%.1fMiB + %dx816KiB=%.1fMiB, %.1fMiB padding reclaimed, l2_mmap_slots=%d)\n",
+                        rank.rawValue, cacheCapacity, effectiveL1Budget, dp.totalCapacity,
+                        dp.narrowCapacity, narrowMiB, dp.wideCapacity, wideMiB, savedMiB, max(0, l2SlotsRequested)
+                    ).utf8))
         }
         let backend: DistributedBackend = try initializeBackend(transport: transport) {
             try autoreleasepool {
@@ -187,7 +193,8 @@ final class ProductionRuntime {
         let groups = Dictionary(grouping: manifest.placements, by: \.tensor)
         for (tensor, placements) in groups {
             guard let first = placements.first else { continue }
-            for placement in placements where placement.shape != first.shape
+            for placement in placements
+            where placement.shape != first.shape
                 || placement.logicalDimension != first.logicalDimension
             {
                 throw PackageError.inconsistentLogicalGeometry(tensor.rawValue)
@@ -235,7 +242,8 @@ final class ProductionRuntime {
         clusterManifests.reserveCapacity(allRanks.count)
 
         for sourceRank in allRanks {
-            var lengthLE = sourceRank == localManifest.rank
+            var lengthLE =
+                sourceRank == localManifest.rank
                 ? UInt32(localData.count).littleEndian
                 : UInt32(0)
             try withUnsafeMutableBytes(of: &lengthLE) { buf in
@@ -250,7 +258,8 @@ final class ProductionRuntime {
                     "remote manifest size \(byteCount) out of bounds for rank \(sourceRank.rawValue)"
                 )
             }
-            var payload = sourceRank == localManifest.rank
+            var payload =
+                sourceRank == localManifest.rank
                 ? localData
                 : Data(count: byteCount)
             let chunkSize = ring.maxPayloadBytes

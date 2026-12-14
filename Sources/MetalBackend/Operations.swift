@@ -67,7 +67,10 @@ public enum MetalOps {
         let useK320 = MetalContext.useQ8K320SRAM && K == 320 && M >= 1024
         let useReg4 = !useK320 && MetalContext.useQ8Reg4Row && M >= 1024
         let use4Row = !useK320 && !useReg4 && MetalContext.useQ8SRAM4Row && M >= 512 && K <= 2560
-        let pso = useK320 ? context.gemvQ8InlineK320SRAMPSO : (useReg4 ? context.gemvQ8InlineReg4PSO : (use4Row ? context.gemvQ8Inline4RowPSO : context.gemvQ8InlinePSO))
+        let pso =
+            useK320
+            ? context.gemvQ8InlineK320SRAMPSO
+            : (useReg4 ? context.gemvQ8InlineReg4PSO : (use4Row ? context.gemvQ8Inline4RowPSO : context.gemvQ8InlinePSO))
         enc.setComputePipelineState(pso)
         enc.setBuffer(tiles, offset: tilesOffset, index: 0)
         enc.setBuffer(x, offset: xOffset, index: 1)
@@ -104,18 +107,19 @@ public enum MetalOps {
         var kU = UInt32(K)
 
         // Pass 1: Fused gate+up+SwiGLU across all active slots in one 2D grid
-        let use4RowSXH = expertBits == 4 && K <= 2560 && (
-            planarQ4 ? MetalContext.usePlanarMoE4RowSXH : MetalContext.useMoE4RowSXH
-        )
+        let use4RowSXH = expertBits == 4 && K <= 2560 && (planarQ4 ? MetalContext.usePlanarMoE4RowSXH : MetalContext.useMoE4RowSXH)
         let use2Row = expertBits == 4 && !use4RowSXH && (planarQ4 || MetalContext.useMoE2Row)
-        let gateUpPSO: MTLComputePipelineState = switch expertBits {
-        case 2: context.moeFusedGateUpSwiGLUQ2PSO
-        case 3: context.moeFusedGateUpSwiGLUQ3PSO
-        default:
-            planarQ4
-                ? (use4RowSXH ? context.moeFusedGateUpSwiGLU4RowSXHPlanarPSO : context.moeFusedGateUpSwiGLU2RowPlanarPSO)
-                : (use4RowSXH ? context.moeFusedGateUpSwiGLU4RowSXHPSO : (use2Row ? context.moeFusedGateUpSwiGLU2RowPSO : context.moeFusedGateUpSwiGLUPSO))
-        }
+        let gateUpPSO: MTLComputePipelineState =
+            switch expertBits {
+            case 2: context.moeFusedGateUpSwiGLUQ2PSO
+            case 3: context.moeFusedGateUpSwiGLUQ3PSO
+            default:
+                planarQ4
+                    ? (use4RowSXH ? context.moeFusedGateUpSwiGLU4RowSXHPlanarPSO : context.moeFusedGateUpSwiGLU2RowPlanarPSO)
+                    : (use4RowSXH
+                        ? context.moeFusedGateUpSwiGLU4RowSXHPSO
+                        : (use2Row ? context.moeFusedGateUpSwiGLU2RowPSO : context.moeFusedGateUpSwiGLUPSO))
+            }
         enc.setComputePipelineState(gateUpPSO)
         enc.setBuffer(slab, offset: 0, index: 0)
         enc.setBuffer(descriptors, offset: 0, index: 1)
@@ -130,17 +134,16 @@ public enum MetalOps {
         )
 
         // Pass 2: Fused down_proj + canonical top-k weighted accumulation
-        let useDownSRAM = expertBits == 4 && numSlots <= 10 && (
-            planarQ4 ? MetalContext.usePlanarMoESRAM : MetalContext.useMoEDownSRAM
-        )
-        let downPSO: MTLComputePipelineState = switch expertBits {
-        case 2: context.moeFusedDownAccumQ2PSO
-        case 3: context.moeFusedDownAccumQ3PSO
-        default:
-            planarQ4
-                ? (useDownSRAM ? context.moeFusedDownAccumPlanarSRAMPSO : context.moeFusedDownAccumPlanarPSO)
-                : (useDownSRAM ? context.moeFusedDownAccumSRAMPSO : context.moeFusedDownAccumPSO)
-        }
+        let useDownSRAM = expertBits == 4 && numSlots <= 10 && (planarQ4 ? MetalContext.usePlanarMoESRAM : MetalContext.useMoEDownSRAM)
+        let downPSO: MTLComputePipelineState =
+            switch expertBits {
+            case 2: context.moeFusedDownAccumQ2PSO
+            case 3: context.moeFusedDownAccumQ3PSO
+            default:
+                planarQ4
+                    ? (useDownSRAM ? context.moeFusedDownAccumPlanarSRAMPSO : context.moeFusedDownAccumPlanarPSO)
+                    : (useDownSRAM ? context.moeFusedDownAccumSRAMPSO : context.moeFusedDownAccumPSO)
+            }
         enc.setComputePipelineState(downPSO)
         enc.setBuffer(slab, offset: 0, index: 0)
         enc.setBuffer(descriptors, offset: 0, index: 1)
@@ -309,7 +312,9 @@ public enum MetalOps {
         var dkU = UInt32(Dk)
         var dvU = UInt32(Dv)
         var repU = UInt32(qkRepeat)
-        if MetalContext.useGDNVec4 && Dk == 128 && Dv == 128 && (qOffset & 15) == 0 && (kOffset & 15) == 0 && (vOffset & 15) == 0 && (yOffset & 15) == 0 {
+        if MetalContext.useGDNVec4 && Dk == 128 && Dv == 128 && (qOffset & 15) == 0 && (kOffset & 15) == 0 && (vOffset & 15) == 0
+            && (yOffset & 15) == 0
+        {
             enc.setComputePipelineState(context.gdnDeltaDecodeVec4PSO)
             enc.setBuffer(q, offset: qOffset, index: 0)
             enc.setBuffer(k, offset: kOffset, index: 1)
@@ -650,7 +655,8 @@ public enum MetalOps {
         enc.setBuffer(data, offset: 0, index: 0)
         enc.setBytes(&countU, length: 4, index: 1)
         enc.setBytes(&invS, length: 4, index: 2)
-        enc.dispatchThreads(MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(count, 64), height: 1, depth: 1))
+        enc.dispatchThreads(
+            MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(count, 64), height: 1, depth: 1))
         enc.endEncoding()
     }
 
@@ -705,7 +711,8 @@ public enum MetalOps {
         enc.setBuffer(logits, offset: logitsOffset, index: 2)
         enc.setBytes(&dU, length: 4, index: 3)
         enc.setBytes(&sU, length: 4, index: 4)
-        enc.dispatchThreads(MTLSize(width: total, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(total, 256), height: 1, depth: 1))
+        enc.dispatchThreads(
+            MTLSize(width: total, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(total, 256), height: 1, depth: 1))
         enc.endEncoding()
     }
 
@@ -726,7 +733,8 @@ public enum MetalOps {
         enc.setBuffer(up, offset: 0, index: 1)
         enc.setBuffer(out, offset: 0, index: 2)
         enc.setBytes(&nU, length: 4, index: 3)
-        enc.dispatchThreads(MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(count, 256), height: 1, depth: 1))
+        enc.dispatchThreads(
+            MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(count, 256), height: 1, depth: 1))
         enc.endEncoding()
     }
 
@@ -747,7 +755,8 @@ public enum MetalOps {
         enc.setBuffer(data, offset: dataOffset, index: 0)
         enc.setBuffer(logit, offset: logitOffset, index: 1)
         enc.setBytes(&nU, length: 4, index: 2)
-        enc.dispatchThreads(MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(count, 256), height: 1, depth: 1))
+        enc.dispatchThreads(
+            MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(count, 256), height: 1, depth: 1))
         enc.endEncoding()
     }
 
@@ -881,7 +890,8 @@ public enum MetalOps {
         for b in 0..<B {
             enc.setBuffer(wide, offset: b * wBytes, index: 0)
             enc.setBuffer(out, offset: b * wBytes, index: 2)
-            enc.dispatchThreadgroups(MTLSize(width: S, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.dispatchThreadgroups(
+                MTLSize(width: S, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         }
         enc.endEncoding()
     }
@@ -910,7 +920,8 @@ public enum MetalOps {
             enc.setBuffer(normalized, offset: b * wBytes, index: 0)
             enc.setBuffer(mixed, offset: b * wBytes, index: 1)
             enc.setBuffer(out, offset: b * dBytes, index: 2)
-            enc.dispatchThreads(MTLSize(width: D, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(D, 256), height: 1, depth: 1))
+            enc.dispatchThreads(
+                MTLSize(width: D, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(D, 256), height: 1, depth: 1))
         }
         enc.endEncoding()
     }
@@ -941,7 +952,8 @@ public enum MetalOps {
             enc.setBuffer(wide, offset: b * wBytes, index: 0)
             enc.setBuffer(blockOut, offset: b * dBytes, index: 1)
             enc.setBuffer(logits, offset: b * sBytes, index: 2)
-            enc.dispatchThreads(MTLSize(width: total, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(total, 256), height: 1, depth: 1))
+            enc.dispatchThreads(
+                MTLSize(width: total, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(total, 256), height: 1, depth: 1))
         }
         enc.endEncoding()
     }
@@ -970,7 +982,9 @@ public enum MetalOps {
             enc.setBuffer(x, offset: b * stride, index: 0)
             enc.setBuffer(states[b], offset: 0, index: 1)
             enc.setBuffer(out, offset: b * stride, index: 3)
-            enc.dispatchThreads(MTLSize(width: channels, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(256, channels), height: 1, depth: 1))
+            enc.dispatchThreads(
+                MTLSize(width: channels, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: min(256, channels), height: 1, depth: 1))
         }
         enc.endEncoding()
     }
@@ -1010,7 +1024,8 @@ public enum MetalOps {
             enc.setBuffer(b, offset: idx * valueHeads * 4, index: 2)
             enc.setBuffer(decay, offset: idx * valueHeads * 4, index: 5)
             enc.setBuffer(beta, offset: idx * valueHeads * 4, index: 6)
-            enc.dispatchThreads(MTLSize(width: threads, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(threads, 32), height: 1, depth: 1))
+            enc.dispatchThreads(
+                MTLSize(width: threads, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(threads, 32), height: 1, depth: 1))
         }
         enc.endEncoding()
     }
@@ -1056,7 +1071,8 @@ public enum MetalOps {
             enc.setBuffer(beta, offset: hOff, index: 4)
             enc.setBuffer(states[b], offset: 0, index: 5)
             enc.setBuffer(y, offset: vOff, index: 6)
-            enc.dispatchThreads(MTLSize(width: Dv, height: H, depth: 1), threadsPerThreadgroup: MTLSize(width: min(32, Dv), height: 1, depth: 1))
+            enc.dispatchThreads(
+                MTLSize(width: Dv, height: H, depth: 1), threadsPerThreadgroup: MTLSize(width: min(32, Dv), height: 1, depth: 1))
         }
         enc.endEncoding()
     }
@@ -1092,7 +1108,8 @@ public enum MetalOps {
             enc.setBuffer(y, offset: b * vBytes, index: 0)
             enc.setBuffer(z, offset: b * vBytes, index: 1)
             enc.setBuffer(out, offset: b * vBytes, index: 3)
-            enc.dispatchThreadgroups(MTLSize(width: vHeads, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.dispatchThreadgroups(
+                MTLSize(width: vHeads, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         }
         enc.endEncoding()
     }
@@ -1115,7 +1132,8 @@ public enum MetalOps {
         for b in 0..<B {
             enc.setBuffer(data, offset: b * dBytes, index: 0)
             enc.setBuffer(logit, offset: b * 4, index: 1)
-            enc.dispatchThreads(MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(count, 256), height: 1, depth: 1))
+            enc.dispatchThreads(
+                MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(count, 256), height: 1, depth: 1))
         }
         enc.endEncoding()
     }
@@ -1174,7 +1192,8 @@ public enum MetalOps {
             enc.setBuffer(vScales[b], offset: 0, index: 9)
             enc.setBuffer(vBiases[b], offset: 0, index: 10)
             enc.setBytes(&posU, length: 4, index: 15)
-            enc.dispatchThreadgroups(MTLSize(width: Hq + Hkv, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.dispatchThreadgroups(
+                MTLSize(width: Hq + Hkv, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         }
         enc.endEncoding()
     }
@@ -1242,7 +1261,9 @@ public enum MetalOps {
                 enc.setBytes(&rawU, length: 4, index: 7)
                 enc.setBytes(&posU, length: 4, index: 8)
                 let totalBlocks = finalized + (rawCount > 0 ? 1 : 0)
-                enc.dispatchThreadgroups(MTLSize(width: (totalBlocks + 63) / 64, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                enc.dispatchThreadgroups(
+                    MTLSize(width: (totalBlocks + 63) / 64, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
             }
             enc.endEncoding()
         }
@@ -1261,7 +1282,8 @@ public enum MetalOps {
                 enc.setBuffer(scores, offset: b * scoreStride, index: 0)
                 enc.setBuffer(keep, offset: b * keepStride, index: 1)
                 enc.setBytes(&visibleU, length: 4, index: 2)
-                enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                enc.dispatchThreadgroups(
+                    MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             }
             enc.endEncoding()
         }
@@ -1287,7 +1309,8 @@ public enum MetalOps {
                 enc.setBuffer(keep, offset: b * keepStride, index: 7)
                 enc.setBuffer(out, offset: b * outBytes, index: 8)
                 enc.setBytes(&visibleU, length: 4, index: 12)
-                enc.dispatchThreadgroups(MTLSize(width: Hq, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                enc.dispatchThreadgroups(
+                    MTLSize(width: Hq, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             }
             enc.endEncoding()
         }
@@ -1373,7 +1396,8 @@ public enum MetalOps {
         var kU = UInt32(K)
         var rU = UInt32(max(0, roundFP16Rows))
         let useSmallM = MetalContext.useBF16SmallM && M <= 8 && K >= 256
-        let useSXH2Row = !useSmallM && MetalContext.useBF16SXH2Row && xIsExactFP16
+        let useSXH2Row =
+            !useSmallM && MetalContext.useBF16SXH2Row && xIsExactFP16
             && M >= 256 && M <= 1024 && K >= 256 && K <= 2560
             && (K & 3) == 0 && (weightsOffset & 7) == 0 && (xOffset & 15) == 0
         let pso: MTLComputePipelineState
@@ -1493,12 +1517,14 @@ public enum MetalOps {
         let useK320 = !useSmallM && !fuseSiLU && MetalContext.useQ8K320SRAM && K == 320 && M >= 1024
         let useK1536 = !useSmallM && !useK320 && !fuseSiLU && MetalContext.useQ8K1536SRAM && K <= 1536 && M >= 512 && (xOffset & 15) == 0
         let useSXH = !useSmallM && !useK320 && !useK1536 && !fuseSiLU && xIsExactFP16 && K <= 2560 && M >= MetalContext.q8SXHMinRows
-        let useReg4 = !useSmallM && !useK320 && !useK1536 && !useSXH && (
-            (MetalContext.useQ8Reg4Row && M >= 1024)
-            || (MetalContext.useQ8K10240Reg4 && K >= 10_240 && M >= 320)
-        )
-        let use4Row = !useSmallM && !useK320 && !useK1536 && !useSXH && !fuseSiLU && !useReg4 && MetalContext.useQ8SRAM4Row && M >= 512 && K <= 2560
-        let use1RowWideK = !useSmallM && !useK320 && !useK1536 && !useSXH && !useReg4 && !use4Row && MetalContext.useQ81RowWideK && K >= 10_240 && M <= 512
+        let useReg4 =
+            !useSmallM && !useK320 && !useK1536 && !useSXH
+            && ((MetalContext.useQ8Reg4Row && M >= 1024)
+                || (MetalContext.useQ8K10240Reg4 && K >= 10_240 && M >= 320))
+        let use4Row =
+            !useSmallM && !useK320 && !useK1536 && !useSXH && !fuseSiLU && !useReg4 && MetalContext.useQ8SRAM4Row && M >= 512 && K <= 2560
+        let use1RowWideK =
+            !useSmallM && !useK320 && !useK1536 && !useSXH && !useReg4 && !use4Row && MetalContext.useQ81RowWideK && K >= 10_240 && M <= 512
         let pso: MTLComputePipelineState
         if useSmallM {
             pso = context.gemvQ8InlineSmallMPSO
@@ -1768,7 +1794,9 @@ public enum MetalOps {
         var dkU = UInt32(Dk)
         var dvU = UInt32(Dv)
         var repU = UInt32(qkRepeat)
-        if MetalContext.useGDNVec4 && Dk == 128 && Dv == 128 && (qOffset & 15) == 0 && (kOffset & 15) == 0 && (vOffset & 15) == 0 && (yOffset & 15) == 0 {
+        if MetalContext.useGDNVec4 && Dk == 128 && Dv == 128 && (qOffset & 15) == 0 && (kOffset & 15) == 0 && (vOffset & 15) == 0
+            && (yOffset & 15) == 0
+        {
             enc.setComputePipelineState(context.gdnDeltaDecodeVec4PSO)
             enc.setBuffer(q, offset: qOffset, index: 0)
             enc.setBuffer(k, offset: kOffset, index: 1)
@@ -2050,7 +2078,8 @@ public enum MetalOps {
             )
             return
         }
-        var flagsU = (keepAll ? UInt32(1) : UInt32(0))
+        var flagsU =
+            (keepAll ? UInt32(1) : UInt32(0))
             | (MetalContext.useQSA8WayDecode && headDim == 256 ? UInt32(2) : UInt32(0))
         enc.setComputePipelineState(context.qsaSparseAttentionDecodePSO)
         enc.setBuffer(queryGate, offset: queryGateOffset, index: 0)
@@ -2090,18 +2119,19 @@ public enum MetalOps {
     ) {
         var slotsU = UInt32(numSlots)
         var kU = UInt32(K)
-        let use4RowSXH = expertBits == 4 && K <= 2560 && (
-            planarQ4 ? MetalContext.usePlanarMoE4RowSXH : MetalContext.useMoE4RowSXH
-        )
+        let use4RowSXH = expertBits == 4 && K <= 2560 && (planarQ4 ? MetalContext.usePlanarMoE4RowSXH : MetalContext.useMoE4RowSXH)
         let use2Row = expertBits == 4 && !use4RowSXH && (planarQ4 || MetalContext.useMoE2Row)
-        let gateUpPSO: MTLComputePipelineState = switch expertBits {
-        case 2: context.moeFusedGateUpSwiGLUQ2PSO
-        case 3: context.moeFusedGateUpSwiGLUQ3PSO
-        default:
-            planarQ4
-                ? (use4RowSXH ? context.moeFusedGateUpSwiGLU4RowSXHPlanarPSO : context.moeFusedGateUpSwiGLU2RowPlanarPSO)
-                : (use4RowSXH ? context.moeFusedGateUpSwiGLU4RowSXHPSO : (use2Row ? context.moeFusedGateUpSwiGLU2RowPSO : context.moeFusedGateUpSwiGLUPSO))
-        }
+        let gateUpPSO: MTLComputePipelineState =
+            switch expertBits {
+            case 2: context.moeFusedGateUpSwiGLUQ2PSO
+            case 3: context.moeFusedGateUpSwiGLUQ3PSO
+            default:
+                planarQ4
+                    ? (use4RowSXH ? context.moeFusedGateUpSwiGLU4RowSXHPlanarPSO : context.moeFusedGateUpSwiGLU2RowPlanarPSO)
+                    : (use4RowSXH
+                        ? context.moeFusedGateUpSwiGLU4RowSXHPSO
+                        : (use2Row ? context.moeFusedGateUpSwiGLU2RowPSO : context.moeFusedGateUpSwiGLUPSO))
+            }
         enc.setComputePipelineState(gateUpPSO)
         enc.setBuffer(slab, offset: 0, index: 0)
         enc.setBuffer(descriptors, offset: descriptorsOffset, index: 1)
@@ -2114,17 +2144,16 @@ public enum MetalOps {
             MTLSize(width: guWidth, height: numSlots, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
         )
-        let useDownSRAM = expertBits == 4 && numSlots <= 10 && (
-            planarQ4 ? MetalContext.usePlanarMoESRAM : MetalContext.useMoEDownSRAM
-        )
-        let downPSO: MTLComputePipelineState = switch expertBits {
-        case 2: context.moeFusedDownAccumQ2PSO
-        case 3: context.moeFusedDownAccumQ3PSO
-        default:
-            planarQ4
-                ? (useDownSRAM ? context.moeFusedDownAccumPlanarSRAMPSO : context.moeFusedDownAccumPlanarPSO)
-                : (useDownSRAM ? context.moeFusedDownAccumSRAMPSO : context.moeFusedDownAccumPSO)
-        }
+        let useDownSRAM = expertBits == 4 && numSlots <= 10 && (planarQ4 ? MetalContext.usePlanarMoESRAM : MetalContext.useMoEDownSRAM)
+        let downPSO: MTLComputePipelineState =
+            switch expertBits {
+            case 2: context.moeFusedDownAccumQ2PSO
+            case 3: context.moeFusedDownAccumQ3PSO
+            default:
+                planarQ4
+                    ? (useDownSRAM ? context.moeFusedDownAccumPlanarSRAMPSO : context.moeFusedDownAccumPlanarPSO)
+                    : (useDownSRAM ? context.moeFusedDownAccumSRAMPSO : context.moeFusedDownAccumPSO)
+            }
         enc.setComputePipelineState(downPSO)
         enc.setBuffer(slab, offset: 0, index: 0)
         enc.setBuffer(descriptors, offset: descriptorsOffset, index: 1)
@@ -2156,14 +2185,14 @@ public enum MetalOps {
         guard numSlots > 0 else { return }
         var slotsU = UInt32(numSlots)
         var kU = UInt32(K)
-        let use4RowSXH = K <= 2560 && (
-            planarQ4 ? MetalContext.usePlanarMoE4RowSXH : MetalContext.useMoE4RowSXH
-        )
+        let use4RowSXH = K <= 2560 && (planarQ4 ? MetalContext.usePlanarMoE4RowSXH : MetalContext.useMoE4RowSXH)
         let use2Row = !use4RowSXH && (planarQ4 || MetalContext.useMoE2Row)
         enc.setComputePipelineState(
             planarQ4
                 ? (use4RowSXH ? context.moeFusedGateUpSwiGLU4RowSXHPlanarPSO : context.moeFusedGateUpSwiGLU2RowPlanarPSO)
-                : (use4RowSXH ? context.moeFusedGateUpSwiGLU4RowSXHPSO : (use2Row ? context.moeFusedGateUpSwiGLU2RowPSO : context.moeFusedGateUpSwiGLUPSO))
+                : (use4RowSXH
+                    ? context.moeFusedGateUpSwiGLU4RowSXHPSO
+                    : (use2Row ? context.moeFusedGateUpSwiGLU2RowPSO : context.moeFusedGateUpSwiGLUPSO))
         )
         enc.setBuffer(slab, offset: 0, index: 0)
         enc.setBuffer(descriptors, offset: descriptorsOffset, index: 1)
@@ -2525,13 +2554,14 @@ public enum MetalOps {
     ) {
         var slotsMaxU: UInt32 = 10
         var kU = UInt32(K)
-        let use4RowSXH = K <= 2560 && (
-            planarQ4 ? MetalContext.usePlanarMoE4RowSXH : MetalContext.useMoE4RowSXH
-        )
+        let use4RowSXH = K <= 2560 && (planarQ4 ? MetalContext.usePlanarMoE4RowSXH : MetalContext.useMoE4RowSXH)
         let use2Row = !use4RowSXH && (planarQ4 || MetalContext.useMoE2Row)
-        let gateUpPSO: MTLComputePipelineState = planarQ4
+        let gateUpPSO: MTLComputePipelineState =
+            planarQ4
             ? (use4RowSXH ? context.moeFusedGateUpSwiGLU4RowSXHPlanarPSO : context.moeFusedGateUpSwiGLU2RowPlanarPSO)
-            : (use4RowSXH ? context.moeFusedGateUpSwiGLU4RowSXHPSO : (use2Row ? context.moeFusedGateUpSwiGLU2RowPSO : context.moeFusedGateUpSwiGLUPSO))
+            : (use4RowSXH
+                ? context.moeFusedGateUpSwiGLU4RowSXHPSO
+                : (use2Row ? context.moeFusedGateUpSwiGLU2RowPSO : context.moeFusedGateUpSwiGLUPSO))
         enc.setComputePipelineState(gateUpPSO)
         enc.setBuffer(slab, offset: 0, index: 0)
         enc.setBuffer(descriptors, offset: descriptorsOffset, index: 1)
@@ -2579,14 +2609,14 @@ public enum MetalOps {
     ) {
         var slotsMaxU: UInt32 = 10
         var kU = UInt32(K)
-        let use4RowSXH = K <= 2560 && (
-            planarQ4 ? MetalContext.usePlanarMoE4RowSXH : MetalContext.useMoE4RowSXH
-        )
+        let use4RowSXH = K <= 2560 && (planarQ4 ? MetalContext.usePlanarMoE4RowSXH : MetalContext.useMoE4RowSXH)
         let use2Row = !use4RowSXH && (planarQ4 || MetalContext.useMoE2Row)
         enc.setComputePipelineState(
             planarQ4
                 ? (use4RowSXH ? context.moeFusedGateUpSwiGLU4RowSXHPlanarPSO : context.moeFusedGateUpSwiGLU2RowPlanarPSO)
-                : (use4RowSXH ? context.moeFusedGateUpSwiGLU4RowSXHPSO : (use2Row ? context.moeFusedGateUpSwiGLU2RowPSO : context.moeFusedGateUpSwiGLUPSO))
+                : (use4RowSXH
+                    ? context.moeFusedGateUpSwiGLU4RowSXHPSO
+                    : (use2Row ? context.moeFusedGateUpSwiGLU2RowPSO : context.moeFusedGateUpSwiGLUPSO))
         )
         enc.setBuffer(slab, offset: 0, index: 0)
         enc.setBuffer(descriptors, offset: descriptorsOffset, index: 1)

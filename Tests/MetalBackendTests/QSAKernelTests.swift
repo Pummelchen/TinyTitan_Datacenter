@@ -84,14 +84,18 @@ final class QSAKernelTests: XCTestCase {
             let actualVB = Self.halves(vBiases, count: cacheRows * groups)
             for d in 0..<dim {
                 let group = d / 64
-                let decodedK = Float(actualKQ[position * dim + d]) * Float(actualKS[position * groups + group])
+                let decodedK =
+                    Float(actualKQ[position * dim + d]) * Float(actualKS[position * groups + group])
                     + Float(actualKB[position * groups + group])
-                let expectedDecodedK = Float(expectedKQuant.q[d]) * Float(expectedKQuant.scale[group])
+                let expectedDecodedK =
+                    Float(expectedKQuant.q[d]) * Float(expectedKQuant.scale[group])
                     + Float(expectedKQuant.bias[group])
                 XCTAssertEqual(decodedK, expectedDecodedK, accuracy: 0.02)
-                let decodedV = Float(actualVQ[position * dim + d]) * Float(actualVS[position * groups + group])
+                let decodedV =
+                    Float(actualVQ[position * dim + d]) * Float(actualVS[position * groups + group])
                     + Float(actualVB[position * groups + group])
-                let expectedDecodedV = Float(expectedVQuant.q[d]) * Float(expectedVQuant.scale[group])
+                let expectedDecodedV =
+                    Float(expectedVQuant.q[d]) * Float(expectedVQuant.scale[group])
                     + Float(expectedVQuant.bias[group])
                 XCTAssertEqual(decodedV, expectedDecodedV, accuracy: 0.02)
             }
@@ -126,7 +130,8 @@ final class QSAKernelTests: XCTestCase {
             let query = Array(referenceQueries.suffix(heads))[h]
             let scores = positions.indices.map { t in
                 let dot = (0..<dim).reduce(0.0) { partial, d in
-                    let key = Double(quantizedKeys[t].q[d]) * Double(Float(quantizedKeys[t].scale[d / 64]))
+                    let key =
+                        Double(quantizedKeys[t].q[d]) * Double(Float(quantizedKeys[t].scale[d / 64]))
                         + Double(Float(quantizedKeys[t].bias[d / 64]))
                     return partial + query[d] * key
                 }
@@ -137,7 +142,8 @@ final class QSAKernelTests: XCTestCase {
             let denominator = weights.reduce(0, +)
             for d in 0..<dim {
                 let attention = positions.indices.reduce(0.0) { partial, t in
-                    let value = Double(quantizedValues[t].q[d]) * Double(Float(quantizedValues[t].scale[d / 64]))
+                    let value =
+                        Double(quantizedValues[t].q[d]) * Double(Float(quantizedValues[t].scale[d / 64]))
                         + Double(Float(quantizedValues[t].bias[d / 64]))
                     return partial + weights[t] / denominator * value
                 }
@@ -201,7 +207,8 @@ final class QSAKernelTests: XCTestCase {
         let firstScore = 0.0
         let secondScore = Double(Float(keyScale) * 255) * Double(dim) / sqrt(Double(dim))
         let firstWeight = exp(firstScore - secondScore)
-        let expected = (firstWeight * Double(Float(firstValueScale) * 255) + Double(Float(secondValueScale) * 255))
+        let expected =
+            (firstWeight * Double(Float(firstValueScale) * 255) + Double(Float(secondValueScale) * 255))
             / (firstWeight + 1) * 0.5
         for value in floats(outB, count: dim) {
             XCTAssertEqual(Double(value), expected, accuracy: 1e-5)
@@ -287,9 +294,10 @@ final class QSAKernelTests: XCTestCase {
         for block in 0..<blocks {
             let first = block * ratio
             let last = min(first + ratio, count)
-            pooled.append((0..<dim).map { d in
-                (first..<last).reduce(0.0) { $0 + raw[$1 * dim + d] } / Float(last - first)
-            })
+            pooled.append(
+                (0..<dim).map { d in
+                    (first..<last).reduce(0.0) { $0 + raw[$1 * dim + d] } / Float(last - first)
+                })
         }
         let expectedScores = (0..<blocks).map { block in
             let key = Self.normRoPE([pooled[block]], weights: kNorm, position: block * ratio, rotary: dim)[0]
@@ -367,9 +375,10 @@ final class QSAKernelTests: XCTestCase {
         for block in ranked.prefix(512) {
             for offset in 0..<4 { expectedKeep[block * 4 + offset] = 1 }
         }
-        let actualKeep = Array(UnsafeBufferPointer(
-            start: keepB.contents().bindMemory(to: UInt8.self, capacity: visible), count: visible
-        ))
+        let actualKeep = Array(
+            UnsafeBufferPointer(
+                start: keepB.contents().bindMemory(to: UInt8.self, capacity: visible), count: visible
+            ))
         XCTAssertEqual(actualKeep, expectedKeep)
         XCTAssertEqual(actualKeep.reduce(0) { $0 + Int($1) }, 2_051)
     }
@@ -427,7 +436,6 @@ final class QSAKernelTests: XCTestCase {
         }
     }
 
-
     func testIndexerSelectionRanksDistinctScoresDescending() throws {
         let ctx = try XCTUnwrap(context)
         let visible = 2055
@@ -444,9 +452,10 @@ final class QSAKernelTests: XCTestCase {
         cb.commit()
         cb.waitUntilCompleted()
         XCTAssertEqual(cb.status, .completed)
-        let keep = Array(UnsafeBufferPointer(
-            start: keepB.contents().bindMemory(to: UInt8.self, capacity: visible), count: visible
-        ))
+        let keep = Array(
+            UnsafeBufferPointer(
+                start: keepB.contents().bindMemory(to: UInt8.self, capacity: visible), count: visible
+            ))
         var expected = [UInt8](repeating: 0, count: visible)
         for index in (visible / 4 * 4)..<visible { expected[index] = 1 }
         let ranked = (0..<(visible / 4)).sorted {
@@ -544,14 +553,16 @@ final class QSAKernelTests: XCTestCase {
             cb.waitUntilCompleted()
             XCTAssertEqual(cb.status, .completed)
 
-            let refBits = Array(UnsafeBufferPointer(
-                start: outRefB.contents().bindMemory(to: UInt32.self, capacity: hq * dim),
-                count: hq * dim
-            ))
-            let vtileBits = Array(UnsafeBufferPointer(
-                start: outVTileB.contents().bindMemory(to: UInt32.self, capacity: hq * dim),
-                count: hq * dim
-            ))
+            let refBits = Array(
+                UnsafeBufferPointer(
+                    start: outRefB.contents().bindMemory(to: UInt32.self, capacity: hq * dim),
+                    count: hq * dim
+                ))
+            let vtileBits = Array(
+                UnsafeBufferPointer(
+                    start: outVTileB.contents().bindMemory(to: UInt32.self, capacity: hq * dim),
+                    count: hq * dim
+                ))
             XCTAssertEqual(vtileBits, refBits, "0-ULP mismatch at visible=\(visible)")
         }
     }

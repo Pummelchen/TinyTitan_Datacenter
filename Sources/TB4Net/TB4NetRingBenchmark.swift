@@ -135,12 +135,13 @@ public enum TB4NetRingBenchmark {
         configuration: TB4NetRingBenchmarkConfiguration
     ) throws -> TB4NetRingBenchmarkReport {
         guard configuration.rounds > 0,
-              configuration.warmupRounds >= 0,
-              configuration.warmupRounds <= Int.max - configuration.rounds,
-              configuration.payloadSizeBytes > 0,
-              configuration.payloadSizeBytes % MemoryLayout<Float>.size == 0,
-              configuration.payloadSizeBytes <= Int(WireFrameHeader.maxPayloadBytes),
-              configuration.timeoutSeconds > 0 else {
+            configuration.warmupRounds >= 0,
+            configuration.warmupRounds <= Int.max - configuration.rounds,
+            configuration.payloadSizeBytes > 0,
+            configuration.payloadSizeBytes % MemoryLayout<Float>.size == 0,
+            configuration.payloadSizeBytes <= Int(WireFrameHeader.maxPayloadBytes),
+            configuration.timeoutSeconds > 0
+        else {
             throw TB4NetRingBenchmarkError.invalidConfiguration("invalid rounds, warmup, payload, or timeout")
         }
         let connection = try TB4NetRingConnector.connectForBenchmark(
@@ -241,7 +242,7 @@ public enum TB4NetRingBenchmark {
             ),
             links: [
                 linkMetrics(.next, before: nextBefore, after: connection.next.statistics),
-                linkMetrics(.previous, before: previousBefore, after: connection.previous.statistics),
+                linkMetrics(.previous, before: previousBefore, after: connection.previous.statistics)
             ]
         )
     }

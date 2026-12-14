@@ -252,7 +252,7 @@ final class DistributedBackendAttentionTests: XCTestCase {
         let twenty = Float16(20)
         let targetX: [Float] = [
             -32, -4, -1, 0, 1, 4, 19,
-            Float(twenty.nextDown), 20, Float(twenty.nextUp), 24, 32,
+            Float(twenty.nextDown), 20, Float(twenty.nextUp), 24, 32
         ]
         let dtValues: [Float] = [0.125, -0.25, 0.5, -0.5, 0.25, -0.125, 0.125, 0, 0, 0, -0.25, 0.5]
         let dt = dtValues.map(BF16.fromFloat)
@@ -308,7 +308,7 @@ final class DistributedBackendAttentionTests: XCTestCase {
         }
         let actualDecay = values(decay), actualBeta = values(beta)
         for (name, actual, expected) in [
-            ("decay", actualDecay, expectedDecay), ("beta", actualBeta, expectedBeta),
+            ("decay", actualDecay, expectedDecay), ("beta", actualBeta, expectedBeta)
         ] {
             var details = [String]()
             var differenceCount = 0
@@ -317,8 +317,8 @@ final class DistributedBackendAttentionTests: XCTestCase {
                 let ulp = abs(Int(actual[head].bitPattern) - Int(expected[head].bitPattern))
                 details.append(
                     "\(name)[\(head)] x=\(actualX[head]) actual=\(actual[head]) "
-                    + "(0x\(String(actual[head].bitPattern, radix: 16))) expected=\(expected[head]) "
-                    + "(0x\(String(expected[head].bitPattern, radix: 16))) ULP=\(ulp)"
+                        + "(0x\(String(actual[head].bitPattern, radix: 16))) expected=\(expected[head]) "
+                        + "(0x\(String(expected[head].bitPattern, radix: 16))) ULP=\(ulp)"
                 )
             }
             XCTAssertEqual(differenceCount, 0, details.joined(separator: "\n"))
@@ -388,7 +388,7 @@ final class DistributedBackendAttentionTests: XCTestCase {
 
         let inputs: [(a: Float, b: Float, aLog: Float, dt: Float)] = [
             (Float(Float16(20).nextUp), 2, 0.25, 0),
-            (-1, -2, -0.5, 0),
+            (-1, -2, -0.5, 0)
         ]
         var initial = [Float](repeating: 0, count: dim * dim)
         for row in 0..<dim {
@@ -482,7 +482,7 @@ final class DistributedBackendAttentionTests: XCTestCase {
         let backend = try fixture.makeBackend()
         let inputs: [[Float]] = [
             (0..<64).map { Float($0 % 11) * 0.025 - 0.1 },
-            (0..<64).map { Float($0 % 7) * -0.035 + 0.15 },
+            (0..<64).map { Float($0 % 7) * -0.035 + 0.15 }
         ]
         _ = try backend.localQSA(layer: 3, position: 0, input: inputs[0])
         let actual = try backend.localQSA(layer: 3, position: 1, input: inputs[1])
@@ -654,7 +654,6 @@ final class DistributedBackendAttentionTests: XCTestCase {
         }
         XCTAssertEqual(gatherer.calls, 2)
     }
-
 
     private static func write(_ values: [Float16], to buffer: MTLBuffer, offset: Int) {
         _ = values.withUnsafeBytes { memcpy(buffer.contents().advanced(by: offset), $0.baseAddress, $0.count) }

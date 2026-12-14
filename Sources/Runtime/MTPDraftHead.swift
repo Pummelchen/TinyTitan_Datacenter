@@ -40,7 +40,8 @@ public final class MTPDraftHead {
 
     public static func defaultOverlayDirectory(rank: Rank) -> URL {
         FileManager.default.homeDirectoryForCurrentUser
-            .appending(path: "Downloads/TTDD/models/qwen3.8-flash-next-v3-mtp1-overlay/node\(Int(rank.rawValue) + 1)", directoryHint: .isDirectory)
+            .appending(
+                path: "Downloads/TTDD/models/qwen3.8-flash-next-v3-mtp1-overlay/node\(Int(rank.rawValue) + 1)", directoryHint: .isDirectory)
     }
 
     public init(context: MetalContext, overlayDirectory: URL) throws {

@@ -137,7 +137,7 @@ public enum ReferenceParityComparator {
         let expectedNames = Set(expected.tensors.map(\.name))
         let actualNames = Set(actual.tensors.map(\.name))
         guard expectedNames.count == expected.tensors.count,
-              actualNames.count == actual.tensors.count
+            actualNames.count == actual.tensors.count
         else { return "\(prefix) duplicate tensor name" }
         if expectedNames != actualNames {
             let missing = expectedNames.subtracting(actualNames).sorted().joined(separator: ",")

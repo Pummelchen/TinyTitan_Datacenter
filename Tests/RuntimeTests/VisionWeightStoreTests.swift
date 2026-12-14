@@ -27,7 +27,7 @@ final class VisionWeightStoreTests: XCTestCase {
         XCTAssertThrowsError(try store(header: "{"))
         for (shape, offsets) in [
             ("1", "-1,1"), ("1", "2,1"), ("1", "0,\(Int.max)"),
-            ("\(Int.max),2", "0,2"),
+            ("\(Int.max),2", "0,2")
         ] {
             let header = #"{"x":{"dtype":"BF16","shape":[\#(shape)],"data_offsets":[\#(offsets)]}}"#
             XCTAssertThrowsError(try store(header: header, payload: [0, 0]))

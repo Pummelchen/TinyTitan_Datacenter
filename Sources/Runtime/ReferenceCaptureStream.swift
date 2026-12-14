@@ -97,8 +97,9 @@ public final class ReferenceCaptureStreamWriter {
         }
         do {
             handle = try FileHandle(forWritingTo: temporaryURL)
-            try write(ReferenceCaptureStreamHeaderRecord(
-                kind: ReferenceCaptureStreamRecordKind.header, header: header))
+            try write(
+                ReferenceCaptureStreamHeaderRecord(
+                    kind: ReferenceCaptureStreamRecordKind.header, header: header))
         } catch {
             try? FileManager.default.removeItem(at: temporaryURL)
             throw error
@@ -123,8 +124,9 @@ public final class ReferenceCaptureStreamWriter {
                 expected: nextExpectedPosition, actual: position.position)
         }
         try ReferenceCaptureStreamValidation.position(position)
-        try write(ReferenceCaptureStreamPositionRecord(
-            kind: ReferenceCaptureStreamRecordKind.position, position: position))
+        try write(
+            ReferenceCaptureStreamPositionRecord(
+                kind: ReferenceCaptureStreamRecordKind.position, position: position))
         inputTokenIDs.append(position.inputTokenID)
         nextExpectedPosition += 1
     }
@@ -145,8 +147,9 @@ public final class ReferenceCaptureStreamWriter {
             header.probePlan, positionCount: expectedTokens.count)
         let summary = ReferenceCaptureStreamSummary(
             generatedTokenIDs: generatedTokenIDs, positionCount: nextExpectedPosition)
-        try write(ReferenceCaptureStreamSummaryRecord(
-            kind: ReferenceCaptureStreamRecordKind.summary, summary: summary))
+        try write(
+            ReferenceCaptureStreamSummaryRecord(
+                kind: ReferenceCaptureStreamRecordKind.summary, summary: summary))
         try handle.synchronize()
         try handle.close()
         closed = true
@@ -198,8 +201,9 @@ public final class ReferenceCaptureStreamReader: ReferencePositionReading {
                 throw ReferenceCaptureStreamError.totalByteLimitExceeded
             }
             try handle.seek(toOffset: 0)
-            guard let line = try Self.readLine(
-                handle: handle, buffer: &buffer, reachedEOF: &reachedEOF, limits: limits)
+            guard
+                let line = try Self.readLine(
+                    handle: handle, buffer: &buffer, reachedEOF: &reachedEOF, limits: limits)
             else { throw ReferenceCaptureStreamError.malformedRecord(line: 1) }
             let kind = try Self.kind(line, line: 1)
             guard kind == ReferenceCaptureStreamRecordKind.header else {
@@ -258,7 +262,7 @@ public final class ReferenceCaptureStreamReader: ReferencePositionReading {
                 ReferenceCaptureStreamSummaryRecord.self, from: line, line: currentLine)
             let summary = record.summary
             guard summary.positionCount == nextExpectedPosition,
-                  summary.generatedTokenIDs.allSatisfy({ $0 >= 0 })
+                summary.generatedTokenIDs.allSatisfy({ $0 >= 0 })
             else { throw ReferenceCaptureStreamError.invalidSummary("position count or generated token IDs") }
             let expectedTokens = header.promptTokenIDs + summary.generatedTokenIDs.dropLast()
             guard inputTokenIDs == expectedTokens else {
@@ -325,7 +329,7 @@ public final class ReferenceCaptureStreamReader: ReferencePositionReading {
             } else {
                 buffer.append(chunk)
                 if buffer.count > limits.maxLineBytes,
-                   !buffer.contains(0x0a)
+                    !buffer.contains(0x0a)
                 {
                     throw ReferenceCaptureStreamError.oversizedRecord(limit: limits.maxLineBytes)
                 }
@@ -408,13 +412,13 @@ private enum ReferenceCaptureStreamCoding {
 private enum ReferenceCaptureStreamValidation {
     static func header(_ header: ReferenceCaptureStreamHeader) throws {
         guard !header.promptTokenIDs.isEmpty,
-              header.promptTokenIDs.allSatisfy({ $0 >= 0 })
+            header.promptTokenIDs.allSatisfy({ $0 >= 0 })
         else { throw ReferenceCaptureStreamError.invalidHeader("prompt token IDs") }
         if case let .bounded(selectedPositions, limits) = header.probePlan {
             guard selectedPositions.allSatisfy({ $0 >= 0 }),
-                  limits.maxEntries > 0, limits.maxBytes > 0,
-                  limits.maxSelections > 0, limits.maxSelectedPositions > 0,
-                  selectedPositions.count <= limits.maxSelectedPositions
+                limits.maxEntries > 0, limits.maxBytes > 0,
+                limits.maxSelections > 0, limits.maxSelectedPositions > 0,
+                selectedPositions.count <= limits.maxSelectedPositions
             else { throw ReferenceCaptureStreamError.invalidProbePlan }
         }
     }
@@ -440,7 +444,7 @@ private enum ReferenceCaptureStreamValidation {
         _ plan: ReferenceTrace.RetentionPolicy, positionCount: Int
     ) throws {
         if case let .bounded(selectedPositions, _) = plan,
-           selectedPositions.contains(where: { $0 >= positionCount })
+            selectedPositions.contains(where: { $0 >= positionCount })
         {
             throw ReferenceCaptureStreamError.invalidProbePlan
         }

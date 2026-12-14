@@ -46,7 +46,7 @@ final class RingTransportTests: XCTestCase {
         let digest = Digest.sha256(Data("loopback-ring-v3".utf8))
         let topology = RingTopology.loopback(basePort: 46100)
         let transports = try connectLoopbackCluster(topology: topology, digests: Array(repeating: digest, count: 4))
-        defer { transports.forEach { $0.close() } }
+        defer { for transport in transports { transport.close() } }
 
         // 1. Bit-identical FP32 2560-element (10 KiB) allReduce across all 4 ranks
         let count = 2560
@@ -124,7 +124,7 @@ final class RingTransportTests: XCTestCase {
             topology: RingTopology.loopback(basePort: 46160),
             digests: Array(repeating: digest, count: 4)
         )
-        defer { transports.forEach { $0.close() } }
+        defer { for transport in transports { transport.close() } }
 
         // A count that is not a hidden-vector multiple stays on the exact FP32 path.
         let count = 1001
@@ -153,11 +153,12 @@ final class RingTransportTests: XCTestCase {
         let transports = try connectLoopbackCluster(
             topology: RingTopology.loopback(basePort: 46140), digests: Array(repeating: digest, count: 4)
         )
-        defer { transports.forEach { $0.close() } }
+        defer { for transport in transports { transport.close() } }
 
-        XCTAssertNoThrow(try runOnAllFour(transports) { _, transport in
-            try transport.checkpointBarrier(position: 32768)
-        })
+        XCTAssertNoThrow(
+            try runOnAllFour(transports) { _, transport in
+                try transport.checkpointBarrier(position: 32768)
+            })
         let mismatches = try runOnAllFour(transports) { rank, transport in
             Result { try transport.checkpointBarrier(position: rank == 2 ? 8 : 7) }
         }

@@ -63,25 +63,30 @@ final class MTPOverlayTests: XCTestCase {
         let overlays = try pack(test)
         let base = try MTPOverlayPacker.loadBasePackages(root: test.basePackages)
 
-        XCTAssertThrowsError(try PackageLoader.loadVerifiedMTPOverlay(
-            root: overlays[0].root, basePackages: base, clusterManifests: Array(overlays.map(\.manifest).dropLast())
-        ))
+        XCTAssertThrowsError(
+            try PackageLoader.loadVerifiedMTPOverlay(
+                root: overlays[0].root, basePackages: base, clusterManifests: Array(overlays.map(\.manifest).dropLast())
+            ))
         var duplicate = overlays.map(\.manifest)
         duplicate[3] = duplicate[2]
-        XCTAssertThrowsError(try PackageLoader.loadVerifiedMTPOverlay(
-            root: overlays[0].root, basePackages: base, clusterManifests: duplicate
-        ))
+        XCTAssertThrowsError(
+            try PackageLoader.loadVerifiedMTPOverlay(
+                root: overlays[0].root, basePackages: base, clusterManifests: duplicate
+            ))
 
         let otherSource = test.root.appendingPathComponent("other-source")
-        _ = try SSDAITestFixture.packFixture(root: otherSource, extraResident: [
-            .bf16(name: "different.weight", shape: [1], seed: 99),
-        ])
+        _ = try SSDAITestFixture.packFixture(
+            root: otherSource,
+            extraResident: [
+                .bf16(name: "different.weight", shape: [1], seed: 99)
+            ])
         let otherBaseRoot = test.root.appendingPathComponent("other-base")
         _ = try V3Packer.pack(sourceDirectory: otherSource, outputRootDirectory: otherBaseRoot)
         let otherBase = try MTPOverlayPacker.loadBasePackages(root: otherBaseRoot)
-        XCTAssertThrowsError(try PackageLoader.loadVerifiedMTPOverlay(
-            root: overlays[0].root, basePackages: otherBase, clusterManifests: overlays.map(\.manifest)
-        ))
+        XCTAssertThrowsError(
+            try PackageLoader.loadVerifiedMTPOverlay(
+                root: overlays[0].root, basePackages: otherBase, clusterManifests: overlays.map(\.manifest)
+            ))
     }
 
     func testStrictVerificationRejectsDuplicateTensorSymlinkAndHashMismatch() throws {
@@ -96,25 +101,28 @@ final class MTPOverlayTests: XCTestCase {
         var corrupt = original
         corrupt[0] ^= 1
         try corrupt.write(to: payload)
-        XCTAssertThrowsError(try PackageLoader.loadVerifiedMTPOverlay(
-            root: overlays[0].root, basePackages: base, clusterManifests: manifests
-        ))
+        XCTAssertThrowsError(
+            try PackageLoader.loadVerifiedMTPOverlay(
+                root: overlays[0].root, basePackages: base, clusterManifests: manifests
+            ))
         try original.write(to: payload)
 
         let outside = test.root.appendingPathComponent("outside.bin")
         try original.write(to: outside)
         try FileManager.default.removeItem(at: payload)
         try FileManager.default.createSymbolicLink(at: payload, withDestinationURL: outside)
-        XCTAssertThrowsError(try PackageLoader.loadVerifiedMTPOverlay(
-            root: overlays[0].root, basePackages: base, clusterManifests: manifests
-        ))
+        XCTAssertThrowsError(
+            try PackageLoader.loadVerifiedMTPOverlay(
+                root: overlays[0].root, basePackages: base, clusterManifests: manifests
+            ))
         try FileManager.default.removeItem(at: payload)
         try original.write(to: payload)
 
         try writeTamperedManifest(overlays[0].manifest, to: overlays[0].root)
-        XCTAssertThrowsError(try PackageLoader.loadVerifiedMTPOverlay(
-            root: overlays[0].root, basePackages: base, clusterManifests: manifests
-        ))
+        XCTAssertThrowsError(
+            try PackageLoader.loadVerifiedMTPOverlay(
+                root: overlays[0].root, basePackages: base, clusterManifests: manifests
+            ))
     }
 
     private struct Case {

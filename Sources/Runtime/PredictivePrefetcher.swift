@@ -154,8 +154,8 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         self.narrowByteStride = narrowByteStride
         self.wideByteStride = wideByteStride
         if let extBase = externalSlabBase,
-           initialNarrowPhysicalSlots.count == narrowSlots,
-           initialWidePhysicalSlots.count == wideSlots
+            initialNarrowPhysicalSlots.count == narrowSlots,
+            initialWidePhysicalSlots.count == wideSlots
         {
             self.externalSlabBase = extBase
             self.storage = extBase
@@ -228,11 +228,11 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         defer { lock.unlock() }
         for i in 0..<maxSlots {
             guard let key = slotKeys[i],
-                  key.layer == layer,
-                  !slotClaimed[i],
-                  claimedHandles[i] == nil,
-                  !slotCopying[i],
-                  let h = slotHandles[i]
+                key.layer == layer,
+                !slotClaimed[i],
+                claimedHandles[i] == nil,
+                !slotCopying[i],
+                let h = slotHandles[i]
             else { continue }
             if h.tryCancelBeforeStart() {
                 let cancelledBytes = slotBytes[i]
@@ -342,7 +342,11 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         maxInFlight: Int = 6
     ) {
         guard !requests.isEmpty else { return }
-        var toLaunch: [(poolSlot: Int, evicted: (key: ExpertKey, byteCount: Int)?, reader: NVMeSliceReader, req: SliceReadRequest, handle: NVMeAsyncReadHandle)] = []
+        var toLaunch:
+            [(
+                poolSlot: Int, evicted: (key: ExpertKey, byteCount: Int)?, reader: NVMeSliceReader, req: SliceReadRequest,
+                handle: NVMeAsyncReadHandle
+            )] = []
         toLaunch.reserveCapacity(requests.count)
 
         lock.lock()
@@ -384,7 +388,7 @@ public final class PrefetchStagingPool: @unchecked Sendable {
             if chosen == nil {
                 for probe in 0..<ringCount {
                     let idx = ringStart + ((cursor + probe) % ringCount)
-                    if !slotClaimed[idx], claimedHandles[idx] == nil, !slotCopying[idx], (slotHandles[idx]?.isCompleted ?? true) {
+                    if !slotClaimed[idx], claimedHandles[idx] == nil, !slotCopying[idx], slotHandles[idx]?.isCompleted ?? true {
                         if let oldKey = slotKeys[idx] {
                             let oldBytes = slotBytes[idx]
                             keyToSlot.removeValue(forKey: oldKey)
@@ -425,22 +429,23 @@ public final class PrefetchStagingPool: @unchecked Sendable {
             scheduledCount += 1
             currentInFlight += 1
             let specWideFlag: UInt8 = byteCount > 560_000 ? CausalEventFlags.nvmeWideSlice : 0
-            toLaunch.append((
-                poolSlot: slot,
-                evicted: pendingEvicted,
-                reader: item.reader,
-                req: SliceReadRequest(
-                    fileOffset: item.fileOffset,
-                    byteCount: item.physReadBytes,
-                    destination: dest,
-                    lzmeshCompressedBytes: item.lzmeshCompressedBytes,
-                    lzmeshRawOutputBytes: item.lzmeshRawOutputBytes,
-                    causalLayer: item.key.layer,
-                    causalExpertID: item.key.expert,
-                    causalFlags: CausalEventFlags.nvmeSpeculative | specWideFlag
-                ),
-                handle: handle
-            ))
+            toLaunch.append(
+                (
+                    poolSlot: slot,
+                    evicted: pendingEvicted,
+                    reader: item.reader,
+                    req: SliceReadRequest(
+                        fileOffset: item.fileOffset,
+                        byteCount: item.physReadBytes,
+                        destination: dest,
+                        lzmeshCompressedBytes: item.lzmeshCompressedBytes,
+                        lzmeshRawOutputBytes: item.lzmeshRawOutputBytes,
+                        causalLayer: item.key.layer,
+                        causalExpertID: item.key.expert,
+                        causalFlags: CausalEventFlags.nvmeSpeculative | specWideFlag
+                    ),
+                    handle: handle
+                ))
         }
         let l2 = victimCache
         lock.unlock()
@@ -492,7 +497,7 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         if chosen == nil {
             for probe in 0..<ringCount {
                 let idx = ringStart + ((cursor + probe) % ringCount)
-                if !slotClaimed[idx], claimedHandles[idx] == nil, !slotCopying[idx], (slotHandles[idx]?.isCompleted ?? true) {
+                if !slotClaimed[idx], claimedHandles[idx] == nil, !slotCopying[idx], slotHandles[idx]?.isCompleted ?? true {
                     if let oldKey = slotKeys[idx] {
                         keyToSlot.removeValue(forKey: oldKey)
                     }
@@ -559,9 +564,9 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard externalSlabBase != nil,
-              let slot = keyToSlot[key],
-              slotBytes[slot] == expectedBytes,
-              isPhysicalSlotCompatible(poolSlot: slot, callerPhysicalSlot: callerPhysicalSlot)
+            let slot = keyToSlot[key],
+            slotBytes[slot] == expectedBytes,
+            isPhysicalSlotCompatible(poolSlot: slot, callerPhysicalSlot: callerPhysicalSlot)
         else { return false }
         let h = slotHandles[slot]
         guard h?.isCompleted ?? true else { return false }
@@ -609,9 +614,9 @@ public final class PrefetchStagingPool: @unchecked Sendable {
     ) -> Int? {
         lock.lock()
         guard externalSlabBase != nil,
-              let slot = keyToSlot[key],
-              slotBytes[slot] == expectedBytes,
-              isPhysicalSlotCompatible(poolSlot: slot, callerPhysicalSlot: callerPhysicalSlot)
+            let slot = keyToSlot[key],
+            slotBytes[slot] == expectedBytes,
+            isPhysicalSlotCompatible(poolSlot: slot, callerPhysicalSlot: callerPhysicalSlot)
         else {
             lock.unlock()
             return nil
@@ -647,9 +652,9 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard externalSlabBase != nil,
-              let slot = keyToSlot[key],
-              slotBytes[slot] == expectedBytes,
-              isPhysicalSlotCompatible(poolSlot: slot, callerPhysicalSlot: callerPhysicalSlot)
+            let slot = keyToSlot[key],
+            slotBytes[slot] == expectedBytes,
+            isPhysicalSlotCompatible(poolSlot: slot, callerPhysicalSlot: callerPhysicalSlot)
         else { return nil }
         keyToSlot.removeValue(forKey: key)
         slotKeys[slot] = nil

@@ -85,7 +85,7 @@ public final class BPFChannel: @unchecked Sendable {
                 bpf_insn(code: UInt16(BPF_LD | BPF_H | BPF_ABS), jt: 0, jf: 0, k: 12),
                 bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 0, jf: 1, k: UInt32(etherType)),
                 bpf_insn(code: UInt16(BPF_RET | BPF_K), jt: 0, jf: 0, k: UInt32.max),
-                bpf_insn(code: UInt16(BPF_RET | BPF_K), jt: 0, jf: 0, k: 0),
+                bpf_insn(code: UInt16(BPF_RET | BPF_K), jt: 0, jf: 0, k: 0)
             ]
             try instructions.withUnsafeMutableBufferPointer { buffer in
                 var program = bpf_program()
@@ -161,9 +161,10 @@ public final class BPFChannel: @unchecked Sendable {
             }
             if Self.traceEnabled, count > 0 { print("SWIFT-BPF read bytes=\(count)") }
             let frames = try Self.parseRecords(Data(buffer.prefix(count)))
-            pendingFrames = frames.filter {
-                Self.accepts(frame: $0, localMAC: localMAC, peerMAC: peerMAC, etherType: etherType)
-            }[...]
+            pendingFrames =
+                frames.filter {
+                    Self.accepts(frame: $0, localMAC: localMAC, peerMAC: peerMAC, etherType: etherType)
+                }[...]
             if let frame = pendingFrames.popFirst() { return frame }
         }
     }

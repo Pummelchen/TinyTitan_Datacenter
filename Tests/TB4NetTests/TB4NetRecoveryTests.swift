@@ -209,13 +209,15 @@ final class TB4NetRecoveryTests: XCTestCase {
     private static func makeWindowPeer() throws -> LoopbackTestPeer {
         let peer = try LoopbackTestPeer()
         var receiveSpace: Int32 = 65_536
-        guard setsockopt(
-            peer.descriptor,
-            SOL_SOCKET,
-            SO_RCVBUF,
-            &receiveSpace,
-            socklen_t(MemoryLayout<Int32>.size)
-        ) == 0 else {
+        guard
+            setsockopt(
+                peer.descriptor,
+                SOL_SOCKET,
+                SO_RCVBUF,
+                &receiveSpace,
+                socklen_t(MemoryLayout<Int32>.size)
+            ) == 0
+        else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         return peer
@@ -257,9 +259,9 @@ final class TB4NetRecoveryTests: XCTestCase {
                         peerPort: peer.port
                     )
                     readySent = true
-                } else if flags == 0x40 && transferID == 1 &&
-                            load(at: 8, in: packet) == 0 && load(at: 12, in: packet) == 32 &&
-                            load(at: 28, in: packet) == 1 {
+                } else if flags == 0x40 && transferID == 1 && load(at: 8, in: packet) == 0 && load(at: 12, in: packet) == 32
+                    && load(at: 28, in: packet) == 1
+                {
                     finCount += 1
                 }
             }

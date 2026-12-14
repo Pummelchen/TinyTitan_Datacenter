@@ -32,11 +32,13 @@ final class ReferenceCaptureBuilderTests: XCTestCase {
         XCTAssertEqual(position.routes, [2: [7, 3]])
         XCTAssertEqual(position.qsa, [3: [0, 2]])
         XCTAssertEqual(position.ple, PLEParityDecision(inputTokenID: 11, rowIDs: [17, 4]))
-        XCTAssertEqual(position.tensors.map(\.name), [
-            "embedding.repeated", "layer2.router.weights", "layer2.router.logits",
-            "layer3.qsa.scores", "layer2.mlp.routed.activations", "layer2.mlp.routed.gate",
-            "layer2.mlp.routed.up", "final.mixer", "final.logits",
-        ])
+        XCTAssertEqual(
+            position.tensors.map(\.name),
+            [
+                "embedding.repeated", "layer2.router.weights", "layer2.router.logits",
+                "layer3.qsa.scores", "layer2.mlp.routed.activations", "layer2.mlp.routed.gate",
+                "layer2.mlp.routed.up", "final.mixer", "final.logits"
+            ])
         XCTAssertEqual(
             position.tensors.map(\.quantity),
             [.fp16, .fp16, .fp32, .qsaScore, .fp16, .fp32, .fp32, .fp16, .logits])
@@ -59,8 +61,10 @@ final class ReferenceCaptureBuilderTests: XCTestCase {
             try trace.record(layer: 1, position: position, name: "ple.rows", values: [4], pleRows: 1)
         }
         try trace.setFinalLogits([Float](repeating: 9, count: ReferenceTrace.requiredVocabSize))
-        let logits = [0: [Float](repeating: 1, count: ReferenceTrace.requiredVocabSize),
-                      2: [Float](repeating: 2, count: ReferenceTrace.requiredVocabSize)]
+        let logits = [
+            0: [Float](repeating: 1, count: ReferenceTrace.requiredVocabSize),
+            2: [Float](repeating: 2, count: ReferenceTrace.requiredVocabSize)
+        ]
         let capture = try ReferenceCapture(
             trace: trace, promptTokenIDs: [10, 11, 12], generatedTokenIDs: [],
             logitsByPosition: logits)
@@ -110,8 +114,9 @@ final class ReferenceCaptureBuilderTests: XCTestCase {
             var trace = try ReferenceTrace()
             try trace.record(layer: 1, position: 0, name: "ple.rows", values: [value], pleRows: 1)
             try trace.setFinalLogits([Float](repeating: 0, count: ReferenceTrace.requiredVocabSize))
-            XCTAssertThrowsError(try ReferenceCapture(
-                trace: trace, promptTokenIDs: [11], generatedTokenIDs: []))
+            XCTAssertThrowsError(
+                try ReferenceCapture(
+                    trace: trace, promptTokenIDs: [11], generatedTokenIDs: []))
         }
     }
 }

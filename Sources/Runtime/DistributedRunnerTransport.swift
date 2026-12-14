@@ -171,7 +171,9 @@ extension BidirectionalRingTransport: DistributedRunnerTransporting {
     }
 }
 
-public final class DistributedCoordinatedTransport: DistributedRunnerTransporting, DistributedFP32AllReducing, DistributedRoutedActivationAllGathering, @unchecked Sendable {
+public final class DistributedCoordinatedTransport: DistributedRunnerTransporting, DistributedFP32AllReducing,
+    DistributedRoutedActivationAllGathering, @unchecked Sendable
+{
     private let lock = NSLock()
     private var transport: BidirectionalRingTransport?
     private let reconnect: () throws -> BidirectionalRingTransport

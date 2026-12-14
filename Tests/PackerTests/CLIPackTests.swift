@@ -41,7 +41,7 @@ final class CLIPackTests: XCTestCase {
         }
         let duplicate = try runCLI([
             "pack-mtp-overlay", "--base-packages", "/a", "--base-packages", "/b",
-            "--mtp", "/c", "--output", "/d",
+            "--mtp", "/c", "--output", "/d"
         ])
         XCTAssertNotEqual(duplicate.status, 0)
         XCTAssertTrue(duplicate.stderr.contains("duplicate --base-packages"), duplicate.stderr)
@@ -60,11 +60,13 @@ final class CLIPackTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let capture = ReferenceCapture(
             promptTokenIDs: [1], generatedTokenIDs: [2],
-            positions: [ReferencePosition(
-                position: 0, inputTokenID: 1,
-                tensors: [ReferenceTensor(name: "logits", quantity: .logits, values: [1, 2])],
-                routes: [:], qsa: [:], ple: nil
-            )]
+            positions: [
+                ReferencePosition(
+                    position: 0, inputTokenID: 1,
+                    tensors: [ReferenceTensor(name: "logits", quantity: .logits, values: [1, 2])],
+                    routes: [:], qsa: [:], ple: nil
+                )
+            ]
         )
         let expected = root.appendingPathComponent("expected.json")
         let actual = root.appendingPathComponent("actual.json")

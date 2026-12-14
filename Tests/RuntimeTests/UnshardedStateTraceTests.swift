@@ -61,9 +61,11 @@ final class UnshardedStateTraceTests: XCTestCase {
             "final.logits[2]: expected 3.0, actual nan"
         )
         for tolerance in [Float.nan, .infinity, -1] {
-            XCTAssertThrowsError(try ReferenceTrace.firstDivergence(
-                expected: expected, actual: actual, tolerance: tolerance
-            )) { XCTAssertEqual($0 as? ReferenceTraceError, .invalidTolerance) }
+            XCTAssertThrowsError(
+                try ReferenceTrace.firstDivergence(
+                    expected: expected, actual: actual, tolerance: tolerance
+                )
+            ) { XCTAssertEqual($0 as? ReferenceTraceError, .invalidTolerance) }
         }
     }
 
@@ -89,11 +91,13 @@ final class UnshardedStateTraceTests: XCTestCase {
         try expected.setFinalLogits(Self.logits([]))
         let object: [String: Any] = [
             "vocabSize": 248320,
-            "layers": [[
-                "layer": 0, "name": "attention.output", "shape": [2], "values": [1],
-                "routes": [], "qsaSelections": [], "pleRows": NSNull(),
-            ]],
-            "finalLogits": Self.logits([]),
+            "layers": [
+                [
+                    "layer": 0, "name": "attention.output", "shape": [2], "values": [1],
+                    "routes": [], "qsaSelections": [], "pleRows": NSNull()
+                ]
+            ],
+            "finalLogits": Self.logits([])
         ]
         let malformed = try JSONDecoder().decode(ReferenceTrace.self, from: JSONSerialization.data(withJSONObject: object))
         XCTAssertThrowsError(try ReferenceTrace.firstDivergence(expected: expected, actual: malformed)) {
@@ -106,17 +110,23 @@ final class UnshardedStateTraceTests: XCTestCase {
     }
 
     func testCompleteLayerScheduleHasNoExtraNormPlusOne() throws {
-        XCTAssertEqual(UnshardedLayerExecutor.schedule(layer: 0, kind: .gdn), [
-            .attentionHCRead, .gdn, .attentionHCWrite, .mlpHCRead,
-            .routerTop10, .orderedRoutedSlots, .sigmoidGatedShared, .mlpHCWrite,
-        ])
-        XCTAssertEqual(UnshardedLayerExecutor.schedule(layer: 1, kind: .gdn), [
-            .ple, .attentionHCRead, .gdn, .attentionHCWrite, .mlpHCRead,
-            .routerTop10, .orderedRoutedSlots, .sigmoidGatedShared, .mlpHCWrite,
-        ])
-        XCTAssertEqual(UnshardedLayerExecutor.schedule(layer: 3, kind: .qsa), [
-            .attentionHCRead, .qsa, .attentionHCWrite, .mlpHCRead,
-            .routerTop10, .orderedRoutedSlots, .sigmoidGatedShared, .mlpHCWrite,
-        ])
+        XCTAssertEqual(
+            UnshardedLayerExecutor.schedule(layer: 0, kind: .gdn),
+            [
+                .attentionHCRead, .gdn, .attentionHCWrite, .mlpHCRead,
+                .routerTop10, .orderedRoutedSlots, .sigmoidGatedShared, .mlpHCWrite
+            ])
+        XCTAssertEqual(
+            UnshardedLayerExecutor.schedule(layer: 1, kind: .gdn),
+            [
+                .ple, .attentionHCRead, .gdn, .attentionHCWrite, .mlpHCRead,
+                .routerTop10, .orderedRoutedSlots, .sigmoidGatedShared, .mlpHCWrite
+            ])
+        XCTAssertEqual(
+            UnshardedLayerExecutor.schedule(layer: 3, kind: .qsa),
+            [
+                .attentionHCRead, .qsa, .attentionHCWrite, .mlpHCRead,
+                .routerTop10, .orderedRoutedSlots, .sigmoidGatedShared, .mlpHCWrite
+            ])
     }
 }

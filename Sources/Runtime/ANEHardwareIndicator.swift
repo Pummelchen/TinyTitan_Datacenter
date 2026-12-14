@@ -28,7 +28,7 @@ public enum ANEHardwareIndicator {
         if let pmRef = IORegistryEntryCreateCFProperty(
             service, "IOPowerManagement" as CFString, kCFAllocatorDefault, 0
         )?.takeRetainedValue() as? [String: Any],
-           let state = pmRef["CurrentPowerState"] as? Int
+            let state = pmRef["CurrentPowerState"] as? Int
         {
             powerState = state
         }
@@ -50,10 +50,11 @@ public enum ANEHardwareIndicator {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
         guard service != 0 else { return -1 }
         defer { IOObjectRelease(service) }
-        guard let pmRef = IORegistryEntryCreateCFProperty(
-            service, "IOPowerManagement" as CFString, kCFAllocatorDefault, 0
-        )?.takeRetainedValue() as? [String: Any],
-              let state = pmRef["CurrentPowerState"] as? Int
+        guard
+            let pmRef = IORegistryEntryCreateCFProperty(
+                service, "IOPowerManagement" as CFString, kCFAllocatorDefault, 0
+            )?.takeRetainedValue() as? [String: Any],
+            let state = pmRef["CurrentPowerState"] as? Int
         else {
             return -1
         }

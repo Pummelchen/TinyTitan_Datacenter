@@ -14,7 +14,7 @@ public struct MTPOverlayClusterIdentity: Equatable, Sendable {
         nodeOverlayDigests: [NodeID: Digest]
     ) throws {
         guard nodeOverlayDigests.count == 4,
-              Set(nodeOverlayDigests.keys.map(\.rank)) == Set(V3PackageWriter.allRanks)
+            Set(nodeOverlayDigests.keys.map(\.rank)) == Set(V3PackageWriter.allRanks)
         else { throw MTPIntegrationError.rejected("MTP overlay identity requires exactly four ranks") }
         self.baseClusterIdentity = baseClusterIdentity
         self.mtpSourceDigest = mtpSourceDigest
@@ -89,10 +89,10 @@ public struct MTPOverlayManifest: Codable, Equatable, Sendable {
 
     public func validate() throws {
         guard formatVersion == Self.currentFormatVersion, node.rank == rank,
-              capabilities == V3PackageCapabilities(mtpStatus: .presentPacked),
-              placements.count == 31,
-              Set(placements.map(\.tensor)).count == placements.count,
-              placements.allSatisfy({ $0.tensor.rawValue.hasPrefix("mtp.") })
+            capabilities == V3PackageCapabilities(mtpStatus: .presentPacked),
+            placements.count == 31,
+            Set(placements.map(\.tensor)).count == placements.count,
+            placements.allSatisfy({ $0.tensor.rawValue.hasPrefix("mtp.") })
         else { throw MTPIntegrationError.rejected("invalid, incomplete, or duplicate MTP overlay manifest") }
         _ = try NodePackageManifest(
             node: node, rank: rank, clusterIdentity: clusterIdentity.baseClusterIdentity,
@@ -185,27 +185,31 @@ public enum MTPOverlayPacker {
                     )
                 }
             }
-            try writers.forEach { try $0.closeFiles() }
+            for writer in writers { try writer.closeFiles() }
             let capabilityData = try CanonicalJSON.encode(V3PackageCapabilities(mtpStatus: .presentPacked))
             let payloadPath = try PackagePath(rawValue: "payloads/mtp.bin")
             let capabilityPath = try PackagePath(rawValue: "capabilities.json")
             let receipts = try staging.map { root in
-                PackageReceipt(sourceDigest: digest, fileDigests: [
-                    payloadPath: try StreamingFileSHA256.digest(ofFile: root.appendingPathComponent(payloadPath.rawValue)),
-                    capabilityPath: Digest.sha256(capabilityData),
-                ])
+                PackageReceipt(
+                    sourceDigest: digest,
+                    fileDigests: [
+                        payloadPath: try StreamingFileSHA256.digest(ofFile: root.appendingPathComponent(payloadPath.rawValue)),
+                        capabilityPath: Digest.sha256(capabilityData)
+                    ])
             }
-            let placeholders = Dictionary(uniqueKeysWithValues: try (UInt8(0)..<UInt8(4)).map {
-                (try NodeID(name: "node\(Int($0) + 1)"), Digest.sha256(Data([$0])))
-            })
+            let placeholders = Dictionary(
+                uniqueKeysWithValues: try (UInt8(0)..<UInt8(4)).map {
+                    (try NodeID(name: "node\(Int($0) + 1)"), Digest.sha256(Data([$0])))
+                })
             let provisionalIdentity = try MTPOverlayClusterIdentity(
                 baseClusterIdentity: base[0].manifest.clusterIdentity,
                 mtpSourceDigest: digest, nodeOverlayDigests: placeholders
             )
             let provisional = try makeManifests(writers: writers, identity: provisionalIdentity)
-            let packageDigests = Dictionary(uniqueKeysWithValues: try zip(provisional, receipts).map {
-                ($0.node, try overlayDigest(manifest: $0, receipt: $1))
-            })
+            let packageDigests = Dictionary(
+                uniqueKeysWithValues: try zip(provisional, receipts).map {
+                    ($0.node, try overlayDigest(manifest: $0, receipt: $1))
+                })
             let identity = try MTPOverlayClusterIdentity(
                 baseClusterIdentity: base[0].manifest.clusterIdentity,
                 mtpSourceDigest: digest, nodeOverlayDigests: packageDigests
@@ -257,8 +261,8 @@ public enum MTPOverlayPacker {
             let capabilitiesURL = package.root.appendingPathComponent("capabilities.json")
             let capabilities = try JSONDecoder().decode(V3PackageCapabilities.self, from: Data(contentsOf: capabilitiesURL))
             guard capabilities == V3PackageCapabilities(mtpStatus: .absentUnavailable),
-                  !package.manifest.placements.contains(where: { $0.tensor.rawValue.hasPrefix("mtp.") }),
-                  package.receipt.sourceDigest == packages[0].receipt.sourceDigest
+                !package.manifest.placements.contains(where: { $0.tensor.rawValue.hasPrefix("mtp.") }),
+                package.receipt.sourceDigest == packages[0].receipt.sourceDigest
             else { throw MTPIntegrationError.rejected("base packages are not a uniform MTP-free cluster") }
         }
         return packages
@@ -344,27 +348,30 @@ extension PackageLoader {
         let manifest = try decoder.decode(MTPOverlayManifest.self, from: Data(contentsOf: manifestURL))
         try manifest.validate()
         guard clusterManifests.contains(manifest),
-              manifest.clusterIdentity.baseClusterIdentity == baseManifests[0].clusterIdentity
+            manifest.clusterIdentity.baseClusterIdentity == baseManifests[0].clusterIdentity
         else { throw MTPIntegrationError.rejected("MTP overlay is incomplete or bound to the wrong base") }
         let receipt = try decoder.decode(PackageReceipt.self, from: Data(contentsOf: receiptURL))
         guard receipt.sourceDigest == manifest.clusterIdentity.mtpSourceDigest,
-              try manifest.clusterIdentity.nodeOverlayDigests[manifest.node] == MTPOverlayPacker.overlayDigest(
-                manifest: manifest, receipt: receipt
-              )
+            try manifest.clusterIdentity.nodeOverlayDigests[manifest.node]
+                == MTPOverlayPacker.overlayDigest(
+                    manifest: manifest, receipt: receipt
+                )
         else { throw MTPIntegrationError.rejected("MTP overlay identity or source digest mismatch") }
         let expectedPaths: Set<PackagePath> = [
-            try PackagePath(rawValue: "payloads/mtp.bin"), try PackagePath(rawValue: "capabilities.json"),
+            try PackagePath(rawValue: "payloads/mtp.bin"), try PackagePath(rawValue: "capabilities.json")
         ]
         guard Set(receipt.fileDigests.keys) == expectedPaths,
-              Set(manifest.placements.map(\.payloadPath)) == [try PackagePath(rawValue: "payloads/mtp.bin")]
+            Set(manifest.placements.map(\.payloadPath)) == [try PackagePath(rawValue: "payloads/mtp.bin")]
         else { throw MTPIntegrationError.rejected("MTP overlay contains missing or base payload entries") }
         var resolved: [PackagePath: URL] = [:]
         for (path, expected) in receipt.fileDigests {
             let url = try PathContainment.resolveContainedFile(relativePath: path, under: root)
             let actual = try StreamingFileSHA256.digest(ofFile: url)
-            guard actual == expected else { throw PackerError.payloadDigestMismatch(
-                path: path.rawValue, expected: expected.hex, actual: actual.hex
-            ) }
+            guard actual == expected else {
+                throw PackerError.payloadDigestMismatch(
+                    path: path.rawValue, expected: expected.hex, actual: actual.hex
+                )
+            }
             if path.rawValue == "payloads/mtp.bin" { resolved[path] = url }
         }
         let capabilities = try decoder.decode(

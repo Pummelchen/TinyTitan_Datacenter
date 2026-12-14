@@ -41,11 +41,13 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
             packageRoot.deletingLastPathComponent()
                 .appending(path: "ane-prefill-b64", directoryHint: .isDirectory),
             FileManager.default.homeDirectoryForCurrentUser
-                .appending(path: "Downloads/TTDD/models/ane-prefill-b64", directoryHint: .isDirectory),
+                .appending(path: "Downloads/TTDD/models/ane-prefill-b64", directoryHint: .isDirectory)
         ]
-        guard let dir = candidates.first(where: {
-            FileManager.default.fileExists(atPath: $0.appendingPathComponent("layer_0.mlmodelc").path)
-        }) else {
+        guard
+            let dir = candidates.first(where: {
+                FileManager.default.fileExists(atPath: $0.appendingPathComponent("layer_0.mlmodelc").path)
+            })
+        else {
             return nil
         }
         return try? ANEPrefillBatchRouterEngine(modelsDirectory: dir, rank: rank)
@@ -66,7 +68,7 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
                 innerCfg.computeUnits = .cpuAndNeuralEngine
                 let plan = try await MLComputePlan.load(contentsOf: l0URL, configuration: innerCfg)
                 guard case .program(let program) = plan.modelStructure,
-                      let main = program.functions["main"]
+                    let main = program.functions["main"]
                 else {
                     throw ANEPrefillError.invalidModel("ane-prefill-b64 main")
                 }
@@ -79,7 +81,7 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
                         continue
                     }
                     guard let usage = plan.deviceUsage(for: op),
-                          case .neuralEngine = usage.preferred
+                        case .neuralEngine = usage.preferred
                     else {
                         throw ANEPrefillError.unqualifiedOperation(op.operatorName)
                     }
@@ -114,12 +116,12 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
         }
         let prov = try MLDictionaryFeatureProvider(dictionary: [
             "act": MLFeatureValue(multiArray: act),
-            "norm_wide": MLFeatureValue(multiArray: norm),
+            "norm_wide": MLFeatureValue(multiArray: norm)
         ])
         let opts = MLPredictionOptions()
         opts.outputBackings = [
             "hc_out": hcOut,
-            "logits": logits,
+            "logits": logits
         ]
         self.models = loaded
         self.actArray = act

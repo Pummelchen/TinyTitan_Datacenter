@@ -334,8 +334,9 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
                 if trace {
                     let mime = part.file?.mime_type ?? part.file?.mediaType ?? ""
                     let length = (part.file?.file_data ?? part.file?.data ?? part.url ?? "").count
-                    FileHandle.standardError.write(Data(
-                        "media-part type=\(part.type) mime=\(mime) chars=\(length)\n".utf8))
+                    FileHandle.standardError.write(
+                        Data(
+                            "media-part type=\(part.type) mime=\(mime) chars=\(length)\n".utf8))
                 }
                 switch part.type {
                 case "text", "input_text":
@@ -360,7 +361,8 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
                     if let raw = part.file?.file_data ?? part.file?.data
                         ?? part.file_data ?? part.data ?? part.url
                     {
-                        let defaultMime = part.file?.mime_type
+                        let defaultMime =
+                            part.file?.mime_type
                             ?? part.file?.mediaType
                             ?? part.mediaType ?? part.mimeType
                             ?? "application/pdf"
@@ -684,8 +686,7 @@ public struct OpenAIHTTPResponse: Equatable, Sendable {
     }
 
     private func serializeHeaders(contentLength: Int?) -> Data {
-        var header = "HTTP/1.1 \(statusCode) \(statusText)\r\n" +
-            "Content-Type: \(contentType)\r\n"
+        var header = "HTTP/1.1 \(statusCode) \(statusText)\r\n" + "Content-Type: \(contentType)\r\n"
         if let contentLength {
             header += "Content-Length: \(contentLength)\r\n"
         } else {
@@ -702,9 +703,10 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
 
     let sessionLock = NSLock()
     let readinessCheck: () -> Bool
-    let generateText: (
-        String, [OpenAIMediaAttachment], Int, @escaping (String) throws -> Void
-    ) throws -> OpenAIGenerationResult
+    let generateText:
+        (
+            String, [OpenAIMediaAttachment], Int, @escaping (String) throws -> Void
+        ) throws -> OpenAIGenerationResult
     let chatPromptFormatter: ([OpenAIChatMessage], ChatTemplateOptions) throws -> String
     /// Arms or clears sampling on the decoder for one request. A no-op here
     /// keeps every test and the deterministic CLI paths greedy.
@@ -745,9 +747,10 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         readinessCheck: @escaping () -> Bool,
         chatPromptFormatter: (([OpenAIChatMessage], ChatTemplateOptions) throws -> String)? = nil,
         applySampling: @escaping (SamplingConfiguration) -> Void = { _ in },
-        generateText: @escaping (
-            String, Int, @escaping (String) throws -> Void
-        ) throws -> OpenAIGenerationResult
+        generateText:
+            @escaping (
+                String, Int, @escaping (String) throws -> Void
+            ) throws -> OpenAIGenerationResult
     ) {
         self.modelID = modelID
         self.modelCreated = Int(Date().timeIntervalSince1970)
@@ -766,9 +769,10 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         readinessCheck: @escaping () -> Bool,
         chatPromptFormatter: (([OpenAIChatMessage], ChatTemplateOptions) throws -> String)? = nil,
         applySampling: @escaping (SamplingConfiguration) -> Void = { _ in },
-        generateMultimodal: @escaping (
-            String, [OpenAIMediaAttachment], Int, @escaping (String) throws -> Void
-        ) throws -> OpenAIGenerationResult
+        generateMultimodal:
+            @escaping (
+                String, [OpenAIMediaAttachment], Int, @escaping (String) throws -> Void
+            ) throws -> OpenAIGenerationResult
     ) {
         self.modelID = modelID
         self.modelCreated = Int(Date().timeIntervalSince1970)
@@ -799,7 +803,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 for part in content {
                     let keys = part.keys.sorted().joined(separator: ",")
                     let dataLength = (part["data"] as? String)?.count ?? 0
-                    let line = "PART type=\(part["type"] ?? "?") mediaType=\(part["mediaType"] ?? "-") mime=\(part["mime_type"] ?? "-") dataChars=\(dataLength) keys=\(keys)\n"
+                    let line =
+                        "PART type=\(part["type"] ?? "?") mediaType=\(part["mediaType"] ?? "-") mime=\(part["mime_type"] ?? "-") dataChars=\(dataLength) keys=\(keys)\n"
                     FileHandle.standardError.write(Data(line.utf8))
                 }
             }
@@ -901,7 +906,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             return errorResponse(503, "Service Unavailable", "cluster not ready", type: "service_unavailable")
         }
         guard let req = try? JSONDecoder().decode(OpenAIChatCompletionRequest.self, from: body),
-              !req.messages.isEmpty
+            !req.messages.isEmpty
         else {
             return errorResponse(400, "Bad Request", "invalid chat completion request JSON")
         }
@@ -909,7 +914,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             return errorResponse(404, "Not Found", "model '\(req.model)' does not exist", code: "model_not_found")
         }
         guard req.messages.allSatisfy({ ["system", "user", "assistant", "tool"].contains($0.role) }),
-              req.messages.enumerated().allSatisfy({ $0.offset == 0 || $0.element.role != "system" })
+            req.messages.enumerated().allSatisfy({ $0.offset == 0 || $0.element.role != "system" })
         else {
             return errorResponse(
                 400, "Bad Request",
@@ -937,7 +942,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             !ChatTemplateOptions.supportedReasoningEfforts.contains(effort),
             !ChatTemplateOptions.turnsThinkingOff(effort)
         {
-            let accepted = ChatTemplateOptions.supportedReasoningEfforts
+            let accepted =
+                ChatTemplateOptions.supportedReasoningEfforts
                 + ChatTemplateOptions.thinkingOffEfforts
             return errorResponse(
                 400, "Bad Request",
@@ -999,18 +1005,20 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         }
 
         func emitChat(index: Int, field: String, value: String) throws {
-            try sendObject(self.chatChunk(
-                id: id, created: created,
-                delta: "\"\(field)\":\(self.jsonString(value))",
-                finishReason: nil, usage: nil, index: index
-            ))
+            try sendObject(
+                self.chatChunk(
+                    id: id, created: created,
+                    delta: "\"\(field)\":\(self.jsonString(value))",
+                    finishReason: nil, usage: nil, index: index
+                ))
         }
 
         func emitText(index: Int, text: String) throws {
-            try sendObject(self.completionChunk(
-                id: id, created: created, text: text,
-                finishReason: nil, usage: nil, index: index
-            ))
+            try sendObject(
+                self.completionChunk(
+                    id: id, created: created, text: text,
+                    finishReason: nil, usage: nil, index: index
+                ))
         }
 
         sessionLock.lock()
@@ -1102,7 +1110,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     content = parsed.content
                     toolCalls = parsed.calls
                 }
-                let finish: OpenAIFinishReason = toolCalls.isEmpty
+                let finish: OpenAIFinishReason =
+                    toolCalls.isEmpty
                     ? (stopFilter.stopped ? .stop : result.finishReason)
                     : .toolCalls
                 totalPromptTokens = result.promptTokens
@@ -1117,37 +1126,43 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                         try emitChat(index: index, field: "content", value: content)
                     }
                     if !toolCalls.isEmpty {
-                        try sendObject(self.chatChunk(
-                            id: id, created: created,
-                            delta: "\"tool_calls\":\(self.toolCallsJSON(toolCalls))",
-                            finishReason: nil, usage: nil, index: index))
+                        try sendObject(
+                            self.chatChunk(
+                                id: id, created: created,
+                                delta: "\"tool_calls\":\(self.toolCallsJSON(toolCalls))",
+                                finishReason: nil, usage: nil, index: index))
                     }
                 }
 
                 if stream {
                     if isChat {
-                        try sendObject(self.chatChunk(
-                            id: id, created: created, delta: "",
-                            finishReason: finish.rawValue, usage: nil, index: index))
+                        try sendObject(
+                            self.chatChunk(
+                                id: id, created: created, delta: "",
+                                finishReason: finish.rawValue, usage: nil, index: index))
                     } else {
-                        try sendObject(self.completionChunk(
-                            id: id, created: created, text: "",
-                            finishReason: finish.rawValue, usage: nil, index: index))
+                        try sendObject(
+                            self.completionChunk(
+                                id: id, created: created, text: "",
+                                finishReason: finish.rawValue, usage: nil, index: index))
                     }
                     continue
                 }
 
-                let reasoning = split.optionalReasoning.map {
-                    ",\"reasoning_content\":\(self.jsonString($0))"
-                } ?? ""
+                let reasoning =
+                    split.optionalReasoning.map {
+                        ",\"reasoning_content\":\(self.jsonString($0))"
+                    } ?? ""
                 let calls = toolCalls.isEmpty ? "" : ",\"tool_calls\":\(self.toolCallsJSON(toolCalls))"
                 let logprobs = self.logprobsJSON(result.tokenLogprobs, isChat: isChat)
                 if isChat {
                     choicePayloads.append(
-                        "{\"index\":\(index),\"message\":{\"role\":\"assistant\",\"content\":\(self.jsonString(content))\(reasoning)\(calls)\(logprobs)},\"finish_reason\":\(self.jsonString(finish.rawValue))}")
+                        "{\"index\":\(index),\"message\":{\"role\":\"assistant\",\"content\":\(self.jsonString(content))\(reasoning)\(calls)\(logprobs)},\"finish_reason\":\(self.jsonString(finish.rawValue))}"
+                    )
                 } else {
                     choicePayloads.append(
-                        "{\"text\":\(self.jsonString(content)),\"index\":\(index),\"finish_reason\":\(self.jsonString(finish.rawValue))\(reasoning)\(logprobs)}")
+                        "{\"text\":\(self.jsonString(content)),\"index\":\(index),\"finish_reason\":\(self.jsonString(finish.rawValue))\(reasoning)\(logprobs)}"
+                    )
                 }
             }
 
@@ -1157,14 +1172,16 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 if includeUsage {
                     // OpenAI sends a final chunk with an empty choices array.
                     try sendObject(
-                        "{\"id\":\(jsonString(id)),\"object\":\"\(isChat ? "chat.completion.chunk" : "text_completion")\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[],\"usage\":\(usage)}")
+                        "{\"id\":\(jsonString(id)),\"object\":\"\(isChat ? "chat.completion.chunk" : "text_completion")\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[],\"usage\":\(usage)}"
+                    )
                 }
                 try send("data: [DONE]\n\n")
                 return OpenAIHTTPResponse(
                     statusCode: 200, statusText: "OK", contentType: "text/event-stream", body: streamBody
                 )
             }
-            let payload = "{\"id\":\(jsonString(id)),\"object\":\"\(isChat ? "chat.completion" : "text_completion")\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[\(choicePayloads.joined(separator: ","))],\"usage\":\(usage)}"
+            let payload =
+                "{\"id\":\(jsonString(id)),\"object\":\"\(isChat ? "chat.completion" : "text_completion")\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[\(choicePayloads.joined(separator: ","))],\"usage\":\(usage)}"
             return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: Data(payload.utf8))
         } catch let error as OpenAIServerError {
             if stream, streamStarted {
@@ -1268,7 +1285,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             }
             resolvedBias[token] = value
         }
-        let resolvedSeed = seed.map { UInt64(bitPattern: Int64($0)) }
+        let resolvedSeed =
+            seed.map { UInt64(bitPattern: Int64($0)) }
             ?? UInt64.random(in: UInt64.min...UInt64.max)
         return SamplingConfiguration(
             temperature: Float(resolvedTemperature), topP: Float(resolvedTopP),
@@ -1352,7 +1370,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 let top = entry.top.map {
                     "{\"token\":\(jsonString($0.token)),\"logprob\":\($0.logprob),\"bytes\":\(bytes($0.token))}"
                 }.joined(separator: ",")
-                return "{\"token\":\(jsonString(entry.token)),\"logprob\":\(entry.logprob),\"bytes\":\(bytes(entry.token)),\"top_logprobs\":[\(top)]}"
+                return
+                    "{\"token\":\(jsonString(entry.token)),\"logprob\":\(entry.logprob),\"bytes\":\(bytes(entry.token)),\"top_logprobs\":[\(top)]}"
             }.joined(separator: ",")
             return ",\"logprobs\":{\"content\":[\(items)]}"
         }
@@ -1367,18 +1386,21 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         }
         let offsets = offsetValues.joined(separator: ",")
         let tops = logprobs.map { entry in
-            "{" + entry.top.map {
-                "\(jsonString($0.token)):\($0.logprob)"
-            }.joined(separator: ",") + "}"
+            "{"
+                + entry.top.map {
+                    "\(jsonString($0.token)):\($0.logprob)"
+                }.joined(separator: ",") + "}"
         }.joined(separator: ",")
-        return ",\"logprobs\":{\"tokens\":[\(tokens)],\"token_logprobs\":[\(values)],\"top_logprobs\":[\(tops)],\"text_offset\":[\(offsets)]}"
+        return
+            ",\"logprobs\":{\"tokens\":[\(tokens)],\"token_logprobs\":[\(values)],\"top_logprobs\":[\(tops)],\"text_offset\":[\(offsets)]}"
     }
 
     /// `tool_calls` in OpenAI shape, each call with a fresh id.
     private func toolCallsJSON(_ calls: [ParsedToolCall]) -> String {
         let encoded = calls.enumerated().map { index, call in
             let id = "call_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24)
-            return "{\"id\":\(jsonString(String(id))),\"index\":\(index),\"type\":\"function\",\"function\":{\"name\":\(jsonString(call.name)),\"arguments\":\(jsonString(call.arguments))}}"
+            return
+                "{\"id\":\(jsonString(String(id))),\"index\":\(index),\"type\":\"function\",\"function\":{\"name\":\(jsonString(call.name)),\"arguments\":\(jsonString(call.arguments))}}"
         }
         return "[" + encoded.joined(separator: ",") + "]"
     }
@@ -1401,7 +1423,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     ) -> String {
         let finish = finishReason.map(jsonString) ?? "null"
         let usage = usage ?? "null"
-        return "{\"id\":\(jsonString(id)),\"object\":\"text_completion\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"text\":\(jsonString(text)),\"index\":\(index),\"finish_reason\":\(finish)}],\"usage\":\(usage)}"
+        return
+            "{\"id\":\(jsonString(id)),\"object\":\"text_completion\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"text\":\(jsonString(text)),\"index\":\(index),\"finish_reason\":\(finish)}],\"usage\":\(usage)}"
     }
 
     private func chatChunk(
@@ -1414,7 +1437,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     ) -> String {
         let finish = finishReason.map(jsonString) ?? "null"
         let usage = usage ?? "null"
-        return "{\"id\":\(jsonString(id)),\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"index\":\(index),\"delta\":{\(delta)},\"finish_reason\":\(finish)}],\"usage\":\(usage)}"
+        return
+            "{\"id\":\(jsonString(id)),\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"index\":\(index),\"delta\":{\(delta)},\"finish_reason\":\(finish)}],\"usage\":\(usage)}"
     }
 
     private static func defaultChatPrompt(
@@ -1456,7 +1480,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
 
     private func jsonString(_ value: String) -> String {
         guard let data = try? JSONEncoder().encode(value),
-              let encoded = String(data: data, encoding: .utf8)
+            let encoded = String(data: data, encoding: .utf8)
         else { return "\"\"" }
         return encoded
     }
@@ -1534,11 +1558,11 @@ struct OpenAIHTTPRequest: Equatable {
 
     private static func requestLine(_ header: Data) throws -> (method: String, path: String) {
         guard let text = String(data: header, encoding: .utf8),
-              let line = text.split(separator: "\r\n", omittingEmptySubsequences: false).first
+            let line = text.split(separator: "\r\n", omittingEmptySubsequences: false).first
         else { throw OpenAIHTTPRequestError.malformedRequest }
         let parts = line.split(separator: " ", omittingEmptySubsequences: false)
         guard parts.count == 3, !parts[0].isEmpty, parts[1].hasPrefix("/"),
-              parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0"
+            parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0"
         else { throw OpenAIHTTPRequestError.malformedRequest }
         return (String(parts[0]), String(parts[1]).routePath)
     }
@@ -1719,9 +1743,10 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         while true {
             let now = DispatchTime.now().uptimeNanoseconds
             guard now < deadline else { throw OpenAIServerError.readTimeout }
-            let remainingMilliseconds = Int32(min(
-                UInt64(Int32.max), (deadline - now + 999_999) / 1_000_000
-            ))
+            let remainingMilliseconds = Int32(
+                min(
+                    UInt64(Int32.max), (deadline - now + 999_999) / 1_000_000
+                ))
             var descriptor = pollfd(fd: client, events: Int16(POLLIN), revents: 0)
             let result = Darwin.poll(&descriptor, 1, remainingMilliseconds)
             if result > 0 { return }
@@ -1777,7 +1802,7 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
 
     private static func jsonString(_ value: String) -> String {
         guard let data = try? JSONEncoder().encode(value),
-              let encoded = String(data: data, encoding: .utf8)
+            let encoded = String(data: data, encoding: .utf8)
         else { return "\"\"" }
         return encoded
     }

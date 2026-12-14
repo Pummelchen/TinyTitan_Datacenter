@@ -87,8 +87,9 @@ final class SamplingTests: XCTestCase {
         for draw in 0..<32 {
             XCTAssertEqual(TokenSampler.pick(pool, configuration: configuration, draw: UInt64(draw))?.token, 2)
         }
-        XCTAssertNil(TokenSampler.pick(
-            candidates([(-.infinity, 1)]), configuration: configuration, draw: 0))
+        XCTAssertNil(
+            TokenSampler.pick(
+                candidates([(-.infinity, 1)]), configuration: configuration, draw: 0))
     }
 
     func testMinPDropsEverythingBelowThePeak() {

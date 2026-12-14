@@ -292,12 +292,17 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                 let end = min(start + configuration.prefillChunkSize, tokens.count)
                 let batch = batchExecutorOverride ?? batchExecutor
                 if BidirectionalRingTransport.traceEnabled {
-                    BidirectionalRingTransport.trace("prefill chunk \(start)..<\(end) mode=\(batch != nil && end - start > 1 ? "batch" : "single")")
+                    BidirectionalRingTransport.trace(
+                        "prefill chunk \(start)..<\(end) mode=\(batch != nil && end - start > 1 ? "batch" : "single")")
                 }
                 if let batch, end - start > 1 {
-                    let subBatch = max(1, min(DistributedBackend.maxBatchTokens, Int(ProcessInfo.processInfo.environment["TTDD_PREFILL_BATCH"] ?? "64") ?? 64))
+                    let subBatch = max(
+                        1,
+                        min(DistributedBackend.maxBatchTokens, Int(ProcessInfo.processInfo.environment["TTDD_PREFILL_BATCH"] ?? "64") ?? 64)
+                    )
                     let omcpEnabled = ProcessInfo.processInfo.environment["TTDD_OMCP_PREFILL"] != "0"
-                    let omcpWindow = omcpEnabled
+                    let omcpWindow =
+                        omcpEnabled
                         ? max(subBatch, min(1024, Int(ProcessInfo.processInfo.environment["TTDD_OMCP_WINDOW"] ?? "512") ?? 512))
                         : subBatch
                     var cursor = start
@@ -372,9 +377,10 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                             }
                             let shouldStop = isLast && configuration.stoppingTokenIDs.contains(outputToken)
                             if shouldStop { phase = .finished }
-                            results.append(DistributedModelStepResult(
-                                outputToken: outputToken, position: startPos + i, shouldStop: shouldStop
-                            ))
+                            results.append(
+                                DistributedModelStepResult(
+                                    outputToken: outputToken, position: startPos + i, shouldStop: shouldStop
+                                ))
                         }
                         cursor = chunkEnd
                     }
@@ -496,9 +502,10 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                 let targetToken = decision.token
                 try validateToken(targetToken)
                 let shouldStop = configuration.stoppingTokenIDs.contains(targetToken)
-                acceptedResults.append(DistributedModelStepResult(
-                    outputToken: targetToken, position: startPos + i, shouldStop: shouldStop
-                ))
+                acceptedResults.append(
+                    DistributedModelStepResult(
+                        outputToken: targetToken, position: startPos + i, shouldStop: shouldStop
+                    ))
                 if shouldStop {
                     hitStop = true
                     if i < inputTokens.count - 1 { mismatchIndex = i }
@@ -586,13 +593,15 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             // applyRestore is transactional. Only a failed final barrier needs a second restore.
             if installed {
                 do { try applyRestore(current) } catch {
-                    try failOperation(DistributedModelRunnerError.rollbackFailed(
-                        "original=\(originalError); rollback=\(error)"
-                    ), rollbackTo: nil)
+                    try failOperation(
+                        DistributedModelRunnerError.rollbackFailed(
+                            "original=\(originalError); rollback=\(error)"
+                        ), rollbackTo: nil)
                 }
             }
             if checkpoint.clusterCheckpointID == nil,
-               case DistributedModelRunnerError.incompatibleCheckpoint = originalError {
+                case DistributedModelRunnerError.incompatibleCheckpoint = originalError
+            {
                 throw originalError
             }
             try failOperation(originalError, rollbackTo: nil)
@@ -647,10 +656,10 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         let position = nextPosition
         let decision: (logit: Float, token: Int)
         if isDecode,
-           overrideEmbedding == nil,
-           let prodBackend = backend as? DistributedProductionRunnerBackend,
-           let concreteExec = layerExecutor as? DistributedLayerExecutor,
-           !concreteExec.isObservingRoutedActivations
+            overrideEmbedding == nil,
+            let prodBackend = backend as? DistributedProductionRunnerBackend,
+            let concreteExec = layerExecutor as? DistributedLayerExecutor,
+            !concreteExec.isObservingRoutedActivations
         {
             try prodBackend.loadEmbeddingToGPU(token: token)
             let moe0Buf = try concreteExec.executeDecodeGPUBuffer(
@@ -701,7 +710,8 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         try validateToken(outputToken)
         nextPosition += 1
         lastOutputToken = outputToken
-        let shouldStop = (isDecode || isFinalPrefillToken)
+        let shouldStop =
+            (isDecode || isFinalPrefillToken)
             && configuration.stoppingTokenIDs.contains(outputToken)
         if shouldStop { phase = .finished }
         return DistributedModelStepResult(
@@ -724,11 +734,11 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
 
     private func validateCheckpoint(_ checkpoint: DistributedModelCheckpoint) throws {
         guard checkpoint.configuration == configuration,
-              checkpoint.nextPosition >= 0,
-              checkpoint.nextPosition <= configuration.maxContextLength,
-              checkpoint.residual.count == 4 * 2560,
-              checkpoint.residual.allSatisfy(\.isFinite),
-              (checkpoint.nextPosition == 0) == (checkpoint.lastOutputToken == nil)
+            checkpoint.nextPosition >= 0,
+            checkpoint.nextPosition <= configuration.maxContextLength,
+            checkpoint.residual.count == 4 * 2560,
+            checkpoint.residual.allSatisfy(\.isFinite),
+            (checkpoint.nextPosition == 0) == (checkpoint.lastOutputToken == nil)
         else {
             throw DistributedModelRunnerError.incompatibleCheckpoint
         }
@@ -739,7 +749,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         }
         if checkpoint.phase == .finished {
             guard let token = checkpoint.lastOutputToken,
-                  configuration.stoppingTokenIDs.contains(token)
+                configuration.stoppingTokenIDs.contains(token)
             else {
                 throw DistributedModelRunnerError.incompatibleCheckpoint
             }
@@ -750,15 +760,20 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             layerExecutor.checkpointDescriptor()
         )
         let requiresCompleteIdentity = backend.requiresCompleteCheckpointIdentity
-        guard Self.matches(
-            checkpoint.backendDescriptor, currentBackend, requiringCompleteIdentity: requiresCompleteIdentity
-        ), Self.matches(
-            checkpoint.layerDescriptor, currentLayer, requiringCompleteIdentity: requiresCompleteIdentity
-        ) else { throw DistributedModelRunnerError.incompatibleCheckpoint }
+        guard
+            Self.matches(
+                checkpoint.backendDescriptor, currentBackend, requiringCompleteIdentity: requiresCompleteIdentity
+            ),
+            Self.matches(
+                checkpoint.layerDescriptor, currentLayer, requiringCompleteIdentity: requiresCompleteIdentity
+            )
+        else { throw DistributedModelRunnerError.incompatibleCheckpoint }
         for position in [checkpoint.backendDescriptor.position, checkpoint.layerDescriptor.position] {
-            if let position { guard position == checkpoint.nextPosition else {
-                throw DistributedModelRunnerError.incompatibleCheckpoint
-            } }
+            if let position {
+                guard position == checkpoint.nextPosition else {
+                    throw DistributedModelRunnerError.incompatibleCheckpoint
+                }
+            }
         }
         let backend = checkpoint.backendDescriptor
         let layer = checkpoint.layerDescriptor
@@ -766,11 +781,11 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             guard backend == layer else { throw DistributedModelRunnerError.incompatibleCheckpoint }
         } else {
             guard Self.sharedMatch(backend.rank, layer.rank),
-                  Self.sharedMatch(backend.clusterIdentity, layer.clusterIdentity),
-                  Self.sharedMatch(backend.modelIdentity, layer.modelIdentity),
-                  Self.sharedMatch(backend.packageIdentity, layer.packageIdentity),
-                  Self.sharedMatch(backend.position, layer.position),
-                  Self.sharedMatch(backend.cacheCapacity, layer.cacheCapacity)
+                Self.sharedMatch(backend.clusterIdentity, layer.clusterIdentity),
+                Self.sharedMatch(backend.modelIdentity, layer.modelIdentity),
+                Self.sharedMatch(backend.packageIdentity, layer.packageIdentity),
+                Self.sharedMatch(backend.position, layer.position),
+                Self.sharedMatch(backend.cacheCapacity, layer.cacheCapacity)
             else { throw DistributedModelRunnerError.incompatibleCheckpoint }
         }
     }
@@ -782,23 +797,18 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
     ) -> Bool {
         if requiringCompleteIdentity {
             guard isComplete(saved), isComplete(current) else { return false }
-            return saved.rank == current.rank &&
-                saved.clusterIdentity == current.clusterIdentity &&
-                saved.modelIdentity == current.modelIdentity &&
-                saved.packageIdentity == current.packageIdentity &&
-                saved.cacheCapacity == current.cacheCapacity
+            return saved.rank == current.rank && saved.clusterIdentity == current.clusterIdentity
+                && saved.modelIdentity == current.modelIdentity && saved.packageIdentity == current.packageIdentity
+                && saved.cacheCapacity == current.cacheCapacity
         }
-        return sharedMatch(saved.rank, current.rank) &&
-            sharedMatch(saved.clusterIdentity, current.clusterIdentity) &&
-            sharedMatch(saved.modelIdentity, current.modelIdentity) &&
-            sharedMatch(saved.packageIdentity, current.packageIdentity) &&
-            sharedMatch(saved.cacheCapacity, current.cacheCapacity)
+        return sharedMatch(saved.rank, current.rank) && sharedMatch(saved.clusterIdentity, current.clusterIdentity)
+            && sharedMatch(saved.modelIdentity, current.modelIdentity) && sharedMatch(saved.packageIdentity, current.packageIdentity)
+            && sharedMatch(saved.cacheCapacity, current.cacheCapacity)
     }
 
     private static func isComplete(_ descriptor: DistributedCheckpointDescriptor) -> Bool {
-        descriptor.rank != nil && descriptor.clusterIdentity != nil &&
-            descriptor.modelIdentity != nil && descriptor.packageIdentity != nil &&
-            descriptor.position != nil && descriptor.cacheCapacity != nil
+        descriptor.rank != nil && descriptor.clusterIdentity != nil && descriptor.modelIdentity != nil && descriptor.packageIdentity != nil
+            && descriptor.position != nil && descriptor.cacheCapacity != nil
     }
 
     private static func sharedMatch<T: Equatable>(_ lhs: T?, _ rhs: T?) -> Bool {
@@ -807,8 +817,8 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
 
     private func validateCapacity(tokenCount: Int) throws {
         guard tokenCount >= 0,
-              nextPosition >= 0,
-              nextPosition <= configuration.maxContextLength
+            nextPosition >= 0,
+            nextPosition <= configuration.maxContextLength
         else {
             throw DistributedModelRunnerError.contextOverflow
         }

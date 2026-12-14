@@ -66,7 +66,7 @@ public final class PrefillExecution {
         let tileCount = rows.multipliedReportingOverflow(by: columns / 64)
         let tileBytes = tileCount.partialValue.multipliedReportingOverflow(by: 68)
         guard rows > 0, columns % 64 == 0, !tileCount.overflow, !tileBytes.overflow,
-              tiles.count == tileBytes.partialValue
+            tiles.count == tileBytes.partialValue
         else { throw PrefillExecutionError.invalidShape("Q8 tiles") }
 
         let rounded = roundInputs(inputs)
@@ -121,9 +121,11 @@ public final class PrefillExecution {
         guard columns > 0, columns % 64 == 0 else {
             throw PrefillExecutionError.invalidShape("Q4 hidden dimension")
         }
-        guard routes.allSatisfy({ tokenRoutes in
-            tokenRoutes.allSatisfy { $0.expertID >= 0 && UInt64($0.expertID) <= UInt64(UInt32.max) }
-        }) else { throw PrefillExecutionError.invalidShape("Q4 expert identifier") }
+        guard
+            routes.allSatisfy({ tokenRoutes in
+                tokenRoutes.allSatisfy { $0.expertID >= 0 && UInt64($0.expertID) <= UInt64(UInt32.max) }
+            })
+        else { throw PrefillExecutionError.invalidShape("Q4 expert identifier") }
 
         let rounded = roundInputs(inputs)
         var values: [[Float]] = []
@@ -206,9 +208,10 @@ public final class PrefillExecution {
     }
 
     private func exactlyEqual(_ left: [[Float]], _ right: [[Float]]) -> Bool {
-        left.count == right.count && zip(left, right).allSatisfy {
-            $0.count == $1.count && zip($0, $1).allSatisfy { $0.bitPattern == $1.bitPattern }
-        }
+        left.count == right.count
+            && zip(left, right).allSatisfy {
+                $0.count == $1.count && zip($0, $1).allSatisfy { $0.bitPattern == $1.bitPattern }
+            }
     }
 }
 

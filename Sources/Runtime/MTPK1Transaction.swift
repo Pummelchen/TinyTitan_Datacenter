@@ -28,12 +28,12 @@ public final class MTPK1Transaction {
             let expectedToken = try MTPBF16.greedyArgmax(result.logits)
             let expectedPosition = checkpoint.nextPosition + 1
             guard state.revision == checkpoint.revision + 1,
-                  state.nextPosition == expectedPosition,
-                  state.vocabularySize == result.logits.count,
-                  state.residual == result.residual,
-                  state.multiHidden == result.multiHidden,
-                  state.sampleHidden == result.sampleHidden,
-                  result.token == expectedToken
+                state.nextPosition == expectedPosition,
+                state.vocabularySize == result.logits.count,
+                state.residual == result.residual,
+                state.multiHidden == result.multiHidden,
+                state.sampleHidden == result.sampleHidden,
+                result.token == expectedToken
             else { throw MTPError.invalidTransaction("draft result does not match advanced state") }
             draftResult = result
             expectedRevision = state.revision

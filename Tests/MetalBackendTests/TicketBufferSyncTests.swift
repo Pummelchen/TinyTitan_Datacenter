@@ -61,7 +61,7 @@ final class TicketBufferSyncTests: XCTestCase {
         let expectedSlots: [UInt32] = [0xFFFF_FFFF, 0x0000_0000, 0x0000_0001, 0x0000_0002, 0x0000_0003]
         for (step, expectedWord) in expectedSlots.enumerated() {
             guard let cb = context.commandQueue.makeCommandBuffer(),
-                  let enc = cb.makeComputeCommandEncoder()
+                let enc = cb.makeComputeCommandEncoder()
             else {
                 return XCTFail("Failed to create command buffer at wraparound step \(step)")
             }
@@ -89,7 +89,7 @@ final class TicketBufferSyncTests: XCTestCase {
         for i in 0..<count { incPtr[i] = 2.0 }
 
         guard let cb = context.commandQueue.makeCommandBuffer(),
-              let enc = cb.makeComputeCommandEncoder()
+            let enc = cb.makeComputeCommandEncoder()
         else {
             return XCTFail("Failed to create command buffer")
         }
@@ -120,9 +120,10 @@ final class TicketBufferSyncTests: XCTestCase {
         let dstPtr = dst.contents().bindMemory(to: Float.self, capacity: count)
 
         for step in 1...64 {
-            guard let cb = context.commandQueue.makeCommandBufferWithUnretainedReferences()
-                ?? context.commandQueue.makeCommandBuffer(),
-                  let enc = cb.makeComputeCommandEncoder()
+            guard
+                let cb = context.commandQueue.makeCommandBufferWithUnretainedReferences()
+                    ?? context.commandQueue.makeCommandBuffer(),
+                let enc = cb.makeComputeCommandEncoder()
             else {
                 return XCTFail("Failed to create command buffer at step \(step)")
             }
@@ -158,7 +159,7 @@ final class TicketBufferSyncTests: XCTestCase {
 
         // 1) Direct commitAndSpinWait
         guard let cb1 = context.commandQueue.makeCommandBuffer(),
-              let enc1 = cb1.makeComputeCommandEncoder()
+            let enc1 = cb1.makeComputeCommandEncoder()
         else { return XCTFail("cb1 creation failed") }
         MetalOps.dispatchAddInplaceF32(context: context, encoder: enc1, dst: dst, src: src, count: count)
         enc1.endEncoding()
@@ -167,7 +168,7 @@ final class TicketBufferSyncTests: XCTestCase {
         // 2) commitAndSpinWait with whileWaiting closure
         var cpuHookRan = false
         guard let cb2 = context.commandQueue.makeCommandBuffer(),
-              let enc2 = cb2.makeComputeCommandEncoder()
+            let enc2 = cb2.makeComputeCommandEncoder()
         else { return XCTFail("cb2 creation failed") }
         MetalOps.dispatchAddInplaceF32(context: context, encoder: enc2, dst: dst, src: src, count: count)
         enc2.endEncoding()
@@ -181,7 +182,7 @@ final class TicketBufferSyncTests: XCTestCase {
 
         // 3) Mid-CB encodeRouterReadySignal + waitRouterTicket followed by shared encoder in same CB
         guard let cb3 = context.commandQueue.makeCommandBuffer(),
-              let rEnc = cb3.makeComputeCommandEncoder()
+            let rEnc = cb3.makeComputeCommandEncoder()
         else { return XCTFail("cb3 creation failed") }
         MetalOps.dispatchAddInplaceF32(context: context, encoder: rEnc, dst: routerBuf, src: src, count: count)
         rEnc.endEncoding()
@@ -199,9 +200,9 @@ final class TicketBufferSyncTests: XCTestCase {
 
         // 4) Out-of-order dual-queue commitAsyncWithTicket (specCommandQueue + commandQueue)
         guard let scb = context.specCommandQueue.makeCommandBuffer(),
-              let spEnc = scb.makeComputeCommandEncoder(),
-              let mcb = context.commandQueue.makeCommandBuffer(),
-              let mEnc = mcb.makeComputeCommandEncoder()
+            let spEnc = scb.makeComputeCommandEncoder(),
+            let mcb = context.commandQueue.makeCommandBuffer(),
+            let mEnc = mcb.makeComputeCommandEncoder()
         else { return XCTFail("async CB creation failed") }
         MetalOps.dispatchAddInplaceF32(context: context, encoder: spEnc, dst: asyncSpecBuf, src: src, count: count)
         spEnc.endEncoding()

@@ -77,7 +77,8 @@ public enum PackageLoader {
         let receipt = try decoder.decode(PackageReceipt.self, from: Data(contentsOf: receiptURL))
         let actualIdentity = try V3PackageIdentity.digest(manifest: manifest, receipt: receipt)
         guard let expectedIdentity = manifest.clusterIdentity.nodePackageDigests[manifest.node],
-              expectedIdentity == actualIdentity else {
+            expectedIdentity == actualIdentity
+        else {
             throw PackerError.packageIdentityMismatch(
                 node: manifest.node.name,
                 expected: manifest.clusterIdentity.nodePackageDigests[manifest.node]?.hex ?? "missing",

@@ -87,11 +87,11 @@ public enum CausalEventFlags {
     public static let ringPhaseDecision: UInt8 = 3 << 2
 
     // NVMe classification bits (bits 2..7)
-    public static let nvmeWideSlice: UInt8 = 1 << 2       // 816 KiB (192-ch) vs 544 KiB (128-ch)
-    public static let nvmeCacheHit: UInt8 = 1 << 3        // already resident in GlobalExpertCache
-    public static let nvmePrefetchHit: UInt8 = 1 << 4     // satisfied by completed or claimed prefetch
-    public static let nvmeSpeculative: UInt8 = 1 << 5     // speculative background prefetch I/O
-    public static let nvmeClaimedWait: UInt8 = 1 << 6     // claimed while still in-flight
+    public static let nvmeWideSlice: UInt8 = 1 << 2 // 816 KiB (192-ch) vs 544 KiB (128-ch)
+    public static let nvmeCacheHit: UInt8 = 1 << 3 // already resident in GlobalExpertCache
+    public static let nvmePrefetchHit: UInt8 = 1 << 4 // satisfied by completed or claimed prefetch
+    public static let nvmeSpeculative: UInt8 = 1 << 5 // speculative background prefetch I/O
+    public static let nvmeClaimedWait: UInt8 = 1 << 6 // claimed while still in-flight
 }
 
 /// Fixed 24-byte packed binary event record (zero padding).
@@ -184,7 +184,7 @@ public final class CausalProfiler: @unchecked Sendable {
 
     public static let defaultEventCapacity: Int = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_CAUSAL_MAX_EVENTS"],
-           let val = Int(raw), val >= 65_536
+            let val = Int(raw), val >= 65_536
         {
             return min(val, 4_194_304)
         }
@@ -408,10 +408,10 @@ public final class CausalProfiler: @unchecked Sendable {
         residencyFlags: UInt8
     ) {
         guard enabled,
-              let rBuf = routesBuffer,
-              decodeToken < UInt32(maxRouteTokens),
-              layer >= 0, layer < Self.layersPerToken,
-              slotIndex >= 0, slotIndex < Self.topKPerLayer
+            let rBuf = routesBuffer,
+            decodeToken < UInt32(maxRouteTokens),
+            layer >= 0, layer < Self.layersPerToken,
+            slotIndex >= 0, slotIndex < Self.topKPerLayer
         else { return }
         let flat = (Int(decodeToken) * Self.layersPerToken + layer) * Self.topKPerLayer + slotIndex
         rBuf[flat] = CausalRouteSlotRecord(
@@ -429,10 +429,10 @@ public final class CausalProfiler: @unchecked Sendable {
         orFlags: UInt8
     ) {
         guard enabled,
-              let rBuf = routesBuffer,
-              decodeToken < UInt32(maxRouteTokens),
-              layer >= 0, layer < Self.layersPerToken,
-              slotIndex >= 0, slotIndex < Self.topKPerLayer
+            let rBuf = routesBuffer,
+            decodeToken < UInt32(maxRouteTokens),
+            layer >= 0, layer < Self.layersPerToken,
+            slotIndex >= 0, slotIndex < Self.topKPerLayer
         else { return }
         let flat = (Int(decodeToken) * Self.layersPerToken + layer) * Self.topKPerLayer + slotIndex
         rBuf[flat].residencyFlags |= orFlags
@@ -451,10 +451,10 @@ public final class CausalProfiler: @unchecked Sendable {
 
     public func snapshotRouteSlot(decodeToken: Int, layer: Int, slotIndex: Int) -> CausalRouteSlotRecord? {
         guard enabled,
-              let rBuf = routesBuffer,
-              decodeToken >= 0, decodeToken < maxRouteTokens,
-              layer >= 0, layer < Self.layersPerToken,
-              slotIndex >= 0, slotIndex < Self.topKPerLayer
+            let rBuf = routesBuffer,
+            decodeToken >= 0, decodeToken < maxRouteTokens,
+            layer >= 0, layer < Self.layersPerToken,
+            slotIndex >= 0, slotIndex < Self.topKPerLayer
         else { return nil }
         let flat = (decodeToken * Self.layersPerToken + layer) * Self.topKPerLayer + slotIndex
         return rBuf[flat]

@@ -22,11 +22,17 @@
 #define TB4NET_MAX_MESSAGE_BYTES 131072
 
 static const char *const next_local[] = {
-    "10.44.12.1", "10.44.23.1", "10.44.34.1", "10.44.41.2",
+    "10.44.12.1",
+    "10.44.23.1",
+    "10.44.34.1",
+    "10.44.41.2",
 };
 
 static const char *const next_peer[] = {
-    "10.44.12.2", "10.44.23.2", "10.44.34.2", "10.44.41.1",
+    "10.44.12.2",
+    "10.44.23.2",
+    "10.44.34.2",
+    "10.44.41.1",
 };
 
 typedef struct probe_config {
@@ -44,8 +50,7 @@ static void print_usage(void) {
           "--file <path> --bytes <positive> --chunk <positive>\n");
 }
 
-static int parse_uint64(const char *text, uint64_t minimum, uint64_t maximum,
-                        uint64_t *out_value) {
+static int parse_uint64(const char *text, uint64_t minimum, uint64_t maximum, uint64_t *out_value) {
   const unsigned char *cursor;
   char *end = NULL;
   uintmax_t value;
@@ -61,8 +66,8 @@ static int parse_uint64(const char *text, uint64_t minimum, uint64_t maximum,
 
   errno = 0;
   value = strtoumax(text, &end, 10);
-  if (errno != 0 || end == text || end == NULL || *end != '\0' ||
-      value < (uintmax_t)minimum || value > (uintmax_t)maximum) {
+  if (errno != 0 || end == text || end == NULL || *end != '\0' || value < (uintmax_t)minimum ||
+      value > (uintmax_t)maximum) {
     return -1;
   }
   *out_value = (uint64_t)value;
@@ -112,15 +117,13 @@ static int parse_arguments(int argc, char **argv, probe_config_t *config) {
       }
       config->file_path = argv[index + 1];
     } else if (strcmp(argv[index], "--bytes") == 0) {
-      if (have_bytes ||
-          parse_uint64(argv[index + 1], 1, (uint64_t)INT64_MAX, &value) != 0) {
+      if (have_bytes || parse_uint64(argv[index + 1], 1, (uint64_t)INT64_MAX, &value) != 0) {
         return -1;
       }
       config->bytes = value;
       have_bytes = true;
     } else if (strcmp(argv[index], "--chunk") == 0) {
-      if (have_chunk ||
-          parse_uint64(argv[index + 1], 1, TB4NET_MAX_MESSAGE_BYTES, &value) != 0) {
+      if (have_chunk || parse_uint64(argv[index + 1], 1, TB4NET_MAX_MESSAGE_BYTES, &value) != 0) {
         return -1;
       }
       config->chunk = (uint32_t)value;
@@ -141,8 +144,7 @@ static int pread_fully(int fd, uint8_t *buffer, size_t length, off_t offset) {
   size_t completed = 0;
 
   while (completed < length) {
-    ssize_t result = pread(fd, buffer + completed, length - completed,
-                           offset + (off_t)completed);
+    ssize_t result = pread(fd, buffer + completed, length - completed, offset + (off_t)completed);
     if (result < 0) {
       if (errno == EINTR) {
         continue;
@@ -178,8 +180,7 @@ static int write_fully(int fd, const uint8_t *buffer, size_t length) {
   return 0;
 }
 
-static double elapsed_seconds(const struct timespec *start,
-                              const struct timespec *end) {
+static double elapsed_seconds(const struct timespec *start, const struct timespec *end) {
   time_t seconds = end->tv_sec - start->tv_sec;
   long nanoseconds = end->tv_nsec - start->tv_nsec;
 
@@ -225,8 +226,7 @@ static int run_probe(const probe_config_t *config) {
   int32_t result;
 
   memset(&stats, 0, sizeof(stats));
-  if ((config->sender && !config->reverse) ||
-      (!config->sender && config->reverse)) {
+  if ((config->sender && !config->reverse) || (!config->sender && config->reverse)) {
     local_host = next_local[config->link];
     peer_host = next_peer[config->link];
   } else {
@@ -250,10 +250,9 @@ static int run_probe(const probe_config_t *config) {
     goto cleanup;
   }
 
-  result = wt_tb4_message_channel_open(
-      local_host, TB4NET_PORT, peer_host, TB4NET_PORT, TB4NET_WIRE_CHUNK_SIZE,
-      TB4NET_FEC_K, TB4NET_TIMEOUT_MS, config->chunk,
-      TB4NET_MAX_QUEUED_MESSAGES, &channel);
+  result = wt_tb4_message_channel_open(local_host, TB4NET_PORT, peer_host, TB4NET_PORT,
+                                       TB4NET_WIRE_CHUNK_SIZE, TB4NET_FEC_K, TB4NET_TIMEOUT_MS,
+                                       config->chunk, TB4NET_MAX_QUEUED_MESSAGES, &channel);
   if (result != 0) {
     fprintf(stderr, "channel open failed with error %" PRId32 "\n", result);
     goto cleanup;
@@ -273,14 +272,12 @@ static int run_probe(const probe_config_t *config) {
   }
 
   while (remaining != 0) {
-    const size_t expected = (size_t)(remaining < (uint64_t)chunk
-                                         ? remaining
-                                         : (uint64_t)chunk);
+    const size_t expected = (size_t)(remaining < (uint64_t)chunk ? remaining : (uint64_t)chunk);
 
     if (config->sender) {
       if (pread_fully(fd, buffer, expected, (off_t)offset) != 0) {
-        fprintf(stderr, "cannot read complete chunk at offset %" PRIu64 ": %s\n",
-                offset, strerror(errno));
+        fprintf(stderr, "cannot read complete chunk at offset %" PRIu64 ": %s\n", offset,
+                strerror(errno));
         goto cleanup;
       }
       if (CC_SHA256_Update(&hash, buffer, (CC_LONG)expected) != 1) {
@@ -289,8 +286,7 @@ static int run_probe(const probe_config_t *config) {
       }
       result = wt_tb4_message_channel_send(channel, transfer_id, buffer, expected);
       if (result != 0) {
-        fprintf(stderr, "channel send failed for transfer %" PRIu32
-                        " with error %" PRId32 "\n",
+        fprintf(stderr, "channel send failed for transfer %" PRIu32 " with error %" PRId32 "\n",
                 transfer_id, result);
         goto cleanup;
       }
@@ -304,8 +300,7 @@ static int run_probe(const probe_config_t *config) {
         goto cleanup;
       }
       if (received != expected) {
-        fprintf(stderr, "unexpected chunk length: got %zu, expected %zu\n",
-                received, expected);
+        fprintf(stderr, "unexpected chunk length: got %zu, expected %zu\n", received, expected);
         goto cleanup;
       }
       if (CC_SHA256_Update(&hash, buffer, (CC_LONG)received) != 1) {
@@ -313,8 +308,8 @@ static int run_probe(const probe_config_t *config) {
         goto cleanup;
       }
       if (write_fully(fd, buffer, received) != 0) {
-        fprintf(stderr, "cannot write complete chunk at offset %" PRIu64 ": %s\n",
-                offset, strerror(errno));
+        fprintf(stderr, "cannot write complete chunk at offset %" PRIu64 ": %s\n", offset,
+                strerror(errno));
         goto cleanup;
       }
     }
@@ -356,15 +351,13 @@ cleanup:
   free(buffer);
 
   if (success) {
-    if (printf("role=%s link=%u direction=%s bytes=%" PRIu64
-               " chunks=%" PRIu64 " elapsed=%.6f sha256=%s sent=%" PRIu64
-               " received=%" PRIu64 " retransmits=%" PRIu64 " fec=%" PRIu64
-               " malformed=%" PRIu64 " wrong_transfer=%" PRIu64
+    if (printf("role=%s link=%u direction=%s bytes=%" PRIu64 " chunks=%" PRIu64
+               " elapsed=%.6f sha256=%s sent=%" PRIu64 " received=%" PRIu64 " retransmits=%" PRIu64
+               " fec=%" PRIu64 " malformed=%" PRIu64 " wrong_transfer=%" PRIu64
                " window_credits=%" PRIu64 "\n",
                role, config->link, direction, config->bytes, chunks, elapsed, hex,
-               stats.messages_sent, stats.messages_received, stats.retransmits,
-               stats.fec_recovered, stats.malformed_packets,
-               stats.wrong_transfer_packets, stats.window_credits) < 0 ||
+               stats.messages_sent, stats.messages_received, stats.retransmits, stats.fec_recovered,
+               stats.malformed_packets, stats.wrong_transfer_packets, stats.window_credits) < 0 ||
         fflush(stdout) == EOF) {
       fprintf(stderr, "cannot write result: %s\n", strerror(errno));
       success = 0;

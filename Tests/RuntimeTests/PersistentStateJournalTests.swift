@@ -240,11 +240,11 @@ final class PersistentStateJournalTests: XCTestCase {
         let rank0 = [
             makeCheckpoint(position: 8, rank: 0, clusterHandle: newHandle),
             makeCheckpoint(position: uncertifiedPosition, rank: 0),
-            makeCheckpoint(position: 4, rank: 0, clusterHandle: oldHandle),
+            makeCheckpoint(position: 4, rank: 0, clusterHandle: oldHandle)
         ]
         let rank1 = [
             makeCheckpoint(position: 4, rank: 1, clusterHandle: oldHandle),
-            makeCheckpoint(position: 8, rank: 1, clusterHandle: newHandle),
+            makeCheckpoint(position: 8, rank: 1, clusterHandle: newHandle)
         ]
 
         let expected = try XCTUnwrap(
@@ -263,9 +263,10 @@ final class PersistentStateJournalTests: XCTestCase {
         let handle = Core.Digest.sha256(Data([3]))
         let certified = makeCheckpoint(position: 2, rank: 0, clusterHandle: handle)
         let uncertified = makeCheckpoint(position: 2, rank: 1)
-        XCTAssertNil(try PersistentStateJournal.commonClusterCheckpointHandle(
-            perRankSnapshots: [[certified], [uncertified]]
-        ))
+        XCTAssertNil(
+            try PersistentStateJournal.commonClusterCheckpointHandle(
+                perRankSnapshots: [[certified], [uncertified]]
+            ))
         XCTAssertNil(try PersistentStateJournal.commonClusterCheckpointHandle(perRankSnapshots: []))
     }
 
@@ -275,16 +276,18 @@ final class PersistentStateJournalTests: XCTestCase {
         let snapshots = [
             [
                 makeCheckpoint(position: 3, rank: 0, clusterHandle: first),
-                makeCheckpoint(position: 3, rank: 0, clusterHandle: second),
+                makeCheckpoint(position: 3, rank: 0, clusterHandle: second)
             ],
             [
                 makeCheckpoint(position: 3, rank: 1, clusterHandle: first),
-                makeCheckpoint(position: 3, rank: 1, clusterHandle: second),
-            ],
+                makeCheckpoint(position: 3, rank: 1, clusterHandle: second)
+            ]
         ]
-        XCTAssertThrowsError(try PersistentStateJournal.commonClusterCheckpointHandle(
-            perRankSnapshots: snapshots
-        )) { error in
+        XCTAssertThrowsError(
+            try PersistentStateJournal.commonClusterCheckpointHandle(
+                perRankSnapshots: snapshots
+            )
+        ) { error in
             XCTAssertEqual(error as? PersistentStateJournalError, .ambiguousClusterCheckpoint(position: 3))
         }
     }
@@ -299,12 +302,14 @@ final class PersistentStateJournalTests: XCTestCase {
         }
 
         _ = try journal.record(makeCheckpoint(position: 1))
-        XCTAssertTrue(FileManager.default.fileExists(
-            atPath: retained.appendingPathComponent("checkpoints.json").path
-        ))
-        XCTAssertFalse(FileManager.default.fileExists(
-            atPath: outside.appendingPathComponent("checkpoints.json").path
-        ))
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: retained.appendingPathComponent("checkpoints.json").path
+            ))
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: outside.appendingPathComponent("checkpoints.json").path
+            ))
     }
 
     func testRestoreParentSwapAfterValidationReadsOpenedDirectory() throws {
@@ -319,9 +324,10 @@ final class PersistentStateJournalTests: XCTestCase {
         }
 
         XCTAssertEqual(try restored.restore()?.checkpointID, saved.checkpointID)
-        XCTAssertFalse(FileManager.default.fileExists(
-            atPath: outside.appendingPathComponent("checkpoints.json").path
-        ))
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: outside.appendingPathComponent("checkpoints.json").path
+            ))
     }
 
     func testRestoreRejectsSerializedFileAboveBudgetBeforeDecoding() throws {

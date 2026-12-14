@@ -33,63 +33,99 @@ final class RuntimeTests: XCTestCase {
         let invalid: [(String, SynchronizedGlobalExpertCacheState)] = try [
             ("capacity", makeCacheState(capacity: 3)),
             ("slot table count", makeCacheState(slotToKey: [])),
-            ("negative key slot", makeCacheState(
-                keyToSlot: [keyA: -1], slotToKey: [keyA, nil, nil, nil],
-                lruOrder: [0], freeSlots: [3, 2, 1]
-            )),
-            ("key slot above capacity", makeCacheState(
-                keyToSlot: [keyA: 4], slotToKey: [keyA, nil, nil, nil],
-                lruOrder: [0], freeSlots: [3, 2, 1]
-            )),
+            (
+                "negative key slot",
+                makeCacheState(
+                    keyToSlot: [keyA: -1], slotToKey: [keyA, nil, nil, nil],
+                    lruOrder: [0], freeSlots: [3, 2, 1]
+                )
+            ),
+            (
+                "key slot above capacity",
+                makeCacheState(
+                    keyToSlot: [keyA: 4], slotToKey: [keyA, nil, nil, nil],
+                    lruOrder: [0], freeSlots: [3, 2, 1]
+                )
+            ),
             ("negative free slot", makeCacheState(freeSlots: [3, 2, 1, -1])),
             ("free slot above capacity", makeCacheState(freeSlots: [4, 2, 1, 0])),
-            ("negative LRU slot", makeCacheState(
-                keyToSlot: [keyA: 0], slotToKey: [keyA, nil, nil, nil],
-                lruOrder: [-1], freeSlots: [3, 2, 1]
-            )),
-            ("LRU slot above capacity", makeCacheState(
-                keyToSlot: [keyA: 0], slotToKey: [keyA, nil, nil, nil],
-                lruOrder: [4], freeSlots: [3, 2, 1]
-            )),
-            ("duplicate slot key", makeCacheState(
-                keyToSlot: [keyA: 0], slotToKey: [keyA, keyA, nil, nil],
-                lruOrder: [1, 0], freeSlots: [3, 2]
-            )),
+            (
+                "negative LRU slot",
+                makeCacheState(
+                    keyToSlot: [keyA: 0], slotToKey: [keyA, nil, nil, nil],
+                    lruOrder: [-1], freeSlots: [3, 2, 1]
+                )
+            ),
+            (
+                "LRU slot above capacity",
+                makeCacheState(
+                    keyToSlot: [keyA: 0], slotToKey: [keyA, nil, nil, nil],
+                    lruOrder: [4], freeSlots: [3, 2, 1]
+                )
+            ),
+            (
+                "duplicate slot key",
+                makeCacheState(
+                    keyToSlot: [keyA: 0], slotToKey: [keyA, keyA, nil, nil],
+                    lruOrder: [1, 0], freeSlots: [3, 2]
+                )
+            ),
             ("duplicate free slot", makeCacheState(freeSlots: [2, 2, 1, 0])),
-            ("duplicate LRU slot", makeCacheState(
-                keyToSlot: [keyA: 0], slotToKey: [keyA, nil, nil, nil],
-                lruOrder: [0, 0], freeSlots: [3, 2, 1]
-            )),
-            ("free and occupied overlap", makeCacheState(
-                keyToSlot: [keyA: 0], slotToKey: [keyA, nil, nil, nil],
-                lruOrder: [0], freeSlots: [3, 2, 1, 0]
-            )),
-            ("occupied slot missing from LRU", makeCacheState(
-                keyToSlot: [keyA: 0], slotToKey: [keyA, nil, nil, nil],
-                lruOrder: [], freeSlots: [3, 2, 1]
-            )),
+            (
+                "duplicate LRU slot",
+                makeCacheState(
+                    keyToSlot: [keyA: 0], slotToKey: [keyA, nil, nil, nil],
+                    lruOrder: [0, 0], freeSlots: [3, 2, 1]
+                )
+            ),
+            (
+                "free and occupied overlap",
+                makeCacheState(
+                    keyToSlot: [keyA: 0], slotToKey: [keyA, nil, nil, nil],
+                    lruOrder: [0], freeSlots: [3, 2, 1, 0]
+                )
+            ),
+            (
+                "occupied slot missing from LRU",
+                makeCacheState(
+                    keyToSlot: [keyA: 0], slotToKey: [keyA, nil, nil, nil],
+                    lruOrder: [], freeSlots: [3, 2, 1]
+                )
+            ),
             ("free slot omitted", makeCacheState(freeSlots: [2, 1, 0])),
-            ("forward and reverse slot mismatch", makeCacheState(
-                keyToSlot: [keyA: 1], slotToKey: [keyA, nil, nil, nil],
-                lruOrder: [0], freeSlots: [3, 2, 1]
-            )),
-            ("occupied slot missing reverse key", makeCacheState(
-                keyToSlot: [:], slotToKey: [keyA, nil, nil, nil],
-                lruOrder: [0], freeSlots: [3, 2, 1]
-            )),
+            (
+                "forward and reverse slot mismatch",
+                makeCacheState(
+                    keyToSlot: [keyA: 1], slotToKey: [keyA, nil, nil, nil],
+                    lruOrder: [0], freeSlots: [3, 2, 1]
+                )
+            ),
+            (
+                "occupied slot missing reverse key",
+                makeCacheState(
+                    keyToSlot: [:], slotToKey: [keyA, nil, nil, nil],
+                    lruOrder: [0], freeSlots: [3, 2, 1]
+                )
+            ),
             ("key maps to empty slot", makeCacheState(keyToSlot: [keyA: 0])),
             ("orphan LRU slot", makeCacheState(lruOrder: [0])),
             ("malformed empty state", makeCacheState(freeSlots: [])),
-            ("layer outside model", makeCacheState(
-                keyToSlot: [ExpertKey(layer: 48, expert: 0): 0],
-                slotToKey: [ExpertKey(layer: 48, expert: 0), nil, nil, nil],
-                lruOrder: [0], freeSlots: [3, 2, 1]
-            )),
-            ("expert outside model", makeCacheState(
-                keyToSlot: [ExpertKey(layer: 0, expert: 512): 0],
-                slotToKey: [ExpertKey(layer: 0, expert: 512), nil, nil, nil],
-                lruOrder: [0], freeSlots: [3, 2, 1]
-            )),
+            (
+                "layer outside model",
+                makeCacheState(
+                    keyToSlot: [ExpertKey(layer: 48, expert: 0): 0],
+                    slotToKey: [ExpertKey(layer: 48, expert: 0), nil, nil, nil],
+                    lruOrder: [0], freeSlots: [3, 2, 1]
+                )
+            ),
+            (
+                "expert outside model",
+                makeCacheState(
+                    keyToSlot: [ExpertKey(layer: 0, expert: 512): 0],
+                    slotToKey: [ExpertKey(layer: 0, expert: 512), nil, nil, nil],
+                    lruOrder: [0], freeSlots: [3, 2, 1]
+                )
+            )
         ]
 
         for (name, state) in invalid {
@@ -105,9 +141,10 @@ final class RuntimeTests: XCTestCase {
         _ = cache.access(ExpertKey(layer: 2, expert: 9))
         _ = cache.access(ExpertKey(layer: 1, expert: 3))
 
-        let object = try JSONSerialization.jsonObject(
-            with: JSONEncoder().encode(cache.captureFullState())
-        ) as? [String: Any]
+        let object =
+            try JSONSerialization.jsonObject(
+                with: JSONEncoder().encode(cache.captureFullState())
+            ) as? [String: Any]
         let entries = object?["keyToSlot"] as? [[String: Any]]
 
         XCTAssertEqual(entries?.count, 2)
@@ -214,12 +251,14 @@ final class RuntimeTests: XCTestCase {
     }
 
     func testPOSIXExpertVictimCacheRoundTripsDualStrideAndEvictsLRU() throws {
-        guard let l2 = POSIXExpertVictimCache(
-            narrowCapacity: 2,
-            wideCapacity: 2,
-            narrowByteStride: 16_384,
-            wideByteStride: 32_768
-        ) else {
+        guard
+            let l2 = POSIXExpertVictimCache(
+                narrowCapacity: 2,
+                wideCapacity: 2,
+                narrowByteStride: 16_384,
+                wideByteStride: 32_768
+            )
+        else {
             XCTFail("POSIXExpertVictimCache mmap failed")
             return
         }
@@ -367,11 +406,12 @@ private func makeCacheState(
     hits: UInt64 = 0,
     misses: UInt64 = 0
 ) throws -> SynchronizedGlobalExpertCacheState {
-    let data = try JSONEncoder().encode(TestGlobalExpertCacheState(
-        capacity: capacity,
-        keyToSlot: keyToSlot.map { TestExpertSlotEntry(key: $0.key, slot: $0.value) },
-        slotToKey: slotToKey,
-        lruOrder: lruOrder, freeSlots: freeSlots, hits: hits, misses: misses
-    ))
+    let data = try JSONEncoder().encode(
+        TestGlobalExpertCacheState(
+            capacity: capacity,
+            keyToSlot: keyToSlot.map { TestExpertSlotEntry(key: $0.key, slot: $0.value) },
+            slotToKey: slotToKey,
+            lruOrder: lruOrder, freeSlots: freeSlots, hits: hits, misses: misses
+        ))
     return try JSONDecoder().decode(SynchronizedGlobalExpertCacheState.self, from: data)
 }

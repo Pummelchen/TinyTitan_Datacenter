@@ -49,8 +49,10 @@ final class CoreTests: XCTestCase {
         for count in [0, 31, 33] {
             XCTAssertThrowsError(try Digest(bytes: Data(repeating: 0, count: count)))
         }
-        for hex in ["", String(repeating: "0", count: 63), String(repeating: "0", count: 65),
-                    String(repeating: "A", count: 64), String(repeating: "g", count: 64)] {
+        for hex in [
+            "", String(repeating: "0", count: 63), String(repeating: "0", count: 65),
+            String(repeating: "A", count: 64), String(repeating: "g", count: 64)
+        ] {
             XCTAssertThrowsError(try Digest(hex: hex), "accepted invalid digest hex: \(hex)")
         }
         XCTAssertThrowsError(try JSONDecoder().decode(Digest.self, from: Data("\"\(String(repeating: "A", count: 64))\"".utf8)))
@@ -75,19 +77,19 @@ final class CoreTests: XCTestCase {
         }
 
         let duplicateRank = """
-        {
-          "modelIdentity":"synthetic-model",
-          "nodePackageDigests":[
-            {"digest":"\(zeroHex)","node":"node1"},
-            {"digest":"\(zeroHex)","node":"node1"},
-            {"digest":"\(zeroHex)","node":"node3"},
-            {"digest":"\(zeroHex)","node":"node4"}
-          ],
-          "packageFormatVersion":1,
-          "protocolVersion":1,
-          "topologyIdentity":"synthetic-ring"
-        }
-        """
+            {
+              "modelIdentity":"synthetic-model",
+              "nodePackageDigests":[
+                {"digest":"\(zeroHex)","node":"node1"},
+                {"digest":"\(zeroHex)","node":"node1"},
+                {"digest":"\(zeroHex)","node":"node3"},
+                {"digest":"\(zeroHex)","node":"node4"}
+              ],
+              "packageFormatVersion":1,
+              "protocolVersion":1,
+              "topologyIdentity":"synthetic-ring"
+            }
+            """
         XCTAssertThrowsError(try JSONDecoder().decode(ClusterIdentity.self, from: Data(duplicateRank.utf8)))
     }
 
@@ -118,9 +120,11 @@ final class CoreTests: XCTestCase {
 
     func testPackageVerificationStatesHaveDistinctStableCodableNames() throws {
         let states: [PackageVerificationState] = [.synthetic, .unverified, .verified]
-        XCTAssertEqual(try states.map { try canonicalEncode($0) }, [
-            Data("\"synthetic\"".utf8), Data("\"unverified\"".utf8), Data("\"verified\"".utf8),
-        ])
+        XCTAssertEqual(
+            try states.map { try canonicalEncode($0) },
+            [
+                Data("\"synthetic\"".utf8), Data("\"unverified\"".utf8), Data("\"verified\"".utf8)
+            ])
         for state in states {
             XCTAssertEqual(try JSONDecoder().decode(PackageVerificationState.self, from: canonicalEncode(state)), state)
         }

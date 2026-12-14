@@ -7,7 +7,7 @@ final class ANESharedExpertIntegrationTests: XCTestCase {
     func testLayerZeroSharedGateAndUpMatchMetalAndFailClosedWithoutPartitions() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let packagePath = environment["TTDD_ANE_TEST_PACKAGE"],
-              let artifactsPath = environment["TTDD_ANE_TEST_ARTIFACTS"]
+            let artifactsPath = environment["TTDD_ANE_TEST_ARTIFACTS"]
         else { throw XCTSkip("real ANE package paths were not supplied") }
 
         let package = try PackageLoader.loadVerifiedNodePackage(

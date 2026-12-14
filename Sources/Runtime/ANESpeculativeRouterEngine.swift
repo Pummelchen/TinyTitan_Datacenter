@@ -60,12 +60,14 @@ public final class ANESpeculativeRouterEngine: @unchecked Sendable {
             packageRoot.deletingLastPathComponent()
                 .appending(path: "ane-spec-router", directoryHint: .isDirectory),
             FileManager.default.homeDirectoryForCurrentUser
-                .appending(path: "Downloads/TTDD/models/ane-spec-router", directoryHint: .isDirectory),
+                .appending(path: "Downloads/TTDD/models/ane-spec-router", directoryHint: .isDirectory)
         ]
-        guard let dir = candidates.first(where: {
-            FileManager.default.fileExists(atPath: $0.appendingPathComponent("layer_1.mlmodelc").path)
-                || FileManager.default.fileExists(atPath: $0.appendingPathComponent("layer_15.mlmodelc").path)
-        }) else {
+        guard
+            let dir = candidates.first(where: {
+                FileManager.default.fileExists(atPath: $0.appendingPathComponent("layer_1.mlmodelc").path)
+                    || FileManager.default.fileExists(atPath: $0.appendingPathComponent("layer_15.mlmodelc").path)
+            })
+        else {
             return nil
         }
         return try? ANESpeculativeRouterEngine(modelsDirectory: dir, mode: mode, rank: rank)
@@ -88,7 +90,7 @@ public final class ANESpeculativeRouterEngine: @unchecked Sendable {
             // All 12 QSA layers (longest compute window) + 12 evenly spaced middle/late GDN layers
             candidateLayers = [
                 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25,
-                27, 29, 31, 33, 35, 37, 39, 41, 43, 45, 46, 47,
+                27, 29, 31, 33, 35, 37, 39, 41, 43, 45, 46, 47
             ]
         case .hitLayersOnly, .allLayers:
             candidateLayers = Array(1..<48)
@@ -146,7 +148,9 @@ public final class ANESpeculativeRouterEngine: @unchecked Sendable {
         self.queue.async {
             AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 4)
         }
-        print("[ANE-SPEC rank=\(rank.rawValue)] loaded \(loaded.count)/47 neuralEngine router models (mode=\(mode), format=\(hasWideInput ? "conv_s1" : "linear_b8"))")
+        print(
+            "[ANE-SPEC rank=\(rank.rawValue)] loaded \(loaded.count)/47 neuralEngine router models (mode=\(mode), format=\(hasWideInput ? "conv_s1" : "linear_b8"))"
+        )
         fflush(stdout)
     }
 

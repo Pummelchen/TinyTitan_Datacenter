@@ -18,7 +18,7 @@ public enum PipelineStageAssembler {
         read: (Int32, UnsafeMutableRawPointer, Int, off_t) -> Int = { Darwin.pread($0, $1, $2, $3) }
     ) throws {
         guard length > 0, length <= slice.count,
-              let start = off_t(exactly: offset), start <= off_t.max - off_t(length)
+            let start = off_t(exactly: offset), start <= off_t.max - off_t(length)
         else { throw V3PackerError.invalidSourceGeometry("invalid expert slice range") }
         try slice.withUnsafeMutableBytes { raw in
             guard let base = raw.baseAddress else { throw V3PackerError.ioFailed("missing expert slice buffer") }
@@ -111,7 +111,8 @@ public enum PipelineStageAssembler {
                         for r in 0..<4 {
                             let srcOff = r * chunkBytes
                             let dstOff = c * chunkBytes
-                            allSlices[r].replaceSubrange(dstOff..<(dstOff + chunkBytes), with: gatheredChunk[srcOff..<(srcOff + chunkBytes)])
+                            allSlices[r].replaceSubrange(
+                                dstOff..<(dstOff + chunkBytes), with: gatheredChunk[srcOff..<(srcOff + chunkBytes)])
                         }
                     }
                 }
@@ -160,10 +161,11 @@ public enum PipelineStageAssembler {
                             written += n
                         }
                     }
-                    entries.append(PipelineStageExpertEntry(
-                        layer: UInt8(layer), expert: UInt16(exp),
-                        byteOffset: outOffset, byteLength: PipelineQ3Packer.wholeExpertQ3Stride
-                    ))
+                    entries.append(
+                        PipelineStageExpertEntry(
+                            layer: UInt8(layer), expert: UInt16(exp),
+                            byteOffset: outOffset, byteLength: PipelineQ3Packer.wholeExpertQ3Stride
+                        ))
                     outOffset += UInt64(PipelineQ3Packer.wholeExpertQ3Stride)
                 }
             }
@@ -181,7 +183,9 @@ public enum PipelineStageAssembler {
         let manifestURL = outputStageDirectory.appendingPathComponent("stage_experts_q3.json")
         try JSONEncoder().encode(manifest).write(to: manifestURL, options: .atomic)
         let totalSec = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
-        print("rank \(stage): assembled \(entries.count) whole Q3 experts (\(outOffset / (1024*1024)) MiB) over TB4Net L2 in \(String(format: "%.1f", totalSec))s")
+        print(
+            "rank \(stage): assembled \(entries.count) whole Q3 experts (\(outOffset / (1024*1024)) MiB) over TB4Net L2 in \(String(format: "%.1f", totalSec))s"
+        )
     }
 
     public static let wholeExpertQ4Stride = 2_768_896 // 16 KiB-aligned whole 640-ch exact Q4 expert
@@ -206,8 +210,8 @@ public enum PipelineStageAssembler {
             guard name.hasPrefix("routed.layer.") else { continue }
             let parts = name.split(separator: ".")
             guard parts.count == 5,
-                  let layer = UInt8(parts[2]),
-                  let expert = UInt16(parts[4])
+                let layer = UInt8(parts[2]),
+                let expert = UInt16(parts[4])
             else { continue }
             let len = Int(p.payloadRange.length)
             guard len == 557_056 || len == 835_584 else { continue }
@@ -236,7 +240,7 @@ public enum PipelineStageAssembler {
         defer { ring.close() }
 
         let chunkBytes = 128 * 1024 // 128 KiB per allGather chunk
-        let chunksPerSlice = 7      // 7 * 128 KiB = 896 KiB >= 835,584 B
+        let chunksPerSlice = 7 // 7 * 128 KiB = 896 KiB >= 835,584 B
         let maxSliceBytes = chunksPerSlice * chunkBytes
         var localSlice = [UInt8](repeating: 0, count: maxSliceBytes)
         var gatheredChunk = [UInt8](repeating: 0, count: 4 * chunkBytes)
@@ -285,7 +289,8 @@ public enum PipelineStageAssembler {
                         for r in 0..<4 {
                             let srcOff = r * chunkBytes
                             let dstOff = c * chunkBytes
-                            allSlices[r].replaceSubrange(dstOff..<(dstOff + chunkBytes), with: gatheredChunk[srcOff..<(srcOff + chunkBytes)])
+                            allSlices[r].replaceSubrange(
+                                dstOff..<(dstOff + chunkBytes), with: gatheredChunk[srcOff..<(srcOff + chunkBytes)])
                         }
                     }
                 }
@@ -330,10 +335,11 @@ public enum PipelineStageAssembler {
                             written += n
                         }
                     }
-                    entries.append(PipelineStageExpertEntry(
-                        layer: UInt8(layer), expert: UInt16(exp),
-                        byteOffset: outOffset, byteLength: Self.wholeExpertQ4Stride
-                    ))
+                    entries.append(
+                        PipelineStageExpertEntry(
+                            layer: UInt8(layer), expert: UInt16(exp),
+                            byteOffset: outOffset, byteLength: Self.wholeExpertQ4Stride
+                        ))
                     outOffset += UInt64(Self.wholeExpertQ4Stride)
                 }
             }
@@ -351,6 +357,8 @@ public enum PipelineStageAssembler {
         let manifestURL = outputStageDirectory.appendingPathComponent("stage_experts_q4.json")
         try JSONEncoder().encode(manifest).write(to: manifestURL, options: .atomic)
         let totalSec = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
-        print("rank \(stage): assembled \(entries.count) whole Q4 experts (\(outOffset / (1024*1024)) MiB) over TB4Net L2 in \(String(format: "%.1f", totalSec))s")
+        print(
+            "rank \(stage): assembled \(entries.count) whole Q4 experts (\(outOffset / (1024*1024)) MiB) over TB4Net L2 in \(String(format: "%.1f", totalSec))s"
+        )
     }
 }

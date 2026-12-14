@@ -89,7 +89,7 @@ final class MetalKernelTests: XCTestCase {
         // Generate 10 whole experts in Q4 inline tiles + FP64 reference
         struct WholeExpert {
             var gateTiles: [UInt8] // [640, kGroups * 36]
-            var upTiles: [UInt8]   // [640, kGroups * 36]
+            var upTiles: [UInt8] // [640, kGroups * 36]
             var downTiles: [UInt8] // [K, cGroups * 36]
             var gateRef: [Double]
             var upRef: [Double]
@@ -188,13 +188,14 @@ final class MetalKernelTests: XCTestCase {
                     let rowStart = outRow * fullDownRowBytes + gStart * 36
                     slabData.append(contentsOf: experts[s].downTiles[rowStart..<(rowStart + gCount * 36)])
                 }
-                descs.append(FusedSliceDescriptor(
-                    gateUpByteOffset: gateUpOff,
-                    downByteOffset: downOff,
-                    channelCount: UInt32(cCount),
-                    hiddenOffset: hiddenOff,
-                    routingWeight: weights[s]
-                ))
+                descs.append(
+                    FusedSliceDescriptor(
+                        gateUpByteOffset: gateUpOff,
+                        downByteOffset: downOff,
+                        channelCount: UInt32(cCount),
+                        hiddenOffset: hiddenOff,
+                        routingWeight: weights[s]
+                    ))
                 hiddenOff += UInt32(cCount)
             }
 
@@ -363,10 +364,11 @@ final class MetalKernelTests: XCTestCase {
         let outPtr = outBuf.contents().assumingMemoryBound(to: Float.self)
         var maxConvErr = 0.0
         for c in 0..<channels {
-            let acc = Double(initState[c * 3 + 0]) * Double(BF16.toFloat(wBF16[c * 4 + 0]))
-                    + Double(initState[c * 3 + 1]) * Double(BF16.toFloat(wBF16[c * 4 + 1]))
-                    + Double(initState[c * 3 + 2]) * Double(BF16.toFloat(wBF16[c * 4 + 2]))
-                    + Double(x[c]) * Double(BF16.toFloat(wBF16[c * 4 + 3]))
+            let acc =
+                Double(initState[c * 3 + 0]) * Double(BF16.toFloat(wBF16[c * 4 + 0]))
+                + Double(initState[c * 3 + 1]) * Double(BF16.toFloat(wBF16[c * 4 + 1]))
+                + Double(initState[c * 3 + 2]) * Double(BF16.toFloat(wBF16[c * 4 + 2]))
+                + Double(x[c]) * Double(BF16.toFloat(wBF16[c * 4 + 3]))
             let expected = acc / (1.0 + exp(-acc))
             maxConvErr = max(maxConvErr, abs(Double(outPtr[c]) - expected))
         }

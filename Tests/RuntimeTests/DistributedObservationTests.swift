@@ -84,12 +84,14 @@ final class DistributedObservationTests: XCTestCase {
             XCTAssertEqual(result.routes.map(\.expertID), routeOrder)
             XCTAssertEqual(result.observation?.routedActivations, expected, "rank \(rawRank)")
             XCTAssertEqual(backend.routedActivationRequests.count, 1)
-            XCTAssertEqual(result.trace.map(\.step), [
-                .attentionHCRead, .gdn, .attentionAllReduce, .attentionHCWrite,
-                .mlpHCRead, .routerTop10, .cacheResolve, .cacheLoad,
-                .routedQ4Partial, .routedActivationObservation, .sharedPartial,
-                .moeAllReduce, .mlpHCWrite,
-            ])
+            XCTAssertEqual(
+                result.trace.map(\.step),
+                [
+                    .attentionHCRead, .gdn, .attentionAllReduce, .attentionHCWrite,
+                    .mlpHCRead, .routerTop10, .cacheResolve, .cacheLoad,
+                    .routedQ4Partial, .routedActivationObservation, .sharedPartial,
+                    .moeAllReduce, .mlpHCWrite
+                ])
         }
     }
 
@@ -101,13 +103,17 @@ final class DistributedObservationTests: XCTestCase {
             cacheCapacity: 32, observeRoutedActivations: true
         )
 
-        XCTAssertThrowsError(try executor.execute(
-            layer: 0, position: 0, kind: .gdn,
-            residual: [Float16](repeating: 0, count: 4 * 2560)
-        )) { error in
-            XCTAssertEqual(error as? DistributedLayerError, .invalidShape(
-                step: .routedActivationObservation, expected: 4 * 10 * 192, actual: 10 * 192
-            ))
+        XCTAssertThrowsError(
+            try executor.execute(
+                layer: 0, position: 0, kind: .gdn,
+                residual: [Float16](repeating: 0, count: 4 * 2560)
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? DistributedLayerError,
+                .invalidShape(
+                    step: .routedActivationObservation, expected: 4 * 10 * 192, actual: 10 * 192
+                ))
         }
         XCTAssertFalse(backend.calls.contains("shared"))
     }
@@ -144,7 +150,7 @@ final class DistributedObservationTests: XCTestCase {
         let backend = try fixture.makeBackend()
         let inputs: [[Float]] = [
             (0..<64).map { Float($0 % 11) * 0.025 - 0.1 },
-            (0..<64).map { Float($0 % 7) * -0.035 + 0.15 },
+            (0..<64).map { Float($0 % 7) * -0.035 + 0.15 }
         ]
 
         for position in 0..<12 {

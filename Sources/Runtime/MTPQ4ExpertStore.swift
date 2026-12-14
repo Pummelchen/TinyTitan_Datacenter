@@ -50,10 +50,10 @@ public final class MTPQ4ExpertStore: @unchecked Sendable {
         let manifestURL = overlayDirectory.appendingPathComponent(Self.manifestFileName)
         let binURL = overlayDirectory.appendingPathComponent(Self.binaryFileName)
         guard FileManager.default.fileExists(atPath: manifestURL.path),
-              FileManager.default.fileExists(atPath: binURL.path),
-              let data = try? Data(contentsOf: manifestURL),
-              let decoded = try? JSONDecoder().decode(MTPQ4ExpertManifest.self, from: data),
-              decoded.formatVersion == 1
+            FileManager.default.fileExists(atPath: binURL.path),
+            let data = try? Data(contentsOf: manifestURL),
+            let decoded = try? JSONDecoder().decode(MTPQ4ExpertManifest.self, from: data),
+            decoded.formatVersion == 1
         else { return nil }
         let opened = open(binURL.path, O_RDONLY)
         guard opened >= 0 else { return nil }

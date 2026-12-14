@@ -47,7 +47,7 @@ public struct NodeID: Hashable, Sendable {
         "node1": 0,
         "node2": 1,
         "node3": 2,
-        "node4": 3,
+        "node4": 3
     ]
 
     public init(name: String) throws {
@@ -99,7 +99,8 @@ public struct Digest: Hashable, Sendable {
         bytes.reserveCapacity(SHA256.byteCount)
         for index in stride(from: 0, to: characters.count, by: 2) {
             guard let high = Self.hexNibble(characters[index]),
-                  let low = Self.hexNibble(characters[index + 1]) else {
+                let low = Self.hexNibble(characters[index + 1])
+            else {
                 throw CoreError.invalidDigestHex
             }
             bytes.append(high << 4 | low)
@@ -242,7 +243,8 @@ extension ClusterIdentity: Codable {
         try container.encode(packageFormatVersion, forKey: .packageFormatVersion)
         try container.encode(modelIdentity, forKey: .modelIdentity)
         try container.encode(topologyIdentity, forKey: .topologyIdentity)
-        let entries = nodePackageDigests
+        let entries =
+            nodePackageDigests
             .sorted { $0.key.rank < $1.key.rank }
             .map { NodePackageDigest(node: $0.key, digest: $0.value) }
         try container.encode(entries, forKey: .nodePackageDigests)

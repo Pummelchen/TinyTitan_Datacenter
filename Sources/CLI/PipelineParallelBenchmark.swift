@@ -84,22 +84,30 @@ public enum PipelineParallelBenchmark {
             for s in 0..<10 {
                 let base = s * slotStride
                 let gateUp = channelCount * 2 * (2560 / 64) * tileB
-                descs.append(FusedSliceDescriptor(
-                    gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
-                    channelCount: UInt32(channelCount), hiddenOffset: UInt32(s * channelCount), routingWeight: 0.1
-                ))
+                descs.append(
+                    FusedSliceDescriptor(
+                        gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
+                        channelCount: UInt32(channelCount), hiddenOffset: UInt32(s * channelCount), routingWeight: 0.1
+                    ))
             }
             descs.withUnsafeBytes { raw in
                 UnsafeMutableRawBufferPointer(start: descriptors.contents(), count: descriptors.length)
                     .copyMemory(from: raw)
             }
         } else {
-            q3Store = nil; wholeReader = nil; slabBuf = nil; descBuf = nil; xBuf = nil; hiddenBuf = nil; outBuf = nil
+            q3Store = nil
+            wholeReader = nil
+            slabBuf = nil
+            descBuf = nil
+            xBuf = nil
+            hiddenBuf = nil
+            outBuf = nil
         }
 
         func runLocal12LayerStage(step: Int) throws {
             guard let ctx = metalCtx, let slab = slabBuf, let desc = descBuf,
-                  let x = xBuf, let h = hiddenBuf, let out = outBuf else { return }
+                let x = xBuf, let h = hiddenBuf, let out = outBuf
+            else { return }
             for l in 0..<12 {
                 if let wReader = wholeReader {
                     // ~1.5 misses/layer at 85% hit rate (exact Q4 or Q3 whole experts)
@@ -107,11 +115,12 @@ public enum PipelineParallelBenchmark {
                     var reqs: [MetalBufferReadRequest] = []
                     for m in 0..<missCount {
                         let expIdx = (l * 512 + ((step * 31 + l * 13 + m * 7) % 512)) % 1024
-                        reqs.append(MetalBufferReadRequest(
-                            fileOffset: expIdx * slotStride,
-                            byteCount: slotStride,
-                            bufferOffset: (m % 10) * slotStride
-                        ))
+                        reqs.append(
+                            MetalBufferReadRequest(
+                                fileOffset: expIdx * slotStride,
+                                byteCount: slotStride,
+                                bufferOffset: (m % 10) * slotStride
+                            ))
                     }
                     try wReader.readIntoMetalBuffer(slab, requests: reqs)
                 } else if let store = q3Store {

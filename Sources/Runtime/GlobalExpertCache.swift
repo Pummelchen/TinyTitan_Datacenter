@@ -696,7 +696,8 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                 cur1 = lruNext[Int(cur1)]
             }
         }
-        let allFree = partitionedRank != nil
+        let allFree =
+            partitionedRank != nil
             ? (freeSlots0.map(Int.init) + freeSlots1.map(Int.init))
             : freeSlots0.map(Int.init)
         return SynchronizedGlobalExpertCacheState(
@@ -707,10 +708,10 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
 
     public func validateFullState(_ saved: SynchronizedGlobalExpertCacheState) throws {
         guard saved.capacity == capacity,
-              saved.slotToKey.count == capacity,
-              saved.keyToSlot.values.allSatisfy({ (0..<capacity).contains($0) }),
-              saved.lruOrder.allSatisfy({ (0..<capacity).contains($0) }),
-              saved.freeSlots.allSatisfy({ (0..<capacity).contains($0) })
+            saved.slotToKey.count == capacity,
+            saved.keyToSlot.values.allSatisfy({ (0..<capacity).contains($0) }),
+            saved.lruOrder.allSatisfy({ (0..<capacity).contains($0) }),
+            saved.freeSlots.allSatisfy({ (0..<capacity).contains($0) })
         else {
             throw GlobalExpertCacheError.incompatibleCheckpoint
         }
@@ -721,16 +722,16 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
         let lruSlots = Set(saved.lruOrder)
         let freeSlots = Set(saved.freeSlots)
         guard occupiedKeys.allSatisfy({ $0.layer < 48 && $0.expert < 512 }),
-              Set(occupiedKeys).count == occupiedKeys.count,
-              saved.keyToSlot.count == occupiedKeys.count,
-              Set(saved.keyToSlot.keys) == Set(occupiedKeys),
-              saved.keyToSlot.allSatisfy({ key, slot in saved.slotToKey[slot] == key }),
-              saved.lruOrder.count == occupiedSlots.count,
-              lruSlots.count == saved.lruOrder.count,
-              lruSlots == Set(occupiedSlots),
-              saved.freeSlots.count == emptySlots.count,
-              freeSlots.count == saved.freeSlots.count,
-              freeSlots == Set(emptySlots)
+            Set(occupiedKeys).count == occupiedKeys.count,
+            saved.keyToSlot.count == occupiedKeys.count,
+            Set(saved.keyToSlot.keys) == Set(occupiedKeys),
+            saved.keyToSlot.allSatisfy({ key, slot in saved.slotToKey[slot] == key }),
+            saved.lruOrder.count == occupiedSlots.count,
+            lruSlots.count == saved.lruOrder.count,
+            lruSlots == Set(occupiedSlots),
+            saved.freeSlots.count == emptySlots.count,
+            freeSlots.count == saved.freeSlots.count,
+            freeSlots == Set(emptySlots)
         else {
             throw GlobalExpertCacheError.incompatibleCheckpoint
         }

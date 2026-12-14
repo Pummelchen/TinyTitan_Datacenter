@@ -102,12 +102,13 @@ public struct SlicedExpertLayout: Sendable {
             let isWide = rawRank == wideA || rawRank == wideB
             let count: UInt16 = isWide ? 192 : 128
             let bytes = isWide ? Self.aligned192ChannelBytes : Self.aligned128ChannelBytes
-            slices.append(ExpertSlice(
-                rank: rank,
-                channelStart: offset,
-                channelCount: count,
-                alignedRecordBytes: bytes
-            ))
+            slices.append(
+                ExpertSlice(
+                    rank: rank,
+                    channelStart: offset,
+                    channelCount: count,
+                    alignedRecordBytes: bytes
+                ))
             offset += count
         }
         return slices

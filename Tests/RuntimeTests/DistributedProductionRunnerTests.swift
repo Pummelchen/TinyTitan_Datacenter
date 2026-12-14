@@ -132,7 +132,8 @@ final class DistributedProductionRunnerTests: XCTestCase {
                     layerExecutor: executor, backend: runnerBackend
                 )
                 let saved = try runner.checkpoint()
-                let descriptor = component == "backend"
+                let descriptor =
+                    component == "backend"
                     ? saved.backendDescriptor : saved.layerDescriptor
                 let incomplete = DistributedCheckpointDescriptor(
                     rank: missingField == "rank" ? nil : descriptor.rank,
@@ -176,9 +177,10 @@ final class DistributedProductionRunnerTests: XCTestCase {
         let runnerBackend = DistributedProductionRunnerBackend(
             backend: backend, transport: SyntheticRunnerTransport()
         )
-        var object = try XCTUnwrap(PropertyListSerialization.propertyList(
-            from: runnerBackend.captureFullState(), options: [], format: nil
-        ) as? [String: Any])
+        var object = try XCTUnwrap(
+            PropertyListSerialization.propertyList(
+                from: runnerBackend.captureFullState(), options: [], format: nil
+            ) as? [String: Any])
         backend.state.currentPosition = 1
         object["backendState"] = try backend.captureFullState()
         let malformed = try PropertyListSerialization.data(

@@ -146,31 +146,36 @@ final class PrefillGEMMTests: XCTestCase {
         let command = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
 
         for (rows, columns, batch) in [(0, 64, 1), (1, 0, 1), (1, 65, 1), (1, 64, 0), (-1, 64, 1)] {
-            XCTAssertThrowsError(try MetalOps.encodeInlineQ8GEMM(
-                context: ctx, commandBuffer: command,
-                tiles: tiles, x: input, y: output,
-                rows: rows, cols: columns, tokenCount: batch
-            )) { error in
+            XCTAssertThrowsError(
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: ctx, commandBuffer: command,
+                    tiles: tiles, x: input, y: output,
+                    rows: rows, cols: columns, tokenCount: batch
+                )
+            ) { error in
                 guard case MetalBackendError.invalidShape = error else {
                     return XCTFail("unexpected error: \(error)")
                 }
             }
         }
-        XCTAssertThrowsError(try MetalOps.encodeInlineQ8GEMM(
-            context: ctx, commandBuffer: command,
-            tiles: tiles, x: input, y: output,
-            rows: 2, cols: 64, tokenCount: 1
-        ))
-        XCTAssertThrowsError(try MetalOps.encodeInlineQ8GEMM(
-            context: ctx, commandBuffer: command,
-            tiles: tiles, x: input, xOffset: 1, y: output,
-            rows: 1, cols: 64, tokenCount: 1
-        ))
-        XCTAssertThrowsError(try MetalOps.encodeInlineQ8GEMM(
-            context: ctx, commandBuffer: command,
-            tiles: tiles, x: input, y: output, yOffset: 3,
-            rows: 1, cols: 64, tokenCount: 1
-        ))
+        XCTAssertThrowsError(
+            try MetalOps.encodeInlineQ8GEMM(
+                context: ctx, commandBuffer: command,
+                tiles: tiles, x: input, y: output,
+                rows: 2, cols: 64, tokenCount: 1
+            ))
+        XCTAssertThrowsError(
+            try MetalOps.encodeInlineQ8GEMM(
+                context: ctx, commandBuffer: command,
+                tiles: tiles, x: input, xOffset: 1, y: output,
+                rows: 1, cols: 64, tokenCount: 1
+            ))
+        XCTAssertThrowsError(
+            try MetalOps.encodeInlineQ8GEMM(
+                context: ctx, commandBuffer: command,
+                tiles: tiles, x: input, y: output, yOffset: 3,
+                rows: 1, cols: 64, tokenCount: 1
+            ))
     }
 
     func testSlicedQ4ExpertUnionDeduplicatesAndBoundsHiddenStorage() throws {
@@ -225,10 +230,11 @@ final class PrefillGEMMTests: XCTestCase {
             }
             let downOffset = slab.count
             slab.append(contentsOf: down)
-            available.append(PrefillExpertSliceDescriptor(
-                gateUpByteOffset: UInt64(gateUpOffset), downByteOffset: UInt64(downOffset),
-                expertID: expertID, channelCount: UInt32(channels)
-            ))
+            available.append(
+                PrefillExpertSliceDescriptor(
+                    gateUpByteOffset: UInt64(gateUpOffset), downByteOffset: UInt64(downOffset),
+                    expertID: expertID, channelCount: UInt32(channels)
+                ))
         }
         let slabB = try Self.buffer(slab, context: ctx)
 
@@ -260,8 +266,9 @@ final class PrefillGEMMTests: XCTestCase {
             for index in expected.indices {
                 let error = abs(Double(actual[index]) - expected[index])
                 maximumError = max(maximumError, error)
-                XCTAssertEqual(Double(actual[index]), expected[index], accuracy: 5e-4,
-                               "batch=\(batch), index=\(index)")
+                XCTAssertEqual(
+                    Double(actual[index]), expected[index], accuracy: 5e-4,
+                    "batch=\(batch), index=\(index)")
             }
             print("Q4_ORACLE_MAX_ABS batch=\(batch) error=\(maximumError)")
         }
@@ -303,9 +310,11 @@ final class PrefillGEMMTests: XCTestCase {
         }
         let downOffset = slab.count
         slab.append(contentsOf: down)
-        let descriptors = [PrefillExpertSliceDescriptor(
-            gateUpByteOffset: 0, downByteOffset: UInt64(downOffset), expertID: 1, channelCount: 192
-        )]
+        let descriptors = [
+            PrefillExpertSliceDescriptor(
+                gateUpByteOffset: 0, downByteOffset: UInt64(downOffset), expertID: 1, channelCount: 192
+            )
+        ]
         let routes = [
             [PrefillExpertRoute(expertID: 1, routingWeight: 0.25)],
             [PrefillExpertRoute(expertID: 1, routingWeight: 0.75)]
@@ -343,12 +352,15 @@ final class PrefillGEMMTests: XCTestCase {
         XCTAssertThrowsError(try PrefillExpertBatchPlan(tokenRoutes: [duplicate], availableSlices: [descriptor]))
         XCTAssertThrowsError(try PrefillExpertBatchPlan(tokenRoutes: [], availableSlices: [descriptor]))
         XCTAssertThrowsError(try PrefillExpertBatchPlan(tokenRoutes: [[]], availableSlices: [descriptor, descriptor]))
-        XCTAssertThrowsError(try PrefillExpertBatchPlan(
-            tokenRoutes: [[PrefillExpertRoute(expertID: 1, routingWeight: 1)]],
-            availableSlices: [PrefillExpertSliceDescriptor(
-                gateUpByteOffset: 0, downByteOffset: 0, expertID: 1, channelCount: 64
-            )]
-        ))
+        XCTAssertThrowsError(
+            try PrefillExpertBatchPlan(
+                tokenRoutes: [[PrefillExpertRoute(expertID: 1, routingWeight: 1)]],
+                availableSlices: [
+                    PrefillExpertSliceDescriptor(
+                        gateUpByteOffset: 0, downByteOffset: 0, expertID: 1, channelCount: 64
+                    )
+                ]
+            ))
 
         let plan = try PrefillExpertBatchPlan(
             tokenRoutes: [[PrefillExpertRoute(expertID: 1, routingWeight: 1)]],
@@ -356,39 +368,44 @@ final class PrefillGEMMTests: XCTestCase {
         )
         let batch = try PrefillExpertBatchBuffers(context: ctx, plan: plan)
         let command = try XCTUnwrap(ctx.commandQueue.makeCommandBuffer())
-        XCTAssertThrowsError(try MetalOps.encodeSlicedQ4ExpertBatch(
-            context: ctx, commandBuffer: command,
-            slab: try ctx.makeSharedBuffer(byteCount: 16), batch: batch,
-            x: try Self.buffer([Float](repeating: 0, count: 64), context: ctx),
-            out: try Self.buffer([Float](repeating: 0, count: 64), context: ctx), hiddenDim: 64
-        ))
-        XCTAssertThrowsError(try MetalOps.encodeSlicedQ4ExpertBatch(
-            context: ctx, commandBuffer: command,
-            slab: try ctx.makeSharedBuffer(byteCount: 64 * 1024), batch: batch,
-            x: try Self.buffer([Float](repeating: 0, count: 32), context: ctx),
-            out: try Self.buffer([Float](repeating: 0, count: 64), context: ctx), hiddenDim: 64
-        ))
-        XCTAssertThrowsError(try MetalOps.encodeSlicedQ4ExpertBatch(
-            context: ctx, commandBuffer: command,
-            slab: try ctx.makeSharedBuffer(byteCount: 64 * 1024), batch: batch,
-            x: try Self.buffer([Float](repeating: 0, count: 65), context: ctx),
-            out: try Self.buffer([Float](repeating: 0, count: 64), context: ctx), hiddenDim: 65
-        ))
+        XCTAssertThrowsError(
+            try MetalOps.encodeSlicedQ4ExpertBatch(
+                context: ctx, commandBuffer: command,
+                slab: try ctx.makeSharedBuffer(byteCount: 16), batch: batch,
+                x: try Self.buffer([Float](repeating: 0, count: 64), context: ctx),
+                out: try Self.buffer([Float](repeating: 0, count: 64), context: ctx), hiddenDim: 64
+            ))
+        XCTAssertThrowsError(
+            try MetalOps.encodeSlicedQ4ExpertBatch(
+                context: ctx, commandBuffer: command,
+                slab: try ctx.makeSharedBuffer(byteCount: 64 * 1024), batch: batch,
+                x: try Self.buffer([Float](repeating: 0, count: 32), context: ctx),
+                out: try Self.buffer([Float](repeating: 0, count: 64), context: ctx), hiddenDim: 64
+            ))
+        XCTAssertThrowsError(
+            try MetalOps.encodeSlicedQ4ExpertBatch(
+                context: ctx, commandBuffer: command,
+                slab: try ctx.makeSharedBuffer(byteCount: 64 * 1024), batch: batch,
+                x: try Self.buffer([Float](repeating: 0, count: 65), context: ctx),
+                out: try Self.buffer([Float](repeating: 0, count: 64), context: ctx), hiddenDim: 65
+            ))
         let shiftedPlan = try PrefillExpertBatchPlan(
             tokenRoutes: [[PrefillExpertRoute(expertID: 1, routingWeight: 1)]],
-            availableSlices: [PrefillExpertSliceDescriptor(
-                gateUpByteOffset: 4, downByteOffset: 4, expertID: 1, channelCount: 128
-            )]
+            availableSlices: [
+                PrefillExpertSliceDescriptor(
+                    gateUpByteOffset: 4, downByteOffset: 4, expertID: 1, channelCount: 128
+                )
+            ]
         )
-        XCTAssertThrowsError(try MetalOps.encodeSlicedQ4ExpertBatch(
-            context: ctx, commandBuffer: command,
-            slab: try ctx.makeSharedBuffer(byteCount: 64 * 1024), slabOffset: -4,
-            batch: try PrefillExpertBatchBuffers(context: ctx, plan: shiftedPlan),
-            x: try Self.buffer([Float](repeating: 0, count: 64), context: ctx),
-            out: try Self.buffer([Float](repeating: 0, count: 64), context: ctx), hiddenDim: 64
-        ))
+        XCTAssertThrowsError(
+            try MetalOps.encodeSlicedQ4ExpertBatch(
+                context: ctx, commandBuffer: command,
+                slab: try ctx.makeSharedBuffer(byteCount: 64 * 1024), slabOffset: -4,
+                batch: try PrefillExpertBatchBuffers(context: ctx, plan: shiftedPlan),
+                x: try Self.buffer([Float](repeating: 0, count: 64), context: ctx),
+                out: try Self.buffer([Float](repeating: 0, count: 64), context: ctx), hiddenDim: 64
+            ))
     }
-
 
     func testInlineQ8GEMMPairedDecodeBenchmark() throws {
         let ctx = try XCTUnwrap(context)
@@ -453,7 +470,9 @@ final class PrefillGEMMTests: XCTestCase {
                 decodeNS = DispatchTime.now().uptimeNanoseconds - start
             }
             XCTAssertEqual(Self.floats(decodeOut, count: batch * rows), Self.floats(batchOut, count: batch * rows))
-            print("Q8_BENCH round=\(round) tokens=\(batch) rows=\(rows) K=\(columns) decode_ms=\(Double(decodeNS) / 1e6) batch_ms=\(Double(batchNS) / 1e6) speedup=\(Double(decodeNS) / Double(batchNS)) bit_exact=true")
+            print(
+                "Q8_BENCH round=\(round) tokens=\(batch) rows=\(rows) K=\(columns) decode_ms=\(Double(decodeNS) / 1e6) batch_ms=\(Double(batchNS) / 1e6) speedup=\(Double(decodeNS) / Double(batchNS)) bit_exact=true"
+            )
         }
     }
 
@@ -483,16 +502,18 @@ final class PrefillGEMMTests: XCTestCase {
             }
             let downOffset = slab.count
             slab.append(contentsOf: down)
-            slices.append(PrefillExpertSliceDescriptor(
-                gateUpByteOffset: UInt64(gateUpOffset), downByteOffset: UInt64(downOffset),
-                expertID: UInt32(expert), channelCount: UInt32(channels)
-            ))
-            decodeDescriptors.append(FusedSliceDescriptor(
-                gateUpByteOffset: UInt64(gateUpOffset), downByteOffset: UInt64(downOffset),
-                channelCount: UInt32(channels),
-                hiddenOffset: UInt32(decodeDescriptors.reduce(0) { $0 + Int($1.channelCount) }),
-                routingWeight: weights[expert]
-            ))
+            slices.append(
+                PrefillExpertSliceDescriptor(
+                    gateUpByteOffset: UInt64(gateUpOffset), downByteOffset: UInt64(downOffset),
+                    expertID: UInt32(expert), channelCount: UInt32(channels)
+                ))
+            decodeDescriptors.append(
+                FusedSliceDescriptor(
+                    gateUpByteOffset: UInt64(gateUpOffset), downByteOffset: UInt64(downOffset),
+                    channelCount: UInt32(channels),
+                    hiddenOffset: UInt32(decodeDescriptors.reduce(0) { $0 + Int($1.channelCount) }),
+                    routingWeight: weights[expert]
+                ))
         }
         let routes = (0..<tokenCount).map { _ in
             (0..<expertCount).map { PrefillExpertRoute(expertID: UInt32($0), routingWeight: weights[$0]) }
@@ -565,7 +586,9 @@ final class PrefillGEMMTests: XCTestCase {
                 decodeNS = DispatchTime.now().uptimeNanoseconds - start
             }
             assertEqualOutputs()
-            print("Q4_BENCH round=\(round) tokens=\(tokenCount) union=\(plan.slices.count) hits=\(plan.hits.count) hidden_bytes=\(plan.hiddenElementCount * 4) decode_ms=\(Double(decodeNS) / 1e6) batch_ms=\(Double(batchNS) / 1e6) speedup=\(Double(decodeNS) / Double(batchNS)) bit_exact=true")
+            print(
+                "Q4_BENCH round=\(round) tokens=\(tokenCount) union=\(plan.slices.count) hits=\(plan.hits.count) hidden_bytes=\(plan.hiddenElementCount * 4) decode_ms=\(Double(decodeNS) / 1e6) batch_ms=\(Double(batchNS) / 1e6) speedup=\(Double(decodeNS) / Double(batchNS)) bit_exact=true"
+            )
         }
     }
 
@@ -604,7 +627,8 @@ final class PrefillGEMMTests: XCTestCase {
     ) -> [Double] {
         func weight(base: Int, lane: Int) -> Double {
             let wordBase = base + lane / 8 * 4
-            let word = UInt32(slab[wordBase]) | UInt32(slab[wordBase + 1]) << 8
+            let word =
+                UInt32(slab[wordBase]) | UInt32(slab[wordBase + 1]) << 8
                 | UInt32(slab[wordBase + 2]) << 16 | UInt32(slab[wordBase + 3]) << 24
             let quantized = (word >> UInt32(lane % 8 * 4)) & 0xF
             let scaleBits = UInt16(slab[base + 32]) | UInt16(slab[base + 33]) << 8
@@ -640,7 +664,8 @@ final class PrefillGEMMTests: XCTestCase {
                     let row = Int(slice.downByteOffset) + column * downGroups * 36
                     for group in 0..<downGroups {
                         for lane in 0..<64 {
-                            down += weight(base: row + group * 36, lane: lane)
+                            down +=
+                                weight(base: row + group * 36, lane: lane)
                                 * hidden[group * 64 + lane]
                         }
                     }

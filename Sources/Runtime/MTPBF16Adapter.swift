@@ -32,7 +32,7 @@ public enum MTPBF16TensorInventory {
         "mtp.layers.0.self_attn.q_proj.weight": [12288, 2560],
         "mtp.layers.0.self_attn.v_proj.weight": [512, 2560],
         "mtp.pre_fc_norm_embedding.weight": [2560],
-        "mtp.pre_fc_norm_hidden.weight": [10240],
+        "mtp.pre_fc_norm_hidden.weight": [10240]
     ]
 }
 
@@ -169,7 +169,7 @@ public final class MTPBF16TensorAdapter {
         readBody = { name, offset, length in
             let placements = package.manifest.placements.filter { $0.tensor.rawValue == name }
             guard let placement = placements.first, placements.count == 1,
-                  let url = package.resolvedPayloads[placement.payloadPath]
+                let url = package.resolvedPayloads[placement.payloadPath]
             else { throw MTPBF16AdapterError.missingTensor(name) }
             let (payloadOffset, overflow) = placement.payloadRange.offset.addingReportingOverflow(offset)
             guard !overflow, payloadOffset <= UInt64(Int64.max), length <= UInt64(Int.max)
@@ -192,7 +192,7 @@ public final class MTPBF16TensorAdapter {
             throw MTPBF16AdapterError.readTooLarge(name)
         }
         guard !overflow, end <= descriptor.byteLength,
-              offset.isMultiple(of: 2), length.isMultiple(of: 2)
+            offset.isMultiple(of: 2), length.isMultiple(of: 2)
         else { throw MTPBF16AdapterError.invalidRange(name) }
         let data = try readBody(name, offset, length)
         guard data.count == Int(length) else { throw MTPBF16AdapterError.shortRead(name) }
@@ -289,9 +289,10 @@ public final class MTPBF16TensorAdapter {
         results.reserveCapacity(names.count)
         for (idx, (_, rows, rowOffset)) in weightBufs.enumerated() {
             let out = (0..<rows).map { ptr[rowOffset + $0] }
-            results.append(try MTPBF16.projected(
-                out, count: rows, names[idx], precision: precision
-            ))
+            results.append(
+                try MTPBF16.projected(
+                    out, count: rows, names[idx], precision: precision
+                ))
         }
         return results
     }
@@ -377,9 +378,9 @@ public final class MTPBF16TensorAdapter {
         }
         let buf: MTLBuffer
         if expertWeightLRU.count >= maxCachedExpertTensors,
-           let evictKey = expertWeightLRU.first,
-           let evicted = expertWeightCache.removeValue(forKey: evictKey),
-           evicted.length >= totalBytes
+            let evictKey = expertWeightLRU.first,
+            let evicted = expertWeightCache.removeValue(forKey: evictKey),
+            evicted.length >= totalBytes
         {
             expertWeightLRU.removeFirst()
             buf = evicted
@@ -441,9 +442,9 @@ public final class MTPBF16TensorAdapter {
                 } else {
                     let buf: MTLBuffer
                     if q4ExpertLRU.count >= maxCachedQ4ExpertTensors,
-                       let evictKey = q4ExpertLRU.first,
-                       let evicted = q4ExpertCache.removeValue(forKey: evictKey),
-                       evicted.length >= q4Bytes
+                        let evictKey = q4ExpertLRU.first,
+                        let evicted = q4ExpertCache.removeValue(forKey: evictKey),
+                        evicted.length >= q4Bytes
                     {
                         q4ExpertLRU.removeFirst()
                         buf = evicted
@@ -464,7 +465,8 @@ public final class MTPBF16TensorAdapter {
             let yBuf = try ensureScratchBuffer(&scratchYBuf, context: context, byteCount: experts.count * rows * 4)
             for (i, inp) in inputs.enumerated() {
                 inp.withUnsafeBytes { raw in
-                    UnsafeMutableRawBufferPointer(start: xBuf.contents().advanced(by: i * columns * 4), count: raw.count).copyMemory(from: raw)
+                    UnsafeMutableRawBufferPointer(start: xBuf.contents().advanced(by: i * columns * 4), count: raw.count).copyMemory(
+                        from: raw)
                 }
             }
             try autoreleasepool {
@@ -510,9 +512,9 @@ public final class MTPBF16TensorAdapter {
             } else {
                 let buf: MTLBuffer
                 if expertWeightLRU.count >= maxCachedExpertTensors,
-                   let evictKey = expertWeightLRU.first,
-                   let evicted = expertWeightCache.removeValue(forKey: evictKey),
-                   evicted.length >= totalBytes
+                    let evictKey = expertWeightLRU.first,
+                    let evicted = expertWeightCache.removeValue(forKey: evictKey),
+                    evicted.length >= totalBytes
                 {
                     expertWeightLRU.removeFirst()
                     buf = evicted
@@ -555,7 +557,8 @@ public final class MTPBF16TensorAdapter {
                     do {
                         let data = try box.readBody(name, expertOffset + UInt64(copied), UInt64(len))
                         data.withUnsafeBytes { raw in
-                            UnsafeMutableRawBufferPointer(start: miss.buf.contents().advanced(by: copied), count: raw.count).copyMemory(from: raw)
+                            UnsafeMutableRawBufferPointer(start: miss.buf.contents().advanced(by: copied), count: raw.count).copyMemory(
+                                from: raw)
                         }
                     } catch {
                         box.lock.lock()
@@ -609,7 +612,7 @@ public final class MTPBF16TensorAdapter {
     ) throws -> [Float] {
         let descriptor = try descriptor(named: name)
         guard descriptor.shape.count == 3, expert >= 0, expert < descriptor.shape[0],
-              input.count == descriptor.shape[2], input.allSatisfy(\.isFinite)
+            input.count == descriptor.shape[2], input.allSatisfy(\.isFinite)
         else { throw MTPBF16AdapterError.invalidDescriptor(name) }
         let rows = descriptor.shape[1], columns = descriptor.shape[2]
         let requested = rowRange ?? 0..<rows
@@ -631,9 +634,9 @@ public final class MTPBF16TensorAdapter {
             } else {
                 let buf: MTLBuffer
                 if expertWeightLRU.count >= maxCachedExpertTensors,
-                   let evictKey = expertWeightLRU.first,
-                   let evicted = expertWeightCache.removeValue(forKey: evictKey),
-                   evicted.length >= totalBytes
+                    let evictKey = expertWeightLRU.first,
+                    let evicted = expertWeightCache.removeValue(forKey: evictKey),
+                    evicted.length >= totalBytes
                 {
                     expertWeightLRU.removeFirst()
                     buf = evicted
@@ -726,8 +729,8 @@ public final class MTPBF16TensorAdapter {
         for (name, shape) in expectedShapes {
             let expectedBytes = try expectedByteLength(name: name, shape: shape)
             guard let entry = reader.tensors[name], entry.dtype == "BF16", entry.bits == nil,
-                  entry.shape == shape, entry.scaleByteLength == 0, entry.biasByteLength == 0,
-                  entry.byteLength == expectedBytes
+                entry.shape == shape, entry.scaleByteLength == 0, entry.biasByteLength == 0,
+                entry.byteLength == expectedBytes
             else { throw MTPBF16AdapterError.invalidDescriptor(name) }
             result[name] = MTPBF16TensorDescriptor(name: name, shape: shape, byteLength: entry.byteLength)
         }
@@ -747,13 +750,13 @@ public final class MTPBF16TensorAdapter {
         for placement in mtp {
             let name = placement.tensor.rawValue
             guard let shape = expectedShapes[name],
-                  placement.shape.dimensions == shape.map(UInt64.init),
-                  placement.logicalRange == nil,
-                  placement.physicalRanks.contains(package.manifest.rank)
+                placement.shape.dimensions == shape.map(UInt64.init),
+                placement.logicalRange == nil,
+                placement.physicalRanks.contains(package.manifest.rank)
             else { throw MTPBF16AdapterError.invalidDescriptor(name) }
             let bytes = try expectedByteLength(name: name, shape: shape)
             guard placement.payloadRange.length >= bytes,
-                  package.resolvedPayloads[placement.payloadPath] != nil
+                package.resolvedPayloads[placement.payloadPath] != nil
             else { throw MTPBF16AdapterError.invalidDescriptor(name) }
             result[name] = MTPBF16TensorDescriptor(name: name, shape: shape, byteLength: bytes)
         }
@@ -799,7 +802,7 @@ public final class MTPBF16TensorAdapter {
         defer { Darwin.close(descriptor) }
         var status = stat()
         guard fstat(descriptor, &status) == 0, status.st_mode & S_IFMT == S_IFREG,
-              status.st_size >= 0, offset + UInt64(length) <= UInt64(status.st_size)
+            status.st_size >= 0, offset + UInt64(length) <= UInt64(status.st_size)
         else { throw MTPBF16AdapterError.shortRead(name) }
         var data = Data(count: length)
         let moved = data.withUnsafeMutableBytes { raw -> Int in
@@ -885,22 +888,22 @@ public final class MTPDraftPrimitiveAdapter {
         let outputDescriptor = try tensors.descriptor(named: "\(prefix).o_proj.weight")
         let indexDescriptor = try tensors.descriptor(named: "\(prefix).indexer.index_qk_proj.weight")
         guard dim > 0, dim % 4 == 0, idim > 0, idim % 2 == 0,
-              keyNorm.count == dim, indexKeyNorm.count == idim,
-              queryDescriptor.shape.count == 2, queryDescriptor.shape[1] == input.count,
-              queryDescriptor.shape[0] % (2 * dim) == 0,
-              keyDescriptor.shape.count == 2, keyDescriptor.shape[1] == input.count,
-              keyDescriptor.shape[0] % dim == 0,
-              valueDescriptor.shape.count == 2, outputDescriptor.shape.count == 2,
-              indexDescriptor.shape.count == 2
+            keyNorm.count == dim, indexKeyNorm.count == idim,
+            queryDescriptor.shape.count == 2, queryDescriptor.shape[1] == input.count,
+            queryDescriptor.shape[0] % (2 * dim) == 0,
+            keyDescriptor.shape.count == 2, keyDescriptor.shape[1] == input.count,
+            keyDescriptor.shape[0] % dim == 0,
+            valueDescriptor.shape.count == 2, outputDescriptor.shape.count == 2,
+            indexDescriptor.shape.count == 2
         else { throw MTPError.invalidShape("MTP QSA descriptors") }
         let heads = queryDescriptor.shape[0] / (2 * dim)
         let kvHeads = keyDescriptor.shape[0] / dim
         guard heads > 0, kvHeads > 0, heads % kvHeads == 0,
-              keyDescriptor.shape == [kvHeads * dim, input.count],
-              valueDescriptor.shape == keyDescriptor.shape,
-              outputDescriptor.shape == [input.count, heads * dim],
-              indexDescriptor.shape.count == 2, indexDescriptor.shape[1] == input.count,
-              (indexDescriptor.shape[0] - idim) % idim == 0
+            keyDescriptor.shape == [kvHeads * dim, input.count],
+            valueDescriptor.shape == keyDescriptor.shape,
+            outputDescriptor.shape == [input.count, heads * dim],
+            indexDescriptor.shape.count == 2, indexDescriptor.shape[1] == input.count,
+            (indexDescriptor.shape[0] - idim) % idim == 0
         else { throw MTPError.invalidShape("MTP QSA descriptors") }
         let indexerHeads = (indexDescriptor.shape[0] - idim) / idim
         guard indexerHeads > 0, indexDescriptor.shape[0] == (indexerHeads + 1) * idim else {
@@ -911,7 +914,7 @@ public final class MTPDraftPrimitiveAdapter {
                 "\(prefix).q_proj.weight",
                 "\(prefix).k_proj.weight",
                 "\(prefix).v_proj.weight",
-                "\(prefix).indexer.index_qk_proj.weight",
+                "\(prefix).indexer.index_qk_proj.weight"
             ],
             input: input
         )
@@ -943,7 +946,7 @@ public final class MTPDraftPrimitiveAdapter {
         let prefix = "mtp.layers.0.mlp"
         let routerDescriptor = try tensors.descriptor(named: "\(prefix).gate.weight")
         guard routerDescriptor.shape.count == 2, routerDescriptor.shape[1] == input.count,
-              routerDescriptor.shape[0] > 0
+            routerDescriptor.shape[0] > 0
         else { throw MTPError.invalidShape("MTP router") }
         let logits = try tensors.gemv(
             named: "\(prefix).gate.weight", input: input, precision: .fp32
@@ -964,9 +967,10 @@ public final class MTPDraftPrimitiveAdapter {
         for gateUp in gateUps {
             guard gateUp.count % 2 == 0 else { throw MTPError.invalidShape("MTP expert gate/up") }
             let intermediate = gateUp.count / 2
-            let activated = try MTPBF16.rounded((0..<intermediate).map { index in
-                MTPMoE.activate(gate: gateUp[index], up: gateUp[intermediate + index])
-            }, "MTP routed activation")
+            let activated = try MTPBF16.rounded(
+                (0..<intermediate).map { index in
+                    MTPMoE.activate(gate: gateUp[index], up: gateUp[intermediate + index])
+                }, "MTP routed activation")
             activatedList.append(activated)
         }
         let downs = try tensors.expertGEMVBatch(
@@ -981,7 +985,7 @@ public final class MTPDraftPrimitiveAdapter {
         let sharedProj = try tensors.gemvBatch(
             names: [
                 "\(prefix).shared_expert.gate_proj.weight",
-                "\(prefix).shared_expert.up_proj.weight",
+                "\(prefix).shared_expert.up_proj.weight"
             ],
             input: input, precision: .fp32
         )
@@ -989,17 +993,19 @@ public final class MTPDraftPrimitiveAdapter {
         let sharedUp = sharedProj[1]
         let gateLogit = try tensors.gemv(named: "\(prefix).shared_expert_gate.weight", input: input)
         guard sharedGate.count == sharedUp.count else { throw MTPError.invalidShape("MTP shared expert") }
-        let sharedHidden = try MTPBF16.rounded(sharedGate.indices.map { index in
-            MTPMoE.activate(gate: sharedGate[index], up: sharedUp[index])
-        }, "MTP shared activation")
+        let sharedHidden = try MTPBF16.rounded(
+            sharedGate.indices.map { index in
+                MTPMoE.activate(gate: sharedGate[index], up: sharedUp[index])
+            }, "MTP shared activation")
         let shared = try tensors.gemv(named: "\(prefix).shared_expert.down_proj.weight", input: sharedHidden)
         guard shared.count == routed.count, gateLogit.count == 1 else {
             throw MTPError.invalidShape("MTP shared output")
         }
         let gate = 1 / (1 + exp(-gateLogit[0]))
-        return try MTPBF16.rounded(routed.indices.map {
-            routed[$0] + shared[$0] * gate
-        }, count: routed.count, "MTP MoE")
+        return try MTPBF16.rounded(
+            routed.indices.map {
+                routed[$0] + shared[$0] * gate
+            }, count: routed.count, "MTP MoE")
     }
 
     public func draft(

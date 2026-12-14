@@ -38,9 +38,10 @@ final class OpenAIServiceTransportTests: XCTestCase {
             QwenChatMessage(role: "system", content: "ab"),
             QwenChatMessage(role: "user", content: "a"),
             QwenChatMessage(role: "assistant", content: "b"),
-            QwenChatMessage(role: "user", content: "ab"),
+            QwenChatMessage(role: "user", content: "ab")
         ]
-        let expected = "<|im_start|>system\nab<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\nb<|im_end|>\n<|im_start|>user\nab<|im_end|>\n<|im_start|>assistant\n"
+        let expected =
+            "<|im_start|>system\nab<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\nb<|im_end|>\n<|im_start|>user\nab<|im_end|>\n<|im_start|>assistant\n"
         let prompt = try tokenizer.formatChatPrompt(messages: messages)
         XCTAssertEqual(prompt, expected)
         XCTAssertEqual(tokenizer.decode(tokenizer.encode(prompt), skipSpecialTokens: false), expected)
@@ -107,7 +108,7 @@ final class OpenAIServiceTransportTests: XCTestCase {
         let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
         let messages = [
             QwenChatMessage(role: "system", content: "Be brief."),
-            QwenChatMessage(role: "user", content: "hi"),
+            QwenChatMessage(role: "user", content: "hi")
         ]
         let defaultPrompt = try tokenizer.formatChatPrompt(messages: messages)
         let lowPrompt = try tokenizer.formatChatPrompt(
@@ -149,7 +150,7 @@ final class OpenAIServiceTransportTests: XCTestCase {
         let history = [
             QwenChatMessage(role: "user", content: "hi"),
             QwenChatMessage(role: "assistant", content: "Answer.", reasoningContent: "my reasoning"),
-            QwenChatMessage(role: "user", content: "again"),
+            QwenChatMessage(role: "user", content: "again")
         ]
         let preserved = try tokenizer.formatChatPrompt(
             messages: history, options: ChatTemplateOptions(preserveThinking: true))
@@ -162,9 +163,10 @@ final class OpenAIServiceTransportTests: XCTestCase {
     }
 
     func testHTTPParserAcceptsExactBodyAndRejectsMalformedLengths() throws {
-        let valid = try OpenAIHTTPRequest.parse(Data(
-            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}".utf8
-        ))
+        let valid = try OpenAIHTTPRequest.parse(
+            Data(
+                "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}".utf8
+            ))
         XCTAssertEqual(valid.method, "POST")
         XCTAssertEqual(valid.path, "/v1/completions")
         XCTAssertEqual(valid.body, Data("{}".utf8))
@@ -175,15 +177,18 @@ final class OpenAIServiceTransportTests: XCTestCase {
             "POST /v1/completions HTTP/1.1\r\nContent-Length: +2\r\n\r\n{}",
             "POST /v1/completions HTTP/1.1\r\nContent-Length: 2.0\r\n\r\n{}",
             "POST /v1/completions HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}",
-            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n\r\n"
         ] {
             XCTAssertThrowsError(try OpenAIHTTPRequest.parse(Data(raw.utf8)), raw) {
                 XCTAssertEqual($0 as? OpenAIHTTPRequestError, .invalidContentLength)
             }
         }
-        XCTAssertThrowsError(try OpenAIHTTPRequest.parse(Data(
-            "POST /v1/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{".utf8
-        ))) {
+        XCTAssertThrowsError(
+            try OpenAIHTTPRequest.parse(
+                Data(
+                    "POST /v1/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{".utf8
+                ))
+        ) {
             XCTAssertEqual($0 as? OpenAIHTTPRequestError, .incompleteBody)
         }
     }
@@ -205,9 +210,10 @@ final class OpenAIServiceTransportTests: XCTestCase {
             generateText: { _, _ in ("unused", 0, 0) }
         )
         for timeout in [0, -1, Double.nan, Double.infinity, 1_000_000_000] {
-            XCTAssertThrowsError(try OpenAIHTTPServer(
-                host: "127.0.0.1", port: 0, router: router, readTimeoutSeconds: timeout
-            ))
+            XCTAssertThrowsError(
+                try OpenAIHTTPServer(
+                    host: "127.0.0.1", port: 0, router: router, readTimeoutSeconds: timeout
+                ))
         }
     }
 
@@ -265,19 +271,20 @@ final class OpenAIServiceTransportTests: XCTestCase {
     private static func makeTokenizerFixture(at root: URL) throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let tokenizerJSON = """
-        {"version":"1.0","truncation":null,"padding":null,"added_tokens":[
-        {"id":3,"content":"<|im_start|>system\\n","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},
-        {"id":4,"content":"<|im_start|>user\\n","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},
-        {"id":5,"content":"<|im_start|>assistant\\n","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},
-        {"id":6,"content":"<|im_end|>\\n","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},
-        {"id":7,"content":" a","special":false,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false}],
-        "normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,
-        "model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false,"vocab":{"a":0,"b":1,"ab":2},"merges":["a b"]}}
-        """
+            {"version":"1.0","truncation":null,"padding":null,"added_tokens":[
+            {"id":3,"content":"<|im_start|>system\\n","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},
+            {"id":4,"content":"<|im_start|>user\\n","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},
+            {"id":5,"content":"<|im_start|>assistant\\n","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},
+            {"id":6,"content":"<|im_end|>\\n","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},
+            {"id":7,"content":" a","special":false,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false}],
+            "normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,
+            "model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false,"vocab":{"a":0,"b":1,"ab":2},"merges":["a b"]}}
+            """
         try Data(tokenizerJSON.utf8).write(to: root.appendingPathComponent("tokenizer.json"))
         try Data("{\"tokenizer_class\":\"PreTrainedTokenizerFast\"}".utf8)
             .write(to: root.appendingPathComponent("tokenizer_config.json"))
-        let template = "{%- for message in messages %}{{ '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}{% endfor %}{{ '<|im_start|>assistant\\n' }}"
+        let template =
+            "{%- for message in messages %}{{ '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}{% endfor %}{{ '<|im_start|>assistant\\n' }}"
         try Data(template.utf8).write(to: root.appendingPathComponent("chat_template.jinja"))
     }
 

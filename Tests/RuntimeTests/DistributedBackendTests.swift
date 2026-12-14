@@ -64,10 +64,12 @@ final class DistributedBackendTests: XCTestCase {
     func testMissingAndMalformedPlacementsFailClosedBeforeMetalExecution() throws {
         let fixture = try DistributedBackendFixture(configuration: .parity)
         let backend = try fixture.makeBackend()
-        XCTAssertThrowsError(try backend.hcRead(
-            layer: 0, phase: .attention,
-            residual: [Float16](repeating: 0, count: 256)
-        )) { error in
+        XCTAssertThrowsError(
+            try backend.hcRead(
+                layer: 0, phase: .attention,
+                residual: [Float16](repeating: 0, count: 256)
+            )
+        ) { error in
             guard case DistributedBackendError.missingPlacement(let name) = error else {
                 return XCTFail("Unexpected error: \(error)")
             }
@@ -80,10 +82,12 @@ final class DistributedBackendTests: XCTestCase {
             shape: [255], data: Data(count: 510)
         )
         let invalid = try malformed.makeBackend()
-        XCTAssertThrowsError(try invalid.hcRead(
-            layer: 0, phase: .attention,
-            residual: [Float16](repeating: 0, count: 256)
-        )) { error in
+        XCTAssertThrowsError(
+            try invalid.hcRead(
+                layer: 0, phase: .attention,
+                residual: [Float16](repeating: 0, count: 256)
+            )
+        ) { error in
             guard case DistributedBackendError.invalidPlacement(let name) = error else {
                 return XCTFail("Unexpected error: \(error)")
             }
@@ -295,7 +299,7 @@ final class DistributedBackendTests: XCTestCase {
         let resv = cache.reserve(plan: plan)
         let routed = [
             DistributedRoutedSlice(route: UnshardedRoute(expertID: 0, weight: 0.6), cache: resv.lookups[0], slice: wideSlice0),
-            DistributedRoutedSlice(route: UnshardedRoute(expertID: 1, weight: 0.4), cache: resv.lookups[1], slice: narrowSlice1),
+            DistributedRoutedSlice(route: UnshardedRoute(expertID: 1, weight: 0.4), cache: resv.lookups[1], slice: narrowSlice1)
         ]
         try backend.loadExpertSlices(routed)
         cache.commit(resv)
@@ -315,7 +319,7 @@ final class DistributedBackendTests: XCTestCase {
         let resv2 = cache.reserve(plan: plan2)
         let routed2 = [
             DistributedRoutedSlice(route: UnshardedRoute(expertID: 2, weight: 0.5), cache: resv2.lookups[0], slice: narrowSlice2),
-            DistributedRoutedSlice(route: UnshardedRoute(expertID: 3, weight: 0.5), cache: resv2.lookups[1], slice: wideSlice3),
+            DistributedRoutedSlice(route: UnshardedRoute(expertID: 3, weight: 0.5), cache: resv2.lookups[1], slice: wideSlice3)
         ]
         let remaining = backend.trySatisfyCompletedPrefetches(layer: 0, slices: routed2)
         if remaining > 0 {
@@ -350,7 +354,7 @@ final class DistributedBackendTests: XCTestCase {
             backend.additionalState.qsaKScales[0], backend.additionalState.qsaKBiases[0],
             backend.additionalState.qsaVScales[0], backend.additionalState.qsaVBiases[0],
             backend.additionalState.qsaRawIndexKeys[0],
-            backend.additionalState.qsaPooledIndexKeys[0], backend.additionalState.pleState.history,
+            backend.additionalState.qsaPooledIndexKeys[0], backend.additionalState.pleState.history
         ]
         for buffer in buffers {
             buffer.contents().assumingMemoryBound(to: UInt8.self)[0] = 0xa5
@@ -485,12 +489,23 @@ final class DistributedBackendTests: XCTestCase {
             let wide = 4 * 64
             let attnPrefix = "model.language_model.layers.\(layer).attn_hyper_connection"
             let mlpPrefix = "model.language_model.layers.\(layer).mlp_hyper_connection"
-            try fixture.addQ8(named: attnPrefix + ".block_inject_weight.weight", rows: 4, columns: wide, tiles: DistributedBackendFixture.q8(rows: 4, columns: wide, seed: UInt64(304 + layer * 10)))
-            try fixture.addBF16(named: mlpPrefix + ".hc_norm", shape: [UInt64(wide)], values: (0..<wide).map { BF16.fromFloat(0.9 + Float($0 % 4) * 0.05) })
-            try fixture.addQ8(named: mlpPrefix + ".input_mix_weight_down.weight", rows: 64, columns: wide, tiles: DistributedBackendFixture.q8(rows: 64, columns: wide, seed: UInt64(305 + layer * 10)))
-            try fixture.addQ8(named: mlpPrefix + ".input_mix_weight_up.weight", rows: wide, columns: 64, tiles: DistributedBackendFixture.q8(rows: wide, columns: 64, seed: UInt64(306 + layer * 10)))
-            try fixture.addQ8(named: mlpPrefix + ".block_inject_weight.weight", rows: 4, columns: wide, tiles: DistributedBackendFixture.q8(rows: 4, columns: wide, seed: UInt64(307 + layer * 10)))
-            try fixture.addQ8(named: "model.language_model.layers.\(layer).mlp.gate.weight", rows: 512, columns: 64, tiles: DistributedBackendFixture.q8(rows: 512, columns: 64, seed: UInt64(308 + layer * 10)))
+            try fixture.addQ8(
+                named: attnPrefix + ".block_inject_weight.weight", rows: 4, columns: wide,
+                tiles: DistributedBackendFixture.q8(rows: 4, columns: wide, seed: UInt64(304 + layer * 10)))
+            try fixture.addBF16(
+                named: mlpPrefix + ".hc_norm", shape: [UInt64(wide)], values: (0..<wide).map { BF16.fromFloat(0.9 + Float($0 % 4) * 0.05) })
+            try fixture.addQ8(
+                named: mlpPrefix + ".input_mix_weight_down.weight", rows: 64, columns: wide,
+                tiles: DistributedBackendFixture.q8(rows: 64, columns: wide, seed: UInt64(305 + layer * 10)))
+            try fixture.addQ8(
+                named: mlpPrefix + ".input_mix_weight_up.weight", rows: wide, columns: 64,
+                tiles: DistributedBackendFixture.q8(rows: wide, columns: 64, seed: UInt64(306 + layer * 10)))
+            try fixture.addQ8(
+                named: mlpPrefix + ".block_inject_weight.weight", rows: 4, columns: wide,
+                tiles: DistributedBackendFixture.q8(rows: 4, columns: wide, seed: UInt64(307 + layer * 10)))
+            try fixture.addQ8(
+                named: "model.language_model.layers.\(layer).mlp.gate.weight", rows: 512, columns: 64,
+                tiles: DistributedBackendFixture.q8(rows: 512, columns: 64, seed: UInt64(308 + layer * 10)))
         }
 
         // Install 4 routed experts on layer 0 + top candidates on layer 1
@@ -510,7 +525,9 @@ final class DistributedBackendTests: XCTestCase {
         let inputX = (0..<64).map { Float(($0 % 11) - 5) * 0.05 }
         let wideVals = (0..<256).map { Float(($0 % 13) - 6) * 0.03 }
 
-        func runCase(wave: Bool, earlyPF: Bool, stallDemandWorkersMs: UInt32) throws -> (out: [Float], tel: (earlyPrefetchLaunches: UInt64, wave1Dispatches: UInt64, wave1Slices: UInt64)) {
+        func runCase(wave: Bool, earlyPF: Bool, stallDemandWorkersMs: UInt32) throws -> (
+            out: [Float], tel: (earlyPrefetchLaunches: UInt64, wave1Dispatches: UInt64, wave1Slices: UInt64)
+        ) {
             let b = try fixture.makeBackend(cacheCapacity: 8)
             b.enableExpertRollbackBackups = false
             b.enableTimingLedger = false
@@ -667,14 +684,15 @@ final class DistributedBackendFixture {
         let aligned = (data.count + 16_383) / 16_384 * 16_384
         try (data + Data(count: aligned - data.count)).write(to: url)
         resolved[relative] = url
-        placements.append(try TensorPlacement(
-            tensor: TensorID(rawValue: name), shape: TensorShape(dimensions: shape),
-            logicalRange: try logicalRange.map { try ByteRange(offset: $0.offset, length: $0.length) },
-            logicalDimension: logicalDimension,
-            payloadPath: relative, payloadRange: ByteRange(offset: 0, length: UInt64(aligned)),
-            authoritativeOwner: rank, physicalReplicas: [], consumers: [],
-            precision: precision
-        ))
+        placements.append(
+            try TensorPlacement(
+                tensor: TensorID(rawValue: name), shape: TensorShape(dimensions: shape),
+                logicalRange: try logicalRange.map { try ByteRange(offset: $0.offset, length: $0.length) },
+                logicalDimension: logicalDimension,
+                payloadPath: relative, payloadRange: ByteRange(offset: 0, length: UInt64(aligned)),
+                authoritativeOwner: rank, physicalReplicas: [], consumers: [],
+                precision: precision
+            ))
         return url
     }
 
@@ -714,14 +732,15 @@ final class DistributedBackendFixture {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url)
         resolved[relative] = url
-        placements.append(try TensorPlacement(
-            tensor: TensorID(rawValue: "routed.layer.\(layer).expert.\(expert)"),
-            shape: TensorShape(dimensions: [640, UInt64(configuration.hiddenDim)]),
-            logicalRange: ByteRange(offset: UInt64(slice.channelStart), length: UInt64(slice.channelCount)),
-            logicalDimension: 0, payloadPath: relative,
-            payloadRange: ByteRange(offset: 0, length: UInt64(record.count)),
-            authoritativeOwner: rank, physicalReplicas: [], consumers: []
-        ))
+        placements.append(
+            try TensorPlacement(
+                tensor: TensorID(rawValue: "routed.layer.\(layer).expert.\(expert)"),
+                shape: TensorShape(dimensions: [640, UInt64(configuration.hiddenDim)]),
+                logicalRange: ByteRange(offset: UInt64(slice.channelStart), length: UInt64(slice.channelCount)),
+                logicalDimension: 0, payloadPath: relative,
+                payloadRange: ByteRange(offset: 0, length: UInt64(record.count)),
+                authoritativeOwner: rank, physicalReplicas: [], consumers: []
+            ))
         return url
     }
 
@@ -729,9 +748,10 @@ final class DistributedBackendFixture {
         try ClusterIdentity(
             protocolVersion: 1, packageFormatVersion: 2,
             modelIdentity: "distributed-backend-fixture", topologyIdentity: "loopback",
-            nodePackageDigests: Dictionary(uniqueKeysWithValues: (1...4).map {
-                (try NodeID(name: "node\($0)"), Digest.sha256(Data("node\($0)".utf8)))
-            })
+            nodePackageDigests: Dictionary(
+                uniqueKeysWithValues: (1...4).map {
+                    (try NodeID(name: "node\($0)"), Digest.sha256(Data("node\($0)".utf8)))
+                })
         )
     }
 

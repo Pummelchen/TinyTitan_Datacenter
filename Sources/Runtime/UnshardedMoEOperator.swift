@@ -12,7 +12,8 @@ extension UnshardedOperators {
         input: [Float], expert: UnshardedRawExpert, route: UnshardedRoute, geometry: Qwen38Geometry
     ) throws -> [Float] {
         try routedExpertDetailed(
-            input: input, expert: expert, route: route, geometry: geometry).contribution
+            input: input, expert: expert, route: route, geometry: geometry
+        ).contribution
     }
 
     static func routedExpertDetailed(
@@ -43,12 +44,12 @@ extension UnshardedOperators {
         tensors: [String: Data], stem: String, rows: Int, columns: Int, input: [Float], roundOutput: Bool
     ) throws -> [Float] {
         guard input.count == columns, columns.isMultiple(of: 64),
-              let weights = tensors[stem], let scales = tensors["\(stem)_scales"],
-              let biases = tensors["\(stem)_biases"]
+            let weights = tensors[stem], let scales = tensors["\(stem)_scales"],
+            let biases = tensors["\(stem)_biases"]
         else { throw UnshardedOperatorError.missingTensor(stem) }
         let groups = columns / 64
         guard weights.count == rows * columns / 2,
-              scales.count == rows * groups * 2, biases.count == scales.count
+            scales.count == rows * groups * 2, biases.count == scales.count
         else { throw UnshardedOperatorError.invalidShape("Q4 \(stem)") }
         var output = [Float](repeating: 0, count: rows)
         for row in 0..<rows {

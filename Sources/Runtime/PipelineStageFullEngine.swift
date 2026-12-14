@@ -18,8 +18,8 @@ public enum PipelineFullEngineError: Error, Sendable {
 /// Per-stream recurrent + dynamic growable KV8 + PLE state for a single pipeline stage (12 contiguous layers: 9 GDN + 3 QSA).
 public final class PipelineStageStreamState: @unchecked Sendable {
     public let gdnRecurrentStates: [MTLBuffer] // 9 layers
-    public let gdnConvStates: [MTLBuffer]      // 9 layers
-    public var qsaKCache: [MTLBuffer]          // 3 layers
+    public let gdnConvStates: [MTLBuffer] // 9 layers
+    public var qsaKCache: [MTLBuffer] // 3 layers
     public var qsaKScales: [MTLBuffer]
     public var qsaKBiases: [MTLBuffer]
     public var qsaVCache: [MTLBuffer]
@@ -133,7 +133,8 @@ public final class PipelineStageStreamState: @unchecked Sendable {
                 memcpy(qsaVBiases[i].contents(), src.qsaVBiases[i].contents(), min(sbBytes, qsaVBiases[i].length))
             }
             if pooledBytes > 0 {
-                memcpy(qsaPooledIndexKeys[i].contents(), src.qsaPooledIndexKeys[i].contents(), min(pooledBytes, qsaPooledIndexKeys[i].length))
+                memcpy(
+                    qsaPooledIndexKeys[i].contents(), src.qsaPooledIndexKeys[i].contents(), min(pooledBytes, qsaPooledIndexKeys[i].length))
             }
             memcpy(qsaRawIndexKeys[i].contents(), src.qsaRawIndexKeys[i].contents(), qsaRawIndexKeys[i].length)
         }
@@ -286,7 +287,7 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
         let q4ManifestURL = stageDirectory.appendingPathComponent("stage_experts_q4.json")
         let q4BinURL = stageDirectory.appendingPathComponent("stage_experts_q4.bin")
         guard FileManager.default.fileExists(atPath: q4ManifestURL.path),
-              FileManager.default.fileExists(atPath: q4BinURL.path)
+            FileManager.default.fileExists(atPath: q4BinURL.path)
         else {
             throw PipelineFullEngineError.missingFile("stage_experts_q4.bin/.json in \(stageDirectory.path)")
         }
@@ -311,7 +312,8 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
         // Load PLE ngram_table placements and ple_constants from existing TP node package (0 extra disk)
         let tpManifestURL = tpPackageRoot.appendingPathComponent("manifest.json")
         if let tpData = try? Data(contentsOf: tpManifestURL),
-           let tpManifest = try? JSONDecoder().decode(NodePackageManifest.self, from: tpData) {
+            let tpManifest = try? JSONDecoder().decode(NodePackageManifest.self, from: tpData)
+        {
             self.plePlacements = tpManifest.placements.filter { $0.tensor.rawValue == "ngram_table" }
             self.lmHeadPlacements = tpManifest.placements.filter { $0.tensor.rawValue == "lm_head.weight" }
             var payloads: [String: URL] = [:]
@@ -322,8 +324,9 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
             }
             self.plePayloads = payloads
             if let pleConstPlacement = tpManifest.placements.first(where: { $0.tensor.rawValue == "metadata:ple_constants.json" }),
-               let url = payloads[pleConstPlacement.payloadPath.rawValue],
-               let file = try? FileHandle(forReadingFrom: url) {
+                let url = payloads[pleConstPlacement.payloadPath.rawValue],
+                let file = try? FileHandle(forReadingFrom: url)
+            {
                 try? file.seek(toOffset: pleConstPlacement.payloadRange.offset)
                 let logicalLen = pleConstPlacement.shape.dimensions.first.map(Int.init) ?? Int(pleConstPlacement.payloadRange.length)
                 let count = min(logicalLen, Int(pleConstPlacement.payloadRange.length))
@@ -474,7 +477,8 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
             }
             var done = 0
             while done < blockBytes {
-                let n = Darwin.pread(fd, dst.advanced(by: localRow * rowBytes + done), blockBytes - done, off_t(block.payloadRange.offset) + off_t(done))
+                let n = Darwin.pread(
+                    fd, dst.advanced(by: localRow * rowBytes + done), blockBytes - done, off_t(block.payloadRange.offset) + off_t(done))
                 guard n > 0 else { throw PipelineFullEngineError.missingFile("sharded lm_head.weight") }
                 done += n
             }
@@ -517,7 +521,7 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
     /// Reads this node's 4 local PLE heads (`640 Float16 = 1,280 B`) for `(token, previousTokens)`.
     public func readLocalPLEHeads(token: Int, previousTokens: [Int]) throws -> [Float16] {
         guard let constants = pleConstants,
-              let rank = Rank(rawValue: UInt8(stage))
+            let rank = Rank(rawValue: UInt8(stage))
         else {
             return [Float16](repeating: 0, count: 4 * 160)
         }
@@ -551,10 +555,12 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
         var tmp = [UInt8](repeating: 0, count: rowBytes)
         for head in localHeads {
             let r = rows[Int(head)]
-            guard let placement = plePlacements.first(where: { p in
-                guard let lr = p.logicalRange else { return false }
-                return UInt64(r) >= lr.offset && UInt64(r) < lr.end
-            }), let url = plePayloads[placement.payloadPath.rawValue], let lr = placement.logicalRange else {
+            guard
+                let placement = plePlacements.first(where: { p in
+                    guard let lr = p.logicalRange else { return false }
+                    return UInt64(r) >= lr.offset && UInt64(r) < lr.end
+                }), let url = plePayloads[placement.payloadPath.rawValue], let lr = placement.logicalRange
+            else {
                 throw PipelineFullEngineError.missingTensor("ngram_table row \(r)")
             }
             let fd: Int32
@@ -614,8 +620,10 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
             cb.commit()
             cb.waitUntilCompleted()
         }
-        let key = Array(UnsafeBufferPointer(start: hcMixedBuf.contents().bindMemory(to: Float.self, capacity: Self.wideDim), count: Self.wideDim))
-        let val = Array(UnsafeBufferPointer(start: blockOutBuf.contents().bindMemory(to: Float.self, capacity: Self.hiddenDim), count: Self.hiddenDim))
+        let key = Array(
+            UnsafeBufferPointer(start: hcMixedBuf.contents().bindMemory(to: Float.self, capacity: Self.wideDim), count: Self.wideDim))
+        let val = Array(
+            UnsafeBufferPointer(start: blockOutBuf.contents().bindMemory(to: Float.self, capacity: Self.hiddenDim), count: Self.hiddenDim))
 
         let histPtr = pleHist.history.contents().bindMemory(to: Float.self, capacity: 9 * Self.wideDim)
         let keyNormed = fixedPLEGroupedNorm(key, weight: normKey)
@@ -680,7 +688,8 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
 
     /// Non-blocking Metal I/O expert resolver: starts sorted NVMe->MTLBuffer loads in hardware and returns
     /// an `ioEvent` value for the GPU compute command buffer to `encodeWaitForEvent` with zero CPU stall.
-    func resolveAndLoadExpertsAsync(layer: UInt8, expertIDs: [Int], resetPin: Bool = true) throws -> (slots: [Int], waitEventValue: UInt64?) {
+    func resolveAndLoadExpertsAsync(layer: UInt8, expertIDs: [Int], resetPin: Bool = true) throws -> (slots: [Int], waitEventValue: UInt64?)
+    {
         try resolveAndLoadExpertsInternal(layer: layer, expertIDs: expertIDs, async: true, resetPin: resetPin)
     }
 
@@ -1018,11 +1027,16 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
                     normalized: normedWideBuf, mixed: hcMixedBuf, out: hcOutBuf,
                     hiddenDim: Self.hiddenDim, streams: Self.hcStreams
                 )
-                try MetalOps.encodeInlineQ8GEMV(context: context, commandBuffer: cb, tiles: qW, x: hcOutBuf, y: qsaQBuf, rows: qRows, cols: Self.hiddenDim)
-                try MetalOps.encodeInlineQ8GEMV(context: context, commandBuffer: cb, tiles: kW, x: hcOutBuf, y: qsaKBuf, rows: kvRows, cols: Self.hiddenDim)
-                try MetalOps.encodeInlineQ8GEMV(context: context, commandBuffer: cb, tiles: vW, x: hcOutBuf, y: qsaVBuf, rows: kvRows, cols: Self.hiddenDim)
-                try MetalOps.encodeInlineQ8GEMV(context: context, commandBuffer: cb, tiles: iqW, x: hcOutBuf, y: qsaIQBuf, rows: iqRows, cols: Self.hiddenDim)
-                try MetalOps.encodeInlineQ8GEMV(context: context, commandBuffer: cb, tiles: ikW, x: hcOutBuf, y: qsaIKBuf, rows: ikRows, cols: Self.hiddenDim)
+                try MetalOps.encodeInlineQ8GEMV(
+                    context: context, commandBuffer: cb, tiles: qW, x: hcOutBuf, y: qsaQBuf, rows: qRows, cols: Self.hiddenDim)
+                try MetalOps.encodeInlineQ8GEMV(
+                    context: context, commandBuffer: cb, tiles: kW, x: hcOutBuf, y: qsaKBuf, rows: kvRows, cols: Self.hiddenDim)
+                try MetalOps.encodeInlineQ8GEMV(
+                    context: context, commandBuffer: cb, tiles: vW, x: hcOutBuf, y: qsaVBuf, rows: kvRows, cols: Self.hiddenDim)
+                try MetalOps.encodeInlineQ8GEMV(
+                    context: context, commandBuffer: cb, tiles: iqW, x: hcOutBuf, y: qsaIQBuf, rows: iqRows, cols: Self.hiddenDim)
+                try MetalOps.encodeInlineQ8GEMV(
+                    context: context, commandBuffer: cb, tiles: ikW, x: hcOutBuf, y: qsaIKBuf, rows: ikRows, cols: Self.hiddenDim)
                 try MetalOps.encodeRoundFP16Inplace(context: context, commandBuffer: cb, buffer: qsaQBuf, count: qRows)
                 try MetalOps.encodeRoundFP16Inplace(context: context, commandBuffer: cb, buffer: qsaKBuf, count: kvRows)
                 try MetalOps.encodeRoundFP16Inplace(context: context, commandBuffer: cb, buffer: qsaVBuf, count: kvRows)
@@ -1155,13 +1169,14 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
         descs.reserveCapacity(slots.count)
         for (idx, slot) in slots.enumerated() {
             let base = slot * expertSlotStride
-            descs.append(FusedSliceDescriptor(
-                gateUpByteOffset: UInt64(base),
-                downByteOffset: UInt64(base + gateUpBytes),
-                channelCount: 640,
-                hiddenOffset: UInt32(idx * 640),
-                routingWeight: routes[idx].weight
-            ))
+            descs.append(
+                FusedSliceDescriptor(
+                    gateUpByteOffset: UInt64(base),
+                    downByteOffset: UInt64(base + gateUpBytes),
+                    channelCount: 640,
+                    hiddenOffset: UInt32(idx * 640),
+                    routingWeight: routes[idx].weight
+                ))
         }
         descs.withUnsafeBytes { raw in
             UnsafeMutableRawBufferPointer(start: moeDescBuf.contents(), count: raw.count).copyMemory(from: raw)

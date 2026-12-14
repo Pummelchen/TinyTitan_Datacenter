@@ -82,7 +82,7 @@ package final class VisionTower {
             ("merger.linear_fc1.weight", [merged, merged]),
             ("merger.linear_fc1.bias", [merged]),
             ("merger.linear_fc2.weight", [config.outHiddenSize, merged]),
-            ("merger.linear_fc2.bias", [config.outHiddenSize]),
+            ("merger.linear_fc2.bias", [config.outHiddenSize])
         ]
         for (name, shape) in expected {
             try requireShape(name, shape)
@@ -352,7 +352,8 @@ package final class VisionTower {
             for dim in 0..<headDim {
                 var sum: Float = 0
                 for column in 0..<length {
-                    sum += scores[row * length + column]
+                    sum +=
+                        scores[row * length + column]
                         * v[(start + column) * headDim + dim]
                 }
                 output[row * headDim + dim] = sum

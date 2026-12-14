@@ -180,13 +180,14 @@ public final class PipelineStageBackend: @unchecked Sendable {
         let gateUpBytes = 640 * 2 * (2560 / 64) * 28
         for (idx, slot) in slots.enumerated() {
             let base = slot * expertSlotStride
-            descs.append(FusedSliceDescriptor(
-                gateUpByteOffset: UInt64(base),
-                downByteOffset: UInt64(base + gateUpBytes),
-                channelCount: 640,
-                hiddenOffset: UInt32(idx * 640),
-                routingWeight: weights[idx]
-            ))
+            descs.append(
+                FusedSliceDescriptor(
+                    gateUpByteOffset: UInt64(base),
+                    downByteOffset: UInt64(base + gateUpBytes),
+                    channelCount: 640,
+                    hiddenOffset: UInt32(idx * 640),
+                    routingWeight: weights[idx]
+                ))
         }
         descs.withUnsafeBytes { raw in
             UnsafeMutableRawBufferPointer(start: moeDescBuf.contents(), count: raw.count).copyMemory(from: raw)

@@ -19,7 +19,7 @@ public enum ReferenceGeneration {
         guard !promptTokens.isEmpty else { throw ReferenceGenerationError.emptyPrompt }
         guard maxNewTokens > 0 else { throw ReferenceGenerationError.invalidMaximum(maxNewTokens) }
         guard promptTokens.count <= UnshardedModelRunner.maximumContextLength,
-              maxNewTokens <= UnshardedModelRunner.maximumContextLength - promptTokens.count + 1
+            maxNewTokens <= UnshardedModelRunner.maximumContextLength - promptTokens.count + 1
         else { throw ReferenceGenerationError.contextOverflow }
         let prefillOutputs = try prefill()
         guard prefillOutputs.count == promptTokens.count, let first = prefillOutputs.last else {
@@ -28,7 +28,7 @@ public enum ReferenceGeneration {
         }
         var generated: [Int32] = [try checked(first)]
         while generated.count < maxNewTokens, let previous = generated.last,
-              !stopTokenIDs.contains(previous)
+            !stopTokenIDs.contains(previous)
         {
             let position = promptTokens.count + generated.count - 1
             let result = try decode(Int(previous), position)
@@ -57,16 +57,18 @@ public enum ReferenceGeneration {
         func flush(_ token: Int, _ position: Int, _ current: inout ReferenceTrace) throws {
             guard current.usage.entryCount <= entriesRemaining else { throw ReferenceTraceError.entryLimitExceeded }
             guard current.usage.selectionCount <= selectionsRemaining else { throw ReferenceTraceError.selectionLimitExceeded }
-            try writer.append(ReferencePosition(
-                trace: current, position: position, tokenID: try checked(token),
-                finalPromptPosition: promptTokens.count - 1))
+            try writer.append(
+                ReferencePosition(
+                    trace: current, position: position, tokenID: try checked(token),
+                    finalPromptPosition: promptTokens.count - 1))
             entriesRemaining -= current.usage.entryCount
             selectionsRemaining -= current.usage.selectionCount
             current = try ReferenceTrace(vocabSize: runner.geometry.vocabSize, policy: policy)
         }
         func prefill() throws -> [Int] {
-            try runner.prefill(tokens: promptTokens, chunkSize: chunkSize, state: state,
-                               trace: &trace, drainTrace: flush)
+            try runner.prefill(
+                tokens: promptTokens, chunkSize: chunkSize, state: state,
+                trace: &trace, drainTrace: flush)
         }
         let generated: [Int32]
         if maxNewTokens == 0 {
@@ -86,7 +88,8 @@ public enum ReferenceGeneration {
 
     private static func checked(_ token: Int) throws -> Int32 {
         guard token >= 0, token < ReferenceTrace.requiredVocabSize,
-              let value = Int32(exactly: token) else {
+            let value = Int32(exactly: token)
+        else {
             throw ReferenceGenerationError.invalidToken(token)
         }
         return value

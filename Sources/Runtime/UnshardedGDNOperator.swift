@@ -14,10 +14,10 @@ extension UnshardedOperators {
         let dk = geometry.gdnKeyDim, dv = geometry.gdnValueDim
         let channels = hk * dk * 2 + hv * dv
         guard qkv.count == channels, z.count == hv * dv, a.count == hv, b.count == hv,
-              convolutionWeight.count == channels * geometry.gdnConvKernelSize,
-              aLog.count == hv, dtBias.count == hv, normWeight.count == dv,
-              state.convolution.count == channels * (geometry.gdnConvKernelSize - 1),
-              state.recurrence.count == hv * dk * dv
+            convolutionWeight.count == channels * geometry.gdnConvKernelSize,
+            aLog.count == hv, dtBias.count == hv, normWeight.count == dv,
+            state.convolution.count == channels * (geometry.gdnConvKernelSize - 1),
+            state.recurrence.count == hv * dk * dv
         else { throw UnshardedOperatorError.invalidShape("GDN") }
 
         var convolved = [Float](repeating: 0, count: channels)

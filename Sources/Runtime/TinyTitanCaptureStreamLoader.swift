@@ -35,10 +35,15 @@ public enum TinyTitanCaptureStreamLoader {
         let artifacts: [Artifact]
 
         enum CodingKeys: String, CodingKey {
-            case schemaVersion = "schema_version", promptTokenIDs = "prompt_token_ids"
+            case schemaVersion = "schema_version"
+            case promptTokenIDs = "prompt_token_ids"
             case generatedTokenIDs = "generated_token_ids"
-            case generatedTokenCount = "generated_token_count", stopPosition = "stop_position"
-            case activationPositions = "activation_positions", runtime, provenance, artifacts
+            case generatedTokenCount = "generated_token_count"
+            case stopPosition = "stop_position"
+            case activationPositions = "activation_positions"
+            case runtime
+            case provenance
+            case artifacts
         }
     }
 
@@ -56,8 +61,11 @@ public enum TinyTitanCaptureStreamLoader {
         let installManifestSHA256: String?
 
         enum CodingKeys: String, CodingKey {
-            case engine, sourceRevision = "source_revision", modelID = "model_id"
-            case modelPath = "model_path", sourceSnapshotHash = "source_snapshot_hash"
+            case engine
+            case sourceRevision = "source_revision"
+            case modelID = "model_id"
+            case modelPath = "model_path"
+            case sourceSnapshotHash = "source_snapshot_hash"
             case installManifestSHA256 = "install_manifest_sha256"
         }
     }
@@ -68,7 +76,9 @@ public enum TinyTitanCaptureStreamLoader {
         let sha256: String
 
         enum CodingKeys: String, CodingKey {
-            case relativePath = "relative_path", byteCount = "byte_count", sha256
+            case relativePath = "relative_path"
+            case byteCount = "byte_count"
+            case sha256
         }
     }
 
@@ -89,8 +99,13 @@ public enum TinyTitanCaptureStreamLoader {
         let tiedBlocks: [[UInt32]]
 
         enum CodingKeys: String, CodingKey {
-            case layer, position, mask, scores, compactIndices = "compact_indices"
-            case compactCount = "compact_count", tiedBlocks = "tied_blocks"
+            case layer
+            case position
+            case mask
+            case scores
+            case compactIndices = "compact_indices"
+            case compactCount = "compact_count"
+            case tiedBlocks = "tied_blocks"
         }
     }
 
@@ -127,7 +142,8 @@ public enum TinyTitanCaptureStreamLoader {
             throw TinyTitanCaptureLoaderError.invalidDecision("no decisions")
         }
 
-        let temporaryDirectory = scratchDirectory
+        let temporaryDirectory =
+            scratchDirectory
             .appendingPathComponent("ttdd-capture-stream-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
         do {
@@ -138,7 +154,7 @@ public enum TinyTitanCaptureStreamLoader {
                 let decision = try JSONDecoder().decode(
                     Decision.self, from: try required(path, artifacts: artifacts, root: root))
                 guard decision.runID == identity.runID, decision.position == position,
-                      decision.inputTokenID >= 0
+                    decision.inputTokenID >= 0
                 else { throw TinyTitanCaptureLoaderError.invalidDecision(path) }
                 let routes = try keyedLayers(
                     decision.routes.map { ($0.layer, $0.expertIDs) }, path: path)
@@ -173,9 +189,10 @@ public enum TinyTitanCaptureStreamLoader {
                 } else {
                     try validateProbes(position: position, decision: decision, artifacts: artifacts, root: root)
                 }
-                try writer.append(ReferencePosition(
-                    position: position, inputTokenID: decision.inputTokenID, tensors: tensors,
-                    routes: routes, qsa: qsa, ple: decision.ple?.normalized))
+                try writer.append(
+                    ReferencePosition(
+                        position: position, inputTokenID: decision.inputTokenID, tensors: tensors,
+                        routes: routes, qsa: qsa, ple: decision.ple?.normalized))
             }
             _ = try writer.finish(generatedTokenIDs: manifest.generatedTokenIDs)
             let reader = try ReferenceCaptureStreamReader(url: streamURL, limits: limits)
@@ -188,20 +205,21 @@ public enum TinyTitanCaptureStreamLoader {
     }
 
     private static func validate(_ manifest: Manifest) throws {
-        let expectedStop = manifest.generatedTokenIDs.isEmpty
+        let expectedStop =
+            manifest.generatedTokenIDs.isEmpty
             ? nil : manifest.promptTokenIDs.count + manifest.generatedTokenIDs.count - 1
         guard manifest.schemaVersion == 1, !manifest.promptTokenIDs.isEmpty,
-              manifest.promptTokenIDs.allSatisfy({ $0 >= 0 }),
-              manifest.generatedTokenIDs.allSatisfy({ $0 >= 0 }),
-              manifest.generatedTokenCount == manifest.generatedTokenIDs.count,
-              manifest.stopPosition == expectedStop, manifest.runtime.kvCacheBits == 16,
-              manifest.activationPositions == Array(Set(manifest.activationPositions)).sorted(),
-              manifest.activationPositions.allSatisfy({ $0 >= 0 }),
-              manifest.provenance.engine == "TinyTitan",
-              !manifest.provenance.sourceRevision.isEmpty, !manifest.provenance.modelID.isEmpty,
-              !manifest.provenance.modelPath.isEmpty,
-              isSHA256(manifest.provenance.sourceSnapshotHash?.replacingOccurrences(of: "sha256:", with: "")),
-              isSHA256(manifest.provenance.installManifestSHA256)
+            manifest.promptTokenIDs.allSatisfy({ $0 >= 0 }),
+            manifest.generatedTokenIDs.allSatisfy({ $0 >= 0 }),
+            manifest.generatedTokenCount == manifest.generatedTokenIDs.count,
+            manifest.stopPosition == expectedStop, manifest.runtime.kvCacheBits == 16,
+            manifest.activationPositions == Array(Set(manifest.activationPositions)).sorted(),
+            manifest.activationPositions.allSatisfy({ $0 >= 0 }),
+            manifest.provenance.engine == "TinyTitan",
+            !manifest.provenance.sourceRevision.isEmpty, !manifest.provenance.modelID.isEmpty,
+            !manifest.provenance.modelPath.isEmpty,
+            isSHA256(manifest.provenance.sourceSnapshotHash?.replacingOccurrences(of: "sha256:", with: "")),
+            isSHA256(manifest.provenance.installManifestSHA256)
         else { throw TinyTitanCaptureLoaderError.invalidManifest("inconsistent or non-FP16 capture") }
     }
 
@@ -209,8 +227,8 @@ public enum TinyTitanCaptureStreamLoader {
         _ records: [Artifact], root: URL
     ) throws -> [String: Artifact] {
         guard !records.isEmpty,
-              records.map(\.relativePath) == records.map(\.relativePath).sorted(),
-              Set(records.map(\.relativePath)).count == records.count
+            records.map(\.relativePath) == records.map(\.relativePath).sorted(),
+            Set(records.map(\.relativePath)).count == records.count
         else { throw TinyTitanCaptureLoaderError.invalidArtifact("artifact list") }
         var result: [String: Artifact] = [:]
         for record in records {
@@ -262,11 +280,11 @@ public enum TinyTitanCaptureStreamLoader {
                 QSAProbe.self, from: try required(path, artifacts: artifacts, root: root))
             let expected = probe.mask.enumerated().compactMap { $1 == 1 ? UInt32($0) : nil }
             guard probe.layer == selection.layer, probe.position == position,
-                  probe.compactCount == probe.compactIndices.count,
-                  probe.compactIndices == selection.selectedCellIDs,
-                  probe.compactIndices == expected, probe.mask.allSatisfy({ $0 == 0 || $0 == 1 }),
-                  probe.scores.allSatisfy(\.isFinite),
-                  probe.tiedBlocks.flatMap({ $0 }).allSatisfy({ Int($0) < probe.mask.count })
+                probe.compactCount == probe.compactIndices.count,
+                probe.compactIndices == selection.selectedCellIDs,
+                probe.compactIndices == expected, probe.mask.allSatisfy({ $0 == 0 || $0 == 1 }),
+                probe.scores.allSatisfy(\.isFinite),
+                probe.tiedBlocks.flatMap({ $0 }).allSatisfy({ Int($0) < probe.mask.count })
             else { throw TinyTitanCaptureLoaderError.invalidDecision(path) }
         }
         if let ple = decision.ple {
@@ -283,15 +301,15 @@ public enum TinyTitanCaptureStreamLoader {
         _ entries: [(Int, [UInt32])], path: String
     ) throws -> [Int: [UInt32]] {
         guard entries.map(\.0) == entries.map(\.0).sorted(),
-              Set(entries.map(\.0)).count == entries.count,
-              entries.allSatisfy({ $0.0 >= 0 && !$0.1.isEmpty })
+            Set(entries.map(\.0)).count == entries.count,
+            entries.allSatisfy({ $0.0 >= 0 && !$0.1.isEmpty })
         else { throw TinyTitanCaptureLoaderError.invalidDecision(path) }
         return Dictionary(uniqueKeysWithValues: entries)
     }
 
     private static func positionNumber(path: String) throws -> Int {
         guard let end = path.firstIndex(of: "/"), path.hasPrefix("pos"),
-              let value = Int(path.dropFirst(3).prefix(upTo: end)), value >= 0
+            let value = Int(path.dropFirst(3).prefix(upTo: end)), value >= 0
         else { throw TinyTitanCaptureLoaderError.invalidDecision(path) }
         return value
     }
@@ -302,7 +320,7 @@ public enum TinyTitanCaptureStreamLoader {
         guard let artifact = artifacts[path] else { throw TinyTitanCaptureLoaderError.invalidArtifact(path) }
         let data = try readBounded(root.appendingPathComponent(path), limit: 64 * 1024 * 1024)
         guard data.count == artifact.byteCount,
-              SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == artifact.sha256.lowercased()
+            SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == artifact.sha256.lowercased()
         else { throw TinyTitanCaptureLoaderError.invalidArtifact(path) }
         return data
     }
@@ -325,9 +343,10 @@ public enum TinyTitanCaptureStreamLoader {
     }
 
     private static func filePaths(root: URL) throws -> Set<String> {
-        guard let enumerator = FileManager.default.enumerator(
-            at: root, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
-            options: [.skipsHiddenFiles])
+        guard
+            let enumerator = FileManager.default.enumerator(
+                at: root, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles])
         else { throw TinyTitanCaptureLoaderError.invalidArtifact("cannot enumerate capture") }
         var paths: Set<String> = []
         for case let url as URL in enumerator {
