@@ -1598,6 +1598,11 @@ static void *wt_receiver_main(void *argument) {
         size_t header_length = bpf->bh_hdrlen;
         size_t captured = bpf->bh_caplen;
         size_t remaining = (size_t)(length - offset);
+        if (channel->trace_io) {
+          fprintf(stderr,
+                  "TB4IO BPF-record ifname=%s offset=%zd length=%zd hdrlen=%zu caplen=%zu\n",
+                  channel->ifname, offset, length, header_length, captured);
+        }
         if (header_length < sizeof(struct bpf_hdr) || header_length > remaining ||
             captured > remaining - header_length) {
           receiver_error = EPROTO;
