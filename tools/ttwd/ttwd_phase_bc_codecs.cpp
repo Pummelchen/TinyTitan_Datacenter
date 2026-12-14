@@ -42,6 +42,7 @@
 #include <map>
 #include <numeric>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unistd.h>
 #include <unordered_map>
@@ -273,11 +274,13 @@ struct SeparatedExpertStreams {
 };
 
 static SeparatedExpertStreams separate_expert_record(const uint8_t* aligned_rec, size_t aligned_len) {
-    assert(aligned_len == ALIGNED_128 || aligned_len == ALIGNED_192);
+    if (aligned_rec == nullptr || (aligned_len != ALIGNED_128 && aligned_len != ALIGNED_192)) {
+        throw std::invalid_argument("invalid aligned expert record");
+    }
     size_t raw_len = (aligned_len == ALIGNED_192) ? RAW_192 : RAW_128;
     // Verify trailing bytes in source are strictly zero (Phase C audit!)
     for (size_t i = raw_len; i < aligned_len; ++i) {
-        assert(aligned_rec[i] == 0);
+        if (aligned_rec[i] != 0) throw std::invalid_argument("nonzero expert padding");
     }
     uint32_t n_tiles = static_cast<uint32_t>(raw_len / TILE_BYTES);
     SeparatedExpertStreams s;
