@@ -54,7 +54,10 @@ def compare(name: str, expected: list[float], actual: list[float]) -> dict:
     worst = 0.0
     worst_index = -1
     first_over = -1
-    for i, (e, a) in enumerate(zip(expected, actual)):
+    for i, (e, a) in enumerate(zip(expected, actual, strict=True)):
+        if not math.isfinite(e) or not math.isfinite(a):
+            return {"field": name, "status": "nonFinite", "count": len(expected),
+                    "firstNonFiniteIndex": i}
         if e == a:
             exact += 1
         budget = ATOL + RTOL * max(abs(e), abs(a))
@@ -64,8 +67,8 @@ def compare(name: str, expected: list[float], actual: list[float]) -> dict:
         if delta > budget and first_over < 0:
             first_over = i
     if name == "route_ids":
-        mismatches = [i for i, (e, a) in enumerate(zip(expected, actual))
-                      if int(e) != int(a)]
+        mismatches = [i for i, (e, a) in enumerate(zip(expected, actual, strict=True))
+                      if e != a or not 0 <= e <= 0xFFFF_FFFF or e != math.trunc(e)]
         status = "exact" if not mismatches else "routeMismatch"
         return {"field": name, "status": status, "exact": len(expected) - len(mismatches),
                 "count": len(expected), "firstMismatchIndex": mismatches[0] if mismatches else None}
@@ -117,8 +120,7 @@ def main() -> int:
         actual = read_f32(ttdd_file, WIDTHS[name])
         entry = compare(name, expected, actual)
         report["fields"].append(entry)
-        if first_unequal is None and entry["status"] in ("routeMismatch", "overTolerance",
-                                                          "lengthMismatch", "missingTTDDField"):
+        if first_unequal is None and entry["status"] not in ("exact", "inTolerance"):
             first_unequal = name
     report["firstUnequalField"] = first_unequal
     print(json.dumps(report, indent=2, sort_keys=True))

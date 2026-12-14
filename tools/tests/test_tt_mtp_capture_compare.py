@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import pathlib
 import struct
@@ -10,9 +11,12 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tt-mtp-capture"))
-import compare_draft_fields as comparator
-
+SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "tt-mtp-capture" / "compare_draft_fields.py"
+spec = importlib.util.spec_from_file_location("compare_draft_fields", SCRIPT)
+if spec is None or spec.loader is None:
+    raise RuntimeError(f"cannot load comparator from {SCRIPT}")
+comparator = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(comparator)
 
 WIDTHS = comparator.WIDTHS
 
@@ -51,6 +55,34 @@ def write_ttdd_capture(root: pathlib.Path, overrides: dict[str, list[float]] | N
 
 
 class CompareDraftFieldsTests(unittest.TestCase):
+    def test_nonfinite_values_fail_on_either_side(self) -> None:
+        for value in (float("nan"), float("inf"), float("-inf")):
+            for expected, actual in ((value, 0.0), (0.0, value), (value, value)):
+                with self.subTest(expected=expected, actual=actual):
+                    entry = comparator.compare("target_hidden", [1.0, expected], [1.0, actual])
+                    self.assertEqual(entry["status"], "nonFinite")
+                    self.assertEqual(entry["firstNonFiniteIndex"], 1)
+                    json.dumps(entry, allow_nan=False)
+
+    def test_route_ids_are_compared_without_truncation(self) -> None:
+        for expected, actual in ((7.0, 7.25), (7.25, 7.25), (-1.0, -1.0), (2**32, 2**32)):
+            with self.subTest(expected=expected, actual=actual):
+                entry = comparator.compare("route_ids", [3.0, expected], [3.0, actual])
+                self.assertEqual(entry["status"], "routeMismatch")
+                self.assertEqual(entry["firstMismatchIndex"], 1)
+
+    def test_nonfinite_capture_fails_the_cli_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            tt = pathlib.Path(temp) / "tt"
+            ttdd = pathlib.Path(temp) / "ttdd"
+            tt.mkdir()
+            ttdd.mkdir()
+            write_tt_capture(tt)
+            write_ttdd_capture(ttdd, {"attention_input": [float("nan")]})
+            report = self._compare(tt, ttdd)
+            self.assertEqual(report["firstUnequalField"], "attention_input")
+            json.dumps(report, allow_nan=False)
+
     def test_all_zero_fields_report_all_exact_and_draft_tokens_match(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             tt = pathlib.Path(temp) / "tt"
@@ -97,8 +129,9 @@ class CompareDraftFieldsTests(unittest.TestCase):
                 code = comparator.main()
         finally:
             sys.argv = argv
-        self.assertIn(code, (0, 1))
-        return json.loads(buffer.getvalue())
+        report = json.loads(buffer.getvalue())
+        self.assertEqual(code, 0 if report["firstUnequalField"] is None else 1)
+        return report
 
 
 if __name__ == "__main__":
