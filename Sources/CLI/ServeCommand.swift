@@ -465,7 +465,7 @@ public enum ServeCommand {
         let boxed = ServeRequestOperation(operation: operation)
         guard timeoutSeconds > 0 else { return try boxed.run() }
         return try ProductionRuntime.withWholeExecutionWatchdog(
-            timeoutSeconds: Int(timeoutSeconds),
+            timeoutSeconds: Int(timeoutSeconds.rounded(.up)),
             abort: { try lifecycle.abort() },
             operation: { try boxed.run() }
         )
@@ -858,7 +858,7 @@ public enum ServeCommand {
             rank: options.rank,
             packagesRoot: options.packagesDirectory,
             cacheCapacity: options.cacheCapacity,
-            timeoutSeconds: options.timeoutSeconds > 0 ? Int(options.timeoutSeconds) : 300,
+            timeoutSeconds: options.timeoutSeconds > 0 ? Int(options.timeoutSeconds.rounded(.up)) : 300,
             persistentChannels: true,
             observeRoutedActivations: false,
             maxSeqLen: options.maxContextLength
@@ -1093,6 +1093,10 @@ public enum ServeCommand {
                         finishReason: execution.finishReason,
                         tokenLogprobs: tokenLogprobs
                     )
+                } catch OpenAIServerError.socketFailed(let operation, let code) {
+                    // A streaming client that stops reading must end only its own
+                    // connection; the router reports the failure on that stream.
+                    throw OpenAIServerError.socketFailed(operation, code)
                 } catch {
                     try lifecycle.fail(error)
                 }

@@ -242,6 +242,21 @@ final class OpenAIServiceTransportTests: XCTestCase {
         XCTAssertTrue(text.contains("timed out"))
     }
 
+    func testHTTPServerSurvivesClientResetBeforeRequest() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("unused", 0, 0) }
+        )
+        let server = try OpenAIHTTPServer(host: "127.0.0.1", port: 0, router: router)
+        defer { server.stop() }
+        let client = try Self.connect(port: server.port)
+        var resetOnClose = linger(l_onoff: 1, l_linger: 0)
+        XCTAssertEqual(
+            setsockopt(client, SOL_SOCKET, SO_LINGER, &resetOnClose, socklen_t(MemoryLayout<linger>.size)), 0)
+        Darwin.close(client)
+        XCTAssertNoThrow(try server.acceptOne())
+    }
+
     func testCompleteWriteDrainsLargeSocketPayload() throws {
         var descriptors: [Int32] = [0, 0]
         XCTAssertEqual(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors), 0)

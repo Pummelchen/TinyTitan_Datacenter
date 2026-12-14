@@ -23,14 +23,12 @@ opt_in_rules:
   - contains_over_first_not_nil
   - identical_operands
   - legacy_random
-  - modifier_order
   - overridden_super_call
   - prohibited_super_call
   - redundant_nil_coalescing
   - toggle_bool
   - unavailable_function
   - unneeded_parentheses_in_closure_argument
-  - vertical_parameter_alignment_on_call
   - yoda_condition
 
 disabled_rules:

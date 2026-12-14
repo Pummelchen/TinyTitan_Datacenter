@@ -3,6 +3,10 @@ import Metal
 import Darwin
 import MetalBackend
 
+public enum SessionStateError: Error, Equatable, Sendable {
+    case sequenceCapacityExceeded(required: Int, maximum: Int)
+}
+
 /// Per-rank decode session state for Plan V3 (M4-1).
 /// Keeps total resident state well inside the 8 GB M2 zero-swap budget (~230 MiB at 32K).
 public final class SessionState: @unchecked Sendable {
@@ -108,6 +112,10 @@ public final class SessionState: @unchecked Sendable {
     /// Dynamically grows KV8 buffers on demand up to `config.maxSeqLen` (e.g. 256K),
     /// keeping physical memory minimal (~6 MiB) for short/medium prompts.
     public func ensureSeqCapacity(_ requiredPositions: Int, context: MetalContext) throws {
+        guard requiredPositions <= config.maxSeqLen else {
+            throw SessionStateError.sequenceCapacityExceeded(
+                required: requiredPositions, maximum: config.maxSeqLen)
+        }
         guard requiredPositions > allocatedSeqLen else { return }
         var newLen = max(allocatedSeqLen, 1024)
         while newLen < requiredPositions && newLen < config.maxSeqLen {

@@ -87,6 +87,9 @@ final class ThunderboltDiscoveryTests: XCTestCase {
         )
         XCTAssertThrowsError(try ThunderboltLink.validateRoute("interface: en1\n", link: link))
         XCTAssertThrowsError(
+            try ThunderboltLink.validateRoute("interface: en2\ngateway: link#4\n", link: link)
+        )
+        XCTAssertThrowsError(
             try ThunderboltLink.validateRoute(
                 "interface: en2\ngateway: 10.43.0.1\n", link: link
             ))

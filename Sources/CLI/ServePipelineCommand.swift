@@ -84,21 +84,55 @@ public enum ServePipelineCommand {
 
         var idx = 0
         while idx + 1 < arguments.count {
-            switch arguments[idx] {
-            case "--rank": rankVal = UInt8(arguments[idx + 1])
-            case "--stage-dir": stageDir = arguments[idx + 1]
-            case "--tp-dir": tpDir = arguments[idx + 1]
-            case "--tokenizer": tokenizerPath = arguments[idx + 1]
-            case "--host": host = arguments[idx + 1]
-            case "--port": port = UInt16(arguments[idx + 1]) ?? 8080
-            case "--streams": streamCount = Int(arguments[idx + 1]) ?? 32
-            case "--slots": cacheSlots = Int(arguments[idx + 1]) ?? 1150
-            case "--max-context": maxContext = Int(arguments[idx + 1]) ?? 262_144
-            case "--timeout": timeoutSeconds = Int(arguments[idx + 1]) ?? 300
-            case "--fanout": fanout = max(1, Int(arguments[idx + 1]) ?? 16)
-            default: break
+            let option = arguments[idx]
+            let value = arguments[idx + 1]
+            switch option {
+            case "--rank":
+                guard let raw = UInt8(value), Rank(rawValue: raw) != nil else {
+                    throw RunModelCLIError.invalidOptionValue(option, "expected 0...3")
+                }
+                rankVal = raw
+            case "--stage-dir": stageDir = value
+            case "--tp-dir": tpDir = value
+            case "--tokenizer": tokenizerPath = value
+            case "--host": host = value
+            case "--port":
+                guard let parsed = UInt16(value) else {
+                    throw RunModelCLIError.invalidOptionValue(option, "expected 0...65535")
+                }
+                port = parsed
+            case "--streams":
+                guard let parsed = Int(value) else {
+                    throw RunModelCLIError.invalidOptionValue(option, "expected integer")
+                }
+                streamCount = parsed
+            case "--slots":
+                guard let parsed = Int(value), parsed > 0 else {
+                    throw RunModelCLIError.invalidOptionValue(option, "expected positive integer")
+                }
+                cacheSlots = parsed
+            case "--max-context":
+                guard let parsed = Int(value), (1...ServeCommand.maxPromptTokens).contains(parsed) else {
+                    throw RunModelCLIError.invalidOptionValue(option, "expected 1...\(ServeCommand.maxPromptTokens)")
+                }
+                maxContext = parsed
+            case "--timeout":
+                guard let parsed = Int(value), parsed > 0 else {
+                    throw RunModelCLIError.invalidOptionValue(option, "expected positive integer")
+                }
+                timeoutSeconds = parsed
+            case "--fanout":
+                guard let parsed = Int(value), parsed > 0 else {
+                    throw RunModelCLIError.invalidOptionValue(option, "expected positive integer")
+                }
+                fanout = parsed
+            default:
+                throw RunModelCLIError.unknownOption(option)
             }
             idx += 2
+        }
+        if idx < arguments.count {
+            throw RunModelCLIError.invalidOptionValue(arguments[idx], "missing value")
         }
 
         guard let rv = rankVal, let rank = Rank(rawValue: rv), let sDir = stageDir, let tDir = tpDir else {
@@ -672,7 +706,11 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
-        _ = host.withCString { inet_pton(AF_INET, $0, &addr.sin_addr) }
+        let hostIsValid = host.withCString { inet_pton(AF_INET, $0, &addr.sin_addr) == 1 }
+        guard hostIsValid else {
+            Darwin.close(fd)
+            throw OpenAIServerError.invalidRequest("invalid bind host \(host)")
+        }
         let bindRC = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
@@ -760,7 +798,18 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
             let baseMessages = req.messages.map { QwenChatMessage(role: $0.role, content: $0.content) }
             let basePrompt = try tokenizer.formatChatPrompt(messages: baseMessages)
             let basePromptIDs = tokenizer.encode(basePrompt)
-            let maxTok = min(req.maxTokens ?? maxContext, max(1, maxContext - basePromptIDs.count))
+            guard !basePromptIDs.isEmpty else {
+                throw OpenAIServerError.invalidRequest("prompt produced no tokens")
+            }
+            guard basePromptIDs.count < maxContext else {
+                throw OpenAIServerError.payloadTooLarge(basePromptIDs.count)
+            }
+            let remainingContext = maxContext - basePromptIDs.count
+            let requestedMaxTokens = req.maxTokens ?? remainingContext
+            guard requestedMaxTokens > 0 else {
+                throw OpenAIServerError.invalidRequest("max_tokens must be positive")
+            }
+            let maxTok = min(requestedMaxTokens, remainingContext)
             let isStream = req.stream == true
             let reqID = "chatcmpl-\(UUID().uuidString.lowercased())"
             let created = Int(Date().timeIntervalSince1970)

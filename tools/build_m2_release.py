@@ -261,9 +261,6 @@ def main() -> int:
         raise BuildVerificationError("package does not declare the ttdd executable")
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    for path in (ARTIFACT, RECEIPT):
-        if path.exists():
-            path.unlink()
     if SCRATCH_DIR.exists():
         shutil.rmtree(SCRATCH_DIR)
     SCRATCH_DIR.parent.mkdir(parents=True, exist_ok=True)
@@ -291,17 +288,15 @@ def main() -> int:
         )
     )
     built_artifact = bin_path / "ttdd"
-    architectures = parse_lipo_archs(run_capture(["lipo", "-archs", str(built_artifact)]))
     temporary_artifact = OUTPUT_DIR / ".ttdd.tmp"
     shutil.copy2(built_artifact, temporary_artifact)
-    os.replace(temporary_artifact, ARTIFACT)
-    parse_lipo_archs(run_capture(["lipo", "-archs", str(ARTIFACT)]))
+    architectures = parse_lipo_archs(run_capture(["lipo", "-archs", str(temporary_artifact)]))
 
     receipt = make_receipt(
         commit=commit,
         toolchain=toolchain,
         command=command,
-        binary=ARTIFACT,
+        binary=temporary_artifact,
         build_log=BUILD_LOG,
         architectures=architectures,
         compiler_invocations=compiler_invocations,
@@ -313,6 +308,7 @@ def main() -> int:
     receipt["source_date_epoch"] = int(commit_time)
     temporary_receipt = OUTPUT_DIR / ".ttdd.build-receipt.json.tmp"
     temporary_receipt.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temporary_artifact, ARTIFACT)
     os.replace(temporary_receipt, RECEIPT)
     print(f"artifact: {ARTIFACT}")
     print(f"receipt: {RECEIPT}")

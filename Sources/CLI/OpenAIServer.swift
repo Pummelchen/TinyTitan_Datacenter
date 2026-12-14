@@ -1666,12 +1666,15 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         do {
             request = try Self.readRequest(client, readTimeoutSeconds: readTimeoutSeconds)
         } catch let error as OpenAIHTTPRequestError {
-            try Self.writeAll(to: client, data: Self.response(for: error).serialize())
+            Self.writeBestEffort(to: client, data: Self.response(for: error).serialize())
             return
         } catch OpenAIServerError.readTimeout {
             let body = Data("{\"error\":{\"message\":\"request read timed out\",\"type\":\"invalid_request_error\"}}".utf8)
             let response = OpenAIHTTPResponse(statusCode: 408, statusText: "Request Timeout", body: body)
-            try Self.writeAll(to: client, data: response.serialize())
+            Self.writeBestEffort(to: client, data: response.serialize())
+            return
+        } catch OpenAIServerError.socketFailed(_, _) {
+            // A peer that resets while sending a request ends only its own connection.
             return
         }
         var streamStarted = false
@@ -1797,6 +1800,17 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
                     throw OpenAIServerError.socketFailed("write", written == 0 ? EPIPE : errno)
                 }
             }
+        }
+    }
+
+    private static func writeBestEffort(to client: Int32, data: Data) {
+        do {
+            try Self.writeAll(to: client, data: data)
+        } catch OpenAIServerError.socketFailed(_, _) {
+            // The peer is already gone; the request error response needs no further handling.
+        } catch {
+            // Preserve unexpected internal errors for the serving loop.
+            FileHandle.standardError.write(Data("client error response write failed\n".utf8))
         }
     }
 

@@ -1293,6 +1293,8 @@ public enum MetalOps {
                 throw MetalBackendError.encoderCreationFailed
             }
             var hqU = UInt32(Hq), hkvU = UInt32(Hkv), hdU = UInt32(headDim)
+            var flagsU: UInt32 =
+                MetalContext.useQSA8WayDecode && headDim == 256 ? 2 : 0
             enc.setComputePipelineState(context.qsaSparseAttentionDecodePSO)
             enc.setBytes(&hqU, length: 4, index: 9)
             enc.setBytes(&hkvU, length: 4, index: 10)
@@ -1309,6 +1311,7 @@ public enum MetalOps {
                 enc.setBuffer(keep, offset: b * keepStride, index: 7)
                 enc.setBuffer(out, offset: b * outBytes, index: 8)
                 enc.setBytes(&visibleU, length: 4, index: 12)
+                enc.setBytes(&flagsU, length: 4, index: 13)
                 enc.dispatchThreadgroups(
                     MTLSize(width: Hq, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             }

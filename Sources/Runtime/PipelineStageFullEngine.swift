@@ -76,6 +76,10 @@ public final class PipelineStageStreamState: @unchecked Sendable {
     }
 
     public func ensureSeqCapacity(_ requiredPositions: Int, context: MetalContext) throws {
+        guard requiredPositions <= maxSeqLen else {
+            throw PipelineFullEngineError.invalidShape(
+                "sequence position \(requiredPositions) exceeds maxSeqLen \(maxSeqLen)")
+        }
         guard requiredPositions > allocatedSeqLen else { return }
         var newLen = max(allocatedSeqLen, 2048)
         while newLen < requiredPositions && newLen < maxSeqLen {
@@ -119,7 +123,8 @@ public final class PipelineStageStreamState: @unchecked Sendable {
             memcpy(gdnConvStates[i].contents(), src.gdnConvStates[i].contents(), gdnConvStates[i].length)
         }
         let kvBytes = src.position * PipelineStageFullEngine.qsaKVHeads * PipelineStageFullEngine.qsaHeadDim
-        let sbBytes = src.position * PipelineStageFullEngine.qsaKVHeads * 2
+        let affineGroups = (PipelineStageFullEngine.qsaHeadDim + 63) / 64
+        let sbBytes = src.position * PipelineStageFullEngine.qsaKVHeads * affineGroups * 2
         let pooledBytes = (src.position / PipelineStageFullEngine.indexerCompressRatio + 1) * PipelineStageFullEngine.indexerHeadDim * 2
         for i in 0..<qsaKCache.count {
             if kvBytes > 0 {

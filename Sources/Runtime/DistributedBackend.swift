@@ -399,7 +399,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     /// Reused across layers for the batched HC/router block. Allocating these
     /// per call cost ~2 ms of host time at every layer.
     static let maxBatchTokens = 64
-    private static let specRouterOutSlots = 52
+    private static let specRouterOutSlots = 60
     internal static let megaIndirectGridsPerLayer = 8
     let scratchSpecMLPNorm: MTLBuffer
     let scratchSpecDown: MTLBuffer

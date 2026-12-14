@@ -31,7 +31,7 @@ Every language standard and tool-delegated check required by §1 was verified on
     ```
   - Standalone C files (`tools/tb4net_layer_probe.c`, `tools/tb4net_saturation.c`, `tools/tests/tb4net_bpf_fault.c`) are compiled with the identical flag set.
 - **Python (`ruff.toml`):**
-  - `ruff.toml` pins `target-version = "py313"` and enables `E`, `F`, `W`, `B` (`flake8-bugbear`), `S101` (`assert` in production/tooling scripts, exempted only in `tools/tests/**/*.py`), `PT` (`flake8-pytest-style`), `PLW1510` (`subprocess.run` without explicit `check`), `DTZ` (naive datetime), and `UP015`/`PLW1514` (`open()` encoding hygiene).
+  - `ruff.toml` pins `target-version = "py312"` and enables `E`, `F`, `W`, `B` (`flake8-bugbear`), `E722`, `S101` (`assert` in production/tooling scripts, exempted only in `tools/tests/**/*.py`), `PT` (`flake8-pytest-style`), `PLW1510` (`subprocess.run` without explicit `check`), and `DTZ` (naive datetime). `E501` is ignored; `UP015`/`PLW1514` are not selected.
 - **SAST (`.semgrep.yml`):**
   - Custom blocking rules covering C non-literal format strings, unsafe C string functions (`strcpy`/`strcat`/`sprintf`/`gets`), Swift `Process`/`posix_spawn` shell injection, and Python `shell=True` / `eval` / `exec` / `pickle.loads` / dynamic `urllib` schemes.
 

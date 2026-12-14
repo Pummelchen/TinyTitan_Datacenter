@@ -258,6 +258,7 @@ class PrepareQwen38ChecksumTests(unittest.TestCase):
         inputs = {
             name: (idx, digest, size) for idx, (_, stage, digest, size, name) in enumerate(entries) if stage == "INPUT"
         }
+
         outputs = {
             name: (idx, digest, size) for idx, (_, stage, digest, size, name) in enumerate(entries) if stage == "OUTPUT"
         }
@@ -384,6 +385,28 @@ class PrepareQwen38ChecksumTests(unittest.TestCase):
             else:
                 os.environ["TZ"] = saved_tz
             _time.tzset()
+
+    def test_index_shard_names_are_restricted_to_one_filename(self) -> None:
+        for bad in (
+            "",
+            ".",
+            "..",
+            "../escape.safetensors",
+            "/absolute.safetensors",
+            "nested/shard.safetensors",
+            "nested\\shard.safetensors",
+            "shard.safetensors?query",
+            "shard.safetensors#fragment",
+            "shard.safetensors\n",
+            "shard\x00.safetensors",
+        ):
+            with self.subTest(shard=bad):
+                with self.assertRaises(ValueError):
+                    prepare.validated_shard_name(bad)
+        self.assertEqual(
+            prepare.validated_shard_name("model-00001-of-00002.safetensors"),
+            "model-00001-of-00002.safetensors",
+        )
 
 
 if __name__ == "__main__":

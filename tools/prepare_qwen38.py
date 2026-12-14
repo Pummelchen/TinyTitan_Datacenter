@@ -89,6 +89,18 @@ HF_ENDPOINT = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/"
 BASE = f"{HF_ENDPOINT}/{REPO}/resolve/main"
 
 
+def validated_shard_name(shard: str) -> str:
+    """Return a checkpoint index shard name only when it is one safe path component."""
+    if (
+        not isinstance(shard, str)
+        or not shard
+        or shard in {".", ".."}
+        or any(character in shard for character in ("/", "\\", "\x00", "?", "#", "\r", "\n"))
+    ):
+        raise ValueError(f"invalid shard name in checkpoint index: {shard!r}")
+    return shard
+
+
 def raw_url(remote: str) -> str:
     """The mirror's URL for one of the repo's small text files."""
     return f"{HF_ENDPOINT}/{REPO}/raw/main/{remote}"
@@ -662,6 +674,7 @@ def fetch_header(shard: str) -> dict:
     clear error rather than a confusing one: a mirror has to serve ranges for
     this tool at all, and the first read's length is how that is detected.
     """
+    shard = validated_shard_name(shard)
     url = f"{BASE}/{shard}"
     raw = subprocess.run(["curl", "-sfL", "--max-time", "60", "-r", "0-7", url], capture_output=True, check=True).stdout
     if len(raw) != 8:
@@ -706,6 +719,7 @@ def remote_size(shard: str) -> int | None:
     does not answer with a length simply leaves the line without a percentage
     rather than guessing one.
     """
+    shard = validated_shard_name(shard)
     url = f"{BASE}/{shard}"
     try:
         result = subprocess.run(
@@ -779,6 +793,7 @@ def download(
         else:
             print(text, file=sys.stderr, flush=True)
 
+    shard = validated_shard_name(shard)
     dest = work / shard
     dest.parent.mkdir(parents=True, exist_ok=True)
     if expected_size is not None and dest.is_file() and dest.stat().st_size == expected_size:
@@ -1405,7 +1420,7 @@ def fetch_tokenizer(out: Path, logger: ChecksumLogger | None = None) -> None:
 
 def plan(index: dict, width: int = BITS_4) -> None:
     wm = index["weight_map"]
-    shards = sorted(set(wm.values()))
+    shards = sorted({validated_shard_name(shard) for shard in wm.values()})
     text = {n: s for n, s in wm.items() if not is_multimodal(n)}
     ngram = [n for n in text if is_ngram(n)]
     print(f"repo     : {REPO}")
@@ -1772,10 +1787,10 @@ def main() -> int:
     table_bytes = padded * constants["ple_head_dim"] * 2
 
     wm = index["weight_map"]
-    shards = sorted(set(wm.values()))
+    shards = sorted({validated_shard_name(shard) for shard in wm.values()})
     by_shard: dict[str, list[str]] = {}
     for name, shard in wm.items():
-        by_shard.setdefault(shard, []).append(name)
+        by_shard.setdefault(validated_shard_name(shard), []).append(name)
 
     # A resume adopts output shards without looking inside them, and a
     # safetensors file does not record the quantization width it was written
