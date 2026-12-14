@@ -36,6 +36,16 @@
       "phase": "2026-12-14 · owner requested shutdown of node1 through node4",
       "command": "sudo -S -p \"\" -k /sbin/shutdown -h now",
       "rollback": "Power on each Mac manually. Check all four nodes and ring readiness before restoring any service. No automatic restart."
+    },
+    {
+      "phase": "Owner requested skipping the running continuation-prefill test on node1",
+      "command": "kill -TERM 1199",
+      "rollback": "cd ~/Downloads/TTDD/audit-workspace && swift test -j 3 --scratch-path .build/resume-asan --sanitize=address -Xcc -fsanitize=undefined"
+    },
+    {
+      "phase": "Owner narrowed verification to code bugs without LLM execution",
+      "command": "kill -TERM 705 709 2819",
+      "rollback": "cd ~/Downloads/TTDD/audit-workspace/.build/recheck-6b8587f4 && bash run.sh"
     }
   ],
   "tasks": [
@@ -51,8 +61,8 @@
       "host": "node1",
       "discovered-by": "manual-L3/L4 + clang-c99-strict",
       "evidence-before": "Unchecked header_length+payload_length size_t wrap before malloc/memcpy (line 2400) and wt_l2_format_frame (line 82); wt_handle_packet_verified passed body_length instead of header.payload_len (line 1281); unsynchronized reads of channel->closed and channel->next_faults; 9 strict-C99 errors (7 _Atomic, 1 _Thread_local, 1 LLADDR -Wcast-qual); Package.swift TB4NetC missing strictC99Flags; tools/tests/tb4net_bpf_fault.c:21 _Atomic int. Cold read: length is only used for trace output. The S0 classification rests on arithmetic and memory safety.",
-      "fix-summary": "Bound lengths before addition, respect wire payload size, synchronize fault snapshots and closure, enforce strict C99. Regression and sanitizer verification pending. Expose mutable channel for the mutex-protected eligibility read, removing the draft pointer cast. Recheck all first-party callers.",
-      "evidence-after": "Fresh isolated TSan build reproduced the draft assertion failure (-6 versus -4). Corrected to match WT_ERR_MESSAGE_TOO_LARGE and use unsigned size_t bit pattern, then started the broader TSan run. node1 swift test --scratch-path .build/resume-tsan --sanitize=thread -j 3 --filter \"TB4NetTests|TB4NetSwiftTests|TransportTests|OpenAIServerTests|JournalTests|VisionWeightStoreTests.testUnalignedValues\" passed 193 tests, exit 0. ASan/UBSan and full suite pending. Fresh ASan+UBSan swift test --sanitize=address -Xcc -fsanitize=undefined selected run 86 passed, exit 0. No sanitizer diagnostics. Full coverage run started. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. Strict Clang and cppcheck passed on both first-party C targets and fault helper. First node1 full swift test --enable-code-coverage: 683 passed, 11 environment skips, zero failures or warnings in 8 bundles. Sources regions/functions/lines 50.06/59.96/48.74 percent. Final integrated run pending. All changed callers and standalone C tools compile with strict flags on node1. nm verified ASan and UBSan instrumentation in TB4NetTests. Owner paused 2026-12-14. Integrated ASan + UBSan was interrupted after 487 recorded passes without reported diagnostics at last check. This was not a completed run. Integrated TSan, coverage, convergence and independent verification remain pending.",
+      "fix-summary": "Bound lengths before addition, respect wire payload size, synchronize fault snapshots and closure, enforce strict C99. Expose mutable channel for the mutex-protected eligibility read, removing the draft pointer cast. Recheck all first-party callers.",
+      "evidence-after": "Fresh isolated TSan build reproduced the draft assertion failure (-6 versus -4). Corrected to match WT_ERR_MESSAGE_TOO_LARGE and use unsigned size_t bit pattern, then started the broader TSan run. node1 swift test --scratch-path .build/resume-tsan --sanitize=thread -j 3 --filter \"TB4NetTests|TB4NetSwiftTests|TransportTests|OpenAIServerTests|JournalTests|VisionWeightStoreTests.testUnalignedValues\" passed 193 tests, exit 0. ASan/UBSan and full suite pending. Fresh ASan+UBSan swift test --sanitize=address -Xcc -fsanitize=undefined selected run 86 passed, exit 0. No sanitizer diagnostics. Full coverage run started. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. Strict Clang and cppcheck passed on both first-party C targets and fault helper. First node1 full swift test --enable-code-coverage: 683 passed, 11 environment skips, zero failures or warnings in 8 bundles. Sources regions/functions/lines 50.06/59.96/48.74 percent. Final integrated run pending. All changed callers and standalone C tools compile with strict flags on node1. nm verified ASan and UBSan instrumentation in TB4NetTests. Owner paused 2026-12-14. Integrated ASan + UBSan was interrupted after 487 recorded passes without reported diagnostics at last check. This was not a completed run. Integrated TSan, coverage, convergence and independent verification remain pending. Owner scope change #0026 applies to final verification. Static source-order check failed at 1313b080 and passed at 02aec9bb: Subtract from maximum before addition in send_parts. This compares source rather than executing the old behavior.",
       "commit": "c8d09dcbd6a5142d68d724f73667e807eec8951c",
       "blocked-reason": ""
     },
@@ -69,7 +79,7 @@
       "discovered-by": "manual-L3/L4",
       "evidence-before": "Int(headerLength) traps on >Int.max; 8+headerBytes+offsets[0..1] can overflow or accept negative offsets; info.shape.reduce(1, *) can overflow/trap; assumingMemoryBound(to: UInt16.self/Float.self) traps on odd/unaligned offsets in crafted safetensors. Expected: reject invalid sizes before arithmetic, read valid unaligned data, release mappings and descriptors on every thrown error.",
       "fix-summary": "Bound header before addition (100 MB limit), validate relative offsets and checked dimensions, compare byte counts by division and use unaligned loads. Defer cleanup across JSON errors.",
-      "evidence-after": "Before: node1 swift test --sanitize=thread --skip-build --scratch-path .build/resume-tsan --filter testNegativeShapeRejectedAtLoad failed at VisionWeightStoreTests.swift:22 (did not throw). node1 .build/resume-asan.log: 86 passed, exit 0, including VisionWeightStoreTests, testDecodeEnforcesLongEdgeLimit and both TB4Net suites. Full coverage run pending. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. First node1 full swift test --enable-code-coverage: 683 passed, 11 environment skips, zero failures or warnings in 8 bundles. Sources regions/functions/lines 50.06/59.96/48.74 percent. Final integrated run pending. Owner paused 2026-12-14. Integrated ASan + UBSan was interrupted after 487 recorded passes without reported diagnostics at last check. This was not a completed run. Integrated TSan, coverage, convergence and independent verification remain pending.",
+      "evidence-after": "Before: node1 swift test --sanitize=thread --skip-build --scratch-path .build/resume-tsan --filter testNegativeShapeRejectedAtLoad failed at VisionWeightStoreTests.swift:22 (did not throw). node1 .build/resume-asan.log: 86 passed, exit 0, including VisionWeightStoreTests, testDecodeEnforcesLongEdgeLimit and both TB4Net suites. Full coverage run pending. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. First node1 full swift test --enable-code-coverage: 683 passed, 11 environment skips, zero failures or warnings in 8 bundles. Sources regions/functions/lines 50.06/59.96/48.74 percent. Final integrated run pending. Owner paused 2026-12-14. Integrated ASan + UBSan was interrupted after 487 recorded passes without reported diagnostics at last check. This was not a completed run. Integrated TSan, coverage, convergence and independent verification remain pending. Owner scope change #0026 applies to final verification.",
       "commit": "bc93f7611e4e9733b6f91497298b37669db2b140",
       "blocked-reason": ""
     },
@@ -86,7 +96,7 @@
       "discovered-by": "manual-L3/L4",
       "evidence-before": "When CGImageSourceCopyPropertiesAtIndex omits pixel width/height (sourceWidth==0), full-size CGImage is decoded and width*height*4 can allocate gigabytes or overflow without checking maxPixelSize. Expected: missing dimensions use bounded ImageIO thumbnail creation. Reject invalid limits and out-of-bounds returned dimensions before allocating RGBA.",
       "fix-summary": "Bound long edge to 8192, use thumbnail path for missing dimensions, check actual dimensions before bitmap allocation.",
-      "evidence-after": " node1 .build/resume-asan.log: 86 passed, exit 0, including VisionWeightStoreTests, testDecodeEnforcesLongEdgeLimit and both TB4Net suites. Full coverage run pending. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. First node1 full swift test --enable-code-coverage: 683 passed, 11 environment skips, zero failures or warnings in 8 bundles. Sources regions/functions/lines 50.06/59.96/48.74 percent. Final integrated run pending.",
+      "evidence-after": " node1 .build/resume-asan.log: 86 passed, exit 0, including VisionWeightStoreTests, testDecodeEnforcesLongEdgeLimit and both TB4Net suites. Full coverage run pending. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. First node1 full swift test --enable-code-coverage: 683 passed, 11 environment skips, zero failures or warnings in 8 bundles. Sources regions/functions/lines 50.06/59.96/48.74 percent. Final integrated run pending. Owner scope change #0026 applies to final verification. Static source-order check failed at 1313b080 and passed at 02aec9bb: Decoded height limit before RGBA sizing. This compares source rather than executing the old behavior.",
       "commit": "8061f4a433bb324d9ed9d7bfe47c6257d9019edb",
       "blocked-reason": ""
     },
@@ -103,7 +113,7 @@
       "discovered-by": "manual-L2/L3",
       "evidence-before": "BPFChannel.open loops all 256 /dev/bpf* entries and overwrites EACCES with ENOENT; BPFChannel.send rejects written > raw.count even though macOS BPF write() can return padded Ethernet frame length. Expected: retain EACCES unless a later descriptor succeeds, accept padded writes and reject all short writes.",
       "fix-summary": "Keep permissions failure across device probes, allow successful later open. Validate padded writes, report short writes as EIO. Replace filter base pointer force unwrap.",
-      "evidence-after": " node1 .build/resume-asan.log: 86 passed, exit 0, including VisionWeightStoreTests, testDecodeEnforcesLongEdgeLimit and both TB4Net suites. Full coverage run pending. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. First node1 full swift test --enable-code-coverage: 683 passed, 11 environment skips, zero failures or warnings in 8 bundles. Sources regions/functions/lines 50.06/59.96/48.74 percent. Final integrated run pending.",
+      "evidence-after": " node1 .build/resume-asan.log: 86 passed, exit 0, including VisionWeightStoreTests, testDecodeEnforcesLongEdgeLimit and both TB4Net suites. Full coverage run pending. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. First node1 full swift test --enable-code-coverage: 683 passed, 11 environment skips, zero failures or warnings in 8 bundles. Sources regions/functions/lines 50.06/59.96/48.74 percent. Final integrated run pending. Owner scope change #0026 applies to final verification. Static source-order check failed at 1313b080 and passed at 02aec9bb: Preserve EACCES and accept padded writes. This compares source rather than executing the old behavior.",
       "commit": "60f28fb5d4ef4855f3d791059190ae8d2e7d3b4c",
       "blocked-reason": ""
     },
@@ -120,7 +130,7 @@
       "discovered-by": "manual-L2/L3/L4",
       "evidence-before": "Query strings like /v1/messages?beta=true 404; ProtocolAdapters leaks raw internal errors on 500; stopSequences truncates by list order instead of earliest match; non-null malformed OpenAI content silently coerced to empty string; CRLF not stripped from headers/SSE events; broadcastMediaEmbeddings lacks range/uniqueness checks; ProductionRuntime/ServeCommand force-unwrap result!. Expected: route by path, reject unsafe header fields, suppress implementation details, honor earliest stop, validate media positions against actual prompt length and propagate missing results.",
       "fix-summary": "Route by path. Keep CR/LF out of response metadata, return generic adapter errors, stop at earliest delimiter, validate broadcast sizes and positions, share locked throwing result accessor. Use checked Sendable with Synchronization.Mutex for shared result storage.",
-      "evidence-after": "Three HTTP regression cases failed on original, then passed in 158-test node1 ASan/UBSan selection. Full coverage suite pending. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. First node1 full swift test --enable-code-coverage: 683 passed, 11 environment skips, zero failures or warnings in 8 bundles. Sources regions/functions/lines 50.06/59.96/48.74 percent. Final integrated run pending.",
+      "evidence-after": "Three HTTP regression cases failed on original, then passed in 158-test node1 ASan/UBSan selection. Full coverage suite pending. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. First node1 full swift test --enable-code-coverage: 683 passed, 11 environment skips, zero failures or warnings in 8 bundles. Sources regions/functions/lines 50.06/59.96/48.74 percent. Final integrated run pending. Owner scope change #0026 applies to final verification.",
       "commit": "34968ca3042584b5cc299508222bb358f6e660f4",
       "blocked-reason": ""
     },
@@ -137,7 +147,7 @@
       "discovered-by": "manual-L4",
       "evidence-before": "handleClient has no header/body size cap, allows negative content-length crash, does not strip ?query, and leaks raw Swift errors in 400 JSON without JSON escaping. Expected: use same bounded request reader and HTTP failure responses as main server.",
       "fix-summary": "Reuse HTTP server reader, deadline, error mapping and request limits. Disable SIGPIPE per socket and return fixed JSON for processing failures.",
-      "evidence-after": " Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. First node1 full swift test --enable-code-coverage: 683 passed, 11 environment skips, zero failures or warnings in 8 bundles. Sources regions/functions/lines 50.06/59.96/48.74 percent. Final integrated run pending.",
+      "evidence-after": " Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. First node1 full swift test --enable-code-coverage: 683 passed, 11 environment skips, zero failures or warnings in 8 bundles. Sources regions/functions/lines 50.06/59.96/48.74 percent. Final integrated run pending. Owner scope change #0026 applies to final verification. Static source-order check failed at 1313b080 and passed at 02aec9bb: Pipeline server calls OpenAIHTTPServer.readRequest with a 30-second timeout (ServePipelineCommand.swift:720). This compares source rather than executing the old behavior.",
       "commit": "a53ffb20634ced8d1545186169053a2c9cd7c033",
       "blocked-reason": ""
     },
@@ -154,7 +164,7 @@
       "discovered-by": "manual-L3 + semgrep",
       "evidence-before": "write_bytes runs before output.mkdir; Range header requests 1 extra byte past half-open safetensors offset; ThreadPoolExecutor mutates shared entries list concurrently; 4 semgrep dynamic-urllib-use-detected findings across fetch_promoted_subset.py and extract_qwen38_vision.py. Expected deterministic shard order, HTTPS-only transfers, exact byte ranges and no dry-run writes.",
       "fix-summary": "Plan shards independently, merge deterministically, create output before writes, convert end-exclusive data offsets into inclusive requests and require HTTPS through redirects.",
-      "evidence-after": "Offline HubTransferTests: 3 passed on node1. Scanner and full Python verification pending. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. node1 receipt-checked Q8 placement inputs: all 55 Python tests passed normally (13.248 s) and under -O (13.169 s).",
+      "evidence-after": "Offline HubTransferTests: 3 passed on node1. Scanner and full Python verification pending. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. node1 receipt-checked Q8 placement inputs: all 55 Python tests passed normally (13.248 s) and under -O (13.169 s). Owner scope change #0026 applies to final verification. Static source-order check failed at 1313b080 and passed at 02aec9bb: Create output directory before computing inclusive transfer end. This compares source rather than executing the old behavior.",
       "commit": "7fed69b793124f7079a43cc2b4df7da039555ae3",
       "blocked-reason": ""
     },
@@ -171,7 +181,7 @@
       "discovered-by": "baseline-unittest",
       "evidence-before": "unittest baseline: 1 FAIL (test_throughput_ledger.py missing /dev/bpf0 SSH mock) and 1 ERROR (test_ane_projection_export.py missing numpy / hardcoded node3 path). Expected fixture-driven SSH checks and placement tests against matching verified model shards.",
       "fix-summary": "Teach the SSH fixture the BPF read/write check. Resolve rank 2 from TTDD_TEST_CLUSTER_ROOT, defaulting to the Q8 model tested by these shape assertions.",
-      "evidence-after": "ThroughputLedgerTests passed. NumPy 2.5.5 installed in isolated audit workspace. Staging Q8 manifests and dense payloads for all four rank checks. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. node1 receipt-checked Q8 placement inputs: all 55 Python tests passed normally (13.248 s) and under -O (13.169 s). Verified every remote original dense receipt and transferred prefix before placement tests. Includes rank 2 prefix of 1,075,085,312 bytes.",
+      "evidence-after": "ThroughputLedgerTests passed. NumPy 2.5.5 installed in isolated audit workspace. Staging Q8 manifests and dense payloads for all four rank checks. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. node1 receipt-checked Q8 placement inputs: all 55 Python tests passed normally (13.248 s) and under -O (13.169 s). Verified every remote original dense receipt and transferred prefix before placement tests. Includes rank 2 prefix of 1,075,085,312 bytes. Owner scope change #0026 applies to final verification.",
       "commit": "6e0973910c47bb6752eb8106f86ed45584c8eb0b",
       "blocked-reason": ""
     },
@@ -222,7 +232,7 @@
       "discovered-by": "swiftlint --strict",
       "evidence-before": "222 serious SwiftLint --strict violations in Sources/ (2 force_try, 217 force_unwrapping, plus IUO/fallthrough/style).",
       "fix-summary": "Use known ranks, checked buffer accesses, typed errors, and explicit synchronization paths instead of forced conversions and fallthrough.",
-      "evidence-after": "SwiftLint --strict passed for combined candidate under node1 .build/resume-format before formatting. Compile and tests pending. Resolved 47 swift-format diagnostics with explicit encoding closures, CodingKeys cases, method references and for loops. Both swift-format lint --strict and swiftlint lint --strict passed across all 217 Swift files on node1. All 281 checked source/config digests match workstation.",
+      "evidence-after": "SwiftLint --strict passed for combined candidate under node1 .build/resume-format before formatting. Compile and tests pending. Resolved 47 swift-format diagnostics with explicit encoding closures, CodingKeys cases, method references and for loops. Both swift-format lint --strict and swiftlint lint --strict passed across all 217 Swift files on node1. All 281 checked source/config digests match workstation. Final verification scope follows #0026.",
       "commit": "a062fc2927126ff41cf218664a6928f3f28156b1",
       "blocked-reason": ""
     },
@@ -239,7 +249,7 @@
       "discovered-by": "swiftlint --strict + baseline-test",
       "evidence-before": "251 serious SwiftLint --strict violations in Tests/ (224 force_unwrapping, 7 force_try, 4 force_cast, IUO/style); TB4NetImportTests fails if Finder writes .DS_Store into Vendor/TB4Net. The inherited request to skip .DS_Store conflicts with §0. Retain the strict inventory comparison. See #0018 for artifact handling.",
       "fix-summary": "Make fallible test setup throwing with XCTUnwrap and use typed rank constants. Preserve all inventory assertions.",
-      "evidence-after": "SwiftLint --strict passed for combined candidate under node1 .build/resume-format before formatting. Compile and tests pending. Resolved 47 swift-format diagnostics with explicit encoding closures, CodingKeys cases, method references and for loops. Both swift-format lint --strict and swiftlint lint --strict passed across all 217 Swift files on node1. All 281 checked source/config digests match workstation.",
+      "evidence-after": "SwiftLint --strict passed for combined candidate under node1 .build/resume-format before formatting. Compile and tests pending. Resolved 47 swift-format diagnostics with explicit encoding closures, CodingKeys cases, method references and for loops. Both swift-format lint --strict and swiftlint lint --strict passed across all 217 Swift files on node1. All 281 checked source/config digests match workstation. Final verification scope follows #0026.",
       "commit": "a062fc2927126ff41cf218664a6928f3f28156b1",
       "blocked-reason": ""
     },
@@ -290,7 +300,7 @@
       "discovered-by": "swift-format + clang-format",
       "evidence-before": "Baseline Swift and C files not yet formatted against committed .swift-format and .clang-format configs.",
       "fix-summary": "Run swift-format 6.4.4 on Sources and Tests and clang-format 23.1.7 on 7 first-party C/header files. Candidate prepared separately before integration.",
-      "evidence-after": "node1 .build/resume-format: strict SwiftLint 0 errors in 217 files before and after the sweep. The integrated build rejected a formatter-created trailing closure ambiguity at DistributedBackendMegaCB.swift:1163. Named the re-evaluated condition without disabling warnings. Resolved 47 swift-format diagnostics with explicit encoding closures, CodingKeys cases, method references and for loops. Both swift-format lint --strict and swiftlint lint --strict passed across all 217 Swift files on node1. All 281 checked source/config digests match workstation. clang-format --dry-run --Werror, strict Clang and cppcheck passed on first-party native files.",
+      "evidence-after": "node1 .build/resume-format: strict SwiftLint 0 errors in 217 files before and after the sweep. The integrated build rejected a formatter-created trailing closure ambiguity at DistributedBackendMegaCB.swift:1163. Named the re-evaluated condition without disabling warnings. Resolved 47 swift-format diagnostics with explicit encoding closures, CodingKeys cases, method references and for loops. Both swift-format lint --strict and swiftlint lint --strict passed across all 217 Swift files on node1. All 281 checked source/config digests match workstation. clang-format --dry-run --Werror, strict Clang and cppcheck passed on first-party native files. Final verification scope follows #0026.",
       "commit": "a029cdb82ad99c4c2afdf6fc18588475c7c85094",
       "blocked-reason": ""
     },
@@ -307,7 +317,7 @@
       "discovered-by": "manual-L6",
       "evidence-before": "TB4NetImportTests.swift:81 checks literal .target(name: \"TB4NetC\", cSettings: [.unsafeFlags([\"-O2\"])]) which will fail once strictC99Flags are added alongside -O2 in #0001.",
       "fix-summary": "Require both -O2 and strictC99Flags in manifest test.",
-      "evidence-after": "testManifestExposesNativeTB4NetTargets passed under TSan with -O2 and strictC99Flags. First node1 full swift test --enable-code-coverage: 683 passed, 11 environment skips, zero failures or warnings in 8 bundles. Sources regions/functions/lines 50.06/59.96/48.74 percent. Final integrated run pending.",
+      "evidence-after": "testManifestExposesNativeTB4NetTargets passed under TSan with -O2 and strictC99Flags. First node1 full swift test --enable-code-coverage: 683 passed, 11 environment skips, zero failures or warnings in 8 bundles. Sources regions/functions/lines 50.06/59.96/48.74 percent. Final integrated run pending. Final verification scope follows #0026.",
       "commit": "c8d09dcbd6a5142d68d724f73667e807eec8951c",
       "blocked-reason": ""
     },
@@ -324,7 +334,7 @@
       "discovered-by": "manual-review",
       "evidence-before": "Nonfinite differences can compare as exact. Integer conversion can mask fractional route mismatches. Expected: reject both with no tolerance changes.",
       "fix-summary": "Reject nonfinite values, invalid UInt32 IDs and unequal route values, fail on unknown status.",
-      "evidence-after": "python3 -m unittest tools.tests.test_tt_mtp_capture_compare on node1: 11 failing subtests before, six tests passed after. Full suite and scanners pending. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. node1 receipt-checked Q8 placement inputs: all 55 Python tests passed normally (13.248 s) and under -O (13.169 s).",
+      "evidence-after": "python3 -m unittest tools.tests.test_tt_mtp_capture_compare on node1: 11 failing subtests before, six tests passed after. Full suite and scanners pending. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. node1 receipt-checked Q8 placement inputs: all 55 Python tests passed normally (13.248 s) and under -O (13.169 s). Owner scope change #0026 applies to final verification.",
       "commit": "fcd65378da5c30795e586b1cde488a0f33e068a6",
       "blocked-reason": ""
     },
@@ -358,7 +368,7 @@
       "discovered-by": "#0013 isolation check",
       "evidence-before": "node1 python3 -m unittest tools.tests.test_prepare_qwen38_checksums fails with ModuleNotFoundError for prepare_qwen38. Expected: independent discovery and direct launch without previous tests mutating sys.path.",
       "fix-summary": "Scope module search path to import only. Support both test discovery and direct launch.",
-      "evidence-after": "16 tests passed when running checkpoint, release-build and Hub modules together on node1 in isolated environment. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. node1 receipt-checked Q8 placement inputs: all 55 Python tests passed normally (13.248 s) and under -O (13.169 s).",
+      "evidence-after": "16 tests passed when running checkpoint, release-build and Hub modules together on node1 in isolated environment. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. node1 receipt-checked Q8 placement inputs: all 55 Python tests passed normally (13.248 s) and under -O (13.169 s). Owner scope change #0026 applies to final verification.",
       "commit": "45139c8bb78f28cb93064fb765695377465e9f06",
       "blocked-reason": ""
     },
@@ -375,7 +385,7 @@
       "discovered-by": "#0011 pointer cleanup",
       "evidence-before": "Both pread loops break on n <= 0 then gather the remaining zero-filled bytes. Expected: retry EINTR, validate sizes and offsets, fail before collective publication on error or premature EOF.",
       "fix-summary": "Single readSlice helper validates bounds, retries interruptions, rejects early EOF and I/O errors, and pads only after complete input.",
-      "evidence-after": "Extracted original loop failed twice on testShortReadAndReadErrorStopAssembly (EOF and read error). 163 ASan/UBSan tests passed after complete-read helper including all three PipelineStageAssemblerTests. First primary full coverage run predates this fix, waiting on integrated full suite. Owner paused 2026-12-14. Integrated ASan + UBSan was interrupted after 487 recorded passes without reported diagnostics at last check. This was not a completed run. Integrated TSan, coverage, convergence and independent verification remain pending.",
+      "evidence-after": "Extracted original loop failed twice on testShortReadAndReadErrorStopAssembly (EOF and read error). 163 ASan/UBSan tests passed after complete-read helper including all three PipelineStageAssemblerTests. First primary full coverage run predates this fix, waiting on integrated full suite. Owner paused 2026-12-14. Integrated ASan + UBSan was interrupted after 487 recorded passes without reported diagnostics at last check. This was not a completed run. Integrated TSan, coverage, convergence and independent verification remain pending. Owner scope change #0026 applies to final verification.",
       "commit": "1d1dd559a0026b0af62083c15ecffceeb930a7a1",
       "blocked-reason": ""
     },
@@ -392,7 +402,7 @@
       "discovered-by": "§1 enforcement verification",
       "evidence-before": "Release main() validates Swift 6.4 and compiles without invoking the committed strict SwiftLint configuration. Expected: lint errors stop release before deleting artifacts or starting compilation.",
       "fix-summary": "Run swiftlint lint --strict --config .swiftlint.yml in the native M2 release builder immediately after verifying Swift 6.4 and before any cleanup or build.",
-      "evidence-after": "Before: regression caught git rev-parse instead of lint. After: all 10 build module tests passed on node1. SwiftLint 0.65.1 reports zero across 217 files on isolated candidate. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. node1 receipt-checked Q8 placement inputs: all 55 Python tests passed normally (13.248 s) and under -O (13.169 s).",
+      "evidence-after": "Before: regression caught git rev-parse instead of lint. After: all 10 build module tests passed on node1. SwiftLint 0.65.1 reports zero across 217 files on isolated candidate. Resumption Semgrep scan: zero findings across 338 rules, parser gaps documented in #0022. node1 receipt-checked Q8 placement inputs: all 55 Python tests passed normally (13.248 s) and under -O (13.169 s). Owner scope change #0026 applies to final verification.",
       "commit": "be54119573e0266e03f16f1d837c962176560a3c",
       "blocked-reason": ""
     },
@@ -426,7 +436,7 @@
       "discovered-by": "#0022 manual fallback",
       "evidence-before": "The harness interpolates labels and environment strings and calls process-wide pkill. Expected: validate arguments before any SSH, record each spawned rank PID and check its identity before shutdown. Exercise only with offline shell doubles.",
       "fix-summary": "Validate label, generation count and environment arguments, quote environment entries, avoid environment logging and check exact launched rank PID before TERM.",
-      "evidence-after": "Both fake-SSH tests failed before and passed after on node1. Ruff check and format --check clean. No live launch. node1 receipt-checked Q8 placement inputs: all 55 Python tests passed normally (13.248 s) and under -O (13.169 s).",
+      "evidence-after": "Both fake-SSH tests failed before and passed after on node1. Ruff check and format --check clean. No live launch. node1 receipt-checked Q8 placement inputs: all 55 Python tests passed normally (13.248 s) and under -O (13.169 s). Owner scope change #0026 applies to final verification.",
       "commit": "9192dcbe438fc050920aee51832eaa9321dcb922",
       "blocked-reason": ""
     },
@@ -443,7 +453,7 @@
       "discovered-by": "Phase E readiness check",
       "evidence-before": "node2 Xcode and Swift match. Python 3.15.2 instead of 3.15.3 and seven scanner/formatter commands absent. Expected: verify each pinned version before Phase E, leave production services alone.",
       "fix-summary": "Installed six missing Homebrew commands without shared dependency upgrades and managed Python 3.15.3 plus isolated Semgrep. Details in environment.md.",
-      "evidence-after": "Version checks on node2 match all pins. Independent clone and full verification pending. All four nodes acknowledged owner-requested shutdown and became unreachable by SSH. No service restart. Both hosts retain audit tools and isolated verification inputs.",
+      "evidence-after": "Version checks on node2 match all pins. Independent clone and full verification pending. All four nodes acknowledged owner-requested shutdown and became unreachable by SSH. No service restart. Both hosts retain audit tools and isolated verification inputs. Owner scope change #0026 applies to final verification.",
       "commit": "5e5023f12262ba825647e480886ad30e31c22bb0",
       "blocked-reason": ""
     },
@@ -463,12 +473,47 @@
       "evidence-after": "All companion logs reproduce their JSON byte for byte. Keys, rank IDs, generated tokens, decode measurement, journal counters, prompt count and swap bytes checked. Log SHA256 e7cb703ecba1cc3e80b21a2845fb30ca97d83feec7682dde7ed7edc13c8204e6. JSON SHA256 dace114c0521bcac635f4b162bd32c243a42b7310a3f4bc15f64e27cff6f716a. Gitleaks found no leaks.",
       "commit": "cc05c0cc425499c06f9d7cb110e6056d48398037",
       "blocked-reason": ""
+    },
+    {
+      "id": "0026",
+      "severity": "S2",
+      "tier": "C",
+      "project": "TTDD",
+      "title": "Verify code regressions without running the full model",
+      "category": "Verification scope",
+      "status": "PROGRESS",
+      "host": "node1, node2",
+      "commit": "",
+      "file:line": "AUDIT/baseline.md:33",
+      "discovered-by": "Owner direction on 2026-12-14",
+      "evidence-before": "The broad sanitizer run reached the unsharded forward passes. Owner stopped that scope. Interrupted run is not a pass.",
+      "fix-summary": "Use explicit unit test selection on both hosts. Keep all test sources and checks intact. Focused coverage cannot be compared to complete baseline coverage. Selection: swift test -j 3 --filter \"TB4NetTests|TB4NetSwiftTests|TransportTests|OpenAIServerTests|OpenAIServiceTransportTests|JournalTests|VisionWeightStoreTests|PipelineStageAssemblerTests|MediaInputTests/testDecodeEnforcesLongEdgeLimit\" with each instrumentation mode separately on node1. Repeat the selection with coverage on node2.",
+      "evidence-after": "node1 ASan + UBSan and TSan each passed 207 tests. No production service or model launch.",
+      "blocked-reason": ""
+    },
+    {
+      "id": "0027",
+      "severity": "S1",
+      "tier": "A",
+      "project": "TTDD",
+      "title": "Release previously launched ranks on benchmark startup failure",
+      "category": "Resource lifecycle",
+      "status": "TEST",
+      "host": "node1",
+      "commit": "02aec9bbe0b3419c2973284a8dd63b60254b2a6b",
+      "file:line": "tools/serve_ab.sh:50",
+      "discovered-by": "Cold review of #0023",
+      "evidence-before": "A failing SSH launch or readiness timeout exits before the shutdown loop. A failed stop also prevents later stops. Expected: attempt every known rank before request or after completion, without interrupting an active request.",
+      "fix-summary": "An EXIT trap rolls back known rank PIDs through readiness, then disarms before request transmission. Shutdown attempts all recorded ranks even when one fails.",
+      "evidence-after": "Before: two SSH-double regressions failed (0/2 startup stops and 1/4 shutdown attempts). After: five tests passed, including request disconnect preservation, zsh -n and Ruff passed. No live processes launched.",
+      "blocked-reason": ""
     }
   ],
   "session_checkpoint": {
     "date": "2026-12-14",
-    "status": "Paused by owner before convergence and Phase E",
+    "status": "Focused verification under owner scope change #0026.",
     "code_commit": "a029cdb82ad99c4c2afdf6fc18588475c7c85094",
-    "next": "Recheck the node1 workspace and run full ASan + UBSan, integrated TSan and fresh coverage sequentially before auditing closure. Verify scanner coverage, perform convergence and then use an independent clone on node2."
+    "next": "Focused ASan/UBSan, TSan and coverage for code regressions, static checks, convergence, independent verification.",
+    "owner_exception": "Owner requested code checks without full model execution. Explicit focused filters replace the full-suite gate. Full-suite and equivalent coverage claims are unavailable. No test source changes."
   }
 }
