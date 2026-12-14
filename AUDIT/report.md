@@ -180,7 +180,7 @@ The expected before/after outcomes above are reasoned predictions, not observed 
 
 
 
-## 7. Post-review runtime verification (2026-12-15)
+## 7. Post-review runtime verification (2026-12-14)
 
 - **Build:** `tools/build_m2_release.py` on node1 from `audit/2026-12-14` commit `19247b9c1959526a945a50f4e7db0992218ca86b`; artifact `bin/ttdd` SHA-256 `1444388fa57fe556809f578dfd2e00864994a9a377622a5b5adcae5d4121fa52`. The receipt and binary were deployed identically to node1–node4.
 - **Build/runtime integration fixes made during verification:** `19dfc19c` (`try?`/drain result warnings, missing `Core` import, duplicate `manifestData`, `CacheReservation` argument order), `9485dbc8` (non-root MAC identity via SystemConfiguration), `a3dd7bd9` and `19247b9c` (accept macOS BPF `bh_hdrlen=18` vs padded `sizeof=20`, and an unpadded final BPF record).

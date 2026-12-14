@@ -2654,7 +2654,7 @@
       "proposed-fix": "Require a trusted interface/MAC source or explicit owner-approved fallback; verify on all four nodes.",
       "static-evidence-after": "Static diff reviewed: the release build succeeded and node1\u2013node4 ring startup accepted the real en2/en3 MACs via SystemConfiguration. No fallback table was restored.",
       "affected-calls/contracts": "TB4NetC open/L2 identity; production ring transport",
-      "runtime-verification-required": "Yes: node1\u2013node4 release ring startup as the node user passed 2026-12-15; targeted MAC-fault tests NOT RUN.",
+      "runtime-verification-required": "Yes: node1\u2013node4 release ring startup as the node user passed 2026-12-14; targeted MAC-fault tests NOT RUN.",
       "owner": ""
     },
     {

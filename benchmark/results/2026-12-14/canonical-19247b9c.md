@@ -1,4 +1,4 @@
-# Canonical prompt benchmark — 2026-12-15
+# Canonical prompt benchmark — 2026-12-14
 
 ## Configuration
 
