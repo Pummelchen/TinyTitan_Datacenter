@@ -8,7 +8,7 @@ first source shard immediately after its tensors flush — proving `INPUT` check
 are recorded before conversion/deletion and `OUTPUT` checksums match the finished
 snapshot files on disk.
 
-    cd benchmark && python3 -m unittest test_prepare_qwen38_checksums -v
+    python3 -m unittest tools.tests.test_prepare_qwen38_checksums -v
 """
 
 from __future__ import annotations
@@ -26,9 +26,6 @@ import threading
 import unittest
 from unittest import mock
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "tools"))
-
 try:
     import ml_dtypes
     import numpy as np
@@ -40,7 +37,8 @@ except ImportError as exc:  # pragma: no cover - environment, not logic
     DEPS_ERROR = str(exc)
 
 try:
-    import prepare_qwen38 as prepare
+    with mock.patch.object(sys, "path", [str(pathlib.Path(__file__).resolve().parents[2]), *sys.path]):
+        from tools import prepare_qwen38 as prepare
 
     PREPARE_ERROR = ""
 except SystemExit as exc:
