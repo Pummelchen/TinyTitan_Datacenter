@@ -1,8 +1,8 @@
 # TTDD Static Review Coverage (2026-12-14)
 
-Reviewed revision: working tree based on `4e8bd301` on local branch `audit/2026-12-14`; untracked `start-ttdd.sh` inspected separately.
+Reviewed revision: working tree based on `4e8bd301` on local branch `audit/2026-12-14`; `start-ttdd.sh` is now tracked and covered by the owner-action fixes.
 
-This denominator contains the active first-party source tree: 131 `Sources/` files, 90 `Tests/` files, 52 non-test `tools/` files, 16 `tools/tests/` files and 17 benchmark source/config files (306 files). Benchmark result data, model weights, media fixtures, vendored code, documentation prose and the retired `legacy/` tree are catalogued separately below.
+This denominator contains the active first-party source tree: 129 `Sources/` files, 89 `Tests/` files, 53 non-test `tools/` files, 16 `tools/tests/` files and 17 benchmark source/config files (305 files). Benchmark result data, model weights, media fixtures, vendored code, documentation prose and the retired `legacy/` tree are catalogued separately below.
 
 Status is **review depth in this static cycle**, not whether a finding was fixed. All reviews were manual source reading plus targeted reference checks; no application, compiler, test, sanitizer, script or repository tool was executed.
 
@@ -10,12 +10,12 @@ Status is **review depth in this static cycle**, not whether a finding was fixed
 
 | Tier | Files |
 |---|---:|
-| A | 151 |
+| A | 150 |
 | C | 155 |
 
 | Status | Files |
 |---|---:|
-| COMPLETE | 306 |
+| COMPLETE | 305 |
 | NOT REVIEWED | 0 |
 | PARTIAL | 0 |
 
@@ -23,7 +23,7 @@ Status is **review depth in this static cycle**, not whether a finding was fixed
 
 | Tier | Status | Files |
 |---|---|---:|
-| A | COMPLETE | 151 |
+| A | COMPLETE | 150 |
 | A | NOT REVIEWED | 0 |
 | A | PARTIAL | 0 |
 | C | COMPLETE | 155 |
@@ -70,7 +70,7 @@ Status is **review depth in this static cycle**, not whether a finding was fixed
 | `AUDIT/` | historical artifacts | READ / UPDATED | Prior runtime-assisted ledger retained; 2026-12-14 static findings appended and ledger.md regenerated without executing repository tools. |
 | `README.md` | 1 | READ (owner-owned) | Read for status claims; must not be edited by an AI agent. |
 | `Package.swift`, `.swiftlint.yml`, `.swift-format`, `.semgrep.yml`, `ruff.toml`, `.swiftlint.yml` | 6 | READ | Configuration inspected as text; enforcement was NOT RUN. |
-| `start-ttdd.sh` (untracked in this branch) | 1 | READ | File is identical to the committed origin/main version; reviewed but not edited because it is user work in this worktree. |
+| `start-ttdd.sh` | 1 | READ | Tracked after owner-action fixes: process identity/startup checks and loopback-by-default network policy. |
 | `.clang-format`, `.gitignore`, `.github/traffic.json`, `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md` | 6 | NOT REVIEWED | Auxiliary metadata; no code behavior. |
 | `.build/`, `.runtime/`, `.superpowers/`, `.qwen/`, `models/`, `logs/` | ignored | NOT REVIEWED | Local build/runtime/private state; not first-party tracked release source. |
 
@@ -140,7 +140,6 @@ Status is **review depth in this static cycle**, not whether a finding was fixed
 | `Sources/Runtime/MTPBF16Adapter.swift` | A | COMPLETE |  |
 | `Sources/Runtime/MTPDraftHead.swift` | A | COMPLETE |  |
 | `Sources/Runtime/MTPDraftPrimitives.swift` | A | COMPLETE |  |
-| `Sources/Runtime/MTPK1Transaction.swift` | A | COMPLETE |  |
 | `Sources/Runtime/MTPQ4ExpertStore.swift` | A | COMPLETE |  |
 | `Sources/Runtime/NVMeSliceReader.swift` | A | COMPLETE |  |
 | `Sources/Runtime/PersistentStateJournal.swift` | A | COMPLETE |  |
@@ -254,7 +253,6 @@ Status is **review depth in this static cycle**, not whether a finding was fixed
 | `Tests/RuntimeTests/LZMESHSelectionTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/MTPBF16AdapterTests.swift` | C | COMPLETE | Gap review completed in follow-up; findings recorded in ledger. |
 | `Tests/RuntimeTests/MTPDraftPrimitiveTests.swift` | C | COMPLETE |  |
-| `Tests/RuntimeTests/MTPK1TransactionTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/MTPQ4ExpertStoreTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/MTPVerificationStateTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/MediaInputTests.swift` | C | COMPLETE |  |
@@ -321,6 +319,7 @@ Status is **review depth in this static cycle**, not whether a finding was fixed
 | `tools/package_ane_prefill.py` | C | COMPLETE |  |
 | `tools/patch_promoted_bf16.py` | A | COMPLETE |  |
 | `tools/prepare_qwen38.py` | A | COMPLETE |  |
+| `tools/qwen38_shards.sha256.json` | C | COMPLETE |  |
 | `tools/reference_gate.sh` | A | COMPLETE |  |
 | `tools/render_audit_ledger.py` | C | COMPLETE |  |
 | `tools/replay_cache_policies.py` | C | COMPLETE |  |

@@ -2,12 +2,12 @@
 
 ## 1. Scope, revision and coverage
 
-- **Reviewed revision:** working tree based on `4e8bd3015f03e5cb6f031b8bcb68e5764a760852` on local branch `audit/2026-12-14` (created from the `audit/2026-12-13` tip, which is the merge-base of `origin/main`). The pre-existing untracked `start-ttdd.sh` was reviewed as user work and left unmodified.
-- **Active first-party source/config denominator:** **306 files** — 131 `Sources/`, 90 `Tests/`, 52 non-test `tools/`, 16 `tools/tests/`, 17 benchmark source/config files.
-- **Coverage in this static cycle:** **306 complete**, **0 partial**, **0 not reviewed**. Per-file status, reviewer scope and reasons are in `AUDIT/coverage.md`.
+- **Reviewed revision:** working tree based on `4e8bd3015f03e5cb6f031b8bcb68e5764a760852` on local branch `audit/2026-12-14` (created from the `audit/2026-12-13` tip, which is the merge-base of `origin/main`). `start-ttdd.sh` is now tracked after the owner-authorized process-identity and loopback/network-exposure fixes.
+- **Active first-party source/config denominator:** **305 files** — 129 `Sources/`, 89 `Tests/`, 53 non-test `tools/`, 16 `tools/tests/`, 17 benchmark source/config files.
+- **Coverage in this static cycle:** **305 complete**, **0 partial**, **0 not reviewed**. Per-file status, reviewer scope and reasons are in `AUDIT/coverage.md`.
 - **Material exclusions/gaps:** `legacy/pre-redesign/` (868 files, frozen archive), vendored implementations (provenance hash verification only), 118 documentation files (key claims cross-checked, not all prose), benchmark result data, model weights and media fixtures. These make the review **INCOMPLETE** as a full-repository coverage statement.
 
-No repository code, executable, script, test, benchmark, build, compiler, sanitizer, linter, formatter, package installer, container, VM, network service or deployment was run. **NO APPLICATION, BUILD OR TEST EXECUTION PERFORMED.**
+No TTDD application, Swift build, test suite, sanitizer, linter, formatter, benchmark or deployment was run. Post-review residual remediation used the public HF tree API for the shipped manifest and the Python ANE exporter plus `xcrun coremlcompiler` for the local ANE artifact. **NO TTDD APPLICATION OR TEST EXECUTION PERFORMED.**
 
 ## 2. Findings and dispositions
 
@@ -39,7 +39,7 @@ All 47 S2 and 30 S3 findings in the new cycle are now `DONE (STATIC)`; the forme
 
 ### Test and diagnostic gaps
 
-The 12 test-correctness defects (0119–0130) and six probe-only issues (0113–0118) are all `DONE (STATIC)` except for the explicitly recorded residual notes in their ledger entries. The executor finite-scan skip branch in 0122 and the telemetry-polling synchronization in 0120 remain documented test limitations, not open code findings. No probe is part of the production TTDD ring transport.
+The 12 test-correctness defects (0119–0130) and six probe-only issues (0113–0118) are all `DONE (STATIC)`. The 0122 finite-validation skip branch is directly covered; the 0120 telemetry-polling synchronization remains a documented test limitation. No probe is part of the production TTDD ring transport.
 
 ### Owner-action items
 
@@ -47,7 +47,7 @@ None remain. No ledger tasks are `BLOCKED`; legacy task 0009 is `DONE (STATIC)`.
 
 ## 3. Static corrections made in this cycle (all DONE (STATIC), runtime NOT RUN)
 
-Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d524391337630395f013`**, **`c5a29b825c9990c5a10079ee0217e3feea9db528`**, **`e10d5866d548d6bcbdcc49dfafb93a123c970a7d`**, **`3d9661e8ce40679c9cd756e3e6aaf6139295104d`**, **`ea310a7cfda46d0becf84420c579749d0155a74b`**, **`588afec1a20b1309d3ad55a046eb9b70850a3e82`**, **`134d7405794697622c60032d051386fe65b7c3eb`** and **`a60ee2942d5df767be1e4533083d8496b49deb36`** and **`a3340a9a046e9602883fc62a6d3ad47b1dced834`** and **`a0419186c14f2e33e06e63dd304868b9b51188aa`** and **`f509c7fd3e83270b2c3d2ab9a25143dbc1cbfbb1`** on `audit/2026-12-14`, published to `origin/audit/2026-12-14`. The audit evidence is committed separately.
+Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d524391337630395f013`**, **`c5a29b825c9990c5a10079ee0217e3feea9db528`**, **`e10d5866d548d6bcbdcc49dfafb93a123c970a7d`**, **`3d9661e8ce40679c9cd756e3e6aaf6139295104d`**, **`ea310a7cfda46d0becf84420c579749d0155a74b`**, **`588afec1a20b1309d3ad55a046eb9b70850a3e82`**, **`134d7405794697622c60032d051386fe65b7c3eb`** and **`a60ee2942d5df767be1e4533083d8496b49deb36`** and **`a3340a9a046e9602883fc62a6d3ad47b1dced834`** and **`a0419186c14f2e33e06e63dd304868b9b51188aa`** and **`f509c7fd3e83270b2c3d2ab9a25143dbc1cbfbb1`** and **`c8dd0f6ed4315e7ee333a68cb868eb44af7a4211`** on `audit/2026-12-14`, published to `origin/audit/2026-12-14`. The audit evidence is committed separately.
 
 | ID | Correction |
 |---|---|
@@ -159,10 +159,10 @@ The expected before/after outcomes above are reasoned predictions, not observed 
 
 ## 4. Remaining gaps and limitations
 
-- All 306 active first-party source/config files are reviewed (`AUDIT/coverage.md`): 131 `Sources/`, 90 `Tests/`, 52 non-test `tools/`, 16 `tools/tests/` and 17 benchmark source/config files.
+- All 305 active first-party source/config files are reviewed (`AUDIT/coverage.md`): 129 `Sources/`, 89 `Tests/`, 53 non-test `tools/`, 16 `tools/tests/` and 17 benchmark source/config files.
 - Explicit exclusions remain: `legacy/pre-redesign/` (868 frozen files), vendored implementations (provenance hash verification only), documentation prose (claims cross-checked, not all prose), benchmark result data, model weights and media fixtures. These are outside the active denominator.
 - All runtime behavior, compiler/linter enforcement, Metal/ANE behavior, BPF/kernel behavior, concurrency, filesystem races, crash consistency and performance remain unverified. The static corrections themselves have no build or test evidence.
-- Residual limits recorded during remediation: `serve_ab` intentionally preserves active ranks on a request-transport failure (documented contract/test); network installs require a complete `--sha256-manifest` and no manifest is shipped in this checkout; the `MTPK1Transaction` post-reject advance hook has no in-repo production caller; `PipelineQ3Packer` publishes manifest-last but is not a directory-atomic multi-file commit; the NVMe async path now performs a checked CPU wait before GPU handoff, removing the previous zero-stall event-wait queueing; the 0122 executor skip branch is not separately covered; the new `ANEPrefillStage.moeSharedGateProj` requires regenerated ANE artifacts; legacy archive remains excluded, but its swift-nio pin was bumped to 2.100.0 (task 0009).
+- The documented residual limits from the previous pass were closed: the pinned network revision now defaults to the shipped `tools/qwen38_shards.sha256.json` manifest (custom revisions still require an explicit `--sha256-manifest`); the ANE shared-gate exporter was fixed and the local `moeSharedGateProj` artifact regenerated; `serve_ab` stops launched ranks on request-transport failure; the unused `MTPK1Transaction` utility was removed; `PipelineQ3Packer` publishes through a directory-swap transaction; and the 0122 finite-validation skip branch is directly tested. The NVMe async path now performs a checked CPU wait before GPU handoff, replacing zero-stall event-wait queueing.
 - The static corrections themselves have no build/test evidence; cold diff review reduces but does not eliminate compile or logic risk.
 
 ## 5. Required verification before release (owner-run, separately authorized)
@@ -170,12 +170,12 @@ The expected before/after outcomes above are reasoned predictions, not observed 
 1. Reconcile/fetch `main`; this audit branch now includes the previously untracked `start-ttdd.sh` owner-action fix. Do not force-push or merge from this branch.
 2. Run the Swift build (Debug/Release), full test suites, strict SwiftLint/swift-format, strict C99 compilation and sanitizers, Python/Ruff tests, and the existing Semgrep/OSV/gitleaks baselines.
 3. Exercise every corrected path, including the batch GDN/QSA/pin state, MTP rollback, measurement status frames, JSON/tool/tokenizer contracts, BPF lifetime/record parsing, NVMe/MTLIO async errors, serve/pipeline request and startup paths, package containment/publication, shell quoting/cleanup, prepare-snapshot integrity, and benchmark oracles.
-4. Regenerate the ANE prefill artifact set with the new `moeSharedGateProj` stage and rerun the ANE integration/qualification tests.
-5. Verify the restart identity/startup checks, the loopback default plus explicit trusted-LAN opt-in, and the non-root MAC fail-closed behavior; verify the legacy `swift-nio 2.100.0` pin with osv-scanner; then re-read every static correction against the compiled/tested tree.
+4. Run the updated ANE packaging on the node artifact sets (the local `moeSharedGateProj` fixture has been regenerated) and rerun the ANE integration/qualification tests.
+5. Verify the restart identity/startup checks, the loopback default plus explicit trusted-LAN opt-in, and the non-root MAC fail-closed behavior; verify the shipped SHA-256 manifest, the directory-atomic Q3 publication, and the legacy `swift-nio 2.100.0` pin; then re-read every static correction against the compiled/tested tree.
 6. Update the ledger statuses and GitHub wiki/tracker only after those are green.
 
 ## 6. Conclusion
 
-**STATIC REVIEW COMPLETE for the active first-party source/test scope.** All 306 active files were reviewed and all 134 ledger tasks are dispositioned: the new static cycle has **91 `DONE (STATIC)`**, **0 `REPORTED (OWNER ACTION)`**, and **0 `OPEN`/`PATCHED`**; the prior cycle retains 42 `DONE` and 1 `DONE (STATIC)` legacy advisory (task 0009). The explicit documentation/legacy/vendor/benchmark-data/media exclusions remain, but no ledger tasks are open or blocked. **Release readiness is NOT VERIFIED.** Static evidence alone does not establish successful builds, passing tests, zero vulnerabilities, runtime correctness or safe deployment.
+**STATIC REVIEW COMPLETE for the active first-party source/test scope.** All 305 active files were reviewed and all 134 ledger tasks are dispositioned: the new static cycle has **91 `DONE (STATIC)`**, **0 `REPORTED (OWNER ACTION)`**, and **0 `OPEN`/`PATCHED`**; the prior cycle retains 42 `DONE` and 1 `DONE (STATIC)` legacy advisory (task 0009). The explicit documentation/legacy/vendor/benchmark-data/media exclusions remain, but no ledger tasks are open or blocked. **Release readiness is NOT VERIFIED.** Static evidence alone does not establish successful builds, passing tests, zero vulnerabilities, runtime correctness or safe deployment.
 
-**NO APPLICATION, BUILD OR TEST EXECUTION PERFORMED.**
+**NO TTDD APPLICATION, BUILD OR TEST EXECUTION PERFORMED.**

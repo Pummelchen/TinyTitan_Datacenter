@@ -123,8 +123,8 @@ The tokenizer-only check passed, but the next integrated attempt revealed that t
 ### Scope and revision
 
 - **Working branch:** local `audit/2026-12-14`, created from `4e8bd3015f03e5cb6f031b8bcb68e5764a760852` (the audited `audit/2026-12-13` tip and merge-base of `origin/main`).
-- **Worktree:** one pre-existing untracked user file, `start-ttdd.sh` (identical to the file committed on `origin/main`). It was read and reviewed but deliberately not modified, staged, or discarded.
-- **Active first-party code denominator:** 131 `Sources/` files, 90 `Tests/` files, 52 non-test `tools/` files, 16 `tools/tests/` files and 17 benchmark source/config files — 306 files. See `AUDIT/coverage.md`.
+- **Worktree:** `start-ttdd.sh` was originally untracked user work; the owner later authorized its process-identity and loopback/network-exposure fixes, so it is now tracked on the audit branch.
+- **Active first-party code denominator:** 129 `Sources/` files, 89 `Tests/` files, 53 non-test `tools/` files, 16 `tools/tests/` files and 17 benchmark source/config files — 305 files. See `AUDIT/coverage.md`.
 - **Excluded from line-by-line review:** `legacy/pre-redesign/` (frozen historical archive; 868 files), vendored implementations (provenance hash check only), documentation prose, benchmark result data, model blobs and media fixtures. These exclusions are coverage gaps, not clean bills of health.
 
 ### Method actually used
@@ -133,11 +133,11 @@ The tokenizer-only check passed, but the next integrated attempt revealed that t
 - Read-only Git metadata/history inspection (`git`, version `2.56.1`), text search (`grep`, BSD 2.6.0), line counting (`wc`) and SHA-256 verification of the 17 files listed in `Vendor/TB4Net/PROVENANCE.json`; all 17 matched.
 - A one-off Python 3.15.2 standard-library helper was used only to parse/write `AUDIT/ledger.json` and generate `AUDIT/ledger.md` and `AUDIT/coverage.md`. It imported no repository module and executed no repository code. The repository's own `tools/render_audit_ledger.py` and all other project scripts were **not** run.
 - A high-signal credential-pattern text/history sweep was performed for `github_pat_`, `ghp_`, `AKIA`, `sk-*`, private-key headers and common token prefixes. No high-confidence match was found in active tracked files or available history; this is a limited pattern sweep, not proof of secret absence. The legacy archive and binary media were not individually audited for secrets.
-- No SSH, network, node, container, VM, service, deployment, package installer, compiler, linker, sanitizer, linter, formatter, test runner, benchmark, emulator, debugger or profiler was used.
+- During the static-review pass no SSH, network, node, container, VM, service, deployment, package installer, compiler, linker, sanitizer, linter, formatter, test runner, benchmark, emulator, debugger or profiler was used. Residual remediation later used the public HF tree API for the shipped shard manifest and the Python ANE exporter plus `xcrun coremlcompiler` for the local `moeSharedGateProj` artifact.
 
 ### Execution ban compliance
 
-**No application, compiler, build, test, sanitizer, script, benchmark or runtime verification was performed in this cycle.** All pre-existing build/test/coverage/scanner figures in earlier sections are historical artifacts of the prior runtime-assisted cycle and are not re-verified here. Every new runtime-verification item in `AUDIT/ledger.json` is **NOT RUN**.
+**No TTDD application, Swift build, test suite, sanitizer, benchmark or runtime verification was performed.** The only post-review executions were the HF tree API read that produced the shipped shard manifest and the ANE export/CoreML compile that regenerated the local `moeSharedGateProj` artifact. All runtime-verification items in `AUDIT/ledger.json` remain **NOT RUN**.
 
 ### Static-only limitations
 

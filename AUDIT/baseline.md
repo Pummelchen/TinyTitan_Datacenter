@@ -125,7 +125,7 @@ Per §5, `TODO`/`FIXME`/`HACK`/`XXX`/`WIP`/`STUB` markers are not grepped as a t
 
 ## Static-only baseline — 2026-12-14
 
-- **Reviewed tree:** `4e8bd3015f03e5cb6f031b8bcb68e5764a760852` on local branch `audit/2026-12-14`, plus the static-review edits recorded in `AUDIT/ledger.json` and the untracked `start-ttdd.sh` (identical to its `origin/main` file).
+- **Reviewed tree:** `4e8bd3015f03e5cb6f031b8bcb68e5764a760852` on local branch `audit/2026-12-14`, plus the static-review edits recorded in `AUDIT/ledger.json` and the owner-action fixes in tracked `start-ttdd.sh`.
 - **Declared Swift configuration (text inspection):** `swift-tools-version: 6.4`, `.macOS(.v26)`, Swift 6 language mode and `-strict-concurrency=complete -warnings-as-errors` applied to every Swift target in `Package.swift`; no compiler was invoked, so effective enforcement is **NOT RUN / unverified**.
 - **Declared C configuration (text inspection):** strict C99 (`-std=c99 -pedantic-errors -Werror -Wall -Wextra -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wwrite-strings -Wformat=2 -Wstrict-prototypes -Wmissing-prototypes`) on both C targets; `TB4NetC` additionally has `-O2`. Standalone C tool flag expectations were inferred from scripts/audit history; no compiler was invoked.
 - **Python configuration (text inspection):** `ruff.toml` selects `E,F,W,B,E722,S101,PT,PLW1510,DTZ`, targets `py312`, ignores `E501`, and exempts `tools/tests/*.py` from `S101`. No lint or Python execution occurred.
