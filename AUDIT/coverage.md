@@ -15,20 +15,20 @@ Status is **review depth in this static cycle**, not whether a finding was fixed
 
 | Status | Files |
 |---|---:|
-| COMPLETE | 288 |
-| NOT REVIEWED | 13 |
-| PARTIAL | 7 |
+| COMPLETE | 308 |
+| NOT REVIEWED | 0 |
+| PARTIAL | 0 |
 
 ### Files by tier and status
 
 | Tier | Status | Files |
 |---|---|---:|
-| A | COMPLETE | 150 |
-| A | NOT REVIEWED | 1 |
-| A | PARTIAL | 2 |
-| C | COMPLETE | 138 |
-| C | NOT REVIEWED | 12 |
-| C | PARTIAL | 5 |
+| A | COMPLETE | 153 |
+| A | NOT REVIEWED | 0 |
+| A | PARTIAL | 0 |
+| C | COMPLETE | 155 |
+| C | NOT REVIEWED | 0 |
+| C | PARTIAL | 0 |
 
 ### Complete coverage by directory
 
@@ -45,9 +45,9 @@ Status is **review depth in this static cycle**, not whether a finding was fixed
 | `Sources/TB4NetC` | 2 | COMPLETE:2 | |
 | `Sources/TB4NetSwift` | 4 | COMPLETE:4 | |
 | `Sources/TB4NetSwiftC` | 2 | COMPLETE:2 | |
-| `Sources/SwiftL2Probe` | 1 | PARTIAL:1 | |
-| `Sources/SwiftSaturationProbe` | 1 | PARTIAL:1 | |
-| `Sources/SwiftIPProbe` | 1 | NOT REVIEWED:1 | |
+| `Sources/SwiftL2Probe` | 1 | COMPLETE:1 | |
+| `Sources/SwiftSaturationProbe` | 1 | COMPLETE:1 | |
+| `Sources/SwiftIPProbe` | 1 | COMPLETE:1 | |
 | `Tests/CoreTests` | 2 | COMPLETE:2 | |
 | `Tests/MetalBackendTests` | 6 | COMPLETE:6 | |
 | `Tests/PackageTests` | 2 | COMPLETE:2 | |
@@ -55,7 +55,7 @@ Status is **review depth in this static cycle**, not whether a finding was fixed
 | `Tests/TransportTests` | 5 | COMPLETE:5 | |
 | `Tests/TB4NetTests` | 5 | COMPLETE:5 | |
 | `Tests/PackerTests` | 18 | COMPLETE:18 | |
-| `Tests/RuntimeTests` | 48 | COMPLETE:31, NOT REVIEWED:12, PARTIAL:5 | |
+| `Tests/RuntimeTests` | 48 | COMPLETE:48 | |
 | `tools/tests` | 16 | COMPLETE:16 | |
 
 ## Material exclusions and review limitations
@@ -192,9 +192,9 @@ Status is **review depth in this static cycle**, not whether a finding was fixed
 | `Sources/Runtime/Vision/VisionTower.swift` | A | COMPLETE |  |
 | `Sources/Runtime/Vision/VisionTowerConfig.swift` | A | COMPLETE |  |
 | `Sources/Runtime/Vision/VisionWeightStore.swift` | A | COMPLETE |  |
-| `Sources/SwiftIPProbe/main.swift` | A | NOT REVIEWED | No production target; not assigned to a reviewer. Out-of-target historical IP probe. |
-| `Sources/SwiftL2Probe/main.swift` | A | PARTIAL | Transport reviewer read selected regions only; not line-by-line. |
-| `Sources/SwiftSaturationProbe/main.swift` | A | PARTIAL | Transport reviewer read selected regions only; not line-by-line. |
+| `Sources/SwiftIPProbe/main.swift` | A | COMPLETE | Standalone diagnostic; no production target. |
+| `Sources/SwiftL2Probe/main.swift` | A | COMPLETE | Diagnostic probe reviewed line by line. |
+| `Sources/SwiftSaturationProbe/main.swift` | A | COMPLETE | Diagnostic probe reviewed line by line. |
 | `Sources/TB4Net/TB4NetFrameChannel.swift` | A | COMPLETE |  |
 | `Sources/TB4Net/TB4NetRingBenchmark.swift` | A | COMPLETE |  |
 | `Sources/TB4Net/TB4NetRingTransport.swift` | A | COMPLETE |  |
@@ -245,44 +245,44 @@ Status is **review depth in this static cycle**, not whether a finding was fixed
 | `Tests/RuntimeTests/BoundedStateJournalTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/DecodeMeasurementTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/ExpertQ3StoreTests.swift` | C | COMPLETE | New regression test authored in this static cycle. |
-| `Tests/RuntimeTests/DistributedBackendAttentionTests.swift` | C | PARTIAL | Reviewer read only a bounded region; see report gaps. |
-| `Tests/RuntimeTests/DistributedBackendLoopbackTests.swift` | C | NOT REVIEWED | Not assigned to a reviewer in this cycle. |
-| `Tests/RuntimeTests/DistributedBackendTests.swift` | C | NOT REVIEWED | Not assigned to a reviewer in this cycle. |
-| `Tests/RuntimeTests/DistributedLayerExecutorTests.swift` | C | NOT REVIEWED | Not assigned to a reviewer in this cycle. |
-| `Tests/RuntimeTests/DistributedModelRunnerTests.swift` | C | NOT REVIEWED | Not assigned to a reviewer in this cycle. |
-| `Tests/RuntimeTests/DistributedObservationTests.swift` | C | NOT REVIEWED | Not assigned to a reviewer in this cycle. |
-| `Tests/RuntimeTests/DistributedProductionRunnerTests.swift` | C | NOT REVIEWED | Not assigned to a reviewer in this cycle. |
+| `Tests/RuntimeTests/DistributedBackendAttentionTests.swift` | C | COMPLETE | Gap review completed in follow-up; findings recorded in ledger. |
+| `Tests/RuntimeTests/DistributedBackendLoopbackTests.swift` | C | COMPLETE | Gap review completed in follow-up; findings recorded in ledger. |
+| `Tests/RuntimeTests/DistributedBackendTests.swift` | C | COMPLETE | Gap review completed in follow-up; findings recorded in ledger. |
+| `Tests/RuntimeTests/DistributedLayerExecutorTests.swift` | C | COMPLETE | Gap review completed in follow-up; findings recorded in ledger. |
+| `Tests/RuntimeTests/DistributedModelRunnerTests.swift` | C | COMPLETE | Gap review completed in follow-up; findings recorded in ledger. |
+| `Tests/RuntimeTests/DistributedObservationTests.swift` | C | COMPLETE | Gap review completed in follow-up; findings recorded in ledger. |
+| `Tests/RuntimeTests/DistributedProductionRunnerTests.swift` | C | COMPLETE | Gap review completed in follow-up; findings recorded in ledger. |
 | `Tests/RuntimeTests/GDNSnapshotTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/LZMESHSelectionTests.swift` | C | COMPLETE |  |
-| `Tests/RuntimeTests/MTPBF16AdapterTests.swift` | C | NOT REVIEWED | Not assigned to a reviewer in this cycle. |
+| `Tests/RuntimeTests/MTPBF16AdapterTests.swift` | C | COMPLETE | Gap review completed in follow-up; findings recorded in ledger. |
 | `Tests/RuntimeTests/MTPDraftPrimitiveTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/MTPK1TransactionTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/MTPQ4ExpertStoreTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/MTPVerificationStateTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/MediaInputTests.swift` | C | COMPLETE |  |
-| `Tests/RuntimeTests/OpenAIServerTests.swift` | C | PARTIAL | Reviewer read only a bounded region; see report gaps. |
-| `Tests/RuntimeTests/OpenAIServiceTransportTests.swift` | C | PARTIAL | Lead read/modified server error-path tests and helper regions; rest of file not fully re-read. |
+| `Tests/RuntimeTests/OpenAIServerTests.swift` | C | COMPLETE | Gap review completed in follow-up; findings recorded in ledger. |
+| `Tests/RuntimeTests/OpenAIServiceTransportTests.swift` | C | COMPLETE | Gap review completed in follow-up; findings recorded in ledger. |
 | `Tests/RuntimeTests/PersistentStateJournalTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/PipelineStageAssemblerTests.swift` | C | COMPLETE |  |
-| `Tests/RuntimeTests/PrefillExecutionTests.swift` | C | PARTIAL | Reviewer read only a bounded region; see report gaps. |
-| `Tests/RuntimeTests/PromotedBF16WeightsTests.swift` | C | PARTIAL | Reviewer read only a bounded region; see report gaps. |
+| `Tests/RuntimeTests/PrefillExecutionTests.swift` | C | COMPLETE | Gap review completed in follow-up; findings recorded in ledger. |
+| `Tests/RuntimeTests/PromotedBF16WeightsTests.swift` | C | COMPLETE | Gap review completed in follow-up; findings recorded in ledger. |
 | `Tests/RuntimeTests/QwenReasoningSplitTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/ReferenceCaptureBuilderTests.swift` | C | COMPLETE |  |
-| `Tests/RuntimeTests/ReferenceCaptureStreamTests.swift` | C | NOT REVIEWED | Not assigned to a reviewer in this cycle. |
+| `Tests/RuntimeTests/ReferenceCaptureStreamTests.swift` | C | COMPLETE | Gap review completed in follow-up; findings recorded in ledger. |
 | `Tests/RuntimeTests/ReferenceGenerationTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/ReferenceParityComparatorTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/RunModelCommandGateTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/RuntimeTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/SamplingTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/ServeCommandTests.swift` | C | COMPLETE |  |
-| `Tests/RuntimeTests/TinyTitanCaptureLoaderTests.swift` | C | NOT REVIEWED | Not assigned to a reviewer in this cycle. |
-| `Tests/RuntimeTests/TinyTitanCaptureStreamLoaderTests.swift` | C | NOT REVIEWED | Not assigned to a reviewer in this cycle. |
+| `Tests/RuntimeTests/TinyTitanCaptureLoaderTests.swift` | C | COMPLETE | Gap review completed in follow-up; findings recorded in ledger. |
+| `Tests/RuntimeTests/TinyTitanCaptureStreamLoaderTests.swift` | C | COMPLETE | Gap review completed in follow-up; findings recorded in ledger. |
 | `Tests/RuntimeTests/ToolCallParserTests.swift` | C | COMPLETE |  |
-| `Tests/RuntimeTests/UnshardedComposedOperatorTests.swift` | C | NOT REVIEWED | Not assigned to a reviewer in this cycle. |
+| `Tests/RuntimeTests/UnshardedComposedOperatorTests.swift` | C | COMPLETE | Gap review completed in follow-up; findings recorded in ledger. |
 | `Tests/RuntimeTests/UnshardedFP16ReviewTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/UnshardedGeometryTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/UnshardedMathTests.swift` | C | COMPLETE |  |
-| `Tests/RuntimeTests/UnshardedPrefillTests.swift` | C | NOT REVIEWED | Not assigned to a reviewer in this cycle. |
+| `Tests/RuntimeTests/UnshardedPrefillTests.swift` | C | COMPLETE | Gap review completed in follow-up; findings recorded in ledger. |
 | `Tests/RuntimeTests/UnshardedRunnerOptionsTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/UnshardedStateTraceTests.swift` | C | COMPLETE |  |
 | `Tests/RuntimeTests/UnshardedTokenizerTests.swift` | C | COMPLETE |  |

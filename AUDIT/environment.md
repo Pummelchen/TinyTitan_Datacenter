@@ -124,7 +124,7 @@ The tokenizer-only check passed, but the next integrated attempt revealed that t
 
 - **Working branch:** local `audit/2026-12-14`, created from `4e8bd3015f03e5cb6f031b8bcb68e5764a760852` (the audited `audit/2026-12-13` tip and merge-base of `origin/main`).
 - **Worktree:** one pre-existing untracked user file, `start-ttdd.sh` (identical to the file committed on `origin/main`). It was read and reviewed but deliberately not modified, staged, or discarded.
-- **Active first-party code denominator:** 133 `Sources/` files, 89 `Tests/` files, 52 non-test `tools/` files, 16 `tools/tests/` files and 17 benchmark source/config files — 307 files. See `AUDIT/coverage.md`.
+- **Active first-party code denominator:** 133 `Sources/` files, 90 `Tests/` files, 52 non-test `tools/` files, 16 `tools/tests/` files and 17 benchmark source/config files — 308 files. See `AUDIT/coverage.md`.
 - **Excluded from line-by-line review:** `legacy/pre-redesign/` (frozen historical archive; 868 files), vendored implementations (provenance hash check only), documentation prose, benchmark result data, model blobs and media fixtures. These exclusions are coverage gaps, not clean bills of health.
 
 ### Method actually used

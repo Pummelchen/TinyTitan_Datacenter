@@ -4,24 +4,24 @@
 
 - **Reviewed revision:** working tree based on `4e8bd3015f03e5cb6f031b8bcb68e5764a760852` on local branch `audit/2026-12-14` (created from the `audit/2026-12-13` tip, which is the merge-base of `origin/main`). The pre-existing untracked `start-ttdd.sh` was reviewed as user work and left unmodified.
 - **Active first-party source/config denominator:** **308 files** — 133 `Sources/`, 90 `Tests/`, 52 non-test `tools/`, 16 `tools/tests/`, 17 benchmark source/config files.
-- **Coverage in this static cycle:** **288 complete**, **7 partial**, **13 not reviewed**. Per-file status, reviewer scope and reasons are in `AUDIT/coverage.md`.
+- **Coverage in this static cycle:** **308 complete**, **0 partial**, **0 not reviewed**. Per-file status, reviewer scope and reasons are in `AUDIT/coverage.md`.
 - **Material exclusions/gaps:** `legacy/pre-redesign/` (868 files, frozen archive), vendored implementations (provenance hash verification only), 118 documentation files (key claims cross-checked, not all prose), benchmark result data, model weights and media fixtures. These make the review **INCOMPLETE** as a full-repository coverage statement.
 
 No repository code, executable, script, test, benchmark, build, compiler, sanitizer, linter, formatter, package installer, container, VM, network service or deployment was run. **NO APPLICATION, BUILD OR TEST EXECUTION PERFORMED.**
 
 ## 2. Findings and dispositions
 
-The prior runtime-assisted audit ledger (tasks 0001–0043) is preserved. This static cycle added **69 tasks** (0044–0112), all with static evidence:
+The prior runtime-assisted audit ledger (tasks 0001–0043) is preserved. This static cycle added **87 tasks** (0044–0130), all with static evidence:
 
 | Severity | Tasks | DONE (STATIC) | OPEN | REPORTED (OWNER ACTION) |
 |---|---:|---:|---:|---:|
 | S0 | 0 | 0 | 0 | 0 |
 | S1 | 14 | 10 | 3 | 1 |
-| S2 | 39 | 6 | 31 | 2 |
-| S3 | 16 | 1 | 15 | 0 |
-| **Total** | **69** | **17** | **49** | **3** |
+| S2 | 43 | 6 | 35 | 2 |
+| S3 | 30 | 1 | 29 | 0 |
+| **Total** | **87** | **17** | **67** | **3** |
 
-Confidence for the new tasks: 60 `PROVEN STATIC`, 9 `HIGH CONFIDENCE`, 0 `SUSPECTED`. The prior ledger additionally retains 42 `DONE` (legacy runtime-assisted) and 1 `BLOCKED` item (legacy `swift-nio` advisories, task 0009).
+Confidence for the new tasks: 71 `PROVEN STATIC`, 16 `HIGH CONFIDENCE`, 0 `SUSPECTED`. The prior ledger additionally retains 42 `DONE` (legacy runtime-assisted) and 1 `BLOCKED` item (legacy `swift-nio` advisories, task 0009).
 
 ### Unresolved S0/S1 items (must be handled first)
 
@@ -36,7 +36,11 @@ The prior task 0009 remains blocked: 3 advisories in the frozen legacy `swift-ni
 
 ### Notable unresolved S2 items
 
-The ledger records 31 open S2 tasks (including follow-up 0110 for atomic Q3 publication and 0111 for direct NVMe request bounds). High-risk classes include: `serve-pipeline` request validation/fan-out state (`0063`), blocking/unbounded pipeline clients (`0064`), ANE placement verification gaps (`0067`), MTP cache/state/rollback consistency (`0068`), batch LM-head buffer sizing (`0069`), vision duration/transcode/memory bounds (`0077`), async NVMe/Metal I/O status and descriptor lifetime (`0078`), package/path TOCTOU and manifest-range validation (`0088`, `0089`), remote-shell environment interpolation (`0057`), prepare-snapshot publication/transport integrity (`0059`, `0060`), standalone C++ argument bounds (`0061`), and unauthenticated network exposure (`0079`, owner decision).
+The ledger records 35 open S2 tasks (including follow-up 0110 for atomic Q3 publication and 0111 for direct NVMe request bounds). High-risk classes include: `serve-pipeline` request validation/fan-out state (`0063`), blocking/unbounded pipeline clients (`0064`), ANE placement verification gaps (`0067`), MTP cache/state/rollback consistency (`0068`), batch LM-head buffer sizing (`0069`), vision duration/transcode/memory bounds (`0077`), async NVMe/Metal I/O status and descriptor lifetime (`0078`), package/path TOCTOU and manifest-range validation (`0088`, `0089`), remote-shell environment interpolation (`0057`), prepare-snapshot publication/transport integrity (`0059`, `0060`), standalone C++ argument bounds (`0061`), and unauthenticated network exposure (`0079`, owner decision).
+
+### Test and diagnostic gaps
+
+The follow-up test-gap review records 12 test-correctness/coverage defects (0119–0130): zero-fixture prefill expert-union tests, sleep-based orchestration and prefetch assertions, an incorrect independent GDN oracle layout, weak MTP/BF16 and broadcast oracles, skipped tokenizer behavior tests, fixed loopback ports and inaccurate fixture errors. The standalone diagnostic review records six probe-only issues (0113–0118): the saturation receiver ignoring `--file`/hash comparison, missing finish acknowledgement, unacknowledged L2 jumbo claims, unverified IPv4 header checksums, an fd leak on bind failure and a potentially blocking accept. None is part of the production TTDD ring transport.
 
 ### Owner-action items
 
@@ -46,7 +50,7 @@ The ledger records 31 open S2 tasks (including follow-up 0110 for atomic Q3 publ
 
 ## 3. Static corrections made in this cycle (all DONE (STATIC), runtime NOT RUN)
 
-Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d524391337630395f013`**, **`c5a29b825c9990c5a10079ee0217e3feea9db528`** and **`e10d5866d548d6bcbdcc49dfafb93a123c970a7d`** on `audit/2026-12-14` (not pushed). The audit evidence is committed separately.
+Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d524391337630395f013`**, **`c5a29b825c9990c5a10079ee0217e3feea9db528`**, **`e10d5866d548d6bcbdcc49dfafb93a123c970a7d`** and **`3d9661e8ce40679c9cd756e3e6aaf6139295104d`** on `audit/2026-12-14` (not pushed). The audit evidence is committed separately.
 
 | ID | Correction |
 |---|---|
@@ -79,7 +83,7 @@ The expected before/after outcomes above are reasoned predictions, not observed 
 
 ## 4. Remaining gaps and limitations
 
-- 13 files were not reviewed in this cycle (one out-of-target source probe and twelve test files) and 7 were only partially reviewed; all are enumerated in `AUDIT/coverage.md`.
+- All 308 active first-party source/config files are reviewed (288 complete, 0 partial, 0 not reviewed in the earlier checkpoint; the follow-up test/probe review closed the remaining 17 files). Remaining gaps are documentation prose, legacy archive, vendored implementation, benchmark data/media and a few auxiliary metadata files, as catalogued in `AUDIT/coverage.md`.
 - Documentation, legacy archive, vendored implementation, benchmark data and binary media were not line-by-line reviewed.
 - All runtime behavior, effective compiler/linter enforcement, Metal/ANE behavior, BPF/kernel behavior, concurrency, filesystem races, crash consistency and performance remain unverified.
 - The static corrections themselves have no build/test evidence; cold diff review reduces but does not eliminate compile or logic risk.
@@ -94,6 +98,6 @@ The expected before/after outcomes above are reasoned predictions, not observed 
 
 ## 6. Conclusion
 
-**STATIC REVIEW INCOMPLETE.** The active source tree was substantially reviewed and 17 static corrections were made, but coverage gaps remain and 49 findings are still open (including three open S1 items and one owner-action S1 item). **Release readiness is NOT VERIFIED.** Static evidence alone does not establish successful builds, passing tests, zero vulnerabilities, runtime correctness or safe deployment.
+**STATIC REVIEW INCOMPLETE.** The active source tree was substantially reviewed and 17 static corrections were made; all active source/test files were reviewed, but documentation/legacy/vendor gaps remain and 67 findings are still open (including three open S1 items and one owner-action S1 item). **Release readiness is NOT VERIFIED.** Static evidence alone does not establish successful builds, passing tests, zero vulnerabilities, runtime correctness or safe deployment.
 
 **NO APPLICATION, BUILD OR TEST EXECUTION PERFORMED.**
