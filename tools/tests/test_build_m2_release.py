@@ -15,6 +15,24 @@ with patch.object(sys, "path", [str(pathlib.Path(__file__).resolve().parents[2])
 
 
 class BuildCommandTests(unittest.TestCase):
+    def test_strict_lint_failure_stops_release_before_artifact_changes(self) -> None:
+        def capture(command):
+            if command == ["swift", "--version"]:
+                return "Apple Swift version 6.4.2"
+            self.assertEqual(command, ["swiftlint", "lint", "--strict", "--config", ".swiftlint.yml"])
+            raise release.BuildVerificationError("lint failed")
+
+        with (
+            patch.object(release, "require_build_host"),
+            patch.object(release, "run_capture", side_effect=capture),
+            patch.object(release, "run_build") as build,
+            patch.object(pathlib.Path, "unlink") as unlink,
+            self.assertRaisesRegex(release.BuildVerificationError, "lint failed"),
+        ):
+            release.main()
+        build.assert_not_called()
+        unlink.assert_not_called()
+
     def test_full_release_build_has_native_m2_flags_and_warnings_as_errors(self) -> None:
         command = release.build_command(pathlib.Path("/tmp/ttdd-m2-scratch"))
 

@@ -274,6 +274,7 @@ def main() -> int:
     match = re.search(r"Apple Swift version (\d+\.\d+)", toolchain)
     if match is None or match.group(1) != "6.4":
         raise BuildVerificationError(f"Swift 6.4 is required:\n{toolchain}")
+    run_capture(["swiftlint", "lint", "--strict", "--config", ".swiftlint.yml"])
     commit = run_capture(["git", "rev-parse", "HEAD"])
     commit_time = run_capture(["git", "show", "-s", "--format=%ct", "HEAD"])
     products = executable_products()
