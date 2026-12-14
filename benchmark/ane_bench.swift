@@ -10,29 +10,21 @@ func number(_ value: Double) -> String {
 }
 
 let args = CommandLine.arguments
-guard args.count >= 3, let width = Int(args[2]) else {
-    fatalError("Usage: ane_bench <compiled.mlmodelc> <width> [layers] [iterations]")
+guard (3...5).contains(args.count), let width = Int(args[2]), width > 0,
+    width <= (Int.max / 2) / width,
+    let layers = Int(args.count > 3 ? args[3] : "4"), layers > 0,
+    let iterations = Int(args.count > 4 ? args[4] : "2000"),
+    (1...(Int.max - 20)).contains(iterations)
+else {
+    FileHandle.standardError.write(Data("Usage: ane_bench <compiled.mlmodelc> <width> [layers] [iterations]\n".utf8))
+    exit(2)
 }
-let layers = args.count > 3 ? Int(args[3])! : 4
-let iterations = args.count > 4 ? Int(args[4])! : 2000
 let configuration = MLModelConfiguration()
 configuration.computeUnits = .cpuAndNeuralEngine
 let model = try MLModel(contentsOf: URL(fileURLWithPath: args[1]), configuration: configuration)
-let planSemaphore = DispatchSemaphore(value: 0)
-var loadedPlan: MLComputePlan?
-var planError: Error?
-Task {
-    do {
-        loadedPlan = try await MLComputePlan.load(contentsOf: URL(fileURLWithPath: args[1]), configuration: configuration)
-    } catch {
-        planError = error
-    }
-    planSemaphore.signal()
-}
-planSemaphore.wait()
-if let planError { throw planError }
+let plan = try await MLComputePlan.load(contentsOf: URL(fileURLWithPath: args[1]), configuration: configuration)
 var operationDevices: [String: String] = [:]
-if let plan = loadedPlan, case .program(let program) = plan.modelStructure {
+if case .program(let program) = plan.modelStructure {
     for operation in program.functions["main"]?.block.operations ?? [] {
         if let usage = plan.deviceUsage(for: operation) {
             let output = operation.outputs.first?.name ?? operation.operatorName
@@ -53,10 +45,10 @@ for iteration in 0..<(iterations + 20) {
     let start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
     let output = try model.prediction(from: provider, options: options)
     let elapsed = Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start) / 1e6
-    guard let result = output.featureValue(for: "y")?.multiArrayValue else {
-        fatalError("Missing y output")
+    guard let result = output.featureValue(for: "y")?.multiArrayValue, result.count > 0 else {
+        throw CocoaError(.coderValueNotFound)
     }
-    outputChecksum = result[12345].doubleValue
+    outputChecksum = result[min(12345, result.count - 1)].doubleValue
     if iteration >= 20 { samples.append(elapsed) }
 }
 let median = percentile(samples, 0.5)
