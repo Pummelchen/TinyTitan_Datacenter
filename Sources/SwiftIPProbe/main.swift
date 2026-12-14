@@ -153,6 +153,7 @@ private func pollReadable(_ descriptor: Int32, milliseconds: Int32) throws -> Bo
     let result = poll(&value, 1, milliseconds)
     if result == 0 { return false }
     guard result > 0 else { throw ProbeError.posix("poll", errno) }
+    guard value.revents & Int16(POLLIN) != 0 else { throw ProbeError.posix("poll", EIO) }
     return true
 }
 
@@ -244,7 +245,12 @@ private func connectWithDeadline(localIP: String, destination: inout sockaddr_in
     let deadline = nowMilliseconds() + 5000
     while true {
         let descriptor = try makeSocket(SOCK_STREAM)
-        try bind(descriptor, ip: localIP, port: 0)
+        do {
+            try bind(descriptor, ip: localIP, port: 0)
+        } catch {
+            close(descriptor)
+            throw error
+        }
         let flags = fcntl(descriptor, F_GETFL, 0)
         guard flags >= 0, fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) == 0 else {
             let error = errno
@@ -304,6 +310,10 @@ private func runTCPServer(link: Int) throws {
     var reuse = Int32(1)
     guard setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
         throw ProbeError.posix("SO_REUSEADDR", errno)
+    }
+    let listenerFlags = fcntl(listener, F_GETFL, 0)
+    guard listenerFlags >= 0, fcntl(listener, F_SETFL, listenerFlags | O_NONBLOCK) == 0 else {
+        throw ProbeError.posix("fcntl listener", errno)
     }
     try bind(listener, ip: nextPeer[link], port: port)
     guard listen(listener, 1) == 0 else { throw ProbeError.posix("listen", errno) }

@@ -2320,6 +2320,10 @@ extension DistributedBackend: DistributedQSAObserving {
         guard layer >= 0, layer < 48, (layer + 1) % 4 == 0 else {
             throw DistributedBackendError.invalidShape("QSA layer")
         }
+        guard position >= 0, position < configuration.maxSeqLen else {
+            throw DistributedBackendError.invalidPosition(
+                layer: layer, expected: additionalState.qsaPositions[layer], actual: position)
+        }
         let wide = configuration.hcStreams * configuration.hiddenDim
         guard residual.count == wide else { throw DistributedBackendError.invalidShape("HC residual") }
         guard position == additionalState.qsaPositions[layer] else {
@@ -2371,6 +2375,12 @@ extension DistributedBackend: DistributedQSAObserving {
         let B = residuals.count
         guard B > 0, B <= Self.maxBatchTokens else {
             throw DistributedBackendError.invalidShape("hcReadAndQSABatch batch")
+        }
+        guard startPosition >= 0, B <= configuration.maxSeqLen,
+            startPosition <= configuration.maxSeqLen - B
+        else {
+            throw DistributedBackendError.invalidPosition(
+                layer: layer, expected: additionalState.qsaPositions[layer], actual: startPosition)
         }
         if B == 1 || enableQSAObservation || (anePrefillActive && anePrefillRegistry != nil)
             || (startPosition + B) > configuration.indexerBudget
@@ -2589,6 +2599,10 @@ extension DistributedBackend: DistributedQSAObserving {
     ) throws -> [Float] {
         guard layer >= 0, layer < 48, (layer + 1) % 4 == 0 else {
             throw DistributedBackendError.invalidShape("QSA layer")
+        }
+        guard position >= 0, position < configuration.maxSeqLen else {
+            throw DistributedBackendError.invalidPosition(
+                layer: layer, expected: additionalState.qsaPositions[layer], actual: position)
         }
         let wide = configuration.hcStreams * configuration.hiddenDim
         guard position == additionalState.qsaPositions[layer] else {

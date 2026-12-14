@@ -196,7 +196,22 @@ public final class PrefillExpertBatchBuffers: @unchecked Sendable {
         self.hitOut = try context.makeSharedBuffer(byteCount: maxHits * hiddenDim * 4)
     }
 
-    public func update(plan: PrefillExpertBatchPlan) {
+    public func update(plan: PrefillExpertBatchPlan) throws {
+        let maxExperts = slices.length / MemoryLayout<PrefillExpertSliceDescriptor>.stride
+        let maxHits = hits.length / MemoryLayout<PrefillExpertHit>.stride
+        let maxTokenRoutes = tokenRoutes.length / MemoryLayout<PrefillTokenRouteDescriptor>.stride
+        let maxExpertOffsets = expertHitOffsets.length / MemoryLayout<UInt32>.stride
+        let maxTokenOffsets = tokenRouteOffsets.length / MemoryLayout<UInt32>.stride
+        guard plan.slices.count <= maxExperts,
+            plan.hits.count <= maxHits,
+            plan.tokenRoutes.count <= maxTokenRoutes,
+            plan.expertHitOffsets.count <= maxExpertOffsets,
+            plan.tokenRouteOffsets.count <= maxTokenOffsets,
+            plan.tokenCount + 1 <= maxTokenOffsets,
+            plan.hiddenElementCount <= hidden.length / MemoryLayout<Float>.stride
+        else {
+            throw MetalBackendError.invalidShape("Q4 expert batch capacity exceeded")
+        }
         self.plan = plan
         Self.copy(plan.slices, into: slices)
         Self.copy(plan.expertHitOffsets, into: expertHitOffsets)

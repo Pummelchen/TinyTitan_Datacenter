@@ -3084,7 +3084,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         )
         if Self.specRouterL2TopK > 0, layer + 2 < 48 {
             launchAsyncLayerPrefetch(
-                targetLayer: layer + 2, routerSlot: 1,
+                targetLayer: layer + 2, routerSlot: 8,
                 topK: Self.specRouterL2TopK, maxPerLayer: 4, maxInFlight: 10, cache: cache
             )
         }
@@ -4388,6 +4388,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         uniqueSlices: [DistributedRoutedSlice],
         skipInputCopy: Bool = false
     ) throws -> [[Float]] {
+        let batchSize = inputs.count
+        guard batchSize > 0, batchSize == allRoutes.count else {
+            throw DistributedBackendError.invalidShape("routedQ4BatchPartial")
+        }
         if expertQ3Store != nil {
             var sliceByExpert: [Int: DistributedRoutedSlice] = [:]
             for s in uniqueSlices { sliceByExpert[s.route.expertID] = s }
@@ -4400,10 +4404,6 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 }
                 return try routedQ4Partial(layer: layer, input: input, slices: tokenSlices)
             }
-        }
-        let batchSize = inputs.count
-        guard batchSize > 0, batchSize == allRoutes.count else {
-            throw DistributedBackendError.invalidShape("routedQ4BatchPartial")
         }
         var descriptors: [PrefillExpertSliceDescriptor] = []
         descriptors.reserveCapacity(uniqueSlices.count)
@@ -4447,7 +4447,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             scratchExpertBatchBuffers = created
             batchBuffers = created
         }
-        batchBuffers.update(plan: plan)
+        try batchBuffers.update(plan: plan)
         let pb = try ensurePrefillBatchScratchBuffers()
         let xBuf = pb.input
         if !skipInputCopy {

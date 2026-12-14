@@ -740,7 +740,7 @@ extension PipelineStageFullEngine {
                 ))
         }
         let plan = try PrefillExpertBatchPlan(tokenRoutes: tokenRoutes, availableSlices: availableSlices)
-        scratch.expertBatchBuffers.update(plan: plan)
+        try scratch.expertBatchBuffers.update(plan: plan)
         return ioWaitVal
     }
 

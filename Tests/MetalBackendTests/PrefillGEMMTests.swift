@@ -295,6 +295,22 @@ final class PrefillGEMMTests: XCTestCase {
         XCTAssertEqual(Self.floats(output, count: 64), [Float](repeating: 0, count: 64))
     }
 
+    func testExpertBatchBuffersRejectPlanExceedingCapacity() throws {
+        let ctx = try XCTUnwrap(context)
+        let batch = try PrefillExpertBatchBuffers(
+            context: ctx, maxTokens: 1, maxTopK: 1, maxChannels: 128, hiddenDim: 64)
+        let slice = PrefillExpertSliceDescriptor(
+            gateUpByteOffset: 0, downByteOffset: 0, expertID: 1, channelCount: 128)
+        let plan = try PrefillExpertBatchPlan(
+            tokenRoutes: [
+                [PrefillExpertRoute(expertID: 1, routingWeight: 1)],
+                [PrefillExpertRoute(expertID: 1, routingWeight: 1)]
+            ],
+            availableSlices: [slice]
+        )
+        XCTAssertThrowsError(try batch.update(plan: plan))
+    }
+
     func testSlicedQ4ExpertBatchIsBitwiseDeterministicInTokenRouteOrder() throws {
         let ctx = try XCTUnwrap(context)
         var rng = SplitMix64(seed: 0xDE7)

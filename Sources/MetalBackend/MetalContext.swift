@@ -50,6 +50,16 @@ public enum MetalBackendError: Error, Sendable {
     case invalidShape(String)
 }
 
+private final class TicketBufferLifetime: @unchecked Sendable {
+    let buffer: MTLBuffer
+    let offset: Int
+
+    init(buffer: MTLBuffer, offset: Int) {
+        self.buffer = buffer
+        self.offset = offset
+    }
+}
+
 /// Shared Metal execution context for Plan V3 kernels (M2-1).
 public final class MetalContext: @unchecked Sendable {
     public let device: MTLDevice
@@ -673,12 +683,10 @@ public final class MetalContext: @unchecked Sendable {
     ) -> Bool {
         let ev = ticketBackingEvent(slot: slot)
         let evVal = nextTicketEventValue(slot: slot)
-        let slotRaw = UnsafeMutableRawPointer(
-            gpuTicketBuffer.contents().advanced(by: slot * Self.ticketSlotStride)
-        )
-        let rawAddr = Int(bitPattern: slotRaw)
-        ev.notify(ticketEventListener, atValue: evVal) { _, _ in
-            guard let ptr = UnsafeMutableRawPointer(bitPattern: rawAddr) else { return }
+        let lifetime = TicketBufferLifetime(
+            buffer: gpuTicketBuffer, offset: slot * Self.ticketSlotStride)
+        ev.notify(ticketEventListener, atValue: evVal) { [lifetime] _, _ in
+            let ptr = lifetime.buffer.contents().advanced(by: lifetime.offset)
             ptr.assumingMemoryBound(to: Atomic<UInt32>.self)
                 .pointee
                 .store(ticket, ordering: .releasing)
