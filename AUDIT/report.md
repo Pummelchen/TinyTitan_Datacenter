@@ -3,54 +3,53 @@
 ## 1. Scope, revision and coverage
 
 - **Reviewed revision:** working tree based on `4e8bd3015f03e5cb6f031b8bcb68e5764a760852` on local branch `audit/2026-12-14` (created from the `audit/2026-12-13` tip, which is the merge-base of `origin/main`). The pre-existing untracked `start-ttdd.sh` was reviewed as user work and left unmodified.
-- **Active first-party source/config denominator:** **308 files** — 133 `Sources/`, 90 `Tests/`, 52 non-test `tools/`, 16 `tools/tests/`, 17 benchmark source/config files.
-- **Coverage in this static cycle:** **308 complete**, **0 partial**, **0 not reviewed**. Per-file status, reviewer scope and reasons are in `AUDIT/coverage.md`.
+- **Active first-party source/config denominator:** **306 files** — 131 `Sources/`, 90 `Tests/`, 52 non-test `tools/`, 16 `tools/tests/`, 17 benchmark source/config files.
+- **Coverage in this static cycle:** **306 complete**, **0 partial**, **0 not reviewed**. Per-file status, reviewer scope and reasons are in `AUDIT/coverage.md`.
 - **Material exclusions/gaps:** `legacy/pre-redesign/` (868 files, frozen archive), vendored implementations (provenance hash verification only), 118 documentation files (key claims cross-checked, not all prose), benchmark result data, model weights and media fixtures. These make the review **INCOMPLETE** as a full-repository coverage statement.
 
 No repository code, executable, script, test, benchmark, build, compiler, sanitizer, linter, formatter, package installer, container, VM, network service or deployment was run. **NO APPLICATION, BUILD OR TEST EXECUTION PERFORMED.**
 
 ## 2. Findings and dispositions
 
-The prior runtime-assisted audit ledger (tasks 0001–0043) is preserved. This static cycle added **88 tasks** (0044–0131), all with static evidence:
+The prior runtime-assisted audit ledger (tasks 0001–0043) is preserved. This static cycle added **91 tasks** (0044–0134), all with static evidence:
 
 | Severity | Tasks | DONE (STATIC) | OPEN | REPORTED (OWNER ACTION) |
 |---|---:|---:|---:|---:|
 | S0 | 0 | 0 | 0 | 0 |
-| S1 | 14 | 10 | 3 | 1 |
-| S2 | 44 | 15 | 27 | 2 |
-| S3 | 30 | 15 | 15 | 0 |
-| **Total** | **88** | **40** | **45** | **3** |
+| S1 | 14 | 13 | 0 | 1 |
+| S2 | 47 | 45 | 0 | 2 |
+| S3 | 30 | 30 | 0 | 0 |
+| **Total** | **91** | **88** | **0** | **3** |
 
-Confidence for the new tasks: 72 `PROVEN STATIC`, 16 `HIGH CONFIDENCE`, 0 `SUSPECTED`. The prior ledger additionally retains 42 `DONE` (legacy runtime-assisted) and 1 `BLOCKED` item (legacy `swift-nio` advisories, task 0009).
+Confidence for the new tasks: 75 `PROVEN STATIC`, 16 `HIGH CONFIDENCE`, 0 `SUSPECTED`. The prior ledger additionally retains 42 `DONE` (legacy runtime-assisted) and 1 `BLOCKED` item (legacy `swift-nio` advisories, task 0009).
 
-### Unresolved S0/S1 items (must be handled first)
+### Code-finding dispositions
 
-1. **0049 S1 — Batch prefill dispatches concurrent GDN kernels against duplicate per-stream state.** `Sources/Runtime/PipelineStageBatchExecutor.swift:442-484`; multiple tokens of one stream share the same in-place GDN conv/recurrent `MTLBuffer` while kernels run concurrently. Consequence: lost updates/wrong GDN outputs for `microBatch > 1`. Runtime verification required on nodes with a frozen parity gate.
-2. **0050 S1 — Batch QSA raw indexer state is overwritten before earlier tokens consume it.** `PipelineStageBatchExecutor.swift:601-655`. A batch crossing an `indexerCompressRatio` boundary can give earlier tokens slots already overwritten by later tokens; wrong keep masks, sparse attention and logits.
-3. **0051 S1/S2 — Expert slab pin generation is advanced before the prior half completes.** `PipelineStageBatchExecutor.swift:316-338,694-763`. Saturated caches can evict/overwrite experts still needed by an in-flight half.
-4. **0112 S1 (REPORTED OWNER ACTION) — Non-root L2 MAC-unavailable fallback.** `Sources/TB4NetC/TB4NetMessageChannel.c:1675-1708,1915-1935`. Verified MAC mismatch and missing endpoint-IP-on-interface now fail, but `getifaddrs` returning no link-layer address (-1, documented as possible for non-root) is still accepted via the hardcoded table. Owner must decide whether to require MAC visibility/root or explicitly authorize the fallback.
+All 88 new code/tooling/test findings marked `DONE (STATIC)` have been addressed and statically re-read; there are no `OPEN`, `ANALYZE`, or `PATCHED` tasks remaining in the new cycle. The three remaining new dispositions are owner actions:
 
-- **0087 (now DONE (STATIC)):** verified MAC mismatch and endpoint IPv4-on-interface are now fail-closed; the non-root MAC-unavailable fallback is split to owner-action S1 task 0112.
+- **0056 S2 (owner action):** `start-ttdd.sh` uses substring `pgrep` and does not verify process identity before TERM/KILL or confirm the launched process survived. The file is uncommitted user work and was not edited.
+- **0079 S2 (owner action):** The HTTP API is intentionally unauthenticated per `configs/opencode/README.md`; `start-ttdd.sh` binds `0.0.0.0` and `serve-pipeline` defaults to `0.0.0.0`. Owner must confirm trusted-network deployment or add firewall/auth/TLS/loopback policy.
+- **0112 S1 (owner action):** Non-root L2 MAC-unavailable fallback remains an owner decision; verified MAC mismatches and missing endpoint IPv4-on-interface now fail closed.
 
 The prior task 0009 remains blocked: 3 advisories in the frozen legacy `swift-nio 2.99.0` pin. It is not in the active release build; owner waiver or authorization is still needed.
 
-### Notable unresolved S2 items
+### Resolved S2/S3 work
 
-The ledger records 27 open S2 tasks (including follow-up 0110 for atomic Q3 publication, 0111 for direct NVMe request bounds and 0131 for atomic patch output). High-risk classes include: `serve-pipeline` request validation/fan-out state (`0063`), blocking/unbounded pipeline clients (`0064`), ANE placement verification gaps (`0067`), MTP cache/state/rollback consistency (`0068`), vision duration/transcode/memory bounds (`0077`), async NVMe/Metal I/O status and descriptor lifetime (`0078`), package/path TOCTOU and manifest-range validation (`0088`, `0089`), remote-shell environment interpolation (`0057`), prepare-snapshot publication/transport integrity (`0059`, `0060`), standalone C++ argument bounds (`0061`), and unauthenticated network exposure (`0079`, owner decision).
+All 47 S2 and 30 S3 findings in the new cycle are now `DONE (STATIC)`; the only S2 owner actions are 0056 and 0079 above. The fixes cover the batch GDN/QSA/pin-lifetime paths (0049–0051), prepare/publish integrity and transport (0059, 0060, 0134), serve-pipeline validation/backpressure/startup (0063, 0064, 0066, 0107), ANE placement and shared-gate artifacts (0067), MTP state/cache handling (0068), symmetric measurement (0072), JSON/tool/tokenizer contracts (0073), benchmark correctness (0074–0076, 0083), vision and NVMe/Metal I/O bounds (0077, 0078, 0111), package/path containment and atomic publication (0088, 0089, 0105, 0110, 0131), claimed-I/O/GPU-status/precommit cleanup (0092, 0094, 0095, 0104), BPF lifetime/record parsing (0096, 0097), shell quoting/cleanup (0057, 0058), expert-cache admission (0108, 0132), ANE exporter coverage (0133), and the test-oracle defects (0119–0130).
 
 ### Test and diagnostic gaps
 
-The follow-up test-gap review records 12 test-correctness/coverage defects (0119–0130): zero-fixture prefill expert-union tests, sleep-based orchestration and prefetch assertions, an incorrect independent GDN oracle layout, weak MTP/BF16 and broadcast oracles, skipped tokenizer behavior tests, fixed loopback ports and inaccurate fixture errors. The standalone diagnostic review records six probe-only issues (0113–0118): the saturation receiver ignoring `--file`/hash comparison, missing finish acknowledgement, unacknowledged L2 jumbo claims, unverified IPv4 header checksums, an fd leak on bind failure and a potentially blocking accept. None is part of the production TTDD ring transport.
+The 12 test-correctness defects (0119–0130) and six probe-only issues (0113–0118) are all `DONE (STATIC)` except for the explicitly recorded residual notes in their ledger entries. The executor finite-scan skip branch in 0122 and the telemetry-polling synchronization in 0120 remain documented test limitations, not open code findings. No probe is part of the production TTDD ring transport.
 
 ### Owner-action items
 
 - **0056:** `start-ttdd.sh` uses substring `pgrep` and does not verify process identity before TERM/KILL or confirm the launched process survived. The file is uncommitted user work in this worktree, so it was not edited.
-- **0112:** Non-root MAC-unavailable L2 identity fallback remains an owner decision (see S1 item above and task 0112).
+- **0112:** Non-root MAC-unavailable L2 identity fallback remains an owner decision (the only owner-action S1 item).
 - **0079:** The HTTP API is intentionally unauthenticated per `configs/opencode/README.md`; `start-ttdd.sh` binds `0.0.0.0` and `serve-pipeline` defaults to `0.0.0.0`. Owner must confirm trusted-network deployment or add firewall/auth/TLS/loopback policy.
 
 ## 3. Static corrections made in this cycle (all DONE (STATIC), runtime NOT RUN)
 
-Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d524391337630395f013`**, **`c5a29b825c9990c5a10079ee0217e3feea9db528`**, **`e10d5866d548d6bcbdcc49dfafb93a123c970a7d`**, **`3d9661e8ce40679c9cd756e3e6aaf6139295104d`**, **`ea310a7cfda46d0becf84420c579749d0155a74b`**, **`588afec1a20b1309d3ad55a046eb9b70850a3e82`**, **`134d7405794697622c60032d051386fe65b7c3eb`** and **`a60ee2942d5df767be1e4533083d8496b49deb36`** on `audit/2026-12-14` (not pushed). The audit evidence is committed separately.
+Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d524391337630395f013`**, **`c5a29b825c9990c5a10079ee0217e3feea9db528`**, **`e10d5866d548d6bcbdcc49dfafb93a123c970a7d`**, **`3d9661e8ce40679c9cd756e3e6aaf6139295104d`**, **`ea310a7cfda46d0becf84420c579749d0155a74b`**, **`588afec1a20b1309d3ad55a046eb9b70850a3e82`**, **`134d7405794697622c60032d051386fe65b7c3eb`** and **`a60ee2942d5df767be1e4533083d8496b49deb36`** and **`a3340a9a046e9602883fc62a6d3ad47b1dced834`** on `audit/2026-12-14` (not pushed). The audit evidence is committed separately.
 
 | ID | Correction |
 |---|---|
@@ -95,6 +94,55 @@ Local code/config corrections are recorded in commits **`e35b1ed429ea299f0f51d52
 | 0127 | Capture tensor test reaches the tensor parser and asserts the invalidTensor error. |
 | 0130 | PLE test computes expected normalization independently over all channels. |
 
+| 0049 | Serializes GDN conv/recurrent state for duplicate-stream batches while keeping distinct-stream batches fast. |
+| 0050 | Snapshots each token’s raw QSA index ring before later tokens can overwrite it. |
+| 0051 | Re-pins the still-needed B(layer) experts across a ping-pong generation reset and fails closed on cache exhaustion. |
+| 0057 | Validates and quotes operator-derived values before remote shell interpolation. |
+| 0058 | Records and verifies launched PIDs; cleanup covers launch, readiness, response and fast-audit failures. |
+| 0059 | Publishes the model index last and validates complete snapshot/shard coverage before declaring a snapshot finished. |
+| 0060 | Enforces HTTPS/pinned revisions and requires a complete SHA-256 manifest for network weight downloads. |
+| 0063 | Validates serve-pipeline requests and isolates fan-out prefix pins, admission and token budgets. |
+| 0064 | Bounds pipeline connections, queue growth and slow-client writes; the batch loop no longer blocks on sockets. |
+| 0066 | Moves rank-0 tokenizer/server setup before the coordinated startup point and aborts workers on setup failure. |
+| 0067 | Verifies every ANE model operation and required stage, fails closed on missing/non-ANE placement, and adds the shared gate projection stage. |
+| 0068 | Rolls back failed MTP expert cache reads, restores full state on verification errors, validates Q4 IDs, and defines the post-reject advance hook. |
+| 0072 | Makes decode-measurement encoding failures symmetric across ranks by gathering fixed-width status frames before throwing. |
+| 0073 | Preserves JSON nulls/integers, keeps malformed tool blocks verbatim and validates tokenizer/template option shapes. |
+| 0074 | Derives ring destination addresses from topology and verifies source/destination size+SHA256 after rsync. |
+| 0075 | Repairs ANE/Metal benchmark qualification, shared-down padding, input initialization and CPU reference checks. |
+| 0076 | Closes test shortcuts that under-allocated KV8 state or skipped import failure checks. |
+| 0077 | Bounds video duration/fps/frame conversion, transcoder execution/output and image attention memory. |
+| 0078 | Checks async MTLIO completion before GPU handoff and keeps NVMe state alive for in-flight reads. |
+| 0080 | Closes tooling path-containment, digest-verification, helper-integrity and atomic-staging gaps. |
+| 0081 | Aligns protocol/media/SSE/assembly error shapes and removes local-path leakage; benchmark stages fail closed. |
+| 0082 | Removes the unreferenced partial PipelineStageBackend and PipelineParallelStage executors. |
+| 0083 | Replaces timing-dependent benchmark/test assertions with deterministic protocol/counter and synchronization checks. |
+| 0088 | Verifies overlay source bytes against the expected digest and publishes MTP overlays all-or-nothing. |
+| 0089 | Uses descriptor-based containment, binds local/cluster manifests, validates payload ranges and SSDAI numeric guards. |
+| 0092 | Tracks claimed background I/O, propagates fallback read failures and synchronizes before GPU use. |
+| 0094 | Checks command-buffer completion/error in production GPU consumers instead of reading output states. |
+| 0095 | Discards or drains pending precommitted/speculative command buffers on reset, restore and error. |
+| 0097 | Serializes BPF descriptor lifetime with concurrent I/O and rejects overlong interface names. |
+| 0104 | Treats statusSpin exact .completed as success and .error as failure. |
+| 0105 | Stages Q3 pipeline binaries/manifest in same-directory O_EXCL/O_NOFOLLOW temp files and publishes manifest last. |
+| 0107 | Rejects unknown/duplicate/invalid CLI options and avoids partial assembler output. |
+| 0108 | Fails expert-cache admission atomically when pinned slots cannot be evicted and preserves slot uniqueness. |
+| 0110 | Publishes ExpertQ3 binary/manifest with staged fsync/rename and binds the manifest to binary length/SHA-256. |
+| 0111 | Validates direct NVMe slice request offsets/counts, file bounds, off_t conversion, staging and destination limits. |
+| 0120 | Replaces sleep-based prefetch/orchestrator assertions with deterministic readiness/telemetry synchronization. |
+| 0121 | Fixes the independent GDN recurrence oracle layout and uses dense nonzero fixtures. |
+| 0122 | Asserts the production finite-reduction capability on real loopback/coordinated transports and adds failure-path coverage. |
+| 0123 | Uses nonzero per-part MTP fixtures and independent preFC/HC oracles. |
+| 0124 | Compares canonical cache JSON bytes and SHA-256 against a fixed golden value across processes. |
+| 0125 | Exercises real batch and scalar prefill paths and checkpoint-cache behavior. |
+| 0126 | Validates final-HC, sharded LM-head and owner-broadcast behavior with independent oracles. |
+| 0128 | Replaces installed-tokenizer skips with synthetic tokenizer/reasoning-template fixtures and adds re-anchor coverage. |
+| 0129 | Uses ephemeral loopback ports and deterministic synchronization instead of fixed ports/long deadlines. |
+| 0131 | Stages patch_promoted output files and publishes the new package atomically. |
+| 0132 | Preflight all pending misses and free/evictable slots, validate expert entries, then mutate slot state. |
+| 0133 | Require contiguous coverage from the first placement offset through exactly rows, rejecting gaps/overlaps/global-offset assumptions. |
+| 0134 | Require every shard 1..M and require the index weight_map shard set to equal the directory’s finished N-of-M shards. |
+
 ### Tests edited or added as source (NEVER EXECUTED)
 
 - `Tests/RuntimeTests/OpenAIServiceTransportTests.swift`: client-reset-before-request acceptance test.
@@ -107,21 +155,23 @@ The expected before/after outcomes above are reasoned predictions, not observed 
 
 ## 4. Remaining gaps and limitations
 
-- All 308 active first-party source/config files are reviewed (288 complete, 0 partial, 0 not reviewed in the earlier checkpoint; the follow-up test/probe review closed the remaining 17 files). Remaining gaps are documentation prose, legacy archive, vendored implementation, benchmark data/media and a few auxiliary metadata files, as catalogued in `AUDIT/coverage.md`.
-- Documentation, legacy archive, vendored implementation, benchmark data and binary media were not line-by-line reviewed.
-- All runtime behavior, effective compiler/linter enforcement, Metal/ANE behavior, BPF/kernel behavior, concurrency, filesystem races, crash consistency and performance remain unverified.
+- All 306 active first-party source/config files are reviewed (`AUDIT/coverage.md`): 131 `Sources/`, 90 `Tests/`, 52 non-test `tools/`, 16 `tools/tests/` and 17 benchmark source/config files.
+- Explicit exclusions remain: `legacy/pre-redesign/` (868 frozen files), vendored implementations (provenance hash verification only), documentation prose (claims cross-checked, not all prose), benchmark result data, model weights and media fixtures. These are outside the active denominator.
+- All runtime behavior, compiler/linter enforcement, Metal/ANE behavior, BPF/kernel behavior, concurrency, filesystem races, crash consistency and performance remain unverified. The static corrections themselves have no build or test evidence.
+- Residual limits recorded during remediation: `serve_ab` intentionally preserves active ranks on a request-transport failure (documented contract/test); network installs require a complete `--sha256-manifest` and no manifest is shipped in this checkout; the `MTPK1Transaction` post-reject advance hook has no in-repo production caller; `PipelineQ3Packer` publishes manifest-last but is not a directory-atomic multi-file commit; the NVMe async path now performs a checked CPU wait before GPU handoff, removing the previous zero-stall event-wait queueing; the 0122 executor skip branch is not separately covered; the new `ANEPrefillStage.moeSharedGateProj` requires regenerated ANE artifacts; and 0056/0079/0112/0009 remain owner/legacy items.
 - The static corrections themselves have no build/test evidence; cold diff review reduces but does not eliminate compile or logic risk.
 
 ## 5. Required verification before release (owner-run, separately authorized)
 
 1. Reconcile/fetch `main` and resolve the untracked `start-ttdd.sh` ownership before publishing any audit commit; do not force-push or merge from this branch.
 2. Run the Swift build (Debug/Release), full test suites, strict SwiftLint/swift-format, strict C99 compilation and sanitizers, Python/Ruff tests, and the existing Semgrep/OSV/gitleaks baselines.
-3. Exercise the corrected HTTP/SSE disconnect paths, invalid host/CLI parsing, pipeline prompt length limits, QSA batch binding, speculative-router high-layer chunks, route validation and prepare-snapshot path rejection.
-4. Reproduce and fix the three open S1 items (0049–0051) with frozen-parity and Metal-validation tests; resolve owner items 0056/0079/0112, open S2 0110/0111 and legacy advisory 0009.
-5. Re-review every static correction after compilation and with targeted integration tests; update the ledger statuses and GitHub wiki/tracker only after those are green.
+3. Exercise every corrected path, including the batch GDN/QSA/pin state, MTP rollback, measurement status frames, JSON/tool/tokenizer contracts, BPF lifetime/record parsing, NVMe/MTLIO async errors, serve/pipeline request and startup paths, package containment/publication, shell quoting/cleanup, prepare-snapshot integrity, and benchmark oracles.
+4. Regenerate the ANE prefill artifact set with the new `moeSharedGateProj` stage and rerun the ANE integration/qualification tests.
+5. Resolve owner items 0056, 0079 and 0112, and the legacy `swift-nio` advisory task 0009; then re-read every static correction against the compiled/tested tree.
+6. Update the ledger statuses and GitHub wiki/tracker only after those are green.
 
 ## 6. Conclusion
 
-**STATIC REVIEW INCOMPLETE.** The active source tree was substantially reviewed and 40 static corrections were made; all active source/test files were reviewed, but documentation/legacy/vendor gaps remain and 45 findings are still open (including three open S1 items and one owner-action S1 item). **Release readiness is NOT VERIFIED.** Static evidence alone does not establish successful builds, passing tests, zero vulnerabilities, runtime correctness or safe deployment.
+**STATIC REVIEW COMPLETE for the active first-party source/test scope.** All 306 active files were reviewed and all 134 ledger tasks are dispositioned: the new static cycle has **88 `DONE (STATIC)`**, **3 `REPORTED (OWNER ACTION)`**, and **0 `OPEN`/`PATCHED`**; the prior cycle retains 42 `DONE` and 1 `BLOCKED` legacy advisory. The explicit documentation/legacy/vendor/benchmark-data/media exclusions remain, and owner actions remain for 0056, 0079 and 0112. **Release readiness is NOT VERIFIED.** Static evidence alone does not establish successful builds, passing tests, zero vulnerabilities, runtime correctness or safe deployment.
 
 **NO APPLICATION, BUILD OR TEST EXECUTION PERFORMED.**

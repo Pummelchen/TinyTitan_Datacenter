@@ -2,7 +2,7 @@
 
 Reviewed revision: working tree based on `4e8bd301` on local branch `audit/2026-12-14`; untracked `start-ttdd.sh` inspected separately.
 
-This denominator contains the active first-party source tree: 133 `Sources/` files, 90 `Tests/` files, 52 non-test `tools/` files, 16 `tools/tests/` files and 17 benchmark source/config files (308 files). Benchmark result data, model weights, media fixtures, vendored code, documentation prose and the retired `legacy/` tree are catalogued separately below.
+This denominator contains the active first-party source tree: 131 `Sources/` files, 90 `Tests/` files, 52 non-test `tools/` files, 16 `tools/tests/` files and 17 benchmark source/config files (306 files). Benchmark result data, model weights, media fixtures, vendored code, documentation prose and the retired `legacy/` tree are catalogued separately below.
 
 Status is **review depth in this static cycle**, not whether a finding was fixed. All reviews were manual source reading plus targeted reference checks; no application, compiler, test, sanitizer, script or repository tool was executed.
 
@@ -10,12 +10,12 @@ Status is **review depth in this static cycle**, not whether a finding was fixed
 
 | Tier | Files |
 |---|---:|
-| A | 153 |
+| A | 151 |
 | C | 155 |
 
 | Status | Files |
 |---|---:|
-| COMPLETE | 308 |
+| COMPLETE | 306 |
 | NOT REVIEWED | 0 |
 | PARTIAL | 0 |
 
@@ -23,7 +23,7 @@ Status is **review depth in this static cycle**, not whether a finding was fixed
 
 | Tier | Status | Files |
 |---|---|---:|
-| A | COMPLETE | 153 |
+| A | COMPLETE | 151 |
 | A | NOT REVIEWED | 0 |
 | A | PARTIAL | 0 |
 | C | COMPLETE | 155 |
@@ -144,8 +144,6 @@ Status is **review depth in this static cycle**, not whether a finding was fixed
 | `Sources/Runtime/MTPQ4ExpertStore.swift` | A | COMPLETE |  |
 | `Sources/Runtime/NVMeSliceReader.swift` | A | COMPLETE |  |
 | `Sources/Runtime/PersistentStateJournal.swift` | A | COMPLETE |  |
-| `Sources/Runtime/PipelineParallelStage.swift` | A | COMPLETE |  |
-| `Sources/Runtime/PipelineStageBackend.swift` | A | COMPLETE |  |
 | `Sources/Runtime/PipelineStageBatchExecutor.swift` | A | COMPLETE |  |
 | `Sources/Runtime/PipelineStageFullEngine.swift` | A | COMPLETE |  |
 | `Sources/Runtime/PredictivePrefetcher.swift` | A | COMPLETE |  |
