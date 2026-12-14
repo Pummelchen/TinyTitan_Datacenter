@@ -55,15 +55,35 @@ if [[ ! -d "$PACKAGES/node$((rank + 1))" ]]; then
   exit 1
 fi
 
-if pgrep -f "ttdd serve --rank ${rank}" >/dev/null 2>&1; then
-  echo "TTDD rank $rank is already running"
-  pgrep -af "ttdd serve --rank ${rank}"
-  exit 0
-fi
+stop_existing() {
+  local pids=($(pgrep -f "ttdd serve --rank ${rank}" || true))
+  if [[ ${#pids[@]} -eq 0 ]]; then
+    echo "no running TTDD rank $rank"
+    return
+  fi
+
+  echo "stopping TTDD rank $rank: ${pids[*]}"
+  kill -TERM "${pids[@]}" 2>/dev/null || true
+  for _ in {1..20}; do
+    local alive=()
+    for pid in "${pids[@]}"; do
+      kill -0 "$pid" 2>/dev/null && alive+=("$pid")
+    done
+    [[ ${#alive[@]} -eq 0 ]] && return
+    sleep 0.5
+  done
+
+  echo "forcing TTDD rank $rank to stop"
+  kill -KILL "${alive[@]}" 2>/dev/null || true
+  sleep 0.5
+}
+
+stop_existing
 
 mkdir -p "$LOG_DIR"
 LOG="$LOG_DIR/ttdd-rank${rank}.log"
 PIDFILE="$LOG_DIR/ttdd-rank${rank}.pid"
+rm -f "$PIDFILE"
 : > "$LOG"
 
 cd "$ROOT"
