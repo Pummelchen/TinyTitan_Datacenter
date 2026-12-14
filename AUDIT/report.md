@@ -7,7 +7,7 @@
 - **Coverage in this static cycle:** **305 complete**, **0 partial**, **0 not reviewed**. Per-file status, reviewer scope and reasons are in `AUDIT/coverage.md`.
 - **Material exclusions/gaps:** `legacy/pre-redesign/` (868 files, frozen archive), vendored implementations (provenance hash verification only), 118 documentation files (key claims cross-checked, not all prose), benchmark result data, model weights and media fixtures. These make the review **INCOMPLETE** as a full-repository coverage statement.
 
-No TTDD application, Swift build, test suite, sanitizer, linter, formatter, benchmark or deployment was run. Post-review residual remediation used the public HF tree API for the shipped manifest and the Python ANE exporter plus `xcrun coremlcompiler` for the local ANE artifact. **NO TTDD APPLICATION OR TEST EXECUTION PERFORMED.**
+During the static-review pass no TTDD application, Swift build, test suite, sanitizer, linter, formatter or benchmark was run. Post-review verification later built the release binary on node1, deployed it to all four nodes, and ran the canonical serving benchmark (§7). The full Swift test suite and sanitizers remain unrun. Post-review residual remediation also used the public HF tree API for the shipped manifest and the Python ANE exporter plus `xcrun coremlcompiler` for the local ANE artifact.
 
 ## 2. Findings and dispositions
 
@@ -161,14 +161,14 @@ The expected before/after outcomes above are reasoned predictions, not observed 
 
 - All 305 active first-party source/config files are reviewed (`AUDIT/coverage.md`): 129 `Sources/`, 89 `Tests/`, 53 non-test `tools/`, 16 `tools/tests/` and 17 benchmark source/config files.
 - Explicit exclusions remain: `legacy/pre-redesign/` (868 frozen files), vendored implementations (provenance hash verification only), documentation prose (claims cross-checked, not all prose), benchmark result data, model weights and media fixtures. These are outside the active denominator.
-- All runtime behavior, compiler/linter enforcement, Metal/ANE behavior, BPF/kernel behavior, concurrency, filesystem races, crash consistency and performance remain unverified. The static corrections themselves have no build or test evidence.
+- The static review did not verify runtime behavior, compiler enforcement, Metal/ANE behavior, BPF/kernel behavior, concurrency, filesystem races, crash consistency and performance. Post-review verification did complete a release build and one canonical serving benchmark (§7); the full Swift test suite, sanitizers, linters and broader runtime gates remain unverified.
 - The documented residual limits from the previous pass were closed: the pinned network revision now defaults to the shipped `tools/qwen38_shards.sha256.json` manifest (custom revisions still require an explicit `--sha256-manifest`); the ANE shared-gate exporter was fixed and the local `moeSharedGateProj` artifact regenerated; `serve_ab` stops launched ranks on request-transport failure; the unused `MTPK1Transaction` utility was removed; `PipelineQ3Packer` publishes through a directory-swap transaction; and the 0122 finite-validation skip branch is directly tested. The NVMe async path now performs a checked CPU wait before GPU handoff, replacing zero-stall event-wait queueing.
-- The static corrections themselves have no build/test evidence; cold diff review reduces but does not eliminate compile or logic risk.
+- The static corrections now have one successful release-build compilation and one canonical benchmark (§7); full test-suite, sanitizer and regression evidence remains absent.
 
 ## 5. Required verification before release (owner-run, separately authorized)
 
 1. Reconcile/fetch `main`; this audit branch now includes the previously untracked `start-ttdd.sh` owner-action fix. Do not force-push or merge from this branch.
-2. Run the Swift build (Debug/Release), full test suites, strict SwiftLint/swift-format, strict C99 compilation and sanitizers, Python/Ruff tests, and the existing Semgrep/OSV/gitleaks baselines.
+2. Run the full test suites, strict SwiftLint/swift-format, strict C99 compilation and sanitizers, Python/Ruff tests, and the existing Semgrep/OSV/gitleaks baselines (the Release build was completed in §7; Debug and full tests remain).
 3. Exercise every corrected path, including the batch GDN/QSA/pin state, MTP rollback, measurement status frames, JSON/tool/tokenizer contracts, BPF lifetime/record parsing, NVMe/MTLIO async errors, serve/pipeline request and startup paths, package containment/publication, shell quoting/cleanup, prepare-snapshot integrity, and benchmark oracles.
 4. Run the updated ANE packaging on the node artifact sets (the local `moeSharedGateProj` fixture has been regenerated) and rerun the ANE integration/qualification tests.
 5. Verify the restart identity/startup checks, the loopback default plus explicit trusted-LAN opt-in, and the non-root MAC fail-closed behavior; verify the shipped SHA-256 manifest, the directory-atomic Q3 publication, and the legacy `swift-nio 2.100.0` pin; then re-read every static correction against the compiled/tested tree.
@@ -178,4 +178,15 @@ The expected before/after outcomes above are reasoned predictions, not observed 
 
 **STATIC REVIEW COMPLETE for the active first-party source/test scope.** All 305 active files were reviewed and all 134 ledger tasks are dispositioned: the new static cycle has **91 `DONE (STATIC)`**, **0 `REPORTED (OWNER ACTION)`**, and **0 `OPEN`/`PATCHED`**; the prior cycle retains 42 `DONE` and 1 `DONE (STATIC)` legacy advisory (task 0009). The explicit documentation/legacy/vendor/benchmark-data/media exclusions remain, but no ledger tasks are open or blocked. **Release readiness is NOT VERIFIED.** Static evidence alone does not establish successful builds, passing tests, zero vulnerabilities, runtime correctness or safe deployment.
 
-**NO TTDD APPLICATION, BUILD OR TEST EXECUTION PERFORMED.**
+
+
+## 7. Post-review runtime verification (2026-12-15)
+
+- **Build:** `tools/build_m2_release.py` on node1 from `audit/2026-12-14` commit `19247b9c1959526a945a50f4e7db0992218ca86b`; artifact `bin/ttdd` SHA-256 `1444388fa57fe556809f578dfd2e00864994a9a377622a5b5adcae5d4121fa52`. The receipt and binary were deployed identically to node1–node4.
+- **Build/runtime integration fixes made during verification:** `19dfc19c` (`try?`/drain result warnings, missing `Core` import, duplicate `manifestData`, `CacheReservation` argument order), `9485dbc8` (non-root MAC identity via SystemConfiguration), `a3dd7bd9` and `19247b9c` (accept macOS BPF `bh_hdrlen=18` vs padded `sizeof=20`, and an unpadded final BPF record).
+- **Benchmark:** exact canonical prompt `difference swift vs c++ in detail in 10 chapters`, `POST /v1/chat/completions`, `stream: true`, `max_tokens: 512`, prompt 64 tokens. Client TTFT **5,431.04 ms** (headers 54.06 ms), server prefill **5,369.18 ms**, decode **10.85 tok/s** (`92.19 ms/tok`), completion 512 tokens, client wall 52,542.74 ms. `ane_pf=0`.
+- **Resources:** after the run, node1 swap used 53.06 MiB, node2 0.25 MiB, node3/node4 0.00 MiB.
+- **Response note:** the 512-token cap was reached; the companion non-stream check returned `reasoning_content` (2,168 chars) and an empty `content`, so this is a timing run, not a complete 10-chapter answer.
+- **Scope of runtime evidence:** one canonical benchmark and ring startup were exercised. The full Swift test suite, sanitizers, strict lint/format gates, ANE integration and broader correctness/qualification suites were not run. **Release readiness remains NOT VERIFIED.**
+
+**The post-review release build and canonical serving benchmark were executed (§7); the full Swift test suite, sanitizers and broader runtime gates remain NOT RUN.**
