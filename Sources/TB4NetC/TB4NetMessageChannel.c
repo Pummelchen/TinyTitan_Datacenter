@@ -1697,6 +1697,28 @@ static int wt_interface_mac_matches(const char *ifname, const uint8_t expected[6
   return result;
 }
 
+/* Verify that the endpoint address in the permanent table is actually assigned
+ * to the interface named by that table entry.  A renamed NIC or an address
+ * moved to another interface must not silently open a production ring link. */
+static int wt_interface_ipv4_matches(const char *ifname, const char *expected_ip) {
+  struct in_addr expected;
+  if (inet_pton(AF_INET, expected_ip, &expected) != 1) return 0;
+  struct ifaddrs *entries = NULL;
+  if (getifaddrs(&entries) != 0) return 0;
+  int result = 0;
+  for (struct ifaddrs *entry = entries; entry != NULL; entry = entry->ifa_next) {
+    if (entry->ifa_addr == NULL || entry->ifa_addr->sa_family != AF_INET) continue;
+    if (strncmp(entry->ifa_name, ifname, IFNAMSIZ) != 0) continue;
+    const struct sockaddr_in *address = (const struct sockaddr_in *)entry->ifa_addr;
+    if (address->sin_addr.s_addr == expected.s_addr) {
+      result = 1;
+      break;
+    }
+  }
+  freeifaddrs(entries);
+  return result;
+}
+
 static int wt_open_l2_fd(const char *ifname, u_int *actual_length) {
   char device[32];
   int fd = -1;
@@ -1913,9 +1935,19 @@ int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
       return wt_open_io_failure(channel, EINVAL);
     }
     int mac_check = wt_interface_mac_matches(local_endpoint->ifname, local_endpoint->mac);
-    if (mac_check == 0 && getenv("TTDD_TB4_TRACE_IO") != NULL) {
-      fprintf(stderr, "TB4IO NIC identity mismatch ifname=%s ip=%s\n", local_endpoint->ifname,
-              local_host);
+    if (mac_check == 0) {
+      if (getenv("TTDD_TB4_TRACE_IO") != NULL) {
+        fprintf(stderr, "TB4IO NIC identity mismatch ifname=%s ip=%s\n", local_endpoint->ifname,
+                local_host);
+      }
+      return wt_open_io_failure(channel, EINVAL);
+    }
+    if (wt_interface_ipv4_matches(local_endpoint->ifname, local_endpoint->ip) != 1) {
+      if (getenv("TTDD_TB4_TRACE_IO") != NULL) {
+        fprintf(stderr, "TB4IO endpoint address not on interface ifname=%s ip=%s\n",
+                local_endpoint->ifname, local_host);
+      }
+      return wt_open_io_failure(channel, EINVAL);
     }
     channel->transport = WT_TRANSPORT_L2;
     snprintf(channel->ifname, sizeof(channel->ifname), "%s", local_endpoint->ifname);
