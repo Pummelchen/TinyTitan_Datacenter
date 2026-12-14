@@ -137,7 +137,7 @@ The tokenizer-only check passed, but the next integrated attempt revealed that t
 
 ### Execution ban compliance
 
-**During the static-review pass, no TTDD application, Swift build, test suite, sanitizer, benchmark or runtime verification was performed.** Post-review residual remediation used the HF tree API and the Python/CoreML ANE conversion path; post-review runtime verification then built the release binary on node1, deployed it to node1–node4 and ran the canonical serving benchmark (report §7). The full Swift test suite, sanitizers, strict lint/format gates and broader runtime verification remain **NOT RUN**.
+**During the static-review pass, no TTDD application, Swift build, test suite, sanitizer, benchmark or runtime verification was performed.** Post-review residual remediation used the HF tree API and the Python/CoreML ANE conversion path; post-review runtime verification then built the release binary on node1, deployed it to node1–node4 and ran the canonical serving benchmark (report §7). The full Swift test suite, sanitizers, swift-format and broader runtime verification remain **NOT RUN**; the release build itself passed its strict SwiftLint gate.
 
 ### Static-only limitations
 

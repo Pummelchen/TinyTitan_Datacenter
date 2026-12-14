@@ -168,7 +168,7 @@ The expected before/after outcomes above are reasoned predictions, not observed 
 ## 5. Required verification before release (owner-run, separately authorized)
 
 1. Reconcile/fetch `main`; this audit branch now includes the previously untracked `start-ttdd.sh` owner-action fix. Do not force-push or merge from this branch.
-2. Run the full test suites, strict SwiftLint/swift-format, strict C99 compilation and sanitizers, Python/Ruff tests, and the existing Semgrep/OSV/gitleaks baselines (the Release build was completed in §7; Debug and full tests remain).
+2. Run the full test suites, swift-format, strict C99 compilation and sanitizers, Python/Ruff tests, and the existing Semgrep/OSV/gitleaks baselines (the Release build and strict SwiftLint were completed in §7; Debug, swift-format and full tests remain).
 3. Exercise every corrected path, including the batch GDN/QSA/pin state, MTP rollback, measurement status frames, JSON/tool/tokenizer contracts, BPF lifetime/record parsing, NVMe/MTLIO async errors, serve/pipeline request and startup paths, package containment/publication, shell quoting/cleanup, prepare-snapshot integrity, and benchmark oracles.
 4. Run the updated ANE packaging on the node artifact sets (the local `moeSharedGateProj` fixture has been regenerated) and rerun the ANE integration/qualification tests.
 5. Verify the restart identity/startup checks, the loopback default plus explicit trusted-LAN opt-in, and the non-root MAC fail-closed behavior; verify the shipped SHA-256 manifest, the directory-atomic Q3 publication, and the legacy `swift-nio 2.100.0` pin; then re-read every static correction against the compiled/tested tree.
@@ -187,6 +187,6 @@ The expected before/after outcomes above are reasoned predictions, not observed 
 - **Benchmark:** exact canonical prompt `difference swift vs c++ in detail in 10 chapters`, `POST /v1/chat/completions`, `stream: true`, `max_tokens: 512`, prompt 64 tokens. Client TTFT **5,431.04 ms** (headers 54.06 ms), server prefill **5,369.18 ms**, decode **10.85 tok/s** (`92.19 ms/tok`), completion 512 tokens, client wall 52,542.74 ms. `ane_pf=0`.
 - **Resources:** after the run, node1 swap used 53.06 MiB, node2 0.25 MiB, node3/node4 0.00 MiB.
 - **Response note:** the 512-token cap was reached; the companion non-stream check returned `reasoning_content` (2,168 chars) and an empty `content`, so this is a timing run, not a complete 10-chapter answer.
-- **Scope of runtime evidence:** one canonical benchmark and ring startup were exercised. The full Swift test suite, sanitizers, strict lint/format gates, ANE integration and broader correctness/qualification suites were not run. **Release readiness remains NOT VERIFIED.**
+- **Scope of runtime evidence:** one canonical benchmark and ring startup were exercised. `swiftlint lint --strict` passed as part of the release build; the full Swift test suite, sanitizers, swift-format, ANE integration and broader correctness/qualification suites were not run. **Release readiness remains NOT VERIFIED.**
 
 **The post-review release build and canonical serving benchmark were executed (§7); the full Swift test suite, sanitizers and broader runtime gates remain NOT RUN.**
