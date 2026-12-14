@@ -19,6 +19,7 @@
 #include <pthread/qos.h>
 #include <sched.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1603,7 +1604,9 @@ static void *wt_receiver_main(void *argument) {
                   "TB4IO BPF-record ifname=%s offset=%zd length=%zd hdrlen=%zu caplen=%zu\n",
                   channel->ifname, offset, length, header_length, captured);
         }
-        if (header_length < sizeof(struct bpf_hdr) || header_length > remaining ||
+        size_t minimum_header =
+            offsetof(struct bpf_hdr, bh_hdrlen) + sizeof(bpf->bh_hdrlen);
+        if (header_length < minimum_header || header_length > remaining ||
             captured > remaining - header_length) {
           receiver_error = EPROTO;
           goto finished;
