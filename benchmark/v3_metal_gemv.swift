@@ -1,6 +1,16 @@
 import Foundation
 import Metal
 
+enum ProbeError: Error {
+    case unavailable(String)
+    case commandFailed
+}
+
+func require<T>(_ value: T?, _ name: String) throws -> T {
+    guard let value else { throw ProbeError.unavailable(name) }
+    return value
+}
+
 // Reproducible M2 Metal benchmark for TTDD Plan V3 (Qwen 3.8 Flash Next `--bits 4 --rest-8bit`).
 // Measures affine group-64 Q8 dense GEMVs and Q4 routed expert GEMVs (both naive sliced and
 // mandatory fused 10-expert-in-one-grid dispatch) while rotating over >48 MiB banks to defeat SLC.
@@ -108,7 +118,7 @@ kernel void gemv_q4_g64(
 
 guard let dev = MTLCreateSystemDefaultDevice(),
       let queue = dev.makeCommandQueue() else {
-    fatalError("No Metal device available")
+    throw ProbeError.unavailable("Metal device or command queue")
 }
 
 print(String(
@@ -120,8 +130,8 @@ print(String(
 ))
 
 let lib = try dev.makeLibrary(source: msl, options: nil)
-let psoQ8 = try dev.makeComputePipelineState(function: lib.makeFunction(name: "gemv_q8_g64")!)
-let psoQ4 = try dev.makeComputePipelineState(function: lib.makeFunction(name: "gemv_q4_g64")!)
+let psoQ8 = try dev.makeComputePipelineState(function: require(lib.makeFunction(name: "gemv_q8_g64"), "compute function"))
+let psoQ4 = try dev.makeComputePipelineState(function: require(lib.makeFunction(name: "gemv_q4_g64"), "compute function"))
 
 struct OpSpec {
     let name: String
@@ -149,17 +159,17 @@ let ops: [OpSpec] = [
     OpSpec(name: "V3_Fused10_gate_up (Q4)",  M: 3200,  K: 2560,  bits: 4, countPerToken: 48),
 ]
 
-func benchOp(_ op: OpSpec) -> (gpuUs: Double, bwGiBs: Double) {
+@MainActor func benchOp(_ op: OpSpec) throws -> (gpuUs: Double, bwGiBs: Double) {
     let wBytes = op.M * op.K * op.bits / 8
     let sBytes = op.M * (op.K / 64) * 2
     let totalOne = wBytes + 2 * sBytes
     let bankCount = max(2, min(64, (48 * 1024 * 1024) / max(1, totalOne) + 1))
 
-    let wBufs = (0..<bankCount).map { _ in dev.makeBuffer(length: wBytes, options: .storageModeShared)! }
-    let sBufs = (0..<bankCount).map { _ in dev.makeBuffer(length: sBytes, options: .storageModeShared)! }
-    let bBufs = (0..<bankCount).map { _ in dev.makeBuffer(length: sBytes, options: .storageModeShared)! }
-    let xBuf = dev.makeBuffer(length: op.K * 4, options: .storageModeShared)!
-    let yBuf = dev.makeBuffer(length: op.M * 4, options: .storageModeShared)!
+    let wBufs = try (0..<bankCount).map { _ in try require(dev.makeBuffer(length: wBytes, options: .storageModeShared), "wBufs") }
+    let sBufs = try (0..<bankCount).map { _ in try require(dev.makeBuffer(length: sBytes, options: .storageModeShared), "sBufs") }
+    let bBufs = try (0..<bankCount).map { _ in try require(dev.makeBuffer(length: sBytes, options: .storageModeShared), "bBufs") }
+    let xBuf = try require(dev.makeBuffer(length: op.K * 4, options: .storageModeShared), "xBuf")
+    let yBuf = try require(dev.makeBuffer(length: op.M * 4, options: .storageModeShared), "yBuf")
 
     let pso = op.bits == 8 ? psoQ8 : psoQ4
     var mU32 = UInt32(op.M)
@@ -169,8 +179,8 @@ func benchOp(_ op: OpSpec) -> (gpuUs: Double, bwGiBs: Double) {
     let iters = max(bankCount, 32)
     var samples: [Double] = []
     for run in 0..<8 {
-        let cb = queue.makeCommandBuffer()!
-        let enc = cb.makeComputeCommandEncoder()!
+        let cb = try require(queue.makeCommandBuffer(), "cb")
+        let enc = try require(cb.makeComputeCommandEncoder(), "enc")
         enc.setComputePipelineState(pso)
         for i in 0..<iters {
             let bi = i % bankCount
@@ -189,6 +199,7 @@ func benchOp(_ op: OpSpec) -> (gpuUs: Double, bwGiBs: Double) {
         enc.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
+        guard cb.status == .completed else { throw ProbeError.commandFailed }
         if run > 0 {
             samples.append((cb.gpuEndTime - cb.gpuStartTime) * 1e6 / Double(iters))
         }
@@ -202,10 +213,10 @@ func benchOp(_ op: OpSpec) -> (gpuUs: Double, bwGiBs: Double) {
 print("\nOperator                 |   Shape      | Bits |  us/op |  GiB/s | Calls/tok |  ms/tok")
 print("-------------------------+--------------+------+--------+--------+-----------+--------")
 for op in ops {
-    let (us, bw) = benchOp(op)
+    let (us, bw) = try benchOp(op)
     let msTok = us * Double(op.countPerToken) / 1000.0
     print(String(
-        format: "%-24s | %5dx%-5d |  Q%-2d | %6.1f | %6.2f | %9d | %7.2f",
-        (op.name as NSString).utf8String!, op.M, op.K, op.bits, us, bw, op.countPerToken, msTok
+        format: "%@ | %5dx%-5d |  Q%-2d | %6.1f | %6.2f | %9d | %7.2f",
+        op.name.padding(toLength: max(24, op.name.count), withPad: " ", startingAt: 0), op.M, op.K, op.bits, us, bw, op.countPerToken, msTok
     ))
 }
