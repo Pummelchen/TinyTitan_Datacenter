@@ -747,11 +747,28 @@
       "fix-summary": "Keep each allocated buffer in a local row immediately. Release failed rows through MetalContext.removeFromResidencySet before rethrowing. Successful rows retain GPU residency.",
       "evidence-after": "The isolated helper test failed with exit 3 before this change and returned 0 afterward for a failure in the second convolution allocation. The expected release set contains three buffers.  Final #0026 selection plus GDNSnapshotTests passed 208/208 per mode, no diagnostics. Reviewed publication order, error propagation, exact release set and retry. Strict lint clean on 236 Swift files.",
       "blocked-reason": ""
+    },
+    {
+      "id": "0042",
+      "severity": "S2",
+      "tier": "C",
+      "project": "TTDD",
+      "title": "Supply isolated tokenizer data for independent verification",
+      "category": "Offline tooling",
+      "status": "DONE",
+      "host": "node2",
+      "commit": "65ac97871f7d20e5c51e2ba4c7052e24cea677b9",
+      "file:line": "Tests/RuntimeTests/OpenAIServiceTransportTests.swift:65",
+      "discovered-by": "Expanded offline checks",
+      "evidence-before": "Node2 clean verification at b5350f04 failed the 208-pass gate: 204 passed, four tokenizer tests skipped because the installed tokenizer symlink has no target on node2. Do not repair a live model installation as part of this audit.",
+      "fix-summary": "Provide only tokenizer metadata under an isolated Foundation home on node2. Leave the live symlink and all test checks unchanged.",
+      "evidence-after": "All four fixture hashes matched node1. All 11 OpenAIServiceTransportTests passed with no skips, warnings or errors. No source changes since node1 convergence. Compared Semgrep input lists: the 145 additional files on node1 were all untracked.",
+      "blocked-reason": ""
     }
   ],
   "session_checkpoint": {
     "date": "2026-12-14",
-    "status": "Node1 focused checks and repeat convergence passed. Await independent focused verification on node2.",
+    "status": "Independent fixture verified. Repeat the entire focused verification from a fresh clone.",
     "code_commit": "c728f993f5b4f615c6f8bf168cda9c2d92a45639",
     "owner_exception": "Owner requested code checks without full model execution. Explicit focused filters replace the full-suite gate. Full-suite and equivalent coverage claims are unavailable. No test source changes.",
     "convergence": "The first sweep reopened #0040 and #0041. Repeating on c728f993 added zero tasks. All 1006 inputs verified. No production facade found. Protocol default no-ops have concrete production implementations. Localhost is a real server bind or test topology. API change: external callers of ensureGDNSnapshotSlots must now handle errors."
