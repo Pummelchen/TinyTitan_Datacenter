@@ -4,6 +4,27 @@ import XCTest
 @testable import TB4NetSwift
 
 final class BPFChannelTests: XCTestCase {
+    func testPermissionFailureSurvivesMissingDevices() throws {
+        XCTAssertThrowsError(try BPFChannel.openDescriptor(interface: "test") { index in
+            (-1, index == 1 ? EACCES : ENOENT)
+        }) { error in
+            guard case BPFChannelError.openFailed("test", EACCES) = error else {
+                return XCTFail("Permission failure lost: \(error)")
+            }
+        }
+        let fd = try BPFChannel.openDescriptor(interface: "test") { index in
+            index == 2 ? (7, 0) : (-1, EACCES)
+        }
+        XCTAssertEqual(fd, 7)
+    }
+
+    func testPaddedAndShortWrites() throws {
+        try BPFChannel.validateWrite(46, requested: 46)
+        try BPFChannel.validateWrite(60, requested: 46)
+        XCTAssertThrowsError(try BPFChannel.validateWrite(45, requested: 46))
+        XCTAssertThrowsError(try BPFChannel.validateWrite(0, requested: 46))
+    }
+
     func testReceiveDrainsAllMatchingRecordsFromOneReadInOrder() throws {
         let local: [UInt8] = [1, 2, 3, 4, 5, 6]
         let peer: [UInt8] = [6, 5, 4, 3, 2, 1]

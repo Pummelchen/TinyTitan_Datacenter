@@ -38,6 +38,25 @@ public final class BPFChannel: @unchecked Sendable {
         self.etherType = etherType
     }
 
+    static func openDescriptor(
+        interface: String, attempt: (Int) -> (Int32, Int32)
+    ) throws -> Int32 {
+        var failure = ENOENT
+        for index in 0..<256 {
+            let (fd, code) = attempt(index)
+            if fd >= 0 { return fd }
+            if code == EACCES || failure == ENOENT || failure == EBUSY && code != ENOENT {
+                failure = code
+            }
+        }
+        throw BPFChannelError.openFailed(interface, failure)
+    }
+
+    static func validateWrite(_ written: Int, requested: Int) throws {
+        // BPF can report the padded Ethernet frame size.
+        guard written >= requested else { throw BPFChannelError.writeFailed(EIO) }
+    }
+
     public static func open(
         interface: String,
         localMAC: [UInt8],
@@ -45,16 +64,12 @@ public final class BPFChannel: @unchecked Sendable {
         etherType: UInt16 = 0x88B5
     ) throws -> BPFChannel {
         guard localMAC.count == 6, peerMAC.count == 6 else { throw BPFChannelError.invalidFrame }
-        var descriptor: Int32 = -1
-        for index in 0..<256 {
-            let candidate = "/dev/bpf\(index)".withCString { Darwin.open($0, O_RDWR) }
-            if candidate >= 0 {
-                descriptor = candidate
-                break
+        let descriptor = try openDescriptor(interface: interface) { index in
+            "/dev/bpf\(index)".withCString { path in
+                let fd = Darwin.open(path, O_RDWR)
+                return (fd, fd < 0 ? errno : 0)
             }
-            if errno != EBUSY { continue }
         }
-        guard descriptor >= 0 else { throw BPFChannelError.openFailed(interface, errno) }
 
         do {
             var bufferLength = UInt32(512 * 1024)
@@ -75,7 +90,8 @@ public final class BPFChannel: @unchecked Sendable {
             try instructions.withUnsafeMutableBufferPointer { buffer in
                 var program = bpf_program()
                 program.bf_len = 4
-                program.bf_insns = buffer.baseAddress!
+                guard let instructions = buffer.baseAddress else { throw BPFChannelError.invalidFrame }
+                program.bf_insns = instructions
                 try ioctlRequired(descriptor, bpfSetFilter, &program, "bpfSetFilter")
             }
             let flags = fcntl(descriptor, F_GETFL, 0)
@@ -96,13 +112,15 @@ public final class BPFChannel: @unchecked Sendable {
             while true {
                 try ensureOpen()
                 let written = Darwin.write(descriptor, raw.baseAddress, raw.count)
-                if written == raw.count {
+                if written >= 0 {
+                    try Self.validateWrite(written, requested: raw.count)
                     if Self.traceEnabled { print("SWIFT-BPF sent bytes=\(written)") }
                     return
                 }
-                if written < 0, errno == EINTR { continue }
-                if written >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK) {
-                    throw BPFChannelError.writeFailed(errno)
+                let code = errno
+                if code == EINTR { continue }
+                if code != EAGAIN && code != EWOULDBLOCK {
+                    throw BPFChannelError.writeFailed(code)
                 }
                 if Self.deadlineHasExpired(deadline: deadline, now: Self.nowMicroseconds()) {
                     throw BPFChannelError.timeout
