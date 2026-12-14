@@ -10,8 +10,11 @@ import sys
 import types
 import unittest
 
-ROOT = pathlib.Path.home() / "Downloads/TTDD/models/qwen38-flash-next-hybrid/node3"
-CLUSTER_ROOT = pathlib.Path(os.environ.get("TTDD_TEST_CLUSTER_ROOT", str(ROOT.parent)))
+# The tile assertions below exercise the preserved Q8 layout.
+CLUSTER_ROOT = pathlib.Path(os.environ.get(
+    "TTDD_TEST_CLUSTER_ROOT", pathlib.Path.home() / "Downloads/TTDD/models/qwen38-flash-next-hybrid-q8"
+))
+ROOT = CLUSTER_ROOT / "node3"
 EXPORTER = pathlib.Path(__file__).resolve().parents[1] / "export_ane_qsa.py"
 
 # The placement reader does not use Core ML. Stub only that unused import so the

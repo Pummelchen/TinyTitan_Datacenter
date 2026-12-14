@@ -29,6 +29,8 @@ elif "sysctl -n vm.swapusage" in command:
     print("total = 0.00M used = 0.00M free = 0.00M")
 elif "pgrep -x ttdd" in command:
     print("0")
+elif "[ -r /dev/bpf0 ]" in command and "[ -w /dev/bpf0 ]" in command:
+    print("ok")
 elif "nohup" in command:
     print("launched")
 elif "python3 -c" in command:
