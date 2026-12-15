@@ -144,8 +144,8 @@ enum MonitorRenderer {
             "└" + String(repeating: "─", count: max(0, width - 2)) + "┘", width: width)
         let contentRows = max(0, height - 2)
         let extraChartRows = max(0, contentRows - 10)
-        var chartRows = Array(repeating: 1, count: 8)
-        let priority = [0, 1, 2, 5, 6, 7, 3, 4]
+        var chartRows = Array(repeating: 1, count: 5)
+        let priority = [0, 1, 2, 3, 4]
         for index in 0..<extraChartRows {
             chartRows[priority[index % priority.count]] += 1
         }
@@ -187,29 +187,17 @@ enum MonitorRenderer {
             inner: inner,
             chartRows: chartRows[2]
         ))
-        content.append(contentsOf: metricRows(
-            label: "ANE",
-            value: aneValue(display: display),
-            history: history.ane.values,
-            scale: 20.0,
-            inner: inner,
-            chartRows: chartRows[3]
-        ))
-        content.append(contentsOf: metricRows(
+        content.append(textMetricLine(
+            label: "ANE", value: aneValue(display: display), inner: inner))
+        content.append(textMetricLine(
             label: "PREFILL",
             value: metrics.map { prefillValue(file: $0.file) } ?? "n/a",
-            history: history.prefill.values,
-            scale: 40.0,
-            inner: inner,
-            chartRows: chartRows[4]
+            inner: inner
         ))
-        content.append(contentsOf: metricRows(
+        content.append(textMetricLine(
             label: "DECODE",
             value: metrics.map { decodeValue(file: $0.file) } ?? "n/a",
-            history: history.decode.values,
-            scale: 20.0,
-            inner: inner,
-            chartRows: chartRows[5]
+            inner: inner
         ))
         content.append(contentsOf: metricRows(
             label: "TB4",
@@ -217,7 +205,7 @@ enum MonitorRenderer {
             history: history.tb4.values,
             scale: 1.0,
             inner: inner,
-            chartRows: chartRows[6]
+            chartRows: chartRows[3]
         ))
         content.append(contentsOf: metricRows(
             label: "SSD",
@@ -225,7 +213,7 @@ enum MonitorRenderer {
             history: history.ssd.values,
             scale: 1.0,
             inner: inner,
-            chartRows: chartRows[7]
+            chartRows: chartRows[4]
         ))
         content.append(fit(" " + memoryValue(display: display), width: inner))
 
@@ -237,6 +225,12 @@ enum MonitorRenderer {
         }
         panel.append(bottom)
         return panel
+    }
+
+    private static func textMetricLine(label: String, value: String, inner: Int) -> String {
+        let labelWidth = 8
+        let valueWidth = 17
+        return fit(" " + pad(label, labelWidth) + pad(value, valueWidth), width: inner)
     }
 
     private static func metricRows(
