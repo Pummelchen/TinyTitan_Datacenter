@@ -9,6 +9,7 @@ struct MonitorOptions {
     var once = false
     var noColor = false
     var tb4Gbps = 80.0
+    var view: MonitorView = .now
     var ssdMaxGBs = 1.9
 
     var intervalSeconds: Double {
@@ -50,11 +51,18 @@ func usage() -> String {
       --metrics-file PATH      local TTDD live metrics JSON (default: latest ttdd-rank*.metrics.json)
       --tb4-gbps N             aggregate TB4 capacity for the % gauge (default 80)
       --ssd-max-gb-s N         SSD read peak for the % gauge (default 1.9)
+      --view now|history       start in live NOW or 5-minute HISTORY view (default now)
       --agent                  headless telemetry agent; responds to node1 polls over TB4
       --once                   print one snapshot and exit
       --no-color               disable ANSI color
       --version                print the monitor version
       --help                   show this help
+
+    Keys:
+      n                        live NOW view (framed 5%-step current gauges)
+      h                        HISTORY view (5-minute vertical bars)
+      r                        clear history
+      q, Esc                   quit
     """
 }
 
@@ -126,6 +134,15 @@ func parseArguments(_ arguments: [String]) throws -> MonitorOptions {
                 throw MonitorArgumentError.message("missing value for --ssd-max-gb-s")
             }
             options.ssdMaxGBs = try parseDouble(arguments[index], name: "--ssd-max-gb-s")
+            index += 1
+        case "--view":
+            guard index < arguments.count else {
+                throw MonitorArgumentError.message("missing value for --view")
+            }
+            guard let view = MonitorView(rawValue: arguments[index].uppercased()) else {
+                throw MonitorArgumentError.message("view must be now or history")
+            }
+            options.view = view
             index += 1
         default:
             throw MonitorArgumentError.message("unknown option: \(argument)")
@@ -207,6 +224,7 @@ func runMonitor(_ options: MonitorOptions) throws {
     let historyCapacity = max(
         2, Int(ceil(options.historySeconds / options.intervalSeconds)))
     var histories = (0..<4).map { _ in NodeHistory(capacity: historyCapacity) }
+    var view = options.view
     while true {
         let tickStart = Date()
         let localHardware = localSampler?.sample()
@@ -259,7 +277,8 @@ func runMonitor(_ options: MonitorOptions) throws {
                 ssdMaxBytesPerSecond: options.ssdMaxBytesPerSecond,
                 pollIntervalSeconds: options.intervalSeconds,
                 historySeconds: options.historySeconds,
-                color: !options.noColor
+                color: !options.noColor,
+                view: view
             )
         )
         if !options.noColor && !options.once {
@@ -273,13 +292,19 @@ func runMonitor(_ options: MonitorOptions) throws {
         let elapsed = Date().timeIntervalSince(tickStart)
         let remaining = max(0, options.intervalSeconds - elapsed)
         if let key = terminal.wait(seconds: remaining) {
-            if key == 113 || key == 3 || key == 27 {
+            switch key {
+            case 113, 3, 27:
                 return
-            }
-            if key == 114 {
+            case 110, 78:
+                view = .now
+            case 104, 72:
+                view = .history
+            case 114:
                 for index in histories.indices {
                     histories[index].reset()
                 }
+            default:
+                break
             }
         }
         if !interactive {

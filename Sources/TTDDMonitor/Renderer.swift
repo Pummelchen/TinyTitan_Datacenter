@@ -1,11 +1,17 @@
 import Foundation
 
+enum MonitorView: String, Sendable {
+    case now = "NOW"
+    case history = "HISTORY"
+}
+
 struct MonitorRenderOptions {
     let tb4MaxBytesPerSecond: Double
     let ssdMaxBytesPerSecond: Double
     let pollIntervalSeconds: Double
     let historySeconds: Double
     let color: Bool
+    let view: MonitorView
 }
 
 struct NodeDisplay {
@@ -54,6 +60,13 @@ enum MonitorRenderer {
         enabled ? "\u{1B}[92m\(text)\u{1B}[0m" : text
     }
 
+    private struct GaugeStyle {
+        let cellWidth: Int
+        let labelWidth: Int
+        let valueWidth: Int
+    }
+
+
     static func render(
         nodes: [NodeDisplay],
         histories: [NodeHistory],
@@ -70,7 +83,7 @@ enum MonitorRenderer {
         var lines: [String] = []
         lines.append(
             fit(
-                "TTDD Monitor \(MonitorVersion.current)  node1  TB4 pull  poll \(format(options.pollIntervalSeconds, 1))s  history \(format(options.historySeconds / 60.0, 1))m  TB4 max \(format(options.tb4MaxBytesPerSecond * 8 / 1_000_000_000, 0))Gb/s  SSD max \(format(options.ssdMaxBytesPerSecond / 1_000_000_000, 1))GB/s",
+                "TTDD Monitor \(MonitorVersion.current)  [\(options.view.rawValue)]  node1  TB4 pull  poll \(format(options.pollIntervalSeconds, 1))s  history \(format(options.historySeconds / 60.0, 1))m  TB4 max \(format(options.tb4MaxBytesPerSecond * 8 / 1_000_000_000, 0))Gb/s  SSD max \(format(options.ssdMaxBytesPerSecond / 1_000_000_000, 1))GB/s",
                 width: width))
         lines.append(String(repeating: "─", count: width))
         let leftWidth = max(4, (width - gap) / 2)
@@ -118,7 +131,7 @@ enum MonitorRenderer {
         lines.append(String(repeating: "─", count: width))
         lines.append(
             fit(
-                "reporting \(reporting)/4 nodes  |  q quit  r reset history  |  TB4 poll, no WiFi",
+                "reporting \(reporting)/4 nodes  |  n NOW  h 5m  r reset  q quit  |  TB4 poll, no WiFi",
                 width: width))
         return Array(lines.prefix(max(1, rows)))
     }
@@ -143,12 +156,7 @@ enum MonitorRenderer {
         let bottom = fit(
             "└" + String(repeating: "─", count: max(0, width - 2)) + "┘", width: width)
         let contentRows = max(0, height - 2)
-        let extraChartRows = max(0, contentRows - 10)
-        var chartRows = Array(repeating: 1, count: 5)
-        let priority = [0, 1, 2, 3, 4]
-        for index in 0..<extraChartRows {
-            chartRows[priority[index % priority.count]] += 1
-        }
+        let gaugeStyle = gaugeStyle(for: inner)
         var content: [String] = []
 
         let metrics = display.metrics
@@ -163,59 +171,124 @@ enum MonitorRenderer {
         }
         content.append(fit(" TTDD \(state.uppercased())\(ageText)", width: inner))
 
-        content.append(contentsOf: metricRows(
-            label: "P-CPU",
-            value: cpuValue(display: display, keyPath: \.pcpuUsage, power: \.pcpuPower),
-            history: history.pcpu.values,
-            scale: 1.0,
-            inner: inner,
-            chartRows: chartRows[0]
-        ))
-        content.append(contentsOf: metricRows(
-            label: "E-CPU",
-            value: cpuValue(display: display, keyPath: \.ecpuUsage, power: \.ecpuPower),
-            history: history.ecpu.values,
-            scale: 1.0,
-            inner: inner,
-            chartRows: chartRows[1]
-        ))
-        content.append(contentsOf: metricRows(
-            label: "GPU",
-            value: gpuValue(display: display),
-            history: history.gpu.values,
-            scale: 1.0,
-            inner: inner,
-            chartRows: chartRows[2]
-        ))
-        content.append(textMetricLine(
-            label: "ANE", value: aneValue(display: display), inner: inner))
-        content.append(textMetricLine(
-            label: "PREFILL",
-            value: metrics.map { prefillValue(file: $0.file) } ?? "n/a",
-            inner: inner
-        ))
-        content.append(textMetricLine(
-            label: "DECODE",
-            value: metrics.map { decodeValue(file: $0.file) } ?? "n/a",
-            inner: inner
-        ))
-        content.append(contentsOf: metricRows(
-            label: "TB4",
-            value: tb4Value(display: display, options: options),
-            history: history.tb4.values,
-            scale: 1.0,
-            inner: inner,
-            chartRows: chartRows[3]
-        ))
-        content.append(contentsOf: metricRows(
-            label: "SSD",
-            value: ssdValue(display: display, options: options),
-            history: history.ssd.values,
-            scale: 1.0,
-            inner: inner,
-            chartRows: chartRows[4]
-        ))
-        content.append(fit(" " + memoryValue(display: display), width: inner))
+        switch options.view {
+        case .now:
+            content.append(gaugeLine(
+                label: "P-CPU",
+                value: cpuValue(display: display, keyPath: \.pcpuUsage, power: \.pcpuPower),
+                ratio: cpuGauge(display: display, keyPath: \.pcpuUsage),
+                inner: inner,
+                style: gaugeStyle
+            ))
+            content.append(gaugeLine(
+                label: "E-CPU",
+                value: cpuValue(display: display, keyPath: \.ecpuUsage, power: \.ecpuPower),
+                ratio: cpuGauge(display: display, keyPath: \.ecpuUsage),
+                inner: inner,
+                style: gaugeStyle
+            ))
+            content.append(gaugeLine(
+                label: "GPU",
+                value: gpuValue(display: display),
+                ratio: gpuGauge(display: display),
+                inner: inner,
+                style: gaugeStyle
+            ))
+            content.append(textMetricLine(
+                label: "ANE", value: aneValue(display: display), inner: inner))
+            content.append(textMetricLine(
+                label: "PREFILL",
+                value: metrics.map { prefillValue(file: $0.file) } ?? "n/a",
+                inner: inner
+            ))
+            content.append(textMetricLine(
+                label: "DECODE",
+                value: metrics.map { decodeValue(file: $0.file) } ?? "n/a",
+                inner: inner
+            ))
+            content.append(gaugeLine(
+                label: "TB4",
+                value: tb4Value(display: display, options: options),
+                ratio: tb4Gauge(display: display, options: options),
+                inner: inner,
+                style: gaugeStyle
+            ))
+            content.append(gaugeLine(
+                label: "SSD",
+                value: ssdValue(display: display, options: options),
+                ratio: ssdGauge(display: display, options: options),
+                inner: inner,
+                style: gaugeStyle
+            ))
+            content.append(fit(" " + memoryValue(display: display), width: inner))
+            content = spreadRows(content, to: contentRows)
+
+        case .history:
+            let extraChartRows = max(0, contentRows - 10)
+            var chartRows = Array(repeating: 1, count: 5)
+            let priority = [0, 1, 2, 3, 4]
+            for index in 0..<extraChartRows {
+                chartRows[priority[index % priority.count]] += 1
+            }
+            content.append(contentsOf: historyMetricRows(
+                label: "P-CPU",
+                value: cpuValue(display: display, keyPath: \.pcpuUsage, power: \.pcpuPower),
+                history: history.pcpu.values,
+                scale: 1.0,
+                inner: inner,
+                chartRows: chartRows[0],
+                style: gaugeStyle
+            ))
+            content.append(contentsOf: historyMetricRows(
+                label: "E-CPU",
+                value: cpuValue(display: display, keyPath: \.ecpuUsage, power: \.ecpuPower),
+                history: history.ecpu.values,
+                scale: 1.0,
+                inner: inner,
+                chartRows: chartRows[1],
+                style: gaugeStyle
+            ))
+            content.append(contentsOf: historyMetricRows(
+                label: "GPU",
+                value: gpuValue(display: display),
+                history: history.gpu.values,
+                scale: 1.0,
+                inner: inner,
+                chartRows: chartRows[2],
+                style: gaugeStyle
+            ))
+            content.append(textMetricLine(
+                label: "ANE", value: aneValue(display: display), inner: inner))
+            content.append(textMetricLine(
+                label: "PREFILL",
+                value: metrics.map { prefillValue(file: $0.file) } ?? "n/a",
+                inner: inner
+            ))
+            content.append(textMetricLine(
+                label: "DECODE",
+                value: metrics.map { decodeValue(file: $0.file) } ?? "n/a",
+                inner: inner
+            ))
+            content.append(contentsOf: historyMetricRows(
+                label: "TB4",
+                value: tb4Value(display: display, options: options),
+                history: history.tb4.values,
+                scale: 1.0,
+                inner: inner,
+                chartRows: chartRows[3],
+                style: gaugeStyle
+            ))
+            content.append(contentsOf: historyMetricRows(
+                label: "SSD",
+                value: ssdValue(display: display, options: options),
+                history: history.ssd.values,
+                scale: 1.0,
+                inner: inner,
+                chartRows: chartRows[4],
+                style: gaugeStyle
+            ))
+            content.append(fit(" " + memoryValue(display: display), width: inner))
+        }
 
         var panel: [String] = [top]
         let visible = Array(content.prefix(contentRows))
@@ -227,35 +300,130 @@ enum MonitorRenderer {
         return panel
     }
 
+    private static func gaugeStyle(for inner: Int) -> GaugeStyle {
+        if inner >= 64 {
+            return GaugeStyle(cellWidth: 2, labelWidth: 5, valueWidth: 17)
+        }
+        if inner >= 45 {
+            return GaugeStyle(cellWidth: 1, labelWidth: 5, valueWidth: 17)
+        }
+        return GaugeStyle(
+            cellWidth: 1, labelWidth: 5, valueWidth: max(4, inner - 1 - 5 - 22))
+    }
+
+    private static func gaugeLine(
+        label: String,
+        value: String,
+        ratio: Double?,
+        inner: Int,
+        style: GaugeStyle
+    ) -> String {
+        let clamped = clampRatio(ratio ?? 0.0)
+        let filled = Int((clamped * 20.0).rounded())
+        let cells = (0..<20).map { index in
+            index < filled ? "■" : "□"
+        }
+        let separator = style.cellWidth > 1 ? " " : ""
+        let gauge = "[" + cells.joined(separator: separator) + "]"
+        return fit(
+            " " + pad(label, style.labelWidth) + pad(value, style.valueWidth) + gauge,
+            width: inner)
+    }
+
+    private static func historyMetricRows(
+        label: String,
+        value: String,
+        history: [Double],
+        scale: Double,
+        inner: Int,
+        chartRows: Int,
+        style: GaugeStyle
+    ) -> [String] {
+        let rowCount = max(1, chartRows)
+        let chartWidth = max(0, inner - 1 - style.labelWidth - style.valueWidth)
+        let charts = Sparkline.renderRows(
+            values: history, width: chartWidth, scale: scale, rows: rowCount)
+        var rows: [String] = []
+        for index in 0..<rowCount {
+            let prefix = index == 0
+                ? " " + pad(label, style.labelWidth) + pad(value, style.valueWidth)
+                : " " + pad("", style.labelWidth) + pad("", style.valueWidth)
+            let chart = index < charts.count ? charts[index] : ""
+            rows.append(fit(prefix + chart, width: inner))
+        }
+        return rows
+    }
+
+    private static func spreadRows(_ content: [String], to target: Int) -> [String] {
+        guard target > content.count else {
+            return Array(content.prefix(max(0, target)))
+        }
+        let extra = target - content.count
+        let gapCount = max(1, content.count)
+        var result: [String] = []
+        for (index, line) in content.enumerated() {
+            result.append(line)
+            let before = extra * index / gapCount
+            let after = extra * (index + 1) / gapCount
+            if after > before {
+                result.append(contentsOf: Array(repeating: "", count: after - before))
+            }
+        }
+        if result.count < target {
+            result.append(contentsOf: Array(repeating: "", count: target - result.count))
+        }
+        return result
+    }
+
     private static func textMetricLine(label: String, value: String, inner: Int) -> String {
         let labelWidth = 8
         let valueWidth = 17
         return fit(" " + pad(label, labelWidth) + pad(value, valueWidth), width: inner)
     }
 
-    private static func metricRows(
-        label: String,
-        value: String,
-        history: [Double],
-        scale: Double,
-        inner: Int,
-        chartRows: Int
-    ) -> [String] {
-        let rowCount = max(1, chartRows)
-        let labelWidth = 8
-        let valueWidth = 17
-        let chartWidth = max(0, inner - 1 - labelWidth - valueWidth)
-        let charts = Sparkline.renderRows(
-            values: history, width: chartWidth, scale: scale, rows: rowCount)
-        var rows: [String] = []
-        for index in 0..<rowCount {
-            let prefix = index == 0
-                ? " " + pad(label, labelWidth) + pad(value, valueWidth)
-                : " " + pad("", labelWidth) + pad("", valueWidth)
-            let chart = index < charts.count ? charts[index] : ""
-            rows.append(fit(prefix + chart, width: inner))
+    private static func clampRatio(_ value: Double) -> Double {
+        min(1.0, max(0.0, value))
+    }
+
+    private static func cpuGauge(
+        display: NodeDisplay,
+        keyPath: KeyPath<HardwareSample, Double>
+    ) -> Double? {
+        guard let hardware = display.hardware else {
+            return nil
         }
-        return rows
+        return clampRatio(hardware[keyPath: keyPath])
+    }
+
+    private static func gpuGauge(display: NodeDisplay) -> Double? {
+        guard let hardware = display.hardware, hardware.gpuAvailable else {
+            return nil
+        }
+        return clampRatio(hardware.gpuUtilization)
+    }
+
+    private static func tb4Gauge(
+        display: NodeDisplay,
+        options: MonitorRenderOptions
+    ) -> Double? {
+        guard let hardware = display.hardware, hardware.networkAvailable,
+            options.tb4MaxBytesPerSecond > 0
+        else {
+            return nil
+        }
+        return clampRatio(hardware.tb4TotalBytesPerSecond / options.tb4MaxBytesPerSecond)
+    }
+
+    private static func ssdGauge(
+        display: NodeDisplay,
+        options: MonitorRenderOptions
+    ) -> Double? {
+        guard let hardware = display.hardware, hardware.diskAvailable,
+            options.ssdMaxBytesPerSecond > 0
+        else {
+            return nil
+        }
+        return clampRatio(hardware.ssdReadBytesPerSecond / options.ssdMaxBytesPerSecond)
     }
 
     private static func cpuValue(
