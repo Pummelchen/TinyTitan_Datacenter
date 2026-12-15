@@ -24,6 +24,12 @@ Every metric has a compressed history sparkline covering the configured window
 (default five minutes). The lower pair of panels shows node3 and node4. The app
 does not use SSH, HTTP, or Wi-Fi for telemetry.
 
+The 2×2 grid is recomputed from the terminal size on every refresh. Panel widths
+split the available columns after the center gap; panel heights split the rows
+left after the header and footer. Extra vertical space is assigned to multi-row
+history charts, so the four rectangles and their charts expand to fill the
+terminal rather than staying at a fixed size.
+
 ## Data path
 
 - Hardware and TTDD status are sampled locally on each node.
