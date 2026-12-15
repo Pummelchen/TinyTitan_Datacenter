@@ -3205,6 +3205,78 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         )
     }
 
+    /// Offload the GPU's HC up/read-mix/router work for the first `count`
+    /// tokens of the batch. The GPU HC-down for the full batch must already
+    /// have populated down/normalized. This is the GPU side of a configurable
+    /// ANE:GPU token split; it is not the ANE-required production placement.
+    public func executeGPUFusedHCGroup(
+        layer: Int, count: Int
+    ) throws -> FusedPrefillHCGroup {
+        guard count > 0, count <= Self.maxBatchTokens,
+            let pb = prefillBatchScratchBuffers
+        else {
+            throw ANEPrefillError.invalidInput
+        }
+        activeExpertLayer = layer
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        let mlpPrefix = try hcPrefix(layer: layer, phase: .mlp)
+        let upWeight = try q8WeightBuffer(
+            named: mlpPrefix + ".input_mix_weight_up.weight",
+            shape: [UInt64(wide), UInt64(configuration.hcLowRank)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: wide * (configuration.hcLowRank / 64) * 68
+        )
+        let routerRecord = try denseWeightBuffer(
+            named: "model.language_model.layers.\(layer).mlp.gate.weight",
+            shape: [512, UInt64(configuration.hiddenDim)],
+            logicalRange: nil, logicalDimension: 0,
+            q8ExpectedBytes: 512 * (configuration.hiddenDim / 64) * 68,
+            label: "batch router"
+        )
+        let routerWeight = routerRecord.buffer
+        let routerIsBF16 = routerRecord.isBF16
+        let downBuf = pb.down
+        let mlpNormBuf = pb.mlpNorm
+        let mixedBuf = pb.mixed
+        let hcOutBuf = pb.hcOut
+        let routerOutBuf = pb.routerOut
+        try gpu("hc.gpu_up_router_group") { command in
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: command,
+                tiles: upWeight, x: downBuf, y: mixedBuf,
+                rows: wide, cols: configuration.hcLowRank, tokenCount: count
+            )
+            try MetalOps.encodeHCReadMixFP16Batch(
+                context: context, commandBuffer: command,
+                normalized: mlpNormBuf, mixed: mixedBuf, out: hcOutBuf,
+                hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams,
+                batchSize: count
+            )
+            try encodeDenseGEMM(
+                isBF16: routerIsBF16, commandBuffer: command,
+                weights: routerWeight, x: hcOutBuf, y: routerOutBuf,
+                rows: 512, cols: configuration.hiddenDim, tokenCount: count
+            )
+        }
+        let hidden = configuration.hiddenDim
+        let hcPtr = UnsafePointer(
+            hcOutBuf.contents().assumingMemoryBound(to: Float.self)
+        )
+        let routerPtr = UnsafePointer(
+            routerOutBuf.contents().assumingMemoryBound(to: Float.self)
+        )
+        return FusedPrefillHCGroup(
+            mlpInputs: (0..<count).map { t in
+                let base = t * hidden
+                return (0..<hidden).map { hcPtr[base + $0] }
+            },
+            routerLogits: (0..<count).map { t in
+                let base = t * 512
+                return (0..<512).map { routerPtr[base + $0] }
+            }
+        )
+    }
+
     public func executePreparedFusedPrefillHCGroup(
         layer: Int, count: Int
     ) throws -> FusedPrefillHCGroup {

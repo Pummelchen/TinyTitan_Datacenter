@@ -43,6 +43,21 @@ private final class GroupHCDownTask: @unchecked Sendable {
     }
 }
 
+private final class GroupGPUHCTask: @unchecked Sendable {
+    let semaphore = DispatchSemaphore(value: 0)
+    private let body: () throws -> DistributedBackend.FusedPrefillHCGroup
+    var result: Result<DistributedBackend.FusedPrefillHCGroup, Error>?
+
+    init(body: @escaping () throws -> DistributedBackend.FusedPrefillHCGroup) {
+        self.body = body
+    }
+
+    func run() {
+        result = Result { try body() }
+        semaphore.signal()
+    }
+}
+
 private struct TwoGroupPipelineResult {
     let attnResiduals: [[Float16]]
     let mlpReads: [DistributedHCRead]
@@ -400,6 +415,122 @@ public final class DistributedBatchExecutor {
         }
     }
 
+    /// Experimental work split for the stages the compact ANE engine supports.
+    /// The first `gpuCount` tokens take the GPU HC-up/read-mix/router path and
+    /// the remaining `aneCount` tokens take the ANE path, with both groups
+    /// running concurrently after the shared GPU HC-down. The GPU still runs
+    /// the full MoE batch, so this is a split of the ANE-eligible HC work, not
+    /// a split of the whole prefill.
+    private func runGPUFusedHCSharePipeline(
+        layer: Int,
+        share: Int,
+        residuals: [[Float16]],
+        attnNormalized: [[Float]],
+        attnBlockOutputs: [[Float]],
+        sharedSlice: ExpertSlice,
+        profile: Bool
+    ) throws -> TwoGroupPipelineResult {
+        let batchSize = residuals.count
+        guard batchSize >= 2,
+            residuals.count == attnNormalized.count,
+            residuals.count == attnBlockOutputs.count
+        else {
+            throw DistributedBackendError.invalidShape("HC split pipeline")
+        }
+        let aneCount = max(1, min(batchSize - 1, (batchSize * share + 50) / 100))
+        guard aneCount <= backend.fusedTokenPipelineBatchCapacity else {
+            throw ANEPrefillError.invalidInput
+        }
+        let gpuCount = batchSize - aneCount
+        var gpuTask: GroupGPUHCTask?
+        do {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            let down = try backend.beginFusedPrefillHC(
+                layer: layer,
+                residuals: residuals,
+                attnNormalized: attnNormalized,
+                attnBlockOutputs: attnBlockOutputs
+            )
+            let gpuTaskStarted = DispatchTime.now().uptimeNanoseconds
+            let task = GroupGPUHCTask {
+                try self.backend.executeGPUFusedHCGroup(layer: layer, count: gpuCount)
+            }
+            gpuTask = task
+            DispatchQueue.global(qos: .userInitiated).async { task.run() }
+
+            let aneStart = DispatchTime.now().uptimeNanoseconds
+            let ane = try backend.fusedPrefillHCGroup(
+                layer: layer, start: gpuCount, count: aneCount
+            )
+            let aneEnd = DispatchTime.now().uptimeNanoseconds
+
+            task.semaphore.wait()
+            gpuTask = nil
+            guard let gpuResult = task.result else {
+                throw DistributedBackendError.invalidShape("HC split GPU result missing")
+            }
+            let gpu = try gpuResult.get()
+            let gpuEnd = DispatchTime.now().uptimeNanoseconds
+
+            var reads: [DistributedHCRead] = []
+            var inputs: [[Float]] = []
+            var routes: [[UnshardedRoute]] = []
+            reads.reserveCapacity(batchSize)
+            inputs.reserveCapacity(batchSize)
+            routes.reserveCapacity(batchSize)
+            for i in 0..<gpuCount {
+                reads.append(DistributedHCRead(
+                    input: gpu.mlpInputs[i], normalized: down.normalized[i]
+                ))
+                inputs.append(gpu.mlpInputs[i])
+                routes.append(try UnshardedMath.route(
+                    logits: gpu.routerLogits[i], topK: Self.topK
+                ))
+            }
+            for i in 0..<aneCount {
+                let token = gpuCount + i
+                reads.append(DistributedHCRead(
+                    input: ane.mlpInputs[i], normalized: down.normalized[token]
+                ))
+                inputs.append(ane.mlpInputs[i])
+                routes.append(try UnshardedMath.route(
+                    logits: ane.routerLogits[i], topK: Self.topK
+                ))
+            }
+            if layer == 0 {
+                backend.clearPrefetchPool()
+            }
+            let moeStart = DispatchTime.now().uptimeNanoseconds
+            let flatMoE = try runMoEGroup(
+                layer: layer, inputs: inputs, allRoutes: routes,
+                sharedSlice: sharedSlice, clearPrefetch: false
+            )
+            let moeEnd = DispatchTime.now().uptimeNanoseconds
+            if profile {
+                print(
+                    String(
+                        format: "[ANE-HC-SPLIT layer=%d batch=%d share=%d gpu=%d ane=%d down=%.2f gpu_hc=%.2f ane_hc=%.2f moe=%.2f total=%.2f]",
+                        layer, batchSize, share, gpuCount, aneCount,
+                        Double(gpuTaskStarted &- t0) / 1_000_000.0,
+                        Double(gpuEnd &- gpuTaskStarted) / 1_000_000.0,
+                        Double(aneEnd &- aneStart) / 1_000_000.0,
+                        Double(moeEnd &- moeStart) / 1_000_000.0,
+                        Double(moeEnd &- t0) / 1_000_000.0
+                    )
+                )
+                fflush(stdout)
+            }
+            return TwoGroupPipelineResult(
+                attnResiduals: down.attentionResiduals,
+                mlpReads: reads,
+                flatMoE: flatMoE
+            )
+        } catch {
+            gpuTask?.semaphore.wait()
+            throw error
+        }
+    }
+
     private func executeLayerBatchImpl(
         layer: Int,
         startPosition: Int,
@@ -478,7 +609,28 @@ public final class DistributedBatchExecutor {
             && backend.canUseFusedTokenPipeline
             && batchSize >= 2
             && batchSize == 2 * groupSize
-        if pipelineRequested {
+        let shareValue = ProcessInfo.processInfo.environment["TTDD_ANE_PREFILL_SHARE"].flatMap(Int.init)
+        let splitRequested =
+            (shareValue.map { (1..<100).contains($0) } ?? false)
+            && backend.anePrefillActive
+            && backend.canUseFusedTokenPipeline
+            && batchSize >= 2
+        if splitRequested, let share = shareValue {
+            let splitProfile =
+                ProcessInfo.processInfo.environment["TTDD_ANE_TOKEN_PIPELINE_PROFILE"] == "1"
+            let split = try runGPUFusedHCSharePipeline(
+                layer: layer,
+                share: share,
+                residuals: residuals,
+                attnNormalized: attnReads.map(\.normalized),
+                attnBlockOutputs: attnOuts,
+                sharedSlice: sharedSlice,
+                profile: splitProfile
+            )
+            attnResiduals = split.attnResiduals
+            mlpReads = split.mlpReads
+            flatMoEPartial = split.flatMoE
+        } else if pipelineRequested {
             let pipelineProfile =
                 ProcessInfo.processInfo.environment["TTDD_ANE_TOKEN_PIPELINE_PROFILE"] == "1"
             let two = try runTwoGroupTokenPipeline(
