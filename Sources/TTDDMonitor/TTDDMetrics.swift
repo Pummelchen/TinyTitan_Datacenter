@@ -39,12 +39,16 @@ struct TTDDMetricsSnapshot: Sendable {
         return errno == EPERM
     }
 
+    var isFreshActive: Bool {
+        isFresh && isActiveRequest
+    }
+
     /// A metrics file is usable only while the writing TTDD process is alive
     /// and actively prefill/decode decoding. Once a request finishes the
     /// writer keeps a fresh idle file with the previous rates, and a crashed
     /// process leaves an old file behind; neither is live data.
     var isLive: Bool {
-        isFresh && isProcessAlive && isActiveRequest
+        isFreshActive && isProcessAlive
     }
 }
 

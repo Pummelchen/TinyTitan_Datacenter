@@ -278,7 +278,10 @@ func runMonitor(_ options: MonitorOptions) throws {
                         file: file,
                         ageSeconds: max(0, now.timeIntervalSince1970 - file.updatedAt)
                     )
-                    return snapshot.isLive ? snapshot : nil
+                    // The agent checked PID liveness on its own node. A PID
+                    // from a remote node is not meaningful on node1, so only
+                    // validate freshness and active state here.
+                    return snapshot.isFreshActive ? snapshot : nil
                 }
                 displays.append(
                     NodeDisplay(
