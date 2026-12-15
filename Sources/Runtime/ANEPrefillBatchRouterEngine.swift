@@ -35,7 +35,13 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
 
     public static func loadIfAvailable(packageRoot: URL, rank: Rank) throws -> ANEPrefillBatchRouterEngine? {
         guard isEnabled else { return nil }
-        let candidates: [URL] = [
+        var candidates: [URL] = []
+        if let override = ProcessInfo.processInfo.environment["TTDD_ANE_PREFILL_B64_DIR"],
+            !override.isEmpty
+        {
+            candidates.append(URL(fileURLWithPath: override, isDirectory: true))
+        }
+        candidates += [
             packageRoot.deletingLastPathComponent().deletingLastPathComponent()
                 .appending(path: "ane-prefill-b64", directoryHint: .isDirectory),
             packageRoot.deletingLastPathComponent()
