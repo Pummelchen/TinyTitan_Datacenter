@@ -128,28 +128,47 @@ stop_existing() {
 }
 
 stop_existing_agent() {
-  [[ -f "$AGENT_PIDFILE" ]] || return 0
-  local candidate
-  candidate="$(tr -dc '0-9' < "$AGENT_PIDFILE" 2>/dev/null || true)"
-  if [[ -z "$candidate" ]]; then
+  local -a candidates=()
+  local -a pids=()
+  local candidate command
+  if [[ -f "$AGENT_PIDFILE" ]]; then
+    candidate="$(tr -dc '0-9' < "$AGENT_PIDFILE" 2>/dev/null || true)"
+    if [[ -n "$candidate" ]]; then
+      candidates+=("$candidate")
+    fi
+  fi
+  while IFS= read -r candidate; do
+    if [[ "$candidate" =~ ^[0-9]+$ ]]; then
+      candidates+=("$candidate")
+    fi
+  done < <(pgrep -f "ttdd-monitor --agent --rank $rank" 2>/dev/null || true)
+  if [[ ${#candidates[@]} -eq 0 ]]; then
     rm -f "$AGENT_PIDFILE"
     return 0
   fi
-  local command
-  command="$(ps -p "$candidate" -o command= 2>/dev/null || true)"
-  case "$command" in
-    "$MONITOR_BIN --agent --rank $rank"*)
-      echo "stopping TTDD telemetry agent rank $rank: $candidate"
-      kill -TERM "$candidate" 2>/dev/null || true
-      for _ in {1..20}; do
-        if ! kill -0 "$candidate" 2>/dev/null; then
-          break
-        fi
-        sleep 0.1
+  while IFS= read -r candidate; do
+    [[ -n "$candidate" ]] || continue
+    command="$(ps -p "$candidate" -o command= 2>/dev/null || true)"
+    case "$command" in
+      *"ttdd-monitor --agent --rank $rank"*) pids+=("$candidate") ;;
+      "") ;;
+    esac
+  done < <(printf '%s\n' "${candidates[@]}" | sort -u)
+  if [[ ${#pids[@]} -gt 0 ]]; then
+    echo "stopping TTDD telemetry agent rank $rank: ${pids[*]}"
+    kill -TERM "${pids[@]}" 2>/dev/null || true
+    for _ in {1..20}; do
+      local -a alive=()
+      for candidate in "${pids[@]}"; do
+        kill -0 "$candidate" 2>/dev/null && alive+=("$candidate")
       done
-      kill -KILL "$candidate" 2>/dev/null || true
-      ;;
-  esac
+      [[ ${#alive[@]} -eq 0 ]] && break
+      sleep 0.1
+    done
+    if [[ ${#alive[@]} -gt 0 ]]; then
+      kill -KILL "${alive[@]}" 2>/dev/null || true
+    fi
+  fi
   rm -f "$AGENT_PIDFILE"
 }
 
