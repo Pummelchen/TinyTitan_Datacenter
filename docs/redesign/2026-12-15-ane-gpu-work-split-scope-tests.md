@@ -109,3 +109,32 @@ With only the HC stage enabled, whole-token assignment is exactly the Scope 1
 token partition; the S40/S50/S60 measurements above apply. A distinct Scope 3
 test requires a common token partition across the additional Scope 2 stages,
 which is the next implementation step.
+
+## Scope 3 first whole-token test — HC + shared stages
+
+`TTDD_ANE_WHOLE_TOKEN=1` uses the common token partition across the HC split
+and the shared-expert stage: the GPU group runs GPU HC and GPU shared, while the
+ANE group runs ANE HC and ANE shared. The routed MoE is consequently split by
+the same partition (two GPU MoE groups); the result is a true whole-token
+device assignment for the currently supported ANE stages.
+
+| Arm | Cold ms | Warm ms | Warm vs S40 base |
+| --- | ---: | ---: | ---: |
+| Scope 1 S40 base | 5551.06 | 4185.20 | — |
+| Scope 2 S40 + shared ANE all tokens | 5657.21 | 4318.16 | +132.96 |
+| Scope 3 S40 whole-token (HC + shared) | 5755.14 | 5008.01 | +822.81 |
+
+All hashes matched `773e45a84abbedeadcc5757eb6ee4e7a`. The whole-token result is
+much slower: the ANE shared projections and the two-group MoE split cost more
+than the saved GPU work.
+
+## Current conclusion across the three scopes
+
+All three scopes have now been exercised once with the shared-expert stage as
+the first Scope 2 addition. Scope 1 S40 (ANE 40% / GPU 60% of the HC work) is
+the only configuration that improved warm prefill (~2.2%); Scope 2 and Scope 3
+were slower. This does not close the max-prefill question: Scope 2 still has
+larger candidate stages (HC attention-up, QSA/GDN projections, routed gate/up,
+HC/shared down), and the additional stages tested here were not overlapped
+with GPU work. The next work is either to overlap an additional stage's ANE
+work with GPU work or to wire/test the larger remaining Scope 2 stages.
