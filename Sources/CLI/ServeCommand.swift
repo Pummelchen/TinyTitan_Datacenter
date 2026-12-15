@@ -24,6 +24,8 @@ public struct ServeOptions: Equatable, Sendable {
     /// Opt-in fused HC/router batch offload. `shared` uses ANE outputs; `exact`
     /// keeps the GPU result while running the ANE batch as a parity check.
     public let anePrefillBatchMode: ANEPrefillBatchMode
+    /// Optional UMA DCS bandwidth cap for shared ANE offload, in GB/s.
+    public let anePrefillBandwidthCapGBs: Double?
 
     /// A single request is a whole generation, so the watchdog is **opt-in**:
     /// `0` (the default) runs a request to completion or EOS, bounded only by
@@ -42,6 +44,7 @@ public struct ServeOptions: Equatable, Sendable {
         var timeoutSeconds: Double = ServeOptions.defaultRequestTimeoutSeconds
         var anePrefillRoot: URL?
         var anePrefillBatchMode: ANEPrefillBatchMode = .off
+        var anePrefillBandwidthCapGBs: Double?
 
         var index = 0
         while index < args.count {
@@ -100,6 +103,12 @@ public struct ServeOptions: Equatable, Sendable {
                     throw RunModelCLIError.invalidOptionValue(arg, "expected off, shared, or exact")
                 }
                 anePrefillBatchMode = mode
+            case "--ane-prefill-bw-cap-gbs":
+                let v = try nextValue()
+                guard let cap = Double(v), cap.isFinite, cap >= 0 else {
+                    throw RunModelCLIError.invalidOptionValue(arg, "expected non-negative GB/s")
+                }
+                anePrefillBandwidthCapGBs = cap
             case "--timeout":
                 let v = try nextValue()
                 guard let t = Double(v), t.isFinite, t >= 0, t < Double(Int.max) else {
@@ -128,7 +137,8 @@ public struct ServeOptions: Equatable, Sendable {
             mtpDraftK: mtpDraftK,
             timeoutSeconds: timeoutSeconds,
             anePrefillRoot: anePrefillRoot,
-            anePrefillBatchMode: anePrefillBatchMode
+            anePrefillBatchMode: anePrefillBatchMode,
+            anePrefillBandwidthCapGBs: anePrefillBandwidthCapGBs
         )
     }
 }
@@ -976,6 +986,9 @@ public enum ServeCommand {
             setenv(
                 "TTDD_ANE_PREFILL_EXACT",
                 options.anePrefillBatchMode == .exact ? "1" : "0", 1)
+        }
+        if let cap = options.anePrefillBandwidthCapGBs {
+            setenv("TTDD_ANE_PREFILL_BW_CAP_GBS", String(cap), 1)
         }
         let runtime = try ProductionRuntime.loadAndConnect(
             rank: options.rank,
