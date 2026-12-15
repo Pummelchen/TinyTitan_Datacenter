@@ -1044,7 +1044,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let bandwidthCap = Double(bandwidthCapRaw) ?? 90
         self.anePrefillBandwidthCapGBs = max(0, bandwidthCap)
         self.anePrefillBandwidthSampler =
-            bandwidthCap > 0 ? MemoryBandwidthSampler() : nil
+            (self.anePrefillBatchRouter != nil && bandwidthCap > 0)
+            ? MemoryBandwidthSampler() : nil
     }
 
     deinit {
