@@ -3,31 +3,19 @@
 ## Purpose
 
 `ttdd-monitor` is a standalone terminal executable in this repository. One
-instance runs on node1 and displays four labelled node panels:
-
-```
-┌─ node1 local ───────────────────────────────┐ ┌─ node2 TB4 ────────────────────────────────┐
-│ TTDD PREFILL age 0.1s                       │ │ TTDD PREFILL age 0.3s                      │
-│ P-CPU   25%                                 │ │ P-CPU   25%                                │
-│ E-CPU    8%                                 │ │ E-CPU    8%                                │
-│ GPU     46% 2.97W                           │ │ GPU     48% 3.08W                          │
-│ ANE     0.00W                               │ │ ANE     0.00W                              │
-│ PREFILL 128/252 13.9/s                      │ │ PREFILL 128/252 13.9/s                     │
-│ DECODE  0 tok 0.0/s                         │ │ DECODE  0 tok 0.0/s                        │
-│ TB4     0.07GB/s 0.7%                       │ │ TB4     0.07GB/s 0.7%                      │
-│ SSD     0.67GB/s 35.5%                      │ │ SSD     0.67GB/s 35.0%                     │
-│ RAM 6.6/8.0G SWAP 0.3/1.0G                  │ │ RAM 6.6/8.0G SWAP 0.2/1.0G                 │
-└─────────────────────────────────────────────┘ └─────────────────────────────────────────────┘
-```
+instance runs on node1 and displays four labelled node panels.
 
 The monitor has two switchable views:
 
-- **NOW**: GPU gauge first, then the ANE gauge, P-CPU and E-CPU gauges, the
-  RAM gauge, SSD gauge, and TB4Net gauge last. Below those are the Prefill,
-  Decode, and Swap text rows. Each gauge has 20 cells in 5% steps.
+- **NOW**: GPU, ANE, P-CPU and E-CPU gauges, then a blank row, RAM, SSD and
+  TB4Net gauges. A blank row separates those from the PREFILL, DECODE and SWAP
+  text rows. P-CPU and E-CPU are adjacent. The TTDD IDLE status row is hidden;
+  non-idle status is shown. PREFILL and DECODE each display only a token rate
+  with aligned `tok/s` units. Each gauge has 20 cells in 5% steps.
 - **HISTORY**: a large vertical-bar chart of the last five minutes for one
   selected 100%-ceiling metric per node, with a current-values summary line and
-  the same text readouts. Keys `1`–`5` select P-CPU, E-CPU, GPU, TB4, or SSD.
+  the same text readouts. Keys `1`–`7` select P-CPU, E-CPU, GPU, TB4Net, SSD,
+  ANE, or RAM.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
 or Wi-Fi for telemetry. The header shows `TTDD Monitor v11`; `--version` prints
