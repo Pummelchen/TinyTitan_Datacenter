@@ -37,7 +37,7 @@ enum MonitorArgumentError: Error, CustomStringConvertible {
 
 func usage() -> String {
     """
-    TTDD monitor — one terminal, all four TTDD nodes over Thunderbolt/raw L2.
+    TTDD Monitor \(MonitorVersion.current) — one terminal, all four TTDD nodes over Thunderbolt/raw L2.
 
     Usage:
       ttdd-monitor [options]
@@ -53,6 +53,7 @@ func usage() -> String {
       --agent                  headless telemetry agent; responds to node1 polls over TB4
       --once                   print one snapshot and exit
       --no-color               disable ANSI color
+      --version                print the monitor version
       --help                   show this help
     """
 }
@@ -84,6 +85,9 @@ func parseArguments(_ arguments: [String]) throws -> MonitorOptions {
             options.once = true
         case "--no-color":
             options.noColor = true
+        case "--version":
+            print("TTDD Monitor \(MonitorVersion.current)")
+            exit(0)
         case "--help", "-h":
             print(usage())
             exit(0)

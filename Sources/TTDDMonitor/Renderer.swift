@@ -70,7 +70,7 @@ enum MonitorRenderer {
         var lines: [String] = []
         lines.append(
             fit(
-                "TTDD MONITOR  node1  TB4 pull  poll \(format(options.pollIntervalSeconds, 1))s  history \(format(options.historySeconds / 60.0, 1))m  TB4 max \(format(options.tb4MaxBytesPerSecond * 8 / 1_000_000_000, 0))Gb/s  SSD max \(format(options.ssdMaxBytesPerSecond / 1_000_000_000, 1))GB/s",
+                "TTDD Monitor \(MonitorVersion.current)  node1  TB4 pull  poll \(format(options.pollIntervalSeconds, 1))s  history \(format(options.historySeconds / 60.0, 1))m  TB4 max \(format(options.tb4MaxBytesPerSecond * 8 / 1_000_000_000, 0))Gb/s  SSD max \(format(options.ssdMaxBytesPerSecond / 1_000_000_000, 1))GB/s",
                 width: width))
         lines.append(String(repeating: "─", count: width))
         let leftWidth = max(4, (width - gap) / 2)
