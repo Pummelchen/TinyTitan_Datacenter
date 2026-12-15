@@ -22,15 +22,15 @@ instance runs on node1 and displays four labelled node panels:
 
 The monitor has two switchable views:
 
-- **NOW**: GPU gauge first, then the ANE gauge, P-CPU and E-CPU gauges, RAM
-  text, SSD gauge, and TB4Net gauge last. Below those are the Prefill, Decode,
-  and Swap text rows. Each gauge has 20 cells in 5% steps.
+- **NOW**: GPU gauge first, then the ANE gauge, P-CPU and E-CPU gauges, the
+  RAM gauge, SSD gauge, and TB4Net gauge last. Below those are the Prefill,
+  Decode, and Swap text rows. Each gauge has 20 cells in 5% steps.
 - **HISTORY**: a large vertical-bar chart of the last five minutes for one
   selected 100%-ceiling metric per node, with a current-values summary line and
   the same text readouts. Keys `1`–`5` select P-CPU, E-CPU, GPU, TB4, or SSD.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The header shows `TTDD Monitor v5`; `--version` prints
+or Wi-Fi for telemetry. The header shows `TTDD Monitor v6`; `--version` prints
 the same value.
 
 The 2×2 grid is recomputed from the terminal size on every refresh. Panel widths
@@ -73,7 +73,9 @@ No external monitor such as macmon is invoked. The sampler is compiled into
   the Energy Model ANE power divided by the 8 W full-tilt estimate, and finally
   uses the AMC ANE RD/WR fabric byte counters divided by `--ane-max-gb-s`
   (default 64 GB/s). The ANE metric is also selectable in HISTORY.
-- **Memory / swap**: `sysctl` and `host_statistics64`.
+- **Memory / swap**: `sysctl` and `host_statistics64`. The RAM gauge divides
+  live used memory by the memory size detected from `hw.memsize`; the ceiling is
+  not hardcoded. Swap remains text.
 - **TB4 links**: `getifaddrs` byte counters for `en2` and `en3`, sampled as
   rates. The default percentage ceiling is the aggregate 2 × 40 Gb/s ring
   capacity; override with `--tb4-gbps`.
@@ -125,12 +127,12 @@ Useful options:
 | `--metrics-file PATH` | latest local `ttdd-rank*.metrics.json` | local TTDD overlay |
 | `--once` | off | print one frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
-| `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane` |
-| `--version` | — | print `TTDD Monitor v5` and exit |
+| `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
+| `--version` | — | print `TTDD Monitor v6` and exit |
 | `--no-color` | off | disable ANSI green |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 
-Keys: `n` selects NOW; `h` selects HISTORY; `1`–`6` select the HISTORY metric;
+Keys: `n` selects NOW; `h` selects HISTORY; `1`–`7` select the HISTORY metric;
 `r` clears the five-minute histories; `q` or Escape quits. The app uses the
 alternate screen and restores the terminal on exit.
 
