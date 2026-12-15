@@ -125,6 +125,32 @@ material prefill change. The remaining t1 HC cost is MLModel prediction (up
 83 ms + router 55 ms) plus GPU down/read-mix (96 + 19 ms), versus the entire
 GPU HC group at 191 ms. Output hashes remained identical.
 
+### Fused t1 engine
+
+A terms-1 fused engine (one ANE prediction per layer for up+read-mix+router;
+48 models/rank, ~421 MiB) was generated and selectable with
+`TTDD_ANE_PREFILL_ENGINE=fused` and
+`TTDD_ANE_PREFILL_B64_DIR=/Users/Shared/ttdd-ane-prefill-b64-fused-t1`.
+Unlike the earlier stock INT8 fused batch benchmark, the t1 fused model
+produced the baseline output hash `773e45a8...` on every run. It reports
+`ane_pf=48`.
+
+Three paired batches were taken (two requests per arm):
+
+| Batch | Engine/config | GPU warm ms | Fused warm ms | Δ warm ms | GPU cold ms | Fused cold ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| A | no prewarm, scalar copies | 4303.67 | 4322.83 | +19.16 | 5441.88 | 6694.24 |
+| B | init+post-GPU prewarm, tiled copies | 4147.81 | 4361.61 | +213.80 | 5356.66 | 6212.33 |
+| C | prewarm off, scalar copies | 4140.61 | 4407.42 | +266.81 | 5670.44 | 6061.38 |
+
+The fused t1 path therefore has output parity but no consistent speedup:
+the best warm batch is +0.45%, while the others are +5.2% and +6.4%.
+Prewarming the 48 fused models at startup was harmful in batch B; the fused
+engine now defaults to no prewarm, while the explicit `TTDD_ANE_REPREWARM=1`
+service hook remains opt-in. Fused-model copy tiling was also reverted after
+batch B. All-layer strict tolerance for the fused path has not yet been
+qualified; the split t1 path had 7 router-only failures.
+
 ### Full-M5 all-layer constraints
 
 Filling the current full-M5 registry for all 48 layers needs HC-up artifacts
@@ -150,7 +176,7 @@ The full-M5 route is the only way to cover more non-exempt stages, but it has
 open prerequisites before it can run: all-layer artifacts that fit the 8 GB
 node budget (the current padded HC-up shape would be ~6.7 GiB), all-layer
 router tolerance (currently 7/12 failures), and still-open composed/32K gates.
-After the corrected t1 result the owner selected further compact t1 optimisation; the above ceiling means that path must recover the ANE/GPU overlap or treat t1 as the fastest ANE-assisted configuration even though GPU-only is faster.
+After the corrected t1 result the owner selected further compact t1 optimisation. Both split and fused t1 paths preserve the output hash but remain ~5–6% slower warm than GPU-only in the controlled batches; the fused variant is not consistently faster. The HC-only ANE path has now been exercised through split and fused engines and remains below the GPU-only maximum.
 
 The service is stopped. The installed candidate contains the opt-in split and
 re-prewarm controls; ANE offload and re-prewarm remain off by default. The
