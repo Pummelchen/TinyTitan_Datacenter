@@ -213,59 +213,55 @@ enum MonitorRenderer {
 
         switch options.view {
         case .now:
-            var upper: [String] = []
-            if let stateLine {
-                upper.append(stateLine)
-            }
-            upper.append(gaugeLine(
+            let gpu = gaugeLine(
                 label: "GPU",
                 value: gpuValue(display: display),
                 ratio: gpuGauge(display: display),
                 inner: inner,
                 style: gaugeStyle
-            ))
-            upper.append(gaugeLine(
+            )
+            let ane = gaugeLine(
                 label: "ANE",
                 value: aneValue(display: display, options: options),
                 ratio: aneGauge(display: display, options: options),
                 inner: inner,
                 style: gaugeStyle
-            ))
-            upper.append(gaugeLine(
+            )
+            let pcpu = gaugeLine(
                 label: "P-CPU",
                 value: cpuValue(display: display, keyPath: \.pcpuUsage, power: \.pcpuPower),
                 ratio: cpuGauge(display: display, keyPath: \.pcpuUsage),
                 inner: inner,
                 style: gaugeStyle
-            ))
-            upper.append(gaugeLine(
+            )
+            let ecpu = gaugeLine(
                 label: "E-CPU",
                 value: cpuValue(display: display, keyPath: \.ecpuUsage, power: \.ecpuPower),
                 ratio: cpuGauge(display: display, keyPath: \.ecpuUsage),
                 inner: inner,
                 style: gaugeStyle
-            ))
-            upper.append(gaugeLine(
+            )
+            let ram = gaugeLine(
                 label: "RAM",
                 value: ramGaugeValue(display: display),
                 ratio: ramGauge(display: display),
                 inner: inner,
                 style: gaugeStyle
-            ))
-            upper.append(gaugeLine(
+            )
+            let ssd = gaugeLine(
                 label: "SSD",
                 value: ssdValue(display: display, options: options),
                 ratio: ssdGauge(display: display, options: options),
                 inner: inner,
                 style: gaugeStyle
-            ))
-            upper.append(gaugeLine(
+            )
+            let tb4 = gaugeLine(
                 label: "TB4Net",
                 value: tb4Value(display: display, options: options),
                 ratio: tb4Gauge(display: display, options: options),
                 inner: inner,
                 style: gaugeStyle
-            ))
+            )
             let lower = [
                 textMetricLine(
                     label: "PREFILL",
@@ -279,8 +275,48 @@ enum MonitorRenderer {
                 ),
                 fit(" " + swapValue(display: display), width: inner),
             ]
+
+            var upper: [String] = []
+            var optionalGapIndices: [Int] = []
+            if let stateLine {
+                upper.append(stateLine)
+            }
+            upper.append(gpu)
+            optionalGapIndices.append(upper.count - 1)
+            upper.append(ane)
+            optionalGapIndices.append(upper.count - 1)
+            // P-CPU and E-CPU stay adjacent; E-CPU is followed by a blank
+            // before RAM so RAM is visually detached.
+            upper.append(pcpu)
+            upper.append(ecpu)
+            let includeECPUBreak = contentRows >= 12 + (stateLine == nil ? 0 : 1)
+            if includeECPUBreak {
+                upper.append("")
+            }
+            upper.append(ram)
+            optionalGapIndices.append(upper.count - 1)
+            upper.append(ssd)
+            optionalGapIndices.append(upper.count - 1)
+            upper.append(tb4)
+
             let targetUpper = max(0, contentRows - lower.count - 1)
-            content = spreadRows(upper, to: targetUpper, trailing: false)
+            let extra = max(0, targetUpper - upper.count)
+            let gapCount = max(1, optionalGapIndices.count)
+            var gapExtras: [Int] = []
+            for gap in 0..<gapCount {
+                let before = extra * gap / gapCount
+                let after = extra * (gap + 1) / gapCount
+                gapExtras.append(after - before)
+            }
+            var laidOutUpper: [String] = []
+            for (index, line) in upper.enumerated() {
+                laidOutUpper.append(line)
+                if let gapIndex = optionalGapIndices.firstIndex(of: index) {
+                    laidOutUpper.append(
+                        contentsOf: Array(repeating: "", count: gapExtras[gapIndex]))
+                }
+            }
+            content = Array(laidOutUpper.prefix(targetUpper))
             content.append("")
             content.append(contentsOf: lower)
 
@@ -426,34 +462,6 @@ enum MonitorRenderer {
                 label: "RAM", value: ramGaugeValue(display: display),
                 history: history.ram.values, scale: 1.0)
         }
-    }
-
-    private static func spreadRows(
-        _ content: [String],
-        to target: Int,
-        trailing: Bool = true
-    ) -> [String] {
-        guard target > content.count else {
-            return Array(content.prefix(max(0, target)))
-        }
-        let extra = target - content.count
-        let gapCount = max(1, trailing ? content.count : content.count - 1)
-        var result: [String] = []
-        for (index, line) in content.enumerated() {
-            result.append(line)
-            if !trailing && index == content.count - 1 {
-                continue
-            }
-            let before = extra * index / gapCount
-            let after = extra * (index + 1) / gapCount
-            if after > before {
-                result.append(contentsOf: Array(repeating: "", count: after - before))
-            }
-        }
-        if result.count < target {
-            result.append(contentsOf: Array(repeating: "", count: target - result.count))
-        }
-        return result
     }
 
     private static func textMetricLine(label: String, value: String, inner: Int) -> String {
