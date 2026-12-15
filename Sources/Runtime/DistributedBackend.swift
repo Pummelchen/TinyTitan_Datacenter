@@ -4957,6 +4957,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     /// runs later in service startup and can evict the ANE model pages.
     public func prewarmANEPrefill() throws {
         try anePrefillSplitRouter?.prewarmModels()
+        try anePrefillBatchRouter?.prewarmModels()
     }
 
     public var anePrefillBatchTelemetry: UInt64 {

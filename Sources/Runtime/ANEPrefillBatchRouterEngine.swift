@@ -118,8 +118,21 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
         self.logitsArray = logits
         self.provider = prov
         self.options = opts
+        if ProcessInfo.processInfo.environment["TTDD_ANE_PREWARM"] != "0" {
+            try prewarmModels()
+        }
         print("[ANE-PREFILL-B64 rank=\(rank.rawValue)] loaded 48/48 verified neuralEngine prefill router+HCUp models (B=\(B)) from \(modelsDirectory.path)")
         fflush(stdout)
+    }
+
+    /// Warm every per-layer fused model while the GPU is still idle.
+    public func prewarmModels() throws {
+        for layer in 0..<48 {
+            guard let model = models[layer] else {
+                throw ANEPrefillError.invalidModel("missing prewarm model layer \(layer)")
+            }
+            _ = try model.prediction(from: provider, options: options)
+        }
     }
 
     /// Verifies the fixed-shape batch-router model description (inputs,
@@ -204,13 +217,20 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
             let dst = base.assumingMemoryBound(to: Float16.self)
             let cStride = strides[1]
             let wStride = strides[3]
-            for c in 0..<320 {
-                let rowBase = c * cStride
-                for t in 0..<batchSize {
-                    dst[rowBase + t * wStride] = Float16(downPtr[t * 320 + c])
-                }
-                if batchSize < B {
-                    for t in batchSize..<B { dst[rowBase + t * wStride] = 0 }
+            for c0 in stride(from: 0, to: 320, by: 128) {
+                let c1 = min(c0 + 128, 320)
+                for t in 0..<B {
+                    let tokenBase = t * wStride
+                    if t < batchSize {
+                        let src = downPtr + t * 320
+                        for c in c0..<c1 {
+                            dst[c * cStride + tokenBase] = Float16(src[c])
+                        }
+                    } else {
+                        for c in c0..<c1 {
+                            dst[c * cStride + tokenBase] = 0
+                        }
+                    }
                 }
             }
         }
@@ -219,13 +239,20 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
             let dst = base.assumingMemoryBound(to: Float16.self)
             let cStride = strides[1]
             let wStride = strides[3]
-            for c in 0..<10_240 {
-                let rowBase = c * cStride
-                for t in 0..<batchSize {
-                    dst[rowBase + t * wStride] = Float16(mlpNormPtr[t * 10_240 + c])
-                }
-                if batchSize < B {
-                    for t in batchSize..<B { dst[rowBase + t * wStride] = 0 }
+            for c0 in stride(from: 0, to: 10_240, by: 256) {
+                let c1 = min(c0 + 256, 10_240)
+                for t in 0..<B {
+                    let tokenBase = t * wStride
+                    if t < batchSize {
+                        let src = mlpNormPtr + t * 10_240
+                        for c in c0..<c1 {
+                            dst[c * cStride + tokenBase] = Float16(src[c])
+                        }
+                    } else {
+                        for c in c0..<c1 {
+                            dst[c * cStride + tokenBase] = 0
+                        }
+                    }
                 }
             }
         }
@@ -246,11 +273,14 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
             let strides = hcOutArray.strides.map(\.intValue)
             let cStride = strides[1]
             let wStride = strides[3]
-            for t in 0..<batchSize {
-                let dstRow = hcOutPtr.advanced(by: t * 2_560)
-                let tOff = t * wStride
-                for c in 0..<2_560 {
-                    dstRow[c] = Float(src[c * cStride + tOff])
+            for c0 in stride(from: 0, to: 2_560, by: 256) {
+                let c1 = min(c0 + 256, 2_560)
+                for t in 0..<batchSize {
+                    let dstRow = hcOutPtr.advanced(by: t * 2_560)
+                    let tOff = t * wStride
+                    for c in c0..<c1 {
+                        dstRow[c] = Float(src[c * cStride + tOff])
+                    }
                 }
             }
         }
@@ -260,11 +290,14 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
             let strides = logitsArray.strides.map(\.intValue)
             let cStride = strides[1]
             let wStride = strides[3]
-            for t in 0..<batchSize {
-                let dstRow = routerOutPtr.advanced(by: t * 512)
-                let tOff = t * wStride
-                for c in 0..<512 {
-                    dstRow[c] = Float(src[c * cStride + tOff])
+            for c0 in stride(from: 0, to: 512, by: 256) {
+                let c1 = min(c0 + 256, 512)
+                for t in 0..<batchSize {
+                    let dstRow = routerOutPtr.advanced(by: t * 512)
+                    let tOff = t * wStride
+                    for c in c0..<c1 {
+                        dstRow[c] = Float(src[c * cStride + tOff])
+                    }
                 }
             }
         }
