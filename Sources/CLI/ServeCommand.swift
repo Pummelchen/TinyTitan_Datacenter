@@ -966,7 +966,8 @@ public enum ServeCommand {
             FileManager.default.homeDirectoryForCurrentUser
                 .appending(path: "Downloads/TTDD/run", directoryHint: .isDirectory)
         }
-        let liveMetrics = TTDDLiveMetrics(rank: options.rank.rawValue, directory: metricsDirectory)
+        let liveMetrics = TTDDLiveMetrics(
+            rank: Int(options.rank.rawValue), directory: metricsDirectory)
         let prewarmStart = DispatchTime.now().uptimeNanoseconds
         try runtime.backend.prewarmDenseWeightsForServing(vocabularySize: config.vocabularySize)
         let prewarmedExperts = try runtime.backend.prewarmExpertSlabForServing(cache: runtime.executor.cache)
