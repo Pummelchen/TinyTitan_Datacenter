@@ -380,12 +380,16 @@ public final class DistributedBatchExecutor {
                 fflush(stdout)
             }
         } else {
+            let serialProfile =
+                ProcessInfo.processInfo.environment["TTDD_PREFILL_MOE_PROFILE"] == "1"
+            let hcStart = DispatchTime.now().uptimeNanoseconds
             let fusedBatch = try backend.hcWriteReadRouterBatch(
                 layer: layer,
                 residuals: residuals,
                 attnNormalized: attnReads.map(\.normalized),
                 attnBlockOutputs: attnOuts
             )
+            let hcEnd = DispatchTime.now().uptimeNanoseconds
             attnResiduals.reserveCapacity(batchSize)
             mlpReads.reserveCapacity(batchSize)
             allRoutes.reserveCapacity(batchSize)
@@ -395,6 +399,7 @@ public final class DistributedBatchExecutor {
                 let routes = try UnshardedMath.route(logits: fused.routerLogits, topK: Self.topK)
                 allRoutes.append(routes)
             }
+            let moeStart = DispatchTime.now().uptimeNanoseconds
             flatMoEPartial = try runMoEGroup(
                 layer: layer,
                 inputs: mlpReads.map(\.input),
@@ -402,6 +407,18 @@ public final class DistributedBatchExecutor {
                 sharedSlice: sharedSlice,
                 clearPrefetch: layer == 0
             )
+            if serialProfile {
+                let moeEnd = DispatchTime.now().uptimeNanoseconds
+                print(
+                    String(
+                        format: "[PREFILL-HC-MOE layer=%d batch=%d hc=%.2f moe=%.2f]",
+                        layer, batchSize,
+                        Double(hcEnd &- hcStart) / 1_000_000.0,
+                        Double(moeEnd &- moeStart) / 1_000_000.0
+                    )
+                )
+                fflush(stdout)
+            }
         }
 
         // 5. Single batched TB4Net ring AllReduce for all B tokens' MoE outputs
