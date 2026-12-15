@@ -177,7 +177,7 @@ func runMonitor(_ options: MonitorOptions) throws {
     let localReader = TTDDMetricsReader(explicitPath: options.metricsFile)
     let collector = try TelemetryCollector(rank: 0)
     collector.start()
-    var sequence: UInt32 = 1
+    var sequence: UInt32 = UInt32.random(in: 1...UInt32.max)
     // Start the first pull before the initial collection window so the first
     // rendered frame already has remote-node data where available.
     collector.poll(sequence: sequence)
