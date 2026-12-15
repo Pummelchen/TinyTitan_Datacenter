@@ -361,7 +361,7 @@ private func runSender(_ arguments: [String]) throws {
     }
     let mode: UInt16?
     if let permissions = sourceAttributes[.posixPermissions] as? NSNumber {
-        mode = UInt16(permissions.intValue & 0o7777)
+        mode = UInt16(permissions.intValue & 0o777)
     } else {
         mode = nil
     }
@@ -391,7 +391,9 @@ private func runSender(_ arguments: [String]) throws {
 
     for target in allTargets {
         let remoteBinary: String
-        if options.remoteBinary.contains("{user}") {
+        if options.remoteBinary.hasPrefix("~/") {
+            remoteBinary = "/Users/\(target.user)/" + options.remoteBinary.dropFirst(2)
+        } else if options.remoteBinary.contains("{user}") {
             remoteBinary = options.remoteBinary.replacingOccurrences(of: "{user}", with: target.user)
         } else {
             remoteBinary = options.remoteBinary
