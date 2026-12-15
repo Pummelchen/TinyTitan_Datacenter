@@ -105,4 +105,4 @@ of that is required before the original max-prefill objective can benefit.
   `runMoEGroup`, token-pipeline branch and profiling.
 - `tools/export_ane_fused_b64.py`: `--batch-size` support.
 - `Sources/Runtime/ANEPrefillBatchRouterEngine.swift`: env-selected batch size.
-- Commits: `3991f9bf` (pipeline), `ce0851cd` (profile), `95dfee6f` (B64 B32 support).
+- Commits: `3991f9bf` (pipeline), `ce0851cd` (profile), `7524bab8` (B32 support), `e4fb9208` (compile/shape fixes), `95dfee6f` (stamp fix).
