@@ -1,18 +1,20 @@
 # Node boot and TB4Net network bootstrap files
 
-This directory mirrors the **readable** node-side bootstrap files installed on
-the four M2 nodes as of **2026-12-15**. They are kept here so the TB4 ring
-startup and the pre-login service definitions are versioned with TTDD rather
-than existing only in the node root filesystem.
+This directory mirrors the node-side bootstrap files installed on the four M2
+nodes as of **2026-12-15**, except for the credential-bearing GUI helper noted
+below. They are kept here so the TB4 ring startup and the pre-login service
+definitions are versioned with TTDD rather than existing only in the node root
+filesystem.
 
 These are host provisioning files, not TTDD model/serving code. The TTDD
 serving launcher is the separate top-level [`start-ttdd.sh`](../start-ttdd.sh).
 
 ## Layout and deployment targets
 
-`common/` is identical on all four nodes. `nodeN/` contains the per-node
-`tinytitan-ring.sh`; **the four ring scripts are not interchangeable** because
-they configure that node's TB4 addresses and routes.
+`common/` is identical on all four nodes. `nodeN/` contains that node's
+`tinytitan-ring.sh` and `tinytitan-ring-watchdog.sh`; **the per-node ring and
+watchdog scripts are not interchangeable** because they verify/configure that
+node's TB4 addresses.
 
 | Repository file | Target on each node | Mode | Source SHA-256 |
 | --- | --- | --- | --- |
@@ -21,6 +23,12 @@ they configure that node's TB4 addresses and routes.
 | `node3/usr/local/bin/tinytitan-ring.sh` | `/usr/local/bin/tinytitan-ring.sh` | `0755` | `1ef7332628197780f3afc485fcb8997655b170c0144d6d3de7f8996000d7e1b8` |
 | `node4/usr/local/bin/tinytitan-ring.sh` | `/usr/local/bin/tinytitan-ring.sh` | `0755` | `c89ccc4edd461835c1e533381504c92a0542c83d2633712b344f8ddd97f87d66` |
 | `common/usr/local/bin/tinytitan-ring-login.sh` | `/usr/local/bin/tinytitan-ring-login.sh` | `0755` | `81c131a0b5c1c31490cd32e6f702a42b8bd5eb9ebc78f9b365c7a50d9a2a0b39` |
+| `common/usr/local/bin/audio-quiesce.sh` | `/usr/local/bin/audio-quiesce.sh` | `0700` | `50b5d2ece1ffcc20332b49fefa6b5113c269a5a67ab39f89b5e0949392f1de10` |
+| `common/usr/local/bin/fan-keepalive.sh` | `/usr/local/bin/fan-keepalive.sh` | `0700` | `d41d50ff04ad4c96f013fd7856fdcbc945955f7293829598c62f1ce1207c715e` |
+| `node1/usr/local/bin/tinytitan-ring-watchdog.sh` | `/usr/local/bin/tinytitan-ring-watchdog.sh` | `0700` | `9b6e18a6c75a00501eb8bd162bb12fc03c3eea71ca9e29144460eb4636ecc3e7` |
+| `node2/usr/local/bin/tinytitan-ring-watchdog.sh` | `/usr/local/bin/tinytitan-ring-watchdog.sh` | `0700` | `562cd206b40ac4d111c542a9c37412140f306b89f8d9f0151222229183ca6c07` |
+| `node3/usr/local/bin/tinytitan-ring-watchdog.sh` | `/usr/local/bin/tinytitan-ring-watchdog.sh` | `0700` | `48d71f335f62f656dda0ce9b270313ad9cd92c150fb30dc16a8a48641540b538` |
+| `node4/usr/local/bin/tinytitan-ring-watchdog.sh` | `/usr/local/bin/tinytitan-ring-watchdog.sh` | `0700` | `50b0bcd1eca459c0b55cee13ffd606655f8d27cb3d831d0406cce0348dc0fe69` |
 | `common/Library/LaunchDaemons/com.pummelchen.tinytitan-ring.plist` | `/Library/LaunchDaemons/` | `0644` | `7516a8ad850fa0b4039a4a21fd7af1e3680e7cd2ec4be8d8c07f103878c1a4aa` |
 | `common/Library/LaunchDaemons/com.pummelchen.tinytitan-ring-watchdog.plist` | `/Library/LaunchDaemons/` | `0644` | `99f84c8662f9f66f974995e087cefc2cce58243c14ebfb4241f1777f011dc027` |
 | `common/Library/LaunchDaemons/com.pummelchen.audio-quiesce.plist` | `/Library/LaunchDaemons/` | `0644` | `04a0863a8c69ce6dca2601a4cae9ca18f9e1c31ac811b38af7d550e7935ea029` |
@@ -35,16 +43,16 @@ they configure that node's TB4 addresses and routes.
   enables IP forwarding, sets the TB4 routing table, and enables TSO/MTU
   settings. It logs to `/var/log/tinytitan-ring.log`.
 - **TB4Net watchdog:** `com.pummelchen.tinytitan-ring-watchdog.plist` schedules
-  `/usr/local/bin/tinytitan-ring-watchdog.sh` every 60 seconds. The watchdog
-  implementation script is **not included** (see below).
+  `/usr/local/bin/tinytitan-ring-watchdog.sh` every 60 seconds. On each node the
+  watchdog checks that node's `10.44.0.N`, `en2`, and `en3` addresses are
+  present and reruns that node's `tinytitan-ring.sh` if not.
 - **After a GUI login:** `com.pummelchen.tinytitan-ring-login.plist` is an Aqua
   LaunchAgent. `tinytitan-ring-login.sh` bootstraps/kickstarts the ring
   LaunchDaemon with the existing passwordless sudo rule. It is a post-login
   recovery path, not a boot requirement.
 - **Pre-login housekeeping:** `audio-quiesce.sh` and `fan-keepalive.sh` are
-  scheduled by their LaunchDaemons at run load and every 60 seconds. Their
-  readable plists are included; their root-only implementation scripts are not.
-  The audiomxd quiesce daemon keeps audio stopped while the console is
+  scheduled by their LaunchDaemons at run load and every 60 seconds. The
+  audiomxd quiesce daemon keeps audio stopped while the console is
   `root`/`_mbsetupuser`; the fan daemon keeps the manual fan target applied
   before any GUI session.
 
@@ -56,12 +64,33 @@ access:
 1. Install the common files under `/usr/local/bin`, `/Library/LaunchDaemons`,
    and `/Library/LaunchAgents`.
 2. Install **that node's** `nodeN/usr/local/bin/tinytitan-ring.sh`.
-3. Keep owner `root:wheel` and the modes above; LaunchDaemons must be readable
+3. Install **that node's** `nodeN/usr/local/bin/tinytitan-ring-watchdog.sh`.
+4. Keep owner `root:wheel` and the modes above; LaunchDaemons must be readable
    by launchd.
-4. Reboot into the desired login-window/GUI mode. Root is required for the mode
+5. Reboot into the desired login-window/GUI mode. Root is required for the mode
    change.
 
-Do not copy one node's ring script over another's.
+Do not copy one node's ring or watchdog script over another's.
+
+## Pre-GUI mode and automatic ring start
+
+The installed `guiboot` path only enables autologin and schedules a GUI reboot;
+there is no installed script for entering the pre-GUI/login-window mode. That
+transition is the root operation:
+
+```sh
+sudo sysadminctl -autologin off   # verify: sysadminctl -autologin status
+sudo shutdown -r now
+```
+
+Node1 was transitioned this way on 2026-12-15. After the reboot its console was
+`root` with no Finder/Dock and `Automatic login is OFF`. The boot LaunchDaemon
+applied the TB4 ring at 21:34:10; the first SSH login (and therefore
+`~/.ssh/rc`) did not occur until 21:34:18, and its log reported `ring already
+up`. The boot had completed at 21:33:56. This demonstrates the ring starts
+automatically at boot without a GUI login or an SSH-triggered fallback. Nodes 2
+and 4 likewise applied the ring a few seconds after their pre-GUI boot, and the
+watchdog rechecks it every 60 seconds.
 
 ## Verification
 
@@ -80,26 +109,18 @@ The SHA-256 values above were checked against the live node files with
 addresses/routes and log labels. The shared files were byte-identical on all
 four nodes.
 
-## Known gaps: root-only installed files
+## Excluded credential-bearing helper
 
-These files exist on the nodes at the listed paths with mode `0700 root:wheel`
-and could not be read into this repository from the node account:
+`/usr/local/sbin/guiboot-root` (mode `0700 root:wheel`) is intentionally not
+copied into this repository. It is the GUI-restore helper; its source embeds
+the node account password in plaintext in order to rewrite `/etc/kcpassword`.
+`/usr/local/bin/guiboot` is its small readable wrapper and depends on that
+helper. Keep this file only on the nodes; do not commit or publish it. A future
+hardening step should move the autologin credential out of the script (for
+example, to a root-only keychain item or an operator-supplied secret).
 
-- `/usr/local/bin/audio-quiesce.sh`
-- `/usr/local/bin/fan-keepalive.sh`
-- `/usr/local/bin/tinytitan-ring-watchdog.sh`
-- `/usr/local/sbin/guiboot-root` (GUI restore helper; `/usr/local/bin/guiboot`
-  is its readable wrapper)
-- The pre-login mode toggle script itself. The installed `guiboot` path only
-  configures **autologin** (`/etc/kcpassword` plus `autoLoginUser`) and schedules
-  a GUI reboot; it has no pre-login mode. `/var/log/node1-loginwindow-test.log`
-  records an older login-window test whose restore timer is no longer installed.
-
-Because `tinytitan-ring-watchdog.sh`, `audio-quiesce.sh`, and `fan-keepalive.sh`
-are absent here, the corresponding plists are only service definitions and are
-not self-contained. They must not be deployed without their root-owned scripts.
-The readable set is still sufficient to reconstruct/verify the TB4 interface and
-route setup.
+`/var/log/node1-loginwindow-test.log` records an older login-window test whose
+restore timer is no longer installed.
 
 The existing source has topology-specific addresses embedded; do not publish
 these files to an untrusted public mirror without sanitizing them.
