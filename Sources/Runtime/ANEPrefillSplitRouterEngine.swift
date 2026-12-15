@@ -123,18 +123,25 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
         self.routerProvider = routerProv
         self.routerOptions = routerOpts
         if ProcessInfo.processInfo.environment["TTDD_ANE_PREWARM"] != "0" {
-            for layer in 0..<48 {
-                guard let up = self.upModels[layer], let router = self.routerModels[layer] else {
-                    throw ANEPrefillError.invalidModel("missing prewarm model layer \(layer)")
-                }
-                _ = try up.prediction(from: self.upProvider, options: self.upOptions)
-                _ = try router.prediction(from: self.routerProvider, options: self.routerOptions)
-            }
+            try prewarmModels()
         }
         print(
             "[ANE-PREFILL-B64-SPLIT rank=\(rank.rawValue)] loaded 48/48 verified up+router models (B=\(B))"
         )
         fflush(stdout)
+    }
+
+    /// Re-run every HC-up and router prediction after the service has warmed
+    /// the GPU weights. The GPU prewarm can evict ANE model pages; a warmup
+    /// here keeps the first real prefill off the cold path.
+    public func prewarmModels() throws {
+        for layer in 0..<48 {
+            guard let up = self.upModels[layer], let router = self.routerModels[layer] else {
+                throw ANEPrefillError.invalidModel("missing prewarm model layer \(layer)")
+            }
+            _ = try up.prediction(from: self.upProvider, options: self.upOptions)
+            _ = try router.prediction(from: self.routerProvider, options: self.routerOptions)
+        }
     }
 
     private static func shape(

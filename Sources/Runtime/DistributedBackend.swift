@@ -4919,6 +4919,12 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         anePrefillBatchRouter != nil || anePrefillSplitRouter != nil
     }
 
+    /// Re-warm the ANE HC models after the GPU dense/expert prewarm, which
+    /// runs later in service startup and can evict the ANE model pages.
+    public func prewarmANEPrefill() throws {
+        try anePrefillSplitRouter?.prewarmModels()
+    }
+
     public var anePrefillBatchTelemetry: UInt64 {
         (anePrefillBatchRouter?.telemetryDispatchedLayers ?? 0)
             + (anePrefillSplitRouter?.telemetryDispatchedLayers ?? 0)

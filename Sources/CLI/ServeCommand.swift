@@ -1019,6 +1019,13 @@ public enum ServeCommand {
         let prewarmStart = DispatchTime.now().uptimeNanoseconds
         try runtime.backend.prewarmDenseWeightsForServing(vocabularySize: config.vocabularySize)
         let prewarmedExperts = try runtime.backend.prewarmExpertSlabForServing(cache: runtime.executor.cache)
+        if ProcessInfo.processInfo.environment["TTDD_ANE_REPREWARM"] == "1" {
+            let anePrewarmStart = DispatchTime.now().uptimeNanoseconds
+            try runtime.backend.prewarmANEPrefill()
+            let anePrewarmMs = Double(DispatchTime.now().uptimeNanoseconds &- anePrewarmStart) / 1_000_000.0
+            print(String(format: "[serve rank=%d] ANE prefill re-prewarmed in %.1f ms", options.rank.rawValue, anePrewarmMs))
+            fflush(stdout)
+        }
         let prewarmMs = Double(DispatchTime.now().uptimeNanoseconds &- prewarmStart) / 1_000_000.0
         let mtlMiB = Double(runtime.backend.metalContext.device.currentAllocatedSize) / 1_048_576.0
         let maxWsMiB = Double(runtime.backend.metalContext.device.recommendedMaxWorkingSetSize) / 1_048_576.0
