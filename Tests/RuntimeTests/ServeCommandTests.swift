@@ -4,6 +4,27 @@ import Core
 @testable import Runtime
 
 final class ServeCommandTests: XCTestCase {
+    func testStallWatchdogFiresWithoutProgressAndStaysQuietWithProgress() {
+        let stalled = expectation(description: "stalled")
+        let watchdog = ServeRequestStallWatchdog(timeoutSeconds: 0.2) {
+            stalled.fulfill()
+        }
+        wait(for: [stalled], timeout: 2.0)
+        watchdog.stop()
+
+        let quiet = expectation(description: "progress prevents stall")
+        quiet.isInverted = true
+        let progressing = ServeRequestStallWatchdog(timeoutSeconds: 0.3) {
+            quiet.fulfill()
+        }
+        for _ in 0..<20 {
+            progressing.progress()
+            Thread.sleep(forTimeInterval: 0.075)
+        }
+        progressing.stop()
+        wait(for: [quiet], timeout: 0.5)
+    }
+
     func testParseDefaultsAndCustomOptions() throws {
         let defaults = try ServeOptions.parse([
             "--rank", "0",

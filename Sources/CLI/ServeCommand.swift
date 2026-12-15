@@ -1198,8 +1198,14 @@ public enum ServeCommand {
                                 if stallWatchdog.didTimeout {
                                     runtime.backend.resetForNewRequest()
                                     if !sseState.hasEmittedToken, stallAttempt < maxStallAttempts {
+                                        FileHandle.standardError.write(
+                                            Data(
+                                                "generation stalled; restarting request (attempt \(stallAttempt + 1)/\(maxStallAttempts))\n"
+                                                    .utf8))
                                         continue
                                     }
+                                    FileHandle.standardError.write(
+                                        Data("generation stalled after \(stallAttempt) attempt(s)\n".utf8))
                                     throw OpenAIServerError.stalled
                                 }
                                 try lifecycle.fail(error)
