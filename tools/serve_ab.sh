@@ -91,10 +91,13 @@ echo "== request =="
 # campaign workload; the chat path templates it to 64 tokens and is not comparable.
 # TTDD_AB_CHAT=1 selects the chat path for the sustained Class B workload.
 ENDPOINT="/v1/completions"
-BODY="{\"model\":\"$MODEL\",\"prompt\":\"$PROMPT\",\"max_tokens\":$MAX_TOKENS,\"stream\":false}"
+BODY="{\"model\":\"$MODEL\",\"prompt\":\"$PROMPT\",\"max_tokens\":$MAX_TOKENS,\"stream\":false"
 if [[ -n ${TTDD_AB_CHAT:-} ]]; then
   ENDPOINT="/v1/chat/completions"
   BODY="{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"$PROMPT\"}],\"max_tokens\":$MAX_TOKENS,\"stream\":false}"
+fi
+if [[ -n ${TTDD_AB_GREEDY:-} ]]; then
+  BODY="${BODY%\}},\"temperature\":0}"
 fi
 ssh -o BatchMode=yes node1 "curl -s -X POST http://127.0.0.1:8080$ENDPOINT -H 'Content-Type: application/json' -d '$BODY' > \$HOME/Downloads/TTDD/benchmark-results/$LABEL-response.json"
 # The request returned: generation is complete, so the remaining verification
@@ -102,7 +105,7 @@ ssh -o BatchMode=yes node1 "curl -s -X POST http://127.0.0.1:8080$ENDPOINT -H 'C
 cleanup_required=1
 # The response envelope carries a per-run id and timestamp, so invariance is checked
 # on the generated text rather than the raw JSON.
-HASH_CMD='import json,sys,hashlib; d=json.load(open(sys.argv[1])); c=d["choices"][0]; t=c.get("text") or c["message"]["content"]; print("content_sha256=" + hashlib.sha256(t.encode()).hexdigest()[:32] + " chars=" + str(len(t)))'
+HASH_CMD='import json,sys,hashlib; d=json.load(open(sys.argv[1])); c=d["choices"][0]; m=c.get("message",{}); t=c.get("text") or m.get("content") or ""; r=m.get("reasoning_content") or ""; payload=r+"\x1f"+t; print("content_sha256=" + hashlib.sha256(payload.encode()).hexdigest()[:32] + " chars=" + str(len(t)) + " reasoning_chars=" + str(len(r)))'
 ssh -o BatchMode=yes node1 "python3 -c '$HASH_CMD' \$HOME/Downloads/TTDD/benchmark-results/$LABEL-response.json"
 
 echo "== wait for fast-audit line =="
