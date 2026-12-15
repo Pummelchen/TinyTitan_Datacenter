@@ -551,7 +551,9 @@ public enum ServeCommand {
         mtpAdapter: MTPDraftPrimitiveAdapter?,
         sampling: SamplingConfiguration = .greedy,
         onToken: (Int) throws -> Void,
-        onProgress: @escaping () -> Void = {}
+        onProgress: @escaping () -> Void = {},
+        onPrefillProgress: @escaping (Int) -> Void = { _ in },
+        onDecodeProgress: @escaping (Int) -> Void = { _ in }
     ) throws -> (tokens: [Int], finishReason: OpenAIFinishReason) {
         runtime.backend.beginSampling(.greedy)
         defer { runtime.backend.beginSampling(.greedy) }
@@ -588,6 +590,7 @@ public enum ServeCommand {
             guard generated.count < maxTokens else { return }
             generated.append(step.outputToken)
             onProgress()
+            onDecodeProgress(generated.count)
             try onToken(step.outputToken)
             if step.shouldStop { stopped = true }
         }
@@ -598,7 +601,10 @@ public enum ServeCommand {
             prefillResults = try runner.prefill(
                 tokens: Array(promptIDs[cachedPrefixLen...]),
                 mediaEmbeddings: mediaEmbeddings,
-                onProgress: onProgress
+                onProgress: onProgress,
+                onPrefillProgress: { completed in
+                    onPrefillProgress(min(promptIDs.count, cachedPrefixLen + completed))
+                }
             )
         } else if prefixCacheEnabled {
             let prefixSlice = Array(promptIDs[0..<(promptIDs.count - 1)])
@@ -612,14 +618,19 @@ public enum ServeCommand {
             // `samplingDraw` and `samplingSeenTokens` are untouched until the
             // terminal prompt token's real decision.
             _ = try prefixRunner.prefill(
-                tokens: prefixSlice, mediaEmbeddings: mediaEmbeddings, onProgress: onProgress)
+                tokens: prefixSlice,
+                mediaEmbeddings: mediaEmbeddings,
+                onProgress: onProgress,
+                onPrefillProgress: onPrefillProgress
+            )
             runtime.backend.capturePrefixCache(tokens: prefixSlice)
             runner.setPrefixCachePosition(prefixSlice.count)
             runtime.backend.beginSampling(sampling, history: promptIDs)
             prefillResults = try runner.prefill(
                 tokens: [promptIDs[promptIDs.count - 1]],
                 mediaEmbeddings: mediaEmbeddings,
-                onProgress: onProgress
+                onProgress: onProgress,
+                onPrefillProgress: { _ in onPrefillProgress(promptIDs.count) }
             )
         } else {
             runtime.backend.beginSampling(sampling, history: promptIDs)
@@ -645,9 +656,11 @@ public enum ServeCommand {
                         lmHead: { _ in [0] }
                     )
                 },
-                onProgress: onProgress
+                onProgress: onProgress,
+                onPrefillProgress: onPrefillProgress
             )
         }
+        onPrefillProgress(promptIDs.count)
         guard let last = prefillResults.last else { throw DistributedModelRunnerError.missingGeneratedToken }
         if mtpDraftK == 0 {
             runtime.backend.releasePrefillBatchScratchBuffers()
@@ -946,6 +959,14 @@ public enum ServeCommand {
             perTokenRollbackCheckpoint: false,
             skipNonTerminalPrefillDecisions: options.mtpDraftK == 0
         )
+        let metricsDirectory: URL = if let env = ProcessInfo.processInfo.environment["TTDD_METRICS_DIR"],
+            !env.isEmpty {
+            URL(fileURLWithPath: env, isDirectory: true)
+        } else {
+            FileManager.default.homeDirectoryForCurrentUser
+                .appending(path: "Downloads/TTDD/run", directoryHint: .isDirectory)
+        }
+        let liveMetrics = TTDDLiveMetrics(rank: options.rank.rawValue, directory: metricsDirectory)
         let prewarmStart = DispatchTime.now().uptimeNanoseconds
         try runtime.backend.prewarmDenseWeightsForServing(vocabularySize: config.vocabularySize)
         let prewarmedExperts = try runtime.backend.prewarmExpertSlabForServing(cache: runtime.executor.cache)
@@ -1092,6 +1113,12 @@ public enum ServeCommand {
                             let frames = try encodeControlFrames(
                                 promptIDs: promptIDs, maxTokens: effectiveMaxTokens, requestID: requestID
                             )
+                            liveMetrics.beginAttempt(
+                                promptTokens: promptIDs.count,
+                                maxTokens: effectiveMaxTokens,
+                                attempt: stallAttempt,
+                                maxAttempts: maxStallAttempts
+                            )
                             do {
                                 let execution = try withRequestWatchdog(
                                     lifecycle: lifecycle, timeoutSeconds: options.timeoutSeconds
@@ -1153,7 +1180,13 @@ public enum ServeCommand {
                                                 }
                                             }
                                         },
-                                        onProgress: { stallWatchdog.progress() }
+                                        onProgress: { stallWatchdog.progress() },
+                                        onPrefillProgress: { completed in
+                                            liveMetrics.prefillProgress(completed: completed)
+                                        },
+                                        onDecodeProgress: { generated in
+                                            liveMetrics.decodeProgress(generated: generated)
+                                        }
                                     )
                                 }
                                 sseQueue.sync {}
@@ -1173,6 +1206,7 @@ public enum ServeCommand {
                                             })
                                     }
                                 }
+                                liveMetrics.finish(error: nil)
                                 return OpenAIGenerationResult(
                                     text: sseState.detokenizer.text,
                                     promptTokens: promptIDs.count,
@@ -1187,12 +1221,15 @@ public enum ServeCommand {
                                 if cancellation != nil {
                                     cancellation?.cancel()
                                     runtime.backend.resetForNewRequest()
+                                    liveMetrics.finish(error: "cancelled")
                                     throw OpenAIServerError.cancelled
                                 }
+                                liveMetrics.finish(error: "socket failed")
                                 throw OpenAIServerError.socketFailed(operation, code)
                             } catch {
                                 if cancellation?.isCancelled == true {
                                     runtime.backend.resetForNewRequest()
+                                    liveMetrics.finish(error: "cancelled")
                                     throw OpenAIServerError.cancelled
                                 }
                                 if stallWatchdog.didTimeout {
@@ -1202,12 +1239,16 @@ public enum ServeCommand {
                                             Data(
                                                 "generation stalled; restarting request (attempt \(stallAttempt + 1)/\(maxStallAttempts))\n"
                                                     .utf8))
+                                        liveMetrics.stalled(
+                                            attempt: stallAttempt, maxAttempts: maxStallAttempts)
                                         continue
                                     }
                                     FileHandle.standardError.write(
                                         Data("generation stalled after \(stallAttempt) attempt(s)\n".utf8))
+                                    liveMetrics.finish(error: "stalled")
                                     throw OpenAIServerError.stalled
                                 }
+                                liveMetrics.finish(error: "server error")
                                 try lifecycle.fail(error)
                             }
                         }
@@ -1252,6 +1293,12 @@ public enum ServeCommand {
                             positions: [], rows: [], promptCount: request.promptIDs.count,
                             transport: runtime.coordinatedTransport, root: rootRank
                         )
+                        liveMetrics.beginAttempt(
+                            promptTokens: request.promptIDs.count,
+                            maxTokens: request.maxTokens,
+                            attempt: 1,
+                            maxAttempts: 0
+                        )
                         _ = try withRequestWatchdog(
                             lifecycle: lifecycle, timeoutSeconds: options.timeoutSeconds
                         ) {
@@ -1264,9 +1311,16 @@ public enum ServeCommand {
                                 mtpDraftK: options.mtpDraftK,
                                 mtpAdapter: mtpAdapter,
                                 sampling: sampling,
-                                onToken: { _ in }
+                                onToken: { _ in },
+                                onPrefillProgress: { completed in
+                                    liveMetrics.prefillProgress(completed: completed)
+                                },
+                                onDecodeProgress: { generated in
+                                    liveMetrics.decodeProgress(generated: generated)
+                                }
                             )
                         }
+                        liveMetrics.finish(error: nil)
                     }
                 } catch {
                     // Rank 0 aborts the ring transport when a client
@@ -1274,6 +1328,7 @@ public enum ServeCommand {
                     // request instead of exiting the worker process.
                     FileHandle.standardError.write(
                         Data("worker request interrupted; recovering: \(String(describing: error))\n".utf8))
+                    liveMetrics.finish(error: "worker recovery")
                     try? runtime.coordinatedTransport.abort()
                     runtime.backend.resetForNewRequest()
                     assembler = ServeControlAssembler()

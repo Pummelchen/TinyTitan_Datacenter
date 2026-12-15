@@ -37,7 +37,8 @@ let package = Package(
         .library(name: "TB4NetSwift", targets: ["TB4NetSwift"]),
         .executable(name: "ttdd", targets: ["CLI"]),
         .executable(name: "ttdd-swift-l2", targets: ["SwiftL2Probe"]),
-        .executable(name: "ttdd-swift-saturation", targets: ["SwiftSaturationProbe"])
+        .executable(name: "ttdd-swift-saturation", targets: ["SwiftSaturationProbe"]),
+        .executable(name: "ttdd-monitor", targets: ["TTDDMonitor"])
     ],
     dependencies: [
         .package(
@@ -58,6 +59,16 @@ let package = Package(
         .target(name: "TB4NetSwiftC", cSettings: [.unsafeFlags(strictC99Flags)]),
         .target(name: "TB4NetSwift", dependencies: ["TB4NetSwiftC"], swiftSettings: swiftSettings),
         .target(name: "Core", swiftSettings: swiftSettings),
+        .target(
+            name: "TTDDMonitorNative",
+            path: "Sources/TTDDMonitorNative",
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedFramework("IOKit"),
+                .linkedFramework("CoreFoundation"),
+                .linkedLibrary("IOReport"),
+            ]
+        ),
         .target(name: "Package", dependencies: ["Core"], swiftSettings: swiftSettings),
         .target(name: "Transport", dependencies: ["Core"], swiftSettings: swiftSettings),
         .target(name: "MetalBackend", dependencies: ["Core", "Package"], swiftSettings: swiftSettings),
@@ -83,6 +94,12 @@ let package = Package(
         .executableTarget(
             name: "SwiftL2Probe",
             dependencies: ["TB4NetSwift"],
+            swiftSettings: swiftSettings
+        ),
+        .executableTarget(
+            name: "TTDDMonitor",
+            dependencies: ["TTDDMonitorNative"],
+            path: "Sources/TTDDMonitor",
             swiftSettings: swiftSettings
         ),
         .testTarget(
