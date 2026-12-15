@@ -1,0 +1,289 @@
+import Accelerate
+import Core
+import CoreML
+import Foundation
+import os
+
+/// Compact high-precision ANE HC prefill engine split at the qualified
+/// per-stage boundary: the HC-up projection and router gate execute on the
+/// Neural Engine, while the HC read-mix (which the qualified per-stage path
+/// also keeps on Metal) remains on the GPU. Both ANE projections use the
+/// high+residual FP16 weight decomposition.
+public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
+    public static let batchCapacity = 64
+
+    public static let isEnabled: Bool = ANEPrefillBatchRouterEngine.isEnabled
+
+    private let upModels: [Int: MLModel]
+    private let routerModels: [Int: MLModel]
+    private let actArray: MLMultiArray
+    private let mixedArray: MLMultiArray
+    private let hcOutArray: MLMultiArray
+    private let logitsArray: MLMultiArray
+    private let upProvider: MLDictionaryFeatureProvider
+    private let upOptions: MLPredictionOptions
+    private let routerProvider: MLDictionaryFeatureProvider
+    private let routerOptions: MLPredictionOptions
+    private var lock = os_unfair_lock()
+    private var dispatchedLayers: UInt64 = 0
+    private var hwActiveLayers: UInt64 = 0
+
+    public static func loadIfAvailable(packageRoot: URL, rank: Rank) throws -> ANEPrefillSplitRouterEngine? {
+        guard isEnabled else { return nil }
+        var candidates: [URL] = []
+        if let override = ProcessInfo.processInfo.environment["TTDD_ANE_PREFILL_B64_SPLIT_DIR"],
+            !override.isEmpty
+        {
+            candidates.append(URL(fileURLWithPath: override, isDirectory: true))
+        }
+        candidates += [
+            packageRoot.deletingLastPathComponent().deletingLastPathComponent()
+                .appending(path: "ane-prefill-b64-split", directoryHint: .isDirectory),
+            packageRoot.deletingLastPathComponent()
+                .appending(path: "ane-prefill-b64-split", directoryHint: .isDirectory),
+            FileManager.default.homeDirectoryForCurrentUser
+                .appending(path: "Downloads/TTDD/models/ane-prefill-b64-split", directoryHint: .isDirectory)
+        ]
+        guard
+            let dir = candidates.first(where: {
+                FileManager.default.fileExists(atPath: $0.appendingPathComponent("layer_0-up.mlmodelc").path)
+                    && FileManager.default.fileExists(atPath: $0.appendingPathComponent("layer_0-router.mlmodelc").path)
+            })
+        else {
+            throw ANEPrefillError.invalidModel("ane-prefill-b64-split model directory not found")
+        }
+        return try ANEPrefillSplitRouterEngine(modelsDirectory: dir, rank: rank)
+    }
+
+    public init(modelsDirectory: URL, rank: Rank) throws {
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = .cpuAndNeuralEngine
+
+        var upURLs: [URL] = []
+        var routerURLs: [URL] = []
+        upURLs.reserveCapacity(48)
+        routerURLs.reserveCapacity(48)
+        for layer in 0..<48 {
+            let up = modelsDirectory.appending(path: "layer_\(layer)-up.mlmodelc", directoryHint: .isDirectory)
+            let router = modelsDirectory.appending(
+                path: "layer_\(layer)-router.mlmodelc", directoryHint: .isDirectory
+            )
+            guard FileManager.default.fileExists(atPath: up.path) else {
+                throw ANEPrefillError.invalidModel("missing layer_\(layer)-up.mlmodelc")
+            }
+            guard FileManager.default.fileExists(atPath: router.path) else {
+                throw ANEPrefillError.invalidModel("missing layer_\(layer)-router.mlmodelc")
+            }
+            upURLs.append(up)
+            routerURLs.append(router)
+        }
+        try ANEPlacementVerifier.validateSynchronously(upURLs + routerURLs)
+        var ups: [Int: MLModel] = [:]
+        var routers: [Int: MLModel] = [:]
+        for (layer, url) in upURLs.enumerated() {
+            let model = try MLModel(contentsOf: url, configuration: cfg)
+            try Self.validateUpDescription(model.modelDescription, layer: layer, rank: rank)
+            ups[layer] = model
+        }
+        for (layer, url) in routerURLs.enumerated() {
+            let model = try MLModel(contentsOf: url, configuration: cfg)
+            try Self.validateRouterDescription(model.modelDescription, layer: layer, rank: rank)
+            routers[layer] = model
+        }
+
+        let B = Self.batchCapacity
+        let act = try MLMultiArray(shape: [1, 320, 1, NSNumber(value: B)], dataType: .float16)
+        let mixed = try MLMultiArray(shape: [1, 10_240, 1, NSNumber(value: B)], dataType: .float16)
+        let hcOut = try MLMultiArray(shape: [1, 2_560, 1, NSNumber(value: B)], dataType: .float16)
+        let logits = try MLMultiArray(shape: [1, 512, 1, NSNumber(value: B)], dataType: .float16)
+        for arr in [act, mixed, hcOut, logits] {
+            arr.withUnsafeMutableBytes { raw, _ in
+                if let base = raw.baseAddress { memset(base, 0, raw.count) }
+            }
+        }
+        let upProv = try MLDictionaryFeatureProvider(dictionary: [
+            "act": MLFeatureValue(multiArray: act)
+        ])
+        let upOpts = MLPredictionOptions()
+        upOpts.outputBackings = ["mixed": mixed]
+        let routerProv = try MLDictionaryFeatureProvider(dictionary: [
+            "hc_out": MLFeatureValue(multiArray: hcOut)
+        ])
+        let routerOpts = MLPredictionOptions()
+        routerOpts.outputBackings = ["logits": logits]
+
+        self.upModels = ups
+        self.routerModels = routers
+        self.actArray = act
+        self.mixedArray = mixed
+        self.hcOutArray = hcOut
+        self.logitsArray = logits
+        self.upProvider = upProv
+        self.upOptions = upOpts
+        self.routerProvider = routerProv
+        self.routerOptions = routerOpts
+        print(
+            "[ANE-PREFILL-B64-SPLIT rank=\(rank.rawValue)] loaded 48/48 verified up+router models (B=\(B))"
+        )
+        fflush(stdout)
+    }
+
+    private static func shape(
+        _ feature: MLFeatureDescription?
+    ) -> (values: [Int], type: MLMultiArrayDataType)? {
+        guard let constraint = feature?.multiArrayConstraint else { return nil }
+        return (constraint.shape.map(\.intValue), constraint.dataType)
+    }
+
+    private static func validateBinding(
+        _ description: MLModelDescription, layer: Int, rank: Rank, label: String
+    ) throws {
+        if let metadata = description.metadata[.creatorDefinedKey] as? [String: String] {
+            if let layerText = metadata["ttdd.layer"], layerText != String(layer) {
+                throw ANEPrefillError.invalidModel("ane-prefill-b64-split \(label) layer metadata \(layerText) != \(layer)")
+            }
+            if let rankText = metadata["ttdd.rank"], rankText != String(rank.rawValue) {
+                throw ANEPrefillError.invalidModel("ane-prefill-b64-split \(label) rank metadata \(rankText) != \(rank.rawValue)")
+            }
+        }
+    }
+
+    private static func validateUpDescription(
+        _ description: MLModelDescription, layer: Int, rank: Rank
+    ) throws {
+        let B = batchCapacity
+        guard let act = shape(description.inputDescriptionsByName["act"]),
+            act.values == [1, 320, 1, B], act.type == .float16
+        else {
+            throw ANEPrefillError.invalidModel("ane-prefill-b64-split act schema layer \(layer)")
+        }
+        guard let mixed = shape(description.outputDescriptionsByName["mixed"]),
+            mixed.values == [1, 10_240, 1, B], mixed.type == .float16
+        else {
+            throw ANEPrefillError.invalidModel("ane-prefill-b64-split mixed schema layer \(layer)")
+        }
+        try validateBinding(description, layer: layer, rank: rank, label: "up")
+    }
+
+    private static func validateRouterDescription(
+        _ description: MLModelDescription, layer: Int, rank: Rank
+    ) throws {
+        let B = batchCapacity
+        guard let hcOut = shape(description.inputDescriptionsByName["hc_out"]),
+            hcOut.values == [1, 2_560, 1, B], hcOut.type == .float16
+        else {
+            throw ANEPrefillError.invalidModel("ane-prefill-b64-split hc_out schema layer \(layer)")
+        }
+        guard let logits = shape(description.outputDescriptionsByName["logits"]),
+            logits.values == [1, 512, 1, B], logits.type == .float16
+        else {
+            throw ANEPrefillError.invalidModel("ane-prefill-b64-split logits schema layer \(layer)")
+        }
+        try validateBinding(description, layer: layer, rank: rank, label: "router")
+    }
+
+    public var telemetryDispatchedLayers: UInt64 {
+        os_unfair_lock_lock(&lock)
+        let v = dispatchedLayers
+        os_unfair_lock_unlock(&lock)
+        return v
+    }
+
+    public var telemetryHWActiveLayers: UInt64 {
+        os_unfair_lock_lock(&lock)
+        let v = hwActiveLayers
+        os_unfair_lock_unlock(&lock)
+        return v
+    }
+
+    public func resetTelemetry() {
+        os_unfair_lock_lock(&lock)
+        dispatchedLayers = 0
+        hwActiveLayers = 0
+        os_unfair_lock_unlock(&lock)
+    }
+
+    private func recordDispatch() {
+        let hwOn = ANEHardwareIndicator.currentPowerState() > 0
+        os_unfair_lock_lock(&lock)
+        dispatchedLayers &+= 1
+        if hwOn { hwActiveLayers &+= 1 }
+        os_unfair_lock_unlock(&lock)
+    }
+
+    /// Runs the ANE HC-up projection for `batchSize` (`1...64`) tokens and
+    /// returns `[token][10240]` FP16 mixed projections.
+    public func executeHCUp(
+        layer: Int, batchSize: Int, downPtr: UnsafePointer<Float>
+    ) throws -> [[Float16]] {
+        let B = Self.batchCapacity
+        guard batchSize > 0, batchSize <= B, let model = upModels[layer] else {
+            throw ANEPrefillError.invalidInput
+        }
+        actArray.withUnsafeMutableBytes { raw, strides in
+            guard let base = raw.baseAddress else { return }
+            let dst = base.assumingMemoryBound(to: Float16.self)
+            let cStride = strides[1]
+            let wStride = strides[3]
+            for c in 0..<320 {
+                let rowBase = c * cStride
+                for t in 0..<batchSize {
+                    dst[rowBase + t * wStride] = Float16(downPtr[t * 320 + c])
+                }
+                if batchSize < B {
+                    for t in batchSize..<B { dst[rowBase + t * wStride] = 0 }
+                }
+            }
+        }
+        _ = try model.prediction(from: upProvider, options: upOptions)
+        recordDispatch()
+        return mixedArray.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return [] }
+            let src = base.assumingMemoryBound(to: Float16.self)
+            let strides = mixedArray.strides.map(\.intValue)
+            let cStride = strides[1]
+            let wStride = strides[3]
+            return (0..<batchSize).map { t in
+                (0..<10_240).map { c in src[c * cStride + t * wStride] }
+            }
+        }
+    }
+
+    /// Runs the ANE router gate on the GPU-produced HC read-mix output and
+    /// returns `[token][512]` FP16 logits.
+    public func executeRouter(
+        layer: Int, batchSize: Int, hcOutPtr: UnsafePointer<Float>
+    ) throws -> [[Float16]] {
+        let B = Self.batchCapacity
+        guard batchSize > 0, batchSize <= B, let model = routerModels[layer] else {
+            throw ANEPrefillError.invalidInput
+        }
+        hcOutArray.withUnsafeMutableBytes { raw, strides in
+            guard let base = raw.baseAddress else { return }
+            let dst = base.assumingMemoryBound(to: Float16.self)
+            let cStride = strides[1]
+            let wStride = strides[3]
+            for c in 0..<2_560 {
+                let rowBase = c * cStride
+                for t in 0..<batchSize {
+                    dst[rowBase + t * wStride] = Float16(hcOutPtr[t * 2_560 + c])
+                }
+                if batchSize < B {
+                    for t in batchSize..<B { dst[rowBase + t * wStride] = 0 }
+                }
+            }
+        }
+        _ = try model.prediction(from: routerProvider, options: routerOptions)
+        recordDispatch()
+        return logitsArray.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return [] }
+            let src = base.assumingMemoryBound(to: Float16.self)
+            let strides = logitsArray.strides.map(\.intValue)
+            let cStride = strides[1]
+            let wStride = strides[3]
+            return (0..<batchSize).map { t in
+                (0..<512).map { c in src[c * cStride + t * wStride] }
+            }
+        }
+    }
+}

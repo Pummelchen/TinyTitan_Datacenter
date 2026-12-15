@@ -625,6 +625,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private let prefetchLaunchQueue = DispatchQueue(label: "ttdd.spec.prefetch.launch", qos: .userInteractive)
     internal let aneSpecRouter: ANESpeculativeRouterEngine?
     private let anePrefillBatchRouter: ANEPrefillBatchRouterEngine?
+    private let anePrefillSplitRouter: ANEPrefillSplitRouterEngine?
     private let anePrefillBandwidthSampler: MemoryBandwidthSampler?
     private let anePrefillBandwidthCapGBs: Double
     internal let routedExpertsReader: NVMeSliceReader?
@@ -1039,12 +1040,22 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             self.routedExpertsReader = nil
         }
         self.aneSpecRouter = try ANESpeculativeRouterEngine.loadIfAvailable(packageRoot: packageRoot, rank: rank)
-        self.anePrefillBatchRouter = try ANEPrefillBatchRouterEngine.loadIfAvailable(packageRoot: packageRoot, rank: rank)
+        if ANEPrefillBatchRouterEngine.isEnabled && !ANEPrefillBatchRouterEngine.strictExactMetalParity {
+            self.anePrefillBatchRouter = nil
+            self.anePrefillSplitRouter = try ANEPrefillSplitRouterEngine.loadIfAvailable(
+                packageRoot: packageRoot, rank: rank
+            )
+        } else {
+            self.anePrefillBatchRouter = try ANEPrefillBatchRouterEngine.loadIfAvailable(
+                packageRoot: packageRoot, rank: rank
+            )
+            self.anePrefillSplitRouter = nil
+        }
         let bandwidthCapRaw = ProcessInfo.processInfo.environment["TTDD_ANE_PREFILL_BW_CAP_GBS"] ?? "90"
         let bandwidthCap = Double(bandwidthCapRaw) ?? 90
         self.anePrefillBandwidthCapGBs = max(0, bandwidthCap)
         self.anePrefillBandwidthSampler =
-            (self.anePrefillBatchRouter != nil && bandwidthCap > 0)
+            ((self.anePrefillBatchRouter != nil || self.anePrefillSplitRouter != nil) && bandwidthCap > 0)
             ? MemoryBandwidthSampler() : nil
     }
 
@@ -2725,6 +2736,55 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             let routerOutput = try aneProjectBatch(
                 layer: layer, stage: .moeRouterGate,
                 inputs: hcInputs
+            )
+            try copy(routerOutput.flatMap { $0 }.map(Float.init), to: routerOutBuf)
+        } else if anePrefillActive,
+            let aneSplit = anePrefillSplitRouter,
+            batchSize <= ANEPrefillSplitRouterEngine.batchCapacity,
+            anePrefillBatchBandwidthBudgetAllows()
+        {
+            try gpu("hc.write_down_batch") { command in
+                try encodeDenseGEMM(
+                    isBF16: injectIsBF16, commandBuffer: command,
+                    weights: injectWeight, x: attnNormBuf, y: logitsBuf,
+                    rows: configuration.hcStreams, cols: wide, tokenCount: batchSize
+                )
+                try MetalOps.encodeHCWriteInjectLogitsBatch(
+                    context: context, commandBuffer: command,
+                    wide: wideBuf, blockOut: blockOutBuf, logits: logitsBuf,
+                    hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams, batchSize: batchSize
+                )
+                try MetalOps.encodeHCGroupedRMSNormBatch(
+                    context: context, commandBuffer: command,
+                    wide: wideBuf, gammaBF16: mlpNorm, out: mlpNormBuf,
+                    hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams,
+                    batchSize: batchSize, roundToFP16: true
+                )
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: command,
+                    tiles: downWeight, x: mlpNormBuf, y: downBuf,
+                    rows: configuration.hcLowRank, cols: wide, tokenCount: batchSize
+                )
+                try MetalOps.encodeHCSiLUScaleFP16(
+                    context: context, commandBuffer: command,
+                    data: downBuf, count: batchSize * configuration.hcLowRank, streams: configuration.hcStreams
+                )
+            }
+            let dPtr = UnsafePointer(downBuf.contents().assumingMemoryBound(to: Float.self))
+            let upOutput = try aneSplit.executeHCUp(
+                layer: layer, batchSize: batchSize, downPtr: dPtr
+            )
+            try copy(upOutput.flatMap { $0 }.map(Float.init), to: mixedBuf)
+            try gpu("hc.read_mix") { command in
+                try MetalOps.encodeHCReadMixFP16Batch(
+                    context: context, commandBuffer: command,
+                    normalized: mlpNormBuf, mixed: mixedBuf, out: hcOutBuf,
+                    hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams, batchSize: batchSize
+                )
+            }
+            let hPtr = UnsafePointer(hcOutBuf.contents().assumingMemoryBound(to: Float.self))
+            let routerOutput = try aneSplit.executeRouter(
+                layer: layer, batchSize: batchSize, hcOutPtr: hPtr
             )
             try copy(routerOutput.flatMap { $0 }.map(Float.init), to: routerOutBuf)
         } else if anePrefillActive,
@@ -4855,10 +4915,13 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         (prefetchPool.scheduledCount, prefetchPool.servedCount)
     }
 
-    public var hasANEPrefillBatchRouter: Bool { anePrefillBatchRouter != nil }
+    public var hasANEPrefillBatchRouter: Bool {
+        anePrefillBatchRouter != nil || anePrefillSplitRouter != nil
+    }
 
     public var anePrefillBatchTelemetry: UInt64 {
-        anePrefillBatchRouter?.telemetryDispatchedLayers ?? 0
+        (anePrefillBatchRouter?.telemetryDispatchedLayers ?? 0)
+            + (anePrefillSplitRouter?.telemetryDispatchedLayers ?? 0)
     }
 
     public var aneSpecTelemetry: UInt64 {
@@ -7051,6 +7114,7 @@ extension DistributedBackend {
         prefetchLaunchQueue.sync {}
         prefetchPool.clearAll()
         anePrefillBatchRouter?.resetTelemetry()
+        anePrefillSplitRouter?.resetTelemetry()
         discardPendingPrecommittedCommandBuffers()
         additionalState.attnInjectPrecomputedLayer = -1
         additionalState.mlpInjectPrecomputedLayer = -1
@@ -7105,6 +7169,7 @@ extension DistributedBackend {
         prefetchLaunchQueue.sync {}
         prefetchPool.clearAll()
         anePrefillBatchRouter?.resetTelemetry()
+        anePrefillSplitRouter?.resetTelemetry()
         discardPendingPrecommittedCommandBuffers()
         additionalState.attnInjectPrecomputedLayer = -1
         additionalState.mlpInjectPrecomputedLayer = -1

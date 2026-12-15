@@ -66,13 +66,14 @@ def build(rank_package: Path, layer: int, terms: int):
         reshaped = mb.reshape(x=scaled, shape=[1, 4, 2560, 64], name="hc_streams")
         reduced = mb.reduce_sum(x=reshaped, axes=[1], keep_dims=False, name="hc_sum")
         hc_out = mb.reshape(x=reduced, shape=[1, 2560, 1, 64], name="hc_out")
+        router_base_name = "logits" if terms == 1 else "router_hi"
         logits = mb.conv(
-            x=hc_out, weight=router_w[0], strides=[1, 1], pad_type="valid", name="router_hi"
+            x=hc_out, weight=router_w[0], strides=[1, 1], pad_type="valid", name=router_base_name
         )
         if terms == 2:
             logits = mb.add(x=logits, y=mb.conv(
                 x=hc_out, weight=router_w[1], strides=[1, 1], pad_type="valid", name="router_lo"
-            ), name="router_sum")
+            ), name="logits")
         return hc_out, logits
 
     model = ct.convert(
@@ -91,18 +92,96 @@ def build(rank_package: Path, layer: int, terms: int):
     return model
 
 
+def build_up(rank_package: Path, layer: int, terms: int):
+    B = 64
+    weights = split_terms(effective_weight(rank_package, layer, "hcMLPUp"), terms)
+    weights = [w.reshape(w.shape[0], w.shape[1], 1, 1) for w in weights]
+
+    @mb.program(
+        input_specs=[mb.TensorSpec(shape=(1, 320, 1, B), dtype=export_ane_qsa.types.fp16)],
+        opset_version=ct.target.macOS13,
+    )
+    def up(act):
+        mixed = mb.conv(
+            x=act, weight=weights[0], strides=[1, 1], pad_type="valid",
+            name="mixed" if terms == 1 else "hc_up_hi"
+        )
+        if terms == 2:
+            mixed = mb.add(x=mixed, y=mb.conv(
+                x=act, weight=weights[1], strides=[1, 1], pad_type="valid", name="hc_up_lo"
+            ), name="mixed")
+        return mixed
+
+    model = ct.convert(
+        up,
+        convert_to="mlprogram",
+        minimum_deployment_target=ct.target.macOS13,
+        compute_precision=ct.precision.FLOAT16,
+        skip_model_load=True,
+    )
+    return model
+
+
+def build_router(rank_package: Path, layer: int, terms: int):
+    B = 64
+    weights = split_terms(effective_weight(rank_package, layer, "moeRouterGate"), terms)
+    weights = [w.reshape(w.shape[0], w.shape[1], 1, 1) for w in weights]
+
+    @mb.program(
+        input_specs=[mb.TensorSpec(shape=(1, 2560, 1, B), dtype=export_ane_qsa.types.fp16)],
+        opset_version=ct.target.macOS13,
+    )
+    def router(hc_out):
+        logits = mb.conv(
+            x=hc_out, weight=weights[0], strides=[1, 1], pad_type="valid",
+            name="logits" if terms == 1 else "router_hi"
+        )
+        if terms == 2:
+            logits = mb.add(x=logits, y=mb.conv(
+                x=hc_out, weight=weights[1], strides=[1, 1], pad_type="valid", name="router_lo"
+            ), name="logits")
+        return logits
+
+    model = ct.convert(
+        router,
+        convert_to="mlprogram",
+        minimum_deployment_target=ct.target.macOS13,
+        compute_precision=ct.precision.FLOAT16,
+        skip_model_load=True,
+    )
+    return model
+
+
+def stamp(model, rank_package: Path, layer: int, role: str, terms: int) -> None:
+    identity = export_ane_qsa.json.loads((rank_package / "manifest.json").read_bytes())
+    rank = identity["rank"]
+    model.user_defined_metadata["ttdd.layer"] = str(layer)
+    model.user_defined_metadata["ttdd.rank"] = str(rank)
+    model.user_defined_metadata["ttdd.export"] = "hc-b64-high-precision"
+    model.user_defined_metadata["ttdd.role"] = role
+    model.short_description = f"TTDD {role} B=64 layer {layer} rank {rank} (terms={terms})"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rank_package", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--layer", type=int, required=True)
     parser.add_argument("--terms", type=int, choices=(1, 2), default=2)
+    parser.add_argument("--mode", choices=("fused", "up", "router"), default="fused")
     args = parser.parse_args()
     if not 0 <= args.layer < 48:
         raise ValueError("layer must be 0...47")
     if args.output.exists():
         raise ValueError("output already exists")
-    build(args.rank_package, args.layer, args.terms).save(str(args.output))
+    if args.mode == "fused":
+        model = build(args.rank_package, args.layer, args.terms)
+    elif args.mode == "up":
+        model = build_up(args.rank_package, args.layer, args.terms)
+    else:
+        model = build_router(args.rank_package, args.layer, args.terms)
+    stamp(model, args.rank_package, args.layer, args.mode, args.terms)
+    model.save(str(args.output))
 
 
 if __name__ == "__main__":
