@@ -221,6 +221,7 @@ public final class DistributedBatchExecutor {
         let norm1 = Array(attnNormalized[g..<(2 * g)])
         let block0 = Array(attnBlockOutputs[0..<g])
         let block1 = Array(attnBlockOutputs[g..<(2 * g)])
+        let splitMoE = ProcessInfo.processInfo.environment["TTDD_ANE_TOKEN_MOE_SPLIT"] == "1"
         var pendingDown: GroupHCDownTask?
         var pendingMoE0: GroupMOETask?
         var pendingMoE1: GroupMOETask?
@@ -270,16 +271,20 @@ public final class DistributedBatchExecutor {
             if layer == 0 {
                 backend.clearPrefetchPool()
             }
-            let moe0 = GroupMOETask {
-                try autoreleasepool {
-                    try self.runMoEGroup(
-                        layer: layer, inputs: inputs0, allRoutes: routes0,
-                        sharedSlice: sharedSlice, clearPrefetch: false
-                    )
+            var moe0: GroupMOETask?
+            if splitMoE {
+                let task = GroupMOETask {
+                    try autoreleasepool {
+                        try self.runMoEGroup(
+                            layer: layer, inputs: inputs0, allRoutes: routes0,
+                            sharedSlice: sharedSlice, clearPrefetch: false
+                        )
+                    }
                 }
+                pendingMoE0 = task
+                moe0 = task
+                DispatchQueue.global(qos: .userInitiated).async { task.run() }
             }
-            pendingMoE0 = moe0
-            DispatchQueue.global(qos: .userInitiated).async { moe0.run() }
 
             try backend.prepareFusedPrefillHCGroup(layer: layer, count: g)
             let hc1Start = DispatchTime.now().uptimeNanoseconds
@@ -302,54 +307,85 @@ public final class DistributedBatchExecutor {
                 ))
             }
 
-            moe0.semaphore.wait()
-            pendingMoE0 = nil
-            guard let moe0Result = moe0.result else {
-                throw DistributedBackendError.invalidShape("two-group MoE0 result missing")
-            }
-            let moeOut0 = try moe0Result.get()
-            let moe0End = DispatchTime.now().uptimeNanoseconds
-
-            let moe1 = GroupMOETask {
-                try autoreleasepool {
-                    try self.runMoEGroup(
-                        layer: layer, inputs: inputs1, allRoutes: routes1,
-                        sharedSlice: sharedSlice, clearPrefetch: false
-                    )
+            let flat: [Float]
+            if splitMoE {
+                guard let runningMoE0 = moe0 else {
+                    throw DistributedBackendError.invalidShape("two-group MoE0 missing")
                 }
-            }
-            pendingMoE1 = moe1
-            DispatchQueue.global(qos: .userInitiated).async { moe1.run() }
-            moe1.semaphore.wait()
-            pendingMoE1 = nil
-            guard let moe1Result = moe1.result else {
-                throw DistributedBackendError.invalidShape("two-group MoE1 result missing")
-            }
-            let moeOut1 = try moe1Result.get()
-            let moe1End = DispatchTime.now().uptimeNanoseconds
+                runningMoE0.semaphore.wait()
+                pendingMoE0 = nil
+                guard let moe0Result = runningMoE0.result else {
+                    throw DistributedBackendError.invalidShape("two-group MoE0 result missing")
+                }
+                let moeOut0 = try moe0Result.get()
+                let moe0End = DispatchTime.now().uptimeNanoseconds
 
-            var flat = [Float](repeating: 0, count: 2 * g * Self.hiddenDim)
-            flat.replaceSubrange(
-                0..<(g * Self.hiddenDim), with: moeOut0
-            )
-            flat.replaceSubrange(
-                (g * Self.hiddenDim)..<(2 * g * Self.hiddenDim), with: moeOut1
-            )
-            if profile {
-                print(
-                    String(
-                        format: "[ANE-TOKEN-PIPELINE-TWO layer=%d batch=%d group=%d down0=%.2f hc0=%.2f down1=%.2f moe0=%.2f hc1=%.2f moe1=%.2f total=%.2f]",
-                        layer, 2 * g, g,
-                        Double(down1Start &- t0) / 1_000_000.0,
-                        Double(hc0End &- hc0Start) / 1_000_000.0,
-                        Double(down1End &- down1Start) / 1_000_000.0,
-                        Double(moe0End &- moe0.startedAt) / 1_000_000.0,
-                        Double(hc1End &- hc1Start) / 1_000_000.0,
-                        Double(moe1End &- moe1.startedAt) / 1_000_000.0,
-                        Double(moe1End &- t0) / 1_000_000.0
-                    )
+                let moe1 = GroupMOETask {
+                    try autoreleasepool {
+                        try self.runMoEGroup(
+                            layer: layer, inputs: inputs1, allRoutes: routes1,
+                            sharedSlice: sharedSlice, clearPrefetch: false
+                        )
+                    }
+                }
+                pendingMoE1 = moe1
+                DispatchQueue.global(qos: .userInitiated).async { moe1.run() }
+                moe1.semaphore.wait()
+                pendingMoE1 = nil
+                guard let moe1Result = moe1.result else {
+                    throw DistributedBackendError.invalidShape("two-group MoE1 result missing")
+                }
+                let moeOut1 = try moe1Result.get()
+                let moe1End = DispatchTime.now().uptimeNanoseconds
+                var combined = [Float](repeating: 0, count: 2 * g * Self.hiddenDim)
+                combined.replaceSubrange(
+                    0..<(g * Self.hiddenDim), with: moeOut0
                 )
-                fflush(stdout)
+                combined.replaceSubrange(
+                    (g * Self.hiddenDim)..<(2 * g * Self.hiddenDim), with: moeOut1
+                )
+                flat = combined
+                if profile {
+                    print(
+                        String(
+                            format: "[ANE-TOKEN-PIPELINE-TWO layer=%d batch=%d group=%d down0=%.2f hc0=%.2f down1=%.2f moe0=%.2f hc1=%.2f moe1=%.2f total=%.2f]",
+                            layer, 2 * g, g,
+                            Double(down1Start &- t0) / 1_000_000.0,
+                            Double(hc0End &- hc0Start) / 1_000_000.0,
+                            Double(down1End &- down1Start) / 1_000_000.0,
+                            Double(moe0End &- runningMoE0.startedAt) / 1_000_000.0,
+                            Double(hc1End &- hc1Start) / 1_000_000.0,
+                            Double(moe1End &- moe1.startedAt) / 1_000_000.0,
+                            Double(moe1End &- t0) / 1_000_000.0
+                        )
+                    )
+                    fflush(stdout)
+                }
+            } else {
+                let fullStart = DispatchTime.now().uptimeNanoseconds
+                flat = try runMoEGroup(
+                    layer: layer,
+                    inputs: inputs0 + inputs1,
+                    allRoutes: routes0 + routes1,
+                    sharedSlice: sharedSlice,
+                    clearPrefetch: false
+                )
+                let fullEnd = DispatchTime.now().uptimeNanoseconds
+                if profile {
+                    print(
+                        String(
+                            format: "[ANE-TOKEN-PIPELINE-DOWN layer=%d batch=%d group=%d down0=%.2f hc0=%.2f down1=%.2f hc1=%.2f moe=%.2f total=%.2f]",
+                            layer, 2 * g, g,
+                            Double(down1Start &- t0) / 1_000_000.0,
+                            Double(hc0End &- hc0Start) / 1_000_000.0,
+                            Double(down1End &- down1Start) / 1_000_000.0,
+                            Double(hc1End &- hc1Start) / 1_000_000.0,
+                            Double(fullEnd &- fullStart) / 1_000_000.0,
+                            Double(fullEnd &- t0) / 1_000_000.0
+                        )
+                    )
+                    fflush(stdout)
+                }
             }
             return TwoGroupPipelineResult(
                 attnResiduals: down0.attentionResiduals + down1.attentionResiduals,
