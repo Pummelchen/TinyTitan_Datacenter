@@ -195,81 +195,64 @@ enum MonitorRenderer {
         var content: [String] = []
 
         let metrics = display.metrics
-        let state = metrics?.file.state ?? "waiting"
-        let stateLine: String?
-        if state.lowercased() == "idle" {
-            stateLine = nil
-        } else {
-            let ageText: String
-            if let linkAge = display.linkAge, !display.isLocal, linkAge > 2.5 {
-                ageText = " link \(format(linkAge, 1))s"
-            } else if let metrics {
-                ageText = " age \(format(metrics.ageSeconds, 1))s"
-            } else {
-                ageText = ""
-            }
-            stateLine = fit(" TTDD \(state.uppercased())\(ageText)", width: inner)
-        }
 
         switch options.view {
         case .now:
             let gpu = gaugeLine(
                 label: "GPU",
-                value: gpuValue(display: display),
+                value: "",
                 ratio: gpuGauge(display: display),
                 inner: inner,
                 style: gaugeStyle
             )
             let ane = gaugeLine(
                 label: "ANE",
-                value: aneValue(display: display, options: options),
+                value: "",
                 ratio: aneGauge(display: display, options: options),
                 inner: inner,
                 style: gaugeStyle
             )
             let pcpu = gaugeLine(
                 label: "P-CPU",
-                value: cpuValue(display: display, keyPath: \.pcpuUsage, power: \.pcpuPower),
+                value: "",
                 ratio: cpuGauge(display: display, keyPath: \.pcpuUsage),
                 inner: inner,
                 style: gaugeStyle
             )
             let ecpu = gaugeLine(
                 label: "E-CPU",
-                value: cpuValue(display: display, keyPath: \.ecpuUsage, power: \.ecpuPower),
+                value: "",
                 ratio: cpuGauge(display: display, keyPath: \.ecpuUsage),
                 inner: inner,
                 style: gaugeStyle
             )
             let ram = gaugeLine(
                 label: "RAM",
-                value: ramGaugeValue(display: display),
+                value: ramDetail(display: display),
                 ratio: ramGauge(display: display),
                 inner: inner,
                 style: gaugeStyle
             )
             let ssd = gaugeLine(
                 label: "SSD",
-                value: ssdValue(display: display, options: options),
+                value: ssdDetail(display: display, options: options),
                 ratio: ssdGauge(display: display, options: options),
                 inner: inner,
                 style: gaugeStyle
             )
             let tb4 = gaugeLine(
                 label: "TB4Net",
-                value: tb4Value(display: display, options: options),
+                value: tb4Detail(display: display, options: options),
                 ratio: tb4Gauge(display: display, options: options),
                 inner: inner,
                 style: gaugeStyle
             )
             var lower = tokenMetricLines(metrics: metrics, inner: inner)
+            lower.append("")
             lower.append(fit(" " + swapValue(display: display), width: inner))
 
             var upper: [String] = []
             var optionalGapIndices: [Int] = []
-            if let stateLine {
-                upper.append(stateLine)
-            }
             upper.append(gpu)
             optionalGapIndices.append(upper.count - 1)
             upper.append(ane)
@@ -278,7 +261,7 @@ enum MonitorRenderer {
             // before RAM so RAM is visually detached.
             upper.append(pcpu)
             upper.append(ecpu)
-            let includeECPUBreak = contentRows >= 12 + (stateLine == nil ? 0 : 1)
+            let includeECPUBreak = contentRows >= 12
             if includeECPUBreak {
                 upper.append("")
             }
@@ -310,15 +293,12 @@ enum MonitorRenderer {
             content.append(contentsOf: lower)
 
         case .history:
-            if let stateLine {
-                content.append(stateLine)
-            }
             content.append(fit(" " + historySummary(display: display, options: options), width: inner))
             let spec = historySpec(
                 metric: options.historyMetric, display: display, history: history,
                 options: options)
             content.append(textMetricLine(label: spec.label, value: spec.value, inner: inner))
-            let reservedRows = 6 + (stateLine == nil ? 0 : 1)
+            let reservedRows = 6
             let chartRows = max(1, contentRows - reservedRows)
             let chartWidth = max(1, inner - 1)
             let charts = Sparkline.renderRows(
@@ -343,13 +323,13 @@ enum MonitorRenderer {
 
     private static func gaugeStyle(for inner: Int) -> GaugeStyle {
         if inner >= 64 {
-            return GaugeStyle(cellWidth: 2, labelWidth: 7, valueWidth: 15)
+            return GaugeStyle(cellWidth: 2, labelWidth: 7, valueWidth: 10)
         }
         if inner >= 45 {
-            return GaugeStyle(cellWidth: 1, labelWidth: 7, valueWidth: 15)
+            return GaugeStyle(cellWidth: 1, labelWidth: 7, valueWidth: 10)
         }
         return GaugeStyle(
-            cellWidth: 1, labelWidth: 7, valueWidth: max(4, inner - 1 - 7 - 22))
+            cellWidth: 1, labelWidth: 7, valueWidth: max(3, inner - 1 - 7 - 22 - 5))
     }
 
     private static func gaugeLine(
@@ -367,8 +347,16 @@ enum MonitorRenderer {
         let separator = style.cellWidth > 1 ? " " : ""
         let gauge = "[" + cells.joined(separator: separator) + "]"
         return fit(
-            " " + pad(label, style.labelWidth) + pad(value, style.valueWidth) + gauge,
+            " " + pad(label, style.labelWidth) + pad(value, style.valueWidth) + gauge
+                + percentValue(ratio),
             width: inner)
+    }
+
+    private static func percentValue(_ ratio: Double?) -> String {
+        guard let ratio else {
+            return padLeading("n/a", 5)
+        }
+        return String(format: "%3d %%", Int((clampRatio(ratio) * 100.0).rounded()))
     }
 
     private static func historySummary(
@@ -410,14 +398,14 @@ enum MonitorRenderer {
         case .pcpu:
             return HistorySpec(
                 label: "P-CPU",
-                value: cpuValue(display: display, keyPath: \.pcpuUsage, power: \.pcpuPower),
+                value: cpuValue(display: display, keyPath: \.pcpuUsage),
                 history: history.pcpu.values,
                 scale: 1.0
             )
         case .ecpu:
             return HistorySpec(
                 label: "E-CPU",
-                value: cpuValue(display: display, keyPath: \.ecpuUsage, power: \.ecpuPower),
+                value: cpuValue(display: display, keyPath: \.ecpuUsage),
                 history: history.ecpu.values,
                 scale: 1.0
             )
@@ -516,25 +504,19 @@ enum MonitorRenderer {
 
     private static func cpuValue(
         display: NodeDisplay,
-        keyPath: KeyPath<HardwareSample, Double>,
-        power: KeyPath<HardwareSample, Double>
+        keyPath: KeyPath<HardwareSample, Double>
     ) -> String {
         guard let hardware = display.hardware else {
             return "n/a"
         }
-        let percentage = String(format: "%.0f%%", hardware[keyPath: keyPath] * 100)
-        let watts = hardware[keyPath: power]
-        return watts > 0.01 ? String(format: "%@ %.2fW", percentage, watts) : percentage
+        return String(format: "%.0f%%", hardware[keyPath: keyPath] * 100)
     }
 
     private static func gpuValue(display: NodeDisplay) -> String {
         guard let hardware = display.hardware, hardware.gpuAvailable else {
             return "n/a"
         }
-        let percentage = String(format: "%.0f%%", hardware.gpuUtilization * 100)
-        return hardware.gpuPower > 0.01
-            ? String(format: "%@ %.2fW", percentage, hardware.gpuPower)
-            : percentage
+        return String(format: "%.0f%%", hardware.gpuUtilization * 100)
     }
 
     private static func aneGauge(
@@ -553,32 +535,42 @@ enum MonitorRenderer {
         else {
             return "n/a"
         }
-        let percentage = String(format: "%.0f%%", ratio * 100)
-        return hardware.anePower > 0.01
-            ? String(format: "%@ %.2fW", percentage, hardware.anePower)
-            : percentage
+        return String(format: "%.0f%%", ratio * 100)
+    }
+
+    private static func tb4Detail(display: NodeDisplay, options: MonitorRenderOptions) -> String {
+        guard let hardware = display.hardware, hardware.networkAvailable else {
+            return "n/a"
+        }
+        let rateGBs = hardware.tb4TotalBytesPerSecond / 1_000_000_000.0
+        return rateGBs >= 9.995
+            ? String(format: "%.1fGB/s", rateGBs)
+            : String(format: "%.2fGB/s", rateGBs)
     }
 
     private static func tb4Value(display: NodeDisplay, options: MonitorRenderOptions) -> String {
         guard let hardware = display.hardware, hardware.networkAvailable else {
             return "n/a"
         }
-        let rate = hardware.tb4TotalBytesPerSecond
-        let rateGBs = rate / 1_000_000_000.0
-        let ratio = options.tb4MaxBytesPerSecond > 0 ? rate / options.tb4MaxBytesPerSecond : 0
-        let rateText = rateGBs >= 9.995
-            ? String(format: "%.1fGB/s", rateGBs)
-            : String(format: "%.2fGB/s", rateGBs)
-        return String(format: "%@ %.0f%%", rateText, ratio * 100)
+        let ratio = options.tb4MaxBytesPerSecond > 0
+            ? hardware.tb4TotalBytesPerSecond / options.tb4MaxBytesPerSecond : 0
+        return String(format: "%@ %.0f%%", tb4Detail(display: display, options: options), ratio * 100)
+    }
+
+    private static func ssdDetail(display: NodeDisplay, options: MonitorRenderOptions) -> String {
+        guard let hardware = display.hardware, hardware.diskAvailable else {
+            return "n/a"
+        }
+        return String(format: "%.2fGB/s", hardware.ssdReadBytesPerSecond / 1_000_000_000.0)
     }
 
     private static func ssdValue(display: NodeDisplay, options: MonitorRenderOptions) -> String {
         guard let hardware = display.hardware, hardware.diskAvailable else {
             return "n/a"
         }
-        let rate = hardware.ssdReadBytesPerSecond
-        let ratio = options.ssdMaxBytesPerSecond > 0 ? rate / options.ssdMaxBytesPerSecond : 0
-        return String(format: "%.2fGB/s %.0f%%", rate / 1_000_000_000.0, ratio * 100)
+        let ratio = options.ssdMaxBytesPerSecond > 0
+            ? hardware.ssdReadBytesPerSecond / options.ssdMaxBytesPerSecond : 0
+        return String(format: "%@ %.0f%%", ssdDetail(display: display, options: options), ratio * 100)
     }
 
     private static func ramGauge(display: NodeDisplay) -> Double? {
@@ -586,6 +578,16 @@ enum MonitorRenderer {
             return nil
         }
         return clampRatio(Double(hardware.ramUsed) / Double(hardware.ramTotal))
+    }
+
+    private static func ramDetail(display: NodeDisplay) -> String {
+        guard let hardware = display.hardware, hardware.memoryAvailable, hardware.ramTotal > 0 else {
+            return "n/a"
+        }
+        return String(
+            format: "%.1f/%.1fG",
+            Double(hardware.ramUsed) / 1_073_741_824.0,
+            Double(hardware.ramTotal) / 1_073_741_824.0)
     }
 
     private static func ramGaugeValue(display: NodeDisplay) -> String {
