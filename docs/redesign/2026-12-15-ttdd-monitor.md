@@ -20,18 +20,23 @@ instance runs on node1 and displays four labelled node panels:
 └─────────────────────────────────────────────┘ └─────────────────────────────────────────────┘
 ```
 
-Each percentage metric has a history bar chart covering the configured window
-(default five minutes), always scaled to a fixed 100% ceiling: P-CPU, E-CPU,
-GPU utilization, TB4 bandwidth, and SSD read bandwidth. Non-percentage readings
-(ANE power, prefill/decode tokens per second, RAM and swap) are shown as text.
+The monitor has two switchable views:
+
+- **NOW**: framed current gauges for the five metrics with a fixed 100% ceiling
+  (P-CPU, E-CPU, GPU, TB4, SSD). Each gauge has 20 cells in 5% steps. ANE power,
+  prefill/decode tokens per second, RAM and swap are text.
+- **HISTORY**: a large vertical-bar chart of the last five minutes for one
+  selected 100%-ceiling metric per node, with a current-values summary line and
+  the same text readouts. Keys `1`–`5` select P-CPU, E-CPU, GPU, TB4, or SSD.
+
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry.
+or Wi-Fi for telemetry. The header shows `TTDD Monitor v3`; `--version` prints
+the same value.
 
 The 2×2 grid is recomputed from the terminal size on every refresh. Panel widths
 split the available columns after the center gap; panel heights split the rows
-left after the header and footer. Extra vertical space is assigned to multi-row
-percentage history bars, so the four rectangles and their bars expand to fill
-the terminal rather than staying at a fixed size.
+left after the header and footer. Extra vertical space expands the focused HISTORY chart; the NOW gauges also
+stretch to the terminal width with spacing that fills the panel height.
 
 ## Data path
 
@@ -111,17 +116,20 @@ Useful options:
 | --- | --- | --- |
 | `--rank N` | `0` | local node rank |
 | `--interval-ms N` | `1000` | poll and redraw interval |
-| `--history-seconds N` | `300` | sparkline history window |
+| `--history-seconds N` | `300` | history window |
 | `--tb4-gbps N` | `80` | aggregate TB4 capacity for the % gauge |
 | `--ssd-max-gb-s N` | `1.9` | SSD read ceiling for the % gauge |
 | `--metrics-file PATH` | latest local `ttdd-rank*.metrics.json` | local TTDD overlay |
 | `--once` | off | print one frame without the alternate screen |
-| `--version` | — | print `TTDD Monitor v1` and exit |
+| `--view now\|history` | `now` | start in NOW or HISTORY view |
+| `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd` |
+| `--version` | — | print `TTDD Monitor v3` and exit |
 | `--no-color` | off | disable ANSI green |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 
-Keys: `q` or Escape quits; `r` clears the five-minute histories. The app uses
-the alternate screen and restores the terminal on exit.
+Keys: `n` selects NOW; `h` selects HISTORY; `1`–`5` select the HISTORY metric;
+`r` clears the five-minute histories; `q` or Escape quits. The app uses the
+alternate screen and restores the terminal on exit.
 
 ## Boundaries
 
