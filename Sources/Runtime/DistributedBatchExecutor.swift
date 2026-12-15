@@ -130,7 +130,8 @@ public final class DistributedBatchExecutor {
         inputs: [[Float]],
         allRoutes: [[UnshardedRoute]],
         sharedSlice: ExpertSlice,
-        clearPrefetch: Bool
+        clearPrefetch: Bool,
+        sharedUseANE: Bool? = nil
     ) throws -> [Float] {
         let batchSize = inputs.count
         guard batchSize > 0, batchSize == allRoutes.count,
@@ -190,7 +191,8 @@ public final class DistributedBatchExecutor {
                 batchSize: batchSize, pendingShared: pending)
         } else {
             sharedOutputs = try backend.sharedBatchPartial(
-                layer: layer, inputs: inputs, sharedSlice: sharedSlice)
+                layer: layer, inputs: inputs, sharedSlice: sharedSlice,
+                useANEOverride: sharedUseANE)
         }
         var flat = [Float](repeating: 0, count: batchSize * Self.hiddenDim)
         for t in 0..<batchSize {
@@ -501,10 +503,31 @@ public final class DistributedBatchExecutor {
                 backend.clearPrefetchPool()
             }
             let moeStart = DispatchTime.now().uptimeNanoseconds
-            let flatMoE = try runMoEGroup(
-                layer: layer, inputs: inputs, allRoutes: routes,
-                sharedSlice: sharedSlice, clearPrefetch: false
-            )
+            let flatMoE: [Float]
+            if ProcessInfo.processInfo.environment["TTDD_ANE_WHOLE_TOKEN"] == "1" {
+                let gpuFlat = try runMoEGroup(
+                    layer: layer,
+                    inputs: Array(inputs[0..<gpuCount]),
+                    allRoutes: Array(routes[0..<gpuCount]),
+                    sharedSlice: sharedSlice,
+                    clearPrefetch: false,
+                    sharedUseANE: false
+                )
+                let aneFlat = try runMoEGroup(
+                    layer: layer,
+                    inputs: Array(inputs[gpuCount..<(gpuCount + aneCount)]),
+                    allRoutes: Array(routes[gpuCount..<(gpuCount + aneCount)]),
+                    sharedSlice: sharedSlice,
+                    clearPrefetch: false,
+                    sharedUseANE: true
+                )
+                flatMoE = gpuFlat + aneFlat
+            } else {
+                flatMoE = try runMoEGroup(
+                    layer: layer, inputs: inputs, allRoutes: routes,
+                    sharedSlice: sharedSlice, clearPrefetch: false
+                )
+            }
             let moeEnd = DispatchTime.now().uptimeNanoseconds
             if profile {
                 print(

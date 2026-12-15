@@ -5203,7 +5203,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     }
 
     public func sharedBatchPartial(
-        layer: Int, inputs: [[Float]], sharedSlice: ExpertSlice
+        layer: Int, inputs: [[Float]], sharedSlice: ExpertSlice,
+        useANEOverride: Bool? = nil
     ) throws -> [[Float]] {
         _ = try drainPendingClaimedIO()
         let batchSize = inputs.count
@@ -5229,7 +5230,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let scalarBuf = pb.scalar
         let hiddenBuf = pb.expertHidden
         let downBuf = pb.expertDown
-        let useANE = anePrefillActive && anePrefillRegistry != nil
+        let useANE = useANEOverride ?? (anePrefillActive && anePrefillRegistry != nil)
         if useANE {
             // Shared-expert gate/up and the scalar shared gate are all ANE-only
             // for this path; a missing partition fails closed in `aneProjectBatch`.
