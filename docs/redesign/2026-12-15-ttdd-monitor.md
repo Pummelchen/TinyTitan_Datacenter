@@ -30,7 +30,7 @@ The monitor has two switchable views:
   the same text readouts. Keys `1`–`5` select P-CPU, E-CPU, GPU, TB4, or SSD.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The header shows `TTDD Monitor v10`; `--version` prints
+or Wi-Fi for telemetry. The header shows `TTDD Monitor v11`; `--version` prints
 the same value.
 
 The 2×2 grid is recomputed from the terminal size on every refresh. Panel widths
@@ -130,7 +130,7 @@ Useful options:
 | `--once` | off | print one frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
-| `--version` | — | print `TTDD Monitor v10` and exit |
+| `--version` | — | print `TTDD Monitor v11` and exit |
 | `--no-color` | off | disable ANSI green |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 

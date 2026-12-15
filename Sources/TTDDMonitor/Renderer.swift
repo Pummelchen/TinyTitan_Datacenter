@@ -262,19 +262,8 @@ enum MonitorRenderer {
                 inner: inner,
                 style: gaugeStyle
             )
-            let lower = [
-                textMetricLine(
-                    label: "PREFILL",
-                    value: metrics.map { prefillValue(file: $0.file) } ?? "n/a",
-                    inner: inner
-                ),
-                textMetricLine(
-                    label: "DECODE",
-                    value: metrics.map { decodeValue(file: $0.file) } ?? "n/a",
-                    inner: inner
-                ),
-                fit(" " + swapValue(display: display), width: inner),
-            ]
+            var lower = tokenMetricLines(metrics: metrics, inner: inner)
+            lower.append(fit(" " + swapValue(display: display), width: inner))
 
             var upper: [String] = []
             var optionalGapIndices: [Int] = []
@@ -338,16 +327,7 @@ enum MonitorRenderer {
                 content.append(fit(" " + chart, width: inner))
             }
             content.append("")
-            content.append(textMetricLine(
-                label: "PREFILL",
-                value: metrics.map { prefillValue(file: $0.file) } ?? "n/a",
-                inner: inner
-            ))
-            content.append(textMetricLine(
-                label: "DECODE",
-                value: metrics.map { decodeValue(file: $0.file) } ?? "n/a",
-                inner: inner
-            ))
+            content.append(contentsOf: tokenMetricLines(metrics: metrics, inner: inner))
             content.append(fit(" " + memoryValue(display: display), width: inner))
         }
 
@@ -464,6 +444,26 @@ enum MonitorRenderer {
         }
     }
 
+    private static func tokenMetricLines(
+        metrics: TTDDMetricsSnapshot?,
+        inner: Int
+    ) -> [String] {
+        func rateText(_ value: Double) -> String {
+            let formatted = String(format: "%.1f", value)
+            return formatted.hasSuffix(".0") ? String(formatted.dropLast(2)) : formatted
+        }
+        let prefillRate = metrics.map { rateText($0.file.prefillTokPerSec) } ?? "n/a"
+        let decodeRate = metrics.map { rateText($0.file.decodeTokPerSec) } ?? "n/a"
+        let rateWidth = max(prefillRate.count, decodeRate.count)
+        func line(label: String, rate: String) -> String {
+            fit(" " + pad(label, 8) + padLeading(rate, rateWidth) + " tok/s", width: inner)
+        }
+        return [
+            line(label: "PREFILL", rate: prefillRate),
+            line(label: "DECODE", rate: decodeRate),
+        ]
+    }
+
     private static func textMetricLine(label: String, value: String, inner: Int) -> String {
         let labelWidth = 8
         let valueWidth = 17
@@ -560,16 +560,6 @@ enum MonitorRenderer {
             : percentage
     }
 
-    private static func prefillValue(file: TTDDMetricsFile) -> String {
-        String(
-            format: "%.0f/%.0f %.1f/s",
-            Double(file.prefillTokens), Double(file.promptTokens), file.prefillTokPerSec)
-    }
-
-    private static func decodeValue(file: TTDDMetricsFile) -> String {
-        String(format: "%.0f tok %.1f/s", Double(file.decodeTokens), file.decodeTokPerSec)
-    }
-
     private static func tb4Value(display: NodeDisplay, options: MonitorRenderOptions) -> String {
         guard let hardware = display.hardware, hardware.networkAvailable else {
             return "n/a"
@@ -632,6 +622,13 @@ enum MonitorRenderer {
         return String(
             format: "RAM %.1f/%.1fG SWAP %.1f/%.1fG",
             ramUsed, ramTotal, swapUsed, swapTotal)
+    }
+
+    private static func padLeading(_ text: String, _ width: Int) -> String {
+        guard text.count < width else {
+            return text
+        }
+        return String(repeating: " ", count: width - text.count) + text
     }
 
     private static func pad(_ text: String, _ width: Int) -> String {
