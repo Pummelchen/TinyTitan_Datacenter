@@ -38,7 +38,8 @@ let package = Package(
         .executable(name: "ttdd", targets: ["CLI"]),
         .executable(name: "ttdd-swift-l2", targets: ["SwiftL2Probe"]),
         .executable(name: "ttdd-swift-saturation", targets: ["SwiftSaturationProbe"]),
-        .executable(name: "ttdd-monitor", targets: ["TTDDMonitor"])
+        .executable(name: "ttdd-monitor", targets: ["TTDDMonitor"]),
+        .executable(name: "ttdd-tb4-copy", targets: ["TTDDTB4Copy"])
     ],
     dependencies: [
         .package(
@@ -110,6 +111,20 @@ let package = Package(
             name: "TTDDMonitor",
             dependencies: ["TTDDMonitorNative", "TB4Net", "TB4NetSwift"],
             path: "Sources/TTDDMonitor",
+            swiftSettings: swiftSettings
+        ),
+        .target(
+            name: "TB4BulkC",
+            path: "Vendor/TB4Net/swift",
+            exclude: ["WebTransportTB4Bulk.swift", "WebTransportTB4RingTopology.swift"],
+            sources: ["WebTransportTB4BulkShim.c"],
+            publicHeadersPath: ".",
+            cSettings: [.unsafeFlags(["-O2"])]
+        ),
+        .executableTarget(
+            name: "TTDDTB4Copy",
+            dependencies: ["TB4BulkC"],
+            path: "Sources/TTDDTB4Copy",
             swiftSettings: swiftSettings
         ),
         .testTarget(
