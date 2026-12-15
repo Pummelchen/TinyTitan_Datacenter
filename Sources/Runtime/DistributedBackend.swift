@@ -5202,6 +5202,85 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
     }
 
+    /// Ensure the shared-expert scratch buffers exist before a background ANE
+    /// projection and the main GPU routed MoE start touching them.
+    public func prepareSharedANEScratch() throws {
+        _ = try ensurePrefillBatchScratchBuffers()
+    }
+
+    /// ANE-only shared-expert gate/up/scalar fill. This method issues no GPU
+    /// command, so it can run on a background thread while the main thread runs
+    /// routed Q4 MoE against the same scratch set (disjoint fields).
+    public func prepareSharedANEGateUp(layer: Int, inputs: [[Float]]) throws {
+        guard anePrefillActive, anePrefillRegistry != nil else {
+            throw ANEPrefillError.invalidInput
+        }
+        let batchSize = inputs.count
+        guard batchSize > 0, batchSize <= Self.maxBatchTokens else {
+            throw DistributedBackendError.invalidShape("prepareSharedANEGateUp batch")
+        }
+        let pb = try ensurePrefillBatchScratchBuffers()
+        let sharedGateOutput = try aneProjectBatch(
+            layer: layer, stage: .moeSharedGate, inputs: inputs
+        )
+        let upOutput = try aneProjectBatch(
+            layer: layer, stage: .moeSharedUp, inputs: inputs
+        )
+        let sharedGateProjOutput = try aneProjectBatch(
+            layer: layer, stage: .moeSharedGateProj, inputs: inputs
+        )
+        try copy(sharedGateProjOutput.flatMap { $0 }.map(Float.init), to: pb.expertGate)
+        try copy(sharedGateOutput.flatMap { $0 }.map(Float.init), to: pb.scalar)
+        try copy(upOutput.flatMap { $0 }.map(Float.init), to: pb.expertUp)
+    }
+
+    /// GPU SwiGLU + shared-down from the gate/up/scalar tensors already placed
+    /// by `prepareSharedANEGateUp`.
+    public func sharedBatchPartialPrepared(
+        layer: Int, inputs: [[Float]], sharedSlice: ExpertSlice
+    ) throws -> [[Float]] {
+        _ = try drainPendingClaimedIO()
+        let batchSize = inputs.count
+        guard batchSize > 0 else { return [] }
+        guard batchSize <= Self.maxBatchTokens else {
+            throw DistributedBackendError.invalidShape("sharedBatchPartialPrepared batch")
+        }
+        let weights = try loadShared(layer: layer, slice: sharedSlice)
+        guard weights.channels <= 192 else {
+            throw DistributedBackendError.invalidShape("sharedBatchPartialPrepared channels")
+        }
+        let pb = try ensurePrefillBatchScratchBuffers()
+        let gateBuf = pb.expertGate
+        let upBuf = pb.expertUp
+        let scalarBuf = pb.scalar
+        let hiddenBuf = pb.expertHidden
+        let downBuf = pb.expertDown
+        try gpu("shared.batch_down") { command in
+            try MetalOps.encodeSharedSwiGLUFP16(
+                context: context, commandBuffer: command,
+                gate: gateBuf, up: upBuf, out: hiddenBuf, count: batchSize * weights.channels
+            )
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: command,
+                tiles: weights.down, x: hiddenBuf, y: downBuf,
+                rows: configuration.hiddenDim, cols: weights.channels, tokenCount: batchSize
+            )
+        }
+        let dPtr = downBuf.contents().bindMemory(to: Float.self, capacity: batchSize * configuration.hiddenDim)
+        let lPtr = scalarBuf.contents().bindMemory(to: Float.self, capacity: batchSize)
+        return (0..<batchSize).map { t in
+            let l = Float(Float16(lPtr[t]))
+            let s = 1.0 / (1.0 + exp(-l))
+            let base = t * configuration.hiddenDim
+            return [Float](unsafeUninitializedCapacity: configuration.hiddenDim) { buf, count in
+                for i in 0..<configuration.hiddenDim {
+                    buf[i] = Float(Float16(dPtr[base + i])) * s
+                }
+                count = configuration.hiddenDim
+            }
+        }
+    }
+
     public func sharedBatchPartial(
         layer: Int, inputs: [[Float]], sharedSlice: ExpertSlice,
         useANEOverride: Bool? = nil

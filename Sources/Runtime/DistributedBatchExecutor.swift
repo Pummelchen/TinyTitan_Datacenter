@@ -58,6 +58,21 @@ private final class GroupGPUHCTask: @unchecked Sendable {
     }
 }
 
+private final class GroupSharedANETask: @unchecked Sendable {
+    let semaphore = DispatchSemaphore(value: 0)
+    private let body: () throws -> Void
+    var result: Result<Void, Error>?
+
+    init(body: @escaping () throws -> Void) {
+        self.body = body
+    }
+
+    func run() {
+        result = Result { try body() }
+        semaphore.signal()
+    }
+}
+
 private struct TwoGroupPipelineResult {
     let attnResiduals: [[Float16]]
     let mlpReads: [DistributedHCRead]
@@ -131,7 +146,8 @@ public final class DistributedBatchExecutor {
         allRoutes: [[UnshardedRoute]],
         sharedSlice: ExpertSlice,
         clearPrefetch: Bool,
-        sharedUseANE: Bool? = nil
+        sharedUseANE: Bool? = nil,
+        overlapSharedANE: Bool = false
     ) throws -> [Float] {
         let batchSize = inputs.count
         guard batchSize > 0, batchSize == allRoutes.count,
@@ -142,9 +158,27 @@ public final class DistributedBatchExecutor {
         if clearPrefetch {
             backend.clearPrefetchPool()
         }
-        let pendingSharedCB = try backend.beginSharedBatchPartial(
-            layer: layer, inputs: inputs, sharedSlice: sharedSlice
-        )
+        let overlapShared =
+            overlapSharedANE
+            && backend.anePrefillActive
+            && backend.anePrefillRegistry != nil
+            && (sharedUseANE ?? true)
+        var sharedANETask: GroupSharedANETask?
+        if overlapShared {
+            try backend.prepareSharedANEScratch()
+            let task = GroupSharedANETask {
+                try self.backend.prepareSharedANEGateUp(layer: layer, inputs: inputs)
+            }
+            sharedANETask = task
+            DispatchQueue.global(qos: .userInitiated).async { task.run() }
+        }
+        defer { sharedANETask?.semaphore.wait() }
+        let pendingSharedCB =
+            overlapShared
+            ? nil
+            : try backend.beginSharedBatchPartial(
+                layer: layer, inputs: inputs, sharedSlice: sharedSlice
+            )
         var uniqueExpertIDs: [UInt16] = []
         var seenExperts: Set<UInt16> = []
         for routes in allRoutes {
@@ -186,7 +220,16 @@ public final class DistributedBatchExecutor {
             skipInputCopy: pendingSharedCB != nil
         )
         let sharedOutputs: [[Float]]
-        if let pending = pendingSharedCB {
+        if let task = sharedANETask {
+            task.semaphore.wait()
+            sharedANETask = nil
+            guard let result = task.result else {
+                throw DistributedBackendError.invalidShape("shared ANE result missing")
+            }
+            try result.get()
+            sharedOutputs = try backend.sharedBatchPartialPrepared(
+                layer: layer, inputs: inputs, sharedSlice: sharedSlice)
+        } else if let pending = pendingSharedCB {
             sharedOutputs = try backend.finishSharedBatchPartial(
                 batchSize: batchSize, pendingShared: pending)
         } else {
@@ -294,7 +337,8 @@ public final class DistributedBatchExecutor {
                     try autoreleasepool {
                         try self.runMoEGroup(
                             layer: layer, inputs: inputs0, allRoutes: routes0,
-                            sharedSlice: sharedSlice, clearPrefetch: false
+                            sharedSlice: sharedSlice, clearPrefetch: false,
+                            overlapSharedANE: ProcessInfo.processInfo.environment["TTDD_ANE_OVERLAP_SHARED"] == "1"
                         )
                     }
                 }
@@ -341,7 +385,8 @@ public final class DistributedBatchExecutor {
                     try autoreleasepool {
                         try self.runMoEGroup(
                             layer: layer, inputs: inputs1, allRoutes: routes1,
-                            sharedSlice: sharedSlice, clearPrefetch: false
+                            sharedSlice: sharedSlice, clearPrefetch: false,
+                            overlapSharedANE: ProcessInfo.processInfo.environment["TTDD_ANE_OVERLAP_SHARED"] == "1"
                         )
                     }
                 }
@@ -385,7 +430,8 @@ public final class DistributedBatchExecutor {
                     inputs: inputs0 + inputs1,
                     allRoutes: routes0 + routes1,
                     sharedSlice: sharedSlice,
-                    clearPrefetch: false
+                    clearPrefetch: false,
+                    overlapSharedANE: ProcessInfo.processInfo.environment["TTDD_ANE_OVERLAP_SHARED"] == "1"
                 )
                 let fullEnd = DispatchTime.now().uptimeNanoseconds
                 if profile {
@@ -519,13 +565,15 @@ public final class DistributedBatchExecutor {
                     allRoutes: Array(routes[gpuCount..<(gpuCount + aneCount)]),
                     sharedSlice: sharedSlice,
                     clearPrefetch: false,
-                    sharedUseANE: true
+                    sharedUseANE: true,
+                    overlapSharedANE: ProcessInfo.processInfo.environment["TTDD_ANE_OVERLAP_SHARED"] == "1"
                 )
                 flatMoE = gpuFlat + aneFlat
             } else {
                 flatMoE = try runMoEGroup(
                     layer: layer, inputs: inputs, allRoutes: routes,
-                    sharedSlice: sharedSlice, clearPrefetch: false
+                    sharedSlice: sharedSlice, clearPrefetch: false,
+                    overlapSharedANE: ProcessInfo.processInfo.environment["TTDD_ANE_OVERLAP_SHARED"] == "1"
                 )
             }
             let moeEnd = DispatchTime.now().uptimeNanoseconds
@@ -694,7 +742,8 @@ public final class DistributedBatchExecutor {
                 inputs: mlpReads.map(\.input),
                 allRoutes: allRoutes,
                 sharedSlice: sharedSlice,
-                clearPrefetch: layer == 0
+                clearPrefetch: layer == 0,
+                overlapSharedANE: ProcessInfo.processInfo.environment["TTDD_ANE_OVERLAP_SHARED"] == "1"
             )
             if serialProfile {
                 let moeEnd = DispatchTime.now().uptimeNanoseconds
