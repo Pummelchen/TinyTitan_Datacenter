@@ -76,13 +76,50 @@ second ANE router call remain the likely overhead. The GPU-only path uses
 about 8 GB/s in this prefill, far below the 90 GB/s default cap, so the cap is
 not being triggered.
 
+## Paired cold and warm requests
+
+After the 2026-12-15 reboot, three interleaved pairs were run with the same
+installed candidate and t1 split models. Each arm started a fresh service and
+then served two identical 64-token ChatML greedy requests; the first request is
+the fresh-service result, the second is the warm result on the same service.
+The order was B1, S1, S2, B2, B3, S3. All first and second responses matched
+the baseline hash `773e45a84abbedea...`.
+
+| Pair | GPU cold ms | Split cold ms | Δ cold ms | GPU warm ms | Split warm ms | Δ warm ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 5432.53 | 12256.21 | +6823.68 | 4362.19 | 6100.74 | +1738.55 |
+| 2 | 5573.76 | 9986.28 | +4412.52 | 4214.17 | 5919.78 | +1705.61 |
+| 3 | 5752.82 | 9786.22 | +4033.40 | 4259.64 | 5832.82 | +1573.18 |
+| **Mean** | **5586.37** | **10676.24** | **+5089.87** | **4278.67** | **5951.11** | **+1672.45** |
+
+The split path was **1.91× slower** on the fresh-service request and **1.39×
+slower** on the warm second request. Baseline warm spread was 148 ms, so the
+~1.67 s warm gap is well outside run noise. Re-prewarming the ANE models did
+not remove the cold penalty.
+
+HC phase profiling explains the direction:
+
+| HC work | GPU baseline first / second | ANE split first / second |
+| --- | ---: | ---: |
+| HC stage total + ANE | 258.8 / 191.1 ms | 952.8 / 1151.5 ms |
+| of which GPU down + read-mix | — | 522.9 / 149.8 ms |
+| of which ANE up + router | — | 429.9 / 1001.7 ms |
+
+The ANE up/router phases are dominated by `MLModel.prediction` (the fill and
+copy loops together accounted for only 37 ms across all 48 layers in the
+first request). The entire GPU HC group is only **~191 ms of the 4.28 s warm
+prefill** — about 4.5% — so HC-only offloading cannot raise prefill materially
+even if the ANE work were free. The measured ANE path adds roughly 1 s of HC
+work instead.
+
 ## Conclusion
 
 The existing fused ANE HC/router offload is not production-ready: it changes
 model output and is slightly slower in paired prefill tests. The high-precision
-split path restores full token-output parity but is still slower (about 15% in
-the warm second request), has router-only tolerance failures, and does not
-cover the complete non-exempt ANE placement set. Memory bandwidth is not the
+split path restores full token-output parity but is still slower (1.91× cold,
+1.39× warm in paired tests), has router-only tolerance failures, and does not
+cover
+the complete non-exempt ANE placement set. Memory bandwidth is not the
 immediate limiter (about 8 GB/s used, not 100 GB/s). A correct, complete ANE
 prefill path requires the qualified per-stage M5-4 integration — including
 HC attention-up, shared-expert gate/up, QSA/GDN projections, and the remaining
