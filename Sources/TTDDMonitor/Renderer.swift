@@ -308,13 +308,13 @@ enum MonitorRenderer {
 
     private static func gaugeStyle(for inner: Int) -> GaugeStyle {
         if inner >= 64 {
-            return GaugeStyle(cellWidth: 2, labelWidth: 6, valueWidth: 16)
+            return GaugeStyle(cellWidth: 2, labelWidth: 7, valueWidth: 15)
         }
         if inner >= 45 {
-            return GaugeStyle(cellWidth: 1, labelWidth: 6, valueWidth: 16)
+            return GaugeStyle(cellWidth: 1, labelWidth: 7, valueWidth: 15)
         }
         return GaugeStyle(
-            cellWidth: 1, labelWidth: 6, valueWidth: max(4, inner - 1 - 6 - 22))
+            cellWidth: 1, labelWidth: 7, valueWidth: max(4, inner - 1 - 7 - 22))
     }
 
     private static func gaugeLine(
@@ -541,8 +541,12 @@ enum MonitorRenderer {
             return "n/a"
         }
         let rate = hardware.tb4TotalBytesPerSecond
+        let rateGBs = rate / 1_000_000_000.0
         let ratio = options.tb4MaxBytesPerSecond > 0 ? rate / options.tb4MaxBytesPerSecond : 0
-        return String(format: "%.2fGB/s %.1f%%", rate / 1_000_000_000.0, ratio * 100)
+        let rateText = rateGBs >= 9.995
+            ? String(format: "%.1fGB/s", rateGBs)
+            : String(format: "%.2fGB/s", rateGBs)
+        return String(format: "%@ %.1f%%", rateText, ratio * 100)
     }
 
     private static func ssdValue(display: NodeDisplay, options: MonitorRenderOptions) -> String {
