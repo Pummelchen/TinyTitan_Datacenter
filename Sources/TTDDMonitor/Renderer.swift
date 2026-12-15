@@ -249,11 +249,12 @@ enum MonitorRenderer {
             content = spreadRows(content, to: contentRows)
 
         case .history:
+            content.append(fit(" " + historySummary(display: display, options: options), width: inner))
             let spec = historySpec(
                 metric: options.historyMetric, display: display, history: history,
                 options: options)
             content.append(textMetricLine(label: spec.label, value: spec.value, inner: inner))
-            let chartRows = max(1, contentRows - 6)
+            let chartRows = max(1, contentRows - 7)
             let chartWidth = max(1, inner - 1)
             let charts = Sparkline.renderRows(
                 values: spec.history, width: chartWidth, scale: spec.scale, rows: chartRows)
@@ -313,6 +314,26 @@ enum MonitorRenderer {
         return fit(
             " " + pad(label, style.labelWidth) + pad(value, style.valueWidth) + gauge,
             width: inner)
+    }
+
+    private static func historySummary(
+        display: NodeDisplay,
+        options: MonitorRenderOptions
+    ) -> String {
+        func percent(_ value: Double?) -> String {
+            guard let value else {
+                return "n/a"
+            }
+            return String(format: "%.0f%%", value * 100)
+        }
+        let parts = [
+            "P-CPU " + percent(cpuGauge(display: display, keyPath: \.pcpuUsage)),
+            "E-CPU " + percent(cpuGauge(display: display, keyPath: \.ecpuUsage)),
+            "GPU " + percent(gpuGauge(display: display)),
+            "TB4 " + percent(tb4Gauge(display: display, options: options)),
+            "SSD " + percent(ssdGauge(display: display, options: options)),
+        ]
+        return parts.joined(separator: "  ")
     }
 
     private struct HistorySpec {
