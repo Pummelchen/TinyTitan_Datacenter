@@ -426,6 +426,8 @@ private final class PrefillCacheRunnerBackend: DistributedModelRunnerBackend {
     }
 
     var requiresCompleteCheckpointIdentity: Bool { false }
+
+    func abort() throws {}
 }
 
 private final class PrefillBatchExecutorSpy: DistributedModelBatchExecuting {
