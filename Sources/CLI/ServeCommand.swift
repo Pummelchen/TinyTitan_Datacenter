@@ -1078,13 +1078,13 @@ public enum ServeCommand {
                             // request is not queued behind work nobody is waiting for.
                             if cancellation != nil {
                                 cancellation?.cancel()
-                                try? runtime.backend.resetForNewRequest()
+                                runtime.backend.resetForNewRequest()
                                 throw OpenAIServerError.cancelled
                             }
                             throw OpenAIServerError.socketFailed(operation, code)
                         } catch {
                             if cancellation?.isCancelled == true {
-                                try? runtime.backend.resetForNewRequest()
+                                runtime.backend.resetForNewRequest()
                                 throw OpenAIServerError.cancelled
                             }
                             try lifecycle.fail(error)
@@ -1153,7 +1153,7 @@ public enum ServeCommand {
                     FileHandle.standardError.write(
                         Data("worker request interrupted; recovering: \(String(describing: error))\n".utf8))
                     try? runtime.coordinatedTransport.abort()
-                    try? runtime.backend.resetForNewRequest()
+                    runtime.backend.resetForNewRequest()
                     assembler = ServeControlAssembler()
                     sampling = .greedy
                     continue

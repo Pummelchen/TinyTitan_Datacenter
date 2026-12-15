@@ -1877,6 +1877,10 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         } catch OpenAIServerError.socketFailed(_, _) {
             // A peer that resets while sending a request ends only its own connection.
             return
+        } catch {
+            FileHandle.standardError.write(
+                Data("client request read failed: \(String(describing: error))\n".utf8))
+            return
         }
         let cancellation = OpenAIGenerationCancellation()
         OpenAIGenerationCancellation.setCurrent(cancellation)
