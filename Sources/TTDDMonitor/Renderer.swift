@@ -127,64 +127,54 @@ enum MonitorRenderer {
         }
         content.append(fit("TTDD \(state.uppercased())\(ageText)", width: inner))
 
-        if let metrics, metrics.isFresh || !display.isLocal {
-            let file = metrics.file
-            content.append(
-                metricLine(
-                    label: "P-CPU",
-                    value: cpuValue(display: display, keyPath: \.pcpuUsage, power: \.pcpuPower),
-                    history: history.pcpu.values,
-                    scale: 1.0,
-                    inner: inner
-                ))
-            content.append(
-                metricLine(
-                    label: "E-CPU",
-                    value: cpuValue(display: display, keyPath: \.ecpuUsage, power: \.ecpuPower),
-                    history: history.ecpu.values,
-                    scale: 1.0,
-                    inner: inner
-                ))
-            content.append(
-                metricLine(
-                    label: "GPU",
-                    value: gpuValue(display: display),
-                    history: history.gpu.values,
-                    scale: 1.0,
-                    inner: inner
-                ))
-            content.append(
-                metricLine(
-                    label: "ANE",
-                    value: aneValue(display: display),
-                    history: history.ane.values,
-                    scale: 20.0,
-                    inner: inner
-                ))
-            content.append(
-                metricLine(
-                    label: "PREFILL",
-                    value: prefillValue(file: file),
-                    history: history.prefill.values,
-                    scale: 40.0,
-                    inner: inner
-                ))
-            content.append(
-                metricLine(
-                    label: "DECODE",
-                    value: decodeValue(file: file),
-                    history: history.decode.values,
-                    scale: 20.0,
-                    inner: inner
-                ))
-        } else {
-            content.append(fit("P-CPU n/a", width: inner))
-            content.append(fit("E-CPU n/a", width: inner))
-            content.append(fit("GPU n/a", width: inner))
-            content.append(fit("ANE n/a", width: inner))
-            content.append(fit("PREFILL n/a", width: inner))
-            content.append(fit("DECODE n/a", width: inner))
-        }
+        content.append(
+            metricLine(
+                label: "P-CPU",
+                value: cpuValue(display: display, keyPath: \.pcpuUsage, power: \.pcpuPower),
+                history: history.pcpu.values,
+                scale: 1.0,
+                inner: inner
+            ))
+        content.append(
+            metricLine(
+                label: "E-CPU",
+                value: cpuValue(display: display, keyPath: \.ecpuUsage, power: \.ecpuPower),
+                history: history.ecpu.values,
+                scale: 1.0,
+                inner: inner
+            ))
+        content.append(
+            metricLine(
+                label: "GPU",
+                value: gpuValue(display: display),
+                history: history.gpu.values,
+                scale: 1.0,
+                inner: inner
+            ))
+        content.append(
+            metricLine(
+                label: "ANE",
+                value: aneValue(display: display),
+                history: history.ane.values,
+                scale: 20.0,
+                inner: inner
+            ))
+        content.append(
+            metricLine(
+                label: "PREFILL",
+                value: metrics.map { prefillValue(file: $0.file) } ?? "n/a",
+                history: history.prefill.values,
+                scale: 40.0,
+                inner: inner
+            ))
+        content.append(
+            metricLine(
+                label: "DECODE",
+                value: metrics.map { decodeValue(file: $0.file) } ?? "n/a",
+                history: history.decode.values,
+                scale: 20.0,
+                inner: inner
+            ))
 
         content.append(
             metricLine(

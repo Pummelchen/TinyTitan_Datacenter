@@ -5,6 +5,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 BIN="$ROOT/bin/ttdd"
+MONITOR_BIN="$ROOT/bin/ttdd-monitor"
 PACKAGES="$ROOT/models/qwen38-flash-next-hybrid"
 CACHE_CAPACITY="${TTDD_CACHE_CAPACITY:-3392}"
 PORT="${TTDD_PORT:-8080}"
@@ -62,6 +63,8 @@ fi
 
 LOG="$LOG_DIR/ttdd-rank${rank}.log"
 PIDFILE="$LOG_DIR/ttdd-rank${rank}.pid"
+AGENT_LOG="$LOG_DIR/ttdd-monitor-agent-rank${rank}.log"
+AGENT_PIDFILE="$LOG_DIR/ttdd-monitor-agent-rank${rank}.pid"
 mkdir -p "$LOG_DIR"
 
 if [[ ! -x "$BIN" ]]; then
@@ -124,7 +127,34 @@ stop_existing() {
   sleep 0.5
 }
 
+stop_existing_agent() {
+  [[ -f "$AGENT_PIDFILE" ]] || return 0
+  local candidate
+  candidate="$(tr -dc '0-9' < "$AGENT_PIDFILE" 2>/dev/null || true)"
+  if [[ -z "$candidate" ]]; then
+    rm -f "$AGENT_PIDFILE"
+    return 0
+  fi
+  local command
+  command="$(ps -p "$candidate" -o command= 2>/dev/null || true)"
+  case "$command" in
+    "$MONITOR_BIN --agent --rank $rank"*)
+      echo "stopping TTDD telemetry agent rank $rank: $candidate"
+      kill -TERM "$candidate" 2>/dev/null || true
+      for _ in {1..20}; do
+        if ! kill -0 "$candidate" 2>/dev/null; then
+          break
+        fi
+        sleep 0.1
+      done
+      kill -KILL "$candidate" 2>/dev/null || true
+      ;;
+  esac
+  rm -f "$AGENT_PIDFILE"
+}
+
 stop_existing
+stop_existing_agent
 
 rm -f "$PIDFILE"
 : > "$LOG"
@@ -154,4 +184,18 @@ echo "started TTDD rank $rank (pid $pid)"
 echo "log: $LOG"
 if [[ "$rank" == "0" ]]; then
   echo "endpoint: http://${BIND_HOST}:${PORT}/v1"
+fi
+
+if [[ "$rank" != "0" && -x "$MONITOR_BIN" && "${TTDD_MONITOR_AGENT:-1}" != "0" ]]; then
+  stop_existing_agent
+  nohup "$MONITOR_BIN" --agent --rank "$rank" >> "$AGENT_LOG" 2>&1 &
+  agent_pid=$!
+  echo "$agent_pid" > "$AGENT_PIDFILE"
+  if ! kill -0 "$agent_pid" 2>/dev/null; then
+    echo "error: TTDD telemetry agent rank $rank exited during startup" >&2
+    tail -n 20 "$AGENT_LOG" >&2 || true
+    rm -f "$AGENT_PIDFILE"
+    exit 1
+  fi
+  echo "started TTDD telemetry agent rank $rank (pid $agent_pid)"
 fi
