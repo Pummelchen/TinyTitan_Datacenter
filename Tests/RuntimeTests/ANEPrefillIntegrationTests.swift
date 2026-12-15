@@ -22,8 +22,13 @@ final class ANEPrefillIntegrationTests: XCTestCase {
         )
         let backend = try DistributedBackend(package: package)
         XCTAssertTrue(backend.hasANEPrefillBatchRouter)
-        let batchSize = 2
-        for layer in [0, 3] {
+        let batchSize = Int(environment["TTDD_ANE_TEST_BATCH"] ?? "2") ?? 2
+        XCTAssertTrue((1...64).contains(batchSize), "TTDD_ANE_TEST_BATCH must be 1...64")
+        let requestedLayers = environment["TTDD_ANE_TEST_LAYERS"]?
+            .split(separator: ",")
+            .compactMap { Int($0) } ?? [0, 3]
+        XCTAssertFalse(requestedLayers.isEmpty, "TTDD_ANE_TEST_LAYERS must not be empty")
+        for layer in requestedLayers {
             let wide = 4 * 2560
             let residuals: [[Float16]] = (0..<batchSize).map { token in
                 (0..<wide).map { index in Float16((index % 97) - 48) * Float16(token + 1) / 128 }
