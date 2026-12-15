@@ -320,6 +320,76 @@ private final class ServeRequestOperation: @unchecked Sendable {
     }
 }
 
+/// Watches one generation attempt for lack of forward progress. It is
+/// deliberately progress-based, not wall-clock-based: a long prefill is valid
+/// while it keeps completing chunks. A true stall aborts the ring transport so
+/// the request can be replayed after the workers reconnect.
+final class ServeRequestStallWatchdog: @unchecked Sendable {
+    private let lock = NSLock()
+    private let queue: DispatchQueue
+    private let timer: DispatchSourceTimer
+    private let timeoutNanoseconds: UInt64
+    private let onStall: () -> Void
+    private var lastProgress: UInt64
+    private var stopped = false
+    private var exceeded = false
+
+    init(timeoutSeconds: Double, onStall: @escaping () -> Void) {
+        let seconds = max(0.1, timeoutSeconds)
+        self.timeoutNanoseconds = UInt64(seconds * 1_000_000_000.0)
+        self.onStall = onStall
+        self.lastProgress = DispatchTime.now().uptimeNanoseconds
+        let queue = DispatchQueue(label: "ttdd.serve.stall-watchdog", qos: .utility)
+        self.queue = queue
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        self.timer = timer
+        timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
+        timer.setEventHandler { [weak self] in self?.tick() }
+        timer.resume()
+    }
+
+    deinit {
+        timer.cancel()
+    }
+
+    func progress() {
+        lock.lock()
+        lastProgress = DispatchTime.now().uptimeNanoseconds
+        lock.unlock()
+    }
+
+    var didTimeout: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return exceeded
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+        timer.cancel()
+        queue.sync {}
+    }
+
+    private func tick() {
+        lock.lock()
+        if stopped || exceeded {
+            lock.unlock()
+            return
+        }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if now &- lastProgress > timeoutNanoseconds {
+            exceeded = true
+            let handler = onStall
+            lock.unlock()
+            handler()
+            return
+        }
+        lock.unlock()
+    }
+}
+
 final class ServeClusterLifecycle: @unchecked Sendable {
     private let lock = NSLock()
     private let abortOperation: () throws -> Void
@@ -480,7 +550,8 @@ public enum ServeCommand {
         mtpDraftK: Int,
         mtpAdapter: MTPDraftPrimitiveAdapter?,
         sampling: SamplingConfiguration = .greedy,
-        onToken: (Int) throws -> Void
+        onToken: (Int) throws -> Void,
+        onProgress: () -> Void = {}
     ) throws -> (tokens: [Int], finishReason: OpenAIFinishReason) {
         runtime.backend.beginSampling(.greedy)
         defer { runtime.backend.beginSampling(.greedy) }
@@ -516,6 +587,7 @@ public enum ServeCommand {
         func append(_ step: DistributedModelStepResult) throws {
             guard generated.count < maxTokens else { return }
             generated.append(step.outputToken)
+            onProgress()
             try onToken(step.outputToken)
             if step.shouldStop { stopped = true }
         }
@@ -525,7 +597,8 @@ public enum ServeCommand {
             runtime.backend.beginSampling(sampling, history: promptIDs)
             prefillResults = try runner.prefill(
                 tokens: Array(promptIDs[cachedPrefixLen...]),
-                mediaEmbeddings: mediaEmbeddings
+                mediaEmbeddings: mediaEmbeddings,
+                onProgress: onProgress
             )
         } else if prefixCacheEnabled {
             let prefixSlice = Array(promptIDs[0..<(promptIDs.count - 1)])
@@ -538,13 +611,15 @@ public enum ServeCommand {
             // Keep greedy active while prefilling the discarded prefix slice so
             // `samplingDraw` and `samplingSeenTokens` are untouched until the
             // terminal prompt token's real decision.
-            _ = try prefixRunner.prefill(tokens: prefixSlice, mediaEmbeddings: mediaEmbeddings)
+            _ = try prefixRunner.prefill(
+                tokens: prefixSlice, mediaEmbeddings: mediaEmbeddings, onProgress: onProgress)
             runtime.backend.capturePrefixCache(tokens: prefixSlice)
             runner.setPrefixCachePosition(prefixSlice.count)
             runtime.backend.beginSampling(sampling, history: promptIDs)
             prefillResults = try runner.prefill(
                 tokens: [promptIDs[promptIDs.count - 1]],
-                mediaEmbeddings: mediaEmbeddings
+                mediaEmbeddings: mediaEmbeddings,
+                onProgress: onProgress
             )
         } else {
             runtime.backend.beginSampling(sampling, history: promptIDs)
@@ -569,7 +644,8 @@ public enum ServeCommand {
                         state: mtpState,
                         lmHead: { _ in [0] }
                     )
-                }
+                },
+                onProgress: onProgress
             )
         }
         guard let last = prefillResults.last else { throw DistributedModelRunnerError.missingGeneratedToken }
@@ -971,123 +1047,163 @@ public enum ServeCommand {
                             maxTokens: effectiveMaxTokens,
                             maxContextLength: config.maxContextLength
                         )
-                        let requestID = nextRequestID
-                        nextRequestID = nextRequestID == maxControlRequestID ? 1 : nextRequestID + 1
-                        let frames = try encodeControlFrames(
-                            promptIDs: promptIDs, maxTokens: effectiveMaxTokens, requestID: requestID
-                        )
-                        do {
-                            final class AsyncSSEState: @unchecked Sendable {
-                                var detokenizer: QwenIncrementalDetokenizer
-                                let emitFn: (String) throws -> Void
-                                var firstError: (any Error)?
-                                var collectedLogprobs: [(delta: String, logprob: Double, top: [(Int, Double)])] = []
-                                let lock = NSLock()
-                                init(tokenizer: QwenRawTokenizer, emit: @escaping (String) throws -> Void) {
-                                    self.detokenizer = QwenIncrementalDetokenizer(tokenizer: tokenizer)
-                                    self.emitFn = emit
-                                }
+                        final class AsyncSSEState: @unchecked Sendable {
+                            var detokenizer: QwenIncrementalDetokenizer
+                            let emitFn: (String) throws -> Void
+                            var firstError: (any Error)?
+                            var emittedToken = false
+                            var collectedLogprobs: [(delta: String, logprob: Double, top: [(Int, Double)])] = []
+                            let lock = NSLock()
+                            init(tokenizer: QwenRawTokenizer, emit: @escaping (String) throws -> Void) {
+                                self.detokenizer = QwenIncrementalDetokenizer(tokenizer: tokenizer)
+                                self.emitFn = emit
                             }
-                            let sseQueue = DispatchQueue(label: "ttdd.serve.sse", qos: .utility)
-                            let sseState = AsyncSSEState(tokenizer: tokenizer, emit: emit)
-                            let execution = try withRequestWatchdog(
-                                lifecycle: lifecycle, timeoutSeconds: options.timeoutSeconds
+                            func markTokenEmitted() {
+                                lock.lock()
+                                emittedToken = true
+                                lock.unlock()
+                            }
+                            var hasEmittedToken: Bool {
+                                lock.lock()
+                                defer { lock.unlock() }
+                                return emittedToken
+                            }
+                        }
+                        let sseQueue = DispatchQueue(label: "ttdd.serve.sse", qos: .utility)
+                        let sseState = AsyncSSEState(tokenizer: tokenizer, emit: emit)
+                        let stallTimeoutSeconds = max(
+                            1.0,
+                            Double(ProcessInfo.processInfo.environment["TTDD_STALL_TIMEOUT_SECONDS"] ?? "60")
+                                ?? 60.0)
+                        let maxStallAttempts = max(
+                            1,
+                            Int(ProcessInfo.processInfo.environment["TTDD_STALL_MAX_ATTEMPTS"] ?? "3") ?? 3)
+                        var stallAttempt = 0
+                        while true {
+                            stallAttempt += 1
+                            let stallWatchdog = ServeRequestStallWatchdog(
+                                timeoutSeconds: stallTimeoutSeconds
                             ) {
-                                var samplingFrame = encodeSamplingFrame(samplingBox.current)
-                                try runtime.coordinatedTransport.broadcastFP32(
-                                    &samplingFrame, root: rootRank)
-                                for var frame in frames {
-                                    try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
-                                }
-                                let mediaEmbeddings = try broadcastMediaEmbeddings(
-                                    positions: mediaPositions, rows: mediaRows, promptCount: promptIDs.count,
-                                    transport: runtime.coordinatedTransport, root: rootRank
-                                )
-                                return try executeRequest(
-                                    runtime: runtime,
-                                    config: config,
-                                    promptIDs: promptIDs,
-                                    mediaEmbeddings: mediaEmbeddings,
-                                    maxTokens: effectiveMaxTokens,
-                                    mtpDraftK: options.mtpDraftK,
-                                    mtpAdapter: mtpAdapter,
-                                    sampling: samplingBox.current,
-                                    onToken: { token in
-                                        sseState.lock.lock()
-                                        let err = sseState.firstError
-                                        sseState.lock.unlock()
-                                        if let err { throw err }
-                                        // Read the engine's record for this token now; the
-                                        // next step overwrites it.
-                                        let logprob = runtime.backend.lastTokenLogprob
-                                        let topLogprobs = runtime.backend.lastTopLogprobs
-                                        sseQueue.async {
+                                try? runtime.coordinatedTransport.abort()
+                            }
+                            defer { stallWatchdog.stop() }
+                            let requestID = nextRequestID
+                            nextRequestID = nextRequestID == maxControlRequestID ? 1 : nextRequestID + 1
+                            let frames = try encodeControlFrames(
+                                promptIDs: promptIDs, maxTokens: effectiveMaxTokens, requestID: requestID
+                            )
+                            do {
+                                let execution = try withRequestWatchdog(
+                                    lifecycle: lifecycle, timeoutSeconds: options.timeoutSeconds
+                                ) {
+                                    var samplingFrame = encodeSamplingFrame(samplingBox.current)
+                                    try runtime.coordinatedTransport.broadcastFP32(
+                                        &samplingFrame, root: rootRank)
+                                    stallWatchdog.progress()
+                                    for var frame in frames {
+                                        try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
+                                        stallWatchdog.progress()
+                                    }
+                                    let mediaEmbeddings = try broadcastMediaEmbeddings(
+                                        positions: mediaPositions, rows: mediaRows, promptCount: promptIDs.count,
+                                        transport: runtime.coordinatedTransport, root: rootRank
+                                    )
+                                    stallWatchdog.progress()
+                                    return try executeRequest(
+                                        runtime: runtime,
+                                        config: config,
+                                        promptIDs: promptIDs,
+                                        mediaEmbeddings: mediaEmbeddings,
+                                        maxTokens: effectiveMaxTokens,
+                                        mtpDraftK: options.mtpDraftK,
+                                        mtpAdapter: mtpAdapter,
+                                        sampling: samplingBox.current,
+                                        onToken: { token in
                                             sseState.lock.lock()
-                                            if sseState.firstError != nil {
-                                                sseState.lock.unlock()
-                                                return
-                                            }
+                                            let err = sseState.firstError
                                             sseState.lock.unlock()
-                                            do {
-                                                let delta = try sseState.detokenizer.append(token)
-                                                if !delta.isEmpty { try sseState.emitFn(delta) }
-                                                // A token the detokenizer suppresses (EOS) emits
-                                                // nothing, so it gets no logprob entry either.
-                                                if let logprob, !delta.isEmpty {
+                                            if let err { throw err }
+                                            sseState.markTokenEmitted()
+                                            // Read the engine's record for this token now; the
+                                            // next step overwrites it.
+                                            let logprob = runtime.backend.lastTokenLogprob
+                                            let topLogprobs = runtime.backend.lastTopLogprobs
+                                            sseQueue.async {
+                                                sseState.lock.lock()
+                                                if sseState.firstError != nil {
+                                                    sseState.lock.unlock()
+                                                    return
+                                                }
+                                                sseState.lock.unlock()
+                                                do {
+                                                    let delta = try sseState.detokenizer.append(token)
+                                                    if !delta.isEmpty { try sseState.emitFn(delta) }
+                                                    // A token the detokenizer suppresses (EOS) emits
+                                                    // nothing, so it gets no logprob entry either.
+                                                    if let logprob, !delta.isEmpty {
+                                                        sseState.lock.lock()
+                                                        sseState.collectedLogprobs.append(
+                                                            (delta, logprob, topLogprobs))
+                                                        sseState.lock.unlock()
+                                                    }
+                                                } catch {
                                                     sseState.lock.lock()
-                                                    sseState.collectedLogprobs.append(
-                                                        (delta, logprob, topLogprobs))
+                                                    if sseState.firstError == nil { sseState.firstError = error }
                                                     sseState.lock.unlock()
                                                 }
-                                            } catch {
-                                                sseState.lock.lock()
-                                                if sseState.firstError == nil { sseState.firstError = error }
-                                                sseState.lock.unlock()
                                             }
-                                        }
-                                    }
-                                )
-                            }
-                            sseQueue.sync {}
-                            if let err = sseState.firstError { throw err }
-                            let finalDelta = try sseState.detokenizer.finish()
-                            if !finalDelta.isEmpty { try sseState.emitFn(finalDelta) }
-                            let tokenLogprobs: [OpenAITokenLogprob]? = sseState.lock.withLock {
-                                guard !sseState.collectedLogprobs.isEmpty else { return nil }
-                                return sseState.collectedLogprobs.map { entry in
-                                    OpenAITokenLogprob(
-                                        token: entry.delta,
-                                        logprob: entry.logprob,
-                                        top: entry.top.map {
-                                            OpenAITopLogprob(
-                                                token: tokenizer.decode([$0.0]),
-                                                logprob: $0.1)
-                                        })
+                                        },
+                                        onProgress: { stallWatchdog.progress() }
+                                    )
                                 }
+                                sseQueue.sync {}
+                                if let err = sseState.firstError { throw err }
+                                let finalDelta = try sseState.detokenizer.finish()
+                                if !finalDelta.isEmpty { try sseState.emitFn(finalDelta) }
+                                let tokenLogprobs: [OpenAITokenLogprob]? = sseState.lock.withLock {
+                                    guard !sseState.collectedLogprobs.isEmpty else { return nil }
+                                    return sseState.collectedLogprobs.map { entry in
+                                        OpenAITokenLogprob(
+                                            token: entry.delta,
+                                            logprob: entry.logprob,
+                                            top: entry.top.map {
+                                                OpenAITopLogprob(
+                                                    token: tokenizer.decode([$0.0]),
+                                                    logprob: $0.1)
+                                            })
+                                    }
+                                }
+                                return OpenAIGenerationResult(
+                                    text: sseState.detokenizer.text,
+                                    promptTokens: promptIDs.count,
+                                    completionTokens: execution.tokens.count,
+                                    finishReason: execution.finishReason,
+                                    tokenLogprobs: tokenLogprobs
+                                )
+                            } catch OpenAIServerError.socketFailed(let operation, let code) {
+                                // A streaming client that stops reading must end only its own
+                                // connection. Abort the shared prefill/decode so the next
+                                // request is not queued behind work nobody is waiting for.
+                                if cancellation != nil {
+                                    cancellation?.cancel()
+                                    runtime.backend.resetForNewRequest()
+                                    throw OpenAIServerError.cancelled
+                                }
+                                throw OpenAIServerError.socketFailed(operation, code)
+                            } catch {
+                                if cancellation?.isCancelled == true {
+                                    runtime.backend.resetForNewRequest()
+                                    throw OpenAIServerError.cancelled
+                                }
+                                if stallWatchdog.didTimeout {
+                                    runtime.backend.resetForNewRequest()
+                                    if !sseState.hasEmittedToken, stallAttempt < maxStallAttempts {
+                                        continue
+                                    }
+                                    throw OpenAIServerError.stalled
+                                }
+                                try lifecycle.fail(error)
                             }
-                            return OpenAIGenerationResult(
-                                text: sseState.detokenizer.text,
-                                promptTokens: promptIDs.count,
-                                completionTokens: execution.tokens.count,
-                                finishReason: execution.finishReason,
-                                tokenLogprobs: tokenLogprobs
-                            )
-                        } catch OpenAIServerError.socketFailed(let operation, let code) {
-                            // A streaming client that stops reading must end only its own
-                            // connection. Abort the shared prefill/decode so the next
-                            // request is not queued behind work nobody is waiting for.
-                            if cancellation != nil {
-                                cancellation?.cancel()
-                                runtime.backend.resetForNewRequest()
-                                throw OpenAIServerError.cancelled
-                            }
-                            throw OpenAIServerError.socketFailed(operation, code)
-                        } catch {
-                            if cancellation?.isCancelled == true {
-                                runtime.backend.resetForNewRequest()
-                                throw OpenAIServerError.cancelled
-                            }
-                            try lifecycle.fail(error)
                         }
                     }
                 )

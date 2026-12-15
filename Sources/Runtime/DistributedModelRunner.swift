@@ -275,7 +275,8 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
     public func prefill(
         tokens: [Int],
         mediaEmbeddings: [Int: [Float16]] = [:],
-        onPromptHidden: ((_ tokenIndex: Int, _ residual: [Float16]) throws -> Void)? = nil
+        onPromptHidden: ((_ tokenIndex: Int, _ residual: [Float16]) throws -> Void)? = nil,
+        onProgress: (() -> Void)? = nil
     ) throws -> [DistributedModelStepResult] {
         speculativeCommitResidual = nil
         try validateAvailable()
@@ -289,6 +290,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             var results: [DistributedModelStepResult] = []
             results.reserveCapacity(tokens.count)
             for start in stride(from: 0, to: tokens.count, by: configuration.prefillChunkSize) {
+                onProgress?()
                 let end = min(start + configuration.prefillChunkSize, tokens.count)
                 let batch = batchExecutorOverride ?? batchExecutor
                 if BidirectionalRingTransport.traceEnabled {

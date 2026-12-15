@@ -11,6 +11,7 @@ public enum OpenAIServerError: Error, Equatable, Sendable {
     case readTimeout
     case stopped
     case cancelled
+    case stalled
 }
 
 /// One cancellable OpenAI request. The HTTP server installs the current token
@@ -1348,6 +1349,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             return errorResponse(500, "Internal Server Error", "generation failed", type: "server_error")
         case .cancelled:
             return errorResponse(499, "Client Closed Request", "client disconnected", type: "cancelled")
+        case .stalled:
+            return errorResponse(504, "Gateway Timeout", "generation stalled after automatic restart", type: "server_error")
         }
     }
 
