@@ -196,93 +196,112 @@ enum MonitorRenderer {
 
         let metrics = display.metrics
         let state = metrics?.file.state ?? "waiting"
-        let ageText: String
-        if let linkAge = display.linkAge, !display.isLocal, linkAge > 2.5 {
-            ageText = " link \(format(linkAge, 1))s"
-        } else if let metrics {
-            ageText = " age \(format(metrics.ageSeconds, 1))s"
+        let stateLine: String?
+        if state.lowercased() == "idle" {
+            stateLine = nil
         } else {
-            ageText = ""
+            let ageText: String
+            if let linkAge = display.linkAge, !display.isLocal, linkAge > 2.5 {
+                ageText = " link \(format(linkAge, 1))s"
+            } else if let metrics {
+                ageText = " age \(format(metrics.ageSeconds, 1))s"
+            } else {
+                ageText = ""
+            }
+            stateLine = fit(" TTDD \(state.uppercased())\(ageText)", width: inner)
         }
-        content.append(fit(" TTDD \(state.uppercased())\(ageText)", width: inner))
 
         switch options.view {
         case .now:
-            content.append(gaugeLine(
+            var upper: [String] = []
+            if let stateLine {
+                upper.append(stateLine)
+            }
+            upper.append(gaugeLine(
                 label: "GPU",
                 value: gpuValue(display: display),
                 ratio: gpuGauge(display: display),
                 inner: inner,
                 style: gaugeStyle
             ))
-            content.append(gaugeLine(
+            upper.append(gaugeLine(
                 label: "ANE",
                 value: aneValue(display: display, options: options),
                 ratio: aneGauge(display: display, options: options),
                 inner: inner,
                 style: gaugeStyle
             ))
-            content.append(gaugeLine(
+            upper.append(gaugeLine(
                 label: "P-CPU",
                 value: cpuValue(display: display, keyPath: \.pcpuUsage, power: \.pcpuPower),
                 ratio: cpuGauge(display: display, keyPath: \.pcpuUsage),
                 inner: inner,
                 style: gaugeStyle
             ))
-            content.append(gaugeLine(
+            upper.append(gaugeLine(
                 label: "E-CPU",
                 value: cpuValue(display: display, keyPath: \.ecpuUsage, power: \.ecpuPower),
                 ratio: cpuGauge(display: display, keyPath: \.ecpuUsage),
                 inner: inner,
                 style: gaugeStyle
             ))
-            content.append(gaugeLine(
+            upper.append(gaugeLine(
                 label: "RAM",
                 value: ramGaugeValue(display: display),
                 ratio: ramGauge(display: display),
                 inner: inner,
                 style: gaugeStyle
             ))
-            content.append(gaugeLine(
+            upper.append(gaugeLine(
                 label: "SSD",
                 value: ssdValue(display: display, options: options),
                 ratio: ssdGauge(display: display, options: options),
                 inner: inner,
                 style: gaugeStyle
             ))
-            content.append(gaugeLine(
+            upper.append(gaugeLine(
                 label: "TB4Net",
                 value: tb4Value(display: display, options: options),
                 ratio: tb4Gauge(display: display, options: options),
                 inner: inner,
                 style: gaugeStyle
             ))
-            content.append(textMetricLine(
-                label: "PREFILL",
-                value: metrics.map { prefillValue(file: $0.file) } ?? "n/a",
-                inner: inner
-            ))
-            content.append(textMetricLine(
-                label: "DECODE",
-                value: metrics.map { decodeValue(file: $0.file) } ?? "n/a",
-                inner: inner
-            ))
-            content.append(fit(" " + swapValue(display: display), width: inner))
-            content = spreadRows(content, to: contentRows)
+            let lower = [
+                textMetricLine(
+                    label: "PREFILL",
+                    value: metrics.map { prefillValue(file: $0.file) } ?? "n/a",
+                    inner: inner
+                ),
+                textMetricLine(
+                    label: "DECODE",
+                    value: metrics.map { decodeValue(file: $0.file) } ?? "n/a",
+                    inner: inner
+                ),
+                fit(" " + swapValue(display: display), width: inner),
+            ]
+            let targetUpper = max(0, contentRows - lower.count - 1)
+            content = spreadRows(upper, to: targetUpper, trailing: false)
+            content.append("")
+            content.append(contentsOf: lower)
 
         case .history:
+            if let stateLine {
+                content.append(stateLine)
+            }
             content.append(fit(" " + historySummary(display: display, options: options), width: inner))
             let spec = historySpec(
                 metric: options.historyMetric, display: display, history: history,
                 options: options)
             content.append(textMetricLine(label: spec.label, value: spec.value, inner: inner))
-            let chartRows = max(1, contentRows - 6)
+            let reservedRows = 6 + (stateLine == nil ? 0 : 1)
+            let chartRows = max(1, contentRows - reservedRows)
             let chartWidth = max(1, inner - 1)
             let charts = Sparkline.renderRows(
                 values: spec.history, width: chartWidth, scale: spec.scale, rows: chartRows)
             for chart in charts {
                 content.append(fit(" " + chart, width: inner))
             }
+            content.append("")
             content.append(textMetricLine(
                 label: "PREFILL",
                 value: metrics.map { prefillValue(file: $0.file) } ?? "n/a",
@@ -409,15 +428,22 @@ enum MonitorRenderer {
         }
     }
 
-    private static func spreadRows(_ content: [String], to target: Int) -> [String] {
+    private static func spreadRows(
+        _ content: [String],
+        to target: Int,
+        trailing: Bool = true
+    ) -> [String] {
         guard target > content.count else {
             return Array(content.prefix(max(0, target)))
         }
         let extra = target - content.count
-        let gapCount = max(1, content.count)
+        let gapCount = max(1, trailing ? content.count : content.count - 1)
         var result: [String] = []
         for (index, line) in content.enumerated() {
             result.append(line)
+            if !trailing && index == content.count - 1 {
+                continue
+            }
             let before = extra * index / gapCount
             let after = extra * (index + 1) / gapCount
             if after > before {
