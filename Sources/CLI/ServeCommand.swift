@@ -1160,7 +1160,6 @@ public enum ServeCommand {
                 }
             }
         }
-        }
     }
 
     private static func broadcastMediaEmbeddings(
