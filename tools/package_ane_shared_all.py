@@ -51,7 +51,8 @@ def main() -> int:
         raise ValueError("layers must be within 0...47")
 
     source = args.source_root.resolve()
-    identity = json.loads((source / "manifest.json").read_bytes())
+    manifest = json.loads((source / "manifest.json").read_bytes())
+    identity = manifest["clusterIdentity"]
     digests = [
         item["digest"]
         for item in identity["nodePackageDigests"]
