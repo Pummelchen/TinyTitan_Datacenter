@@ -286,4 +286,94 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
             }
         }
     }
+
+    /// Fill the fixed-shape ANE input arrays for one token group without
+    /// predicting. The caller may overlap GPU work with the following
+    /// `executePreparedBatch`.
+    public func prepareBatch(
+        layer: Int, batchSize: Int,
+        downPtr: UnsafePointer<Float>, mlpNormPtr: UnsafePointer<Float>
+    ) throws {
+        let B = Self.batchCapacity
+        guard batchSize > 0, batchSize <= B, models[layer] != nil else {
+            throw ANEPrefillError.invalidInput
+        }
+        actArray.withUnsafeMutableBytes { raw, strides in
+            guard let base = raw.baseAddress else { return }
+            let dst = base.assumingMemoryBound(to: Float16.self)
+            let cStride = strides[1]
+            let wStride = strides[3]
+            for c in 0..<320 {
+                let rowBase = c * cStride
+                for t in 0..<batchSize {
+                    dst[rowBase + t * wStride] = Float16(downPtr[t * 320 + c])
+                }
+                if batchSize < B {
+                    for t in batchSize..<B { dst[rowBase + t * wStride] = 0 }
+                }
+            }
+        }
+        normArray.withUnsafeMutableBytes { raw, strides in
+            guard let base = raw.baseAddress else { return }
+            let dst = base.assumingMemoryBound(to: Float16.self)
+            let cStride = strides[1]
+            let wStride = strides[3]
+            for c in 0..<10_240 {
+                let rowBase = c * cStride
+                for t in 0..<batchSize {
+                    dst[rowBase + t * wStride] = Float16(mlpNormPtr[t * 10_240 + c])
+                }
+                if batchSize < B {
+                    for t in batchSize..<B { dst[rowBase + t * wStride] = 0 }
+                }
+            }
+        }
+    }
+
+    /// Predict from inputs previously installed by `prepareBatch` and convert
+    /// the fixed-shape outputs. This does not use a GPU command queue.
+    public func executePreparedBatch(
+        layer: Int, batchSize: Int,
+        hcOutPtr: UnsafeMutablePointer<Float>, routerOutPtr: UnsafeMutablePointer<Float>
+    ) throws {
+        let B = Self.batchCapacity
+        guard batchSize > 0, batchSize <= B, let model = models[layer] else {
+            throw ANEPrefillError.invalidInput
+        }
+        _ = try model.prediction(from: provider, options: options)
+        let hwOn = ANEHardwareIndicator.currentPowerState() > 0
+        os_unfair_lock_lock(&lock)
+        dispatchedLayers &+= 1
+        if hwOn { hwActiveLayers &+= 1 }
+        os_unfair_lock_unlock(&lock)
+        guard !Self.strictExactMetalParity else { return }
+        hcOutArray.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let src = base.assumingMemoryBound(to: Float16.self)
+            let strides = hcOutArray.strides.map(\.intValue)
+            let cStride = strides[1]
+            let wStride = strides[3]
+            for t in 0..<batchSize {
+                let dstRow = hcOutPtr.advanced(by: t * 2_560)
+                let tOff = t * wStride
+                for c in 0..<2_560 {
+                    dstRow[c] = Float(src[c * cStride + tOff])
+                }
+            }
+        }
+        logitsArray.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let src = base.assumingMemoryBound(to: Float16.self)
+            let strides = logitsArray.strides.map(\.intValue)
+            let cStride = strides[1]
+            let wStride = strides[3]
+            for t in 0..<batchSize {
+                let dstRow = routerOutPtr.advanced(by: t * 512)
+                let tOff = t * wStride
+                for c in 0..<512 {
+                    dstRow[c] = Float(src[c * cStride + tOff])
+                }
+            }
+        }
+    }
 }

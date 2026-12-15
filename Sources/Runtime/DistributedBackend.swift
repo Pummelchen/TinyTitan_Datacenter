@@ -3182,6 +3182,61 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         return FusedPrefillHCGroup(mlpInputs: inputs, routerLogits: logits)
     }
 
+    /// Install the group currently in the down/normalized buffers (written by
+    /// `beginFusedPrefillHC` into offset zero) without predicting. A GPU down
+    /// for the following group may then run while this group's ANE prediction
+    /// executes.
+    public func prepareFusedPrefillHCGroup(layer: Int, count: Int) throws {
+        guard anePrefillActive, let engine = anePrefillBatchRouter,
+            !ANEPrefillBatchRouterEngine.strictExactMetalParity,
+            count > 0, count <= ANEPrefillBatchRouterEngine.batchCapacity,
+            let pb = prefillBatchScratchBuffers
+        else {
+            throw ANEPrefillError.invalidInput
+        }
+        let downPtr = UnsafePointer(
+            pb.down.contents().assumingMemoryBound(to: Float.self)
+        )
+        let normPtr = UnsafePointer(
+            pb.mlpNorm.contents().assumingMemoryBound(to: Float.self)
+        )
+        try engine.prepareBatch(
+            layer: layer, batchSize: count, downPtr: downPtr, mlpNormPtr: normPtr
+        )
+    }
+
+    public func executePreparedFusedPrefillHCGroup(
+        layer: Int, count: Int
+    ) throws -> FusedPrefillHCGroup {
+        guard anePrefillActive, let engine = anePrefillBatchRouter,
+            !ANEPrefillBatchRouterEngine.strictExactMetalParity,
+            count > 0, count <= ANEPrefillBatchRouterEngine.batchCapacity
+        else {
+            throw ANEPrefillError.invalidInput
+        }
+        var hcOut = [Float](repeating: 0, count: count * configuration.hiddenDim)
+        var router = [Float](repeating: 0, count: count * 512)
+        try hcOut.withUnsafeMutableBufferPointer { hcBuffer in
+            try router.withUnsafeMutableBufferPointer { routerBuffer in
+                try engine.executePreparedBatch(
+                    layer: layer,
+                    batchSize: count,
+                    hcOutPtr: hcBuffer.baseAddress!,
+                    routerOutPtr: routerBuffer.baseAddress!
+                )
+            }
+        }
+        let hidden = configuration.hiddenDim
+        return FusedPrefillHCGroup(
+            mlpInputs: (0..<count).map { t in
+                Array(hcOut[t * hidden..<(t + 1) * hidden])
+            },
+            routerLogits: (0..<count).map { t in
+                Array(router[t * 512..<(t + 1) * 512])
+            }
+        )
+    }
+
     public func routedAndSharedPartial(
         layer: Int, input: [Float], slices: [DistributedRoutedSlice], sharedSlice: ExpertSlice
     ) throws -> [Float] {

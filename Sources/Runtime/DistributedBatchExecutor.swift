@@ -28,6 +28,27 @@ private final class GroupMOETask: @unchecked Sendable {
     }
 }
 
+private final class GroupHCDownTask: @unchecked Sendable {
+    let semaphore = DispatchSemaphore(value: 0)
+    private let body: () throws -> DistributedBackend.FusedPrefillHCDown
+    var result: Result<DistributedBackend.FusedPrefillHCDown, Error>?
+
+    init(body: @escaping () throws -> DistributedBackend.FusedPrefillHCDown) {
+        self.body = body
+    }
+
+    func run() {
+        result = Result { try body() }
+        semaphore.signal()
+    }
+}
+
+private struct TwoGroupPipelineResult {
+    let attnResiduals: [[Float16]]
+    let mlpReads: [DistributedHCRead]
+    let flatMoE: [Float]
+}
+
 /// Batched multi-token distributed layer executor for Phase B2 MTP-K verification
 /// and batched prefill. Amortizes TB4Net ring collectives (up to 12 tokens per 128 KiB frame)
 /// and MoE Q4 expert weight reads across `B` tokens in a single 48-layer pass.
@@ -176,6 +197,173 @@ public final class DistributedBatchExecutor {
         return flat
     }
 
+    /// Two-group true token pipeline. Group 0's ANE prediction overlaps group
+    /// 1's GPU HC-down, and group 1's ANE prediction overlaps group 0's GPU
+    /// MoE. The groups are equal-sized (batchSize == 2 * groupSize).
+    private func runTwoGroupTokenPipeline(
+        layer: Int,
+        groupSize: Int,
+        residuals: [[Float16]],
+        attnNormalized: [[Float]],
+        attnBlockOutputs: [[Float]],
+        sharedSlice: ExpertSlice,
+        profile: Bool
+    ) throws -> TwoGroupPipelineResult {
+        let g = groupSize
+        guard g > 0, residuals.count == 2 * g,
+            attnNormalized.count == 2 * g, attnBlockOutputs.count == 2 * g
+        else {
+            throw DistributedBackendError.invalidShape("two-group token pipeline")
+        }
+        let res0 = Array(residuals[0..<g])
+        let res1 = Array(residuals[g..<(2 * g)])
+        let norm0 = Array(attnNormalized[0..<g])
+        let norm1 = Array(attnNormalized[g..<(2 * g)])
+        let block0 = Array(attnBlockOutputs[0..<g])
+        let block1 = Array(attnBlockOutputs[g..<(2 * g)])
+        var pendingDown: GroupHCDownTask?
+        var pendingMoE0: GroupMOETask?
+        var pendingMoE1: GroupMOETask?
+        do {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            let down0 = try backend.beginFusedPrefillHC(
+                layer: layer, residuals: res0, attnNormalized: norm0, attnBlockOutputs: block0
+            )
+            try backend.prepareFusedPrefillHCGroup(layer: layer, count: g)
+            let down1Start = DispatchTime.now().uptimeNanoseconds
+            let down1Task = GroupHCDownTask {
+                try self.backend.beginFusedPrefillHC(
+                    layer: layer, residuals: res1, attnNormalized: norm1, attnBlockOutputs: block1
+                )
+            }
+            pendingDown = down1Task
+            DispatchQueue.global(qos: .userInitiated).async { down1Task.run() }
+
+            let hc0Start = DispatchTime.now().uptimeNanoseconds
+            let hc0 = try backend.executePreparedFusedPrefillHCGroup(layer: layer, count: g)
+            let hc0End = DispatchTime.now().uptimeNanoseconds
+
+            var reads0: [DistributedHCRead] = []
+            var inputs0: [[Float]] = []
+            var routes0: [[UnshardedRoute]] = []
+            reads0.reserveCapacity(g)
+            inputs0.reserveCapacity(g)
+            routes0.reserveCapacity(g)
+            for i in 0..<g {
+                reads0.append(DistributedHCRead(
+                    input: hc0.mlpInputs[i], normalized: down0.normalized[i]
+                ))
+                inputs0.append(hc0.mlpInputs[i])
+                routes0.append(try UnshardedMath.route(
+                    logits: hc0.routerLogits[i], topK: Self.topK
+                ))
+            }
+
+            down1Task.semaphore.wait()
+            pendingDown = nil
+            guard let down1Result = down1Task.result else {
+                throw DistributedBackendError.invalidShape("two-group down result missing")
+            }
+            let down1 = try down1Result.get()
+            let down1End = DispatchTime.now().uptimeNanoseconds
+
+            if layer == 0 {
+                backend.clearPrefetchPool()
+            }
+            let moe0 = GroupMOETask {
+                try autoreleasepool {
+                    try self.runMoEGroup(
+                        layer: layer, inputs: inputs0, allRoutes: routes0,
+                        sharedSlice: sharedSlice, clearPrefetch: false
+                    )
+                }
+            }
+            pendingMoE0 = moe0
+            DispatchQueue.global(qos: .userInitiated).async { moe0.run() }
+
+            try backend.prepareFusedPrefillHCGroup(layer: layer, count: g)
+            let hc1Start = DispatchTime.now().uptimeNanoseconds
+            let hc1 = try backend.executePreparedFusedPrefillHCGroup(layer: layer, count: g)
+            let hc1End = DispatchTime.now().uptimeNanoseconds
+
+            var reads1: [DistributedHCRead] = []
+            var inputs1: [[Float]] = []
+            var routes1: [[UnshardedRoute]] = []
+            reads1.reserveCapacity(g)
+            inputs1.reserveCapacity(g)
+            routes1.reserveCapacity(g)
+            for i in 0..<g {
+                reads1.append(DistributedHCRead(
+                    input: hc1.mlpInputs[i], normalized: down1.normalized[i]
+                ))
+                inputs1.append(hc1.mlpInputs[i])
+                routes1.append(try UnshardedMath.route(
+                    logits: hc1.routerLogits[i], topK: Self.topK
+                ))
+            }
+
+            moe0.semaphore.wait()
+            pendingMoE0 = nil
+            guard let moe0Result = moe0.result else {
+                throw DistributedBackendError.invalidShape("two-group MoE0 result missing")
+            }
+            let moeOut0 = try moe0Result.get()
+            let moe0End = DispatchTime.now().uptimeNanoseconds
+
+            let moe1 = GroupMOETask {
+                try autoreleasepool {
+                    try self.runMoEGroup(
+                        layer: layer, inputs: inputs1, allRoutes: routes1,
+                        sharedSlice: sharedSlice, clearPrefetch: false
+                    )
+                }
+            }
+            pendingMoE1 = moe1
+            DispatchQueue.global(qos: .userInitiated).async { moe1.run() }
+            moe1.semaphore.wait()
+            pendingMoE1 = nil
+            guard let moe1Result = moe1.result else {
+                throw DistributedBackendError.invalidShape("two-group MoE1 result missing")
+            }
+            let moeOut1 = try moe1Result.get()
+            let moe1End = DispatchTime.now().uptimeNanoseconds
+
+            var flat = [Float](repeating: 0, count: 2 * g * Self.hiddenDim)
+            flat.replaceSubrange(
+                0..<(g * Self.hiddenDim), with: moeOut0
+            )
+            flat.replaceSubrange(
+                (g * Self.hiddenDim)..<(2 * g * Self.hiddenDim), with: moeOut1
+            )
+            if profile {
+                print(
+                    String(
+                        format: "[ANE-TOKEN-PIPELINE-TWO layer=%d batch=%d group=%d down0=%.2f hc0=%.2f down1=%.2f moe0=%.2f hc1=%.2f moe1=%.2f total=%.2f]",
+                        layer, 2 * g, g,
+                        Double(down1Start &- t0) / 1_000_000.0,
+                        Double(hc0End &- hc0Start) / 1_000_000.0,
+                        Double(down1End &- down1Start) / 1_000_000.0,
+                        Double(moe0End &- moe0.startedAt) / 1_000_000.0,
+                        Double(hc1End &- hc1Start) / 1_000_000.0,
+                        Double(moe1End &- moe1.startedAt) / 1_000_000.0,
+                        Double(moe1End &- t0) / 1_000_000.0
+                    )
+                )
+                fflush(stdout)
+            }
+            return TwoGroupPipelineResult(
+                attnResiduals: down0.attentionResiduals + down1.attentionResiduals,
+                mlpReads: reads0 + reads1,
+                flatMoE: flat
+            )
+        } catch {
+            pendingDown?.semaphore.wait()
+            pendingMoE0?.semaphore.wait()
+            pendingMoE1?.semaphore.wait()
+            throw error
+        }
+    }
+
     private func executeLayerBatchImpl(
         layer: Int,
         startPosition: Int,
@@ -242,143 +430,33 @@ public final class DistributedBatchExecutor {
         var allRoutes: [[UnshardedRoute]] = []
         var flatMoEPartial = [Float](repeating: 0, count: batchSize * Self.hiddenDim)
         let sharedSlice = try layout.sharedSlice(layer: layerID, rank: backend.rank)
+        let configuredGroup = Int(ProcessInfo.processInfo.environment["TTDD_ANE_TOKEN_GROUP"] ?? "32") ?? 32
+        let engineGroupLimit = max(1, backend.fusedTokenPipelineBatchCapacity)
+        let groupSize = max(
+            1,
+            min(configuredGroup, min(engineGroupLimit, max(1, batchSize / 2)))
+        )
         let pipelineRequested =
             ProcessInfo.processInfo.environment["TTDD_ANE_TOKEN_PIPELINE"] == "1"
             && backend.anePrefillActive
             && backend.canUseFusedTokenPipeline
             && batchSize >= 2
+            && batchSize == 2 * groupSize
         if pipelineRequested {
-            let configuredGroup = Int(ProcessInfo.processInfo.environment["TTDD_ANE_TOKEN_GROUP"] ?? "32") ?? 32
-            let engineGroupLimit = max(1, backend.fusedTokenPipelineBatchCapacity)
-            let groupSize = max(
-                1,
-                min(configuredGroup, min(engineGroupLimit, max(1, batchSize / 2)))
-            )
             let pipelineProfile =
                 ProcessInfo.processInfo.environment["TTDD_ANE_TOKEN_PIPELINE_PROFILE"] == "1"
-            let layerProfileStart = pipelineProfile ? DispatchTime.now().uptimeNanoseconds : 0
-            let downStart = DispatchTime.now().uptimeNanoseconds
-            let down = try backend.beginFusedPrefillHC(
+            let two = try runTwoGroupTokenPipeline(
                 layer: layer,
+                groupSize: groupSize,
                 residuals: residuals,
                 attnNormalized: attnReads.map(\.normalized),
-                attnBlockOutputs: attnOuts
+                attnBlockOutputs: attnOuts,
+                sharedSlice: sharedSlice,
+                profile: pipelineProfile
             )
-            let downEnd = DispatchTime.now().uptimeNanoseconds
-            attnResiduals = down.attentionResiduals
-            if layer == 0 {
-                backend.clearPrefetchPool()
-            }
-            var orderedReads: [DistributedHCRead] = []
-            orderedReads.reserveCapacity(batchSize)
-            var previous: GroupMOETask?
-            var previousStart = 0
-            var previousCount = 0
-            var groupStart = 0
-            var hcIntervals: [(UInt64, UInt64)] = []
-            var jobIntervals: [(UInt64, UInt64)] = []
-            if pipelineProfile {
-                hcIntervals.reserveCapacity(batchSize / groupSize + 1)
-                jobIntervals.reserveCapacity(batchSize / groupSize + 1)
-            }
-            do {
-                while groupStart < batchSize {
-                    let count = min(groupSize, batchSize - groupStart)
-                    let hcStart = DispatchTime.now().uptimeNanoseconds
-                    let hc = try backend.fusedPrefillHCGroup(
-                        layer: layer, start: groupStart, count: count
-                    )
-                    let hcEnd = DispatchTime.now().uptimeNanoseconds
-                    if pipelineProfile {
-                        hcIntervals.append((hcStart, hcEnd))
-                    }
-                    var groupInputs: [[Float]] = []
-                    var groupRoutes: [[UnshardedRoute]] = []
-                    groupInputs.reserveCapacity(count)
-                    groupRoutes.reserveCapacity(count)
-                    for i in 0..<count {
-                        let t = groupStart + i
-                        let read = DistributedHCRead(
-                            input: hc.mlpInputs[i],
-                            normalized: down.normalized[t]
-                        )
-                        orderedReads.append(read)
-                        groupInputs.append(hc.mlpInputs[i])
-                        let routes = try UnshardedMath.route(
-                            logits: hc.routerLogits[i], topK: Self.topK
-                        )
-                        groupRoutes.append(routes)
-                    }
-                    if let job = previous {
-                        job.semaphore.wait()
-                        guard let result = job.result else {
-                            throw DistributedBackendError.invalidShape("token-pipeline MoE result missing")
-                        }
-                        if pipelineProfile {
-                            jobIntervals.append((job.startedAt, job.endedAt))
-                        }
-                        let out = try result.get()
-                        flatMoEPartial.replaceSubrange(
-                            (previousStart * Self.hiddenDim)..<((previousStart + previousCount) * Self.hiddenDim),
-                            with: out
-                        )
-                        previous = nil
-                    }
-                    let task = GroupMOETask {
-                        try autoreleasepool {
-                            try self.runMoEGroup(
-                                layer: layer,
-                                inputs: groupInputs,
-                                allRoutes: groupRoutes,
-                                sharedSlice: sharedSlice,
-                                clearPrefetch: false
-                            )
-                        }
-                    }
-                    DispatchQueue.global(qos: .userInitiated).async { task.run() }
-                    previous = task
-                    previousStart = groupStart
-                    previousCount = count
-                    groupStart += count
-                }
-                if let job = previous {
-                    job.semaphore.wait()
-                    guard let result = job.result else {
-                        throw DistributedBackendError.invalidShape("token-pipeline MoE result missing")
-                    }
-                    if pipelineProfile {
-                        jobIntervals.append((job.startedAt, job.endedAt))
-                    }
-                    let out = try result.get()
-                    flatMoEPartial.replaceSubrange(
-                        (previousStart * Self.hiddenDim)..<((previousStart + previousCount) * Self.hiddenDim),
-                        with: out
-                    )
-                    previous = nil
-                }
-            } catch {
-                if let job = previous {
-                    job.semaphore.wait()
-                }
-                throw error
-            }
-            mlpReads = orderedReads
-            if pipelineProfile {
-                func relative(_ value: UInt64) -> String {
-                    String(format: "%.2f", Double(value &- layerProfileStart) / 1_000_000.0)
-                }
-                let hcText = hcIntervals.map { "[\(relative($0.0)),\(relative($0.1))]" }.joined()
-                let jobText = jobIntervals.map { "[\(relative($0.0)),\(relative($0.1))]" }.joined()
-                print(
-                    String(
-                        format: "[ANE-TOKEN-PIPELINE layer=%d batch=%d group=%d down=%.2f hc=%@ jobs=%@]",
-                        layer, batchSize, groupSize,
-                        Double(downEnd &- downStart) / 1_000_000.0,
-                        hcText, jobText
-                    )
-                )
-                fflush(stdout)
-            }
+            attnResiduals = two.attnResiduals
+            mlpReads = two.mlpReads
+            flatMoEPartial = two.flatMoE
         } else {
             let serialProfile =
                 ProcessInfo.processInfo.environment["TTDD_PREFILL_MOE_PROFILE"] == "1"
