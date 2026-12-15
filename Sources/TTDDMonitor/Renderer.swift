@@ -68,7 +68,7 @@ enum MonitorRenderer {
         var lines: [String] = []
         lines.append(
             fit(
-                "TTDD MONITOR  node1  TB4 pull  poll \(format(options.pollIntervalSeconds, 1))s  history \(format(options.historySeconds / 60.0, 1))m",
+                "TTDD MONITOR  node1  TB4 pull  poll \(format(options.pollIntervalSeconds, 1))s  history \(format(options.historySeconds / 60.0, 1))m  TB4 max \(format(options.tb4MaxBytesPerSecond * 8 / 1_000_000_000, 0))Gb/s  SSD max \(format(options.ssdMaxBytesPerSecond / 1_000_000_000, 1))GB/s",
                 width: width))
         lines.append(String(repeating: "─", count: width))
 
@@ -224,14 +224,19 @@ enum MonitorRenderer {
         guard let hardware = display.hardware else {
             return "n/a"
         }
-        return String(format: "%.0f%% %.2fW", hardware[keyPath: keyPath] * 100, hardware[keyPath: power])
+        let percentage = String(format: "%.0f%%", hardware[keyPath: keyPath] * 100)
+        let watts = hardware[keyPath: power]
+        return watts > 0.01 ? String(format: "%@ %.2fW", percentage, watts) : percentage
     }
 
     private static func gpuValue(display: NodeDisplay) -> String {
         guard let hardware = display.hardware, hardware.gpuAvailable else {
             return "n/a"
         }
-        return String(format: "%.0f%% %.2fW", hardware.gpuUtilization * 100, hardware.gpuPower)
+        let percentage = String(format: "%.0f%%", hardware.gpuUtilization * 100)
+        return hardware.gpuPower > 0.01
+            ? String(format: "%@ %.2fW", percentage, hardware.gpuPower)
+            : percentage
     }
 
     private static func aneValue(display: NodeDisplay) -> String {
@@ -248,7 +253,7 @@ enum MonitorRenderer {
     }
 
     private static func decodeValue(file: TTDDMetricsFile) -> String {
-        String(format: "%.0ftok %.1f/s", Double(file.decodeTokens), file.decodeTokPerSec)
+        String(format: "%.0f tok %.1f/s", Double(file.decodeTokens), file.decodeTokPerSec)
     }
 
     private static func tb4Value(display: NodeDisplay, options: MonitorRenderOptions) -> String {

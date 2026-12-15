@@ -177,6 +177,11 @@ func runMonitor(_ options: MonitorOptions) throws {
     let localReader = TTDDMetricsReader(explicitPath: options.metricsFile)
     let collector = try TelemetryCollector(rank: 0)
     collector.start()
+    var sequence: UInt32 = 1
+    // Start the first pull before the initial collection window so the first
+    // rendered frame already has remote-node data where available.
+    collector.poll(sequence: sequence)
+    sequence = sequence == UInt32.max ? 1 : sequence + 1
     let terminal = Terminal()
     let interactive = terminal.isInteractive && !options.once
     if interactive {
@@ -198,7 +203,6 @@ func runMonitor(_ options: MonitorOptions) throws {
     let historyCapacity = max(
         2, Int(ceil(options.historySeconds / options.intervalSeconds)))
     var histories = (0..<4).map { _ in NodeHistory(capacity: historyCapacity) }
-    var sequence: UInt32 = 1
     while true {
         let tickStart = Date()
         let localHardware = localSampler?.sample()

@@ -330,8 +330,6 @@ final class TelemetryCollector: @unchecked Sendable {
     }
 
     func start() {
-        print("TTDD monitor polling over TB4 interfaces")
-        fflush(stdout)
         for index in transport.endpoints.indices {
             let thread = Thread { [weak self] in
                 self?.readLoop(index)
