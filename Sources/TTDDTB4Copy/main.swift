@@ -102,9 +102,8 @@ private func localIPv4Addresses() -> Set<String> {
                 AF_INET, &sinAddress, &buffer, socklen_t(INET_ADDRSTRLEN)
             )
         }
-        if let text = String(validatingUTF8: buffer) {
-            addresses.insert(text)
-        }
+        let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        addresses.insert(String(decoding: bytes, as: UTF8.self))
     }
     return addresses
 }
