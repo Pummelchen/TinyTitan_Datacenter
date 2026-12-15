@@ -25,6 +25,7 @@ node's TB4 addresses.
 | `common/usr/local/bin/tinytitan-ring-login.sh` | `/usr/local/bin/tinytitan-ring-login.sh` | `0755` | `81c131a0b5c1c31490cd32e6f702a42b8bd5eb9ebc78f9b365c7a50d9a2a0b39` |
 | `common/usr/local/bin/audio-quiesce.sh` | `/usr/local/bin/audio-quiesce.sh` | `0700` | `50b5d2ece1ffcc20332b49fefa6b5113c269a5a67ab39f89b5e0949392f1de10` |
 | `common/usr/local/bin/fan-keepalive.sh` | `/usr/local/bin/fan-keepalive.sh` | `0700` | `d41d50ff04ad4c96f013fd7856fdcbc945955f7293829598c62f1ce1207c715e` |
+| `common/usr/local/bin/tinytitan-bpf-access.sh` | `/usr/local/bin/tinytitan-bpf-access.sh` | `0700` | `c66c83ea09ffd5845490026cb5d39154e596ce133a95a3141f15248feac56eec` |
 | `node1/usr/local/bin/tinytitan-ring-watchdog.sh` | `/usr/local/bin/tinytitan-ring-watchdog.sh` | `0700` | `9b6e18a6c75a00501eb8bd162bb12fc03c3eea71ca9e29144460eb4636ecc3e7` |
 | `node2/usr/local/bin/tinytitan-ring-watchdog.sh` | `/usr/local/bin/tinytitan-ring-watchdog.sh` | `0700` | `562cd206b40ac4d111c542a9c37412140f306b89f8d9f0151222229183ca6c07` |
 | `node3/usr/local/bin/tinytitan-ring-watchdog.sh` | `/usr/local/bin/tinytitan-ring-watchdog.sh` | `0700` | `48d71f335f62f656dda0ce9b270313ad9cd92c150fb30dc16a8a48641540b538` |
@@ -34,6 +35,7 @@ node's TB4 addresses.
 | `common/Library/LaunchDaemons/com.pummelchen.audio-quiesce.plist` | `/Library/LaunchDaemons/` | `0644` | `04a0863a8c69ce6dca2601a4cae9ca18f9e1c31ac811b38af7d550e7935ea029` |
 | `common/Library/LaunchDaemons/com.pummelchen.fan-keepalive.plist` | `/Library/LaunchDaemons/` | `0644` | `f83de27b0df6cd9f08ec2277b49a1df6ad9ba295c7c3ec14f4c4337ddf51554e` |
 | `common/Library/LaunchAgents/com.pummelchen.tinytitan-ring-login.plist` | `/Library/LaunchAgents/` | `0644` | `c0d29d518421ab8619a29e2f988d51c5d76ac7bed19fe2fa7a4ec13df20d0bb1` |
+| `common/Library/LaunchDaemons/com.pummelchen.tinytitan-bpf-access.plist` | `/Library/LaunchDaemons/` | `0644` | `618649bc6b63e5bc100e5176c4f879ddb3f128386815b3c968001c3f3550ffc0` |
 
 ## What runs when
 
@@ -55,6 +57,12 @@ node's TB4 addresses.
   audiomxd quiesce daemon keeps audio stopped while the console is
   `root`/`_mbsetupuser`; the fan daemon keeps the manual fan target applied
   before any GUI session.
+- **Raw-L2 BPF access:** macOS recreates `/dev/bpf*` with mode `0600` after a
+  reboot, while `ttdd-monitor` and the TTDD raw-L2 transport open them as the
+  node user. `com.pummelchen.tinytitan-bpf-access` runs
+  `/usr/local/bin/tinytitan-bpf-access.sh` at load and every 2 seconds to set
+  the device nodes to `0666`. This was added after the 2026-12-15 node1 reboot
+  caused `ttdd-monitor` to fail with `openFailed("en2", 13)`.
 
 ## Install / restore
 

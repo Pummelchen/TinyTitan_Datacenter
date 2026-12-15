@@ -9,7 +9,7 @@
 - **Two-hop ring:** each rank opens one BPF channel per neighbour (`en3` next, `en2` previous). The existing bidirectional two-hop all-reduce sends to both sides simultaneously; the vendor/core dual-path behaviour is preserved.
 - **Reliability:** the existing CRC32C, SHA-256, FEC, selective NACK/ARQ, START/READY/DONE, duplicate/reorder handling, and bounded-transfer state are unchanged; only the datagram transport underneath them changed.
 - **Tests:** loopback channels use `AF_UNIX` datagram sockets, so unit tests require neither BPF nor root and still exercise the same protocol and fault injection. No UDP anywhere.
-- **Privileges:** production requires BPF read/write access. The dedicated nodes currently grant it with `sudo chmod 666 /dev/bpf*`; this is not persistent across reboot and must be part of node bring-up. Both `tools/reference_gate.sh` and `tools/throughput_ledger.sh` now fail closed if BPF is not accessible. Running the process as root is not required (and would break `~/Downloads/TTDD` containment).
+- **Privileges:** production requires BPF read/write access. The dedicated nodes grant it with `sudo chmod 666 /dev/bpf*`; that manual step is not persistent across reboot. As of 2026-12-15 the nodes run the root `com.pummelchen.tinytitan-bpf-access` LaunchDaemon to keep `/dev/bpf*` at `0666` (see [the node boot record](2026-12-15-node-boot-scripts.md)). Both `tools/reference_gate.sh` and `tools/throughput_ledger.sh` now fail closed if BPF is not accessible. Running the process as root is not required (and would break `~/Downloads/TTDD` containment).
 
 ## Removed UDP path
 

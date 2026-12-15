@@ -15,6 +15,8 @@ Two classes of host files are included:
   (`tinytitan-ring-login.sh` and its LaunchAgent).
 - **Pre-login housekeeping**: the LaunchDaemons and scripts for
   `audio-quiesce.sh` and `fan-keepalive.sh`.
+- **Raw-L2 BPF access**: `tinytitan-bpf-access.sh` and its LaunchDaemon, which
+  keep `/dev/bpf*` at mode `0666` after reboots.
 
 The TTDD workload launcher remains [`start-ttdd.sh`](../../start-ttdd.sh) at the
 repository root. The node scripts here configure the TB4 link and boot-time
@@ -29,10 +31,12 @@ The complete target paths, modes, and SHA-256 values are in
 node/common/usr/local/bin/tinytitan-ring-login.sh
 node/common/usr/local/bin/audio-quiesce.sh
 node/common/usr/local/bin/fan-keepalive.sh
+node/common/usr/local/bin/tinytitan-bpf-access.sh
 node/common/Library/LaunchDaemons/com.pummelchen.tinytitan-ring.plist
 node/common/Library/LaunchDaemons/com.pummelchen.tinytitan-ring-watchdog.plist
 node/common/Library/LaunchDaemons/com.pummelchen.audio-quiesce.plist
 node/common/Library/LaunchDaemons/com.pummelchen.fan-keepalive.plist
+node/common/Library/LaunchDaemons/com.pummelchen.tinytitan-bpf-access.plist
 node/common/Library/LaunchAgents/com.pummelchen.tinytitan-ring-login.plist
 node/nodeN/usr/local/bin/tinytitan-ring.sh   (four non-interchangeable files)
 node/nodeN/usr/local/bin/tinytitan-ring-watchdog.sh (four non-interchangeable files)
@@ -78,6 +82,21 @@ That ordering verifies the ring comes up from the boot LaunchDaemon without a
 GUI login or the SSH-triggered fallback. Nodes 2 and 4 show the same automatic boot
 start (ring applied roughly 12 seconds after boot), and the per-node watchdog
 rechecks the addresses every 60 seconds.
+
+## BPF device permissions
+
+The raw-L2 transport and `ttdd-monitor` open `/dev/bpf*` from the node account,
+but macOS recreates those device nodes with mode `0600` after a reboot. The
+existing manual `sudo chmod 666 /dev/bpf*` bring-up step is not persistent.
+Node1's 2026-12-15 pre-GUI reboot reproduced the gap: the ring itself came up
+(it runs as root), but `ttdd-monitor` failed with `openFailed("en2", 13)`
+(`EACCES`) until the devices were chmodded.
+
+`com.pummelchen.tinytitan-bpf-access` now runs
+`/usr/local/bin/tinytitan-bpf-access.sh` at load and every 2 seconds, setting
+the character devices to `0666`. It was installed on all four nodes; setting
+`/dev/bpf3` to `0600` was observed to return to `0666` within one interval.
+The initial manual chmod and the monitors' BPF access remain unchanged.
 
 ## Validation
 
