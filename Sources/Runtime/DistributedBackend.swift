@@ -3144,7 +3144,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     ) throws -> FusedPrefillHCGroup {
         guard anePrefillActive, let engine = anePrefillBatchRouter,
             !ANEPrefillBatchRouterEngine.strictExactMetalParity,
-            count > 0, count <= engine.batchCapacity,
+            count > 0, count <= ANEPrefillBatchRouterEngine.batchCapacity,
             start >= 0, start + count <= Self.maxBatchTokens,
             let pb = prefillBatchScratchBuffers
         else {

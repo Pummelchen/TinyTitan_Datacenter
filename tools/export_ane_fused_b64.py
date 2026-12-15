@@ -62,9 +62,9 @@ def build(rank_package: Path, layer: int, terms: int, B: int = 64):
         sig = mb.sigmoid(x=mixed, name="hc_sigmoid")
         weighted = mb.mul(x=sig, y=norm_wide, name="hc_mul_norm")
         scaled = mb.mul(x=weighted, y=np.float16(0.25), name="hc_scale")
-        reshaped = mb.reshape(x=scaled, shape=[1, 4, 2560, 64], name="hc_streams")
+        reshaped = mb.reshape(x=scaled, shape=[1, 4, 2560, B], name="hc_streams")
         reduced = mb.reduce_sum(x=reshaped, axes=[1], keep_dims=False, name="hc_sum")
-        hc_out = mb.reshape(x=reduced, shape=[1, 2560, 1, 64], name="hc_out")
+        hc_out = mb.reshape(x=reduced, shape=[1, 2560, 1, B], name="hc_out")
         router_base_name = "logits" if terms == 1 else "router_hi"
         logits = mb.conv(
             x=hc_out, weight=router_w[0], strides=[1, 1], pad_type="valid", name=router_base_name
@@ -87,7 +87,7 @@ def build(rank_package: Path, layer: int, terms: int, B: int = 64):
     model.user_defined_metadata["ttdd.layer"] = str(layer)
     model.user_defined_metadata["ttdd.rank"] = str(rank)
     model.user_defined_metadata["ttdd.export"] = "fused-b64-high-precision"
-    model.short_description = f"TTDD fused B=64 HC-MLP-up/read-mix/router layer {layer} rank {rank} (terms={terms})"
+    model.short_description = f"TTDD fused B={B} HC-MLP-up/read-mix/router layer {layer} rank {rank} (terms={terms})"
     return model
 
 
@@ -156,7 +156,7 @@ def stamp(model, rank_package: Path, layer: int, role: str, terms: int) -> None:
     model.user_defined_metadata["ttdd.rank"] = str(rank)
     model.user_defined_metadata["ttdd.export"] = "hc-b64-high-precision"
     model.user_defined_metadata["ttdd.role"] = role
-    model.short_description = f"TTDD {role} B=64 layer {layer} rank {rank} (terms={terms})"
+    model.short_description = f"TTDD {role} B={B} layer {layer} rank {rank} (terms={terms})"
 
 
 def main():
