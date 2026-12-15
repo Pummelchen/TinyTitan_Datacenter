@@ -115,6 +115,16 @@ across the three rounds was only 70 ms, so the ~227 ms warm gap is real.
 The GPU-only path uses about 8 GB/s, far below the 90 GB/s default cap; the
 bandwidth cap is not engaged.
 
+### Tiled FP16 layout copies
+
+The t1 engine's token-major<->channel-major FP16 copies were tiled to improve
+locality. On a two-request profile run the up copy fell from 25.4 to 24.0 ms
+and the router input fill from 7.6 to 5.7 ms across 48 layers; the profile
+prefill was 4332 ms warm (the pre-tiling profile run was 4276 ms), i.e. no
+material prefill change. The remaining t1 HC cost is MLModel prediction (up
+83 ms + router 55 ms) plus GPU down/read-mix (96 + 19 ms), versus the entire
+GPU HC group at 191 ms. Output hashes remained identical.
+
 ### Full-M5 all-layer constraints
 
 Filling the current full-M5 registry for all 48 layers needs HC-up artifacts
@@ -140,8 +150,7 @@ The full-M5 route is the only way to cover more non-exempt stages, but it has
 open prerequisites before it can run: all-layer artifacts that fit the 8 GB
 node budget (the current padded HC-up shape would be ~6.7 GiB), all-layer
 router tolerance (currently 7/12 failures), and still-open composed/32K gates.
-The choice between GPU-only maximum, further t1 compact optimisation, and
-full-M5 integration is an owner decision.
+After the corrected t1 result the owner selected further compact t1 optimisation; the above ceiling means that path must recover the ANE/GPU overlap or treat t1 as the fastest ANE-assisted configuration even though GPU-only is faster.
 
 The service is stopped. The installed candidate contains the opt-in split and
 re-prewarm controls; ANE offload and re-prewarm remain off by default. The
