@@ -39,6 +39,7 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertEqual(defaults.mtpDraftK, 0)
         XCTAssertEqual(defaults.timeoutSeconds, ServeOptions.defaultRequestTimeoutSeconds)
         XCTAssertEqual(defaults.timeoutSeconds, 0)
+        XCTAssertNil(defaults.anePrefillRoot)
 
         let custom = try ServeOptions.parse([
             "--rank", "0",
@@ -48,7 +49,8 @@ final class ServeCommandTests: XCTestCase {
             "--port", "9090",
             "--cache-capacity", "1024",
             "--mtp-k", "2",
-            "--timeout", "120"
+            "--timeout", "120",
+            "--ane-prefill", "/tmp/ane-prefill"
         ])
         XCTAssertEqual(custom.tokenizerPath.path, "/tmp/tok")
         XCTAssertEqual(custom.host, "0.0.0.0")
@@ -56,6 +58,7 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertEqual(custom.cacheCapacity, 1024)
         XCTAssertEqual(custom.mtpDraftK, 2)
         XCTAssertEqual(custom.timeoutSeconds, 120)
+        XCTAssertEqual(custom.anePrefillRoot?.path, "/tmp/ane-prefill")
     }
 
     func testParseRejectsMissingOrInvalidOptions() {
@@ -65,6 +68,7 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertThrowsError(try ServeOptions.parse(["--rank", "0", "--packages", "/tmp/pkg", "--mtp-k", "4"]))
         XCTAssertThrowsError(try ServeOptions.parse(["--rank", "0", "--packages", "/tmp/pkg", "--port", "99999"]))
         XCTAssertThrowsError(try ServeOptions.parse(["--rank", "0", "--packages", "/tmp/pkg", "--timeout", "inf"]))
+        XCTAssertThrowsError(try ServeOptions.parse(["--rank", "0", "--packages", "/tmp/pkg", "--ane-prefill"]))
     }
 
     func testPersistentServeSeparatesIdleChannelsFromActiveRequestTimeout() {

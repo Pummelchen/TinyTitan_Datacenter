@@ -12,6 +12,8 @@ public struct ServeOptions: Equatable, Sendable {
     public let maxContextLength: Int
     public let mtpDraftK: Int
     public let timeoutSeconds: Double
+    /// Optional verified ANE prefill artifact root. Nil keeps the all-Metal path.
+    public let anePrefillRoot: URL?
 
     /// A single request is a whole generation, so the watchdog is **opt-in**:
     /// `0` (the default) runs a request to completion or EOS, bounded only by
@@ -28,6 +30,7 @@ public struct ServeOptions: Equatable, Sendable {
         var maxContextLength = ServeCommand.maxPromptTokens
         var mtpDraftK = 0
         var timeoutSeconds: Double = ServeOptions.defaultRequestTimeoutSeconds
+        var anePrefillRoot: URL?
 
         var index = 0
         while index < args.count {
@@ -74,6 +77,12 @@ public struct ServeOptions: Equatable, Sendable {
                     throw RunModelCLIError.invalidOptionValue(arg, "expected 0...3")
                 }
                 mtpDraftK = k
+            case "--ane-prefill":
+                let v = try nextValue()
+                guard !v.isEmpty else {
+                    throw RunModelCLIError.invalidOptionValue(arg, "expected artifact directory")
+                }
+                anePrefillRoot = URL(fileURLWithPath: v, isDirectory: true)
             case "--timeout":
                 let v = try nextValue()
                 guard let t = Double(v), t.isFinite, t >= 0, t < Double(Int.max) else {
@@ -100,7 +109,8 @@ public struct ServeOptions: Equatable, Sendable {
             cacheCapacity: cacheCapacity,
             maxContextLength: maxContextLength,
             mtpDraftK: mtpDraftK,
-            timeoutSeconds: timeoutSeconds
+            timeoutSeconds: timeoutSeconds,
+            anePrefillRoot: anePrefillRoot
         )
     }
 }
@@ -950,6 +960,7 @@ public enum ServeCommand {
             timeoutSeconds: options.timeoutSeconds > 0 ? Int(options.timeoutSeconds.rounded(.up)) : 300,
             persistentChannels: true,
             observeRoutedActivations: false,
+            anePrefillRoot: options.anePrefillRoot,
             maxSeqLen: options.maxContextLength
         )
         runtime.backend.enableExpertRollbackBackups = false
