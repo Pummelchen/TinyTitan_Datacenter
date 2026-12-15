@@ -90,4 +90,4 @@ benefit.
   `fusedPrefillHCGroup`, `canUseFusedTokenPipeline`.
 - `Sources/Runtime/DistributedBatchExecutor.swift`: `GroupMOETask`,
   `runMoEGroup`, token-pipeline branch and profiling.
-- Commits: `912ae1f1` (pipeline), `60cb4b38` (profiling build).
+- Commits: `3991f9bf` (pipeline), `ce0851cd` (profile), binary `60cb4b38` with profile code.
