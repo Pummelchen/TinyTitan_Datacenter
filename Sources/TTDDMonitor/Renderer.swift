@@ -5,6 +5,24 @@ enum MonitorView: String, Sendable {
     case history = "HISTORY"
 }
 
+enum HistoryMetric: String, CaseIterable, Sendable {
+    case pcpu
+    case ecpu
+    case gpu
+    case tb4
+    case ssd
+
+    var title: String {
+        switch self {
+        case .pcpu: return "P-CPU"
+        case .ecpu: return "E-CPU"
+        case .gpu: return "GPU"
+        case .tb4: return "TB4"
+        case .ssd: return "SSD"
+        }
+    }
+}
+
 struct MonitorRenderOptions {
     let tb4MaxBytesPerSecond: Double
     let ssdMaxBytesPerSecond: Double
@@ -12,6 +30,7 @@ struct MonitorRenderOptions {
     let historySeconds: Double
     let color: Bool
     let view: MonitorView
+    let historyMetric: HistoryMetric
 }
 
 struct NodeDisplay {
@@ -80,10 +99,13 @@ enum MonitorRenderer {
         let available = max(0, rows - chromeRows)
         let topHeight = max(2, (available + 1) / 2)
         let bottomHeight = max(2, available - topHeight)
+        let modeLabel = options.view == .history
+            ? "HISTORY \(options.historyMetric.title)"
+            : "NOW"
         var lines: [String] = []
         lines.append(
             fit(
-                "TTDD Monitor \(MonitorVersion.current)  [\(options.view.rawValue)]  node1  TB4 pull  poll \(format(options.pollIntervalSeconds, 1))s  history \(format(options.historySeconds / 60.0, 1))m  TB4 max \(format(options.tb4MaxBytesPerSecond * 8 / 1_000_000_000, 0))Gb/s  SSD max \(format(options.ssdMaxBytesPerSecond / 1_000_000_000, 1))GB/s",
+                "TTDD Monitor \(MonitorVersion.current)  [\(modeLabel)]  node1  TB4 pull  poll \(format(options.pollIntervalSeconds, 1))s  history \(format(options.historySeconds / 60.0, 1))m  TB4 max \(format(options.tb4MaxBytesPerSecond * 8 / 1_000_000_000, 0))Gb/s  SSD max \(format(options.ssdMaxBytesPerSecond / 1_000_000_000, 1))GB/s",
                 width: width))
         lines.append(String(repeating: "─", count: width))
         let leftWidth = max(4, (width - gap) / 2)
@@ -129,9 +151,12 @@ enum MonitorRenderer {
             display.hardware != nil || display.metrics != nil
         }.count
         lines.append(String(repeating: "─", count: width))
+        let controls = options.view == .history
+            ? "1 P-CPU  2 E-CPU  3 GPU  4 TB4  5 SSD  |  n NOW  h 5m  r reset  q quit"
+            : "n NOW  h 5m  r reset  q quit"
         lines.append(
             fit(
-                "reporting \(reporting)/4 nodes  |  n NOW  h 5m  r reset  q quit  |  TB4 poll, no WiFi",
+                "reporting \(reporting)/4 nodes  |  \(controls)  |  TB4 poll, no WiFi",
                 width: width))
         return Array(lines.prefix(max(1, rows)))
     }
@@ -224,39 +249,17 @@ enum MonitorRenderer {
             content = spreadRows(content, to: contentRows)
 
         case .history:
-            let extraChartRows = max(0, contentRows - 10)
-            var chartRows = Array(repeating: 1, count: 5)
-            let priority = [0, 1, 2, 3, 4]
-            for index in 0..<extraChartRows {
-                chartRows[priority[index % priority.count]] += 1
+            let spec = historySpec(
+                metric: options.historyMetric, display: display, history: history,
+                options: options)
+            content.append(textMetricLine(label: spec.label, value: spec.value, inner: inner))
+            let chartRows = max(1, contentRows - 6)
+            let chartWidth = max(1, inner - 1)
+            let charts = Sparkline.renderRows(
+                values: spec.history, width: chartWidth, scale: spec.scale, rows: chartRows)
+            for chart in charts {
+                content.append(fit(" " + chart, width: inner))
             }
-            content.append(contentsOf: historyMetricRows(
-                label: "P-CPU",
-                value: cpuValue(display: display, keyPath: \.pcpuUsage, power: \.pcpuPower),
-                history: history.pcpu.values,
-                scale: 1.0,
-                inner: inner,
-                chartRows: chartRows[0],
-                style: gaugeStyle
-            ))
-            content.append(contentsOf: historyMetricRows(
-                label: "E-CPU",
-                value: cpuValue(display: display, keyPath: \.ecpuUsage, power: \.ecpuPower),
-                history: history.ecpu.values,
-                scale: 1.0,
-                inner: inner,
-                chartRows: chartRows[1],
-                style: gaugeStyle
-            ))
-            content.append(contentsOf: historyMetricRows(
-                label: "GPU",
-                value: gpuValue(display: display),
-                history: history.gpu.values,
-                scale: 1.0,
-                inner: inner,
-                chartRows: chartRows[2],
-                style: gaugeStyle
-            ))
             content.append(textMetricLine(
                 label: "ANE", value: aneValue(display: display), inner: inner))
             content.append(textMetricLine(
@@ -268,24 +271,6 @@ enum MonitorRenderer {
                 label: "DECODE",
                 value: metrics.map { decodeValue(file: $0.file) } ?? "n/a",
                 inner: inner
-            ))
-            content.append(contentsOf: historyMetricRows(
-                label: "TB4",
-                value: tb4Value(display: display, options: options),
-                history: history.tb4.values,
-                scale: 1.0,
-                inner: inner,
-                chartRows: chartRows[3],
-                style: gaugeStyle
-            ))
-            content.append(contentsOf: historyMetricRows(
-                label: "SSD",
-                value: ssdValue(display: display, options: options),
-                history: history.ssd.values,
-                scale: 1.0,
-                inner: inner,
-                chartRows: chartRows[4],
-                style: gaugeStyle
             ))
             content.append(fit(" " + memoryValue(display: display), width: inner))
         }
@@ -302,13 +287,13 @@ enum MonitorRenderer {
 
     private static func gaugeStyle(for inner: Int) -> GaugeStyle {
         if inner >= 64 {
-            return GaugeStyle(cellWidth: 2, labelWidth: 5, valueWidth: 17)
+            return GaugeStyle(cellWidth: 2, labelWidth: 6, valueWidth: 16)
         }
         if inner >= 45 {
-            return GaugeStyle(cellWidth: 1, labelWidth: 5, valueWidth: 17)
+            return GaugeStyle(cellWidth: 1, labelWidth: 6, valueWidth: 16)
         }
         return GaugeStyle(
-            cellWidth: 1, labelWidth: 5, valueWidth: max(4, inner - 1 - 5 - 22))
+            cellWidth: 1, labelWidth: 6, valueWidth: max(4, inner - 1 - 6 - 22))
     }
 
     private static func gaugeLine(
@@ -330,28 +315,47 @@ enum MonitorRenderer {
             width: inner)
     }
 
-    private static func historyMetricRows(
-        label: String,
-        value: String,
-        history: [Double],
-        scale: Double,
-        inner: Int,
-        chartRows: Int,
-        style: GaugeStyle
-    ) -> [String] {
-        let rowCount = max(1, chartRows)
-        let chartWidth = max(0, inner - 1 - style.labelWidth - style.valueWidth)
-        let charts = Sparkline.renderRows(
-            values: history, width: chartWidth, scale: scale, rows: rowCount)
-        var rows: [String] = []
-        for index in 0..<rowCount {
-            let prefix = index == 0
-                ? " " + pad(label, style.labelWidth) + pad(value, style.valueWidth)
-                : " " + pad("", style.labelWidth) + pad("", style.valueWidth)
-            let chart = index < charts.count ? charts[index] : ""
-            rows.append(fit(prefix + chart, width: inner))
+    private struct HistorySpec {
+        let label: String
+        let value: String
+        let history: [Double]
+        let scale: Double
+    }
+
+    private static func historySpec(
+        metric: HistoryMetric,
+        display: NodeDisplay,
+        history: NodeHistory,
+        options: MonitorRenderOptions
+    ) -> HistorySpec {
+        switch metric {
+        case .pcpu:
+            return HistorySpec(
+                label: "P-CPU",
+                value: cpuValue(display: display, keyPath: \.pcpuUsage, power: \.pcpuPower),
+                history: history.pcpu.values,
+                scale: 1.0
+            )
+        case .ecpu:
+            return HistorySpec(
+                label: "E-CPU",
+                value: cpuValue(display: display, keyPath: \.ecpuUsage, power: \.ecpuPower),
+                history: history.ecpu.values,
+                scale: 1.0
+            )
+        case .gpu:
+            return HistorySpec(
+                label: "GPU", value: gpuValue(display: display),
+                history: history.gpu.values, scale: 1.0)
+        case .tb4:
+            return HistorySpec(
+                label: "TB4", value: tb4Value(display: display, options: options),
+                history: history.tb4.values, scale: 1.0)
+        case .ssd:
+            return HistorySpec(
+                label: "SSD", value: ssdValue(display: display, options: options),
+                history: history.ssd.values, scale: 1.0)
         }
-        return rows
     }
 
     private static func spreadRows(_ content: [String], to target: Int) -> [String] {

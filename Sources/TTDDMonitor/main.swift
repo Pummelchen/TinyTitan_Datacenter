@@ -10,6 +10,7 @@ struct MonitorOptions {
     var noColor = false
     var tb4Gbps = 80.0
     var view: MonitorView = .now
+    var historyMetric: HistoryMetric = .pcpu
     var ssdMaxGBs = 1.9
 
     var intervalSeconds: Double {
@@ -52,6 +53,7 @@ func usage() -> String {
       --tb4-gbps N             aggregate TB4 capacity for the % gauge (default 80)
       --ssd-max-gb-s N         SSD read peak for the % gauge (default 1.9)
       --view now|history       start in live NOW or 5-minute HISTORY view (default now)
+      --history-metric M       HISTORY metric: pcpu, ecpu, gpu, tb4, ssd (default pcpu)
       --agent                  headless telemetry agent; responds to node1 polls over TB4
       --once                   print one snapshot and exit
       --no-color               disable ANSI color
@@ -60,7 +62,8 @@ func usage() -> String {
 
     Keys:
       n                        live NOW view (framed 5%-step current gauges)
-      h                        HISTORY view (5-minute vertical bars)
+      h                        HISTORY view (large 5-minute vertical chart)
+      1-5                      HISTORY metric: 1 P-CPU, 2 E-CPU, 3 GPU, 4 TB4, 5 SSD
       r                        clear history
       q, Esc                   quit
     """
@@ -144,6 +147,16 @@ func parseArguments(_ arguments: [String]) throws -> MonitorOptions {
             }
             options.view = view
             index += 1
+        case "--history-metric":
+            guard index < arguments.count else {
+                throw MonitorArgumentError.message("missing value for --history-metric")
+            }
+            guard let metric = HistoryMetric(rawValue: arguments[index].lowercased()) else {
+                throw MonitorArgumentError.message(
+                    "history metric must be pcpu, ecpu, gpu, tb4, or ssd")
+            }
+            options.historyMetric = metric
+            index += 1
         default:
             throw MonitorArgumentError.message("unknown option: \(argument)")
         }
@@ -225,6 +238,7 @@ func runMonitor(_ options: MonitorOptions) throws {
         2, Int(ceil(options.historySeconds / options.intervalSeconds)))
     var histories = (0..<4).map { _ in NodeHistory(capacity: historyCapacity) }
     var view = options.view
+    var historyMetric = options.historyMetric
     while true {
         let tickStart = Date()
         let localHardware = localSampler?.sample()
@@ -278,7 +292,8 @@ func runMonitor(_ options: MonitorOptions) throws {
                 pollIntervalSeconds: options.intervalSeconds,
                 historySeconds: options.historySeconds,
                 color: !options.noColor,
-                view: view
+                view: view,
+                historyMetric: historyMetric
             )
         )
         if !options.noColor && !options.once {
@@ -299,6 +314,13 @@ func runMonitor(_ options: MonitorOptions) throws {
                 view = .now
             case 104, 72:
                 view = .history
+            case 49...53:
+                let index = Int(key - 49)
+                let metrics = HistoryMetric.allCases
+                if index < metrics.count {
+                    historyMetric = metrics[index]
+                    view = .history
+                }
             case 114:
                 for index in histories.indices {
                     histories[index].reset()
