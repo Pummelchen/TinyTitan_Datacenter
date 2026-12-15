@@ -1,6 +1,6 @@
 import Foundation
 
-struct TTDDMetricsFile: Decodable, Sendable {
+struct TTDDMetricsFile: Codable, Sendable {
     let rank: Int
     let pid: Int32
     let state: String

@@ -1,23 +1,294 @@
 import Foundation
 
-guard let sampler = HardwareSampler() else {
-    FileHandle.standardError.write(Data("unable to open native sampler\n".utf8))
-    exit(1)
+struct MonitorOptions {
+    var agent = false
+    var rank = 0
+    var intervalMilliseconds = 1_000
+    var historySeconds = 300.0
+    var metricsFile: String?
+    var once = false
+    var noColor = false
+    var tb4Gbps = 80.0
+    var ssdMaxGBs = 1.9
+
+    var intervalSeconds: Double {
+        Double(intervalMilliseconds) / 1_000.0
+    }
+
+    var tb4MaxBytesPerSecond: Double {
+        tb4Gbps * 1_000_000_000.0 / 8.0
+    }
+
+    var ssdMaxBytesPerSecond: Double {
+        ssdMaxGBs * 1_000_000_000.0
+    }
 }
-for index in 0..<3 {
-    let sample = sampler.sample()
-    print(
-        String(
-            format: "%d P=%.1f%% E=%.1f%% GPU=%.1f%% ANE=%.2fW RAM=%llu SSD=%.2f MB/s TB4=%.2f MB/s",
-            index,
-            sample.pcpuUsage * 100,
-            sample.ecpuUsage * 100,
-            sample.gpuUtilization * 100,
-            sample.anePower,
-            sample.ramUsed,
-            sample.ssdReadBytesPerSecond / 1_000_000,
-            sample.tb4TotalBytesPerSecond / 1_000_000
-        ))
-    fflush(stdout)
-    Thread.sleep(forTimeInterval: 1.0)
+
+enum MonitorArgumentError: Error, CustomStringConvertible {
+    case message(String)
+
+    var description: String {
+        switch self {
+        case .message(let text):
+            return text
+        }
+    }
+}
+
+func usage() -> String {
+    """
+    TTDD monitor — one terminal, all four TTDD nodes over Thunderbolt/raw L2.
+
+    Usage:
+      ttdd-monitor [options]
+      ttdd-monitor --agent --rank N [options]
+
+    Options:
+      --rank N                 local node rank (0..3; default 0; required for --agent)
+      --interval-ms N          poll interval in milliseconds (default 1000)
+      --history-seconds N      history window in seconds (default 300)
+      --metrics-file PATH      local TTDD live metrics JSON (default: latest ttdd-rank*.metrics.json)
+      --tb4-gbps N             aggregate TB4 capacity for the % gauge (default 80)
+      --ssd-max-gb-s N         SSD read peak for the % gauge (default 1.9)
+      --agent                  headless telemetry agent; responds to node1 polls over TB4
+      --once                   print one snapshot and exit
+      --no-color               disable ANSI color
+      --help                   show this help
+    """
+}
+
+func parseDouble(_ text: String, name: String) throws -> Double {
+    guard let value = Double(text), value.isFinite, value > 0 else {
+        throw MonitorArgumentError.message("invalid \(name): \(text)")
+    }
+    return value
+}
+
+func parseInteger(_ text: String, name: String) throws -> Int {
+    guard let value = Int(text) else {
+        throw MonitorArgumentError.message("invalid \(name): \(text)")
+    }
+    return value
+}
+
+func parseArguments(_ arguments: [String]) throws -> MonitorOptions {
+    var options = MonitorOptions()
+    var index = 0
+    while index < arguments.count {
+        let argument = arguments[index]
+        index += 1
+        switch argument {
+        case "--agent":
+            options.agent = true
+        case "--once":
+            options.once = true
+        case "--no-color":
+            options.noColor = true
+        case "--help", "-h":
+            print(usage())
+            exit(0)
+        case "--rank":
+            guard index < arguments.count else {
+                throw MonitorArgumentError.message("missing value for --rank")
+            }
+            options.rank = try parseInteger(arguments[index], name: "--rank")
+            index += 1
+        case "--interval-ms":
+            guard index < arguments.count else {
+                throw MonitorArgumentError.message("missing value for --interval-ms")
+            }
+            options.intervalMilliseconds = try parseInteger(arguments[index], name: "--interval-ms")
+            index += 1
+        case "--history-seconds":
+            guard index < arguments.count else {
+                throw MonitorArgumentError.message("missing value for --history-seconds")
+            }
+            options.historySeconds = try parseDouble(arguments[index], name: "--history-seconds")
+            index += 1
+        case "--metrics-file":
+            guard index < arguments.count else {
+                throw MonitorArgumentError.message("missing value for --metrics-file")
+            }
+            options.metricsFile = arguments[index]
+            index += 1
+        case "--tb4-gbps":
+            guard index < arguments.count else {
+                throw MonitorArgumentError.message("missing value for --tb4-gbps")
+            }
+            options.tb4Gbps = try parseDouble(arguments[index], name: "--tb4-gbps")
+            index += 1
+        case "--ssd-max-gb-s":
+            guard index < arguments.count else {
+                throw MonitorArgumentError.message("missing value for --ssd-max-gb-s")
+            }
+            options.ssdMaxGBs = try parseDouble(arguments[index], name: "--ssd-max-gb-s")
+            index += 1
+        default:
+            throw MonitorArgumentError.message("unknown option: \(argument)")
+        }
+    }
+    guard (0...3).contains(options.rank) else {
+        throw MonitorArgumentError.message("rank must be 0...3")
+    }
+    guard options.intervalMilliseconds >= 200 else {
+        throw MonitorArgumentError.message("interval must be at least 200 ms")
+    }
+    guard options.historySeconds >= 10 else {
+        throw MonitorArgumentError.message("history must be at least 10 seconds")
+    }
+    return options
+}
+
+func updateHistories(
+    displays: [NodeDisplay],
+    histories: inout [NodeHistory],
+    options: MonitorOptions
+) {
+    for (rank, display) in displays.enumerated() where rank < histories.count {
+        if let hardware = display.hardware {
+            histories[rank].pcpu.append(hardware.pcpuUsage)
+            histories[rank].ecpu.append(hardware.ecpuUsage)
+            histories[rank].gpu.append(hardware.gpuAvailable ? hardware.gpuUtilization : 0)
+            histories[rank].ane.append(hardware.anePower)
+            histories[rank].tb4.append(
+                min(1.0, max(0.0, hardware.tb4TotalBytesPerSecond / options.tb4MaxBytesPerSecond)))
+            histories[rank].ssd.append(
+                min(1.0, max(0.0, hardware.ssdReadBytesPerSecond / options.ssdMaxBytesPerSecond)))
+        } else {
+            histories[rank].pcpu.append(0)
+            histories[rank].ecpu.append(0)
+            histories[rank].gpu.append(0)
+            histories[rank].ane.append(0)
+            histories[rank].tb4.append(0)
+            histories[rank].ssd.append(0)
+        }
+        if let metrics = display.metrics {
+            histories[rank].prefill.append(metrics.file.prefillTokPerSec)
+            histories[rank].decode.append(metrics.file.decodeTokPerSec)
+        } else {
+            histories[rank].prefill.append(0)
+            histories[rank].decode.append(0)
+        }
+    }
+}
+
+func runMonitor(_ options: MonitorOptions) throws {
+    let localSampler = HardwareSampler()
+    let localReader = TTDDMetricsReader(explicitPath: options.metricsFile)
+    let collector = try TelemetryCollector(rank: 0)
+    collector.start()
+    let terminal = Terminal()
+    let interactive = terminal.isInteractive && !options.once
+    if interactive {
+        terminal.enter()
+    }
+    defer {
+        if interactive {
+            terminal.leave()
+        }
+        collector.stop()
+    }
+    _ = localSampler?.sample()
+    if interactive {
+        _ = terminal.wait(seconds: options.intervalSeconds)
+    } else {
+        Thread.sleep(forTimeInterval: options.intervalSeconds)
+    }
+
+    let historyCapacity = max(
+        2, Int(ceil(options.historySeconds / options.intervalSeconds)))
+    var histories = (0..<4).map { _ in NodeHistory(capacity: historyCapacity) }
+    var sequence: UInt32 = 1
+    while true {
+        let tickStart = Date()
+        let localHardware = localSampler?.sample()
+        let localMetrics = localReader.current()
+        collector.poll(sequence: sequence)
+        sequence = sequence == UInt32.max ? 1 : sequence + 1
+        Thread.sleep(forTimeInterval: 0.05)
+        let now = Date()
+        var displays: [NodeDisplay] = [
+            NodeDisplay(
+                rank: 0,
+                hardware: localHardware,
+                metrics: localMetrics,
+                linkAge: 0,
+                isLocal: true
+            )
+        ]
+        for rank in 1...3 {
+            if let latest = collector.latest(rank: rank) {
+                let metrics = latest.telemetry.ttdd.map { file in
+                    TTDDMetricsSnapshot(
+                        file: file,
+                        ageSeconds: max(0, now.timeIntervalSince1970 - file.updatedAt)
+                    )
+                }
+                displays.append(
+                    NodeDisplay(
+                        rank: rank,
+                        hardware: latest.telemetry.hardware,
+                        metrics: metrics,
+                        linkAge: latest.age,
+                        isLocal: false
+                    ))
+            } else {
+                displays.append(
+                    NodeDisplay(
+                        rank: rank, hardware: nil, metrics: nil, linkAge: nil, isLocal: false))
+            }
+        }
+        updateHistories(displays: displays, histories: &histories, options: options)
+
+        let size = terminal.size()
+        var lines = MonitorRenderer.render(
+            nodes: displays,
+            histories: histories,
+            columns: size.columns,
+            rows: size.rows,
+            options: MonitorRenderOptions(
+                tb4MaxBytesPerSecond: options.tb4MaxBytesPerSecond,
+                ssdMaxBytesPerSecond: options.ssdMaxBytesPerSecond,
+                pollIntervalSeconds: options.intervalSeconds,
+                historySeconds: options.historySeconds,
+                color: !options.noColor
+            )
+        )
+        if !options.noColor && !options.once {
+            lines = lines.map { MonitorRenderer.colorize($0, enabled: true) }
+        }
+        if options.once {
+            print(lines.joined(separator: "\n"))
+            return
+        }
+        terminal.draw(lines: lines)
+        let elapsed = Date().timeIntervalSince(tickStart)
+        let remaining = max(0, options.intervalSeconds - elapsed)
+        if let key = terminal.wait(seconds: remaining) {
+            if key == 113 || key == 3 || key == 27 {
+                return
+            }
+            if key == 114 {
+                for index in histories.indices {
+                    histories[index].reset()
+                }
+            }
+        }
+        if !interactive {
+            return
+        }
+    }
+}
+
+do {
+    let options = try parseArguments(Array(CommandLine.arguments.dropFirst()))
+    if options.agent {
+        let agent = try TelemetryAgent(rank: options.rank)
+        agent.run()
+    } else {
+        try runMonitor(options)
+    }
+} catch {
+    FileHandle.standardError.write(Data("ttdd-monitor: \(error)\n".utf8))
+    exit(1)
 }

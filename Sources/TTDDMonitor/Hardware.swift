@@ -1,7 +1,7 @@
 import Foundation
 import TTDDMonitorNative
 
-struct HardwareSample: Sendable {
+struct HardwareSample: Codable, Sendable {
     var pcpuUsage = 0.0
     var ecpuUsage = 0.0
     var pcpuPower = 0.0

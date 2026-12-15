@@ -98,7 +98,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "TTDDMonitor",
-            dependencies: ["TTDDMonitorNative"],
+            dependencies: ["TTDDMonitorNative", "TB4Net", "TB4NetSwift"],
             path: "Sources/TTDDMonitor",
             swiftSettings: swiftSettings
         ),

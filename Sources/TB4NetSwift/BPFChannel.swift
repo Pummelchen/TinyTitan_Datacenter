@@ -20,12 +20,18 @@ public enum BPFChannelError: Error {
     case closed
 }
 
+public enum BPFReceiveMode: Sendable {
+    case exactPeer
+    case anySourceToLocalOrBroadcast
+}
+
 public final class BPFChannel: @unchecked Sendable {
     private static let traceEnabled = ProcessInfo.processInfo.environment["TTDD_SWIFT_L2_TRACE"] == "1"
     private let descriptor: Int32
     private let localMAC: [UInt8]
     private let peerMAC: [UInt8]
     private let etherType: UInt16
+    private let receiveMode: BPFReceiveMode
     private let lifetimeLock = NSCondition()
     private var closed = false
     private var closing = false
@@ -33,11 +39,18 @@ public final class BPFChannel: @unchecked Sendable {
     private let receiveLock = NSLock()
     private var pendingFrames: ArraySlice<Data> = []
 
-    init(descriptor: Int32, localMAC: [UInt8], peerMAC: [UInt8], etherType: UInt16) {
+    init(
+        descriptor: Int32,
+        localMAC: [UInt8],
+        peerMAC: [UInt8],
+        etherType: UInt16,
+        receiveMode: BPFReceiveMode = .exactPeer
+    ) {
         self.descriptor = descriptor
         self.localMAC = localMAC
         self.peerMAC = peerMAC
         self.etherType = etherType
+        self.receiveMode = receiveMode
     }
 
     static func openDescriptor(
@@ -63,7 +76,8 @@ public final class BPFChannel: @unchecked Sendable {
         interface: String,
         localMAC: [UInt8],
         peerMAC: [UInt8],
-        etherType: UInt16 = 0x88B5
+        etherType: UInt16 = 0x88B5,
+        receiveMode: BPFReceiveMode = .exactPeer
     ) throws -> BPFChannel {
         guard localMAC.count == 6, peerMAC.count == 6 else { throw BPFChannelError.invalidFrame }
         try validateInterfaceName(interface)
@@ -101,7 +115,13 @@ public final class BPFChannel: @unchecked Sendable {
             guard flags >= 0, fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) == 0 else {
                 throw BPFChannelError.ioctlFailed("fcntl", errno)
             }
-            return BPFChannel(descriptor: descriptor, localMAC: localMAC, peerMAC: peerMAC, etherType: etherType)
+            return BPFChannel(
+                descriptor: descriptor,
+                localMAC: localMAC,
+                peerMAC: peerMAC,
+                etherType: etherType,
+                receiveMode: receiveMode
+            )
         } catch {
             Darwin.close(descriptor)
             throw error
@@ -172,7 +192,13 @@ public final class BPFChannel: @unchecked Sendable {
             let frames = try Self.parseRecords(Data(buffer.prefix(count)))
             pendingFrames =
                 frames.filter {
-                    Self.accepts(frame: $0, localMAC: localMAC, peerMAC: peerMAC, etherType: etherType)
+                    Self.accepts(
+                        frame: $0,
+                        localMAC: localMAC,
+                        peerMAC: peerMAC,
+                        etherType: etherType,
+                        receiveMode: receiveMode
+                    )
                 }[...]
             if let frame = pendingFrames.popFirst() { return frame }
         }
@@ -245,12 +271,20 @@ public final class BPFChannel: @unchecked Sendable {
         frame: Data,
         localMAC: [UInt8],
         peerMAC: [UInt8],
-        etherType: UInt16 = 0x88B5
+        etherType: UInt16 = 0x88B5,
+        receiveMode: BPFReceiveMode = .exactPeer
     ) -> Bool {
         guard localMAC.count == 6, peerMAC.count == 6, frame.count >= 46 else { return false }
         let bytes = [UInt8](frame)
-        guard Array(bytes[0..<6]) == localMAC, Array(bytes[6..<12]) == peerMAC else { return false }
-        return UInt16(bytes[12]) << 8 | UInt16(bytes[13]) == etherType
+        guard UInt16(bytes[12]) << 8 | UInt16(bytes[13]) == etherType else { return false }
+        switch receiveMode {
+        case .exactPeer:
+            return Array(bytes[0..<6]) == localMAC && Array(bytes[6..<12]) == peerMAC
+        case .anySourceToLocalOrBroadcast:
+            let destination = Array(bytes[0..<6])
+            let broadcast = [UInt8](repeating: 0xFF, count: 6)
+            return destination == localMAC || destination == broadcast
+        }
     }
 
     public static func deadlineHasExpired(deadline: UInt64, now: UInt64) -> Bool {
