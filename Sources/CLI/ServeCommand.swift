@@ -551,7 +551,7 @@ public enum ServeCommand {
         mtpAdapter: MTPDraftPrimitiveAdapter?,
         sampling: SamplingConfiguration = .greedy,
         onToken: (Int) throws -> Void,
-        onProgress: () -> Void = {}
+        onProgress: @escaping () -> Void = {}
     ) throws -> (tokens: [Int], finishReason: OpenAIFinishReason) {
         runtime.backend.beginSampling(.greedy)
         defer { runtime.backend.beginSampling(.greedy) }
