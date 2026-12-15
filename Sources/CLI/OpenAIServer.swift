@@ -10,6 +10,70 @@ public enum OpenAIServerError: Error, Equatable, Sendable {
     case socketFailed(String, Int32)
     case readTimeout
     case stopped
+    case cancelled
+}
+
+/// One cancellable OpenAI request. The HTTP server installs the current token
+/// in the request thread; the model-generation closure reads it and registers
+/// the transport abort handler. A disconnected client can then cancel the
+/// in-flight prefill/decode instead of leaving the single generation slot
+/// wedged until the model finishes work nobody is waiting for.
+public final class OpenAIGenerationCancellation: @unchecked Sendable {
+    private static let threadKey = "ttdd.openai.generationCancellation"
+    private let lock = NSLock()
+    private var cancelled = false
+    private var cancelHandler: (() -> Void)?
+
+    public init() {}
+
+    public var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    public func setCancelHandler(_ handler: @escaping () -> Void) {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            handler()
+            return
+        }
+        cancelHandler = handler
+        lock.unlock()
+    }
+
+    public func clearCancelHandler() {
+        lock.lock()
+        cancelHandler = nil
+        lock.unlock()
+    }
+
+    public func cancel() {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            return
+        }
+        cancelled = true
+        let handler = cancelHandler
+        lock.unlock()
+        handler?()
+    }
+
+    public static var current: OpenAIGenerationCancellation? {
+        Thread.current.threadDictionary.object(forKey: threadKey as NSString)
+            as? OpenAIGenerationCancellation
+    }
+
+    static func setCurrent(_ cancellation: OpenAIGenerationCancellation?) {
+        let dictionary = Thread.current.threadDictionary
+        if let cancellation {
+            dictionary.setObject(cancellation, forKey: threadKey as NSString)
+        } else {
+            dictionary.removeObject(forKey: threadKey as NSString)
+        }
+    }
 }
 
 public enum OpenAIFinishReason: String, Codable, Equatable, Sendable {
@@ -1282,6 +1346,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             return errorResponse(503, "Service Unavailable", "server stopped", type: "service_unavailable")
         case .socketFailed:
             return errorResponse(500, "Internal Server Error", "generation failed", type: "server_error")
+        case .cancelled:
+            return errorResponse(499, "Client Closed Request", "client disconnected", type: "cancelled")
         }
     }
 
@@ -1625,6 +1691,67 @@ struct OpenAIHTTPRequest: Equatable {
     }
 }
 
+private final class OpenAIClientDisconnectWatcher: @unchecked Sendable {
+    private let fd: Int32
+    private let cancellation: OpenAIGenerationCancellation
+    private let queue = DispatchQueue(label: "ttdd.openai.disconnect", qos: .utility)
+    private let done = DispatchGroup()
+    private let lock = NSLock()
+    private var stopped = false
+
+    init(fd: Int32, cancellation: OpenAIGenerationCancellation) {
+        self.fd = fd
+        self.cancellation = cancellation
+        done.enter()
+        queue.async { [self] in
+            watch()
+            done.leave()
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+        done.wait()
+    }
+
+    private var isStopped: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
+    }
+
+    private func watch() {
+        while !isStopped {
+            var descriptor = pollfd(
+                fd: fd, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
+            let result = Darwin.poll(&descriptor, 1, 200)
+            if result < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            if result == 0 { continue }
+            if descriptor.revents & Int16(POLLHUP | POLLERR) != 0 {
+                cancellation.cancel()
+                return
+            }
+            if descriptor.revents & Int16(POLLIN) != 0 {
+                var byte: UInt8 = 0
+                let count = Darwin.recv(fd, &byte, 1, MSG_PEEK)
+                if count == 0 {
+                    cancellation.cancel()
+                    return
+                }
+                if count < 0, errno != EINTR, errno != EAGAIN, errno != EWOULDBLOCK {
+                    cancellation.cancel()
+                    return
+                }
+            }
+        }
+    }
+}
+
 public final class OpenAIHTTPServer: @unchecked Sendable {
     private static let maxHeaderBytes = 128 * 1024
     private let router: OpenAIClusterRouter
@@ -1700,14 +1827,10 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         }
     }
 
-    public func acceptOne() throws {
-        let client: Int32
+    private func acceptClient() throws -> Int32 {
         while true {
             let accepted = Darwin.accept(listenFD, nil, nil)
-            if accepted >= 0 {
-                client = accepted
-                break
-            }
+            if accepted >= 0 { return accepted }
             if errno == EINTR { continue }
             lock.lock()
             let wasStopped = stopped
@@ -1715,6 +1838,27 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
             if wasStopped { throw OpenAIServerError.stopped }
             throw OpenAIServerError.socketFailed("accept", errno)
         }
+    }
+
+    /// Production accept loop: accepts connections while generation is in
+    /// progress and serves each one on its own thread. The model state itself
+    /// remains serialized by `OpenAIClusterRouter.sessionLock`, but status
+    /// probes stay responsive and queued clients can cancel when they leave.
+    public func acceptConnections() throws {
+        while true {
+            let client = try acceptClient()
+            Thread.detachNewThread { [self] in
+                handleClient(client)
+            }
+        }
+    }
+
+    public func acceptOne() throws {
+        let client = try acceptClient()
+        handleClient(client)
+    }
+
+    private func handleClient(_ client: Int32) {
         defer { _ = Darwin.close(client) }
         var yes: Int32 = 1
         _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
@@ -1733,6 +1877,13 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         } catch OpenAIServerError.socketFailed(_, _) {
             // A peer that resets while sending a request ends only its own connection.
             return
+        }
+        let cancellation = OpenAIGenerationCancellation()
+        OpenAIGenerationCancellation.setCurrent(cancellation)
+        let watcher = OpenAIClientDisconnectWatcher(fd: client, cancellation: cancellation)
+        defer {
+            watcher.stop()
+            OpenAIGenerationCancellation.setCurrent(nil)
         }
         var streamStarted = false
         do {
@@ -1757,10 +1908,15 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         } catch OpenAIServerError.socketFailed(let operation, let code)
             where code == EPIPE || code == ECONNRESET || code == ENOTCONN
         {
-            // A coding client that stops reading must not abort the cluster's
-            // ring collectives. Closing this one connection is enough.
+            // The client is gone. Abort the active request so the single
+            // generation slot returns to the next caller.
+            cancellation.cancel()
             _ = operation
             return
+        } catch {
+            cancellation.cancel()
+            FileHandle.standardError.write(
+                Data("client connection failed: \(String(describing: error))\n".utf8))
         }
     }
 

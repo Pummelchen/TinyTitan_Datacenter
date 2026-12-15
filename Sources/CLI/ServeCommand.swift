@@ -934,6 +934,14 @@ public enum ServeCommand {
                     },
                     applySampling: { samplingBox.set($0) },
                     generateMultimodal: { prompt, attachments, maxTokens, emit in
+                        let cancellation = OpenAIGenerationCancellation.current
+                        if cancellation?.isCancelled == true {
+                            throw OpenAIServerError.cancelled
+                        }
+                        cancellation?.setCancelHandler {
+                            try? runtime.coordinatedTransport.abort()
+                        }
+                        defer { cancellation?.clearCancelHandler() }
                         let prepared: (tokens: [Int], mediaPositions: [Int], mediaRows: [[Float]])
                         do {
                             prepared = try prepareMultimodalPrompt(
@@ -948,6 +956,9 @@ public enum ServeCommand {
                             throw OpenAIServerError.invalidRequest("invalid or unsupported media input")
                         }
                         let (promptIDs, mediaPositions, mediaRows) = prepared
+                        if cancellation?.isCancelled == true {
+                            throw OpenAIServerError.cancelled
+                        }
                         guard !promptIDs.isEmpty else {
                             throw OpenAIServerError.invalidRequest("prompt produced no tokens")
                         }
@@ -1063,9 +1074,19 @@ public enum ServeCommand {
                             )
                         } catch OpenAIServerError.socketFailed(let operation, let code) {
                             // A streaming client that stops reading must end only its own
-                            // connection; the router reports the failure on that stream.
+                            // connection. Abort the shared prefill/decode so the next
+                            // request is not queued behind work nobody is waiting for.
+                            if cancellation != nil {
+                                cancellation?.cancel()
+                                try? runtime.backend.resetForNewRequest()
+                                throw OpenAIServerError.cancelled
+                            }
                             throw OpenAIServerError.socketFailed(operation, code)
                         } catch {
+                            if cancellation?.isCancelled == true {
+                                try? runtime.backend.resetForNewRequest()
+                                throw OpenAIServerError.cancelled
+                            }
                             try lifecycle.fail(error)
                         }
                     }
@@ -1080,9 +1101,7 @@ public enum ServeCommand {
             print("TTDD OpenAI cluster server listening on http://\(options.host):\(server.port)")
             fflush(stdout)
             try lifecycle.run {
-                while true {
-                    try server.acceptOne()
-                }
+                try server.acceptConnections()
             }
             return
         }
@@ -1095,38 +1114,52 @@ public enum ServeCommand {
             var assembler = ServeControlAssembler()
             var sampling = SamplingConfiguration.greedy
             while true {
-                var frame = [Float](repeating: 0, count: controlFrameLength)
-                try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
-                switch try assembler.accept(frame) {
-                case .shutdown:
-                    return
-                case .incomplete:
-                    continue
-                case .sampling(let configuration):
-                    sampling = configuration
-                    continue
-                case .request(let request):
-                    let mediaEmbeddings = try broadcastMediaEmbeddings(
-                        positions: [], rows: [], promptCount: request.promptIDs.count,
-                        transport: runtime.coordinatedTransport, root: rootRank
-                    )
-                    _ = try withRequestWatchdog(
-                        lifecycle: lifecycle, timeoutSeconds: options.timeoutSeconds
-                    ) {
-                        try executeRequest(
-                            runtime: runtime,
-                            config: config,
-                            promptIDs: request.promptIDs,
-                            mediaEmbeddings: mediaEmbeddings,
-                            maxTokens: request.maxTokens,
-                            mtpDraftK: options.mtpDraftK,
-                            mtpAdapter: mtpAdapter,
-                            sampling: sampling,
-                            onToken: { _ in }
+                do {
+                    var frame = [Float](repeating: 0, count: controlFrameLength)
+                    try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
+                    switch try assembler.accept(frame) {
+                    case .shutdown:
+                        return
+                    case .incomplete:
+                        continue
+                    case .sampling(let configuration):
+                        sampling = configuration
+                        continue
+                    case .request(let request):
+                        let mediaEmbeddings = try broadcastMediaEmbeddings(
+                            positions: [], rows: [], promptCount: request.promptIDs.count,
+                            transport: runtime.coordinatedTransport, root: rootRank
                         )
+                        _ = try withRequestWatchdog(
+                            lifecycle: lifecycle, timeoutSeconds: options.timeoutSeconds
+                        ) {
+                            try executeRequest(
+                                runtime: runtime,
+                                config: config,
+                                promptIDs: request.promptIDs,
+                                mediaEmbeddings: mediaEmbeddings,
+                                maxTokens: request.maxTokens,
+                                mtpDraftK: options.mtpDraftK,
+                                mtpAdapter: mtpAdapter,
+                                sampling: sampling,
+                                onToken: { _ in }
+                            )
+                        }
                     }
+                } catch {
+                    // Rank 0 aborts the ring transport when a client
+                    // disconnects. Rejoin the control path on the next
+                    // request instead of exiting the worker process.
+                    FileHandle.standardError.write(
+                        Data("worker request interrupted; recovering: \(String(describing: error))\n".utf8))
+                    try? runtime.coordinatedTransport.abort()
+                    try? runtime.backend.resetForNewRequest()
+                    assembler = ServeControlAssembler()
+                    sampling = .greedy
+                    continue
                 }
             }
+        }
         }
     }
 
