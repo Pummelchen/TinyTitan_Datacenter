@@ -17,6 +17,10 @@ Two classes of host files are included:
   `audio-quiesce.sh` and `fan-keepalive.sh`.
 - **Raw-L2 BPF access**: `tinytitan-bpf-access.sh` and its LaunchDaemon, which
   keep `/dev/bpf*` at mode `0666` after reboots.
+- **Monitor telemetry agents**: per-node LaunchDaemons on nodes 2–4 that start
+  `ttdd-monitor --agent --rank N` automatically. The job uses a loopback SSH
+  command because macOS TCC denies a launchd-spawned process access to the
+  node user's `~/Downloads/TTDD` (the agent must read `run/ttdd-rank*.metrics.json`).
 
 The TTDD workload launcher remains [`start-ttdd.sh`](../../start-ttdd.sh) at the
 repository root. The node scripts here configure the TB4 link and boot-time
@@ -40,6 +44,8 @@ node/common/Library/LaunchDaemons/com.pummelchen.tinytitan-bpf-access.plist
 node/common/Library/LaunchAgents/com.pummelchen.tinytitan-ring-login.plist
 node/nodeN/usr/local/bin/tinytitan-ring.sh   (four non-interchangeable files)
 node/nodeN/usr/local/bin/tinytitan-ring-watchdog.sh (four non-interchangeable files)
+node/nodeN/Library/LaunchDaemons/com.pummelchen.tinytitan-monitor-agent.plist
+  (nodes 2-4; node-specific rank and account paths)
 ```
 
 The shared files were byte-identical on all four nodes. The per-node ring
@@ -64,6 +70,30 @@ session and calls the existing passwordless sudo ring bootstrap/kickstart. This
 is a post-login recovery path; the boot LaunchDaemon is the normal start path.
 The ring watchdog plist schedules a 60-second check; the audio/fan plists
 schedule their housekeeping at load and every 60 seconds.
+
+## Monitor agent auto-start
+
+The monitor telemetry agents are intentionally independent of `ttdd serve`.
+They run as node users and are `RunAtLoad` + `KeepAlive` LaunchDaemons. A direct
+launchd invocation as the node user is denied access to `~/Downloads/TTDD` by
+macOS TCC (verified by a temporary LaunchDaemon reading `run/` and receiving
+`Operation not permitted`), so each plist starts a loopback SSH client using the
+node's own key. The remote sshd session has the required access; the client
+execs `ttdd-monitor --agent --rank N` with logs under the node's
+`Downloads/TTDD/logs`. The remote command first removes any orphaned
+`ttdd-monitor` process, which avoids duplicates if an SSH session or prior agent
+survives a supervisor restart. This is a launch-only workaround; telemetry
+still uses raw TB4 L2.
+
+`start-ttdd.sh` detects the loaded
+`com.pummelchen.tinytitan-monitor-agent` LaunchDaemon and skips its older
+manual agent start/stop fallback. If the daemon is not installed, the fallback
+still launches agents as before.
+
+Node2 was rebooted on 2026-12-15 after the daemon was installed; the LaunchDaemon
+started the agent automatically (there were early `openFailed` retries while
+BPF/ring permissions were still settling, then the agent stayed running). The
+node1 monitor showed all four nodes and `n/a` for inactive prefill/decode rates.
 
 ## Boot-mode and ring-start verification
 

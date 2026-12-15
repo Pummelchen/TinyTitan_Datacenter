@@ -61,6 +61,12 @@ if [[ -z "$rank" ]]; then
   exit 1
 fi
 
+MONITOR_AGENT_LABEL="com.pummelchen.tinytitan-monitor-agent"
+MONITOR_AGENT_DAEMON_MANAGED=0
+if [[ "$rank" != "0" ]] && /bin/launchctl print "system/$MONITOR_AGENT_LABEL" >/dev/null 2>&1; then
+  MONITOR_AGENT_DAEMON_MANAGED=1
+fi
+
 LOG="$LOG_DIR/ttdd-rank${rank}.log"
 PIDFILE="$LOG_DIR/ttdd-rank${rank}.pid"
 AGENT_LOG="$LOG_DIR/ttdd-monitor-agent-rank${rank}.log"
@@ -173,7 +179,9 @@ stop_existing_agent() {
 }
 
 stop_existing
-stop_existing_agent
+if [[ "$MONITOR_AGENT_DAEMON_MANAGED" -eq 0 ]]; then
+  stop_existing_agent
+fi
 
 rm -f "$PIDFILE"
 : > "$LOG"
@@ -205,7 +213,11 @@ if [[ "$rank" == "0" ]]; then
   echo "endpoint: http://${BIND_HOST}:${PORT}/v1"
 fi
 
-if [[ "$rank" != "0" && -x "$MONITOR_BIN" && "${TTDD_MONITOR_AGENT:-1}" != "0" ]]; then
+if [[ "$MONITOR_AGENT_DAEMON_MANAGED" -eq 1 ]]; then
+  echo "telemetry agent rank $rank is managed by launchd"
+fi
+
+if [[ "$rank" != "0" && -x "$MONITOR_BIN" && "${TTDD_MONITOR_AGENT:-1}" != "0" && "$MONITOR_AGENT_DAEMON_MANAGED" -eq 0 ]]; then
   stop_existing_agent
   nohup "$MONITOR_BIN" --agent --rank "$rank" >> "$AGENT_LOG" 2>&1 &
   agent_pid=$!

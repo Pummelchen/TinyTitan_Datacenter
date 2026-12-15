@@ -35,6 +35,9 @@ node's TB4 addresses.
 | `common/Library/LaunchDaemons/com.pummelchen.audio-quiesce.plist` | `/Library/LaunchDaemons/` | `0644` | `04a0863a8c69ce6dca2601a4cae9ca18f9e1c31ac811b38af7d550e7935ea029` |
 | `common/Library/LaunchDaemons/com.pummelchen.fan-keepalive.plist` | `/Library/LaunchDaemons/` | `0644` | `f83de27b0df6cd9f08ec2277b49a1df6ad9ba295c7c3ec14f4c4337ddf51554e` |
 | `common/Library/LaunchAgents/com.pummelchen.tinytitan-ring-login.plist` | `/Library/LaunchAgents/` | `0644` | `c0d29d518421ab8619a29e2f988d51c5d76ac7bed19fe2fa7a4ec13df20d0bb1` |
+| `node2/Library/LaunchDaemons/com.pummelchen.tinytitan-monitor-agent.plist` | `/Library/LaunchDaemons/` | `0644` | `181e3942e7821ef9a93f8b6f0d6805a4931e746f07b2e834c4342c69dfc0b8f1` |
+| `node3/Library/LaunchDaemons/com.pummelchen.tinytitan-monitor-agent.plist` | `/Library/LaunchDaemons/` | `0644` | `13b89d90ba1e86a4ad231e800fcb6cc8d1c23c0d0bf53659a0b1f9ff3cf43c0e` |
+| `node4/Library/LaunchDaemons/com.pummelchen.tinytitan-monitor-agent.plist` | `/Library/LaunchDaemons/` | `0644` | `38fd89879e9e31cc0ba262aff02c98e4c541f6db5eb789bb11d0c94e49e94c74` |
 | `common/Library/LaunchDaemons/com.pummelchen.tinytitan-bpf-access.plist` | `/Library/LaunchDaemons/` | `0644` | `618649bc6b63e5bc100e5176c4f879ddb3f128386815b3c968001c3f3550ffc0` |
 
 ## What runs when
@@ -63,6 +66,18 @@ node's TB4 addresses.
   `/usr/local/bin/tinytitan-bpf-access.sh` at load and every 2 seconds to set
   the device nodes to `0666`. This was added after the 2026-12-15 node1 reboot
   caused `ttdd-monitor` to fail with `openFailed("en2", 13)`.
+- **Monitor telemetry agents:** `com.pummelchen.tinytitan-monitor-agent` is a
+  per-node LaunchDaemon on nodes 2–4. It must run the agent from an SSH session
+  because macOS TCC denies a launchd-spawned process access to
+  `~/Downloads/TTDD` (the agent must read `run/ttdd-rank*.metrics.json`). The
+  job is therefore `/usr/bin/ssh` to the node's own loopback address with the
+  node account's key, and the remote command kills any orphaned
+  `ttdd-monitor` agent before `exec`ing the new one. It is `RunAtLoad` +
+  `KeepAlive`; the agent restarts after a crash or SSH disconnect. This is a
+  launch-only workaround; telemetry still uses raw TB4 L2 and the monitor still
+  makes no SSH connections. `start-ttdd.sh` detects the loaded LaunchDaemon and
+  does not start or stop a second agent; if the daemon is not present, its
+  existing agent-launch fallback still applies.
 
 ## Install / restore
 
@@ -73,9 +88,13 @@ access:
    and `/Library/LaunchAgents`.
 2. Install **that node's** `nodeN/usr/local/bin/tinytitan-ring.sh`.
 3. Install **that node's** `nodeN/usr/local/bin/tinytitan-ring-watchdog.sh`.
-4. Keep owner `root:wheel` and the modes above; LaunchDaemons must be readable
+4. On nodes 2–4, install **that node's**
+   `nodeN/Library/LaunchDaemons/com.pummelchen.tinytitan-monitor-agent.plist`.
+   The node account needs its `~/.ssh/id_ed25519` public key in its own
+   `authorized_keys` and the loopback host key in `~/.ssh/known_hosts`.
+5. Keep owner `root:wheel` and the modes above; LaunchDaemons must be readable
    by launchd.
-5. Reboot into the desired login-window/GUI mode. Root is required for the mode
+6. Reboot into the desired login-window/GUI mode. Root is required for the mode
    change.
 
 Do not copy one node's ring or watchdog script over another's.

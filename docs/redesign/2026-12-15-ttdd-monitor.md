@@ -22,8 +22,9 @@ The monitor has two switchable views:
   via OSC 11, and restored on exit.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The header shows `TTDD Monitor v17`; `--version` prints
-the same value.
+or Wi-Fi for telemetry. The header shows `TTDD Monitor v18`; `--version` prints
+the same value. The per-node agent supervisors use a loopback SSH launch (not
+telemetry); that workaround is described below.
 
 The 2×2 grid is recomputed from the terminal size on every refresh. Panel widths
 split the available columns after the center gap; panel heights split the rows
@@ -35,8 +36,10 @@ not erase the right panel frame.
 ## Data path
 
 - Hardware and TTDD status are sampled locally on each node.
-- Nodes 2–4 run a headless agent (`ttdd-monitor --agent --rank N`), launched by
-  `start-ttdd.sh` after the TTDD process starts.
+- Nodes 2–4 run a headless agent (`ttdd-monitor --agent --rank N`) that
+  auto-starts from a per-node LaunchDaemon, independent of `ttdd serve`.
+  `start-ttdd.sh` skips its old agent start/stop fallback when that daemon is
+  loaded.
 - Node1 broadcasts small telemetry pulls on the dedicated TB4 interfaces `en2`
   and `en3`, using raw L2 frames with EtherType `0x88B6`. This is separate from
   the model transport's EtherType `0x88B5` and is handled by its own BPF
@@ -45,6 +48,10 @@ not erase the right panel frame.
   readings and their local TTDD live-metrics JSON. Nodes forward frames around
   the ring with a two-hop TTL; the monitor deduplicates by origin and sequence.
 - The pull is periodic; there is no automatic periodic sample push to node1.
+- Because macOS TCC blocks a launchd-spawned process from reading the node
+  user's `~/Downloads/TTDD`, the agent LaunchDaemon starts a loopback SSH
+  session to the node itself and execs the agent there. This is a launch
+  workaround only; no SSH or Wi-Fi carries telemetry data.
 
 Node1 reads its own row from local hardware and the local live-metrics file.
 
@@ -90,6 +97,30 @@ The monitor refreshes each node row after each pull. TTDD state remains in the
 metrics JSON, but the renderer now shows only integer PREFILL/DECODE token
 rates, not a state or stale-age line.
 
+## Live-data rules (v18)
+
+A metrics snapshot is used only when all of the following hold:
+
+- the metrics file was updated within 3 seconds;
+- its writer PID is still alive (checked with `kill(pid, 0)`);
+- its state is `prefill` or `decode` (an active request).
+
+A fresh idle file from a live service is not shown: when no request is active
+the renderer displays `n/a`, and the last request's rates do not persist in the
+PREFILL/DECODE lines. During prefill DECODE is `n/a`; during decode both the
+current decode rate and the completed prefill rate are shown. Dead processes
+and stale files are ignored even if the file is syntactically valid.
+
+Remote telemetry has a receive-age timeout of `max(2.5 s, 3 × poll interval)`.
+If an agent stops answering, its hardware values, rates, and reporting count
+become unavailable instead of freezing at the last frame. The monitor's local
+row reads the local file directly; remote rows receive the agent's local
+snapshot, so both paths use the same freshness/state/process checks.
+
+The node-side agent auto-start and TCC workaround are documented in
+[Node boot and TB4Net bootstrap scripts](2026-12-15-node-boot-scripts.md) and
+`node/README.md`.
+
 ## ANE indicator verification (2026-12-15)
 
 A standalone CoreML ANE benchmark was run on node1 with every executable op
@@ -117,9 +148,12 @@ Build:
 swift build --configuration release --product ttdd-monitor
 ```
 
-Install on the nodes as `~/Downloads/TTDD/bin/ttdd-monitor`. `start-ttdd.sh`
-starts `ttdd-monitor --agent --rank N` on ranks 1–3; it is not run on node1
-because node1's monitor reads its own row locally.
+Install on the nodes as `~/Downloads/TTDD/bin/ttdd-monitor`. The agents on
+ranks 1–3 are started by the per-node
+`com.pummelchen.tinytitan-monitor-agent` LaunchDaemon described in
+`node/README.md`; they are not run on node1 because node1's monitor reads its own
+row locally. `start-ttdd.sh` keeps a fallback start path only when that daemon
+is absent.
 
 Run the four-panel view on node1:
 
@@ -141,7 +175,7 @@ Useful options:
 | `--once` | off | print one frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
-| `--version` | — | print `TTDD Monitor v17` and exit |
+| `--version` | — | print `TTDD Monitor v18` and exit |
 | `--no-color` | off | disable ANSI green |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 
@@ -155,8 +189,13 @@ alternate screen and restores the terminal on exit.
 - The TB4 telemetry protocol is intentionally separate from the model ring and
   is small (one pull plus up to four sample frames per interval). It does not
   carry model traffic.
-- The agents must be running for nodes 2–4; `start-ttdd.sh` arranges this.
-  A node with no agent or no reachable ring path shows unavailable gauge data.
+- The agents must be running for nodes 2–4. The LaunchDaemons start them
+  automatically; the `start-ttdd.sh` fallback handles a node where the daemon is
+  not installed. A node with no agent, no reachable ring path, or stale
+  telemetry shows unavailable gauge data.
+- An upgraded monitor binary requires a restart of the interactive node1
+  process; a monitor already running before the binary replacement keeps the
+  old process image.
 - CPU/GPU/ANE power counters are not shown. ANE power remains an internal input
   to the ANE utilization fallback when PMP residency is unavailable; when a
   counter is withheld, the line shows the available utilization rather than
