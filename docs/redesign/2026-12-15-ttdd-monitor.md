@@ -22,15 +22,15 @@ instance runs on node1 and displays four labelled node panels:
 
 The monitor has two switchable views:
 
-- **NOW**: framed current gauges for the five metrics with a fixed 100% ceiling
-  (P-CPU, E-CPU, GPU, TB4, SSD). Each gauge has 20 cells in 5% steps. ANE power,
-  prefill/decode tokens per second, RAM and swap are text.
+- **NOW**: GPU gauge first, then ANE power text, P-CPU and E-CPU gauges, RAM
+  text, SSD gauge, and TB4Net gauge last. Below those are the Prefill, Decode,
+  and Swap text rows. Each gauge has 20 cells in 5% steps.
 - **HISTORY**: a large vertical-bar chart of the last five minutes for one
   selected 100%-ceiling metric per node, with a current-values summary line and
   the same text readouts. Keys `1`–`5` select P-CPU, E-CPU, GPU, TB4, or SSD.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The header shows `TTDD Monitor v3`; `--version` prints
+or Wi-Fi for telemetry. The header shows `TTDD Monitor v4`; `--version` prints
 the same value.
 
 The 2×2 grid is recomputed from the terminal size on every refresh. Panel widths
@@ -123,7 +123,7 @@ Useful options:
 | `--once` | off | print one frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd` |
-| `--version` | — | print `TTDD Monitor v3` and exit |
+| `--version` | — | print `TTDD Monitor v4` and exit |
 | `--no-color` | off | disable ANSI green |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 
