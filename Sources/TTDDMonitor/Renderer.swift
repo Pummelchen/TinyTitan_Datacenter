@@ -84,7 +84,7 @@ struct NodeHistory {
 
 enum MonitorRenderer {
     static func colorize(_ text: String, enabled: Bool) -> String {
-        enabled ? "\u{1B}[92m\(text)\u{1B}[0m" : text
+        enabled ? "\u{1B}[92m\(text)\u{1B}[0m" + Terminal.blackBackground : text
     }
 
     private struct GaugeStyle {
@@ -569,7 +569,7 @@ enum MonitorRenderer {
         let rateText = rateGBs >= 9.995
             ? String(format: "%.1fGB/s", rateGBs)
             : String(format: "%.2fGB/s", rateGBs)
-        return String(format: "%@ %.1f%%", rateText, ratio * 100)
+        return String(format: "%@ %.0f%%", rateText, ratio * 100)
     }
 
     private static func ssdValue(display: NodeDisplay, options: MonitorRenderOptions) -> String {
@@ -578,7 +578,7 @@ enum MonitorRenderer {
         }
         let rate = hardware.ssdReadBytesPerSecond
         let ratio = options.ssdMaxBytesPerSecond > 0 ? rate / options.ssdMaxBytesPerSecond : 0
-        return String(format: "%.2fGB/s %.1f%%", rate / 1_000_000_000.0, ratio * 100)
+        return String(format: "%.2fGB/s %.0f%%", rate / 1_000_000_000.0, ratio * 100)
     }
 
     private static func ramGauge(display: NodeDisplay) -> Double? {
