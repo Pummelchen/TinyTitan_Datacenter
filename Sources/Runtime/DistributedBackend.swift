@@ -4598,15 +4598,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         guard batchSize > 0, batchSize == allRoutes.count else {
             throw DistributedBackendError.invalidShape("routedQ4BatchPartial")
         }
-        if anePrefillActive, anePrefillRegistry != nil {
-            // Routed-expert gate/up are owner-required ANE stages. There is no
-            // verified per-(layer, expert) partition interface in this path yet,
-            // so refuse the Metal Q4 fallback instead of silently violating the
-            // placement contract.
-            throw DistributedBackendError.anePartitionMissing(
-                layer: layer, stage: "routed.expert.gate/up"
-            )
-        }
+        // Owner decision 2026-12-15: routed-expert gate/up may remain on the
+        // Metal Q4 path; no per-(layer, expert) ANE interface is required.
         if expertQ3Store != nil {
             var sliceByExpert: [Int: DistributedRoutedSlice] = [:]
             for s in uniqueSlices { sliceByExpert[s.route.expertID] = s }
