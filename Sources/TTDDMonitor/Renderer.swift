@@ -440,7 +440,9 @@ enum MonitorRenderer {
             String(format: "%.0f", value)
         }
         let prefillRate = metrics.map { rateText($0.file.prefillTokPerSec) } ?? "n/a"
-        let decodeRate = metrics.map { rateText($0.file.decodeTokPerSec) } ?? "n/a"
+        let decodeRate = metrics.flatMap { snapshot in
+            snapshot.file.state == "decode" ? rateText(snapshot.file.decodeTokPerSec) : nil
+        } ?? "n/a"
         let rateWidth = max(prefillRate.count, decodeRate.count)
         func line(label: String, rate: String) -> String {
             fit(" " + pad(label, 8) + padLeading(rate, rateWidth) + " tok/s", width: inner)

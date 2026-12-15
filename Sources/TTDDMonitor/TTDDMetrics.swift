@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct TTDDMetricsFile: Codable, Sendable {
@@ -24,6 +25,26 @@ struct TTDDMetricsSnapshot: Sendable {
 
     var isFresh: Bool {
         ageSeconds < 3.0
+    }
+
+    var isActiveRequest: Bool {
+        file.state == "prefill" || file.state == "decode"
+    }
+
+    var isProcessAlive: Bool {
+        guard file.pid > 0 else { return false }
+        if kill(pid_t(file.pid), 0) == 0 {
+            return true
+        }
+        return errno == EPERM
+    }
+
+    /// A metrics file is usable only while the writing TTDD process is alive
+    /// and actively prefill/decode decoding. Once a request finishes the
+    /// writer keeps a fresh idle file with the previous rates, and a crashed
+    /// process leaves an old file behind; neither is live data.
+    var isLive: Bool {
+        isFresh && isProcessAlive && isActiveRequest
     }
 }
 
@@ -59,7 +80,8 @@ final class TTDDMetricsReader {
             return nil
         }
         let age = max(0, Date().timeIntervalSince1970 - file.updatedAt)
-        return TTDDMetricsSnapshot(file: file, ageSeconds: age)
+        let snapshot = TTDDMetricsSnapshot(file: file, ageSeconds: age)
+        return snapshot.isLive ? snapshot : nil
     }
 
     private func decoder() -> JSONDecoder {

@@ -250,6 +250,7 @@ func runMonitor(_ options: MonitorOptions) throws {
 
     let historyCapacity = max(
         2, Int(ceil(options.historySeconds / options.intervalSeconds)))
+    let remoteStaleAfter = max(2.5, options.intervalSeconds * 3.0)
     var histories = (0..<4).map { _ in NodeHistory(capacity: historyCapacity) }
     var view = options.view
     var historyMetric = options.historyMetric
@@ -271,12 +272,13 @@ func runMonitor(_ options: MonitorOptions) throws {
             )
         ]
         for rank in 1...3 {
-            if let latest = collector.latest(rank: rank) {
-                let metrics = latest.telemetry.ttdd.map { file in
-                    TTDDMetricsSnapshot(
+            if let latest = collector.latest(rank: rank), latest.age <= remoteStaleAfter {
+                let metrics = latest.telemetry.ttdd.flatMap { file -> TTDDMetricsSnapshot? in
+                    let snapshot = TTDDMetricsSnapshot(
                         file: file,
                         ageSeconds: max(0, now.timeIntervalSince1970 - file.updatedAt)
                     )
+                    return snapshot.isLive ? snapshot : nil
                 }
                 displays.append(
                     NodeDisplay(
