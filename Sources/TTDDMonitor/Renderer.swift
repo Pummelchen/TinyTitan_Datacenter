@@ -101,7 +101,9 @@ enum MonitorRenderer {
         rows: Int,
         options: MonitorRenderOptions
     ) -> [String] {
-        let width = max(20, columns)
+        // Leave the final terminal column unused: the per-line clear-to-EOL
+        // escape at the end of a full-width line would erase the right frame.
+        let width = max(20, columns - 1)
         let gap = 1
         let chromeRows = 4
         let available = max(0, rows - chromeRows)
