@@ -13,13 +13,17 @@ private final class GroupMOETask: @unchecked Sendable {
     let semaphore = DispatchSemaphore(value: 0)
     private let body: () throws -> [Float]
     var result: Result<[Float], Error>?
+    var startedAt: UInt64 = 0
+    var endedAt: UInt64 = 0
 
     init(body: @escaping () throws -> [Float]) {
         self.body = body
     }
 
     func run() {
+        startedAt = DispatchTime.now().uptimeNanoseconds
         result = Result { try body() }
+        endedAt = DispatchTime.now().uptimeNanoseconds
         semaphore.signal()
     }
 }
@@ -246,12 +250,17 @@ public final class DistributedBatchExecutor {
         if pipelineRequested {
             let configuredGroup = Int(ProcessInfo.processInfo.environment["TTDD_ANE_TOKEN_GROUP"] ?? "32") ?? 32
             let groupSize = max(1, min(configuredGroup, max(1, batchSize / 2)))
+            let pipelineProfile =
+                ProcessInfo.processInfo.environment["TTDD_ANE_TOKEN_PIPELINE_PROFILE"] == "1"
+            let layerProfileStart = pipelineProfile ? DispatchTime.now().uptimeNanoseconds : 0
+            let downStart = DispatchTime.now().uptimeNanoseconds
             let down = try backend.beginFusedPrefillHC(
                 layer: layer,
                 residuals: residuals,
                 attnNormalized: attnReads.map(\.normalized),
                 attnBlockOutputs: attnOuts
             )
+            let downEnd = DispatchTime.now().uptimeNanoseconds
             attnResiduals = down.attentionResiduals
             if layer == 0 {
                 backend.clearPrefetchPool()
@@ -262,12 +271,23 @@ public final class DistributedBatchExecutor {
             var previousStart = 0
             var previousCount = 0
             var groupStart = 0
+            var hcIntervals: [(UInt64, UInt64)] = []
+            var jobIntervals: [(UInt64, UInt64)] = []
+            if pipelineProfile {
+                hcIntervals.reserveCapacity(batchSize / groupSize + 1)
+                jobIntervals.reserveCapacity(batchSize / groupSize + 1)
+            }
             do {
                 while groupStart < batchSize {
                     let count = min(groupSize, batchSize - groupStart)
+                    let hcStart = DispatchTime.now().uptimeNanoseconds
                     let hc = try backend.fusedPrefillHCGroup(
                         layer: layer, start: groupStart, count: count
                     )
+                    let hcEnd = DispatchTime.now().uptimeNanoseconds
+                    if pipelineProfile {
+                        hcIntervals.append((hcStart, hcEnd))
+                    }
                     var groupInputs: [[Float]] = []
                     var groupRoutes: [[UnshardedRoute]] = []
                     groupInputs.reserveCapacity(count)
@@ -289,6 +309,9 @@ public final class DistributedBatchExecutor {
                         job.semaphore.wait()
                         guard let result = job.result else {
                             throw DistributedBackendError.invalidShape("token-pipeline MoE result missing")
+                        }
+                        if pipelineProfile {
+                            jobIntervals.append((job.startedAt, job.endedAt))
                         }
                         let out = try result.get()
                         flatMoEPartial.replaceSubrange(
@@ -319,6 +342,9 @@ public final class DistributedBatchExecutor {
                     guard let result = job.result else {
                         throw DistributedBackendError.invalidShape("token-pipeline MoE result missing")
                     }
+                    if pipelineProfile {
+                        jobIntervals.append((job.startedAt, job.endedAt))
+                    }
                     let out = try result.get()
                     flatMoEPartial.replaceSubrange(
                         (previousStart * Self.hiddenDim)..<((previousStart + previousCount) * Self.hiddenDim),
@@ -333,6 +359,22 @@ public final class DistributedBatchExecutor {
                 throw error
             }
             mlpReads = orderedReads
+            if pipelineProfile {
+                func relative(_ value: UInt64) -> String {
+                    String(format: "%.2f", Double(value &- layerProfileStart) / 1_000_000.0)
+                }
+                let hcText = hcIntervals.map { "[\(relative($0.0)),\(relative($0.1))]" }.joined()
+                let jobText = jobIntervals.map { "[\(relative($0.0)),\(relative($0.1))]" }.joined()
+                print(
+                    String(
+                        format: "[ANE-TOKEN-PIPELINE layer=%d batch=%d group=%d down=%.2f hc=%@ jobs=%@]",
+                        layer, batchSize, groupSize,
+                        Double(downEnd &- downStart) / 1_000_000.0,
+                        hcText, jobText
+                    )
+                )
+                fflush(stdout)
+            }
         } else {
             let fusedBatch = try backend.hcWriteReadRouterBatch(
                 layer: layer,
