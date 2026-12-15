@@ -3003,6 +3003,180 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
     }
 
+    // MARK: - Fused ANE/GPU token pipeline
+
+    public var canUseFusedTokenPipeline: Bool {
+        anePrefillBatchRouter != nil && !ANEPrefillBatchRouterEngine.strictExactMetalParity
+    }
+
+    public struct FusedPrefillHCDown: Sendable {
+        public let attentionResiduals: [[Float16]]
+        public let normalized: [[Float]]
+    }
+
+    public struct FusedPrefillHCGroup: Sendable {
+        public let mlpInputs: [[Float]]
+        public let routerLogits: [[Float]]
+    }
+
+    /// Pipelined fused-HC entry: run the GPU down projection for every token,
+    /// then return the attention residuals and normalized MLP inputs. The
+    /// per-token ANE work is launched later in token groups by
+    /// `fusedPrefillHCGroup`, allowing it to overlap a GPU MoE group for the
+    /// previous tokens.
+    public func beginFusedPrefillHC(
+        layer: Int,
+        residuals: [[Float16]],
+        attnNormalized: [[Float]],
+        attnBlockOutputs: [[Float]]
+    ) throws -> FusedPrefillHCDown {
+        let batchSize = residuals.count
+        guard batchSize > 0, batchSize <= Self.maxBatchTokens,
+            attnNormalized.count == batchSize, attnBlockOutputs.count == batchSize
+        else {
+            throw DistributedBackendError.invalidShape("beginFusedPrefillHC")
+        }
+        guard anePrefillActive, let aneBatch = anePrefillBatchRouter,
+            !ANEPrefillBatchRouterEngine.strictExactMetalParity,
+            anePrefillBatchBandwidthBudgetAllows()
+        else {
+            throw ANEPrefillError.invalidInput
+        }
+        _ = aneBatch
+        activeExpertLayer = layer
+        let wide = configuration.hcStreams * configuration.hiddenDim
+        let attnPrefix = try hcPrefix(layer: layer, phase: .attention)
+        let mlpPrefix = try hcPrefix(layer: layer, phase: .mlp)
+        let mlpNorm = try bf16Buffer(named: mlpPrefix + ".hc_norm", shape: [UInt64(wide)], label: "hc_norm")
+        let downWeight = try q8WeightBuffer(
+            named: mlpPrefix + ".input_mix_weight_down.weight",
+            shape: [UInt64(configuration.hcLowRank), UInt64(wide)],
+            logicalRange: nil, logicalDimension: 0,
+            expectedBytes: configuration.hcLowRank * (wide / 64) * 68
+        )
+        let injectRecord = try denseWeightBuffer(
+            named: attnPrefix + ".block_inject_weight.weight",
+            shape: [UInt64(configuration.hcStreams), UInt64(wide)],
+            logicalRange: nil, logicalDimension: 0,
+            q8ExpectedBytes: configuration.hcStreams * (wide / 64) * 68,
+            label: "batch block inject weight"
+        )
+        let injectWeight = injectRecord.buffer
+        let injectIsBF16 = injectRecord.isBF16
+        let pb = try ensurePrefillBatchScratchBuffers()
+        let wideBuf = pb.wide
+        let attnNormBuf = pb.attnNorm
+        let blockOutBuf = pb.blockOut
+        let logitsBuf = pb.logits
+        let mlpNormBuf = pb.mlpNorm
+        let downBuf = pb.down
+
+        let widePtr = wideBuf.contents().bindMemory(to: Float.self, capacity: batchSize * wide)
+        let anPtr = attnNormBuf.contents().bindMemory(to: Float.self, capacity: batchSize * wide)
+        let boPtr = blockOutBuf.contents().bindMemory(to: Float.self, capacity: batchSize * configuration.hiddenDim)
+        for t in 0..<batchSize {
+            let wBase = t * wide
+            for i in 0..<wide {
+                widePtr[wBase + i] = Float(residuals[t][i])
+                anPtr[wBase + i] = Float(Float16(attnNormalized[t][i]))
+            }
+            let dBase = t * configuration.hiddenDim
+            for i in 0..<configuration.hiddenDim {
+                boPtr[dBase + i] = attnBlockOutputs[t][i]
+            }
+        }
+        try gpu("hc.write_down_batch") { command in
+            try encodeDenseGEMM(
+                isBF16: injectIsBF16, commandBuffer: command,
+                weights: injectWeight, x: attnNormBuf, y: logitsBuf,
+                rows: configuration.hcStreams, cols: wide, tokenCount: batchSize
+            )
+            try MetalOps.encodeHCWriteInjectLogitsBatch(
+                context: context, commandBuffer: command,
+                wide: wideBuf, blockOut: blockOutBuf, logits: logitsBuf,
+                hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams, batchSize: batchSize
+            )
+            try MetalOps.encodeHCGroupedRMSNormBatch(
+                context: context, commandBuffer: command,
+                wide: wideBuf, gammaBF16: mlpNorm, out: mlpNormBuf,
+                hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams,
+                batchSize: batchSize, roundToFP16: true
+            )
+            try MetalOps.encodeInlineQ8GEMM(
+                context: context, commandBuffer: command,
+                tiles: downWeight, x: mlpNormBuf, y: downBuf,
+                rows: configuration.hcLowRank, cols: wide, tokenCount: batchSize
+            )
+            try MetalOps.encodeHCSiLUScaleFP16(
+                context: context, commandBuffer: command,
+                data: downBuf, count: batchSize * configuration.hcLowRank,
+                streams: configuration.hcStreams
+            )
+        }
+        let wideValues = floats(wideBuf, count: batchSize * wide)
+        let normValues = floats(mlpNormBuf, count: batchSize * wide)
+        let residualsOut = (0..<batchSize).map { t in
+            let base = t * wide
+            return [Float16](unsafeUninitializedCapacity: wide) { buf, count in
+                for i in 0..<wide { buf[i] = Float16(wideValues[base + i]) }
+                count = wide
+            }
+        }
+        let normalized = (0..<batchSize).map { t in
+            let base = t * wide
+            return [Float](unsafeUninitializedCapacity: wide) { buf, count in
+                for i in 0..<wide { buf[i] = Float(Float16(normValues[base + i])) }
+                count = wide
+            }
+        }
+        return FusedPrefillHCDown(attentionResiduals: residualsOut, normalized: normalized)
+    }
+
+    /// Run the ANE fused HC-up/read-mix/router for one token group. This reads
+    /// the buffers prepared by `beginFusedPrefillHC` and does not touch any GPU
+    /// command queue, so it can overlap a GPU MoE group for earlier tokens.
+    public func fusedPrefillHCGroup(
+        layer: Int, start: Int, count: Int
+    ) throws -> FusedPrefillHCGroup {
+        guard anePrefillActive, let engine = anePrefillBatchRouter,
+            !ANEPrefillBatchRouterEngine.strictExactMetalParity,
+            count > 0, start >= 0, start + count <= Self.maxBatchTokens,
+            let pb = prefillBatchScratchBuffers
+        else {
+            throw ANEPrefillError.invalidInput
+        }
+        let downBuf = pb.down
+        let normBuf = pb.mlpNorm
+        let downPtr = UnsafePointer(
+            downBuf.contents().assumingMemoryBound(to: Float.self)
+        ).advanced(by: start * configuration.hcLowRank)
+        let normPtr = UnsafePointer(
+            normBuf.contents().assumingMemoryBound(to: Float.self)
+        ).advanced(by: start * configuration.hcStreams * configuration.hiddenDim)
+        var hcOut = [Float](repeating: 0, count: count * configuration.hiddenDim)
+        var router = [Float](repeating: 0, count: count * 512)
+        try hcOut.withUnsafeMutableBufferPointer { hcBuffer in
+            try router.withUnsafeMutableBufferPointer { routerBuffer in
+                try engine.executeBatch(
+                    layer: layer,
+                    batchSize: count,
+                    downPtr: downPtr,
+                    mlpNormPtr: normPtr,
+                    hcOutPtr: hcBuffer.baseAddress!,
+                    routerOutPtr: routerBuffer.baseAddress!
+                )
+            }
+        }
+        let hidden = configuration.hiddenDim
+        let inputs = (0..<count).map { t in
+            Array(hcOut[t * hidden..<(t + 1) * hidden])
+        }
+        let logits = (0..<count).map { t in
+            Array(router[t * 512..<(t + 1) * 512])
+        }
+        return FusedPrefillHCGroup(mlpInputs: inputs, routerLogits: logits)
+    }
+
     public func routedAndSharedPartial(
         layer: Int, input: [Float], slices: [DistributedRoutedSlice], sharedSlice: ExpertSlice
     ) throws -> [Float] {
