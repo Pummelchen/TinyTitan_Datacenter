@@ -87,6 +87,17 @@ static bool cf_string_has_prefix(CFStringRef string, const char *prefix) {
     return strncmp(buffer, prefix, strlen(prefix)) == 0;
 }
 
+static bool cf_string_contains(CFStringRef string, const char *needle) {
+    char buffer[256];
+    if (string == NULL || needle == NULL) {
+        return false;
+    }
+    if (!CFStringGetCString(string, buffer, (CFIndex)sizeof(buffer), kCFStringEncodingUTF8)) {
+        return false;
+    }
+    return strstr(buffer, needle) != NULL;
+}
+
 static double number_as_double(CFTypeRef value) {
     double result = 0.0;
     if (value == NULL || CFGetTypeID(value) != CFNumberGetTypeID()) {
@@ -143,6 +154,17 @@ static bool select_io_report_channels(CFMutableDictionaryRef channels) {
                 || cf_string_equals(channel, "PCPU")
                 || cf_string_equals(channel, "GPU Energy")
                 || cf_string_equals(channel, "ANE"))) {
+            keep = true;
+        }
+        if (cf_string_has_prefix(group, "PMP")
+            && cf_string_contains(subgroup, "Floor")
+            && cf_string_contains(channel, "ANE")) {
+            keep = true;
+        }
+        if (cf_string_equals(group, "AMC Stats")
+            && cf_string_equals(subgroup, "Perf Counters")
+            && cf_string_has_prefix(channel, "ANE")
+            && !cf_string_contains(channel, "DCS")) {
             keep = true;
         }
         if (keep) {
@@ -233,6 +255,31 @@ static double active_ratio(CFDictionaryRef item) {
     return total > 0 ? (double)active / (double)total : 0.0;
 }
 
+static double ane_floor_active_ratio(CFDictionaryRef item) {
+    int32_t state_count = IOReportStateGetCount(item);
+    int64_t active = 0;
+    int64_t total = 0;
+    for (int32_t i = 0; i < state_count; i++) {
+        CFStringRef name = IOReportStateGetNameForIndex(item, i);
+        int64_t residency = IOReportStateGetResidency(item, i);
+        if (residency <= 0) {
+            continue;
+        }
+        total += residency;
+        if (!cf_string_equals(name, "OFF")
+            && !cf_string_equals(name, "IDLE")
+            && !cf_string_equals(name, "DOWN")
+            && !cf_string_equals(name, "SLEEP")
+            && !cf_string_equals(name, "VMIN")
+            && !cf_string_equals(name, "F1")
+            && !cf_string_equals(name, "F2")
+            && !cf_string_equals(name, "0%")) {
+            active += residency;
+        }
+    }
+    return total > 0 ? (double)active / (double)total : -1.0;
+}
+
 static void sample_io_report(IOReportSampler *sampler, TTDMonitorNativeSample *sample) {
     uint64_t now = monotonic_ns();
     if (sampler->previous_sample == NULL || now <= sampler->previous_ns) {
@@ -262,6 +309,10 @@ static void sample_io_report(IOReportSampler *sampler, TTDMonitorNativeSample *s
     double pcpu_usage = 0.0;
     uint64_t ecpu_count = 0;
     uint64_t pcpu_count = 0;
+    double ane_pmp_ratio = 0.0;
+    bool ane_pmp_seen = false;
+    double ane_bytes = 0.0;
+    bool ane_bytes_seen = false;
     for (CFIndex i = 0; i < CFArrayGetCount(channels); i++) {
         CFDictionaryRef item = (CFDictionaryRef)CFArrayGetValueAtIndex(channels, i);
         CFStringRef group = IOReportChannelGetGroup(item);
@@ -276,6 +327,25 @@ static void sample_io_report(IOReportSampler *sampler, TTDMonitorNativeSample *s
             } else if (cf_string_has_prefix(channel, "ECPU")) {
                 ecpu_usage += ratio;
                 ecpu_count++;
+            }
+        } else if (cf_string_has_prefix(group, "PMP")
+            && cf_string_contains(subgroup, "Floor")
+            && cf_string_contains(channel, "ANE")) {
+            double ratio = ane_floor_active_ratio(item);
+            if (ratio >= 0.0) {
+                ane_pmp_seen = true;
+                if (ratio > ane_pmp_ratio) {
+                    ane_pmp_ratio = ratio;
+                }
+            }
+        } else if (cf_string_equals(group, "AMC Stats")
+            && cf_string_equals(subgroup, "Perf Counters")
+            && cf_string_has_prefix(channel, "ANE")
+            && !cf_string_contains(channel, "DCS")) {
+            ane_bytes_seen = true;
+            int64_t bytes = IOReportSimpleGetIntegerValue(item, 0);
+            if (bytes > 0) {
+                ane_bytes += (double)bytes;
             }
         } else if (cf_string_equals(group, "Energy Model")) {
             CFStringRef unit = IOReportChannelGetUnitLabel(item);
@@ -297,6 +367,14 @@ static void sample_io_report(IOReportSampler *sampler, TTDMonitorNativeSample *s
     }
     if (ecpu_count > 0) {
         sample->ecpu_usage = ecpu_usage / (double)ecpu_count;
+    }
+    if (ane_pmp_seen) {
+        sample->ane_utilization = ane_pmp_ratio;
+        sample->ane_utilization_available = true;
+    }
+    if (ane_bytes_seen && seconds > 0.0) {
+        sample->ane_bandwidth_gb_s = ane_bytes / seconds / 1000000000.0;
+        sample->ane_bandwidth_available = true;
     }
     sample->io_report_available = true;
     CFRelease(delta);

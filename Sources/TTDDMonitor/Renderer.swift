@@ -11,6 +11,7 @@ enum HistoryMetric: String, CaseIterable, Sendable {
     case gpu
     case tb4
     case ssd
+    case ane
 
     var title: String {
         switch self {
@@ -19,6 +20,7 @@ enum HistoryMetric: String, CaseIterable, Sendable {
         case .gpu: return "GPU"
         case .tb4: return "TB4"
         case .ssd: return "SSD"
+        case .ane: return "ANE"
         }
     }
 }
@@ -31,6 +33,7 @@ struct MonitorRenderOptions {
     let color: Bool
     let view: MonitorView
     let historyMetric: HistoryMetric
+    let aneMaxGBs: Double
 }
 
 struct NodeDisplay {
@@ -152,7 +155,7 @@ enum MonitorRenderer {
         }.count
         lines.append(String(repeating: "─", count: width))
         let controls = options.view == .history
-            ? "1 P-CPU  2 E-CPU  3 GPU  4 TB4Net  5 SSD  |  n NOW  h 5m  r reset  q quit"
+            ? "1 P-CPU  2 E-CPU  3 GPU  4 TB4Net  5 SSD  6 ANE  |  n NOW  h 5m  r reset  q quit"
             : "n NOW  h 5m  r reset  q quit"
         lines.append(
             fit(
@@ -205,8 +208,13 @@ enum MonitorRenderer {
                 inner: inner,
                 style: gaugeStyle
             ))
-            content.append(textMetricLine(
-                label: "ANE", value: aneValue(display: display), inner: inner))
+            content.append(gaugeLine(
+                label: "ANE",
+                value: aneValue(display: display, options: options),
+                ratio: aneGauge(display: display, options: options),
+                inner: inner,
+                style: gaugeStyle
+            ))
             content.append(gaugeLine(
                 label: "P-CPU",
                 value: cpuValue(display: display, keyPath: \.pcpuUsage, power: \.pcpuPower),
@@ -255,15 +263,13 @@ enum MonitorRenderer {
                 metric: options.historyMetric, display: display, history: history,
                 options: options)
             content.append(textMetricLine(label: spec.label, value: spec.value, inner: inner))
-            let chartRows = max(1, contentRows - 7)
+            let chartRows = max(1, contentRows - 6)
             let chartWidth = max(1, inner - 1)
             let charts = Sparkline.renderRows(
                 values: spec.history, width: chartWidth, scale: spec.scale, rows: chartRows)
             for chart in charts {
                 content.append(fit(" " + chart, width: inner))
             }
-            content.append(textMetricLine(
-                label: "ANE", value: aneValue(display: display), inner: inner))
             content.append(textMetricLine(
                 label: "PREFILL",
                 value: metrics.map { prefillValue(file: $0.file) } ?? "n/a",
@@ -329,6 +335,7 @@ enum MonitorRenderer {
         }
         let parts = [
             "GPU " + percent(gpuGauge(display: display)),
+            "ANE " + percent(aneGauge(display: display, options: options)),
             "P-CPU " + percent(cpuGauge(display: display, keyPath: \.pcpuUsage)),
             "E-CPU " + percent(cpuGauge(display: display, keyPath: \.ecpuUsage)),
             "SSD " + percent(ssdGauge(display: display, options: options)),
@@ -377,6 +384,10 @@ enum MonitorRenderer {
             return HistorySpec(
                 label: "SSD", value: ssdValue(display: display, options: options),
                 history: history.ssd.values, scale: 1.0)
+        case .ane:
+            return HistorySpec(
+                label: "ANE", value: aneValue(display: display, options: options),
+                history: history.ane.values, scale: 1.0)
         }
     }
 
@@ -475,11 +486,26 @@ enum MonitorRenderer {
             : percentage
     }
 
-    private static func aneValue(display: NodeDisplay) -> String {
-        guard let hardware = display.hardware, hardware.ioReportAvailable else {
+    private static func aneGauge(
+        display: NodeDisplay,
+        options: MonitorRenderOptions
+    ) -> Double? {
+        guard let hardware = display.hardware else {
+            return nil
+        }
+        return hardware.aneUsageRatio(maxBandwidthGBs: options.aneMaxGBs)
+    }
+
+    private static func aneValue(display: NodeDisplay, options: MonitorRenderOptions) -> String {
+        guard let hardware = display.hardware,
+            let ratio = hardware.aneUsageRatio(maxBandwidthGBs: options.aneMaxGBs)
+        else {
             return "n/a"
         }
-        return String(format: "%.2fW", hardware.anePower)
+        let percentage = String(format: "%.0f%%", ratio * 100)
+        return hardware.anePower > 0.01
+            ? String(format: "%@ %.2fW", percentage, hardware.anePower)
+            : percentage
     }
 
     private static func prefillValue(file: TTDDMetricsFile) -> String {

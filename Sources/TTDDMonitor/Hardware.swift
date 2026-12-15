@@ -8,6 +8,8 @@ struct HardwareSample: Codable, Sendable {
     var ecpuPower = 0.0
     var gpuPower = 0.0
     var anePower = 0.0
+    var aneUtilization = 0.0
+    var aneBandwidthGBs = 0.0
     var gpuUtilization = 0.0
     var ramTotal: UInt64 = 0
     var ramUsed: UInt64 = 0
@@ -22,6 +24,8 @@ struct HardwareSample: Codable, Sendable {
     var ssdReadBytesPerSecond = 0.0
     var ssdWriteBytesPerSecond = 0.0
     var ioReportAvailable = false
+    var aneUtilizationAvailable = false
+    var aneBandwidthAvailable = false
     var gpuAvailable = false
     var memoryAvailable = false
     var diskAvailable = false
@@ -61,6 +65,8 @@ final class HardwareSampler {
             ecpuPower: raw.ecpu_power_w,
             gpuPower: raw.gpu_power_w,
             anePower: raw.ane_power_w,
+            aneUtilization: raw.ane_utilization,
+            aneBandwidthGBs: raw.ane_bandwidth_gb_s,
             gpuUtilization: raw.gpu_utilization,
             ramTotal: raw.ram_total,
             ramUsed: raw.ram_used,
@@ -75,10 +81,30 @@ final class HardwareSampler {
             ssdReadBytesPerSecond: raw.ssd_read_bytes_per_sec,
             ssdWriteBytesPerSecond: raw.ssd_write_bytes_per_sec,
             ioReportAvailable: raw.io_report_available,
+            aneUtilizationAvailable: raw.ane_utilization_available,
+            aneBandwidthAvailable: raw.ane_bandwidth_available,
             gpuAvailable: raw.gpu_available,
             memoryAvailable: raw.memory_available,
             diskAvailable: raw.disk_available,
             networkAvailable: raw.network_available
         )
+    }
+}
+
+extension HardwareSample {
+    /// 0-1 ANE performance estimate. Preference: PMP floor-state residency,
+    /// then Energy Model power against the 8 W full-tilt estimate, then the
+    /// ANE fabric byte counters against the configured bandwidth ceiling.
+    func aneUsageRatio(maxBandwidthGBs: Double) -> Double? {
+        if aneUtilizationAvailable {
+            return min(1.0, max(0.0, aneUtilization))
+        }
+        if anePower > 0.01 {
+            return min(1.0, max(0.0, anePower / 8.0))
+        }
+        if aneBandwidthAvailable, maxBandwidthGBs > 0 {
+            return min(1.0, max(0.0, aneBandwidthGBs / maxBandwidthGBs))
+        }
+        return nil
     }
 }

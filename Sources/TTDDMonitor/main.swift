@@ -12,6 +12,7 @@ struct MonitorOptions {
     var view: MonitorView = .now
     var historyMetric: HistoryMetric = .pcpu
     var ssdMaxGBs = 1.9
+    var aneMaxGBs = 64.0
 
     var intervalSeconds: Double {
         Double(intervalMilliseconds) / 1_000.0
@@ -53,7 +54,8 @@ func usage() -> String {
       --tb4-gbps N             aggregate TB4 capacity for the % gauge (default 80)
       --ssd-max-gb-s N         SSD read peak for the % gauge (default 1.9)
       --view now|history       start in live NOW or 5-minute HISTORY view (default now)
-      --history-metric M       HISTORY metric: pcpu, ecpu, gpu, tb4, ssd (default pcpu)
+      --history-metric M       HISTORY metric: pcpu, ecpu, gpu, tb4, ssd, ane (default pcpu)
+      --ane-max-gb-s N         ANE bandwidth ceiling used only when PMP/power signals are absent (default 64)
       --agent                  headless telemetry agent; responds to node1 polls over TB4
       --once                   print one snapshot and exit
       --no-color               disable ANSI color
@@ -63,7 +65,7 @@ func usage() -> String {
     Keys:
       n                        live NOW view (framed 5%-step current gauges)
       h                        HISTORY view (large 5-minute vertical chart)
-      1-5                      HISTORY metric: 1 P-CPU, 2 E-CPU, 3 GPU, 4 TB4, 5 SSD
+      1-6                      HISTORY metric: 1 P-CPU, 2 E-CPU, 3 GPU, 4 TB4Net, 5 SSD, 6 ANE
       r                        clear history
       q, Esc                   quit
     """
@@ -138,6 +140,12 @@ func parseArguments(_ arguments: [String]) throws -> MonitorOptions {
             }
             options.ssdMaxGBs = try parseDouble(arguments[index], name: "--ssd-max-gb-s")
             index += 1
+        case "--ane-max-gb-s":
+            guard index < arguments.count else {
+                throw MonitorArgumentError.message("missing value for --ane-max-gb-s")
+            }
+            options.aneMaxGBs = try parseDouble(arguments[index], name: "--ane-max-gb-s")
+            index += 1
         case "--view":
             guard index < arguments.count else {
                 throw MonitorArgumentError.message("missing value for --view")
@@ -153,7 +161,7 @@ func parseArguments(_ arguments: [String]) throws -> MonitorOptions {
             }
             guard let metric = HistoryMetric(rawValue: arguments[index].lowercased()) else {
                 throw MonitorArgumentError.message(
-                    "history metric must be pcpu, ecpu, gpu, tb4, or ssd")
+                    "history metric must be pcpu, ecpu, gpu, tb4, ssd, or ane")
             }
             options.historyMetric = metric
             index += 1
@@ -183,7 +191,8 @@ func updateHistories(
             histories[rank].pcpu.append(hardware.pcpuUsage)
             histories[rank].ecpu.append(hardware.ecpuUsage)
             histories[rank].gpu.append(hardware.gpuAvailable ? hardware.gpuUtilization : 0)
-            histories[rank].ane.append(hardware.anePower)
+            histories[rank].ane.append(
+                hardware.aneUsageRatio(maxBandwidthGBs: options.aneMaxGBs) ?? 0)
             histories[rank].tb4.append(
                 min(1.0, max(0.0, hardware.tb4TotalBytesPerSecond / options.tb4MaxBytesPerSecond)))
             histories[rank].ssd.append(
@@ -293,7 +302,8 @@ func runMonitor(_ options: MonitorOptions) throws {
                 historySeconds: options.historySeconds,
                 color: !options.noColor,
                 view: view,
-                historyMetric: historyMetric
+                historyMetric: historyMetric,
+                aneMaxGBs: options.aneMaxGBs
             )
         )
         if !options.noColor && !options.once {
@@ -314,7 +324,7 @@ func runMonitor(_ options: MonitorOptions) throws {
                 view = .now
             case 104, 72:
                 view = .history
-            case 49...53:
+            case 49...54:
                 let index = Int(key - 49)
                 let metrics = HistoryMetric.allCases
                 if index < metrics.count {
