@@ -90,6 +90,25 @@ The monitor refreshes each node row after each pull. TTDD state remains in the
 metrics JSON, but the renderer now shows only integer PREFILL/DECODE token
 rates, not a state or stale-age line.
 
+## ANE indicator verification (2026-12-15)
+
+A standalone CoreML ANE benchmark was run on node1 with every executable op
+reported as `MLNeuralEngineComputeDevice`, while the monitor native sampler was
+read independently:
+
+- 1024x1024 two-layer FP16 model, continuous load: PMP floor residency
+  0.999-1.000 and AMC ANE fabric 40.6-41.1 GB/s. The v16 monitor rendered the
+  ANE gauge as 100% (20/20 cells).
+- 128x128 two-layer model, continuous load: PMP reported its channel available
+  but held zero floor residency, while the AMC ANE fabric read about
+  1.3 GB/s. v16 no longer suppresses the fallback and renders 2%
+  (`1.3 / 64` rather than 0%). At the 20-cell, 5%-step bar resolution, 2%
+  rounds to zero filled cells; the percentage text shows the exact integer.
+
+The higher-load run also confirmed the other bars are not decorative:
+P-CPU 5%, E-CPU 23%, RAM 24%, and remote-node values all filled exactly
+`round(percent / 5)` cells. Power readouts remain absent from the display.
+
 ## Usage
 
 Build:
