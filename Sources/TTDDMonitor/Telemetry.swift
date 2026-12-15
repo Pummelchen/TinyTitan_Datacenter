@@ -37,7 +37,7 @@ struct TelemetryFrame: Sendable {
         frame.append(kind.rawValue)
         frame.append(ttl)
         frame.append(originRank)
-        appendUInt32(&frame, sequence)
+        Self.appendUInt32(&frame, sequence)
         let payloadLength = UInt16(min(payload.count, Int(UInt16.max)))
         frame.append(UInt8(payloadLength & 0xFF))
         frame.append(UInt8(payloadLength >> 8))
