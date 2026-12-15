@@ -166,3 +166,19 @@ double ttdd_bandwidth_sampler_sample_gb_s(TTDDBandwidthSampler *sampler) {
     }
     return (double)bytes / (double)elapsed;  // bytes/ns == GB/s
 }
+
+void ttdd_bandwidth_sampler_destroy(TTDDBandwidthSampler *sampler) {
+    if (sampler == NULL) {
+        return;
+    }
+    if (sampler->previous_sample != NULL) {
+        CFRelease(sampler->previous_sample);
+    }
+    if (sampler->channels != NULL) {
+        CFRelease(sampler->channels);
+    }
+    if (sampler->subscription != NULL) {
+        CFRelease(sampler->subscription);
+    }
+    free(sampler);
+}
