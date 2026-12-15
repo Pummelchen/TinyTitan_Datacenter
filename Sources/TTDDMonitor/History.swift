@@ -24,11 +24,21 @@ enum Sparkline {
     private static let levels = Array(" ▁▂▃▄▅▆▇█")
 
     static func render(values: [Double], width: Int, scale: Double?) -> String {
+        renderRows(values: values, width: width, scale: scale, rows: 1).first ?? ""
+    }
+
+    static func renderRows(
+        values: [Double],
+        width: Int,
+        scale: Double?,
+        rows: Int
+    ) -> [String] {
+        let rowCount = max(1, rows)
         guard width > 0 else {
-            return ""
+            return Array(repeating: "", count: rowCount)
         }
         guard !values.isEmpty else {
-            return String(repeating: " ", count: width)
+            return Array(repeating: String(repeating: " ", count: width), count: rowCount)
         }
         let resolvedScale: Double
         if let scale, scale > 0 {
@@ -46,12 +56,26 @@ enum Sparkline {
         } else {
             bins = values
         }
-        var result = String(repeating: " ", count: max(0, width - bins.count))
-        for value in bins {
+        let totalLevels = rowCount * 8
+        let leading = String(repeating: " ", count: max(0, width - bins.count))
+        let heights: [Int] = bins.map { value in
             let normalized = min(1.0, max(0.0, value / resolvedScale))
-            let index = Int((normalized * Double(levels.count - 1)).rounded())
-            result.append(levels[min(max(index, 0), levels.count - 1)])
+            return Int((normalized * Double(totalLevels)).rounded())
         }
-        return result
+        return (0..<rowCount).map { row in
+            var result = leading
+            let rowBase = (rowCount - 1 - row) * 8
+            for height in heights {
+                let level = height - rowBase
+                if level <= 0 {
+                    result.append(" ")
+                } else if level >= 8 {
+                    result.append(levels[8])
+                } else {
+                    result.append(levels[level])
+                }
+            }
+            return result
+        }
     }
 }

@@ -61,39 +61,61 @@ enum MonitorRenderer {
         rows: Int,
         options: MonitorRenderOptions
     ) -> [String] {
-        let width = max(60, columns)
+        let width = max(20, columns)
         let gap = 1
-        let panelWidth = max(28, (width - gap) / 2)
-        let panelHeight = 12
+        let chromeRows = 4
+        let available = max(0, rows - chromeRows)
+        let topHeight = max(2, (available + 1) / 2)
+        let bottomHeight = max(2, available - topHeight)
         var lines: [String] = []
         lines.append(
             fit(
                 "TTDD MONITOR  node1  TB4 pull  poll \(format(options.pollIntervalSeconds, 1))s  history \(format(options.historySeconds / 60.0, 1))m  TB4 max \(format(options.tb4MaxBytesPerSecond * 8 / 1_000_000_000, 0))Gb/s  SSD max \(format(options.ssdMaxBytesPerSecond / 1_000_000_000, 1))GB/s",
                 width: width))
         lines.append(String(repeating: "─", count: width))
+        let leftWidth = max(4, (width - gap) / 2)
+        let rightWidth = max(4, width - gap - leftWidth)
 
-        var panels: [[String]] = []
-        for (index, display) in nodes.enumerated() {
-            let history = index < histories.count ? histories[index] : NodeHistory(capacity: 2)
-            panels.append(renderPanel(display: display, history: history, width: panelWidth, options: options))
-        }
-        for pair in stride(from: 0, to: panels.count, by: 2) {
-            let left = panels[pair]
-            let right = pair + 1 < panels.count
-                ? panels[pair + 1]
-                : Array(repeating: String(repeating: " ", count: panelWidth), count: panelHeight)
-            for rowIndex in 0..<panelHeight {
-                let leftLine = rowIndex < left.count ? left[rowIndex] : String(repeating: " ", count: panelWidth)
-                let rightLine = rowIndex < right.count ? right[rowIndex] : String(repeating: " ", count: panelWidth)
-                lines.append(fit(leftLine, width: panelWidth) + String(repeating: " ", count: gap) + rightLine)
+        func panel(for index: Int, height: Int, width: Int) -> [String] {
+            guard nodes.indices.contains(index) else {
+                return []
             }
+            let history = index < histories.count ? histories[index] : NodeHistory(capacity: 2)
+            return renderPanel(
+                display: nodes[index], history: history, width: width, height: height, options: options)
         }
+
+        func combinedRow(_ left: [String], _ right: [String], height: Int) -> [String] {
+            var result: [String] = []
+            for rowIndex in 0..<height {
+                let leftLine = rowIndex < left.count
+                    ? left[rowIndex]
+                    : String(repeating: " ", count: leftWidth)
+                let rightLine = rowIndex < right.count
+                    ? right[rowIndex]
+                    : String(repeating: " ", count: rightWidth)
+                result.append(
+                    fit(leftLine, width: leftWidth) + String(repeating: " ", count: gap)
+                        + fit(rightLine, width: rightWidth))
+            }
+            return result
+        }
+
+        lines.append(contentsOf: combinedRow(
+            panel(for: 0, height: topHeight, width: leftWidth),
+            panel(for: 1, height: topHeight, width: rightWidth),
+            height: topHeight
+        ))
+        lines.append(contentsOf: combinedRow(
+            panel(for: 2, height: bottomHeight, width: leftWidth),
+            panel(for: 3, height: bottomHeight, width: rightWidth),
+            height: bottomHeight
+        ))
 
         let reporting = nodes.filter { display in
             display.hardware != nil || display.metrics != nil
         }.count
-        lines.append(
-            String(repeating: "─", count: width))
+        lines.append(String(repeating: "─", count: width))
         lines.append(
             fit(
                 "reporting \(reporting)/4 nodes  |  q quit  r reset history  |  TB4 poll, no WiFi",
@@ -105,14 +127,28 @@ enum MonitorRenderer {
         display: NodeDisplay,
         history: NodeHistory,
         width: Int,
+        height: Int,
         options: MonitorRenderOptions
     ) -> [String] {
+        guard height > 0 else {
+            return []
+        }
         let inner = max(1, width - 2)
         let nodeName = "node\(display.rank + 1)"
         let tag = display.isLocal ? "local" : "TB4"
         let title = " \(nodeName) \(tag) "
-        let top = "┌─" + title + String(repeating: "─", count: max(0, width - 3 - title.count)) + "┐"
-        let bottom = "└" + String(repeating: "─", count: max(0, width - 2)) + "┘"
+        let top = fit(
+            "┌─" + title + String(repeating: "─", count: max(0, width - 3 - title.count)) + "┐",
+            width: width)
+        let bottom = fit(
+            "└" + String(repeating: "─", count: max(0, width - 2)) + "┘", width: width)
+        let contentRows = max(0, height - 2)
+        let extraChartRows = max(0, contentRows - 10)
+        var chartRows = Array(repeating: 1, count: 8)
+        let priority = [0, 1, 2, 5, 6, 7, 3, 4]
+        for index in 0..<extraChartRows {
+            chartRows[priority[index % priority.count]] += 1
+        }
         var content: [String] = []
 
         let metrics = display.metrics
@@ -125,95 +161,107 @@ enum MonitorRenderer {
         } else {
             ageText = ""
         }
-        content.append(fit("TTDD \(state.uppercased())\(ageText)", width: inner))
+        content.append(fit(" TTDD \(state.uppercased())\(ageText)", width: inner))
 
-        content.append(
-            metricLine(
-                label: "P-CPU",
-                value: cpuValue(display: display, keyPath: \.pcpuUsage, power: \.pcpuPower),
-                history: history.pcpu.values,
-                scale: 1.0,
-                inner: inner
-            ))
-        content.append(
-            metricLine(
-                label: "E-CPU",
-                value: cpuValue(display: display, keyPath: \.ecpuUsage, power: \.ecpuPower),
-                history: history.ecpu.values,
-                scale: 1.0,
-                inner: inner
-            ))
-        content.append(
-            metricLine(
-                label: "GPU",
-                value: gpuValue(display: display),
-                history: history.gpu.values,
-                scale: 1.0,
-                inner: inner
-            ))
-        content.append(
-            metricLine(
-                label: "ANE",
-                value: aneValue(display: display),
-                history: history.ane.values,
-                scale: 20.0,
-                inner: inner
-            ))
-        content.append(
-            metricLine(
-                label: "PREFILL",
-                value: metrics.map { prefillValue(file: $0.file) } ?? "n/a",
-                history: history.prefill.values,
-                scale: 40.0,
-                inner: inner
-            ))
-        content.append(
-            metricLine(
-                label: "DECODE",
-                value: metrics.map { decodeValue(file: $0.file) } ?? "n/a",
-                history: history.decode.values,
-                scale: 20.0,
-                inner: inner
-            ))
-
-        content.append(
-            metricLine(
-                label: "TB4",
-                value: tb4Value(display: display, options: options),
-                history: history.tb4.values,
-                scale: 1.0,
-                inner: inner
-            ))
-        content.append(
-            metricLine(
-                label: "SSD",
-                value: ssdValue(display: display, options: options),
-                history: history.ssd.values,
-                scale: 1.0,
-                inner: inner
-            ))
-        content.append(fit(memoryValue(display: display), width: inner))
+        content.append(contentsOf: metricRows(
+            label: "P-CPU",
+            value: cpuValue(display: display, keyPath: \.pcpuUsage, power: \.pcpuPower),
+            history: history.pcpu.values,
+            scale: 1.0,
+            inner: inner,
+            chartRows: chartRows[0]
+        ))
+        content.append(contentsOf: metricRows(
+            label: "E-CPU",
+            value: cpuValue(display: display, keyPath: \.ecpuUsage, power: \.ecpuPower),
+            history: history.ecpu.values,
+            scale: 1.0,
+            inner: inner,
+            chartRows: chartRows[1]
+        ))
+        content.append(contentsOf: metricRows(
+            label: "GPU",
+            value: gpuValue(display: display),
+            history: history.gpu.values,
+            scale: 1.0,
+            inner: inner,
+            chartRows: chartRows[2]
+        ))
+        content.append(contentsOf: metricRows(
+            label: "ANE",
+            value: aneValue(display: display),
+            history: history.ane.values,
+            scale: 20.0,
+            inner: inner,
+            chartRows: chartRows[3]
+        ))
+        content.append(contentsOf: metricRows(
+            label: "PREFILL",
+            value: metrics.map { prefillValue(file: $0.file) } ?? "n/a",
+            history: history.prefill.values,
+            scale: 40.0,
+            inner: inner,
+            chartRows: chartRows[4]
+        ))
+        content.append(contentsOf: metricRows(
+            label: "DECODE",
+            value: metrics.map { decodeValue(file: $0.file) } ?? "n/a",
+            history: history.decode.values,
+            scale: 20.0,
+            inner: inner,
+            chartRows: chartRows[5]
+        ))
+        content.append(contentsOf: metricRows(
+            label: "TB4",
+            value: tb4Value(display: display, options: options),
+            history: history.tb4.values,
+            scale: 1.0,
+            inner: inner,
+            chartRows: chartRows[6]
+        ))
+        content.append(contentsOf: metricRows(
+            label: "SSD",
+            value: ssdValue(display: display, options: options),
+            history: history.ssd.values,
+            scale: 1.0,
+            inner: inner,
+            chartRows: chartRows[7]
+        ))
+        content.append(fit(" " + memoryValue(display: display), width: inner))
 
         var panel: [String] = [top]
-        for line in content.prefix(10) {
-            panel.append("│" + fit(" " + line, width: inner) + "│")
+        let visible = Array(content.prefix(contentRows))
+        for row in 0..<contentRows {
+            let line = row < visible.count ? visible[row] : ""
+            panel.append("│" + fit(line, width: inner) + "│")
         }
         panel.append(bottom)
         return panel
     }
 
-    private static func metricLine(
+    private static func metricRows(
         label: String,
         value: String,
         history: [Double],
         scale: Double,
-        inner: Int
-    ) -> String {
+        inner: Int,
+        chartRows: Int
+    ) -> [String] {
+        let rowCount = max(1, chartRows)
         let labelWidth = 8
         let valueWidth = 17
-        let chartWidth = max(0, inner - labelWidth - valueWidth)
-        let chart = Sparkline.render(values: history, width: chartWidth, scale: scale)
-        return pad(label, labelWidth) + pad(value, valueWidth) + chart
+        let chartWidth = max(0, inner - 1 - labelWidth - valueWidth)
+        let charts = Sparkline.renderRows(
+            values: history, width: chartWidth, scale: scale, rows: rowCount)
+        var rows: [String] = []
+        for index in 0..<rowCount {
+            let prefix = index == 0
+                ? " " + pad(label, labelWidth) + pad(value, valueWidth)
+                : " " + pad("", labelWidth) + pad("", valueWidth)
+            let chart = index < charts.count ? charts[index] : ""
+            rows.append(fit(prefix + chart, width: inner))
+        }
+        return rows
     }
 
     private static func cpuValue(
