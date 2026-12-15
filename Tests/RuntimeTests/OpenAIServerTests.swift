@@ -432,6 +432,72 @@ final class OpenAIServerTests: XCTestCase {
         XCTAssertEqual(decoded.data.first?.id, OpenAIModelIdentity.current)
     }
 
+    func testHTTPServerCancelsGenerationWhenClientDisconnects() throws {
+        let started = expectation(description: "generation started")
+        let cancelled = expectation(description: "generation cancelled")
+        let release = DispatchSemaphore(value: 0)
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in
+                let cancellation = OpenAIGenerationCancellation.current
+                XCTAssertNotNil(cancellation)
+                cancellation?.setCancelHandler {
+                    cancelled.fulfill()
+                    release.signal()
+                }
+                started.fulfill()
+                _ = release.wait(timeout: .now() + 5.0)
+                return ("ok", 1, 1)
+            }
+        )
+        let server = try OpenAIHTTPServer(host: "127.0.0.1", port: 0, router: router)
+        defer { server.stop() }
+        let accepted = expectation(description: "connection handled")
+        Thread.detachNewThread {
+            try? server.acceptOne()
+            accepted.fulfill()
+        }
+
+        let client = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(client, 0)
+        defer { Darwin.close(client) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = server.port.bigEndian
+        XCTAssertEqual(inet_pton(AF_INET, "127.0.0.1", &address.sin_addr), 1)
+        let connected = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(client, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(connected, 0)
+
+        let body = Data(
+            "{\"model\":\"qwen3.8-flash-next\",\"prompt\":\"hi\",\"max_tokens\":4}".utf8)
+        let header =
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+            + "Content-Type: application/json\r\nContent-Length: \(body.count)\r\n\r\n"
+        let request = Data(header.utf8) + body
+        try request.withUnsafeBytes { buffer in
+            guard let base = buffer.baseAddress else { return }
+            var sent = 0
+            while sent < request.count {
+                let written = Darwin.write(client, base.advanced(by: sent), request.count - sent)
+                if written > 0 {
+                    sent += written
+                } else if written < 0, errno == EINTR {
+                    continue
+                } else {
+                    throw OpenAIServerError.socketFailed("write", errno)
+                }
+            }
+        }
+        wait(for: [started], timeout: 5.0)
+        _ = Darwin.shutdown(client, SHUT_RDWR)
+        wait(for: [cancelled, accepted], timeout: 5.0)
+    }
+
     func testSharedReaderRejectsInvalidLengthsAndStripsQuery() throws {
         for length in ["-1", "", "1\r\nContent-Length: 1", "999999999999999999999999"] {
             let header = Data("POST /v1/messages HTTP/1.1\r\nContent-Length: \(length)".utf8)
