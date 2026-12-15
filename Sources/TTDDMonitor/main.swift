@@ -54,7 +54,7 @@ func usage() -> String {
       --tb4-gbps N             aggregate TB4 capacity for the % gauge (default 80)
       --ssd-max-gb-s N         SSD read peak for the % gauge (default 1.9)
       --view now|history       start in live NOW or 5-minute HISTORY view (default now)
-      --history-metric M       HISTORY metric: pcpu, ecpu, gpu, tb4, ssd, ane (default pcpu)
+      --history-metric M       HISTORY metric: pcpu, ecpu, gpu, tb4, ssd, ane, ram (default pcpu)
       --ane-max-gb-s N         ANE bandwidth ceiling used only when PMP/power signals are absent (default 64)
       --agent                  headless telemetry agent; responds to node1 polls over TB4
       --once                   print one snapshot and exit
@@ -65,7 +65,7 @@ func usage() -> String {
     Keys:
       n                        live NOW view (framed 5%-step current gauges)
       h                        HISTORY view (large 5-minute vertical chart)
-      1-6                      HISTORY metric: 1 P-CPU, 2 E-CPU, 3 GPU, 4 TB4Net, 5 SSD, 6 ANE
+      1-7                      HISTORY metric: 1 P-CPU, 2 E-CPU, 3 GPU, 4 TB4Net, 5 SSD, 6 ANE, 7 RAM
       r                        clear history
       q, Esc                   quit
     """
@@ -161,7 +161,7 @@ func parseArguments(_ arguments: [String]) throws -> MonitorOptions {
             }
             guard let metric = HistoryMetric(rawValue: arguments[index].lowercased()) else {
                 throw MonitorArgumentError.message(
-                    "history metric must be pcpu, ecpu, gpu, tb4, ssd, or ane")
+                    "history metric must be pcpu, ecpu, gpu, tb4, ssd, ane, or ram")
             }
             options.historyMetric = metric
             index += 1
@@ -193,6 +193,10 @@ func updateHistories(
             histories[rank].gpu.append(hardware.gpuAvailable ? hardware.gpuUtilization : 0)
             histories[rank].ane.append(
                 hardware.aneUsageRatio(maxBandwidthGBs: options.aneMaxGBs) ?? 0)
+            histories[rank].ram.append(
+                hardware.memoryAvailable && hardware.ramTotal > 0
+                    ? min(1.0, max(0.0, Double(hardware.ramUsed) / Double(hardware.ramTotal)))
+                    : 0)
             histories[rank].tb4.append(
                 min(1.0, max(0.0, hardware.tb4TotalBytesPerSecond / options.tb4MaxBytesPerSecond)))
             histories[rank].ssd.append(
@@ -202,6 +206,7 @@ func updateHistories(
             histories[rank].ecpu.append(0)
             histories[rank].gpu.append(0)
             histories[rank].ane.append(0)
+            histories[rank].ram.append(0)
             histories[rank].tb4.append(0)
             histories[rank].ssd.append(0)
         }
@@ -324,7 +329,7 @@ func runMonitor(_ options: MonitorOptions) throws {
                 view = .now
             case 104, 72:
                 view = .history
-            case 49...54:
+            case 49...55:
                 let index = Int(key - 49)
                 let metrics = HistoryMetric.allCases
                 if index < metrics.count {

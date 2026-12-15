@@ -12,6 +12,7 @@ enum HistoryMetric: String, CaseIterable, Sendable {
     case tb4
     case ssd
     case ane
+    case ram
 
     var title: String {
         switch self {
@@ -21,6 +22,7 @@ enum HistoryMetric: String, CaseIterable, Sendable {
         case .tb4: return "TB4"
         case .ssd: return "SSD"
         case .ane: return "ANE"
+        case .ram: return "RAM"
         }
     }
 }
@@ -49,6 +51,7 @@ struct NodeHistory {
     var ecpu: MetricHistory
     var gpu: MetricHistory
     var ane: MetricHistory
+    var ram: MetricHistory
     var tb4: MetricHistory
     var ssd: MetricHistory
     var prefill: MetricHistory
@@ -59,6 +62,7 @@ struct NodeHistory {
         ecpu = MetricHistory(capacity: capacity)
         gpu = MetricHistory(capacity: capacity)
         ane = MetricHistory(capacity: capacity)
+        ram = MetricHistory(capacity: capacity)
         tb4 = MetricHistory(capacity: capacity)
         ssd = MetricHistory(capacity: capacity)
         prefill = MetricHistory(capacity: capacity)
@@ -70,6 +74,7 @@ struct NodeHistory {
         ecpu.reset()
         gpu.reset()
         ane.reset()
+        ram.reset()
         tb4.reset()
         ssd.reset()
         prefill.reset()
@@ -155,7 +160,7 @@ enum MonitorRenderer {
         }.count
         lines.append(String(repeating: "─", count: width))
         let controls = options.view == .history
-            ? "1 P-CPU  2 E-CPU  3 GPU  4 TB4Net  5 SSD  6 ANE  |  n NOW  h 5m  r reset  q quit"
+            ? "1 P-CPU  2 E-CPU  3 GPU  4 TB4Net  5 SSD  6 ANE  7 RAM  |  n NOW  h 5m  r reset  q quit"
             : "n NOW  h 5m  r reset  q quit"
         lines.append(
             fit(
@@ -229,7 +234,13 @@ enum MonitorRenderer {
                 inner: inner,
                 style: gaugeStyle
             ))
-            content.append(fit(" " + ramValue(display: display), width: inner))
+            content.append(gaugeLine(
+                label: "RAM",
+                value: ramGaugeValue(display: display),
+                ratio: ramGauge(display: display),
+                inner: inner,
+                style: gaugeStyle
+            ))
             content.append(gaugeLine(
                 label: "SSD",
                 value: ssdValue(display: display, options: options),
@@ -338,10 +349,11 @@ enum MonitorRenderer {
             "ANE " + percent(aneGauge(display: display, options: options)),
             "P-CPU " + percent(cpuGauge(display: display, keyPath: \.pcpuUsage)),
             "E-CPU " + percent(cpuGauge(display: display, keyPath: \.ecpuUsage)),
+            "RAM " + percent(ramGauge(display: display)),
             "SSD " + percent(ssdGauge(display: display, options: options)),
             "TB4Net " + percent(tb4Gauge(display: display, options: options)),
         ]
-        return parts.joined(separator: "  ")
+        return parts.joined(separator: " ")
     }
 
     private struct HistorySpec {
@@ -388,6 +400,10 @@ enum MonitorRenderer {
             return HistorySpec(
                 label: "ANE", value: aneValue(display: display, options: options),
                 history: history.ane.values, scale: 1.0)
+        case .ram:
+            return HistorySpec(
+                label: "RAM", value: ramGaugeValue(display: display),
+                history: history.ram.values, scale: 1.0)
         }
     }
 
@@ -536,14 +552,23 @@ enum MonitorRenderer {
         return String(format: "%.2fGB/s %.1f%%", rate / 1_000_000_000.0, ratio * 100)
     }
 
-    private static func ramValue(display: NodeDisplay) -> String {
-        guard let hardware = display.hardware, hardware.memoryAvailable else {
-            return "RAM n/a"
+    private static func ramGauge(display: NodeDisplay) -> Double? {
+        guard let hardware = display.hardware, hardware.memoryAvailable, hardware.ramTotal > 0 else {
+            return nil
         }
+        return clampRatio(Double(hardware.ramUsed) / Double(hardware.ramTotal))
+    }
+
+    private static func ramGaugeValue(display: NodeDisplay) -> String {
+        guard let hardware = display.hardware, hardware.memoryAvailable, hardware.ramTotal > 0 else {
+            return "n/a"
+        }
+        let ratio = Double(hardware.ramUsed) / Double(hardware.ramTotal)
         return String(
-            format: "RAM %.1f/%.1fG",
+            format: "%.1f/%.1fG %.0f%%",
             Double(hardware.ramUsed) / 1_073_741_824.0,
-            Double(hardware.ramTotal) / 1_073_741_824.0)
+            Double(hardware.ramTotal) / 1_073_741_824.0,
+            ratio * 100)
     }
 
     private static func swapValue(display: NodeDisplay) -> String {
