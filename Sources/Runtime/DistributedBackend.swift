@@ -1040,7 +1040,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             self.routedExpertsReader = nil
         }
         self.aneSpecRouter = try ANESpeculativeRouterEngine.loadIfAvailable(packageRoot: packageRoot, rank: rank)
-        if ANEPrefillBatchRouterEngine.isEnabled && !ANEPrefillBatchRouterEngine.strictExactMetalParity {
+        let aneEngine = ProcessInfo.processInfo.environment["TTDD_ANE_PREFILL_ENGINE"] ?? "split"
+        if ANEPrefillBatchRouterEngine.isEnabled && !ANEPrefillBatchRouterEngine.strictExactMetalParity
+            && aneEngine != "fused"
+        {
             self.anePrefillBatchRouter = nil
             self.anePrefillSplitRouter = try ANEPrefillSplitRouterEngine.loadIfAvailable(
                 packageRoot: packageRoot, rank: rank

@@ -35,13 +35,7 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
 
     public static func loadIfAvailable(packageRoot: URL, rank: Rank) throws -> ANEPrefillBatchRouterEngine? {
         guard isEnabled else { return nil }
-        var candidates: [URL] = []
-        if let override = ProcessInfo.processInfo.environment["TTDD_ANE_PREFILL_B64_DIR"],
-            !override.isEmpty
-        {
-            candidates.append(URL(fileURLWithPath: override, isDirectory: true))
-        }
-        candidates += [
+        let candidates = [
             packageRoot.deletingLastPathComponent().deletingLastPathComponent()
                 .appending(path: "ane-prefill-b64", directoryHint: .isDirectory),
             packageRoot.deletingLastPathComponent()
@@ -49,11 +43,24 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
             FileManager.default.homeDirectoryForCurrentUser
                 .appending(path: "Downloads/TTDD/models/ane-prefill-b64", directoryHint: .isDirectory)
         ]
-        guard
-            let dir = candidates.first(where: {
-                FileManager.default.fileExists(atPath: $0.appendingPathComponent("layer_0.mlmodelc").path)
-            })
-        else {
+        let dir: URL
+        if let override = ProcessInfo.processInfo.environment["TTDD_ANE_PREFILL_B64_DIR"],
+            !override.isEmpty
+        {
+            let explicit = URL(fileURLWithPath: override, isDirectory: true)
+            guard FileManager.default.fileExists(
+                atPath: explicit.appendingPathComponent("layer_0.mlmodelc").path
+            ) else {
+                throw ANEPrefillError.invalidModel(
+                    "TTDD_ANE_PREFILL_B64_DIR has no layer_0 model: \(override)"
+                )
+            }
+            dir = explicit
+        } else if let matching = candidates.first(where: {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent("layer_0.mlmodelc").path)
+        }) {
+            dir = matching
+        } else {
             // Once the operator asks for ANE prefill batching, silently falling
             // back to the GPU would hide a missing deployment or artifact.
             throw ANEPrefillError.invalidModel("ane-prefill-b64 model directory not found")
@@ -111,7 +118,7 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
         self.logitsArray = logits
         self.provider = prov
         self.options = opts
-        print("[ANE-PREFILL-B64 rank=\(rank.rawValue)] loaded 48/48 verified neuralEngine prefill router+HCUp models (B=\(B))")
+        print("[ANE-PREFILL-B64 rank=\(rank.rawValue)] loaded 48/48 verified neuralEngine prefill router+HCUp models (B=\(B)) from \(modelsDirectory.path)")
         fflush(stdout)
     }
 
