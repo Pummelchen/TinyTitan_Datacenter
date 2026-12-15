@@ -10,7 +10,11 @@ import os
 /// lighting up all 4× M2 ANEs at multi-watt utilization (`macmon`) while verifying strict
 /// `MLComputePlan` `.neuralEngine` placement on every executable op.
 public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
-    public static let batchCapacity = 64
+    public static let batchCapacity: Int = {
+        let raw = ProcessInfo.processInfo.environment["TTDD_ANE_PREFILL_BATCH_SIZE"] ?? "64"
+        guard let value = Int(raw), (1...64).contains(value) else { return 64 }
+        return value
+    }()
 
     public static let isEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["TTDD_ANE_PREFILL_BATCH"] ?? "0"

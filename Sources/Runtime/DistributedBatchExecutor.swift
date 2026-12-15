@@ -249,7 +249,11 @@ public final class DistributedBatchExecutor {
             && batchSize >= 2
         if pipelineRequested {
             let configuredGroup = Int(ProcessInfo.processInfo.environment["TTDD_ANE_TOKEN_GROUP"] ?? "32") ?? 32
-            let groupSize = max(1, min(configuredGroup, max(1, batchSize / 2)))
+            let engineGroupLimit = max(1, backend.fusedTokenPipelineBatchCapacity)
+            let groupSize = max(
+                1,
+                min(configuredGroup, min(engineGroupLimit, max(1, batchSize / 2)))
+            )
             let pipelineProfile =
                 ProcessInfo.processInfo.environment["TTDD_ANE_TOKEN_PIPELINE_PROFILE"] == "1"
             let layerProfileStart = pipelineProfile ? DispatchTime.now().uptimeNanoseconds : 0

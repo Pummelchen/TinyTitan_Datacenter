@@ -40,8 +40,7 @@ def split_terms(effective: np.ndarray, terms: int) -> list[np.ndarray]:
     return [high, residual]
 
 
-def build(rank_package: Path, layer: int, terms: int):
-    B = 64
+def build(rank_package: Path, layer: int, terms: int, B: int = 64):
     up = split_terms(effective_weight(rank_package, layer, "hcMLPUp"), terms)
     router = split_terms(effective_weight(rank_package, layer, "moeRouterGate"), terms)
     up_w = [w.reshape(w.shape[0], w.shape[1], 1, 1) for w in up]
@@ -92,8 +91,7 @@ def build(rank_package: Path, layer: int, terms: int):
     return model
 
 
-def build_up(rank_package: Path, layer: int, terms: int):
-    B = 64
+def build_up(rank_package: Path, layer: int, terms: int, B: int = 64):
     weights = split_terms(effective_weight(rank_package, layer, "hcMLPUp"), terms)
     weights = [w.reshape(w.shape[0], w.shape[1], 1, 1) for w in weights]
 
@@ -122,8 +120,7 @@ def build_up(rank_package: Path, layer: int, terms: int):
     return model
 
 
-def build_router(rank_package: Path, layer: int, terms: int):
-    B = 64
+def build_router(rank_package: Path, layer: int, terms: int, B: int = 64):
     weights = split_terms(effective_weight(rank_package, layer, "moeRouterGate"), terms)
     weights = [w.reshape(w.shape[0], w.shape[1], 1, 1) for w in weights]
 
@@ -169,17 +166,18 @@ def main():
     parser.add_argument("--layer", type=int, required=True)
     parser.add_argument("--terms", type=int, choices=(1, 2), default=2)
     parser.add_argument("--mode", choices=("fused", "up", "router"), default="fused")
+    parser.add_argument("--batch-size", type=int, default=64, choices=(8, 16, 32, 64))
     args = parser.parse_args()
     if not 0 <= args.layer < 48:
         raise ValueError("layer must be 0...47")
     if args.output.exists():
         raise ValueError("output already exists")
     if args.mode == "fused":
-        model = build(args.rank_package, args.layer, args.terms)
+        model = build(args.rank_package, args.layer, args.terms, args.batch_size)
     elif args.mode == "up":
-        model = build_up(args.rank_package, args.layer, args.terms)
+        model = build_up(args.rank_package, args.layer, args.terms, args.batch_size)
     else:
-        model = build_router(args.rank_package, args.layer, args.terms)
+        model = build_router(args.rank_package, args.layer, args.terms, args.batch_size)
     stamp(model, args.rank_package, args.layer, args.mode, args.terms)
     model.save(str(args.output))
 

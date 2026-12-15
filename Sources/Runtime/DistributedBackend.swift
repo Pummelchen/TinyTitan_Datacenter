@@ -3009,6 +3009,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         anePrefillBatchRouter != nil && !ANEPrefillBatchRouterEngine.strictExactMetalParity
     }
 
+    public var fusedTokenPipelineBatchCapacity: Int {
+        anePrefillBatchRouter != nil ? ANEPrefillBatchRouterEngine.batchCapacity : 0
+    }
+
     public struct FusedPrefillHCDown: Sendable {
         public let attentionResiduals: [[Float16]]
         public let normalized: [[Float]]
@@ -3140,7 +3144,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     ) throws -> FusedPrefillHCGroup {
         guard anePrefillActive, let engine = anePrefillBatchRouter,
             !ANEPrefillBatchRouterEngine.strictExactMetalParity,
-            count > 0, start >= 0, start + count <= Self.maxBatchTokens,
+            count > 0, count <= engine.batchCapacity,
+            start >= 0, start + count <= Self.maxBatchTokens,
             let pb = prefillBatchScratchBuffers
         else {
             throw ANEPrefillError.invalidInput
