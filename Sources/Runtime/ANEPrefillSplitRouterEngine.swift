@@ -271,10 +271,14 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
             let strides = mixedArray.strides.map(\.intValue)
             let cStride = strides[1]
             let wStride = strides[3]
-            for t in 0..<batchSize {
-                let dst = mixedOut + t * 10_240
-                for c in 0..<10_240 {
-                    dst[c] = Float(src[c * cStride + t * wStride])
+            for c0 in stride(from: 0, to: 10_240, by: 256) {
+                let c1 = min(c0 + 256, 10_240)
+                for t in 0..<batchSize {
+                    let dst = mixedOut + t * 10_240
+                    let tokenBase = t * wStride
+                    for c in c0..<c1 {
+                        dst[c] = Float(src[c * cStride + tokenBase])
+                    }
                 }
             }
         }
@@ -310,13 +314,20 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
             let dst = base.assumingMemoryBound(to: Float16.self)
             let cStride = strides[1]
             let wStride = strides[3]
-            for c in 0..<2_560 {
-                let rowBase = c * cStride
-                for t in 0..<batchSize {
-                    dst[rowBase + t * wStride] = Float16(hcOutPtr[t * 2_560 + c])
-                }
-                if batchSize < B {
-                    for t in batchSize..<B { dst[rowBase + t * wStride] = 0 }
+            for c0 in stride(from: 0, to: 2_560, by: 256) {
+                let c1 = min(c0 + 256, 2_560)
+                for t in 0..<B {
+                    let tokenBase = t * wStride
+                    if t < batchSize {
+                        let src = hcOutPtr + t * 2_560
+                        for c in c0..<c1 {
+                            dst[c * cStride + tokenBase] = Float16(src[c])
+                        }
+                    } else {
+                        for c in c0..<c1 {
+                            dst[c * cStride + tokenBase] = 0
+                        }
+                    }
                 }
             }
         }
@@ -330,10 +341,14 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
             let strides = logitsArray.strides.map(\.intValue)
             let cStride = strides[1]
             let wStride = strides[3]
-            for t in 0..<batchSize {
-                let dst = logitsOut + t * 512
-                for c in 0..<512 {
-                    dst[c] = Float(src[c * cStride + t * wStride])
+            for c0 in stride(from: 0, to: 512, by: 256) {
+                let c1 = min(c0 + 256, 512)
+                for t in 0..<batchSize {
+                    let dst = logitsOut + t * 512
+                    let tokenBase = t * wStride
+                    for c in c0..<c1 {
+                        dst[c] = Float(src[c * cStride + tokenBase])
+                    }
                 }
             }
         }
