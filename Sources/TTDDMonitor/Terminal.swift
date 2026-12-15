@@ -3,6 +3,8 @@ import Foundation
 
 final class Terminal {
     static let blackBackground = "\u{1B}[40m\u{1B}[48;2;0;0;0m"
+    private static let blackTerminalBackground = "\u{1B}]11;#000000\u{1B}\\"
+    private static let resetTerminalBackground = "\u{1B}]111\u{1B}\\"
     private var originalTermios = termios()
     private var active = false
     private let isTTY = isatty(STDIN_FILENO) == 1
@@ -23,14 +25,17 @@ final class Terminal {
             return
         }
         active = true
-        write("\u{1B}[?1049h\u{1B}[?25l" + Terminal.blackBackground + "\u{1B}[2J\u{1B}[H")
+        write(
+            "\u{1B}[?1049h\u{1B}[?25l" + Terminal.blackBackground
+                + Terminal.blackTerminalBackground + "\u{1B}[2J\u{1B}[H")
     }
 
     func leave() {
         guard active else {
             return
         }
-        write("\u{1B}[0m\u{1B}[?25h\u{1B}[?1049l")
+        write(
+            Terminal.resetTerminalBackground + "\u{1B}[0m\u{1B}[?25h\u{1B}[?1049l")
         _ = tcsetattr(STDIN_FILENO, TCSANOW, &originalTermios)
         active = false
     }

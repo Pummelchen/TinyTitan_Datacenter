@@ -16,10 +16,11 @@ The monitor has two switchable views:
   selected 100%-ceiling metric per node, with a current-values summary line and
   the same text readouts. Keys `1`–`7` select P-CPU, E-CPU, GPU, TB4Net, SSD,
   ANE, or RAM. Percentage readouts are whole integers. The interactive
-  terminal background is forced to black.
+  terminal background is forced to black, including the terminal window default
+  via OSC 11, and restored on exit.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The header shows `TTDD Monitor v13`; `--version` prints
+or Wi-Fi for telemetry. The header shows `TTDD Monitor v14`; `--version` prints
 the same value.
 
 The 2×2 grid is recomputed from the terminal size on every refresh. Panel widths
@@ -119,7 +120,7 @@ Useful options:
 | `--once` | off | print one frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
-| `--version` | — | print `TTDD Monitor v13` and exit |
+| `--version` | — | print `TTDD Monitor v14` and exit |
 | `--no-color` | off | disable ANSI green |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 
