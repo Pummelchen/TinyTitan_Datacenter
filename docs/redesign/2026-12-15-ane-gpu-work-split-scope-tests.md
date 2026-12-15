@@ -138,3 +138,31 @@ larger candidate stages (HC attention-up, QSA/GDN projections, routed gate/up,
 HC/shared down), and the additional stages tested here were not overlapped
 with GPU work. The next work is either to overlap an additional stage's ANE
 work with GPU work or to wire/test the larger remaining Scope 2 stages.
+
+## Scope 2 shared stage with overlap
+
+The shared-expert gate/up ANE projections can run in a background task while
+the main thread runs the GPU routed-Q4 MoE (`TTDD_ANE_OVERLAP_SHARED=1`); the
+GPU shared-down follows after the ANE task joins. All hashes matched.
+
+- Initial arm: OVL warm 4090.83 ms (S40 base 4185.20 ms).
+- Mixed paired round: GPU 4186.51/4268.98 ms, OVL 4114.45/4218.93 ms
+  (OVL lower in both rounds, mean -61 ms).
+- Confirmation pair: GPU 4204.77/4180.06 ms, OVL 4414.36/4285.95 ms
+  (OVL slower in both, mean +158 ms).
+
+The baseline spread was 25-82 ms across these rounds, and the OVL effect
+changed sign, so overlapping the shared ANE stage is **not a robust win**.
+The earlier 4090 ms single arm was not reproducible. The shared stage is
+too small relative to the ANE dispatch/contention cost; larger Stage 2
+candidates are needed.
+
+## Revised conclusion
+
+Scope 1 S40 remains the best-supported candidate (initial paired rounds
+-111.58/-73.19 ms; one later round was noisy and one S40 arm was +258 ms).
+Scopes 2 and 3, using the shared-expert stage, are slower or not robust.
+The max-prefill question remains open for the larger Scope 2 candidates:
+HC attention-up, QSA/GDN projections, routed gate/up, HC/shared down. These
+need another ANE artifact/runtime integration and should be tested with
+overlap, not just synchronous offload.
