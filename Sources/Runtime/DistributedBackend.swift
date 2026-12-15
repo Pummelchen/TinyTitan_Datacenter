@@ -714,6 +714,26 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     /// once installed, every non-exempt projection stage must be present or
     /// prefill fails closed (owner decision `c9ef0455`).
     public var anePrefillRegistry: ANEPrefillRegistry?
+
+    public var aneHybridPartial: Bool {
+        ProcessInfo.processInfo.environment["TTDD_ANE_HYBRID_PARTIAL"] == "1"
+    }
+
+    public var aneHybridCompactHC: Bool {
+        ProcessInfo.processInfo.environment["TTDD_ANE_HYBRID_COMPACT_HC"] == "1"
+    }
+
+    /// Whether the attention HC-up stage should use the full-M5 registry for
+    /// this layer. In hybrid mode, a missing partition (for example a
+    /// shared-expert-only registry) keeps the compact/GPU path instead of
+    /// failing the entire model.
+    public func aneAttentionHCUpAvailable(layer: Int) -> Bool {
+        guard anePrefillActive, anePrefillRegistry != nil else { return false }
+        if aneHybridPartial {
+            return anePrefillRegistry?.partition(layer: layer, stage: .hcAttnUp) != nil
+        }
+        return true
+    }
     public var anePrefillActive = false
 
     /// Keeps ANE batch offload within the configured share of UMA bandwidth.
@@ -749,30 +769,48 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     func aneProjectBatch(
         layer: Int, stage: ANEPrefillStage, inputs: [[Float]]
     ) throws -> [[Float16]] {
-        guard let partition = try anePartition(layer: layer, stage: stage, chunkWidth: inputs.count) else {
+        guard let partition = try anePartition(layer: layer, stage: stage, chunkWidth: 1) else {
             throw DistributedBackendError.anePartitionMissing(layer: layer, stage: stage.rawValue)
         }
-        let projected = inputs.map { row -> [Float16] in
-            let values = row.map(Float16.init)
-            return partition.descriptor.inputCols == 2 * values.count ? values + values : values
+        let capacity = max(1, partition.descriptor.batchSize)
+        var result: [[Float16]] = []
+        result.reserveCapacity(inputs.count)
+        var start = 0
+        while start < inputs.count {
+            let end = min(inputs.count, start + capacity)
+            let projected = inputs[start..<end].map { row -> [Float16] in
+                let values = row.map(Float16.init)
+                return partition.descriptor.inputCols == 2 * values.count ? values + values : values
+            }
+            result.append(contentsOf: try partition.project(projected))
+            start = end
         }
-        return try partition.project(projected)
+        return result
     }
 
     func aneHCUpBatch(
         layer: Int, stage: ANEPrefillStage, inputs: [[Float]]
     ) throws -> [[Float16]] {
-        guard let partition = try anePartition(layer: layer, stage: stage, chunkWidth: inputs.count) else {
+        guard let partition = try anePartition(layer: layer, stage: stage, chunkWidth: 1) else {
             throw DistributedBackendError.anePartitionMissing(layer: layer, stage: stage.rawValue)
         }
         let columns = partition.descriptor.inputCols
         let modelColumns = columns / 2
-        let padded = inputs.map { row -> [Float16] in
-            var half = row.map(Float16.init)
-            half += [Float16](repeating: 0, count: modelColumns - row.count)
-            return half + half
+        let capacity = max(1, partition.descriptor.batchSize)
+        var result: [[Float16]] = []
+        result.reserveCapacity(inputs.count)
+        var start = 0
+        while start < inputs.count {
+            let end = min(inputs.count, start + capacity)
+            let padded = inputs[start..<end].map { row -> [Float16] in
+                var half = row.map(Float16.init)
+                half += [Float16](repeating: 0, count: modelColumns - row.count)
+                return half + half
+            }
+            result.append(contentsOf: try partition.project(padded))
+            start = end
         }
-        return try partition.project(padded)
+        return result
     }
 
     private let placementsByTensor: [String: [TensorPlacement]]
@@ -2689,7 +2727,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
 
         let aneProfile = ProcessInfo.processInfo.environment["TTDD_ANE_SPLIT_PROFILE"] == "1"
-        if anePrefillActive && anePrefillRegistry != nil {
+        if anePrefillActive && anePrefillRegistry != nil && !aneHybridCompactHC {
             try gpu("hc.write_read_batch") { command in
                 try encodeDenseGEMM(
                     isBF16: injectIsBF16, commandBuffer: command,

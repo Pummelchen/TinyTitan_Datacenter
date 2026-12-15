@@ -1110,7 +1110,7 @@ extension DistributedBackend: DistributedQSAObserving {
             )
         }
         let hcPref = try hcPrefix(layer: layer, phase: .attention)
-        if anePrefillActive && anePrefillRegistry != nil {
+        if aneAttentionHCUpAvailable(layer: layer) {
             // Resolve before any state buffer is written: a missing partition
             // must fail closed without mutating wideResidual or normedWide.
             guard try anePartition(layer: layer, stage: .hcAttnUp, chunkWidth: 1) != nil else {
@@ -1871,7 +1871,7 @@ extension DistributedBackend: DistributedQSAObserving {
         }
         let repeatFactor = localVH / configuration.gdnLocalKeyHeads
         let wide = configuration.hcStreams * configuration.hiddenDim
-        let hcANE = fusedHC != nil && anePrefillActive && anePrefillRegistry != nil
+        let hcANE = fusedHC != nil && aneAttentionHCUpAvailable(layer: layer)
         if hcANE, let hc = fusedHC {
             try aneAttentionHCUp(layer: layer, hc: hc)
         }
@@ -1995,7 +1995,7 @@ extension DistributedBackend: DistributedQSAObserving {
         guard B > 0, B <= Self.maxBatchTokens else {
             throw DistributedBackendError.invalidShape("hcReadAndGDNBatch batch")
         }
-        if B == 1 || (anePrefillActive && anePrefillRegistry != nil) {
+        if B == 1 || aneAttentionHCUpAvailable(layer: layer) {
             var reads: [DistributedHCRead] = []
             reads.reserveCapacity(B)
             var flat = [Float](repeating: 0, count: B * configuration.hiddenDim)
@@ -2385,7 +2385,7 @@ extension DistributedBackend: DistributedQSAObserving {
             throw DistributedBackendError.invalidPosition(
                 layer: layer, expected: additionalState.qsaPositions[layer], actual: startPosition)
         }
-        if B == 1 || enableQSAObservation || (anePrefillActive && anePrefillRegistry != nil)
+        if B == 1 || enableQSAObservation || aneAttentionHCUpAvailable(layer: layer)
             || (startPosition + B) > configuration.indexerBudget
         {
             var reads: [DistributedHCRead] = []

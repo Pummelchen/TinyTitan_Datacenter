@@ -34,6 +34,10 @@ HOSTS=(node1 node2 node3 node4)
 MODEL='qwen3.8-flash-next-hybrid'
 PROMPT='difference swift vs c++ in detail in 10 chapters'
 CAPACITY=3400
+ANE_PREFILL_ARGS=""
+if [[ -n ${TTDD_AB_ANE_PREFILL_ROOT:-} ]]; then
+  ANE_PREFILL_ARGS=" --ane-prefill ${TTDD_AB_ANE_PREFILL_ROOT}"
+fi
 
 echo "== preflight =="
 for h in $HOSTS; do
@@ -72,7 +76,7 @@ cleanup_required=1
 for r in 0 1 2 3; do
   h=$HOSTS[$((r+1))]
   # --packages is the parent: loadAndConnect appends node<rank+1> itself.
-  pid=$(ssh -o BatchMode=yes $h "cd \$HOME/Downloads/TTDD || exit 1; nohup env TTDD_FAST_AUDIT=1$EXTRA_ENV bin/ttdd serve --rank $r --packages \$HOME/Downloads/TTDD/models/qwen38-flash-next-hybrid --cache-capacity $CAPACITY --timeout 600 > benchmark-results/$LABEL-rank$r.log 2>&1 </dev/null & echo \$!")
+  pid=$(ssh -o BatchMode=yes $h "cd \$HOME/Downloads/TTDD || exit 1; nohup env TTDD_FAST_AUDIT=1$EXTRA_ENV bin/ttdd serve --rank $r --packages \$HOME/Downloads/TTDD/models/qwen38-flash-next-hybrid --cache-capacity $CAPACITY --timeout 600$ANE_PREFILL_ARGS > benchmark-results/$LABEL-rank$r.log 2>&1 </dev/null & echo \$!")
   [[ $pid == <2-> ]] || { echo "missing rank PID from $h" >&2; exit 1 }
   rank_pids+=("$pid")
 done
