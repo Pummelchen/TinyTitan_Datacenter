@@ -116,6 +116,7 @@ Useful options:
 | `--ssd-max-gb-s N` | `1.9` | SSD read ceiling for the % gauge |
 | `--metrics-file PATH` | latest local `ttdd-rank*.metrics.json` | local TTDD overlay |
 | `--once` | off | print one frame without the alternate screen |
+| `--version` | — | print `TTDD Monitor v1` and exit |
 | `--no-color` | off | disable ANSI green |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 
