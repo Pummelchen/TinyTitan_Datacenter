@@ -237,6 +237,8 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
         guard batchSize > 0, batchSize <= B, let model = upModels[layer] else {
             throw ANEPrefillError.invalidInput
         }
+        let profiling = ProcessInfo.processInfo.environment["TTDD_ANE_SPLIT_PROFILE"] == "1"
+        let e0 = DispatchTime.now().uptimeNanoseconds
         actArray.withUnsafeMutableBytes { raw, strides in
             guard let base = raw.baseAddress else { return }
             let dst = base.assumingMemoryBound(to: Float16.self)
@@ -252,7 +254,9 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
                 }
             }
         }
+        let e1 = DispatchTime.now().uptimeNanoseconds
         _ = try model.prediction(from: upProvider, options: upOptions)
+        let e2 = DispatchTime.now().uptimeNanoseconds
         recordDispatch()
         mixedArray.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
@@ -267,6 +271,19 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
                 }
             }
         }
+        if profiling {
+            let e3 = DispatchTime.now().uptimeNanoseconds
+            print(
+                String(
+                    format: "[ANE-UP-ENGINE layer=%d fill=%.3f predict=%.3f copy=%.3f",
+                    layer,
+                    Double(e1 - e0) / 1_000_000.0,
+                    Double(e2 - e1) / 1_000_000.0,
+                    Double(e3 - e2) / 1_000_000.0
+                )
+            )
+            fflush(stdout)
+        }
     }
 
     /// Runs the ANE router gate on the GPU-produced HC read-mix output and
@@ -279,6 +296,8 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
         guard batchSize > 0, batchSize <= B, let model = routerModels[layer] else {
             throw ANEPrefillError.invalidInput
         }
+        let profiling = ProcessInfo.processInfo.environment["TTDD_ANE_SPLIT_PROFILE"] == "1"
+        let e0 = DispatchTime.now().uptimeNanoseconds
         hcOutArray.withUnsafeMutableBytes { raw, strides in
             guard let base = raw.baseAddress else { return }
             let dst = base.assumingMemoryBound(to: Float16.self)
@@ -294,7 +313,9 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
                 }
             }
         }
+        let e1 = DispatchTime.now().uptimeNanoseconds
         _ = try model.prediction(from: routerProvider, options: routerOptions)
+        let e2 = DispatchTime.now().uptimeNanoseconds
         recordDispatch()
         logitsArray.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
@@ -308,6 +329,19 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
                     dst[c] = Float(src[c * cStride + t * wStride])
                 }
             }
+        }
+        if profiling {
+            let e3 = DispatchTime.now().uptimeNanoseconds
+            print(
+                String(
+                    format: "[ANE-ROUTER-ENGINE layer=%d fill=%.3f predict=%.3f copy=%.3f",
+                    layer,
+                    Double(e1 - e0) / 1_000_000.0,
+                    Double(e2 - e1) / 1_000_000.0,
+                    Double(e3 - e2) / 1_000_000.0
+                )
+            )
+            fflush(stdout)
         }
     }
 }
