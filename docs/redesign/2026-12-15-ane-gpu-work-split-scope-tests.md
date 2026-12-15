@@ -76,3 +76,36 @@ stages to ANE can produce a larger, placement-compliant gain.
   follow-ups.
 - Scope 3: apply a common token partition across all ANE-eligible stages once
   Scope 2 provides more than one stage.
+
+## Scope 2 first additional stage — shared-expert gate/up
+
+The runtime's full-M5 shared path was enabled alongside the compact B32 HC
+engine using a hybrid registry (`--ane-prefill models/ane-prefill-shared`,
+`TTDD_ANE_HYBRID_PARTIAL=1`, `TTDD_ANE_HYBRID_COMPACT_HC=1`). All 48 layers'
+`moeSharedGate`, `moeSharedGateProj` and `moeSharedUp` artifacts were generated
+with `tools/package_ane_shared_all.py`; the batched ANE projection now chunks by
+each partition's batch size (8). The existing full-M5 attention HC-up paths
+remain GPU-only when their partitions are absent, while the compact B32 HC
+engine is preferred over the full-M5 HC-MLP branch.
+
+Paired S40 base versus S40 + shared offload:
+
+| Arm | Cold ms | Warm ms | Warm Δ |
+| --- | ---: | ---: | ---: |
+| S40 base | 5551.06 | 4185.20 | — |
+| S40 + shared ANE | 5657.21 | 4318.16 | +132.96 |
+
+Both hashes matched `773e45a84abbedeadcc5757eb6ee4e7a`. Moving shared gate/up to
+the ANE made prefill slower because the full-M5 shared path runs three
+batch-8 ANE projections synchronously before the GPU SwiGLU/shared-down work.
+It is useful evidence that all-token serial offload of an additional stage is
+not automatically a win; a token-pipelined overlap of that stage is needed.
+Other Scope 2 candidates (HC attention-up, QSA/GDN projections, routed
+gate/up, HC/shared down) are still not tested/wired.
+
+## Scope 3 status
+
+With only the HC stage enabled, whole-token assignment is exactly the Scope 1
+token partition; the S40/S50/S60 measurements above apply. A distinct Scope 3
+test requires a common token partition across the additional Scope 2 stages,
+which is the next implementation step.
