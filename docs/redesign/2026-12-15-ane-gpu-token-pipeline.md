@@ -18,7 +18,9 @@ TTDD_ANE_TOKEN_GROUP=32        # optional, default 32
 The pipeline requires the fused engine; split-engine mode falls back to the
 existing serial path. It is disabled by default and the output hashes match the
 GPU baseline (`773e45a84abbedeadcc5757eb6ee4e7a`) for the canonical 64-token
-ChatML prompt.
+ChatML prompt. The exporter and fused engine now support batch-sized models;
+`TTDD_ANE_PREFILL_BATCH_SIZE=32` loads B=32 fused models and the pipeline uses
+two groups of 32. B=32 models were generated for all four ranks.
 
 ## How it works
 
@@ -77,12 +79,23 @@ reasons:
   layer (logs `[8.15,84.48]` + `[84.51,111.75]` for layer 1) versus the
   single-batch baseline.
 
-The pipeline is a true concurrency mechanism, but it is not yet a speed win.
-The next steps are batch-sized ANE models (for example B=32 so the exposed
-first ANE call is half), group-size tuning, and/or overlapping ANE with a GPU
-stage that does not require splitting MoE (such as cross-sub-batch attention
-work). All of that is required before the original max-prefill objective can
-benefit.
+With B=32 models and two 32-token groups, the exposed first ANE call is half
+of the B=64 case. A second pair measured:
+
+| Pair | GPU warm ms | B32 pipeline warm ms | Δ warm ms |
+| --- | ---: | ---: | ---: |
+| 1 | 4213.48 | 4455.63 | +242.15 |
+| 2 | 4188.02 | 4448.22 | +260.20 |
+| **Mean** | **4200.75** | **4451.93** | **+251.18** |
+
+This is ~6% slower warm (improved from ~10% with B64 models). The pipeline is a
+true concurrency mechanism, but it is not yet a speed win. The remaining gap
+is dominated by splitting the GPU MoE: group 0 pays expert loads that are not
+overlapped with group 1's compute, and the B32 ANE savings only partly offset
+it. The next steps are reducing the MoE-split cost (cross-group prefetch,
+larger/more efficient GPU batches), or overlapping ANE with a GPU stage that
+does not require splitting MoE (such as cross-sub-batch attention work). All
+of that is required before the original max-prefill objective can benefit.
 
 ## Files
 
@@ -90,4 +103,6 @@ benefit.
   `fusedPrefillHCGroup`, `canUseFusedTokenPipeline`.
 - `Sources/Runtime/DistributedBatchExecutor.swift`: `GroupMOETask`,
   `runMoEGroup`, token-pipeline branch and profiling.
-- Commits: `3991f9bf` (pipeline), `ce0851cd` (profile), binary `60cb4b38` with profile code.
+- `tools/export_ane_fused_b64.py`: `--batch-size` support.
+- `Sources/Runtime/ANEPrefillBatchRouterEngine.swift`: env-selected batch size.
+- Commits: `3991f9bf` (pipeline), `ce0851cd` (profile), `95dfee6f` (B64 B32 support).
