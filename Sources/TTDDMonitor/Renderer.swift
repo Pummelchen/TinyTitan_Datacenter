@@ -449,8 +449,7 @@ enum MonitorRenderer {
         inner: Int
     ) -> [String] {
         func rateText(_ value: Double) -> String {
-            let formatted = String(format: "%.1f", value)
-            return formatted.hasSuffix(".0") ? String(formatted.dropLast(2)) : formatted
+            String(format: "%.0f", value)
         }
         let prefillRate = metrics.map { rateText($0.file.prefillTokPerSec) } ?? "n/a"
         let decodeRate = metrics.map { rateText($0.file.decodeTokPerSec) } ?? "n/a"

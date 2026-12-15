@@ -10,7 +10,7 @@ The monitor has two switchable views:
 - **NOW**: GPU, ANE, P-CPU and E-CPU gauges, then a blank row, RAM, SSD and
   TB4Net gauges. A blank row separates those from the PREFILL, DECODE and SWAP
   text rows. P-CPU and E-CPU are adjacent. The TTDD IDLE status row is hidden;
-  non-idle status is shown. PREFILL and DECODE each display only a token rate
+  non-idle status is shown. PREFILL and DECODE each display only an integer token rate
   with aligned `tok/s` units. Each gauge has 20 cells in 5% steps.
 - **HISTORY**: a large vertical-bar chart of the last five minutes for one
   selected 100%-ceiling metric per node, with a current-values summary line and
@@ -18,7 +18,7 @@ The monitor has two switchable views:
   ANE, or RAM.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The header shows `TTDD Monitor v11`; `--version` prints
+or Wi-Fi for telemetry. The header shows `TTDD Monitor v12`; `--version` prints
 the same value.
 
 The 2×2 grid is recomputed from the terminal size on every refresh. Panel widths
@@ -118,7 +118,7 @@ Useful options:
 | `--once` | off | print one frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
-| `--version` | — | print `TTDD Monitor v11` and exit |
+| `--version` | — | print `TTDD Monitor v12` and exit |
 | `--no-color` | off | disable ANSI green |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 
