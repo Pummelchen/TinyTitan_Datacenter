@@ -60,6 +60,16 @@ let package = Package(
         .target(name: "TB4NetSwift", dependencies: ["TB4NetSwiftC"], swiftSettings: swiftSettings),
         .target(name: "Core", swiftSettings: swiftSettings),
         .target(
+            name: "TTDDMemoryBandwidth",
+            path: "Sources/TTDDMemoryBandwidth",
+            publicHeadersPath: "include",
+            cSettings: [.unsafeFlags(["-O2"] + strictC99Flags)],
+            linkerSettings: [
+                .linkedFramework("CoreFoundation"),
+                .linkedLibrary("IOReport"),
+            ]
+        ),
+        .target(
             name: "TTDDMonitorNative",
             path: "Sources/TTDDMonitorNative",
             publicHeadersPath: "include",
@@ -76,7 +86,7 @@ let package = Package(
         .target(
             name: "Runtime",
             dependencies: [
-                "Core", "Package", "Transport", "MetalBackend", "Packer",
+                "Core", "Package", "Transport", "MetalBackend", "Packer", "TTDDMemoryBandwidth",
                 .product(name: "Transformers", package: "swift-transformers")
             ],
             swiftSettings: swiftSettings

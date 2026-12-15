@@ -625,6 +625,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private let prefetchLaunchQueue = DispatchQueue(label: "ttdd.spec.prefetch.launch", qos: .userInteractive)
     internal let aneSpecRouter: ANESpeculativeRouterEngine?
     private let anePrefillBatchRouter: ANEPrefillBatchRouterEngine?
+    private let anePrefillBandwidthSampler: MemoryBandwidthSampler?
+    private let anePrefillBandwidthCapGBs: Double
     internal let routedExpertsReader: NVMeSliceReader?
     private var readers: [PackagePath: NVMeSliceReader] = [:]
     private var buffers: [DistributedWeightKey: MTLBuffer] = [:]
@@ -712,6 +714,19 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     /// prefill fails closed (owner decision `c9ef0455`).
     public var anePrefillRegistry: ANEPrefillRegistry?
     public var anePrefillActive = false
+
+    /// Keeps ANE batch offload within the configured share of UMA bandwidth.
+    /// Returns true when no budget is configured or the sampler is unavailable.
+    private func anePrefillBatchBandwidthBudgetAllows() -> Bool {
+        guard anePrefillBandwidthCapGBs > 0, let sampler = anePrefillBandwidthSampler else {
+            return true
+        }
+        let usage = sampler.sampleGBs()
+        if usage < 0 {
+            return true
+        }
+        return usage <= anePrefillBandwidthCapGBs
+    }
 
     /// Fail-closed ANE partition lookup for the batched prefill path.
     /// Returns nil only when no registry is installed or the stage is on the
@@ -1025,6 +1040,11 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
         self.aneSpecRouter = try ANESpeculativeRouterEngine.loadIfAvailable(packageRoot: packageRoot, rank: rank)
         self.anePrefillBatchRouter = try ANEPrefillBatchRouterEngine.loadIfAvailable(packageRoot: packageRoot, rank: rank)
+        let bandwidthCapRaw = ProcessInfo.processInfo.environment["TTDD_ANE_PREFILL_BW_CAP_GBS"] ?? "90"
+        let bandwidthCap = Double(bandwidthCapRaw) ?? 90
+        self.anePrefillBandwidthCapGBs = max(0, bandwidthCap)
+        self.anePrefillBandwidthSampler =
+            bandwidthCap > 0 ? MemoryBandwidthSampler() : nil
     }
 
     deinit {
@@ -2708,7 +2728,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             try copy(routerOutput.flatMap { $0 }.map(Float.init), to: routerOutBuf)
         } else if anePrefillActive,
             let aneBatch = anePrefillBatchRouter,
-            batchSize <= ANEPrefillBatchRouterEngine.batchCapacity
+            batchSize <= ANEPrefillBatchRouterEngine.batchCapacity,
+            anePrefillBatchBandwidthBudgetAllows()
         {
             if ANEPrefillBatchRouterEngine.strictExactMetalParity {
                 // Parallel ANE+Metal co-execution: 16-core M2 ANE executes B=64 conv projections concurrently
