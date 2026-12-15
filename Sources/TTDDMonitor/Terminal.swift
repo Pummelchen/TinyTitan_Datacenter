@@ -3,7 +3,6 @@ import Foundation
 
 final class Terminal {
     private var originalTermios = termios()
-    private var originalFlags: Int32 = 0
     private var active = false
     private let isTTY = isatty(STDIN_FILENO) == 1
 
@@ -22,10 +21,6 @@ final class Terminal {
         guard tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0 else {
             return
         }
-        originalFlags = fcntl(STDIN_FILENO, F_GETFL)
-        if originalFlags >= 0 {
-            _ = fcntl(STDIN_FILENO, F_SETFL, originalFlags | O_NONBLOCK)
-        }
         active = true
         write("\u{1B}[?1049h\u{1B}[?25l")
     }
@@ -36,9 +31,6 @@ final class Terminal {
         }
         write("\u{1B}[?25h\u{1B}[?1049l")
         _ = tcsetattr(STDIN_FILENO, TCSANOW, &originalTermios)
-        if originalFlags >= 0 {
-            _ = fcntl(STDIN_FILENO, F_SETFL, originalFlags)
-        }
         active = false
     }
 
@@ -72,6 +64,10 @@ final class Terminal {
     }
 
     private func readKey() -> UInt8? {
+        var descriptor = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+        guard poll(&descriptor, 1, 0) > 0 else {
+            return nil
+        }
         var byte: UInt8 = 0
         let count = Darwin.read(STDIN_FILENO, &byte, 1)
         return count == 1 ? byte : nil
@@ -81,6 +77,27 @@ final class Terminal {
         guard let data = text.data(using: .utf8) else {
             return
         }
-        FileHandle.standardOutput.write(data)
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else {
+                return
+            }
+            var offset = 0
+            while offset < data.count {
+                let written = Darwin.write(
+                    STDOUT_FILENO, base.advanced(by: offset), data.count - offset)
+                if written > 0 {
+                    offset += written
+                    continue
+                }
+                if written < 0, errno == EINTR {
+                    continue
+                }
+                if written < 0, errno == EAGAIN || errno == EWOULDBLOCK {
+                    usleep(1_000)
+                    continue
+                }
+                return
+            }
+        }
     }
 }
