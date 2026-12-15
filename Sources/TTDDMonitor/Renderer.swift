@@ -152,7 +152,7 @@ enum MonitorRenderer {
         }.count
         lines.append(String(repeating: "─", count: width))
         let controls = options.view == .history
-            ? "1 P-CPU  2 E-CPU  3 GPU  4 TB4  5 SSD  |  n NOW  h 5m  r reset  q quit"
+            ? "1 P-CPU  2 E-CPU  3 GPU  4 TB4Net  5 SSD  |  n NOW  h 5m  r reset  q quit"
             : "n NOW  h 5m  r reset  q quit"
         lines.append(
             fit(
@@ -199,6 +199,15 @@ enum MonitorRenderer {
         switch options.view {
         case .now:
             content.append(gaugeLine(
+                label: "GPU",
+                value: gpuValue(display: display),
+                ratio: gpuGauge(display: display),
+                inner: inner,
+                style: gaugeStyle
+            ))
+            content.append(textMetricLine(
+                label: "ANE", value: aneValue(display: display), inner: inner))
+            content.append(gaugeLine(
                 label: "P-CPU",
                 value: cpuValue(display: display, keyPath: \.pcpuUsage, power: \.pcpuPower),
                 ratio: cpuGauge(display: display, keyPath: \.pcpuUsage),
@@ -212,15 +221,21 @@ enum MonitorRenderer {
                 inner: inner,
                 style: gaugeStyle
             ))
+            content.append(fit(" " + ramValue(display: display), width: inner))
             content.append(gaugeLine(
-                label: "GPU",
-                value: gpuValue(display: display),
-                ratio: gpuGauge(display: display),
+                label: "SSD",
+                value: ssdValue(display: display, options: options),
+                ratio: ssdGauge(display: display, options: options),
                 inner: inner,
                 style: gaugeStyle
             ))
-            content.append(textMetricLine(
-                label: "ANE", value: aneValue(display: display), inner: inner))
+            content.append(gaugeLine(
+                label: "TB4Net",
+                value: tb4Value(display: display, options: options),
+                ratio: tb4Gauge(display: display, options: options),
+                inner: inner,
+                style: gaugeStyle
+            ))
             content.append(textMetricLine(
                 label: "PREFILL",
                 value: metrics.map { prefillValue(file: $0.file) } ?? "n/a",
@@ -231,21 +246,7 @@ enum MonitorRenderer {
                 value: metrics.map { decodeValue(file: $0.file) } ?? "n/a",
                 inner: inner
             ))
-            content.append(gaugeLine(
-                label: "TB4",
-                value: tb4Value(display: display, options: options),
-                ratio: tb4Gauge(display: display, options: options),
-                inner: inner,
-                style: gaugeStyle
-            ))
-            content.append(gaugeLine(
-                label: "SSD",
-                value: ssdValue(display: display, options: options),
-                ratio: ssdGauge(display: display, options: options),
-                inner: inner,
-                style: gaugeStyle
-            ))
-            content.append(fit(" " + memoryValue(display: display), width: inner))
+            content.append(fit(" " + swapValue(display: display), width: inner))
             content = spreadRows(content, to: contentRows)
 
         case .history:
@@ -327,11 +328,11 @@ enum MonitorRenderer {
             return String(format: "%.0f%%", value * 100)
         }
         let parts = [
+            "GPU " + percent(gpuGauge(display: display)),
             "P-CPU " + percent(cpuGauge(display: display, keyPath: \.pcpuUsage)),
             "E-CPU " + percent(cpuGauge(display: display, keyPath: \.ecpuUsage)),
-            "GPU " + percent(gpuGauge(display: display)),
-            "TB4 " + percent(tb4Gauge(display: display, options: options)),
             "SSD " + percent(ssdGauge(display: display, options: options)),
+            "TB4Net " + percent(tb4Gauge(display: display, options: options)),
         ]
         return parts.joined(separator: "  ")
     }
@@ -370,7 +371,7 @@ enum MonitorRenderer {
                 history: history.gpu.values, scale: 1.0)
         case .tb4:
             return HistorySpec(
-                label: "TB4", value: tb4Value(display: display, options: options),
+                label: "TB4Net", value: tb4Value(display: display, options: options),
                 history: history.tb4.values, scale: 1.0)
         case .ssd:
             return HistorySpec(
@@ -507,6 +508,26 @@ enum MonitorRenderer {
         let rate = hardware.ssdReadBytesPerSecond
         let ratio = options.ssdMaxBytesPerSecond > 0 ? rate / options.ssdMaxBytesPerSecond : 0
         return String(format: "%.2fGB/s %.1f%%", rate / 1_000_000_000.0, ratio * 100)
+    }
+
+    private static func ramValue(display: NodeDisplay) -> String {
+        guard let hardware = display.hardware, hardware.memoryAvailable else {
+            return "RAM n/a"
+        }
+        return String(
+            format: "RAM %.1f/%.1fG",
+            Double(hardware.ramUsed) / 1_073_741_824.0,
+            Double(hardware.ramTotal) / 1_073_741_824.0)
+    }
+
+    private static func swapValue(display: NodeDisplay) -> String {
+        guard let hardware = display.hardware, hardware.memoryAvailable else {
+            return "SWAP n/a"
+        }
+        return String(
+            format: "SWAP %.1f/%.1fG",
+            Double(hardware.swapUsed) / 1_073_741_824.0,
+            Double(hardware.swapTotal) / 1_073_741_824.0)
     }
 
     private static func memoryValue(display: NodeDisplay) -> String {
