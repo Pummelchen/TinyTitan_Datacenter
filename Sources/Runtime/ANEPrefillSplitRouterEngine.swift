@@ -122,6 +122,15 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
         self.upOptions = upOpts
         self.routerProvider = routerProv
         self.routerOptions = routerOpts
+        if ProcessInfo.processInfo.environment["TTDD_ANE_PREWARM"] != "0" {
+            for layer in 0..<48 {
+                guard let up = self.upModels[layer], let router = self.routerModels[layer] else {
+                    throw ANEPrefillError.invalidModel("missing prewarm model layer \(layer)")
+                }
+                _ = try up.prediction(from: self.upProvider, options: self.upOptions)
+                _ = try router.prediction(from: self.routerProvider, options: self.routerOptions)
+            }
+        }
         print(
             "[ANE-PREFILL-B64-SPLIT rank=\(rank.rawValue)] loaded 48/48 verified up+router models (B=\(B))"
         )
@@ -212,10 +221,11 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
     }
 
     /// Runs the ANE HC-up projection for `batchSize` (`1...64`) tokens and
-    /// returns `[token][10240]` FP16 mixed projections.
+    /// writes `[token][10240]` FP32 mixed projections to `mixedOut`.
     public func executeHCUp(
-        layer: Int, batchSize: Int, downPtr: UnsafePointer<Float>
-    ) throws -> [[Float16]] {
+        layer: Int, batchSize: Int, downPtr: UnsafePointer<Float>,
+        mixedOut: UnsafeMutablePointer<Float>
+    ) throws {
         let B = Self.batchCapacity
         guard batchSize > 0, batchSize <= B, let model = upModels[layer] else {
             throw ANEPrefillError.invalidInput
@@ -237,23 +247,27 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
         }
         _ = try model.prediction(from: upProvider, options: upOptions)
         recordDispatch()
-        return mixedArray.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return [] }
+        mixedArray.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
             let src = base.assumingMemoryBound(to: Float16.self)
             let strides = mixedArray.strides.map(\.intValue)
             let cStride = strides[1]
             let wStride = strides[3]
-            return (0..<batchSize).map { t in
-                (0..<10_240).map { c in src[c * cStride + t * wStride] }
+            for t in 0..<batchSize {
+                let dst = mixedOut + t * 10_240
+                for c in 0..<10_240 {
+                    dst[c] = Float(src[c * cStride + t * wStride])
+                }
             }
         }
     }
 
     /// Runs the ANE router gate on the GPU-produced HC read-mix output and
-    /// returns `[token][512]` FP16 logits.
+    /// writes `[token][512]` FP32 logits to `logitsOut`.
     public func executeRouter(
-        layer: Int, batchSize: Int, hcOutPtr: UnsafePointer<Float>
-    ) throws -> [[Float16]] {
+        layer: Int, batchSize: Int, hcOutPtr: UnsafePointer<Float>,
+        logitsOut: UnsafeMutablePointer<Float>
+    ) throws {
         let B = Self.batchCapacity
         guard batchSize > 0, batchSize <= B, let model = routerModels[layer] else {
             throw ANEPrefillError.invalidInput
@@ -275,14 +289,17 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
         }
         _ = try model.prediction(from: routerProvider, options: routerOptions)
         recordDispatch()
-        return logitsArray.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return [] }
+        logitsArray.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
             let src = base.assumingMemoryBound(to: Float16.self)
             let strides = logitsArray.strides.map(\.intValue)
             let cStride = strides[1]
             let wStride = strides[3]
-            return (0..<batchSize).map { t in
-                (0..<512).map { c in src[c * cStride + t * wStride] }
+            for t in 0..<batchSize {
+                let dst = logitsOut + t * 512
+                for c in 0..<512 {
+                    dst[c] = Float(src[c * cStride + t * wStride])
+                }
             }
         }
     }

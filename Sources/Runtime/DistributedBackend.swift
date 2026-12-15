@@ -2771,10 +2771,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 )
             }
             let dPtr = UnsafePointer(downBuf.contents().assumingMemoryBound(to: Float.self))
-            let upOutput = try aneSplit.executeHCUp(
-                layer: layer, batchSize: batchSize, downPtr: dPtr
+            let mixedPtr = mixedBuf.contents().assumingMemoryBound(to: Float.self)
+            try aneSplit.executeHCUp(
+                layer: layer, batchSize: batchSize, downPtr: dPtr, mixedOut: mixedPtr
             )
-            try copy(upOutput.flatMap { $0 }.map(Float.init), to: mixedBuf)
             try gpu("hc.read_mix") { command in
                 try MetalOps.encodeHCReadMixFP16Batch(
                     context: context, commandBuffer: command,
@@ -2783,10 +2783,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 )
             }
             let hPtr = UnsafePointer(hcOutBuf.contents().assumingMemoryBound(to: Float.self))
-            let routerOutput = try aneSplit.executeRouter(
-                layer: layer, batchSize: batchSize, hcOutPtr: hPtr
+            let routerPtr = routerOutBuf.contents().assumingMemoryBound(to: Float.self)
+            try aneSplit.executeRouter(
+                layer: layer, batchSize: batchSize, hcOutPtr: hPtr, logitsOut: routerPtr
             )
-            try copy(routerOutput.flatMap { $0 }.map(Float.init), to: routerOutBuf)
         } else if anePrefillActive,
             let aneBatch = anePrefillBatchRouter,
             batchSize <= ANEPrefillBatchRouterEngine.batchCapacity,
