@@ -1,3 +1,3 @@
 enum MonitorVersion {
-    static let current = "v16"
+    static let current = "v17"
 }
