@@ -1,6 +1,13 @@
+import Darwin
 import Foundation
 import Core
 import Runtime
+
+public enum ANEPrefillBatchMode: String, Equatable, Sendable {
+    case off
+    case shared
+    case exact
+}
 
 public struct ServeOptions: Equatable, Sendable {
     public let rank: Rank
@@ -14,6 +21,9 @@ public struct ServeOptions: Equatable, Sendable {
     public let timeoutSeconds: Double
     /// Optional verified ANE prefill artifact root. Nil keeps the all-Metal path.
     public let anePrefillRoot: URL?
+    /// Opt-in fused HC/router batch offload. `shared` uses ANE outputs; `exact`
+    /// keeps the GPU result while running the ANE batch as a parity check.
+    public let anePrefillBatchMode: ANEPrefillBatchMode
 
     /// A single request is a whole generation, so the watchdog is **opt-in**:
     /// `0` (the default) runs a request to completion or EOS, bounded only by
@@ -31,6 +41,7 @@ public struct ServeOptions: Equatable, Sendable {
         var mtpDraftK = 0
         var timeoutSeconds: Double = ServeOptions.defaultRequestTimeoutSeconds
         var anePrefillRoot: URL?
+        var anePrefillBatchMode: ANEPrefillBatchMode = .off
 
         var index = 0
         while index < args.count {
@@ -83,6 +94,12 @@ public struct ServeOptions: Equatable, Sendable {
                     throw RunModelCLIError.invalidOptionValue(arg, "expected artifact directory")
                 }
                 anePrefillRoot = URL(fileURLWithPath: v, isDirectory: true)
+            case "--ane-prefill-batch":
+                let v = try nextValue()
+                guard let mode = ANEPrefillBatchMode(rawValue: v.lowercased()) else {
+                    throw RunModelCLIError.invalidOptionValue(arg, "expected off, shared, or exact")
+                }
+                anePrefillBatchMode = mode
             case "--timeout":
                 let v = try nextValue()
                 guard let t = Double(v), t.isFinite, t >= 0, t < Double(Int.max) else {
@@ -110,7 +127,8 @@ public struct ServeOptions: Equatable, Sendable {
             maxContextLength: maxContextLength,
             mtpDraftK: mtpDraftK,
             timeoutSeconds: timeoutSeconds,
-            anePrefillRoot: anePrefillRoot
+            anePrefillRoot: anePrefillRoot,
+            anePrefillBatchMode: anePrefillBatchMode
         )
     }
 }
@@ -953,6 +971,12 @@ public enum ServeCommand {
     }
 
     public static func run(options: ServeOptions) async throws {
+        if options.anePrefillBatchMode != .off {
+            setenv("TTDD_ANE_PREFILL_BATCH", "1", 1)
+            setenv(
+                "TTDD_ANE_PREFILL_EXACT",
+                options.anePrefillBatchMode == .exact ? "1" : "0", 1)
+        }
         let runtime = try ProductionRuntime.loadAndConnect(
             rank: options.rank,
             packagesRoot: options.packagesDirectory,

@@ -48,7 +48,9 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
                 FileManager.default.fileExists(atPath: $0.appendingPathComponent("layer_0.mlmodelc").path)
             })
         else {
-            return nil
+            // Once the operator asks for ANE prefill batching, silently falling
+            // back to the GPU would hide a missing deployment or artifact.
+            throw ANEPrefillError.invalidModel("ane-prefill-b64 model directory not found")
         }
         return try ANEPrefillBatchRouterEngine(modelsDirectory: dir, rank: rank)
     }
