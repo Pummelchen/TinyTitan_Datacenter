@@ -149,7 +149,7 @@ def build_router(rank_package: Path, layer: int, terms: int, B: int = 64):
     return model
 
 
-def stamp(model, rank_package: Path, layer: int, role: str, terms: int) -> None:
+def stamp(model, rank_package: Path, layer: int, role: str, terms: int, B: int) -> None:
     identity = export_ane_qsa.json.loads((rank_package / "manifest.json").read_bytes())
     rank = identity["rank"]
     model.user_defined_metadata["ttdd.layer"] = str(layer)
@@ -178,7 +178,7 @@ def main():
         model = build_up(args.rank_package, args.layer, args.terms, args.batch_size)
     else:
         model = build_router(args.rank_package, args.layer, args.terms, args.batch_size)
-    stamp(model, args.rank_package, args.layer, args.mode, args.terms)
+    stamp(model, args.rank_package, args.layer, args.mode, args.terms, args.batch_size)
     model.save(str(args.output))
 
 
