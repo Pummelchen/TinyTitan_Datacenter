@@ -22,7 +22,7 @@ The monitor has two switchable views:
   via OSC 11, and restored on exit.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The header shows `TTDD Monitor v15`; `--version` prints
+or Wi-Fi for telemetry. The header shows `TTDD Monitor v16`; `--version` prints
 the same value.
 
 The 2×2 grid is recomputed from the terminal size on every refresh. Panel widths
@@ -63,8 +63,10 @@ No external monitor such as macmon is invoked. The sampler is compiled into
   performance-floor residency (`ANE0`/`ANE-BW` state channels), falls back to
   the Energy Model ANE power divided by the 8 W full-tilt estimate, and finally
   uses the AMC ANE RD/WR fabric byte counters divided by `--ane-max-gb-s`
-  (default 64 GB/s). ANE power is used only internally for that fallback and is
-  not displayed. The ANE metric is also selectable in HISTORY.
+  (default 64 GB/s). PMP outputs that are marked available but hold zero
+  residency while lower-floor ANE work runs do not suppress those fallbacks.
+  ANE power is used only internally for that fallback and is not displayed. The
+  ANE metric is also selectable in HISTORY.
 - **Memory / swap**: `sysctl` and `host_statistics64`. The RAM gauge divides
   live used memory by the memory size detected from `hw.memsize`; the ceiling is
   not hardcoded. Swap remains text.
@@ -120,7 +122,7 @@ Useful options:
 | `--once` | off | print one frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
-| `--version` | — | print `TTDD Monitor v15` and exit |
+| `--version` | — | print `TTDD Monitor v16` and exit |
 | `--no-color` | off | disable ANSI green |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 

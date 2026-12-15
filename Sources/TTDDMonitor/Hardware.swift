@@ -96,8 +96,14 @@ extension HardwareSample {
     /// then Energy Model power against the 8 W full-tilt estimate, then the
     /// ANE fabric byte counters against the configured bandwidth ceiling.
     func aneUsageRatio(maxBandwidthGBs: Double) -> Double? {
-        if aneUtilizationAvailable {
-            return min(1.0, max(0.0, aneUtilization))
+        let pmp = aneUtilizationAvailable
+            ? min(1.0, max(0.0, aneUtilization)) : nil
+        // PMP performance-floor residency is the most direct signal, but on
+        // this M2/macOS combination it can be present and still hold zero
+        // residency while the ANE is executing lower-floor work. Do not let
+        // that zero suppress the power/bandwidth fallbacks.
+        if let pmp, pmp > 0.0005 {
+            return pmp
         }
         if anePower > 0.01 {
             return min(1.0, max(0.0, anePower / 8.0))
@@ -105,6 +111,6 @@ extension HardwareSample {
         if aneBandwidthAvailable, maxBandwidthGBs > 0 {
             return min(1.0, max(0.0, aneBandwidthGBs / maxBandwidthGBs))
         }
-        return nil
+        return pmp
     }
 }
