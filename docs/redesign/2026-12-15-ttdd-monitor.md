@@ -8,10 +8,12 @@ instance runs on node1 and displays four labelled node panels.
 The monitor has two switchable views:
 
 - **NOW**: GPU, ANE, P-CPU and E-CPU gauges, then a blank row, RAM, SSD and
-  TB4Net gauges. A blank row separates those from the PREFILL, DECODE and SWAP
-  text rows. P-CPU and E-CPU are adjacent. The TTDD IDLE status row is hidden;
-  non-idle status is shown. PREFILL and DECODE each display only an integer token rate
-  with aligned `tok/s` units. Each gauge has 20 cells in 5% steps.
+  TB4Net gauges. A blank row separates those from the PREFILL and DECODE text
+  rows, and another free row precedes SWAP. P-CPU and E-CPU are adjacent. No
+  TTDD state/age row is rendered. PREFILL and DECODE each display only an
+  integer token rate with aligned `tok/s` units. Each gauge has 20 cells in 5%
+  steps; its integer percentage is right-aligned in a fixed `xxx %` field
+  immediately after the bar. CPU/GPU/ANE power readouts are not displayed.
 - **HISTORY**: a large vertical-bar chart of the last five minutes for one
   selected 100%-ceiling metric per node, with a current-values summary line and
   the same text readouts. Keys `1`–`7` select P-CPU, E-CPU, GPU, TB4Net, SSD,
@@ -20,7 +22,7 @@ The monitor has two switchable views:
   via OSC 11, and restored on exit.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The header shows `TTDD Monitor v14`; `--version` prints
+or Wi-Fi for telemetry. The header shows `TTDD Monitor v15`; `--version` prints
 the same value.
 
 The 2×2 grid is recomputed from the terminal size on every refresh. Panel widths
@@ -55,16 +57,14 @@ No external monitor such as macmon is invoked. The sampler is compiled into
   using the `PCPU*` and `ECPU*` channels. The percentage is the average active
   residency ratio of the corresponding cores. Labels follow the channel names;
   P and E are never inferred from an ordering or from another monitor.
-- **CPU power**: IOReport `Energy Model` `PCPU`/`ECPU` channels. The readout is
-  omitted when the energy counter is zero or unavailable; percentage activity
-  remains visible.
 - **GPU**: IOKit `IOAccelerator` `PerformanceStatistics` `Device Utilization %`
-  for utilization and IOReport `Energy Model` `GPU Energy` for power.
+  for utilization. GPU power is not displayed.
 - **ANE**: a 0–100% native performance bar. It prefers IOReport PMP ANE
   performance-floor residency (`ANE0`/`ANE-BW` state channels), falls back to
   the Energy Model ANE power divided by the 8 W full-tilt estimate, and finally
   uses the AMC ANE RD/WR fabric byte counters divided by `--ane-max-gb-s`
-  (default 64 GB/s). The ANE metric is also selectable in HISTORY.
+  (default 64 GB/s). ANE power is used only internally for that fallback and is
+  not displayed. The ANE metric is also selectable in HISTORY.
 - **Memory / swap**: `sysctl` and `host_statistics64`. The RAM gauge divides
   live used memory by the memory size detected from `hw.memsize`; the ceiling is
   not hardcoded. Swap remains text.
@@ -84,9 +84,9 @@ tokens/s, retry attempt, and last error. All four ranks write their own file;
 worker ranks get the same prefill/decode counts because the progress callbacks
 run on every rank.
 
-The monitor refreshes its remote row after each pull and shows a stale age when
-a row stops updating. TTDD state and token rates are shown live, including
-during a long prefill.
+The monitor refreshes each node row after each pull. TTDD state remains in the
+metrics JSON, but the renderer now shows only integer PREFILL/DECODE token
+rates, not a state or stale-age line.
 
 ## Usage
 
@@ -120,7 +120,7 @@ Useful options:
 | `--once` | off | print one frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
-| `--version` | — | print `TTDD Monitor v14` and exit |
+| `--version` | — | print `TTDD Monitor v15` and exit |
 | `--no-color` | off | disable ANSI green |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 
@@ -135,7 +135,8 @@ alternate screen and restores the terminal on exit.
   is small (one pull plus up to four sample frames per interval). It does not
   carry model traffic.
 - The agents must be running for nodes 2–4; `start-ttdd.sh` arranges this.
-  A node with no agent or no reachable ring path shows `TTDD WAITING`.
-- CPU/GPU power and ANE power are hardware counters; when macOS withholds a
-  counter, the line shows the available utilization or power value rather than
+  A node with no agent or no reachable ring path shows unavailable gauge data.
+- CPU/GPU/ANE power counters are not shown. ANE power remains an internal input
+  to the ANE utilization fallback when PMP residency is unavailable; when a
+  counter is withheld, the line shows the available utilization rather than
   inventing one.
