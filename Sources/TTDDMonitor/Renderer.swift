@@ -209,8 +209,8 @@ enum MonitorRenderer {
         scale: Double,
         inner: Int
     ) -> String {
-        let labelWidth = 7
-        let valueWidth = 18
+        let labelWidth = 8
+        let valueWidth = 17
         let chartWidth = max(0, inner - labelWidth - valueWidth)
         let chart = Sparkline.render(values: history, width: chartWidth, scale: scale)
         return pad(label, labelWidth) + pad(value, valueWidth) + chart

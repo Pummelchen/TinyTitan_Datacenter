@@ -205,7 +205,7 @@ func runMonitor(_ options: MonitorOptions) throws {
         let localMetrics = localReader.current()
         collector.poll(sequence: sequence)
         sequence = sequence == UInt32.max ? 1 : sequence + 1
-        Thread.sleep(forTimeInterval: 0.05)
+        Thread.sleep(forTimeInterval: 0.2)
         let now = Date()
         var displays: [NodeDisplay] = [
             NodeDisplay(
