@@ -88,6 +88,34 @@ final class BPFChannelTests: XCTestCase {
         XCTAssertFalse(BPFChannel.accepts(frame: frame, localMAC: local, peerMAC: peer))
     }
 
+    func testBroadcastTelemetryModeAcceptsAnySource() {
+        let local: [UInt8] = [1, 2, 3, 4, 5, 6]
+        let peer: [UInt8] = [6, 5, 4, 3, 2, 1]
+        let broadcast = [UInt8](repeating: 0xFF, count: 6)
+        let frame = Data(peer + broadcast + [0x88, 0xB6] + Array(repeating: 0, count: 46))
+        XCTAssertFalse(
+            BPFChannel.accepts(frame: frame, localMAC: local, peerMAC: broadcast, etherType: 0x88B6))
+        XCTAssertTrue(
+            BPFChannel.accepts(
+                frame: frame,
+                localMAC: local,
+                peerMAC: broadcast,
+                etherType: 0x88B6,
+                receiveMode: .anySourceToLocalOrBroadcast
+            )
+        )
+        let foreign = Data(peer + [2, 2, 2, 2, 2, 2] + Array(repeating: 0, count: 46))
+        XCTAssertFalse(
+            BPFChannel.accepts(
+                frame: foreign,
+                localMAC: local,
+                peerMAC: broadcast,
+                etherType: 0x88B6,
+                receiveMode: .anySourceToLocalOrBroadcast
+            )
+        )
+    }
+
     func testReceiveDeadlineExpires() {
         XCTAssertTrue(BPFChannel.deadlineHasExpired(deadline: 100, now: 100))
         XCTAssertFalse(BPFChannel.deadlineHasExpired(deadline: 100, now: 99))
