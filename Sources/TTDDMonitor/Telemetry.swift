@@ -233,6 +233,8 @@ final class TelemetryAgent: @unchecked Sendable {
     private let sampler: HardwareSampler?
     private let metricsReader: TTDDMetricsReader
     private let hostname: String
+    private let hardwareLock = NSLock()
+    private var latestHardware = HardwareSample()
     private var readers: [Thread] = []
 
     init(rank: Int) throws {
@@ -246,10 +248,17 @@ final class TelemetryAgent: @unchecked Sendable {
     func run() {
         print("TTDD telemetry agent rank \(rank) listening on TB4 interfaces")
         fflush(stdout)
+        let sampleThread = Thread { [weak self] in
+            self?.sampleLoop()
+        }
+        sampleThread.qualityOfService = .userInteractive
+        readers.append(sampleThread)
+        sampleThread.start()
         for index in transport.endpoints.indices {
             let thread = Thread { [weak self] in
                 self?.readLoop(index)
             }
+            thread.qualityOfService = .userInteractive
             readers.append(thread)
             thread.start()
         }
@@ -293,9 +302,21 @@ final class TelemetryAgent: @unchecked Sendable {
         }
     }
 
+    private func sampleLoop() {
+        while true {
+            let sample = sampler?.sample() ?? HardwareSample()
+            hardwareLock.lock()
+            latestHardware = sample
+            hardwareLock.unlock()
+            Thread.sleep(forTimeInterval: 1.0)
+        }
+    }
+
     private func respond(to sequence: UInt32) {
         let metrics = metricsReader.current()?.file
-        let hardware = sampler?.sample() ?? HardwareSample()
+        hardwareLock.lock()
+        let hardware = latestHardware
+        hardwareLock.unlock()
         let telemetry = NodeTelemetry(
             rank: rank,
             hostname: hostname,
@@ -334,6 +355,7 @@ final class TelemetryCollector: @unchecked Sendable {
             let thread = Thread { [weak self] in
                 self?.readLoop(index)
             }
+            thread.qualityOfService = .userInteractive
             readers.append(thread)
             thread.start()
         }
