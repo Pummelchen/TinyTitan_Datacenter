@@ -30,13 +30,7 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
 
     public static func loadIfAvailable(packageRoot: URL, rank: Rank) throws -> ANEPrefillSplitRouterEngine? {
         guard isEnabled else { return nil }
-        var candidates: [URL] = []
-        if let override = ProcessInfo.processInfo.environment["TTDD_ANE_PREFILL_B64_SPLIT_DIR"],
-            !override.isEmpty
-        {
-            candidates.append(URL(fileURLWithPath: override, isDirectory: true))
-        }
-        candidates += [
+        let candidates = [
             packageRoot.deletingLastPathComponent().deletingLastPathComponent()
                 .appending(path: "ane-prefill-b64-split", directoryHint: .isDirectory),
             packageRoot.deletingLastPathComponent()
@@ -44,15 +38,28 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
             FileManager.default.homeDirectoryForCurrentUser
                 .appending(path: "Downloads/TTDD/models/ane-prefill-b64-split", directoryHint: .isDirectory)
         ]
-        guard
-            let dir = candidates.first(where: {
-                FileManager.default.fileExists(atPath: $0.appendingPathComponent("layer_0-up.mlmodelc").path)
-                    && FileManager.default.fileExists(atPath: $0.appendingPathComponent("layer_0-router.mlmodelc").path)
-            })
-        else {
+        let dir: URL
+        if let override = ProcessInfo.processInfo.environment["TTDD_ANE_PREFILL_B64_SPLIT_DIR"],
+            !override.isEmpty
+        {
+            let explicit = URL(fileURLWithPath: override, isDirectory: true)
+            guard containsModels(explicit) else {
+                throw ANEPrefillError.invalidModel(
+                    "TTDD_ANE_PREFILL_B64_SPLIT_DIR has no layer_0-up/router models: \(override)"
+                )
+            }
+            dir = explicit
+        } else if let matching = candidates.first(where: { containsModels($0) }) {
+            dir = matching
+        } else {
             throw ANEPrefillError.invalidModel("ane-prefill-b64-split model directory not found")
         }
         return try ANEPrefillSplitRouterEngine(modelsDirectory: dir, rank: rank)
+    }
+
+    private static func containsModels(_ dir: URL) -> Bool {
+        FileManager.default.fileExists(atPath: dir.appendingPathComponent("layer_0-up.mlmodelc").path)
+            && FileManager.default.fileExists(atPath: dir.appendingPathComponent("layer_0-router.mlmodelc").path)
     }
 
     public init(modelsDirectory: URL, rank: Rank) throws {
@@ -126,7 +133,7 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
             try prewarmModels()
         }
         print(
-            "[ANE-PREFILL-B64-SPLIT rank=\(rank.rawValue)] loaded 48/48 verified up+router models (B=\(B))"
+            "[ANE-PREFILL-B64-SPLIT rank=\(rank.rawValue)] loaded 48/48 verified up+router models (B=\(B)) from \(modelsDirectory.path)"
         )
         fflush(stdout)
     }
