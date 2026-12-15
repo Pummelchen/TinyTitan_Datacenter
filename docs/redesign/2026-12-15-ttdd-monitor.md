@@ -22,7 +22,7 @@ The monitor has two switchable views:
   via OSC 11, and restored on exit.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The header shows `TTDD Monitor v18`; `--version` prints
+or Wi-Fi for telemetry. The header shows `TTDD Monitor v19`; `--version` prints
 the same value. The per-node agent supervisors use a loopback SSH launch (not
 telemetry); that workaround is described below.
 
@@ -81,7 +81,8 @@ No external monitor such as macmon is invoked. The sampler is compiled into
   rates. The default percentage ceiling is the aggregate 2 × 40 Gb/s ring
   capacity; override with `--tb4-gbps`.
 - **SSD read/write**: IOKit `IOBlockStorageDriver` `Statistics`. The default
-  read-percentage ceiling is 1.9 GB/s; override with `--ssd-max-gb-s`.
+  read-percentage ceiling is 1.5 GB/s (the 256 GB single-NAND M2 Mac mini SSD
+  ceiling); override with `--ssd-max-gb-s`.
 
 ## TTDD live status
 
@@ -169,13 +170,13 @@ Useful options:
 | `--interval-ms N` | `1000` | poll and redraw interval |
 | `--history-seconds N` | `300` | history window |
 | `--tb4-gbps N` | `80` | aggregate TB4 capacity for the % gauge |
-| `--ssd-max-gb-s N` | `1.9` | SSD read ceiling for the % gauge |
+| `--ssd-max-gb-s N` | `1.5` | SSD read ceiling for the % gauge |
 | `--ane-max-gb-s N` | `64` | ANE bandwidth fallback ceiling (only when PMP/power signals are absent) |
 | `--metrics-file PATH` | latest local `ttdd-rank*.metrics.json` | local TTDD overlay |
 | `--once` | off | print one frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
-| `--version` | — | print `TTDD Monitor v18` and exit |
+| `--version` | — | print `TTDD Monitor v19` and exit |
 | `--no-color` | off | disable ANSI green |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 

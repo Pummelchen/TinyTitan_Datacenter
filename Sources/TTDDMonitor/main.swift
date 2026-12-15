@@ -11,7 +11,7 @@ struct MonitorOptions {
     var tb4Gbps = 80.0
     var view: MonitorView = .now
     var historyMetric: HistoryMetric = .pcpu
-    var ssdMaxGBs = 1.9
+    var ssdMaxGBs = 1.5
     var aneMaxGBs = 64.0
 
     var intervalSeconds: Double {
@@ -52,7 +52,7 @@ func usage() -> String {
       --history-seconds N      history window in seconds (default 300)
       --metrics-file PATH      local TTDD live metrics JSON (default: latest ttdd-rank*.metrics.json)
       --tb4-gbps N             aggregate TB4 capacity for the % gauge (default 80)
-      --ssd-max-gb-s N         SSD read peak for the % gauge (default 1.9)
+      --ssd-max-gb-s N         SSD read peak for the % gauge (default 1.5)
       --view now|history       start in live NOW or 5-minute HISTORY view (default now)
       --history-metric M       HISTORY metric: pcpu, ecpu, gpu, tb4, ssd, ane, ram (default pcpu)
       --ane-max-gb-s N         ANE bandwidth ceiling used only when PMP/power signals are absent (default 64)
