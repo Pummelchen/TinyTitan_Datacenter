@@ -2685,6 +2685,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             }
         }
 
+        let aneProfile = ProcessInfo.processInfo.environment["TTDD_ANE_SPLIT_PROFILE"] == "1"
         if anePrefillActive && anePrefillRegistry != nil {
             try gpu("hc.write_read_batch") { command in
                 try encodeDenseGEMM(
@@ -2743,6 +2744,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             batchSize <= ANEPrefillSplitRouterEngine.batchCapacity,
             anePrefillBatchBandwidthBudgetAllows()
         {
+            let p0 = DispatchTime.now().uptimeNanoseconds
             try gpu("hc.write_down_batch") { command in
                 try encodeDenseGEMM(
                     isBF16: injectIsBF16, commandBuffer: command,
@@ -2770,11 +2772,13 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     data: downBuf, count: batchSize * configuration.hcLowRank, streams: configuration.hcStreams
                 )
             }
+            let p1 = DispatchTime.now().uptimeNanoseconds
             let dPtr = UnsafePointer(downBuf.contents().assumingMemoryBound(to: Float.self))
             let mixedPtr = mixedBuf.contents().assumingMemoryBound(to: Float.self)
             try aneSplit.executeHCUp(
                 layer: layer, batchSize: batchSize, downPtr: dPtr, mixedOut: mixedPtr
             )
+            let p2 = DispatchTime.now().uptimeNanoseconds
             try gpu("hc.read_mix") { command in
                 try MetalOps.encodeHCReadMixFP16Batch(
                     context: context, commandBuffer: command,
@@ -2782,11 +2786,27 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams, batchSize: batchSize
                 )
             }
+            let p3 = DispatchTime.now().uptimeNanoseconds
             let hPtr = UnsafePointer(hcOutBuf.contents().assumingMemoryBound(to: Float.self))
             let routerPtr = routerOutBuf.contents().assumingMemoryBound(to: Float.self)
             try aneSplit.executeRouter(
                 layer: layer, batchSize: batchSize, hcOutPtr: hPtr, logitsOut: routerPtr
             )
+            let p4 = DispatchTime.now().uptimeNanoseconds
+            if aneProfile {
+                print(
+                    String(
+                        format: "[ANE-SPLIT-PROFILE layer=%d batch=%d down=%.3f up=%.3f readmix=%.3f router=%.3f total=%.3f",
+                        layer, batchSize,
+                        Double(p1 - p0) / 1_000_000.0,
+                        Double(p2 - p1) / 1_000_000.0,
+                        Double(p3 - p2) / 1_000_000.0,
+                        Double(p4 - p3) / 1_000_000.0,
+                        Double(p4 - p0) / 1_000_000.0
+                    )
+                )
+                fflush(stdout)
+            }
         } else if anePrefillActive,
             let aneBatch = anePrefillBatchRouter,
             batchSize <= ANEPrefillBatchRouterEngine.batchCapacity,
@@ -2894,6 +2914,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 )
             }
         } else {
+            let p0 = DispatchTime.now().uptimeNanoseconds
             try gpu("hc.write_read_router_batch") { command in
                 try encodeDenseGEMM(
                     isBF16: injectIsBF16, commandBuffer: command,
@@ -2939,6 +2960,16 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     weights: routerWeight, x: hcOutBuf, y: routerOutBuf,
                     rows: 512, cols: configuration.hiddenDim, tokenCount: batchSize
                 )
+            }
+            if aneProfile {
+                let p1 = DispatchTime.now().uptimeNanoseconds
+                print(
+                    String(
+                        format: "[ANE-HC-PROFILE layer=%d batch=%d hc_metal=%.3f",
+                        layer, batchSize, Double(p1 - p0) / 1_000_000.0
+                    )
+                )
+                fflush(stdout)
             }
         }
 
