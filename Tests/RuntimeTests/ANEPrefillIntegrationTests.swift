@@ -220,7 +220,7 @@ final class ANEPrefillIntegrationTests: XCTestCase {
     /// composition exists to qualify on this path.
     func testQSAAttentionHCUpIsMetalByOwnerDecision() throws {
         throw XCTSkip(
-            "QSA attention hybrid rejected by owner decision (frozen qsaScore "
+            "QSA attention hybrid rejected by the frozen qsaScore "
                 + "tolerance); evidence: benchmark/results/2026-12-04/ane-attention-hybrid.json"
         )
     }

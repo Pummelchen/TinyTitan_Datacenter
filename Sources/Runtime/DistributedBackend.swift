@@ -710,9 +710,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     }
     public var enableExpertRollbackBackups: Bool = true
     public var enableQSAObservation: Bool = true
-    /// Verified ANE prefill partitions (M5-4). Nil means the all-Metal path;
-    /// once installed, every non-exempt projection stage must be present or
-    /// prefill fails closed (owner decision `c9ef0455`).
+    /// Verified ANE prefill partitions. Nil means the GPU path; when a
+    /// registry is installed, missing required partitions fail closed.
     public var anePrefillRegistry: ANEPrefillRegistry?
 
     public var aneHybridPartial: Bool {
@@ -769,9 +768,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     }
 
     /// Fail-closed ANE partition lookup for the batched prefill path.
-    /// Returns nil only when no registry is installed or the stage is on the
-    /// Metal-exempt list (HC-down); a missing partition for a required stage
-    /// is a hard error, not a silent GPU fallback.
+    /// Returns nil when no registry is installed or the stage is on the
+    /// Metal-only list; a missing partition for a required stage is a hard
+    /// error, not a silent GPU fallback.
     public func anePartition(
         layer: Int, stage: ANEPrefillStage, chunkWidth: Int
     ) throws -> ANEPrefillPartition? {
@@ -5055,10 +5054,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         guard batchSize > 0, batchSize == allRoutes.count else {
             throw DistributedBackendError.invalidShape("routedQ4BatchPartial")
         }
-        // The owner revoked the 2026-12-15 routed gate/up Metal exemption on
-        // 2026-12-16. This Metal Q4 path is still the existing production
-        // implementation pending the ANE hot-expert feasibility test; it is
-        // not a qualified placement under the restored ANE-only policy.
+        // The production routed gate/up path uses Metal Q4. The hot-expert
+        // ANE feasibility test was slower than this path.
         if expertQ3Store != nil {
             var sliceByExpert: [Int: DistributedRoutedSlice] = [:]
             for s in uniqueSlices { sliceByExpert[s.route.expertID] = s }
@@ -5229,7 +5226,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         _ = try ensurePrefillBatchScratchBuffers()
     }
 
-    /// ANE-only shared-expert gate/up/scalar fill. This method issues no GPU
+    /// Shared-expert gate/up/scalar fill on the ANE. This method issues no GPU
     /// command, so it can run on a background thread while the main thread runs
     /// routed Q4 MoE against the same scratch set (disjoint fields).
     public func prepareSharedANEGateUp(layer: Int, inputs: [[Float]]) throws {
@@ -5332,7 +5329,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let downBuf = pb.expertDown
         let useANE = useANEOverride ?? (anePrefillActive && anePrefillRegistry != nil)
         if useANE {
-            // Shared-expert gate/up and the scalar shared gate are all ANE-only
+            // Shared-expert gate/up and the scalar shared gate run on the ANE
             // for this path; a missing partition fails closed in `aneProjectBatch`.
             let sharedGateOutput = try aneProjectBatch(
                 layer: layer, stage: .moeSharedGate, inputs: inputs

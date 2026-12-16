@@ -1,5 +1,8 @@
 # ANE prefill integration plan (M5-4, post owner decision)
 
+> **Historical:** This plan's device-placement basis was removed on 2026-12-16.
+> Device placement is unrestricted; the plan is retained for technical context.
+
 Status: **design proposed — not implemented, not gate-qualified.**
 Decision basis: owner decision `c9ef0455` (HC-down on Metal, all other
 production-planned prefill projections ANE-only) and the M5-4 gate text in

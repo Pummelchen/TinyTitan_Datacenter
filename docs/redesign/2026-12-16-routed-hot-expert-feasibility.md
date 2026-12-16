@@ -1,9 +1,8 @@
 # Routed-expert MoE hot-expert ANE feasibility — 2026-12-16
 
-Owner-requested one-layer feasibility test for a routed-expert artifact/offload
-strategy, with no full runtime integration. The 2026-12-15 routed-expert
-gate/up Metal exemption was revoked on 2026-12-16; this test evaluates whether a
-hot-expert ANE residency strategy could replace it.
+One-layer feasibility test for a routed-expert artifact/offload strategy, with
+no full runtime integration. Device placement is unrestricted; this test
+evaluates whether a hot-expert ANE residency strategy is worth integrating.
 
 ## Method
 
@@ -99,11 +98,10 @@ The one-layer hot-expert ANE residency strategy is **not viable**:
 3. reaching useful coverage requires an artifact set that is too large for the
    nodes, with heavy model-load cost.
 
-No full routed-expert integration is recommended. The production Metal Q4
-routed gate/up path is currently unqualified under the revoked exemption; a new
-owner decision or a different ANE strategy is required. A fused gate/up model
-or a different artifact-loading/coverage design could be tested separately, but
-it would not remove the 12%-at-top-8 routing coverage limitation.
+No full routed-expert integration is recommended. The GPU Q4 routed gate/up
+path remains the faster measured implementation. A fused gate/up model or a
+different artifact-loading/coverage design could be tested separately, but it
+would not remove the 12%-at-top-8 routing coverage limitation.
 
 ## Evidence
 

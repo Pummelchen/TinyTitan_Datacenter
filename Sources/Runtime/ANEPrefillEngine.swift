@@ -122,7 +122,7 @@ public struct ANEPrefillPartitionDescriptor: Equatable, Sendable {
     }
 }
 
-/// Generalized ANE-only Core ML linear projection partition with strict `MLComputePlan`
+/// Generalized ANE Core ML linear projection partition with strict `MLComputePlan`
 /// `.neuralEngine` placement verification (no CPU/GPU fallback allowed).
 public final class ANEPrefillPartition: @unchecked Sendable {
     public let descriptor: ANEPrefillPartitionDescriptor
@@ -234,7 +234,7 @@ public final class ANEPrefillPartition: @unchecked Sendable {
 
 /// Sidecar layout for rank-local compiled ANE prefill artifacts
 /// (`models/ane-prefill-<digest>/<rank>/<layer>-<rawValue>.mlmodelc`) plus the
-/// owner-exempted Metal stages that must never be loaded as ANE partitions.
+/// Metal-only stages that must never be loaded as ANE partitions.
 public struct ANEPrefillLoadConfig: Sendable {
     public enum ConfigError: Error, Equatable {
         case rootPrefix, traversal, rankRange, digestLength
@@ -269,7 +269,7 @@ public struct ANEPrefillLoadConfig: Sendable {
 
 /// Loads and strictly verifies every compiled artifact under a load config.
 /// Unknown stage names in the index are a hard error; missing files are only
-/// tolerated when the caller declares them Metal-exempt via `skipStages`.
+/// tolerated when the caller excludes them via `skipStages`.
 public enum ANEPrefillArtifactIndex {
     public static func load(
         _ config: ANEPrefillLoadConfig,

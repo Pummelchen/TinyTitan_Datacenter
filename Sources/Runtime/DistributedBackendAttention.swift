@@ -1055,7 +1055,7 @@ extension DistributedBackend: DistributedQSAObserving {
 
     private static let gdnLayerMask = Array(repeating: [2, 2, 2, 1], count: 12).flatMap { $0 }
 
-    /// Owner-approved attention hybrid: HC grouped norm, down, and SiLU-scale
+    /// Attention hybrid: HC grouped norm, down, and SiLU-scale
     /// stay on Metal, the hcUp projection runs on the verified ANE partition,
     /// and the read-mix stays on Metal. The partition resolves before any GPU
     /// encode so a missing artifact fails closed without mutating state.
@@ -2397,9 +2397,9 @@ extension DistributedBackend: DistributedQSAObserving {
             logicalRange: nil, logicalDimension: 0,
             expectedBytes: wide * (configuration.hcLowRank / 64) * 68
         )
-        // QSA stays fully Metal (owner decision, 2026-12-04): the ANE hcAttnUp
-        // composition drifted QSA scores beyond the frozen `.qsaScore`
-        // tolerance, so this path consumes no ANE partition.
+        // QSA uses the full Metal HC path: the ANE hcAttnUp composition drifted
+        // QSA scores beyond the frozen `.qsaScore` tolerance, so this path
+        // consumes no ANE partition.
         let wideDst = state.wideResidual.contents().bindMemory(to: Float.self, capacity: wide)
         for i in 0..<wide { wideDst[i] = Float(residual[i]) }
         let (output, observation) = try performQSA(
