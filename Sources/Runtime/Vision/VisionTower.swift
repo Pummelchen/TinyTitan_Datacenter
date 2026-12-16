@@ -55,6 +55,7 @@ package final class VisionTower {
     private let profileEnabled =
         ProcessInfo.processInfo.environment["TTDD_VISION_PROFILE"] == "1"
     private let aneMLP: VisionANEMLP?
+    private let aneLayerLimit: Int
 
     /// `forceCPU` is the test-only oracle path. Production callers use the
     /// default and fail closed without a Metal device.
@@ -72,6 +73,9 @@ package final class VisionTower {
         self.aneMLP =
             forceCPU || forceMetalMLP
             ? nil : try VisionANEMLP.fromEnvironment(hidden: config.hiddenSize)
+        let rawLimit = ProcessInfo.processInfo.environment["TTDD_VISION_ANE_LAYER_LIMIT"]
+        self.aneLayerLimit = min(
+            config.depth, max(0, rawLimit.flatMap(Int.init) ?? config.depth))
         self.blockNames = (0..<config.depth).map { layer in
             let prefix = "blocks.\(layer)."
             return BlockNames(
@@ -328,7 +332,7 @@ package final class VisionTower {
             tick = now
         }
         let contracted: [Float]
-        if let aneMLP {
+        if let aneMLP, layer < aneLayerLimit {
             let start = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
             contracted = try aneMLP.forward(normed2, tokens: tokens, layer: layer)
             if profileEnabled {
