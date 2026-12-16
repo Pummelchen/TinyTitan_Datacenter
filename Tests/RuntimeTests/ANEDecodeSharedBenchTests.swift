@@ -324,6 +324,54 @@ final class ANEDecodeSharedBenchTests: XCTestCase {
             sharedDownMs.sorted()[10], overlapMs.sorted()[10], maxDiff,
             oneCbSamples.sorted()[10], oneCbDiff
         ))
+
+        // Interleaved paired A/B: alternates baseline/ANE order and reports each
+        // round's paired delta. This is the authoritative comparison.
+        var pairedDeltas: [Double] = []
+        var pairedBaseline: [Double] = []
+        var pairedANE: [Double] = []
+        for round in 0..<3 {
+            var baseSamples: [Double] = []
+            var aneSamples: [Double] = []
+            for _ in 0..<10 {
+                func measureBaseline() throws -> Double {
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    _ = try backend.routedAndSharedPartial(
+                        layer: 0, input: input, slices: routedSlices, sharedSlice: sharedSlice
+                    )
+                    return Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                }
+                func measureANE() async throws -> Double {
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    _ = try await backend.routedAndSharedPartialANEGateUp(
+                        layer: 0, input: input, slices: routedSlices, sharedSlice: sharedSlice,
+                        event: event
+                    ) {
+                        try await fusedGateUpValues()
+                    }
+                    return Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                }
+                if round % 2 == 0 {
+                    baseSamples.append(try measureBaseline())
+                    aneSamples.append(try await measureANE())
+                } else {
+                    aneSamples.append(try await measureANE())
+                    baseSamples.append(try measureBaseline())
+                }
+            }
+            let baseMedian = baseSamples.sorted()[baseSamples.count / 2]
+            let aneMedian = aneSamples.sorted()[aneSamples.count / 2]
+            pairedBaseline.append(baseMedian)
+            pairedANE.append(aneMedian)
+            pairedDeltas.append(aneMedian - baseMedian)
+        }
+        let deltaText = pairedDeltas.map { String(format: "%.4f", $0) }.joined(separator: ",")
+        print(String(
+            format: "PAIRED-OVERLAP baseline_ms=%@ ane_ms=%@ deltas_ms=%@",
+            pairedBaseline.map { String(format: "%.4f", $0) }.joined(separator: ","),
+            pairedANE.map { String(format: "%.4f", $0) }.joined(separator: ","),
+            deltaText
+        ))
     }
 
     private func benchmark(
