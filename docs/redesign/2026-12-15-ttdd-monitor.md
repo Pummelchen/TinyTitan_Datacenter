@@ -63,11 +63,11 @@ another. With the monochrome theme active, neon frames contain only foreground
 `#39FF14`; no `SGR 2`, `SGR 4`, or `SGR 58` remains.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v19`, with
+or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v37`, with
 the live dot, `N/4 ONLINE` and poll interval at the right; the second rule
 carries `NODE`, `TRANSPORT`, `HISTORY`, `TB4 MAX` and `SSD MAX`. The footer
 shows `[n] Now  [h] 5m History  [r] Reset  [q] Quit  [t] Theme` and
-`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v19`. The
+`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v37`. The
 per-node agent supervisors use a loopback SSH launch (not telemetry); that
 workaround is described below.
 
@@ -213,6 +213,10 @@ Build:
 swift build --configuration release --product ttdd-monitor
 ```
 
+`MonitorVersion.current` is the first-line build number and is bumped for every
+published monitor build. This build is `v37`: `v19` was the last pre-refresh
+build, and the 18 monitor revisions since then advance it one per build.
+
 Install on the nodes as `~/Downloads/TTDD/bin/ttdd-monitor`. The agents on
 ranks 1–3 are started by the per-node
 `com.pummelchen.tinytitan-monitor-agent` LaunchDaemon described in
@@ -240,7 +244,7 @@ Useful options:
 | `--once` | off | print one colored frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
-| `--version` | — | print `TTDD Monitor v19` and exit |
+| `--version` | — | print `TTDD Monitor v37` and exit |
 | `--no-color` | off | strip all ANSI color/background styling |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 
