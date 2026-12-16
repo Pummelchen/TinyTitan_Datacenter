@@ -162,8 +162,9 @@ worker ranks get the same prefill/decode counts because the progress callbacks
 run on every rank.
 
 The monitor refreshes each node row after each pull. TTDD state remains in the
-metrics JSON, but the renderer now shows only integer PREFILL/DECODE token
-rates, not a state or stale-age line.
+metrics JSON. The renderer shows `Cluster Prefill` and `Cluster Decode` as
+20-step bars against a temporary 20 tok/s maximum, with the real tok/s value at
+the right; no state or stale-age line is drawn.
 
 ## Live-data rules (v18)
 

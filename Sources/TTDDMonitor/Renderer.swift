@@ -168,6 +168,7 @@ private struct HistorySpec {
 
 enum MonitorRenderer {
     private static let tokenLabelWidth = 15
+    private static let tokenRateBarMaximum = 20.0
 
     static func render(
         nodes: [NodeDisplay],
@@ -495,6 +496,23 @@ enum MonitorRenderer {
             percentWidth: 3)
     }
 
+    private static func gaugeString(ratio: Double?, width: Int, color: MonitorRGB) -> String {
+        let filled: Int
+        if let ratio {
+            filled = min(20, max(0, Int(ceil(clampRatio(ratio) * 20.0))))
+        } else {
+            filled = 0
+        }
+        var cells = Array(repeating: " ", count: max(1, width))
+        for index in 0..<20 {
+            let position = Int((Double(index) * Double(max(1, width) - 1) / 19.0).rounded())
+            let symbol = index < filled ? "■" : "░"
+            cells[position] = MonitorANSI.paint(
+                symbol, index < filled ? color : MonitorPalette.gaugeEmpty)
+        }
+        return cells.joined()
+    }
+
     private static func gaugeLine(
         label: String,
         detail: String,
@@ -503,20 +521,7 @@ enum MonitorRenderer {
         inner: Int,
         style: GaugeStyle
     ) -> String {
-        let filled: Int
-        if let ratio {
-            filled = min(20, max(0, Int(ceil(clampRatio(ratio) * 20.0))))
-        } else {
-            filled = 0
-        }
-        var cells = Array(repeating: " ", count: style.gaugeWidth)
-        for index in 0..<20 {
-            let position = Int((Double(index) * Double(style.gaugeWidth - 1) / 19.0).rounded())
-            let symbol = index < filled ? "■" : "░"
-            cells[position] = MonitorANSI.paint(
-                symbol, index < filled ? color : MonitorPalette.gaugeEmpty)
-        }
-        let gauge = cells.joined()
+        let gauge = gaugeString(ratio: ratio, width: style.gaugeWidth, color: color)
         let labelPart = MonitorANSI.paint(fit(label, width: style.labelWidth), color)
         let detailPart: String
         var detailText = detail
@@ -536,21 +541,29 @@ enum MonitorRenderer {
     }
 
     private static func tokenMetricLines(metrics: TTDDMetricsSnapshot?, inner: Int) -> [String] {
-        func rateText(_ value: Double) -> String {
-            String(format: "%.0f", value)
-        }
-        let prefillRate = metrics.map { rateText($0.file.prefillTokPerSec) } ?? "0"
+        let prefillRate = metrics?.file.prefillTokPerSec ?? 0
         let decodeRate = metrics.flatMap { snapshot in
-            snapshot.file.state == "decode" ? rateText(snapshot.file.decodeTokPerSec) : nil
-        } ?? "0"
-        let rateWidth = max(3, max(prefillRate.count, decodeRate.count))
-        func line(label: String, rate: String) -> String {
+            snapshot.file.state == "decode" ? snapshot.file.decodeTokPerSec : nil
+        } ?? 0
+
+        func line(label: String, rate: Double) -> String {
+            let style = gaugeStyle(for: inner)
+            let value = String(format: "%.0f tok/s", rate)
+            let valueWidth = max(7, value.count)
+            let available = inner - style.leadingWidth - tokenLabelWidth - 1 - valueWidth
+            let gaugeWidth = max(20, min(style.gaugeWidth, available))
             let labelPart = MonitorANSI.paint(
                 fit(label, width: tokenLabelWidth), MonitorPalette.text)
-            let ratePart = MonitorANSI.paint(padLeading(rate, rateWidth), MonitorPalette.text)
-            let lead = inner >= 62 ? " " : ""
+            let gauge = gaugeString(
+                ratio: rate / tokenRateBarMaximum, width: gaugeWidth,
+                color: MonitorPalette.text)
+            let valuePart = MonitorANSI.paint(
+                padLeading(value, valueWidth), MonitorPalette.text)
+            let prefix = String(repeating: " ", count: style.leadingWidth)
+                + labelPart + " " + gauge
+            let gap = max(0, inner - visibleWidth(prefix) - valueWidth)
             return fit(
-                lead + labelPart + ratePart + " " + MonitorANSI.paint("tok/s", MonitorPalette.text),
+                prefix + String(repeating: " ", count: gap) + valuePart,
                 width: inner)
         }
         return [
