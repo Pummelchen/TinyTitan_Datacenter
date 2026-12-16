@@ -1,4 +1,5 @@
 import XCTest
+import Core
 import Package
 @testable import Runtime
 

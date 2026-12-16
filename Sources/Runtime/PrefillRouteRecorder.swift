@@ -1,4 +1,5 @@
 import Foundation
+import Core
 import Package
 
 internal struct PrefillRouteRecord: Codable, Equatable, Sendable {
