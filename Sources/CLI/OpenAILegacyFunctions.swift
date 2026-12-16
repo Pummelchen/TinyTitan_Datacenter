@@ -99,6 +99,61 @@ enum OpenAILegacyFunctions {
         return result
     }
 
+    /// Match Qwen 4's tool-result ordering: a consecutive run of tool results is
+    /// reordered to the preceding assistant's `tool_calls` order only when every
+    /// result has an explicit `tool_call_id` that resolves to that call list.
+    /// Ambiguous runs keep client order. Media attachments move with their
+    /// messages, so the later multimodal prompt markers stay aligned.
+    static func reorderToolResults(_ messages: [OpenAIChatMessage]) -> [OpenAIChatMessage] {
+        var result: [OpenAIChatMessage] = []
+        var index = 0
+        while index < messages.count {
+            let message = messages[index]
+            result.append(message)
+            index += 1
+            guard message.role == "assistant", let calls = message.toolCalls, !calls.isEmpty else {
+                continue
+            }
+            var positions: [String: Int] = [:]
+            for (position, call) in calls.enumerated() {
+                guard let id = toolCallID(call), positions[id] == nil else { continue }
+                positions[id] = position
+            }
+            var run: [OpenAIChatMessage] = []
+            while index < messages.count, messages[index].role == "tool" {
+                run.append(messages[index])
+                index += 1
+            }
+            guard !run.isEmpty else { continue }
+            var keyed: [(position: Int, ordinal: Int, message: OpenAIChatMessage)] = []
+            var resolved = !positions.isEmpty
+            for (ordinal, tool) in run.enumerated() {
+                guard let id = tool.toolCallID, let position = positions[id] else {
+                    resolved = false
+                    break
+                }
+                keyed.append((position, ordinal, tool))
+            }
+            if resolved {
+                result.append(
+                    contentsOf: keyed.sorted {
+                        if $0.position == $1.position { return $0.ordinal < $1.ordinal }
+                        return $0.position < $1.position
+                    }.map(\.message))
+            } else {
+                result.append(contentsOf: run)
+            }
+        }
+        return result
+    }
+
+    private static func toolCallID(_ call: SendableJSON) -> String? {
+        guard case .object(let object) = call,
+            case .string(let id)? = object["id"], !id.isEmpty
+        else { return nil }
+        return id
+    }
+
     private static func parseCall(
         _ value: SendableJSON
     ) -> (name: String, arguments: SendableJSON?)? {

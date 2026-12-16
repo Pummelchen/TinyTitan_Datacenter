@@ -1131,8 +1131,9 @@ extension OpenAIClusterRouter {
         }
         let instruction = [structuredOutput?.instruction, toolPlan.instruction]
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
-        messages = messages.mergingSystemMessages()
-            .addingSystemInstruction(instruction.isEmpty ? nil : instruction)
+        messages = OpenAILegacyFunctions.reorderToolResults(
+            messages.mergingSystemMessages()
+                .addingSystemInstruction(instruction.isEmpty ? nil : instruction))
         let maxTokens = cappedTokens(request.maxOutputTokens ?? 4_096)
         let responseID = "resp_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
         let messageID = "msg_" + String(responseID.dropFirst(5))
@@ -1567,14 +1568,17 @@ extension OpenAIClusterRouter {
         }
     }
 
-    /// `output_config.effort` (low/medium/high/xhigh/max) onto the template's
-    /// supported efforts (low/medium/xhigh).
+    /// `output_config.effort` (low/medium/high/xhigh/max) onto the union of
+    /// Qwen 3.8 and Qwen 4 template spellings; the tokenizer maps the remaining
+    /// Qwen 3.8 high/medium spelling before rendering.
     private func anthropicEffort(_ value: String?) -> String? {
         switch value?.lowercased() {
         case nil, "": return nil
         case "low": return "low"
         case "medium": return "medium"
-        case "high", "xhigh", "max": return "xhigh"
+        case "high": return "high"
+        case "xhigh", "max": return "xhigh"
+        case "minimal": return "low"
         default: return nil
         }
     }
@@ -1900,6 +1904,7 @@ extension OpenAIClusterRouter {
                 return anthropicError(mediaErrorMessage(error))
             }
         }
+        messages = OpenAILegacyFunctions.reorderToolResults(messages)
         if messages.isEmpty {
             return anthropicError("messages: at least one message is required")
         }
@@ -2183,6 +2188,7 @@ extension OpenAIClusterRouter {
                 return anthropicError(mediaErrorMessage(error))
             }
         }
+        messages = OpenAILegacyFunctions.reorderToolResults(messages)
         let thinkingOff = request.thinking?.type?.lowercased() == "disabled"
         var templateOptions = ChatTemplateOptions(
             enableThinking: thinkingOff ? false : true,

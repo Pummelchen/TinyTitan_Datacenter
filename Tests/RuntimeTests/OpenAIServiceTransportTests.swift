@@ -181,6 +181,199 @@ final class OpenAIServiceTransportTests: XCTestCase {
         XCTAssertTrue(dropped.contains("Answer."))
     }
 
+    func testTokenizerFallsBackToTokenizerCompatDirectory() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-qwen4-compat-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeTokenizerFixture(
+            at: root.appendingPathComponent("tokenizer-compat", isDirectory: true))
+        let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
+        let prompt = try tokenizer.formatChatPrompt(messages: [
+            QwenChatMessage(role: "user", content: "a")
+        ])
+        XCTAssertEqual(prompt, "<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n")
+    }
+
+    func testQwen4ProtocolSpecialTokensSurviveIncrementalDecoding() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-qwen4-tool-tokens-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeTokenizerFixture(
+            at: root,
+            extraSpecialTokens: [
+                (300, "<think>"), (301, "</think>"),
+                (302, "<tool_call>"), (303, "</tool_call>"),
+                (304, "<|im_end|>"),
+            ])
+        let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
+        let ids = tokenizer.encode(
+            "ok <think>plan</think>\n<tool_call>call</tool_call><|im_end|>")
+        XCTAssertTrue(ids.contains(302))
+        let expected = "ok <think>plan</think>\n<tool_call>call</tool_call>"
+        XCTAssertEqual(tokenizer.decodeGenerated(ids), expected)
+        XCTAssertEqual(tokenizer.decode(ids, skipSpecialTokens: true), "ok plan\ncall")
+        var decoder = QwenIncrementalDetokenizer(tokenizer: tokenizer)
+        for id in ids {
+            XCTAssertNoThrow(try decoder.append(id))
+        }
+        XCTAssertEqual(decoder.text, expected)
+        XCTAssertEqual(try decoder.finish(), "")
+    }
+
+    func testQwen4SpecialToolCallDecodesIntoTheExistingToolParser() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-qwen4-tool-parse-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeTokenizerFixture(
+            at: root,
+            extraSpecialTokens: [
+                (300, "<think>"), (301, "</think>"),
+                (302, "<tool_call>"), (303, "</tool_call>"),
+            ])
+        let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
+        let decoded = tokenizer.decodeGenerated(
+            tokenizer.encode(
+                "<tool_call>\n<function=lookup>\n<parameter=value>\n42\n</parameter>\n</function>\n</tool_call>"))
+        let tool: SendableJSON = .object([
+            "type": .string("function"),
+            "function": .object([
+                "name": .string("lookup"),
+                "parameters": .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "value": .object(["type": .string("integer")])
+                    ]),
+                ]),
+            ]),
+        ])
+        let parsed = QwenToolCallParser.parse(decoded, tools: [tool])
+        XCTAssertEqual(parsed.calls.count, 1)
+        XCTAssertEqual(parsed.calls.first?.name, "lookup")
+        XCTAssertEqual(parsed.calls.first?.arguments, "{\"value\":42}")
+    }
+
+    func testQwen4ReasoningEffortMappingAndThinkingOff() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-qwen4-reasoning-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeTokenizerFixture(at: root, template: Self.qwen4ReasoningTemplate)
+        let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
+        let messages = [QwenChatMessage(role: "user", content: "hi")]
+
+        let defaultPrompt = try tokenizer.formatChatPrompt(messages: messages)
+        XCTAssertTrue(defaultPrompt.contains("Reasoning effort is set to high."))
+        let mediumPrompt = try tokenizer.formatChatPrompt(
+            messages: messages, options: ChatTemplateOptions(reasoningEffort: "medium"))
+        XCTAssertTrue(mediumPrompt.contains("Reasoning effort is set to high."))
+        XCTAssertFalse(mediumPrompt.contains("set to medium"))
+        let xhighPrompt = try tokenizer.formatChatPrompt(
+            messages: messages, options: ChatTemplateOptions(reasoningEffort: "xhigh"))
+        XCTAssertTrue(xhighPrompt.contains("Reasoning effort is set to xhigh."))
+
+        let offPrompt = try tokenizer.formatChatPrompt(
+            messages: messages,
+            options: ChatTemplateOptions(enableThinking: false, reasoningEffort: "high"))
+        XCTAssertTrue(offPrompt.contains("Reasoning effort is set to off."))
+        XCTAssertFalse(offPrompt.contains("set to high"))
+        XCTAssertTrue(offPrompt.hasSuffix("<|im_start|>assistant\n<think></think>"))
+    }
+
+    func testQwen38HighReasoningEffortMapsToXhigh() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-qwen38-high-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeTokenizerFixture(at: root, template: Self.reasoningTemplate)
+        let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
+        let messages = [
+            QwenChatMessage(role: "system", content: "Be brief."),
+            QwenChatMessage(role: "user", content: "hi"),
+        ]
+        let highPrompt = try tokenizer.formatChatPrompt(
+            messages: messages, options: ChatTemplateOptions(reasoningEffort: "high"))
+        XCTAssertTrue(highPrompt.contains("Reasoning effort is set to xhigh"))
+        let mediumPrompt = try tokenizer.formatChatPrompt(
+            messages: messages, options: ChatTemplateOptions(reasoningEffort: "medium"))
+        XCTAssertTrue(mediumPrompt.contains("Reasoning effort is set to medium"))
+    }
+
+    func testDeveloperMessagesRenderAsSystemTurns() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-developer-role-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeTokenizerFixture(at: root)
+        let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
+        let prompt = try tokenizer.formatChatPrompt(messages: [
+            QwenChatMessage(role: "developer", content: "be careful"),
+            QwenChatMessage(role: "user", content: "hi"),
+        ])
+        XCTAssertTrue(prompt.hasPrefix("<|im_start|>system\nbe careful<|im_end|>\n"))
+        XCTAssertFalse(prompt.contains("<|im_start|>developer"))
+    }
+
+    func testOfficialQwen4TemplateRendersToolsReasoningAndSortedToolResults() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-qwen4-template-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let templateURL = try XCTUnwrap(
+            Bundle.module.url(
+                forResource: "qwen4-chat-template", withExtension: "jinja",
+                subdirectory: "Fixtures"))
+        let template = try String(contentsOf: templateURL, encoding: .utf8)
+        try Self.makeTokenizerFixture(at: root, template: template)
+        let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
+        let tool: SendableJSON = .object([
+            "type": .string("function"),
+            "function": .object([
+                "name": .string("lookup"),
+                "description": .string("Look up a record."),
+                "parameters": .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "value": .object(["type": .string("string")])
+                    ]),
+                ]),
+            ]),
+        ])
+        let calls: [SendableJSON] = [
+            .object([
+                "id": .string("call_1"), "type": .string("function"),
+                "function": .object([
+                    "name": .string("lookup"),
+                    "arguments": .object(["value": .string("a")]),
+                ]),
+            ]),
+            .object([
+                "id": .string("call_2"), "type": .string("function"),
+                "function": .object([
+                    "name": .string("lookup"),
+                    "arguments": .object(["value": .string("b")]),
+                ]),
+            ]),
+        ]
+        let prompt = try tokenizer.formatChatPrompt(
+            messages: [
+                QwenChatMessage(role: "user", content: "look both up"),
+                QwenChatMessage(
+                    role: "assistant", content: "", reasoningContent: "plan",
+                    toolCalls: calls),
+                QwenChatMessage(role: "tool", content: "second", toolCallID: "call_2"),
+                QwenChatMessage(role: "tool", content: "first", toolCallID: "call_1"),
+                QwenChatMessage(role: "user", content: "summarize"),
+            ],
+            options: ChatTemplateOptions(
+                reasoningEffort: "high", tools: [tool]))
+        XCTAssertTrue(prompt.contains("Reasoning effort is set to high."), prompt)
+        XCTAssertTrue(prompt.contains("<tools>"), prompt)
+        XCTAssertTrue(prompt.contains("<function=lookup>"), prompt)
+        XCTAssertTrue(prompt.contains("<parameter=value>"), prompt)
+        XCTAssertTrue(prompt.contains("<|im_start|>tool\n"), prompt)
+        XCTAssertTrue(prompt.contains("<think>plan</think>"), prompt)
+        let first = try XCTUnwrap(prompt.range(of: "first"))
+        let second = try XCTUnwrap(prompt.range(of: "second"))
+        XCTAssertLessThan(first.lowerBound, second.lowerBound, prompt)
+        XCTAssertTrue(prompt.contains("<|im_start|>assistant\n<think>"), prompt)
+    }
+
     func testHTTPParserAcceptsExactBodyAndRejectsMalformedLengths() throws {
         let valid = try OpenAIHTTPRequest.parse(
             Data(
@@ -324,6 +517,7 @@ final class OpenAIServiceTransportTests: XCTestCase {
         "{%- for message in messages %}{{ '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}{% endfor %}{{ '<|im_start|>assistant\\n' }}"
 
     private static let reasoningTemplate = [
+        "{# Supported effort values: 'xhigh', 'medium', 'low'. #}",
         "{%- for message in messages -%}",
         "{%- if message.role == 'system' -%}",
         "{{- '<|im_start|>system\\n' -}}",
@@ -350,7 +544,31 @@ final class OpenAIServiceTransportTests: XCTestCase {
         "{%- endif -%}"
     ].joined()
 
-    private static func makeTokenizerFixture(at root: URL, template: String? = nil) throws {
+    /// Compact Qwen-4-shaped template: the effort spelling list drives the
+    /// tokenizer's Qwen-4 detection, and the generated assistant turn keeps the
+    /// Qwen-4 `</think>` prefill shape.
+    private static let qwen4ReasoningTemplate = [
+        "{# Supported effort values: 'xhigh', 'high', 'low', 'off'. #}",
+        "{%- set reasoning_effort = reasoning_effort | default(none) -%}",
+        "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}",
+        "{{- raise_exception('Unsupported reasoning effort') -}}",
+        "{%- endif -%}",
+        "{%- set effort = 'off' if enable_thinking is defined and enable_thinking is false else (reasoning_effort if reasoning_effort is not none else 'high') -%}",
+        "{{- '<|im_start|>system\\nReasoning effort is set to ' + effort + '.<|im_end|>\\n' -}}",
+        "{%- for message in messages -%}",
+        "{{- '<|im_start|>' + message.get('role') + '\\n' + message.get('content') + '<|im_end|>\\n' -}}",
+        "{%- endfor -%}",
+        "{%- if add_generation_prompt -%}",
+        "{{- '<|im_start|>assistant\\n<think>' -}}",
+        "{%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}",
+        "{%- endif -%}"
+    ].joined()
+
+    private static func makeTokenizerFixture(
+        at root: URL,
+        template: String? = nil,
+        extraSpecialTokens: [(id: Int, content: String)] = []
+    ) throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         // A lossless character-level BPE vocabulary keeps arbitrary chat content
         // (spaces, punctuation, newlines) intact across the template encode/decode.
@@ -369,7 +587,7 @@ final class OpenAIServiceTransportTests: XCTestCase {
             vocab["\n"] = nextID
             nextID += 1
         }
-        let addedTokens: [[String: Any]] = [
+        var addedTokens: [[String: Any]] = [
             [
                 "id": 3, "content": "<|im_start|>system\n", "special": true,
                 "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
@@ -391,6 +609,12 @@ final class OpenAIServiceTransportTests: XCTestCase {
                 "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
             ]
         ]
+        for token in extraSpecialTokens {
+            addedTokens.append([
+                "id": token.id, "content": token.content, "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
+            ])
+        }
         let model: [String: Any] = [
             "type": "BPE", "dropout": NSNull(), "unk_token": NSNull(),
             "continuing_subword_prefix": "", "end_of_word_suffix": "",

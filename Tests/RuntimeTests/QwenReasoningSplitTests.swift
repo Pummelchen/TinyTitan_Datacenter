@@ -113,7 +113,7 @@ final class QwenReasoningSplitTests: XCTestCase {
     }
 
     func testTemplateDefaultsAreDocumented() throws {
-        XCTAssertEqual(ChatTemplateOptions.supportedReasoningEfforts, ["xhigh", "medium", "low"])
+        XCTAssertEqual(ChatTemplateOptions.supportedReasoningEfforts, ["xhigh", "high", "medium", "low"])
         XCTAssertNoThrow(try ChatTemplateOptions(reasoningEffort: "low").additionalContext())
         XCTAssertThrowsError(
             try ChatTemplateOptions(reasoningEffort: "max").additionalContext()

@@ -12,8 +12,25 @@ the 2026-12-16 updates add tool choice, Responses function/custom tools,
 Anthropic tool history, schema-typed arguments, legacy functions, streaming
 logprobs, structured outputs, remote media URLs, response chaining, thinking
 signatures, incremental Responses/Anthropic SSE, reasoning-item history, durable
-response storage, namespaces and client tool search. The "TTDD" column records
+response storage, namespaces, client tool search and Qwen 4 template/tokenizer
+compatibility. The "TTDD" column records
 the current state; what remains is listed at the end.
+
+## 2026-12-16 Qwen 4 tooling compatibility
+
+Qwen4-35B-A3B changes the model-side protocol in ways that affect these
+endpoints: `<tool_call>`/`<think>` are special tokens, the legacy
+`<tool_response>` wrapper is gone, tool results use `role: "tool"`, `developer`
+maps to `system`, reasoning efforts are `xhigh`/`high`/`low`/`off` with default
+`high`, and the compatibility template uses a reserved Jinja identifier.
+TTDD now loads the Qwen 4 `tokenizer-compat` layout, preserves protocol special
+tokens in generated text while still suppressing other controls, resolves both
+Qwen 3.8 and Qwen 4 effort spellings, accepts `developer` and the `reasoning`
+alias, sorts tool results by assistant call order before collecting media, and
+shims the Qwen 4 template's `call` identifier for swift-jinja. Regex custom
+grammars and hosted tools are unchanged. See [Qwen 4 35B tooling and TTDD
+compatibility](2026-12-16-qwen4-tooling-compatibility.md) for the research,
+implementation details and remaining limits.
 
 ## 2026-12-16 tool-calling update
 

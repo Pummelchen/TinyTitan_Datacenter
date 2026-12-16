@@ -424,6 +424,7 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case role, content
         case reasoningContent = "reasoning_content"
+        case reasoning
         case toolCalls = "tool_calls"
         case toolCallID = "tool_call_id"
         case name
@@ -457,8 +458,11 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.role = try container.decode(String.self, forKey: .role)
-        self.reasoningContent = try? container.decodeIfPresent(
+        let reasoningContent = try? container.decodeIfPresent(
             String.self, forKey: .reasoningContent)
+        let reasoningAlias = try? container.decodeIfPresent(
+            String.self, forKey: .reasoning)
+        self.reasoningContent = reasoningContent ?? reasoningAlias
         self.toolCalls = Self.normalizedToolCalls(
             try? container.decodeIfPresent([SendableJSON].self, forKey: .toolCalls))
         self.toolCallID = try? container.decodeIfPresent(
@@ -723,9 +727,10 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
     public let messages: [OpenAIChatMessage]
     public let maxTokens: Int?
     public let stream: Bool?
-    /// Qwen 3.8 template knob: `xhigh` (model default), `medium`, or `low`.
+    /// Template knob: Qwen 3.8 uses `xhigh`/`medium`/`low`; Qwen 4 uses
+    /// `xhigh`/`high`/`low`/`off`.
     public let reasoningEffort: String?
-    /// Qwen 3.8 template knob: `false` renders a prompt without the scratchpad.
+    /// Template knob: `false` renders a prompt without the scratchpad.
     public let enableThinking: Bool?
     /// vLLM-style passthrough for any other `chat_template.jinja` variable.
     public let chatTemplateKwargs: [String: ChatTemplateValue]?
@@ -1194,12 +1199,12 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             return errorResponse(404, "Not Found", "model '\(req.model)' does not exist", code: "model_not_found")
         }
         guard req.messages.allSatisfy(
-            { ["system", "user", "assistant", "tool", "function"].contains($0.role) }),
+            { ["system", "developer", "user", "assistant", "tool", "function"].contains($0.role) }),
             req.messages.enumerated().allSatisfy({ $0.offset == 0 || $0.element.role != "system" })
         else {
             return errorResponse(
                 400, "Bad Request",
-                "roles must be system, user, assistant, tool, or function; system must be first")
+                "roles must be system, developer, user, assistant, tool, or function; system must be first")
         }
         let options: OpenAICommonOptions
         do {
@@ -1259,7 +1264,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         }
         let instruction = [toolPlan.instruction, structuredOutput?.instruction]
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
-        let promptMessages = OpenAILegacyFunctions.normalizeHistory(req.messages)
+        let promptMessages = OpenAILegacyFunctions.reorderToolResults(
+            OpenAILegacyFunctions.normalizeHistory(req.messages))
             .addingSystemInstruction(instruction.isEmpty ? nil : instruction)
         var prompt: String
         do {

@@ -633,6 +633,61 @@ final class OpenAIServerTests: XCTestCase {
         XCTAssertEqual(captured?.extra["custom"], ChatTemplateValue.int(2))
     }
 
+    func testChatAcceptsDeveloperRole() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, _ in "p" },
+            generateText: { _, _ in ("ok", 1, 1) }
+        )
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","messages":[
+              {"role":"developer","content":"be careful"},
+              {"role":"user","content":"hi"}
+            ]}
+            """.utf8)
+        let response = router.handle(method: "POST", path: "/v1/chat/completions", body: body)
+        XCTAssertEqual(response.statusCode, 200, String(decoding: response.body, as: UTF8.self))
+    }
+
+    func testChatMessageAcceptsReasoningAlias() throws {
+        let body = Data(
+            """
+            {"role":"assistant","content":"","reasoning":"plan"}
+            """.utf8)
+        let message = try JSONDecoder().decode(OpenAIChatMessage.self, from: body)
+        XCTAssertEqual(message.reasoningContent, "plan")
+    }
+
+    func testToolResultsFollowAssistantCallOrder() throws {
+        var captured: [OpenAIChatMessage]?
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, _ in
+                captured = messages
+                return "p"
+            },
+            generateText: { _, _ in ("ok", 1, 1) }
+        )
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","messages":[
+              {"role":"user","content":"go"},
+              {"role":"assistant","content":"","tool_calls":[
+                {"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}},
+                {"id":"call_2","type":"function","function":{"name":"g","arguments":"{}"}}
+              ]},
+              {"role":"tool","tool_call_id":"call_2","content":"second"},
+              {"role":"tool","tool_call_id":"call_1","content":"first"}
+            ]}
+            """.utf8)
+        let response = router.handle(method: "POST", path: "/v1/chat/completions", body: body)
+        XCTAssertEqual(response.statusCode, 200, String(decoding: response.body, as: UTF8.self))
+        let toolMessages = captured?.filter { $0.role == "tool" } ?? []
+        XCTAssertEqual(toolMessages.map(\.toolCallID), ["call_1", "call_2"])
+        XCTAssertEqual(toolMessages.map(\.content), ["first", "second"])
+    }
+
     func testReasoningEffortOffIsAcceptedAsThinkingOff() throws {
         var captured: ChatTemplateOptions?
         let router = OpenAIClusterRouter(
@@ -651,6 +706,25 @@ final class OpenAIServerTests: XCTestCase {
         XCTAssertEqual(response.statusCode, 200, String(decoding: response.body, as: UTF8.self))
         XCTAssertEqual(
             try captured?.additionalContext()["enable_thinking"] as? Bool, false)
+    }
+
+    func testQwen4HighReasoningEffortIsAccepted() throws {
+        var captured: ChatTemplateOptions?
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, options in
+                captured = options
+                return "p"
+            },
+            generateText: { _, _ in ("ok", 1, 1) })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"hi"}],
+             "reasoning_effort":"high"}
+            """.utf8)
+        let response = router.handle(method: "POST", path: "/v1/chat/completions", body: body)
+        XCTAssertEqual(response.statusCode, 200, String(decoding: response.body, as: UTF8.self))
+        XCTAssertEqual(captured?.reasoningEffort, "high")
     }
 
     func testInvalidReasoningEffortIsRejected() throws {
@@ -1062,7 +1136,7 @@ final class OpenAIServerTests: XCTestCase {
             """.utf8)
         XCTAssertEqual(
             router.handle(method: "POST", path: "/v1/messages", body: body).statusCode, 200)
-        XCTAssertEqual(seen.first?.reasoningEffort, "xhigh", "high maps onto the template's xhigh")
+        XCTAssertEqual(seen.first?.reasoningEffort, "high", "high stays Qwen-4-shaped until the tokenizer template resolves it")
         XCTAssertEqual(seen.first?.enableThinking, false, "thinking.disabled turns the scratchpad off")
     }
 
