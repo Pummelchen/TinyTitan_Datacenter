@@ -331,8 +331,17 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let raw = Int(ProcessInfo.processInfo.environment["TTDD_MEGACB_CHUNK"] ?? "0") ?? 0
         return raw <= 1 ? 0 : min(47, raw)
     }()
-    static let specRouterL2TopK =
-        max(0, Int(ProcessInfo.processInfo.environment["TTDD_SPEC_ROUTER_L2_TOPK"] ?? "0") ?? 0)
+    public static let decodeLookaheadMode =
+        ProcessInfo.processInfo.environment["TTDD_DECODE_LOOKAHEAD"] ?? "off"
+    public static var decodeLookaheadGPUEnabled: Bool { decodeLookaheadMode == "gpu" }
+    static let decodeLookaheadMaxReads =
+        max(0, Int(ProcessInfo.processInfo.environment["TTDD_DECODE_LOOKAHEAD_MAX"] ?? "4") ?? 4)
+    static let specRouterL2TopK: Int = {
+        if let raw = ProcessInfo.processInfo.environment["TTDD_SPEC_ROUTER_L2_TOPK"] {
+            return max(0, Int(raw) ?? 0)
+        }
+        return decodeLookaheadGPUEnabled ? 10 : 0
+    }()
     static let overlapSharedEnabled =
         ProcessInfo.processInfo.environment["TTDD_OVERLAP_SHARED"] == "1"
     static let routerSharedFusedEnabled =
@@ -658,6 +667,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     internal var prefillLoadStatsEnabled = false
     internal private(set) var prefillLoadStats = PrefillLoadStats()
     internal var lookaheadStager: LookaheadStager?
+    private let decodeLookaheadCounterLock = NSLock()
+    private var decodeLookaheadProbes: UInt64 = 0
+    private var decodeLookaheadHarvests: UInt64 = 0
+    private var decodeLookaheadSubmitted: UInt64 = 0
 
     internal func resetPrefillLoadStats() {
         prefillLoadStats = PrefillLoadStats()
@@ -2048,7 +2061,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         guard isSpeculativeRouterLookaheadActive, layer + 1 < 48 else { return nil }
         _ = try ensureDecodeMLPHandles(layer: layer + 1)
         let probeL2 = includeL2 && Self.specRouterL2TopK > 0 && (layer + 2 < 48)
-        if probeL2 { _ = try ensureDecodeMLPHandles(layer: layer + 2) }
+        if probeL2 {
+            noteDecodeLookaheadProbe()
+            _ = try ensureDecodeMLPHandles(layer: layer + 2)
+        }
         guard
             let cb =
                 (Self.gpuProfilingEnabled
@@ -2154,10 +2170,17 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             )
         }
         if !isStage1, Self.specRouterL2TopK > 0, layer + 2 < 48, prefetchPool.inFlightCount < 4 {
-            enqueueLayerCandidates(
-                targetLayer: layer + 2, logitsPtr: basePtr.advanced(by: 512),
-                topK: Self.specRouterL2TopK, maxInFlight: 4, cache: cache
-            )
+            if Self.decodeLookaheadGPUEnabled {
+                submitDecodeLookaheadCandidates(
+                    targetLayer: layer + 2, logitsPtr: basePtr.advanced(by: 512),
+                    topK: Self.specRouterL2TopK, maxNewReads: Self.decodeLookaheadMaxReads,
+                    cache: cache)
+            } else {
+                enqueueLayerCandidates(
+                    targetLayer: layer + 2, logitsPtr: basePtr.advanced(by: 512),
+                    topK: Self.specRouterL2TopK, maxInFlight: 4, cache: cache
+                )
+            }
         }
     }
 
@@ -3912,10 +3935,20 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             cache: cache
         )
         if Self.specRouterL2TopK > 0, layer + 2 < 48 {
-            launchAsyncLayerPrefetch(
-                targetLayer: layer + 2, routerSlot: 8,
-                topK: Self.specRouterL2TopK, maxPerLayer: 4, maxInFlight: 10, cache: cache
-            )
+            if Self.decodeLookaheadGPUEnabled {
+                let logits = scratchSpecRouterOut.contents()
+                    .assumingMemoryBound(to: Float.self)
+                    .advanced(by: 8 * 512)
+                submitDecodeLookaheadCandidates(
+                    targetLayer: layer + 2, logitsPtr: UnsafePointer(logits),
+                    topK: Self.specRouterL2TopK, maxNewReads: Self.decodeLookaheadMaxReads,
+                    cache: cache)
+            } else {
+                launchAsyncLayerPrefetch(
+                    targetLayer: layer + 2, routerSlot: 8,
+                    topK: Self.specRouterL2TopK, maxPerLayer: 4, maxInFlight: 10, cache: cache
+                )
+            }
         }
     }
 
@@ -4186,6 +4219,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                             lookaheadAlpha: alphaHit
                         )
                         if asyncSpecL2 {
+                            noteDecodeLookaheadProbe()
                             try encodeSpeculativeRouterProbe(
                                 targetLayer: layer + 2, routerOutOffset: 8 * 512 * 4, encoder: senc
                             )
@@ -5568,6 +5602,47 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
 
     public var prefetchTelemetry: (scheduled: Int, served: Int) {
         (prefetchPool.scheduledCount, prefetchPool.servedCount)
+    }
+
+    public var decodeLookaheadTelemetry: (probes: UInt64, harvests: UInt64, submitted: UInt64) {
+        decodeLookaheadCounterLock.lock()
+        defer { decodeLookaheadCounterLock.unlock() }
+        return (decodeLookaheadProbes, decodeLookaheadHarvests, decodeLookaheadSubmitted)
+    }
+
+    private func noteDecodeLookaheadProbe() {
+        guard Self.decodeLookaheadGPUEnabled else { return }
+        decodeLookaheadCounterLock.lock()
+        decodeLookaheadProbes &+= 1
+        decodeLookaheadCounterLock.unlock()
+    }
+
+    private func submitDecodeLookaheadCandidates(
+        targetLayer: Int, logitsPtr: UnsafePointer<Float>, topK: Int,
+        maxNewReads: Int, cache: SynchronizedGlobalExpertCache
+    ) {
+        guard Self.decodeLookaheadGPUEnabled, let stager = lookaheadStager,
+            topK > 0, maxNewReads > 0, targetLayer >= 0, targetLayer < 48
+        else { return }
+        decodeLookaheadCounterLock.lock()
+        decodeLookaheadHarvests &+= 1
+        decodeLookaheadCounterLock.unlock()
+        var expertIDs: [Int] = []
+        UnshardedMath.topExpertIDsFromPointer(
+            logitsPtr, count: 512, topK: topK, into: &expertIDs)
+        var requests: [LookaheadRequest] = []
+        requests.reserveCapacity(min(maxNewReads, expertIDs.count))
+        for expertID in expertIDs {
+            let key = ExpertKey(layer: UInt8(targetLayer), expert: UInt16(expertID))
+            if cache.contains(key) || stager.contains(key) { continue }
+            requests.append(LookaheadRequest(key: key, priority: 2))
+            if requests.count >= maxNewReads { break }
+        }
+        guard !requests.isEmpty else { return }
+        decodeLookaheadCounterLock.lock()
+        decodeLookaheadSubmitted &+= UInt64(requests.count)
+        decodeLookaheadCounterLock.unlock()
+        stager.submit(requests, generation: UInt64(targetLayer + 1))
     }
 
     public var hasANEPrefillBatchRouter: Bool {

@@ -479,9 +479,11 @@ public final class DistributedLayerExecutor {
         layer: Int, position: Int, routes: [UnshardedRoute]
     ) {
         decodeRouteRecorder?.record(layer: layer, position: position, routes: routes)
-        guard let oracle = decodeRouteOracle, layer + 2 < 48,
-            let concrete = backend as? DistributedBackend
-        else { return }
+        guard let concrete = backend as? DistributedBackend else { return }
+        if DistributedBackend.decodeLookaheadGPUEnabled {
+            concrete.lookaheadStager?.cancelLayersBelow(UInt8(layer))
+        }
+        guard let oracle = decodeRouteOracle, layer + 2 < 48 else { return }
         concrete.lookaheadStager?.cancelLayersBelow(UInt8(layer))
         concrete.submitLookahead(
             oracle.union(position: position, layer: layer + 2),

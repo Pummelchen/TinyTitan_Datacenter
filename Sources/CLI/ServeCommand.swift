@@ -891,6 +891,7 @@ public enum ServeCommand {
             let l2Tel = runtime.backend.l2CacheTelemetry
             let pfTel = runtime.backend.prefetchTelemetry
             let pfCanc = runtime.backend.prefetchCancelledTelemetry
+            let dlTel = runtime.backend.decodeLookaheadTelemetry
             let aneCount = runtime.backend.aneSpecTelemetry
             let syncTel = runtime.backend.gpuSyncTelemetry
             let missTel = runtime.backend.missSchedulerTelemetry
@@ -904,11 +905,12 @@ public enum ServeCommand {
             print(
                 String(
                     format:
-                        "[TP4-FAST rank=%d] wall=%.2f ms/tok (%.2f tok/s) hits=%llu/%llu l2=%llu/%llu(ins=%llu) pf=%d/%d(-%d) ane=%llu sync=%@:%llu(to=%llu) missSched=epf:%llu,w1:%llu/%llu | %@",
+                        "[TP4-FAST rank=%d] wall=%.2f ms/tok (%.2f tok/s) hits=%llu/%llu l2=%llu/%llu(ins=%llu) pf=%d/%d(-%d) dl=%llu/%llu/%llu ane=%llu sync=%@:%llu(to=%llu) missSched=epf:%llu,w1:%llu/%llu | %@",
                     runtime.rank.rawValue, wallMs, 1000.0 / wallMs,
                     cacheTel.hits, max(1, cacheTel.hits + cacheTel.misses),
                     l2Tel.hits, max(1, l2Tel.hits + l2Tel.misses), l2Tel.inserts,
-                    pfTel.served, pfTel.scheduled, pfCanc, aneCount,
+                    pfTel.served, pfTel.scheduled, pfCanc,
+                    dlTel.probes, dlTel.harvests, dlTel.submitted, aneCount,
                     syncTel.mode.rawValue, activeSyncWaits, syncTel.timeoutFallbacks,
                     missTel.earlyPrefetchLaunches, missTel.wave1Dispatches, missTel.wave1Slices,
                     snap

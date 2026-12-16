@@ -62,6 +62,7 @@ final class LookaheadStagerTests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.0005)
         }
         XCTAssertTrue(l2.contains(key))
+        XCTAssertTrue(stager.contains(key))
         XCTAssertEqual(stager.stats.submitted, 2)
         XCTAssertEqual(stager.stats.deduped, 1)
         XCTAssertEqual(stager.stats.read, 1)
@@ -76,5 +77,6 @@ final class LookaheadStagerTests: XCTestCase {
         XCTAssertTrue(output.allSatisfy { $0 == 0x5A })
         stager.noteConsumed(key)
         XCTAssertEqual(stager.stats.consumed, 1)
+        XCTAssertFalse(stager.contains(key))
     }
 }

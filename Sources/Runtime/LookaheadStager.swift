@@ -93,6 +93,14 @@ internal final class LookaheadStager: @unchecked Sendable {
         pump()
     }
 
+    func contains(_ key: ExpertKey) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        sweepEvictedLocked()
+        return pendingKeys.contains(key) || inFlightKeys.contains(key)
+            || stagedKeys.contains(key) || isResident(key)
+    }
+
     func setDemandActive(_ active: Bool) {
         condition.lock()
         demandActive = active
