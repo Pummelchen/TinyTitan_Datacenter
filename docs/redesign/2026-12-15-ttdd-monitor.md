@@ -7,31 +7,46 @@ instance runs on node1 and displays four labelled node panels.
 
 The monitor has two switchable views:
 
-- **NOW**: GPU, ANE, P-CPU and E-CPU gauges, then a blank row, RAM, SSD and
-  TB4Net gauges. A blank row separates those from the PREFILL and DECODE text
-  rows, and another free row precedes SWAP. P-CPU and E-CPU are adjacent. No
-  TTDD state/age row is rendered. PREFILL and DECODE each display only an
-  integer token rate with aligned `tok/s` units. Each gauge has 20 cells in 5%
-  steps; its integer percentage is right-aligned in a fixed `xxx %` field
-  immediately after the bar. CPU/GPU/ANE power readouts are not displayed.
+- **NOW**: a 2×2 grid of rounded, translucent-looking dark cards. Each card
+  has a `nodeN • LOCAL` or `nodeN • TB4` header and a green `● ONLINE` status,
+  followed by GPU, ANE, P-CPU, E-CPU, RAM, SSD, TB4Net, PREFILL, DECODE and
+  SWAP rows. At the target 134×38 terminal each card is 14 rows high with ten
+  content rows; additional terminal height is distributed as group gaps after
+  ANE, after E-CPU, after TB4Net and before SWAP. P-CPU and E-CPU are
+  adjacent. No TTDD state/age row is rendered. PREFILL and DECODE display only
+  an integer token rate or `-` with aligned `tok/s` units. Each gauge has 20
+  cells (filled count is ceil(ratio × 20)), no brackets, and a right-aligned
+  integer percentage; CPU/GPU/ANE power readouts are not displayed.
 - **HISTORY**: a large vertical-bar chart of the last five minutes for one
   selected 100%-ceiling metric per node, with a current-values summary line and
   the same text readouts. Keys `1`–`7` select P-CPU, E-CPU, GPU, TB4Net, SSD,
-  ANE, or RAM. Percentage readouts are whole integers. The interactive
-  terminal background is forced to black, including the terminal window default
-  via OSC 11, and restored on exit.
+  ANE, or RAM. Percentage readouts are whole integers.
+
+The visual palette is truecolor: global background `#090F17`, card background
+`#101624`, card border `#303848`, summary rules `#A9B2CB`, card rules
+`#6F7688`, primary text `#ECEEF2`/`#E5E7F0`, secondary `#959DAC`, muted
+`#9FA6AF`, header labels `#7FA2CF`, green `#92E9A3`, GPU cyan `#54E1F0`,
+ANE/TB4 teal `#4DC4B9`, CPU lavender `#CEAFF1`, RAM/SSD amber `#F4C771`, and
+empty gauge cells `#555B67`. The interactive terminal background is forced to
+the same `#090F17` value, including the terminal window default via OSC 11,
+and restored on exit.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The header shows `TTDD Monitor v19`; `--version` prints
-the same value. The per-node agent supervisors use a loopback SSH launch (not
-telemetry); that workaround is described below.
+or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v19`, with
+the live dot, `N/4 ONLINE` and poll interval at the right; the second rule
+carries `NODE`, `TRANSPORT`, `HISTORY`, `TB4 MAX` and `SSD MAX`. The footer
+shows `[n] Now  [h] 5m History  [r] Reset  [q] Quit` and
+`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v19`. The
+per-node agent supervisors use a loopback SSH launch (not telemetry); that
+workaround is described below.
 
-The 2×2 grid is recomputed from the terminal size on every refresh. Panel widths
-split the available columns after the center gap; panel heights split the rows
-left after the header and footer. Extra vertical space expands the focused HISTORY chart; the NOW gauges also
-stretch to the terminal width with spacing that fills the panel height. One
-rightmost terminal column is reserved so the per-line clear-to-EOL escape does
-not erase the right panel frame.
+The 2×2 grid is recomputed from the terminal size on every refresh. At the
+target width the app leaves a two-column margin and a two-column center gap;
+the remaining 130 columns split into two 64-column cards. Panel heights split
+the rows left after the five-row header, the one-row center gap and the footer.
+Extra vertical space expands the focused HISTORY chart; the NOW gauges also
+stretch to the terminal width with spacing that fills the panel height.
+Margins leave the right frame clear of the per-line clear-to-EOL escape.
 
 ## Data path
 
@@ -107,8 +122,8 @@ A metrics snapshot is used only when all of the following hold:
 - its state is `prefill` or `decode` (an active request).
 
 A fresh idle file from a live service is not shown: when no request is active
-the renderer displays `n/a`, and the last request's rates do not persist in the
-PREFILL/DECODE lines. During prefill DECODE is `n/a`; during decode both the
+the renderer displays `- tok/s`, and the last request's rates do not persist in the
+PREFILL/DECODE lines. During prefill DECODE is `- tok/s`; during decode both the
 current decode rate and the completed prefill rate are shown. Dead processes
 and stale files are ignored even if the file is syntactically valid.
 
@@ -173,11 +188,11 @@ Useful options:
 | `--ssd-max-gb-s N` | `1.5` | SSD read ceiling for the % gauge |
 | `--ane-max-gb-s N` | `64` | ANE bandwidth fallback ceiling (only when PMP/power signals are absent) |
 | `--metrics-file PATH` | latest local `ttdd-rank*.metrics.json` | local TTDD overlay |
-| `--once` | off | print one frame without the alternate screen |
+| `--once` | off | print one colored frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
 | `--version` | — | print `TTDD Monitor v19` and exit |
-| `--no-color` | off | disable ANSI green |
+| `--no-color` | off | strip all ANSI color/background styling |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 
 Keys: `n` selects NOW; `h` selects HISTORY; `1`–`7` select the HISTORY metric;
