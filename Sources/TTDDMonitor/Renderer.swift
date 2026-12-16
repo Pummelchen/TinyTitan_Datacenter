@@ -421,16 +421,16 @@ enum MonitorRenderer {
     }
 
     private static func gaugeStyle(for inner: Int) -> GaugeStyle {
-        if inner >= 50 {
-            let labelWidth = 7
-            let valueWidth = 13
-            let prefix = 1 + labelWidth + valueWidth
-            let gaugeWidth = min(39, max(20, inner - prefix - 4 - 5))
-            return GaugeStyle(gaugeWidth: gaugeWidth, labelWidth: labelWidth, valueWidth: valueWidth)
+        if inner >= 70 {
+            return GaugeStyle(gaugeWidth: 39, labelWidth: 8, valueWidth: 16)
+        }
+        if inner >= 62 {
+            return GaugeStyle(gaugeWidth: 39, labelWidth: 6, valueWidth: 12)
         }
         let labelWidth = 6
         let valueWidth = max(3, inner - 1 - labelWidth - 20 - 4)
-        return GaugeStyle(gaugeWidth: 20, labelWidth: labelWidth, valueWidth: valueWidth)
+        let gaugeWidth = min(39, max(20, inner - 1 - labelWidth - valueWidth - 4))
+        return GaugeStyle(gaugeWidth: gaugeWidth, labelWidth: labelWidth, valueWidth: valueWidth)
     }
 
     private static func gaugeLine(
