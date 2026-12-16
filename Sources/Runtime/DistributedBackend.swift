@@ -745,6 +745,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         guard anePrefillRegistry == nil, canUseFusedTokenPipeline else {
             return false
         }
+        if ProcessInfo.processInfo.environment["TTDD_ANE_COLD_GPU_FIRST"] == "0" {
+            return false
+        }
         let raw = ProcessInfo.processInfo.environment["TTDD_ANE_PREFILL_SHARE"] ?? ""
         guard let share = Int(raw), (1..<100).contains(share) else {
             return false
