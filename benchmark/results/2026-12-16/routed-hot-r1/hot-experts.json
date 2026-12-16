@@ -1,0 +1,92 @@
+{
+  "assignments": 640,
+  "batch": 64,
+  "coverage": {
+    "1": {
+      "unweighted": 0.017188,
+      "weighted": 0.023904
+    },
+    "16": {
+      "unweighted": 0.196875,
+      "weighted": 0.221047
+    },
+    "2": {
+      "unweighted": 0.034375,
+      "weighted": 0.042487
+    },
+    "3": {
+      "unweighted": 0.05,
+      "weighted": 0.061299
+    },
+    "32": {
+      "unweighted": 0.326562,
+      "weighted": 0.334635
+    },
+    "4": {
+      "unweighted": 0.065625,
+      "weighted": 0.078724
+    },
+    "64": {
+      "unweighted": 0.503125,
+      "weighted": 0.512512
+    },
+    "8": {
+      "unweighted": 0.11875,
+      "weighted": 0.126843
+    }
+  },
+  "layer": 0,
+  "tokens": 64,
+  "topExperts": [
+    {
+      "count": 11,
+      "expert": 109,
+      "unweightedShare": 0.017188,
+      "weightedShare": 0.023904
+    },
+    {
+      "count": 11,
+      "expert": 272,
+      "unweightedShare": 0.017188,
+      "weightedShare": 0.018583
+    },
+    {
+      "count": 10,
+      "expert": 302,
+      "unweightedShare": 0.015625,
+      "weightedShare": 0.018813
+    },
+    {
+      "count": 10,
+      "expert": 198,
+      "unweightedShare": 0.015625,
+      "weightedShare": 0.017425
+    },
+    {
+      "count": 10,
+      "expert": 426,
+      "unweightedShare": 0.015625,
+      "weightedShare": 0.010318
+    },
+    {
+      "count": 8,
+      "expert": 349,
+      "unweightedShare": 0.0125,
+      "weightedShare": 0.011815
+    },
+    {
+      "count": 8,
+      "expert": 167,
+      "unweightedShare": 0.0125,
+      "weightedShare": 0.014299
+    },
+    {
+      "count": 8,
+      "expert": 19,
+      "unweightedShare": 0.0125,
+      "weightedShare": 0.011687
+    }
+  ],
+  "topK": 8,
+  "uniqueExperts": 271
+}

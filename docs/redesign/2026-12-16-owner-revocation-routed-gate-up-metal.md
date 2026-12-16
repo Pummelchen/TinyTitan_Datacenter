@@ -17,3 +17,11 @@ test: select the layer-0 hot-expert set from actual routing, generate only those
 ANE gate/up artifacts, measure load/memory/latency, and decide whether a
 hot-expert artifact strategy is worth integrating. No full routed-expert
 integration is authorized by this revocation.
+
+The feasibility test was completed on 2026-12-16 and was **negative**: the
+layer-0 top-8 hot set covered only 11.9% of routed assignments, ANE gate/up was
+slower than the GPU kernel at batch 8, and scaling to the top-64 experts needed
+for ~50% coverage would require roughly 9–10 GiB of artifacts per node. See
+[the feasibility report](2026-12-16-routed-hot-expert-feasibility.md). The
+production Metal routed gate/up path therefore remains unqualified; a different
+ANE strategy or a new owner decision is required.

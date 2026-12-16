@@ -1,0 +1,2 @@
+{"channels":128,"fullExpertMeanMs":0.37303547000000004,"fullExpertMedianMs":0.37095800000000001,"gateUpOnlyMeanMs":0.27378207999999993,"gateUpOnlyMedianMs":0.27216699999999999,"hidden":2560,"iterations":100,"tokens":8}
+{"channels":192,"fullExpertMeanMs":0.34149078000000005,"fullExpertMedianMs":0.33379199999999998,"gateUpOnlyMeanMs":0.26905578000000002,"gateUpOnlyMedianMs":0.26541599999999999,"hidden":2560,"iterations":100,"tokens":8}
