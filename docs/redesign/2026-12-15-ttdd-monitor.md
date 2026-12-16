@@ -8,8 +8,8 @@ instance runs on node1 and displays four labelled node panels.
 The monitor has two switchable views:
 
 - **NOW**: a 2×2 grid of rounded, translucent-looking dark cards. Each card
-  has a `nodeN • LOCAL` or `nodeN • TB4` header and a green `● ONLINE` status,
-  followed by GPU, ANE, P-CPU, E-CPU, RAM, SSD, TB4Net, PREFILL, DECODE and
+  has a `nodeN • LOCAL` or `nodeN • TB4` header and a green latency status
+  (`● 0.8 ms`), followed by GPU, ANE, P-CPU, E-CPU, RAM, SSD, TB4Net, PREFILL, DECODE and
   SWAP rows. At the target 134×38 terminal each card is 14 rows high with ten
   content rows, with bright group-separator rules after ANE, E-CPU, TB4Net
   and DECODE; additional terminal height is distributed as group gaps after
@@ -40,6 +40,24 @@ shows `[n] Now  [h] 5m History  [r] Reset  [q] Quit` and
 `TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v19`. The
 per-node agent supervisors use a loopback SSH launch (not telemetry); that
 workaround is described below.
+
+## Node latency instead of per-card ONLINE
+
+The aggregate header still reports `N/4 ONLINE`, but each card header displays
+latency in milliseconds:
+
+- **node1**: the monitor runs on node1, so it measures the SSH path back to the
+  MacBook that launched it. `SSH_CONNECTION` supplies the client address; a TCP
+  connect to that address on port 22 measures the symmetric path RTT. If the
+  monitor was not launched over SSH, or the probe times out, the card shows
+  `-- ms`.
+- **nodes 2–4**: `TelemetryCollector` timestamps each TB4 poll and the matching
+  telemetry response; the displayed value is the poll-to-response RTT over the
+  TB4Net path. It includes the agent's response work and any TB4 forwarding
+  hops.
+
+Offline cards continue to show `● OFFLINE`; a card that is online but has no
+latency sample shows `-- ms`.
 
 The 2×2 grid is recomputed from the terminal size on every refresh. At the
 target width the app leaves a two-column margin and a two-column center gap;
