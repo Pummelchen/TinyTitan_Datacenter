@@ -5,6 +5,35 @@ import Foundation
 /// model contains `fc1 -> tanh-GELU -> fc2` for one layer and a fixed row
 /// chunk; rows are padded to that fixed shape so the ANE can run the two
 /// large GEMMs without dynamic input shapes.
+package enum VisionMLPBackend: String, Equatable, Sendable {
+    case ane
+    case metal
+
+    package static func request(
+        environment: [String: String]
+    ) throws -> (backend: VisionMLPBackend, explicit: Bool) {
+        if let raw = environment["TTDD_VISION_BACKEND"], !raw.isEmpty {
+            switch raw.lowercased() {
+            case "ane", "neural": return (.ane, true)
+            case "metal", "gpu": return (.metal, true)
+            default:
+                throw VisionTowerError.io(
+                    "TTDD_VISION_BACKEND must be ane or metal, got \(raw)")
+            }
+        }
+        if let raw = environment["TTDD_VISION_ANE_MLP"] {
+            switch raw.lowercased() {
+            case "1", "true": return (.ane, true)
+            case "0", "false": return (.metal, true)
+            default:
+                throw VisionTowerError.io(
+                    "TTDD_VISION_ANE_MLP must be 0 or 1, got \(raw)")
+            }
+        }
+        return (.ane, false)
+    }
+}
+
 package final class VisionANEMLP {
     package static let defaultRows = 512
 
@@ -13,41 +42,60 @@ package final class VisionANEMLP {
     private let hidden: Int
     private let configuration: MLModelConfiguration
 
-    package init(rows: Int = VisionANEMLP.defaultRows, hidden: Int = 1152) throws {
-        guard let raw = ProcessInfo.processInfo.environment["TTDD_VISION_ANE_MLP"],
-            raw == "1"
-        else {
-            throw VisionTowerError.io("vision ANE MLP is not enabled")
-        }
-        guard let directory = ProcessInfo.processInfo.environment["TTDD_VISION_ANE_MODEL_DIR"],
-            !directory.isEmpty
-        else {
-            throw VisionTowerError.io("TTDD_VISION_ANE_MODEL_DIR is not set")
-        }
+    package init(
+        modelDirectory: URL, rows: Int = VisionANEMLP.defaultRows,
+        hidden: Int = 1152, layerCount: Int = 27
+    ) throws {
         guard rows > 0, rows <= VisionTower.maximumTokens else {
             throw VisionTowerError.badGeometry("vision ANE rows out of range")
         }
-        let url = URL(fileURLWithPath: directory, isDirectory: true)
-        guard FileManager.default.fileExists(
-            atPath: url.appending(path: "layer_0.mlmodelc").path)
-        else {
-            throw VisionTowerError.io("vision ANE models missing at \(url.path)")
+        for layer in 0..<layerCount {
+            guard FileManager.default.fileExists(
+                atPath: modelDirectory.appending(path: "layer_\(layer).mlmodelc").path)
+            else {
+                throw VisionTowerError.io(
+                    "vision ANE model missing at \(modelDirectory.path)/layer_\(layer).mlmodelc")
+            }
         }
         self.rows = rows
         self.hidden = hidden
-        self.modelDirectory = url
+        self.modelDirectory = modelDirectory
         let configuration = MLModelConfiguration()
         configuration.computeUnits = .cpuAndNeuralEngine
         self.configuration = configuration
     }
 
-    package static func fromEnvironment(hidden: Int) throws -> VisionANEMLP? {
-        guard ProcessInfo.processInfo.environment["TTDD_VISION_ANE_MLP"] == "1" else {
+    package static func modelDirectory(
+        sidecarPath: URL, environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        if let raw = environment["TTDD_VISION_ANE_MODEL_DIR"], !raw.isEmpty {
+            return URL(fileURLWithPath: raw, isDirectory: true)
+        }
+        return sidecarPath.deletingLastPathComponent().appending(
+            path: "ane-mlp", directoryHint: .isDirectory)
+    }
+
+    package static func fromConfiguration(
+        sidecarPath: URL, hidden: Int, layerCount: Int,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> VisionANEMLP? {
+        let request = try VisionMLPBackend.request(environment: environment)
+        guard request.backend == .ane else { return nil }
+        let rawRows = environment["TTDD_VISION_ANE_ROWS"] ?? "512"
+        let rows = Int(rawRows) ?? defaultRows
+        let directory = modelDirectory(sidecarPath: sidecarPath, environment: environment)
+        do {
+            return try VisionANEMLP(
+                modelDirectory: directory, rows: rows,
+                hidden: hidden, layerCount: layerCount)
+        } catch let error as VisionTowerError {
+            if request.explicit {
+                throw error
+            }
+            print("[VISION-ANE] models unavailable at \(directory.path); using Metal MLP")
+            fflush(stdout)
             return nil
         }
-        let rawRows = ProcessInfo.processInfo.environment["TTDD_VISION_ANE_ROWS"] ?? "512"
-        let rows = Int(rawRows) ?? defaultRows
-        return try VisionANEMLP(rows: rows, hidden: hidden)
     }
 
     package func forward(_ input: [Float], tokens: Int, layer: Int) throws -> [Float] {

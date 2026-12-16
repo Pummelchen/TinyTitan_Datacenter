@@ -115,7 +115,7 @@ public enum MediaCheckCommand {
         let report = Report(
             schemaVersion: 1, corpus: corpus.path, packagesRoot: packagesRoot.path,
             sidecar: sidecar.path, sidecarAvailable: available,
-            backend: Qwen38VisionEncoder.backend,
+            backend: Qwen38VisionEncoder.backend(packagesRoot: packagesRoot),
             requestedEncode: options.encode, encodeAvailable: available,
             files: results, failures: failures)
         let encoder = JSONEncoder()
@@ -129,7 +129,7 @@ public enum MediaCheckCommand {
         print(
             "media-check: \(results.count - failures)/\(results.count) ok, "
                 + "sidecar=\(available ? "present" : "missing"), "
-                + "backend=\(Qwen38VisionEncoder.backend), "
+                + "backend=\(Qwen38VisionEncoder.backend(packagesRoot: packagesRoot)), "
                 + "encode=\(options.encode ? "requested" : "off")")
         if failures > 0 { exit(1) }
         if options.requireEncode && !available { exit(1) }

@@ -3,6 +3,37 @@ import XCTest
 @testable import Runtime
 
 final class VisionANEMLPTests: XCTestCase {
+    func testBackendSelectionDefaultsToANEAndMetalOverrideWins() throws {
+        let defaultSelection = try VisionMLPBackend.request(environment: [:])
+        XCTAssertEqual(defaultSelection.backend, .ane)
+        XCTAssertFalse(defaultSelection.explicit)
+        let metalSelection = try VisionMLPBackend.request(
+            environment: ["TTDD_VISION_BACKEND": "metal"])
+        XCTAssertEqual(metalSelection.backend, .metal)
+        XCTAssertTrue(metalSelection.explicit)
+        let legacyMetal = try VisionMLPBackend.request(
+            environment: ["TTDD_VISION_ANE_MLP": "0"])
+        XCTAssertEqual(legacyMetal.backend, .metal)
+        let explicitANEWins = try VisionMLPBackend.request(
+            environment: ["TTDD_VISION_BACKEND": "ane", "TTDD_VISION_ANE_MLP": "0"])
+        XCTAssertEqual(explicitANEWins.backend, .ane)
+        XCTAssertTrue(explicitANEWins.explicit)
+        XCTAssertThrowsError(
+            try VisionMLPBackend.request(environment: ["TTDD_VISION_BACKEND": "bogus"]))
+    }
+
+    func testDefaultANEFallsBackToMetalWhenModelsAreMissingUnlessExplicit() throws {
+        let sidecar = FileManager.default.temporaryDirectory
+            .appending(path: "ttdd-no-ane-\(UUID().uuidString)/vision/vision_weights.safetensors")
+        let defaultSelection = try VisionANEMLP.fromConfiguration(
+            sidecarPath: sidecar, hidden: 1152, layerCount: 27, environment: [:])
+        XCTAssertNil(defaultSelection)
+        XCTAssertThrowsError(
+            try VisionANEMLP.fromConfiguration(
+                sidecarPath: sidecar, hidden: 1152, layerCount: 27,
+                environment: ["TTDD_VISION_BACKEND": "ane"]))
+    }
+
     /// Opt-in comparison of the Metal vision tower against the same tower with
     /// its MLP blocks on the ANE. Requires the sidecar and exported B=1
     /// chunk models on the node.

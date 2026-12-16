@@ -64,11 +64,14 @@ public enum Qwen38VisionEncoder {
     public static let imagePadToken = "<|image_pad|>"
     public static let videoPadToken = "<|video_pad|>"
 
-    /// The backend media encoding will use. Production requires `metal`;
-    /// the opt-in ANE MLP path replaces the MLP blocks only.
-    public static var backend: String {
+    /// The backend media encoding will use. The ANE MLP path is the default;
+    /// `TTDD_VISION_BACKEND=metal` restores the all-Metal tower.
+    public static func backend(packagesRoot: URL) -> String {
         guard VisionMetal.shared != nil else { return "unavailable" }
-        if ProcessInfo.processInfo.environment["TTDD_VISION_ANE_MLP"] == "1" {
+        let sidecar = sidecar(in: packagesRoot)
+        if (try? VisionANEMLP.fromConfiguration(
+            sidecarPath: sidecar, hidden: config.hiddenSize,
+            layerCount: config.depth)) != nil {
             return "metal+ane-mlp"
         }
         return "metal"

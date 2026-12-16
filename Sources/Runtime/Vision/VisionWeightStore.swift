@@ -9,6 +9,7 @@ import Darwin
 /// the only mutable state is `metadata`, populated once during init. Callers
 /// read tensors concurrently without mutating the file.
 package final class VisionWeightStore: @unchecked Sendable {
+    package let path: URL
     private let descriptor: Int32
     private let base: UnsafeMutableRawPointer
     private let length: Int
@@ -23,6 +24,7 @@ package final class VisionWeightStore: @unchecked Sendable {
     }
 
     package init(path: URL) throws {
+        self.path = path
         let fd = open(path.path, O_RDONLY)
         guard fd >= 0 else {
             throw VisionTowerError.io("cannot open \(path.path)")

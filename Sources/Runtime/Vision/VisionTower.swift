@@ -72,7 +72,9 @@ package final class VisionTower {
         }
         self.aneMLP =
             forceCPU || forceMetalMLP
-            ? nil : try VisionANEMLP.fromEnvironment(hidden: config.hiddenSize)
+            ? nil : try VisionANEMLP.fromConfiguration(
+                sidecarPath: store.path, hidden: config.hiddenSize,
+                layerCount: config.depth)
         let rawLimit = ProcessInfo.processInfo.environment["TTDD_VISION_ANE_LAYER_LIMIT"]
         self.aneLayerLimit = min(
             config.depth, max(0, rawLimit.flatMap(Int.init) ?? config.depth))
