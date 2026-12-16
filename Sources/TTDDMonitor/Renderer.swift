@@ -425,7 +425,7 @@ enum MonitorRenderer {
             return GaugeStyle(gaugeWidth: 39, labelWidth: 8, valueWidth: 16)
         }
         if inner >= 62 {
-            return GaugeStyle(gaugeWidth: 39, labelWidth: 6, valueWidth: 12)
+            return GaugeStyle(gaugeWidth: 39, labelWidth: 7, valueWidth: 11)
         }
         let labelWidth = 6
         let valueWidth = max(3, inner - 1 - labelWidth - 20 - 4)
