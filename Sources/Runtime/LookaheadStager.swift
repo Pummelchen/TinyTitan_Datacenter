@@ -129,20 +129,31 @@ internal final class LookaheadStager: @unchecked Sendable {
             }
         }
         pending = kept
+        for key in Array(stagedKeys) where key.layer < layer {
+            stagedKeys.remove(key)
+            l2.unprotectKey(key)
+            statistics.evictedUnused += 1
+        }
         condition.unlock()
     }
 
     func noteConsumed(_ key: ExpertKey) {
+        var consumed = false
         condition.lock()
         if stagedKeys.remove(key) != nil {
             statistics.consumed += 1
+            consumed = true
         }
         condition.unlock()
+        if consumed {
+            l2.unprotectKey(key)
+        }
     }
 
     private func sweepEvictedLocked() {
         for key in Array(stagedKeys) where !l2.contains(key) {
             stagedKeys.remove(key)
+            l2.unprotectKey(key)
             statistics.evictedUnused += 1
         }
     }
@@ -197,6 +208,7 @@ internal final class LookaheadStager: @unchecked Sendable {
         do {
             try handle.wait()
             l2.commitDirectWrite(key: job.key)
+            l2.protectKey(job.key)
             condition.lock()
             stagedKeys.insert(job.key)
             statistics.read += 1

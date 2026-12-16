@@ -910,6 +910,7 @@ public final class POSIXExpertVictimCache: @unchecked Sendable {
         let byteCount: Int
     }
     private var directWriteReservations: [ExpertKey: DirectWriteReservation] = [:]
+    private var protectedKeys: Set<ExpertKey> = []
 
     public private(set) var hits: UInt64 = 0
     public private(set) var misses: UInt64 = 0
@@ -1080,6 +1081,7 @@ public final class POSIXExpertVictimCache: @unchecked Sendable {
             slotBusyCount[i] = 0
         }
         directWriteReservations.removeAll(keepingCapacity: true)
+        protectedKeys.removeAll(keepingCapacity: true)
         lruHeads = (-1, -1)
         lruTails = (-1, -1)
         freeSlots0 = (0..<narrowCapacity).reversed().map(Int32.init)
@@ -1114,7 +1116,7 @@ public final class POSIXExpertVictimCache: @unchecked Sendable {
                 occupiedCount += 1
             } else if hasFreeInTarget {
                 var victim = getHead(0)
-                while victim >= 0 && slotBusyCount[Int(victim)] > 0 {
+                while victim >= 0 && victimBlocked(victim) {
                     victim = lruNext[Int(victim)]
                 }
                 guard victim >= 0 else {
@@ -1137,7 +1139,7 @@ public final class POSIXExpertVictimCache: @unchecked Sendable {
             } else {
                 var victim = getHead(0)
                 while victim >= 0
-                    && (slotBusyCount[Int(victim)] > 0
+                    && (victimBlocked(victim)
                         || ((Int(victim) < narrowCapacity ? 0 : 1) != physPool))
                 {
                     victim = lruNext[Int(victim)]
@@ -1159,7 +1161,7 @@ public final class POSIXExpertVictimCache: @unchecked Sendable {
             occupiedCount += 1
         } else {
             var victim = getHead(lruPool)
-            while victim >= 0 && slotBusyCount[Int(victim)] > 0 {
+            while victim >= 0 && victimBlocked(victim) {
                 victim = lruNext[Int(victim)]
             }
             guard victim >= 0 else {
@@ -1218,6 +1220,25 @@ public final class POSIXExpertVictimCache: @unchecked Sendable {
         os_unfair_lock_unlock(&lock)
     }
 
+    @inline(__always)
+    private func victimBlocked(_ slot: Int32) -> Bool {
+        if slotBusyCount[Int(slot)] > 0 { return true }
+        if let key = slotToKey[Int(slot)], protectedKeys.contains(key) { return true }
+        return false
+    }
+
+    public func protectKey(_ key: ExpertKey) {
+        os_unfair_lock_lock(&lock)
+        protectedKeys.insert(key)
+        os_unfair_lock_unlock(&lock)
+    }
+
+    public func unprotectKey(_ key: ExpertKey) {
+        os_unfair_lock_lock(&lock)
+        protectedKeys.remove(key)
+        os_unfair_lock_unlock(&lock)
+    }
+
     /// Saves an evicted L1 slice into L2 anonymous RAM. If `key` is already resident in L2, simply
     /// promotes it to MRU without a redundant `memcpy`.
     public func insert(key: ExpertKey, source: UnsafeRawPointer, byteCount: Int) {
@@ -1261,7 +1282,7 @@ public final class POSIXExpertVictimCache: @unchecked Sendable {
                 occupiedCount += 1
             } else if hasFreeInTarget {
                 var victim = getHead(0)
-                while victim >= 0 && slotBusyCount[Int(victim)] > 0 {
+                while victim >= 0 && victimBlocked(victim) {
                     victim = lruNext[Int(victim)]
                 }
                 guard victim >= 0 else {
@@ -1283,7 +1304,7 @@ public final class POSIXExpertVictimCache: @unchecked Sendable {
                 }
             } else {
                 var cur = getHead(0)
-                while cur >= 0 && (slotBusyCount[Int(cur)] > 0 || ((Int(cur) < narrowCapacity ? 0 : 1) != physPool)) {
+                while cur >= 0 && (victimBlocked(cur) || ((Int(cur) < narrowCapacity ? 0 : 1) != physPool)) {
                     cur = lruNext[Int(cur)]
                 }
                 guard cur >= 0 else {
@@ -1301,7 +1322,7 @@ public final class POSIXExpertVictimCache: @unchecked Sendable {
             occupiedCount += 1
         } else {
             var victim = getHead(lruPool)
-            while victim >= 0 && slotBusyCount[Int(victim)] > 0 {
+            while victim >= 0 && victimBlocked(victim) {
                 victim = lruNext[Int(victim)]
             }
             guard victim >= 0 else {
@@ -1362,6 +1383,7 @@ public final class POSIXExpertVictimCache: @unchecked Sendable {
         slotByteCounts[idx] = 0
         slotBusyCount[idx] &+= 1
         hits &+= 1
+        protectedKeys.remove(key)
         let src = slotPointer(idx)
         os_unfair_lock_unlock(&lock)
 

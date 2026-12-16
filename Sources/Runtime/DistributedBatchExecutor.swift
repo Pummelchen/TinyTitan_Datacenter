@@ -107,6 +107,8 @@ public final class DistributedBatchExecutor {
     private let layout = SlicedExpertLayout()
     private let prefetcher = PredictivePrefetcher()
     private let prefillRouteRecorder: PrefillRouteRecorder?
+    private let prefillRouteOracle: PrefillRouteOracle?
+    private var oracleBatchIndex = -1
 
     public init(
         backend: DistributedBackend,
@@ -126,6 +128,15 @@ public final class DistributedBatchExecutor {
                 root: root, path: path, rank: backend.rank)
         } else {
             self.prefillRouteRecorder = nil
+        }
+        if let oraclePath = ProcessInfo.processInfo.environment["TTDD_PREFILL_ORACLE"],
+            !oraclePath.isEmpty
+        {
+            let root = FileManager.default.homeDirectoryForCurrentUser
+                .appending(path: "Downloads/TTDD", directoryHint: .isDirectory)
+            self.prefillRouteOracle = try? PrefillRouteOracle(root: root, path: oraclePath)
+        } else {
+            self.prefillRouteOracle = nil
         }
     }
 
@@ -178,6 +189,8 @@ public final class DistributedBatchExecutor {
         clearPrefetch: Bool,
         sharedUseANE: Bool? = nil,
         overlapSharedANE: Bool = false,
+        lookaheadKeys: [ExpertKey] = [],
+        lookaheadGeneration: UInt64 = 0,
         profile: ((PrefillMoEProfile) -> Void)? = nil
     ) throws -> [Float] {
         let batchSize = inputs.count
@@ -263,6 +276,11 @@ public final class DistributedBatchExecutor {
         }
         let misses = uniqueSlices.filter { !$0.cache.isHit }
         let reserveEnd = profiling ? DispatchTime.now().uptimeNanoseconds : 0
+        backend.lookaheadStager?.cancelLayersBelow(UInt8(layer))
+        if !lookaheadKeys.isEmpty {
+            backend.submitLookahead(
+                lookaheadKeys, generation: lookaheadGeneration, priority: 0)
+        }
         if profiling { backend.resetPrefillLoadStats() }
         let loadStart = profiling ? DispatchTime.now().uptimeNanoseconds : 0
         if !misses.isEmpty { try backend.loadExpertSlices(misses) }
@@ -818,6 +836,11 @@ public final class DistributedBatchExecutor {
                 allRoutes.append(routes)
             }
             prefillRouteRecorder?.record(layer: layer, startPosition: startPosition, routes: allRoutes)
+            if prefillRouteOracle != nil, layer == 0 {
+                oracleBatchIndex += 1
+            }
+            let oracleKeys =
+                prefillRouteOracle?.union(batchIndex: oracleBatchIndex, layer: layer + 1) ?? []
             let moeStart = DispatchTime.now().uptimeNanoseconds
             flatMoEPartial = try runMoEGroup(
                 layer: layer,
@@ -826,6 +849,8 @@ public final class DistributedBatchExecutor {
                 sharedSlice: sharedSlice,
                 clearPrefetch: layer == 0,
                 overlapSharedANE: ProcessInfo.processInfo.environment["TTDD_ANE_OVERLAP_SHARED"] == "1",
+                lookaheadKeys: oracleKeys,
+                lookaheadGeneration: UInt64(max(0, oracleBatchIndex) + 1),
                 profile: serialProfile ? { moeProfile = $0 } : nil
             )
             if serialProfile {
