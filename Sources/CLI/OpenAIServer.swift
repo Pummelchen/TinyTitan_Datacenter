@@ -342,8 +342,39 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
         self.content = content
         self.attachments = attachments
         self.reasoningContent = reasoningContent
-        self.toolCalls = toolCalls
+        self.toolCalls = Self.normalizedToolCalls(toolCalls)
         self.toolCallID = toolCallID
+    }
+
+    /// OpenAI history carries `function.arguments` as a JSON string, while the
+    /// Qwen chat template iterates it with `|items` and therefore needs an
+    /// object. Parsing here keeps prior tool calls from rendering with empty
+    /// parameter lists (which trains the model to emit `{}` arguments).
+    private static func normalizedToolCalls(
+        _ calls: [SendableJSON]?
+    ) -> [SendableJSON]? {
+        guard let calls else { return nil }
+        return calls.map { call in
+            guard case .object(var object) = call else { return call }
+            if case .object(var function)? = object["function"] {
+                function["arguments"] = Self.normalizedArguments(function["arguments"])
+                object["function"] = .object(function)
+            } else {
+                object["arguments"] = Self.normalizedArguments(object["arguments"])
+            }
+            return .object(object)
+        }
+    }
+
+    private static func normalizedArguments(_ value: SendableJSON?) -> SendableJSON? {
+        guard let value else { return nil }
+        if case .string(let text) = value,
+            let parsed = SendableJSON.parse(text),
+            case .object = parsed
+        {
+            return parsed
+        }
+        return value
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -382,8 +413,8 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
         self.role = try container.decode(String.self, forKey: .role)
         self.reasoningContent = try? container.decodeIfPresent(
             String.self, forKey: .reasoningContent)
-        self.toolCalls = try? container.decodeIfPresent(
-            [SendableJSON].self, forKey: .toolCalls)
+        self.toolCalls = Self.normalizedToolCalls(
+            try? container.decodeIfPresent([SendableJSON].self, forKey: .toolCalls))
         self.toolCallID = try? container.decodeIfPresent(
             String.self, forKey: .toolCallID)
         if let str = try? container.decode(String.self, forKey: .content) {

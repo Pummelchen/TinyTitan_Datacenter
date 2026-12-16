@@ -48,6 +48,28 @@ final class OpenAIServiceTransportTests: XCTestCase {
         XCTAssertEqual(tokenizer.decode(tokenizer.encode(prompt), skipSpecialTokens: true), "ababab")
     }
 
+    func testAssistantToolCallHistoryArgumentsReachTheTemplate() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-openai-tool-history-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeTokenizerFixture(at: root, template: Self.toolHistoryTemplate)
+        let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
+        let body = Data(
+            """
+            {"role":"assistant","content":"","tool_calls":[
+              {"id":"call_1","type":"function",
+               "function":{"name":"shell","arguments":"{\\\"command\\\":\\\"ls -la\\\"}"}}
+            ]}
+            """.utf8)
+        let message = try JSONDecoder().decode(OpenAIChatMessage.self, from: body)
+        let prompt = try tokenizer.formatChatPrompt(messages: [
+            QwenChatMessage(
+                role: "assistant", content: "", toolCalls: message.toolCalls)
+        ])
+        XCTAssertTrue(prompt.contains("<function=shell>"), prompt)
+        XCTAssertTrue(prompt.contains("<parameter=command>ls -la</parameter>"), prompt)
+    }
+
     func testIncrementalDetokenizerEmitsStablePrefixDeltasAndSkipsSpecialTokens() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("ttdd-openai-detokenizer-\(UUID().uuidString)", isDirectory: true)
@@ -279,6 +301,24 @@ final class OpenAIServiceTransportTests: XCTestCase {
         wait(for: [read], timeout: 5)
         XCTAssertEqual(received.data, payload)
     }
+
+    private static let toolHistoryTemplate = """
+        {%- for message in messages -%}
+        {%- if message.tool_calls is defined -%}
+        {%- for tool_call in message.tool_calls -%}
+        {%- if tool_call.function is defined -%}{%- set tool_call = tool_call.function -%}{%- endif -%}
+        {{- '<function=' + tool_call.name + '>' -}}
+        {%- if tool_call.arguments is defined and tool_call.arguments != '' -%}
+        {%- for args_name, args_value in tool_call.arguments|items -%}
+        {{- '<parameter=' + args_name + '>' -}}{{- args_value -}}{{- '</parameter>' -}}
+        {%- endfor -%}
+        {%- endif -%}
+        {{- '</function>' -}}
+        {%- endfor -%}
+        {%- endif -%}
+        {{- message.content -}}
+        {%- endfor -%}
+        """
 
     private static let chatMLTemplate =
         "{%- for message in messages %}{{ '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}{% endfor %}{{ '<|im_start|>assistant\\n' }}"

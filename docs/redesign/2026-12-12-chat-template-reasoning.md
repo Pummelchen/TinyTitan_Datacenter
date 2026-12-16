@@ -142,6 +142,22 @@ The Responses and Anthropic adapters drop the scratchpad deliberately: neither h
 an uncontroversial field for it (Anthropic thinking blocks expect a `signature`),
 and both previously returned it inline. Surfacing it there is a separate decision.
 
+### Historical tool-call arguments
+
+OpenAI-compatible assistant history carries `function.arguments` as a JSON string.
+The Qwen template renders history with `tool_call.arguments|items`; the Jinja
+`items` filter returns no pairs for a string, so an unparsed history rendered every
+prior tool call with an empty parameter block. In a long OpenCode agent session the
+model then saw a growing set of empty-argument examples and began emitting calls
+such as `<function=shell></function>`, which OpenCode rejected with
+`Invalid arguments for tool "shell": - command: Missing key` and `Arguments
+provided: {}`.
+
+`OpenAIChatMessage` now parses each `function.arguments` JSON string into an object
+when decoding an assistant message and when constructed programmatically. An
+already-decoded object is preserved. Tokenizer coverage verifies that a historical
+tool call reaches the template as `<parameter=…>` rather than an empty function.
+
 ## Client wiring (OpenCode V2)
 
 The shipped, sanitized provider file is [`configs/opencode/opencode.jsonc`](../../configs/opencode/opencode.jsonc) with install notes in [`configs/opencode/README.md`](../../configs/opencode/README.md); the CLI and the macOS desktop app read the same file through the shared service.

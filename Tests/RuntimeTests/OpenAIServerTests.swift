@@ -24,6 +24,36 @@ final class OpenAIServerTests: XCTestCase {
         }
     }
 
+    func testAssistantToolCallHistoryArgumentsBecomeObjects() throws {
+        let body = Data(
+            """
+            {"role":"assistant","content":"","tool_calls":[
+              {"id":"call_1","type":"function",
+               "function":{"name":"shell","arguments":"{\\\"command\\\":\\\"ls -la\\\",\\\"timeout\\\":60}"}}
+            ]}
+            """.utf8)
+        let message = try JSONDecoder().decode(OpenAIChatMessage.self, from: body)
+        let call = try XCTUnwrap(message.toolCalls?.first?.objectValue)
+        let function = try XCTUnwrap(call["function"]?.objectValue)
+        let arguments = try XCTUnwrap(function["arguments"]?.objectValue)
+        XCTAssertEqual(arguments["command"], .string("ls -la"))
+        XCTAssertEqual(arguments["timeout"], .number(60))
+
+        // An already-decoded object must survive unchanged.
+        let objectBody = Data(
+            """
+            {"role":"assistant","content":"","tool_calls":[
+              {"id":"call_2","type":"function",
+               "function":{"name":"shell","arguments":{"command":"pwd"}}}
+            ]}
+            """.utf8)
+        let objectMessage = try JSONDecoder().decode(OpenAIChatMessage.self, from: objectBody)
+        let objectFunction = try XCTUnwrap(
+            objectMessage.toolCalls?.first?.objectValue?["function"]?.objectValue)
+        XCTAssertEqual(
+            objectFunction["arguments"]?.objectValue?["command"], .string("pwd"))
+    }
+
     func testHeaderValuesStayOnOneLine() {
         let response = OpenAIHTTPResponse(
             statusCode: 200, statusText: "OK\r\nUnexpected: value",
