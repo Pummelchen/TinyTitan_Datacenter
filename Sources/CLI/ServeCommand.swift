@@ -170,6 +170,7 @@ public enum ServeControlInput: Equatable, Sendable {
     case request(ServeControlRequest)
     case sampling(SamplingConfiguration)
     case constraint(Bool)
+    case promptCache(Bool?)
 }
 
 /// Hands the per-request sampling parameters from the HTTP layer to the
@@ -189,6 +190,25 @@ final class ServeSamplingBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return configuration
+    }
+}
+
+/// Hands an optional per-request prefix-cache decision from the HTTP adapter to
+/// the production generation closure. `nil` restores the environment default.
+final class ServePromptCacheBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Bool?
+
+    func set(_ value: Bool?) {
+        lock.lock()
+        self.value = value
+        lock.unlock()
+    }
+
+    var current: Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }
 
@@ -222,6 +242,17 @@ public struct ServeControlAssembler: Sendable {
                 throw ServeControlError.invalidFrame("invalid constraint frame")
             }
             return .constraint(active == 1)
+        }
+        if kind == 4 {
+            let mode = frame[1].bitPattern
+            guard mode <= 2, frame[2...].allSatisfy({ $0 == 0 }) else {
+                throw ServeControlError.invalidFrame("invalid prompt-cache frame")
+            }
+            switch mode {
+            case 1: return .promptCache(true)
+            case 2: return .promptCache(false)
+            default: return .promptCache(nil)
+            }
         }
         if kind == 2 {
             // Sampling configuration for the next request, broadcast before the
@@ -500,6 +531,16 @@ public enum ServeCommand {
         return frame
     }
 
+    /// Broadcast before a request's prompt frames; carries an explicit
+    /// per-request prefix-cache enable/disable decision. Mode 0 restores the
+    /// environment default on every rank.
+    public static func encodePromptCacheFrame(_ value: Bool?) -> [Float] {
+        var frame = [Float](repeating: 0, count: controlFrameLength)
+        frame[0] = 4
+        frame[1] = Float(bitPattern: value == nil ? 0 : (value == true ? 1 : 2))
+        return frame
+    }
+
     /// Broadcast before a request's prompt frames; carries the sampling
     /// parameters as raw bit patterns so nothing is lost in Float transport.
     public static func encodeSamplingFrame(_ configuration: SamplingConfiguration) -> [Float] {
@@ -606,6 +647,7 @@ public enum ServeCommand {
         mtpDraftK: Int,
         mtpAdapter: MTPDraftPrimitiveAdapter?,
         sampling: SamplingConfiguration = .greedy,
+        promptCache: Bool? = nil,
         onToken: (Int) throws -> Void,
         onProgress: @escaping () -> Void = {},
         onPrefillProgress: @escaping (Int) -> Void = { _ in },
@@ -630,7 +672,7 @@ public enum ServeCommand {
                 skipNonTerminalPrefillDecisions: true)
             : config
         let prefixCacheEnabled =
-            ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] == "1"
+            (promptCache ?? (ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] == "1"))
             && mediaEmbeddings.isEmpty && !constrained && mtpDraftK == 0 && promptIDs.count >= 2
         let cachedPrefixLen =
             prefixCacheEnabled
@@ -1107,6 +1149,7 @@ public enum ServeCommand {
                     contextWindow: ServeCommand.maxPromptTokens)
                 let samplingBox = ServeSamplingBox()
                 let constraintBox = ServeConstraintBox()
+                let promptCacheBox = ServePromptCacheBox()
                 let grammarEngine: XGrammarConstraintEngine?
                 do {
                     grammarEngine = try XGrammarConstraintEngine(
@@ -1242,6 +1285,10 @@ public enum ServeCommand {
                                     runtime.backend.beginTokenMasking(
                                         active: preparedConstraint != nil, source: maskSource)
                                     defer { runtime.backend.beginTokenMasking(active: false) }
+                                    var promptCacheFrame = encodePromptCacheFrame(
+                                        promptCacheBox.current)
+                                    try runtime.coordinatedTransport.broadcastFP32(
+                                        &promptCacheFrame, root: rootRank)
                                     var constraintFrame = encodeConstraintFrame(
                                         active: preparedConstraint != nil)
                                     try runtime.coordinatedTransport.broadcastFP32(
@@ -1268,6 +1315,7 @@ public enum ServeCommand {
                                         mtpDraftK: options.mtpDraftK,
                                         mtpAdapter: mtpAdapter,
                                         sampling: samplingBox.current,
+                                        promptCache: promptCacheBox.current,
                                         onToken: { token in
                                             sseState.lock.lock()
                                             let err = sseState.firstError
@@ -1394,6 +1442,8 @@ public enum ServeCommand {
                 )
                 router.applyConstraint = { constraintBox.set($0) }
                 router.supportsTokenConstraints = grammarEngine != nil
+                router.countPromptTokens = { tokenizer.encode($0).count }
+                router.applyPromptCache = { promptCacheBox.set($0) }
                 do {
                     if let cloud = try QwenCloudGatewayConfiguration.fromEnvironment() {
                         router.qwenCloudGateway = QwenCloudGateway(configuration: cloud)
@@ -1429,6 +1479,7 @@ public enum ServeCommand {
             var assembler = ServeControlAssembler()
             var sampling = SamplingConfiguration.greedy
             var constraintActive = false
+            var promptCacheOverride: Bool?
             while true {
                 do {
                     var frame = [Float](repeating: 0, count: controlFrameLength)
@@ -1443,6 +1494,9 @@ public enum ServeCommand {
                         continue
                     case .constraint(let active):
                         constraintActive = active
+                        continue
+                    case .promptCache(let value):
+                        promptCacheOverride = value
                         continue
                     case .request(let request):
                         let mediaEmbeddings = try broadcastMediaEmbeddings(
@@ -1469,6 +1523,7 @@ public enum ServeCommand {
                                 mtpDraftK: options.mtpDraftK,
                                 mtpAdapter: mtpAdapter,
                                 sampling: sampling,
+                                promptCache: promptCacheOverride,
                                 onToken: { _ in },
                                 onPrefillProgress: { completed in
                                     liveMetrics.prefillProgress(completed: completed)

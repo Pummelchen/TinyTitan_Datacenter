@@ -1,0 +1,493 @@
+import Foundation
+import XCTest
+@testable import CLI
+@testable import Runtime
+
+final class APIFeaturesTests: XCTestCase {
+    private func temporaryDirectory() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-api-features-" + UUID().uuidString, isDirectory: true)
+    }
+
+    private func object(_ response: OpenAIHTTPResponse) throws -> [String: Any] {
+        try XCTUnwrap(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+    }
+
+    func testHTTPRequestParsesHeadersAndQuery() throws {
+        let request = try OpenAIHTTPRequest.parse(
+            Data("GET /v1/models?limit=2&after=conv_1 HTTP/1.1\r\nAnthropic-Version: 2026-10-21\r\nX-API-Key: secret\r\nAuthorization: Bearer test\r\n\r\n".utf8))
+        XCTAssertEqual(request.path, "/v1/models")
+        XCTAssertEqual(request.query, "limit=2&after=conv_1")
+        XCTAssertEqual(request.headers["anthropic-version"], "2026-10-21")
+        XCTAssertEqual(request.headers["x-api-key"], "secret")
+        XCTAssertEqual(request.headers["authorization"], "Bearer test")
+    }
+
+    func testAnthropicModelsShapeAndRetrieve() throws {
+        let capabilities = OpenAIModelCapabilities(
+            vision: true, video: true, pdf: true, tools: true, reasoning: true,
+            temperature: true, contextWindow: 262_144)
+        let router = OpenAIClusterRouter(
+            modelID: "qwen3.8-flash-next", modelCapabilities: capabilities,
+            readinessCheck: { true }, generateText: { _, _ in ("ok", 1, 1) })
+        let headers = ["anthropic-version": "2026-10-21"]
+        let list = router.handle(
+            method: "GET", path: "/v1/models", body: Data(), headers: headers)
+        XCTAssertEqual(list.statusCode, 200)
+        let listObject = try object(list)
+        let models = try XCTUnwrap(listObject["data"] as? [[String: Any]])
+        XCTAssertEqual(models.first?["id"] as? String, "qwen3.8-flash-next")
+        XCTAssertEqual(models.first?["type"] as? String, "model")
+        XCTAssertEqual(models.first?["max_input_tokens"] as? Int, 262_144)
+        XCTAssertNotNil(models.first?["capabilities"] as? [String: Any])
+        let listCaps = try XCTUnwrap(models.first?["capabilities"] as? [String: Any])
+        XCTAssertEqual((listCaps["image_input"] as? [String: Any])?["supported"] as? Bool, true)
+        XCTAssertFalse(listObject["object"] is String)
+
+        let retrieve = router.handle(
+            method: "GET", path: "/v1/models/qwen3.8-flash-next", body: Data(),
+            headers: headers)
+        XCTAssertEqual(retrieve.statusCode, 200)
+        XCTAssertEqual(try object(retrieve)["id"] as? String, "qwen3.8-flash-next")
+        let missing = router.handle(
+            method: "GET", path: "/v1/models/missing", body: Data(), headers: headers)
+        XCTAssertEqual(missing.statusCode, 404)
+        XCTAssertEqual(try object(missing)["type"] as? String, "error")
+
+        let openAIList = router.handle(method: "GET", path: "/v1/models", body: Data())
+        let openAIObject = try object(openAIList)
+        XCTAssertEqual(openAIObject["object"] as? String, "list")
+        let openAIModels = try XCTUnwrap(openAIObject["data"] as? [[String: Any]])
+        XCTAssertEqual(openAIModels.first?["object"] as? String, "model")
+    }
+
+    func testResponsesInputTokensUsesTokenizer() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("unused", 1, 1) })
+        var countedPrompt = ""
+        router.countPromptTokens = { prompt in
+            countedPrompt = prompt
+            return 7
+        }
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","instructions":"be brief",
+             "input":"hello","max_output_tokens":16}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/responses/input_tokens", body: body)
+        XCTAssertEqual(response.statusCode, 200)
+        let result = try object(response)
+        XCTAssertEqual(result["object"] as? String, "response.input_tokens")
+        XCTAssertEqual(result["input_tokens"] as? Int, 7)
+        XCTAssertFalse(countedPrompt.isEmpty)
+        XCTAssertTrue(countedPrompt.contains("be brief"))
+    }
+
+    func testResponsesStoredRetrievalInputItemsAndDelete() throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("answer text", 4, 2) })
+        router.responseStore = OpenAIResponseStore(directory: directory)
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","input":"hello store",
+             "store":true,"max_output_tokens":16}
+            """.utf8)
+        let created = router.handle(method: "POST", path: "/v1/responses", body: body)
+        XCTAssertEqual(created.statusCode, 200)
+        let createdObject = try object(created)
+        let id = try XCTUnwrap(createdObject["id"] as? String)
+        let retrieved = router.handle(
+            method: "GET", path: "/v1/responses/\(id)", body: Data())
+        XCTAssertEqual(retrieved.statusCode, 200)
+        XCTAssertEqual(try object(retrieved)["id"] as? String, id)
+        let inputItems = router.handle(
+            method: "GET", path: "/v1/responses/\(id)/input_items", body: Data())
+        XCTAssertEqual(inputItems.statusCode, 200)
+        let inputObject = try object(inputItems)
+        XCTAssertEqual(inputObject["object"] as? String, "list")
+        let items = try XCTUnwrap(inputObject["data"] as? [[String: Any]])
+        XCTAssertFalse(items.isEmpty)
+        XCTAssertTrue(items.contains { ($0["role"] as? String) == "user" })
+        let deleted = router.handle(
+            method: "DELETE", path: "/v1/responses/\(id)", body: Data())
+        XCTAssertEqual(deleted.statusCode, 200)
+        XCTAssertEqual(try object(deleted)["deleted"] as? Bool, true)
+        XCTAssertEqual(
+            router.handle(method: "GET", path: "/v1/responses/\(id)", body: Data()).statusCode,
+            404)
+    }
+
+    func testConversationCRUDAndResponsesUsesConversation() throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("assistant reply", 3, 2) })
+        router.conversationStore = OpenAIConversationStore(directory: directory)
+        router.responseStore = OpenAIResponseStore(directory: directory)
+        let createBody = Data(
+            """
+            {"metadata":{"topic":"demo"},
+             "items":[{"role":"user","content":"seed"}]}
+            """.utf8)
+        let created = router.handle(
+            method: "POST", path: "/v1/conversations", body: createBody)
+        XCTAssertEqual(created.statusCode, 200)
+        let conversation = try object(created)
+        let id = try XCTUnwrap(conversation["id"] as? String)
+        XCTAssertEqual(conversation["object"] as? String, "conversation")
+        let retrieved = router.handle(
+            method: "GET", path: "/v1/conversations/\(id)", body: Data())
+        XCTAssertEqual(retrieved.statusCode, 200)
+        let itemBody = Data(
+            """
+            {"items":[{"type":"message","role":"user","content":"added"}]}
+            """.utf8)
+        let added = router.handle(
+            method: "POST", path: "/v1/conversations/\(id)/items", body: itemBody)
+        XCTAssertEqual(added.statusCode, 200)
+        let responseBody = Data(
+            """
+            {"model":"qwen3.8-flash-next","conversation":"\(id)","input":"next","max_output_tokens":16}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/responses", body: responseBody)
+        XCTAssertEqual(response.statusCode, 200)
+        let responseObject = try object(response)
+        XCTAssertEqual((responseObject["conversation"] as? [String: Any])?["id"] as? String, id)
+        let listed = router.handle(
+            method: "GET", path: "/v1/conversations/\(id)/items", body: Data())
+        XCTAssertEqual(listed.statusCode, 200)
+        let items = try XCTUnwrap(try object(listed)["data"] as? [[String: Any]])
+        XCTAssertTrue(items.contains { ($0["role"] as? String) == "assistant" })
+        XCTAssertTrue(items.contains { ($0["role"] as? String) == "user" })
+    }
+
+    func testAnthropicMessageThreadCreateAndContinue() throws {
+        var prompts: [String] = []
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, _ in
+                messages.map { "\($0.role):\($0.content)" }.joined(separator: "|")
+            },
+            generateText: { prompt, _ in
+                prompts.append(prompt)
+                return ("reply \(prompts.count)", 3, 2)
+            })
+        let headers = [
+            "anthropic-version": "2026-10-21",
+            "anthropic-beta": "message-threads-2026-08-12"
+        ]
+        let create = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":16,"system":"sys",
+             "messages":[{"role":"user","content":"first"}],
+             "thread":{"type":"create"}}
+            """.utf8)
+        let created = router.handle(
+            method: "POST", path: "/v1/messages", body: create, headers: headers)
+        XCTAssertEqual(created.statusCode, 200)
+        let id = try XCTUnwrap(try object(created)["id"] as? String)
+        XCTAssertTrue(prompts[0].contains("system:sys"))
+        XCTAssertTrue(prompts[0].contains("user:first"))
+        let continued = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":16,
+             "messages":[{"role":"user","content":"second"}],
+             "thread":{"type":"continue","previous_message_id":"\(id)"}}
+            """.utf8)
+        let second = router.handle(
+            method: "POST", path: "/v1/messages", body: continued, headers: headers)
+        XCTAssertEqual(second.statusCode, 200)
+        XCTAssertTrue(prompts[1].contains("user:first"))
+        XCTAssertTrue(prompts[1].contains("user:second"))
+        XCTAssertTrue(prompts[1].contains("assistant:reply 1"))
+        let missingBeta = router.handle(
+            method: "POST", path: "/v1/messages", body: continued,
+            headers: ["anthropic-version": "2026-10-21"])
+        XCTAssertEqual(missingBeta.statusCode, 400)
+    }
+
+    func testFilesUploadListContentAndAnthropicFileReference() throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let imageData = try XCTUnwrap(Data(
+            base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+        var capturedAttachments: [OpenAIMediaAttachment] = []
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateMultimodal: { _, attachments, _, _ in
+                capturedAttachments = attachments
+                return OpenAIGenerationResult(
+                    text: "seen", promptTokens: 2, completionTokens: 1,
+                    finishReason: .stop)
+            })
+        router.fileStore = OpenAIFileStore(directory: directory)
+        let boundary = "----ttdd-test-boundary"
+        var uploadBody = Data()
+        uploadBody.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"pixel.png\"\r\nContent-Type: image/png\r\n\r\n".utf8))
+        uploadBody.append(imageData)
+        uploadBody.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        let upload = router.handle(
+            method: "POST", path: "/v1/files", body: uploadBody,
+            headers: [
+                "anthropic-version": "2026-10-21",
+                "content-type": "multipart/form-data; boundary=\(boundary)"
+            ])
+        XCTAssertEqual(upload.statusCode, 200)
+        let file = try object(upload)
+        let fileID = try XCTUnwrap(file["id"] as? String)
+        XCTAssertEqual(file["type"] as? String, "file")
+        XCTAssertEqual(file["filename"] as? String, "pixel.png")
+        XCTAssertEqual(file["size_bytes"] as? Int, imageData.count)
+
+        let metadata = router.handle(
+            method: "GET", path: "/v1/files/\(fileID)", body: Data(),
+            headers: ["anthropic-version": "2026-10-21"])
+        XCTAssertEqual(metadata.statusCode, 200)
+        let content = router.handle(
+            method: "GET", path: "/v1/files/\(fileID)/content", body: Data(),
+            headers: ["anthropic-version": "2026-10-21"])
+        XCTAssertEqual(content.statusCode, 200)
+        XCTAssertEqual(content.body, imageData)
+
+        let messageBody = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":16,
+             "messages":[{"role":"user","content":[
+               {"type":"image","source":{"type":"file","file_id":"\(fileID)"}}]}]}
+            """.utf8)
+        let message = router.handle(
+            method: "POST", path: "/v1/messages", body: messageBody,
+            headers: ["anthropic-version": "2026-10-21"])
+        XCTAssertEqual(message.statusCode, 200)
+        XCTAssertEqual(capturedAttachments, [.image(imageData)])
+    }
+
+    func testOpenAIFileUploadAndListView() throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("unused", 1, 1) })
+        router.fileStore = OpenAIFileStore(directory: directory)
+        let boundary = "----ttdd-openai-boundary"
+        var uploadBody = Data()
+        uploadBody.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nuser_data\r\n".utf8))
+        uploadBody.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nhello".utf8))
+        uploadBody.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        let upload = router.handle(
+            method: "POST", path: "/v1/files", body: uploadBody,
+            headers: ["content-type": "multipart/form-data; boundary=\(boundary)"])
+        XCTAssertEqual(upload.statusCode, 200)
+        let file = try object(upload)
+        XCTAssertEqual(file["object"] as? String, "file")
+        XCTAssertEqual(file["purpose"] as? String, "user_data")
+        XCTAssertEqual(file["bytes"] as? Int, 5)
+        let list = router.handle(method: "GET", path: "/v1/files", body: Data())
+        XCTAssertEqual(list.statusCode, 200)
+        let listObject = try object(list)
+        XCTAssertEqual(listObject["object"] as? String, "list")
+        let data = try XCTUnwrap(listObject["data"] as? [[String: Any]])
+        XCTAssertEqual(data.count, 1)
+        XCTAssertEqual(data.first?["filename"] as? String, "note.txt")
+    }
+
+    func testChatStoreAndStoredMessagesEndpoint() throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("chat answer", 2, 2) })
+        router.chatStore = OpenAIChatStore(directory: directory)
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","store":true,
+             "messages":[{"role":"user","content":"hello chat"}]}
+            """.utf8)
+        let completion = router.handle(
+            method: "POST", path: "/v1/chat/completions", body: body)
+        XCTAssertEqual(completion.statusCode, 200)
+        let completionObject = try object(completion)
+        let id = try XCTUnwrap(completionObject["id"] as? String)
+        let messages = router.handle(
+            method: "GET", path: "/v1/chat/completions/\(id)/messages", body: Data())
+        XCTAssertEqual(messages.statusCode, 200)
+        let list = try object(messages)
+        let data = try XCTUnwrap(list["data"] as? [[String: Any]])
+        XCTAssertEqual(data.map { $0["role"] as? String }, ["user", "assistant"])
+        XCTAssertEqual(data.first?["content"] as? String, "hello chat")
+        XCTAssertEqual(data.last?["content"] as? String, "chat answer")
+    }
+
+    func testStrictToolArgumentsAreValidated() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in
+                ("<tool_call><function=lookup></function></tool_call>", 4, 3)
+            })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":32,
+             "messages":[{"role":"user","content":"find it"}],
+             "tools":[{"name":"lookup","description":"lookup a value","strict":true,
+               "input_schema":{"type":"object",
+                 "properties":{"query":{"type":"string"}},
+                 "required":["query"],"additionalProperties":false}}]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            headers: ["anthropic-version": "2026-10-21"])
+        XCTAssertEqual(response.statusCode, 500)
+        XCTAssertTrue(String(decoding: response.body, as: UTF8.self).contains("strict schema"))
+    }
+
+    func testAnthropicFineGrainedToolStreamingEmitsFragments() throws {
+        let longValue = String(repeating: "x", count: 200)
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in
+                ("<tool_call><function=write_file><parameter=text>\(longValue)</parameter></function></tool_call>", 5, 5)
+            })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":64,"stream":true,
+             "messages":[{"role":"user","content":"write"}],
+             "tools":[{"name":"write_file","description":"write",
+               "eager_input_streaming":true,
+               "input_schema":{"type":"object","properties":{"text":{"type":"string"}},
+                 "required":["text"],"additionalProperties":false}}]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            headers: ["anthropic-version": "2026-10-21"])
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(response.contentType, "text/event-stream")
+        let text = String(decoding: response.body, as: UTF8.self)
+        XCTAssertGreaterThan(
+            text.components(separatedBy: "\"type\":\"input_json_delta\"").count - 1, 1)
+        XCTAssertTrue(text.contains(String(longValue.prefix(64))))
+    }
+
+    func testAnthropicToolSearchExecutesSearchRoundAndReturnsServerBlocks() throws {
+        var capturedToolSets: [[String]] = []
+        var generated = 0
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, options in
+                capturedToolSets.append(
+                    (options.tools ?? []).compactMap {
+                        $0.objectValue?["function"]?.objectValue?["name"]?.stringValue
+                    })
+                return messages.map(\.content).joined()
+            },
+            generateText: { _, _ in
+                generated += 1
+                if generated == 1 {
+                    return ("<tool_call><function=tool_search_local><parameter=pattern>weather</parameter></function></tool_call>", 5, 3)
+                }
+                return ("found weather tool", 5, 3)
+            })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":32,
+             "messages":[{"role":"user","content":"weather"}],
+             "tools":[
+               {"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex"},
+               {"name":"get_weather","description":"weather","defer_loading":true,
+                "input_schema":{"type":"object","properties":{"location":{"type":"string"}},
+                  "required":["location"]}},
+               {"name":"get_time","description":"time",
+                "input_schema":{"type":"object","properties":{}}}
+             ]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            headers: ["anthropic-version": "2026-10-21"])
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(generated, 2)
+        let first = try XCTUnwrap(capturedToolSets.first)
+        XCTAssertTrue(first.contains("get_time"))
+        XCTAssertTrue(first.contains("tool_search_local"))
+        XCTAssertFalse(first.contains("get_weather"))
+        let second = try XCTUnwrap(capturedToolSets.dropFirst().first)
+        XCTAssertTrue(second.contains("get_weather"))
+        let result = try object(response)
+        let content = try XCTUnwrap(result["content"] as? [[String: Any]])
+        XCTAssertTrue(content.contains { ($0["type"] as? String) == "server_tool_use" })
+        XCTAssertTrue(content.contains { ($0["type"] as? String) == "tool_search_tool_result" })
+        XCTAssertTrue(
+            content.contains {
+                ($0["type"] as? String) == "text"
+                    && ($0["text"] as? String) == "found weather tool"
+            })
+    }
+
+    func testThreadNotFoundReturnsThreadNotFoundCode() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true }, generateText: { _, _ in ("ok", 1, 1) })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":16,
+             "messages":[{"role":"user","content":"next"}],
+             "thread":{"type":"continue","previous_message_id":"msg_missing"}}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            headers: [
+                "anthropic-version": "2026-10-21",
+                "anthropic-beta": "message-threads-2026-08-12"
+            ])
+        XCTAssertEqual(response.statusCode, 404)
+        let error = try object(response)
+        let nested = try XCTUnwrap(error["error"] as? [String: Any])
+        XCTAssertEqual(nested["code"] as? String, "thread_not_found")
+    }
+
+    func testPromptCachePoliciesMapExplicitAndCacheControl() throws {
+        let explicitWithoutBreakpoint = Data(
+            #"{"model":"qwen3.8-flash-next","input":"x","prompt_cache_options":{"mode":"explicit"}}"#.utf8)
+        XCTAssertEqual(
+            OpenAIClusterRouter.openAIPromptCachePolicy(body: explicitWithoutBreakpoint),
+            false)
+        let explicitWithBreakpoint = Data(
+            #"{"model":"qwen3.8-flash-next","input":[{"role":"user","content":[{"type":"input_text","text":"x","prompt_cache_breakpoint":{}}]}],"prompt_cache_options":{"mode":"explicit"}}"#.utf8)
+        XCTAssertEqual(
+            OpenAIClusterRouter.openAIPromptCachePolicy(body: explicitWithBreakpoint),
+            true)
+        let anthropic = Data(
+            #"{"model":"qwen3.8-flash-next","messages":[{"role":"user","content":[{"type":"text","text":"x","cache_control":{"type":"ephemeral"}}]}]}"#.utf8)
+        XCTAssertEqual(
+            OpenAIClusterRouter.anthropicPromptCachePolicy(body: anthropic),
+            true)
+    }
+
+    func testPromptCacheControlFrameAssembler() throws {
+        var assembler = ServeControlAssembler()
+        let enabled = ServeCommand.encodePromptCacheFrame(true)
+        let disabled = ServeCommand.encodePromptCacheFrame(false)
+        let reset = ServeCommand.encodePromptCacheFrame(nil)
+        XCTAssertEqual(try assembler.accept(enabled), .promptCache(true))
+        XCTAssertEqual(try assembler.accept(disabled), .promptCache(false))
+        XCTAssertEqual(try assembler.accept(reset), .promptCache(nil))
+    }
+
+    func testMultipartParserFindsFileAndFields() throws {
+        let boundary = "----ttdd-boundary"
+        var body = Data()
+        body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a b.txt\"\r\nContent-Type: text/plain\r\n\r\nline1\r\nline2".utf8))
+        body.append(Data("\r\n--\(boundary)\r\nContent-Disposition: form-data; name=\"expires_in_seconds\"\r\n\r\n3600\r\n".utf8))
+        body.append(Data("--\(boundary)--\r\n".utf8))
+        let parts = try MultipartFormData.parse(body, boundary: boundary)
+        XCTAssertEqual(parts.map(\.name), ["file", "expires_in_seconds"])
+        XCTAssertEqual(parts[0].filename, "a b.txt")
+        XCTAssertEqual(parts[0].contentType, "text/plain")
+        XCTAssertEqual(String(data: parts[0].data, encoding: .utf8), "line1\r\nline2")
+        XCTAssertEqual(String(data: parts[1].data, encoding: .utf8), "3600")
+    }
+}

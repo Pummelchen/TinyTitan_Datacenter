@@ -758,9 +758,11 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
     public let logprobs: Bool?
     public let topLogprobs: Int?
     public let seed: Int?
+    public let store: Bool?
 
     enum CodingKeys: String, CodingKey {
         case model, messages, stream, temperature, seed, stop, n, tools, functions, logprobs
+        case store
         case maxTokens = "max_tokens"
         case maxCompletionTokens = "max_completion_tokens"
         case reasoningEffort = "reasoning_effort"
@@ -799,7 +801,7 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         tools: [SendableJSON]? = nil, toolChoice: SendableJSON? = nil,
         parallelToolCalls: Bool? = nil, functions: [SendableJSON]? = nil,
         functionCall: SendableJSON? = nil, logprobs: Bool? = nil, topLogprobs: Int? = nil,
-        seed: Int? = nil
+        seed: Int? = nil, store: Bool? = nil
     ) {
         self.model = model
         self.messages = messages
@@ -830,6 +832,7 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         self.logprobs = logprobs
         self.topLogprobs = topLogprobs
         self.seed = seed
+        self.store = store
     }
 
     /// Template variables for this request. `preserve_thinking` defaults on —
@@ -981,6 +984,12 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     /// can therefore guarantee the structural constraints used by the live
     /// streaming paths.
     var supportsTokenConstraints = false
+    /// Encodes the exact rendered prompt with the model tokenizer. Tests and
+    /// standalone routers fall back to the character estimate.
+    var countPromptTokens: ((String) -> Int)?
+    /// Optional per-request enable/disable switch for the production local
+    /// prefix cache. `nil` restores the service's environment default.
+    var applyPromptCache: ((Bool?) -> Void)?
     /// Opt-in bridge for Qwen Cloud's provider-managed tools. Local requests
     /// never use it unless the request selects a hosted tool or the configured
     /// cloud model.
@@ -988,7 +997,11 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     let modelID: String
     let modelCreated: Int
     let modelCapabilities: OpenAIModelCapabilities?
-    let responseStore = OpenAIResponseStore()
+    var responseStore = OpenAIResponseStore()
+    var conversationStore = OpenAIConversationStore()
+    var anthropicThreadStore = AnthropicThreadStore()
+    var fileStore = OpenAIFileStore()
+    var chatStore = OpenAIChatStore()
 
     public init(
         modelID: String = OpenAIModelIdentity.current,
@@ -1088,6 +1101,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         method: String,
         path: String,
         body: Data,
+        query: String = "",
+        headers: [String: String] = [:],
         streamEventWriter: ((Data) throws -> Void)? = nil
     ) -> OpenAIHTTPResponse {
         let path = path.routePath
@@ -1133,6 +1148,21 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         } catch {
             return errorResponse(400, "Bad Request", "invalid Qwen Cloud tool request")
         }
+        if isAnthropicSurface(headers),
+            let response = handleAnthropicModels(path: path, query: query)
+        {
+            return response
+        }
+        if let response = handleOpenAIConversations(
+            method: method, path: path, query: query, body: body)
+        {
+            return response
+        }
+        if let response = handleOpenAIFiles(
+            method: method, path: path, query: query, headers: headers, body: body)
+        {
+            return response
+        }
         switch (method.uppercased(), path) {
         case ("GET", "/health"):
             return jsonResponse(200, "OK", ["status": "ok"])
@@ -1176,8 +1206,20 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             return handleChatCompletion(body: body, streamEventWriter: streamEventWriter)
         case ("POST", "/v1/responses"):
             return handleResponses(body: body, streamEventWriter: streamEventWriter)
+        case ("POST", "/v1/responses/input_tokens"):
+            return handleResponsesInputTokens(body: body)
+        case ("GET", _) where path.hasPrefix("/v1/chat/completions/"):
+            if let response = handleStoredChatMessages(path: path, query: query) {
+                return response
+            }
+            return errorResponse(404, "Not Found", "unknown route \(method) \(path)")
+        case ("GET", _) where path.hasPrefix("/v1/responses/"):
+            return handleResponsesGet(path: path, query: query)
+        case ("DELETE", _) where path.hasPrefix("/v1/responses/"):
+            return handleResponsesDelete(path: path)
         case ("POST", "/v1/messages"):
-            return handleAnthropicMessages(body: body, streamEventWriter: streamEventWriter)
+            return handleAnthropicMessages(
+                body: body, streamEventWriter: streamEventWriter, headers: headers)
         case ("POST", "/v1/messages/count_tokens"):
             return handleAnthropicCountTokens(body: body)
         default:
@@ -1235,6 +1277,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             stopSequences: options.stopSequences,
             choiceCount: options.choiceCount,
             includeUsage: options.includeUsage,
+            promptCache: Self.openAIPromptCachePolicy(body: body),
             streamEventWriter: streamEventWriter
         )
     }
@@ -1363,6 +1406,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             toolCallPrefill: toolCallPrefill,
             structuredOutput: structuredOutput,
             constraint: generationConstraint,
+            storedChatInput: (req.store ?? true) ? req.messages : nil,
+            promptCache: Self.openAIPromptCachePolicy(body: body),
             streamEventWriter: streamEventWriter
         )
     }
@@ -1388,6 +1433,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         toolCallPrefill: String? = nil,
         structuredOutput: StructuredOutputSpec? = nil,
         constraint: GenerationConstraint? = nil,
+        storedChatInput: [OpenAIChatMessage]? = nil,
+        promptCache: Bool? = nil,
         streamEventWriter: ((Data) throws -> Void)?
     ) -> OpenAIHTTPResponse {
         let id = "\(isChat ? "chatcmpl" : "cmpl")-\(UUID().uuidString.lowercased())"
@@ -1400,8 +1447,11 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         var streamBody = Data()
         var streamStarted = false
         defer { applySampling(.greedy) }
+        applyPromptCache?(promptCache)
+        defer { applyPromptCache?(nil) }
         let promptOpensScratchpad = QwenReasoningSplitter.opensScratchpad(prompt)
         var choicePayloads: [String] = []
+        var storedAssistant: OpenAIChatMessage?
         var totalPromptTokens = 0
         var totalCompletionTokens = 0
 
@@ -1656,6 +1706,13 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                         500, "Internal Server Error",
                         "custom tool '\(invalid.name)' input does not match its grammar")
                 }
+                if let invalid = firstStrictToolSchemaViolation(
+                    in: toolCalls, tools: toolDefinitions)
+                {
+                    return errorResponse(
+                        500, "Internal Server Error",
+                        "tool '\(invalid.name)' input does not match its strict schema")
+                }
                 if let structuredOutput, toolCalls.isEmpty {
                     guard let normalized = structuredOutput.normalizedJSON(from: content) else {
                         return errorResponse(
@@ -1670,6 +1727,52 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     : (legacyFunctionCalling ? .functionCall : .toolCalls)
                 totalPromptTokens = result.promptTokens
                 totalCompletionTokens += result.completionTokens
+                if isChat, index == 0 {
+                    let storedToolCalls: [SendableJSON]? =
+                        toolCalls.isEmpty
+                        ? nil
+                        : toolCalls.map { call in
+                            if customToolNames.contains(call.name) {
+                                return .object([
+                                    "id": .string(
+                                        "call_" + String(
+                                            UUID().uuidString
+                                                .replacingOccurrences(of: "-", with: "")
+                                                .prefix(24))),
+                                    "type": .string("function"),
+                                    "function": .object([
+                                        "name": .string(call.name),
+                                        "arguments": .object([
+                                            "input": .string(
+                                                OpenAIToolCatalogBuilder.customInput(
+                                                    call.arguments))
+                                        ])
+                                    ])
+                                ])
+                            }
+                            return .object([
+                                "id": .string(
+                                    "call_" + String(
+                                        UUID().uuidString
+                                            .replacingOccurrences(of: "-", with: "")
+                                            .prefix(24))),
+                                "type": .string("function"),
+                                "function": .object([
+                                    "name": .string(call.name),
+                                    "arguments": .string(call.arguments)
+                                ])
+                            ])
+                        }
+                    storedAssistant = OpenAIChatMessage(
+                        role: "assistant", content: content,
+                        reasoningContent: split.optionalReasoning,
+                        toolCalls: storedToolCalls,
+                        functionCall: legacyFunctionCalling && !toolCalls.isEmpty
+                            ? .object([
+                                "name": .string(toolCalls[0].name),
+                                "arguments": .string(toolCalls[0].arguments)
+                            ]) : nil)
+                }
 
                 if stream, buffered {
                     streamStarted = true
@@ -1737,6 +1840,23 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 }
             }
 
+            if isChat, let storedChatInput, let storedAssistant {
+                var messages: [OpenAIChatStoreMessage] = []
+                for (index, message) in storedChatInput.enumerated() {
+                    messages.append(
+                        OpenAIChatStoreMessage(
+                            id: "\(id)-\(index)", role: message.role,
+                            content: message.content, name: message.name,
+                            toolCalls: message.toolCalls))
+                }
+                messages.append(
+                    OpenAIChatStoreMessage(
+                        id: "\(id)-\(messages.count)", role: "assistant",
+                        content: storedAssistant.content,
+                        name: storedAssistant.name,
+                        toolCalls: storedAssistant.toolCalls))
+                chatStore.store(id: id, messages: messages)
+            }
             let usage = usageJSON(
                 promptTokens: totalPromptTokens, completionTokens: totalCompletionTokens)
             if stream {
@@ -2118,6 +2238,8 @@ enum OpenAIHTTPRequestError: Error, Equatable {
 struct OpenAIHTTPRequest: Equatable {
     let method: String
     let path: String
+    let query: String
+    let headers: [String: String]
     let body: Data
 
     static func parse(_ raw: Data) throws -> OpenAIHTTPRequest {
@@ -2125,7 +2247,8 @@ struct OpenAIHTTPRequest: Equatable {
             throw OpenAIHTTPRequestError.malformedRequest
         }
         let header = Data(raw[..<headerEnd.lowerBound])
-        let contentLength = try parseHeader(header)
+        let parsedHeader = try parseHeaderParts(header)
+        let contentLength = parsedHeader.contentLength
         let available = raw.count - headerEnd.upperBound
         guard available >= contentLength else { throw OpenAIHTTPRequestError.incompleteBody }
         guard available == contentLength else { throw OpenAIHTTPRequestError.malformedRequest }
@@ -2133,21 +2256,26 @@ struct OpenAIHTTPRequest: Equatable {
         return OpenAIHTTPRequest(
             method: parts.method,
             path: parts.path,
+            query: parts.query,
+            headers: parsedHeader.headers,
             body: Data(raw[headerEnd.upperBound..<raw.count])
         )
     }
 
     static func bodyLength(header: Data) throws -> Int {
-        try parseHeader(header)
+        try parseHeaderParts(header).contentLength
     }
 
-    private static func parseHeader(_ header: Data) throws -> Int {
+    private static func parseHeaderParts(
+        _ header: Data
+    ) throws -> (contentLength: Int, headers: [String: String]) {
         let request = try requestLine(header)
         guard let text = String(data: header, encoding: .utf8) else {
             throw OpenAIHTTPRequestError.malformedRequest
         }
         let lines = text.split(separator: "\r\n", omittingEmptySubsequences: false).dropFirst()
         var contentLengths: [String] = []
+        var headers: [String: String] = [:]
         for line in lines {
             guard let colon = line.firstIndex(of: ":"), colon != line.startIndex else {
                 throw OpenAIHTTPRequestError.malformedRequest
@@ -2156,16 +2284,23 @@ struct OpenAIHTTPRequest: Equatable {
             let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             if name == "content-length" {
                 contentLengths.append(value)
-            }
-            if name == "transfer-encoding", value.lowercased() != "identity" {
-                throw OpenAIHTTPRequestError.unsupportedTransferEncoding
+            } else if name == "transfer-encoding" {
+                if value.lowercased() != "identity" {
+                    throw OpenAIHTTPRequestError.unsupportedTransferEncoding
+                }
+            } else if !name.isEmpty {
+                if let previous = headers[name], !previous.isEmpty {
+                    headers[name] = previous + ", " + value
+                } else {
+                    headers[name] = value
+                }
             }
         }
         guard contentLengths.count <= 1, let value = contentLengths.first else {
             if contentLengths.count > 1 || request.method.uppercased() == "POST" {
                 throw OpenAIHTTPRequestError.invalidContentLength
             }
-            return 0
+            return (0, headers)
         }
         guard !value.isEmpty, value.allSatisfy({ $0.isASCII && $0.isNumber }), let length = Int(value) else {
             throw OpenAIHTTPRequestError.invalidContentLength
@@ -2173,10 +2308,12 @@ struct OpenAIHTTPRequest: Equatable {
         guard length <= OpenAIClusterRouter.maxRequestBytes else {
             throw OpenAIHTTPRequestError.payloadTooLarge
         }
-        return length
+        return (length, headers)
     }
 
-    private static func requestLine(_ header: Data) throws -> (method: String, path: String) {
+    private static func requestLine(
+        _ header: Data
+    ) throws -> (method: String, path: String, query: String) {
         guard let text = String(data: header, encoding: .utf8),
             let line = text.split(separator: "\r\n", omittingEmptySubsequences: false).first
         else { throw OpenAIHTTPRequestError.malformedRequest }
@@ -2184,7 +2321,15 @@ struct OpenAIHTTPRequest: Equatable {
         guard parts.count == 3, !parts[0].isEmpty, parts[1].hasPrefix("/"),
             parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0"
         else { throw OpenAIHTTPRequestError.malformedRequest }
-        return (String(parts[0]), String(parts[1]).routePath)
+        let target = String(parts[1])
+        let path = target.routePath
+        let query: String
+        if let question = target.firstIndex(of: "?") {
+            query = String(target[target.index(after: question)...])
+        } else {
+            query = ""
+        }
+        return (String(parts[0]), path, query)
     }
 }
 
@@ -2392,6 +2537,8 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
                 method: request.method,
                 path: request.path,
                 body: request.body,
+                query: request.query,
+                headers: request.headers,
                 streamEventWriter: { event in
                     if !streamStarted {
                         let header = OpenAIHTTPResponse(

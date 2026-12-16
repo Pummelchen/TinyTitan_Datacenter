@@ -320,3 +320,46 @@ enum OpenAIToolCatalogBuilder {
         return arguments
     }
 }
+
+/// Validates function-tool arguments for tools marked `strict: true`. TTDD's
+/// parser coerces values to the schema's declared types before this final
+/// check; the XGrammar path enforces required/forced calls at the token level,
+/// and this validator closes the structured-output gap for automatic tool
+/// choice without making a tool call mandatory.
+func firstStrictToolSchemaViolation(
+    in calls: [ParsedToolCall], tools: [SendableJSON]?
+) -> ParsedToolCall? {
+    func isTrue(_ value: SendableJSON?) -> Bool {
+        if case .bool(let flag)? = value { return flag }
+        return false
+    }
+    var schemas: [String: SendableJSON] = [:]
+    for tool in tools ?? [] {
+        guard case .object(let top) = tool else { continue }
+        let function: [String: SendableJSON]
+        let strict: Bool
+        if case .object(let nested)? = top["function"] {
+            function = nested
+            strict = isTrue(nested["strict"]) || isTrue(top["strict"])
+        } else {
+            function = top
+            strict = isTrue(top["strict"])
+        }
+        guard strict, let name = function["name"]?.stringValue, !name.isEmpty else {
+            continue
+        }
+        guard let schema = function["parameters"] ?? function["input_schema"] else {
+            continue
+        }
+        schemas[name] = schema
+    }
+    for call in calls {
+        guard let schema = schemas[call.name] else { continue }
+        guard let value = SendableJSON.parse(call.arguments),
+            JSONSchemaValidator.validate(value, against: schema) == nil
+        else {
+            return call
+        }
+    }
+    return nil
+}

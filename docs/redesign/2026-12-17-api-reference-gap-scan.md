@@ -5,6 +5,11 @@ API reference for calls that are useful to TTDD's local OpenAI/Anthropic
 compatible server, and recommend what to implement. This is a research report;
 no API implementation was added by this scan.
 
+Implementation follow-up (same day): the Batch A and follow-on state/tool items
+were subsequently implemented in [Batch A, stateful clients and API
+features](2026-12-17-batch-a-and-stateful-api-features.md), with the remaining
+compatibility limits documented there.
+
 The reference sites have moved: OpenAI now serves the reference under
 `developers.openai.com` (the platform link redirects there), and Anthropic under
 `platform.claude.com` (the docs.anthropic.com link redirects there).

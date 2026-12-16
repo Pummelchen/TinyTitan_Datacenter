@@ -66,15 +66,24 @@ struct OpenAIStoredResponse: Codable, Equatable, Sendable {
     let inputMessages: [OpenAIStoredMessage]
     let outputMessages: [OpenAIStoredMessage]
     let createdAt: Date
+    /// The final wire response object, retained for GET /responses/{id}.
+    let rawResponse: SendableJSON?
+    /// The request's own input items, retained for input_items listing. The
+    /// previous-response chain is added at read time so it is never duplicated
+    /// in the stored entry.
+    let inputItems: [SendableJSON]?
 
     init(
         previousID: String?, inputMessages: [OpenAIChatMessage],
-        outputMessages: [OpenAIChatMessage], createdAt: Date
+        outputMessages: [OpenAIChatMessage], createdAt: Date,
+        rawResponse: SendableJSON? = nil, inputItems: [SendableJSON]? = nil
     ) {
         self.previousID = previousID
         self.inputMessages = inputMessages.map(OpenAIStoredMessage.init)
         self.outputMessages = outputMessages.map(OpenAIStoredMessage.init)
         self.createdAt = createdAt
+        self.rawResponse = rawResponse
+        self.inputItems = inputItems
     }
 
     var inputChatMessages: [OpenAIChatMessage] {
@@ -128,11 +137,13 @@ final class OpenAIResponseStore: @unchecked Sendable {
 
     func store(
         id: String, previousID: String?, inputMessages: [OpenAIChatMessage],
-        outputMessages: [OpenAIChatMessage]
+        outputMessages: [OpenAIChatMessage],
+        rawResponse: SendableJSON? = nil, inputItems: [SendableJSON]? = nil
     ) {
         let entry = OpenAIStoredResponse(
             previousID: previousID, inputMessages: inputMessages,
-            outputMessages: outputMessages, createdAt: Date())
+            outputMessages: outputMessages, createdAt: Date(),
+            rawResponse: rawResponse, inputItems: inputItems)
         lock.lock()
         defer { lock.unlock() }
         pruneLocked(now: entry.createdAt)
@@ -144,6 +155,52 @@ final class OpenAIResponseStore: @unchecked Sendable {
         }
         pruneLocked(now: entry.createdAt)
         saveIndexLocked()
+    }
+
+    func retrieve(_ id: String) -> OpenAIStoredResponse? {
+        lock.lock()
+        defer { lock.unlock() }
+        pruneLocked(now: Date())
+        return entryLocked(id)
+    }
+
+    @discardableResult
+    func remove(_ id: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        pruneLocked(now: Date())
+        let existed = index[id] != nil || cache[id] != nil || fileURL(for: id).map {
+            FileManager.default.fileExists(atPath: $0.path)
+        } == true
+        removeLocked(ids: [id])
+        saveIndexLocked()
+        return existed
+    }
+
+    /// Returns the full input-item sequence for a response: each response's
+    /// own request items plus the prior response output items in the chain.
+    func inputItems(for id: String) -> [SendableJSON]? {
+        lock.lock()
+        defer { lock.unlock() }
+        pruneLocked(now: Date())
+        var chain: [OpenAIStoredResponse] = []
+        var cursor: String? = id
+        var visited: Set<String> = []
+        while let current = cursor {
+            guard visited.insert(current).inserted, let entry = entryLocked(current) else {
+                return nil
+            }
+            chain.append(entry)
+            cursor = entry.previousID
+        }
+        var items: [SendableJSON] = []
+        for entry in chain.reversed() {
+            if let input = entry.inputItems { items.append(contentsOf: input) }
+            if let output = entry.rawResponse?.objectValue?["output"] {
+                if case .array(let values) = output { items.append(contentsOf: values) }
+            }
+        }
+        return items
     }
 
     /// Reconstructs the conversation represented by a previous response id.

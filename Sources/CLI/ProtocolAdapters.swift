@@ -281,6 +281,7 @@ private final class OpenAIAnthropicSSEStream {
     private let writer: ((Data) throws -> Void)?
     private let messageID: String
     private let modelID: String
+    private let eagerToolNames: Set<String>
     private var started = false
     private var thinkingStarted = false
     private var thinkingFinalized = false
@@ -297,9 +298,13 @@ private final class OpenAIAnthropicSSEStream {
     var hasText: Bool { textStarted }
     var hasReasoning: Bool { thinkingStarted }
 
-    init(messageID: String, modelID: String, writer: ((Data) throws -> Void)?) {
+    init(
+        messageID: String, modelID: String, eagerToolNames: Set<String> = [],
+        writer: ((Data) throws -> Void)?
+    ) {
         self.messageID = messageID
         self.modelID = modelID
+        self.eagerToolNames = eagerToolNames
         self.writer = writer
     }
 
@@ -417,14 +422,34 @@ private final class OpenAIAnthropicSSEStream {
                         "input": [:] as [String: Any]
                     ]
                 ])
-            try send(
-                "content_block_delta",
-                [
-                    "index": index,
-                    "delta": ["type": "input_json_delta", "partial_json": tool.arguments]
-                ])
+            let fragments: [String]
+            if eagerToolNames.contains(tool.name), tool.arguments.count > 64 {
+                fragments = Self.fragments(tool.arguments, size: 64)
+            } else {
+                fragments = [tool.arguments]
+            }
+            for fragment in fragments {
+                try send(
+                    "content_block_delta",
+                    [
+                        "index": index,
+                        "delta": ["type": "input_json_delta", "partial_json": fragment]
+                    ])
+            }
             try send("content_block_stop", ["index": index])
         }
+    }
+
+    private static func fragments(_ value: String, size: Int) -> [String] {
+        var result: [String] = []
+        var index = value.startIndex
+        while index < value.endIndex {
+            let end = value.index(index, offsetBy: size, limitedBy: value.endIndex)
+                ?? value.endIndex
+            result.append(String(value[index..<end]))
+            index = end
+        }
+        return result
     }
 
     func complete(stopReason: String, inputTokens: Int, outputTokens: Int) throws {
@@ -556,6 +581,19 @@ extension OpenAIClusterRouter {
         }
     }
 
+    private func fileMediaPayload(
+        _ id: String, defaultMime: String
+    ) throws -> MediaPayload {
+        guard let record = fileStore.retrieve(id), let data = fileStore.data(for: id) else {
+            throw ProtocolMediaError.missingMediaSource
+        }
+        guard let kind = mediaKind(for: record.mimeType) else {
+            _ = defaultMime
+            throw ProtocolMediaError.unsupportedMedia
+        }
+        return MediaPayload(kind: kind, data: data)
+    }
+
     private func mediaErrorMessage(_ error: any Error) -> String {
         if let mediaError = error as? ProtocolMediaError {
             switch mediaError {
@@ -613,10 +651,12 @@ extension OpenAIClusterRouter {
 
     private func anthropicError(
         _ message: String, type: String = "invalid_request_error", status: Int = 400,
-        statusText: String = "Bad Request"
+        statusText: String = "Bad Request", code: String? = nil
     ) -> OpenAIHTTPResponse {
-        jsonResponse(
-            ["type": "error", "error": ["type": type, "message": message]],
+        var error: [String: Any] = ["type": type, "message": message]
+        if let code { error["code"] = code }
+        return jsonResponse(
+            ["type": "error", "error": error],
             status: status, statusText: statusText)
     }
 
@@ -633,6 +673,54 @@ extension OpenAIClusterRouter {
         return min(value, cap)
     }
 
+    static func openAIPromptCachePolicy(body: Data) -> Bool? {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else { return nil }
+        let hasBreakpoint = containsJSONKey(object, "prompt_cache_breakpoint")
+        if let options = object["prompt_cache_options"] as? [String: Any] {
+            if (options["mode"] as? String)?.lowercased() == "explicit", !hasBreakpoint {
+                return false
+            }
+            return true
+        }
+        if hasBreakpoint || object["prompt_cache_retention"] != nil {
+            return true
+        }
+        return nil
+    }
+
+    static func anthropicPromptCachePolicy(body: Data) -> Bool? {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else { return nil }
+        return containsJSONKey(object, "cache_control") ? true : nil
+    }
+
+    private static func containsJSONKey(_ value: Any, _ key: String) -> Bool {
+        if let object = value as? [String: Any] {
+            if object[key] != nil, !(object[key] is NSNull) { return true }
+            return object.values.contains { containsJSONKey($0, key) }
+        }
+        if let array = value as? [Any] {
+            return array.contains { containsJSONKey($0, key) }
+        }
+        return false
+    }
+
+    private func promptTokenCount(
+        _ prompt: String, attachments: [OpenAIMediaAttachment]
+    ) -> Int {
+        let textTokens = countPromptTokens?(prompt) ?? max(1, (prompt.count + 3) / 4)
+        var mediaTokens = 0
+        for attachment in attachments {
+            switch attachment {
+            case .image: mediaTokens += 1_000
+            case .pdf: mediaTokens += 1_500
+            case .video: mediaTokens += 2_000
+            }
+        }
+        return max(1, textTokens + mediaTokens)
+    }
+
     private enum GenerationEvent {
         case reasoning(String)
         case content(String)
@@ -644,12 +732,15 @@ extension OpenAIClusterRouter {
         templateOptions: ChatTemplateOptions = ChatTemplateOptions(preserveThinking: true),
         toolCallPrefill: String? = nil,
         constraint: GenerationConstraint? = nil,
+        promptCache: Bool? = nil,
         eventHandler: ((GenerationEvent) throws -> Void)? = nil
     ) throws -> (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String) {
         sessionLock.lock()
         defer { sessionLock.unlock() }
         applySampling(sampling)
         defer { applySampling(.greedy) }
+        applyPromptCache?(promptCache)
+        defer { applyPromptCache?(nil) }
         applyConstraint(constraint)
         defer { applyConstraint(nil) }
         var prompt = try chatPromptFormatter(messages, templateOptions)
@@ -755,6 +846,7 @@ extension OpenAIClusterRouter {
             let imageURL: FlexibleURL?
             let fileData: String?
             let fileURL: String?
+            let fileID: String?
             let filename: String?
             let videoURL: FlexibleURL?
 
@@ -763,6 +855,7 @@ extension OpenAIClusterRouter {
                 case imageURL = "image_url"
                 case fileData = "file_data"
                 case fileURL = "file_url"
+                case fileID = "file_id"
                 case videoURL = "video_url"
             }
         }
@@ -828,6 +921,7 @@ extension OpenAIClusterRouter {
         let temperature: Double?
         let topP: Double?
         let previousResponseID: String?
+        let conversation: SendableJSON?
         let parallelToolCalls: Bool?
         let maxToolCalls: Int?
         let truncation: String?
@@ -860,6 +954,7 @@ extension OpenAIClusterRouter {
             case preserveThinking = "preserve_thinking"
             case topP = "top_p"
             case previousResponseID = "previous_response_id"
+            case conversation
             case parallelToolCalls = "parallel_tool_calls"
             case maxToolCalls = "max_tool_calls"
             case tools
@@ -901,6 +996,17 @@ extension OpenAIClusterRouter {
         }
     }
 
+    private func responsesConversationID(_ value: SendableJSON?) -> String? {
+        switch value {
+        case .string(let id):
+            return id.isEmpty ? nil : id
+        case .object(let object):
+            return object["id"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+        default:
+            return nil
+        }
+    }
+
     private func responsesContent(
         _ content: ResponsesRequest.Content?
     ) throws -> (String, [OpenAIMediaAttachment]) {
@@ -916,10 +1022,14 @@ extension OpenAIClusterRouter {
                 case "input_text", "text", "output_text", "reasoning_text", "summary_text":
                     text += part.text ?? ""
                 case "input_image":
-                    guard let raw = part.imageURL?.url else {
+                    let payload: MediaPayload
+                    if let raw = part.imageURL?.url {
+                        payload = try decodeMedia(raw, defaultMime: "image/png")
+                    } else if let fileID = part.fileID {
+                        payload = try fileMediaPayload(fileID, defaultMime: "image/png")
+                    } else {
                         throw ProtocolMediaError.missingMediaSource
                     }
-                    let payload = try decodeMedia(raw, defaultMime: "image/png")
                     guard payload.kind == .image else {
                         throw ProtocolMediaError.unsupportedMedia
                     }
@@ -927,12 +1037,20 @@ extension OpenAIClusterRouter {
                     attachments.append(attachment)
                     text += Self.mediaMarker(for: attachment)
                 case "input_file":
-                    guard let raw = part.fileData ?? part.fileURL else {
+                    let payload: MediaPayload
+                    if let raw = part.fileData ?? part.fileURL {
+                        let fallback = defaultMime(
+                            forFilename: part.filename, fallback: "application/octet-stream")
+                        payload = try decodeMedia(raw, defaultMime: fallback)
+                    } else if let fileID = part.fileID {
+                        payload = try fileMediaPayload(
+                            fileID,
+                            defaultMime: defaultMime(
+                                forFilename: part.filename,
+                                fallback: "application/octet-stream"))
+                    } else {
                         throw ProtocolMediaError.missingMediaSource
                     }
-                    let fallback = defaultMime(
-                        forFilename: part.filename, fallback: "application/octet-stream")
-                    let payload = try decodeMedia(raw, defaultMime: fallback)
                     let attachment = attachment(for: payload)
                     attachments.append(attachment)
                     text += Self.mediaMarker(for: attachment)
@@ -955,6 +1073,122 @@ extension OpenAIClusterRouter {
             }
             return (text, attachments)
         }
+    }
+
+    private func appendResponsesItems(
+        _ items: [ResponsesRequest.Item],
+        to messages: inout [OpenAIChatMessage],
+        loadedTools: inout [SendableJSON]
+    ) throws {
+        var pendingCalls: [SendableJSON] = []
+        var pendingReasoning: [String] = []
+        func flushPendingCalls() {
+            guard !pendingCalls.isEmpty else { return }
+            messages.append(
+                OpenAIChatMessage(
+                    role: "assistant", content: "",
+                    reasoningContent: pendingReasoning.isEmpty
+                        ? nil : pendingReasoning.joined(separator: "\n\n"),
+                    toolCalls: pendingCalls))
+            pendingCalls.removeAll()
+            pendingReasoning.removeAll()
+        }
+        func flushReasoning() {
+            guard !pendingReasoning.isEmpty else { return }
+            messages.append(
+                OpenAIChatMessage(
+                    role: "assistant", content: "",
+                    reasoningContent: pendingReasoning.joined(separator: "\n\n")))
+            pendingReasoning.removeAll()
+        }
+        for item in items {
+            switch item.type {
+            case "function_call", "custom_tool_call":
+                guard let name = item.name, !name.isEmpty else {
+                    throw ToolChoiceError.invalidTool(
+                        "\(item.type ?? "tool") item is missing a name")
+                }
+                let callID =
+                    item.callID ?? item.id
+                    ?? "call_"
+                    + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+                let modelName = item.namespace.map { "\($0).\(name)" } ?? name
+                var function: [String: SendableJSON] = [
+                    "name": .string(modelName)
+                ]
+                if item.type == "custom_tool_call" {
+                    function["arguments"] = .object([
+                        "input": .string(item.input ?? "")
+                    ])
+                } else {
+                    function["arguments"] = .string(item.arguments ?? "{}")
+                }
+                pendingCalls.append(
+                    .object([
+                        "id": .string(callID),
+                        "type": .string("function"),
+                        "function": .object(function)
+                    ]))
+            case "function_call_output", "custom_tool_call_output":
+                flushPendingCalls()
+                flushReasoning()
+                let (text, attachments) = try responsesContent(item.output)
+                let callID = item.callID ?? item.id
+                if let callID, !callID.isEmpty {
+                    messages.append(
+                        OpenAIChatMessage(
+                            role: "tool", content: text, attachments: attachments,
+                            toolCallID: callID))
+                } else if !text.isEmpty || !attachments.isEmpty {
+                    messages.append(
+                        OpenAIChatMessage(
+                            role: "user", content: "Tool result: " + text,
+                            attachments: attachments))
+                }
+            case "reasoning":
+                flushPendingCalls()
+                let (summary, _) = try responsesContent(item.summary)
+                let (content, _) = try responsesContent(item.content)
+                let combined = [summary, content].filter { !$0.isEmpty }
+                    .joined(separator: "\n\n")
+                if !combined.isEmpty {
+                    pendingReasoning.append(combined)
+                } else if let encrypted = item.encryptedContent, !encrypted.isEmpty {
+                    pendingReasoning.append("[encrypted reasoning]")
+                }
+            case "tool_search_output":
+                flushPendingCalls()
+                flushReasoning()
+                if let tools = item.tools {
+                    loadedTools.append(contentsOf: tools)
+                }
+            case "tool_search_call", "item_reference":
+                continue
+            default:
+                flushPendingCalls()
+                let role: String
+                switch item.role {
+                case "developer": role = "system"
+                case "system", "assistant", "user": role = item.role ?? "user"
+                default: role = "user"
+                }
+                let (text, attachments) = try responsesContent(item.content)
+                if role == "assistant" {
+                    messages.append(
+                        OpenAIChatMessage(
+                            role: role, content: text, attachments: attachments,
+                            reasoningContent: pendingReasoning.isEmpty
+                                ? nil : pendingReasoning.joined(separator: "\n\n")))
+                    pendingReasoning.removeAll()
+                } else {
+                    flushReasoning()
+                    messages.append(
+                        OpenAIChatMessage(role: role, content: text, attachments: attachments))
+                }
+            }
+        }
+        flushPendingCalls()
+        flushReasoning()
     }
 
     func handleResponses(
@@ -989,6 +1223,10 @@ extension OpenAIClusterRouter {
         } catch {
             return openAIError(String(describing: error))
         }
+        if request.conversation != nil, request.previousResponseID != nil {
+            return openAIError(
+                "conversation and previous_response_id cannot be combined")
+        }
         let previousConversation: [OpenAIChatMessage]
         if let previousID = request.previousResponseID {
             guard let stored = responseStore.conversation(for: previousID) else {
@@ -1000,6 +1238,36 @@ extension OpenAIClusterRouter {
         } else {
             previousConversation = []
         }
+        var conversationID: String?
+        var conversationMessages: [OpenAIChatMessage] = []
+        var conversationTools: [SendableJSON] = []
+        var conversationStoredItems: [SendableJSON] = []
+        if let conversation = request.conversation {
+            guard let id = responsesConversationID(conversation) else {
+                return openAIError("conversation must be a conversation id or an object with id")
+            }
+            guard let stored = conversationStore.retrieve(id) else {
+                return openAIError(
+                    "conversation '\(id)' was not found or is no longer stored",
+                    status: 404, statusText: "Not Found",
+                    code: "conversation_not_found")
+            }
+            conversationID = id
+            conversationStoredItems = stored.items
+            do {
+                let data = try JSONSerialization.data(
+                    withJSONObject: stored.items.map(\.anyValue))
+                let items = try JSONDecoder().decode(
+                    [ResponsesRequest.Item].self, from: data)
+                try appendResponsesItems(
+                    items, to: &conversationMessages,
+                    loadedTools: &conversationTools)
+            } catch let error as ToolChoiceError {
+                return openAIError(String(describing: error))
+            } catch {
+                return openAIError(mediaErrorMessage(error))
+            }
+        }
         var currentInputMessages: [OpenAIChatMessage] = []
         var loadedTools: [SendableJSON] = []
         do {
@@ -1007,115 +1275,8 @@ extension OpenAIClusterRouter {
             case .text(let text):
                 currentInputMessages.append(OpenAIChatMessage(role: "user", content: text))
             case .items(let items):
-                var pendingCalls: [SendableJSON] = []
-                var pendingReasoning: [String] = []
-                func flushPendingCalls() {
-                    guard !pendingCalls.isEmpty else { return }
-                    currentInputMessages.append(
-                        OpenAIChatMessage(
-                            role: "assistant", content: "",
-                            reasoningContent: pendingReasoning.isEmpty
-                                ? nil : pendingReasoning.joined(separator: "\n\n"),
-                            toolCalls: pendingCalls))
-                    pendingCalls.removeAll()
-                    pendingReasoning.removeAll()
-                }
-                func flushReasoning() {
-                    guard !pendingReasoning.isEmpty else { return }
-                    currentInputMessages.append(
-                        OpenAIChatMessage(
-                            role: "assistant", content: "",
-                            reasoningContent: pendingReasoning.joined(separator: "\n\n")))
-                    pendingReasoning.removeAll()
-                }
-                for item in items {
-                    switch item.type {
-                    case "function_call", "custom_tool_call":
-                        guard let name = item.name, !name.isEmpty else {
-                            throw ToolChoiceError.invalidTool(
-                                "\(item.type ?? "tool") item is missing a name")
-                        }
-                        let callID =
-                            item.callID ?? item.id
-                            ?? "call_"
-                            + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
-                        let modelName = item.namespace.map { "\($0).\(name)" } ?? name
-                        var function: [String: SendableJSON] = [
-                            "name": .string(modelName)
-                        ]
-                        if item.type == "custom_tool_call" {
-                            function["arguments"] = .object([
-                                "input": .string(item.input ?? "")
-                            ])
-                        } else {
-                            function["arguments"] = .string(item.arguments ?? "{}")
-                        }
-                        pendingCalls.append(
-                            .object([
-                                "id": .string(callID),
-                                "type": .string("function"),
-                                "function": .object(function)
-                            ]))
-                    case "function_call_output", "custom_tool_call_output":
-                        flushPendingCalls()
-                        flushReasoning()
-                        let (text, attachments) = try responsesContent(item.output)
-                        let callID = item.callID ?? item.id
-                        if let callID, !callID.isEmpty {
-                            currentInputMessages.append(
-                                OpenAIChatMessage(
-                                    role: "tool", content: text, attachments: attachments,
-                                    toolCallID: callID))
-                        } else if !text.isEmpty || !attachments.isEmpty {
-                            currentInputMessages.append(
-                                OpenAIChatMessage(
-                                    role: "user", content: "Tool result: " + text,
-                                    attachments: attachments))
-                        }
-                    case "reasoning":
-                        flushPendingCalls()
-                        let (summary, _) = try responsesContent(item.summary)
-                        let (content, _) = try responsesContent(item.content)
-                        let combined = [summary, content].filter { !$0.isEmpty }
-                            .joined(separator: "\n\n")
-                        if !combined.isEmpty {
-                            pendingReasoning.append(combined)
-                        } else if let encrypted = item.encryptedContent, !encrypted.isEmpty {
-                            pendingReasoning.append("[encrypted reasoning]")
-                        }
-                    case "tool_search_output":
-                        flushPendingCalls()
-                        flushReasoning()
-                        if let tools = item.tools {
-                            loadedTools.append(contentsOf: tools)
-                        }
-                    case "tool_search_call", "item_reference":
-                        continue
-                    default:
-                        flushPendingCalls()
-                        let role: String
-                        switch item.role {
-                        case "developer": role = "system"
-                        case "system", "assistant", "user": role = item.role ?? "user"
-                        default: role = "user"
-                        }
-                        let (text, attachments) = try responsesContent(item.content)
-                        if role == "assistant" {
-                            currentInputMessages.append(
-                                OpenAIChatMessage(
-                                    role: role, content: text, attachments: attachments,
-                                    reasoningContent: pendingReasoning.isEmpty
-                                        ? nil : pendingReasoning.joined(separator: "\n\n")))
-                            pendingReasoning.removeAll()
-                        } else {
-                            flushReasoning()
-                            currentInputMessages.append(
-                                OpenAIChatMessage(role: role, content: text, attachments: attachments))
-                        }
-                    }
-                }
-                flushPendingCalls()
-                flushReasoning()
+                try appendResponsesItems(items, to: &currentInputMessages, loadedTools: &loadedTools)
+
             case nil:
                 break
             }
@@ -1124,7 +1285,7 @@ extension OpenAIClusterRouter {
         } catch {
             return openAIError(mediaErrorMessage(error))
         }
-        let effectiveTools = (request.tools ?? []) + loadedTools
+        let effectiveTools = (request.tools ?? []) + conversationTools + loadedTools
         let toolPlan: ToolChoicePlan
         let toolCatalog: OpenAIToolCatalog?
         do {
@@ -1156,6 +1317,7 @@ extension OpenAIClusterRouter {
             messages.append(OpenAIChatMessage(role: "system", content: instructions))
         }
         messages.append(contentsOf: previousConversation)
+        messages.append(contentsOf: conversationMessages)
         messages.append(contentsOf: currentInputMessages)
         if messages.isEmpty {
             return openAIError("input is required")
@@ -1171,6 +1333,16 @@ extension OpenAIClusterRouter {
         let reasoningID =
             "rs_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
         let created = Int(Date().timeIntervalSince1970)
+        let rawRequest = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        let currentStoredInputItems = responsesInputItemsForStorage(
+            rawRequest?["input"], responseID: responseID)
+        let storedInputItemsForResponse: [SendableJSON]?
+        if conversationID != nil {
+            storedInputItemsForResponse =
+                conversationStoredItems + (currentStoredInputItems ?? [])
+        } else {
+            storedInputItemsForResponse = currentStoredInputItems
+        }
         let toolChoiceResponse: Any
         if let toolChoice = request.toolChoice {
             toolChoiceResponse = toolChoice.anyValue
@@ -1189,6 +1361,7 @@ extension OpenAIClusterRouter {
             "model": modelID,
             "parallel_tool_calls": request.parallelToolCalls ?? true,
             "previous_response_id": request.previousResponseID.map { $0 as Any } ?? NSNull(),
+            "conversation": conversationID.map { ["id": $0] } ?? NSNull(),
             "reasoning": [
                 "effort": request.reasoning?.effort.map { $0 as Any } ?? NSNull(),
                 "summary": NSNull()
@@ -1334,6 +1507,7 @@ extension OpenAIClusterRouter {
                 messages: messages, maxTokens: maxTokens, sampling: sampling,
                 templateOptions: templateOptions, toolCallPrefill: toolCallPrefill,
                 constraint: generationConstraint,
+                promptCache: Self.openAIPromptCachePolicy(body: body),
                 eventHandler: eventHandler)
         } catch {
             if let sseStream, sseStream.started {
@@ -1418,6 +1592,20 @@ extension OpenAIClusterRouter {
             return openAIError(
                 message, status: 500, statusText: "Internal Server Error", type: "server_error")
         }
+        if let invalid = firstStrictToolSchemaViolation(
+            in: limitedCalls, tools: toolCatalog?.modelTools)
+        {
+            let message = "tool '\(invalid.name)' input does not match its strict schema"
+            if let sseStream, sseStream.started {
+                try? sseStream.fail(message: message)
+                return OpenAIHTTPResponse(
+                    statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                    body: sseStream.body)
+            }
+            return openAIError(
+                message, status: 500, statusText: "Internal Server Error",
+                type: "server_error")
+        }
         var answerText = parsed.content
         if let structuredOutput, limitedCalls.isEmpty {
             guard let normalized = structuredOutput.normalizedJSON(from: answerText) else {
@@ -1489,6 +1677,15 @@ extension OpenAIClusterRouter {
             if includeMessage { outputItems.append(messageItem) }
             outputItems.append(contentsOf: toolItems)
         }
+        let usage: [String: Any] = [
+            "input_tokens": generated.result.promptTokens,
+            "input_tokens_details": ["cached_tokens": 0, "cache_write_tokens": 0],
+            "output_tokens": generated.result.completionTokens,
+            "output_tokens_details": ["reasoning_tokens": 0],
+            "total_tokens": generated.result.promptTokens + generated.result.completionTokens
+        ]
+        let finalResponse = responseObject(
+            status: "completed", completedAt: created, output: outputItems, usage: usage)
         if request.store ?? true {
             let storedToolCalls: [SendableJSON] = limitedCalls.enumerated().compactMap { index, call in
                 guard index < toolItems.count else { return nil }
@@ -1516,17 +1713,15 @@ extension OpenAIClusterRouter {
                 toolCalls: storedToolCalls.isEmpty ? nil : storedToolCalls)
             responseStore.store(
                 id: responseID, previousID: request.previousResponseID,
-                inputMessages: currentInputMessages, outputMessages: [assistant])
+                inputMessages: currentInputMessages, outputMessages: [assistant],
+                rawResponse: sendableJSON(finalResponse),
+                inputItems: storedInputItemsForResponse)
         }
-        let usage: [String: Any] = [
-            "input_tokens": generated.result.promptTokens,
-            "input_tokens_details": ["cached_tokens": 0, "cache_write_tokens": 0],
-            "output_tokens": generated.result.completionTokens,
-            "output_tokens_details": ["reasoning_tokens": 0],
-            "total_tokens": generated.result.promptTokens + generated.result.completionTokens
-        ]
-        let finalResponse = responseObject(
-            status: "completed", completedAt: created, output: outputItems, usage: usage)
+        if let conversationID {
+            var additions = currentStoredInputItems ?? []
+            additions.append(contentsOf: outputItems.compactMap(sendableJSON))
+            _ = conversationStore.appendItems(additions, to: conversationID)
+        }
         if let sseStream {
             do {
                 if !liveStreaming {
@@ -1567,6 +1762,328 @@ extension OpenAIClusterRouter {
         return jsonResponse(finalResponse)
     }
 
+    // MARK: - OpenAI Responses input token count
+
+    /// Counts the tokenizer input for a Responses request without generating.
+    /// The count includes the rendered instructions, previous-response chain,
+    /// input items, tool definitions/tool-choice directives, and the same media
+    /// accounting used by the Anthropic count_tokens endpoint.
+    func handleResponsesInputTokens(body: Data) -> OpenAIHTTPResponse {
+        let request: ResponsesRequest
+        do {
+            request = try JSONDecoder().decode(ResponsesRequest.self, from: body)
+        } catch {
+            return openAIError("invalid Responses API request JSON")
+        }
+        guard let model = request.model else {
+            return openAIError("model is required")
+        }
+        guard OpenAIModelIdentity.accepts(model, configured: modelID) else {
+            return openAIError(
+                "model '\(model)' does not exist", status: 404,
+                statusText: "Not Found", type: "invalid_request_error",
+                code: "model_not_found")
+        }
+        if let maxToolCalls = request.maxToolCalls, maxToolCalls < 1 {
+            return openAIError("max_tool_calls must be positive")
+        }
+        let structuredOutput: StructuredOutputSpec?
+        do {
+            structuredOutput = try responsesStructuredOutput(request.text?.format)
+        } catch {
+            return openAIError(String(describing: error))
+        }
+        if request.conversation != nil, request.previousResponseID != nil {
+            return openAIError(
+                "conversation and previous_response_id cannot be combined")
+        }
+        let previousConversation: [OpenAIChatMessage]
+        if let previousID = request.previousResponseID {
+            guard let stored = responseStore.conversation(for: previousID) else {
+                return openAIError(
+                    "previous response '\(previousID)' was not found or is no longer stored",
+                    code: "previous_response_not_found")
+            }
+            previousConversation = stored
+        } else {
+            previousConversation = []
+        }
+        var conversationMessages: [OpenAIChatMessage] = []
+        var conversationTools: [SendableJSON] = []
+        if let conversation = request.conversation {
+            guard let id = responsesConversationID(conversation) else {
+                return openAIError("conversation must be a conversation id or an object with id")
+            }
+            guard let stored = conversationStore.retrieve(id) else {
+                return openAIError(
+                    "conversation '\(id)' was not found or is no longer stored",
+                    status: 404, statusText: "Not Found",
+                    code: "conversation_not_found")
+            }
+            do {
+                let data = try JSONSerialization.data(
+                    withJSONObject: stored.items.map(\.anyValue))
+                let items = try JSONDecoder().decode(
+                    [ResponsesRequest.Item].self, from: data)
+                try appendResponsesItems(
+                    items, to: &conversationMessages,
+                    loadedTools: &conversationTools)
+            } catch let error as ToolChoiceError {
+                return openAIError(String(describing: error))
+            } catch {
+                return openAIError(mediaErrorMessage(error))
+            }
+        }
+        var currentInputMessages: [OpenAIChatMessage] = []
+        var loadedTools: [SendableJSON] = []
+        do {
+            switch request.input {
+            case .text(let text):
+                currentInputMessages.append(OpenAIChatMessage(role: "user", content: text))
+            case .items(let items):
+                try appendResponsesItems(items, to: &currentInputMessages, loadedTools: &loadedTools)
+
+            case nil:
+                break
+            }
+        } catch let error as ToolChoiceError {
+            return openAIError(String(describing: error))
+        } catch {
+            return openAIError(mediaErrorMessage(error))
+        }
+        let effectiveTools = (request.tools ?? []) + conversationTools + loadedTools
+        let toolPlan: ToolChoicePlan
+        let toolCatalog: OpenAIToolCatalog?
+        do {
+            toolPlan = try ToolChoicePlan.openAI(
+                request.toolChoice, tools: effectiveTools,
+                parallel: request.parallelToolCalls)
+            let filtered = try toolPlan.filtering(effectiveTools)
+            toolCatalog = try OpenAIToolCatalogBuilder.build(
+                filtered, allowNamespaces: true)
+        } catch {
+            return openAIError(String(describing: error))
+        }
+        var messages: [OpenAIChatMessage] = []
+        if let instructions = request.instructions, !instructions.isEmpty {
+            messages.append(OpenAIChatMessage(role: "system", content: instructions))
+        }
+        messages.append(contentsOf: previousConversation)
+        messages.append(contentsOf: conversationMessages)
+        messages.append(contentsOf: currentInputMessages)
+        if messages.isEmpty {
+            return jsonResponse(["object": "response.input_tokens", "input_tokens": 0])
+        }
+        let instruction = [structuredOutput?.instruction, toolPlan.instruction]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+        messages = OpenAILegacyFunctions.reorderToolResults(
+            messages.mergingSystemMessages()
+                .addingSystemInstruction(instruction.isEmpty ? nil : instruction))
+        var templateOptions = ChatTemplateOptions(
+            enableThinking: toolPlan.toolCallPrefill == nil,
+            reasoningEffort: anthropicEffort(request.reasoning?.effort),
+            preserveThinking: request.preserveThinking ?? true)
+        templateOptions.tools = toolCatalog?.modelTools
+        if structuredOutput != nil {
+            templateOptions.enableThinking = false
+        }
+        let prompt: String
+        do {
+            prompt = try chatPromptFormatter(messages, templateOptions)
+        } catch {
+            return openAIError("unable to render the token-count prompt")
+        }
+        let inputTokens = promptTokenCount(prompt, attachments: messages.flatMap(\.attachments))
+        return jsonResponse(["object": "response.input_tokens", "input_tokens": inputTokens])
+    }
+
+    // MARK: - Stored OpenAI Responses
+
+    func handleResponsesGet(path: String, query: String) -> OpenAIHTTPResponse {
+        let prefix = "/v1/responses/"
+        guard path.hasPrefix(prefix) else {
+            return openAIError("unknown route", status: 404, statusText: "Not Found")
+        }
+        let rest = String(path.dropFirst(prefix.count))
+        if rest.hasSuffix("/input_items") {
+            let id = String(rest.dropLast("/input_items".count))
+            guard !id.isEmpty, !id.contains("/") else {
+                return openAIError("response not found", status: 404, statusText: "Not Found",
+                                   code: "response_not_found")
+            }
+            return handleResponsesInputItems(id: id, query: query)
+        }
+        guard !rest.isEmpty, !rest.contains("/") else {
+            return openAIError("response not found", status: 404, statusText: "Not Found",
+                               code: "response_not_found")
+        }
+        guard let entry = responseStore.retrieve(rest) else {
+            return openAIError("response '\(rest)' was not found or is no longer stored",
+                               status: 404, statusText: "Not Found",
+                               code: "response_not_found")
+        }
+        let object: [String: Any]
+        if let raw = entry.rawResponse, let dict = raw.anyValue as? [String: Any] {
+            object = dict
+        } else {
+            object = fallbackStoredResponse(entry, id: rest)
+        }
+        return jsonResponse(object)
+    }
+
+    func handleResponsesDelete(path: String) -> OpenAIHTTPResponse {
+        let prefix = "/v1/responses/"
+        guard path.hasPrefix(prefix) else {
+            return openAIError("unknown route", status: 404, statusText: "Not Found")
+        }
+        let id = String(path.dropFirst(prefix.count))
+        guard !id.isEmpty, !id.contains("/") else {
+            return openAIError("response not found", status: 404, statusText: "Not Found",
+                               code: "response_not_found")
+        }
+        guard responseStore.remove(id) else {
+            return openAIError("response '\(id)' was not found or is no longer stored",
+                               status: 404, statusText: "Not Found",
+                               code: "response_not_found")
+        }
+        return jsonResponse(["id": id, "object": "response.deleted", "deleted": true])
+    }
+
+    private func handleResponsesInputItems(id: String, query: String) -> OpenAIHTTPResponse {
+        guard let rawItems = responseStore.inputItems(for: id) else {
+            return openAIError("response '\(id)' was not found or is no longer stored",
+                               status: 404, statusText: "Not Found",
+                               code: "response_not_found")
+        }
+        let filters = Self.queryDictionary(query)
+        let limit = max(1, min(Int(filters["limit"] ?? "") ?? 20, 100))
+        let ascending = filters["order"]?.lowercased() == "asc"
+        var items = ascending ? rawItems : Array(rawItems.reversed())
+        if let after = filters["after"],
+            let index = items.firstIndex(where: {
+                $0.objectValue?["id"]?.stringValue == after
+            })
+        {
+            items = Array(items.dropFirst(index + 1))
+        }
+        let page = Array(items.prefix(limit))
+        let object: [String: Any] = [
+            "object": "list",
+            "data": page.map(\.anyValue),
+            "first_id": page.first?.objectValue?["id"]?.stringValue ?? NSNull(),
+            "last_id": page.last?.objectValue?["id"]?.stringValue ?? NSNull(),
+            "has_more": items.count > page.count
+        ]
+        return jsonResponse(object)
+    }
+
+    private func fallbackStoredResponse(
+        _ entry: OpenAIStoredResponse, id: String
+    ) -> [String: Any] {
+        var output: [[String: Any]] = []
+        for (index, message) in entry.outputChatMessages.enumerated() {
+            if let reasoning = message.reasoningContent, !reasoning.isEmpty {
+                output.append([
+                    "id": "rs_\(id)-\(index)", "type": "reasoning",
+                    "status": "completed",
+                    "summary": [["type": "summary_text", "text": reasoning]]
+                ])
+            }
+            if !message.content.isEmpty || (message.toolCalls?.isEmpty ?? true) {
+                output.append([
+                    "id": "msg_\(id)-\(index)", "type": "message",
+                    "status": "completed", "role": "assistant",
+                    "content": [["type": "output_text", "text": message.content,
+                                 "annotations": []]]
+                ])
+            }
+            for (callIndex, call) in (message.toolCalls ?? []).enumerated() {
+                guard let object = call.objectValue,
+                    let function = object["function"]?.objectValue,
+                    let name = function["name"]?.stringValue
+                else { continue }
+                let arguments: String
+                if let raw = function["arguments"]?.stringValue {
+                    arguments = raw
+                } else if let value = function["arguments"], let encoded = Self.encodeJSON(value) {
+                    arguments = encoded
+                } else {
+                    arguments = "{}"
+                }
+                output.append([
+                    "id": "fc_\(id)-\(index)-\(callIndex)", "type": "function_call",
+                    "status": "completed",
+                    "call_id": object["id"]?.stringValue ?? "call_\(index)_\(callIndex)",
+                    "name": name,
+                    "arguments": arguments
+                ])
+            }
+        }
+        return [
+            "id": id,
+            "object": "response",
+            "created_at": Int(entry.createdAt.timeIntervalSince1970),
+            "status": "completed",
+            "model": modelID,
+            "previous_response_id": entry.previousID.map { $0 as Any } ?? NSNull(),
+            "output": output,
+            "usage": NSNull()
+        ]
+    }
+
+    private static func encodeJSON(_ value: SendableJSON) -> String? {
+        guard
+            let data = try? JSONSerialization.data(
+                withJSONObject: value.anyValue, options: [.sortedKeys])
+        else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private func sendableJSON(_ value: Any) -> SendableJSON? {
+        guard
+            let data = try? JSONSerialization.data(
+                withJSONObject: value, options: [.fragmentsAllowed])
+        else { return nil }
+        return try? JSONDecoder().decode(SendableJSON.self, from: data)
+    }
+
+    private func responsesInputItemsForStorage(
+        _ rawInput: Any?, responseID: String
+    ) -> [SendableJSON]? {
+        guard let rawInput else { return nil }
+        if let text = rawInput as? String {
+            let item: [String: Any] = [
+                "id": "msg_\(UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: ""))",
+                "type": "message",
+                "role": "user",
+                "status": "completed",
+                "content": [["type": "input_text", "text": text]]
+            ]
+            return sendableJSON(item).map { [$0] }
+        }
+        guard let rawItems = rawInput as? [[String: Any]] else { return nil }
+        var items: [SendableJSON] = []
+        for (index, rawItem) in rawItems.enumerated() {
+            var item = rawItem
+            if item["id"] == nil {
+                let type = item["type"] as? String ?? "message"
+                let prefix: String
+                switch type {
+                case "function_call": prefix = "fc_"
+                case "custom_tool_call": prefix = "ctc_"
+                case "function_call_output", "custom_tool_call_output": prefix = "fco_"
+                case "reasoning": prefix = "rs_"
+                case "tool_search_call": prefix = "tsc_"
+                case "tool_search_output": prefix = "tso_"
+                default: prefix = "msg_"
+                }
+                item["id"] = prefix + String(responseID.dropFirst(5)) + "-\(index)"
+            }
+            if let encoded = sendableJSON(item) { items.append(encoded) }
+        }
+        return items
+    }
+
     // MARK: - Anthropic Messages API
 
     private struct AnthropicRequest: Decodable {
@@ -1575,10 +2092,12 @@ extension OpenAIClusterRouter {
             let mediaType: String?
             let data: String?
             let url: String?
+            let fileID: String?
 
             enum CodingKeys: String, CodingKey {
                 case type, data, url
                 case mediaType = "media_type"
+                case fileID = "file_id"
             }
         }
         struct Content: Decodable {
@@ -1636,6 +2155,15 @@ extension OpenAIClusterRouter {
         struct ThinkingConfig: Decodable {
             let type: String?
         }
+        struct ThreadConfig: Decodable {
+            let type: String?
+            let previousMessageID: String?
+
+            enum CodingKeys: String, CodingKey {
+                case type
+                case previousMessageID = "previous_message_id"
+            }
+        }
         let maxTokens: Int?
         let stream: Bool?
         let preserveThinking: Bool?
@@ -1647,6 +2175,7 @@ extension OpenAIClusterRouter {
         let thinking: ThinkingConfig?
         let tools: [SendableJSON]?
         let toolChoice: SendableJSON?
+        let thread: ThreadConfig?
 
         enum CodingKeys: String, CodingKey {
             case model, system, messages, stream, temperature, thinking
@@ -1658,7 +2187,40 @@ extension OpenAIClusterRouter {
             case outputConfig = "output_config"
             case tools
             case toolChoice = "tool_choice"
+            case thread
         }
+    }
+
+    private struct AnthropicThreadContext {
+        let messages: [SendableJSON]
+        let system: SendableJSON?
+        let tools: SendableJSON?
+        let toolChoice: SendableJSON?
+    }
+
+    private static func applyThreadConfig(
+        _ object: inout [String: Any], key: String, value: SendableJSON?
+    ) {
+        if let value {
+            object[key] = value.anyValue
+        } else {
+            object.removeValue(forKey: key)
+        }
+    }
+
+    private static func isAnthropicToolSearchTool(_ tool: SendableJSON) -> Bool {
+        guard case .object(let fields) = tool else { return false }
+        if let type = fields["type"]?.stringValue,
+            type.hasPrefix("tool_search_tool_")
+        {
+            return true
+        }
+        if let name = fields["name"]?.stringValue,
+            name.hasPrefix("tool_search_tool")
+        {
+            return true
+        }
+        return false
     }
 
     /// `output_config.effort` (low/medium/high/xhigh/max) onto the union of
@@ -1754,6 +2316,17 @@ extension OpenAIClusterRouter {
                         let attachment = OpenAIMediaAttachment.image(payload.data)
                         attachments.append(attachment)
                         text += Self.mediaMarker(for: attachment)
+                    case "file":
+                        guard let fileID = source.fileID else {
+                            throw ProtocolMediaError.missingMediaSource
+                        }
+                        let payload = try fileMediaPayload(fileID, defaultMime: "image/png")
+                        guard payload.kind == .image else {
+                            throw ProtocolMediaError.unsupportedMedia
+                        }
+                        let attachment = OpenAIMediaAttachment.image(payload.data)
+                        attachments.append(attachment)
+                        text += Self.mediaMarker(for: attachment)
                     default:
                         throw ProtocolMediaError.unsupportedMedia
                     }
@@ -1777,6 +2350,19 @@ extension OpenAIClusterRouter {
                             text += Self.mediaMarker(for: attachment)
                         } else if source.type == "text" {
                             text += source.data ?? ""
+                        } else if source.type == "file" {
+                            guard let fileID = source.fileID else {
+                                throw ProtocolMediaError.missingMediaSource
+                            }
+                            let payload = try fileMediaPayload(
+                                fileID, defaultMime: source.mediaType ?? "application/pdf")
+                            guard payload.kind == .pdf || payload.kind == .image else {
+                                throw ProtocolMediaError.unsupportedMedia
+                            }
+                            let attachment: OpenAIMediaAttachment =
+                                payload.kind == .pdf ? .pdf(payload.data) : .image(payload.data)
+                            attachments.append(attachment)
+                            text += Self.mediaMarker(for: attachment)
                         } else if source.type == "url" {
                             guard let raw = source.url else {
                                 throw ProtocolMediaError.missingMediaSource
@@ -1925,18 +2511,97 @@ extension OpenAIClusterRouter {
     }
 
     func handleAnthropicMessages(
-        body: Data, streamEventWriter: ((Data) throws -> Void)?
+        body: Data, streamEventWriter: ((Data) throws -> Void)?,
+        headers: [String: String] = [:], allowToolSearch: Bool = true
     ) -> OpenAIHTTPResponse {
         guard readinessCheck() else {
             return anthropicError(
                 "cluster not ready", type: "overloaded_error", status: 503,
                 statusText: "Service Unavailable")
         }
-        let request: AnthropicRequest
+        var effectiveBody = body
+        var request: AnthropicRequest
         do {
-            request = try JSONDecoder().decode(AnthropicRequest.self, from: body)
+            request = try JSONDecoder().decode(AnthropicRequest.self, from: effectiveBody)
         } catch {
             return anthropicError("invalid Anthropic Messages request JSON")
+        }
+        var threadContext: AnthropicThreadContext?
+        if let thread = request.thread {
+            let betaHeaders =
+                headers["anthropic-beta"]?
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? []
+            guard betaHeaders.contains("message-threads-2026-08-12") else {
+                return anthropicError(
+                    "message threads require the message-threads-2026-08-12 beta header")
+            }
+            guard let rawObject = try? JSONSerialization.jsonObject(
+                with: effectiveBody) as? [String: Any],
+                let currentMessagesValue = sendableJSON(rawObject["messages"] ?? []),
+                case .array(let currentMessages) = currentMessagesValue
+            else {
+                return anthropicError("messages: at least one message is required")
+            }
+            switch thread.type?.lowercased() {
+            case "create":
+                let system = rawObject["system"].flatMap(sendableJSON).flatMap {
+                    $0 == .null ? nil : $0
+                }
+                let tools = rawObject["tools"].flatMap(sendableJSON).flatMap {
+                    $0 == .null ? nil : $0
+                }
+                let toolChoice = rawObject["tool_choice"].flatMap(sendableJSON).flatMap {
+                    $0 == .null ? nil : $0
+                }
+                threadContext = AnthropicThreadContext(
+                    messages: currentMessages, system: system, tools: tools,
+                    toolChoice: toolChoice)
+            case "continue":
+                guard let previousID = thread.previousMessageID,
+                    !previousID.isEmpty
+                else {
+                    return anthropicError(
+                        "thread.previous_message_id: field required for continue")
+                }
+                guard let entry = anthropicThreadStore.continueThread(previousID) else {
+                    return anthropicError(
+                        "thread '\(previousID)' was not found or has expired",
+                        type: "not_found_error", status: 404,
+                        statusText: "Not Found", code: "thread_not_found")
+                }
+                let mergedMessages = entry.messages + currentMessages
+                var mergedRaw = rawObject
+                mergedRaw["messages"] = mergedMessages.map(\.anyValue)
+                Self.applyThreadConfig(&mergedRaw, key: "system", value: entry.system)
+                Self.applyThreadConfig(&mergedRaw, key: "tools", value: entry.tools)
+                Self.applyThreadConfig(&mergedRaw, key: "tool_choice", value: entry.toolChoice)
+                mergedRaw.removeValue(forKey: "thread")
+                guard JSONSerialization.isValidJSONObject(mergedRaw),
+                    let mergedData = try? JSONSerialization.data(
+                        withJSONObject: mergedRaw, options: [.sortedKeys])
+                else {
+                    return anthropicError("unable to continue the thread request")
+                }
+                effectiveBody = mergedData
+                do {
+                    request = try JSONDecoder().decode(AnthropicRequest.self, from: effectiveBody)
+                } catch {
+                    return anthropicError("invalid merged thread request")
+                }
+                threadContext = AnthropicThreadContext(
+                    messages: mergedMessages, system: entry.system, tools: entry.tools,
+                    toolChoice: entry.toolChoice)
+            default:
+                return anthropicError(
+                    "thread.type must be 'create' or 'continue'")
+            }
+        }
+        if allowToolSearch, request.stream != true, request.thread == nil,
+            let searched = handleAnthropicToolSearchLoop(
+                body: effectiveBody, headers: headers)
+        {
+            return searched
         }
         guard let model = request.model else {
             return anthropicError("model: field required")
@@ -1955,12 +2620,15 @@ extension OpenAIClusterRouter {
             toolPlan = try ToolChoicePlan.anthropic(
                 request.toolChoice, tools: request.tools)
             let filtered = try toolPlan.filtering(request.tools)
-            toolSpecs = filtered?.map { tool in
+            toolSpecs = filtered?.filter {
+                !Self.isAnthropicToolSearchTool($0)
+            }.map { tool in
                 let fields = tool.objectValue ?? [:]
                 let function: [String: SendableJSON] = [
                     "name": fields["name"] ?? .string(""),
                     "description": fields["description"] ?? .string(""),
-                    "parameters": fields["input_schema"] ?? .object([:])
+                    "parameters": fields["input_schema"] ?? .object([:]),
+                    "strict": fields["strict"] ?? .bool(false)
                 ]
                 return .object(["type": .string("function"), "function": .object(function)])
             }
@@ -2010,10 +2678,27 @@ extension OpenAIClusterRouter {
         let effectiveMax = cappedTokens(maxTokens)
         let messageID = "msg_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
         let toolsProvided = !(toolSpecs?.isEmpty ?? true)
+        let betaValues =
+            headers["anthropic-beta"]?
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? []
+        let betaEager = betaValues.contains("fine-grained-tool-streaming-2025-05-14")
+        var eagerToolNames: Set<String> = []
+        for tool in request.tools ?? [] {
+            guard case .object(let fields) = tool,
+                let name = fields["name"]?.stringValue, !name.isEmpty
+            else { continue }
+            if case .bool(let explicit)? = fields["eager_input_streaming"] {
+                if explicit { eagerToolNames.insert(name) }
+            } else if betaEager {
+                eagerToolNames.insert(name)
+            }
+        }
         let sseStream: OpenAIAnthropicSSEStream? =
             request.stream == true
             ? OpenAIAnthropicSSEStream(
-                messageID: messageID, modelID: modelID, writer: streamEventWriter)
+                messageID: messageID, modelID: modelID,
+                eagerToolNames: eagerToolNames, writer: streamEventWriter)
             : nil
         let constrainedMode = structuredOutput != nil || toolPlan.requiresToolCall
         let liveStreaming =
@@ -2099,6 +2784,7 @@ extension OpenAIClusterRouter {
                 stopSequences: request.stopSequences ?? [], sampling: sampling,
                 templateOptions: templateOptions, toolCallPrefill: toolCallPrefill,
                 constraint: generationConstraint,
+                promptCache: Self.anthropicPromptCachePolicy(body: effectiveBody),
                 eventHandler: eventHandler)
         } catch {
             if let sseStream, sseStream.startedStreaming {
@@ -2185,6 +2871,20 @@ extension OpenAIClusterRouter {
                     type: "api_error", status: 500, statusText: "Internal Server Error")
             }
         }
+        if let invalid = firstStrictToolSchemaViolation(
+            in: limitedCalls, tools: toolSpecs)
+        {
+            let message = "tool '\(invalid.name)' input does not match its strict schema"
+            if let sseStream, sseStream.startedStreaming {
+                try? sseStream.fail(message: message)
+                return OpenAIHTTPResponse(
+                    statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                    body: sseStream.body)
+            }
+            return anthropicError(
+                message, type: "api_error", status: 500,
+                statusText: "Internal Server Error")
+        }
         var answerContent = parsed.content
         if let structuredOutput, limitedCalls.isEmpty {
             guard let normalized = structuredOutput.normalizedJSON(from: answerContent) else {
@@ -2228,6 +2928,18 @@ extension OpenAIClusterRouter {
             "stop_sequence": NSNull(),
             "usage": usage
         ]
+        if let threadContext {
+            var history = threadContext.messages
+            if let assistant = sendableJSON([
+                "role": "assistant", "content": content
+            ]) {
+                history.append(assistant)
+            }
+            anthropicThreadStore.store(
+                id: messageID, messages: history,
+                system: threadContext.system, tools: threadContext.tools,
+                toolChoice: threadContext.toolChoice)
+        }
         if let sseStream {
             do {
                 if !liveStreaming {
@@ -2267,6 +2979,242 @@ extension OpenAIClusterRouter {
         return jsonResponse(message)
     }
 
+
+    // MARK: - Anthropic server-side tool search
+
+    private static func asBool(_ value: Any?) -> Bool {
+        (value as? Bool) ?? false
+    }
+
+    private static func isAnthropicSearchRawTool(_ tool: [String: Any]) -> Bool {
+        if let type = tool["type"] as? String, type.hasPrefix("tool_search_tool_") {
+            return true
+        }
+        if let name = tool["name"] as? String, name.hasPrefix("tool_search_tool") {
+            return true
+        }
+        return false
+    }
+
+    private func handleAnthropicToolSearchLoop(
+        body: Data, headers: [String: String]
+    ) -> OpenAIHTTPResponse? {
+        guard let raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+            let tools = raw["tools"] as? [[String: Any]],
+            let primarySearch = tools.first(where: Self.isAnthropicSearchRawTool)
+        else { return nil }
+        let searchable = tools.filter { !Self.isAnthropicSearchRawTool($0) }
+        let primaryType = primarySearch["type"] as? String ?? ""
+        let variant = primaryType.contains("bm25") ? "bm25" : "regex"
+        let originalSearchName =
+            primarySearch["name"] as? String ?? "tool_search_tool_regex"
+        let initialCallable = searchable.filter { !Self.asBool($0["defer_loading"]) }
+        let searchFunctionName = "tool_search_local"
+        let synthetic = Self.anthropicSearchFunction(
+            name: searchFunctionName, variant: variant)
+        var currentTools: [[String: Any]] = initialCallable + [synthetic]
+        var currentToolNames = Set(currentTools.compactMap { $0["name"] as? String })
+        var messages = raw["messages"] as? [[String: Any]] ?? []
+        var accumulatedContent: [[String: Any]] = []
+        var finalResponse: [String: Any]?
+        var inputTokens = 0
+        var outputTokens = 0
+
+        for _ in 0..<5 {
+            var request = raw
+            request["messages"] = messages
+            request["tools"] = currentTools
+            request["stream"] = false
+            request.removeValue(forKey: "thread")
+            guard JSONSerialization.isValidJSONObject(request),
+                let requestData = try? JSONSerialization.data(
+                    withJSONObject: request, options: [.sortedKeys])
+            else { return nil }
+            let response = handleAnthropicMessages(
+                body: requestData, streamEventWriter: nil, headers: headers,
+                allowToolSearch: false)
+            guard response.statusCode == 200,
+                let object = try? JSONSerialization.jsonObject(with: response.body)
+                    as? [String: Any]
+            else { return response }
+            finalResponse = object
+            if let usage = object["usage"] as? [String: Any] {
+                inputTokens += usage["input_tokens"] as? Int ?? 0
+                outputTokens += usage["output_tokens"] as? Int ?? 0
+            }
+            let content = object["content"] as? [[String: Any]] ?? []
+            let searchCalls = content.filter {
+                ($0["type"] as? String) == "tool_use"
+                    && ($0["name"] as? String) == searchFunctionName
+            }
+            if searchCalls.isEmpty {
+                accumulatedContent.append(contentsOf: content)
+                return Self.anthropicSearchResponse(
+                    object, content: accumulatedContent,
+                    inputTokens: inputTokens, outputTokens: outputTokens)
+            }
+            var nextResults: [[String: Any]] = []
+            var discovered: [[String: Any]] = []
+            var hasOtherToolUse = false
+            for block in content {
+                guard (block["type"] as? String) == "tool_use" else {
+                    accumulatedContent.append(block)
+                    continue
+                }
+                guard (block["name"] as? String) == searchFunctionName else {
+                    hasOtherToolUse = true
+                    accumulatedContent.append(block)
+                    continue
+                }
+                let input = block["input"] as? [String: Any] ?? [:]
+                let matches = Self.searchAnthropicTools(
+                    tools: searchable, variant: variant, input: input)
+                let serverID =
+                    "srvtoolu_"
+                    + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+                accumulatedContent.append([
+                    "type": "server_tool_use", "id": serverID,
+                    "name": originalSearchName, "input": input
+                ])
+                let references: [[String: Any]] = matches.compactMap { tool in
+                    guard let name = tool["name"] as? String else { return nil }
+                    return ["type": "tool_reference", "tool_name": name]
+                }
+                accumulatedContent.append([
+                    "type": "tool_search_tool_result",
+                    "tool_use_id": serverID,
+                    "content": [
+                        "type": "tool_search_tool_search_result",
+                        "tool_references": references
+                    ]
+                ])
+                if let callID = block["id"] as? String {
+                    let names = matches.compactMap { $0["name"] as? String }
+                    let resultText =
+                        names.isEmpty
+                        ? "No matching tools."
+                        : "Discovered tools: " + names.joined(separator: ", ")
+                    nextResults.append([
+                        "type": "tool_result", "tool_use_id": callID,
+                        "content": resultText
+                    ])
+                }
+                discovered.append(contentsOf: matches)
+            }
+            if hasOtherToolUse {
+                return Self.anthropicSearchResponse(
+                    object, content: accumulatedContent,
+                    inputTokens: inputTokens, outputTokens: outputTokens)
+            }
+            messages.append(["role": "assistant", "content": content])
+            messages.append(["role": "user", "content": nextResults])
+            for tool in discovered {
+                guard let name = tool["name"] as? String,
+                    !currentToolNames.contains(name)
+                else { continue }
+                currentToolNames.insert(name)
+                currentTools.append(tool)
+            }
+        }
+        guard let finalResponse else { return nil }
+        return Self.anthropicSearchResponse(
+            finalResponse, content: accumulatedContent,
+            inputTokens: inputTokens, outputTokens: outputTokens)
+    }
+
+    private static func anthropicSearchFunction(
+        name: String, variant: String
+    ) -> [String: Any] {
+        let queryKey = variant == "bm25" ? "query" : "pattern"
+        let schema: [String: Any] = [
+            "type": "object",
+            "properties": [
+                queryKey: ["type": "string"],
+                "limit": ["type": "integer"]
+            ],
+            "required": [queryKey],
+            "additionalProperties": false
+        ]
+        let description =
+            variant == "bm25"
+            ? "Search the tool catalog with a natural-language query and load matching tools."
+            : "Search the tool catalog with a Python regular expression and load matching tools."
+        return [
+            "name": name, "description": description, "input_schema": schema
+        ]
+    }
+
+    private static func searchAnthropicTools(
+        tools: [[String: Any]], variant: String, input: [String: Any]
+    ) -> [[String: Any]] {
+        let limit = max(1, min(input["limit"] as? Int ?? 5, 100))
+        let query: String
+        if variant == "bm25" {
+            query = input["query"] as? String ?? ""
+        } else {
+            query = input["pattern"] as? String ?? ""
+        }
+        let scored: [(tool: [String: Any], score: Int)]
+        if variant == "bm25" {
+            let tokens = query.lowercased()
+                .split { !$0.isLetter && !$0.isNumber }
+                .map(String.init)
+            scored = tools.compactMap { tool in
+                let haystack = searchableText(tool)
+                let lower = haystack.lowercased()
+                guard !tokens.isEmpty else { return nil }
+                var score = 0
+                for token in tokens where lower.contains(token) {
+                    score += lower.components(separatedBy: token).count - 1
+                }
+                return score > 0 ? (tool, score) : nil
+            }.sorted { $0.score > $1.score }
+        } else {
+            guard query.count <= 200,
+                let expression = try? NSRegularExpression(
+                    pattern: query, options: [.caseInsensitive])
+            else { return [] }
+            scored = tools.compactMap { tool in
+                let haystack = searchableText(tool)
+                let range = NSRange(haystack.startIndex..., in: haystack)
+                let matches = expression.numberOfMatches(in: haystack, range: range)
+                return matches > 0 ? (tool, matches) : nil
+            }.sorted { $0.score > $1.score }
+        }
+        return scored.prefix(limit).map(\.tool)
+    }
+
+    private static func searchableText(_ tool: [String: Any]) -> String {
+        var parts: [String] = []
+        if let name = tool["name"] as? String { parts.append(name) }
+        if let description = tool["description"] as? String { parts.append(description) }
+        if let schema = tool["input_schema"] {
+            if let data = try? JSONSerialization.data(withJSONObject: schema),
+                let text = String(data: data, encoding: .utf8)
+            {
+                parts.append(text)
+            }
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    private static func anthropicSearchResponse(
+        _ object: [String: Any], content: [[String: Any]],
+        inputTokens: Int, outputTokens: Int
+    ) -> OpenAIHTTPResponse {
+        var final = object
+        final["content"] = content
+        if var usage = final["usage"] as? [String: Any] {
+            usage["input_tokens"] = inputTokens
+            usage["output_tokens"] = outputTokens
+            final["usage"] = usage
+        }
+        let data =
+            (try? JSONSerialization.data(withJSONObject: final, options: [.sortedKeys]))
+            ?? Data("{}".utf8)
+        return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: data)
+    }
+
     // MARK: - Anthropic count_tokens
 
     func handleAnthropicCountTokens(body: Data) -> OpenAIHTTPResponse {
@@ -2282,7 +3230,9 @@ extension OpenAIClusterRouter {
             toolPlan = try ToolChoicePlan.anthropic(
                 request.toolChoice, tools: request.tools)
             let filtered = try toolPlan.filtering(request.tools)
-            toolSpecs = filtered?.map { tool in
+            toolSpecs = filtered?.filter {
+                !Self.isAnthropicToolSearchTool($0)
+            }.map { tool in
                 let fields = tool.objectValue ?? [:]
                 let function: [String: SendableJSON] = [
                     "name": fields["name"] ?? .string(""),
@@ -2337,20 +3287,7 @@ extension OpenAIClusterRouter {
         } catch {
             return anthropicError("unable to render the count_tokens prompt")
         }
-        var mediaTokens = 0
-        for attachment in messages.flatMap(\.attachments) {
-            switch attachment {
-            case .image: mediaTokens += 1_000
-            case .pdf: mediaTokens += 1_500
-            case .video: mediaTokens += 2_000
-            }
-        }
-        // The HTTP layer estimates from the exact rendered prompt rather than
-        // raw message text, so tool definitions, tool-choice directives, tool
-        // history and media markers are included in the estimate. The real
-        // tokenizer is not exposed here; media rows use the same representative
-        // counts as before.
-        let inputTokens = max(1, (prompt.count + 3) / 4 + mediaTokens)
+        let inputTokens = promptTokenCount(prompt, attachments: messages.flatMap(\.attachments))
         return jsonResponse(["input_tokens": inputTokens])
     }
 }
