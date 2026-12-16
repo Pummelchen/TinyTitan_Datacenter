@@ -5055,8 +5055,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         guard batchSize > 0, batchSize == allRoutes.count else {
             throw DistributedBackendError.invalidShape("routedQ4BatchPartial")
         }
-        // Owner decision 2026-12-15: routed-expert gate/up may remain on the
-        // Metal Q4 path; no per-(layer, expert) ANE interface is required.
+        // The owner revoked the 2026-12-15 routed gate/up Metal exemption on
+        // 2026-12-16. This Metal Q4 path is still the existing production
+        // implementation pending the ANE hot-expert feasibility test; it is
+        // not a qualified placement under the restored ANE-only policy.
         if expertQ3Store != nil {
             var sliceByExpert: [Int: DistributedRoutedSlice] = [:]
             for s in uniqueSlices { sliceByExpert[s.route.expertID] = s }
