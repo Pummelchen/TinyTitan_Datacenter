@@ -12,16 +12,17 @@ import Runtime
 ///
 /// Scope: text, image, PDF and video input. Function tools and Responses custom
 /// tools are mapped onto the Qwen tool-call template and emitted back in each
-/// protocol's shape; the cluster does not execute tools. Server-side built-in
-/// tools and remote media URLs remain unavailable and fail with a spec-shaped
-/// error.
+/// protocol's shape; the cluster does not execute tools. Remote media URLs are
+/// fetched with public-address and size limits. Server-side built-in tools remain
+/// unavailable and fail with a spec-shaped error.
 extension OpenAIClusterRouter {
     // MARK: - Shared helpers
 
     private enum ProtocolMediaError: Error, Equatable {
         case invalidBase64
         case emptyMedia
-        case remoteURLNotFetched
+        case remoteFetchFailed(String)
+        case invalidThinkingSignature
         case unsupportedMedia
         case missingMediaSource
     }
@@ -79,7 +80,13 @@ extension OpenAIClusterRouter {
             }
             data = decoded
         } else if raw.contains("://") {
-            throw ProtocolMediaError.remoteURLNotFetched
+            do {
+                let fetched = try RemoteMediaFetcher.fetch(raw, defaultMime: defaultMime)
+                mime = fetched.mime
+                data = fetched.data
+            } catch {
+                throw ProtocolMediaError.remoteFetchFailed(String(describing: error))
+            }
         } else {
             guard let decoded = decodeBase64(raw) else {
                 throw ProtocolMediaError.invalidBase64
@@ -103,10 +110,15 @@ extension OpenAIClusterRouter {
     }
 
     private func mediaErrorMessage(_ error: any Error) -> String {
-        if let mediaError = error as? ProtocolMediaError,
-            mediaError == .remoteURLNotFetched
-        {
-            return "remote media URLs are not fetched; send base64 media data"
+        if let mediaError = error as? ProtocolMediaError {
+            switch mediaError {
+            case .remoteFetchFailed(let detail):
+                return "remote media URL fetch failed: \(detail)"
+            case .invalidThinkingSignature:
+                return "thinking signature verification failed"
+            default:
+                return "unsupported or invalid media input"
+            }
         }
         return "unsupported or invalid media input"
     }
@@ -184,13 +196,15 @@ extension OpenAIClusterRouter {
     private func generate(
         messages: [OpenAIChatMessage], maxTokens: Int,
         stopSequences: [String] = [], sampling: SamplingConfiguration = .greedy,
-        templateOptions: ChatTemplateOptions = ChatTemplateOptions(preserveThinking: true)
+        templateOptions: ChatTemplateOptions = ChatTemplateOptions(preserveThinking: true),
+        toolCallPrefill: String? = nil
     ) throws -> (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String) {
         sessionLock.lock()
         defer { sessionLock.unlock() }
         applySampling(sampling)
         defer { applySampling(.greedy) }
         var prompt = try chatPromptFormatter(messages, templateOptions)
+        let promptOpensScratchpad = QwenReasoningSplitter.opensScratchpad(prompt)
         let attachments = messages.flatMap(\.attachments)
         if !attachments.isEmpty,
             !prompt.contains("<|vision_start|><|image_pad|><|vision_end|>"),
@@ -211,6 +225,7 @@ extension OpenAIClusterRouter {
                 prompt += markers
             }
         }
+        if let toolCallPrefill { prompt += toolCallPrefill }
         let trace = ProcessInfo.processInfo.environment["TTDD_ADAPTER_TRACE"] == "1"
         if trace {
             FileHandle.standardError.write(
@@ -229,7 +244,8 @@ extension OpenAIClusterRouter {
         // The adapters surface the answer only; the scratchpad is dropped here
         // rather than leaking `<think>` into a protocol's text field.
         let split = QwenReasoningSplitter.split(
-            result.text, startsInScratchpad: QwenReasoningSplitter.opensScratchpad(prompt))
+            (toolCallPrefill ?? "") + result.text,
+            startsInScratchpad: promptOpensScratchpad)
         var text = split.content
         var stop = result.finishReason == .length ? "max_tokens" : "end_turn"
         let earliest = stopSequences.compactMap { sequence in
@@ -326,7 +342,19 @@ extension OpenAIClusterRouter {
         struct Reasoning: Decodable { let effort: String? }
         let reasoning: Reasoning?
         struct TextConfig: Decodable {
-            struct Format: Decodable { let type: String? }
+            struct Format: Decodable {
+                let type: String?
+                let name: String?
+                let description: String?
+                let schema: SendableJSON?
+                let strict: Bool?
+                let jsonSchema: OpenAIJSONSchema?
+
+                enum CodingKeys: String, CodingKey {
+                    case type, name, description, schema, strict
+                    case jsonSchema = "json_schema"
+                }
+            }
             let format: Format?
         }
         let text: TextConfig?
@@ -350,6 +378,30 @@ extension OpenAIClusterRouter {
             return "<|vision_start|><|video_pad|><|vision_end|>"
         case .image, .pdf:
             return "<|vision_start|><|image_pad|><|vision_end|>"
+        }
+    }
+
+    private func responsesStructuredOutput(
+        _ format: ResponsesRequest.TextConfig.Format?
+    ) throws -> StructuredOutputSpec? {
+        guard let format, let type = format.type, !type.isEmpty else { return nil }
+        switch type {
+        case "text":
+            return nil
+        case "json_object":
+            return StructuredOutputSpec()
+        case "json_schema":
+            guard let schema = format.schema ?? format.jsonSchema?.schema else {
+                throw OpenAIServerError.invalidRequest(
+                    "text.format.schema is required for json_schema")
+            }
+            return StructuredOutputSpec(
+                jsonSchema: schema, name: format.name ?? format.jsonSchema?.name,
+                description: format.description ?? format.jsonSchema?.description,
+                strict: format.strict ?? format.jsonSchema?.strict)
+        default:
+            throw OpenAIServerError.invalidRequest(
+                "text.format '\(type)' is not supported")
         }
     }
 
@@ -446,19 +498,33 @@ extension OpenAIClusterRouter {
             return openAIError("max_tool_calls must be positive")
         }
         let templateTools = toolCatalog?.modelTools
-        var messages: [OpenAIChatMessage] = []
-        if let instructions = request.instructions, !instructions.isEmpty {
-            messages.append(OpenAIChatMessage(role: "system", content: instructions))
+        let structuredOutput: StructuredOutputSpec?
+        do {
+            structuredOutput = try responsesStructuredOutput(request.text?.format)
+        } catch {
+            return openAIError(String(describing: error))
         }
+        let previousConversation: [OpenAIChatMessage]
+        if let previousID = request.previousResponseID {
+            guard let stored = responseStore.conversation(for: previousID) else {
+                return openAIError(
+                    "previous response '\(previousID)' was not found or is no longer stored",
+                    code: "previous_response_not_found")
+            }
+            previousConversation = stored
+        } else {
+            previousConversation = []
+        }
+        var currentInputMessages: [OpenAIChatMessage] = []
         do {
             switch request.input {
             case .text(let text):
-                messages.append(OpenAIChatMessage(role: "user", content: text))
+                currentInputMessages.append(OpenAIChatMessage(role: "user", content: text))
             case .items(let items):
                 var pendingCalls: [SendableJSON] = []
                 func flushPendingCalls() {
                     guard !pendingCalls.isEmpty else { return }
-                    messages.append(
+                    currentInputMessages.append(
                         OpenAIChatMessage(role: "assistant", content: "", toolCalls: pendingCalls))
                     pendingCalls.removeAll()
                 }
@@ -494,12 +560,12 @@ extension OpenAIClusterRouter {
                         let (text, attachments) = try responsesContent(item.output)
                         let callID = item.callID ?? item.id
                         if let callID, !callID.isEmpty {
-                            messages.append(
+                            currentInputMessages.append(
                                 OpenAIChatMessage(
                                     role: "tool", content: text, attachments: attachments,
                                     toolCallID: callID))
                         } else if !text.isEmpty || !attachments.isEmpty {
-                            messages.append(
+                            currentInputMessages.append(
                                 OpenAIChatMessage(
                                     role: "user", content: "Tool result: " + text,
                                     attachments: attachments))
@@ -515,7 +581,7 @@ extension OpenAIClusterRouter {
                         default: role = "user"
                         }
                         let (text, attachments) = try responsesContent(item.content)
-                        messages.append(
+                        currentInputMessages.append(
                             OpenAIChatMessage(role: role, content: text, attachments: attachments))
                     }
                 }
@@ -528,27 +594,33 @@ extension OpenAIClusterRouter {
         } catch {
             return openAIError(mediaErrorMessage(error))
         }
+        var messages: [OpenAIChatMessage] = []
+        if let instructions = request.instructions, !instructions.isEmpty {
+            messages.append(OpenAIChatMessage(role: "system", content: instructions))
+        }
+        messages.append(contentsOf: previousConversation)
+        messages.append(contentsOf: currentInputMessages)
         if messages.isEmpty {
             return openAIError("input is required")
         }
-        messages = messages.addingSystemInstruction(toolPlan.instruction)
+        let instruction = [structuredOutput?.instruction, toolPlan.instruction]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+        messages = messages.mergingSystemMessages()
+            .addingSystemInstruction(instruction.isEmpty ? nil : instruction)
         let maxTokens = cappedTokens(request.maxOutputTokens ?? 4_096)
-        if let type = request.text?.format?.type, !type.isEmpty, type != "text" {
-            return openAIError(
-                "text.format '\(type)' needs structured outputs, which this server does not implement")
-        }
         let generated: (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String)
         do {
             let sampling = try Self.resolveSampling(
                 temperature: request.temperature, topP: request.topP, topK: nil, seed: nil)
+            let toolCallPrefill = toolPlan.toolCallPrefill
             var templateOptions = ChatTemplateOptions(
-                enableThinking: true,
+                enableThinking: toolCallPrefill == nil,
                 reasoningEffort: anthropicEffort(request.reasoning?.effort),
                 preserveThinking: true)
             templateOptions.tools = templateTools
             generated = try generate(
                 messages: messages, maxTokens: maxTokens, sampling: sampling,
-                templateOptions: templateOptions)
+                templateOptions: templateOptions, toolCallPrefill: toolCallPrefill)
         } catch {
             return openAIError(
                 "generation failed", status: 500,
@@ -578,7 +650,15 @@ extension OpenAIClusterRouter {
         } else {
             limitedCalls = allowedCalls
         }
-        let answerText = parsed.content
+        var answerText = parsed.content
+        if let structuredOutput, limitedCalls.isEmpty {
+            guard let normalized = structuredOutput.normalizedJSON(from: answerText) else {
+                return openAIError(
+                    "structured output validation failed", status: 500,
+                    statusText: "Internal Server Error", type: "server_error")
+            }
+            answerText = normalized
+        }
         let responseID = "resp_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
         let messageID = "msg_" + String(responseID.dropFirst(5))
         let created = Int(Date().timeIntervalSince1970)
@@ -618,6 +698,34 @@ extension OpenAIClusterRouter {
             outputItems.append(messageItem)
         }
         outputItems.append(contentsOf: toolItems)
+        if request.store ?? true {
+            let storedToolCalls: [SendableJSON] = limitedCalls.enumerated().compactMap { index, call in
+                guard index < toolItems.count else { return nil }
+                let item = toolItems[index]
+                let callID = item["call_id"] as? String ?? ""
+                let isCustom = item["type"] as? String == "custom_tool_call"
+                var function: [String: SendableJSON] = ["name": .string(call.name)]
+                if isCustom {
+                    function["arguments"] = .object([
+                        "input": .string(item["input"] as? String ?? "")
+                    ])
+                } else {
+                    function["arguments"] = .string(call.arguments)
+                }
+                return .object([
+                    "id": .string(callID),
+                    "type": .string("function"),
+                    "function": .object(function)
+                ])
+            }
+            let assistant = OpenAIChatMessage(
+                role: "assistant", content: answerText,
+                reasoningContent: generated.reasoning,
+                toolCalls: storedToolCalls.isEmpty ? nil : storedToolCalls)
+            responseStore.store(
+                id: responseID, previousID: request.previousResponseID,
+                inputMessages: currentInputMessages, outputMessages: [assistant])
+        }
         let usage: [String: Any] = [
             "input_tokens": generated.result.promptTokens,
             "input_tokens_details": ["cached_tokens": 0, "cache_write_tokens": 0],
@@ -785,9 +893,10 @@ extension OpenAIClusterRouter {
             let type: String?
             let mediaType: String?
             let data: String?
+            let url: String?
 
             enum CodingKeys: String, CodingKey {
-                case type, data
+                case type, data, url
                 case mediaType = "media_type"
             }
         }
@@ -802,9 +911,12 @@ extension OpenAIClusterRouter {
             let toolUseID: String?
             let isError: Bool?
             let thinking: String?
+            let signature: String?
+            let data: String?
 
             enum CodingKeys: String, CodingKey {
                 case type, text, source, content, id, name, input, thinking
+                case signature, data
                 case toolUseID = "tool_use_id"
                 case isError = "is_error"
             }
@@ -829,8 +941,16 @@ extension OpenAIClusterRouter {
         let model: String?
         let system: ContentValue?
         let messages: [Message]
+        struct OutputFormat: Decodable {
+            let type: String?
+            let name: String?
+            let description: String?
+            let schema: SendableJSON?
+            let strict: Bool?
+        }
         struct OutputConfig: Decodable {
             let effort: String?
+            let format: OutputFormat?
         }
         struct ThinkingConfig: Decodable {
             let type: String?
@@ -880,6 +1000,31 @@ extension OpenAIClusterRouter {
         }
     }
 
+    private func anthropicStructuredOutput(
+        _ config: AnthropicRequest.OutputConfig?
+    ) throws -> StructuredOutputSpec? {
+        guard let format = config?.format, let type = format.type, !type.isEmpty else {
+            return nil
+        }
+        switch type {
+        case "text":
+            return nil
+        case "json_object":
+            return StructuredOutputSpec()
+        case "json_schema":
+            guard let schema = format.schema else {
+                throw OpenAIServerError.invalidRequest(
+                    "output_config.format.schema is required for json_schema")
+            }
+            return StructuredOutputSpec(
+                jsonSchema: schema, name: format.name, description: format.description,
+                strict: format.strict)
+        default:
+            throw OpenAIServerError.invalidRequest(
+                "output_config.format '\(type)' is not supported")
+        }
+    }
+
     private func anthropicContent(
         _ value: AnthropicRequest.ContentValue
     ) throws -> (String, [OpenAIMediaAttachment]) {
@@ -897,25 +1042,35 @@ extension OpenAIClusterRouter {
                     guard let source = block.source else {
                         throw ProtocolMediaError.missingMediaSource
                     }
-                    guard source.type == "base64" else {
-                        if source.type == "url" {
-                            throw ProtocolMediaError.remoteURLNotFetched
+                    switch source.type {
+                    case "base64":
+                        guard let raw = source.data else {
+                            throw ProtocolMediaError.missingMediaSource
                         }
+                        guard let mime = source.mediaType, mediaKind(for: mime) == .image else {
+                            throw ProtocolMediaError.unsupportedMedia
+                        }
+                        guard let data = decodeBase64(raw) else {
+                            throw ProtocolMediaError.invalidBase64
+                        }
+                        guard !data.isEmpty else { throw ProtocolMediaError.emptyMedia }
+                        let attachment = OpenAIMediaAttachment.image(data)
+                        attachments.append(attachment)
+                        text += Self.mediaMarker(for: attachment)
+                    case "url":
+                        guard let raw = source.url else {
+                            throw ProtocolMediaError.missingMediaSource
+                        }
+                        let payload = try decodeMedia(raw, defaultMime: "image/png")
+                        guard payload.kind == .image else {
+                            throw ProtocolMediaError.unsupportedMedia
+                        }
+                        let attachment = OpenAIMediaAttachment.image(payload.data)
+                        attachments.append(attachment)
+                        text += Self.mediaMarker(for: attachment)
+                    default:
                         throw ProtocolMediaError.unsupportedMedia
                     }
-                    guard let raw = source.data else {
-                        throw ProtocolMediaError.missingMediaSource
-                    }
-                    guard let mime = source.mediaType, mediaKind(for: mime) == .image else {
-                        throw ProtocolMediaError.unsupportedMedia
-                    }
-                    guard let data = decodeBase64(raw) else {
-                        throw ProtocolMediaError.invalidBase64
-                    }
-                    guard !data.isEmpty else { throw ProtocolMediaError.emptyMedia }
-                    let attachment = OpenAIMediaAttachment.image(data)
-                    attachments.append(attachment)
-                    text += Self.mediaMarker(for: attachment)
                 case "document":
                     if let source = block.source {
                         if source.type == "base64" {
@@ -937,7 +1092,19 @@ extension OpenAIClusterRouter {
                         } else if source.type == "text" {
                             text += source.data ?? ""
                         } else if source.type == "url" {
-                            throw ProtocolMediaError.remoteURLNotFetched
+                            guard let raw = source.url else {
+                                throw ProtocolMediaError.missingMediaSource
+                            }
+                            let payload = try decodeMedia(
+                                raw, defaultMime: source.mediaType ?? "application/pdf")
+                            guard payload.kind == .pdf || payload.kind == .image else {
+                                throw ProtocolMediaError.unsupportedMedia
+                            }
+                            let attachment: OpenAIMediaAttachment =
+                                payload.kind == .pdf
+                                ? .pdf(payload.data) : .image(payload.data)
+                            attachments.append(attachment)
+                            text += Self.mediaMarker(for: attachment)
                         } else {
                             throw ProtocolMediaError.unsupportedMedia
                         }
@@ -1027,9 +1194,20 @@ extension OpenAIClusterRouter {
                     text += nested.0
                     attachments.append(contentsOf: nested.1)
                 case "thinking":
+                    if let signature = block.signature, !signature.isEmpty,
+                        !AnthropicThinkingSignature.isValid(
+                            signature, thinking: block.thinking ?? "")
+                    {
+                        throw ProtocolMediaError.invalidThinkingSignature
+                    }
                     if let thinking = block.thinking, !thinking.isEmpty {
                         thoughts.append(thinking)
                     }
+                case "redacted_thinking":
+                    // The ciphertext cannot be decoded by TTDD, but keeping a
+                    // stable marker preserves the fact that this turn contained
+                    // redacted reasoning instead of silently erasing it.
+                    thoughts.append("[redacted_thinking]")
                 case "tool_use":
                     guard let name = block.name, !name.isEmpty else { continue }
                     let fallbackID =
@@ -1103,9 +1281,17 @@ extension OpenAIClusterRouter {
         } catch {
             return anthropicError(String(describing: error))
         }
+        let structuredOutput: StructuredOutputSpec?
+        do {
+            structuredOutput = try anthropicStructuredOutput(request.outputConfig)
+        } catch {
+            return anthropicError(String(describing: error))
+        }
         var messages: [OpenAIChatMessage] = []
         var system = anthropicSystem(request.system)
-        if let instruction = toolPlan.instruction {
+        let instruction = [toolPlan.instruction, structuredOutput?.instruction]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+        if !instruction.isEmpty {
             system = system.isEmpty ? instruction : system + "\n\n" + instruction
         }
         if !system.isEmpty {
@@ -1135,15 +1321,16 @@ extension OpenAIClusterRouter {
                 temperature: request.temperature.map(Double.init),
                 topP: request.topP.map(Double.init), topK: request.topK, seed: nil)
             let thinkingOff = request.thinking?.type?.lowercased() == "disabled"
+            let toolCallPrefill = toolPlan.toolCallPrefill
             var templateOptions = ChatTemplateOptions(
-                enableThinking: thinkingOff ? false : true,
+                enableThinking: thinkingOff || toolCallPrefill != nil ? false : true,
                 reasoningEffort: anthropicEffort(request.outputConfig?.effort),
                 preserveThinking: true)
             templateOptions.tools = toolSpecs
             generated = try generate(
                 messages: messages, maxTokens: effectiveMax,
                 stopSequences: request.stopSequences ?? [], sampling: sampling,
-                templateOptions: templateOptions)
+                templateOptions: templateOptions, toolCallPrefill: toolCallPrefill)
         } catch {
             return anthropicError(
                 "generation failed", type: "api_error", status: 500,
@@ -1170,6 +1357,15 @@ extension OpenAIClusterRouter {
         } else {
             limitedCalls = parsed.calls
         }
+        var answerContent = parsed.content
+        if let structuredOutput, limitedCalls.isEmpty {
+            guard let normalized = structuredOutput.normalizedJSON(from: answerContent) else {
+                return anthropicError(
+                    "structured output validation failed", type: "api_error", status: 500,
+                    statusText: "Internal Server Error")
+            }
+            answerContent = normalized
+        }
         let resolvedTools: [(id: String, name: String, arguments: String, input: Any)] = limitedCalls.map { call in
             let id = "toolu_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "").prefix(24)
             let input = SendableJSON.parse(call.arguments)?.anyValue ?? [:]
@@ -1178,10 +1374,13 @@ extension OpenAIClusterRouter {
         let stopReason = resolvedTools.isEmpty ? generated.stop : "tool_use"
         var content: [[String: Any]] = []
         if !reasoning.isEmpty {
-            content.append(["type": "thinking", "thinking": reasoning, "signature": ""])
+            content.append([
+                "type": "thinking", "thinking": reasoning,
+                "signature": AnthropicThinkingSignature.sign(reasoning)
+            ])
         }
-        if !parsed.content.isEmpty {
-            content.append(["type": "text", "text": parsed.content])
+        if !answerContent.isEmpty {
+            content.append(["type": "text", "text": answerContent])
         }
         for call in resolvedTools {
             content.append([
@@ -1242,14 +1441,17 @@ extension OpenAIClusterRouter {
                         "content_block_delta",
                         [
                             "type": "content_block_delta", "index": blockIndex,
-                            "delta": ["type": "signature_delta", "signature": ""]
+                            "delta": [
+                                "type": "signature_delta",
+                                "signature": AnthropicThinkingSignature.sign(reasoning)
+                            ]
                         ]
                     ))
                 events.append(("content_block_stop", ["type": "content_block_stop", "index": blockIndex]))
                 blockIndex += 1
             }
-            if !parsed.content.isEmpty || (reasoning.isEmpty && resolvedTools.isEmpty) {
-                let emittedText = parsed.content.isEmpty ? generated.text : parsed.content
+            if !answerContent.isEmpty || (reasoning.isEmpty && resolvedTools.isEmpty) {
+                let emittedText = answerContent.isEmpty ? generated.text : answerContent
                 events.append(
                     (
                         "content_block_start",
@@ -1350,9 +1552,17 @@ extension OpenAIClusterRouter {
         } catch {
             return anthropicError(String(describing: error))
         }
+        let structuredOutput: StructuredOutputSpec?
+        do {
+            structuredOutput = try anthropicStructuredOutput(request.outputConfig)
+        } catch {
+            return anthropicError(String(describing: error))
+        }
         var messages: [OpenAIChatMessage] = []
         var system = anthropicSystem(request.system)
-        if let instruction = toolPlan.instruction {
+        let instruction = [toolPlan.instruction, structuredOutput?.instruction]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+        if !instruction.isEmpty {
             system = system.isEmpty ? instruction : system + "\n\n" + instruction
         }
         if !system.isEmpty {

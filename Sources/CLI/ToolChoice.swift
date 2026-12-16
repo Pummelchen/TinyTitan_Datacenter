@@ -30,17 +30,35 @@ enum ToolChoiceMode: Equatable, Sendable {
 }
 
 /// The effective tool-call policy for one request. `none` removes the tool
-/// definitions from the prompt; `required` and `tool(name)` add a directive
-/// because the Qwen template has no native tool-choice variable. The
-/// `allowed_tools` form keeps the full tool list for prompt-cache stability
-/// while restricting which returned calls are accepted. Calls are capped when
-/// parallel calls are disabled.
+/// definitions from the prompt; `required` and `tool(name)` add a directive and
+/// a forced assistant prefix because the Qwen template has no native tool-choice
+/// variable. The `allowed_tools` form keeps the full tool list for prompt-cache
+/// stability while restricting which returned calls are accepted. Calls are
+/// capped when parallel calls are disabled.
 struct ToolChoicePlan: Equatable, Sendable {
     let mode: ToolChoiceMode
     let allowsParallel: Bool
 
     var toolsEnabled: Bool { mode != .none }
     var maxToolCalls: Int? { allowsParallel ? nil : 1 }
+    /// A forced assistant prefix that makes a required/specific tool call
+    /// structurally unavoidable. The caller appends it to the prompt and/or
+    /// feeds it to the output parser as if the model had generated it.
+    var toolCallPrefill: String? {
+        switch mode {
+        case .tool(let name):
+            return "<tool_call>\n<function=\(name)>\n"
+        case .required:
+            return "<tool_call>\n<function="
+        case .allowed(let names, true):
+            if names.count == 1 {
+                return "<tool_call>\n<function=\(names[0])>\n"
+            }
+            return "<tool_call>\n<function="
+        case .auto, .none, .allowed(_, false):
+            return nil
+        }
+    }
     var allowedToolNames: Set<String>? {
         switch mode {
         case .tool(let name): return [name]
@@ -264,6 +282,23 @@ struct ToolChoicePlan: Equatable, Sendable {
 }
 
 extension Array where Element == OpenAIChatMessage {
+    /// Consolidates server/developer instructions into one leading system
+    /// message. Qwen's template accepts only a single leading system turn;
+    /// Responses chains can carry developer messages from earlier inputs.
+    func mergingSystemMessages() -> [OpenAIChatMessage] {
+        let systems = filter { $0.role == "system" }
+        guard !systems.isEmpty else { return self }
+        let content = systems.map(\.content).filter { !$0.isEmpty }.joined(separator: "\n\n")
+        let attachments = systems.flatMap(\.attachments)
+        let first = systems[0]
+        let merged = OpenAIChatMessage(
+            role: "system", content: content, attachments: attachments,
+            reasoningContent: first.reasoningContent, toolCalls: first.toolCalls,
+            toolCallID: first.toolCallID, name: first.name,
+            functionCall: first.functionCall)
+        return [merged] + filter { $0.role != "system" }
+    }
+
     /// Adds an internal directive to the leading system message (or as a new
     /// leading system message) so no user-visible conversation role changes.
     func addingSystemInstruction(_ instruction: String?) -> [OpenAIChatMessage] {

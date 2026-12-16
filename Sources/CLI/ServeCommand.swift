@@ -1088,7 +1088,7 @@ public enum ServeCommand {
                             options: templateOptions)
                     },
                     applySampling: { samplingBox.set($0) },
-                    generateMultimodal: { prompt, attachments, maxTokens, emit in
+                    generateTextWithEvents: { prompt, attachments, maxTokens, emit in
                         let cancellation = OpenAIGenerationCancellation.current
                         if cancellation?.isCancelled == true {
                             throw OpenAIServerError.cancelled
@@ -1128,12 +1128,15 @@ public enum ServeCommand {
                         )
                         final class AsyncSSEState: @unchecked Sendable {
                             var detokenizer: QwenIncrementalDetokenizer
-                            let emitFn: (String) throws -> Void
+                            let emitFn: (OpenAIGeneratedDelta) throws -> Void
                             var firstError: (any Error)?
                             var emittedToken = false
                             var collectedLogprobs: [(delta: String, logprob: Double, top: [(Int, Double)])] = []
                             let lock = NSLock()
-                            init(tokenizer: QwenRawTokenizer, emit: @escaping (String) throws -> Void) {
+                            init(
+                                tokenizer: QwenRawTokenizer,
+                                emit: @escaping (OpenAIGeneratedDelta) throws -> Void
+                            ) {
                                 self.detokenizer = QwenIncrementalDetokenizer(tokenizer: tokenizer)
                                 self.emitFn = emit
                             }
@@ -1222,7 +1225,20 @@ public enum ServeCommand {
                                                 sseState.lock.unlock()
                                                 do {
                                                     let delta = try sseState.detokenizer.append(token)
-                                                    if !delta.isEmpty { try sseState.emitFn(delta) }
+                                                    if !delta.isEmpty {
+                                                        let tokenLogprob: OpenAITokenLogprob? = logprob.map { value in
+                                                            OpenAITokenLogprob(
+                                                                token: delta, logprob: value,
+                                                                top: topLogprobs.map {
+                                                                    OpenAITopLogprob(
+                                                                        token: tokenizer.decode([$0.0]),
+                                                                        logprob: $0.1)
+                                                                })
+                                                        }
+                                                        try sseState.emitFn(
+                                                            OpenAIGeneratedDelta(
+                                                                text: delta, logprob: tokenLogprob))
+                                                    }
                                                     // A token the detokenizer suppresses (EOS) emits
                                                     // nothing, so it gets no logprob entry either.
                                                     if let logprob, !delta.isEmpty {
@@ -1250,7 +1266,9 @@ public enum ServeCommand {
                                 sseQueue.sync {}
                                 if let err = sseState.firstError { throw err }
                                 let finalDelta = try sseState.detokenizer.finish()
-                                if !finalDelta.isEmpty { try sseState.emitFn(finalDelta) }
+                                if !finalDelta.isEmpty {
+                                    try sseState.emitFn(OpenAIGeneratedDelta(text: finalDelta))
+                                }
                                 let tokenLogprobs: [OpenAITokenLogprob]? = sseState.lock.withLock {
                                     guard !sseState.collectedLogprobs.isEmpty else { return nil }
                                     return sseState.collectedLogprobs.map { entry in
