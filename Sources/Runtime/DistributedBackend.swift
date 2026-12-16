@@ -735,6 +735,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         return true
     }
     public var anePrefillActive = false
+    public var aneSharePrefillWarm = false
 
     /// The experimental token-share path can avoid its cold first request by
     /// running that request on the GPU path while the engine/page caches are

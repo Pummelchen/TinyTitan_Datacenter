@@ -194,6 +194,7 @@ public protocol DistributedModelRunnerBackend: AnyObject {
     func abort() throws
     var anePrefillActive: Bool { get set }
     var aneShareColdStartEnabled: Bool { get }
+    var aneSharePrefillWarm: Bool { get set }
 }
 
 extension DistributedModelRunnerBackend {
@@ -220,7 +221,6 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
     public let configuration: DistributedModelRunConfiguration
     private var _residual: [Float16]
     private var gpuResidualDirty = false
-    private var anePrefillWarm = false
     public var residual: [Float16] {
         get {
             if gpuResidualDirty {
@@ -287,7 +287,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         guard !tokens.isEmpty else { throw DistributedModelRunnerError.emptyPrefill }
         try validateCapacity(tokenCount: tokens.count)
         for token in tokens { try validateToken(token) }
-        let coldGPUFirst = !anePrefillWarm && backend.aneShareColdStartEnabled
+        let coldGPUFirst = !backend.aneSharePrefillWarm && backend.aneShareColdStartEnabled
         backend.anePrefillActive = !coldGPUFirst
         defer { backend.anePrefillActive = false }
         let saved = configuration.perTokenRollbackCheckpoint ? try checkpoint() : nil
@@ -407,7 +407,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                 }
             }
             if coldGPUFirst {
-                anePrefillWarm = true
+                backend.aneSharePrefillWarm = true
             }
             return results
         } catch {
