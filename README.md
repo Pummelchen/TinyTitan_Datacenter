@@ -17,8 +17,8 @@ Run **Qwen 3.8 Flash Next (125B-A6B)** on a cluster of 4x Mac Minis (M2/M4/M5).
 A cluster of 4x M5 Pro Minis beats an M5 Ultra by:
 
 - 2x CPU Cores
-- 2x ANE Cores (Prefill)
-- 4x SSD Bandwith (Expert Streaming)
+- 2x ANE Cores
+- 4x SSD Bandwith
 
 .. while having same RAM bandwidth of 1228 GB/s in total and 960 GBit/s full mesh RDMA bandwidth.
 
