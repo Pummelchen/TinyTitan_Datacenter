@@ -11,7 +11,9 @@ final class RoutedHotExpertBenchmarkTests: XCTestCase {
         let context = try MetalContext()
         var rng = SplitMix64(seed: 0x51A7E)
         let tokens = 8
-        let channels = 192
+        let channels = Int(
+            ProcessInfo.processInfo.environment["TTDD_ROUTED_HOT_CHANNELS"] ?? "192"
+        ) ?? 192
         let hidden = 2_560
         let gate = Self.makeQ4Matrix(rows: channels, columns: hidden, rng: &rng)
         let up = Self.makeQ4Matrix(rows: channels, columns: hidden, rng: &rng)
