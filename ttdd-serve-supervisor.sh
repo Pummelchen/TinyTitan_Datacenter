@@ -9,7 +9,16 @@ set -u
 export PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-RANK="${1:-${TTDD_RANK:-}}"
+RANK="${TTDD_RANK:-}"
+if [[ "${1:-}" == "--rank" ]]; then
+  if [[ $# -lt 2 ]]; then
+    echo "usage: ttdd-serve-supervisor.sh --rank <0..3>" >&2
+    exit 64
+  fi
+  RANK="$2"
+elif [[ $# -eq 1 ]]; then
+  RANK="$1"
+fi
 case "$RANK" in
   0|1|2|3) ;;
   *) echo "usage: ttdd-serve-supervisor.sh --rank <0..3>" >&2; exit 64 ;;

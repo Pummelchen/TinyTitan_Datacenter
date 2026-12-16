@@ -27,7 +27,7 @@
         <string>-i</string>
         <string>/Users/node2/.ssh/id_ed25519</string>
         <string>node2@127.0.0.1</string>
-        <string>exec /Users/node2/Downloads/TTDD/ttdd-serve-supervisor.sh --rank 1</string>
+        <string>exec /Users/node2/Downloads/TTDD/ttdd-serve-supervisor.sh --rank 1 &gt;&gt; /Users/node2/Downloads/TTDD/logs/ttdd-serve-supervisor-rank1.log 2&gt;&amp;1</string>
     </array>
     <key>UserName</key>
     <string>node2</string>
@@ -46,9 +46,5 @@
     <integer>60</integer>
     <key>ProcessType</key>
     <string>Background</string>
-    <key>StandardOutPath</key>
-    <string>/var/log/ttdd-serve-agent-rank1.log</string>
-    <key>StandardErrorPath</key>
-    <string>/var/log/ttdd-serve-agent-rank1.log</string>
 </dict>
 </plist>

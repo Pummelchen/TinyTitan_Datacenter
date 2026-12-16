@@ -24,7 +24,10 @@ Two classes of host files are included:
 
 The TTDD workload launcher remains [`start-ttdd.sh`](../../start-ttdd.sh) at the
 repository root. The node scripts here configure the TB4 link and boot-time
-housekeeping; they do not start the model service.
+housekeeping; they do not start the model service. **Update 2026-12-16:** the
+pre-login
+[`com.pummelchen.tinytitan-serve-agent`](../../node/README.md) LaunchDaemons now
+start the four TTDD ranks; see the [autostart report](2026-12-16-ttdd-serve-autostart.md).
 
 ## Inventory and deployment mapping
 

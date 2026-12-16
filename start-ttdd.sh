@@ -114,7 +114,7 @@ stop_existing() {
     [[ -n "$candidate" ]] || continue
     cmd="$(ps -p "$candidate" -o command= 2>/dev/null || true)"
     case "$cmd" in
-      "$BIN serve --rank $rank "*) pids+=("$candidate") ;;
+      *"ttdd serve --rank $rank "*) pids+=("$candidate") ;;
       "") ;;
       *) echo "ignoring unrelated process $candidate: $cmd" >&2 ;;
     esac

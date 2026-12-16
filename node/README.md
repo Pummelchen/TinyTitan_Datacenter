@@ -1,13 +1,14 @@
 # Node boot and TB4Net network bootstrap files
 
 This directory mirrors the node-side bootstrap files installed on the four M2
-nodes as of **2026-12-15**, except for the credential-bearing GUI helper noted
+nodes as of **2026-12-16**, except for the credential-bearing GUI helper noted
 below. They are kept here so the TB4 ring startup and the pre-login service
 definitions are versioned with TTDD rather than existing only in the node root
 filesystem.
 
 These are host provisioning files, not TTDD model/serving code. The TTDD
-serving launcher is the separate top-level [`start-ttdd.sh`](../start-ttdd.sh).
+serving launcher is the separate top-level [`start-ttdd.sh`](../start-ttdd.sh);
+the pre-login supervisor is [`ttdd-serve-supervisor.sh`](../ttdd-serve-supervisor.sh).
 
 ## Layout and deployment targets
 
@@ -39,6 +40,12 @@ node's TB4 addresses.
 | `node3/Library/LaunchDaemons/com.pummelchen.tinytitan-monitor-agent.plist` | `/Library/LaunchDaemons/` | `0644` | `13b89d90ba1e86a4ad231e800fcb6cc8d1c23c0d0bf53659a0b1f9ff3cf43c0e` |
 | `node4/Library/LaunchDaemons/com.pummelchen.tinytitan-monitor-agent.plist` | `/Library/LaunchDaemons/` | `0644` | `38fd89879e9e31cc0ba262aff02c98e4c541f6db5eb789bb11d0c94e49e94c74` |
 | `common/Library/LaunchDaemons/com.pummelchen.tinytitan-bpf-access.plist` | `/Library/LaunchDaemons/` | `0644` | `618649bc6b63e5bc100e5176c4f879ddb3f128386815b3c968001c3f3550ffc0` |
+| `start-ttdd.sh` | `~/Downloads/TTDD/start-ttdd.sh` | `0755` | `96f56a2e9febcbe341aae2f258f3b5a7534dc6117007d6997f1d2ea8aae8f114` |
+| `ttdd-serve-supervisor.sh` | `~/Downloads/TTDD/ttdd-serve-supervisor.sh` | `0755` | `e26f018191b86f3009670ca5b3c9504f89b202740c861702205aed7ee7705e0c` |
+| `node1/Library/LaunchDaemons/com.pummelchen.tinytitan-serve-agent.plist` | `/Library/LaunchDaemons/` | `0644` | `33f9db7e5fd523649363db936dd37e165b44ba983b3185bd9be386eaf353a18a` |
+| `node2/Library/LaunchDaemons/com.pummelchen.tinytitan-serve-agent.plist` | `/Library/LaunchDaemons/` | `0644` | `d38021e65eb30256b227b61b4d4f03cf42b77fd67b135363ee950aa02b8d4c5e` |
+| `node3/Library/LaunchDaemons/com.pummelchen.tinytitan-serve-agent.plist` | `/Library/LaunchDaemons/` | `0644` | `c3feff1cc176e77cfa35055695e54f6ca97910cfa3a129a984cd90e8aa9ed5d2` |
+| `node4/Library/LaunchDaemons/com.pummelchen.tinytitan-serve-agent.plist` | `/Library/LaunchDaemons/` | `0644` | `c7dfe3a25e2e8a907c4168fbc2fb878b047af65fb3f66c294e0d42a7a24fd6c1` |
 
 ## What runs when
 
@@ -78,6 +85,17 @@ node's TB4 addresses.
   makes no SSH connections. `start-ttdd.sh` detects the loaded LaunchDaemon and
   does not start or stop a second agent; if the daemon is not present, its
   existing agent-launch fallback still applies.
+- **TTDD serve agents:** `com.pummelchen.tinytitan-serve-agent` runs on all four
+  nodes. Like the monitor agent, it starts a loopback SSH client as the node
+  account because a direct launchd-spawned process cannot read
+  `~/Downloads/TTDD` under macOS TCC. The remote command runs
+  `ttdd-serve-supervisor.sh --rank N`, which calls `start-ttdd.sh` with
+  `TTDD_RANK=N` and waits for that rank PID. After a rank exit the supervisor
+  waits 60 seconds before relaunching it; the LaunchDaemon is `RunAtLoad` +
+  `KeepAlive` with a 60-second `ThrottleInterval`. Rank 0 is started with
+  `TTDD_BIND_HOST=0.0.0.0` and the insecure-bind opt-in so the MacBook/OpenCode
+  can reach `http://10.43.1.103:8080/v1`; ranks 1–3 stay on loopback. All four
+  nodes boot pre-GUI with this job.
 
 ## Install / restore
 
@@ -92,9 +110,16 @@ access:
    `nodeN/Library/LaunchDaemons/com.pummelchen.tinytitan-monitor-agent.plist`.
    The node account needs its `~/.ssh/id_ed25519` public key in its own
    `authorized_keys` and the loopback host key in `~/.ssh/known_hosts`.
-5. Keep owner `root:wheel` and the modes above; LaunchDaemons must be readable
+5. Copy `start-ttdd.sh` and `ttdd-serve-supervisor.sh` to
+   `~/Downloads/TTDD/`, then install **that node's**
+   `nodeN/Library/LaunchDaemons/com.pummelchen.tinytitan-serve-agent.plist`.
+   The same loopback SSH prerequisites apply. `node/install_serve_agent.sh`
+   automates this step for all four nodes and can take the node password in
+   `NODE_PASSWORD` or prompt per node. It was run with the current versions on
+   2026-12-16; all four jobs were loaded and verified.
+6. Keep owner `root:wheel` and the modes above; LaunchDaemons must be readable
    by launchd.
-6. Reboot into the desired login-window/GUI mode. Root is required for the mode
+7. Reboot into the desired login-window/GUI mode. Root is required for the mode
    change.
 
 Do not copy one node's ring or watchdog script over another's.
@@ -109,6 +134,14 @@ transition is the root operation:
 sudo sysadminctl -autologin off   # verify: sysadminctl -autologin status
 sudo shutdown -r now
 ```
+
+All four nodes were verified in pre-GUI mode (`console=root`, no `autoLoginUser`)
+after the final reboot; the serve LaunchDaemons reached their running state
+without a GUI login. **Do not use `guiboot --check` as a pre-GUI inspection
+command:** on 2026-12-16 it wrote `/etc/kcpassword` and set `autoLoginUser` even
+with `check=1`. If that happens, run `sudo sysadminctl -autologin off` before
+the next reboot. Inspect with `defaults read
+/Library/Preferences/com.apple.loginwindow autoLoginUser` instead.
 
 Node1 was transitioned this way on 2026-12-15. After the reboot its console was
 `root` with no Finder/Dock and `Automatic login is OFF`. The boot LaunchDaemon
