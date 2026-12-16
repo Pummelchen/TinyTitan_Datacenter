@@ -275,7 +275,7 @@ final class ANEDecodeSharedBenchTests: XCTestCase {
         var overlapResult: [Float] = []
         for _ in 0..<20 {
             let start = DispatchTime.now().uptimeNanoseconds
-            let routedTask = Task.detached {
+            let routedTask = Task.detached { @Sendable in
                 try box.backend.routedQ4Partial(layer: 0, input: input, slices: routed)
             }
             let fused = try await fusedGateUp()
