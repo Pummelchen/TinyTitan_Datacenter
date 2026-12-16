@@ -3527,12 +3527,12 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             ane = try await aneGateUp()
         } catch {
             event.signaledValue = eventValue
-            command.waitUntilCompleted()
+            await command.completed()
             throw error
         }
         guard ane.count == 2 * weights.channels + 1 else {
             event.signaledValue = eventValue
-            command.waitUntilCompleted()
+            await command.completed()
             throw DistributedBackendError.invalidShape("routedAndSharedPartialANEGateUp output")
         }
         let shared = scratchSharedGateUpScalar.contents().bindMemory(
@@ -3540,7 +3540,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         )
         for i in 0..<(2 * weights.channels + 1) { shared[i] = ane[i] }
         event.signaledValue = eventValue
-        command.waitUntilCompleted()
+        await command.completed()
         guard command.status == .completed else {
             throw MetalBackendError.commandBufferFailed(
                 command.error?.localizedDescription ?? "status=\(command.status.rawValue)"
@@ -6631,7 +6631,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 if Self.gpuProfilingEnabled {
                     command.commit()
                     if let whileWaiting { try whileWaiting() }
-                    command.waitUntilCompleted()
+                    await command.completed()
                     guard command.status == .completed else {
                         throw DistributedBackendError.gpuExecutionFailed(command.error.map(String.init(describing:)) ?? "unknown")
                     }
