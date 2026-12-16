@@ -7,6 +7,9 @@ Research sources (accessed 2026-12-16):
 - [`tokenizer-compat/chat_template.jinja`](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/tokenizer-compat/chat_template.jinja)
 - [QwenCloud Qwen4-35B-A3B overview](https://www.qwencloud.com/models/qwen4-35b-a3b)
 - [QwenCloud function calling](https://docs.qwencloud.com/developer-guides/tool-calling/function-calling)
+- [QwenCloud Responses API](https://docs.qwencloud.com/api-reference/chat/openai-responses)
+- [QwenCloud built-in tools: web search](https://docs.qwencloud.com/developer-guides/tool-calling/web-search), [web extractor](https://docs.qwencloud.com/developer-guides/tool-calling/web-scraping), [code interpreter](https://docs.qwencloud.com/developer-guides/tool-calling/code-interpreter), [image search](https://docs.qwencloud.com/developer-guides/tool-calling/image-search), [PDF understanding](https://docs.qwencloud.com/developer-guides/tool-calling/pdf-understanding)
+- [QwenCloud thinking controls](https://docs.qwencloud.com/developer-guides/text-generation/thinking)
 - [Welcome Qwen 4](https://huggingface.co/blog/qwen4)
 
 ## What changed in Qwen 4 for tooling
@@ -20,7 +23,7 @@ Qwen4-35B-A3B is the December 2026 open-weight release of the Qwen4 family. It i
    `<tool_call>\n<function=name>\n<parameter=key>\nvalue\n</parameter>\n</function>\n</tool_call>`.
    Typed arguments are obtained from the same tool schemas used for generation. Qwen Cloud's OpenAI-compatible API returns the usual `tool_calls`/`function` objects, and the Responses API uses flat tool definitions and `function_call`/`function_call_output` items.
 5. **Thinking and tool choice.** Qwen Cloud documents that Qwen series models do not support `tool_choice: "required"` natively. Thinking mode supports only `"auto"` or `"none"`; forcing a specific tool requires thinking to be disabled. `parallel_tool_calls` defaults to true. Streaming function calls send the function name first and argument deltas afterwards.
-6. **Hosted built-in tools.** The Qwen Cloud model page advertises `web_search`, `web_extractor`, `image_search`, `i2i_search`, `code_interpreter` and PDF understanding, plus MCP connectivity. These are Qwen Cloud service integrations rather than capabilities carried by the open weights, so a self-hosted TTDD server does not inherit them.
+6. **Hosted built-in tools.** The Qwen Cloud model page advertises `web_search`, `web_extractor`, `t2i_search`/`web_search_image`, `i2i_search`/`image_search`, `code_interpreter` and PDF understanding, plus MCP/file-search connectivity. These are Qwen Cloud service integrations rather than capabilities carried by the open weights. TTDD's local server still does not inherit them, but an opt-in Qwen Cloud gateway now forwards requests that use these tools or the cloud model; see [Qwen4 cloud tools and the opt-in Qwen Cloud gateway](2026-12-17-qwen4-cloud-tools-gateway.md).
 7. **Context and output limits.** Qwen 4 natively supports a 1M context, 131,072 final-output tokens and 262,144 reasoning tokens in the model card's recommendation. TTDD's current runtime limits remain 262,144 prompt/generation tokens until the cluster's cache and model package are qualified for longer contexts.
 
 ## TTDD changes
@@ -32,14 +35,17 @@ The compatibility changes live in the existing OpenAI/Anthropic serving path and
 - The incremental detokenizer now decodes generated special tokens and removes only non-protocol control tokens. This preserves Qwen 4's special `<think>`/`<tool_call>` markers while still suppressing `<|im_start|>`, `<|im_end|>`, vision/audio/FIM controls and legacy `<tool_response>` tokens. Without this, `skipSpecialTokens: true` would erase the markers the reasoning splitter and tool parser need.
 - `developer` messages are accepted on the Chat surface and normalized to `system`; assistant history accepts both `reasoning_content` and Qwen 4's `reasoning` alias.
 - `reasoning_effort` accepts the union of both template families and resolves the installed template's spelling: `high` becomes `xhigh` for Qwen 3.8, while `medium` becomes `high` for Qwen 4. The Anthropic/Responses effort mapping now preserves `high` for Qwen 4, maps `max` to `xhigh` and `minimal` to `low`. An explicit `enable_thinking` still wins by omitting the conflicting effort value.
+- `preserve_thinking` is a first-class top-level request field on Chat, Responses and Anthropic (defaulting to true), in addition to `chat_template_kwargs`.
 - Tool results are reordered at the message layer to the preceding assistant call order when explicit `tool_call_id`s resolve. Doing this before attachment collection keeps media markers aligned with their attachments; the Qwen 4 template's own ordering then sees an already-ordered text run.
 - The existing Python-style tool parser and schema-typed argument conversion already accepted Qwen 4's XML form; tests now cover Qwen 4 special-token tool calls end-to-end and the official template's tools, reasoning, tool role and tool-result ordering.
+- Qwen Cloud documents `--enable-auto-tool-choice --tool-call-parser qwen4` for vLLM and `--tool-call-parser qwen4` for SGLang. TTDD's custom runner does not use either engine; its native parser is the one exercised by the Qwen4 special-token XML tests.
+- A new opt-in Qwen Cloud gateway forwards Responses/Anthropic hosted-tool requests, plus Chat code-interpreter/search flags, to Qwen Cloud and passes its SSE/JSON through. It does not run cloud tools on the local cluster; see the [gateway report](2026-12-17-qwen4-cloud-tools-gateway.md).
 
 ## Still open for Qwen 4 Flash readiness
 
 - **Exact Qwen 4 tokenizer/encoder path.** TTDD currently uses the `tokenizer-compat` Hugging Face tokenizer and Jinja rendering. The reference `Qwen4Tokenizer` uses tiktoken and segmented `allow_special` encoding, which is required to reproduce exact Qwen 4 token IDs and to guarantee control-token anti-injection in message data. The compat path is the bridge for a model package that ships those files, not a replacement for the reference encoder.
 - **Incremental tool-call argument streaming.** Chat, Responses and Anthropic now emit complete function/custom calls at the end of a `<tool_call>` block while generation is still running. The Qwen Cloud API additionally streams function-name and argument fragments; TTDD still holds a call's partial XML until its block closes.
-- **Hosted built-in tools and MCP.** These require external Qwen Cloud-style services and execution sandboxes (or an MCP client); TTDD does not implement them.
+- **Hosted built-in tools and MCP.** Local execution is not implemented. They are available only through the opt-in Qwen Cloud gateway and its API key/model/region configuration; a self-hosted local request that declares one without the gateway fails closed.
 - **Runtime limits.** The serving limits remain 262,144 tokens; Qwen 4's 1M context and 256K reasoning budget need a qualified model package, cache budget and deployment configuration before being exposed.
 - **Constrained decoding coverage.** The distributed XGrammar token-mask path now covers structured output and forced/allowed tool choice (see [distributed grammar-constrained decoding](2026-12-16-distributed-grammar-constrained-decoding.md)). Custom regex inputs and Lark grammars remain post-generation checks, and XGrammar ignores a few keywords (for example `not`) that TTDD's validator still enforces.
 

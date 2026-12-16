@@ -74,6 +74,42 @@
             { "id": "medium", "body": { "reasoning_effort": "medium" } },
             { "id": "xhigh", "body": { "reasoning_effort": "xhigh" } }
           ]
+        },
+        // Qwen Cloud is an optional upstream, not part of the local 4-node
+        // cluster. Start `ttdd serve` with TTDD_QWENCLOUD_API_KEY (or
+        // DASHSCOPE_API_KEY) to make this model and the hosted tools
+        // (web_search, web_extractor, code_interpreter, image search, ...)
+        // available. Requests for this model are forwarded to Qwen Cloud and
+        // incur Qwen Cloud charges; ordinary qwen3.8 requests stay local.
+        "qwen4-35b-a3b": {
+          "modelID": "qwen4-35b-a3b",
+          "name": "Qwen4-35B-A3B (Qwen Cloud; hosted tools)",
+          "body": {
+            "reasoning_effort": "high",
+            "enable_thinking": true,
+            "preserve_thinking": true
+          },
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image", "pdf", "video"],
+            "output": ["text"],
+            "temperature": true,
+            "reasoning": { "supported": true }
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "maxTokensField": "max_completion_tokens"
+          },
+          "limit": {
+            "context": 991000,
+            "output": 131072
+          },
+          "variants": [
+            { "id": "off", "body": { "enable_thinking": false } },
+            { "id": "low", "body": { "reasoning_effort": "low" } },
+            { "id": "high", "body": { "reasoning_effort": "high" } },
+            { "id": "xhigh", "body": { "reasoning_effort": "xhigh" } }
+          ]
         }
       }
     }

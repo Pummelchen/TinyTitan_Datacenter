@@ -732,6 +732,8 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
     public let reasoningEffort: String?
     /// Template knob: `false` renders a prompt without the scratchpad.
     public let enableThinking: Bool?
+    /// Qwen4 template knob: keep prior assistant reasoning in history.
+    public let preserveThinking: Bool?
     /// vLLM-style passthrough for any other `chat_template.jinja` variable.
     public let chatTemplateKwargs: [String: ChatTemplateValue]?
     public let temperature: Float?
@@ -763,6 +765,7 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         case maxCompletionTokens = "max_completion_tokens"
         case reasoningEffort = "reasoning_effort"
         case enableThinking = "enable_thinking"
+        case preserveThinking = "preserve_thinking"
         case chatTemplateKwargs = "chat_template_kwargs"
         case topP = "top_p"
         case topK = "top_k"
@@ -786,6 +789,7 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         stream: Bool?,
         reasoningEffort: String? = nil,
         enableThinking: Bool? = nil,
+        preserveThinking: Bool? = nil,
         chatTemplateKwargs: [String: ChatTemplateValue]? = nil,
         temperature: Float? = nil, topP: Float? = nil, topK: Int? = nil,
         minP: Float? = nil, presencePenalty: Float? = nil, repetitionPenalty: Float? = nil,
@@ -803,6 +807,7 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         self.stream = stream
         self.reasoningEffort = reasoningEffort
         self.enableThinking = enableThinking
+        self.preserveThinking = preserveThinking
         self.chatTemplateKwargs = chatTemplateKwargs
         self.temperature = temperature
         self.topP = topP
@@ -827,14 +832,14 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         self.seed = seed
     }
 
-    /// Template variables for this request. `preserve_thinking` is pinned on —
+    /// Template variables for this request. `preserve_thinking` defaults on —
     /// the model card's default — so prior assistant reasoning is rendered back
-    /// into the prompt instead of being dropped; `chat_template_kwargs` can still
-    /// turn it off.
+    /// into the prompt instead of being dropped. A top-level
+    /// `preserve_thinking` or `chat_template_kwargs` can turn it off.
     public var templateOptions: ChatTemplateOptions {
         var options = ChatTemplateOptions(
             enableThinking: enableThinking, reasoningEffort: reasoningEffort,
-            preserveThinking: true)
+            preserveThinking: preserveThinking ?? true)
         if let chatTemplateKwargs {
             options.merge(kwargs: chatTemplateKwargs)
         }
@@ -976,6 +981,10 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     /// can therefore guarantee the structural constraints used by the live
     /// streaming paths.
     var supportsTokenConstraints = false
+    /// Opt-in bridge for Qwen Cloud's provider-managed tools. Local requests
+    /// never use it unless the request selects a hosted tool or the configured
+    /// cloud model.
+    var qwenCloudGateway: QwenCloudGateway?
     let modelID: String
     let modelCreated: Int
     let modelCapabilities: OpenAIModelCapabilities?
@@ -1101,6 +1110,29 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 }
             }
         }
+        do {
+            if let plan = try QwenCloudRoutePlanner.plan(
+                method: method, path: path, body: body,
+                cloudModel: qwenCloudGateway?.configuration.model)
+            {
+                guard let gateway = qwenCloudGateway else {
+                    return errorResponse(
+                        503, "Service Unavailable",
+                        "Qwen Cloud hosted tools are not configured; set TTDD_QWENCLOUD_API_KEY or DASHSCOPE_API_KEY",
+                        type: "server_error")
+                }
+                do {
+                    return try gateway.forward(plan, writer: streamEventWriter)
+                } catch let error as QwenCloudGatewayError {
+                    return errorResponse(
+                        502, "Bad Gateway", error.description, type: "server_error")
+                }
+            }
+        } catch let error as QwenCloudGatewayError {
+            return errorResponse(400, "Bad Request", error.description)
+        } catch {
+            return errorResponse(400, "Bad Request", "invalid Qwen Cloud tool request")
+        }
         switch (method.uppercased(), path) {
         case ("GET", "/health"):
             return jsonResponse(200, "OK", ["status": "ok"])
@@ -1111,22 +1143,30 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             return errorResponse(503, "Service Unavailable", "cluster not ready", type: "service_unavailable")
         case ("GET", _) where path.hasPrefix("/v1/models/"):
             let requested = String(path.dropFirst("/v1/models/".count))
-            guard OpenAIModelIdentity.accepts(requested, configured: modelID) else {
+            let cloudInfo: OpenAIModelInfo? =
+                qwenCloudGateway?.configuration.model == requested
+                ? qwenCloudModelInfo() : nil
+            guard OpenAIModelIdentity.accepts(requested, configured: modelID) || cloudInfo != nil
+            else {
                 return errorResponse(
                     404, "Not Found", "model '\(requested)' does not exist", code: "model_not_found")
             }
-            let info = OpenAIModelInfo(
-                id: modelID, created: modelCreated,
-                modelCapabilities: modelCapabilities)
+            let info =
+                cloudInfo
+                ?? OpenAIModelInfo(
+                    id: modelID, created: modelCreated,
+                    modelCapabilities: modelCapabilities)
             guard let data = try? JSONEncoder().encode(info) else {
                 return errorResponse(500, "Internal Server Error", "failed to encode model")
             }
             return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: data)
         case ("GET", "/v1/models"):
-            let model = OpenAIModelInfo(
+            let local = OpenAIModelInfo(
                 id: modelID, created: modelCreated,
                 modelCapabilities: modelCapabilities)
-            guard let data = try? JSONEncoder().encode(OpenAIModelList(models: [model])) else {
+            var models = [local]
+            if let cloud = qwenCloudModelInfo() { models.append(cloud) }
+            guard let data = try? JSONEncoder().encode(OpenAIModelList(models: models)) else {
                 return errorResponse(500, "Internal Server Error", "failed to encode model list", type: "server_error")
             }
             return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: data)
@@ -1143,6 +1183,15 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         default:
             return errorResponse(404, "Not Found", "unknown route \(method) \(path)")
         }
+    }
+
+    private func qwenCloudModelInfo() -> OpenAIModelInfo? {
+        guard let gateway = qwenCloudGateway else { return nil }
+        return OpenAIModelInfo(
+            id: gateway.configuration.model,
+            created: modelCreated,
+            ownedBy: "qwencloud",
+            modelCapabilities: gateway.configuration.modelCapabilities)
     }
 
     private func handleCompletion(

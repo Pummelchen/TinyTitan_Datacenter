@@ -31,8 +31,11 @@ TTDD now loads the Qwen 4 `tokenizer-compat` layout, preserves protocol special
 tokens in generated text while still suppressing other controls, resolves both
 Qwen 3.8 and Qwen 4 effort spellings, accepts `developer` and the `reasoning`
 alias, sorts tool results by assistant call order before collecting media, and
-shims the Qwen 4 template's `call` identifier for swift-jinja. Regex custom
-grammars and hosted tools are unchanged. See [Qwen 4 35B tooling and TTDD
+shims the Qwen 4 template's `call` identifier for swift-jinja. The final pass
+adds first-class `preserve_thinking` and the opt-in Qwen Cloud gateway (see
+[Qwen4 cloud tools](2026-12-17-qwen4-cloud-tools-gateway.md)); local regex
+custom grammars remain post-validated and self-hosted execution of Qwen Cloud
+tools remains unavailable. See [Qwen 4 35B tooling and TTDD
 compatibility](2026-12-16-qwen4-tooling-compatibility.md) for the research,
 implementation details and remaining limits.
 
@@ -41,7 +44,7 @@ implementation details and remaining limits.
 - **OpenAI Chat Completions:** `tool_choice` accepts `auto`, `none`, `required` and a named function. `none` removes the tools from the prompt; a named function filters the offered definitions; `required` and a named function add an internal system directive. `parallel_tool_calls: false` caps the returned call list at one. Later passes replace the directive-only behavior with forced assistant prefixes, then with XGrammar structural-tag token masks.
 - **OpenAI Responses:** function tools are mapped to the Qwen tool template; `function_call` input items become assistant tool-call history, `function_call_output` becomes a tool message, responses emit `function_call` items, and streaming emits `response.function_call_arguments.*` events. `tool_choice` and `parallel_tool_calls` follow the Chat rules. Custom tools are added by the following hardening pass.
 - **Anthropic Messages:** assistant `tool_use` and `thinking` blocks are preserved in history; `tool_result` blocks become structured tool messages with their `tool_use_id`; `tool_choice` supports `auto`/`any`/`tool`/`none` and `disable_parallel_tool_use`. Forced choices use the assistant-prefill mechanism described below.
-- The server still does not execute tools. Clients supply the results. Built-in server tools (web search, file search, etc.) remain unsupported; legacy `functions`/`function_call` are handled by the hardening pass.
+- The server still does not execute function tools locally. Clients supply the results. Provider-managed built-in tools are forwarded to Qwen Cloud only when its opt-in gateway is configured; without a key they fail closed. Legacy `functions`/`function_call` are handled by the hardening pass.
 
 ## 2026-12-16 tool-calling hardening
 
@@ -68,7 +71,7 @@ implementation details and remaining limits.
 - **Durable Responses storage:** `previous_response_id` uses a bounded, TTL-limited on-disk store under Application Support by default (600/700 permissions) and is reconstructible by a new store/process. `TTDD_RESPONSE_STORE_DIR` relocates it, or `memory`/`off` restores process-local storage. Previous `instructions` remain intentionally uncarried.
 - **OpenAI namespaces and tool search:** Responses `namespace` tools are flattened to `namespace.function` model names, and function/custom output items restore `name` plus `namespace`; namespaced history input maps back. Client-executed `tool_search` is exposed as a model tool and returns `tool_search_call` items; `tool_search_output` contributes loaded tools to the same request. Server-executed `tool_search` is accepted and served by eager loading of all declared tools (no `tool_search_call` trace item).
 - **Tool-grammar and forced-choice enforcement:** forced `tool_choice` uses assistant prefill plus a distributed XGrammar structural-tag grammar; the adapters still reject a response with no call or an unknown call. Custom tools' regex grammars are compiled and checked after generation; invalid input fails the request. Lark grammars are still prompt-described only. This is token-level constrained decoding for the Qwen wrapper and parameter schema, with custom regex/Lark input left to the post-check.
-- **Unchanged from the previous pass:** Anthropic `thinking` signatures are HMAC-signed and verified and `redacted_thinking` is preserved as a marker; OpenAI hosted/server tools other than namespaces/tool-search (web search, file search, code interpreter, computer use, image generation, MCP) remain unsupported.
+- **Hosted tools:** a new opt-in Qwen Cloud gateway forwards Qwen Cloud's provider-managed tools (`web_search`, `web_extractor`, `code_interpreter`, image-search aliases, PDF parsing markers, MCP and file search where supported) and the configured cloud model, passing Qwen Cloud SSE/JSON through. Local self-hosted execution is still absent; other OpenAI hosted tools (computer use, image generation and provider-specific tools) remain unsupported. See [Qwen4 cloud tools](2026-12-17-qwen4-cloud-tools-gateway.md).
 
 ## Endpoints
 
@@ -102,7 +105,7 @@ implementation details and remaining limits.
 | `logprobs`, `top_logprobs` | ✓ | ✅ per-token content logprobs; streaming included |
 | `response_format` | ✓ (JSON mode / schema) | ✅ `text`, `json_object`, and `json_schema`; XGrammar token mask, extraction and strict validation |
 | `stream_options` (`.include_usage`) | ✓ | ✅ usage only when requested, in a final empty-choices chunk |
-| `tools`, `tool_choice` | ✓ | ✅ function and custom tools rendered; function output becomes `tool_calls[].function`, custom output becomes `tool_calls[].custom`; `finish_reason: tool_calls`. `tool_choice` supports `auto`/`none`/`required`/named function, `allowed_tools` and custom choices; named/required choices use assistant prefill plus XGrammar structural-tag/token masks and a missing/unknown call fails the response; regex custom grammars are validated after generation (Lark prompt-only) |
+| `tools`, `tool_choice` | ✓ | ✅ function and custom tools rendered; function output becomes `tool_calls[].function`, custom output becomes `tool_calls[].custom`; `finish_reason: tool_calls`. `tool_choice` supports `auto`/`none`/`required`/named function, `allowed_tools` and custom choices; named/required choices use assistant prefill plus XGrammar structural-tag/token masks and a missing/unknown call fails the response; regex custom grammars are validated after generation (Lark prompt-only). Qwen Cloud built-in declarations map to the opt-in cloud gateway |
 | `parallel_tool_calls` | ✓ | ✅ `false` caps returned calls at one |
 | `functions`, `function_call` | ✓ | ✅ legacy functions mapped to tools, `function_call` mapped to `tool_choice`, `function_call` history normalized; legacy responses use `function_call` and `finish_reason: function_call` |
 | `user`, `metadata`, `store` | ✓ | ❌ ignored (no storage) |
@@ -136,7 +139,7 @@ Decoded: `model`, `input` (text and item arrays), `instructions`,
 
 | Surface | TTDD |
 |---|---|
-| Function, custom, namespace and tool-search tools | ✅ mapped to the Qwen tool template; custom tools become a function with a string `input`; namespaces flatten to `namespace.function` and restore the namespace on output; client `tool_search` returns `tool_search_call` and accepts loaded `tool_search_output`; server `tool_search` is eager-loaded; other hosted tools are rejected with 400 |
+| Function, custom, namespace and tool-search tools | ✅ mapped to the Qwen tool template; custom tools become a function with a string `input`; namespaces flatten to `namespace.function` and restore the namespace on output; client `tool_search` returns `tool_search_call` and accepts loaded `tool_search_output`; server `tool_search` is eager-loaded. Qwen Cloud hosted tools use the opt-in gateway; without it they return a configuration error |
 | `tool_choice` | ✅ `auto`/`none`/`required`/named function, named custom, and `allowed_tools`; named/required choices use assistant prefill plus XGrammar token masks and a missing/unknown call fails the response |
 | `parallel_tool_calls` | ✅ `false` caps returned calls at one |
 | `max_tool_calls` | ✅ caps returned tool calls |
@@ -160,7 +163,7 @@ Decoded: `model`, `input` (text and item arrays), `instructions`,
 | `thinking` (`adaptive` / `disabled` / `between_tools`, `display: summarized\|omitted`) | ✓ | ⚠️ `disabled` turns the scratchpad off; adaptive/between_tools render as enabled; `display` ignored |
 | `output_config.effort` (`low\|medium\|high\|xhigh\|max`) | ✓ **the current control** | ✅ mapped to the template's low/medium/xhigh |
 | `output_config.format` (structured outputs) | ✓ | ✅ `json_object`/`json_schema` with XGrammar token mask and strict validation |
-| `tools`, `tool_choice` | ✓ | ✅ tools rendered; output returned as `tool_use` blocks. `tool_choice` supports `auto`/`any`/`tool`/`none`; forced choices use assistant prefill plus XGrammar token masks; `disable_parallel_tool_use` caps calls |
+| `tools`, `tool_choice` | ✓ | ✅ tools rendered; output returned as `tool_use` blocks. `tool_choice` supports `auto`/`any`/`tool`/`none`; forced choices use assistant prefill plus XGrammar token masks; `disable_parallel_tool_use` caps calls. Server-side `web_search`/`web_fetch` declarations route to the opt-in Qwen Cloud gateway |
 | `cache_control` markers | ✓ | ❌ ignored (the server's own prefix cache still applies) |
 | `metadata`, `service_tier`, `container`, `inference_geo`, `speed`, `diagnostics`, `user_profile_id`, `workspace_id` | ✓ | ❌ ignored / N/A |
 | content blocks: `text`, `image` (base64), `document` (base64/text) | ✓ | ✅ |
@@ -221,9 +224,11 @@ Still open:
   grammars are finite (default 8, hard 32).
 - Responses and Anthropic now emit complete tool items live, but partial
   per-token XML argument deltas are still held until the call block closes.
-  OpenAI Responses hosted/server tools (web search, file search, code
-  interpreter, computer use, image generation and MCP) remain unsupported; only
-  namespaces and client/eager tool search are handled.
+  Qwen Cloud hosted tools (web search/extraction, code interpreter, image search
+  aliases, PDF content parsing, MCP and file search where Qwen Cloud supports
+  them) are available only through the opt-in Qwen Cloud gateway; local
+  self-hosted execution and other OpenAI hosted/server tools (computer use,
+  image generation and provider-specific tools) remain unsupported.
 - Responses `previous_response_id` storage is durable locally but process-owned
   (no shared/multi-node store), and previous `instructions` are intentionally not
   carried. Tool-search trace items are not included in stored response chains.

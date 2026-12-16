@@ -13,8 +13,9 @@ import Runtime
 /// Scope: text, image, PDF and video input. Function tools and Responses custom
 /// tools are mapped onto the Qwen tool-call template and emitted back in each
 /// protocol's shape; the cluster does not execute tools. Remote media URLs are
-/// fetched with public-address and size limits. Server-side built-in tools remain
-/// unavailable and fail with a spec-shaped error.
+/// fetched with public-address and size limits. Server-side built-in tools are
+/// forwarded to Qwen Cloud when that opt-in gateway is configured; otherwise
+/// they fail with a spec-shaped error instead of silently running locally.
 /// SSE framing shared by the Responses and Anthropic streaming emitters.
 private func protocolSSEFrame(event: String, object: [String: Any]) -> Data {
     let body =
@@ -822,6 +823,7 @@ extension OpenAIClusterRouter {
         let input: Input?
         let maxOutputTokens: Int?
         let stream: Bool?
+        let preserveThinking: Bool?
         let store: Bool?
         let temperature: Double?
         let topP: Double?
@@ -855,6 +857,7 @@ extension OpenAIClusterRouter {
         enum CodingKeys: String, CodingKey {
             case model, instructions, input, stream, store, temperature, truncation, metadata
             case maxOutputTokens = "max_output_tokens"
+            case preserveThinking = "preserve_thinking"
             case topP = "top_p"
             case previousResponseID = "previous_response_id"
             case parallelToolCalls = "parallel_tool_calls"
@@ -1296,7 +1299,7 @@ extension OpenAIClusterRouter {
             var templateOptions = ChatTemplateOptions(
                 enableThinking: toolCallPrefill == nil,
                 reasoningEffort: anthropicEffort(request.reasoning?.effort),
-                preserveThinking: true)
+                preserveThinking: request.preserveThinking ?? true)
             templateOptions.tools = templateTools
             if generationConstraint?.constrainsStructuredOutput == true {
                 templateOptions.enableThinking = false
@@ -1635,6 +1638,7 @@ extension OpenAIClusterRouter {
         }
         let maxTokens: Int?
         let stream: Bool?
+        let preserveThinking: Bool?
         let stopSequences: [String]?
         let temperature: Float?
         let topP: Float?
@@ -1646,6 +1650,7 @@ extension OpenAIClusterRouter {
 
         enum CodingKeys: String, CodingKey {
             case model, system, messages, stream, temperature, thinking
+            case preserveThinking = "preserve_thinking"
             case maxTokens = "max_tokens"
             case stopSequences = "stop_sequences"
             case topP = "top_p"
@@ -2058,7 +2063,7 @@ extension OpenAIClusterRouter {
             var templateOptions = ChatTemplateOptions(
                 enableThinking: thinkingOff || toolCallPrefill != nil ? false : true,
                 reasoningEffort: anthropicEffort(request.outputConfig?.effort),
-                preserveThinking: true)
+                preserveThinking: request.preserveThinking ?? true)
             templateOptions.tools = toolSpecs
             if generationConstraint?.constrainsStructuredOutput == true {
                 templateOptions.enableThinking = false
@@ -2324,7 +2329,7 @@ extension OpenAIClusterRouter {
         var templateOptions = ChatTemplateOptions(
             enableThinking: thinkingOff ? false : true,
             reasoningEffort: anthropicEffort(request.outputConfig?.effort),
-            preserveThinking: true)
+            preserveThinking: request.preserveThinking ?? true)
         templateOptions.tools = toolSpecs
         let prompt: String
         do {

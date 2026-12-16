@@ -802,6 +802,66 @@ final class OpenAIServerTests: XCTestCase {
             try options?.additionalContext()["preserve_thinking"] as? Bool, true)
     }
 
+    func testPreserveThinkingTopLevelReachesChatAndResponsesTemplates() throws {
+        var chatOptions: ChatTemplateOptions?
+        let chatRouter = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, options in
+                chatOptions = options
+                return "p"
+            },
+            generateText: { _, _ in ("ok", 1, 1) })
+        let chatBody = Data(
+            """
+            {"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"hi"}],
+             "preserve_thinking":false}
+            """.utf8)
+        XCTAssertEqual(
+            chatRouter.handle(
+                method: "POST", path: "/v1/chat/completions", body: chatBody
+            ).statusCode, 200)
+        XCTAssertEqual(chatOptions?.preserveThinking, false)
+        XCTAssertEqual(
+            try chatOptions?.additionalContext()["preserve_thinking"] as? Bool, false)
+
+        var responsesOptions: ChatTemplateOptions?
+        let responsesRouter = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, options in
+                responsesOptions = options
+                return "p"
+            },
+            generateText: { _, _ in ("ok", 1, 1) })
+        let responsesBody = Data(
+            """
+            {"model":"qwen3.8-flash-next","input":"hi","preserve_thinking":false}
+            """.utf8)
+        XCTAssertEqual(
+            responsesRouter.handle(
+                method: "POST", path: "/v1/responses", body: responsesBody
+            ).statusCode, 200)
+        XCTAssertEqual(responsesOptions?.preserveThinking, false)
+    }
+
+    func testPreserveThinkingTopLevelReachesAnthropicTemplate() throws {
+        var captured: ChatTemplateOptions?
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, options in
+                captured = options
+                return "p"
+            },
+            generateText: { _, _ in ("ok", 1, 1) })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":32,
+             "messages":[{"role":"user","content":"hi"}],"preserve_thinking":false}
+            """.utf8)
+        XCTAssertEqual(
+            router.handle(method: "POST", path: "/v1/messages", body: body).statusCode, 200)
+        XCTAssertEqual(captured?.preserveThinking, false)
+    }
+
     func testTemplatedPromptThatPrefillsThinkStartsInReasoning() throws {
         // The Qwen chat template ends the assistant turn with `<think>\n`, so the
         // completion contains only the closing tag.

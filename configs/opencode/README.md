@@ -14,7 +14,7 @@ terminal-only preferences (theme, keybinds, input) and is not shipped here.
 
 | File | Purpose |
 |---|---|
-| [`opencode.jsonc`](opencode.jsonc) | The `ttdd` provider, the `qwen3.8-flash-next` model, its nine sampling defaults and the four effort variants |
+| [`opencode.jsonc`](opencode.jsonc) | The `ttdd` provider, the local `qwen3.8-flash-next` model with its sampling defaults and effort variants, and the optional Qwen Cloud `qwen4-35b-a3b` model |
 
 ## Install
 
@@ -22,6 +22,7 @@ terminal-only preferences (theme, keybinds, input) and is not shipped here.
 mkdir -p ~/.config/opencode
 cp configs/opencode/opencode.jsonc ~/.config/opencode/opencode.jsonc
 opencode models | grep ttdd        # -> ttdd/qwen3.8-flash-next
+opencode models | grep qwen4       # -> ttdd/qwen4-35b-a3b when Qwen Cloud is enabled
 ```
 
 - macOS and Linux use `~/.config/opencode/`; if `XDG_CONFIG_HOME` is set, use
@@ -64,6 +65,36 @@ opencode run -m ttdd/qwen3.8-flash-next --file photo.jpg "name the subject"
 - The model is served as `qwen3.8-flash-next`; the older
   `qwen3.8-flash-next-hybrid` ID is still accepted by the server, but it is not a
   catalog ID here.
+
+## Optional Qwen Cloud upstream
+
+`qwen4-35b-a3b` is not served by the four-node local model. The server advertises
+it only when it is started with a Qwen Cloud key (`TTDD_QWENCLOUD_API_KEY` or
+`DASHSCOPE_API_KEY`); requests for that model, and requests for any model that
+declare Qwen Cloud hosted tools, are forwarded to Qwen Cloud. The optional
+`TTDD_QWENCLOUD_BASE_URL`, `TTDD_QWENCLOUD_ANTHROPIC_BASE_URL` and
+`TTDD_QWENCLOUD_MODEL` variables select the region/model. Hosted-tool requests
+incur Qwen Cloud search, image, parsing and token charges and send the request
+content to Qwen Cloud. The TTDD endpoint has no authentication, so do not expose
+it to an untrusted network while a cloud key is configured.
+
+The hosted surfaces are:
+
+- Responses API: `web_search`, `web_extractor`, `code_interpreter`,
+  `web_search_image` (`t2i_search` alias), `image_search` (`i2i_search` alias),
+  `mcp`, `file_search`, and a `pdf_parsing` compatibility marker (Qwen Cloud
+  parses PDF content supplied through `input_file`; the marker is not forwarded
+  as a tool).
+- Anthropic Messages API: `web_search`/`web_search_20250305`,
+  `web_fetch`/`web_fetch_20250910`, and the same `pdf_parsing` marker. If a
+  client sends web fetch/extraction without web search, the gateway adds the
+  required `web_search_20250305` companion and the Qwen Cloud client-identifier
+  text in `system`.
+- Chat Completions: `code_interpreter` and `web_search` built-in declarations
+  are translated to Qwen Cloud's `enable_code_interpreter` and `enable_search`
+  request flags; explicit top-level flags are forwarded unchanged. Other hosted
+  tools are rejected with a 400 because Qwen Cloud exposes them only on the
+  Responses or Anthropic interfaces.
 
 ## Limits worth knowing
 

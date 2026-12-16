@@ -1394,6 +1394,18 @@ public enum ServeCommand {
                 )
                 router.applyConstraint = { constraintBox.set($0) }
                 router.supportsTokenConstraints = grammarEngine != nil
+                do {
+                    if let cloud = try QwenCloudGatewayConfiguration.fromEnvironment() {
+                        router.qwenCloudGateway = QwenCloudGateway(configuration: cloud)
+                        FileHandle.standardError.write(
+                            Data(
+                                "Qwen Cloud gateway enabled for model \(cloud.model); hosted-tool and cloud-model requests are forwarded to \(cloud.openAIBaseURL.absoluteString)\n"
+                                    .utf8))
+                    }
+                } catch {
+                    FileHandle.standardError.write(
+                        Data("Qwen Cloud gateway disabled: \(error)\n".utf8))
+                }
                 server = try OpenAIHTTPServer(host: options.host, port: options.port, router: router)
             } catch {
                 try lifecycle.fail(error)
