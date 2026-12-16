@@ -1,10 +1,10 @@
 # ANE decode proof-of-concept — 2026-12-16
 
-Preliminary round of the decode ANE proof-of-concept. The question is whether
-ANE work can overlap the GPU routed-MoE decode phase enough to reduce
-milliseconds per token. This round profiles the current decode path, exports
-batch-1 shared-expert artifacts, and tests fused shared-expert artifacts. No
-runtime decode integration is claimed.
+The decode ANE proof-of-concept. The question is whether ANE work can overlap
+the GPU routed-MoE decode phase enough to reduce milliseconds per token. The
+POC profiles the current decode path, exports batch-1 shared-expert artifacts,
+tests fused shared-expert artifacts, and measures one- and split-command-buffer
+overlap schedules. No production decode integration is claimed.
 
 ## Current decode profile
 
@@ -41,17 +41,33 @@ per-model latency is dispatch-bound at about 0.19 ms. Three models per layer
 make the unfused ANE stage slower than the whole GPU shared stage.
 
 The fast single-linear fusion is the only result with real performance
-headroom, but it **fails the FP16 parity tolerance** against the already
-qualified separate ANE models: 10 of 385 outputs exceed the bound, with a
-worst value 1.91× the tolerance (gate max abs diff 0.00366, up 0.00305).
-The parity-exact three-linear graph has zero mismatches but costs 0.215 ms/layer
-and therefore is not faster than the GPU shared stage. A fused gate+up-only
-model has the same parity failure.
+headroom. Its intermediate gate/up outputs differ from the separately qualified
+ANE models on 10 of 385 values (worst 1.91× the FP16 tolerance), but the
+**final shared MLP output** produced through the GPU SwiGLU/down/scale path
+matches the GPU baseline with max abs diff **0.000004**. The three-linear graph
+has exact intermediate parity but costs 0.215 ms/layer and is not faster than
+the GPU shared stage.
 
-If the single-linear parity problem were solved, the shared stage could
-theoretically save about **1.4 ms/token** sequentially, or up to **3.4 ms/token**
-of GPU gate/up work if fully hidden behind routed MoE. Those are upside bounds,
-not measured end-to-end results.
+### Overlap scheduling
+
+One layer, rank 0, real package weights and real routed-expert slices, ten
+routes, batch 1:
+
+| Schedule | per layer |
+| --- | ---: |
+| GPU routed + shared in one command buffer (baseline) | **0.3360 ms** |
+| GPU routed only | 0.2815 ms |
+| Fused ANE gate/up/scalar only | 0.0632 ms |
+| GPU shared SwiGLU/down only | 0.1250 ms |
+| Naive split command-buffer overlap | 0.4313 ms |
+| One command buffer with host-event wait for ANE | **0.3480 ms** |
+
+The one-command-buffer schedule keeps parity (max abs diff 0.000004) but is
+**0.012 ms/layer slower** than the GPU baseline, about +0.58 ms/token if scaled
+to all 48 layers. The naive split schedule is much worse. The overlap hypothesis
+is therefore not a win: the GPU's combined routed+shared path already hides
+the shared stage well, while the ANE prediction and host-event handoff cost
+about as much as the GPU shared work they would replace.
 
 ### Dense QSA/GDN projections
 
@@ -73,14 +89,16 @@ the profiled wall), so it cannot solve the main decode limit by itself.
 
 1. Batch-1 ANE dispatch is the dominant per-model cost; simply switching the
    shared or dense projections to ANE is slower.
-2. A fast one-GEMM shared fusion is possible, but its FP16 output rounding
-   violates the current parity bound; a correctness-preserving fusion is slower
-   than the GPU stage.
+2. A fast one-GEMM shared fusion exists and its final shared output passes GPU
+   parity, but overlapping it with routed MoE still loses to the GPU’s single
+   combined command buffer.
 3. The decode bottleneck is also host/ring/expert-I/O heavy; ANE can at most
    remove part of the GPU compute share.
-4. The next useful test is whether a different fused layout/precision can keep
-   the one-GEMM speed while meeting parity, or whether the LM head—one large
-   GEMM with a single dispatch—is the better ANE target.
+4. The overlap hypothesis is closed for shared-expert gate/up. Dense QSA/GDN
+   projections are sequential and unfused are slower; the LM head is a
+   remaining untested candidate, but its GPU stage is only 1.97 ms/token and it
+   has no same-token overlap opportunity. No decode integration is recommended
+   from this proof-of-concept.
 
 ## Evidence
 
@@ -91,5 +109,6 @@ the profiled wall), so it cannot solve the main decode limit by itself.
 - [Fused single-linear timing](../../benchmark/results/2026-12-16/ane-decode-poc-r1/fused-shared-b1.jsonl)
 - [Fused graph timing](../../benchmark/results/2026-12-16/ane-decode-poc-r1/fused-shared-graph-b1.jsonl)
 - [Fused validation](../../benchmark/results/2026-12-16/ane-decode-poc-r1/fused-shared-single-validation.txt)
+- [Overlap schedule](../../benchmark/results/2026-12-16/ane-decode-poc-r1/overlap-schedule.txt)
 - [QSA/GDN model timings](../../benchmark/results/2026-12-16/ane-decode-poc-r1/ane-prefill-15-artifacts.jsonl)
 - [Summary JSON](../../benchmark/results/2026-12-16/ane-decode-poc-r1/summary.json)

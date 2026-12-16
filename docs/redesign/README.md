@@ -8,7 +8,7 @@ Current state: `main` as of 2026-12-12 (the promoted-bf16 dispatch layer landed 
 
 ## Current (V3 — 2026-11-29)
 
-- **[ANE decode proof-of-concept (2026-12-16)](2026-12-16-ane-decode-poc.md)** — decode profile, batch-1 shared-expert ANE/GPU timings, and the fused-shared parity-versus-speed tradeoff; preliminary, no decode integration yet.
+- **[ANE decode proof-of-concept (2026-12-16)](2026-12-16-ane-decode-poc.md)** — decode profile, batch-1 shared-expert ANE/GPU timings, and the fused-shared overlap schedule; no decode integration is recommended.
 - **[OpenCode CLI qualification (2026-12-12)](2026-12-12-opencode-cli-qualification.md)** — end-to-end 6,571-token agent prompt (518.9 s prefill, 9,750 tokens at 6.30 tok/s, 10 chapters, no `<think>` leak) and the required `chunkTimeout: false` provider setting.
 - **[Sampling across a sharded vocabulary (2026-12-12)](2026-12-12-sampling.md)** — how temperature/top-p/top-k/penalties/logit_bias became real: per-rank local top-k, a fixed-width ring all-gather, a stateless seeded draw so all four ranks pick the same token, a kind-2 control frame for `serve`, and the untouched greedy path the reference gate measures.
 - **[OpenAI and Anthropic API conformance (2026-12-12)](2026-12-12-openai-anthropic-conformance.md)** — the current published schemas against what the server decodes, endpoint by endpoint, with the four gaps that break clients (`max_completion_tokens`, `stop`, `/v1/models/{id}`, Anthropic `output_config.effort`).
