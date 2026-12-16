@@ -12,7 +12,7 @@ The monitor has two switchable views:
   (`● 0.8 ms`), followed by GPU, ANE, P-CPU, E-CPU, RAM, SSD, TB4Net, PREFILL, DECODE and
   SWAP rows. At the target 134×38 terminal each card is 14 rows high with ten
   content rows, with bright group-separator rules after ANE, E-CPU, TB4Net
-  and DECODE; additional terminal height is distributed as group gaps after
+  and DECODE (omitted in the monochrome theme); additional terminal height is distributed as group gaps after
   ANE, after E-CPU, after TB4Net and before SWAP. P-CPU and E-CPU are
   adjacent. No TTDD state/age row is rendered. PREFILL and DECODE display only
   an integer token rate or `-` with aligned `tok/s` units. Each gauge has 20
@@ -52,6 +52,15 @@ theme also uses truecolor black and one truecolor green instead of ANSI palette
 codes; macOS Terminal flashed repeatedly when that theme used ANSI 92/40, while
 the truecolor layout theme did not. Together these avoid whole-screen flashes on
 the one-second refresh.
+
+The monochrome theme also omits the group-separator underlines. In the color
+theme those rules use colon-form `SGR 58`; the semicolon form `58;2;…` was parsed
+by Terminal.app as `SGR 2` (faint), which made some filled gauge cells render as
+a second, darker green. `Terminal.draw` now emits `SGR 0` plus the frame
+background at the start of every line, both in full frames and incremental
+updates, so no intensity or underline state can leak from one changed line to
+another. With the monochrome theme active, neon frames contain only foreground
+`#39FF14`; no `SGR 2`, `SGR 4`, or `SGR 58` remains.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
 or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v19`, with
