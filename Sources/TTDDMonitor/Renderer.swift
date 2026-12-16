@@ -911,12 +911,14 @@ enum MonitorRenderer {
             let parameters = String(parameterView).split(separator: ";").map(String.init)
             if parameters.count >= 5,
                 ["38", "48", "58"].contains(parameters[0]),
-                parameters[1] == "2",
-                let red = Int(parameters[2]),
-                let green = Int(parameters[3]),
-                let blue = Int(parameters[4]),
-                let mapped = neonGreenColor(red: red, green: green, blue: blue)
+                parameters[1] == "2"
             {
+                // The classic monitor theme is strictly two colors: the
+                // terminal/card background is black and every foreground,
+                // rule, border and gauge uses the same neon green.
+                let mapped = parameters[0] == "48"
+                    ? MonitorRGB(r: 0, g: 0, b: 0)
+                    : MonitorRGB(r: 57, g: 255, b: 20)
                 let replacement =
                     "\u{1B}[\(parameters[0]);2;\(mapped.r);\(mapped.g);\(mapped.b)m"
                 for scalar in replacement.unicodeScalars {
@@ -929,29 +931,7 @@ enum MonitorRenderer {
             }
             index = end + 1
         }
-        return String(output)
-    }
-
-    private static func neonGreenColor(red: Int, green: Int, blue: Int) -> MonitorRGB? {
-        switch (red, green, blue) {
-        case (16, 22, 36): return MonitorRGB(r: 0, g: 0, b: 0)
-        case (48, 56, 72): return MonitorRGB(r: 27, g: 122, b: 53)
-        case (169, 178, 203): return MonitorRGB(r: 57, g: 255, b: 20)
-        case (155, 173, 193): return MonitorRGB(r: 34, g: 197, b: 94)
-        case (236, 238, 242): return MonitorRGB(r: 125, g: 255, b: 138)
-        case (229, 231, 240): return MonitorRGB(r: 57, g: 255, b: 20)
-        case (149, 157, 172): return MonitorRGB(r: 34, g: 197, b: 94)
-        case (159, 166, 175): return MonitorRGB(r: 31, g: 157, b: 74)
-        case (127, 162, 207): return MonitorRGB(r: 57, g: 255, b: 20)
-        case (146, 233, 163): return MonitorRGB(r: 57, g: 255, b: 20)
-        case (84, 225, 240): return MonitorRGB(r: 24, g: 255, b: 160)
-        case (77, 196, 185): return MonitorRGB(r: 0, g: 230, b: 118)
-        case (206, 175, 241): return MonitorRGB(r: 124, g: 255, b: 196)
-        case (244, 199, 113): return MonitorRGB(r: 180, g: 255, b: 92)
-        case (85, 91, 103): return MonitorRGB(r: 18, g: 53, b: 31)
-        case (240, 140, 140): return MonitorRGB(r: 255, g: 77, b: 77)
-        default: return nil
-        }
+        return String(output).replacingOccurrences(of: "░", with: "□")
     }
 
     private static func visibleWidth(_ text: String) -> Int {
