@@ -67,7 +67,7 @@ func usage() -> String {
       h                        HISTORY view (large 5-minute vertical chart)
       1-7                      HISTORY metric: 1 P-CPU, 2 E-CPU, 3 GPU, 4 TB4Net, 5 SSD, 6 ANE, 7 RAM
       r                        clear history
-      t                        toggle color / black-neon-green theme
+      t                        toggle black-neon-green / truecolor theme
       q, Esc                   quit
     """
 }
@@ -232,7 +232,7 @@ func runMonitor(_ options: MonitorOptions) throws {
     // rendered frame already has remote-node data where available.
     collector.poll(sequence: sequence)
     sequence = sequence == UInt32.max ? 1 : sequence + 1
-    var theme: MonitorTheme = .color
+    var theme: MonitorTheme = .neonGreen
     let terminal = Terminal()
     terminal.setBackground(
         backgroundColor: theme.terminalBackgroundEscape,

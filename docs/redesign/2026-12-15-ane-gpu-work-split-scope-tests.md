@@ -217,3 +217,23 @@ The remaining larger Scope 2 candidates are QSA/GDN projections, routed gate/up
 and HC/shared down; each still needs artifact/runtime integration and an overlap
 design. The cold-request ANE term is removed for the S40 path, but the
 max-prefill objective remains open.
+
+## Paired S40 re-check after cold fallback (2026-12-16)
+
+The earlier S40 warm gain was measured before the cold-request policy. A fresh
+interleaved run on the installed service (three requests per arm, warm value =
+third request, alternating order) was run to re-derive the effect:
+
+| Pair | Arm order | GPU warm ms | S40 warm ms | Δ S40 − GPU |
+| --- | --- | ---: | ---: | ---: |
+| 1 | GPU, S40 | 4212.52 | 4528.01 | +315.49 |
+| 2 | S40, GPU | 4366.12 | 5243.12 | +877.00 |
+| 3 | GPU, S40 | 4604.45 | 4688.50 | +84.05 |
+
+GPU mean 4394.36 ms; S40 mean 4819.88 ms; mean paired Δ **+425.51 ms**
+(S40 slower). All 18 responses (six arms × three requests) had the same
+generated reasoning hash (`313f671a59c452e4`), so the output was invariant.
+The GPU warm spread was 392 ms, and the +877 ms S40 pair is an outlier, but S40
+lost all three pairs, including the smallest at +84 ms. The first-request GPU
+fallback behavior is unchanged and correct; the earlier ~2.2% warm gain is not
+reproduced on this build. S40 is not currently a supported prefill win.

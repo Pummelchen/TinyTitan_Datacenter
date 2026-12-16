@@ -32,15 +32,15 @@ empty gauge cells `#555B67`. The interactive terminal background is forced to
 the same `#090F17` value, including the terminal window default via OSC 11,
 and restored on exit.
 
-Pressing `t` toggles the classic two-color black/neon-green theme: both the
-terminal and card backgrounds become truecolor black (`#000000`), and every
+The monitor starts in the classic two-color black/neon-green theme: both the
+terminal and card backgrounds are truecolor black (`#000000`), and every
 foreground, rule, card border, gauge fill and status uses one truecolor neon
 green (`#39FF14`). Bold is removed in this mode, so titles, labels and gauge
 values do not acquire a second green intensity. Empty gauge cells are outlined
 `□` (filled cells remain `■`), matching the older minimal monitor rather than
-the default dotted `░` cells. No red, amber, or additional green shades remain.
-Pressing `t` again returns to the truecolor layout theme. The footer advertises
-the key as `[t] Theme`.
+the dotted `░` cells. No red, amber, or additional green shades remain.
+Pressing `t` switches to the truecolor layout theme and back. The footer
+advertises the key as `[t] Theme`.
 
 The renderer keeps a previous-frame snapshot in `Terminal`; after the first
 frame it emits only lines whose content changed, so the one-second refresh does
@@ -245,7 +245,7 @@ Useful options:
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 
 Keys: `n` selects NOW; `h` selects HISTORY; `1`–`7` select the HISTORY metric;
-`t` toggles the truecolor and black/neon-green themes;
+`t` toggles the default black/neon-green theme and the truecolor layout theme;
 `r` clears the five-minute histories; `q` or Escape quits. The app uses the
 alternate screen and restores the terminal on exit.
 
