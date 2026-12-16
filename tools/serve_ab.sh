@@ -95,7 +95,7 @@ echo "== request =="
 # campaign workload; the chat path templates it to 64 tokens and is not comparable.
 # TTDD_AB_CHAT=1 selects the chat path for the sustained Class B workload.
 ENDPOINT="/v1/completions"
-BODY="{\"model\":\"$MODEL\",\"prompt\":\"$PROMPT\",\"max_tokens\":$MAX_TOKENS,\"stream\":false"
+BODY="{\"model\":\"$MODEL\",\"prompt\":\"$PROMPT\",\"max_tokens\":$MAX_TOKENS,\"stream\":false}"
 if [[ -n ${TTDD_AB_CHAT:-} ]]; then
   ENDPOINT="/v1/chat/completions"
   BODY="{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"$PROMPT\"}],\"max_tokens\":$MAX_TOKENS,\"stream\":false}"
