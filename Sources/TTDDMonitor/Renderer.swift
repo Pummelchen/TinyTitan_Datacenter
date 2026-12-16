@@ -111,7 +111,7 @@ private struct MonitorRGB {
 
 private enum MonitorPalette {
     static let card = MonitorRGB(r: 16, g: 22, b: 36)
-    static let cardBorder = MonitorRGB(r: 48, g: 56, b: 72)
+    static let cardBorder = MonitorRGB(r: 0, g: 0, b: 0)
     static let rule = MonitorRGB(r: 169, g: 178, b: 203)
     static let cardRule = MonitorRGB(r: 155, g: 173, b: 193)
     static let title = MonitorRGB(r: 236, g: 238, b: 242)
@@ -939,7 +939,14 @@ enum MonitorRenderer {
                 let replacement: String
                 switch parameters[0] {
                 case "48": replacement = "\u{1B}[48;2;0;0;0m"
-                case "38": replacement = "\u{1B}[38;2;57;255;20m"
+                case "38":
+                    // Keep explicit black foregrounds (the node-card border)
+                    // black instead of painting them neon green.
+                    let isBlack = parameters[2] == "0" && parameters[3] == "0"
+                        && parameters[4] == "0"
+                    replacement = isBlack
+                        ? "\u{1B}[38;2;0;0;0m"
+                        : "\u{1B}[38;2;57;255;20m"
                 default: replacement = "\u{1B}[58;2;57;255;20m"
                 }
                 for scalar in replacement.unicodeScalars {

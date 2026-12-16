@@ -9,13 +9,14 @@ The monitor has two switchable views:
 
 - **NOW**: a 2×2 grid of rounded, translucent-looking dark cards. Each card
   has a `nodeN • SSH` or `nodeN • TB4` header and a green latency status
-  (`● 0.8 ms`), followed by GPU, ANE, P-CPU, E-CPU, RAM, SSD, TB4Net, PREFILL, DECODE and
-  SWAP rows. At the target 134×38 terminal each card is 14 rows high with ten
+  (`● 0.8 ms`), followed by GPU, ANE, P-CPU, E-CPU, RAM, SSD, TB4Net, Cluster Prefill,
+  Cluster Decode and Swap rows. At the target 134×38 terminal each card is 14 rows high with ten
   content rows, with bright group-separator rules after ANE, E-CPU, TB4Net
-  and DECODE (omitted in the monochrome theme); additional terminal height is distributed as group gaps after
-  ANE, after E-CPU, after TB4Net and before SWAP. P-CPU and E-CPU are
-  adjacent. No TTDD state/age row is rendered. PREFILL and DECODE display only
-  an integer token rate (or `0` when idle) with aligned `tok/s` units. Each gauge has 20
+  and Cluster Decode (omitted in the monochrome theme); additional terminal height is distributed as group gaps after
+  ANE, after E-CPU, after TB4Net and before Swap. P-CPU and E-CPU are
+  adjacent. No TTDD state/age row is rendered. Cluster Prefill and Cluster Decode
+  use 20-cell bars with a temporary 20 tok/s maximum and the real numeric tok/s
+  rate at the right (or `0` when idle). Each gauge has 20
   cells (filled count is ceil(ratio × 20)), no brackets, and a right-aligned
   integer percentage; CPU/GPU/ANE power readouts are not displayed.
 - **HISTORY**: a large vertical-bar chart of the last five minutes for one
@@ -24,7 +25,7 @@ The monitor has two switchable views:
   ANE, or RAM. Percentage readouts are whole integers.
 
 The visual palette is truecolor: global background `#090F17`, card background
-`#101624`, card border `#303848`, summary rules `#A9B2CB`, card rules
+`#101624`, card border `#000000` (black), summary rules `#A9B2CB`, card rules
 `#9BADC1`, primary text `#ECEEF2`/`#E5E7F0`, secondary `#959DAC`, muted
 `#9FA6AF`, header labels `#7FA2CF`, green `#92E9A3`, GPU cyan `#54E1F0`,
 ANE/TB4 teal `#4DC4B9`, CPU lavender `#CEAFF1`, RAM/SSD amber `#F4C771`, and
@@ -34,8 +35,9 @@ and restored on exit.
 
 The monitor starts in the classic two-color black/neon-green theme: both the
 terminal and card backgrounds are truecolor black (`#000000`), and every
-foreground, rule, card border, gauge fill and status uses one truecolor neon
-green (`#39FF14`). Bold is removed in this mode, so titles, labels and gauge
+foreground, rule, gauge fill and status uses one truecolor neon green
+(`#39FF14`); card borders stay black so the node boxes have no visible outer
+outline. Bold is removed in this mode, so titles, labels and gauge
 values do not acquire a second green intensity. Empty gauge cells are outlined
 `□` (filled cells remain `■`), matching the older minimal monitor rather than
 the dotted `░` cells. No red, amber, or additional green shades remain.
@@ -63,11 +65,11 @@ another. With the monochrome theme active, neon frames contain only foreground
 `#39FF14`; no `SGR 2`, `SGR 4`, or `SGR 58` remains.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v42`, with
+or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v43`, with
 the live dot, `N/4 ONLINE` and poll interval at the right; the second rule
 carries `NODE`, `TRANSPORT`, `HISTORY`, `TB4 MAX` and `SSD MAX`. The footer
 shows `[n] Now  [h] 5m History  [r] Reset  [q] Quit  [t] Theme` and
-`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v42`. The
+`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v43`. The
 per-node agent supervisors use a loopback SSH launch (not telemetry); that
 workaround is described below.
 
@@ -175,8 +177,9 @@ A metrics snapshot is used only when all of the following hold:
 - its state is `prefill` or `decode` (an active request).
 
 A fresh idle file from a live service is not shown: when no request is active
-the renderer displays `0 tok/s`, and the last request's rates do not persist in the
-PREFILL/DECODE lines. During prefill DECODE is `0 tok/s`; during decode both the
+the renderer displays `0` in the Cluster Prefill/Cluster Decode bars, and the
+last request's rates do not persist. During prefill Cluster Decode is `0`;
+during decode both the
 current decode rate and the completed prefill rate are shown. Dead processes
 and stale files are ignored even if the file is syntactically valid.
 
@@ -219,8 +222,8 @@ tools/build_ttdd_monitor.sh
 
 That script increments `MonitorVersion.current` before compiling and verifies
 `ttdd-monitor --version`. A bare `swift build --product ttdd-monitor` is not the
-supported path: it would silently ship a stale `vNN`. This build is `v42`:
-`v19` was the last pre-refresh build, and the 23 monitor revisions since then
+supported path: it would silently ship a stale `vNN`. This build is `v43`:
+`v19` was the last pre-refresh build, and the 24 monitor revisions since then
 advance it one per build.
 
 Install on the nodes as `~/Downloads/TTDD/bin/ttdd-monitor`. The agents on
@@ -250,7 +253,7 @@ Useful options:
 | `--once` | off | print one colored frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
-| `--version` | — | print `TTDD Monitor v42` and exit |
+| `--version` | — | print `TTDD Monitor v43` and exit |
 | `--no-color` | off | strip all ANSI color/background styling |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 
