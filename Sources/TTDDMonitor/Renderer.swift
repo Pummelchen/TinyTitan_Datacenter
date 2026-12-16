@@ -167,6 +167,8 @@ private struct HistorySpec {
 }
 
 enum MonitorRenderer {
+    private static let tokenLabelWidth = 15
+
     static func render(
         nodes: [NodeDisplay],
         histories: [NodeHistory],
@@ -543,7 +545,8 @@ enum MonitorRenderer {
         } ?? "0"
         let rateWidth = max(3, max(prefillRate.count, decodeRate.count))
         func line(label: String, rate: String) -> String {
-            let labelPart = MonitorANSI.paint(fit(label, width: 8), MonitorPalette.text)
+            let labelPart = MonitorANSI.paint(
+                fit(label, width: tokenLabelWidth), MonitorPalette.text)
             let ratePart = MonitorANSI.paint(padLeading(rate, rateWidth), MonitorPalette.text)
             let lead = inner >= 62 ? " " : ""
             return fit(
@@ -551,8 +554,8 @@ enum MonitorRenderer {
                 width: inner)
         }
         return [
-            line(label: "PREFILL", rate: prefillRate),
-            line(label: "DECODE", rate: decodeRate),
+            line(label: "Cluster Prefill", rate: prefillRate),
+            line(label: "Cluster Decode", rate: decodeRate),
         ]
     }
 
@@ -560,7 +563,8 @@ enum MonitorRenderer {
         let detail = swapDetail(display: display)
         let lead = inner >= 62 ? " " : ""
         return fit(
-            lead + MonitorANSI.paint(fit("SWAP", width: 8), MonitorPalette.text)
+            lead + MonitorANSI.paint(
+                fit("Swap", width: tokenLabelWidth), MonitorPalette.text)
                 + MonitorANSI.paint(detail, MonitorPalette.text),
             width: inner)
     }
