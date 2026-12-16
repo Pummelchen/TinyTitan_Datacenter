@@ -283,7 +283,7 @@ enum MonitorRenderer {
         let contentRows = max(0, height - 4)
         let online = display.hardware != nil || display.metrics != nil
         let nodeName = "node\(display.rank + 1)"
-        let tag = display.isLocal ? "LOCAL" : "TB4"
+        let tag = display.isLocal ? "SSH" : "TB4"
         let nodeLeft = MonitorANSI.paint(nodeName, MonitorPalette.title, bold: true)
             + " " + MonitorANSI.paint("•", MonitorPalette.title)
             + " " + MonitorANSI.paint(tag, MonitorPalette.title, bold: true)

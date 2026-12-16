@@ -6,6 +6,7 @@ struct TelemetryFrame: Sendable {
     enum Kind: UInt8, Sendable {
         case poll = 1
         case sample = 2
+        case pong = 3
     }
 
     static let etherType: UInt16 = 0x88B6
@@ -298,6 +299,7 @@ final class TelemetryAgent: @unchecked Sendable {
                 frame.withTTL(frame.ttl - 1), outOf: 1 - ingress)
         }
         if frame.kind == .poll, frame.originRank == 0 {
+            respondPong(to: frame.sequence)
             respond(to: frame.sequence)
         }
     }
@@ -333,6 +335,17 @@ final class TelemetryAgent: @unchecked Sendable {
             originRank: UInt8(rank),
             sequence: sequence,
             payload: payload
+        )
+        transport.broadcast(frame)
+    }
+
+    private func respondPong(to sequence: UInt32) {
+        let frame = TelemetryFrame(
+            kind: .pong,
+            ttl: 2,
+            originRank: UInt8(rank),
+            sequence: sequence,
+            payload: Data()
         )
         transport.broadcast(frame)
     }
@@ -432,9 +445,6 @@ final class TelemetryCollector: @unchecked Sendable {
     }
 
     private func handle(_ frame: TelemetryFrame) {
-        guard frame.kind == .sample else {
-            return
-        }
         guard (1...3).contains(Int(frame.originRank)) else {
             return
         }
@@ -444,6 +454,17 @@ final class TelemetryCollector: @unchecked Sendable {
             return
         }
         let receivedAt = DispatchTime.now().uptimeNanoseconds
+        if frame.kind == .pong {
+            lock.lock()
+            if let sentAt = pollSentAt[frame.sequence] {
+                latencyNanos[Int(frame.originRank)] = receivedAt &- sentAt
+            }
+            lock.unlock()
+            return
+        }
+        guard frame.kind == .sample else {
+            return
+        }
         guard let decoded = try? JSONDecoder().decode(NodeTelemetry.self, from: frame.payload) else {
             return
         }
@@ -451,9 +472,6 @@ final class TelemetryCollector: @unchecked Sendable {
             return
         }
         lock.lock()
-        if let sentAt = pollSentAt[frame.sequence] {
-            latencyNanos[decoded.rank] = receivedAt &- sentAt
-        }
         latest[decoded.rank] = (decoded, Date())
         lock.unlock()
     }

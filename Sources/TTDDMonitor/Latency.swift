@@ -31,15 +31,23 @@ final class SSHLatencySampler {
         }
         defer { freeaddrinfo(addresses) }
         var cursor: UnsafeMutablePointer<addrinfo>? = first
-        while let address = cursor {
+        var samples: [Double] = []
+        while let address = cursor, samples.count < 3 {
             cursor = address.pointee.ai_next
-            if let latency = Self.probe(
-                address: address.pointee, timeoutMilliseconds: 250
-            ) {
-                return latency
+            while samples.count < 3 {
+                if let latency = Self.probe(
+                    address: address.pointee, timeoutMilliseconds: 250
+                ) {
+                    samples.append(latency)
+                } else {
+                    break
+                }
             }
         }
-        return nil
+        guard !samples.isEmpty else {
+            return nil
+        }
+        return samples.sorted()[samples.count / 2]
     }
 
     private static func probe(
