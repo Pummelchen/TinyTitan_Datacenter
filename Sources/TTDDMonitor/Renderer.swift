@@ -12,7 +12,7 @@ enum MonitorTheme: String, Sendable {
     var terminalBackgroundEscape: String {
         switch self {
         case .color: return "\u{1B}[48;2;9;15;23m"
-        case .neonGreen: return "\u{1B}[48;2;0;0;0m"
+        case .neonGreen: return "\u{1B}[40m"
         }
     }
 
