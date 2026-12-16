@@ -32,13 +32,15 @@ empty gauge cells `#555B67`. The interactive terminal background is forced to
 the same `#090F17` value, including the terminal window default via OSC 11,
 and restored on exit.
 
-Pressing `t` toggles a strict two-color black/neon-green theme: both the
+Pressing `t` toggles the classic two-color black/neon-green theme: both the
 terminal and card backgrounds become black, and every foreground, rule, card
-border, gauge fill and status uses the same neon green (`#39FF14`). Empty gauge
+border, gauge fill and status uses the terminal's ANSI bright green
+(`SGR 92`) with ANSI black (`SGR 40`). Bold is removed in this mode, so titles,
+labels and gauge values do not acquire a second green intensity. Empty gauge
 cells are outlined `□` (filled cells remain `■`), matching the older minimal
-monitor rather than the default dotted `░` cells. No red, amber, or dim-green
-accents remain in this mode. Pressing `t` again returns to the truecolor theme.
-The footer advertises the key as `[t] Theme`.
+monitor rather than the default dotted `░` cells. No red, amber, or truecolor
+green shades remain. Pressing `t` again returns to the truecolor theme. The
+footer advertises the key as `[t] Theme`.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
 or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v19`, with
