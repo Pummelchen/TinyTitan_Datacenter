@@ -237,3 +237,23 @@ The GPU warm spread was 392 ms, and the +877 ms S40 pair is an outlier, but S40
 lost all three pairs, including the smallest at +84 ms. The first-request GPU
 fallback behavior is unchanged and correct; the earlier ~2.2% warm gain is not
 reproduced on this build. S40 is not currently a supported prefill win.
+
+### No-fallback control
+
+To separate the cold-request policy from S40 itself, the same three-pair check
+was repeated with `TTDD_ANE_COLD_GPU_FIRST=0` so the first request ran the S40
+ANE path too. Warm value is the third request:
+
+| Pair | GPU warm ms | S40 no-fallback warm ms | Δ S40 − GPU |
+| --- | ---: | ---: | ---: |
+| 1 | 4388.88 | 4627.89 | +239.01 |
+| 2 | 4629.17 | 4444.14 | −185.03 |
+| 3 | 4311.50 | 4695.08 | +383.58 |
+
+Means: GPU 4443.18 ms, S40 no-fallback 4589.04 ms; mean paired Δ **+145.85 ms**
+(S40 slower), with the direction reversing in one pair. All 18 responses again
+matched generated hash `313f671a59c452e4`. Removing the cold-request fallback
+therefore does not recover a supported S40 win; the earlier ~2.2% gain remains
+unreproduced. The cold policy itself may add warm cost by leaving the ANE engine
+unwarmed, but this was not a paired comparison and does not change the
+conclusion that S40 is not a current prefill win.
