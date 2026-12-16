@@ -60,7 +60,7 @@ package final class VisionTower {
     /// default and fail closed without a Metal device.
     package init(
         config: VisionTowerConfig, store: VisionWeightStore,
-        forceCPU: Bool = false
+        forceCPU: Bool = false, forceMetalMLP: Bool = false
     ) throws {
         self.config = config
         self.store = store
@@ -70,7 +70,8 @@ package final class VisionTower {
                 "no Metal device; media encoding requires the GPU")
         }
         self.aneMLP =
-            forceCPU ? nil : try VisionANEMLP.fromEnvironment(hidden: config.hiddenSize)
+            forceCPU || forceMetalMLP
+            ? nil : try VisionANEMLP.fromEnvironment(hidden: config.hiddenSize)
         self.blockNames = (0..<config.depth).map { layer in
             let prefix = "blocks.\(layer)."
             return BlockNames(
