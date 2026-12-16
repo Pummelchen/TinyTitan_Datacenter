@@ -8,7 +8,7 @@ internal struct PrefillRouteRecord: Codable, Equatable, Sendable {
     let layer: Int
     let startPosition: Int
     let tokens: [[Int]]
-    let weights: [[Float]]? = nil
+    var weights: [[Float]]? = nil
 }
 
 /// Buffers rank-0 prefill routing records and writes one JSONL file at the end
