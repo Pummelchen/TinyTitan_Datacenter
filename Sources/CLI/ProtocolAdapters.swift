@@ -15,6 +15,440 @@ import Runtime
 /// protocol's shape; the cluster does not execute tools. Remote media URLs are
 /// fetched with public-address and size limits. Server-side built-in tools remain
 /// unavailable and fail with a spec-shaped error.
+/// SSE framing shared by the Responses and Anthropic streaming emitters.
+private func protocolSSEFrame(event: String, object: [String: Any]) -> Data {
+    let body =
+        (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
+        ?? Data("{}".utf8)
+    let event = event.containsHTTPLineBreak ? "error" : event
+    var data = Data("event: \(event)\ndata: ".utf8)
+    data.append(body)
+    data.append(Data("\n\n".utf8))
+    return data
+}
+
+/// Incremental Responses SSE emitter. It owns response item IDs and output
+/// indices so the live event stream and the final response object agree.
+private final class OpenAIResponsesSSEStream {
+    private let writer: ((Data) throws -> Void)?
+    private let inProgressResponse: [String: Any]
+    private var sequence = 0
+    private var reasoningActive = false
+    private var messageActive = false
+    private var reasoningFinalized = false
+    private var messageFinalized = false
+    private let messageID: String
+    private let reasoningID: String
+
+    private(set) var body = Data()
+    private(set) var started = false
+    private(set) var nextOutputIndex = 0
+    private(set) var reasoningIndex: Int?
+    private(set) var messageIndex: Int?
+    private(set) var reasoningText = ""
+    private(set) var messageText = ""
+    var hasMessage: Bool { messageActive }
+
+    init(
+        messageID: String, reasoningID: String, inProgressResponse: [String: Any],
+        writer: ((Data) throws -> Void)?
+    ) {
+        self.messageID = messageID
+        self.reasoningID = reasoningID
+        self.inProgressResponse = inProgressResponse
+        self.writer = writer
+    }
+
+    func startIfNeeded() throws {
+        guard !started else { return }
+        started = true
+        try send("response.created", ["response": inProgressResponse])
+        try send("response.in_progress", ["response": inProgressResponse])
+    }
+
+    func emitReasoning(_ text: String) throws {
+        guard !text.isEmpty else { return }
+        try startIfNeeded()
+        if !reasoningActive {
+            reasoningActive = true
+            let index = nextOutputIndex
+            reasoningIndex = index
+            nextOutputIndex += 1
+            try send(
+                "response.output_item.added",
+                [
+                    "output_index": index,
+                    "item": [
+                        "id": reasoningID, "type": "reasoning", "status": "in_progress",
+                        "summary": [] as [Any]
+                    ]
+                ])
+            try send(
+                "response.reasoning_summary_part.added",
+                [
+                    "item_id": reasoningID, "output_index": index,
+                    "summary_index": 0,
+                    "part": ["type": "summary_text", "text": ""]
+                ])
+        }
+        guard let index = reasoningIndex else { return }
+        reasoningText += text
+        try send(
+            "response.reasoning_summary_text.delta",
+            [
+                "item_id": reasoningID, "output_index": index,
+                "summary_index": 0, "delta": text
+            ])
+    }
+
+    func openMessageIfNeeded() throws {
+        guard !messageActive else { return }
+        try startIfNeeded()
+        messageActive = true
+        let index = nextOutputIndex
+        messageIndex = index
+        nextOutputIndex += 1
+        try send(
+            "response.output_item.added",
+            [
+                "output_index": index,
+                "item": [
+                    "id": messageID, "type": "message", "status": "in_progress",
+                    "role": "assistant", "content": [] as [Any]
+                ]
+            ])
+        try send(
+            "response.content_part.added",
+            [
+                "item_id": messageID, "output_index": index,
+                "content_index": 0,
+                "part": ["type": "output_text", "text": "", "annotations": [] as [Any]]
+            ])
+    }
+
+    func emitText(_ text: String) throws {
+        guard !text.isEmpty else { return }
+        try openMessageIfNeeded()
+        guard let index = messageIndex else { return }
+        messageText += text
+        try send(
+            "response.output_text.delta",
+            [
+                "item_id": messageID, "output_index": index,
+                "content_index": 0, "delta": text
+            ])
+    }
+
+    var finalReasoningItem: [String: Any]? {
+        guard reasoningActive else { return nil }
+        return [
+            "id": reasoningID, "type": "reasoning", "status": "completed",
+            "summary": [["type": "summary_text", "text": reasoningText]]
+        ]
+    }
+
+    var finalMessageItem: [String: Any]? {
+        guard messageActive else { return nil }
+        return [
+            "id": messageID, "type": "message", "status": "completed",
+            "role": "assistant",
+            "content": [
+                ["type": "output_text", "text": messageText, "annotations": [] as [Any]]
+            ]
+        ]
+    }
+
+    func finalizeReasoning() throws {
+        guard reasoningActive, !reasoningFinalized, let index = reasoningIndex else { return }
+        try send(
+            "response.reasoning_summary_text.done",
+            [
+                "item_id": reasoningID, "output_index": index,
+                "summary_index": 0, "text": reasoningText
+            ])
+        try send(
+            "response.reasoning_summary_part.done",
+            [
+                "item_id": reasoningID, "output_index": index,
+                "summary_index": 0,
+                "part": ["type": "summary_text", "text": reasoningText]
+            ])
+        if let item = finalReasoningItem {
+            try send(
+                "response.output_item.done",
+                ["output_index": index, "item": item])
+        }
+        reasoningFinalized = true
+    }
+
+    func finalizeMessage() throws {
+        guard messageActive, !messageFinalized, let index = messageIndex else { return }
+        try send(
+            "response.output_text.done",
+            [
+                "item_id": messageID, "output_index": index,
+                "content_index": 0, "text": messageText
+            ])
+        try send(
+            "response.content_part.done",
+            [
+                "item_id": messageID, "output_index": index,
+                "content_index": 0,
+                "part": ["type": "output_text", "text": messageText, "annotations": [] as [Any]]
+            ])
+        if let item = finalMessageItem {
+            try send(
+                "response.output_item.done",
+                ["output_index": index, "item": item])
+        }
+        messageFinalized = true
+    }
+
+    func emitToolItems(_ items: [[String: Any]]) throws {
+        guard !items.isEmpty else { return }
+        try startIfNeeded()
+        for item in items {
+            let itemID = item["id"] as? String ?? ""
+            let outputIndex = nextOutputIndex
+            nextOutputIndex += 1
+            let custom = item["type"] as? String == "custom_tool_call"
+            var inProgress = item
+            inProgress["status"] = "in_progress"
+            if custom {
+                inProgress["input"] = ""
+            } else {
+                inProgress["arguments"] = ""
+            }
+            try send(
+                "response.output_item.added",
+                ["output_index": outputIndex, "item": inProgress])
+            if custom {
+                let input = item["input"] as? String ?? ""
+                try send(
+                    "response.custom_tool_call_input.delta",
+                    ["item_id": itemID, "output_index": outputIndex, "delta": input])
+                try send(
+                    "response.custom_tool_call_input.done",
+                    ["item_id": itemID, "output_index": outputIndex, "input": input])
+            } else {
+                let arguments = item["arguments"] as? String ?? ""
+                try send(
+                    "response.function_call_arguments.delta",
+                    ["item_id": itemID, "output_index": outputIndex, "delta": arguments])
+                try send(
+                    "response.function_call_arguments.done",
+                    ["item_id": itemID, "output_index": outputIndex, "arguments": arguments])
+            }
+            try send(
+                "response.output_item.done",
+                ["output_index": outputIndex, "item": item])
+        }
+    }
+
+    func complete(response: [String: Any]) throws {
+        try startIfNeeded()
+        try send("response.completed", ["response": response])
+    }
+
+    func fail(message: String) throws {
+        guard started else { return }
+        try send(
+            "error",
+            [
+                "code": "server_error", "message": message, "param": NSNull()
+            ])
+    }
+
+    private func send(_ type: String, _ fields: [String: Any]) throws {
+        var object = fields
+        object["type"] = type
+        let event = protocolSSEFrame(event: type, object: object)
+        body.append(event)
+        try writer?(event)
+    }
+}
+
+
+/// Incremental Anthropic Messages SSE emitter. The final usage and stop reason
+/// are sent in message_delta after the content blocks are complete.
+private final class OpenAIAnthropicSSEStream {
+    private let writer: ((Data) throws -> Void)?
+    private let messageID: String
+    private let modelID: String
+    private var started = false
+    private var thinkingStarted = false
+    private var thinkingFinalized = false
+    private var textStarted = false
+    private var textFinalized = false
+    private var thinkingIndex: Int?
+    private var textIndex: Int?
+    private var nextBlockIndex = 0
+
+    private(set) var body = Data()
+    private(set) var reasoningText = ""
+    private(set) var textContent = ""
+    var startedStreaming: Bool { started }
+    var hasText: Bool { textStarted }
+    var hasReasoning: Bool { thinkingStarted }
+
+    init(messageID: String, modelID: String, writer: ((Data) throws -> Void)?) {
+        self.messageID = messageID
+        self.modelID = modelID
+        self.writer = writer
+    }
+
+    func startIfNeeded() throws {
+        guard !started else { return }
+        started = true
+        try send(
+            "message_start",
+            [
+                "message": [
+                    "id": messageID, "type": "message", "role": "assistant",
+                    "model": modelID, "content": [] as [Any], "stop_reason": NSNull(),
+                    "stop_sequence": NSNull(),
+                    "usage": ["input_tokens": 0, "output_tokens": 0]
+                ]
+            ])
+        try send("ping", [:])
+    }
+
+    func emitReasoning(_ text: String) throws {
+        guard !text.isEmpty else { return }
+        try startIfNeeded()
+        if !thinkingStarted {
+            thinkingStarted = true
+            let index = nextBlockIndex
+            thinkingIndex = index
+            nextBlockIndex += 1
+            try send(
+                "content_block_start",
+                [
+                    "index": index,
+                    "content_block": [
+                        "type": "thinking", "thinking": "", "signature": ""
+                    ]
+                ])
+        }
+        guard let index = thinkingIndex else { return }
+        reasoningText += text
+        try send(
+            "content_block_delta",
+            [
+                "index": index,
+                "delta": ["type": "thinking_delta", "thinking": text]
+            ])
+    }
+
+    func openTextIfNeeded() throws {
+        guard !textStarted else { return }
+        try startIfNeeded()
+        textStarted = true
+        let index = nextBlockIndex
+        textIndex = index
+        nextBlockIndex += 1
+        try send(
+            "content_block_start",
+            [
+                "index": index,
+                "content_block": ["type": "text", "text": ""]
+            ])
+    }
+
+    func emitText(_ text: String) throws {
+        guard !text.isEmpty else { return }
+        try openTextIfNeeded()
+        guard let index = textIndex else { return }
+        textContent += text
+        try send(
+            "content_block_delta",
+            [
+                "index": index,
+                "delta": ["type": "text_delta", "text": text]
+            ])
+    }
+
+    func finalizeReasoning() throws {
+        guard thinkingStarted, !thinkingFinalized, let index = thinkingIndex else { return }
+        try send(
+            "content_block_delta",
+            [
+                "index": index,
+                "delta": [
+                    "type": "signature_delta",
+                    "signature": AnthropicThinkingSignature.sign(reasoningText)
+                ]
+            ])
+        try send("content_block_stop", ["index": index])
+        thinkingFinalized = true
+    }
+
+    func finalizeText() throws {
+        guard textStarted, !textFinalized, let index = textIndex else { return }
+        try send("content_block_stop", ["index": index])
+        textFinalized = true
+    }
+
+    func emitTools(_ tools: [(id: String, name: String, arguments: String, input: Any)]) throws {
+        guard !tools.isEmpty else { return }
+        try startIfNeeded()
+        for tool in tools {
+            let index = nextBlockIndex
+            nextBlockIndex += 1
+            try send(
+                "content_block_start",
+                [
+                    "index": index,
+                    "content_block": [
+                        "type": "tool_use", "id": tool.id, "name": tool.name,
+                        "input": [:] as [String: Any]
+                    ]
+                ])
+            try send(
+                "content_block_delta",
+                [
+                    "index": index,
+                    "delta": ["type": "input_json_delta", "partial_json": tool.arguments]
+                ])
+            try send("content_block_stop", ["index": index])
+        }
+    }
+
+    func complete(stopReason: String, inputTokens: Int, outputTokens: Int) throws {
+        try startIfNeeded()
+        try send(
+            "message_delta",
+            [
+                "delta": ["stop_reason": stopReason, "stop_sequence": NSNull()],
+                "usage": [
+                    "input_tokens": inputTokens,
+                    "output_tokens": outputTokens,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0
+                ]
+            ])
+        try send("message_stop", [:])
+    }
+
+    func fail(message: String) throws {
+        guard started else { return }
+        try send(
+            "error",
+            [
+                "error": ["type": "api_error", "message": message]
+            ])
+    }
+
+    private func send(_ type: String, _ fields: [String: Any]) throws {
+        var object = fields
+        object["type"] = type
+        let event = protocolSSEFrame(event: type, object: object)
+        body.append(event)
+        try writer?(event)
+    }
+}
+
+
 extension OpenAIClusterRouter {
     // MARK: - Shared helpers
 
@@ -138,14 +572,7 @@ extension OpenAIClusterRouter {
     }
 
     private func frame(event: String, object: [String: Any]) -> Data {
-        let body =
-            (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
-            ?? Data("{}".utf8)
-        let event = event.containsHTTPLineBreak ? "error" : event
-        var data = Data("event: \(event)\ndata: ".utf8)
-        data.append(body)
-        data.append(Data("\n\n".utf8))
-        return data
+        protocolSSEFrame(event: event, object: object)
     }
 
     private func jsonResponse(
@@ -193,11 +620,17 @@ extension OpenAIClusterRouter {
         return min(value, cap)
     }
 
+    private enum GenerationEvent {
+        case reasoning(String)
+        case content(String)
+    }
+
     private func generate(
         messages: [OpenAIChatMessage], maxTokens: Int,
         stopSequences: [String] = [], sampling: SamplingConfiguration = .greedy,
         templateOptions: ChatTemplateOptions = ChatTemplateOptions(preserveThinking: true),
-        toolCallPrefill: String? = nil
+        toolCallPrefill: String? = nil,
+        eventHandler: ((GenerationEvent) throws -> Void)? = nil
     ) throws -> (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String) {
         sessionLock.lock()
         defer { sessionLock.unlock() }
@@ -234,7 +667,41 @@ extension OpenAIClusterRouter {
                         .utf8))
         }
         let started = DispatchTime.now().uptimeNanoseconds
-        let result = try generateText(prompt, attachments, maxTokens) { _ in }
+        let result: OpenAIGenerationResult
+        var liveSplitter: QwenReasoningSplitter?
+        if let eventHandler {
+            var splitter = QwenReasoningSplitter(startsInScratchpad: promptOpensScratchpad)
+            var stopFilter = StopSequenceFilter(stopSequences)
+            func forward(_ events: [QwenReasoningSplitter.Event]) throws {
+                for event in events {
+                    switch event {
+                    case .reasoning(let text):
+                        try eventHandler(.reasoning(text))
+                    case .content(let text):
+                        let safe = stopFilter.feed(text)
+                        if !safe.isEmpty { try eventHandler(.content(safe)) }
+                    }
+                }
+            }
+            if let toolCallPrefill {
+                try forward(splitter.consume(toolCallPrefill))
+            }
+            if let events = generateTextWithEvents {
+                result = try events(prompt, attachments, maxTokens) { delta in
+                    try forward(splitter.consume(delta.text))
+                }
+            } else {
+                result = try generateText(prompt, attachments, maxTokens) { delta in
+                    try forward(splitter.consume(delta))
+                }
+            }
+            try forward(splitter.finish())
+            let tail = stopFilter.finish()
+            if !tail.isEmpty { try eventHandler(.content(tail)) }
+            liveSplitter = splitter
+        } else {
+            result = try generateText(prompt, attachments, maxTokens) { _ in }
+        }
         if trace {
             let ms = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
             FileHandle.standardError.write(
@@ -243,9 +710,14 @@ extension OpenAIClusterRouter {
         }
         // The adapters surface the answer only; the scratchpad is dropped here
         // rather than leaking `<think>` into a protocol's text field.
-        let split = QwenReasoningSplitter.split(
-            (toolCallPrefill ?? "") + result.text,
-            startsInScratchpad: promptOpensScratchpad)
+        let split: QwenReasoningSplit
+        if let liveSplitter {
+            split = liveSplitter.split
+        } else {
+            split = QwenReasoningSplitter.split(
+                (toolCallPrefill ?? "") + result.text,
+                startsInScratchpad: promptOpensScratchpad)
+        }
         var text = split.content
         var stop = result.finishReason == .length ? "max_tokens" : "end_turn"
         let earliest = stopSequences.compactMap { sequence in
@@ -297,16 +769,22 @@ extension OpenAIClusterRouter {
             let type: String?
             let role: String?
             let content: Content?
+            let summary: Content?
             let id: String?
             let callID: String?
             let name: String?
             let arguments: String?
             let input: String?
             let output: Content?
+            let namespace: String?
+            let tools: [SendableJSON]?
+            let encryptedContent: String?
 
             enum CodingKeys: String, CodingKey {
-                case type, role, content, id, name, arguments, input, output
+                case type, role, content, summary, id, name, arguments, input, output, namespace
+                case tools
                 case callID = "call_id"
+                case encryptedContent = "encrypted_content"
             }
         }
 
@@ -417,7 +895,7 @@ extension OpenAIClusterRouter {
             var attachments: [OpenAIMediaAttachment] = []
             for part in parts {
                 switch part.type {
-                case "input_text", "text", "output_text":
+                case "input_text", "text", "output_text", "reasoning_text", "summary_text":
                     text += part.text ?? ""
                 case "input_image":
                     guard let raw = part.imageURL?.url else {
@@ -484,20 +962,9 @@ extension OpenAIClusterRouter {
                 statusText: "Not Found", type: "invalid_request_error",
                 code: "model_not_found")
         }
-        let toolPlan: ToolChoicePlan
-        let toolCatalog: OpenAIToolCatalog?
-        do {
-            toolPlan = try ToolChoicePlan.openAI(
-                request.toolChoice, tools: request.tools, parallel: request.parallelToolCalls)
-            let filtered = try toolPlan.filtering(request.tools)
-            toolCatalog = try OpenAIToolCatalogBuilder.build(filtered)
-        } catch {
-            return openAIError(String(describing: error))
-        }
         if let maxToolCalls = request.maxToolCalls, maxToolCalls < 1 {
             return openAIError("max_tool_calls must be positive")
         }
-        let templateTools = toolCatalog?.modelTools
         let structuredOutput: StructuredOutputSpec?
         do {
             structuredOutput = try responsesStructuredOutput(request.text?.format)
@@ -516,17 +983,32 @@ extension OpenAIClusterRouter {
             previousConversation = []
         }
         var currentInputMessages: [OpenAIChatMessage] = []
+        var loadedTools: [SendableJSON] = []
         do {
             switch request.input {
             case .text(let text):
                 currentInputMessages.append(OpenAIChatMessage(role: "user", content: text))
             case .items(let items):
                 var pendingCalls: [SendableJSON] = []
+                var pendingReasoning: [String] = []
                 func flushPendingCalls() {
                     guard !pendingCalls.isEmpty else { return }
                     currentInputMessages.append(
-                        OpenAIChatMessage(role: "assistant", content: "", toolCalls: pendingCalls))
+                        OpenAIChatMessage(
+                            role: "assistant", content: "",
+                            reasoningContent: pendingReasoning.isEmpty
+                                ? nil : pendingReasoning.joined(separator: "\n\n"),
+                            toolCalls: pendingCalls))
                     pendingCalls.removeAll()
+                    pendingReasoning.removeAll()
+                }
+                func flushReasoning() {
+                    guard !pendingReasoning.isEmpty else { return }
+                    currentInputMessages.append(
+                        OpenAIChatMessage(
+                            role: "assistant", content: "",
+                            reasoningContent: pendingReasoning.joined(separator: "\n\n")))
+                    pendingReasoning.removeAll()
                 }
                 for item in items {
                     switch item.type {
@@ -539,8 +1021,9 @@ extension OpenAIClusterRouter {
                             item.callID ?? item.id
                             ?? "call_"
                             + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+                        let modelName = item.namespace.map { "\($0).\(name)" } ?? name
                         var function: [String: SendableJSON] = [
-                            "name": .string(name)
+                            "name": .string(modelName)
                         ]
                         if item.type == "custom_tool_call" {
                             function["arguments"] = .object([
@@ -557,6 +1040,7 @@ extension OpenAIClusterRouter {
                             ]))
                     case "function_call_output", "custom_tool_call_output":
                         flushPendingCalls()
+                        flushReasoning()
                         let (text, attachments) = try responsesContent(item.output)
                         let callID = item.callID ?? item.id
                         if let callID, !callID.isEmpty {
@@ -570,7 +1054,24 @@ extension OpenAIClusterRouter {
                                     role: "user", content: "Tool result: " + text,
                                     attachments: attachments))
                         }
-                    case "reasoning", "item_reference":
+                    case "reasoning":
+                        flushPendingCalls()
+                        let (summary, _) = try responsesContent(item.summary)
+                        let (content, _) = try responsesContent(item.content)
+                        let combined = [summary, content].filter { !$0.isEmpty }
+                            .joined(separator: "\n\n")
+                        if !combined.isEmpty {
+                            pendingReasoning.append(combined)
+                        } else if let encrypted = item.encryptedContent, !encrypted.isEmpty {
+                            pendingReasoning.append("[encrypted reasoning]")
+                        }
+                    case "tool_search_output":
+                        flushPendingCalls()
+                        flushReasoning()
+                        if let tools = item.tools {
+                            loadedTools.append(contentsOf: tools)
+                        }
+                    case "tool_search_call", "item_reference":
                         continue
                     default:
                         flushPendingCalls()
@@ -581,11 +1082,22 @@ extension OpenAIClusterRouter {
                         default: role = "user"
                         }
                         let (text, attachments) = try responsesContent(item.content)
-                        currentInputMessages.append(
-                            OpenAIChatMessage(role: role, content: text, attachments: attachments))
+                        if role == "assistant" {
+                            currentInputMessages.append(
+                                OpenAIChatMessage(
+                                    role: role, content: text, attachments: attachments,
+                                    reasoningContent: pendingReasoning.isEmpty
+                                        ? nil : pendingReasoning.joined(separator: "\n\n")))
+                            pendingReasoning.removeAll()
+                        } else {
+                            flushReasoning()
+                            currentInputMessages.append(
+                                OpenAIChatMessage(role: role, content: text, attachments: attachments))
+                        }
                     }
                 }
                 flushPendingCalls()
+                flushReasoning()
             case nil:
                 break
             }
@@ -594,6 +1106,20 @@ extension OpenAIClusterRouter {
         } catch {
             return openAIError(mediaErrorMessage(error))
         }
+        let effectiveTools = (request.tools ?? []) + loadedTools
+        let toolPlan: ToolChoicePlan
+        let toolCatalog: OpenAIToolCatalog?
+        do {
+            toolPlan = try ToolChoicePlan.openAI(
+                request.toolChoice, tools: effectiveTools,
+                parallel: request.parallelToolCalls)
+            let filtered = try toolPlan.filtering(effectiveTools)
+            toolCatalog = try OpenAIToolCatalogBuilder.build(
+                filtered, allowNamespaces: true)
+        } catch {
+            return openAIError(String(describing: error))
+        }
+        let templateTools = toolCatalog?.modelTools
         var messages: [OpenAIChatMessage] = []
         if let instructions = request.instructions, !instructions.isEmpty {
             messages.append(OpenAIChatMessage(role: "system", content: instructions))
@@ -608,6 +1134,70 @@ extension OpenAIClusterRouter {
         messages = messages.mergingSystemMessages()
             .addingSystemInstruction(instruction.isEmpty ? nil : instruction)
         let maxTokens = cappedTokens(request.maxOutputTokens ?? 4_096)
+        let responseID = "resp_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let messageID = "msg_" + String(responseID.dropFirst(5))
+        let reasoningID =
+            "rs_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let created = Int(Date().timeIntervalSince1970)
+        let toolChoiceResponse: Any
+        if let toolChoice = request.toolChoice {
+            toolChoiceResponse = toolChoice.anyValue
+        } else {
+            toolChoiceResponse = "auto"
+        }
+        let toolsResponse: Any = request.tools?.map { $0.anyValue } ?? []
+        let responseBase: [String: Any] = [
+            "id": responseID,
+            "object": "response",
+            "created_at": created,
+            "error": NSNull(),
+            "incomplete_details": NSNull(),
+            "instructions": request.instructions.map { $0 as Any } ?? NSNull(),
+            "max_output_tokens": request.maxOutputTokens.map { $0 as Any } ?? NSNull(),
+            "model": modelID,
+            "parallel_tool_calls": request.parallelToolCalls ?? true,
+            "previous_response_id": request.previousResponseID.map { $0 as Any } ?? NSNull(),
+            "reasoning": [
+                "effort": request.reasoning?.effort.map { $0 as Any } ?? NSNull(),
+                "summary": NSNull()
+            ],
+            "store": request.store ?? true,
+            "temperature": request.temperature ?? 1.0,
+            "text": ["format": ["type": "text"], "verbosity": "medium"],
+            "tool_choice": toolChoiceResponse,
+            "tools": toolsResponse,
+            "top_p": request.topP ?? 1.0,
+            "truncation": "disabled",
+            "metadata": request.metadata ?? [:],
+            "user": NSNull()
+        ]
+        func responseObject(
+            status: String, completedAt: Any, output: [[String: Any]], usage: Any
+        ) -> [String: Any] {
+            var object = responseBase
+            object["status"] = status
+            object["completed_at"] = completedAt
+            object["output"] = output
+            object["usage"] = usage
+            return object
+        }
+        let inProgressResponse = responseObject(
+            status: "in_progress", completedAt: NSNull(), output: [], usage: NSNull())
+        let sseStream: OpenAIResponsesSSEStream? =
+            request.stream == true
+            ? OpenAIResponsesSSEStream(
+                messageID: messageID, reasoningID: reasoningID,
+                inProgressResponse: inProgressResponse, writer: streamEventWriter)
+            : nil
+        let liveStreaming =
+            request.stream == true && structuredOutput == nil && sseStream != nil
+            && !toolPlan.requiresToolCall
+            && (toolCatalog?.customGrammars.isEmpty ?? true)
+        var streamToolParser: QwenStreamingToolCallParser? =
+            liveStreaming && toolCatalog?.modelTools != nil
+            ? QwenStreamingToolCallParser(tools: toolCatalog?.modelTools)
+            : nil
+        var streamedCalls: [ParsedToolCall] = []
         let generated: (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String)
         do {
             let sampling = try Self.resolveSampling(
@@ -618,19 +1208,78 @@ extension OpenAIClusterRouter {
                 reasoningEffort: anthropicEffort(request.reasoning?.effort),
                 preserveThinking: true)
             templateOptions.tools = templateTools
+            let eventHandler: (((GenerationEvent) throws -> Void))?
+            if liveStreaming {
+                eventHandler = { event in
+                    guard let sseStream else { return }
+                    switch event {
+                    case .reasoning(let text):
+                        try sseStream.emitReasoning(text)
+                    case .content(let text):
+                        if var parser = streamToolParser {
+                            for parsed in parser.consume(text) {
+                                switch parsed {
+                                case .content(let piece):
+                                    try sseStream.emitText(piece)
+                                case .toolCall(let call):
+                                    streamedCalls.append(call)
+                                }
+                            }
+                            streamToolParser = parser
+                        } else {
+                            try sseStream.emitText(text)
+                        }
+                    }
+                }
+            } else {
+                eventHandler = nil
+            }
             generated = try generate(
                 messages: messages, maxTokens: maxTokens, sampling: sampling,
-                templateOptions: templateOptions, toolCallPrefill: toolCallPrefill)
+                templateOptions: templateOptions, toolCallPrefill: toolCallPrefill,
+                eventHandler: eventHandler)
         } catch {
+            if let sseStream, sseStream.started {
+                try? sseStream.fail(message: "generation failed")
+                return OpenAIHTTPResponse(
+                    statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                    body: sseStream.body)
+            }
             return openAIError(
                 "generation failed", status: 500,
                 statusText: "Internal Server Error", type: "server_error")
         }
         let toolsProvided = !(templateTools?.isEmpty ?? true)
-        let parsed =
-            toolsProvided
-            ? QwenToolCallParser.parse(generated.text, tools: templateTools)
-            : (content: generated.text, calls: [] as [ParsedToolCall])
+        var parsed: (content: String, calls: [ParsedToolCall])
+        if liveStreaming {
+            do {
+                if var parser = streamToolParser {
+                    for event in parser.finish() {
+                        switch event {
+                        case .content(let piece):
+                            try sseStream?.emitText(piece)
+                        case .toolCall(let call):
+                            streamedCalls.append(call)
+                        }
+                    }
+                }
+                parsed = (sseStream?.messageText ?? generated.text, streamedCalls)
+            } catch {
+                if let sseStream {
+                    return OpenAIHTTPResponse(
+                        statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                        body: sseStream.body)
+                }
+                return openAIError(
+                    "streaming write failed", status: 500,
+                    statusText: "Internal Server Error", type: "server_error")
+            }
+        } else {
+            parsed =
+                toolsProvided
+                ? QwenToolCallParser.parse(generated.text, tools: templateTools)
+                : (content: generated.text, calls: [] as [ParsedToolCall])
+        }
         let toolCallLimit: Int?
         switch (toolPlan.maxToolCalls, request.maxToolCalls) {
         case (let first?, let second?): toolCallLimit = min(first, second)
@@ -650,6 +1299,31 @@ extension OpenAIClusterRouter {
         } else {
             limitedCalls = allowedCalls
         }
+        if toolPlan.requiresToolCall {
+            let known = Set(
+                (templateTools ?? []).compactMap { ToolChoicePlan.name(of: $0) })
+            if limitedCalls.isEmpty {
+                return openAIError(
+                    "tool_choice required a tool call, but none was produced",
+                    status: 500, statusText: "Internal Server Error", type: "server_error")
+            }
+            if !known.isEmpty, !limitedCalls.allSatisfy({ known.contains($0.name) }) {
+                return openAIError(
+                    "tool_choice produced an unknown tool call",
+                    status: 500, statusText: "Internal Server Error", type: "server_error")
+            }
+        }
+        if let invalid = firstCustomGrammarViolation(in: limitedCalls, catalog: toolCatalog) {
+            let message = "custom tool '\(invalid.name)' input does not match its grammar"
+            if let sseStream, sseStream.started {
+                try? sseStream.fail(message: message)
+                return OpenAIHTTPResponse(
+                    statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                    body: sseStream.body)
+            }
+            return openAIError(
+                message, status: 500, statusText: "Internal Server Error", type: "server_error")
+        }
         var answerText = parsed.content
         if let structuredOutput, limitedCalls.isEmpty {
             guard let normalized = structuredOutput.normalizedJSON(from: answerText) else {
@@ -659,9 +1333,6 @@ extension OpenAIClusterRouter {
             }
             answerText = normalized
         }
-        let responseID = "resp_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
-        let messageID = "msg_" + String(responseID.dropFirst(5))
-        let created = Int(Date().timeIntervalSince1970)
         let outputText: [String: Any] = [
             "type": "output_text", "text": answerText, "annotations": []
         ]
@@ -675,25 +1346,55 @@ extension OpenAIClusterRouter {
             let callID =
                 "call_"
                 + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+            if call.name == "tool_search",
+                toolCatalog?.toolSearch?.execution?.lowercased() == "client"
+            {
+                let itemID =
+                    "tsc_"
+                    + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+                let arguments: Any = SendableJSON.parse(call.arguments)?.anyValue ?? call.arguments
+                return [
+                    "id": itemID, "type": "tool_search_call", "call_id": callID,
+                    "execution": "client", "arguments": arguments, "status": "completed"
+                ]
+            }
+            let responseName = toolCatalog?.responseName(for: call.name) ?? call.name
+            let namespace = toolCatalog?.responseNamespace(for: call.name)
             if customNames.contains(call.name) {
                 let itemID =
                     "ctc_"
                     + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
-                return [
+                var item: [String: Any] = [
                     "id": itemID, "type": "custom_tool_call", "status": "completed",
-                    "call_id": callID, "name": call.name,
+                    "call_id": callID, "name": responseName,
                     "input": OpenAIToolCatalogBuilder.customInput(call.arguments)
                 ]
+                if let namespace { item["namespace"] = namespace }
+                return item
             }
             let itemID =
                 "fc_"
                 + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
-            return [
+            var item: [String: Any] = [
                 "id": itemID, "type": "function_call", "status": "completed",
-                "arguments": call.arguments, "call_id": callID, "name": call.name
+                "arguments": call.arguments, "call_id": callID, "name": responseName
             ]
+            if let namespace { item["namespace"] = namespace }
+            return item
         }
+        let finalReasoningText: String? = {
+            if liveStreaming, let sseStream, !sseStream.reasoningText.isEmpty {
+                return sseStream.reasoningText
+            }
+            return generated.reasoning
+        }()
         var outputItems: [[String: Any]] = []
+        if let reasoning = finalReasoningText, !reasoning.isEmpty {
+            outputItems.append([
+                "id": reasoningID, "type": "reasoning", "status": "completed",
+                "summary": [["type": "summary_text", "text": reasoning]]
+            ])
+        }
         if includeMessage {
             outputItems.append(messageItem)
         }
@@ -702,6 +1403,7 @@ extension OpenAIClusterRouter {
             let storedToolCalls: [SendableJSON] = limitedCalls.enumerated().compactMap { index, call in
                 guard index < toolItems.count else { return nil }
                 let item = toolItems[index]
+                if item["type"] as? String == "tool_search_call" { return nil }
                 let callID = item["call_id"] as? String ?? ""
                 let isCustom = item["type"] as? String == "custom_tool_call"
                 var function: [String: SendableJSON] = ["name": .string(call.name)]
@@ -720,7 +1422,7 @@ extension OpenAIClusterRouter {
             }
             let assistant = OpenAIChatMessage(
                 role: "assistant", content: answerText,
-                reasoningContent: generated.reasoning,
+                reasoningContent: finalReasoningText,
                 toolCalls: storedToolCalls.isEmpty ? nil : storedToolCalls)
             responseStore.store(
                 id: responseID, previousID: request.previousResponseID,
@@ -733,157 +1435,44 @@ extension OpenAIClusterRouter {
             "output_tokens_details": ["reasoning_tokens": 0],
             "total_tokens": generated.result.promptTokens + generated.result.completionTokens
         ]
-        let toolChoiceResponse: Any
-        if let toolChoice = request.toolChoice {
-            toolChoiceResponse = toolChoice.anyValue
-        } else {
-            toolChoiceResponse = "auto"
-        }
-        let toolsResponse: Any = request.tools?.map { $0.anyValue } ?? []
-        let response: [String: Any] = [
-            "id": responseID,
-            "object": "response",
-            "created_at": created,
-            "completed_at": created,
-            "status": "completed",
-            "error": NSNull(),
-            "incomplete_details": NSNull(),
-            "instructions": request.instructions.map { $0 as Any } ?? NSNull(),
-            "max_output_tokens": request.maxOutputTokens.map { $0 as Any } ?? NSNull(),
-            "model": modelID,
-            "output": outputItems,
-            "parallel_tool_calls": request.parallelToolCalls ?? true,
-            "previous_response_id": request.previousResponseID.map { $0 as Any } ?? NSNull(),
-            "reasoning": [
-                "effort": request.reasoning?.effort.map { $0 as Any } ?? NSNull(),
-                "summary": NSNull()
-            ],
-            "store": request.store ?? true,
-            "temperature": request.temperature ?? 1.0,
-            "text": ["format": ["type": "text"], "verbosity": "medium"],
-            "tool_choice": toolChoiceResponse,
-            "tools": toolsResponse,
-            "top_p": request.topP ?? 1.0,
-            "truncation": "disabled",
-            "usage": usage,
-            "metadata": request.metadata ?? [:],
-            "user": NSNull()
-        ]
-        if request.stream == true {
-            var streamBody = Data()
-            var sequence = 0
-            func send(_ type: String, _ fields: [String: Any]) throws {
-                var object = fields
-                object["type"] = type
-                object["sequence_number"] = sequence
-                sequence += 1
-                let event = frame(event: type, object: object)
-                streamBody.append(event)
-                try streamEventWriter?(event)
-            }
-            var inProgress = response
-            inProgress["status"] = "in_progress"
-            inProgress["completed_at"] = NSNull()
-            inProgress["output"] = []
-            inProgress["usage"] = NSNull()
+        let finalResponse = responseObject(
+            status: "completed", completedAt: created, output: outputItems, usage: usage)
+        if let sseStream {
             do {
-                try send("response.created", ["response": inProgress])
-                try send("response.in_progress", ["response": inProgress])
-                var outputIndex = 0
-                if includeMessage {
-                    try send(
-                        "response.output_item.added",
-                        ["output_index": outputIndex, "item": messageItem])
-                    try send(
-                        "response.content_part.added",
-                        [
-                            "item_id": messageID, "output_index": outputIndex,
-                            "content_index": 0,
-                            "part": ["type": "output_text", "text": "", "annotations": []]
-                        ])
+                if !liveStreaming {
+                    if let reasoning = finalReasoningText, !reasoning.isEmpty {
+                        try sseStream.emitReasoning(reasoning)
+                    }
                     if !answerText.isEmpty {
-                        try send(
-                            "response.output_text.delta",
-                            [
-                                "item_id": messageID, "output_index": outputIndex,
-                                "content_index": 0, "delta": answerText
-                            ])
+                        try sseStream.emitText(answerText)
                     }
-                    try send(
-                        "response.output_text.done",
-                        [
-                            "item_id": messageID, "output_index": outputIndex,
-                            "content_index": 0, "text": answerText
-                        ])
-                    try send(
-                        "response.content_part.done",
-                        [
-                            "item_id": messageID, "output_index": outputIndex,
-                            "content_index": 0, "part": outputText
-                        ])
-                    try send(
-                        "response.output_item.done",
-                        ["output_index": outputIndex, "item": messageItem])
-                    outputIndex += 1
+                } else {
+                    if sseStream.reasoningText.isEmpty, let reasoning = finalReasoningText,
+                        !reasoning.isEmpty
+                    {
+                        try sseStream.emitReasoning(reasoning)
+                    }
+                    if sseStream.messageText.isEmpty, !answerText.isEmpty {
+                        try sseStream.emitText(answerText)
+                    }
                 }
-                for item in toolItems {
-                    let itemID = item["id"] as? String ?? ""
-                    let custom = item["type"] as? String == "custom_tool_call"
-                    var inProgressItem = item
-                    inProgressItem["status"] = "in_progress"
-                    if custom {
-                        inProgressItem["input"] = ""
-                    } else {
-                        inProgressItem["arguments"] = ""
-                    }
-                    try send(
-                        "response.output_item.added",
-                        ["output_index": outputIndex, "item": inProgressItem])
-                    if custom {
-                        let input = item["input"] as? String ?? ""
-                        try send(
-                            "response.custom_tool_call_input.delta",
-                            [
-                                "item_id": itemID, "output_index": outputIndex,
-                                "delta": input
-                            ])
-                        try send(
-                            "response.custom_tool_call_input.done",
-                            [
-                                "item_id": itemID, "output_index": outputIndex,
-                                "input": input
-                            ])
-                    } else {
-                        let arguments = item["arguments"] as? String ?? ""
-                        try send(
-                            "response.function_call_arguments.delta",
-                            [
-                                "item_id": itemID, "output_index": outputIndex,
-                                "delta": arguments
-                            ])
-                        try send(
-                            "response.function_call_arguments.done",
-                            [
-                                "item_id": itemID, "output_index": outputIndex,
-                                "arguments": arguments
-                            ])
-                    }
-                    try send(
-                        "response.output_item.done",
-                        ["output_index": outputIndex, "item": item])
-                    outputIndex += 1
+                if includeMessage && !sseStream.hasMessage {
+                    try sseStream.openMessageIfNeeded()
                 }
-                try send("response.completed", ["response": response])
+                try sseStream.finalizeReasoning()
+                try sseStream.finalizeMessage()
+                try sseStream.emitToolItems(toolItems)
+                try sseStream.complete(response: finalResponse)
             } catch {
                 return OpenAIHTTPResponse(
                     statusCode: 200, statusText: "OK", contentType: "text/event-stream",
-                    body: streamBody)
+                    body: sseStream.body)
             }
             return OpenAIHTTPResponse(
                 statusCode: 200, statusText: "OK", contentType: "text/event-stream",
-                body: streamBody)
+                body: sseStream.body)
         }
-        return jsonResponse(response)
+        return jsonResponse(finalResponse)
     }
 
     // MARK: - Anthropic Messages API
@@ -1315,6 +1904,21 @@ extension OpenAIClusterRouter {
             return anthropicError("messages: at least one message is required")
         }
         let effectiveMax = cappedTokens(maxTokens)
+        let messageID = "msg_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let toolsProvided = !(toolSpecs?.isEmpty ?? true)
+        let sseStream: OpenAIAnthropicSSEStream? =
+            request.stream == true
+            ? OpenAIAnthropicSSEStream(
+                messageID: messageID, modelID: modelID, writer: streamEventWriter)
+            : nil
+        let liveStreaming =
+            request.stream == true && structuredOutput == nil && sseStream != nil
+            && !toolPlan.requiresToolCall
+        var streamToolParser: QwenStreamingToolCallParser? =
+            liveStreaming && toolsProvided
+            ? QwenStreamingToolCallParser(tools: toolSpecs)
+            : nil
+        var streamedCalls: [ParsedToolCall] = []
         let generated: (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String)
         do {
             let sampling = try Self.resolveSampling(
@@ -1327,17 +1931,54 @@ extension OpenAIClusterRouter {
                 reasoningEffort: anthropicEffort(request.outputConfig?.effort),
                 preserveThinking: true)
             templateOptions.tools = toolSpecs
+            let eventHandler: (((GenerationEvent) throws -> Void))?
+            if liveStreaming {
+                eventHandler = { event in
+                    guard let sseStream else { return }
+                    switch event {
+                    case .reasoning(let text):
+                        try sseStream.emitReasoning(text)
+                    case .content(let text):
+                        if var parser = streamToolParser {
+                            for parsed in parser.consume(text) {
+                                switch parsed {
+                                case .content(let piece):
+                                    try sseStream.emitText(piece)
+                                case .toolCall(let call):
+                                    streamedCalls.append(call)
+                                }
+                            }
+                            streamToolParser = parser
+                        } else {
+                            try sseStream.emitText(text)
+                        }
+                    }
+                }
+            } else {
+                eventHandler = nil
+            }
             generated = try generate(
                 messages: messages, maxTokens: effectiveMax,
                 stopSequences: request.stopSequences ?? [], sampling: sampling,
-                templateOptions: templateOptions, toolCallPrefill: toolCallPrefill)
+                templateOptions: templateOptions, toolCallPrefill: toolCallPrefill,
+                eventHandler: eventHandler)
         } catch {
+            if let sseStream, sseStream.startedStreaming {
+                try? sseStream.fail(message: "generation failed")
+                return OpenAIHTTPResponse(
+                    statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                    body: sseStream.body)
+            }
             return anthropicError(
                 "generation failed", type: "api_error", status: 500,
                 statusText: "Internal Server Error")
         }
-        let messageID = "msg_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
-        let reasoning = generated.reasoning ?? ""
+        let reasoning: String
+        if liveStreaming, let sseStream, !sseStream.reasoningText.isEmpty {
+            reasoning = sseStream.reasoningText
+        } else {
+            reasoning = generated.reasoning ?? ""
+        }
         let usage: [String: Any] = [
             "input_tokens": generated.result.promptTokens,
             "output_tokens": generated.result.completionTokens,
@@ -1346,16 +1987,61 @@ extension OpenAIClusterRouter {
             "server_tool_use": NSNull(),
             "service_tier": NSNull()
         ]
-        let toolsProvided = !(toolSpecs?.isEmpty ?? true)
-        let parsed =
-            !toolsProvided
-            ? (content: generated.text, calls: [] as [ParsedToolCall])
-            : QwenToolCallParser.parse(generated.text, tools: toolSpecs)
-        let limitedCalls: [ParsedToolCall]
-        if let maxToolCalls = toolPlan.maxToolCalls, parsed.calls.count > maxToolCalls {
-            limitedCalls = Array(parsed.calls.prefix(maxToolCalls))
+        var parsed: (content: String, calls: [ParsedToolCall])
+        if liveStreaming {
+            do {
+                if var parser = streamToolParser {
+                    for event in parser.finish() {
+                        switch event {
+                        case .content(let piece):
+                            try sseStream?.emitText(piece)
+                        case .toolCall(let call):
+                            streamedCalls.append(call)
+                        }
+                    }
+                }
+                parsed = (sseStream?.textContent ?? "", streamedCalls)
+            } catch {
+                if let sseStream {
+                    return OpenAIHTTPResponse(
+                        statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                        body: sseStream.body)
+                }
+                return anthropicError(
+                    "streaming write failed", type: "api_error", status: 500,
+                    statusText: "Internal Server Error")
+            }
         } else {
-            limitedCalls = parsed.calls
+            parsed =
+                !toolsProvided
+                ? (content: generated.text, calls: [] as [ParsedToolCall])
+                : QwenToolCallParser.parse(generated.text, tools: toolSpecs)
+        }
+        let allowedCalls: [ParsedToolCall]
+        if let allowedToolNames = toolPlan.allowedToolNames {
+            allowedCalls = parsed.calls.filter { allowedToolNames.contains($0.name) }
+        } else {
+            allowedCalls = parsed.calls
+        }
+        let limitedCalls: [ParsedToolCall]
+        if let maxToolCalls = toolPlan.maxToolCalls, allowedCalls.count > maxToolCalls {
+            limitedCalls = Array(allowedCalls.prefix(maxToolCalls))
+        } else {
+            limitedCalls = allowedCalls
+        }
+        if toolPlan.requiresToolCall {
+            let known = Set(
+                (toolSpecs ?? []).compactMap { ToolChoicePlan.name(of: $0) })
+            if limitedCalls.isEmpty {
+                return anthropicError(
+                    "tool_choice required a tool call, but none was produced",
+                    type: "api_error", status: 500, statusText: "Internal Server Error")
+            }
+            if !known.isEmpty, !limitedCalls.allSatisfy({ known.contains($0.name) }) {
+                return anthropicError(
+                    "tool_choice produced an unknown tool call",
+                    type: "api_error", status: 500, statusText: "Internal Server Error")
+            }
         }
         var answerContent = parsed.content
         if let structuredOutput, limitedCalls.isEmpty {
@@ -1403,124 +2089,39 @@ extension OpenAIClusterRouter {
             "stop_sequence": NSNull(),
             "usage": usage
         ]
-        if request.stream == true {
-            var streamBody = Data()
-            let start: [String: Any] = [
-                "type": "message_start",
-                "message": [
-                    "id": messageID, "type": "message", "role": "assistant",
-                    "model": modelID, "content": [], "stop_reason": NSNull(),
-                    "stop_sequence": NSNull(),
-                    "usage": ["input_tokens": generated.result.promptTokens, "output_tokens": 0]
-                ]
-            ]
-            var events: [(String, [String: Any])] = [
-                ("message_start", start),
-                ("ping", ["type": "ping"])
-            ]
-            var blockIndex = 0
-            if !reasoning.isEmpty {
-                events.append(
-                    (
-                        "content_block_start",
-                        [
-                            "type": "content_block_start", "index": blockIndex,
-                            "content_block": ["type": "thinking", "thinking": "", "signature": ""]
-                        ]
-                    ))
-                events.append(
-                    (
-                        "content_block_delta",
-                        [
-                            "type": "content_block_delta", "index": blockIndex,
-                            "delta": ["type": "thinking_delta", "thinking": reasoning]
-                        ]
-                    ))
-                events.append(
-                    (
-                        "content_block_delta",
-                        [
-                            "type": "content_block_delta", "index": blockIndex,
-                            "delta": [
-                                "type": "signature_delta",
-                                "signature": AnthropicThinkingSignature.sign(reasoning)
-                            ]
-                        ]
-                    ))
-                events.append(("content_block_stop", ["type": "content_block_stop", "index": blockIndex]))
-                blockIndex += 1
-            }
-            if !answerContent.isEmpty || (reasoning.isEmpty && resolvedTools.isEmpty) {
-                let emittedText = answerContent.isEmpty ? generated.text : answerContent
-                events.append(
-                    (
-                        "content_block_start",
-                        [
-                            "type": "content_block_start", "index": blockIndex,
-                            "content_block": ["type": "text", "text": ""]
-                        ]
-                    ))
-                events.append(
-                    (
-                        "content_block_delta",
-                        [
-                            "type": "content_block_delta", "index": blockIndex,
-                            "delta": ["type": "text_delta", "text": emittedText]
-                        ]
-                    ))
-                events.append(("content_block_stop", ["type": "content_block_stop", "index": blockIndex]))
-                blockIndex += 1
-            }
-            for call in resolvedTools {
-                events.append(
-                    (
-                        "content_block_start",
-                        [
-                            "type": "content_block_start", "index": blockIndex,
-                            "content_block": [
-                                "type": "tool_use", "id": call.id, "name": call.name, "input": [:] as [String: Any]
-                            ]
-                        ]
-                    ))
-                events.append(
-                    (
-                        "content_block_delta",
-                        [
-                            "type": "content_block_delta", "index": blockIndex,
-                            "delta": ["type": "input_json_delta", "partial_json": call.arguments]
-                        ]
-                    ))
-                events.append(("content_block_stop", ["type": "content_block_stop", "index": blockIndex]))
-                blockIndex += 1
-            }
-            events.append(
-                (
-                    "message_delta",
-                    [
-                        "type": "message_delta",
-                        "delta": ["stop_reason": stopReason, "stop_sequence": NSNull()],
-                        "usage": [
-                            "output_tokens": generated.result.completionTokens,
-                            "cache_creation_input_tokens": 0,
-                            "cache_read_input_tokens": 0
-                        ]
-                    ]
-                ))
-            events.append(("message_stop", ["type": "message_stop"]))
+        if let sseStream {
             do {
-                for (type, object) in events {
-                    let event = frame(event: type, object: object)
-                    streamBody.append(event)
-                    try streamEventWriter?(event)
+                if !liveStreaming {
+                    if !reasoning.isEmpty { try sseStream.emitReasoning(reasoning) }
+                    if !answerContent.isEmpty { try sseStream.emitText(answerContent) }
+                } else {
+                    if !sseStream.hasReasoning && !reasoning.isEmpty {
+                        try sseStream.emitReasoning(reasoning)
+                    }
+                    if !sseStream.hasText && !answerContent.isEmpty {
+                        try sseStream.emitText(answerContent)
+                    }
                 }
+                if !sseStream.hasText && reasoning.isEmpty && resolvedTools.isEmpty {
+                    try sseStream.openTextIfNeeded()
+                    if !generated.text.isEmpty {
+                        try sseStream.emitText(generated.text)
+                    }
+                }
+                try sseStream.finalizeReasoning()
+                try sseStream.finalizeText()
+                try sseStream.emitTools(resolvedTools)
+                try sseStream.complete(
+                    stopReason: stopReason, inputTokens: generated.result.promptTokens,
+                    outputTokens: generated.result.completionTokens)
             } catch {
                 return OpenAIHTTPResponse(
                     statusCode: 200, statusText: "OK", contentType: "text/event-stream",
-                    body: streamBody)
+                    body: sseStream.body)
             }
             return OpenAIHTTPResponse(
                 statusCode: 200, statusText: "OK", contentType: "text/event-stream",
-                body: streamBody)
+                body: sseStream.body)
         }
         return jsonResponse(message)
     }

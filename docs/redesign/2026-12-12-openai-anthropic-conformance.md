@@ -10,9 +10,10 @@ Status: applicable surfaces are implemented as described below. Parameters lande
 `8eb6ab9f`; structured tool calls and log probabilities in the following change;
 the 2026-12-16 updates add tool choice, Responses function/custom tools,
 Anthropic tool history, schema-typed arguments, legacy functions, streaming
-logprobs, structured outputs, remote media URLs, response chaining and thinking
-signatures. The "TTDD" column records the current state; what remains is listed
-at the end.
+logprobs, structured outputs, remote media URLs, response chaining, thinking
+signatures, incremental Responses/Anthropic SSE, reasoning-item history, durable
+response storage, namespaces and client tool search. The "TTDD" column records
+the current state; what remains is listed at the end.
 
 ## 2026-12-16 tool-calling update
 
@@ -35,9 +36,18 @@ at the end.
 - **Streaming logprobs:** `logprobs` and `top_logprobs` are supported with `stream: true` for Chat and Completions. The production service passes each generated token's log probability through the SSE path; reasoning and tool-call markup events are not given content logprobs.
 - **Remote media URLs:** `image_url`, `file_url`, `video_url`, and Anthropic `source.type: "url"` are fetched over HTTP(S). The fetcher enforces a 64 MiB limit, request/resource timeouts, no embedded credentials, and a public-address check (loopback, private, link-local, CGNAT, multicast and documentation ranges rejected; `TTDD_REMOTE_MEDIA_ALLOW_PRIVATE=1` overrides for a trusted local test environment). Redirects are revalidated. The stream is still fetched synchronously in the HTTP handler.
 - **Legacy OpenAI functions:** `functions`/`function_call`, legacy `function`-role history, legacy `function_call` assistant messages, `finish_reason: function_call`, and legacy streaming deltas are supported (see the hardening pass above).
-- **Responses response storage:** `previous_response_id` chains are reconstructed from an in-memory bounded/TTL store. `instructions` from the previous response are not carried over; stored input, assistant output, tool calls and tool results are. `store: false` responses are not retained. Storage is process-local and lost on restart.
+- **Responses response storage:** `previous_response_id` chains are reconstructed from a bounded/TTL store; the follow-up pass makes it disk-backed by default (see below). `instructions` from the previous response are not carried over; stored input, assistant output, tool calls and tool results are. `store: false` responses are not retained.
 - **Anthropic thinking history:** `thinking` blocks are signed (HMAC-SHA256) and non-empty signatures are verified; `redacted_thinking` blocks are preserved as a stable reasoning-history marker. Signature verification uses a fixed server-derived key (overridable with `TTDD_ANTHROPIC_THINKING_KEY`) and is not upstream Anthropic verification. The encrypted redacted payload is not decrypted or passed to Qwen.
 - **Forced tool choice:** `tool_choice` for a named tool, a required tool call, or a required single allowed tool appends a forced assistant prefill (`<tool_call>\n<function=name>\n` or `<tool_call>\n<function=`). Thinking is disabled for that turn. This makes the call structure unavoidable at the model prefix; multi-tool required choices and multi-tool `allowed_tools` still rely on the model choosing an allowed name and response filtering. It is prefix enforcement, not distributed logit-mask constrained decoding.
+
+## 2026-12-16 streaming, history and persistence follow-up
+
+- **Incremental Responses and Anthropic SSE:** their reasoning and answer-text deltas are now emitted while the production generator is decoding, rather than after the full answer is assembled. Complete tool-call items are still emitted after the final tool-call parse; tool-call streaming for Responses/Anthropic is therefore not yet at Chat's block-boundary behavior.
+- **Responses reasoning items:** input `reasoning` items (summary and reasoning text; encrypted-only items keep a stable marker) become `reasoning_content` on the following assistant history. Generated reasoning is emitted as a `reasoning` output item and its summary is streamed with `response.reasoning_summary_text.*` events. `previous_response_id` chains retain it.
+- **Durable Responses storage:** `previous_response_id` uses a bounded, TTL-limited on-disk store under Application Support by default (600/700 permissions) and is reconstructible by a new store/process. `TTDD_RESPONSE_STORE_DIR` relocates it, or `memory`/`off` restores process-local storage. Previous `instructions` remain intentionally uncarried.
+- **OpenAI namespaces and tool search:** Responses `namespace` tools are flattened to `namespace.function` model names, and function/custom output items restore `name` plus `namespace`; namespaced history input maps back. Client-executed `tool_search` is exposed as a model tool and returns `tool_search_call` items; `tool_search_output` contributes loaded tools to the same request. Server-executed `tool_search` is accepted and served by eager loading of all declared tools (no `tool_search_call` trace item).
+- **Tool-grammar and forced-choice enforcement:** forced `tool_choice` uses assistant prefill and now the adapters reject a response that contains no call or an unknown call instead of returning prose. Custom tools' regex grammars are compiled and checked after generation; invalid input fails the request. Lark grammars are still prompt-described only. This is prefix/validation enforcement, not token-level constrained decoding.
+- **Unchanged from the previous pass:** Anthropic `thinking` signatures are HMAC-signed and verified and `redacted_thinking` is preserved as a marker; OpenAI hosted/server tools other than namespaces/tool-search (web search, file search, code interpreter, computer use, image generation, MCP) remain unsupported.
 
 ## Endpoints
 
@@ -71,7 +81,7 @@ at the end.
 | `logprobs`, `top_logprobs` | ✓ | ✅ per-token content logprobs; streaming included |
 | `response_format` | ✓ (JSON mode / schema) | ✅ `text`, `json_object`, and `json_schema`; schema-guided generation, extraction and strict validation |
 | `stream_options` (`.include_usage`) | ✓ | ✅ usage only when requested, in a final empty-choices chunk |
-| `tools`, `tool_choice` | ✓ | ✅ function and custom tools rendered; function output becomes `tool_calls[].function`, custom output becomes `tool_calls[].custom`; `finish_reason: tool_calls`. `tool_choice` supports `auto`/`none`/`required`/named function, `allowed_tools` and custom choices; named/single-allowed and required choices use forced assistant prefill, not a bare directive |
+| `tools`, `tool_choice` | ✓ | ✅ function and custom tools rendered; function output becomes `tool_calls[].function`, custom output becomes `tool_calls[].custom`; `finish_reason: tool_calls`. `tool_choice` supports `auto`/`none`/`required`/named function, `allowed_tools` and custom choices; named/required choices use assistant prefill and a missing/unknown call now fails the response; regex custom grammars are validated after generation (Lark prompt-only) |
 | `parallel_tool_calls` | ✓ | ✅ `false` caps returned calls at one |
 | `functions`, `function_call` | ✓ | ✅ legacy functions mapped to tools, `function_call` mapped to `tool_choice`, `function_call` history normalized; legacy responses use `function_call` and `finish_reason: function_call` |
 | `user`, `metadata`, `store` | ✓ | ❌ ignored (no storage) |
@@ -105,16 +115,16 @@ Decoded: `model`, `input` (text and item arrays), `instructions`,
 
 | Surface | TTDD |
 |---|---|
-| Function and custom tools | ✅ mapped to the Qwen tool template; custom tools become a function with a string `input`; unsupported tool types are rejected with 400 |
-| `tool_choice` | ✅ `auto`/`none`/`required`/named function, named custom, and `allowed_tools`; named/required choices use forced assistant prefill |
+| Function, custom, namespace and tool-search tools | ✅ mapped to the Qwen tool template; custom tools become a function with a string `input`; namespaces flatten to `namespace.function` and restore the namespace on output; client `tool_search` returns `tool_search_call` and accepts loaded `tool_search_output`; server `tool_search` is eager-loaded; other hosted tools are rejected with 400 |
+| `tool_choice` | ✅ `auto`/`none`/`required`/named function, named custom, and `allowed_tools`; named/required choices use assistant prefill and a missing/unknown call now fails the response |
 | `parallel_tool_calls` | ✅ `false` caps returned calls at one |
 | `max_tool_calls` | ✅ caps returned tool calls |
 | `function_call` / `custom_tool_call` input items | ✅ preserved as assistant tool-call history |
 | `function_call_output` / `custom_tool_call_output` input items | ✅ mapped to structured tool messages |
-| Response output | ✅ `function_call` items and `custom_tool_call` items, plus message text when present |
-| Streaming | ✅ function-call and custom-tool input events (emitted after the full answer is assembled) |
-| `reasoning` input items | ❌ ignored (not preserved in Qwen history) |
-| `previous_response_id`, `store` | ✅ bounded in-memory response chains; previous `instructions` are not carried; `store:false` is not retained; lost on process restart |
+| Response output | ✅ `reasoning`, message, `function_call` and `custom_tool_call` items, plus `tool_search_call` for client tool search |
+| Streaming | ✅ reasoning and text deltas live during generation; complete function/custom-tool input events emitted after final tool parsing |
+| `reasoning` input items | ✅ summary/content becomes assistant `reasoning_content`; encrypted-only items keep a marker; generated reasoning is emitted as a `reasoning` item with live summary deltas |
+| `previous_response_id`, `store` | ✅ bounded durable response chains under Application Support (`TTDD_RESPONSE_STORE_DIR` overrides; `memory`/`off` is process-local); previous `instructions` are not carried; `store:false` is not retained |
 | `text.format` (structured outputs), `verbosity` | ✅ `text`/`json_object`/`json_schema` with extraction and strict validation; `verbosity` ignored |
 | `include`, `conversation`, `context_management`, `background_options`, `prompt_cache_*`, `service_tier`, `image`, `access_programs`, `storage_routing`, `moderation`, `safety_identifier`, `user` | ignored / N/A |
 | `usage.output_tokens_details.reasoning_tokens` | always `0` |
@@ -140,7 +150,7 @@ Decoded: `model`, `input` (text and item arrays), `instructions`,
 | `usage`: `input_tokens`, `output_tokens` | ✓ | ✅ |
 | `usage`: `cache_creation_input_tokens`, `cache_read_input_tokens`, `server_tool_use`, `service_tier` | ✓ | ✅ present (cache counters are 0; the server's prefix cache is not reported) |
 | headers `anthropic-version` (required), `anthropic-beta`, `x-api-key` | ✓ | ignored (lenient) |
-| SSE: `message_start`, `content_block_start/delta/stop`, `message_delta`, `message_stop` | ✓ | ✅ |
+| SSE: `message_start`, `content_block_start/delta/stop`, `message_delta`, `message_stop` | ✓ | ✅ thinking/text deltas emitted live; tool blocks emitted after final parsing |
 | SSE: `ping`, `thinking_delta`, `signature_delta`, `input_json_delta` | ✓ | ✅ |
 
 ## Streaming, both APIs
@@ -175,26 +185,28 @@ Now supported: the 2026-12-16 passes cover `tool_choice` (including
 structured tool-use history, rendered-prompt `count_tokens`, schema-typed and
 JSON-style Qwen tool calls, legacy Chat functions, streaming logprobs,
 structured-output request surfaces with strict validation, remote media URL
-fetching, in-memory Responses response chains, and Anthropic thinking
-signatures/redacted-history markers.
+fetching, durable Responses response chains, incremental reasoning/text SSE,
+Responses reasoning history, namespaces, client tool search, and Anthropic
+thinking signatures/redacted-history markers.
 
 Still open:
 
 - **True logit-level constrained decoding** is not implemented in the four-rank
-  sampler. Structured outputs are schema-guided then strictly validated (invalid
-  output returns an error), and forced `tool_choice` uses an assistant prefix.
-  Custom grammars are not enforced, and multi-tool required/allowed choices still
-  require the model to choose an allowed tool name.
-- Responses/Anthropic SSE is structurally correct but assembled after generation;
-  Chat is live. Responses reasoning items are not preserved in history. OpenAI
-  Responses server-side/built-in tools, tool search/namespaces and a response
-  retrieval endpoint are not implemented.
-- Response storage is process-local memory with a bounded capacity/TTL, not
-  durable across restart, and `instructions` from a previous response are
-  intentionally not carried over.
+  sampler. Structured outputs are schema-guided then strictly validated; forced
+  `tool_choice` uses prefix plus rejection of missing/unknown calls; regex custom
+  grammars are validated after generation. Lark grammars and multi-tool
+  required/allowed choices still rely on the model and rejection.
+- Responses/Anthropic reasoning and text deltas stream live, but complete tool
+  items are emitted after final tool parsing rather than at block boundaries as
+  in Chat. OpenAI Responses hosted/server tools (web search, file search, code
+  interpreter, computer use, image generation and MCP) remain unsupported; only
+  namespaces and client/eager tool search are handled.
+- Responses `previous_response_id` storage is durable locally but process-owned
+  (no shared/multi-node store), and previous `instructions` are intentionally not
+  carried. Tool-search trace items are not included in stored response chains.
 - Anthropic `redacted_thinking` encrypted data is not decrypted or passed to
-  Qwen, signatures are local HMACs rather than upstream Anthropic verification,
-  and `count_tokens` remains an estimate rather than tokenizer output.
+  Qwen; signatures are local HMACs rather than upstream Anthropic verification;
+  `count_tokens` remains an estimate rather than tokenizer output.
 
 ## Deliberately out of scope
 

@@ -40,6 +40,12 @@ struct ToolChoicePlan: Equatable, Sendable {
     let allowsParallel: Bool
 
     var toolsEnabled: Bool { mode != .none }
+    var requiresToolCall: Bool {
+        switch mode {
+        case .required, .tool, .allowed(_, true): return true
+        case .auto, .none, .allowed(_, false): return false
+        }
+    }
     var maxToolCalls: Int? { allowsParallel ? nil : 1 }
     /// A forced assistant prefix that makes a required/specific tool call
     /// structurally unavoidable. The caller appends it to the prompt and/or
@@ -276,6 +282,9 @@ struct ToolChoicePlan: Equatable, Sendable {
             case .string(let name)? = custom["name"], !name.isEmpty
         {
             return name
+        }
+        if case .string(let type)? = object["type"], type == "tool_search" {
+            return "tool_search"
         }
         return nil
     }

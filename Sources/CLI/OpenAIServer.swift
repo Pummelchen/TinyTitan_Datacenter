@@ -1285,6 +1285,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             legacyFunctionCalling: legacyFunctionCalling,
             allowedToolNames: toolPlan.allowedToolNames,
             customToolNames: chatToolCatalog?.customNames ?? [],
+            customGrammars: chatToolCatalog?.customGrammars ?? [:],
+            requiresToolCall: toolPlan.requiresToolCall,
             toolCallPrefill: toolCallPrefill,
             structuredOutput: structuredOutput,
             streamEventWriter: streamEventWriter
@@ -1307,6 +1309,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         legacyFunctionCalling: Bool = false,
         allowedToolNames: Set<String>? = nil,
         customToolNames: Set<String> = [],
+        customGrammars: [String: OpenAICustomToolGrammar] = [:],
+        requiresToolCall: Bool = false,
         toolCallPrefill: String? = nil,
         structuredOutput: StructuredOutputSpec? = nil,
         streamEventWriter: ((Data) throws -> Void)?
@@ -1373,10 +1377,15 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 // Chat tool calls are parsed from the live content stream. A
                 // complete block emits its call before the rest of the answer
                 // finishes; non-tool output continues to stream token by token.
+                let grammarBuffered = !customGrammars.isEmpty
+                let toolChoiceBuffered = requiresToolCall || grammarBuffered
                 let streamingTools =
                     stream && isChat && toolsProvided && structuredOutput == nil
+                    && !toolChoiceBuffered
                 let buffered =
-                    isChat && (toolsProvided || structuredOutput != nil) && !streamingTools
+                    isChat
+                    && (toolsProvided || structuredOutput != nil || toolChoiceBuffered)
+                    && !streamingTools
                 var splitter = QwenReasoningSplitter(startsInScratchpad: promptOpensScratchpad)
                 var stopFilter = StopSequenceFilter(stopSequences)
                 var streamToolParser = QwenStreamingToolCallParser(tools: toolDefinitions)
@@ -1546,6 +1555,29 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 }
                 if legacyFunctionCalling, toolCalls.count > 1 {
                     toolCalls = Array(toolCalls.prefix(1))
+                }
+                if requiresToolCall {
+                    if toolCalls.isEmpty {
+                        return errorResponse(
+                            500, "Internal Server Error",
+                            "tool_choice required a tool call, but none was produced")
+                    }
+                    let known = Set(
+                        (toolDefinitions ?? []).compactMap { ToolChoicePlan.name(of: $0) })
+                    if !known.isEmpty,
+                        !toolCalls.allSatisfy({ known.contains($0.name) })
+                    {
+                        return errorResponse(
+                            500, "Internal Server Error",
+                            "tool_choice produced an unknown tool call")
+                    }
+                }
+                if let invalid = firstCustomGrammarViolation(
+                    in: toolCalls, grammars: customGrammars)
+                {
+                    return errorResponse(
+                        500, "Internal Server Error",
+                        "custom tool '\(invalid.name)' input does not match its grammar")
                 }
                 if let structuredOutput, toolCalls.isEmpty {
                     guard let normalized = structuredOutput.normalizedJSON(from: content) else {
