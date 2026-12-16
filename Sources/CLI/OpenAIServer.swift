@@ -1289,7 +1289,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         guard readinessCheck() else {
             return errorResponse(503, "Service Unavailable", "cluster not ready", type: "service_unavailable")
         }
-        guard let req = try? JSONDecoder().decode(OpenAIChatCompletionRequest.self, from: body),
+        let resolvedBody = resolveChatFileIDs(body)
+        guard let req = try? JSONDecoder().decode(OpenAIChatCompletionRequest.self, from: resolvedBody),
             !req.messages.isEmpty
         else {
             return errorResponse(400, "Bad Request", "invalid chat completion request JSON")

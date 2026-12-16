@@ -79,9 +79,9 @@ A shared local file store backs both surfaces:
 - uploads default to a seven-day lifetime, cap at 64 MiB per file and 512 files
   by default; configure with `TTDD_FILE_STORE_DIR`, `TTDD_FILE_STORE_TTL_SECONDS`,
   `TTDD_FILE_STORE_LIMIT` and `TTDD_FILE_STORE_MAX_BYTES`;
-- OpenAI Responses `input_image`/`input_file` and Anthropic `image`/`document`
-  sources now resolve `file_id` through the store. Chat file parts still use
-  inline data/URLs rather than `file_id`.
+- OpenAI Responses `input_image`/`input_file`, Anthropic `image`/`document`
+  sources and Chat `image_url`/`file` parts now resolve `file_id` through the
+  store.
 
 ### Stored Chat Completions
 Chat requests accept the `store` field (default true) and persist the request
@@ -136,12 +136,12 @@ snapshot prefix cache.
 
 ## Verification
 
-- 16 new tests in `Tests/RuntimeTests/APIFeaturesTests.swift` cover header/query
+- 17 new tests in `Tests/RuntimeTests/APIFeaturesTests.swift` cover header/query
   parsing, Anthropic Models, Responses input tokens and stored-response CRUD,
   Conversations, Message threads, Files/file_id media, Chat storage, strict tool
   validation, fine-grained fragments, non-streaming search execution, prompt-cache policy
   parsing and control frames.
-- Focused regression suite on node1: 222 tests passed, 0 failures (including
+- Focused regression suite on node1: 223 tests passed, 0 failures (including
   `OpenAIServerTests`, `OpenAIServiceTransportTests`, `QwenCloudGatewayTests`,
   `ServeCommandTests`, parser tests and the distributed mask test).
 - SwiftLint: clean.
@@ -156,6 +156,5 @@ snapshot prefix cache.
   it is not a token-level guarantee in automatic mode.
 - Prompt-cache TTL and breakpoint positions are not represented by the current
   single-snapshot prefix cache.
-- Chat `file_id` image/file content is not resolved yet; use inline data/URLs.
 - Files/Conversations/Chat stores have bounded defaults and are not yet exposed
   in the admin/project controls (there is no authentication layer).

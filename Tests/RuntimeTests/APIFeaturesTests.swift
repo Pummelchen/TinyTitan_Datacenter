@@ -298,6 +298,37 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertEqual(data.first?["filename"] as? String, "note.txt")
     }
 
+    func testChatFileIDContentPartResolvesToInlineMedia() throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var capturedAttachments: [OpenAIMediaAttachment] = []
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateMultimodal: { _, attachments, _, _ in
+                capturedAttachments = attachments
+                return OpenAIGenerationResult(
+                    text: "read it", promptTokens: 2, completionTokens: 1,
+                    finishReason: .stop)
+            })
+        router.fileStore = OpenAIFileStore(directory: directory)
+        let data = Data("%PDF-1.4\nfake\n%%EOF\n".utf8)
+        let record = try XCTUnwrap(router.fileStore.create(
+            filename: "note.pdf", mimeType: "application/pdf",
+            purpose: "user_data", data: data, expiresIn: nil))
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next",
+             "messages":[{"role":"user","content":[
+               {"type":"text","text":"read"},
+               {"type":"file","file":{"file_id":"\(record.id)"}}
+             ]}]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/chat/completions", body: body)
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(capturedAttachments, [.pdf(data)])
+    }
+
     func testChatStoreAndStoredMessagesEndpoint() throws {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
