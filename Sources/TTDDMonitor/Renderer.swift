@@ -857,9 +857,9 @@ enum MonitorRenderer {
     private static func stripANSI(_ text: String) -> String {
         let scalars = Array(text.unicodeScalars)
         var output = String.UnicodeScalarView()
-        let escape = Unicode.Scalar(0x1B)!
-        let leftBracket = Unicode.Scalar(0x5B)!
-        let m = Unicode.Scalar(0x6D)!
+        let escape: Unicode.Scalar = "\u{1B}"
+        let leftBracket: Unicode.Scalar = "["
+        let m: Unicode.Scalar = "m"
         var i = 0
         while i < scalars.count {
             if scalars[i] == escape {
@@ -884,9 +884,9 @@ enum MonitorRenderer {
     private static func applyNeonGreenTheme(_ line: String) -> String {
         let scalars = Array(line.unicodeScalars)
         var output = String.UnicodeScalarView()
-        let escape = Unicode.Scalar(0x1B)!
-        let leftBracket = Unicode.Scalar(0x5B)!
-        let terminator = Unicode.Scalar(0x6D)!
+        let escape: Unicode.Scalar = "\u{1B}"
+        let leftBracket: Unicode.Scalar = "["
+        let terminator: Unicode.Scalar = "m"
         var index = 0
         while index < scalars.count {
             guard scalars[index] == escape, index + 1 < scalars.count,

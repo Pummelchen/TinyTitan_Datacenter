@@ -3218,13 +3218,16 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         var router = [Float](repeating: 0, count: count * 512)
         try hcOut.withUnsafeMutableBufferPointer { hcBuffer in
             try router.withUnsafeMutableBufferPointer { routerBuffer in
+                guard let hcBase = hcBuffer.baseAddress, let routerBase = routerBuffer.baseAddress else {
+                    throw DistributedBackendError.invalidShape("empty fused prefill HC buffer")
+                }
                 try engine.executeBatch(
                     layer: layer,
                     batchSize: count,
                     downPtr: downPtr,
                     mlpNormPtr: normPtr,
-                    hcOutPtr: hcBuffer.baseAddress!,
-                    routerOutPtr: routerBuffer.baseAddress!
+                    hcOutPtr: hcBase,
+                    routerOutPtr: routerBase
                 )
             }
         }
@@ -3346,11 +3349,14 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         var router = [Float](repeating: 0, count: count * 512)
         try hcOut.withUnsafeMutableBufferPointer { hcBuffer in
             try router.withUnsafeMutableBufferPointer { routerBuffer in
+                guard let hcBase = hcBuffer.baseAddress, let routerBase = routerBuffer.baseAddress else {
+                    throw DistributedBackendError.invalidShape("empty prepared prefill HC buffer")
+                }
                 try engine.executePreparedBatch(
                     layer: layer,
                     batchSize: count,
-                    hcOutPtr: hcBuffer.baseAddress!,
-                    routerOutPtr: routerBuffer.baseAddress!
+                    hcOutPtr: hcBase,
+                    routerOutPtr: routerBase
                 )
             }
         }
