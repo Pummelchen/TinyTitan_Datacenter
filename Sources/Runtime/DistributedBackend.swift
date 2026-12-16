@@ -3440,6 +3440,115 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         return floats(state.moePartialOut, count: configuration.hiddenDim)
     }
 
+    /// POC schedule: route the GPU MoE, overlap fused ANE shared gate/up/scalar
+    /// while the GPU executes routed experts, then continue the same command
+    /// buffer with shared SwiGLU/down after the ANE result is copied in.
+    internal func routedAndSharedPartialANEGateUp(
+        layer: Int, input: [Float], slices: [DistributedRoutedSlice], sharedSlice: ExpertSlice,
+        event: MTLSharedEvent,
+        aneGateUp: () throws -> [Float]
+    ) throws -> [Float] {
+        guard !slices.isEmpty, slices.count <= 10,
+            input.count == configuration.hiddenDim
+        else { throw DistributedBackendError.invalidShape("routedAndSharedPartialANEGateUp") }
+        var descriptors: [FusedSliceDescriptor] = []
+        var hiddenOffset: UInt32 = 0
+        var maximumChannels = 0
+        for routed in slices {
+            let channels = Int(routed.slice.channelCount)
+            let slot = routed.cache.slotIndex
+            guard slot >= 0, slot < cacheCapacity,
+                alignedExpertBytes(channels: channels, tileBytes: expertTileBytes) <= slotCapacityBytes(forLogicalSlot: slot)
+            else {
+                throw DistributedBackendError.invalidCacheSlot(slot)
+            }
+            let base = slabOffset(forLogicalSlot: slot)
+            let gateUp = channels * 2 * (configuration.hiddenDim / 64) * expertGateUpNibbleTileBytes
+            descriptors.append(
+                FusedSliceDescriptor(
+                    gateUpByteOffset: UInt64(base), downByteOffset: UInt64(base + gateUp),
+                    channelCount: UInt32(channels), hiddenOffset: hiddenOffset,
+                    routingWeight: routed.route.weight
+                ))
+            hiddenOffset += UInt32(channels)
+            maximumChannels = max(maximumChannels, channels)
+        }
+        let weights = try loadShared(layer: layer, slice: sharedSlice)
+        let inDst = state.blockIn.contents().bindMemory(to: Float.self, capacity: configuration.hiddenDim)
+        for i in 0..<configuration.hiddenDim { inDst[i] = Float(Float16(input[i])) }
+        descriptors.withUnsafeBytes { raw in
+            UnsafeMutableRawBufferPointer(start: scratchMoEDescriptors.contents(), count: raw.count).copyMemory(from: raw)
+        }
+        guard let command = context.commandQueue.makeCommandBuffer() else {
+            throw MetalBackendError.commandBufferCreationFailed
+        }
+        let eventValue = event.signaledValue + 1
+        guard let enc = context.makeDecodeComputeEncoder(command) else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        MetalOps.dispatchFusedSlicedMoE(
+            context: context, encoder: enc,
+            slab: expertSlab, descriptors: scratchMoEDescriptors,
+            numSlots: slices.count, maxChannelCount: maximumChannels,
+            x: state.blockIn, hidden: state.moeHidden,
+            outVec: state.moePartialOut, hiddenDim: configuration.hiddenDim,
+            expertBits: expertBits, planarQ4: isPlanarQ4
+        )
+        enc.endEncoding()
+        command.encodeWaitForEvent(event, value: eventValue)
+        guard let enc2 = context.makeDecodeComputeEncoder(command) else {
+            throw MetalBackendError.encoderCreationFailed
+        }
+        MetalOps.dispatchSharedSwiGLUFP16(
+            context: context, encoder: enc2,
+            gate: scratchSharedGateUpScalar, gateOffset: 0,
+            up: scratchSharedGateUpScalar, upOffset: weights.channels * 4,
+            out: scratchSharedHidden, count: weights.channels
+        )
+        MetalOps.dispatchInlineQ8GEMV(
+            context: context, encoder: enc2,
+            tiles: weights.down, x: scratchSharedHidden, y: scratchSharedDown,
+            rows: configuration.hiddenDim, cols: weights.channels
+        )
+        MetalOps.dispatchSharedScalarScale(
+            context: context, encoder: enc2,
+            data: scratchSharedDown, logit: scratchSharedGateUpScalar,
+            logitOffset: 2 * weights.channels * 4, count: configuration.hiddenDim
+        )
+        MetalOps.dispatchAddInplaceF32(
+            context: context, encoder: enc2,
+            dst: state.moePartialOut, src: scratchSharedDown, count: configuration.hiddenDim
+        )
+        enc2.endEncoding()
+        command.commit()
+
+        let ane: [Float]
+        do {
+            ane = try aneGateUp()
+        } catch {
+            event.signaledValue = eventValue
+            command.waitUntilCompleted()
+            throw error
+        }
+        guard ane.count == 2 * weights.channels + 1 else {
+            event.signaledValue = eventValue
+            command.waitUntilCompleted()
+            throw DistributedBackendError.invalidShape("routedAndSharedPartialANEGateUp output")
+        }
+        let shared = scratchSharedGateUpScalar.contents().bindMemory(
+            to: Float.self, capacity: 2 * weights.channels + 1
+        )
+        for i in 0..<(2 * weights.channels + 1) { shared[i] = ane[i] }
+        event.signaledValue = eventValue
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw MetalBackendError.commandBufferFailed(
+                command.error?.localizedDescription ?? "status=\(command.status.rawValue)"
+            )
+        }
+        return floats(state.moePartialOut, count: configuration.hiddenDim)
+    }
+
     public func beginSharedPartial(
         layer: Int, input: [Float], sharedSlice: ExpertSlice
     ) throws -> MTLCommandBuffer {

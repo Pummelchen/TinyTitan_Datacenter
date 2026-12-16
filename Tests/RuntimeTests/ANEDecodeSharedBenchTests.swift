@@ -1,5 +1,6 @@
 import XCTest
 import CoreML
+import Metal
 import Package
 import Packer
 @testable import Runtime
@@ -211,6 +212,13 @@ final class ANEDecodeSharedBenchTests: XCTestCase {
             return try XCTUnwrap(prediction.featureValue(for: "query_gate")?.multiArrayValue)
         }
 
+        func fusedGateUpSync() throws -> [Float] {
+            let prediction = try model.prediction(fromFeatures: provider)
+            let array = try XCTUnwrap(prediction.featureValue(for: "query_gate")?.multiArrayValue)
+            let pointer = array.dataPointer.bindMemory(to: Float16.self, capacity: array.count)
+            return (0..<array.count).map { Float(pointer[$0]) }
+        }
+
         func sharedDown(fused: MLMultiArray) throws -> [Float] {
             let scratch = try backend.ensurePrefillBatchScratchBuffers()
             let gate = scratch.expertGate.contents().bindMemory(to: Float.self, capacity: 192)
@@ -290,10 +298,32 @@ final class ANEDecodeSharedBenchTests: XCTestCase {
         for (observed, wanted) in zip(overlapResult, baseline) {
             maxDiff = max(maxDiff, Double(abs(observed - wanted)))
         }
+
+        // Ideal schedule: GPU routed and GPU shared-down stay in one command
+        // buffer, which waits on a host event between the two. The CPU runs the
+        // fused ANE prediction while the GPU executes routed MoE.
+        let event = backend.context.device.makeSharedEvent()
+        var oneCbSamples: [Double] = []
+        var oneCbResult: [Float] = []
+        for _ in 0..<20 {
+            let start = DispatchTime.now().uptimeNanoseconds
+            oneCbResult = try backend.routedAndSharedPartialANEGateUp(
+                layer: 0, input: input, slices: routedSlices, sharedSlice: sharedSlice,
+                event: event
+            ) {
+                try fusedGateUpSync()
+            }
+            oneCbSamples.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+        }
+        var oneCbDiff = 0.0
+        for (observed, wanted) in zip(oneCbResult, baseline) {
+            oneCbDiff = max(oneCbDiff, Double(abs(observed - wanted)))
+        }
         print(String(
-            format: "OVERLAP-SHARED-POC gpu_baseline_ms=%.4f routed_ms=%.4f ane_ms=%.4f down_ms=%.4f overlap_ms=%.4f parity_max_diff=%.6f",
+            format: "OVERLAP-SHARED-POC gpu_baseline_ms=%.4f routed_ms=%.4f ane_ms=%.4f down_ms=%.4f overlap_ms=%.4f parity_max_diff=%.6f one_cb_ane_ms=%.4f one_cb_parity=%.6f",
             gpuBaselineMs, gpuRoutedMs.sorted()[10], fusedMs.sorted()[10],
-            sharedDownMs.sorted()[10], overlapMs.sorted()[10], maxDiff
+            sharedDownMs.sorted()[10], overlapMs.sorted()[10], maxDiff,
+            oneCbSamples.sorted()[10], oneCbDiff
         ))
     }
 
