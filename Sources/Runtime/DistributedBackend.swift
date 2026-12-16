@@ -3446,8 +3446,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     internal func routedAndSharedPartialANEGateUp(
         layer: Int, input: [Float], slices: [DistributedRoutedSlice], sharedSlice: ExpertSlice,
         event: MTLSharedEvent,
-        aneGateUp: () throws -> [Float]
-    ) throws -> [Float] {
+        aneGateUp: () async throws -> [Float]
+    ) async throws -> [Float] {
         guard !slices.isEmpty, slices.count <= 10,
             input.count == configuration.hiddenDim
         else { throw DistributedBackendError.invalidShape("routedAndSharedPartialANEGateUp") }
@@ -3524,7 +3524,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
 
         let ane: [Float]
         do {
-            ane = try aneGateUp()
+            ane = try await aneGateUp()
         } catch {
             event.signaledValue = eventValue
             command.waitUntilCompleted()

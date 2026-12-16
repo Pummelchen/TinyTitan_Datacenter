@@ -212,9 +212,8 @@ final class ANEDecodeSharedBenchTests: XCTestCase {
             return try XCTUnwrap(prediction.featureValue(for: "query_gate")?.multiArrayValue)
         }
 
-        func fusedGateUpSync() throws -> [Float] {
-            let prediction = try model.prediction(fromFeatures: provider)
-            let array = try XCTUnwrap(prediction.featureValue(for: "query_gate")?.multiArrayValue)
+        func fusedGateUpValues() async throws -> [Float] {
+            let array = try await fusedGateUp()
             let pointer = array.dataPointer.bindMemory(to: Float16.self, capacity: array.count)
             return (0..<array.count).map { Float(pointer[$0]) }
         }
@@ -302,16 +301,16 @@ final class ANEDecodeSharedBenchTests: XCTestCase {
         // Ideal schedule: GPU routed and GPU shared-down stay in one command
         // buffer, which waits on a host event between the two. The CPU runs the
         // fused ANE prediction while the GPU executes routed MoE.
-        let event = backend.context.device.makeSharedEvent()
+        let event = try XCTUnwrap(backend.context.device.makeSharedEvent())
         var oneCbSamples: [Double] = []
         var oneCbResult: [Float] = []
         for _ in 0..<20 {
             let start = DispatchTime.now().uptimeNanoseconds
-            oneCbResult = try backend.routedAndSharedPartialANEGateUp(
+            oneCbResult = try await backend.routedAndSharedPartialANEGateUp(
                 layer: 0, input: input, slices: routedSlices, sharedSlice: sharedSlice,
                 event: event
             ) {
-                try fusedGateUpSync()
+                try await fusedGateUpValues()
             }
             oneCbSamples.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
         }
