@@ -8,7 +8,7 @@ instance runs on node1 and displays four labelled node panels.
 The monitor has two switchable views:
 
 - **NOW**: a 2×2 grid of rounded, translucent-looking dark cards. Each card
-  has a `nodeN • LOCAL` or `nodeN • TB4` header and a green latency status
+  has a `nodeN • SSH` or `nodeN • TB4` header and a green latency status
   (`● 0.8 ms`), followed by GPU, ANE, P-CPU, E-CPU, RAM, SSD, TB4Net, PREFILL, DECODE and
   SWAP rows. At the target 134×38 terminal each card is 14 rows high with ten
   content rows, with bright group-separator rules after ANE, E-CPU, TB4Net
@@ -63,11 +63,11 @@ another. With the monochrome theme active, neon frames contain only foreground
 `#39FF14`; no `SGR 2`, `SGR 4`, or `SGR 58` remains.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v37`, with
+or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v38`, with
 the live dot, `N/4 ONLINE` and poll interval at the right; the second rule
 carries `NODE`, `TRANSPORT`, `HISTORY`, `TB4 MAX` and `SSD MAX`. The footer
 shows `[n] Now  [h] 5m History  [r] Reset  [q] Quit  [t] Theme` and
-`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v37`. The
+`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v38`. The
 per-node agent supervisors use a loopback SSH launch (not telemetry); that
 workaround is described below.
 
@@ -76,15 +76,18 @@ workaround is described below.
 The aggregate header still reports `N/4 ONLINE`, but each card header displays
 latency in milliseconds:
 
-- **node1**: the monitor runs on node1, so it measures the SSH path back to the
-  MacBook that launched it. `SSH_CONNECTION` supplies the client address; a TCP
-  connect to that address on port 22 measures the symmetric path RTT. If the
-  monitor was not launched over SSH, or the probe times out, the card shows
-  `-- ms`.
-- **nodes 2–4**: `TelemetryCollector` timestamps each TB4 poll and the matching
-  telemetry response; the displayed value is the poll-to-response RTT over the
-  TB4Net path. It includes the agent's response work and any TB4 forwarding
-  hops.
+- **node1**: the header tag is `SSH`. The monitor runs on node1 and measures
+  the SSH control path back to the MacBook that launched it. `SSH_CONNECTION`
+  supplies the client address; three TCP connects to that address on port 22
+  are measured and the median is displayed. If the monitor was not launched
+  over SSH, or the probes time out, the card shows `-- ms`.
+- **nodes 2–4**: the header tag is `TB4`. `TelemetryCollector` sends a poll and
+  the agent broadcasts a minimal pong frame before it encodes the telemetry
+  sample. The displayed value is the poll-to-pong RTT over the TB4Net raw-L2
+  path; it includes agent wakeup and any forwarding hops but not the sample
+  JSON. In the current setup the direct neighbors measured ~0.8 ms and the
+  two-hop node ~1.3 ms. This is an application-observed raw-L2 ping, separate
+  from the C-level `bench-ring` p50 of about 0.17–0.26 ms.
 
 Offline cards continue to show `● OFFLINE`; a card that is online but has no
 latency sample shows `-- ms`.
@@ -214,8 +217,8 @@ swift build --configuration release --product ttdd-monitor
 ```
 
 `MonitorVersion.current` is the first-line build number and is bumped for every
-published monitor build. This build is `v37`: `v19` was the last pre-refresh
-build, and the 18 monitor revisions since then advance it one per build.
+published monitor build. This build is `v38`: `v19` was the last pre-refresh
+build, and the 19 monitor revisions since then advance it one per build.
 
 Install on the nodes as `~/Downloads/TTDD/bin/ttdd-monitor`. The agents on
 ranks 1–3 are started by the per-node
@@ -244,7 +247,7 @@ Useful options:
 | `--once` | off | print one colored frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
-| `--version` | — | print `TTDD Monitor v37` and exit |
+| `--version` | — | print `TTDD Monitor v38` and exit |
 | `--no-color` | off | strip all ANSI color/background styling |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 
