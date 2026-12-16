@@ -168,6 +168,7 @@ final class ANEDecodeSharedBenchTests: XCTestCase {
         let rank = package.manifest.rank
         let backend = try DistributedBackend(package: package, cacheCapacity: 16)
         backend.enableExpertRollbackBackups = false
+        backend.activeExpertLayer = 0
         let layout = SlicedExpertLayout()
         let sharedSlice = try layout.sharedSlice(layer: 0, rank: rank)
         let input: [Float] = (0..<2560).map { index in Float((index % 101) - 50) / 512 }
