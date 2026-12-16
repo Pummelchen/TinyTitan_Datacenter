@@ -548,8 +548,8 @@ enum MonitorRenderer {
 
         func line(label: String, rate: Double) -> String {
             let style = gaugeStyle(for: inner)
-            let value = String(format: "%.0f tok/s", rate)
-            let valueWidth = max(7, value.count)
+            let value = String(format: "%.0f", rate)
+            let valueWidth = max(3, value.count)
             let available = inner - style.leadingWidth - tokenLabelWidth - 1 - valueWidth
             let gaugeWidth = max(20, min(style.gaugeWidth, available))
             let labelPart = MonitorANSI.paint(
