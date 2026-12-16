@@ -131,7 +131,7 @@ private enum MonitorANSI {
 }
 
 private struct GaugeStyle {
-    let cellWidth: Int
+    let gaugeWidth: Int
     let labelWidth: Int
     let valueWidth: Int
 }
@@ -151,9 +151,8 @@ enum MonitorRenderer {
         rows: Int,
         options: MonitorRenderOptions
     ) -> [String] {
-        let usable = max(20, columns - 1)
-        let margin = usable >= 100 ? 2 : (usable >= 80 ? 1 : 0)
-        let width = max(20, usable - margin * 2)
+        let margin = columns >= 100 ? 2 : (columns >= 80 ? 1 : 0)
+        let width = max(20, columns - margin * 2 - (margin == 0 ? 1 : 0))
         let gap = width >= 90 ? 2 : 1
         let headerHeight = 5
         let footerHeight = 4
@@ -200,7 +199,7 @@ enum MonitorRenderer {
             return result
         }
 
-        let footerLeft = " " + MonitorANSI.paint("[n]", MonitorPalette.headerLabel) + " "
+        let footerLeft = MonitorANSI.paint("[n]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Now", MonitorPalette.text)
             + "    " + MonitorANSI.paint("[h]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("5m History", MonitorPalette.text)
@@ -229,8 +228,8 @@ enum MonitorRenderer {
             panel(for: 3, height: bottomHeight, width: rightWidth),
             height: bottomHeight
         ))
-        lines.append(rule)
         lines.append("")
+        lines.append(rule)
         lines.append(footer)
         lines.append("")
 
@@ -422,18 +421,16 @@ enum MonitorRenderer {
     }
 
     private static func gaugeStyle(for inner: Int) -> GaugeStyle {
-        if inner >= 68 {
-            return GaugeStyle(cellWidth: 2, labelWidth: 8, valueWidth: 16)
+        if inner >= 50 {
+            let labelWidth = 7
+            let valueWidth = 13
+            let prefix = 1 + labelWidth + valueWidth
+            let gaugeWidth = min(39, max(20, inner - prefix - 4 - 5))
+            return GaugeStyle(gaugeWidth: gaugeWidth, labelWidth: labelWidth, valueWidth: valueWidth)
         }
-        if inner >= 52 {
-            return GaugeStyle(cellWidth: 1, labelWidth: 8, valueWidth: 12)
-        }
-        if inner >= 40 {
-            let valueWidth = max(3, inner - 1 - 7 - 20 - 4)
-            return GaugeStyle(cellWidth: 1, labelWidth: 7, valueWidth: valueWidth)
-        }
-        let valueWidth = max(3, inner - 1 - 6 - 20 - 4)
-        return GaugeStyle(cellWidth: 1, labelWidth: 6, valueWidth: valueWidth)
+        let labelWidth = 6
+        let valueWidth = max(3, inner - 1 - labelWidth - 20 - 4)
+        return GaugeStyle(gaugeWidth: 20, labelWidth: labelWidth, valueWidth: valueWidth)
     }
 
     private static func gaugeLine(
@@ -450,12 +447,14 @@ enum MonitorRenderer {
         } else {
             filled = 0
         }
-        let cells = (0..<20).map { index in
-            index < filled
-                ? MonitorANSI.paint("■", color)
-                : MonitorANSI.paint("░", MonitorPalette.gaugeEmpty)
+        var cells = Array(repeating: " ", count: style.gaugeWidth)
+        for index in 0..<20 {
+            let position = Int((Double(index) * Double(style.gaugeWidth - 1) / 19.0).rounded())
+            let symbol = index < filled ? "■" : "░"
+            cells[position] = MonitorANSI.paint(
+                symbol, index < filled ? color : MonitorPalette.gaugeEmpty)
         }
-        let gauge = cells.joined(separator: style.cellWidth > 1 ? " " : "")
+        let gauge = cells.joined()
         let labelPart = MonitorANSI.paint(fit(label, width: style.labelWidth), color)
         let detailPart: String
         if detail.isEmpty {
@@ -466,8 +465,7 @@ enum MonitorRenderer {
         let percent = ratio.map { "\(Int((clampRatio($0) * 100.0).rounded()))%" } ?? "n/a"
         let percentPart = MonitorANSI.paint(padLeading(percent, 4), color)
         let prefix = " " + labelPart + detailPart
-        let gaugeWidth = 20 + (style.cellWidth - 1) * 19
-        let remaining = max(0, inner - visibleWidth(prefix) - gaugeWidth - 4)
+        let remaining = max(0, inner - visibleWidth(prefix) - style.gaugeWidth - 4)
         return fit(prefix + gauge + String(repeating: " ", count: remaining) + percentPart, width: inner)
     }
 
@@ -512,7 +510,10 @@ enum MonitorRenderer {
         let label = { (value: String) in MonitorANSI.paint(value, MonitorPalette.headerLabel) }
         let value = { (text: String) in MonitorANSI.paint(text, MonitorPalette.text) }
         let separator = { MonitorANSI.paint("|", MonitorPalette.secondary) }
-        if width >= 150 {
+        if width >= 120 {
+            let base = [0, 8, 18, 23, 36, 49, 53, 64, 70, 75, 85, 98, 102, 113]
+            let scale = Double(width) / 130.0
+            let positions = base.map { Int((Double($0) * scale).rounded()) }
             var line = ""
             func pad(to column: Int) {
                 let current = visibleWidth(line)
@@ -520,20 +521,20 @@ enum MonitorRenderer {
                     line += String(repeating: " ", count: column - current)
                 }
             }
-            pad(to: 1); line += label("NODE")
-            pad(to: 9); line += value("node\(localRank)")
-            pad(to: 22); line += separator()
-            pad(to: 27); line += label("TRANSPORT")
-            pad(to: 43); line += value("TB4 pull")
-            pad(to: 58); line += separator()
-            pad(to: 63); line += label("HISTORY")
-            pad(to: 76); line += value(historyText)
-            pad(to: 84); line += separator()
-            pad(to: 89); line += label("TB4 MAX")
-            pad(to: 102); line += value(tb4Text)
-            pad(to: 116); line += separator()
-            pad(to: 121); line += label("SSD MAX")
-            pad(to: 134); line += value(ssdText)
+            pad(to: positions[0]); line += label("NODE")
+            pad(to: positions[1]); line += value("node\(localRank)")
+            pad(to: positions[2]); line += separator()
+            pad(to: positions[3]); line += label("TRANSPORT")
+            pad(to: positions[4]); line += value("TB4 pull")
+            pad(to: positions[5]); line += separator()
+            pad(to: positions[6]); line += label("HISTORY")
+            pad(to: positions[7]); line += value(historyText)
+            pad(to: positions[8]); line += separator()
+            pad(to: positions[9]); line += label("TB4 MAX")
+            pad(to: positions[10]); line += value(tb4Text)
+            pad(to: positions[11]); line += separator()
+            pad(to: positions[12]); line += label("SSD MAX")
+            pad(to: positions[13]); line += value(ssdText)
             return fit(line, width: width)
         }
         let fields = [
@@ -543,7 +544,7 @@ enum MonitorRenderer {
             label("TB4 MAX") + " " + value(tb4Text),
             label("SSD MAX") + " " + value(ssdText),
         ]
-        return fit(" " + fields.joined(separator: "  " + separator() + "  "), width: width)
+        return fit(fields.joined(separator: "  " + separator() + "  "), width: width)
     }
 
     private static func historySummary(
