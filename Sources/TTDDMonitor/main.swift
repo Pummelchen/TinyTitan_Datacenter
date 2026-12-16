@@ -316,9 +316,6 @@ func runMonitor(_ options: MonitorOptions) throws {
                 aneMaxGBs: options.aneMaxGBs
             )
         )
-        if !options.noColor && !options.once {
-            lines = lines.map { MonitorRenderer.colorize($0, enabled: true) }
-        }
         if options.once {
             print(lines.joined(separator: "\n"))
             return

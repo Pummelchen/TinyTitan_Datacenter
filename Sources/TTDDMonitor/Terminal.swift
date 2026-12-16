@@ -2,8 +2,8 @@ import Darwin
 import Foundation
 
 final class Terminal {
-    static let blackBackground = "\u{1B}[40m\u{1B}[48;2;0;0;0m"
-    private static let blackTerminalBackground = "\u{1B}]11;#000000\u{1B}\\"
+    static let blackBackground = "\u{1B}[48;2;9;15;23m"
+    private static let blackTerminalBackground = "\u{1B}]11;#090F17\u{1B}\\"
     private static let resetTerminalBackground = "\u{1B}]111\u{1B}\\"
     private var originalTermios = termios()
     private var active = false
@@ -50,7 +50,7 @@ final class Terminal {
             window.ws_col > 0, window.ws_row > 0 {
             return (Int(window.ws_col), Int(window.ws_row))
         }
-        return (120, 40)
+        return (160, 40)
     }
 
     func draw(lines: [String]) {

@@ -82,18 +82,68 @@ struct NodeHistory {
     }
 }
 
+private struct MonitorRGB {
+    let r: Int
+    let g: Int
+    let b: Int
+}
+
+private enum MonitorPalette {
+    static let card = MonitorRGB(r: 16, g: 22, b: 36)
+    static let cardBorder = MonitorRGB(r: 48, g: 56, b: 72)
+    static let rule = MonitorRGB(r: 169, g: 178, b: 203)
+    static let cardRule = MonitorRGB(r: 111, g: 118, b: 136)
+    static let title = MonitorRGB(r: 236, g: 238, b: 242)
+    static let text = MonitorRGB(r: 229, g: 231, b: 240)
+    static let secondary = MonitorRGB(r: 149, g: 157, b: 172)
+    static let muted = MonitorRGB(r: 159, g: 166, b: 175)
+    static let headerLabel = MonitorRGB(r: 127, g: 162, b: 207)
+    static let green = MonitorRGB(r: 146, g: 233, b: 163)
+    static let cyan = MonitorRGB(r: 84, g: 225, b: 240)
+    static let teal = MonitorRGB(r: 77, g: 196, b: 185)
+    static let lavender = MonitorRGB(r: 206, g: 175, b: 241)
+    static let amber = MonitorRGB(r: 244, g: 199, b: 113)
+    static let gaugeEmpty = MonitorRGB(r: 85, g: 91, b: 103)
+    static let offline = MonitorRGB(r: 240, g: 140, b: 140)
+}
+
+private enum MonitorANSI {
+    static let resetForeground = "\u{1B}[39m"
+    static let resetBackground = "\u{1B}[49m"
+    static let resetBold = "\u{1B}[22m"
+
+    static func foreground(_ color: MonitorRGB) -> String {
+        "\u{1B}[38;2;\(color.r);\(color.g);\(color.b)m"
+    }
+
+    static func background(_ color: MonitorRGB) -> String {
+        "\u{1B}[48;2;\(color.r);\(color.g);\(color.b)m"
+    }
+
+    static func paint(_ string: String, _ color: MonitorRGB, bold: Bool = false) -> String {
+        var prefix = ""
+        if bold { prefix += "\u{1B}[1m" }
+        prefix += foreground(color)
+        var suffix = resetForeground
+        if bold { suffix = resetBold + suffix }
+        return prefix + string + suffix
+    }
+}
+
+private struct GaugeStyle {
+    let cellWidth: Int
+    let labelWidth: Int
+    let valueWidth: Int
+}
+
+private struct HistorySpec {
+    let label: String
+    let value: String
+    let history: [Double]
+    let scale: Double
+}
+
 enum MonitorRenderer {
-    static func colorize(_ text: String, enabled: Bool) -> String {
-        enabled ? "\u{1B}[92m\(text)\u{1B}[0m" + Terminal.blackBackground : text
-    }
-
-    private struct GaugeStyle {
-        let cellWidth: Int
-        let labelWidth: Int
-        let valueWidth: Int
-    }
-
-
     static func render(
         nodes: [NodeDisplay],
         histories: [NodeHistory],
@@ -101,28 +151,34 @@ enum MonitorRenderer {
         rows: Int,
         options: MonitorRenderOptions
     ) -> [String] {
-        // Leave the final terminal column unused: the per-line clear-to-EOL
-        // escape at the end of a full-width line would erase the right frame.
-        let width = max(20, columns - 1)
-        let gap = 1
-        let chromeRows = 4
-        let available = max(0, rows - chromeRows)
-        let topHeight = max(2, (available + 1) / 2)
-        let bottomHeight = max(2, available - topHeight)
-        let modeLabel = options.view == .history
-            ? "HISTORY \(options.historyMetric.title)"
-            : "NOW"
-        var lines: [String] = []
-        lines.append(
-            fit(
-                "TTDD Monitor \(MonitorVersion.current)  [\(modeLabel)]  node1  TB4 pull  poll \(format(options.pollIntervalSeconds, 1))s  history \(format(options.historySeconds / 60.0, 1))m  TB4 max \(format(options.tb4MaxBytesPerSecond * 8 / 1_000_000_000, 0))Gb/s  SSD max \(format(options.ssdMaxBytesPerSecond / 1_000_000_000, 1)) GB/s",
-                width: width))
-        lines.append(String(repeating: "─", count: width))
+        let usable = max(20, columns - 1)
+        let margin = usable >= 100 ? 2 : (usable >= 80 ? 1 : 0)
+        let width = max(20, usable - margin * 2)
+        let gap = width >= 90 ? 2 : 1
+        let headerHeight = 5
+        let footerHeight = 4
+        let interPanelGap = 1
+        let panelArea = max(0, rows - headerHeight - footerHeight - interPanelGap)
+        let topHeight = max(2, (panelArea + 1) / 2)
+        let bottomHeight = max(2, panelArea - topHeight)
         let leftWidth = max(4, (width - gap) / 2)
         let rightWidth = max(4, width - gap - leftWidth)
+        let online = nodes.filter { $0.hardware != nil || $0.metrics != nil }.count
+
+        let pollText = String(format: "%.1fs", options.pollIntervalSeconds)
+        let titleLeft = MonitorANSI.paint("TTDD / CLUSTER MONITOR", MonitorPalette.title, bold: true)
+            + " " + MonitorANSI.paint(MonitorVersion.current, MonitorPalette.muted)
+        let statusColor = online == 4 ? MonitorPalette.green : MonitorPalette.amber
+        let titleRight = MonitorANSI.paint("●", MonitorPalette.green)
+            + " " + MonitorANSI.paint("LIVE", MonitorPalette.green, bold: true)
+            + "    " + MonitorANSI.paint("\(online)/4 ONLINE", statusColor)
+            + "    " + MonitorANSI.paint("POLL \(pollText)", MonitorPalette.text)
+        let title = fit(leftRight(titleLeft, titleRight, width: width), width: width)
+        let rule = MonitorANSI.paint(String(repeating: "─", count: width), MonitorPalette.rule)
+        let subheader = subheaderLine(width: width, nodes: nodes, options: options)
 
         func panel(for index: Int, height: Int, width: Int) -> [String] {
-            guard nodes.indices.contains(index) else {
+            guard nodes.indices.contains(index), height > 0 else {
                 return []
             }
             let history = index < histories.count ? histories[index] : NodeHistory(capacity: 2)
@@ -132,43 +188,62 @@ enum MonitorRenderer {
 
         func combinedRow(_ left: [String], _ right: [String], height: Int) -> [String] {
             var result: [String] = []
-            for rowIndex in 0..<height {
-                let leftLine = rowIndex < left.count
-                    ? left[rowIndex]
+            for row in 0..<height {
+                let leftLine = row < left.count
+                    ? fit(left[row], width: leftWidth)
                     : String(repeating: " ", count: leftWidth)
-                let rightLine = rowIndex < right.count
-                    ? right[rowIndex]
+                let rightLine = row < right.count
+                    ? fit(right[row], width: rightWidth)
                     : String(repeating: " ", count: rightWidth)
-                result.append(
-                    fit(leftLine, width: leftWidth) + String(repeating: " ", count: gap)
-                        + fit(rightLine, width: rightWidth))
+                result.append(leftLine + String(repeating: " ", count: gap) + rightLine)
             }
             return result
         }
 
+        let footerLeft = " " + MonitorANSI.paint("[n]", MonitorPalette.headerLabel) + " "
+            + MonitorANSI.paint("Now", MonitorPalette.text)
+            + "    " + MonitorANSI.paint("[h]", MonitorPalette.headerLabel) + " "
+            + MonitorANSI.paint("5m History", MonitorPalette.text)
+            + "    " + MonitorANSI.paint("[r]", MonitorPalette.headerLabel) + " "
+            + MonitorANSI.paint("Reset", MonitorPalette.text)
+            + "    " + MonitorANSI.paint("[q]", MonitorPalette.headerLabel) + " "
+            + MonitorANSI.paint("Quit", MonitorPalette.text)
+        let footerRight = MonitorANSI.paint("TB4 polling • Wi-Fi disabled", MonitorPalette.secondary)
+        let footer = fit(leftRight(footerLeft, footerRight, width: width), width: width)
+
+        var lines: [String] = [
+            title,
+            rule,
+            "",
+            subheader,
+            rule,
+        ]
         lines.append(contentsOf: combinedRow(
             panel(for: 0, height: topHeight, width: leftWidth),
             panel(for: 1, height: topHeight, width: rightWidth),
             height: topHeight
         ))
+        lines.append("")
         lines.append(contentsOf: combinedRow(
             panel(for: 2, height: bottomHeight, width: leftWidth),
             panel(for: 3, height: bottomHeight, width: rightWidth),
             height: bottomHeight
         ))
+        lines.append(rule)
+        lines.append("")
+        lines.append(footer)
+        lines.append("")
 
-        let reporting = nodes.filter { display in
-            display.hardware != nil || display.metrics != nil
-        }.count
-        lines.append(String(repeating: "─", count: width))
-        let controls = options.view == .history
-            ? "1 P-CPU  2 E-CPU  3 GPU  4 TB4Net  5 SSD  6 ANE  7 RAM  |  n NOW  h 5m  r reset  q quit"
-            : "n NOW  h 5m  r reset  q quit"
-        lines.append(
-            fit(
-                "reporting \(reporting)/4 nodes  |  \(controls)  |  TB4 poll, no WiFi",
-                width: width))
-        return Array(lines.prefix(max(1, rows)))
+        let targetRows = max(1, rows)
+        if lines.count < targetRows {
+            lines.append(contentsOf: Array(repeating: "", count: targetRows - lines.count))
+        }
+        lines = Array(lines.prefix(targetRows))
+        if !options.color {
+            lines = lines.map { stripANSI($0) }
+        }
+        let leftMargin = String(repeating: " ", count: margin)
+        return lines.map { leftMargin + $0 }
     }
 
     private static func renderPanel(
@@ -178,185 +253,297 @@ enum MonitorRenderer {
         height: Int,
         options: MonitorRenderOptions
     ) -> [String] {
-        guard height > 0 else {
-            return []
-        }
         let inner = max(1, width - 2)
+        let contentRows = max(0, height - 4)
+        let online = display.hardware != nil || display.metrics != nil
         let nodeName = "node\(display.rank + 1)"
-        let tag = display.isLocal ? "local" : "TB4"
-        let title = " \(nodeName) \(tag) "
-        let top = fit(
-            "┌─" + title + String(repeating: "─", count: max(0, width - 3 - title.count)) + "┐",
-            width: width)
-        let bottom = fit(
-            "└" + String(repeating: "─", count: max(0, width - 2)) + "┘", width: width)
-        let contentRows = max(0, height - 2)
-        let gaugeStyle = gaugeStyle(for: inner)
-        var content: [String] = []
+        let tag = display.isLocal ? "LOCAL" : "TB4"
+        let nodeLeft = MonitorANSI.paint(nodeName, MonitorPalette.title, bold: true)
+            + " " + MonitorANSI.paint("•", MonitorPalette.secondary)
+            + " " + MonitorANSI.paint(tag, MonitorPalette.text)
+        let statusColor = online ? MonitorPalette.green : MonitorPalette.offline
+        let nodeRight = MonitorANSI.paint("●", statusColor)
+            + " " + MonitorANSI.paint(online ? "ONLINE" : "OFFLINE", statusColor)
+        let header = " " + leftRight(nodeLeft, nodeRight, width: max(0, inner - 2)) + " "
+        let separator = " " + MonitorANSI.paint(
+            String(repeating: "─", count: max(0, inner - 2)), MonitorPalette.cardRule
+        ) + " "
 
-        let metrics = display.metrics
-
+        let content: [String]
         switch options.view {
         case .now:
-            let gpu = gaugeLine(
-                label: "GPU",
-                value: "",
-                ratio: gpuGauge(display: display),
-                inner: inner,
-                style: gaugeStyle
-            )
-            let ane = gaugeLine(
-                label: "ANE",
-                value: "",
-                ratio: aneGauge(display: display, options: options),
-                inner: inner,
-                style: gaugeStyle
-            )
-            let pcpu = gaugeLine(
-                label: "P-CPU",
-                value: "",
-                ratio: cpuGauge(display: display, keyPath: \.pcpuUsage),
-                inner: inner,
-                style: gaugeStyle
-            )
-            let ecpu = gaugeLine(
-                label: "E-CPU",
-                value: "",
-                ratio: cpuGauge(display: display, keyPath: \.ecpuUsage),
-                inner: inner,
-                style: gaugeStyle
-            )
-            let ram = gaugeLine(
-                label: "RAM",
-                value: ramDetail(display: display),
-                ratio: ramGauge(display: display),
-                inner: inner,
-                style: gaugeStyle
-            )
-            let ssd = gaugeLine(
-                label: "SSD",
-                value: ssdDetail(display: display, options: options),
-                ratio: ssdGauge(display: display, options: options),
-                inner: inner,
-                style: gaugeStyle
-            )
-            let tb4 = gaugeLine(
-                label: "TB4Net",
-                value: tb4Detail(display: display, options: options),
-                ratio: tb4Gauge(display: display, options: options),
-                inner: inner,
-                style: gaugeStyle
-            )
-            var lower = tokenMetricLines(metrics: metrics, inner: inner)
-            lower.append("")
-            lower.append(fit(" " + swapValue(display: display), width: inner))
-
-            var upper: [String] = []
-            var optionalGapIndices: [Int] = []
-            upper.append(gpu)
-            optionalGapIndices.append(upper.count - 1)
-            upper.append(ane)
-            optionalGapIndices.append(upper.count - 1)
-            // P-CPU and E-CPU stay adjacent; E-CPU is followed by a blank
-            // before RAM so RAM is visually detached.
-            upper.append(pcpu)
-            upper.append(ecpu)
-            let includeECPUBreak = contentRows >= 12
-            if includeECPUBreak {
-                upper.append("")
-            }
-            upper.append(ram)
-            optionalGapIndices.append(upper.count - 1)
-            upper.append(ssd)
-            optionalGapIndices.append(upper.count - 1)
-            upper.append(tb4)
-
-            let targetUpper = max(0, contentRows - lower.count - 1)
-            let extra = max(0, targetUpper - upper.count)
-            let gapCount = max(1, optionalGapIndices.count)
-            var gapExtras: [Int] = []
-            for gap in 0..<gapCount {
-                let before = extra * gap / gapCount
-                let after = extra * (gap + 1) / gapCount
-                gapExtras.append(after - before)
-            }
-            var laidOutUpper: [String] = []
-            for (index, line) in upper.enumerated() {
-                laidOutUpper.append(line)
-                if let gapIndex = optionalGapIndices.firstIndex(of: index) {
-                    laidOutUpper.append(
-                        contentsOf: Array(repeating: "", count: gapExtras[gapIndex]))
-                }
-            }
-            content = Array(laidOutUpper.prefix(targetUpper))
-            content.append("")
-            content.append(contentsOf: lower)
-
+            content = nowContent(
+                display: display, inner: inner, contentRows: contentRows, options: options)
         case .history:
-            content.append(fit(" " + historySummary(display: display, options: options), width: inner))
-            let spec = historySpec(
-                metric: options.historyMetric, display: display, history: history,
+            content = historyContent(
+                display: display, history: history, inner: inner, contentRows: contentRows,
                 options: options)
-            content.append(textMetricLine(label: spec.label, value: spec.value, inner: inner))
-            let reservedRows = 6
-            let chartRows = max(1, contentRows - reservedRows)
-            let chartWidth = max(1, inner - 1)
-            let charts = Sparkline.renderRows(
-                values: spec.history, width: chartWidth, scale: spec.scale, rows: chartRows)
-            for chart in charts {
-                content.append(fit(" " + chart, width: inner))
-            }
-            content.append("")
-            content.append(contentsOf: tokenMetricLines(metrics: metrics, inner: inner))
-            content.append(fit(" " + memoryValue(display: display), width: inner))
         }
 
-        var panel: [String] = [top]
-        let visible = Array(content.prefix(contentRows))
+        var panel: [String] = []
+        panel.append(
+            MonitorANSI.background(MonitorPalette.card)
+                + MonitorANSI.paint(
+                    "╭" + String(repeating: "─", count: max(0, width - 2)) + "╮",
+                    MonitorPalette.cardBorder
+                )
+                + MonitorANSI.resetBackground
+        )
+        panel.append(panelRow(header, inner: inner))
+        panel.append(panelRow(separator, inner: inner))
         for row in 0..<contentRows {
-            let line = row < visible.count ? visible[row] : ""
-            panel.append("│" + fit(line, width: inner) + "│")
+            let line = row < content.count ? content[row] : ""
+            panel.append(panelRow(line, inner: inner))
         }
-        panel.append(bottom)
+        panel.append(
+            MonitorANSI.background(MonitorPalette.card)
+                + MonitorANSI.paint(
+                    "╰" + String(repeating: "─", count: max(0, width - 2)) + "╯",
+                    MonitorPalette.cardBorder
+                )
+                + MonitorANSI.resetBackground
+        )
         return panel
     }
 
+    private static func panelRow(_ content: String, inner: Int) -> String {
+        MonitorANSI.background(MonitorPalette.card)
+            + MonitorANSI.paint("│", MonitorPalette.cardBorder)
+            + fit(content, width: inner)
+            + MonitorANSI.paint("│", MonitorPalette.cardBorder)
+            + MonitorANSI.resetBackground
+    }
+
+    private static func nowContent(
+        display: NodeDisplay,
+        inner: Int,
+        contentRows: Int,
+        options: MonitorRenderOptions
+    ) -> [String] {
+        let style = gaugeStyle(for: inner)
+        let gauges = [
+            gaugeLine(
+                label: "GPU", detail: "", ratio: gpuGauge(display: display),
+                color: MonitorPalette.cyan, inner: inner, style: style),
+            gaugeLine(
+                label: "ANE", detail: "", ratio: aneGauge(display: display, options: options),
+                color: MonitorPalette.teal, inner: inner, style: style),
+            gaugeLine(
+                label: "P-CPU", detail: "", ratio: cpuGauge(display: display, keyPath: \.pcpuUsage),
+                color: MonitorPalette.lavender, inner: inner, style: style),
+            gaugeLine(
+                label: "E-CPU", detail: "", ratio: cpuGauge(display: display, keyPath: \.ecpuUsage),
+                color: MonitorPalette.lavender, inner: inner, style: style),
+            gaugeLine(
+                label: "RAM", detail: ramDetail(display: display),
+                ratio: ramGauge(display: display), color: MonitorPalette.amber,
+                inner: inner, style: style),
+            gaugeLine(
+                label: "SSD", detail: ssdDetail(display: display, options: options),
+                ratio: ssdGauge(display: display, options: options), color: MonitorPalette.amber,
+                inner: inner, style: style),
+            gaugeLine(
+                label: "TB4Net", detail: tb4Detail(display: display, options: options),
+                ratio: tb4Gauge(display: display, options: options), color: MonitorPalette.teal,
+                inner: inner, style: style),
+        ]
+        let tokens = tokenMetricLines(metrics: display.metrics, inner: inner)
+        let swap = swapLine(display: display, inner: inner)
+        let includeBottomGap = contentRows >= 11
+        let baseCount = gauges.count + tokens.count + (includeBottomGap ? 1 : 0) + 1
+        let extra = max(0, contentRows - baseCount)
+        var gaps: [Int] = []
+        let gapCount = 4
+        for gapIndex in 0..<gapCount {
+            let before = extra * gapIndex / gapCount
+            let after = extra * (gapIndex + 1) / gapCount
+            gaps.append(after - before)
+        }
+        var result: [String] = []
+        result.append(contentsOf: Array(gauges[0...1]))
+        result.append(contentsOf: Array(repeating: "", count: gaps[0]))
+        result.append(contentsOf: Array(gauges[2...3]))
+        result.append(contentsOf: Array(repeating: "", count: gaps[1]))
+        result.append(contentsOf: Array(gauges[4...6]))
+        result.append(contentsOf: Array(repeating: "", count: gaps[2]))
+        result.append(contentsOf: tokens)
+        if includeBottomGap {
+            result.append("")
+            result.append(contentsOf: Array(repeating: "", count: gaps[3]))
+        }
+        result.append(swap)
+        if contentRows < 10 {
+            result = Array(result.prefix(contentRows))
+        }
+        if result.count < contentRows {
+            result.append(contentsOf: Array(repeating: "", count: contentRows - result.count))
+        }
+        return Array(result.prefix(contentRows))
+    }
+
+    private static func historyContent(
+        display: NodeDisplay,
+        history: NodeHistory,
+        inner: Int,
+        contentRows: Int,
+        options: MonitorRenderOptions
+    ) -> [String] {
+        let color = historyColor(options.historyMetric)
+        let summary = fit(" " + historySummary(display: display, options: options), width: inner)
+        let spec = historySpec(
+            metric: options.historyMetric, display: display, history: history, options: options)
+        let metricLine = fit(
+            " " + MonitorANSI.paint(fit(spec.label, width: 8), color)
+                + MonitorANSI.paint(fit(spec.value, width: 17), color),
+            width: inner
+        )
+        let reservedRows = 6
+        let chartRows = max(1, contentRows - reservedRows)
+        let chartWidth = max(1, inner - 1)
+        let charts = Sparkline.renderRows(
+            values: spec.history, width: chartWidth, scale: spec.scale, rows: chartRows)
+        var content: [String] = [
+            MonitorANSI.paint(summary, MonitorPalette.secondary),
+            metricLine,
+        ]
+        for chart in charts {
+            content.append(fit(
+                " " + MonitorANSI.paint(chart, color), width: inner))
+        }
+        content.append("")
+        content.append(contentsOf: tokenMetricLines(metrics: display.metrics, inner: inner))
+        content.append(
+            MonitorANSI.paint(fit(" " + memoryValue(display: display), width: inner),
+                MonitorPalette.secondary))
+        if content.count < contentRows {
+            content.append(contentsOf: Array(repeating: "", count: contentRows - content.count))
+        }
+        return Array(content.prefix(contentRows))
+    }
+
     private static func gaugeStyle(for inner: Int) -> GaugeStyle {
-        if inner >= 64 {
-            return GaugeStyle(cellWidth: 2, labelWidth: 7, valueWidth: 10)
+        if inner >= 68 {
+            return GaugeStyle(cellWidth: 2, labelWidth: 8, valueWidth: 16)
         }
-        if inner >= 45 {
-            return GaugeStyle(cellWidth: 1, labelWidth: 7, valueWidth: 10)
+        if inner >= 52 {
+            return GaugeStyle(cellWidth: 1, labelWidth: 8, valueWidth: 12)
         }
-        return GaugeStyle(
-            cellWidth: 1, labelWidth: 7, valueWidth: max(3, inner - 1 - 7 - 22 - 5))
+        if inner >= 40 {
+            let valueWidth = max(3, inner - 1 - 7 - 20 - 4)
+            return GaugeStyle(cellWidth: 1, labelWidth: 7, valueWidth: valueWidth)
+        }
+        let valueWidth = max(3, inner - 1 - 6 - 20 - 4)
+        return GaugeStyle(cellWidth: 1, labelWidth: 6, valueWidth: valueWidth)
     }
 
     private static func gaugeLine(
         label: String,
-        value: String,
+        detail: String,
         ratio: Double?,
+        color: MonitorRGB,
         inner: Int,
         style: GaugeStyle
     ) -> String {
-        let clamped = clampRatio(ratio ?? 0.0)
-        let filled = Int((clamped * 20.0).rounded())
-        let cells = (0..<20).map { index in
-            index < filled ? "■" : "□"
+        let filled: Int
+        if let ratio {
+            filled = min(20, max(0, Int(ceil(clampRatio(ratio) * 20.0))))
+        } else {
+            filled = 0
         }
-        let separator = style.cellWidth > 1 ? " " : ""
-        let gauge = "[" + cells.joined(separator: separator) + "]"
+        let cells = (0..<20).map { index in
+            index < filled
+                ? MonitorANSI.paint("■", color)
+                : MonitorANSI.paint("░", MonitorPalette.gaugeEmpty)
+        }
+        let gauge = cells.joined(separator: style.cellWidth > 1 ? " " : "")
+        let labelPart = MonitorANSI.paint(fit(label, width: style.labelWidth), color)
+        let detailPart: String
+        if detail.isEmpty {
+            detailPart = String(repeating: " ", count: style.valueWidth)
+        } else {
+            detailPart = MonitorANSI.paint(fit(detail, width: style.valueWidth), color)
+        }
+        let percent = ratio.map { "\(Int((clampRatio($0) * 100.0).rounded()))%" } ?? "n/a"
+        let percentPart = MonitorANSI.paint(padLeading(percent, 4), color)
+        let prefix = " " + labelPart + detailPart
+        let gaugeWidth = 20 + (style.cellWidth - 1) * 19
+        let remaining = max(0, inner - visibleWidth(prefix) - gaugeWidth - 4)
+        return fit(prefix + gauge + String(repeating: " ", count: remaining) + percentPart, width: inner)
+    }
+
+    private static func tokenMetricLines(metrics: TTDDMetricsSnapshot?, inner: Int) -> [String] {
+        func rateText(_ value: Double) -> String {
+            String(format: "%.0f", value)
+        }
+        let prefillRate = metrics.map { rateText($0.file.prefillTokPerSec) } ?? "-"
+        let decodeRate = metrics.flatMap { snapshot in
+            snapshot.file.state == "decode" ? rateText(snapshot.file.decodeTokPerSec) : nil
+        } ?? "-"
+        let rateWidth = max(3, max(prefillRate.count, decodeRate.count))
+        func line(label: String, rate: String) -> String {
+            let labelPart = MonitorANSI.paint(fit(label, width: 8), MonitorPalette.text)
+            let ratePart = MonitorANSI.paint(padLeading(rate, rateWidth), MonitorPalette.text)
+            return fit(
+                " " + labelPart + ratePart + " " + MonitorANSI.paint("tok/s", MonitorPalette.text),
+                width: inner)
+        }
+        return [
+            line(label: "PREFILL", rate: prefillRate),
+            line(label: "DECODE", rate: decodeRate),
+        ]
+    }
+
+    private static func swapLine(display: NodeDisplay, inner: Int) -> String {
+        let detail = swapDetail(display: display)
         return fit(
-            " " + pad(label, style.labelWidth) + pad(value, style.valueWidth) + gauge
-                + percentValue(ratio),
+            " " + MonitorANSI.paint(fit("SWAP", width: 8), MonitorPalette.text)
+                + MonitorANSI.paint(detail, MonitorPalette.text),
             width: inner)
     }
 
-    private static func percentValue(_ ratio: Double?) -> String {
-        guard let ratio else {
-            return padLeading("n/a", 5)
+    private static func subheaderLine(width: Int, nodes: [NodeDisplay], options: MonitorRenderOptions) -> String {
+        let localRank = (nodes.first?.rank ?? 0) + 1
+        let historyMinutes = options.historySeconds / 60.0
+        let historyText = abs(historyMinutes.rounded() - historyMinutes) < 0.05
+            ? String(format: "%.0fm", historyMinutes)
+            : String(format: "%.1fm", historyMinutes)
+        let tb4Text = String(format: "%.0f Gb/s", options.tb4MaxBytesPerSecond * 8.0 / 1_000_000_000.0)
+        let ssdText = String(format: "%.1f GB/s", options.ssdMaxBytesPerSecond / 1_000_000_000.0)
+        let label = { (value: String) in MonitorANSI.paint(value, MonitorPalette.headerLabel) }
+        let value = { (text: String) in MonitorANSI.paint(text, MonitorPalette.text) }
+        let separator = { MonitorANSI.paint("|", MonitorPalette.secondary) }
+        if width >= 150 {
+            var line = ""
+            func pad(to column: Int) {
+                let current = visibleWidth(line)
+                if current < column {
+                    line += String(repeating: " ", count: column - current)
+                }
+            }
+            pad(to: 1); line += label("NODE")
+            pad(to: 9); line += value("node\(localRank)")
+            pad(to: 22); line += separator()
+            pad(to: 27); line += label("TRANSPORT")
+            pad(to: 43); line += value("TB4 pull")
+            pad(to: 58); line += separator()
+            pad(to: 63); line += label("HISTORY")
+            pad(to: 76); line += value(historyText)
+            pad(to: 84); line += separator()
+            pad(to: 89); line += label("TB4 MAX")
+            pad(to: 102); line += value(tb4Text)
+            pad(to: 116); line += separator()
+            pad(to: 121); line += label("SSD MAX")
+            pad(to: 134); line += value(ssdText)
+            return fit(line, width: width)
         }
-        return String(format: "%3d %%", Int((clampRatio(ratio) * 100.0).rounded()))
+        let fields = [
+            label("NODE") + " " + value("node\(localRank)"),
+            label("TRANSPORT") + " " + value("TB4 pull"),
+            label("HISTORY") + " " + value(historyText),
+            label("TB4 MAX") + " " + value(tb4Text),
+            label("SSD MAX") + " " + value(ssdText),
+        ]
+        return fit(" " + fields.joined(separator: "  " + separator() + "  "), width: width)
     }
 
     private static func historySummary(
@@ -381,13 +568,6 @@ enum MonitorRenderer {
         return parts.joined(separator: " ")
     }
 
-    private struct HistorySpec {
-        let label: String
-        let value: String
-        let history: [Double]
-        let scale: Double
-    }
-
     private static func historySpec(
         metric: HistoryMetric,
         display: NodeDisplay,
@@ -400,15 +580,13 @@ enum MonitorRenderer {
                 label: "P-CPU",
                 value: cpuValue(display: display, keyPath: \.pcpuUsage),
                 history: history.pcpu.values,
-                scale: 1.0
-            )
+                scale: 1.0)
         case .ecpu:
             return HistorySpec(
                 label: "E-CPU",
                 value: cpuValue(display: display, keyPath: \.ecpuUsage),
                 history: history.ecpu.values,
-                scale: 1.0
-            )
+                scale: 1.0)
         case .gpu:
             return HistorySpec(
                 label: "GPU", value: gpuValue(display: display),
@@ -432,31 +610,13 @@ enum MonitorRenderer {
         }
     }
 
-    private static func tokenMetricLines(
-        metrics: TTDDMetricsSnapshot?,
-        inner: Int
-    ) -> [String] {
-        func rateText(_ value: Double) -> String {
-            String(format: "%.0f", value)
+    private static func historyColor(_ metric: HistoryMetric) -> MonitorRGB {
+        switch metric {
+        case .pcpu, .ecpu: return MonitorPalette.lavender
+        case .gpu: return MonitorPalette.cyan
+        case .ane, .tb4: return MonitorPalette.teal
+        case .ssd, .ram: return MonitorPalette.amber
         }
-        let prefillRate = metrics.map { rateText($0.file.prefillTokPerSec) } ?? "n/a"
-        let decodeRate = metrics.flatMap { snapshot in
-            snapshot.file.state == "decode" ? rateText(snapshot.file.decodeTokPerSec) : nil
-        } ?? "n/a"
-        let rateWidth = max(prefillRate.count, decodeRate.count)
-        func line(label: String, rate: String) -> String {
-            fit(" " + pad(label, 8) + padLeading(rate, rateWidth) + " tok/s", width: inner)
-        }
-        return [
-            line(label: "PREFILL", rate: prefillRate),
-            line(label: "DECODE", rate: decodeRate),
-        ]
-    }
-
-    private static func textMetricLine(label: String, value: String, inner: Int) -> String {
-        let labelWidth = 8
-        let valueWidth = 17
-        return fit(" " + pad(label, labelWidth) + pad(value, valueWidth), width: inner)
     }
 
     private static func clampRatio(_ value: Double) -> Double {
@@ -604,12 +764,12 @@ enum MonitorRenderer {
             ratio * 100)
     }
 
-    private static func swapValue(display: NodeDisplay) -> String {
+    private static func swapDetail(display: NodeDisplay) -> String {
         guard let hardware = display.hardware, hardware.memoryAvailable else {
-            return "SWAP n/a"
+            return "n/a"
         }
         return String(
-            format: "SWAP %.1f/%.1fG",
+            format: "%.1f/%.1fG",
             Double(hardware.swapUsed) / 1_073_741_824.0,
             Double(hardware.swapTotal) / 1_073_741_824.0)
     }
@@ -627,28 +787,68 @@ enum MonitorRenderer {
             ramUsed, ramTotal, swapUsed, swapTotal)
     }
 
-    private static func padLeading(_ text: String, _ width: Int) -> String {
-        guard text.count < width else {
-            return text
+    private static func stripANSI(_ text: String) -> String {
+        let scalars = Array(text.unicodeScalars)
+        var output = String.UnicodeScalarView()
+        let escape = Unicode.Scalar(0x1B)!
+        let leftBracket = Unicode.Scalar(0x5B)!
+        let m = Unicode.Scalar(0x6D)!
+        var i = 0
+        while i < scalars.count {
+            if scalars[i] == escape {
+                i += 1
+                if i < scalars.count, scalars[i] == leftBracket {
+                    i += 1
+                    while i < scalars.count, scalars[i] != m {
+                        i += 1
+                    }
+                    if i < scalars.count {
+                        i += 1
+                    }
+                }
+            } else {
+                output.append(scalars[i])
+                i += 1
+            }
         }
-        return String(repeating: " ", count: width - text.count) + text
+        return String(output)
     }
 
-    private static func pad(_ text: String, _ width: Int) -> String {
-        fit(text, width: width)
+    private static func visibleWidth(_ text: String) -> Int {
+        stripANSI(text).count
+    }
+
+    private static func leftRight(_ left: String, _ right: String, width: Int) -> String {
+        guard width > 0 else {
+            return ""
+        }
+        let leftWidth = visibleWidth(left)
+        let rightWidth = visibleWidth(right)
+        if leftWidth + rightWidth + 1 > width {
+            return fit(left, width: width)
+        }
+        return left + String(repeating: " ", count: width - leftWidth - rightWidth) + right
+    }
+
+    private static func padLeading(_ text: String, _ width: Int) -> String {
+        let visible = visibleWidth(text)
+        guard visible < width else {
+            return text
+        }
+        return String(repeating: " ", count: width - visible) + text
     }
 
     private static func fit(_ text: String, width: Int) -> String {
         guard width > 0 else {
             return ""
         }
-        if text.count >= width {
-            return String(text.prefix(width))
+        let visible = visibleWidth(text)
+        if visible == width {
+            return text
         }
-        return text + String(repeating: " ", count: width - text.count)
-    }
-
-    private static func format(_ value: Double, _ digits: Int) -> String {
-        String(format: "%.\(digits)f", value)
+        if visible > width {
+            return String(stripANSI(text).prefix(width))
+        }
+        return text + String(repeating: " ", count: width - visible)
     }
 }
