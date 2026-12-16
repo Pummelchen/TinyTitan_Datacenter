@@ -49,6 +49,34 @@ struct StructuredOutputSpec: Equatable, Sendable {
             + "\n\nDo not wrap the value in Markdown fences. Do not include explanations, labels, or any text outside the JSON value."
     }
 
+    /// The JSON Schema used to compile the token-level grammar. `json_object`
+    /// constrains the root to an object; schema mode uses the requested value
+    /// schema as-is.
+    var grammarSchemaText: String {
+        switch mode {
+        case .jsonObject:
+            return #"{"type":"object"}"#
+        case .jsonSchema(let schema):
+            return Self.encode(schema) ?? #"{"type":"object"}"#
+        }
+    }
+
+    /// XGrammar's strict mode rejects properties not declared in the schema.
+    /// TTDD's validator only does that when the request explicitly asks for
+    /// strict behavior or the schema itself says `additionalProperties: false`.
+    var grammarStrictMode: Bool {
+        strict ?? false
+    }
+
+    var grammarSchema: SendableJSON {
+        switch mode {
+        case .jsonObject:
+            return .object(["type": .string("object")])
+        case .jsonSchema(let schema):
+            return schema
+        }
+    }
+
     /// Extracts the JSON value from the model text, validates it against the
     /// requested contract, and returns the canonical JSON text. Returns nil for
     /// missing/invalid JSON or schema violations.

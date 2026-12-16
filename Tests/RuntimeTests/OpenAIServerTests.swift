@@ -1074,6 +1074,37 @@ final class OpenAIServerTests: XCTestCase {
             200)
     }
 
+    func testChatStructuredOutputArmsTokenConstraintAndClearsIt() throws {
+        var constraints: [GenerationConstraint] = []
+        var cleared = false
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("{\"ok\":true}", 1, 2) })
+        router.applyConstraint = { constraint in
+            if let constraint {
+                constraints.append(constraint)
+            } else {
+                cleared = true
+            }
+        }
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"hi"}],
+             "response_format":{"type":"json_schema","json_schema":{
+               "name":"Result","strict":true,
+               "schema":{"type":"object","properties":{"ok":{"type":"boolean"}},
+                 "required":["ok"],"additionalProperties":false}}}}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/chat/completions", body: body)
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(constraints.count, 1)
+        guard case .structuredOutput = constraints[0] else {
+            return XCTFail("structured output did not arm a JSON grammar")
+        }
+        XCTAssertTrue(cleared)
+    }
+
     func testModelLookupById() throws {
         let router = OpenAIClusterRouter(
             modelID: "custom-model",
@@ -2574,6 +2605,360 @@ final class OpenAIServerTests: XCTestCase {
         XCTAssertTrue(stream.contains("signature_delta"), stream)
         XCTAssertTrue(stream.contains("message_delta"), stream)
         XCTAssertTrue(stream.contains("\"input_tokens\":3"), stream)
+    }
+
+    func testResponsesStreamsLiveToolCallBeforeGenerationReturns() throws {
+        let call =
+            "<tool_call>\n<function=lookup>\n<parameter=x>\n42\n</parameter>\n</function>\n</tool_call>"
+        var written = Data()
+        var sawToolItem = false
+        var sawToolDuringGeneration = false
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, _ in "<|im_start|>assistant\n" },
+            generateTextWithEvents: { _, _, _, emit in
+                try emit(OpenAIGeneratedDelta(text: call))
+                sawToolDuringGeneration = sawToolItem
+                return OpenAIGenerationResult(
+                    text: call, promptTokens: 3, completionTokens: 12,
+                    finishReason: .stop)
+            })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","input":"hi","stream":true,
+             "tools":[{"type":"function","name":"lookup",
+               "parameters":{"type":"object","properties":{"x":{"type":"integer"}},
+                 "required":["x"]}}]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/responses", body: body,
+            streamEventWriter: { data in
+                let text = String(decoding: data, as: UTF8.self)
+                if text.contains("response.output_item.added") && text.contains("function_call") {
+                    sawToolItem = true
+                }
+                written.append(data)
+            })
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertTrue(sawToolDuringGeneration)
+        XCTAssertTrue(sawToolItem)
+        XCTAssertTrue(
+            String(decoding: written, as: UTF8.self).contains(
+                "response.function_call_arguments.done"))
+    }
+
+    func testAnthropicStreamsLiveToolCallBeforeGenerationReturns() throws {
+        let call =
+            "<tool_call>\n<function=lookup>\n<parameter=x>\n42\n</parameter>\n</function>\n</tool_call>"
+        var written = Data()
+        var sawToolBlock = false
+        var sawToolDuringGeneration = false
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, _ in "<|im_start|>assistant\n" },
+            generateTextWithEvents: { _, _, _, emit in
+                try emit(OpenAIGeneratedDelta(text: call))
+                sawToolDuringGeneration = sawToolBlock
+                return OpenAIGenerationResult(
+                    text: call, promptTokens: 3, completionTokens: 12,
+                    finishReason: .stop)
+            })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":32,"stream":true,
+             "messages":[{"role":"user","content":"hi"}],
+             "tools":[{"name":"lookup","description":"Look up a record.",
+               "input_schema":{"type":"object","properties":{"x":{"type":"integer"}},
+                 "required":["x"]}}]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            streamEventWriter: { data in
+                let text = String(decoding: data, as: UTF8.self)
+                if text.contains("content_block_start") && text.contains("tool_use") {
+                    sawToolBlock = true
+                }
+                written.append(data)
+            })
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertTrue(sawToolDuringGeneration)
+        XCTAssertTrue(sawToolBlock)
+        XCTAssertTrue(
+            String(decoding: written, as: UTF8.self).contains("input_json_delta"))
+    }
+
+    func testResponsesStreamsLiveForcedToolChoiceWithConstraintsEnabled() throws {
+        let prefill = "<tool_call>\n<function=lookup>\n"
+        let rest =
+            "<parameter=x>\n42\n</parameter>\n</function>\n</tool_call>"
+        var written = Data()
+        var sawToolItem = false
+        var sawToolDuringGeneration = false
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, _ in "<|im_start|>assistant\n" },
+            generateTextWithEvents: { _, _, _, emit in
+                try emit(OpenAIGeneratedDelta(text: rest))
+                sawToolDuringGeneration = sawToolItem
+                return OpenAIGenerationResult(
+                    text: rest, promptTokens: 3, completionTokens: 8,
+                    finishReason: .stop)
+            })
+        router.supportsTokenConstraints = true
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","input":"hi","stream":true,
+             "tool_choice":{"type":"function","name":"lookup"},
+             "tools":[{"type":"function","name":"lookup",
+               "parameters":{"type":"object","properties":{"x":{"type":"integer"}},
+                 "required":["x"]}}]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/responses", body: body,
+            streamEventWriter: { data in
+                let text = String(decoding: data, as: UTF8.self)
+                if text.contains("response.output_item.added") && text.contains("function_call") {
+                    sawToolItem = true
+                }
+                written.append(data)
+            })
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertTrue(sawToolDuringGeneration)
+        XCTAssertTrue(sawToolItem)
+        XCTAssertTrue(
+            String(decoding: written, as: UTF8.self).contains(prefill) == false)
+    }
+
+    func testAnthropicStreamsLiveForcedToolChoiceWithConstraintsEnabled() throws {
+        let rest =
+            "<parameter=x>\n42\n</parameter>\n</function>\n</tool_call>"
+        var written = Data()
+        var sawToolBlock = false
+        var sawToolDuringGeneration = false
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, _ in "<|im_start|>assistant\n" },
+            generateTextWithEvents: { _, _, _, emit in
+                try emit(OpenAIGeneratedDelta(text: rest))
+                sawToolDuringGeneration = sawToolBlock
+                return OpenAIGenerationResult(
+                    text: rest, promptTokens: 3, completionTokens: 8,
+                    finishReason: .stop)
+            })
+        router.supportsTokenConstraints = true
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":32,"stream":true,
+             "messages":[{"role":"user","content":"hi"}],
+             "tool_choice":{"type":"tool","name":"lookup"},
+             "tools":[{"name":"lookup","description":"Look up a record.",
+               "input_schema":{"type":"object","properties":{"x":{"type":"integer"}},
+                 "required":["x"]}}]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            streamEventWriter: { data in
+                let text = String(decoding: data, as: UTF8.self)
+                if text.contains("content_block_start") && text.contains("tool_use") {
+                    sawToolBlock = true
+                }
+                written.append(data)
+            })
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertTrue(sawToolDuringGeneration)
+        XCTAssertTrue(sawToolBlock)
+    }
+
+    func testAnthropicLiveToolCallClosesOpenTextBlockFirst() throws {
+        let text =
+            "Checking. <tool_call>\n<function=lookup>\n<parameter=x>\n42\n</parameter>\n</function>\n</tool_call>"
+        var written = Data()
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, _ in "<|im_start|>assistant\n" },
+            generateTextWithEvents: { _, _, _, emit in
+                try emit(OpenAIGeneratedDelta(text: text))
+                return OpenAIGenerationResult(
+                    text: text, promptTokens: 3, completionTokens: 12,
+                    finishReason: .stop)
+            })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":32,"stream":true,
+             "messages":[{"role":"user","content":"hi"}],
+             "tools":[{"name":"lookup","description":"Look up a record.",
+               "input_schema":{"type":"object","properties":{"x":{"type":"integer"}},
+                 "required":["x"]}}]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            streamEventWriter: { written.append($0) })
+        XCTAssertEqual(response.statusCode, 200)
+        let stream = String(decoding: written, as: UTF8.self)
+        let firstTool = try XCTUnwrap(stream.range(of: "\"type\":\"tool_use\""))
+        let firstStop = try XCTUnwrap(stream.range(of: "\"type\":\"content_block_stop\""))
+        XCTAssertLessThan(firstStop.lowerBound, firstTool.lowerBound, stream)
+    }
+
+    func testResponsesStreamsLiveStructuredOutputWithConstraintsEnabled() throws {
+        var written = Data()
+        var sawTextDelta = false
+        var sawTextDuringGeneration = false
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, _ in "<|im_start|>assistant\n" },
+            generateTextWithEvents: { _, _, _, emit in
+                try emit(OpenAIGeneratedDelta(text: "{\"x\":"))
+                sawTextDuringGeneration = sawTextDelta
+                try emit(OpenAIGeneratedDelta(text: "1}"))
+                return OpenAIGenerationResult(
+                    text: "{\"x\":1}", promptTokens: 3, completionTokens: 4,
+                    finishReason: .stop)
+            })
+        router.supportsTokenConstraints = true
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","input":"hi","stream":true,
+             "text":{"format":{"type":"json_schema","name":"Result",
+               "schema":{"type":"object","properties":{"x":{"type":"integer"}},
+                 "required":["x"]}}}}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/responses", body: body,
+            streamEventWriter: { data in
+                if String(decoding: data, as: UTF8.self).contains("response.output_text.delta") {
+                    sawTextDelta = true
+                }
+                written.append(data)
+            })
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertTrue(sawTextDuringGeneration)
+        XCTAssertTrue(
+            String(decoding: written, as: UTF8.self).contains("response.completed"))
+    }
+
+    func testResponsesStreamsStructuredOutputWithAutoToolCallLive() throws {
+        let call =
+            "<tool_call>\n<function=lookup>\n<parameter=x>\n42\n</parameter>\n</function>\n</tool_call>"
+        var written = Data()
+        var sawToolItem = false
+        var sawToolDuringGeneration = false
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, _ in "<|im_start|>assistant\n" },
+            generateTextWithEvents: { _, _, _, emit in
+                try emit(OpenAIGeneratedDelta(text: call))
+                sawToolDuringGeneration = sawToolItem
+                return OpenAIGenerationResult(
+                    text: call, promptTokens: 3, completionTokens: 12,
+                    finishReason: .stop)
+            })
+        router.supportsTokenConstraints = true
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","input":"hi","stream":true,
+             "text":{"format":{"type":"json_schema","name":"Result",
+               "schema":{"type":"object","properties":{"x":{"type":"integer"}},
+                 "required":["x"]}}},
+             "tools":[{"type":"function","name":"lookup",
+               "parameters":{"type":"object","properties":{"x":{"type":"integer"}},
+                 "required":["x"]}}]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/responses", body: body,
+            streamEventWriter: { data in
+                let text = String(decoding: data, as: UTF8.self)
+                if text.contains("response.output_item.added") && text.contains("function_call") {
+                    sawToolItem = true
+                }
+                written.append(data)
+            })
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertTrue(sawToolDuringGeneration)
+        XCTAssertTrue(sawToolItem)
+        XCTAssertTrue(
+            String(decoding: written, as: UTF8.self).contains(
+                "response.function_call_arguments.done"))
+    }
+
+    func testAnthropicStreamsLiveStructuredOutputWithConstraintsEnabled() throws {
+        var written = Data()
+        var sawTextDelta = false
+        var sawTextDuringGeneration = false
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, _ in "<|im_start|>assistant\n" },
+            generateTextWithEvents: { _, _, _, emit in
+                try emit(OpenAIGeneratedDelta(text: "{\"ok\":"))
+                sawTextDuringGeneration = sawTextDelta
+                try emit(OpenAIGeneratedDelta(text: "true}"))
+                return OpenAIGenerationResult(
+                    text: "{\"ok\":true}", promptTokens: 3, completionTokens: 4,
+                    finishReason: .stop)
+            })
+        router.supportsTokenConstraints = true
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":32,"stream":true,
+             "messages":[{"role":"user","content":"hi"}],
+             "output_config":{"format":{"type":"json_schema",
+               "schema":{"type":"object","properties":{"ok":{"type":"boolean"}},
+                 "required":["ok"]}}}}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            streamEventWriter: { data in
+                if String(decoding: data, as: UTF8.self).contains("text_delta") {
+                    sawTextDelta = true
+                }
+                written.append(data)
+            })
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertTrue(sawTextDuringGeneration)
+        XCTAssertTrue(
+            String(decoding: written, as: UTF8.self).contains("message_stop"))
+    }
+
+    func testAnthropicStreamsStructuredOutputWithAutoToolCallLive() throws {
+        let call =
+            "<tool_call>\n<function=lookup>\n<parameter=x>\n42\n</parameter>\n</function>\n</tool_call>"
+        var written = Data()
+        var sawToolBlock = false
+        var sawToolDuringGeneration = false
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, _ in "<|im_start|>assistant\n" },
+            generateTextWithEvents: { _, _, _, emit in
+                try emit(OpenAIGeneratedDelta(text: call))
+                sawToolDuringGeneration = sawToolBlock
+                return OpenAIGenerationResult(
+                    text: call, promptTokens: 3, completionTokens: 12,
+                    finishReason: .stop)
+            })
+        router.supportsTokenConstraints = true
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":32,"stream":true,
+             "messages":[{"role":"user","content":"hi"}],
+             "output_config":{"format":{"type":"json_schema",
+               "schema":{"type":"object","properties":{"x":{"type":"integer"}},
+                 "required":["x"]}}},
+             "tools":[{"name":"lookup","description":"Look up a record.",
+               "input_schema":{"type":"object","properties":{"x":{"type":"integer"}},
+                 "required":["x"]}}]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            streamEventWriter: { data in
+                let text = String(decoding: data, as: UTF8.self)
+                if text.contains("content_block_start") && text.contains("tool_use") {
+                    sawToolBlock = true
+                }
+                written.append(data)
+            })
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertTrue(sawToolDuringGeneration)
+        XCTAssertTrue(sawToolBlock)
     }
 
     func testResponsesReasoningItemsArePreservedInHistory() throws {

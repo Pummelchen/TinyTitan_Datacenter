@@ -38,10 +38,10 @@ The compatibility changes live in the existing OpenAI/Anthropic serving path and
 ## Still open for Qwen 4 Flash readiness
 
 - **Exact Qwen 4 tokenizer/encoder path.** TTDD currently uses the `tokenizer-compat` Hugging Face tokenizer and Jinja rendering. The reference `Qwen4Tokenizer` uses tiktoken and segmented `allow_special` encoding, which is required to reproduce exact Qwen 4 token IDs and to guarantee control-token anti-injection in message data. The compat path is the bridge for a model package that ships those files, not a replacement for the reference encoder.
-- **Incremental tool-call argument streaming.** Chat currently emits a complete function/custom call at the end of a `<tool_call>` block; the Qwen Cloud API streams function names and argument deltas. Responses/Anthropic complete tool items are likewise emitted after final parsing.
+- **Incremental tool-call argument streaming.** Chat, Responses and Anthropic now emit complete function/custom calls at the end of a `<tool_call>` block while generation is still running. The Qwen Cloud API additionally streams function-name and argument fragments; TTDD still holds a call's partial XML until its block closes.
 - **Hosted built-in tools and MCP.** These require external Qwen Cloud-style services and execution sandboxes (or an MCP client); TTDD does not implement them.
 - **Runtime limits.** The serving limits remain 262,144 tokens; Qwen 4's 1M context and 256K reasoning budget need a qualified model package, cache budget and deployment configuration before being exposed.
-- **True constrained decoding.** The existing custom-grammar and forced-choice enforcement is prefix plus post-generation validation, not token-mask decoding.
+- **Constrained decoding coverage.** The distributed XGrammar token-mask path now covers structured output and forced/allowed tool choice (see [distributed grammar-constrained decoding](2026-12-16-distributed-grammar-constrained-decoding.md)). Custom regex inputs and Lark grammars remain post-generation checks, and XGrammar ignores a few keywords (for example `not`) that TTDD's validator still enforces.
 
 ## Verification
 

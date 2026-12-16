@@ -501,6 +501,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     /// Per-request sampling. `greedy` is the qualified default: the reference
     /// gate and every benchmark run through `transport.globalArgmax`.
     internal private(set) var samplingConfiguration: SamplingConfiguration = .greedy
+    /// Constraint-decoding state. Rank 0 owns the grammar source; all ranks
+    /// receive the same per-token bitmask from rank 0 before sampling.
+    public private(set) var distributedTokenMaskActive = false
+    public var distributedTokenMaskSource: (any DistributedTokenMaskSource)?
     private var samplingDraw: UInt64 = 0
     /// Prompt + generated token counts, for the presence/frequency/repetition penalties.
     private var samplingSeenTokens: [Int: Int] = [:]
@@ -521,6 +525,16 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         for token in history { samplingSeenTokens[token, default: 0] += 1 }
         lastTokenLogprob = nil
         lastTopLogprobs = []
+    }
+
+    /// Arm or clear constrained decoding for the next request. Rank 0 supplies
+    /// the grammar source; worker ranks set `active` only and wait for rank 0's
+    /// mask broadcast at each sampling step.
+    public func beginTokenMasking(
+        active: Bool, source: (any DistributedTokenMaskSource)? = nil
+    ) {
+        distributedTokenMaskActive = active
+        distributedTokenMaskSource = active ? source : nil
     }
 
     /// Record the log probability of the chosen token and its alternatives.
@@ -558,14 +572,16 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
     }
 
-    private func sampledDecision(
+    func sampledDecision(
         logits: UnsafePointer<Float>, shardSize: Int, offset: Int,
         transport: any DistributedRunnerTransporting
     ) throws -> (logit: Float, token: Int) {
+        let maskWords = try distributedTokenMaskWords(
+            transport: transport, shardSize: shardSize)
         let local: [SamplingCandidate]
-        if samplingConfiguration.appliesPenalties {
-            // Penalise a copy: the shard logits live in a shared Metal buffer and
-            // only the tokens already seen change.
+        if samplingConfiguration.appliesPenalties || maskWords != nil {
+            // Penalise/mask a copy: the shard logits live in a shared Metal
+            // buffer and only the constrained or already-seen tokens change.
             if penaltyScratch.count != shardSize {
                 penaltyScratch = [Float](repeating: 0, count: shardSize)
             }
@@ -573,27 +589,47 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 guard let base = destination.baseAddress else { throw DistributedBackendError.invalidShape("empty penalty shard") }
                 base.update(from: logits, count: shardSize)
             }
-            for (token, occurrences) in samplingSeenTokens {
-                let index = token - offset
-                guard index >= 0, index < shardSize else { continue }
-                penaltyScratch[index] = TokenSampler.penalize(
-                    penaltyScratch[index], seen: true,
-                    configuration: samplingConfiguration,
-                    occurrences: occurrences, token: token)
+            if samplingConfiguration.appliesPenalties {
+                for (token, occurrences) in samplingSeenTokens {
+                    let index = token - offset
+                    guard index >= 0, index < shardSize else { continue }
+                    penaltyScratch[index] = TokenSampler.penalize(
+                        penaltyScratch[index], seen: true,
+                        configuration: samplingConfiguration,
+                        occurrences: occurrences, token: token)
+                }
+                // A bias applies even to a token that has not appeared yet.
+                for (token, bias) in samplingConfiguration.logitBias
+                where samplingSeenTokens[token] == nil {
+                    let index = token - offset
+                    guard index >= 0, index < shardSize else { continue }
+                    penaltyScratch[index] += bias
+                }
             }
-            // A bias applies even to a token that has not appeared yet.
-            for (token, bias) in samplingConfiguration.logitBias
-            where samplingSeenTokens[token] == nil {
-                let index = token - offset
-                guard index >= 0, index < shardSize else { continue }
-                penaltyScratch[index] += bias
+            if let maskWords {
+                var token = offset
+                for index in 0..<shardSize {
+                    let wordIndex = token >> 5
+                    let allowed =
+                        wordIndex < maskWords.count
+                        && (maskWords[wordIndex] & (UInt32(1) << UInt32(token & 31))) != 0
+                    if !allowed { penaltyScratch[index] = -.infinity }
+                    token += 1
+                }
             }
-            local = try penaltyScratch.withUnsafeBufferPointer { buffer in
+            let candidates = try penaltyScratch.withUnsafeBufferPointer { buffer in
                 guard let base = buffer.baseAddress else { throw DistributedBackendError.invalidShape("empty penalty shard") }
                 return TokenSampler.localTopK(
                     logits: base, count: shardSize, idOffset: offset,
                     k: samplingConfiguration.effectiveLocalTopK)
             }
+            // `globalTopK` requires a non-empty payload from every rank. A
+            // shard with no permitted token contributes a `-inf` placeholder;
+            // if no rank has an allowed token, `TokenSampler.pick` fails.
+            local =
+                candidates.isEmpty && maskWords != nil
+                ? [SamplingCandidate(logit: -.infinity, token: UInt32(offset))]
+                : candidates
         } else {
             local = TokenSampler.localTopK(
                 logits: logits, count: shardSize, idOffset: offset,
@@ -611,10 +647,17 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         guard choice.logit.isFinite else {
             throw DistributedBackendError.invalidShape("non-finite sampled logit")
         }
+        if distributedTokenMaskActive, rank.rawValue == 0,
+            let source = distributedTokenMaskSource
+        {
+            source.acceptToken(Int(choice.token))
+        }
         samplingSeenTokens[Int(choice.token), default: 0] += 1
         let chosen = (choice.logit, Int(choice.token))
         if samplingConfiguration.captureLogprobs {
-            if samplingConfiguration.appliesPenalties, !penaltyScratch.isEmpty {
+            if (samplingConfiguration.appliesPenalties || maskWords != nil),
+                !penaltyScratch.isEmpty
+            {
                 try penaltyScratch.withUnsafeBufferPointer { buffer in
                     guard let base = buffer.baseAddress else { throw DistributedBackendError.invalidShape("empty penalty shard") }
                     try captureLogprobs(
@@ -628,6 +671,31 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             }
         }
         return chosen
+    }
+
+    /// Rank 0 computes the next grammar bitmask and broadcasts it; every rank
+    /// applies the same mask to its local shard. All-zero means the grammar
+    /// accepted no continuation, and that failure is collective.
+    private func distributedTokenMaskWords(
+        transport: any DistributedRunnerTransporting, shardSize: Int
+    ) throws -> [UInt32]? {
+        guard distributedTokenMaskActive else { return nil }
+        guard let rootRank = Rank(rawValue: 0) else {
+            throw DistributedBackendError.invalidShape("missing root rank")
+        }
+        let vocabularySize = shardSize * 4
+        let wordCount = (vocabularySize + 31) / 32
+        var payload = [Float](repeating: 0, count: wordCount)
+        if rank == rootRank, let source = distributedTokenMaskSource {
+            let words = source.nextTokenMask()
+            if words.count == wordCount {
+                for index in 0..<wordCount {
+                    payload[index] = Float(bitPattern: words[index])
+                }
+            }
+        }
+        try transport.broadcastFP32(&payload, root: rootRank)
+        return payload.map { $0.bitPattern }
     }
 
     internal var activeLZMESHStore: ExpertLZMESHStore? {
@@ -7335,7 +7403,7 @@ extension DistributedBackend {
             )
             enc.endEncoding()
         }
-        if !samplingConfiguration.isGreedy {
+        if distributedTokenMaskActive || !samplingConfiguration.isGreedy {
             return try sampledDecision(
                 logits: scratchLMHeadY.contents().assumingMemoryBound(to: Float.self),
                 shardSize: shardSize, offset: offset, transport: transport)
@@ -7689,7 +7757,7 @@ extension DistributedBackend {
                     cb.error?.localizedDescription ?? "lmHead status=\(cb.status.rawValue)"
                 )
             }
-            if !samplingConfiguration.isGreedy {
+            if distributedTokenMaskActive || !samplingConfiguration.isGreedy {
                 return try sampledDecision(
                     logits: yBuf.contents().assumingMemoryBound(to: Float.self),
                     shardSize: shardSize, offset: offset, transport: transport)
@@ -7717,7 +7785,7 @@ extension DistributedBackend {
         guard logits.count == shardSize, logits.allSatisfy(\.isFinite) else {
             throw DistributedBackendError.invalidShape("local LM head")
         }
-        if !samplingConfiguration.isGreedy {
+        if distributedTokenMaskActive || !samplingConfiguration.isGreedy {
             return try logits.withUnsafeBufferPointer { buffer in
                 guard let base = buffer.baseAddress else { throw DistributedBackendError.invalidShape("empty LM head") }
                 return try sampledDecision(

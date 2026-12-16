@@ -184,9 +184,12 @@ public struct QwenRawTokenizer: Sendable {
     private let tokenizer: any Tokenizer
     private let chatTemplate: String?
     private let invisibleSpecialTokens: [String]
+    /// The directory actually used after `tokenizer-compat` resolution.
+    public let resolvedTokenizerDirectory: URL
 
     public init(tokenizerDirectory: URL) async throws {
         let effectiveDirectory = Self.resolveTokenizerDirectory(tokenizerDirectory)
+        resolvedTokenizerDirectory = effectiveDirectory
         tokenizer = try await AutoTokenizer.from(modelFolder: effectiveDirectory)
         chatTemplate = try Self.loadChatTemplate(
             from: effectiveDirectory, fallback: tokenizerDirectory)
@@ -302,6 +305,25 @@ public struct QwenRawTokenizer: Sendable {
 
     public func decode(_ tokens: [Int], skipSpecialTokens: Bool = true) -> String {
         tokenizer.decode(tokens: tokens, skipSpecialTokens: skipSpecialTokens)
+    }
+
+    /// Encoded token strings in token-ID order, as consumed by a grammar engine.
+    ///
+    /// Qwen's model vocabulary is larger than the tokenizer's populated range;
+    /// unknown/padded IDs receive a unique placeholder that no grammar will
+    /// accept, so a grammar mask suppresses them instead of treating an empty
+    /// token as an epsilon transition.
+    public func grammarVocabulary(size: Int) -> [String] {
+        guard size > 0 else { return [] }
+        var result = [String](repeating: "", count: size)
+        for id in 0..<size {
+            if let token = tokenizer.convertIdToToken(id), !token.isEmpty {
+                result[id] = token
+            } else {
+                result[id] = "<|unused_\(id)|>"
+            }
+        }
+        return result
     }
 
     /// Decode generated tokens without losing Qwen 4's special-token protocol

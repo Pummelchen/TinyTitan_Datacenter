@@ -6,6 +6,26 @@ import MetalBackend
 @testable import Runtime
 
 final class DistributedBackendTests: XCTestCase {
+    func testTokenMaskConstrainsLocalShardAndAdvancesRootGrammar() throws {
+        let fixture = try DistributedBackendFixture(configuration: .parity)
+        let backend = try fixture.makeBackend()
+        let source = StaticTokenMaskSource(words: [UInt32(1) << 5, 0])
+        backend.beginSampling(.greedy)
+        backend.beginTokenMasking(active: true, source: source)
+        defer { backend.beginTokenMasking(active: false) }
+        var logits = [Float](repeating: 1, count: 16)
+        logits[5] = -10
+        let transport = MaskTestTransport()
+        let choice = try logits.withUnsafeBufferPointer { buffer in
+            let base = try XCTUnwrap(buffer.baseAddress)
+            return try backend.sampledDecision(
+                logits: base, shardSize: logits.count, offset: 0, transport: transport)
+        }
+        XCTAssertEqual(choice.token, 5)
+        XCTAssertEqual(source.accepted, [5])
+        XCTAssertEqual(transport.broadcastCount, 1)
+    }
+
     func testHCReadWriteUsePackageWeightsAndMatchIndependentFP16Oracle() throws {
         let fixture = try DistributedBackendFixture(configuration: .parity)
         let prefix = "model.language_model.layers.0.attn_hyper_connection"
@@ -737,6 +757,37 @@ final class DistributedBackendTests: XCTestCase {
         data[offset + 1] = UInt8(bits >> 8)
     }
 
+}
+
+private final class StaticTokenMaskSource: DistributedTokenMaskSource, @unchecked Sendable {
+    let words: [UInt32]
+    private(set) var accepted: [Int] = []
+
+    init(words: [UInt32]) { self.words = words }
+    func nextTokenMask() -> [UInt32] { words }
+    func acceptToken(_ token: Int) { accepted.append(token) }
+}
+
+private final class MaskTestTransport: DistributedRunnerTransporting {
+    private(set) var broadcastCount = 0
+
+    func broadcastFP32(_ values: inout [Float], root: Rank) throws {
+        broadcastCount += 1
+    }
+
+    func allGatherPLEFP16(_ local: [Float16]) throws -> [Float16] { local }
+
+    func globalArgmax(localLogit: Float, localToken: Int) throws -> (logit: Float, token: Int) {
+        (localLogit, localToken)
+    }
+
+    func globalTopK(_ local: [SamplingCandidate]) throws -> [SamplingCandidate] { local }
+
+    func abort() throws {}
+
+    func gatherCheckpointDigests(_ digest: Core.Digest) throws -> [Core.Digest] { [digest] }
+
+    func checkpointBarrier(position: Int) throws {}
 }
 
 final class DistributedBackendFixture {

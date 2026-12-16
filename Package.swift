@@ -45,6 +45,10 @@ let package = Package(
         .package(
             url: "https://github.com/huggingface/swift-transformers.git",
             revision: "2fa33e1f5e7131a7fc64c28e6d161dcec0d24820"
+        ),
+        .package(
+            url: "https://github.com/mattt/swift-xgrammar.git",
+            exact: "0.1.1"
         )
     ],
     targets: [
@@ -94,7 +98,10 @@ let package = Package(
         ),
         .executableTarget(
             name: "CLI",
-            dependencies: ["Core", "Package", "Transport", "TB4Net", "MetalBackend", "Packer", "Runtime"],
+            dependencies: [
+                "Core", "Package", "Transport", "TB4Net", "MetalBackend", "Packer", "Runtime",
+                .product(name: "XGrammar", package: "swift-xgrammar"),
+            ],
             swiftSettings: swiftSettings
         ),
         .executableTarget(
@@ -160,7 +167,10 @@ let package = Package(
         ),
         .testTarget(
             name: "RuntimeTests",
-            dependencies: ["Runtime", "TB4Net", "MetalBackend", "Package", "Core", "CLI"],
+            dependencies: [
+                "Runtime", "TB4Net", "MetalBackend", "Package", "Core", "CLI",
+                .product(name: "XGrammar", package: "swift-xgrammar"),
+            ],
             resources: [.copy("Fixtures")],
             swiftSettings: swiftSettings
         )

@@ -969,6 +969,13 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     /// Arms or clears sampling on the decoder for one request. A no-op here
     /// keeps every test and the deterministic CLI paths greedy.
     let applySampling: (SamplingConfiguration) -> Void
+    /// Arms or clears the rank-0 grammar for one generation. The production
+    /// service installs this; tests and standalone routers keep the no-op.
+    var applyConstraint: (GenerationConstraint?) -> Void = { _ in }
+    /// True only when the production service has an active XGrammar engine and
+    /// can therefore guarantee the structural constraints used by the live
+    /// streaming paths.
+    var supportsTokenConstraints = false
     let modelID: String
     let modelCreated: Int
     let modelCapabilities: OpenAIModelCapabilities?
@@ -1245,10 +1252,21 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             return errorResponse(400, "Bad Request", bounded(error))
         }
         let effectiveTools = chatToolCatalog?.modelTools
+        let generationConstraint = GenerationConstraint.make(
+            structuredOutput: structuredOutput, tools: effectiveTools,
+            requiresToolCall: toolPlan.requiresToolCall,
+            toolCallPrefill: toolPlan.toolCallPrefill,
+            allowedToolNames: toolPlan.allowedToolNames,
+            maxToolCalls: toolPlan.maxToolCalls)
         var templateOptions = req.templateOptions
         templateOptions.tools = effectiveTools
         let toolCallPrefill = toolPlan.toolCallPrefill
         if toolCallPrefill != nil {
+            templateOptions.enableThinking = false
+        }
+        if generationConstraint?.constrainsStructuredOutput == true {
+            // Grammar-constrained JSON starts at the first generated token, so
+            // the prompt must end with a closed thinking block.
             templateOptions.enableThinking = false
         }
         if let effort = templateOptions.reasoningEffort,
@@ -1295,6 +1313,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             requiresToolCall: toolPlan.requiresToolCall,
             toolCallPrefill: toolCallPrefill,
             structuredOutput: structuredOutput,
+            constraint: generationConstraint,
             streamEventWriter: streamEventWriter
         )
     }
@@ -1319,6 +1338,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         requiresToolCall: Bool = false,
         toolCallPrefill: String? = nil,
         structuredOutput: StructuredOutputSpec? = nil,
+        constraint: GenerationConstraint? = nil,
         streamEventWriter: ((Data) throws -> Void)?
     ) -> OpenAIHTTPResponse {
         let id = "\(isChat ? "chatcmpl" : "cmpl")-\(UUID().uuidString.lowercased())"
@@ -1371,6 +1391,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
 
         sessionLock.lock()
         defer { sessionLock.unlock() }
+        applyConstraint(constraint)
+        defer { applyConstraint(nil) }
         do {
             for index in 0..<choiceCount {
                 var choiceSampling = sampling

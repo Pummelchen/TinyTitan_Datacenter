@@ -169,6 +169,7 @@ public enum ServeControlInput: Equatable, Sendable {
     case incomplete
     case request(ServeControlRequest)
     case sampling(SamplingConfiguration)
+    case constraint(Bool)
 }
 
 /// Hands the per-request sampling parameters from the HTTP layer to the
@@ -214,6 +215,13 @@ public struct ServeControlAssembler: Sendable {
             }
             reset()
             return .shutdown
+        }
+        if kind == 3 {
+            let active = frame[1].bitPattern
+            guard active == 0 || active == 1, frame[2...].allSatisfy({ $0 == 0 }) else {
+                throw ServeControlError.invalidFrame("invalid constraint frame")
+            }
+            return .constraint(active == 1)
         }
         if kind == 2 {
             // Sampling configuration for the next request, broadcast before the
@@ -482,6 +490,16 @@ public enum ServeCommand {
     public static let maxControlLogitBiasEntries = (controlFrameLength - 13) / 2
     static let maxControlRequestID = 16_777_215
 
+    /// Broadcast before a request's prompt frames. A kind-3 frame arms or
+    /// clears distributed token masking before the next request. The grammar
+    /// itself stays on rank 0; workers only need this bit.
+    public static func encodeConstraintFrame(active: Bool) -> [Float] {
+        var frame = [Float](repeating: 0, count: controlFrameLength)
+        frame[0] = 3
+        frame[1] = Float(bitPattern: active ? 1 : 0)
+        return frame
+    }
+
     /// Broadcast before a request's prompt frames; carries the sampling
     /// parameters as raw bit patterns so nothing is lost in Float transport.
     public static func encodeSamplingFrame(_ configuration: SamplingConfiguration) -> [Float] {
@@ -599,9 +617,21 @@ public enum ServeCommand {
         let fastAudit = DistributedLayerExecutor.fastAuditEnabled
         runtime.backend.enableTimingLedger = profileDecode
         try validateContext(promptCount: promptIDs.count, maxTokens: maxTokens, maxContextLength: config.maxContextLength)
+        let constrained = runtime.backend.distributedTokenMaskActive
+        let effectiveMTPDraftK = constrained ? 0 : mtpDraftK
+        let runnerConfig =
+            constrained && !config.skipNonTerminalPrefillDecisions
+            ? DistributedModelRunConfiguration(
+                maxContextLength: config.maxContextLength,
+                prefillChunkSize: config.prefillChunkSize,
+                vocabularySize: config.vocabularySize,
+                stoppingTokenIDs: config.stoppingTokenIDs,
+                perTokenRollbackCheckpoint: config.perTokenRollbackCheckpoint,
+                skipNonTerminalPrefillDecisions: true)
+            : config
         let prefixCacheEnabled =
             ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] == "1"
-            && mediaEmbeddings.isEmpty && mtpDraftK == 0 && promptIDs.count >= 2
+            && mediaEmbeddings.isEmpty && !constrained && mtpDraftK == 0 && promptIDs.count >= 2
         let cachedPrefixLen =
             prefixCacheEnabled
             ? runtime.backend.tryRestorePrefixCache(matching: promptIDs)
@@ -614,12 +644,12 @@ public enum ServeCommand {
             backend: runtime.backend,
             transport: runtime.coordinatedTransport,
             layerExecutor: runtime.executor,
-            configuration: config
+            configuration: runnerConfig
         )
         if cachedPrefixLen > 0 {
             runner.setPrefixCachePosition(cachedPrefixLen)
         }
-        let mtpState = mtpDraftK > 0 ? MTPDraftState() : nil
+        let mtpState = effectiveMTPDraftK > 0 ? MTPDraftState() : nil
         var generated: [Int] = []
         generated.reserveCapacity(maxTokens)
         var stopped = false
@@ -650,7 +680,7 @@ public enum ServeCommand {
                 backend: runtime.backend,
                 transport: runtime.coordinatedTransport,
                 layerExecutor: runtime.executor,
-                configuration: config
+                configuration: runnerConfig
             )
             // Keep greedy active while prefilling the discarded prefix slice so
             // `samplingDraw` and `samplingSeenTokens` are untouched until the
@@ -700,7 +730,7 @@ public enum ServeCommand {
         }
         onPrefillProgress(promptIDs.count)
         guard let last = prefillResults.last else { throw DistributedModelRunnerError.missingGeneratedToken }
-        if mtpDraftK == 0 {
+        if effectiveMTPDraftK == 0 {
             runtime.backend.releasePrefillBatchScratchBuffers()
         }
         let prefillWallMs = Double(DispatchTime.now().uptimeNanoseconds &- prefillWallStart) / 1_000_000.0
@@ -725,7 +755,9 @@ public enum ServeCommand {
             cp.recordPreCalibration(preCalib)
         }
         let decodeWallStart = DispatchTime.now().uptimeNanoseconds
-        let promptLookupK = max(0, min(4, Int(ProcessInfo.processInfo.environment["TTDD_PROMPT_LOOKUP_K"] ?? "0") ?? 0))
+        let promptLookupK = constrained
+            ? 0
+            : max(0, min(4, Int(ProcessInfo.processInfo.environment["TTDD_PROMPT_LOOKUP_K"] ?? "0") ?? 0))
         var tokenHistory: [Int] = promptIDs + generated
         var lookupRounds = 0
         var lookupProposed = 0
@@ -740,10 +772,10 @@ public enum ServeCommand {
             }
             let emitted: [DistributedModelStepResult]
             let draftCount = mtpDraftCount(
-                mtpDraftK: mtpDraftK, remainingTokens: maxTokens - generated.count
+                mtpDraftK: effectiveMTPDraftK, remainingTokens: maxTokens - generated.count
             )
             let lookupMax = min(promptLookupK, max(0, maxTokens - generated.count - 1))
-            if promptLookupK > 0 && mtpDraftK == 0 && lookupMax > 0 {
+            if promptLookupK > 0 && effectiveMTPDraftK == 0 && lookupMax > 0 {
                 // Exact Prompt-Lookup Speculative Decoding (0 MB RAM, 0 MoE MTP overhead, deterministic on all 4 ranks).
                 // Only speculates on a >=3-token exact suffix match; otherwise runs fast K=0 decode!
                 var candidates: [Int] = []
@@ -1074,6 +1106,18 @@ public enum ServeCommand {
                     tools: true, reasoning: true, temperature: true,
                     contextWindow: ServeCommand.maxPromptTokens)
                 let samplingBox = ServeSamplingBox()
+                let constraintBox = ServeConstraintBox()
+                let grammarEngine: XGrammarConstraintEngine?
+                do {
+                    grammarEngine = try XGrammarConstraintEngine(
+                        tokenizer: tokenizer,
+                        vocabularySize: config.vocabularySize,
+                        stopTokenIDs: config.stoppingTokenIDs)
+                } catch {
+                    grammarEngine = nil
+                    FileHandle.standardError.write(
+                        Data("constraint grammar engine unavailable: \(error)\n".utf8))
+                }
                 let router = OpenAIClusterRouter(
                     modelCapabilities: advertisedCapabilities,
                     readinessCheck: { lifecycle.isReady },
@@ -1126,6 +1170,16 @@ public enum ServeCommand {
                             maxTokens: effectiveMaxTokens,
                             maxContextLength: config.maxContextLength
                         )
+                        let activeConstraint = constraintBox.current
+                        let preparedConstraint: PreparedTokenConstraint?
+                        if let activeConstraint {
+                            guard let grammarEngine else {
+                                throw TokenConstraintError.compilationFailed
+                            }
+                            preparedConstraint = try grammarEngine.prepare(activeConstraint)
+                        } else {
+                            preparedConstraint = nil
+                        }
                         final class AsyncSSEState: @unchecked Sendable {
                             var detokenizer: QwenIncrementalDetokenizer
                             let emitFn: (OpenAIGeneratedDelta) throws -> Void
@@ -1184,6 +1238,14 @@ public enum ServeCommand {
                                 let execution = try withRequestWatchdog(
                                     lifecycle: lifecycle, timeoutSeconds: options.timeoutSeconds
                                 ) {
+                                    let maskSource = try preparedConstraint?.makeSource()
+                                    runtime.backend.beginTokenMasking(
+                                        active: preparedConstraint != nil, source: maskSource)
+                                    defer { runtime.backend.beginTokenMasking(active: false) }
+                                    var constraintFrame = encodeConstraintFrame(
+                                        active: preparedConstraint != nil)
+                                    try runtime.coordinatedTransport.broadcastFP32(
+                                        &constraintFrame, root: rootRank)
                                     var samplingFrame = encodeSamplingFrame(samplingBox.current)
                                     try runtime.coordinatedTransport.broadcastFP32(
                                         &samplingFrame, root: rootRank)
@@ -1330,6 +1392,8 @@ public enum ServeCommand {
                         }
                     }
                 )
+                router.applyConstraint = { constraintBox.set($0) }
+                router.supportsTokenConstraints = grammarEngine != nil
                 server = try OpenAIHTTPServer(host: options.host, port: options.port, router: router)
             } catch {
                 try lifecycle.fail(error)
@@ -1352,6 +1416,7 @@ public enum ServeCommand {
         try lifecycle.run {
             var assembler = ServeControlAssembler()
             var sampling = SamplingConfiguration.greedy
+            var constraintActive = false
             while true {
                 do {
                     var frame = [Float](repeating: 0, count: controlFrameLength)
@@ -1364,6 +1429,9 @@ public enum ServeCommand {
                     case .sampling(let configuration):
                         sampling = configuration
                         continue
+                    case .constraint(let active):
+                        constraintActive = active
+                        continue
                     case .request(let request):
                         let mediaEmbeddings = try broadcastMediaEmbeddings(
                             positions: [], rows: [], promptCount: request.promptIDs.count,
@@ -1375,6 +1443,8 @@ public enum ServeCommand {
                             attempt: 1,
                             maxAttempts: 0
                         )
+                        runtime.backend.beginTokenMasking(active: constraintActive)
+                        defer { runtime.backend.beginTokenMasking(active: false) }
                         _ = try withRequestWatchdog(
                             lifecycle: lifecycle, timeoutSeconds: options.timeoutSeconds
                         ) {
@@ -1397,6 +1467,7 @@ public enum ServeCommand {
                             )
                         }
                         liveMetrics.finish(error: nil)
+                        constraintActive = false
                     }
                 } catch {
                     // Rank 0 aborts the ring transport when a client
@@ -1409,6 +1480,7 @@ public enum ServeCommand {
                     runtime.backend.resetForNewRequest()
                     assembler = ServeControlAssembler()
                     sampling = .greedy
+                    constraintActive = false
                     continue
                 }
             }

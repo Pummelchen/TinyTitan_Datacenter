@@ -374,6 +374,257 @@ final class OpenAIServiceTransportTests: XCTestCase {
         XCTAssertTrue(prompt.contains("<|im_start|>assistant\n<think>"), prompt)
     }
 
+    func testXGrammarJSONSchemaMasksAllowedTokensAndStop() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-xgrammar-json-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeTokenizerFixture(at: root)
+        let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
+        let engine = try XGrammarConstraintEngine(
+            tokenizer: tokenizer, vocabularySize: 300, stopTokenIDs: [3, 6])
+        let schema: SendableJSON = .object([
+            "type": .string("object"),
+            "properties": .object(["x": .object(["type": .string("integer")])]),
+            "required": .array([.string("x")]),
+            "additionalProperties": .bool(false),
+        ])
+        let prepared = try engine.prepare(
+            .structuredOutput(
+                StructuredOutputSpec(jsonSchema: schema, strict: false)))
+        let source = try prepared.makeSource()
+        var mask = source.nextTokenMask()
+        let openBrace = try XCTUnwrap(tokenizer.encode("{").first)
+        let xToken = try XCTUnwrap(tokenizer.encode("x").first)
+        XCTAssertTrue(Self.maskAllows(mask, token: openBrace))
+        XCTAssertFalse(Self.maskAllows(mask, token: xToken))
+        let ids = tokenizer.encode("{\"x\":42}")
+        for id in ids {
+            XCTAssertTrue(Self.maskAllows(mask, token: id), "rejected JSON token \(id)")
+            source.acceptToken(id)
+            mask = source.nextTokenMask()
+        }
+        XCTAssertTrue(
+            Self.maskAllows(mask, token: 3) || Self.maskAllows(mask, token: 6),
+            "the completed JSON grammar must allow a stop token")
+    }
+
+    func testXGrammarToolCallGrammarAcceptsPrefillAndTokens() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-xgrammar-tool-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeTokenizerFixture(at: root)
+        let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
+        let engine = try XGrammarConstraintEngine(
+            tokenizer: tokenizer, vocabularySize: 300, stopTokenIDs: [3, 6])
+        let parameters: SendableJSON = .object([
+            "type": .string("object"),
+            "properties": .object(["x": .object(["type": .string("integer")])]),
+            "required": .array([.string("x")]),
+            "additionalProperties": .bool(false),
+        ])
+        let prefill = "<tool_call>\n<function=lookup>\n"
+        let prepared = try engine.prepare(
+            .toolCalls(
+                [GenerationToolCall(name: "lookup", parameters: parameters)],
+                prefill: prefill, maxCalls: 1))
+        let source = try prepared.makeSource()
+        let full =
+            prefill
+            + "<parameter=x>\n42\n</parameter>\n</function>\n</tool_call>"
+        let prefillIDs = tokenizer.encode(prefill)
+        let fullIDs = tokenizer.encode(full)
+        XCTAssertEqual(Array(fullIDs.prefix(prefillIDs.count)), prefillIDs)
+        var mask = source.nextTokenMask()
+        for id in fullIDs.dropFirst(prefillIDs.count) {
+            XCTAssertTrue(Self.maskAllows(mask, token: id), "rejected tool token \(id)")
+            source.acceptToken(id)
+            mask = source.nextTokenMask()
+        }
+        XCTAssertTrue(
+            Self.maskAllows(mask, token: 3) || Self.maskAllows(mask, token: 6),
+            "the completed tool-call grammar must allow a stop token")
+    }
+
+    func testXGrammarNoParameterToolCallUsesPlainPrefixAndSuffix() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-xgrammar-empty-tool-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeTokenizerFixture(at: root)
+        let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
+        let engine = try XGrammarConstraintEngine(
+            tokenizer: tokenizer, vocabularySize: 300, stopTokenIDs: [3, 6])
+        let prefill = "<tool_call>\n<function=ping>\n"
+        let prepared = try engine.prepare(
+            .toolCalls(
+                [
+                    GenerationToolCall(
+                        name: "ping", parameters: .object(["type": .string("object")]))
+                ],
+                prefill: prefill, maxCalls: 1))
+        let source = try prepared.makeSource()
+        let full = "<tool_call>\n<function=ping>\n</function>\n</tool_call>"
+        var mask = source.nextTokenMask()
+        for id in tokenizer.encode(full).dropFirst(tokenizer.encode(prefill).count) {
+            XCTAssertTrue(Self.maskAllows(mask, token: id), "rejected no-parameter token \(id)")
+            source.acceptToken(id)
+            mask = source.nextTokenMask()
+        }
+        XCTAssertTrue(
+            Self.maskAllows(mask, token: 3) || Self.maskAllows(mask, token: 6),
+            "the completed no-parameter tool grammar must allow a stop token")
+    }
+
+    func testXGrammarStructuredOrToolCallGrammarAcceptsBothArms() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-xgrammar-union-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeTokenizerFixture(at: root)
+        let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
+        let engine = try XGrammarConstraintEngine(
+            tokenizer: tokenizer, vocabularySize: 300, stopTokenIDs: [3, 6])
+        let structuredSchema: SendableJSON = .object([
+            "type": .string("object"),
+            "properties": .object(["ok": .object(["type": .string("boolean")])]),
+            "required": .array([.string("ok")]),
+            "additionalProperties": .bool(false),
+        ])
+        let parameters: SendableJSON = .object([
+            "type": .string("object"),
+            "properties": .object(["x": .object(["type": .string("integer")])]),
+            "required": .array([.string("x")]),
+            "additionalProperties": .bool(false),
+        ])
+        let prepared = try engine.prepare(
+            .structuredOrToolCalls(
+                StructuredOutputSpec(jsonSchema: structuredSchema, strict: false),
+                [GenerationToolCall(name: "lookup", parameters: parameters)], maxCalls: 1))
+        let initial = try prepared.makeSource()
+        let initialMask = initial.nextTokenMask()
+        XCTAssertTrue(Self.maskAllows(initialMask, token: try XCTUnwrap(tokenizer.encode("{").first)))
+        XCTAssertTrue(Self.maskAllows(initialMask, token: try XCTUnwrap(tokenizer.encode("<").first)))
+
+        let jsonSource = try prepared.makeSource()
+        var mask = jsonSource.nextTokenMask()
+        for id in tokenizer.encode("{\"ok\":true}") {
+            XCTAssertTrue(Self.maskAllows(mask, token: id), "rejected JSON token \(id)")
+            jsonSource.acceptToken(id)
+            mask = jsonSource.nextTokenMask()
+        }
+        XCTAssertTrue(Self.maskAllows(mask, token: 3) || Self.maskAllows(mask, token: 6))
+
+        let toolSource = try prepared.makeSource()
+        var toolMask = toolSource.nextTokenMask()
+        let call =
+            "<tool_call>\n<function=lookup>\n<parameter=x>\n42\n</parameter>\n</function>\n</tool_call>"
+        for id in tokenizer.encode(call) {
+            XCTAssertTrue(Self.maskAllows(toolMask, token: id), "rejected tool token \(id)")
+            toolSource.acceptToken(id)
+            toolMask = toolSource.nextTokenMask()
+        }
+        XCTAssertTrue(Self.maskAllows(toolMask, token: 3) || Self.maskAllows(toolMask, token: 6))
+    }
+
+    func testXGrammarForcedToolGrammarAcceptsMultipleParallelCalls() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-xgrammar-parallel-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeTokenizerFixture(at: root)
+        let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
+        let engine = try XGrammarConstraintEngine(
+            tokenizer: tokenizer, vocabularySize: 300, stopTokenIDs: [3, 6])
+        let parameters: SendableJSON = .object([
+            "type": .string("object"),
+            "properties": .object(["x": .object(["type": .string("integer")])]),
+            "required": .array([.string("x")]),
+            "additionalProperties": .bool(false),
+        ])
+        let prefill = "<tool_call>\n<function=lookup>\n"
+        let prepared = try engine.prepare(
+            .toolCalls(
+                [GenerationToolCall(name: "lookup", parameters: parameters)],
+                prefill: prefill, maxCalls: 8))
+        let source = try prepared.makeSource()
+        let call =
+            prefill + "<parameter=x>\n42\n</parameter>\n</function>\n</tool_call>"
+        let full = call + "\n" + call
+        var mask = source.nextTokenMask()
+        for id in tokenizer.encode(full).dropFirst(tokenizer.encode(prefill).count) {
+            XCTAssertTrue(Self.maskAllows(mask, token: id), "rejected parallel token \(id)")
+            source.acceptToken(id)
+            mask = source.nextTokenMask()
+        }
+        XCTAssertTrue(
+            Self.maskAllows(mask, token: 3) || Self.maskAllows(mask, token: 6),
+            "the completed parallel tool grammar must allow a stop token")
+    }
+
+    func testGenerationConstraintSelectionAndToolFiltering() throws {
+        let schema: SendableJSON = .object(["type": .string("object")])
+        let structured = try XCTUnwrap(
+            GenerationConstraint.make(
+                structuredOutput: StructuredOutputSpec(jsonSchema: schema),
+                tools: [], requiresToolCall: false, toolCallPrefill: nil,
+                allowedToolNames: nil))
+        XCTAssertEqual(structured, .structuredOutput(StructuredOutputSpec(jsonSchema: schema)))
+
+        let tool: SendableJSON = .object([
+            "type": .string("function"),
+            "function": .object([
+                "name": .string("lookup"),
+                "parameters": .object(["type": .string("object")]),
+            ]),
+        ])
+        XCTAssertEqual(
+            GenerationConstraint.make(
+                structuredOutput: StructuredOutputSpec(jsonSchema: schema),
+                tools: [tool], requiresToolCall: false, toolCallPrefill: nil,
+                allowedToolNames: nil),
+            .structuredOrToolCalls(
+                StructuredOutputSpec(jsonSchema: schema),
+                [GenerationToolCall(
+                    name: "lookup", parameters: .object(["type": .string("object")]))],
+                maxCalls: 8),
+            "structured output with auto tools must constrain both the JSON and tool-call arms")
+        let forced = try XCTUnwrap(
+            GenerationConstraint.make(
+                structuredOutput: nil, tools: [tool], requiresToolCall: true,
+                toolCallPrefill: "<tool_call>\n<function=lookup>\n",
+                allowedToolNames: ["lookup"]))
+        guard case .toolCalls(let calls, let prefill, _) = forced else {
+            return XCTFail("forced tool choice did not produce a tool-call grammar")
+        }
+        XCTAssertEqual(calls.map(\.name), ["lookup"])
+        XCTAssertEqual(prefill, "<tool_call>\n<function=lookup>\n")
+    }
+
+    func testXGrammarRejectsFatalFalseSchemaBeforeCompilation() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-xgrammar-invalid-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeTokenizerFixture(at: root)
+        let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: root)
+        let engine = try XGrammarConstraintEngine(
+            tokenizer: tokenizer, vocabularySize: 300, stopTokenIDs: [3, 6])
+        let falseSchema = StructuredOutputSpec(jsonSchema: .bool(false))
+        XCTAssertThrowsError(try engine.prepare(.structuredOutput(falseSchema))) { error in
+            guard case TokenConstraintError.unsupportedSchema = error else {
+                return XCTFail("unexpected error: \(error)")
+            }
+        }
+        let nested: SendableJSON = .object([
+            "type": .string("object"),
+            "properties": .object(["x": .bool(false)]),
+        ])
+        XCTAssertThrowsError(
+            try engine.prepare(
+                .structuredOutput(StructuredOutputSpec(jsonSchema: nested)))
+        ) { error in
+            guard case TokenConstraintError.unsupportedSchema = error else {
+                return XCTFail("unexpected error: \(error)")
+            }
+        }
+    }
+
     func testHTTPParserAcceptsExactBodyAndRejectsMalformedLengths() throws {
         let valid = try OpenAIHTTPRequest.parse(
             Data(
@@ -633,6 +884,13 @@ final class OpenAIServiceTransportTests: XCTestCase {
             .write(to: root.appendingPathComponent("tokenizer_config.json"))
         try Data((template ?? chatMLTemplate).utf8)
             .write(to: root.appendingPathComponent("chat_template.jinja"))
+    }
+
+    private static func maskAllows(_ words: [UInt32], token: Int) -> Bool {
+        guard token >= 0 else { return false }
+        let word = token >> 5
+        guard word < words.count else { return false }
+        return (words[word] & (UInt32(1) << UInt32(token & 31))) != 0
     }
 
     private static func makeByteLevelTokenizerFixture(at root: URL) throws {

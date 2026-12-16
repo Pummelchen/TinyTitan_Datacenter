@@ -188,6 +188,19 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertThrowsError(try assembler.accept(badToken))
     }
 
+    func testConstraintFrameRoundTripsAndFailsClosed() throws {
+        var assembler = ServeControlAssembler()
+        XCTAssertEqual(
+            try assembler.accept(ServeCommand.encodeConstraintFrame(active: true)),
+            .constraint(true))
+        XCTAssertEqual(
+            try assembler.accept(ServeCommand.encodeConstraintFrame(active: false)),
+            .constraint(false))
+        var invalid = ServeCommand.encodeConstraintFrame(active: true)
+        invalid[1] = Float(bitPattern: 2)
+        XCTAssertThrowsError(try assembler.accept(invalid))
+    }
+
     func testControlShutdownIsExplicit() throws {
         var assembler = ServeControlAssembler()
         let frame = [Float](repeating: 0, count: ServeCommand.controlFrameLength)

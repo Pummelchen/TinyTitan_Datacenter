@@ -205,44 +205,49 @@ private final class OpenAIResponsesSSEStream {
     }
 
     func emitToolItems(_ items: [[String: Any]]) throws {
-        guard !items.isEmpty else { return }
-        try startIfNeeded()
         for item in items {
-            let itemID = item["id"] as? String ?? ""
-            let outputIndex = nextOutputIndex
-            nextOutputIndex += 1
-            let custom = item["type"] as? String == "custom_tool_call"
-            var inProgress = item
-            inProgress["status"] = "in_progress"
-            if custom {
-                inProgress["input"] = ""
-            } else {
-                inProgress["arguments"] = ""
-            }
-            try send(
-                "response.output_item.added",
-                ["output_index": outputIndex, "item": inProgress])
-            if custom {
-                let input = item["input"] as? String ?? ""
-                try send(
-                    "response.custom_tool_call_input.delta",
-                    ["item_id": itemID, "output_index": outputIndex, "delta": input])
-                try send(
-                    "response.custom_tool_call_input.done",
-                    ["item_id": itemID, "output_index": outputIndex, "input": input])
-            } else {
-                let arguments = item["arguments"] as? String ?? ""
-                try send(
-                    "response.function_call_arguments.delta",
-                    ["item_id": itemID, "output_index": outputIndex, "delta": arguments])
-                try send(
-                    "response.function_call_arguments.done",
-                    ["item_id": itemID, "output_index": outputIndex, "arguments": arguments])
-            }
-            try send(
-                "response.output_item.done",
-                ["output_index": outputIndex, "item": item])
+            _ = try emitToolItem(item)
         }
+    }
+
+    @discardableResult
+    func emitToolItem(_ item: [String: Any]) throws -> Int {
+        try startIfNeeded()
+        let itemID = item["id"] as? String ?? ""
+        let outputIndex = nextOutputIndex
+        nextOutputIndex += 1
+        let custom = item["type"] as? String == "custom_tool_call"
+        var inProgress = item
+        inProgress["status"] = "in_progress"
+        if custom {
+            inProgress["input"] = ""
+        } else {
+            inProgress["arguments"] = ""
+        }
+        try send(
+            "response.output_item.added",
+            ["output_index": outputIndex, "item": inProgress])
+        if custom {
+            let input = item["input"] as? String ?? ""
+            try send(
+                "response.custom_tool_call_input.delta",
+                ["item_id": itemID, "output_index": outputIndex, "delta": input])
+            try send(
+                "response.custom_tool_call_input.done",
+                ["item_id": itemID, "output_index": outputIndex, "input": input])
+        } else {
+            let arguments = item["arguments"] as? String ?? ""
+            try send(
+                "response.function_call_arguments.delta",
+                ["item_id": itemID, "output_index": outputIndex, "delta": arguments])
+            try send(
+                "response.function_call_arguments.done",
+                ["item_id": itemID, "output_index": outputIndex, "arguments": arguments])
+        }
+        try send(
+            "response.output_item.done",
+            ["output_index": outputIndex, "item": item])
+        return outputIndex
     }
 
     func complete(response: [String: Any]) throws {
@@ -316,8 +321,9 @@ private final class OpenAIAnthropicSSEStream {
     func emitReasoning(_ text: String) throws {
         guard !text.isEmpty else { return }
         try startIfNeeded()
-        if !thinkingStarted {
+        if !thinkingStarted || thinkingFinalized {
             thinkingStarted = true
+            thinkingFinalized = false
             let index = nextBlockIndex
             thinkingIndex = index
             nextBlockIndex += 1
@@ -341,9 +347,10 @@ private final class OpenAIAnthropicSSEStream {
     }
 
     func openTextIfNeeded() throws {
-        guard !textStarted else { return }
+        guard !textStarted || textFinalized else { return }
         try startIfNeeded()
         textStarted = true
+        textFinalized = false
         let index = nextBlockIndex
         textIndex = index
         nextBlockIndex += 1
@@ -391,6 +398,11 @@ private final class OpenAIAnthropicSSEStream {
 
     func emitTools(_ tools: [(id: String, name: String, arguments: String, input: Any)]) throws {
         guard !tools.isEmpty else { return }
+        // A tool block is a new content block. Close any live reasoning/text
+        // block first so the SSE event sequence remains valid Anthropic
+        // Messages; later text/reasoning opens a fresh block.
+        try finalizeReasoning()
+        try finalizeText()
         try startIfNeeded()
         for tool in tools {
             let index = nextBlockIndex
@@ -630,12 +642,15 @@ extension OpenAIClusterRouter {
         stopSequences: [String] = [], sampling: SamplingConfiguration = .greedy,
         templateOptions: ChatTemplateOptions = ChatTemplateOptions(preserveThinking: true),
         toolCallPrefill: String? = nil,
+        constraint: GenerationConstraint? = nil,
         eventHandler: ((GenerationEvent) throws -> Void)? = nil
     ) throws -> (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String) {
         sessionLock.lock()
         defer { sessionLock.unlock() }
         applySampling(sampling)
         defer { applySampling(.greedy) }
+        applyConstraint(constraint)
+        defer { applyConstraint(nil) }
         var prompt = try chatPromptFormatter(messages, templateOptions)
         let promptOpensScratchpad = QwenReasoningSplitter.opensScratchpad(prompt)
         let attachments = messages.flatMap(\.attachments)
@@ -1120,6 +1135,19 @@ extension OpenAIClusterRouter {
             return openAIError(String(describing: error))
         }
         let templateTools = toolCatalog?.modelTools
+        let toolCallLimit: Int?
+        switch (toolPlan.maxToolCalls, request.maxToolCalls) {
+        case (let first?, let second?): toolCallLimit = min(first, second)
+        case (let first?, nil): toolCallLimit = first
+        case (nil, let second?): toolCallLimit = second
+        default: toolCallLimit = nil
+        }
+        let generationConstraint = GenerationConstraint.make(
+            structuredOutput: structuredOutput, tools: templateTools,
+            requiresToolCall: toolPlan.requiresToolCall,
+            toolCallPrefill: toolPlan.toolCallPrefill,
+            allowedToolNames: toolPlan.allowedToolNames,
+            maxToolCalls: toolCallLimit)
         var messages: [OpenAIChatMessage] = []
         if let instructions = request.instructions, !instructions.isEmpty {
             messages.append(OpenAIChatMessage(role: "system", content: instructions))
@@ -1190,160 +1218,17 @@ extension OpenAIClusterRouter {
                 messageID: messageID, reasoningID: reasoningID,
                 inProgressResponse: inProgressResponse, writer: streamEventWriter)
             : nil
+        let constrainedMode = structuredOutput != nil || toolPlan.requiresToolCall
         let liveStreaming =
-            request.stream == true && structuredOutput == nil && sseStream != nil
-            && !toolPlan.requiresToolCall
+            request.stream == true && sseStream != nil
             && (toolCatalog?.customGrammars.isEmpty ?? true)
-        var streamToolParser: QwenStreamingToolCallParser? =
-            liveStreaming && toolCatalog?.modelTools != nil
-            ? QwenStreamingToolCallParser(tools: toolCatalog?.modelTools)
-            : nil
-        var streamedCalls: [ParsedToolCall] = []
-        let generated: (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String)
-        do {
-            let sampling = try Self.resolveSampling(
-                temperature: request.temperature, topP: request.topP, topK: nil, seed: nil)
-            let toolCallPrefill = toolPlan.toolCallPrefill
-            var templateOptions = ChatTemplateOptions(
-                enableThinking: toolCallPrefill == nil,
-                reasoningEffort: anthropicEffort(request.reasoning?.effort),
-                preserveThinking: true)
-            templateOptions.tools = templateTools
-            let eventHandler: (((GenerationEvent) throws -> Void))?
-            if liveStreaming {
-                eventHandler = { event in
-                    guard let sseStream else { return }
-                    switch event {
-                    case .reasoning(let text):
-                        try sseStream.emitReasoning(text)
-                    case .content(let text):
-                        if var parser = streamToolParser {
-                            for parsed in parser.consume(text) {
-                                switch parsed {
-                                case .content(let piece):
-                                    try sseStream.emitText(piece)
-                                case .toolCall(let call):
-                                    streamedCalls.append(call)
-                                }
-                            }
-                            streamToolParser = parser
-                        } else {
-                            try sseStream.emitText(text)
-                        }
-                    }
-                }
-            } else {
-                eventHandler = nil
-            }
-            generated = try generate(
-                messages: messages, maxTokens: maxTokens, sampling: sampling,
-                templateOptions: templateOptions, toolCallPrefill: toolCallPrefill,
-                eventHandler: eventHandler)
-        } catch {
-            if let sseStream, sseStream.started {
-                try? sseStream.fail(message: "generation failed")
-                return OpenAIHTTPResponse(
-                    statusCode: 200, statusText: "OK", contentType: "text/event-stream",
-                    body: sseStream.body)
-            }
-            return openAIError(
-                "generation failed", status: 500,
-                statusText: "Internal Server Error", type: "server_error")
-        }
-        let toolsProvided = !(templateTools?.isEmpty ?? true)
-        var parsed: (content: String, calls: [ParsedToolCall])
-        if liveStreaming {
-            do {
-                if var parser = streamToolParser {
-                    for event in parser.finish() {
-                        switch event {
-                        case .content(let piece):
-                            try sseStream?.emitText(piece)
-                        case .toolCall(let call):
-                            streamedCalls.append(call)
-                        }
-                    }
-                }
-                parsed = (sseStream?.messageText ?? generated.text, streamedCalls)
-            } catch {
-                if let sseStream {
-                    return OpenAIHTTPResponse(
-                        statusCode: 200, statusText: "OK", contentType: "text/event-stream",
-                        body: sseStream.body)
-                }
-                return openAIError(
-                    "streaming write failed", status: 500,
-                    statusText: "Internal Server Error", type: "server_error")
-            }
-        } else {
-            parsed =
-                toolsProvided
-                ? QwenToolCallParser.parse(generated.text, tools: templateTools)
-                : (content: generated.text, calls: [] as [ParsedToolCall])
-        }
-        let toolCallLimit: Int?
-        switch (toolPlan.maxToolCalls, request.maxToolCalls) {
-        case (let first?, let second?): toolCallLimit = min(first, second)
-        case (let first?, nil): toolCallLimit = first
-        case (nil, let second?): toolCallLimit = second
-        default: toolCallLimit = nil
-        }
-        let allowedCalls: [ParsedToolCall]
-        if let allowedToolNames = toolPlan.allowedToolNames {
-            allowedCalls = parsed.calls.filter { allowedToolNames.contains($0.name) }
-        } else {
-            allowedCalls = parsed.calls
-        }
-        let limitedCalls: [ParsedToolCall]
-        if let maxToolCalls = toolCallLimit, allowedCalls.count > maxToolCalls {
-            limitedCalls = Array(allowedCalls.prefix(maxToolCalls))
-        } else {
-            limitedCalls = allowedCalls
-        }
-        if toolPlan.requiresToolCall {
-            let known = Set(
-                (templateTools ?? []).compactMap { ToolChoicePlan.name(of: $0) })
-            if limitedCalls.isEmpty {
-                return openAIError(
-                    "tool_choice required a tool call, but none was produced",
-                    status: 500, statusText: "Internal Server Error", type: "server_error")
-            }
-            if !known.isEmpty, !limitedCalls.allSatisfy({ known.contains($0.name) }) {
-                return openAIError(
-                    "tool_choice produced an unknown tool call",
-                    status: 500, statusText: "Internal Server Error", type: "server_error")
-            }
-        }
-        if let invalid = firstCustomGrammarViolation(in: limitedCalls, catalog: toolCatalog) {
-            let message = "custom tool '\(invalid.name)' input does not match its grammar"
-            if let sseStream, sseStream.started {
-                try? sseStream.fail(message: message)
-                return OpenAIHTTPResponse(
-                    statusCode: 200, statusText: "OK", contentType: "text/event-stream",
-                    body: sseStream.body)
-            }
-            return openAIError(
-                message, status: 500, statusText: "Internal Server Error", type: "server_error")
-        }
-        var answerText = parsed.content
-        if let structuredOutput, limitedCalls.isEmpty {
-            guard let normalized = structuredOutput.normalizedJSON(from: answerText) else {
-                return openAIError(
-                    "structured output validation failed", status: 500,
-                    statusText: "Internal Server Error", type: "server_error")
-            }
-            answerText = normalized
-        }
-        let outputText: [String: Any] = [
-            "type": "output_text", "text": answerText, "annotations": []
-        ]
-        let messageItem: [String: Any] = [
-            "id": messageID, "type": "message", "status": "completed",
-            "role": "assistant", "content": [outputText]
-        ]
-        let includeMessage = !answerText.isEmpty || limitedCalls.isEmpty
+            && (!constrainedMode || (supportsTokenConstraints && generationConstraint != nil))
         let customNames = toolCatalog?.customNames ?? []
-        let toolItems: [[String: Any]] = limitedCalls.map { call in
+        var streamedCalls: [ParsedToolCall] = []
+        var liveEmittedCalls: [ParsedToolCall] = []
+        var liveToolEntries: [(index: Int, item: [String: Any])] = []
+
+        func makeToolItem(_ call: ParsedToolCall) -> [String: Any] {
             let callID =
                 "call_"
                 + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
@@ -1383,23 +1268,224 @@ extension OpenAIClusterRouter {
             if let namespace { item["namespace"] = namespace }
             return item
         }
+
+        func acceptStreamToolCall(_ call: ParsedToolCall) throws {
+            streamedCalls.append(call)
+            guard liveStreaming, let sseStream else { return }
+            if let allowedToolNames = toolPlan.allowedToolNames,
+                !allowedToolNames.contains(call.name)
+            {
+                return
+            }
+            if let toolCallLimit, liveEmittedCalls.count >= toolCallLimit { return }
+            let item = makeToolItem(call)
+            let index = try sseStream.emitToolItem(item)
+            liveEmittedCalls.append(call)
+            liveToolEntries.append((index, item))
+        }
+
+        var streamToolParser: QwenStreamingToolCallParser? =
+            liveStreaming && toolCatalog?.modelTools != nil
+            ? QwenStreamingToolCallParser(tools: toolCatalog?.modelTools)
+            : nil
+        let generated: (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String)
+        do {
+            let sampling = try Self.resolveSampling(
+                temperature: request.temperature, topP: request.topP, topK: nil, seed: nil)
+            let toolCallPrefill = toolPlan.toolCallPrefill
+            var templateOptions = ChatTemplateOptions(
+                enableThinking: toolCallPrefill == nil,
+                reasoningEffort: anthropicEffort(request.reasoning?.effort),
+                preserveThinking: true)
+            templateOptions.tools = templateTools
+            if generationConstraint?.constrainsStructuredOutput == true {
+                templateOptions.enableThinking = false
+            }
+            let eventHandler: (((GenerationEvent) throws -> Void))?
+            if liveStreaming {
+                eventHandler = { event in
+                    guard let sseStream else { return }
+                    switch event {
+                    case .reasoning(let text):
+                        try sseStream.emitReasoning(text)
+                    case .content(let text):
+                        if var parser = streamToolParser {
+                            for parsed in parser.consume(text) {
+                                switch parsed {
+                                case .content(let piece):
+                                    try sseStream.emitText(piece)
+                                case .toolCall(let call):
+                                    try acceptStreamToolCall(call)
+                                }
+                            }
+                            streamToolParser = parser
+                        } else {
+                            try sseStream.emitText(text)
+                        }
+                    }
+                }
+            } else {
+                eventHandler = nil
+            }
+            generated = try generate(
+                messages: messages, maxTokens: maxTokens, sampling: sampling,
+                templateOptions: templateOptions, toolCallPrefill: toolCallPrefill,
+                constraint: generationConstraint,
+                eventHandler: eventHandler)
+        } catch {
+            if let sseStream, sseStream.started {
+                try? sseStream.fail(message: "generation failed")
+                return OpenAIHTTPResponse(
+                    statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                    body: sseStream.body)
+            }
+            return openAIError(
+                "generation failed", status: 500,
+                statusText: "Internal Server Error", type: "server_error")
+        }
+        let toolsProvided = !(templateTools?.isEmpty ?? true)
+        var parsed: (content: String, calls: [ParsedToolCall])
+        if liveStreaming {
+            do {
+                if var parser = streamToolParser {
+                    for event in parser.finish() {
+                        switch event {
+                        case .content(let piece):
+                            try sseStream?.emitText(piece)
+                        case .toolCall(let call):
+                            try acceptStreamToolCall(call)
+                        }
+                    }
+                }
+                parsed = (sseStream?.messageText ?? generated.text, streamedCalls)
+            } catch {
+                if let sseStream {
+                    return OpenAIHTTPResponse(
+                        statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                        body: sseStream.body)
+                }
+                return openAIError(
+                    "streaming write failed", status: 500,
+                    statusText: "Internal Server Error", type: "server_error")
+            }
+        } else {
+            parsed =
+                toolsProvided
+                ? QwenToolCallParser.parse(generated.text, tools: templateTools)
+                : (content: generated.text, calls: [] as [ParsedToolCall])
+        }
+        let limitedCalls: [ParsedToolCall]
+        if liveStreaming {
+            limitedCalls = liveEmittedCalls
+        } else {
+            let allowedCalls: [ParsedToolCall]
+            if let allowedToolNames = toolPlan.allowedToolNames {
+                allowedCalls = parsed.calls.filter { allowedToolNames.contains($0.name) }
+            } else {
+                allowedCalls = parsed.calls
+            }
+            if let toolCallLimit, allowedCalls.count > toolCallLimit {
+                limitedCalls = Array(allowedCalls.prefix(toolCallLimit))
+            } else {
+                limitedCalls = allowedCalls
+            }
+        }
+        if toolPlan.requiresToolCall {
+            let known = Set(
+                (templateTools ?? []).compactMap { ToolChoicePlan.name(of: $0) })
+            if limitedCalls.isEmpty {
+                return openAIError(
+                    "tool_choice required a tool call, but none was produced",
+                    status: 500, statusText: "Internal Server Error", type: "server_error")
+            }
+            if !known.isEmpty, !limitedCalls.allSatisfy({ known.contains($0.name) }) {
+                return openAIError(
+                    "tool_choice produced an unknown tool call",
+                    status: 500, statusText: "Internal Server Error", type: "server_error")
+            }
+        }
+        if let invalid = firstCustomGrammarViolation(in: limitedCalls, catalog: toolCatalog) {
+            let message = "custom tool '\(invalid.name)' input does not match its grammar"
+            if let sseStream, sseStream.started {
+                try? sseStream.fail(message: message)
+                return OpenAIHTTPResponse(
+                    statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                    body: sseStream.body)
+            }
+            return openAIError(
+                message, status: 500, statusText: "Internal Server Error", type: "server_error")
+        }
+        var answerText = parsed.content
+        if let structuredOutput, limitedCalls.isEmpty {
+            guard let normalized = structuredOutput.normalizedJSON(from: answerText) else {
+                return openAIError(
+                    "structured output validation failed", status: 500,
+                    statusText: "Internal Server Error", type: "server_error")
+            }
+            if !liveStreaming { answerText = normalized }
+        }
+        let outputText: [String: Any] = [
+            "type": "output_text", "text": answerText, "annotations": []
+        ]
+        let messageItem: [String: Any] = [
+            "id": messageID, "type": "message", "status": "completed",
+            "role": "assistant", "content": [outputText]
+        ]
+        let includeMessage = !answerText.isEmpty || limitedCalls.isEmpty
+        let toolItems: [[String: Any]] =
+            liveStreaming ? liveToolEntries.map { $0.item } : limitedCalls.map(makeToolItem)
         let finalReasoningText: String? = {
             if liveStreaming, let sseStream, !sseStream.reasoningText.isEmpty {
                 return sseStream.reasoningText
             }
             return generated.reasoning
         }()
-        var outputItems: [[String: Any]] = []
-        if let reasoning = finalReasoningText, !reasoning.isEmpty {
-            outputItems.append([
+        if liveStreaming, let sseStream {
+            do {
+                if let reasoning = finalReasoningText, !reasoning.isEmpty,
+                    sseStream.reasoningIndex == nil
+                {
+                    try sseStream.emitReasoning(reasoning)
+                }
+                if includeMessage, sseStream.messageIndex == nil {
+                    if answerText.isEmpty {
+                        try sseStream.openMessageIfNeeded()
+                    } else {
+                        try sseStream.emitText(answerText)
+                    }
+                }
+            } catch {
+                return OpenAIHTTPResponse(
+                    statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                    body: sseStream.body)
+            }
+        }
+        let reasoningItem: [String: Any]? = finalReasoningText.flatMap { reasoning in
+            guard !reasoning.isEmpty else { return nil }
+            return [
                 "id": reasoningID, "type": "reasoning", "status": "completed",
                 "summary": [["type": "summary_text", "text": reasoning]]
-            ])
+            ]
         }
-        if includeMessage {
-            outputItems.append(messageItem)
+        var outputItems: [[String: Any]] = []
+        if liveStreaming, let sseStream {
+            var ordered: [(index: Int, item: [String: Any])] = []
+            if let reasoningItem, let index = sseStream.reasoningIndex {
+                ordered.append((index, reasoningItem))
+            }
+            if includeMessage, let index = sseStream.messageIndex {
+                ordered.append((index, messageItem))
+            }
+            for entry in liveToolEntries {
+                ordered.append(entry)
+            }
+            ordered.sort { $0.index < $1.index }
+            outputItems = ordered.map(\.item)
+        } else {
+            if let reasoningItem { outputItems.append(reasoningItem) }
+            if includeMessage { outputItems.append(messageItem) }
+            outputItems.append(contentsOf: toolItems)
         }
-        outputItems.append(contentsOf: toolItems)
         if request.store ?? true {
             let storedToolCalls: [SendableJSON] = limitedCalls.enumerated().compactMap { index, call in
                 guard index < toolItems.count else { return nil }
@@ -1462,7 +1548,9 @@ extension OpenAIClusterRouter {
                 }
                 try sseStream.finalizeReasoning()
                 try sseStream.finalizeMessage()
-                try sseStream.emitToolItems(toolItems)
+                if !liveStreaming {
+                    try sseStream.emitToolItems(toolItems)
+                }
                 try sseStream.complete(response: finalResponse)
             } catch {
                 return OpenAIHTTPResponse(
@@ -1880,6 +1968,12 @@ extension OpenAIClusterRouter {
         } catch {
             return anthropicError(String(describing: error))
         }
+        let generationConstraint = GenerationConstraint.make(
+            structuredOutput: structuredOutput, tools: toolSpecs,
+            requiresToolCall: toolPlan.requiresToolCall,
+            toolCallPrefill: toolPlan.toolCallPrefill,
+            allowedToolNames: toolPlan.allowedToolNames,
+            maxToolCalls: toolPlan.maxToolCalls)
         var messages: [OpenAIChatMessage] = []
         var system = anthropicSystem(request.system)
         let instruction = [toolPlan.instruction, structuredOutput?.instruction]
@@ -1916,14 +2010,44 @@ extension OpenAIClusterRouter {
             ? OpenAIAnthropicSSEStream(
                 messageID: messageID, modelID: modelID, writer: streamEventWriter)
             : nil
+        let constrainedMode = structuredOutput != nil || toolPlan.requiresToolCall
         let liveStreaming =
-            request.stream == true && structuredOutput == nil && sseStream != nil
-            && !toolPlan.requiresToolCall
+            request.stream == true && sseStream != nil
+            && (!constrainedMode || (supportsTokenConstraints && generationConstraint != nil))
+        let toolCallLimit = toolPlan.maxToolCalls
+        var liveEmittedCalls: [ParsedToolCall] = []
+        var liveResolvedTools: [
+            (id: String, name: String, arguments: String, input: Any)
+        ] = []
+        var streamedCalls: [ParsedToolCall] = []
+        func makeResolvedTool(
+            _ call: ParsedToolCall
+        ) -> (id: String, name: String, arguments: String, input: Any) {
+            let id =
+                "toolu_"
+                + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+                    .prefix(24)
+            let input = SendableJSON.parse(call.arguments)?.anyValue ?? [:]
+            return (String(id), call.name, call.arguments, input)
+        }
+        func acceptStreamToolCall(_ call: ParsedToolCall) throws {
+            streamedCalls.append(call)
+            guard liveStreaming, let sseStream else { return }
+            if let allowedToolNames = toolPlan.allowedToolNames,
+                !allowedToolNames.contains(call.name)
+            {
+                return
+            }
+            if let toolCallLimit, liveEmittedCalls.count >= toolCallLimit { return }
+            let tool = makeResolvedTool(call)
+            try sseStream.emitTools([tool])
+            liveEmittedCalls.append(call)
+            liveResolvedTools.append(tool)
+        }
         var streamToolParser: QwenStreamingToolCallParser? =
             liveStreaming && toolsProvided
             ? QwenStreamingToolCallParser(tools: toolSpecs)
             : nil
-        var streamedCalls: [ParsedToolCall] = []
         let generated: (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String)
         do {
             let sampling = try Self.resolveSampling(
@@ -1936,6 +2060,9 @@ extension OpenAIClusterRouter {
                 reasoningEffort: anthropicEffort(request.outputConfig?.effort),
                 preserveThinking: true)
             templateOptions.tools = toolSpecs
+            if generationConstraint?.constrainsStructuredOutput == true {
+                templateOptions.enableThinking = false
+            }
             let eventHandler: (((GenerationEvent) throws -> Void))?
             if liveStreaming {
                 eventHandler = { event in
@@ -1950,7 +2077,7 @@ extension OpenAIClusterRouter {
                                 case .content(let piece):
                                     try sseStream.emitText(piece)
                                 case .toolCall(let call):
-                                    streamedCalls.append(call)
+                                    try acceptStreamToolCall(call)
                                 }
                             }
                             streamToolParser = parser
@@ -1966,6 +2093,7 @@ extension OpenAIClusterRouter {
                 messages: messages, maxTokens: effectiveMax,
                 stopSequences: request.stopSequences ?? [], sampling: sampling,
                 templateOptions: templateOptions, toolCallPrefill: toolCallPrefill,
+                constraint: generationConstraint,
                 eventHandler: eventHandler)
         } catch {
             if let sseStream, sseStream.startedStreaming {
@@ -2001,7 +2129,7 @@ extension OpenAIClusterRouter {
                         case .content(let piece):
                             try sseStream?.emitText(piece)
                         case .toolCall(let call):
-                            streamedCalls.append(call)
+                            try acceptStreamToolCall(call)
                         }
                     }
                 }
@@ -2022,17 +2150,21 @@ extension OpenAIClusterRouter {
                 ? (content: generated.text, calls: [] as [ParsedToolCall])
                 : QwenToolCallParser.parse(generated.text, tools: toolSpecs)
         }
-        let allowedCalls: [ParsedToolCall]
-        if let allowedToolNames = toolPlan.allowedToolNames {
-            allowedCalls = parsed.calls.filter { allowedToolNames.contains($0.name) }
-        } else {
-            allowedCalls = parsed.calls
-        }
         let limitedCalls: [ParsedToolCall]
-        if let maxToolCalls = toolPlan.maxToolCalls, allowedCalls.count > maxToolCalls {
-            limitedCalls = Array(allowedCalls.prefix(maxToolCalls))
+        if liveStreaming {
+            limitedCalls = liveEmittedCalls
         } else {
-            limitedCalls = allowedCalls
+            let allowedCalls: [ParsedToolCall]
+            if let allowedToolNames = toolPlan.allowedToolNames {
+                allowedCalls = parsed.calls.filter { allowedToolNames.contains($0.name) }
+            } else {
+                allowedCalls = parsed.calls
+            }
+            if let maxToolCalls = toolPlan.maxToolCalls, allowedCalls.count > maxToolCalls {
+                limitedCalls = Array(allowedCalls.prefix(maxToolCalls))
+            } else {
+                limitedCalls = allowedCalls
+            }
         }
         if toolPlan.requiresToolCall {
             let known = Set(
@@ -2055,13 +2187,10 @@ extension OpenAIClusterRouter {
                     "structured output validation failed", type: "api_error", status: 500,
                     statusText: "Internal Server Error")
             }
-            answerContent = normalized
+            if !liveStreaming { answerContent = normalized }
         }
-        let resolvedTools: [(id: String, name: String, arguments: String, input: Any)] = limitedCalls.map { call in
-            let id = "toolu_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "").prefix(24)
-            let input = SendableJSON.parse(call.arguments)?.anyValue ?? [:]
-            return (String(id), call.name, call.arguments, input)
-        }
+        let resolvedTools: [(id: String, name: String, arguments: String, input: Any)] =
+            liveStreaming ? liveResolvedTools : limitedCalls.map(makeResolvedTool)
         let stopReason = resolvedTools.isEmpty ? generated.stop : "tool_use"
         var content: [[String: Any]] = []
         if !reasoning.isEmpty {
@@ -2115,7 +2244,9 @@ extension OpenAIClusterRouter {
                 }
                 try sseStream.finalizeReasoning()
                 try sseStream.finalizeText()
-                try sseStream.emitTools(resolvedTools)
+                if !liveStreaming {
+                    try sseStream.emitTools(resolvedTools)
+                }
                 try sseStream.complete(
                     stopReason: stopReason, inputTokens: generated.result.promptTokens,
                     outputTokens: generated.result.completionTokens)
