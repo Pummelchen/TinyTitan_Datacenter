@@ -15,7 +15,7 @@ The monitor has two switchable views:
   and DECODE (omitted in the monochrome theme); additional terminal height is distributed as group gaps after
   ANE, after E-CPU, after TB4Net and before SWAP. P-CPU and E-CPU are
   adjacent. No TTDD state/age row is rendered. PREFILL and DECODE display only
-  an integer token rate or `-` with aligned `tok/s` units. Each gauge has 20
+  an integer token rate (or `0` when idle) with aligned `tok/s` units. Each gauge has 20
   cells (filled count is ceil(ratio × 20)), no brackets, and a right-aligned
   integer percentage; CPU/GPU/ANE power readouts are not displayed.
 - **HISTORY**: a large vertical-bar chart of the last five minutes for one
@@ -171,8 +171,8 @@ A metrics snapshot is used only when all of the following hold:
 - its state is `prefill` or `decode` (an active request).
 
 A fresh idle file from a live service is not shown: when no request is active
-the renderer displays `- tok/s`, and the last request's rates do not persist in the
-PREFILL/DECODE lines. During prefill DECODE is `- tok/s`; during decode both the
+the renderer displays `0 tok/s`, and the last request's rates do not persist in the
+PREFILL/DECODE lines. During prefill DECODE is `0 tok/s`; during decode both the
 current decode rate and the completed prefill rate are shown. Dead processes
 and stale files are ignored even if the file is syntactically valid.
 

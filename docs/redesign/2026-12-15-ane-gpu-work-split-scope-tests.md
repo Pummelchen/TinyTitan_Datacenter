@@ -166,3 +166,54 @@ The max-prefill question remains open for the larger Scope 2 candidates:
 HC attention-up, QSA/GDN projections, routed gate/up, HC/shared down. These
 need another ANE artifact/runtime integration and should be tested with
 overlap, not just synchronous offload.
+
+## Cold-request handling (2026-12-16)
+
+`DistributedModelRunner` previously turned on ANE prefill for the first request
+immediately, even though the engine and its ANE page state were cold. The
+token-share path now runs the first prefill on the GPU whenever
+`TTDD_ANE_PREFILL_SHARE` selects a share, the fused batch engine is active, and
+no full-M5 registry is installed. The warm flag lives on `DistributedBackend`
+because `ServeCommand` constructs a new runner for each request; a runner-local
+flag would make every request cold. Full-M5 registries are excluded so their
+fail-closed ANE placement is unchanged.
+
+Canonical 64-token ChatML prompt, prefill milliseconds in request order:
+
+| Arm | Request 1 | Request 2 | Request 3 |
+| --- | ---: | ---: | ---: |
+| S40 fallback, run A | 5626.69 (`ane_pf=0`) | 4624.63 (`ane_pf=48`) | — |
+| S40 fallback, run B | 5744.18 (`ane_pf=0`) | 4652.44 (`ane_pf=48`) | 4456.10 (`ane_pf=48`) |
+| S30 fallback | 5802.70 (`ane_pf=0`) | 5003.21 (`ane_pf=48`) | 4469.23 (`ane_pf=48`) |
+| S40 fallback + startup ANE prewarm | 5632.06 (`ane_pf=0`) | 4551.41 (`ane_pf=48`) | 4585.80 (`ane_pf=48`) |
+| GPU baseline | 5322.72 | 4432.02 | 4925.68 |
+
+The first request now follows the GPU path and carries no cold ANE stage. The
+warm S40 requests are still around 4.45–4.65 s; the earlier ~2.2% paired warm
+gain is not robust in these runs. Startup prewarm did not produce a clear warm
+win. S30 (larger GPU share, ANE 30% / GPU 70%) also did not improve on S40.
+
+## Larger stage: batched HC attention-up
+
+`hcReadAndGDNBatch` used to fall back to per-token `hcReadAndGDN` for every GDN
+layer that had an ANE `hcAttnUp` partition, which discarded the batched GDN
+projections. It now keeps the batch: GPU grouped norm/down/SiLU, batched
+`aneHCUpBatch`, GPU read-mix, then the existing batched GDN. Only `B == 1`
+still uses the per-token path. The 4-layer `ane-prefill-hcattn4` artifacts
+(layers 0, 1, 2, 4; batch 8) are exercised through this path.
+
+The H4 arm used S40 plus that registry with `TTDD_ANE_HYBRID_PARTIAL=1`,
+`TTDD_ANE_HYBRID_COMPACT_HC=1`, and `TTDD_ANE_SHARED_OFFLOAD=0`; the hcAttn-only
+registry has no shared partitions, so without the last setting the full-M5
+shared path fails closed. Its generated reasoning tokens matched the GPU
+baseline exactly (`sha256` prefix `313f671a59c452e4`). Prefill milliseconds:
+**13153.27** first request, then **5674.23** and **5415.04**; all three report
+`ane_pf=48`. The registry keeps the cold-request GPU fallback disabled. H4 is
+about 0.96 s slower warm than the S40 fallback arm, so adding more HC
+attention-up layers is not justified; the batch composition is retained for
+correctness/full-M5 work, not as a prefill win.
+
+The remaining larger Scope 2 candidates are QSA/GDN projections, routed gate/up
+and HC/shared down; each still needs artifact/runtime integration and an overlap
+design. The cold-request ANE term is removed for the S40 path, but the
+max-prefill objective remains open.
