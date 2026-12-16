@@ -1,0 +1,1 @@
+SHARED-DECODE-POC gpu_ms=0.2022 ane_gateup_ms=0.5131 ane_down_ms=0.1320 ane_full_ms=0.6806 gpu_x48=9.71 ane_x48=32.67

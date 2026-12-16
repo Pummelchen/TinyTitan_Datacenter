@@ -1,0 +1,1 @@
+fused_shape [1, 385] max_abs_diff 0.0 max_output_abs 0.2705078125 violations 0 worst_diff_over_tol 0.0

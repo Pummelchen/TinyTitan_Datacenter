@@ -1,0 +1,4 @@
+component gate max_abs_diff 0.003662109375 violations 5 worst_diff_over_tol 1.7882199224389412
+component up max_abs_diff 0.0030517578125 violations 5 worst_diff_over_tol 1.9087758873807585
+component scalar max_abs_diff 0.0002593994140625 violations 0 worst_diff_over_tol 0.24381981314223217
+fused_shape [1, 385] max_abs_diff 0.003662109375 max_output_abs 0.0892333984375 violations 10 worst_diff_over_tol 1.9087758873807585

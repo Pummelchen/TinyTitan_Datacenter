@@ -105,12 +105,12 @@ would not remove the 12%-at-top-8 routing coverage limitation.
 
 ## Evidence
 
-- [Routing summary](../benchmark/results/2026-12-16/routed-hot-r1/hot-experts.json)
-- [Route trace](../benchmark/results/2026-12-16/routed-hot-r1/route-trace-layer0.txt)
-- [ANE timings](../benchmark/results/2026-12-16/routed-hot-r1/ane-rank0.jsonl)
-- [GPU timings](../benchmark/results/2026-12-16/routed-hot-r1/gpu-benchmark.jsonl)
-- [Computed summary](../benchmark/results/2026-12-16/routed-hot-r1/summary.json)
-- [Expert 109 gate qualification](../benchmark/results/2026-12-16/routed-hot-r1/qualify-e109-gate.json)
-- [Expert 109 up qualification](../benchmark/results/2026-12-16/routed-hot-r1/qualify-e109-up.json)
-- [Expert 272 gate qualification](../benchmark/results/2026-12-16/routed-hot-r1/qualify-e272-gate.json)
-- [Expert 272 up qualification](../benchmark/results/2026-12-16/routed-hot-r1/qualify-e272-up.json)
+- [Routing summary](../../benchmark/results/2026-12-16/routed-hot-r1/hot-experts.json)
+- [Route trace](../../benchmark/results/2026-12-16/routed-hot-r1/route-trace-layer0.txt)
+- [ANE timings](../../benchmark/results/2026-12-16/routed-hot-r1/ane-rank0.jsonl)
+- [GPU timings](../../benchmark/results/2026-12-16/routed-hot-r1/gpu-benchmark.jsonl)
+- [Computed summary](../../benchmark/results/2026-12-16/routed-hot-r1/summary.json)
+- [Expert 109 gate qualification](../../benchmark/results/2026-12-16/routed-hot-r1/qualify-e109-gate.json)
+- [Expert 109 up qualification](../../benchmark/results/2026-12-16/routed-hot-r1/qualify-e109-up.json)
+- [Expert 272 gate qualification](../../benchmark/results/2026-12-16/routed-hot-r1/qualify-e272-gate.json)
+- [Expert 272 up qualification](../../benchmark/results/2026-12-16/routed-hot-r1/qualify-e272-up.json)

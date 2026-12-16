@@ -1,0 +1,1 @@
+{"batchSize":1,"firstPredictionMilliseconds":5.537666,"inputColumns":2560,"iterations":50,"loadMilliseconds":11.270083,"meanMilliseconds":0.040957419999999994,"medianMilliseconds":0.03975,"model":"layer0.mlmodelc","outputRows":385,"p95Milliseconds":0.048458}
