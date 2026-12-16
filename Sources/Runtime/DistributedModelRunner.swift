@@ -193,6 +193,7 @@ public protocol DistributedModelRunnerBackend: AnyObject {
     func checkpointBarrier(position: Int) throws
     func abort() throws
     var anePrefillActive: Bool { get set }
+    var aneShareColdStartEnabled: Bool { get }
 }
 
 extension DistributedModelRunnerBackend {
@@ -207,6 +208,7 @@ extension DistributedModelRunnerBackend {
         return nil
     }
     public func checkpointBarrier(position: Int) throws {}
+    public var aneShareColdStartEnabled: Bool { false }
 }
 
 public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend> {
