@@ -43,6 +43,7 @@ struct NodeDisplay {
     let hardware: HardwareSample?
     let metrics: TTDDMetricsSnapshot?
     let linkAge: TimeInterval?
+    let latencyMilliseconds: Double?
     let isLocal: Bool
 }
 
@@ -263,8 +264,20 @@ enum MonitorRenderer {
             + " " + MonitorANSI.paint("•", MonitorPalette.title)
             + " " + MonitorANSI.paint(tag, MonitorPalette.title, bold: true)
         let statusColor = online ? MonitorPalette.green : MonitorPalette.offline
-        let nodeRight = MonitorANSI.paint("●", statusColor)
-            + " " + MonitorANSI.paint(online ? "ONLINE" : "OFFLINE", statusColor, bold: true)
+        let nodeRight: String
+        if !online {
+            nodeRight = MonitorANSI.paint("●", MonitorPalette.offline)
+                + " " + MonitorANSI.paint("OFFLINE", MonitorPalette.offline, bold: true)
+        } else if let latency = display.latencyMilliseconds, latency.isFinite, latency >= 0 {
+            let text = latency < 1
+                ? String(format: "%.2f ms", latency)
+                : String(format: "%.1f ms", latency)
+            nodeRight = MonitorANSI.paint("●", MonitorPalette.green)
+                + " " + MonitorANSI.paint(text, MonitorPalette.green, bold: true)
+        } else {
+            nodeRight = MonitorANSI.paint("●", MonitorPalette.green)
+                + " " + MonitorANSI.paint("-- ms", MonitorPalette.secondary, bold: true)
+        }
         let header: String
         if inner >= 62 {
             header = " " + leftRight(nodeLeft, nodeRight, width: max(0, inner - 2)) + " "

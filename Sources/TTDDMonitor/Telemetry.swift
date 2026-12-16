@@ -343,6 +343,8 @@ final class TelemetryCollector: @unchecked Sendable {
     private let seen = TelemetrySeenCache()
     private let lock = NSLock()
     private var latest: [Int: (telemetry: NodeTelemetry, receivedAt: Date)] = [:]
+    private var pollSentAt: [UInt32: UInt64] = [:]
+    private var latencyNanos: [Int: UInt64] = [:]
     private var readers: [Thread] = []
     private var running = true
 
@@ -369,7 +371,24 @@ final class TelemetryCollector: @unchecked Sendable {
             sequence: sequence,
             payload: Data()
         )
+        let sentAt = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        if pollSentAt.count >= 64 {
+            pollSentAt.removeAll(keepingCapacity: true)
+        }
+        pollSentAt[sequence] = sentAt
+        lock.unlock()
         transport.broadcast(frame)
+    }
+
+    func latencyMilliseconds(rank: Int) -> Double? {
+        lock.lock()
+        let value = latencyNanos[rank]
+        lock.unlock()
+        guard let value else {
+            return nil
+        }
+        return Double(value) / 1_000_000.0
     }
 
     func latest(rank: Int) -> (telemetry: NodeTelemetry, age: TimeInterval)? {
@@ -424,6 +443,7 @@ final class TelemetryCollector: @unchecked Sendable {
         else {
             return
         }
+        let receivedAt = DispatchTime.now().uptimeNanoseconds
         guard let decoded = try? JSONDecoder().decode(NodeTelemetry.self, from: frame.payload) else {
             return
         }
@@ -431,6 +451,9 @@ final class TelemetryCollector: @unchecked Sendable {
             return
         }
         lock.lock()
+        if let sentAt = pollSentAt[frame.sequence] {
+            latencyNanos[decoded.rank] = receivedAt &- sentAt
+        }
         latest[decoded.rank] = (decoded, Date())
         lock.unlock()
     }

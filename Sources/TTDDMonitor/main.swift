@@ -224,6 +224,7 @@ func runMonitor(_ options: MonitorOptions) throws {
     let localSampler = HardwareSampler()
     let localReader = TTDDMetricsReader(explicitPath: options.metricsFile)
     let collector = try TelemetryCollector(rank: 0)
+    let localLatency = SSHLatencySampler()
     collector.start()
     var sequence: UInt32 = UInt32.random(in: 1...UInt32.max)
     // Start the first pull before the initial collection window so the first
@@ -262,12 +263,14 @@ func runMonitor(_ options: MonitorOptions) throws {
         sequence = sequence == UInt32.max ? 1 : sequence + 1
         Thread.sleep(forTimeInterval: 0.2)
         let now = Date()
+        let localLatencyMilliseconds = localLatency.sampleMilliseconds()
         var displays: [NodeDisplay] = [
             NodeDisplay(
                 rank: 0,
                 hardware: localHardware,
                 metrics: localMetrics,
                 linkAge: 0,
+                latencyMilliseconds: localLatencyMilliseconds,
                 isLocal: true
             )
         ]
@@ -289,12 +292,14 @@ func runMonitor(_ options: MonitorOptions) throws {
                         hardware: latest.telemetry.hardware,
                         metrics: metrics,
                         linkAge: latest.age,
+                        latencyMilliseconds: collector.latencyMilliseconds(rank: rank),
                         isLocal: false
                     ))
             } else {
                 displays.append(
                     NodeDisplay(
-                        rank: rank, hardware: nil, metrics: nil, linkAge: nil, isLocal: false))
+                        rank: rank, hardware: nil, metrics: nil, linkAge: nil,
+                        latencyMilliseconds: nil, isLocal: false))
             }
         }
         updateHistories(displays: displays, histories: &histories, options: options)
