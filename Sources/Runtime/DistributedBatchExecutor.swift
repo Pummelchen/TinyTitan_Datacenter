@@ -79,6 +79,19 @@ private struct TwoGroupPipelineResult {
     let flatMoE: [Float]
 }
 
+private struct PrefillMoEProfile {
+    let reserveMs: Double
+    let loadMs: Double
+    let routedMs: Double
+    let sharedMs: Double
+    let unique: Int
+    let hits: Int
+    let l2Hits: Int
+    let pfHits: Int
+    let misses: Int
+    let missBytes: Int
+}
+
 /// Batched multi-token distributed layer executor for Phase B2 MTP-K verification
 /// and batched prefill. Amortizes TB4Net ring collectives (up to 12 tokens per 128 KiB frame)
 /// and MoE Q4 expert weight reads across `B` tokens in a single 48-layer pass.
@@ -93,6 +106,7 @@ public final class DistributedBatchExecutor {
     let cache: SynchronizedGlobalExpertCache
     private let layout = SlicedExpertLayout()
     private let prefetcher = PredictivePrefetcher()
+    private let prefillRouteRecorder: PrefillRouteRecorder?
 
     public init(
         backend: DistributedBackend,
@@ -102,6 +116,22 @@ public final class DistributedBatchExecutor {
         self.backend = backend
         self.allReduce = allReduce
         self.cache = cache
+        self.backend.prefillLoadStatsEnabled =
+            ProcessInfo.processInfo.environment["TTDD_PREFILL_MOE_PROFILE"] == "1"
+        let routeRecordPath = ProcessInfo.processInfo.environment["TTDD_PREFILL_ROUTE_RECORD"]
+        if let path = routeRecordPath, !path.isEmpty {
+            let root = FileManager.default.homeDirectoryForCurrentUser
+                .appending(path: "Downloads/TTDD", directoryHint: .isDirectory)
+            self.prefillRouteRecorder = try? PrefillRouteRecorder(
+                root: root, path: path, rank: backend.rank)
+        } else {
+            self.prefillRouteRecorder = nil
+        }
+    }
+
+    /// Flush buffered prefill route records after a request has completed.
+    public func flushPrefillRouteRecord() throws {
+        try prefillRouteRecorder?.flush()
     }
 
     public func executeLayerBatch(
@@ -147,7 +177,8 @@ public final class DistributedBatchExecutor {
         sharedSlice: ExpertSlice,
         clearPrefetch: Bool,
         sharedUseANE: Bool? = nil,
-        overlapSharedANE: Bool = false
+        overlapSharedANE: Bool = false,
+        profile: ((PrefillMoEProfile) -> Void)? = nil
     ) throws -> [Float] {
         let batchSize = inputs.count
         guard batchSize > 0, batchSize == allRoutes.count,
@@ -197,6 +228,8 @@ public final class DistributedBatchExecutor {
             : try backend.beginSharedBatchPartial(
                 layer: layer, inputs: inputs, sharedSlice: sharedSlice
             )
+        let profiling = profile != nil
+        let reserveStart = profiling ? DispatchTime.now().uptimeNanoseconds : 0
         var uniqueExpertIDs: [UInt16] = []
         var seenExperts: Set<UInt16> = []
         for routes in allRoutes {
@@ -229,7 +262,14 @@ public final class DistributedBatchExecutor {
             )
         }
         let misses = uniqueSlices.filter { !$0.cache.isHit }
+        let reserveEnd = profiling ? DispatchTime.now().uptimeNanoseconds : 0
+        if profiling { backend.resetPrefillLoadStats() }
+        let loadStart = profiling ? DispatchTime.now().uptimeNanoseconds : 0
         if !misses.isEmpty { try backend.loadExpertSlices(misses) }
+        let loadEnd = profiling ? DispatchTime.now().uptimeNanoseconds : 0
+        let loadStats = profiling ? backend.prefillLoadStats : PrefillLoadStats()
+        let l1Hits = profiling ? uniqueSlices.filter { $0.cache.isHit }.count : 0
+        let routedStart = profiling ? DispatchTime.now().uptimeNanoseconds : 0
         let routedOutputs = try backend.routedQ4BatchPartial(
             layer: layer,
             inputs: inputs,
@@ -237,6 +277,8 @@ public final class DistributedBatchExecutor {
             uniqueSlices: uniqueSlices,
             skipInputCopy: pendingSharedCB != nil
         )
+        let routedEnd = profiling ? DispatchTime.now().uptimeNanoseconds : 0
+        let sharedStart = profiling ? DispatchTime.now().uptimeNanoseconds : 0
         let sharedOutputs: [[Float]]
         if let task = sharedANETask {
             task.semaphore.wait()
@@ -264,8 +306,23 @@ public final class DistributedBatchExecutor {
                 flat[base + i] = routed[i] + shared[i]
             }
         }
+        let sharedEnd = profiling ? DispatchTime.now().uptimeNanoseconds : 0
         backend.commitExpertSlices()
         cache.commit(reservation)
+        if let profile {
+            profile(PrefillMoEProfile(
+                reserveMs: Double(reserveEnd &- reserveStart) / 1_000_000.0,
+                loadMs: Double(loadEnd &- loadStart) / 1_000_000.0,
+                routedMs: Double(routedEnd &- routedStart) / 1_000_000.0,
+                sharedMs: Double(sharedEnd &- sharedStart) / 1_000_000.0,
+                unique: uniqueExpertIDs.count,
+                hits: l1Hits,
+                l2Hits: loadStats.l2Hits,
+                pfHits: loadStats.poolHits,
+                misses: loadStats.diskReads,
+                missBytes: loadStats.diskBytes
+            ))
+        }
         if let lastRoutes = allRoutes.last {
             let predicted = prefetcher.recordAndPredictNext(
                 layer: layer, routedExperts: lastRoutes.map(\.expertID), maxPrefetch: 0
@@ -633,6 +690,8 @@ public final class DistributedBatchExecutor {
             throw DistributedBackendError.invalidShape("batchSize \(batchSize) must be 1...\(DistributedBackend.maxBatchTokens)")
         }
         let layerID = UInt8(layer)
+        let serialProfile = ProcessInfo.processInfo.environment["TTDD_PREFILL_MOE_PROFILE"] == "1"
+        let attnStart = serialProfile ? DispatchTime.now().uptimeNanoseconds : 0
 
         // 1. Attention HC read + local GDN (batched Q8 GEMMs!) / QSA
         let attnReads: [DistributedHCRead]
@@ -671,9 +730,12 @@ public final class DistributedBatchExecutor {
                 flatLocalAttn = flat
             }
         }
+        let attnEnd = serialProfile ? DispatchTime.now().uptimeNanoseconds : 0
 
         // 2. Single batched TB4Net ring AllReduce for all B tokens' attention outputs
+        let ar1Start = serialProfile ? DispatchTime.now().uptimeNanoseconds : 0
         try allReduce.allReduceFP32(&flatLocalAttn, layer: layerID, phase: .attention)
+        let ar1End = serialProfile ? DispatchTime.now().uptimeNanoseconds : 0
 
         // 3./4. Fused ANE HC and MoE. With the token pipeline enabled, ANE
         // HC for group N+1 overlaps the GPU MoE for group N; the serial path
@@ -686,6 +748,8 @@ public final class DistributedBatchExecutor {
         var allRoutes: [[UnshardedRoute]] = []
         var flatMoEPartial = [Float](repeating: 0, count: batchSize * Self.hiddenDim)
         let sharedSlice = try layout.sharedSlice(layer: layerID, rank: backend.rank)
+        var hcRouterMs = 0.0
+        var moeProfile: PrefillMoEProfile?
         let configuredGroup = Int(ProcessInfo.processInfo.environment["TTDD_ANE_TOKEN_GROUP"] ?? "32") ?? 32
         let engineGroupLimit = max(1, backend.fusedTokenPipelineBatchCapacity)
         let groupSize = max(
@@ -735,8 +799,6 @@ public final class DistributedBatchExecutor {
             mlpReads = two.mlpReads
             flatMoEPartial = two.flatMoE
         } else {
-            let serialProfile =
-                ProcessInfo.processInfo.environment["TTDD_PREFILL_MOE_PROFILE"] == "1"
             let hcStart = DispatchTime.now().uptimeNanoseconds
             let fusedBatch = try backend.hcWriteReadRouterBatch(
                 layer: layer,
@@ -745,6 +807,7 @@ public final class DistributedBatchExecutor {
                 attnBlockOutputs: attnOuts
             )
             let hcEnd = DispatchTime.now().uptimeNanoseconds
+            hcRouterMs = Double(hcEnd &- hcStart) / 1_000_000.0
             attnResiduals.reserveCapacity(batchSize)
             mlpReads.reserveCapacity(batchSize)
             allRoutes.reserveCapacity(batchSize)
@@ -754,6 +817,7 @@ public final class DistributedBatchExecutor {
                 let routes = try UnshardedMath.route(logits: fused.routerLogits, topK: Self.topK)
                 allRoutes.append(routes)
             }
+            prefillRouteRecorder?.record(layer: layer, startPosition: startPosition, routes: allRoutes)
             let moeStart = DispatchTime.now().uptimeNanoseconds
             flatMoEPartial = try runMoEGroup(
                 layer: layer,
@@ -761,7 +825,8 @@ public final class DistributedBatchExecutor {
                 allRoutes: allRoutes,
                 sharedSlice: sharedSlice,
                 clearPrefetch: layer == 0,
-                overlapSharedANE: ProcessInfo.processInfo.environment["TTDD_ANE_OVERLAP_SHARED"] == "1"
+                overlapSharedANE: ProcessInfo.processInfo.environment["TTDD_ANE_OVERLAP_SHARED"] == "1",
+                profile: serialProfile ? { moeProfile = $0 } : nil
             )
             if serialProfile {
                 let moeEnd = DispatchTime.now().uptimeNanoseconds
@@ -778,9 +843,12 @@ public final class DistributedBatchExecutor {
         }
 
         // 5. Single batched TB4Net ring AllReduce for all B tokens' MoE outputs
+        let ar2Start = serialProfile ? DispatchTime.now().uptimeNanoseconds : 0
         try allReduce.allReduceFP32(&flatMoEPartial, layer: layerID, phase: .moe)
+        let ar2End = serialProfile ? DispatchTime.now().uptimeNanoseconds : 0
 
         // 6. MLP HC write (default exact vDSP CPU path; GPU batch gated by TTDD_HCWRITE_BATCH=1)
+        let hcWriteStart = serialProfile ? DispatchTime.now().uptimeNanoseconds : 0
         let finalResiduals: [[Float16]]
         if ProcessInfo.processInfo.environment["TTDD_HCWRITE_BATCH"] != "0" {
             finalResiduals = try backend.hcWriteBatch(
@@ -802,6 +870,23 @@ public final class DistributedBatchExecutor {
                 outs.append(out)
             }
             finalResiduals = outs
+        }
+        let hcWriteEnd = serialProfile ? DispatchTime.now().uptimeNanoseconds : 0
+        if serialProfile, let p = moeProfile {
+            print(
+                String(
+                    format: "[PREFILL-LAYER layer=%d batch=%d attn=%.2f ar1=%.2f hcRouter=%.2f reserve=%.2f load=%.2f routed=%.2f shared=%.2f ar2=%.2f hcWrite=%.2f uniq=%d hits=%d l2hits=%d pfHits=%d misses=%d missBytes=%d]",
+                    layer, batchSize,
+                    Double(attnEnd &- attnStart) / 1_000_000.0,
+                    Double(ar1End &- ar1Start) / 1_000_000.0,
+                    hcRouterMs,
+                    p.reserveMs, p.loadMs, p.routedMs, p.sharedMs,
+                    Double(ar2End &- ar2Start) / 1_000_000.0,
+                    Double(hcWriteEnd &- hcWriteStart) / 1_000_000.0,
+                    p.unique, p.hits, p.l2Hits, p.pfHits, p.misses, p.missBytes
+                )
+            )
+            fflush(stdout)
         }
         return finalResiduals
     }

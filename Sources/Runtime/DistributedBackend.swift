@@ -231,6 +231,13 @@ internal struct DecodeFinalHandles {
     let lmHead: MTLBuffer
 }
 
+internal struct PrefillLoadStats: Equatable, Sendable {
+    var l2Hits = 0
+    var poolHits = 0
+    var diskReads = 0
+    var diskBytes = 0
+}
+
 internal struct PrefillBatchScratchBuffers {
     let wide: MTLBuffer
     let attnNorm: MTLBuffer
@@ -644,6 +651,12 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     internal var logicalToPhysicalSlot: [Int]
     internal let l2VictimCache: POSIXExpertVictimCache?
     internal var activeExpertLayer: Int?
+    internal var prefillLoadStatsEnabled = false
+    internal private(set) var prefillLoadStats = PrefillLoadStats()
+
+    internal func resetPrefillLoadStats() {
+        prefillLoadStats = PrefillLoadStats()
+    }
 
     @inline(__always)
     internal func physicalSlabOffset(_ phys: Int) -> Int {
@@ -5563,6 +5576,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     }
 
     public func loadExpertSlices(_ slices: [DistributedRoutedSlice]) throws {
+        if prefillLoadStatsEnabled {
+            prefillLoadStats = PrefillLoadStats()
+        }
         if !enableExpertRollbackBackups {
             if let q3Store = expertQ3Store {
                 var q3Reqs: [(entry: ExpertQ3Entry, bufferOffset: Int)] = []
@@ -5582,6 +5598,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     loadedSlots.append((slot, ExpertKey(layer: layerVal, expert: expertVal)))
                 }
                 if !q3Reqs.isEmpty {
+                    if prefillLoadStatsEnabled {
+                        prefillLoadStats.diskReads += q3Reqs.count
+                        prefillLoadStats.diskBytes += q3Reqs.reduce(0) { $0 + $1.entry.byteLength }
+                    }
                     try measure(.nvme, operation: "experts.load") {
                         try q3Store.loadBatch(into: expertSlab, requests: q3Reqs)
                     }
@@ -5622,6 +5642,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                         expertSlotKeys[slot] = nil
                         logicalToPhysicalSlot[slot] = readyPhys
                         loadedSlots.append((slot, key))
+                        if prefillLoadStatsEnabled { prefillLoadStats.poolHits += 1 }
                         continue
                     } else if let claim = prefetchPool.tryClaimScheduledForSwap(
                         key: key,
@@ -5633,6 +5654,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                         logicalToPhysicalSlot[slot] = claim.targetPhysicalSlot
                         if prefetchPool.waitClaimed(slot: claim.poolSlot) {
                             loadedSlots.append((slot, key))
+                            if prefillLoadStatsEnabled { prefillLoadStats.poolHits += 1 }
                             continue
                         }
                     }
@@ -5645,6 +5667,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     let l2Dest = expertSlab.contents().advanced(by: slabOffset(forLogicalSlot: slot))
                     if l2.tryTakeAndCopy(key: key, destination: l2Dest, expectedBytes: expected) {
                         expertSlotKeys[slot] = key
+                        if prefillLoadStatsEnabled { prefillLoadStats.l2Hits += 1 }
                         continue
                     }
                 }
@@ -5652,6 +5675,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     let copyDest = expertSlab.contents().advanced(by: slabOffset(forLogicalSlot: slot))
                     if prefetchPool.waitAndCopyIfReady(key: key, destination: copyDest, expectedBytes: expected) {
                         loadedSlots.append((slot, key))
+                        if prefillLoadStatsEnabled { prefillLoadStats.poolHits += 1 }
                         continue
                     }
                 }
@@ -5690,6 +5714,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     let reader = group[0].0
                     try measure(.nvme, operation: "experts.load") {
                         try reader.readBatch(group.map(\.1))
+                    }
+                    if prefillLoadStatsEnabled {
+                        prefillLoadStats.diskReads += group.count
+                        prefillLoadStats.diskBytes += group.reduce(0) { $0 + $1.1.byteCount }
                     }
                 }
             }

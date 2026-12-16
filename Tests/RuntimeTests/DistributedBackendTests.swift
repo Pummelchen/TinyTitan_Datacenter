@@ -654,6 +654,67 @@ final class DistributedBackendTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(combinedRun.prefetch.served, 1)
     }
 
+    func testPrefillLoadStatsSeparateL2PoolAndDisk() throws {
+        let fixture = try DistributedBackendFixture(configuration: .parity, rank: 0)
+        let layout = SlicedExpertLayout()
+        let rank0 = Rank.zero
+        let wideSlice0 = try layout.routedSlice(layer: 0, expert: 0, rank: rank0)
+        let narrowSlice1 = try layout.routedSlice(layer: 0, expert: 1, rank: rank0)
+        let narrowSlice2 = try layout.routedSlice(layer: 0, expert: 2, rank: rank0)
+        let rec0 = DistributedBackendFixture.q4Record(slice: wideSlice0, hiddenDim: 64, seed: 301)
+        let rec1 = DistributedBackendFixture.q4Record(slice: narrowSlice1, hiddenDim: 64, seed: 302)
+        let rec2 = DistributedBackendFixture.q4Record(slice: narrowSlice2, hiddenDim: 64, seed: 303)
+        try fixture.addExpert(layer: 0, expert: 0, slice: wideSlice0, record: rec0)
+        try fixture.addExpert(layer: 0, expert: 1, slice: narrowSlice1, record: rec1)
+        try fixture.addExpert(layer: 0, expert: 2, slice: narrowSlice2, record: rec2)
+
+        let dualPool = DualPoolCacheConfiguration(narrowCapacity: 2, wideCapacity: 2)
+        let backend = try fixture.makeBackend(cacheCapacity: dualPool.totalCapacity, dualPool: dualPool)
+        backend.enableExpertRollbackBackups = false
+        backend.activeExpertLayer = 0
+        backend.prefillLoadStatsEnabled = true
+        let l2 = try XCTUnwrap(backend.l2VictimCache)
+        let key0 = ExpertKey(layer: 0, expert: 0)
+        let key1 = ExpertKey(layer: 0, expert: 1)
+        let expected0 = backend.alignedExpertBytes(
+            channels: Int(wideSlice0.channelCount), tileBytes: 36)
+        let expected1 = backend.alignedExpertBytes(
+            channels: Int(narrowSlice1.channelCount), tileBytes: 36)
+        let expected2 = backend.alignedExpertBytes(
+            channels: Int(narrowSlice2.channelCount), tileBytes: 36)
+        let bytes = Data(repeating: 0x5A, count: expected0)
+        bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            l2.insert(key: key0, source: base, byteCount: expected0)
+        }
+        XCTAssertTrue(l2.contains(key0))
+
+        backend.prefetchExpertKeys([key1])
+        waitForPrefetchReady(backend, key: key1, expectedBytes: expected1)
+
+        let slices = [
+            DistributedRoutedSlice(
+                route: UnshardedRoute(expertID: 0, weight: 1),
+                cache: CacheLookupResult(slotIndex: 2, isHit: false),
+                slice: wideSlice0),
+            DistributedRoutedSlice(
+                route: UnshardedRoute(expertID: 1, weight: 1),
+                cache: CacheLookupResult(slotIndex: 0, isHit: false),
+                slice: narrowSlice1),
+            DistributedRoutedSlice(
+                route: UnshardedRoute(expertID: 2, weight: 1),
+                cache: CacheLookupResult(slotIndex: 1, isHit: false),
+                slice: narrowSlice2),
+        ]
+        try backend.loadExpertSlices(slices)
+        let stats = backend.prefillLoadStats
+        XCTAssertEqual(stats.l2Hits, 1)
+        XCTAssertEqual(stats.poolHits, 1)
+        XCTAssertEqual(stats.diskReads, 1)
+        XCTAssertEqual(stats.diskBytes, expected2)
+        XCTAssertEqual(stats.diskReads, slices.count - stats.l2Hits - stats.poolHits)
+    }
+
     private func waitForPrefetchReady(
         _ backend: DistributedBackend, key: ExpertKey, expectedBytes: Int,
         timeoutSeconds: Double = 10, file: StaticString = #filePath, line: UInt = #line

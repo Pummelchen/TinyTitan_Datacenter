@@ -406,6 +406,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                     }
                 }
             }
+            try batchExecutor?.flushPrefillRouteRecord()
             if coldGPUFirst {
                 backend.aneSharePrefillWarm = true
             }
