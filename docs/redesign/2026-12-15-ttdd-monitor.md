@@ -32,11 +32,18 @@ empty gauge cells `#555B67`. The interactive terminal background is forced to
 the same `#090F17` value, including the terminal window default via OSC 11,
 and restored on exit.
 
+Pressing `t` toggles a second black/neon-green theme: global and card
+backgrounds become black, text becomes neon green (`#39FF14`) with dimmer
+green secondary/rules, card borders are green, metric colors become green
+shades, empty gauge cells are dark green, and offline status is red. Pressing
+`t` again returns to the truecolor theme. The footer advertises the key as
+`[t] Theme`.
+
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
 or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v19`, with
 the live dot, `N/4 ONLINE` and poll interval at the right; the second rule
 carries `NODE`, `TRANSPORT`, `HISTORY`, `TB4 MAX` and `SSD MAX`. The footer
-shows `[n] Now  [h] 5m History  [r] Reset  [q] Quit` and
+shows `[n] Now  [h] 5m History  [r] Reset  [q] Quit  [t] Theme` and
 `TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v19`. The
 per-node agent supervisors use a loopback SSH launch (not telemetry); that
 workaround is described below.
@@ -215,6 +222,7 @@ Useful options:
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 
 Keys: `n` selects NOW; `h` selects HISTORY; `1`–`7` select the HISTORY metric;
+`t` toggles the truecolor and black/neon-green themes;
 `r` clears the five-minute histories; `q` or Escape quits. The app uses the
 alternate screen and restores the terminal on exit.
 
