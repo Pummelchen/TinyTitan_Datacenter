@@ -172,16 +172,16 @@ final class ANEDecodeSharedBenchTests: XCTestCase {
         let sharedSlice = try layout.sharedSlice(layer: 0, rank: rank)
         let input: [Float] = (0..<2560).map { index in Float((index % 101) - 50) / 512 }
 
-        let expertIDs = Array(0..<10)
+        let expertIDs = Array(0..<10).map(UInt16.init)
         let plan = try RoutePlan(layer: 0, expertIDs: expertIDs)
         let cache = SynchronizedGlobalExpertCache(capacity: 16)
         let reservation = cache.reserve(plan: plan)
         var routed: [DistributedRoutedSlice] = []
         for (expertID, lookup) in zip(expertIDs, reservation.lookups) {
             routed.append(DistributedRoutedSlice(
-                route: UnshardedRoute(expertID: expertID, weight: 0.1),
+                route: UnshardedRoute(expertID: Int(expertID), weight: 0.1),
                 cache: lookup,
-                slice: try layout.routedSlice(layer: 0, expert: UInt16(expertID), rank: rank)
+                slice: try layout.routedSlice(layer: 0, expert: expertID, rank: rank)
             ))
         }
         try backend.loadExpertSlices(routed)
