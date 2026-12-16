@@ -1,8 +1,9 @@
 # Node1 LLM tooling prerequisites (2026-12-17)
 
-Status: read-only audit of `node1`; no package was installed or changed, and the
-running TTDD deployment was not touched. Source HEAD for the audit was
-`35786b01`; the deployed binary remains `81cb7dd0`.
+Status: read-only audit of `node1`, followed on 2026-12-17 by installation of
+the requested optional local toolchain via Homebrew. No TTDD deployment was
+restarted or changed. Source HEAD for the audit was `35786b01`; the deployed
+binary remains `81cb7dd0`.
 
 ## Bottom line
 
@@ -25,7 +26,8 @@ Three different things are often called "tool calling":
 The current node1 already has the required TTDD build/runtime baseline and the
 recommended operational utilities. The important gaps are not missing libraries:
 `opencode` is not installed, no Qwen Cloud key is configured, and the running
-`ttdd` binary predates the cloud gateway.
+`ttdd` binary predates the cloud gateway. The optional local media/document,
+native-build and developer tools listed below were installed after the audit.
 
 ## Required
 
@@ -111,12 +113,39 @@ diagnostics but is **not** a runtime dependency of the Swift gateway.
 | --- | --- | --- |
 | Running an agent on node1 | Official system-installed `opencode` (Homebrew formula is 2.5.1) | **Currently missing** on node1. Install only if node1 is an agent host; use the system CLI, not a repo-local copy. OpenCode uses `ripgrep`. |
 | Other agent CLIs on node1 | `claude`, `codex`, `qwen` | Currently missing; optional client choice, not a server dependency. |
-| Local media tool tasks | `ffmpeg`, ImageMagick (`magick`), `tesseract` | Currently missing; needed only if an agent executes local audio/video/image conversion rather than using Qwen Cloud multimodal tools. |
-| Local document tool tasks | `pandoc`, Poppler (`pdftotext`, `pdfinfo`), `qpdf` | Currently missing; TTDD's PDF/media input and Qwen Cloud PDF parsing do not require them. |
-| Building native dependencies outside SwiftPM | `cmake`, `ninja`, `pkg-config` | Currently missing. TTDD's SwiftPM/XGrammar build does not need them. |
-| Swift formatting outside lint | `swift-format` or `swiftformat` | Currently missing; the repository gate uses SwiftLint. |
+| Local media tool tasks | `ffmpeg`, ImageMagick (`magick`), `tesseract` | **Installed** 2026-12-17; needed only if an agent executes local audio/video/image conversion rather than using Qwen Cloud multimodal tools. Tesseract has `eng`/`osd` data only. |
+| Local document tool tasks | `pandoc`, Poppler (`pdftotext`, `pdfinfo`), `qpdf` | **Installed** 2026-12-17; TTDD's PDF/media input and Qwen Cloud PDF parsing do not require them. |
+| Building native dependencies outside SwiftPM | `cmake`, `ninja`, `pkg-config` | **Installed** 2026-12-17. TTDD's SwiftPM/XGrammar build does not need them. |
+| Swift formatting outside lint | `swift-format` and `swiftformat` | **Installed** 2026-12-17; the repository gate still uses SwiftLint. |
 | Local sandboxed execution | Docker | Installed, but not required for Qwen Cloud code interpreter and consumes memory on an 8 GiB serving node. |
-| Editor/watch tooling | `watchman` | Not needed for TTDD; only for JS projects that request it. |
+| Editor/watch tooling | `watchman` | **Installed** 2026-12-17; not needed for TTDD, only for JS projects that request it. |
+
+### Installed optional local toolchain (2026-12-17)
+
+These are for local agent/client tasks; they are not TTDD server dependencies
+and are not required by the Qwen Cloud hosted tools. They were installed from
+Homebrew bottles at the user's request:
+
+| Group | Tools and observed versions |
+| --- | --- |
+| Local media | `ffmpeg` 9.1 (`ffprobe` included), ImageMagick 7.1.2-37 (`magick`), Tesseract 5.5.5 (`eng` and `osd` language data) |
+| Local documents | `pandoc` 3.14, Poppler 26.12.0 (`pdftotext`, `pdfinfo`), `qpdf` 12.4.3 |
+| Native builds | `cmake` 4.5.1, `ninja` 1.13.2, `pkg-config` 3.0.11 (Homebrew `pkgconf`) |
+| Other developer tools | `swift-format` 604.0.0, `swiftformat` 0.64.8, `watchman` 2026.12.07.00, `socat` 1.8.1.3 |
+
+Install command used:
+
+```sh
+HOMEBREW_NO_AUTO_UPDATE=1 brew install \
+  ffmpeg imagemagick tesseract pandoc poppler qpdf \
+  cmake ninja pkg-config swift-format swiftformat watchman socat
+```
+
+The default `ffmpeg`/`imagemagick` formulae were installed (not the `-full`
+variants), Tesseract has only English/OSD data, and `pandoc` has no LaTeX/PDF
+engine installed. Those are adequate for conversion, OCR and local media work,
+but do not add codecs/languages or PDF export without the corresponding
+packages.
 
 ## Do not install for the Qwen Cloud tools
 
@@ -127,13 +156,17 @@ memory/disk/security surface for no server-side benefit:
 - local browser automation, Playwright, Selenium, SearXNG or a scraper stack for
   `web_search`/`web_extractor`;
 - local image-search or image-similarity stacks for `t2i_search`/`i2i_search`;
-- local PDF/OCR stacks for `pdf_parsing` (Qwen Cloud parses the submitted file);
+- local PDF/OCR services intended to replace Qwen Cloud `pdf_parsing` (Qwen
+  Cloud parses the submitted file; the installed `pdftotext`/Tesseract tools are
+  for explicit local client work only);
 - local Node/Python MCP hosts for Qwen Cloud-hosted MCP;
 - local LLM runtimes such as Ollama, MLX, llama.cpp or vLLM. TTDD uses its own
   four-node runner and the opt-in Qwen Cloud route.
 
-These tools are useful only for a deliberately local execution mode, which TTDD
-does not implement for Qwen Cloud built-ins. The `code_interpreter` and other
+The optional local media/document tools installed on node1 are for explicit
+client-side work (for example, an agent converting or inspecting local files).
+They do **not** replace or power Qwen Cloud built-ins; TTDD does not implement a
+local execution mode for those provider tools. The `code_interpreter` and other
 provider tools run on Qwen Cloud and are billed by Qwen Cloud.
 
 ## Preflight (copy/paste on node1)
@@ -143,6 +176,10 @@ set +e
 for c in swift xcodebuild brew git curl jq yq rg fd python3 uv node npm \
          tmux openssl dig host nc ssh rsync sqlite3 swiftlint gh; do
   command -v "$c" >/dev/null 2>&1 || echo "MISSING: $c"
+done
+for c in ffmpeg magick tesseract pandoc pdftotext pdfinfo qpdf \
+         cmake ninja pkg-config swift-format swiftformat watchman socat; do
+  command -v "$c" >/dev/null 2>&1 || echo "MISSING optional: $c"
 done
 if [ -n "${TTDD_QWENCLOUD_API_KEY:-${DASHSCOPE_API_KEY:-}}" ]; then
   echo "Qwen Cloud key: present (value not shown)"
@@ -169,7 +206,9 @@ qwencloud probe: http=401 tls_verify=0
 opencode: missing (only needed for an agent host)
 ```
 
-No required/recommended baseline command was reported missing.
+No required/recommended baseline command was reported missing. The optional
+loop was added after the post-audit installation; all optional commands are
+present as of the 2026-12-17 installation.
 
 ## Efficiency and safety notes
 
