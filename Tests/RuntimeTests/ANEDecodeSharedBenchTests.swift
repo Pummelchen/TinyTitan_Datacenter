@@ -186,6 +186,7 @@ final class ANEDecodeSharedBenchTests: XCTestCase {
         }
         try backend.loadExpertSlices(routed)
         cache.commit(reservation)
+        let routedSlices = routed
 
         let configuration = MLModelConfiguration()
         configuration.computeUnits = .cpuAndNeuralEngine
@@ -276,7 +277,7 @@ final class ANEDecodeSharedBenchTests: XCTestCase {
         for _ in 0..<20 {
             let start = DispatchTime.now().uptimeNanoseconds
             let routedTask = Task.detached { @Sendable in
-                try box.backend.routedQ4Partial(layer: 0, input: input, slices: routed)
+                try box.backend.routedQ4Partial(layer: 0, input: input, slices: routedSlices)
             }
             let fused = try await fusedGateUp()
             let routedOut = try await routedTask.value
