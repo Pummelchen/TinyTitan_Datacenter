@@ -1,6 +1,6 @@
 enum MonitorVersion {
-    // v19 was the last build before the 2026-12-16 monitor refresh. The 19
-    // monitor revisions since then advance the build number to v38; bump this
-    // for every published monitor build.
+    // Build number shown in the monitor header and by --version. The supported
+    // monitor build path, tools/build_ttdd_monitor.sh, increments this before
+    // compiling and verifies the resulting binary.
     static let current = "v38"
 }

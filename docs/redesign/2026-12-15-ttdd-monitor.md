@@ -213,12 +213,14 @@ P-CPU 5%, E-CPU 23%, RAM 24%, and remote-node values all filled exactly
 Build:
 
 ```sh
-swift build --configuration release --product ttdd-monitor
+tools/build_ttdd_monitor.sh
 ```
 
-`MonitorVersion.current` is the first-line build number and is bumped for every
-published monitor build. This build is `v38`: `v19` was the last pre-refresh
-build, and the 19 monitor revisions since then advance it one per build.
+That script increments `MonitorVersion.current` before compiling and verifies
+`ttdd-monitor --version`. A bare `swift build --product ttdd-monitor` is not the
+supported path: it would silently ship a stale `vNN`. This build is `v38`:
+`v19` was the last pre-refresh build, and the 19 monitor revisions since then
+advance it one per build.
 
 Install on the nodes as `~/Downloads/TTDD/bin/ttdd-monitor`. The agents on
 ranks 1–3 are started by the per-node

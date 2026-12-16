@@ -28,6 +28,17 @@ TinyTitan Datacenter (**TTDD**) implements the clean-sheet Plan V3 proposal in `
 - Run it from a directory **outside** the repository. From inside the checkout OpenCode injects this `AGENTS.md` and repository context, and the canonical prompt is then read as a question about TTDD's own Swift/C++ code rather than as a general language question. Use `--archived` so the test sessions stay out of the session list.
 - Procedure, measurements and limits: `docs/redesign/2026-12-12-opencode-cli-qualification.md`.
 
+## Monitor build versioning
+
+Every build that produces `ttdd-monitor` must advance `MonitorVersion.current`
+before compiling. Use `tools/build_ttdd_monitor.sh`; it increments the `vNN`
+build number, builds the release binary, and verifies the binary's `--version`
+matches. Never deploy a monitor binary that still reports the previous `vNN`.
+If a different build command rebuilds the monitor, bump `Version.swift` before
+that build and verify the resulting version too. The rule exists because
+monitor label/UI revisions were repeatedly shipped while the header still said
+`v38`.
+
 ## Human-owned README
 
 `README.md` is written and maintained by the human owner. No AI agent may change it, including its badges. If it becomes inconsistent with the repository state, report that and leave it untouched.
