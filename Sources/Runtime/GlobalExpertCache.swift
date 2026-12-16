@@ -904,6 +904,12 @@ public final class POSIXExpertVictimCache: @unchecked Sendable {
     private var freeSlots1: [Int32]
     private var slotBusyCount: [UInt16]
     private var occupiedCount: Int = 0
+    private struct DirectWriteReservation {
+        let slot: Int
+        let physPool: Int
+        let byteCount: Int
+    }
+    private var directWriteReservations: [ExpertKey: DirectWriteReservation] = [:]
 
     public private(set) var hits: UInt64 = 0
     public private(set) var misses: UInt64 = 0
@@ -1073,11 +1079,142 @@ public final class POSIXExpertVictimCache: @unchecked Sendable {
             lruNext[i] = -1
             slotBusyCount[i] = 0
         }
+        directWriteReservations.removeAll(keepingCapacity: true)
         lruHeads = (-1, -1)
         lruTails = (-1, -1)
         freeSlots0 = (0..<narrowCapacity).reversed().map(Int32.init)
         freeSlots1 = (narrowCapacity..<total).reversed().map(Int32.init)
         occupiedCount = 0
+        os_unfair_lock_unlock(&lock)
+    }
+
+    /// Reserves an L2 slot for a direct lookahead read. The slot is invisible to
+    /// `contains`/`tryTakeAndCopy` until `commitDirectWrite` publishes the key and
+    /// is pinned against eviction while the read is in flight.
+    public func reserveForDirectWrite(key: ExpertKey, byteCount: Int) -> UnsafeMutableRawPointer? {
+        let physPool: Int
+        if byteCount <= narrowByteStride && narrowCapacity > 0 {
+            physPool = 0
+        } else if byteCount <= wideByteStride && wideCapacity > 0 {
+            physPool = 1
+        } else {
+            return nil
+        }
+        let lruPool = unifiedDualLRU ? 0 : physPool
+        os_unfair_lock_lock(&lock)
+        guard lookupSlot(key) < 0, directWriteReservations[key] == nil else {
+            os_unfair_lock_unlock(&lock)
+            return nil
+        }
+        var selected: Int32 = -1
+        if unifiedDualLRU {
+            let hasFreeInTarget = physPool == 0 ? !freeSlots0.isEmpty : !freeSlots1.isEmpty
+            if occupiedCount < maxResidentLogicalCount && hasFreeInTarget {
+                selected = physPool == 0 ? freeSlots0.removeLast() : freeSlots1.removeLast()
+                occupiedCount += 1
+            } else if hasFreeInTarget {
+                var victim = getHead(0)
+                while victim >= 0 && slotBusyCount[Int(victim)] > 0 {
+                    victim = lruNext[Int(victim)]
+                }
+                guard victim >= 0 else {
+                    os_unfair_lock_unlock(&lock)
+                    return nil
+                }
+                unlink(victim, pool: 0)
+                let victimPool = Int(victim) < narrowCapacity ? 0 : 1
+                if let evicted = slotToKey[Int(victim)] {
+                    setLookup(evicted, slot: -1)
+                }
+                slotToKey[Int(victim)] = nil
+                slotByteCounts[Int(victim)] = 0
+                if victimPool == physPool {
+                    selected = victim
+                } else {
+                    if victimPool == 0 { freeSlots0.append(victim) } else { freeSlots1.append(victim) }
+                    selected = physPool == 0 ? freeSlots0.removeLast() : freeSlots1.removeLast()
+                }
+            } else {
+                var victim = getHead(0)
+                while victim >= 0
+                    && (slotBusyCount[Int(victim)] > 0
+                        || ((Int(victim) < narrowCapacity ? 0 : 1) != physPool))
+                {
+                    victim = lruNext[Int(victim)]
+                }
+                guard victim >= 0 else {
+                    os_unfair_lock_unlock(&lock)
+                    return nil
+                }
+                unlink(victim, pool: 0)
+                if let evicted = slotToKey[Int(victim)] {
+                    setLookup(evicted, slot: -1)
+                }
+                slotToKey[Int(victim)] = nil
+                slotByteCounts[Int(victim)] = 0
+                selected = victim
+            }
+        } else if let free = (physPool == 0 ? freeSlots0.popLast() : freeSlots1.popLast()) {
+            selected = free
+            occupiedCount += 1
+        } else {
+            var victim = getHead(lruPool)
+            while victim >= 0 && slotBusyCount[Int(victim)] > 0 {
+                victim = lruNext[Int(victim)]
+            }
+            guard victim >= 0 else {
+                os_unfair_lock_unlock(&lock)
+                return nil
+            }
+            unlink(victim, pool: lruPool)
+            if let evicted = slotToKey[Int(victim)] {
+                setLookup(evicted, slot: -1)
+            }
+            slotToKey[Int(victim)] = nil
+            slotByteCounts[Int(victim)] = 0
+            selected = victim
+        }
+        let idx = Int(selected)
+        slotBusyCount[idx] &+= 1
+        directWriteReservations[key] = DirectWriteReservation(
+            slot: idx, physPool: physPool, byteCount: byteCount)
+        let pointer = slotPointer(idx)
+        os_unfair_lock_unlock(&lock)
+        return pointer
+    }
+
+    public func commitDirectWrite(key: ExpertKey) {
+        os_unfair_lock_lock(&lock)
+        guard let reservation = directWriteReservations.removeValue(forKey: key) else {
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+        let idx = reservation.slot
+        slotBusyCount[idx] &-= 1
+        if lookupSlot(key) >= 0 {
+            if idx < narrowCapacity { freeSlots0.append(Int32(idx)) } else { freeSlots1.append(Int32(idx)) }
+            occupiedCount = max(0, occupiedCount - 1)
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+        slotToKey[idx] = key
+        slotByteCounts[idx] = reservation.byteCount
+        setLookup(key, slot: Int32(idx))
+        appendTail(Int32(idx), pool: unifiedDualLRU ? 0 : reservation.physPool)
+        inserts &+= 1
+        os_unfair_lock_unlock(&lock)
+    }
+
+    public func abortDirectWrite(key: ExpertKey) {
+        os_unfair_lock_lock(&lock)
+        guard let reservation = directWriteReservations.removeValue(forKey: key) else {
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+        let idx = reservation.slot
+        slotBusyCount[idx] &-= 1
+        if idx < narrowCapacity { freeSlots0.append(Int32(idx)) } else { freeSlots1.append(Int32(idx)) }
+        occupiedCount = max(0, occupiedCount - 1)
         os_unfair_lock_unlock(&lock)
     }
 

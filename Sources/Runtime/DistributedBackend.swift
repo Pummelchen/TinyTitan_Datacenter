@@ -653,6 +653,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     internal var activeExpertLayer: Int?
     internal var prefillLoadStatsEnabled = false
     internal private(set) var prefillLoadStats = PrefillLoadStats()
+    internal var lookaheadStager: LookaheadStager?
 
     internal func resetPrefillLoadStats() {
         prefillLoadStats = PrefillLoadStats()
@@ -1129,6 +1130,22 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         self.anePrefillBandwidthSampler =
             ((self.anePrefillBatchRouter != nil || self.anePrefillSplitRouter != nil) && bandwidthCap > 0)
             ? MemoryBandwidthSampler() : nil
+        let lookaheadEnabled =
+            ProcessInfo.processInfo.environment["TTDD_PREFILL_ORACLE"] != nil
+            || ProcessInfo.processInfo.environment["TTDD_PREFILL_LOOKAHEAD"] != nil
+        if lookaheadEnabled, let l2 = self.l2VictimCache {
+            let workers = max(1, Int(ProcessInfo.processInfo.environment["TTDD_LOOKAHEAD_WORKERS"] ?? "2") ?? 2)
+            let maxQueued = max(1, Int(ProcessInfo.processInfo.environment["TTDD_LOOKAHEAD_MAX_QUEUED"] ?? "512") ?? 512)
+            let maxInflight = max(1, Int(ProcessInfo.processInfo.environment["TTDD_LOOKAHEAD_MAX_INFLIGHT"] ?? "4") ?? 4)
+            self.lookaheadStager = LookaheadStager(
+                l2: l2,
+                readerFor: { [weak self] key in self?.makeLookaheadReadPlan(for: key) },
+                isResident: { [weak self] key in self?.isLookaheadResident(key) ?? false },
+                workers: workers,
+                maxQueued: maxQueued,
+                maxInflight: maxInflight
+            )
+        }
     }
 
     deinit {
@@ -5539,6 +5556,58 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         aneSpecRouter?.telemetryDispatchedLayers ?? 0
     }
 
+    internal func submitLookahead(
+        _ keys: [ExpertKey], generation: UInt64, priority: UInt8 = 0
+    ) {
+        guard let stager = lookaheadStager, !keys.isEmpty else { return }
+        stager.submit(
+            keys.map { LookaheadRequest(key: $0, priority: priority) },
+            generation: generation)
+    }
+
+    internal var lookaheadStats: LookaheadStats? {
+        lookaheadStager?.stats
+    }
+
+    internal func makeLookaheadReadPlan(for key: ExpertKey) -> StagedReadPlan? {
+        guard let slice = try? layout.routedSlice(
+            layer: key.layer, expert: key.expert, rank: rank)
+        else { return nil }
+        let expected = alignedExpertBytes(
+            channels: Int(slice.channelCount), tileBytes: 36)
+        if let lz = activeLZMESHStore,
+            let entry = lz.entry(layer: Int(key.layer), expert: Int(key.expert))
+        {
+            return StagedReadPlan(
+                reader: lz.reader,
+                fileOffset: entry.fileOffset,
+                logicalSlotBytes: expected,
+                physReadBytes: entry.physAlignedBytes,
+                lzmeshCompressedBytes: entry.compressedBytes,
+                lzmeshRawOutputBytes: entry.rawUnpaddedBytes
+            )
+        }
+        guard let placement = try? routedExpertPlacement(
+                layer: Int(key.layer), expert: Int(key.expert), slice: slice),
+            let url = resolvedPayloads[placement.payloadPath],
+            let r = try? reader(path: placement.payloadPath, url: url),
+            placement.payloadRange.length == UInt64(expected)
+        else { return nil }
+        return StagedReadPlan(
+            reader: r,
+            fileOffset: placement.payloadRange.offset,
+            logicalSlotBytes: expected,
+            physReadBytes: expected,
+            lzmeshCompressedBytes: 0,
+            lzmeshRawOutputBytes: 0
+        )
+    }
+
+    private func isLookaheadResident(_ key: ExpertKey) -> Bool {
+        if let l2 = l2VictimCache, l2.contains(key) { return true }
+        return expertSlotKeys.contains { $0 == key }
+    }
+
     public func prefetchExpertKeys(_ keys: [ExpertKey]) {
         guard !enableExpertRollbackBackups, !keys.isEmpty else { return }
         let resident = Set(expertSlotKeys.compactMap { $0 })
@@ -5579,6 +5648,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         if prefillLoadStatsEnabled {
             prefillLoadStats = PrefillLoadStats()
         }
+        let stager = lookaheadStager
+        stager?.setDemandActive(true)
+        defer { stager?.setDemandActive(false) }
         if !enableExpertRollbackBackups {
             if let q3Store = expertQ3Store {
                 var q3Reqs: [(entry: ExpertQ3Entry, bufferOffset: Int)] = []
@@ -5668,6 +5740,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     if l2.tryTakeAndCopy(key: key, destination: l2Dest, expectedBytes: expected) {
                         expertSlotKeys[slot] = key
                         if prefillLoadStatsEnabled { prefillLoadStats.l2Hits += 1 }
+                        lookaheadStager?.noteConsumed(key)
                         continue
                     }
                 }
