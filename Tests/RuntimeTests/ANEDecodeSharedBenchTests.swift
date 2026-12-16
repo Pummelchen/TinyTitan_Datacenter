@@ -4,6 +4,11 @@ import Package
 import Packer
 @testable import Runtime
 
+private final class UncheckedBackendBox: @unchecked Sendable {
+    let backend: DistributedBackend
+    init(_ backend: DistributedBackend) { self.backend = backend }
+}
+
 final class ANEDecodeSharedBenchTests: XCTestCase {
     func testBatchOneSharedStageGPUAgainstANE() async throws {
         let environment = ProcessInfo.processInfo.environment
@@ -130,7 +135,6 @@ final class ANEDecodeSharedBenchTests: XCTestCase {
             layer: 0, inputs: inputs, sharedSlice: sharedSlice
         )
 
-        let tolerance = ReferenceTolerance.fp16
         var maxDiff = 0.0
         var violations = 0
         for (observedRow, wantedRow) in zip(actual, expected) {
@@ -146,6 +150,149 @@ final class ANEDecodeSharedBenchTests: XCTestCase {
             format: "FUSED-SHARED-GPU-PARITY max_diff=%.6f violations=%d",
             maxDiff, violations
         ))
+    }
+
+    func testFusedSharedOverlapsGPURoutedMoE() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["TTDD_ANE_SHARED_BENCH"] == "1" else {
+            throw XCTSkip("TTDD_ANE_SHARED_BENCH was not set")
+        }
+        guard let packagePath = environment["TTDD_ANE_TEST_PACKAGE"],
+            let fusedPath = environment["TTDD_ANE_FUSED_SHARED_MODEL"]
+        else { throw XCTSkip("real package/fused model paths were not supplied") }
+
+        let package = try PackageLoader.loadVerifiedNodePackage(
+            root: URL(fileURLWithPath: packagePath, isDirectory: true)
+        )
+        let rank = package.manifest.rank
+        let backend = try DistributedBackend(package: package, cacheCapacity: 16)
+        backend.enableExpertRollbackBackups = false
+        let layout = SlicedExpertLayout()
+        let sharedSlice = try layout.sharedSlice(layer: 0, rank: rank)
+        let input: [Float] = (0..<2560).map { index in Float((index % 101) - 50) / 512 }
+
+        let expertIDs = Array(0..<10).map(UInt16.init)
+        let plan = try RoutePlan(layer: 0, expertIDs: expertIDs)
+        let cache = SynchronizedGlobalExpertCache(capacity: 16)
+        let reservation = cache.reserve(plan: plan)
+        var routed: [DistributedRoutedSlice] = []
+        for (expertID, lookup) in zip(expertIDs, reservation.lookups) {
+            routed.append(DistributedRoutedSlice(
+                route: UnshardedRoute(expertID: UInt16(expertID), weight: 0.1),
+                cache: lookup,
+                slice: try layout.routedSlice(layer: 0, expert: UInt16(expertID), rank: rank)
+            ))
+        }
+        try backend.loadExpertSlices(routed)
+        cache.commit(reservation)
+
+        let configuration = MLModelConfiguration()
+        configuration.computeUnits = .cpuAndNeuralEngine
+        let model = try MLModel(
+            contentsOf: URL(fileURLWithPath: fusedPath, isDirectory: true),
+            configuration: configuration
+        )
+        let inputArray = try MLMultiArray(
+            shape: [1, NSNumber(value: 2560)], dataType: .float16
+        )
+        let inputPointer = inputArray.dataPointer.bindMemory(
+            to: Float16.self, capacity: inputArray.count
+        )
+        for (index, value) in input.enumerated() { inputPointer[index] = Float16(value) }
+        let provider = try MLDictionaryFeatureProvider(dictionary: [
+            "hidden": MLFeatureValue(multiArray: inputArray)
+        ])
+
+        func fusedGateUp() async throws -> MLMultiArray {
+            let prediction = try await model.prediction(from: provider)
+            return try XCTUnwrap(prediction.featureValue(for: "query_gate")?.multiArrayValue)
+        }
+
+        func sharedDown(fused: MLMultiArray) throws -> [Float] {
+            let scratch = try backend.ensurePrefillBatchScratchBuffers()
+            let gate = scratch.expertGate.contents().bindMemory(to: Float.self, capacity: 192)
+            let up = scratch.expertUp.contents().bindMemory(to: Float.self, capacity: 192)
+            let scalar = scratch.scalar.contents().bindMemory(to: Float.self, capacity: 1)
+            let pointer = fused.dataPointer.bindMemory(to: Float16.self, capacity: fused.count)
+            for i in 0..<192 { gate[i] = Float(pointer[i]) }
+            for i in 0..<192 { up[i] = Float(pointer[192 + i]) }
+            scalar[0] = Float(pointer[384])
+            return try backend.sharedBatchPartialPrepared(
+                layer: 0, inputs: [input], sharedSlice: sharedSlice
+            )[0]
+        }
+
+        // Warm up the separate GPU, ANE, and shared-down paths.
+        let baseline = try backend.routedAndSharedPartial(
+            layer: 0, input: input, slices: routed, sharedSlice: sharedSlice
+        )
+        _ = try backend.routedQ4Partial(layer: 0, input: input, slices: routed)
+        let box = UncheckedBackendBox(backend)
+        for _ in 0..<3 {
+            let warm = try await fusedGateUp()
+            _ = try sharedDown(fused: warm)
+        }
+
+        func measureGpuBaseline(iterations: Int) throws -> Double {
+            var samples: [Double] = []
+            for _ in 0..<iterations {
+                let start = DispatchTime.now().uptimeNanoseconds
+                _ = try backend.routedAndSharedPartial(
+                    layer: 0, input: input, slices: routed, sharedSlice: sharedSlice
+                )
+                samples.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+            }
+            return samples.sorted()[samples.count / 2]
+        }
+
+        let gpuBaselineMs = try measureGpuBaseline(iterations: 20)
+
+        // Serial GPU-only routed and shared-down costs.
+        var gpuRoutedMs: [Double] = []
+        for _ in 0..<20 {
+            let start = DispatchTime.now().uptimeNanoseconds
+            _ = try backend.routedQ4Partial(layer: 0, input: input, slices: routed)
+            gpuRoutedMs.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+        }
+        var fusedMs: [Double] = []
+        for _ in 0..<20 {
+            let start = DispatchTime.now().uptimeNanoseconds
+            _ = try await fusedGateUp()
+            fusedMs.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+        }
+        var sharedDownMs: [Double] = []
+        let sampleFused = try await fusedGateUp()
+        for _ in 0..<20 {
+            let start = DispatchTime.now().uptimeNanoseconds
+            _ = try sharedDown(fused: sampleFused)
+            sharedDownMs.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+        }
+
+        // Overlap GPU routed MoE with the ANE shared gate/up/scalar prediction,
+        // then run shared SwiGLU/down and add the routed partial.
+        var overlapMs: [Double] = []
+        var overlapResult: [Float] = []
+        for _ in 0..<20 {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let routedTask = Task.detached {
+                try box.backend.routedQ4Partial(layer: 0, input: input, slices: routed)
+            }
+            let fused = try await fusedGateUp()
+            let routedOut = try await routedTask.value
+            let sharedOut = try sharedDown(fused: fused)
+            overlapResult = zip(routedOut, sharedOut).map(+)
+            overlapMs.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+        }
+        var maxDiff = 0.0
+        for (observed, wanted) in zip(overlapResult, baseline) {
+            maxDiff = max(maxDiff, Double(abs(observed - wanted)))
+        }
+        print(String(
+            format: "OVERLAP-SHARED-POC gpu_baseline_ms=%.4f routed_ms=%.4f ane_ms=%.4f down_ms=%.4f overlap_ms=%.4f parity_max_diff=%.6f",
+            gpuBaselineMs, gpuRoutedMs.sorted()[10], fusedMs.sorted()[10],
+            sharedDownMs.sorted()[10], overlapMs.sorted()[10], maxDiff
+        ))
+        _ = tolerance
     }
 
     private func benchmark(
