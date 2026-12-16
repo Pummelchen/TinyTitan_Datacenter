@@ -69,10 +69,17 @@ public enum Qwen38VisionEncoder {
     public static func backend(packagesRoot: URL) -> String {
         guard VisionMetal.shared != nil else { return "unavailable" }
         let sidecar = sidecar(in: packagesRoot)
-        if (try? VisionANEMLP.fromConfiguration(
-            sidecarPath: sidecar, hidden: config.hiddenSize,
-            layerCount: config.depth)) != nil {
-            return "metal+ane-mlp"
+        do {
+            if try VisionANEMLP.fromConfiguration(
+                sidecarPath: sidecar, hidden: config.hiddenSize,
+                layerCount: config.depth) != nil
+            {
+                return "metal+ane-mlp"
+            }
+        } catch {
+            // The tower would throw the same configuration error; report it
+            // instead of claiming a backend that will not be used.
+            return "invalid-config"
         }
         return "metal"
     }

@@ -56,6 +56,11 @@ package final class VisionTower {
         ProcessInfo.processInfo.environment["TTDD_VISION_PROFILE"] == "1"
     private let aneMLP: VisionANEMLP?
     private let aneLayerLimit: Int
+    /// Set when a default (non-explicit) ANE MLP call faults; the remaining
+    /// blocks of this tower then use the Metal MLP.
+    private var aneFaulted = false
+    /// Number of blocks that fell back from the ANE MLP to Metal.
+    package private(set) var aneFallbackBlocks = 0
 
     /// `forceCPU` is the test-only oracle path. Production callers use the
     /// default and fail closed without a Metal device.
@@ -74,7 +79,7 @@ package final class VisionTower {
             forceCPU || forceMetalMLP
             ? nil : try VisionANEMLP.fromConfiguration(
                 sidecarPath: store.path, hidden: config.hiddenSize,
-                layerCount: config.depth)
+                layerCount: config.depth, sidecarHeaderSHA256: store.headerSHA256)
         let rawLimit = ProcessInfo.processInfo.environment["TTDD_VISION_ANE_LAYER_LIMIT"]
         self.aneLayerLimit = min(
             config.depth, max(0, rawLimit.flatMap(Int.init) ?? config.depth))
@@ -334,14 +339,30 @@ package final class VisionTower {
             tick = now
         }
         let contracted: [Float]
-        if let aneMLP, layer < aneLayerLimit {
+        var aneRows: [Float]?
+        if let aneMLP, layer < aneLayerLimit, !aneFaulted {
             let start = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
-            contracted = try aneMLP.forward(normed2, tokens: tokens, layer: layer)
+            do {
+                aneRows = try aneMLP.forward(normed2, tokens: tokens, layer: layer)
+            } catch {
+                // An explicit ANE request must fail; the default backend keeps
+                // the media request alive on the Metal MLP instead.
+                if aneMLP.explicit { throw error }
+                aneFaulted = true
+                print("[VISION-ANE] \(error); falling back to Metal MLP from layer \(layer)")
+                fflush(stdout)
+            }
             if profileEnabled {
                 let now = DispatchTime.now().uptimeNanoseconds
                 profile.aneMLPNanoseconds &+= now &- start
                 tick = now
             }
+        }
+        if aneMLP != nil, layer < aneLayerLimit, aneRows == nil {
+            aneFallbackBlocks += 1
+        }
+        if let aneRows {
+            contracted = aneRows
         } else {
             let expanded = try linear(
                 normed2, rows: tokens, columns: config.hiddenSize,

@@ -46,6 +46,16 @@ for the record: the 1e-4 feature-parity gate is not met.
   harness; `tools/serve_ab.sh` now accepts `TTDD_AB_BODY_FILE` for arbitrary
   multimodal chat requests. Backend selection precedence and the default
   fallback are unit-tested.
+- Runtime validation is fail-closed. `TTDD_VISION_ANE_ROWS` must parse to an
+  integer in `1...VisionTower.maximumTokens`; activations outside the finite
+  FP16 range and non-finite ANE outputs are rejected; compiled models are
+  checked for the configured shape and, when stamped, the layer, row count and
+  source-sidecar header SHA-256. `tools/export_vision_ane_mlp.py` stamps those
+  bindings into each model and `VisionWeightStore` exposes the sidecar header
+  digest. An explicit `TTDD_VISION_BACKEND=ane` request propagates these faults.
+  With the default request, a fault switches the remaining vision blocks to
+  Metal, increments `aneFallbackBlocks`, and keeps the request alive; the opt-in
+  parity harness requires that count to remain zero.
 
 All 27 models passed the strict `MLComputePlan` all-`.neuralEngine` check
 (11 executable operations each, zero non-ANE operations). First-load latency

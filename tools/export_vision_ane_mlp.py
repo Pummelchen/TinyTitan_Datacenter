@@ -13,6 +13,7 @@ for placement/performance probes or all 27 layers for a full vision arm.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import pathlib
 import struct
@@ -27,16 +28,27 @@ INTERMEDIATE = 4304
 
 
 def read_safetensors(path: pathlib.Path):
+    """Return (header, data, header_sha256). The digest covers the raw JSON
+    header bytes, matching `VisionWeightStore.headerSHA256` in the runtime."""
     with path.open("rb") as handle:
         header_size = struct.unpack("<Q", handle.read(8))[0]
-        header = json.loads(handle.read(header_size).decode("utf-8"))
+        header_bytes = handle.read(header_size)
+        if len(header_bytes) != header_size:
+            raise ValueError("truncated safetensors header")
+        header = json.loads(header_bytes.decode("utf-8"))
         data = memoryview(handle.read())
-    return header, data
+    return header, data, hashlib.sha256(header_bytes).hexdigest()
 
 
 def tensor(header, data, name: str) -> np.ndarray:
+    # The runtime resolves both stripped (`blocks.N...`) and checkpoint
+    # (`model.visual.blocks.N...`) names; accept the same two spellings.
+    if name not in header and name.startswith("model.visual."):
+        name = name[len("model.visual."):]
     entry = header[name]
     start, end = entry["data_offsets"]
+    if not (0 <= start <= end <= len(data)):
+        raise ValueError(f"tensor {name} data offsets out of range")
     shape = entry["shape"]
     raw = data[start:end]
     if entry["dtype"] == "BF16":
@@ -104,8 +116,15 @@ def main() -> int:
         raise SystemExit("rows must be positive")
     if args.output.exists():
         raise SystemExit(f"output already exists: {args.output}")
-    header, data = read_safetensors(args.sidecar)
+    header, data, header_sha256 = read_safetensors(args.sidecar)
     model = build_model(header, data, args.layer, args.rows)
+    # Bind the artifact to its layer, row chunk and source sidecar; the runtime
+    # rejects a model whose stamps do not match (VisionANEMLP.checkBinding).
+    model.user_defined_metadata.update({
+        "ttdd.vision.layer": str(args.layer),
+        "ttdd.vision.rows": str(args.rows),
+        "ttdd.vision.sidecarHeaderSHA256": header_sha256,
+    })
     args.output.parent.mkdir(parents=True, exist_ok=True)
     model.save(str(args.output))
     print(f"wrote {args.output}")
