@@ -8,6 +8,8 @@ Current state: `main` as of 2026-12-12 (the promoted-bf16 dispatch layer landed 
 
 ## Current (V3 — 2026-11-29)
 
+- **[ANE lookahead prefetch — research (2026-12-16)](2026-12-16-ane-lookahead-prefetch-research.md)** and **[implementation plan](2026-12-16-ane-lookahead-prefetch-implementation-plan.md)** — proposal (not implemented): use the ANE/GPU as an output-invariant expert-route predictor that stages prefill/decode expert reads into L2 ahead of demand; Phase 0 oracle measurements gate all work.
+
 - **[ANE decode proof-of-concept (2026-12-16)](2026-12-16-ane-decode-poc.md)** — decode profile, batch-1 shared-expert ANE/GPU timings, and the fused-shared overlap schedule; no decode integration is recommended.
 - **[OpenCode CLI qualification (2026-12-12)](2026-12-12-opencode-cli-qualification.md)** — end-to-end 6,571-token agent prompt (518.9 s prefill, 9,750 tokens at 6.30 tok/s, 10 chapters, no `<think>` leak) and the required `chunkTimeout: false` provider setting.
 - **[Sampling across a sharded vocabulary (2026-12-12)](2026-12-12-sampling.md)** — how temperature/top-p/top-k/penalties/logit_bias became real: per-rank local top-k, a fixed-width ring all-gather, a stateless seeded draw so all four ranks pick the same token, a kind-2 control frame for `serve`, and the untouched greedy path the reference gate measures.
