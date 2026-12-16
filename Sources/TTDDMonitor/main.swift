@@ -300,7 +300,7 @@ func runMonitor(_ options: MonitorOptions) throws {
         updateHistories(displays: displays, histories: &histories, options: options)
 
         let size = terminal.size()
-        var lines = MonitorRenderer.render(
+        let lines = MonitorRenderer.render(
             nodes: displays,
             histories: histories,
             columns: size.columns,
