@@ -287,6 +287,10 @@ public struct DistributedBackendExecution: Sendable {
     }
 }
 
+private final class LookaheadBackendBox: @unchecked Sendable {
+    weak var backend: DistributedBackend?
+}
+
 public final class DistributedBackend: DistributedLayerBackend, DistributedRoutedActivationObserving {
     public let rank: Rank
     public private(set) var timingLedger: [DistributedBackendLedgerEntry] = []
@@ -1137,10 +1141,12 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             let workers = max(1, Int(ProcessInfo.processInfo.environment["TTDD_LOOKAHEAD_WORKERS"] ?? "2") ?? 2)
             let maxQueued = max(1, Int(ProcessInfo.processInfo.environment["TTDD_LOOKAHEAD_MAX_QUEUED"] ?? "512") ?? 512)
             let maxInflight = max(1, Int(ProcessInfo.processInfo.environment["TTDD_LOOKAHEAD_MAX_INFLIGHT"] ?? "4") ?? 4)
+            let box = LookaheadBackendBox()
+            box.backend = self
             self.lookaheadStager = LookaheadStager(
                 l2: l2,
-                readerFor: { [weak self] key in self?.makeLookaheadReadPlan(for: key) },
-                isResident: { [weak self] key in self?.isLookaheadResident(key) ?? false },
+                readerFor: { [box] key in box.backend?.makeLookaheadReadPlan(for: key) },
+                isResident: { [box] key in box.backend?.isLookaheadResident(key) ?? false },
                 workers: workers,
                 maxQueued: maxQueued,
                 maxInflight: maxInflight
