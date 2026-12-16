@@ -5,6 +5,25 @@ enum MonitorView: String, Sendable {
     case history = "HISTORY"
 }
 
+enum MonitorTheme: String, Sendable {
+    case color
+    case neonGreen
+
+    var terminalBackgroundEscape: String {
+        switch self {
+        case .color: return "\u{1B}[48;2;9;15;23m"
+        case .neonGreen: return "\u{1B}[48;2;0;0;0m"
+        }
+    }
+
+    var terminalWindowBackgroundEscape: String {
+        switch self {
+        case .color: return "\u{1B}]11;#090F17\u{1B}\\"
+        case .neonGreen: return "\u{1B}]11;#000000\u{1B}\\"
+        }
+    }
+}
+
 enum HistoryMetric: String, CaseIterable, Sendable {
     case pcpu
     case ecpu
@@ -36,6 +55,7 @@ struct MonitorRenderOptions {
     let view: MonitorView
     let historyMetric: HistoryMetric
     let aneMaxGBs: Double
+    let theme: MonitorTheme
 }
 
 struct NodeDisplay {
@@ -210,6 +230,8 @@ enum MonitorRenderer {
             + MonitorANSI.paint("Reset", MonitorPalette.text)
             + "    " + MonitorANSI.paint("[q]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Quit", MonitorPalette.text)
+            + "    " + MonitorANSI.paint("[t]", MonitorPalette.headerLabel) + " "
+            + MonitorANSI.paint("Theme", MonitorPalette.text)
         let footerRight = MonitorANSI.paint("TB4 polling • Wi-Fi disabled", MonitorPalette.secondary)
         let footer = fit(leftRight(footerLeft, footerRight, width: width), width: width)
 
@@ -241,7 +263,9 @@ enum MonitorRenderer {
             lines.append(contentsOf: Array(repeating: "", count: targetRows - lines.count))
         }
         lines = Array(lines.prefix(targetRows))
-        if !options.color {
+        if options.color && options.theme == .neonGreen {
+            lines = lines.map { applyNeonGreenTheme($0) }
+        } else if !options.color {
             lines = lines.map { stripANSI($0) }
         }
         let leftMargin = String(repeating: " ", count: margin)
@@ -854,6 +878,80 @@ enum MonitorRenderer {
             }
         }
         return String(output)
+    }
+
+    private static func applyNeonGreenTheme(_ line: String) -> String {
+        let scalars = Array(line.unicodeScalars)
+        var output = String.UnicodeScalarView()
+        let escape = Unicode.Scalar(0x1B)!
+        let leftBracket = Unicode.Scalar(0x5B)!
+        let terminator = Unicode.Scalar(0x6D)!
+        var index = 0
+        while index < scalars.count {
+            guard scalars[index] == escape, index + 1 < scalars.count,
+                scalars[index + 1] == leftBracket
+            else {
+                output.append(scalars[index])
+                index += 1
+                continue
+            }
+            var end = index + 2
+            while end < scalars.count, scalars[end] != terminator {
+                end += 1
+            }
+            guard end < scalars.count else {
+                output.append(scalars[index])
+                index += 1
+                continue
+            }
+            var parameterView = String.UnicodeScalarView()
+            for scalar in scalars[(index + 2)..<end] {
+                parameterView.append(scalar)
+            }
+            let parameters = String(parameterView).split(separator: ";").map(String.init)
+            if parameters.count >= 5,
+                ["38", "48", "58"].contains(parameters[0]),
+                parameters[1] == "2",
+                let red = Int(parameters[2]),
+                let green = Int(parameters[3]),
+                let blue = Int(parameters[4]),
+                let mapped = neonGreenColor(red: red, green: green, blue: blue)
+            {
+                let replacement =
+                    "\u{1B}[\(parameters[0]);2;\(mapped.r);\(mapped.g);\(mapped.b)m"
+                for scalar in replacement.unicodeScalars {
+                    output.append(scalar)
+                }
+            } else {
+                for scalar in scalars[index...end] {
+                    output.append(scalar)
+                }
+            }
+            index = end + 1
+        }
+        return String(output)
+    }
+
+    private static func neonGreenColor(red: Int, green: Int, blue: Int) -> MonitorRGB? {
+        switch (red, green, blue) {
+        case (16, 22, 36): return MonitorRGB(r: 0, g: 0, b: 0)
+        case (48, 56, 72): return MonitorRGB(r: 27, g: 122, b: 53)
+        case (169, 178, 203): return MonitorRGB(r: 57, g: 255, b: 20)
+        case (155, 173, 193): return MonitorRGB(r: 34, g: 197, b: 94)
+        case (236, 238, 242): return MonitorRGB(r: 125, g: 255, b: 138)
+        case (229, 231, 240): return MonitorRGB(r: 57, g: 255, b: 20)
+        case (149, 157, 172): return MonitorRGB(r: 34, g: 197, b: 94)
+        case (159, 166, 175): return MonitorRGB(r: 31, g: 157, b: 74)
+        case (127, 162, 207): return MonitorRGB(r: 57, g: 255, b: 20)
+        case (146, 233, 163): return MonitorRGB(r: 57, g: 255, b: 20)
+        case (84, 225, 240): return MonitorRGB(r: 24, g: 255, b: 160)
+        case (77, 196, 185): return MonitorRGB(r: 0, g: 230, b: 118)
+        case (206, 175, 241): return MonitorRGB(r: 124, g: 255, b: 196)
+        case (244, 199, 113): return MonitorRGB(r: 180, g: 255, b: 92)
+        case (85, 91, 103): return MonitorRGB(r: 18, g: 53, b: 31)
+        case (240, 140, 140): return MonitorRGB(r: 255, g: 77, b: 77)
+        default: return nil
+        }
     }
 
     private static func visibleWidth(_ text: String) -> Int {

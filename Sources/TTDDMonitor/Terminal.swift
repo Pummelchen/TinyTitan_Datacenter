@@ -2,9 +2,9 @@ import Darwin
 import Foundation
 
 final class Terminal {
-    static let blackBackground = "\u{1B}[48;2;9;15;23m"
-    private static let blackTerminalBackground = "\u{1B}]11;#090F17\u{1B}\\"
     private static let resetTerminalBackground = "\u{1B}]111\u{1B}\\"
+    private var backgroundColor = "\u{1B}[48;2;9;15;23m"
+    private var terminalBackgroundColor = "\u{1B}]11;#090F17\u{1B}\\"
     private var originalTermios = termios()
     private var active = false
     private let isTTY = isatty(STDIN_FILENO) == 1
@@ -26,8 +26,8 @@ final class Terminal {
         }
         active = true
         write(
-            "\u{1B}[?1049h\u{1B}[?25l" + Terminal.blackBackground
-                + Terminal.blackTerminalBackground + "\u{1B}[2J\u{1B}[H")
+            "\u{1B}[?1049h\u{1B}[?25l" + backgroundColor
+                + terminalBackgroundColor + "\u{1B}[2J\u{1B}[H")
     }
 
     func leave() {
@@ -44,6 +44,19 @@ final class Terminal {
         leave()
     }
 
+    func setBackground(backgroundColor: String, windowBackground: String) {
+        guard backgroundColor != self.backgroundColor
+            || windowBackground != self.terminalBackgroundColor
+        else {
+            return
+        }
+        self.backgroundColor = backgroundColor
+        self.terminalBackgroundColor = windowBackground
+        if active {
+            write(windowBackground)
+        }
+    }
+
     func size() -> (columns: Int, rows: Int) {
         var window = winsize()
         if ioctl(STDOUT_FILENO, TIOCGWINSZ, &window) == 0,
@@ -54,7 +67,7 @@ final class Terminal {
     }
 
     func draw(lines: [String]) {
-        let frame = Terminal.blackBackground + "\u{1B}[H" + lines.joined(separator: "\u{1B}[K\r\n") + "\u{1B}[K\u{1B}[J"
+        let frame = backgroundColor + "\u{1B}[H" + lines.joined(separator: "\u{1B}[K\r\n") + "\u{1B}[K\u{1B}[J"
         write(frame)
     }
 
