@@ -51,23 +51,25 @@ the GPU shared stage.
 ### Overlap scheduling
 
 One layer, rank 0, real package weights and real routed-expert slices, ten
-routes, batch 1:
+routes, batch 1. The authoritative comparison is interleaved and paired: three
+rounds, ten iterations per arm per round, alternating baseline/ANE order.
 
-| Schedule | per layer |
-| --- | ---: |
-| GPU routed + shared in one command buffer (baseline) | **0.3360 ms** |
-| GPU routed only | 0.2815 ms |
-| Fused ANE gate/up/scalar only | 0.0632 ms |
-| GPU shared SwiGLU/down only | 0.1250 ms |
-| Naive split command-buffer overlap | 0.4313 ms |
-| One command buffer with host-event wait for ANE | **0.3480 ms** |
+| Paired measurement | Round 1 | Round 2 | Round 3 |
+| --- | ---: | ---: | ---: |
+| GPU routed + shared in one command buffer | 0.2746 ms | 0.2786 ms | 0.2800 ms |
+| One command buffer with host-event wait for ANE | 0.3423 ms | 0.3371 ms | 0.3385 ms |
+| Paired delta (ANE - baseline) | +0.0677 ms | +0.0585 ms | +0.0585 ms |
 
-The one-command-buffer schedule keeps parity (max abs diff 0.000004) but is
-**0.012 ms/layer slower** than the GPU baseline, about +0.58 ms/token if scaled
-to all 48 layers. The naive split schedule is much worse. The overlap hypothesis
-is therefore not a win: the GPU's combined routed+shared path already hides
-the shared stage well, while the ANE prediction and host-event handoff cost
-about as much as the GPU shared work they would replace.
+The ANE schedule loses in all three paired rounds, by **0.0585–0.0677 ms/layer**
+(about 2.8–3.2 ms/token if scaled to 48 layers). Parity is exact at this level
+(max abs diff 0.000004 against the GPU baseline). An earlier unpaired run had
+the two arms nearly equal (baseline 0.3275, ANE 0.3231 ms/layer), which is why
+the interleaved paired measurement is the one used for the verdict; the naive
+split command-buffer schedule in that run was worse (0.4001 ms/layer).
+
+The overlap hypothesis is therefore not a win: the GPU's combined routed+shared
+path already hides the shared stage well, while the ANE prediction and
+host-event handoff cost more than the GPU shared work they would replace.
 
 ### Dense QSA/GDN projections
 

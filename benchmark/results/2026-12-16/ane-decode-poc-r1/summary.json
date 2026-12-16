@@ -95,16 +95,34 @@
       0.2388
     ]
   },
-  "conclusion": "The fused shared ANE path is numerically valid against the GPU decode reference (max diff 0.000004) but does not improve the layer: even a one-command-buffer schedule with a host event overlap is 0.348 ms versus the GPU baseline 0.336 ms per layer. The naive split-command-buffer schedule is much worse (0.431 ms). Dense QSA/GDN unfused projections are too slow, and the LM head has only a 1.97 ms/token GPU stage with no overlap opportunity.",
+  "conclusion": "The fused shared ANE path is numerically valid against the GPU decode reference (max diff 0.000004) but does not improve the layer. In interleaved paired rounds the GPU baseline was 0.2746-0.2800 ms/layer while the one-command-buffer ANE schedule was 0.3371-0.3423 ms/layer (deltas +0.0585 to +0.0677 ms/layer; all rounds slower). A naive split schedule was worse still. Dense QSA/GDN unfused projections are too slow, and the LM head has only a 1.97 ms/token GPU stage with no same-token overlap opportunity.",
   "overlap_schedule": {
-    "gpu_baseline_ms": 0.336,
-    "gpu_routed_only_ms": 0.2815,
-    "fused_ane_ms": 0.0632,
-    "gpu_shared_down_ms": 0.125,
-    "naive_split_overlap_ms": 0.4313,
-    "one_command_buffer_ane_ms": 0.348,
-    "one_command_buffer_delta_ms_per_layer": 0.011999999999999955,
-    "one_command_buffer_delta_ms_per_token_x48": 0.5759999999999978,
-    "gpu_parity_max_diff": 4e-06
+    "paired_rounds": 3,
+    "iterations_per_arm_per_round": 10,
+    "order": "alternating baseline/ANE and ANE/baseline",
+    "gpu_baseline_ms_by_round": [
+      0.2746,
+      0.2786,
+      0.28
+    ],
+    "one_command_buffer_ane_ms_by_round": [
+      0.3423,
+      0.3371,
+      0.3385
+    ],
+    "paired_delta_ms_by_round": [
+      0.0677,
+      0.0585,
+      0.0585
+    ],
+    "gpu_parity_max_diff": 4e-06,
+    "earlier_unpaired": {
+      "gpu_baseline_ms": 0.3275,
+      "one_command_buffer_ane_ms": 0.3231,
+      "naive_split_overlap_ms": 0.4001,
+      "routed_only_ms": 0.2793,
+      "ane_ms": 0.0639,
+      "shared_down_ms": 0.1206
+    }
   }
 }
