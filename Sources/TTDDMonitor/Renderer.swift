@@ -913,17 +913,22 @@ enum MonitorRenderer {
                 ["38", "48", "58"].contains(parameters[0]),
                 parameters[1] == "2"
             {
-                // The classic monitor theme is strictly two colors: the
-                // terminal/card background is black and every foreground,
-                // rule, border and gauge uses the same neon green.
-                let mapped = parameters[0] == "48"
-                    ? MonitorRGB(r: 0, g: 0, b: 0)
-                    : MonitorRGB(r: 57, g: 255, b: 20)
-                let replacement =
-                    "\u{1B}[\(parameters[0]);2;\(mapped.r);\(mapped.g);\(mapped.b)m"
+                // The classic monitor theme is strictly two palette colors:
+                // background black and foreground ANSI bright green. Using
+                // the terminal palette (rather than truecolor shades) keeps
+                // every character, rule and gauge at one green intensity.
+                let replacement: String
+                switch parameters[0] {
+                case "48": replacement = "\u{1B}[40m"
+                case "38": replacement = "\u{1B}[92m"
+                default: replacement = "\u{1B}[58;5;10m"
+                }
                 for scalar in replacement.unicodeScalars {
                     output.append(scalar)
                 }
+            } else if parameters == ["1"] {
+                // The old minimal monitor was not bold; drop bold-on so
+                // titles and gauge values do not acquire a second intensity.
             } else {
                 for scalar in scalars[index...end] {
                     output.append(scalar)
