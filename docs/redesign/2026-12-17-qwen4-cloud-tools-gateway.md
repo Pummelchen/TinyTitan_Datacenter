@@ -32,6 +32,9 @@ adds an explicitly configured bridge. With a key present, requests that use a
 hosted tool or name the configured cloud model are forwarded to Qwen Cloud;
 ordinary local-model requests never leave the cluster.
 
+Node1 package/runtime requirements for this gateway and for client-side tool
+execution are audited in [Node1 LLM tooling prerequisites](2026-12-17-node1-llm-tooling-prerequisites.md).
+
 ### Configuration
 
 | Variable | Meaning | Default |
