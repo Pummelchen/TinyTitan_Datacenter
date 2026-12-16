@@ -563,8 +563,7 @@ enum MonitorRenderer {
         let detail = swapDetail(display: display)
         let lead = inner >= 62 ? " " : ""
         return fit(
-            lead + MonitorANSI.paint(
-                fit("Swap", width: tokenLabelWidth), MonitorPalette.text)
+            lead + MonitorANSI.paint("Swap ", MonitorPalette.text)
                 + MonitorANSI.paint(detail, MonitorPalette.text),
             width: inner)
     }
