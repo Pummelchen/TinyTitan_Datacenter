@@ -12,7 +12,7 @@ enum MonitorTheme: String, Sendable {
     var terminalBackgroundEscape: String {
         switch self {
         case .color: return "\u{1B}[48;2;9;15;23m"
-        case .neonGreen: return "\u{1B}[40m"
+        case .neonGreen: return "\u{1B}[48;2;0;0;0m"
         }
     }
 
@@ -913,15 +913,14 @@ enum MonitorRenderer {
                 ["38", "48", "58"].contains(parameters[0]),
                 parameters[1] == "2"
             {
-                // The classic monitor theme is strictly two palette colors:
-                // background black and foreground ANSI bright green. Using
-                // the terminal palette (rather than truecolor shades) keeps
-                // every character, rule and gauge at one green intensity.
+                // The classic monitor theme is strictly two truecolor values:
+                // black background and one neon green foreground. Truecolor
+                // avoids macOS Terminal's repeated ANSI-palette redraw flash.
                 let replacement: String
                 switch parameters[0] {
-                case "48": replacement = "\u{1B}[40m"
-                case "38": replacement = "\u{1B}[92m"
-                default: replacement = "\u{1B}[58;5;10m"
+                case "48": replacement = "\u{1B}[48;2;0;0;0m"
+                case "38": replacement = "\u{1B}[38;2;57;255;20m"
+                default: replacement = "\u{1B}[58;2;57;255;20m"
                 }
                 for scalar in replacement.unicodeScalars {
                     output.append(scalar)
