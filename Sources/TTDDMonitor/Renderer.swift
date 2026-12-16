@@ -180,10 +180,9 @@ enum MonitorRenderer {
         let margin = columns >= 100 ? 2 : (columns >= 80 ? 1 : 0)
         let width = max(20, columns - margin * 2 - (margin == 0 ? 1 : 0))
         let gap = width >= 90 ? 2 : 1
-        let headerHeight = 5
+        let headerHeight = 6
         let footerHeight = 4
-        let interPanelGap = 1
-        let panelArea = max(0, rows - headerHeight - footerHeight - interPanelGap)
+        let panelArea = max(0, rows - headerHeight - footerHeight)
         let topHeight = max(2, (panelArea + 1) / 2)
         let bottomHeight = max(2, panelArea - topHeight)
         let leftWidth = max(4, (width - gap) / 2)
@@ -244,13 +243,13 @@ enum MonitorRenderer {
             "",
             subheader,
             rule,
+            "",
         ]
         lines.append(contentsOf: combinedRow(
             panel(for: 0, height: topHeight, width: leftWidth),
             panel(for: 1, height: topHeight, width: rightWidth),
             height: topHeight
         ))
-        lines.append("")
         lines.append(contentsOf: combinedRow(
             panel(for: 2, height: bottomHeight, width: leftWidth),
             panel(for: 3, height: bottomHeight, width: rightWidth),
