@@ -42,6 +42,15 @@ monitor rather than the default dotted `░` cells. No red, amber, or truecolor
 green shades remain. Pressing `t` again returns to the truecolor theme. The
 footer advertises the key as `[t] Theme`.
 
+The renderer keeps a previous-frame snapshot in `Terminal`; after the first
+frame it emits only lines whose content changed, so the one-second refresh does
+not repaint unchanged card borders, rules, labels, or blank rows. Each partial
+or full update is wrapped in DEC synchronized-output markers (ignored by
+terminals that do not support mode 2026). A theme switch or terminal background
+change invalidates the snapshot and forces one full repaint. This avoids the
+full-screen flash that macOS Terminal showed when the plain black/green theme
+was redrawn every second.
+
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
 or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v19`, with
 the live dot, `N/4 ONLINE` and poll interval at the right; the second rule
