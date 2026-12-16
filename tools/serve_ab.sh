@@ -5,6 +5,8 @@
 #   <label>       evidence tag; logs land in benchmark-results/<label>-rank<r>.log on each node
 #   [max-tokens]  generated tokens (default 128)
 #   [ENV=VALUE]   extra environment applied to every rank, e.g. TTDD_MISS_EARLY_PF=1
+# Set TTDD_AB_TWICE=1 in the caller environment to send a second, warm request
+# before the ranks are stopped. Both requests use the same body.
 #
 # Starts the four ranks, waits for readiness, sends the canonical benchmark prompt,
 # captures the response and the TP4 fast-audit line, then stops the ranks. A launch,
@@ -122,6 +124,23 @@ for _ in {1..60}; do
   sleep 5
 done
 [[ $fast == 1 ]] || { echo "no TP4-FAST line; run did not complete cleanly" >&2; exit 1 }
+
+if [[ -n ${TTDD_AB_TWICE:-} ]]; then
+  fast_before=$(ssh -o BatchMode=yes node1 "grep -c 'TP4-FAST' \$HOME/Downloads/TTDD/benchmark-results/$LABEL-rank0.log")
+  echo "== warm request =="
+  ssh -o BatchMode=yes node1 "curl -s -X POST http://127.0.0.1:8080$ENDPOINT -H 'Content-Type: application/json' -d '$BODY' > \$HOME/Downloads/TTDD/benchmark-results/$LABEL-warm-response.json"
+  ssh -o BatchMode=yes node1 "python3 -c '$HASH_CMD' \$HOME/Downloads/TTDD/benchmark-results/$LABEL-warm-response.json"
+  warm_fast=0
+  for _ in {1..60}; do
+    now=$(ssh -o BatchMode=yes node1 "grep -c 'TP4-FAST' \$HOME/Downloads/TTDD/benchmark-results/$LABEL-rank0.log")
+    if [[ $now -gt $fast_before ]]; then
+      warm_fast=1
+      break
+    fi
+    sleep 5
+  done
+  [[ $warm_fast == 1 ]] || { echo "no second TP4-FAST line; warm request did not complete cleanly" >&2; exit 1; }
+fi
 
 echo "== stop ranks (run complete) =="
 cleanup_required=0

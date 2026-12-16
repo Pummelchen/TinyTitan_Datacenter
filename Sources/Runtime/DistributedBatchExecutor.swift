@@ -108,7 +108,9 @@ public final class DistributedBatchExecutor {
     private let prefetcher = PredictivePrefetcher()
     private let prefillRouteRecorder: PrefillRouteRecorder?
     private let prefillRouteOracle: PrefillRouteOracle?
+    private let prefillPredictionRecorder: PrefillPredictionRecorder?
     private var oracleBatchIndex = -1
+    private var predictionBatchIndex = -1
 
     public init(
         backend: DistributedBackend,
@@ -138,11 +140,25 @@ public final class DistributedBatchExecutor {
         } else {
             self.prefillRouteOracle = nil
         }
+        if let predictionPath = ProcessInfo.processInfo.environment["TTDD_PREFILL_PRED_DUMP"],
+            !predictionPath.isEmpty
+        {
+            let root = FileManager.default.homeDirectoryForCurrentUser
+                .appending(path: "Downloads/TTDD", directoryHint: .isDirectory)
+            self.prefillPredictionRecorder = try? PrefillPredictionRecorder(
+                root: root, path: predictionPath, rank: backend.rank)
+        } else {
+            self.prefillPredictionRecorder = nil
+        }
     }
 
     /// Flush buffered prefill route records after a request has completed.
     public func flushPrefillRouteRecord() throws {
         try prefillRouteRecorder?.flush()
+    }
+
+    public func flushPrefillPredictionDump() throws {
+        try prefillPredictionRecorder?.flush()
     }
 
     public func executeLayerBatch(
@@ -838,6 +854,16 @@ public final class DistributedBatchExecutor {
             prefillRouteRecorder?.record(layer: layer, startPosition: startPosition, routes: allRoutes)
             if prefillRouteOracle != nil, layer == 0 {
                 oracleBatchIndex += 1
+            }
+            if let predictionRecorder = prefillPredictionRecorder, batchSize >= 2 {
+                if layer == 0 { predictionBatchIndex += 1 }
+                if layer + 1 < 48 {
+                    let logits = try backend.prefillLookaheadLogits(
+                        targetLayer: layer + 1, batchSize: batchSize)
+                    predictionRecorder.record(
+                        batchIndex: predictionBatchIndex, layer: layer + 1,
+                        startPosition: startPosition, logits: logits)
+                }
             }
             let oracleKeys =
                 prefillRouteOracle?.union(batchIndex: oracleBatchIndex, layer: layer + 1) ?? []

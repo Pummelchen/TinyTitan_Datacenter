@@ -3095,6 +3095,32 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         }
     }
 
+    /// Runs router(layer+1) on the current layer's MLP input and returns its
+    /// logits. Diagnostic/dump-only predictor measurement; it does not stage or
+    /// consume experts.
+    internal func prefillLookaheadLogits(targetLayer: Int, batchSize: Int) throws -> [[Float]] {
+        guard targetLayer >= 0, targetLayer < 48,
+            batchSize > 0, batchSize <= Self.maxBatchTokens
+        else {
+            throw DistributedBackendError.invalidShape("prefillLookaheadLogits")
+        }
+        let handles = try ensureDecodeMLPHandles(layer: targetLayer)
+        let pb = try ensurePrefillBatchScratchBuffers()
+        try gpu("prefill.lookahead_router") { command in
+            try encodeDenseGEMM(
+                isBF16: handles.routerIsBF16, commandBuffer: command,
+                weights: handles.routerWeight, x: pb.hcOut, y: pb.routerOut,
+                rows: 512, cols: configuration.hiddenDim, tokenCount: batchSize
+            )
+        }
+        let pointer = pb.routerOut.contents().bindMemory(
+            to: Float.self, capacity: batchSize * 512)
+        return (0..<batchSize).map { token in
+            let base = token * 512
+            return (0..<512).map { Float(pointer[base + $0]) }
+        }
+    }
+
     // MARK: - Fused ANE/GPU token pipeline
 
     public var canUseFusedTokenPipeline: Bool {

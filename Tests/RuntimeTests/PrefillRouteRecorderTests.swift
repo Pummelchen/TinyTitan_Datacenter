@@ -39,9 +39,18 @@ final class PrefillRouteRecorderTests: XCTestCase {
         let records = try lines.map { try decoder.decode(PrefillRouteRecord.self, from: Data($0)) }
         XCTAssertEqual(records[0], PrefillRouteRecord(
             request: "request-a", batchIndex: 0, layer: 0, startPosition: 0,
-            tokens: [[3, 4], [4]]))
+            tokens: [[3, 4], [4]], weights: [[0.5, 0.5], [1.0]]))
         XCTAssertEqual(records[1], PrefillRouteRecord(
             request: "request-a", batchIndex: 0, layer: 1, startPosition: 0,
-            tokens: [[9], [7, 8]]))
+            tokens: [[9], [7, 8]], weights: [[1.0], [0.25, 0.75]]))
+        let oracle = try PrefillRouteOracle(root: root, path: "nested/route.jsonl")
+        XCTAssertEqual(
+            oracle.union(batchIndex: 0, layer: 1),
+            [
+                ExpertKey(layer: 1, expert: 7),
+                ExpertKey(layer: 1, expert: 8),
+                ExpertKey(layer: 1, expert: 9),
+            ])
+        XCTAssertEqual(oracle.union(batchIndex: 0, layer: 2), [])
     }
 }

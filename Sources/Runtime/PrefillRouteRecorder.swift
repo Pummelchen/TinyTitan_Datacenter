@@ -8,6 +8,7 @@ internal struct PrefillRouteRecord: Codable, Equatable, Sendable {
     let layer: Int
     let startPosition: Int
     let tokens: [[Int]]
+    let weights: [[Float]]? = nil
 }
 
 /// Buffers rank-0 prefill routing records and writes one JSONL file at the end
@@ -57,7 +58,8 @@ internal final class PrefillRouteRecorder: @unchecked Sendable {
                 batchIndex: batchIndex,
                 layer: layer,
                 startPosition: startPosition,
-                tokens: routes.map { $0.map(\.expertID) }
+                tokens: routes.map { $0.map(\.expertID) },
+                weights: routes.map { $0.map(\.weight) }
             ))
     }
 
