@@ -1995,7 +1995,7 @@ extension DistributedBackend: DistributedQSAObserving {
         guard B > 0, B <= Self.maxBatchTokens else {
             throw DistributedBackendError.invalidShape("hcReadAndGDNBatch batch")
         }
-        if B == 1 || aneAttentionHCUpAvailable(layer: layer) {
+        if B == 1 {
             var reads: [DistributedHCRead] = []
             reads.reserveCapacity(B)
             var flat = [Float](repeating: 0, count: B * configuration.hiddenDim)
@@ -2124,6 +2124,51 @@ extension DistributedBackend: DistributedQSAObserving {
             for i in 0..<wide { wideDst[base + i] = Float(row[i]) }
         }
 
+        let useANEHCUp = aneAttentionHCUpAvailable(layer: layer)
+        if useANEHCUp {
+            guard try anePartition(layer: layer, stage: .hcAttnUp, chunkWidth: 1) != nil else {
+                throw DistributedBackendError.anePartitionMissing(
+                    layer: layer, stage: ANEPrefillStage.hcAttnUp.rawValue
+                )
+            }
+            try gpu("gdn.hc_attend_down_silu_batch") { command in
+                try MetalOps.encodeHCGroupedRMSNormBatch(
+                    context: context, commandBuffer: command,
+                    wide: pb.wide, gammaBF16: hcNorm, out: pb.attnNorm,
+                    hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams,
+                    batchSize: B, roundToFP16: true
+                )
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: command,
+                    tiles: hcDown, x: pb.attnNorm, y: pb.down,
+                    rows: configuration.hcLowRank, cols: wide, tokenCount: B
+                )
+                try MetalOps.encodeHCSiLUScaleFP16(
+                    context: context, commandBuffer: command,
+                    data: pb.down, count: B * configuration.hcLowRank,
+                    streams: configuration.hcStreams
+                )
+            }
+            let downValues = floats(pb.down, count: B * configuration.hcLowRank)
+            let downInputs = (0..<B).map { token in
+                Array(downValues[
+                    token * configuration.hcLowRank..<((token + 1) * configuration.hcLowRank)
+                ])
+            }
+            let upOutput = try aneHCUpBatch(
+                layer: layer, stage: .hcAttnUp, inputs: downInputs
+            )
+            try copy(upOutput.flatMap { $0 }.map(Float.init), to: pb.mixed)
+            try gpu("gdn.hc_attend_read_mix_batch") { command in
+                try MetalOps.encodeHCReadMixFP16Batch(
+                    context: context, commandBuffer: command,
+                    normalized: pb.attnNorm, mixed: pb.mixed, out: pb.hcOut,
+                    hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams,
+                    batchSize: B
+                )
+            }
+        }
+
         func encodeTokenGDNStep(_ command: MTLCommandBuffer, t: Int) throws {
             guard let blit = command.makeBlitCommandEncoder() else {
                 throw MetalBackendError.encoderCreationFailed
@@ -2196,31 +2241,35 @@ extension DistributedBackend: DistributedQSAObserving {
 
         // CB 1: Batched HC Read + Batched Q/K/V/Z/A/B Q8 GEMMs (1x weight read!) + token 0 GDN state step
         try gpu("gdn.batch_proj_step0") { command in
-            try MetalOps.encodeHCGroupedRMSNormBatch(
-                context: context, commandBuffer: command,
-                wide: pb.wide, gammaBF16: hcNorm, out: pb.attnNorm,
-                hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams,
-                batchSize: B, roundToFP16: true
-            )
-            try MetalOps.encodeInlineQ8GEMM(
-                context: context, commandBuffer: command,
-                tiles: hcDown, x: pb.attnNorm, y: pb.down,
-                rows: configuration.hcLowRank, cols: wide, tokenCount: B
-            )
-            try MetalOps.encodeHCSiLUScaleFP16(
-                context: context, commandBuffer: command,
-                data: pb.down, count: B * configuration.hcLowRank, streams: configuration.hcStreams
-            )
-            try MetalOps.encodeInlineQ8GEMM(
-                context: context, commandBuffer: command,
-                tiles: hcUp, x: pb.down, y: pb.mixed,
-                rows: wide, cols: configuration.hcLowRank, tokenCount: B
-            )
-            try MetalOps.encodeHCReadMixFP16Batch(
-                context: context, commandBuffer: command,
-                normalized: pb.attnNorm, mixed: pb.mixed, out: pb.hcOut,
-                hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams, batchSize: B
-            )
+            if !useANEHCUp {
+                try MetalOps.encodeHCGroupedRMSNormBatch(
+                    context: context, commandBuffer: command,
+                    wide: pb.wide, gammaBF16: hcNorm, out: pb.attnNorm,
+                    hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams,
+                    batchSize: B, roundToFP16: true
+                )
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: command,
+                    tiles: hcDown, x: pb.attnNorm, y: pb.down,
+                    rows: configuration.hcLowRank, cols: wide, tokenCount: B
+                )
+                try MetalOps.encodeHCSiLUScaleFP16(
+                    context: context, commandBuffer: command,
+                    data: pb.down, count: B * configuration.hcLowRank,
+                    streams: configuration.hcStreams
+                )
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: command,
+                    tiles: hcUp, x: pb.down, y: pb.mixed,
+                    rows: wide, cols: configuration.hcLowRank, tokenCount: B
+                )
+                try MetalOps.encodeHCReadMixFP16Batch(
+                    context: context, commandBuffer: command,
+                    normalized: pb.attnNorm, mixed: pb.mixed, out: pb.hcOut,
+                    hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams,
+                    batchSize: B
+                )
+            }
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
                 tiles: fusedInProjBuf.tiles, tilesOffset: 0, x: pb.hcOut, y: gdnBatch.gdnBatchQBuf,
