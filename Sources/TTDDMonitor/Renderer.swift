@@ -537,10 +537,10 @@ enum MonitorRenderer {
         func rateText(_ value: Double) -> String {
             String(format: "%.0f", value)
         }
-        let prefillRate = metrics.map { rateText($0.file.prefillTokPerSec) } ?? "-"
+        let prefillRate = metrics.map { rateText($0.file.prefillTokPerSec) } ?? "0"
         let decodeRate = metrics.flatMap { snapshot in
             snapshot.file.state == "decode" ? rateText(snapshot.file.decodeTokPerSec) : nil
-        } ?? "-"
+        } ?? "0"
         let rateWidth = max(3, max(prefillRate.count, decodeRate.count))
         func line(label: String, rate: String) -> String {
             let labelPart = MonitorANSI.paint(fit(label, width: 8), MonitorPalette.text)
