@@ -11,7 +11,8 @@ The monitor has two switchable views:
   has a `nodeN • LOCAL` or `nodeN • TB4` header and a green `● ONLINE` status,
   followed by GPU, ANE, P-CPU, E-CPU, RAM, SSD, TB4Net, PREFILL, DECODE and
   SWAP rows. At the target 134×38 terminal each card is 14 rows high with ten
-  content rows; additional terminal height is distributed as group gaps after
+  content rows, with bright group-separator rules after ANE, E-CPU, TB4Net
+  and DECODE; additional terminal height is distributed as group gaps after
   ANE, after E-CPU, after TB4Net and before SWAP. P-CPU and E-CPU are
   adjacent. No TTDD state/age row is rendered. PREFILL and DECODE display only
   an integer token rate or `-` with aligned `tok/s` units. Each gauge has 20
@@ -24,7 +25,7 @@ The monitor has two switchable views:
 
 The visual palette is truecolor: global background `#090F17`, card background
 `#101624`, card border `#303848`, summary rules `#A9B2CB`, card rules
-`#6F7688`, primary text `#ECEEF2`/`#E5E7F0`, secondary `#959DAC`, muted
+`#9BADC1`, primary text `#ECEEF2`/`#E5E7F0`, secondary `#959DAC`, muted
 `#9FA6AF`, header labels `#7FA2CF`, green `#92E9A3`, GPU cyan `#54E1F0`,
 ANE/TB4 teal `#4DC4B9`, CPU lavender `#CEAFF1`, RAM/SSD amber `#F4C771`, and
 empty gauge cells `#555B67`. The interactive terminal background is forced to
