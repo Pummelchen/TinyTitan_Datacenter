@@ -26,13 +26,21 @@ if [[ "$BIND_HOST" != "127.0.0.1" && "${TTDD_ALLOW_INSECURE_NETWORK:-0}" != "1" 
 fi
 
 rank=""
+if [[ -n "${TTDD_RANK:-}" ]]; then
+  case "$TTDD_RANK" in
+    0|1|2|3) rank="$TTDD_RANK" ;;
+    *) echo "error: TTDD_RANK must be 0, 1, 2 or 3" >&2; exit 1 ;;
+  esac
+fi
 wifi_ip="$(ipconfig getifaddr en1 2>/dev/null || true)"
-case "$wifi_ip" in
-  10.43.1.103) rank=0 ;;
-  10.43.1.178) rank=1 ;;
-  10.43.0.41)  rank=2 ;;
-  10.43.0.130) rank=3 ;;
-esac
+if [[ -z "$rank" ]]; then
+  case "$wifi_ip" in
+    10.43.1.103) rank=0 ;;
+    10.43.1.178) rank=1 ;;
+    10.43.0.41)  rank=2 ;;
+    10.43.0.130) rank=3 ;;
+  esac
+fi
 
 if [[ -z "$rank" ]]; then
   for iface in en2 en3; do
