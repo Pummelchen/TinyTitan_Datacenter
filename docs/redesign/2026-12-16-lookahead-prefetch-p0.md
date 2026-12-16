@@ -1,5 +1,9 @@
 # ANE lookahead prefetch — Phase 0 go/no-go report (2026-12-16)
 
+> **Follow-up:** the real GPU L+2 predictor was tested and failed; see the
+> [final results](2026-12-16-lookahead-prefetch-results.md). The P2 GO below was
+> the true-route oracle ceiling, not a predictor result.
+
 Phase 0 measurements for the lookahead-prefetch plan. No ANE predictor was
 built. All new runtime behavior is behind opt-in flags; the oracle modes were
 used only for measurement. No Phase 1 production predictor was implemented.
