@@ -160,7 +160,7 @@ final class RoutedHotExpertBenchmarkTests: XCTestCase {
     ) throws -> MTLBuffer {
         let result = try context.makeSharedBuffer(
             byteCount: values.count * MemoryLayout<T>.stride)
-        try values.withUnsafeBytes { raw in
+        values.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             memcpy(result.contents(), base, raw.count)
         }
