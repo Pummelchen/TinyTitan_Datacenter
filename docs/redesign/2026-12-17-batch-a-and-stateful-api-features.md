@@ -106,8 +106,8 @@ boundary, so this is fragmented emission rather than per-token argument decoding
 
 ### Anthropic tool search
 Requests containing `tool_search_tool_regex_20251119` /
-`tool_search_tool_bm25_20251119` entries are accepted. For non-streaming
-requests, TTDD runs the server-side search loop:
+`tool_search_tool_bm25_20251119` entries are accepted. TTDD runs the
+server-side search loop:
 
 - the model initially sees only non-deferred tools plus a synthetic local
   search function; deferred tools are withheld;
@@ -120,9 +120,10 @@ requests, TTDD runs the server-side search loop:
 - the loop is capped at five search rounds and sums usage across the internal
   calls.
 
-Streaming tool-search requests use the compatibility fallback: search-tool
-entries are hidden from the model function list and deferred tools are eagerly
-exposed. They do not emit server search blocks.
+Streaming tool-search requests run the same server-side loop internally and
+then emit the final merged message as Anthropic SSE events, including
+`server_tool_use` / `tool_search_tool_result` blocks. The SSE stream is emitted
+after the loop rather than as each intermediate round executes.
 
 ### Prompt-cache controls
 OpenAI `prompt_cache_options`, `prompt_cache_retention` and
@@ -136,20 +137,21 @@ snapshot prefix cache.
 
 ## Verification
 
-- 17 new tests in `Tests/RuntimeTests/APIFeaturesTests.swift` cover header/query
+- 18 new tests in `Tests/RuntimeTests/APIFeaturesTests.swift` cover header/query
   parsing, Anthropic Models, Responses input tokens and stored-response CRUD,
   Conversations, Message threads, Files/file_id media, Chat storage, strict tool
-  validation, fine-grained fragments, non-streaming search execution, prompt-cache policy
+  validation, fine-grained fragments, search execution, prompt-cache policy
   parsing and control frames.
-- Focused regression suite on node1: 223 tests passed, 0 failures (including
+- Focused regression suite on node1: 224 tests passed, 0 failures (including
   `OpenAIServerTests`, `OpenAIServiceTransportTests`, `QwenCloudGatewayTests`,
   `ServeCommandTests`, parser tests and the distributed mask test).
 - SwiftLint: clean.
 
 ## Known limits / follow-up
 
-- Anthropic tool-search execution is implemented for non-streaming requests;
-  streaming requests still use eager tool loading without server search blocks.
+- Anthropic tool-search execution is implemented for both non-streaming and
+  streaming requests; streaming runs the loop internally and emits SSE after
+  completion rather than streaming each intermediate round.
 - Fine-grained tool streaming still parses complete tool blocks before emitting
   argument fragments; true token-incremental JSON delta assembly is a follow-up.
 - Strict automatic tool-choice validation rejects invalid calls after generation;

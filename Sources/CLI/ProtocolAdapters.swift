@@ -2597,7 +2597,7 @@ extension OpenAIClusterRouter {
                     "thread.type must be 'create' or 'continue'")
             }
         }
-        if allowToolSearch, request.stream != true, request.thread == nil,
+        if allowToolSearch, request.thread == nil,
             let searched = handleAnthropicToolSearchLoop(
                 body: effectiveBody, headers: headers)
         {
@@ -3003,6 +3003,7 @@ extension OpenAIClusterRouter {
             let tools = raw["tools"] as? [[String: Any]],
             let primarySearch = tools.first(where: Self.isAnthropicSearchRawTool)
         else { return nil }
+        let streaming = raw["stream"] as? Bool ?? false
         let searchable = tools.filter { !Self.isAnthropicSearchRawTool($0) }
         let primaryType = primarySearch["type"] as? String ?? ""
         let variant = primaryType.contains("bm25") ? "bm25" : "regex"
@@ -3051,7 +3052,8 @@ extension OpenAIClusterRouter {
                 accumulatedContent.append(contentsOf: content)
                 return Self.anthropicSearchResponse(
                     object, content: accumulatedContent,
-                    inputTokens: inputTokens, outputTokens: outputTokens)
+                    inputTokens: inputTokens, outputTokens: outputTokens,
+                    stream: streaming)
             }
             var nextResults: [[String: Any]] = []
             var discovered: [[String: Any]] = []
@@ -3104,7 +3106,8 @@ extension OpenAIClusterRouter {
             if hasOtherToolUse {
                 return Self.anthropicSearchResponse(
                     object, content: accumulatedContent,
-                    inputTokens: inputTokens, outputTokens: outputTokens)
+                    inputTokens: inputTokens, outputTokens: outputTokens,
+                    stream: streaming)
             }
             messages.append(["role": "assistant", "content": content])
             messages.append(["role": "user", "content": nextResults])
@@ -3119,7 +3122,8 @@ extension OpenAIClusterRouter {
         guard let finalResponse else { return nil }
         return Self.anthropicSearchResponse(
             finalResponse, content: accumulatedContent,
-            inputTokens: inputTokens, outputTokens: outputTokens)
+            inputTokens: inputTokens, outputTokens: outputTokens,
+            stream: streaming)
     }
 
     private static func anthropicSearchFunction(
@@ -3200,7 +3204,7 @@ extension OpenAIClusterRouter {
 
     private static func anthropicSearchResponse(
         _ object: [String: Any], content: [[String: Any]],
-        inputTokens: Int, outputTokens: Int
+        inputTokens: Int, outputTokens: Int, stream: Bool
     ) -> OpenAIHTTPResponse {
         var final = object
         final["content"] = content
@@ -3209,10 +3213,129 @@ extension OpenAIClusterRouter {
             usage["output_tokens"] = outputTokens
             final["usage"] = usage
         }
+        if stream {
+            return anthropicSearchSSE(final)
+        }
         let data =
             (try? JSONSerialization.data(withJSONObject: final, options: [.sortedKeys]))
             ?? Data("{}".utf8)
         return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: data)
+    }
+
+    private static func anthropicSearchSSE(
+        _ message: [String: Any]
+    ) -> OpenAIHTTPResponse {
+        var body = Data()
+        func send(_ event: String, _ fields: [String: Any]) {
+            var object = fields
+            object["type"] = event
+            body.append(protocolSSEFrame(event: event, object: object))
+        }
+        let messageID = message["id"] as? String ?? ""
+        let model = message["model"] as? String ?? ""
+        send(
+            "message_start",
+            [
+                "message": [
+                    "id": messageID, "type": "message", "role": "assistant",
+                    "model": model, "content": [] as [Any],
+                    "stop_reason": NSNull(), "stop_sequence": NSNull(),
+                    "usage": ["input_tokens": 0, "output_tokens": 0]
+                ]
+            ])
+        send("ping", [:])
+        let content = message["content"] as? [[String: Any]] ?? []
+        var index = 0
+        for block in content {
+            let type = block["type"] as? String ?? "text"
+            switch type {
+            case "text":
+                send("content_block_start", [
+                    "index": index,
+                    "content_block": ["type": "text", "text": ""]
+                ])
+                if let text = block["text"] as? String, !text.isEmpty {
+                    send("content_block_delta", [
+                        "index": index,
+                        "delta": ["type": "text_delta", "text": text]
+                    ])
+                }
+            case "thinking":
+                send("content_block_start", [
+                    "index": index,
+                    "content_block": [
+                        "type": "thinking", "thinking": "", "signature": ""
+                    ]
+                ])
+                if let thinking = block["thinking"] as? String, !thinking.isEmpty {
+                    send("content_block_delta", [
+                        "index": index,
+                        "delta": ["type": "thinking_delta", "thinking": thinking]
+                    ])
+                }
+                if let signature = block["signature"] as? String, !signature.isEmpty {
+                    send("content_block_delta", [
+                        "index": index,
+                        "delta": ["type": "signature_delta", "signature": signature]
+                    ])
+                }
+            case "tool_use", "server_tool_use":
+                let isServer = type == "server_tool_use"
+                var start: [String: Any] = [
+                    "type": type,
+                    "id": block["id"] ?? "",
+                    "name": block["name"] ?? ""
+                ]
+                start["input"] = [:] as [String: Any]
+                send("content_block_start", [
+                    "index": index, "content_block": start
+                ])
+                let input = block["input"] ?? [:]
+                let data =
+                    (try? JSONSerialization.data(
+                        withJSONObject: input, options: [.sortedKeys]))
+                    ?? Data("{}".utf8)
+                let json = String(data: data, encoding: .utf8) ?? "{}"
+                if !isServer || !json.isEmpty {
+                    send("content_block_delta", [
+                        "index": index,
+                        "delta": [
+                            "type": "input_json_delta", "partial_json": json
+                        ]
+                    ])
+                }
+            case "tool_search_tool_result":
+                send("content_block_start", [
+                    "index": index,
+                    "content_block": [
+                        "type": type, "tool_use_id": block["tool_use_id"] ?? "",
+                        "content": block["content"] ?? [:]
+                    ]
+                ])
+            default:
+                send("content_block_start", [
+                    "index": index, "content_block": block
+                ])
+            }
+            send("content_block_stop", ["index": index])
+            index += 1
+        }
+        send(
+            "message_delta",
+            [
+                "delta": [
+                    "stop_reason": message["stop_reason"] ?? "end_turn",
+                    "stop_sequence": NSNull()
+                ],
+                "usage": [
+                    "input_tokens": (message["usage"] as? [String: Any])?["input_tokens"] ?? 0,
+                    "output_tokens": (message["usage"] as? [String: Any])?["output_tokens"] ?? 0
+                ]
+            ])
+        send("message_stop", [:])
+        return OpenAIHTTPResponse(
+            statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+            body: body)
     }
 
     // MARK: - Anthropic count_tokens

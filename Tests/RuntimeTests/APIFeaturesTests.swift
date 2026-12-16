@@ -459,6 +459,40 @@ final class APIFeaturesTests: XCTestCase {
             })
     }
 
+    func testStreamingAnthropicToolSearchReturnsSSEWithServerBlocks() throws {
+        var generated = 0
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in
+                generated += 1
+                if generated == 1 {
+                    return ("<tool_call><function=tool_search_local><parameter=pattern>weather</parameter></function></tool_call>", 5, 3)
+                }
+                return ("found weather tool", 5, 3)
+            })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":32,"stream":true,
+             "messages":[{"role":"user","content":"weather"}],
+             "tools":[
+               {"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex"},
+               {"name":"get_weather","description":"weather","defer_loading":true,
+                "input_schema":{"type":"object","properties":{"location":{"type":"string"}},
+                  "required":["location"]}}
+             ]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            headers: ["anthropic-version": "2026-10-21"])
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(response.contentType, "text/event-stream")
+        let text = String(decoding: response.body, as: UTF8.self)
+        XCTAssertTrue(text.contains("\"type\":\"server_tool_use\""))
+        XCTAssertTrue(text.contains("\"type\":\"tool_search_tool_result\""))
+        XCTAssertTrue(text.contains("found weather tool"))
+        XCTAssertTrue(text.contains("message_stop"))
+    }
+
     func testThreadNotFoundReturnsThreadNotFoundCode() throws {
         let router = OpenAIClusterRouter(
             readinessCheck: { true }, generateText: { _, _ in ("ok", 1, 1) })
