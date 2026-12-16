@@ -1137,6 +1137,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         let lookaheadEnabled =
             ProcessInfo.processInfo.environment["TTDD_PREFILL_ORACLE"] != nil
             || ProcessInfo.processInfo.environment["TTDD_PREFILL_LOOKAHEAD"] != nil
+            || ProcessInfo.processInfo.environment["TTDD_DECODE_ORACLE_L2"] != nil
+            || ProcessInfo.processInfo.environment["TTDD_DECODE_LOOKAHEAD"] != nil
         if lookaheadEnabled, let l2 = self.l2VictimCache {
             let workers = max(1, Int(ProcessInfo.processInfo.environment["TTDD_LOOKAHEAD_WORKERS"] ?? "2") ?? 2)
             let maxQueued = max(1, Int(ProcessInfo.processInfo.environment["TTDD_LOOKAHEAD_MAX_QUEUED"] ?? "512") ?? 512)

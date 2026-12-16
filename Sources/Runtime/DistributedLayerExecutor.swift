@@ -300,6 +300,8 @@ public final class DistributedLayerExecutor {
     private let allReduce: any DistributedFP32AllReducing
     private let layout = SlicedExpertLayout()
     private let prefetcher = PredictivePrefetcher()
+    private let decodeRouteRecorder: DecodeRouteRecorder?
+    private let decodeRouteOracle: DecodeRouteOracle?
     /// Predictive expert prefetch depth (Phase B1). Zero preserves the
     /// measurement-qualified demand-only profile; positive values are an
     /// opt-in experiment and must be validated by paired A/B.
@@ -455,6 +457,35 @@ public final class DistributedLayerExecutor {
         self.allReduce = allReduce
         self.cache = cache
         self.observeRoutedActivations = observeRoutedActivations
+        let root = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "Downloads/TTDD", directoryHint: .isDirectory)
+        if let path = ProcessInfo.processInfo.environment["TTDD_DECODE_ROUTE_RECORD"],
+            !path.isEmpty
+        {
+            self.decodeRouteRecorder = try? DecodeRouteRecorder(root: root, path: path, rank: rank)
+        } else {
+            self.decodeRouteRecorder = nil
+        }
+        if let path = ProcessInfo.processInfo.environment["TTDD_DECODE_ORACLE_L2"],
+            !path.isEmpty
+        {
+            self.decodeRouteOracle = try? DecodeRouteOracle(root: root, path: path)
+        } else {
+            self.decodeRouteOracle = nil
+        }
+    }
+
+    private func recordDecodeRoutes(
+        layer: Int, position: Int, routes: [UnshardedRoute]
+    ) {
+        decodeRouteRecorder?.record(layer: layer, position: position, routes: routes)
+        guard let oracle = decodeRouteOracle, layer + 2 < 48,
+            let concrete = backend as? DistributedBackend
+        else { return }
+        concrete.lookaheadStager?.cancelLayersBelow(UInt8(layer))
+        concrete.submitLookahead(
+            oracle.union(position: position, layer: layer + 2),
+            generation: UInt64(position + 1), priority: 2)
     }
 
     public convenience init(
@@ -880,6 +911,7 @@ public final class DistributedLayerExecutor {
                         ticket: ticket, topK: Self.topK, commandBuffer: chunk.commandBuffer
                     )
                     guard routes.count == Self.topK else { throw DistributedLayerError.invalidRouteCount(routes.count) }
+                    recordDecodeRoutes(layer: layer, position: position, routes: routes)
                     let t3 = fa ? DispatchTime.now().uptimeNanoseconds : 0
                     if fa { fastRouterNs &+= t3 &- t2 }
 
@@ -1079,6 +1111,7 @@ public final class DistributedLayerExecutor {
                 )
             }
             guard routes.count == Self.topK else { throw DistributedLayerError.invalidRouteCount(routes.count) }
+            recordDecodeRoutes(layer: layer, position: position, routes: routes)
             let t3 = fa ? DispatchTime.now().uptimeNanoseconds : 0
             if fa { fastRouterNs &+= t3 &- t2 }
             scratchRoutedSlices.removeAll(keepingCapacity: true)
