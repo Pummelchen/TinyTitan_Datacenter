@@ -10,9 +10,10 @@ import Runtime
 /// so an unknown field is ignored rather than fatal, response objects carry the
 /// documented fields, and streaming uses the documented event sets.
 ///
-/// Scope: text, image, PDF and video input. Tools are accepted but not executed;
-/// the cluster model does not emit tool calls. Remote media URLs are refused
-/// with a spec-shaped error instead of silently dropped.
+/// Scope: text, image, PDF and video input. Function tools are mapped onto the
+/// Qwen tool-call template and emitted back in each protocol's shape; the
+/// cluster does not execute tools. Server-side built-in tools and remote media
+/// URLs remain unavailable and fail with a spec-shaped error.
 extension OpenAIClusterRouter {
     // MARK: - Shared helpers
 
@@ -279,12 +280,14 @@ extension OpenAIClusterRouter {
             let type: String?
             let role: String?
             let content: Content?
+            let id: String?
             let callID: String?
             let name: String?
+            let arguments: String?
             let output: Content?
 
             enum CodingKeys: String, CodingKey {
-                case type, role, content, name, output
+                case type, role, content, id, name, arguments, output
                 case callID = "call_id"
             }
         }
@@ -315,6 +318,8 @@ extension OpenAIClusterRouter {
         let parallelToolCalls: Bool?
         let truncation: String?
         let metadata: [String: String]?
+        let tools: [SendableJSON]?
+        let toolChoice: SendableJSON?
         struct Reasoning: Decodable { let effort: String? }
         let reasoning: Reasoning?
         struct TextConfig: Decodable {
@@ -329,6 +334,8 @@ extension OpenAIClusterRouter {
             case topP = "top_p"
             case previousResponseID = "previous_response_id"
             case parallelToolCalls = "parallel_tool_calls"
+            case tools
+            case toolChoice = "tool_choice"
             case reasoning, text
         }
     }
@@ -339,6 +346,36 @@ extension OpenAIClusterRouter {
             return "<|vision_start|><|video_pad|><|vision_end|>"
         case .image, .pdf:
             return "<|vision_start|><|image_pad|><|vision_end|>"
+        }
+    }
+
+    private func responsesToolSpecs(
+        _ tools: [SendableJSON]?
+    ) throws -> [SendableJSON]? {
+        guard let tools else { return nil }
+        return try tools.map { tool in
+            guard case .object(var object) = tool else {
+                throw ToolChoiceError.invalidTool("entry is not an object")
+            }
+            guard case .string(let type)? = object["type"] else {
+                throw ToolChoiceError.invalidTool("missing type")
+            }
+            guard type == "function" else {
+                throw ToolChoiceError.invalidTool("tool type '\(type)' is not supported")
+            }
+            if case .object(let function)? = object["function"],
+                case .string(let name)? = function["name"], !name.isEmpty
+            {
+                return tool
+            }
+            guard case .string(let name)? = object["name"], !name.isEmpty else {
+                throw ToolChoiceError.invalidTool("function tool is missing a name")
+            }
+            object.removeValue(forKey: "type")
+            return .object([
+                "type": .string("function"),
+                "function": .object(object)
+            ])
         }
     }
 
@@ -421,6 +458,16 @@ extension OpenAIClusterRouter {
                 statusText: "Not Found", type: "invalid_request_error",
                 code: "model_not_found")
         }
+        let toolPlan: ToolChoicePlan
+        let templateTools: [SendableJSON]?
+        do {
+            toolPlan = try ToolChoicePlan.openAI(
+                request.toolChoice, tools: request.tools, parallel: request.parallelToolCalls)
+            let filtered = try toolPlan.filtering(request.tools)
+            templateTools = try responsesToolSpecs(filtered)
+        } catch {
+            return openAIError(String(describing: error))
+        }
         var messages: [OpenAIChatMessage] = []
         if let instructions = request.instructions, !instructions.isEmpty {
             messages.append(OpenAIChatMessage(role: "system", content: instructions))
@@ -430,17 +477,52 @@ extension OpenAIClusterRouter {
             case .text(let text):
                 messages.append(OpenAIChatMessage(role: "user", content: text))
             case .items(let items):
+                var pendingCalls: [SendableJSON] = []
+                func flushPendingCalls() {
+                    guard !pendingCalls.isEmpty else { return }
+                    messages.append(
+                        OpenAIChatMessage(role: "assistant", content: "", toolCalls: pendingCalls))
+                    pendingCalls.removeAll()
+                }
                 for item in items {
                     switch item.type {
-                    case "function_call_output":
-                        let (text, _) = try responsesContent(item.output)
-                        if !text.isEmpty {
-                            messages.append(
-                                OpenAIChatMessage(role: "user", content: "Tool result: \(text)"))
+                    case "function_call":
+                        guard let name = item.name, !name.isEmpty else {
+                            throw ToolChoiceError.invalidTool("function_call item is missing a name")
                         }
-                    case "function_call", "reasoning", "item_reference":
+                        let callID =
+                            item.callID ?? item.id
+                            ?? "call_"
+                            + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+                        let function: [String: SendableJSON] = [
+                            "name": .string(name),
+                            "arguments": .string(item.arguments ?? "{}")
+                        ]
+                        pendingCalls.append(
+                            .object([
+                                "id": .string(callID),
+                                "type": .string("function"),
+                                "function": .object(function)
+                            ]))
+                    case "function_call_output":
+                        flushPendingCalls()
+                        let (text, attachments) = try responsesContent(item.output)
+                        let callID = item.callID ?? item.id
+                        if let callID, !callID.isEmpty {
+                            messages.append(
+                                OpenAIChatMessage(
+                                    role: "tool", content: text, attachments: attachments,
+                                    toolCallID: callID))
+                        } else if !text.isEmpty || !attachments.isEmpty {
+                            messages.append(
+                                OpenAIChatMessage(
+                                    role: "user", content: "Tool result: " + text,
+                                    attachments: attachments))
+                        }
+                    case "reasoning", "item_reference":
                         continue
                     default:
+                        flushPendingCalls()
                         let role: String
                         switch item.role {
                         case "developer": role = "system"
@@ -452,15 +534,19 @@ extension OpenAIClusterRouter {
                             OpenAIChatMessage(role: role, content: text, attachments: attachments))
                     }
                 }
+                flushPendingCalls()
             case nil:
                 break
             }
+        } catch let error as ToolChoiceError {
+            return openAIError(String(describing: error))
         } catch {
             return openAIError(mediaErrorMessage(error))
         }
         if messages.isEmpty {
             return openAIError("input is required")
         }
+        messages = messages.addingSystemInstruction(toolPlan.instruction)
         let maxTokens = cappedTokens(request.maxOutputTokens ?? 4_096)
         if let type = request.text?.format?.type, !type.isEmpty, type != "text" {
             return openAIError(
@@ -470,10 +556,11 @@ extension OpenAIClusterRouter {
         do {
             let sampling = try Self.resolveSampling(
                 temperature: request.temperature, topP: request.topP, topK: nil, seed: nil)
-            let templateOptions = ChatTemplateOptions(
+            var templateOptions = ChatTemplateOptions(
                 enableThinking: true,
                 reasoningEffort: anthropicEffort(request.reasoning?.effort),
                 preserveThinking: true)
+            templateOptions.tools = templateTools
             generated = try generate(
                 messages: messages, maxTokens: maxTokens, sampling: sampling,
                 templateOptions: templateOptions)
@@ -482,16 +569,46 @@ extension OpenAIClusterRouter {
                 "generation failed", status: 500,
                 statusText: "Internal Server Error", type: "server_error")
         }
+        let toolsProvided = !(templateTools?.isEmpty ?? true)
+        let parsed =
+            toolsProvided
+            ? QwenToolCallParser.parse(generated.text)
+            : (content: generated.text, calls: [] as [ParsedToolCall])
+        let limitedCalls: [ParsedToolCall]
+        if let maxToolCalls = toolPlan.maxToolCalls, parsed.calls.count > maxToolCalls {
+            limitedCalls = Array(parsed.calls.prefix(maxToolCalls))
+        } else {
+            limitedCalls = parsed.calls
+        }
+        let answerText = parsed.content
         let responseID = "resp_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
         let messageID = "msg_" + String(responseID.dropFirst(5))
         let created = Int(Date().timeIntervalSince1970)
         let outputText: [String: Any] = [
-            "type": "output_text", "text": generated.text, "annotations": []
+            "type": "output_text", "text": answerText, "annotations": []
         ]
-        let outputItem: [String: Any] = [
+        let messageItem: [String: Any] = [
             "id": messageID, "type": "message", "status": "completed",
             "role": "assistant", "content": [outputText]
         ]
+        let includeMessage = !answerText.isEmpty || limitedCalls.isEmpty
+        let functionItems: [[String: Any]] = limitedCalls.map { call in
+            let callID =
+                "call_"
+                + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+            let itemID =
+                "fc_"
+                + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+            return [
+                "id": itemID, "type": "function_call", "status": "completed",
+                "arguments": call.arguments, "call_id": callID, "name": call.name
+            ]
+        }
+        var outputItems: [[String: Any]] = []
+        if includeMessage {
+            outputItems.append(messageItem)
+        }
+        outputItems.append(contentsOf: functionItems)
         let usage: [String: Any] = [
             "input_tokens": generated.result.promptTokens,
             "input_tokens_details": ["cached_tokens": 0, "cache_write_tokens": 0],
@@ -499,6 +616,13 @@ extension OpenAIClusterRouter {
             "output_tokens_details": ["reasoning_tokens": 0],
             "total_tokens": generated.result.promptTokens + generated.result.completionTokens
         ]
+        let toolChoiceResponse: Any
+        if let toolChoice = request.toolChoice {
+            toolChoiceResponse = toolChoice.anyValue
+        } else {
+            toolChoiceResponse = "auto"
+        }
+        let toolsResponse: Any = request.tools?.map { $0.anyValue } ?? []
         let response: [String: Any] = [
             "id": responseID,
             "object": "response",
@@ -510,7 +634,7 @@ extension OpenAIClusterRouter {
             "instructions": request.instructions.map { $0 as Any } ?? NSNull(),
             "max_output_tokens": request.maxOutputTokens.map { $0 as Any } ?? NSNull(),
             "model": modelID,
-            "output": [outputItem],
+            "output": outputItems,
             "parallel_tool_calls": request.parallelToolCalls ?? true,
             "previous_response_id": request.previousResponseID.map { $0 as Any } ?? NSNull(),
             "reasoning": [
@@ -520,8 +644,8 @@ extension OpenAIClusterRouter {
             "store": request.store ?? true,
             "temperature": request.temperature ?? 1.0,
             "text": ["format": ["type": "text"], "verbosity": "medium"],
-            "tool_choice": "auto",
-            "tools": [],
+            "tool_choice": toolChoiceResponse,
+            "tools": toolsResponse,
             "top_p": request.topP ?? 1.0,
             "truncation": "disabled",
             "usage": usage,
@@ -548,32 +672,69 @@ extension OpenAIClusterRouter {
             do {
                 try send("response.created", ["response": inProgress])
                 try send("response.in_progress", ["response": inProgress])
-                try send("response.output_item.added", ["output_index": 0, "item": outputItem])
-                try send(
-                    "response.content_part.added",
-                    [
-                        "item_id": messageID, "output_index": 0, "content_index": 0,
-                        "part": ["type": "output_text", "text": "", "annotations": []]
-                    ])
-                try send(
-                    "response.output_text.delta",
-                    [
-                        "item_id": messageID, "output_index": 0, "content_index": 0,
-                        "delta": generated.text
-                    ])
-                try send(
-                    "response.output_text.done",
-                    [
-                        "item_id": messageID, "output_index": 0, "content_index": 0,
-                        "text": generated.text
-                    ])
-                try send(
-                    "response.content_part.done",
-                    [
-                        "item_id": messageID, "output_index": 0, "content_index": 0,
-                        "part": outputText
-                    ])
-                try send("response.output_item.done", ["output_index": 0, "item": outputItem])
+                var outputIndex = 0
+                if includeMessage {
+                    try send(
+                        "response.output_item.added",
+                        ["output_index": outputIndex, "item": messageItem])
+                    try send(
+                        "response.content_part.added",
+                        [
+                            "item_id": messageID, "output_index": outputIndex,
+                            "content_index": 0,
+                            "part": ["type": "output_text", "text": "", "annotations": []]
+                        ])
+                    if !answerText.isEmpty {
+                        try send(
+                            "response.output_text.delta",
+                            [
+                                "item_id": messageID, "output_index": outputIndex,
+                                "content_index": 0, "delta": answerText
+                            ])
+                    }
+                    try send(
+                        "response.output_text.done",
+                        [
+                            "item_id": messageID, "output_index": outputIndex,
+                            "content_index": 0, "text": answerText
+                        ])
+                    try send(
+                        "response.content_part.done",
+                        [
+                            "item_id": messageID, "output_index": outputIndex,
+                            "content_index": 0, "part": outputText
+                        ])
+                    try send(
+                        "response.output_item.done",
+                        ["output_index": outputIndex, "item": messageItem])
+                    outputIndex += 1
+                }
+                for item in functionItems {
+                    let itemID = item["id"] as? String ?? ""
+                    var inProgressItem = item
+                    inProgressItem["status"] = "in_progress"
+                    inProgressItem["arguments"] = ""
+                    try send(
+                        "response.output_item.added",
+                        ["output_index": outputIndex, "item": inProgressItem])
+                    let arguments = item["arguments"] as? String ?? ""
+                    try send(
+                        "response.function_call_arguments.delta",
+                        [
+                            "item_id": itemID, "output_index": outputIndex,
+                            "delta": arguments
+                        ])
+                    try send(
+                        "response.function_call_arguments.done",
+                        [
+                            "item_id": itemID, "output_index": outputIndex,
+                            "arguments": arguments
+                        ])
+                    try send(
+                        "response.output_item.done",
+                        ["output_index": outputIndex, "item": item])
+                    outputIndex += 1
+                }
                 try send("response.completed", ["response": response])
             } catch {
                 return OpenAIHTTPResponse(
@@ -605,6 +766,18 @@ extension OpenAIClusterRouter {
             let text: String?
             let source: Source?
             let content: ContentValue?
+            let id: String?
+            let name: String?
+            let input: SendableJSON?
+            let toolUseID: String?
+            let isError: Bool?
+            let thinking: String?
+
+            enum CodingKeys: String, CodingKey {
+                case type, text, source, content, id, name, input, thinking
+                case toolUseID = "tool_use_id"
+                case isError = "is_error"
+            }
         }
         struct Message: Decodable {
             let role: String
@@ -761,6 +934,102 @@ extension OpenAIClusterRouter {
         }
     }
 
+    private func appendAnthropicTextBlocks(
+        _ blocks: [AnthropicRequest.Content], role: String,
+        to messages: inout [OpenAIChatMessage]
+    ) throws {
+        guard !blocks.isEmpty else { return }
+        let (text, attachments) = try anthropicContent(.blocks(blocks))
+        messages.append(
+            OpenAIChatMessage(role: role, content: text, attachments: attachments))
+    }
+
+    private func appendAnthropicUserContent(
+        _ content: AnthropicRequest.ContentValue,
+        to messages: inout [OpenAIChatMessage]
+    ) throws {
+        switch content {
+        case .text(let text):
+            messages.append(OpenAIChatMessage(role: "user", content: text))
+        case .blocks(let blocks):
+            var pending: [AnthropicRequest.Content] = []
+            for block in blocks {
+                if block.type == "tool_result" {
+                    try appendAnthropicTextBlocks(pending, role: "user", to: &messages)
+                    pending.removeAll()
+                    let result: (String, [OpenAIMediaAttachment])
+                    if let nested = block.content {
+                        result = try anthropicContent(nested)
+                    } else {
+                        result = ("", [])
+                    }
+                    let text = (block.isError == true ? "Error: " : "") + result.0
+                    messages.append(
+                        OpenAIChatMessage(
+                            role: "tool", content: text, attachments: result.1,
+                            toolCallID: block.toolUseID))
+                } else {
+                    pending.append(block)
+                }
+            }
+            try appendAnthropicTextBlocks(pending, role: "user", to: &messages)
+        }
+    }
+
+    private func appendAnthropicAssistantContent(
+        _ content: AnthropicRequest.ContentValue,
+        to messages: inout [OpenAIChatMessage]
+    ) throws {
+        switch content {
+        case .text(let text):
+            messages.append(OpenAIChatMessage(role: "assistant", content: text))
+        case .blocks(let blocks):
+            var text = ""
+            var attachments: [OpenAIMediaAttachment] = []
+            var calls: [SendableJSON] = []
+            var thoughts: [String] = []
+            for block in blocks {
+                switch block.type {
+                case "text":
+                    text += block.text ?? ""
+                case "image", "document":
+                    let nested = try anthropicContent(.blocks([block]))
+                    text += nested.0
+                    attachments.append(contentsOf: nested.1)
+                case "thinking":
+                    if let thinking = block.thinking, !thinking.isEmpty {
+                        thoughts.append(thinking)
+                    }
+                case "tool_use":
+                    guard let name = block.name, !name.isEmpty else { continue }
+                    let fallbackID =
+                        "toolu_"
+                        + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+                    let id = block.id ?? fallbackID
+                    let function: [String: SendableJSON] = [
+                        "name": .string(name),
+                        "arguments": block.input ?? .object([:])
+                    ]
+                    calls.append(
+                        .object([
+                            "id": .string(id),
+                            "type": .string("function"),
+                            "function": .object(function)
+                        ]))
+                default:
+                    break
+                }
+            }
+            guard !text.isEmpty || !attachments.isEmpty || !calls.isEmpty || !thoughts.isEmpty
+            else { return }
+            messages.append(
+                OpenAIChatMessage(
+                    role: "assistant", content: text, attachments: attachments,
+                    reasoningContent: thoughts.isEmpty ? nil : thoughts.joined(separator: "\n\n"),
+                    toolCalls: calls.isEmpty ? nil : calls))
+        }
+    }
+
     func handleAnthropicMessages(
         body: Data, streamEventWriter: ((Data) throws -> Void)?
     ) -> OpenAIHTTPResponse {
@@ -786,8 +1055,29 @@ extension OpenAIClusterRouter {
         guard let maxTokens = request.maxTokens, maxTokens > 0 else {
             return anthropicError("max_tokens: field required and must be positive")
         }
+        let toolPlan: ToolChoicePlan
+        let toolSpecs: [SendableJSON]?
+        do {
+            toolPlan = try ToolChoicePlan.anthropic(
+                request.toolChoice, tools: request.tools)
+            let filtered = try toolPlan.filtering(request.tools)
+            toolSpecs = filtered?.map { tool in
+                let fields = tool.objectValue ?? [:]
+                let function: [String: SendableJSON] = [
+                    "name": fields["name"] ?? .string(""),
+                    "description": fields["description"] ?? .string(""),
+                    "parameters": fields["input_schema"] ?? .object([:])
+                ]
+                return .object(["type": .string("function"), "function": .object(function)])
+            }
+        } catch {
+            return anthropicError(String(describing: error))
+        }
         var messages: [OpenAIChatMessage] = []
-        let system = anthropicSystem(request.system)
+        var system = anthropicSystem(request.system)
+        if let instruction = toolPlan.instruction {
+            system = system.isEmpty ? instruction : system + "\n\n" + instruction
+        }
         if !system.isEmpty {
             messages.append(OpenAIChatMessage(role: "system", content: system))
         }
@@ -795,16 +1085,15 @@ extension OpenAIClusterRouter {
             guard ["user", "assistant"].contains(message.role) else {
                 return anthropicError("messages: role must be user or assistant")
             }
-            let content: (String, [OpenAIMediaAttachment])
             do {
-                content = try anthropicContent(message.content)
+                if message.role == "assistant" {
+                    try appendAnthropicAssistantContent(message.content, to: &messages)
+                } else {
+                    try appendAnthropicUserContent(message.content, to: &messages)
+                }
             } catch {
                 return anthropicError(mediaErrorMessage(error))
             }
-            let text = content.0
-            let attachments = content.1
-            messages.append(
-                OpenAIChatMessage(role: message.role, content: text, attachments: attachments))
         }
         if messages.isEmpty {
             return anthropicError("messages: at least one message is required")
@@ -820,15 +1109,7 @@ extension OpenAIClusterRouter {
                 enableThinking: thinkingOff ? false : true,
                 reasoningEffort: anthropicEffort(request.outputConfig?.effort),
                 preserveThinking: true)
-            templateOptions.tools = request.tools?.map { tool in
-                let fields = tool.objectValue ?? [:]
-                let function: [String: SendableJSON] = [
-                    "name": fields["name"] ?? .string(""),
-                    "description": fields["description"] ?? .string(""),
-                    "parameters": fields["input_schema"] ?? .object([:])
-                ]
-                return .object(["type": .string("function"), "function": .object(function)])
-            }
+            templateOptions.tools = toolSpecs
             generated = try generate(
                 messages: messages, maxTokens: effectiveMax,
                 stopSequences: request.stopSequences ?? [], sampling: sampling,
@@ -848,11 +1129,18 @@ extension OpenAIClusterRouter {
             "server_tool_use": NSNull(),
             "service_tier": NSNull()
         ]
+        let toolsProvided = !(toolSpecs?.isEmpty ?? true)
         let parsed =
-            request.tools == nil
+            !toolsProvided
             ? (content: generated.text, calls: [] as [ParsedToolCall])
             : QwenToolCallParser.parse(generated.text)
-        let resolvedTools: [(id: String, name: String, arguments: String, input: Any)] = parsed.calls.map { call in
+        let limitedCalls: [ParsedToolCall]
+        if let maxToolCalls = toolPlan.maxToolCalls, parsed.calls.count > maxToolCalls {
+            limitedCalls = Array(parsed.calls.prefix(maxToolCalls))
+        } else {
+            limitedCalls = parsed.calls
+        }
+        let resolvedTools: [(id: String, name: String, arguments: String, input: Any)] = limitedCalls.map { call in
             let id = "toolu_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "").prefix(24)
             let input = SendableJSON.parse(call.arguments)?.anyValue ?? [:]
             return (String(id), call.name, call.arguments, input)
@@ -897,7 +1185,10 @@ extension OpenAIClusterRouter {
                     "usage": ["input_tokens": generated.result.promptTokens, "output_tokens": 0]
                 ]
             ]
-            var events: [(String, [String: Any])] = [("message_start", start)]
+            var events: [(String, [String: Any])] = [
+                ("message_start", start),
+                ("ping", ["type": "ping"])
+            ]
             var blockIndex = 0
             if !reasoning.isEmpty {
                 events.append(

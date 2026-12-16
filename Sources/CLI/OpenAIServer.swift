@@ -1089,8 +1089,17 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         } catch {
             return errorResponse(400, "Bad Request", bounded(error))
         }
+        let toolPlan: ToolChoicePlan
+        let effectiveTools: [SendableJSON]?
+        do {
+            toolPlan = try ToolChoicePlan.openAI(
+                req.toolChoice, tools: req.tools, parallel: req.parallelToolCalls)
+            effectiveTools = try toolPlan.filtering(req.tools)
+        } catch {
+            return errorResponse(400, "Bad Request", bounded(error))
+        }
         var templateOptions = req.templateOptions
-        templateOptions.tools = req.tools
+        templateOptions.tools = effectiveTools
         if let effort = templateOptions.reasoningEffort,
             !ChatTemplateOptions.supportedReasoningEfforts.contains(effort),
             !ChatTemplateOptions.turnsThinkingOff(effort)
@@ -1102,13 +1111,14 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 400, "Bad Request",
                 "reasoning_effort must be one of \(accepted.joined(separator: ", "))")
         }
+        let promptMessages = req.messages.addingSystemInstruction(toolPlan.instruction)
         let prompt: String
         do {
-            prompt = try chatPromptFormatter(req.messages, templateOptions)
+            prompt = try chatPromptFormatter(promptMessages, templateOptions)
         } catch {
             return errorResponse(400, "Bad Request", "unable to render chat prompt")
         }
-        let attachments = req.messages.flatMap(\.attachments)
+        let attachments = promptMessages.flatMap(\.attachments)
         return performGeneration(
             prompt: prompt,
             attachments: attachments,
@@ -1119,7 +1129,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             stopSequences: options.stopSequences,
             choiceCount: options.choiceCount,
             includeUsage: options.includeUsage,
-            toolsProvided: !(req.tools?.isEmpty ?? true),
+            toolsProvided: !(effectiveTools?.isEmpty ?? true),
+            maxToolCalls: toolPlan.maxToolCalls,
             streamEventWriter: streamEventWriter
         )
     }
@@ -1135,6 +1146,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         choiceCount: Int = 1,
         includeUsage: Bool = true,
         toolsProvided: Bool = false,
+        maxToolCalls: Int? = nil,
         streamEventWriter: ((Data) throws -> Void)?
     ) -> OpenAIHTTPResponse {
         let id = "\(isChat ? "chatcmpl" : "cmpl")-\(UUID().uuidString.lowercased())"
@@ -1262,6 +1274,9 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     let parsed = QwenToolCallParser.parse(content)
                     content = parsed.content
                     toolCalls = parsed.calls
+                }
+                if let maxToolCalls, toolCalls.count > maxToolCalls {
+                    toolCalls = Array(toolCalls.prefix(maxToolCalls))
                 }
                 let finish: OpenAIFinishReason =
                     toolCalls.isEmpty

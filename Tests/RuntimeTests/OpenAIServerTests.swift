@@ -1159,6 +1159,320 @@ final class OpenAIServerTests: XCTestCase {
         XCTAssertNotNil(seen.first?.tools, "tools must reach the template")
     }
 
+    func testChatToolChoiceFiltersAndDirectsRequiredFunction() throws {
+        var seenMessages: [OpenAIChatMessage] = []
+        var seenTools: [SendableJSON]?
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, options in
+                seenMessages = messages
+                seenTools = options.tools
+                return "<|im_start|>assistant\n"
+            },
+            generateText: { _, _ in
+                ("<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>", 3, 9)
+            })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"weather?"}],
+             "tool_choice":{"type":"function","function":{"name":"get_weather"}},
+             "tools":[
+               {"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}},
+               {"type":"function","function":{"name":"other","parameters":{"type":"object"}}}
+             ]}
+            """.utf8)
+        let object = try jsonObject(
+            router.handle(method: "POST", path: "/v1/chat/completions", body: body))
+        XCTAssertEqual(
+            seenTools?.compactMap { ToolChoicePlan.name(of: $0) } ?? [], ["get_weather"])
+        let system = try XCTUnwrap(seenMessages.first)
+        XCTAssertEqual(system.role, "system")
+        XCTAssertTrue(system.content.contains("get_weather"), system.content)
+        let choice = try XCTUnwrap((object["choices"] as? [[String: Any]])?.first)
+        let message = try XCTUnwrap(choice["message"] as? [String: Any])
+        let calls = try XCTUnwrap(message["tool_calls"] as? [[String: Any]])
+        XCTAssertEqual(calls.count, 1)
+        let function = try XCTUnwrap(calls.first?["function"] as? [String: Any])
+        XCTAssertEqual(function["name"] as? String, "get_weather")
+    }
+
+    func testChatToolChoiceRequiredKeepsToolsAndRejectsUnknownFunction() throws {
+        var seenTools: [SendableJSON]?
+        var seenMessages: [OpenAIChatMessage] = []
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, options in
+                seenMessages = messages
+                seenTools = options.tools
+                return "<|im_start|>assistant\n"
+            },
+            generateText: { _, _ in ("ok", 3, 1) })
+        let required = Data(
+            """
+            {"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"hi"}],
+             "tool_choice":"required",
+             "tools":[
+               {"type":"function","function":{"name":"f","parameters":{"type":"object"}}},
+               {"type":"function","function":{"name":"g","parameters":{"type":"object"}}}
+             ]}
+            """.utf8)
+        let object = try jsonObject(
+            router.handle(method: "POST", path: "/v1/chat/completions", body: required))
+        XCTAssertNotNil(object["choices"])
+        XCTAssertEqual(seenTools?.count, 2)
+        let system = try XCTUnwrap(seenMessages.first)
+        XCTAssertEqual(system.role, "system")
+        XCTAssertTrue(system.content.contains("must call one of the available tools"), system.content)
+
+        let unknown = Data(
+            """
+            {"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"hi"}],
+             "tool_choice":{"type":"function","function":{"name":"missing"}},
+             "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]}
+            """.utf8)
+        XCTAssertEqual(
+            router.handle(method: "POST", path: "/v1/chat/completions", body: unknown).statusCode,
+            400)
+    }
+
+    func testChatToolChoiceNoneSuppressesToolsAndParsing() throws {
+        var seenTools: [SendableJSON]? = []
+        let markup = "<tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>"
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, options in
+                seenTools = options.tools
+                return "<|im_start|>assistant\n"
+            },
+            generateText: { _, _ in (markup, 3, 9) })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"hi"}],
+             "tool_choice":"none",
+             "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]}
+            """.utf8)
+        let object = try jsonObject(
+            router.handle(method: "POST", path: "/v1/chat/completions", body: body))
+        XCTAssertNil(seenTools)
+        let choice = try XCTUnwrap((object["choices"] as? [[String: Any]])?.first)
+        let message = try XCTUnwrap(choice["message"] as? [String: Any])
+        XCTAssertNil(message["tool_calls"])
+        XCTAssertEqual(message["content"] as? String, markup)
+    }
+
+    func testChatParallelToolCallsFalseCapsReturnedCalls() throws {
+        let markup = """
+            <tool_call>
+            <function=f>
+            <parameter=a>
+            1
+            </parameter>
+            </function>
+            </tool_call>
+            <tool_call>
+            <function=g>
+            <parameter=b>
+            2
+            </parameter>
+            </function>
+            </tool_call>
+            """
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in (markup, 3, 9) })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"hi"}],
+             "parallel_tool_calls":false,
+             "tools":[
+               {"type":"function","function":{"name":"f","parameters":{"type":"object"}}},
+               {"type":"function","function":{"name":"g","parameters":{"type":"object"}}}
+             ]}
+            """.utf8)
+        let object = try jsonObject(
+            router.handle(method: "POST", path: "/v1/chat/completions", body: body))
+        let choice = try XCTUnwrap((object["choices"] as? [[String: Any]])?.first)
+        let message = try XCTUnwrap(choice["message"] as? [String: Any])
+        let calls = try XCTUnwrap(message["tool_calls"] as? [[String: Any]])
+        XCTAssertEqual(calls.count, 1)
+        let function = try XCTUnwrap(calls.first?["function"] as? [String: Any])
+        XCTAssertEqual(function["name"] as? String, "f")
+    }
+
+    func testResponsesFunctionToolsPreserveHistoryAndReturnFunctionCall() throws {
+        var seenMessages: [OpenAIChatMessage] = []
+        var seenTools: [SendableJSON]?
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, options in
+                seenMessages = messages
+                seenTools = options.tools
+                return "<|im_start|>assistant\n"
+            },
+            generateText: { _, _ in
+                ("<tool_call>\n<function=lookup>\n<parameter=q>\nswift\n</parameter>\n</function>\n</tool_call>", 5, 7)
+            })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","input":[
+               {"type":"message","role":"user","content":"look it up"},
+               {"type":"function_call","call_id":"call_1","name":"lookup",
+                "arguments":"{\\"q\\":\\"swift\\"}"},
+               {"type":"function_call_output","call_id":"call_1","output":"the result"}
+             ],
+             "tool_choice":{"type":"function","name":"lookup"},
+             "tools":[{"type":"function","name":"lookup","description":"search",
+               "parameters":{"type":"object","properties":{"q":{"type":"string"}}}}]}
+            """.utf8)
+        let object = try jsonObject(
+            router.handle(method: "POST", path: "/v1/responses", body: body))
+        XCTAssertEqual(
+            seenTools?.compactMap { ToolChoicePlan.name(of: $0) } ?? [], ["lookup"])
+        let system = try XCTUnwrap(seenMessages.first)
+        XCTAssertEqual(system.role, "system")
+        XCTAssertTrue(system.content.contains("lookup"), system.content)
+        let assistant = try XCTUnwrap(
+            seenMessages.first { $0.role == "assistant" && $0.toolCalls != nil })
+        let call = try XCTUnwrap(assistant.toolCalls?.first?.objectValue)
+        let function = try XCTUnwrap(call["function"]?.objectValue)
+        XCTAssertEqual(function["name"]?.stringValue, "lookup")
+        let arguments = try XCTUnwrap(function["arguments"]?.objectValue)
+        XCTAssertEqual(arguments["q"]?.stringValue, "swift")
+        let toolMessage = try XCTUnwrap(seenMessages.first { $0.role == "tool" })
+        XCTAssertEqual(toolMessage.toolCallID, "call_1")
+        XCTAssertEqual(toolMessage.content, "the result")
+        let output = try XCTUnwrap(object["output"] as? [[String: Any]])
+        XCTAssertEqual(output.count, 1)
+        let functionCall = try XCTUnwrap(output.first)
+        XCTAssertEqual(functionCall["type"] as? String, "function_call")
+        XCTAssertEqual(functionCall["name"] as? String, "lookup")
+        XCTAssertEqual(functionCall["arguments"] as? String, "{\"q\":\"swift\"}")
+        XCTAssertTrue((functionCall["call_id"] as? String)?.hasPrefix("call_") ?? false)
+    }
+
+    func testResponsesStreamsFunctionCallEvents() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { _, _ in "<|im_start|>assistant\n" },
+            generateText: { _, _ in
+                ("<tool_call>\n<function=lookup>\n<parameter=q>\nswift\n</parameter>\n</function>\n</tool_call>", 3, 9)
+            })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","input":"look it up","stream":true,
+             "tools":[{"type":"function","name":"lookup","description":"search",
+               "parameters":{"type":"object","properties":{"q":{"type":"string"}}}}]}
+            """.utf8)
+        var written = Data()
+        let response = router.handle(
+            method: "POST", path: "/v1/responses", body: body,
+            streamEventWriter: { written.append($0) })
+        XCTAssertEqual(response.statusCode, 200)
+        let stream = String(decoding: written, as: UTF8.self)
+        XCTAssertTrue(stream.contains("response.function_call_arguments.delta"), stream)
+        XCTAssertTrue(stream.contains("response.function_call_arguments.done"), stream)
+        XCTAssertTrue(stream.contains("\"type\":\"function_call\""), stream)
+        XCTAssertTrue(stream.contains("response.output_item.done"), stream)
+        XCTAssertTrue(stream.contains("response.completed"), stream)
+        XCTAssertFalse(stream.contains("response.output_text.delta"), stream)
+    }
+
+    func testAnthropicHistoryPreservesThinkingToolUseAndToolResult() throws {
+        var seenMessages: [OpenAIChatMessage] = []
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, _ in
+                seenMessages = messages
+                return "<|im_start|>assistant\n"
+            },
+            generateText: { _, _ in ("done", 3, 1) })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":32,
+             "messages":[
+               {"role":"user","content":"look it up"},
+               {"role":"assistant","content":[
+                 {"type":"thinking","thinking":"plan"},
+                 {"type":"text","text":"checking"},
+                 {"type":"tool_use","id":"toolu_1","name":"lookup",
+                  "input":{"q":"swift"}}
+               ]},
+               {"role":"user","content":[
+                 {"type":"tool_result","tool_use_id":"toolu_1",
+                  "content":[{"type":"text","text":"the result"}]}
+               ]}
+             ],
+             "tools":[{"name":"lookup","description":"search",
+               "input_schema":{"type":"object","properties":{"q":{"type":"string"}}}}]}
+            """.utf8)
+        let response = router.handle(method: "POST", path: "/v1/messages", body: body)
+        XCTAssertEqual(response.statusCode, 200, String(decoding: response.body, as: UTF8.self))
+        let assistant = try XCTUnwrap(
+            seenMessages.first { $0.role == "assistant" && $0.toolCalls != nil })
+        XCTAssertEqual(assistant.reasoningContent, "plan")
+        XCTAssertEqual(assistant.content, "checking")
+        let call = try XCTUnwrap(assistant.toolCalls?.first?.objectValue)
+        let function = try XCTUnwrap(call["function"]?.objectValue)
+        XCTAssertEqual(function["name"]?.stringValue, "lookup")
+        let arguments = try XCTUnwrap(function["arguments"]?.objectValue)
+        XCTAssertEqual(arguments["q"]?.stringValue, "swift")
+        let toolMessage = try XCTUnwrap(seenMessages.first { $0.role == "tool" })
+        XCTAssertEqual(toolMessage.toolCallID, "toolu_1")
+        XCTAssertEqual(toolMessage.content, "the result")
+    }
+
+    func testAnthropicToolChoiceFiltersAndDisablesParallel() throws {
+        var seenTools: [SendableJSON]?
+        var seenMessages: [OpenAIChatMessage] = []
+        let markup = """
+            <tool_call>
+            <function=lookup>
+            <parameter=q>
+            1
+            </parameter>
+            </function>
+            </tool_call>
+            <tool_call>
+            <function=lookup>
+            <parameter=q>
+            2
+            </parameter>
+            </function>
+            </tool_call>
+            """
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, options in
+                seenMessages = messages
+                seenTools = options.tools
+                return "<|im_start|>assistant\n"
+            },
+            generateText: { _, _ in (markup, 3, 9) })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":32,
+             "messages":[{"role":"user","content":"look it up"}],
+             "tool_choice":{"type":"tool","name":"lookup","disable_parallel_tool_use":true},
+             "tools":[
+               {"name":"lookup","description":"search",
+                "input_schema":{"type":"object","properties":{"q":{"type":"string"}}}},
+               {"name":"other","description":"other",
+                "input_schema":{"type":"object"}}
+             ]}
+            """.utf8)
+        let object = try jsonObject(
+            router.handle(method: "POST", path: "/v1/messages", body: body))
+        XCTAssertEqual(
+            seenTools?.compactMap { ToolChoicePlan.name(of: $0) } ?? [], ["lookup"])
+        let system = try XCTUnwrap(seenMessages.first)
+        XCTAssertEqual(system.role, "system")
+        XCTAssertTrue(system.content.contains("lookup"), system.content)
+        XCTAssertTrue(system.content.contains("more than one"), system.content)
+        let content = try XCTUnwrap(object["content"] as? [[String: Any]])
+        let toolUses = content.filter { $0["type"] as? String == "tool_use" }
+        XCTAssertEqual(toolUses.count, 1)
+    }
+
     func testChatLogprobsAreReturnedInTheContentArray() throws {
         var applied: [SamplingConfiguration] = []
         let router = OpenAIClusterRouter(

@@ -1,0 +1,212 @@
+import Foundation
+import Runtime
+
+enum ToolChoiceError: Error, Equatable, CustomStringConvertible, Sendable {
+    case invalidValue(String)
+    case noTools
+    case toolNotFound(String)
+    case invalidTool(String)
+
+    var description: String {
+        switch self {
+        case .invalidValue(let value):
+            "unsupported tool_choice value: \(value)"
+        case .noTools:
+            "tool_choice requires at least one tool"
+        case .toolNotFound(let name):
+            "tool_choice requested unknown function '\(name)'"
+        case .invalidTool(let detail):
+            "unsupported tool definition: \(detail)"
+        }
+    }
+}
+
+enum ToolChoiceMode: Equatable, Sendable {
+    case auto
+    case none
+    case required
+    case tool(String)
+}
+
+/// The effective tool-call policy for one request. `none` removes the tool
+/// definitions from the prompt; `required` and `tool(name)` add a directive
+/// because the Qwen template has no native tool-choice variable. The parsed
+/// tool calls are capped when parallel calls are disabled.
+struct ToolChoicePlan: Equatable, Sendable {
+    let mode: ToolChoiceMode
+    let allowsParallel: Bool
+
+    var toolsEnabled: Bool { mode != .none }
+    var maxToolCalls: Int? { allowsParallel ? nil : 1 }
+
+    var instruction: String? {
+        var parts: [String] = []
+        switch mode {
+        case .auto, .none:
+            break
+        case .required:
+            parts.append(
+                "You must call one of the available tools in this turn instead of answering with text.")
+        case .tool(let name):
+            parts.append(
+                "You must call the function \(name) in this turn instead of answering with text.")
+        }
+        if !allowsParallel {
+            parts.append("Do not call more than one tool in this turn.")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
+    /// Parses the Chat Completions and Responses `tool_choice` shapes.
+    static func openAI(
+        _ value: SendableJSON?, tools: [SendableJSON]?, parallel: Bool?
+    ) throws -> ToolChoicePlan {
+        let mode: ToolChoiceMode
+        switch value {
+        case .none, .some(.null):
+            mode = .auto
+        case .some(.string(let raw)):
+            switch raw {
+            case "auto": mode = .auto
+            case "none": mode = .none
+            case "required": mode = .required
+            default: throw ToolChoiceError.invalidValue(raw)
+            }
+        case .some(.object(let object)):
+            guard case .string(let type)? = object["type"] else {
+                throw ToolChoiceError.invalidValue("missing tool_choice.type")
+            }
+            switch type {
+            case "function":
+                let name: String?
+                if case .string(let direct)? = object["name"] {
+                    name = direct
+                } else if case .object(let function)? = object["function"],
+                    case .string(let nested)? = function["name"]
+                {
+                    name = nested
+                } else {
+                    name = nil
+                }
+                guard let name, !name.isEmpty else {
+                    throw ToolChoiceError.invalidValue("function tool_choice is missing a name")
+                }
+                mode = .tool(name)
+            default:
+                throw ToolChoiceError.invalidValue(type)
+            }
+        case .some(let other):
+            throw ToolChoiceError.invalidValue(String(describing: other))
+        }
+        return try ToolChoicePlan(mode: mode, allowsParallel: parallel ?? true, tools: tools)
+    }
+
+    /// Parses the Anthropic `tool_choice` object. Anthropic carries the
+    /// parallel switch in the same object as `disable_parallel_tool_use`.
+    static func anthropic(
+        _ value: SendableJSON?, tools: [SendableJSON]?
+    ) throws -> ToolChoicePlan {
+        var mode: ToolChoiceMode = .auto
+        var allowsParallel = true
+        switch value {
+        case .none, .some(.null):
+            break
+        case .some(.string(let raw)):
+            switch raw {
+            case "auto": mode = .auto
+            case "any", "required": mode = .required
+            case "none": mode = .none
+            default: throw ToolChoiceError.invalidValue(raw)
+            }
+        case .some(.object(let object)):
+            if case .bool(let disabled)? = object["disable_parallel_tool_use"] {
+                allowsParallel = !disabled
+            }
+            guard let typeValue = object["type"] else { break }
+            guard case .string(let type) = typeValue else {
+                throw ToolChoiceError.invalidValue("missing tool_choice.type")
+            }
+            switch type {
+            case "auto": mode = .auto
+            case "any": mode = .required
+            case "none": mode = .none
+            case "tool":
+                guard case .string(let name)? = object["name"], !name.isEmpty else {
+                    throw ToolChoiceError.invalidValue("tool tool_choice is missing a name")
+                }
+                mode = .tool(name)
+            default:
+                throw ToolChoiceError.invalidValue(type)
+            }
+        case .some(let other):
+            throw ToolChoiceError.invalidValue(String(describing: other))
+        }
+        return try ToolChoicePlan(mode: mode, allowsParallel: allowsParallel, tools: tools)
+    }
+
+    private init(mode: ToolChoiceMode, allowsParallel: Bool, tools: [SendableJSON]?) throws {
+        let available = (tools ?? []).filter { Self.name(of: $0) != nil }
+        switch mode {
+        case .none:
+            self.mode = .none
+        case .auto:
+            self.mode = .auto
+        case .required:
+            guard !available.isEmpty else { throw ToolChoiceError.noTools }
+            self.mode = .required
+        case .tool(let name):
+            guard available.contains(where: { Self.name(of: $0) == name }) else {
+                if available.isEmpty { throw ToolChoiceError.noTools }
+                throw ToolChoiceError.toolNotFound(name)
+            }
+            self.mode = .tool(name)
+        }
+        self.allowsParallel = allowsParallel
+    }
+
+    /// Returns the subset of tools that may be offered to the model.
+    func filtering(_ tools: [SendableJSON]?) throws -> [SendableJSON]? {
+        switch mode {
+        case .none:
+            return nil
+        case .auto, .required:
+            return tools
+        case .tool(let name):
+            guard let tools else { return nil }
+            let selected = tools.filter { Self.name(of: $0) == name }
+            guard !selected.isEmpty else { throw ToolChoiceError.toolNotFound(name) }
+            return selected
+        }
+    }
+
+    static func name(of tool: SendableJSON) -> String? {
+        guard case .object(let object) = tool else { return nil }
+        if case .object(let function)? = object["function"],
+            case .string(let name)? = function["name"], !name.isEmpty
+        {
+            return name
+        }
+        if case .string(let name)? = object["name"], !name.isEmpty {
+            return name
+        }
+        return nil
+    }
+}
+
+extension Array where Element == OpenAIChatMessage {
+    /// Adds an internal directive to the leading system message (or as a new
+    /// leading system message) so no user-visible conversation role changes.
+    func addingSystemInstruction(_ instruction: String?) -> [OpenAIChatMessage] {
+        guard let instruction, !instruction.isEmpty else { return self }
+        var copy = self
+        if let first = copy.first, first.role == "system" {
+            copy[0] = OpenAIChatMessage(
+                role: "system", content: first.content + "\n\n" + instruction,
+                attachments: first.attachments, reasoningContent: first.reasoningContent,
+                toolCalls: first.toolCalls, toolCallID: first.toolCallID)
+        } else {
+            copy.insert(OpenAIChatMessage(role: "system", content: instruction), at: 0)
+        }
+        return copy
+    }
+}
