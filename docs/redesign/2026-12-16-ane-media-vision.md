@@ -1,5 +1,11 @@
 # ANE vision MLP for image, PDF and video input — experiment (2026-12-16)
 
+> **Default status:** after review, the owner directed ANE MLP blocks to be the
+> default for image, PDF and video input. The default now selects ANE when the
+> models are installed; `TTDD_VISION_BACKEND=metal` (or the legacy
+> `TTDD_VISION_ANE_MLP=0`) restores the all-Metal path. The precision and
+> output-invariance results below are unchanged and are the accepted tradeoff.
+
 ## Result
 
 Putting the vision tower's **MLP blocks** (`fc1 + tanh-GELU + fc2`) on the ANE
@@ -13,29 +19,33 @@ photo was **0.0085009** versus the existing GPU/CPU oracle bound of 1e-4. Two of
 three sampled end-to-end answers changed (image and video); the sampled PDF
 answer was identical.
 
-**Recommendation:** keep this behind the opt-in
-`TTDD_VISION_ANE_MLP=1` experimental flag and do **not** make it the default.
-Adopt only if approximate vision features are acceptable and the final answer
-set is re-qualified. Under the current output-invariance standard, do not
-replace the Metal MLP.
+**Decision:** the owner accepted the approximate vision features for default
+use. ANE MLP is the default for image, PDF and video vision encoding; the
+all-Metal path remains selectable with `TTDD_VISION_BACKEND=metal` (or
+`TTDD_VISION_ANE_MLP=0`). The earlier exact-parity recommendation is retained
+for the record: the 1e-4 feature-parity gate is not met.
 
 ## What was implemented
 
 - `tools/export_vision_ane_mlp.py` exports one vision block's MLP
   (`fc1 → tanh-GELU → fc2`, fixed 512-row chunk) from the BF16 vision sidecar
-  to CoreML. We exported all 27 blocks; each model is about 18.7 MiB
-  (511 MiB for the set).
+  to CoreML; `tools/build_vision_ane_mlp.sh` builds all 27 layers and a
+  manifest. Each model is about 18.7 MiB (511 MiB for the set).
 - `Sources/Runtime/Vision/VisionANEMLP.swift` loads one layer model at a time,
   pads tokens into 512-row chunks, runs it with `.cpuAndNeuralEngine`, and
   returns the 1152-wide rows. `VisionTower` uses this path for `fc1/GELU/fc2`
-  only when `TTDD_VISION_ANE_MLP=1`; `TTDD_VISION_ANE_MODEL_DIR` supplies the
-  model directory. The default remains the Metal tower.
+  by default when the models are installed. The model directory defaults to
+  `ane-mlp` beside the vision sidecar; `TTDD_VISION_ANE_MODEL_DIR` overrides it.
+  `TTDD_VISION_BACKEND=metal` restores the all-Metal tower. If models are
+  missing, the default silently falls back to Metal; an explicit
+  `TTDD_VISION_BACKEND=ane` fails instead.
 - `TTDD_VISION_PROFILE=1` now reports per-stage vision timings, including the
   `aneMLP` field. `TTDD_VISION_ANE_LAYER_LIMIT` is an experiment knob for
   partial-layer parity checks.
 - `tests/RuntimeTests/VisionANEMLPTests.swift` is an opt-in Metal-vs-ANE parity
   harness; `tools/serve_ab.sh` now accepts `TTDD_AB_BODY_FILE` for arbitrary
-  multimodal chat requests.
+  multimodal chat requests. Backend selection precedence and the default
+  fallback are unit-tested.
 
 All 27 models passed the strict `MLComputePlan` all-`.neuralEngine` check
 (11 executable operations each, zero non-ANE operations). First-load latency
@@ -88,6 +98,11 @@ compilation (the first profiled PDF had `aneMLP=4.19 s`; the following image
 had `aneMLP=0.72 s`). A production path would need startup prewarming or would
 have to accept a slower first media request.
 
+Default selection was verified on the installed package models: with no
+environment variable the report backend was `metal+ane-mlp` (PDF 5.68 s,
+image 3.66 s, video 3.04 s on the sample), while
+`TTDD_VISION_BACKEND=metal` reported `metal` and took 8.11 / 5.45 / 4.17 s.
+
 ## Correctness and parity
 
 The existing media tower gate compares Metal against the FP32 CPU oracle at
@@ -111,8 +126,10 @@ weights (only negligible subnormal values underflow).
 
 ## Resource notes
 
-- Model artifacts: 27 `.mlmodelc` bundles, **511 MiB per node**, currently at
-  `~/Downloads/TTDD/models/vision-ane-mlp` on node1. They are not in the
+- Model artifacts: 27 `.mlmodelc` bundles, **511 MiB per node**. They are
+  installed under
+  `models/qwen38-flash-next-hybrid-q8/vision/ane-mlp` on all four nodes, with a
+  compatibility symlink at `models/vision-ane-mlp`. They are not in the
   repository.
 - Runtime loads one model at a time; full-corpus peak footprint was lower than
   Metal. Serving swap was already nonzero and fluctuated across runs; this
@@ -120,7 +137,11 @@ weights (only negligible subnormal values underflow).
 - Media encoding in `ttdd serve` runs on rank 0 only, so a serving deployment
   needs the model directory on rank 0 (a four-node `media_matrix` run would
   need it on all four nodes).
-- No production default changed. `TTDD_VISION_ANE_MLP` is off unless set.
+- Default backend is now ANE-MLP when artifacts are present. The GPU path is
+  selectable with `TTDD_VISION_BACKEND=metal` or `TTDD_VISION_ANE_MLP=0`.
+- The nodes carry a release-mode development build of the default-ANE binary;
+  no receipted `tools/build_m2_release.py` release was cut because the source
+  is still on `audit/2026-12-14`, not `main`.
 
 ## Evidence
 

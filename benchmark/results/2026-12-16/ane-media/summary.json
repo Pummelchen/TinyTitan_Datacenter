@@ -142,5 +142,23 @@
   "notes": [
     "74/75 corpus files encoded; bec11a5c.mp4 failed to decode in both arms before the vision tower",
     "full-corpus runs were sequential (GPU then ANE); alternating 3-file sample confirms the speedup"
-  ]
+  ],
+  "default_selection_validation": {
+    "default_warm_ane": {
+      "pdf": 5679,
+      "image": 3661,
+      "video": 3038
+    },
+    "metal_override": {
+      "pdf": 8107,
+      "image": 5449,
+      "video": 4172
+    },
+    "default_backend": "metal+ane-mlp",
+    "metal_backend": "metal"
+  },
+  "serve_default_and_backup": {
+    "vision-media-default-image": "This image shows several fish, likely redhorse or similar species, swimming in shallow, clear water over a sandy or gravelly bottom, with their reddish fins",
+    "vision-media-metalbackup-image": "This image shows several fish, likely redhorse or similar species, swimming in shallow, clear water over a sandy and rocky riverbed, with their reddish fins"
+  }
 }
