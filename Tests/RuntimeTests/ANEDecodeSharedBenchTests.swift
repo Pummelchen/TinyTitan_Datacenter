@@ -110,7 +110,7 @@ final class ANEDecodeSharedBenchTests: XCTestCase {
         let provider = try MLDictionaryFeatureProvider(dictionary: [
             "hidden": MLFeatureValue(multiArray: inputArray)
         ])
-        let prediction = try model.prediction(from: provider)
+        let prediction = try await model.prediction(from: provider)
         let fusedOutput = try XCTUnwrap(
             prediction.featureValue(for: "query_gate")?.multiArrayValue
         )
