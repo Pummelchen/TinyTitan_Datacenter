@@ -6631,7 +6631,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 if Self.gpuProfilingEnabled {
                     command.commit()
                     if let whileWaiting { try whileWaiting() }
-                    await command.completed()
+                    command.waitUntilCompleted()
                     guard command.status == .completed else {
                         throw DistributedBackendError.gpuExecutionFailed(command.error.map(String.init(describing:)) ?? "unknown")
                     }
