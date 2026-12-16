@@ -171,7 +171,7 @@ enum MonitorRenderer {
         let statusColor = online == 4 ? MonitorPalette.green : MonitorPalette.amber
         let titleRight = MonitorANSI.paint("●", MonitorPalette.green)
             + " " + MonitorANSI.paint("LIVE", MonitorPalette.green, bold: true)
-            + "    " + MonitorANSI.paint("\(online)/4 ONLINE", statusColor)
+            + "    " + MonitorANSI.paint("\(online)/4 ONLINE", statusColor, bold: true)
             + "    " + MonitorANSI.paint("POLL \(pollText)", MonitorPalette.text)
         let title = fit(leftRight(titleLeft, titleRight, width: width), width: width)
         let rule = MonitorANSI.paint(String(repeating: "─", count: width), MonitorPalette.rule)
@@ -259,11 +259,11 @@ enum MonitorRenderer {
         let nodeName = "node\(display.rank + 1)"
         let tag = display.isLocal ? "LOCAL" : "TB4"
         let nodeLeft = MonitorANSI.paint(nodeName, MonitorPalette.title, bold: true)
-            + " " + MonitorANSI.paint("•", MonitorPalette.secondary)
-            + " " + MonitorANSI.paint(tag, MonitorPalette.text)
+            + " " + MonitorANSI.paint("•", MonitorPalette.title)
+            + " " + MonitorANSI.paint(tag, MonitorPalette.title, bold: true)
         let statusColor = online ? MonitorPalette.green : MonitorPalette.offline
         let nodeRight = MonitorANSI.paint("●", statusColor)
-            + " " + MonitorANSI.paint(online ? "ONLINE" : "OFFLINE", statusColor)
+            + " " + MonitorANSI.paint(online ? "ONLINE" : "OFFLINE", statusColor, bold: true)
         let header = " " + leftRight(nodeLeft, nodeRight, width: max(0, inner - 2)) + " "
         let separator = " " + MonitorANSI.paint(
             String(repeating: "─", count: max(0, inner - 2)), MonitorPalette.cardRule
