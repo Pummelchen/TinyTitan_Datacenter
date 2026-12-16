@@ -30,6 +30,7 @@ package final class VisionTower {
         var fc2Nanoseconds: UInt64 = 0
         var releaseNanoseconds: UInt64 = 0
         var mergerNanoseconds: UInt64 = 0
+        var aneMLPNanoseconds: UInt64 = 0
     }
 
     private struct BlockNames {
@@ -53,6 +54,7 @@ package final class VisionTower {
     private let blockNames: [BlockNames]
     private let profileEnabled =
         ProcessInfo.processInfo.environment["TTDD_VISION_PROFILE"] == "1"
+    private let aneMLP: VisionANEMLP?
 
     /// `forceCPU` is the test-only oracle path. Production callers use the
     /// default and fail closed without a Metal device.
@@ -67,6 +69,8 @@ package final class VisionTower {
             throw VisionTowerError.io(
                 "no Metal device; media encoding requires the GPU")
         }
+        self.aneMLP =
+            forceCPU ? nil : try VisionANEMLP.fromEnvironment(hidden: config.hiddenSize)
         self.blockNames = (0..<config.depth).map { layer in
             let prefix = "blocks.\(layer)."
             return BlockNames(
@@ -260,7 +264,7 @@ package final class VisionTower {
                     + " proj=\(ms(profile.projNanoseconds)) fc1=\(ms(profile.fc1Nanoseconds))"
                     + " gelu=\(ms(profile.geluNanoseconds)) fc2=\(ms(profile.fc2Nanoseconds))"
                     + " release=\(ms(profile.releaseNanoseconds)) merger=\(ms(profile.mergerNanoseconds))"
-                    + " total=\(ms(total))]")
+                    + " aneMLP=\(ms(profile.aneMLPNanoseconds)) total=\(ms(total))]")
             fflush(stdout)
         }
         return output
@@ -322,29 +326,40 @@ package final class VisionTower {
             profile.normNanoseconds &+= now &- tick
             tick = now
         }
-        let expanded = try linear(
-            normed2, rows: tokens, columns: config.hiddenSize,
-            weight: names.fc1Weight, bias: names.fc1Bias,
-            out: config.intermediateSize)
-        if profileEnabled {
-            let now = DispatchTime.now().uptimeNanoseconds
-            profile.fc1Nanoseconds &+= now &- tick
-            tick = now
-        }
-        let activated = VisionMath.geluTanh(expanded)
-        if profileEnabled {
-            let now = DispatchTime.now().uptimeNanoseconds
-            profile.geluNanoseconds &+= now &- tick
-            tick = now
-        }
-        let contracted = try linear(
-            activated, rows: tokens, columns: config.intermediateSize,
-            weight: names.fc2Weight, bias: names.fc2Bias,
-            out: config.hiddenSize)
-        if profileEnabled {
-            let now = DispatchTime.now().uptimeNanoseconds
-            profile.fc2Nanoseconds &+= now &- tick
-            tick = now
+        let contracted: [Float]
+        if let aneMLP {
+            let start = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
+            contracted = try aneMLP.forward(normed2, tokens: tokens, layer: layer)
+            if profileEnabled {
+                let now = DispatchTime.now().uptimeNanoseconds
+                profile.aneMLPNanoseconds &+= now &- start
+                tick = now
+            }
+        } else {
+            let expanded = try linear(
+                normed2, rows: tokens, columns: config.hiddenSize,
+                weight: names.fc1Weight, bias: names.fc1Bias,
+                out: config.intermediateSize)
+            if profileEnabled {
+                let now = DispatchTime.now().uptimeNanoseconds
+                profile.fc1Nanoseconds &+= now &- tick
+                tick = now
+            }
+            let activated = VisionMath.geluTanh(expanded)
+            if profileEnabled {
+                let now = DispatchTime.now().uptimeNanoseconds
+                profile.geluNanoseconds &+= now &- tick
+                tick = now
+            }
+            contracted = try linear(
+                activated, rows: tokens, columns: config.intermediateSize,
+                weight: names.fc2Weight, bias: names.fc2Bias,
+                out: config.hiddenSize)
+            if profileEnabled {
+                let now = DispatchTime.now().uptimeNanoseconds
+                profile.fc2Nanoseconds &+= now &- tick
+                tick = now
+            }
         }
         for index in 0..<hidden.count { hidden[index] += contracted[index] }
         return hidden
