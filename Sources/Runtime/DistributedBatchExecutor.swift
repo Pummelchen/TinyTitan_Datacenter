@@ -155,6 +155,20 @@ public final class DistributedBatchExecutor {
         else {
             throw DistributedBackendError.invalidShape("runMoEGroup batch")
         }
+        if let traceLayer = ProcessInfo.processInfo.environment["TTDD_ROUTE_TRACE_LAYER"]
+            .flatMap(Int.init),
+            traceLayer == layer, batchSize >= 2
+        {
+            for (tokenIndex, routes) in allRoutes.enumerated() {
+                let encoded = routes.map {
+                    "\($0.expertID):\(String(format: "%.5f", $0.weight))"
+                }.joined(separator: ",")
+                print(
+                    "[ROUTE-TRACE layer=\(layer) batch=\(batchSize) token=\(tokenIndex) routes=\(encoded)]"
+                )
+            }
+            fflush(stdout)
+        }
         if clearPrefetch {
             backend.clearPrefetchPool()
         }
