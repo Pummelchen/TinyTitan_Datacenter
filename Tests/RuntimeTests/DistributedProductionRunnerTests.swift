@@ -394,6 +394,7 @@ private enum PrefillTestError: Error { case unexpectedBatchCall }
 
 private final class PrefillCacheRunnerBackend: DistributedModelRunnerBackend {
     var anePrefillActive = false
+    var aneSharePrefillWarm = false
     private var history: [Int] = []
 
     func embedding(token: Int) throws -> [Float16] {

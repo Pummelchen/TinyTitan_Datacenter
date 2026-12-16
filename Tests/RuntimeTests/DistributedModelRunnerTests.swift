@@ -685,6 +685,7 @@ private final class SyntheticBatchExecutor: DistributedModelBatchExecuting {
 
 private final class SyntheticRunnerBackend: DistributedModelRunnerBackend {
     var anePrefillActive = false
+    var aneSharePrefillWarm = false
     let state: SyntheticRunnerState
     var vocabularySize = 248320
     var logitsOverride: [Float]?
