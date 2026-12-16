@@ -559,8 +559,11 @@ enum MonitorRenderer {
                 color: MonitorPalette.text)
             let valuePart = MonitorANSI.paint(
                 padLeading(value, valueWidth), MonitorPalette.text)
+            // One bar cell is two terminal columns (square + gap); the extra
+            // two spaces move the rate bar into the same cell column as the
+            // other gauges.
             let prefix = String(repeating: " ", count: style.leadingWidth)
-                + labelPart + " " + gauge
+                + labelPart + "   " + gauge
             let gap = max(0, inner - visibleWidth(prefix) - valueWidth)
             return fit(
                 prefix + String(repeating: " ", count: gap) + valuePart,
