@@ -92,7 +92,7 @@ private enum MonitorPalette {
     static let card = MonitorRGB(r: 16, g: 22, b: 36)
     static let cardBorder = MonitorRGB(r: 48, g: 56, b: 72)
     static let rule = MonitorRGB(r: 169, g: 178, b: 203)
-    static let cardRule = MonitorRGB(r: 111, g: 118, b: 136)
+    static let cardRule = MonitorRGB(r: 155, g: 173, b: 193)
     static let title = MonitorRGB(r: 236, g: 238, b: 242)
     static let text = MonitorRGB(r: 229, g: 231, b: 240)
     static let secondary = MonitorRGB(r: 149, g: 157, b: 172)
@@ -131,9 +131,11 @@ private enum MonitorANSI {
 }
 
 private struct GaugeStyle {
+    let leadingWidth: Int
     let gaugeWidth: Int
     let labelWidth: Int
     let valueWidth: Int
+    let percentWidth: Int
 }
 
 private struct HistorySpec {
@@ -263,10 +265,15 @@ enum MonitorRenderer {
         let statusColor = online ? MonitorPalette.green : MonitorPalette.offline
         let nodeRight = MonitorANSI.paint("●", statusColor)
             + " " + MonitorANSI.paint(online ? "ONLINE" : "OFFLINE", statusColor, bold: true)
-        let header = " " + leftRight(nodeLeft, nodeRight, width: max(0, inner - 2)) + " "
-        let separator = " " + MonitorANSI.paint(
-            String(repeating: "─", count: max(0, inner - 2)), MonitorPalette.cardRule
-        ) + " "
+        let header: String
+        if inner >= 62 {
+            header = " " + leftRight(nodeLeft, nodeRight, width: max(0, inner - 2)) + " "
+        } else {
+            header = leftRight(nodeLeft, nodeRight, width: inner)
+        }
+        let separator = MonitorANSI.paint(
+            String(repeating: "─", count: inner), MonitorPalette.cardRule
+        )
 
         let content: [String]
         switch options.view {
@@ -348,6 +355,15 @@ enum MonitorRenderer {
         ]
         let tokens = tokenMetricLines(metrics: display.metrics, inner: inner)
         let swap = swapLine(display: display, inner: inner)
+        let gaugeRows = [
+            gauges[0], groupSeparator(gauges[1]),
+            gauges[2], groupSeparator(gauges[3]),
+            gauges[4], gauges[5], groupSeparator(gauges[6]),
+        ]
+        var tokenRows = tokens
+        if tokenRows.count > 1 {
+            tokenRows[1] = groupSeparator(tokenRows[1])
+        }
         let includeBottomGap = contentRows >= 11
         let baseCount = gauges.count + tokens.count + (includeBottomGap ? 1 : 0) + 1
         let extra = max(0, contentRows - baseCount)
@@ -359,13 +375,13 @@ enum MonitorRenderer {
             gaps.append(after - before)
         }
         var result: [String] = []
-        result.append(contentsOf: Array(gauges[0...1]))
+        result.append(contentsOf: Array(gaugeRows[0...1]))
         result.append(contentsOf: Array(repeating: "", count: gaps[0]))
-        result.append(contentsOf: Array(gauges[2...3]))
+        result.append(contentsOf: Array(gaugeRows[2...3]))
         result.append(contentsOf: Array(repeating: "", count: gaps[1]))
-        result.append(contentsOf: Array(gauges[4...6]))
+        result.append(contentsOf: Array(gaugeRows[4...6]))
         result.append(contentsOf: Array(repeating: "", count: gaps[2]))
-        result.append(contentsOf: tokens)
+        result.append(contentsOf: tokenRows)
         if includeBottomGap {
             result.append("")
             result.append(contentsOf: Array(repeating: "", count: gaps[3]))
@@ -422,15 +438,22 @@ enum MonitorRenderer {
 
     private static func gaugeStyle(for inner: Int) -> GaugeStyle {
         if inner >= 70 {
-            return GaugeStyle(gaugeWidth: 39, labelWidth: 8, valueWidth: 16)
+            let valueWidth = max(3, inner - 1 - 8 - 39 - 4)
+            return GaugeStyle(
+                leadingWidth: 1, gaugeWidth: 39, labelWidth: 8, valueWidth: valueWidth,
+                percentWidth: 4)
         }
         if inner >= 62 {
-            return GaugeStyle(gaugeWidth: 39, labelWidth: 7, valueWidth: 11)
+            let valueWidth = max(3, inner - 1 - 7 - 39 - 4)
+            return GaugeStyle(
+                leadingWidth: 1, gaugeWidth: 39, labelWidth: 7, valueWidth: valueWidth,
+                percentWidth: 4)
         }
-        let labelWidth = 6
-        let valueWidth = max(3, inner - 1 - labelWidth - 20 - 4)
-        let gaugeWidth = min(39, max(20, inner - 1 - labelWidth - valueWidth - 4))
-        return GaugeStyle(gaugeWidth: gaugeWidth, labelWidth: labelWidth, valueWidth: valueWidth)
+        let labelWidth = 7
+        let valueWidth = max(3, inner - labelWidth - 20 - 3)
+        return GaugeStyle(
+            leadingWidth: 0, gaugeWidth: 20, labelWidth: labelWidth, valueWidth: valueWidth,
+            percentWidth: 3)
     }
 
     private static func gaugeLine(
@@ -457,15 +480,19 @@ enum MonitorRenderer {
         let gauge = cells.joined()
         let labelPart = MonitorANSI.paint(fit(label, width: style.labelWidth), color)
         let detailPart: String
-        if detail.isEmpty {
+        var detailText = detail
+        if detailText.count > style.valueWidth {
+            detailText = detailText.replacingOccurrences(of: " ", with: "")
+        }
+        if detailText.isEmpty {
             detailPart = String(repeating: " ", count: style.valueWidth)
         } else {
-            detailPart = MonitorANSI.paint(fit(detail, width: style.valueWidth), color)
+            detailPart = MonitorANSI.paint(fit(detailText, width: style.valueWidth), color)
         }
         let percent = ratio.map { "\(Int((clampRatio($0) * 100.0).rounded()))%" } ?? "n/a"
-        let percentPart = MonitorANSI.paint(padLeading(percent, 4), color)
-        let prefix = " " + labelPart + detailPart
-        let remaining = max(0, inner - visibleWidth(prefix) - style.gaugeWidth - 4)
+        let percentPart = MonitorANSI.paint(padLeading(percent, style.percentWidth), color)
+        let prefix = String(repeating: " ", count: style.leadingWidth) + labelPart + detailPart
+        let remaining = max(0, inner - visibleWidth(prefix) - style.gaugeWidth - style.percentWidth)
         return fit(prefix + gauge + String(repeating: " ", count: remaining) + percentPart, width: inner)
     }
 
@@ -481,8 +508,9 @@ enum MonitorRenderer {
         func line(label: String, rate: String) -> String {
             let labelPart = MonitorANSI.paint(fit(label, width: 8), MonitorPalette.text)
             let ratePart = MonitorANSI.paint(padLeading(rate, rateWidth), MonitorPalette.text)
+            let lead = inner >= 62 ? " " : ""
             return fit(
-                " " + labelPart + ratePart + " " + MonitorANSI.paint("tok/s", MonitorPalette.text),
+                lead + labelPart + ratePart + " " + MonitorANSI.paint("tok/s", MonitorPalette.text),
                 width: inner)
         }
         return [
@@ -493,8 +521,9 @@ enum MonitorRenderer {
 
     private static func swapLine(display: NodeDisplay, inner: Int) -> String {
         let detail = swapDetail(display: display)
+        let lead = inner >= 62 ? " " : ""
         return fit(
-            " " + MonitorANSI.paint(fit("SWAP", width: 8), MonitorPalette.text)
+            lead + MonitorANSI.paint(fit("SWAP", width: 8), MonitorPalette.text)
                 + MonitorANSI.paint(detail, MonitorPalette.text),
             width: inner)
     }
@@ -544,7 +573,7 @@ enum MonitorRenderer {
             label("TB4 MAX") + " " + value(tb4Text),
             label("SSD MAX") + " " + value(ssdText),
         ]
-        return fit(fields.joined(separator: "  " + separator() + "  "), width: width)
+        return fit(fields.joined(separator: " " + separator() + " "), width: width)
     }
 
     private static func historySummary(
@@ -829,6 +858,10 @@ enum MonitorRenderer {
             return fit(left, width: width)
         }
         return left + String(repeating: " ", count: width - leftWidth - rightWidth) + right
+    }
+
+    private static func groupSeparator(_ line: String) -> String {
+        "\u{1B}[4m\u{1B}[58;2;169;178;203m" + line + "\u{1B}[59m\u{1B}[24m"
     }
 
     private static func padLeading(_ text: String, _ width: Int) -> String {
