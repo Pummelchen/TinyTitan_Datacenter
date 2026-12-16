@@ -158,11 +158,15 @@ public final class DistributedBatchExecutor {
         if clearPrefetch {
             backend.clearPrefetchPool()
         }
+        let sharedOffloadEnv = ProcessInfo.processInfo.environment["TTDD_ANE_SHARED_OFFLOAD"]
+        let effectiveSharedUseANE: Bool? =
+            sharedUseANE
+            ?? (sharedOffloadEnv == "0" ? false : (sharedOffloadEnv == "1" ? true : nil))
         let overlapShared =
             overlapSharedANE
             && backend.anePrefillActive
             && backend.anePrefillRegistry != nil
-            && (sharedUseANE ?? true)
+            && (effectiveSharedUseANE ?? true)
         var sharedANETask: GroupSharedANETask?
         if overlapShared {
             try backend.prepareSharedANEScratch()
@@ -235,7 +239,7 @@ public final class DistributedBatchExecutor {
         } else {
             sharedOutputs = try backend.sharedBatchPartial(
                 layer: layer, inputs: inputs, sharedSlice: sharedSlice,
-                useANEOverride: sharedUseANE)
+                useANEOverride: effectiveSharedUseANE)
         }
         var flat = [Float](repeating: 0, count: batchSize * Self.hiddenDim)
         for t in 0..<batchSize {
