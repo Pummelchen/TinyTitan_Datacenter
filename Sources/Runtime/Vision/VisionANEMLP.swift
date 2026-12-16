@@ -93,8 +93,8 @@ package final class VisionANEMLP {
             _ = try model.prediction(from: provider, options: options)
             outputArray.withUnsafeBytes { raw in
                 let values = raw.bindMemory(to: Float16.self)
-                let rowStride = outputArray.strides[0]
-                let columnStride = outputArray.strides[1]
+                let rowStride = outputArray.strides[0].intValue
+                let columnStride = outputArray.strides[1].intValue
                 for row in 0..<count {
                     let target = (offset + row) * hidden
                     for column in 0..<hidden {
