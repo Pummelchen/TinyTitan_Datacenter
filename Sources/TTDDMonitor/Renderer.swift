@@ -391,13 +391,14 @@ enum MonitorRenderer {
         ]
         let tokens = tokenMetricLines(metrics: display.metrics, inner: inner)
         let swap = swapLine(display: display, inner: inner)
-        let gaugeRows = [
+        let drawGroupRules = options.theme != .neonGreen
+        let gaugeRows = drawGroupRules ? [
             gauges[0], groupSeparator(gauges[1]),
             gauges[2], groupSeparator(gauges[3]),
             gauges[4], gauges[5], groupSeparator(gauges[6]),
-        ]
+        ] : gauges
         var tokenRows = tokens
-        if tokenRows.count > 1 {
+        if drawGroupRules, tokenRows.count > 1 {
             tokenRows[1] = groupSeparator(tokenRows[1])
         }
         let includeBottomGap = contentRows >= 11
@@ -955,7 +956,10 @@ enum MonitorRenderer {
     }
 
     private static func groupSeparator(_ line: String) -> String {
-        "\u{1B}[4m\u{1B}[58;2;169;178;203m" + line + "\u{1B}[59m\u{1B}[24m"
+        // Use colon-form SGR 58. The semicolon form is parsed by Terminal.app
+        // as SGR 2 (faint) on the following cells, which made filled gauge
+        // cells appear as a second, darker green.
+        "\u{1B}[4m\u{1B}[58:2::169:178:203m" + line + "\u{1B}[59m\u{1B}[24m"
     }
 
     private static func padLeading(_ text: String, _ width: Int) -> String {

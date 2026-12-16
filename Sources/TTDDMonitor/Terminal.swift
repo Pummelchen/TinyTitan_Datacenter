@@ -77,9 +77,14 @@ final class Terminal {
         // each update in the synchronized-output markers where supported.
         let synchronizedStart = "\u{1B}[?2026h"
         let synchronizedEnd = "\u{1B}[?2026l"
+        // Reset SGR attributes at the start of every line. Without this,
+        // Terminal.app's faint/underline handling from one line leaks into
+        // the next incrementally updated line and creates a second green.
+        let lineStart = "\u{1B}[0m" + backgroundColor
         guard let previous = previousLines, previous.count == lines.count else {
-            let frame = backgroundColor + "\u{1B}[H"
-                + lines.joined(separator: "\u{1B}[K\r\n") + "\u{1B}[K\u{1B}[J"
+            let body = lines.map { lineStart + $0 }
+                .joined(separator: "\u{1B}[K\r\n")
+            let frame = "\u{1B}[H" + body + "\u{1B}[K\u{1B}[J"
             write(synchronizedStart + frame + synchronizedEnd)
             previousLines = lines
             return
@@ -87,7 +92,7 @@ final class Terminal {
         var update = synchronizedStart
         var changed = false
         for (index, line) in lines.enumerated() where previous[index] != line {
-            update += backgroundColor + "\u{1B}[\(index + 1);1H" + line + "\u{1B}[K"
+            update += lineStart + "\u{1B}[\(index + 1);1H" + line + "\u{1B}[K"
             changed = true
         }
         if changed {
