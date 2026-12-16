@@ -8,6 +8,7 @@ Current state: `main` as of 2026-12-12 (the promoted-bf16 dispatch layer landed 
 
 ## Current (V3 — 2026-11-29)
 
+- **[ANE lookahead prefetch — Phase 0 go/no-go (2026-12-16)](2026-12-16-lookahead-prefetch-p0.md)** — prefill oracle misses the 15% gate (mean −5.5% across three cold pairs); P1 NO-GO. Decode L+2 oracle clears the 3 ms/token gate (mean −4.30 ms/token; all outputs identical); P2 GO. GPU R0 recall is 85.3% at top-12 with 25.6% extra bytes. No ANE predictor was built.
 - **[ANE lookahead prefetch — research (2026-12-16)](2026-12-16-ane-lookahead-prefetch-research.md)** and **[implementation plan](2026-12-16-ane-lookahead-prefetch-implementation-plan.md)** — proposal (not implemented): use the ANE/GPU as an output-invariant expert-route predictor that stages prefill/decode expert reads into L2 ahead of demand; Phase 0 oracle measurements gate all work.
 
 - **[ANE decode proof-of-concept (2026-12-16)](2026-12-16-ane-decode-poc.md)** — decode profile, batch-1 shared-expert ANE/GPU timings, and the fused-shared overlap schedule; no decode integration is recommended.

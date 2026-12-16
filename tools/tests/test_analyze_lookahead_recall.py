@@ -5,13 +5,18 @@ from __future__ import annotations
 
 import pathlib
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import ttdd_checks as check
+else:
+    import ttdd_checks as check
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-from tools import analyze_lookahead_recall as recall
+with patch.object(sys, "path", [str(REPO_ROOT), *sys.path]):
+    from tools import analyze_lookahead_recall as recall
 
 
 class LookaheadRecallTests(unittest.TestCase):
@@ -39,32 +44,26 @@ class LookaheadRecallTests(unittest.TestCase):
         }
         result = recall.evaluate([route], [predictions], [1, 2, 3], rank=0)
         top1 = result["results"]["1"]["overall"]
-        self.assertEqual(top1["union_recall"], 2 / 3)
-        self.assertAlmostEqual(top1["weighted_recall"], 0.85)
-        self.assertEqual(top1["precision"], 1.0)
+        check.equal(top1["union_recall"], 2 / 3)
+        check.equal(round(top1["weighted_recall"], 12), 0.85)
+        check.equal(top1["precision"], 1.0)
         top3 = result["results"]["3"]["overall"]
-        self.assertEqual(top3["union_recall"], 1.0)
-        self.assertAlmostEqual(top3["precision"], 0.75)
-        self.assertEqual(
-            top3["predicted_unused_bytes"], recall._expert_bytes(1, 5, 0)
-        )
+        check.equal(top3["union_recall"], 1.0)
+        check.equal(top3["precision"], 0.75)
+        check.equal(top3["predicted_unused_bytes"], recall._expert_bytes(1, 5, 0))
         actual_bytes = sum(recall._expert_bytes(1, expert, 0) for expert in (1, 2, 3))
-        self.assertEqual(top3["actual_union_bytes"], actual_bytes)
-        self.assertAlmostEqual(
-            top3["unused_to_actual_ratio"],
-            recall._expert_bytes(1, 5, 0) / actual_bytes,
+        check.equal(top3["actual_union_bytes"], actual_bytes)
+        check.equal(
+            round(top3["unused_to_actual_ratio"], 12),
+            round(recall._expert_bytes(1, 5, 0) / actual_bytes, 12),
         )
-        self.assertEqual(
-            result["results"]["1"]["per_layer"]["1"]["union_recall"], 2 / 3
-        )
+        check.equal(result["results"]["1"]["per_layer"]["1"]["union_recall"], 2 / 3)
 
     def test_load_jsonl(self) -> None:
-        import tempfile
-
         with tempfile.TemporaryDirectory() as directory:
             path = pathlib.Path(directory) / "records.jsonl"
             path.write_text('{"a": 1}\n{"a": 2}\n', encoding="utf-8")
-            self.assertEqual(recall.load_jsonl(path), [{"a": 1}, {"a": 2}])
+            check.equal(recall.load_jsonl(path), [{"a": 1}, {"a": 2}])
 
 
 if __name__ == "__main__":

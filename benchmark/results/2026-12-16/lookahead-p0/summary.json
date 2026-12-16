@@ -1,0 +1,216 @@
+{
+  "t0_1_split": "split-chat64-cold-warm.csv",
+  "t0_3": {
+    "phase": "T0.3 prefill oracle ceiling",
+    "prompt": "canonical chat64",
+    "pairs": [
+      {
+        "pair": 1,
+        "control": {
+          "sha": "9ca1b2705e9e294e355fba5b03a3d1dd",
+          "chars": 0,
+          "reasoning_chars": 68,
+          "prompt_tok": 64,
+          "prefill_ms": 5945.28,
+          "ms_per_token": 135.34,
+          "tok_s": 7.39,
+          "l2_hits": 533,
+          "l2_lookups": 534,
+          "l2_inserts": 2411,
+          "moe_miss_ms": 46.76,
+          "moe_miss_layers": 30.3
+        },
+        "oracle": {
+          "sha": "9ca1b2705e9e294e355fba5b03a3d1dd",
+          "chars": 0,
+          "reasoning_chars": 68,
+          "prompt_tok": 64,
+          "prefill_ms": 5423.24,
+          "ms_per_token": 134.92,
+          "tok_s": 7.41,
+          "l2_hits": 526,
+          "l2_lookups": 527,
+          "l2_inserts": 2296,
+          "moe_miss_ms": 48.6,
+          "moe_miss_layers": 30.1
+        },
+        "delta_ms": -522.04
+      },
+      {
+        "pair": 2,
+        "control": {
+          "sha": "9ca1b2705e9e294e355fba5b03a3d1dd",
+          "chars": 0,
+          "reasoning_chars": 68,
+          "prompt_tok": 64,
+          "prefill_ms": 5781.58,
+          "ms_per_token": 137.76,
+          "tok_s": 7.26,
+          "l2_hits": 535,
+          "l2_lookups": 535,
+          "l2_inserts": 2410,
+          "moe_miss_ms": 48.27,
+          "moe_miss_layers": 30.2
+        },
+        "oracle": {
+          "sha": "9ca1b2705e9e294e355fba5b03a3d1dd",
+          "chars": 0,
+          "reasoning_chars": 68,
+          "prompt_tok": 64,
+          "prefill_ms": 5821.84,
+          "ms_per_token": 142.83,
+          "tok_s": 7.0,
+          "l2_hits": 528,
+          "l2_lookups": 529,
+          "l2_inserts": 2281,
+          "moe_miss_ms": 55.82,
+          "moe_miss_layers": 31.1
+        },
+        "delta_ms": 40.26000000000022
+      },
+      {
+        "pair": 3,
+        "control": {
+          "sha": "9ca1b2705e9e294e355fba5b03a3d1dd",
+          "chars": 0,
+          "reasoning_chars": 68,
+          "prompt_tok": 64,
+          "prefill_ms": 5908.24,
+          "ms_per_token": 135.65,
+          "tok_s": 7.37,
+          "l2_hits": 534,
+          "l2_lookups": 535,
+          "l2_inserts": 2411,
+          "moe_miss_ms": 48.4,
+          "moe_miss_layers": 30.7
+        },
+        "oracle": {
+          "sha": "9ca1b2705e9e294e355fba5b03a3d1dd",
+          "chars": 0,
+          "reasoning_chars": 68,
+          "prompt_tok": 64,
+          "prefill_ms": 5418.52,
+          "ms_per_token": 137.33,
+          "tok_s": 7.28,
+          "l2_hits": 529,
+          "l2_lookups": 530,
+          "l2_inserts": 2389,
+          "moe_miss_ms": 49.73,
+          "moe_miss_layers": 30.2
+        },
+        "delta_ms": -489.71999999999935
+      }
+    ],
+    "output_sha_all_identical": true,
+    "mean_delta_ms": -323.83333333333303,
+    "mean_baseline_ms": 5878.366666666667,
+    "mean_delta_percent": -5.50889986447482
+  },
+  "t0_5": {
+    "phase": "T0.5 decode oracle ceiling",
+    "decode_tokens": 512,
+    "pairs": [
+      {
+        "pair": 1,
+        "control": {
+          "sha": "64ce904632a003bf6046b72e943798a9",
+          "chars": 0,
+          "reasoning_chars": 2254,
+          "prompt_tok": 64,
+          "prefill_ms": 5461.64,
+          "ms_per_token": 92.81,
+          "tok_s": 10.77,
+          "l2_hits": 16079,
+          "l2_lookups": 16098,
+          "l2_inserts": 42154,
+          "moe_miss_ms": 23.97,
+          "moe_miss_layers": 20.6
+        },
+        "oracle": {
+          "sha": "64ce904632a003bf6046b72e943798a9",
+          "chars": 0,
+          "reasoning_chars": 2254,
+          "prompt_tok": 64,
+          "prefill_ms": 5583.25,
+          "ms_per_token": 88.38,
+          "tok_s": 11.31,
+          "l2_hits": 36104,
+          "l2_lookups": 36113,
+          "l2_inserts": 72494,
+          "moe_miss_ms": 11.94,
+          "moe_miss_layers": 6.8
+        },
+        "delta_ms": -4.430000000000007
+      },
+      {
+        "pair": 2,
+        "control": {
+          "sha": "64ce904632a003bf6046b72e943798a9",
+          "chars": 0,
+          "reasoning_chars": 2254,
+          "prompt_tok": 64,
+          "prefill_ms": 5475.43,
+          "ms_per_token": 93.15,
+          "tok_s": 10.74,
+          "l2_hits": 16082,
+          "l2_lookups": 16095,
+          "l2_inserts": 42154,
+          "moe_miss_ms": 24.56,
+          "moe_miss_layers": 20.7
+        },
+        "oracle": {
+          "sha": "64ce904632a003bf6046b72e943798a9",
+          "chars": 0,
+          "reasoning_chars": 2254,
+          "prompt_tok": 64,
+          "prefill_ms": 5301.56,
+          "ms_per_token": 89.4,
+          "tok_s": 11.19,
+          "l2_hits": 36325,
+          "l2_lookups": 36327,
+          "l2_inserts": 72387,
+          "moe_miss_ms": 11.77,
+          "moe_miss_layers": 6.7
+        },
+        "delta_ms": -3.75
+      },
+      {
+        "pair": 3,
+        "control": {
+          "sha": "64ce904632a003bf6046b72e943798a9",
+          "chars": 0,
+          "reasoning_chars": 2254,
+          "prompt_tok": 64,
+          "prefill_ms": 5602.98,
+          "ms_per_token": 94.85,
+          "tok_s": 10.54,
+          "l2_hits": 16086,
+          "l2_lookups": 16105,
+          "l2_inserts": 42154,
+          "moe_miss_ms": 24.79,
+          "moe_miss_layers": 20.7
+        },
+        "oracle": {
+          "sha": "64ce904632a003bf6046b72e943798a9",
+          "chars": 0,
+          "reasoning_chars": 2254,
+          "prompt_tok": 64,
+          "prefill_ms": 5561.44,
+          "ms_per_token": 90.14,
+          "tok_s": 11.09,
+          "l2_hits": 35335,
+          "l2_lookups": 35343,
+          "l2_inserts": 72348,
+          "moe_miss_ms": 12.36,
+          "moe_miss_layers": 6.8
+        },
+        "delta_ms": -4.709999999999994
+      }
+    ],
+    "output_sha_all_identical": true,
+    "mean_delta_ms": -4.296666666666667,
+    "mean_baseline_ms": 93.60333333333334,
+    "mean_delta_percent": -4.590292368505395
+  },
+  "t0_4_recall": "recall-chat64.json"
+}
