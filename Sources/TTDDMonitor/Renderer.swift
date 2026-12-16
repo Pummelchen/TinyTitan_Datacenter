@@ -263,7 +263,6 @@ enum MonitorRenderer {
         let nodeLeft = MonitorANSI.paint(nodeName, MonitorPalette.title, bold: true)
             + " " + MonitorANSI.paint("•", MonitorPalette.title)
             + " " + MonitorANSI.paint(tag, MonitorPalette.title, bold: true)
-        let statusColor = online ? MonitorPalette.green : MonitorPalette.offline
         let nodeRight: String
         if !online {
             nodeRight = MonitorANSI.paint("●", MonitorPalette.offline)
