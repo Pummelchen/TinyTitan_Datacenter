@@ -33,23 +33,25 @@ the same `#090F17` value, including the terminal window default via OSC 11,
 and restored on exit.
 
 Pressing `t` toggles the classic two-color black/neon-green theme: both the
-terminal and card backgrounds become black, and every foreground, rule, card
-border, gauge fill and status uses the terminal's ANSI bright green
-(`SGR 92`) with ANSI black (`SGR 40`). Bold is removed in this mode, so titles,
-labels and gauge values do not acquire a second green intensity. Empty gauge
-cells are outlined `□` (filled cells remain `■`), matching the older minimal
-monitor rather than the default dotted `░` cells. No red, amber, or truecolor
-green shades remain. Pressing `t` again returns to the truecolor theme. The
-footer advertises the key as `[t] Theme`.
+terminal and card backgrounds become truecolor black (`#000000`), and every
+foreground, rule, card border, gauge fill and status uses one truecolor neon
+green (`#39FF14`). Bold is removed in this mode, so titles, labels and gauge
+values do not acquire a second green intensity. Empty gauge cells are outlined
+`□` (filled cells remain `■`), matching the older minimal monitor rather than
+the default dotted `░` cells. No red, amber, or additional green shades remain.
+Pressing `t` again returns to the truecolor layout theme. The footer advertises
+the key as `[t] Theme`.
 
 The renderer keeps a previous-frame snapshot in `Terminal`; after the first
 frame it emits only lines whose content changed, so the one-second refresh does
 not repaint unchanged card borders, rules, labels, or blank rows. Each partial
 or full update is wrapped in DEC synchronized-output markers (ignored by
 terminals that do not support mode 2026). A theme switch or terminal background
-change invalidates the snapshot and forces one full repaint. This avoids the
-full-screen flash that macOS Terminal showed when the plain black/green theme
-was redrawn every second.
+change invalidates the snapshot and forces one full repaint. The black/green
+theme also uses truecolor black and one truecolor green instead of ANSI palette
+codes; macOS Terminal flashed repeatedly when that theme used ANSI 92/40, while
+the truecolor layout theme did not. Together these avoid whole-screen flashes on
+the one-second refresh.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
 or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v19`, with
