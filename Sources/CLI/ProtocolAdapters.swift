@@ -10,10 +10,11 @@ import Runtime
 /// so an unknown field is ignored rather than fatal, response objects carry the
 /// documented fields, and streaming uses the documented event sets.
 ///
-/// Scope: text, image, PDF and video input. Function tools are mapped onto the
-/// Qwen tool-call template and emitted back in each protocol's shape; the
-/// cluster does not execute tools. Server-side built-in tools and remote media
-/// URLs remain unavailable and fail with a spec-shaped error.
+/// Scope: text, image, PDF and video input. Function tools and Responses custom
+/// tools are mapped onto the Qwen tool-call template and emitted back in each
+/// protocol's shape; the cluster does not execute tools. Server-side built-in
+/// tools and remote media URLs remain unavailable and fail with a spec-shaped
+/// error.
 extension OpenAIClusterRouter {
     // MARK: - Shared helpers
 
@@ -284,10 +285,11 @@ extension OpenAIClusterRouter {
             let callID: String?
             let name: String?
             let arguments: String?
+            let input: String?
             let output: Content?
 
             enum CodingKeys: String, CodingKey {
-                case type, role, content, id, name, arguments, output
+                case type, role, content, id, name, arguments, input, output
                 case callID = "call_id"
             }
         }
@@ -316,6 +318,7 @@ extension OpenAIClusterRouter {
         let topP: Double?
         let previousResponseID: String?
         let parallelToolCalls: Bool?
+        let maxToolCalls: Int?
         let truncation: String?
         let metadata: [String: String]?
         let tools: [SendableJSON]?
@@ -334,6 +337,7 @@ extension OpenAIClusterRouter {
             case topP = "top_p"
             case previousResponseID = "previous_response_id"
             case parallelToolCalls = "parallel_tool_calls"
+            case maxToolCalls = "max_tool_calls"
             case tools
             case toolChoice = "tool_choice"
             case reasoning, text
@@ -346,36 +350,6 @@ extension OpenAIClusterRouter {
             return "<|vision_start|><|video_pad|><|vision_end|>"
         case .image, .pdf:
             return "<|vision_start|><|image_pad|><|vision_end|>"
-        }
-    }
-
-    private func responsesToolSpecs(
-        _ tools: [SendableJSON]?
-    ) throws -> [SendableJSON]? {
-        guard let tools else { return nil }
-        return try tools.map { tool in
-            guard case .object(var object) = tool else {
-                throw ToolChoiceError.invalidTool("entry is not an object")
-            }
-            guard case .string(let type)? = object["type"] else {
-                throw ToolChoiceError.invalidTool("missing type")
-            }
-            guard type == "function" else {
-                throw ToolChoiceError.invalidTool("tool type '\(type)' is not supported")
-            }
-            if case .object(let function)? = object["function"],
-                case .string(let name)? = function["name"], !name.isEmpty
-            {
-                return tool
-            }
-            guard case .string(let name)? = object["name"], !name.isEmpty else {
-                throw ToolChoiceError.invalidTool("function tool is missing a name")
-            }
-            object.removeValue(forKey: "type")
-            return .object([
-                "type": .string("function"),
-                "function": .object(object)
-            ])
         }
     }
 
@@ -459,15 +433,19 @@ extension OpenAIClusterRouter {
                 code: "model_not_found")
         }
         let toolPlan: ToolChoicePlan
-        let templateTools: [SendableJSON]?
+        let toolCatalog: OpenAIToolCatalog?
         do {
             toolPlan = try ToolChoicePlan.openAI(
                 request.toolChoice, tools: request.tools, parallel: request.parallelToolCalls)
             let filtered = try toolPlan.filtering(request.tools)
-            templateTools = try responsesToolSpecs(filtered)
+            toolCatalog = try OpenAIToolCatalogBuilder.build(filtered)
         } catch {
             return openAIError(String(describing: error))
         }
+        if let maxToolCalls = request.maxToolCalls, maxToolCalls < 1 {
+            return openAIError("max_tool_calls must be positive")
+        }
+        let templateTools = toolCatalog?.modelTools
         var messages: [OpenAIChatMessage] = []
         if let instructions = request.instructions, !instructions.isEmpty {
             messages.append(OpenAIChatMessage(role: "system", content: instructions))
@@ -486,25 +464,32 @@ extension OpenAIClusterRouter {
                 }
                 for item in items {
                     switch item.type {
-                    case "function_call":
+                    case "function_call", "custom_tool_call":
                         guard let name = item.name, !name.isEmpty else {
-                            throw ToolChoiceError.invalidTool("function_call item is missing a name")
+                            throw ToolChoiceError.invalidTool(
+                                "\(item.type ?? "tool") item is missing a name")
                         }
                         let callID =
                             item.callID ?? item.id
                             ?? "call_"
                             + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
-                        let function: [String: SendableJSON] = [
-                            "name": .string(name),
-                            "arguments": .string(item.arguments ?? "{}")
+                        var function: [String: SendableJSON] = [
+                            "name": .string(name)
                         ]
+                        if item.type == "custom_tool_call" {
+                            function["arguments"] = .object([
+                                "input": .string(item.input ?? "")
+                            ])
+                        } else {
+                            function["arguments"] = .string(item.arguments ?? "{}")
+                        }
                         pendingCalls.append(
                             .object([
                                 "id": .string(callID),
                                 "type": .string("function"),
                                 "function": .object(function)
                             ]))
-                    case "function_call_output":
+                    case "function_call_output", "custom_tool_call_output":
                         flushPendingCalls()
                         let (text, attachments) = try responsesContent(item.output)
                         let callID = item.callID ?? item.id
@@ -572,13 +557,26 @@ extension OpenAIClusterRouter {
         let toolsProvided = !(templateTools?.isEmpty ?? true)
         let parsed =
             toolsProvided
-            ? QwenToolCallParser.parse(generated.text)
+            ? QwenToolCallParser.parse(generated.text, tools: templateTools)
             : (content: generated.text, calls: [] as [ParsedToolCall])
-        let limitedCalls: [ParsedToolCall]
-        if let maxToolCalls = toolPlan.maxToolCalls, parsed.calls.count > maxToolCalls {
-            limitedCalls = Array(parsed.calls.prefix(maxToolCalls))
+        let toolCallLimit: Int?
+        switch (toolPlan.maxToolCalls, request.maxToolCalls) {
+        case (let first?, let second?): toolCallLimit = min(first, second)
+        case (let first?, nil): toolCallLimit = first
+        case (nil, let second?): toolCallLimit = second
+        default: toolCallLimit = nil
+        }
+        let allowedCalls: [ParsedToolCall]
+        if let allowedToolNames = toolPlan.allowedToolNames {
+            allowedCalls = parsed.calls.filter { allowedToolNames.contains($0.name) }
         } else {
-            limitedCalls = parsed.calls
+            allowedCalls = parsed.calls
+        }
+        let limitedCalls: [ParsedToolCall]
+        if let maxToolCalls = toolCallLimit, allowedCalls.count > maxToolCalls {
+            limitedCalls = Array(allowedCalls.prefix(maxToolCalls))
+        } else {
+            limitedCalls = allowedCalls
         }
         let answerText = parsed.content
         let responseID = "resp_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
@@ -592,10 +590,21 @@ extension OpenAIClusterRouter {
             "role": "assistant", "content": [outputText]
         ]
         let includeMessage = !answerText.isEmpty || limitedCalls.isEmpty
-        let functionItems: [[String: Any]] = limitedCalls.map { call in
+        let customNames = toolCatalog?.customNames ?? []
+        let toolItems: [[String: Any]] = limitedCalls.map { call in
             let callID =
                 "call_"
                 + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+            if customNames.contains(call.name) {
+                let itemID =
+                    "ctc_"
+                    + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+                return [
+                    "id": itemID, "type": "custom_tool_call", "status": "completed",
+                    "call_id": callID, "name": call.name,
+                    "input": OpenAIToolCatalogBuilder.customInput(call.arguments)
+                ]
+            }
             let itemID =
                 "fc_"
                 + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
@@ -608,7 +617,7 @@ extension OpenAIClusterRouter {
         if includeMessage {
             outputItems.append(messageItem)
         }
-        outputItems.append(contentsOf: functionItems)
+        outputItems.append(contentsOf: toolItems)
         let usage: [String: Any] = [
             "input_tokens": generated.result.promptTokens,
             "input_tokens_details": ["cached_tokens": 0, "cache_write_tokens": 0],
@@ -709,27 +718,48 @@ extension OpenAIClusterRouter {
                         ["output_index": outputIndex, "item": messageItem])
                     outputIndex += 1
                 }
-                for item in functionItems {
+                for item in toolItems {
                     let itemID = item["id"] as? String ?? ""
+                    let custom = item["type"] as? String == "custom_tool_call"
                     var inProgressItem = item
                     inProgressItem["status"] = "in_progress"
-                    inProgressItem["arguments"] = ""
+                    if custom {
+                        inProgressItem["input"] = ""
+                    } else {
+                        inProgressItem["arguments"] = ""
+                    }
                     try send(
                         "response.output_item.added",
                         ["output_index": outputIndex, "item": inProgressItem])
-                    let arguments = item["arguments"] as? String ?? ""
-                    try send(
-                        "response.function_call_arguments.delta",
-                        [
-                            "item_id": itemID, "output_index": outputIndex,
-                            "delta": arguments
-                        ])
-                    try send(
-                        "response.function_call_arguments.done",
-                        [
-                            "item_id": itemID, "output_index": outputIndex,
-                            "arguments": arguments
-                        ])
+                    if custom {
+                        let input = item["input"] as? String ?? ""
+                        try send(
+                            "response.custom_tool_call_input.delta",
+                            [
+                                "item_id": itemID, "output_index": outputIndex,
+                                "delta": input
+                            ])
+                        try send(
+                            "response.custom_tool_call_input.done",
+                            [
+                                "item_id": itemID, "output_index": outputIndex,
+                                "input": input
+                            ])
+                    } else {
+                        let arguments = item["arguments"] as? String ?? ""
+                        try send(
+                            "response.function_call_arguments.delta",
+                            [
+                                "item_id": itemID, "output_index": outputIndex,
+                                "delta": arguments
+                            ])
+                        try send(
+                            "response.function_call_arguments.done",
+                            [
+                                "item_id": itemID, "output_index": outputIndex,
+                                "arguments": arguments
+                            ])
+                    }
                     try send(
                         "response.output_item.done",
                         ["output_index": outputIndex, "item": item])
@@ -1133,7 +1163,7 @@ extension OpenAIClusterRouter {
         let parsed =
             !toolsProvided
             ? (content: generated.text, calls: [] as [ParsedToolCall])
-            : QwenToolCallParser.parse(generated.text)
+            : QwenToolCallParser.parse(generated.text, tools: toolSpecs)
         let limitedCalls: [ParsedToolCall]
         if let maxToolCalls = toolPlan.maxToolCalls, parsed.calls.count > maxToolCalls {
             limitedCalls = Array(parsed.calls.prefix(maxToolCalls))
@@ -1296,45 +1326,78 @@ extension OpenAIClusterRouter {
     // MARK: - Anthropic count_tokens
 
     func handleAnthropicCountTokens(body: Data) -> OpenAIHTTPResponse {
-        struct CountRequest: Decodable {
-            struct Message: Decodable {
-                let role: String
-                let content: AnthropicRequest.ContentValue
-            }
-            let model: String?
-            let messages: [Message]?
-            let system: AnthropicRequest.ContentValue?
-        }
-        guard let request = try? JSONDecoder().decode(CountRequest.self, from: body) else {
+        let request: AnthropicRequest
+        do {
+            request = try JSONDecoder().decode(AnthropicRequest.self, from: body)
+        } catch {
             return anthropicError("invalid count_tokens request JSON")
         }
-        // Text is estimated from characters (no tokenizer is held by the HTTP
-        // layer); media uses the processor's representative row counts.
-        var text = anthropicSystem(request.system)
-        var mediaTokens = 0
-        for message in request.messages ?? [] {
-            let content: (String, [OpenAIMediaAttachment])
+        let toolPlan: ToolChoicePlan
+        let toolSpecs: [SendableJSON]?
+        do {
+            toolPlan = try ToolChoicePlan.anthropic(
+                request.toolChoice, tools: request.tools)
+            let filtered = try toolPlan.filtering(request.tools)
+            toolSpecs = filtered?.map { tool in
+                let fields = tool.objectValue ?? [:]
+                let function: [String: SendableJSON] = [
+                    "name": fields["name"] ?? .string(""),
+                    "description": fields["description"] ?? .string(""),
+                    "parameters": fields["input_schema"] ?? .object([:])
+                ]
+                return .object(["type": .string("function"), "function": .object(function)])
+            }
+        } catch {
+            return anthropicError(String(describing: error))
+        }
+        var messages: [OpenAIChatMessage] = []
+        var system = anthropicSystem(request.system)
+        if let instruction = toolPlan.instruction {
+            system = system.isEmpty ? instruction : system + "\n\n" + instruction
+        }
+        if !system.isEmpty {
+            messages.append(OpenAIChatMessage(role: "system", content: system))
+        }
+        for message in request.messages {
+            guard ["user", "assistant"].contains(message.role) else {
+                return anthropicError("messages: role must be user or assistant")
+            }
             do {
-                content = try anthropicContent(message.content)
+                if message.role == "assistant" {
+                    try appendAnthropicAssistantContent(message.content, to: &messages)
+                } else {
+                    try appendAnthropicUserContent(message.content, to: &messages)
+                }
             } catch {
                 return anthropicError(mediaErrorMessage(error))
             }
-            let messageText = content.0
-            let attachments = content.1
-            let stripped =
-                messageText
-                .replacingOccurrences(of: "<|vision_start|><|image_pad|><|vision_end|>", with: "")
-                .replacingOccurrences(of: "<|vision_start|><|video_pad|><|vision_end|>", with: "")
-            text += stripped
-            for attachment in attachments {
-                switch attachment {
-                case .image: mediaTokens += 1_000
-                case .pdf: mediaTokens += 1_500
-                case .video: mediaTokens += 2_000
-                }
+        }
+        let thinkingOff = request.thinking?.type?.lowercased() == "disabled"
+        var templateOptions = ChatTemplateOptions(
+            enableThinking: thinkingOff ? false : true,
+            reasoningEffort: anthropicEffort(request.outputConfig?.effort),
+            preserveThinking: true)
+        templateOptions.tools = toolSpecs
+        let prompt: String
+        do {
+            prompt = try chatPromptFormatter(messages, templateOptions)
+        } catch {
+            return anthropicError("unable to render the count_tokens prompt")
+        }
+        var mediaTokens = 0
+        for attachment in messages.flatMap(\.attachments) {
+            switch attachment {
+            case .image: mediaTokens += 1_000
+            case .pdf: mediaTokens += 1_500
+            case .video: mediaTokens += 2_000
             }
         }
-        let inputTokens = max(1, (text.count + 3) / 4 + mediaTokens)
+        // The HTTP layer estimates from the exact rendered prompt rather than
+        // raw message text, so tool definitions, tool-choice directives, tool
+        // history and media markers are included in the estimate. The real
+        // tokenizer is not exposed here; media rows use the same representative
+        // counts as before.
+        let inputTokens = max(1, (prompt.count + 3) / 4 + mediaTokens)
         return jsonResponse(["input_tokens": inputTokens])
     }
 }

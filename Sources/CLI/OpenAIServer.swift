@@ -82,6 +82,8 @@ public enum OpenAIFinishReason: String, Codable, Equatable, Sendable {
     case length
     /// The model asked for one or more tools instead of answering.
     case toolCalls = "tool_calls"
+    /// Legacy OpenAI `functions` / `function_call` response.
+    case functionCall = "function_call"
 }
 
 /// One alternative token and its log probability.
@@ -332,11 +334,15 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
     public let toolCalls: [SendableJSON]?
     /// The call a `tool` message answers.
     public let toolCallID: String?
+    /// Legacy OpenAI `function` role name.
+    public let name: String?
+    /// Legacy OpenAI assistant `function_call` object.
+    public let functionCall: SendableJSON?
 
     public init(
         role: String, content: String, attachments: [OpenAIMediaAttachment] = [],
         reasoningContent: String? = nil, toolCalls: [SendableJSON]? = nil,
-        toolCallID: String? = nil
+        toolCallID: String? = nil, name: String? = nil, functionCall: SendableJSON? = nil
     ) {
         self.role = role
         self.content = content
@@ -344,6 +350,8 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
         self.reasoningContent = reasoningContent
         self.toolCalls = Self.normalizedToolCalls(toolCalls)
         self.toolCallID = toolCallID
+        self.name = name
+        self.functionCall = functionCall
     }
 
     /// OpenAI history carries `function.arguments` as a JSON string, while the
@@ -356,6 +364,29 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
         guard let calls else { return nil }
         return calls.map { call in
             guard case .object(var object) = call else { return call }
+            if case .string(let type)? = object["type"], type == "custom" {
+                let custom: [String: SendableJSON]
+                if case .object(let nested)? = object["custom"] {
+                    custom = nested
+                } else {
+                    custom = object
+                }
+                if case .string(let name)? = custom["name"], !name.isEmpty {
+                    let input: SendableJSON
+                    if case .string(let raw)? = custom["input"] {
+                        input = .string(raw)
+                    } else {
+                        input = .string("")
+                    }
+                    object.removeValue(forKey: "custom")
+                    object["type"] = .string("function")
+                    object["function"] = .object([
+                        "name": .string(name),
+                        "arguments": .object(["input": input])
+                    ])
+                    return .object(object)
+                }
+            }
             if case .object(var function)? = object["function"] {
                 function["arguments"] = Self.normalizedArguments(function["arguments"])
                 object["function"] = .object(function)
@@ -382,6 +413,8 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
         case reasoningContent = "reasoning_content"
         case toolCalls = "tool_calls"
         case toolCallID = "tool_call_id"
+        case name
+        case functionCall = "function_call"
     }
 
     private struct ContentPart: Decodable {
@@ -417,6 +450,9 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
             try? container.decodeIfPresent([SendableJSON].self, forKey: .toolCalls))
         self.toolCallID = try? container.decodeIfPresent(
             String.self, forKey: .toolCallID)
+        self.name = try? container.decodeIfPresent(String.self, forKey: .name)
+        self.functionCall = try? container.decodeIfPresent(
+            SendableJSON.self, forKey: .functionCall)
         if let str = try? container.decode(String.self, forKey: .content) {
             self.content = str
             self.attachments = []
@@ -539,6 +575,8 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(role, forKey: .role)
         try container.encode(content, forKey: .content)
+        try container.encodeIfPresent(name, forKey: .name)
+        try container.encodeIfPresent(functionCall, forKey: .functionCall)
     }
 
     private static func mimeCategory(_ mime: String) -> String? {
@@ -661,12 +699,15 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
     public let tools: [SendableJSON]?
     public let toolChoice: SendableJSON?
     public let parallelToolCalls: Bool?
+    /// Deprecated OpenAI `functions` and `function_call` request surface.
+    public let functions: [SendableJSON]?
+    public let functionCall: SendableJSON?
     public let logprobs: Bool?
     public let topLogprobs: Int?
     public let seed: Int?
 
     enum CodingKeys: String, CodingKey {
-        case model, messages, stream, temperature, seed, stop, n, tools, logprobs
+        case model, messages, stream, temperature, seed, stop, n, tools, functions, logprobs
         case maxTokens = "max_tokens"
         case maxCompletionTokens = "max_completion_tokens"
         case reasoningEffort = "reasoning_effort"
@@ -683,6 +724,7 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         case responseFormat = "response_format"
         case toolChoice = "tool_choice"
         case parallelToolCalls = "parallel_tool_calls"
+        case functionCall = "function_call"
         case topLogprobs = "top_logprobs"
     }
 
@@ -700,7 +742,8 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         maxCompletionTokens: Int? = nil, stop: OpenAIStopSequence? = nil, n: Int? = nil,
         streamOptions: OpenAIStreamOptions? = nil, responseFormat: OpenAIResponseFormat? = nil,
         tools: [SendableJSON]? = nil, toolChoice: SendableJSON? = nil,
-        parallelToolCalls: Bool? = nil, logprobs: Bool? = nil, topLogprobs: Int? = nil,
+        parallelToolCalls: Bool? = nil, functions: [SendableJSON]? = nil,
+        functionCall: SendableJSON? = nil, logprobs: Bool? = nil, topLogprobs: Int? = nil,
         seed: Int? = nil
     ) {
         self.model = model
@@ -726,6 +769,8 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         self.tools = tools
         self.toolChoice = toolChoice
         self.parallelToolCalls = parallelToolCalls
+        self.functions = functions
+        self.functionCall = functionCall
         self.logprobs = logprobs
         self.topLogprobs = topLogprobs
         self.seed = seed
@@ -1066,12 +1111,13 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         guard OpenAIModelIdentity.accepts(req.model, configured: modelID) else {
             return errorResponse(404, "Not Found", "model '\(req.model)' does not exist", code: "model_not_found")
         }
-        guard req.messages.allSatisfy({ ["system", "user", "assistant", "tool"].contains($0.role) }),
+        guard req.messages.allSatisfy(
+            { ["system", "user", "assistant", "tool", "function"].contains($0.role) }),
             req.messages.enumerated().allSatisfy({ $0.offset == 0 || $0.element.role != "system" })
         else {
             return errorResponse(
                 400, "Bad Request",
-                "roles must be system, user, assistant, or tool; system must be first")
+                "roles must be system, user, assistant, tool, or function; system must be first")
         }
         let options: OpenAICommonOptions
         do {
@@ -1089,15 +1135,23 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         } catch {
             return errorResponse(400, "Bad Request", bounded(error))
         }
+        let legacyFunctionCalling =
+            req.tools == nil && (req.functions != nil || req.functionCall != nil)
+        let requestTools = req.tools ?? OpenAILegacyFunctions.tools(from: req.functions)
+        let requestToolChoice =
+            req.toolChoice ?? OpenAILegacyFunctions.toolChoice(from: req.functionCall)
         let toolPlan: ToolChoicePlan
-        let effectiveTools: [SendableJSON]?
+        let chatToolCatalog: OpenAIToolCatalog?
         do {
             toolPlan = try ToolChoicePlan.openAI(
-                req.toolChoice, tools: req.tools, parallel: req.parallelToolCalls)
-            effectiveTools = try toolPlan.filtering(req.tools)
+                requestToolChoice, tools: requestTools,
+                parallel: legacyFunctionCalling ? false : req.parallelToolCalls)
+            let filtered = try toolPlan.filtering(requestTools)
+            chatToolCatalog = try OpenAIToolCatalogBuilder.build(filtered)
         } catch {
             return errorResponse(400, "Bad Request", bounded(error))
         }
+        let effectiveTools = chatToolCatalog?.modelTools
         var templateOptions = req.templateOptions
         templateOptions.tools = effectiveTools
         if let effort = templateOptions.reasoningEffort,
@@ -1111,7 +1165,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 400, "Bad Request",
                 "reasoning_effort must be one of \(accepted.joined(separator: ", "))")
         }
-        let promptMessages = req.messages.addingSystemInstruction(toolPlan.instruction)
+        let promptMessages = OpenAILegacyFunctions.normalizeHistory(req.messages)
+            .addingSystemInstruction(toolPlan.instruction)
         let prompt: String
         do {
             prompt = try chatPromptFormatter(promptMessages, templateOptions)
@@ -1131,6 +1186,10 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             includeUsage: options.includeUsage,
             toolsProvided: !(effectiveTools?.isEmpty ?? true),
             maxToolCalls: toolPlan.maxToolCalls,
+            toolDefinitions: effectiveTools,
+            legacyFunctionCalling: legacyFunctionCalling,
+            allowedToolNames: toolPlan.allowedToolNames,
+            customToolNames: chatToolCatalog?.customNames ?? [],
             streamEventWriter: streamEventWriter
         )
     }
@@ -1147,6 +1206,10 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         includeUsage: Bool = true,
         toolsProvided: Bool = false,
         maxToolCalls: Int? = nil,
+        toolDefinitions: [SendableJSON]? = nil,
+        legacyFunctionCalling: Bool = false,
+        allowedToolNames: Set<String>? = nil,
+        customToolNames: Set<String> = [],
         streamEventWriter: ((Data) throws -> Void)?
     ) -> OpenAIHTTPResponse {
         let id = "\(isChat ? "chatcmpl" : "cmpl")-\(UUID().uuidString.lowercased())"
@@ -1197,11 +1260,51 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     choiceSampling.seed = sampling.seed &+ UInt64(index)
                 }
                 applySampling(choiceSampling)
-                // A tool call is assembled from the whole answer, so the choice
-                // is buffered instead of streamed token by token.
-                let buffered = isChat && toolsProvided
+                // Chat tool calls are parsed from the live content stream. A
+                // complete block emits its call before the rest of the answer
+                // finishes; non-tool output continues to stream token by token.
+                let streamingTools = stream && isChat && toolsProvided
+                let buffered = isChat && toolsProvided && !streamingTools
                 var splitter = QwenReasoningSplitter(startsInScratchpad: promptOpensScratchpad)
                 var stopFilter = StopSequenceFilter(stopSequences)
+                var streamToolParser = QwenStreamingToolCallParser(tools: toolDefinitions)
+                var streamedToolCalls: [ParsedToolCall] = []
+
+                func handleStreamToolEvents(_ events: [QwenStreamingEvent]) throws {
+                    for event in events {
+                        switch event {
+                        case .content(let text):
+                            guard !text.isEmpty else { continue }
+                            try emitChat(index: index, field: "content", value: text)
+                        case .toolCall(let call):
+                            if let allowedToolNames, !allowedToolNames.contains(call.name) {
+                                continue
+                            }
+                            let limit = legacyFunctionCalling ? 1 : maxToolCalls
+                            if let limit, streamedToolCalls.count >= limit { continue }
+                            streamedToolCalls.append(call)
+                            if legacyFunctionCalling {
+                                try sendObject(
+                                    self.chatChunk(
+                                        id: id, created: created,
+                                        delta: "\"function_call\":"
+                                            + self.legacyFunctionCallJSON(call),
+                                        finishReason: nil, usage: nil, index: index))
+                            } else {
+                                try sendObject(
+                                    self.chatChunk(
+                                        id: id, created: created,
+                                        delta: "\"tool_calls\":"
+                                            + self.toolCallsJSON(
+                                                [call],
+                                                startingIndex: streamedToolCalls.count - 1,
+                                                includeIndex: true,
+                                                customToolNames: customToolNames),
+                                        finishReason: nil, usage: nil, index: index))
+                            }
+                        }
+                    }
+                }
 
                 if stream, isChat {
                     streamStarted = true
@@ -1219,7 +1322,9 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                         case .content(let text):
                             let safe = stopFilter.feed(text)
                             guard !safe.isEmpty else { continue }
-                            if isChat {
+                            if streamingTools {
+                                try handleStreamToolEvents(streamToolParser.consume(safe))
+                            } else if isChat {
                                 try emitChat(index: index, field: "content", value: safe)
                             } else {
                                 try emitText(index: index, text: safe)
@@ -1236,7 +1341,9 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                         guard stream else { continue }
                         let safe = stopFilter.feed(text)
                         guard !safe.isEmpty else { continue }
-                        if isChat {
+                        if streamingTools {
+                            try handleStreamToolEvents(streamToolParser.consume(safe))
+                        } else if isChat {
                             try emitChat(index: index, field: "content", value: safe)
                         } else {
                             try emitText(index: index, text: safe)
@@ -1259,7 +1366,9 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     if stream, !buffered {
                         let tail = stopFilter.finish()
                         if !tail.isEmpty {
-                            if isChat {
+                            if streamingTools {
+                                try handleStreamToolEvents(streamToolParser.consume(tail))
+                            } else if isChat {
                                 try emitChat(index: index, field: "content", value: tail)
                             } else {
                                 try emitText(index: index, text: tail)
@@ -1269,19 +1378,31 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                         content = stopFilter.feed(split.content) + stopFilter.finish()
                     }
                 }
+                if streamingTools {
+                    try handleStreamToolEvents(streamToolParser.finish())
+                }
+
                 var toolCalls: [ParsedToolCall] = []
-                if toolsProvided {
-                    let parsed = QwenToolCallParser.parse(content)
+                if streamingTools {
+                    toolCalls = streamedToolCalls
+                } else if toolsProvided {
+                    let parsed = QwenToolCallParser.parse(content, tools: toolDefinitions)
                     content = parsed.content
                     toolCalls = parsed.calls
+                }
+                if let allowedToolNames {
+                    toolCalls = toolCalls.filter { allowedToolNames.contains($0.name) }
                 }
                 if let maxToolCalls, toolCalls.count > maxToolCalls {
                     toolCalls = Array(toolCalls.prefix(maxToolCalls))
                 }
+                if legacyFunctionCalling, toolCalls.count > 1 {
+                    toolCalls = Array(toolCalls.prefix(1))
+                }
                 let finish: OpenAIFinishReason =
                     toolCalls.isEmpty
                     ? (stopFilter.stopped ? .stop : result.finishReason)
-                    : .toolCalls
+                    : (legacyFunctionCalling ? .functionCall : .toolCalls)
                 totalPromptTokens = result.promptTokens
                 totalCompletionTokens += result.completionTokens
 
@@ -1294,10 +1415,17 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                         try emitChat(index: index, field: "content", value: content)
                     }
                     if !toolCalls.isEmpty {
+                        let delta: String
+                        if legacyFunctionCalling {
+                            delta =
+                                "\"function_call\":"
+                                + self.legacyFunctionCallJSON(toolCalls[0])
+                        } else {
+                            delta = "\"tool_calls\":\(self.toolCallsJSON(toolCalls))"
+                        }
                         try sendObject(
                             self.chatChunk(
-                                id: id, created: created,
-                                delta: "\"tool_calls\":\(self.toolCallsJSON(toolCalls))",
+                                id: id, created: created, delta: delta,
                                 finishReason: nil, usage: nil, index: index))
                     }
                 }
@@ -1321,7 +1449,14 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     split.optionalReasoning.map {
                         ",\"reasoning_content\":\(self.jsonString($0))"
                     } ?? ""
-                let calls = toolCalls.isEmpty ? "" : ",\"tool_calls\":\(self.toolCallsJSON(toolCalls))"
+                let calls: String
+                if toolCalls.isEmpty {
+                    calls = ""
+                } else if legacyFunctionCalling {
+                    calls = ",\"function_call\":\(self.legacyFunctionCallJSON(toolCalls[0]))"
+                } else {
+                    calls = ",\"tool_calls\":\(self.toolCallsJSON(toolCalls, customToolNames: customToolNames))"
+                }
                 let logprobs = self.logprobsJSON(result.tokenLogprobs, isChat: isChat)
                 if isChat {
                     choicePayloads.append(
@@ -1567,12 +1702,26 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             ",\"logprobs\":{\"tokens\":[\(tokens)],\"token_logprobs\":[\(values)],\"top_logprobs\":[\(tops)],\"text_offset\":[\(offsets)]}"
     }
 
+    /// Legacy `function_call` object for one call.
+    private func legacyFunctionCallJSON(_ call: ParsedToolCall) -> String {
+        "{\"name\":\(jsonString(call.name)),\"arguments\":\(jsonString(call.arguments))}"
+    }
+
     /// `tool_calls` in OpenAI shape, each call with a fresh id.
-    private func toolCallsJSON(_ calls: [ParsedToolCall]) -> String {
-        let encoded = calls.enumerated().map { index, call in
+    private func toolCallsJSON(
+        _ calls: [ParsedToolCall], startingIndex: Int = 0, includeIndex: Bool = false,
+        customToolNames: Set<String> = []
+    ) -> String {
+        let encoded = calls.enumerated().map { offset, call in
             let id = "call_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24)
+            let index = includeIndex ? ",\"index\":\(startingIndex + offset)" : ""
+            if customToolNames.contains(call.name) {
+                let input = OpenAIToolCatalogBuilder.customInput(call.arguments)
+                return
+                    "{\"id\":\(jsonString(String(id)))\(index),\"type\":\"custom\",\"custom\":{\"name\":\(jsonString(call.name)),\"input\":\(jsonString(input))}}"
+            }
             return
-                "{\"id\":\(jsonString(String(id))),\"index\":\(index),\"type\":\"function\",\"function\":{\"name\":\(jsonString(call.name)),\"arguments\":\(jsonString(call.arguments))}}"
+                "{\"id\":\(jsonString(String(id)))\(index),\"type\":\"function\",\"function\":{\"name\":\(jsonString(call.name)),\"arguments\":\(jsonString(call.arguments))}}"
         }
         return "[" + encoded.joined(separator: ",") + "]"
     }

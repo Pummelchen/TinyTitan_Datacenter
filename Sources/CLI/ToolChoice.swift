@@ -26,18 +26,28 @@ enum ToolChoiceMode: Equatable, Sendable {
     case none
     case required
     case tool(String)
+    case allowed([String], required: Bool)
 }
 
 /// The effective tool-call policy for one request. `none` removes the tool
 /// definitions from the prompt; `required` and `tool(name)` add a directive
-/// because the Qwen template has no native tool-choice variable. The parsed
-/// tool calls are capped when parallel calls are disabled.
+/// because the Qwen template has no native tool-choice variable. The
+/// `allowed_tools` form keeps the full tool list for prompt-cache stability
+/// while restricting which returned calls are accepted. Calls are capped when
+/// parallel calls are disabled.
 struct ToolChoicePlan: Equatable, Sendable {
     let mode: ToolChoiceMode
     let allowsParallel: Bool
 
     var toolsEnabled: Bool { mode != .none }
     var maxToolCalls: Int? { allowsParallel ? nil : 1 }
+    var allowedToolNames: Set<String>? {
+        switch mode {
+        case .tool(let name): return [name]
+        case .allowed(let names, _): return Set(names)
+        case .auto, .none, .required: return nil
+        }
+    }
 
     var instruction: String? {
         var parts: [String] = []
@@ -50,6 +60,14 @@ struct ToolChoicePlan: Equatable, Sendable {
         case .tool(let name):
             parts.append(
                 "You must call the function \(name) in this turn instead of answering with text.")
+        case .allowed(let names, let required):
+            if required {
+                parts.append(
+                    "You must call one of the available tools in this turn instead of answering with text.")
+            }
+            if !names.isEmpty {
+                parts.append("Only the following tools may be called: " + names.joined(separator: ", ") + ".")
+            }
         }
         if !allowsParallel {
             parts.append("Do not call more than one tool in this turn.")
@@ -77,7 +95,7 @@ struct ToolChoicePlan: Equatable, Sendable {
                 throw ToolChoiceError.invalidValue("missing tool_choice.type")
             }
             switch type {
-            case "function":
+            case "function", "custom":
                 let name: String?
                 if case .string(let direct)? = object["name"] {
                     name = direct
@@ -85,13 +103,43 @@ struct ToolChoicePlan: Equatable, Sendable {
                     case .string(let nested)? = function["name"]
                 {
                     name = nested
+                } else if case .object(let custom)? = object["custom"],
+                    case .string(let nested)? = custom["name"]
+                {
+                    name = nested
                 } else {
                     name = nil
                 }
                 guard let name, !name.isEmpty else {
-                    throw ToolChoiceError.invalidValue("function tool_choice is missing a name")
+                    throw ToolChoiceError.invalidValue("\(type) tool_choice is missing a name")
                 }
                 mode = .tool(name)
+            case "allowed_tools":
+                let required: Bool
+                if case .string(let allowedMode)? = object["mode"] {
+                    switch allowedMode {
+                    case "auto": required = false
+                    case "required": required = true
+                    default:
+                        throw ToolChoiceError.invalidValue(
+                            "allowed_tools.mode '\(allowedMode)'")
+                    }
+                } else {
+                    required = false
+                }
+                guard case .array(let entries)? = object["tools"], !entries.isEmpty else {
+                    throw ToolChoiceError.invalidValue(
+                        "allowed_tools requires a non-empty tools array")
+                }
+                var names: [String] = []
+                for entry in entries {
+                    guard let name = Self.name(of: entry), !name.isEmpty else {
+                        throw ToolChoiceError.invalidTool(
+                            "allowed_tools entry has no function name")
+                    }
+                    names.append(name)
+                }
+                mode = .allowed(names, required: required)
             default:
                 throw ToolChoiceError.invalidValue(type)
             }
@@ -160,6 +208,18 @@ struct ToolChoicePlan: Equatable, Sendable {
                 throw ToolChoiceError.toolNotFound(name)
             }
             self.mode = .tool(name)
+        case .allowed(let names, let required):
+            guard !names.isEmpty else {
+                throw ToolChoiceError.invalidValue(
+                    "allowed_tools requires a non-empty tools array")
+            }
+            for name in names {
+                guard available.contains(where: { Self.name(of: $0) == name }) else {
+                    if available.isEmpty { throw ToolChoiceError.noTools }
+                    throw ToolChoiceError.toolNotFound(name)
+                }
+            }
+            self.mode = .allowed(names, required: required)
         }
         self.allowsParallel = allowsParallel
     }
@@ -176,6 +236,11 @@ struct ToolChoicePlan: Equatable, Sendable {
             let selected = tools.filter { Self.name(of: $0) == name }
             guard !selected.isEmpty else { throw ToolChoiceError.toolNotFound(name) }
             return selected
+        case .allowed:
+            // The API surface keeps the full tool list so prompt caching can
+            // stay stable; the subset is enforced through the directive and
+            // the response filtering in each protocol handler.
+            return tools
         }
     }
 
@@ -187,6 +252,11 @@ struct ToolChoicePlan: Equatable, Sendable {
             return name
         }
         if case .string(let name)? = object["name"], !name.isEmpty {
+            return name
+        }
+        if case .object(let custom)? = object["custom"],
+            case .string(let name)? = custom["name"], !name.isEmpty
+        {
             return name
         }
         return nil
@@ -203,7 +273,8 @@ extension Array where Element == OpenAIChatMessage {
             copy[0] = OpenAIChatMessage(
                 role: "system", content: first.content + "\n\n" + instruction,
                 attachments: first.attachments, reasoningContent: first.reasoningContent,
-                toolCalls: first.toolCalls, toolCallID: first.toolCallID)
+                toolCalls: first.toolCalls, toolCallID: first.toolCallID,
+                name: first.name, functionCall: first.functionCall)
         } else {
             copy.insert(OpenAIChatMessage(role: "system", content: instruction), at: 0)
         }

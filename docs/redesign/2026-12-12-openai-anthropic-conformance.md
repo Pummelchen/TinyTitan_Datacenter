@@ -8,9 +8,10 @@ published schemas, not a recollection.
 
 Status: applicable surfaces are implemented as described below. Parameters landed in
 `8eb6ab9f`; structured tool calls and log probabilities in the following change;
-the 2026-12-16 update adds tool choice, Responses function tools and Anthropic
-tool history. The "TTDD" column records the current state; what remains is listed
-at the end.
+the 2026-12-16 updates add tool choice, Responses function/custom tools,
+Anthropic tool history, schema-typed arguments, legacy functions and broader
+streaming support. The "TTDD" column records the current state; what remains is
+listed at the end.
 
 ## 2026-12-16 tool-calling update
 
@@ -18,6 +19,14 @@ at the end.
 - **OpenAI Responses:** function tools are mapped to the Qwen tool template; `function_call` input items become assistant tool-call history, `function_call_output` becomes a tool message, responses emit `function_call` items, and streaming emits `response.function_call_arguments.*` events. `tool_choice` and `parallel_tool_calls` follow the Chat rules. Only `type: "function"` tools are supported.
 - **Anthropic Messages:** assistant `tool_use` and `thinking` blocks are preserved in history; `tool_result` blocks become structured tool messages with their `tool_use_id`; `tool_choice` supports `auto`/`any`/`tool`/`none` and `disable_parallel_tool_use`. Forced choices use the same system-directive/filtering best effort.
 - The server still does not execute tools. Clients supply the results. Built-in server tools (web search, file search, etc.) and legacy OpenAI `functions`/`function_call` remain unsupported.
+
+## 2026-12-16 tool-calling hardening
+
+- **Both standards:** Qwen `tool_call` output is accepted in the XML form and as JSON objects or arrays inside `<tool_call>`; XML parameter values are coerced to the JSON types declared by the tool schema (`integer`, `number`, `boolean`, `object`, `array`, `null`). Legacy OpenAI Chat `functions`/`function_call` requests and history are mapped onto the same tool pipeline and returned as legacy `function_call` responses. Unknown tools and unsupported built-in tool types still fail rather than being silently ignored.
+- **OpenAI Chat Completions:** function and custom tool definitions are supported. `tool_choice` also accepts `allowed_tools` (the full tool list is kept for prompt-cache stability; output is filtered to the allowed subset) and custom choices. Custom calls are returned as `tool_calls` entries with `type: "custom"` and `custom: {name, input}`. Non-stream `tool_calls` omit the streaming-only `index`; the SSE path now parses the live content stream, emitting prose and each complete tool block before the rest of the answer finishes.
+- **OpenAI Responses:** function and custom tools are supported, including `tool_choice` custom/allowed forms, `max_tool_calls`, custom-tool history and output items, and `response.custom_tool_call_input.*` events. Custom tools are exposed to Qwen as a function with one required string `input`; their grammar cannot be constrained by the engine.
+- **Anthropic Messages:** `count_tokens` now renders the same Qwen prompt as inference (including tools, `tool_choice`, thinking and tool-use/result history) and estimates from that; it remains a character estimate, not tokenizer output.
+- **Streaming status:** Chat tool calls are live at complete `<tool_call>` block boundaries. Responses and Anthropic still assemble a full model answer before emitting their (structurally correct) SSE event sequence. Forced `tool_choice` remains a prompt directive plus filtering/response filtering, not constrained decoding.
 
 ## Endpoints
 
@@ -29,7 +38,7 @@ at the end.
 | `POST /v1/completions` | OpenAI | ✅ |
 | `POST /v1/responses` | OpenAI | ✅ subset (see below) |
 | `POST /v1/messages` | Anthropic | ✅ subset |
-| `POST /v1/messages/count_tokens` | Anthropic | ✅ (character estimate, not the tokenizer) |
+| `POST /v1/messages/count_tokens` | Anthropic | ✅ rendered-prompt character estimate (tools, tool_choice and tool history included; not tokenizer output) |
 | `GET /health`, `GET /ready` | TTDD-local | ✅ |
 | embeddings, images, audio, files, batches, fine-tuning, evals, realtime, live, assistants, threads, containers, vector stores, moderation, organization | OpenAI | **N/A** — no such model or service on this cluster |
 | `GET /v1/models`, `GET /v1/models/{id}` | Anthropic | ⚠️ OpenAI-shaped `/v1/models` only; no `/v1/models/{id}` |
@@ -51,9 +60,9 @@ at the end.
 | `logprobs`, `top_logprobs` | ✓ | ✅ non-streaming; streaming returns 400 |
 | `response_format` | ✓ (JSON mode / schema) | ⚠️ `text` accepted; JSON/schema → 400 |
 | `stream_options` (`.include_usage`) | ✓ | ✅ usage only when requested, in a final empty-choices chunk |
-| `tools`, `tool_choice` | ✓ | ✅ tools rendered; output parsed to `tool_calls`, `finish_reason: tool_calls`. `tool_choice` supports `auto`/`none`/`required`/named function; forced choice is a best-effort prompt directive, not constrained decoding |
+| `tools`, `tool_choice` | ✓ | ✅ function and custom tools rendered; function output becomes `tool_calls[].function`, custom output becomes `tool_calls[].custom`; `finish_reason: tool_calls`. `tool_choice` supports `auto`/`none`/`required`/named function, `allowed_tools` and custom choices; forced choice is a best-effort prompt directive, not constrained decoding |
 | `parallel_tool_calls` | ✓ | ✅ `false` caps returned calls at one |
-| `functions`, `function_call` | ✓ | ❌ accepted but ignored (legacy API) |
+| `functions`, `function_call` | ✓ | ✅ legacy functions mapped to tools, `function_call` mapped to `tool_choice`, `function_call` history normalized; legacy responses use `function_call` and `finish_reason: function_call` |
 | `user`, `metadata`, `store` | ✓ | ❌ ignored (no storage) |
 | `modalities`, `audio`, `prediction`, `web_search_options`, `verbosity`, `service_tier`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `prompt_cache_options`, `moderation` | ✓ | **N/A / ignored** — no audio/web-search/multi-deployment surface |
 
@@ -80,17 +89,20 @@ reasoning, not an OpenAI field.
 Decoded: `model`, `input` (text and item arrays), `instructions`,
 `max_output_tokens`, `stream`, `store`, `temperature`, `top_p`,
 `previous_response_id`, `parallel_tool_calls`, `truncation`, `metadata` (echoed),
-`reasoning.effort`, `text.format` (`text` only), `tools`, `tool_choice`.
+`reasoning.effort`, `text.format` (`text` only), `tools`, `tool_choice`,
+`max_tool_calls`.
 
 | Surface | TTDD |
 |---|---|
-| Function tools (`type: "function"`) | ✅ mapped to the Qwen tool template; other tool types are rejected with 400 |
-| `tool_choice` | ✅ `auto`/`none`/`required`/named function; forced choice is a best-effort prompt directive |
+| Function and custom tools | ✅ mapped to the Qwen tool template; custom tools become a function with a string `input`; unsupported tool types are rejected with 400 |
+| `tool_choice` | ✅ `auto`/`none`/`required`/named function, named custom, and `allowed_tools`; forced choice is a best-effort prompt directive |
 | `parallel_tool_calls` | ✅ `false` caps returned calls at one |
-| `function_call` input items | ✅ preserved as assistant tool-call history |
-| `function_call_output` input items | ✅ mapped to structured tool messages |
-| Response output | ✅ `function_call` items (`id`, `call_id`, `name`, `arguments`) plus message text when present |
-| Streaming | ✅ function-call argument and output-item events |
+| `max_tool_calls` | ✅ caps returned tool calls |
+| `function_call` / `custom_tool_call` input items | ✅ preserved as assistant tool-call history |
+| `function_call_output` / `custom_tool_call_output` input items | ✅ mapped to structured tool messages |
+| Response output | ✅ `function_call` items and `custom_tool_call` items, plus message text when present |
+| Streaming | ✅ function-call and custom-tool input events (emitted after the full answer is assembled) |
+| `reasoning` input items | ❌ ignored (not preserved in Qwen history) |
 | `previous_response_id`, `store` | ❌ no response storage; values are decoded/echoed only where shown |
 | `text.format` (structured outputs), `verbosity` | ❌ `json_schema` rejected with 400; verbosity ignored |
 | `include`, `conversation`, `context_management`, `background_options`, `prompt_cache_*`, `service_tier`, `image`, `access_programs`, `storage_routing`, `moderation`, `safety_identifier`, `user` | ignored / N/A |
@@ -122,10 +134,14 @@ Decoded: `model`, `input` (text and item arrays), `instructions`,
 
 ## Streaming, both APIs
 
-- OpenAI: `data: {chunk}` framing with `[DONE]` ✅; chunk `object` values and
-  delta shape ✅; usage in the final chunk ✅.
+- OpenAI Chat: `data: {chunk}` framing with `[DONE]` ✅; chunk `object` values,
+  delta shape and final usage ✅. Content and complete tool blocks stream as they
+  become available.
+- OpenAI Responses: SSE framing and the response event sequence ✅, but the
+  current implementation assembles the full answer before emitting events.
 - Anthropic: `event:` + `data:` framing ✅; the six message/block events ✅;
-  `ping`, thinking, signature and tool-input deltas ✅.
+  `ping`, thinking, signature and tool-input deltas ✅; the sequence is emitted
+  after the full answer is assembled.
 - Neither sends `retry:` or keep-alives; clients tolerate the absence.
 
 ## The four that broke clients (all fixed)
@@ -145,9 +161,11 @@ Decoded: `model`, `input` (text and item arrays), `instructions`,
 
 Now supported: `n`, `frequency_penalty`, `logit_bias`, `text` response format,
 `metadata` echo, `stream_options.include_usage`, Anthropic thinking blocks and the
-`cache_*` usage counters; plus `tool_choice`, Responses function tools/history,
-Anthropic structured tool-use history, Anthropic `ping` and tool-input streaming
-events as of 2026-12-16.
+`cache_*` usage counters; plus the 2026-12-16 tool passes: `tool_choice`
+(including `allowed_tools`), Responses function and custom tools/history,
+Anthropic structured tool-use history, rendered-prompt `count_tokens`,
+Chat schema-typed and JSON-style Qwen tool calls, legacy Chat functions, and
+Anthropic `ping`/tool-input events.
 
 Still open:
 
@@ -158,10 +176,14 @@ Still open:
   does not fetch remote media by design, and only `data:` URLs are accepted.
 - **Structured outputs** (`response_format` JSON/schema, `text.format`) are
   rejected: they need constrained decoding, which the engine does not have.
-- Legacy OpenAI `functions`/`function_call` are accepted but ignored; OpenAI
-  Responses server-side tools and `previous_response_id` persistence are not
-  implemented; Anthropic `redacted_thinking` history is dropped and thinking
-  signatures are not verified.
+- OpenAI Responses server-side/built-in tools and `previous_response_id`
+  persistence are not implemented. Responses reasoning items are not preserved
+  in history, and Responses/Anthropic SSE is assembled rather than live. Custom
+  tool grammars are not enforced by constrained decoding.
+- Anthropic `redacted_thinking` history is dropped and thinking signatures are
+  not verified; count_tokens remains an estimate rather than tokenizer output.
+- Forced `tool_choice` is a prompt directive plus prompt/output filtering, not
+  constrained decoding; the model can still ignore a forced choice.
 
 ## Deliberately out of scope
 
