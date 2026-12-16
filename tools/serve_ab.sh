@@ -7,6 +7,8 @@
 #   [ENV=VALUE]   extra environment applied to every rank, e.g. TTDD_MISS_EARLY_PF=1
 # Set TTDD_AB_TWICE=1 in the caller environment to send a second, warm request
 # before the ranks are stopped. Both requests use the same body.
+# Set TTDD_AB_BODY_FILE=<local JSON> to send an arbitrary OpenAI chat request;
+# TTDD_AB_ENDPOINT overrides the endpoint (default /v1/chat/completions).
 #
 # Starts the four ranks, waits for readiness, sends the canonical benchmark prompt,
 # captures the response and the TP4 fast-audit line, then stops the ranks. A launch,
@@ -96,16 +98,28 @@ echo "== request =="
 # Raw /v1/completions keeps the 12-token canonical prompt, matching the 12 tok/s
 # campaign workload; the chat path templates it to 64 tokens and is not comparable.
 # TTDD_AB_CHAT=1 selects the chat path for the sustained Class B workload.
-ENDPOINT="/v1/completions"
-BODY="{\"model\":\"$MODEL\",\"prompt\":\"$PROMPT\",\"max_tokens\":$MAX_TOKENS,\"stream\":false}"
-if [[ -n ${TTDD_AB_CHAT:-} ]]; then
-  ENDPOINT="/v1/chat/completions"
-  BODY="{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"$PROMPT\"}],\"max_tokens\":$MAX_TOKENS,\"stream\":false}"
+BODY_FILE_REMOTE=""
+if [[ -n ${TTDD_AB_BODY_FILE:-} ]]; then
+  [[ -f $TTDD_AB_BODY_FILE ]] || { echo "request body not found: $TTDD_AB_BODY_FILE" >&2; exit 1 }
+  ENDPOINT="${TTDD_AB_ENDPOINT:-/v1/chat/completions}"
+  BODY_FILE_REMOTE="Downloads/TTDD/benchmark-results/$LABEL-request.json"
+  scp -q "$TTDD_AB_BODY_FILE" "node1:$BODY_FILE_REMOTE"
+else
+  ENDPOINT="/v1/completions"
+  BODY="{\"model\":\"$MODEL\",\"prompt\":\"$PROMPT\",\"max_tokens\":$MAX_TOKENS,\"stream\":false}"
+  if [[ -n ${TTDD_AB_CHAT:-} ]]; then
+    ENDPOINT="/v1/chat/completions"
+    BODY="{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"$PROMPT\"}],\"max_tokens\":$MAX_TOKENS,\"stream\":false}"
+  fi
+  if [[ -n ${TTDD_AB_GREEDY:-} ]]; then
+    BODY="${BODY%\}},\"temperature\":0}"
+  fi
 fi
-if [[ -n ${TTDD_AB_GREEDY:-} ]]; then
-  BODY="${BODY%\}},\"temperature\":0}"
+if [[ -n $BODY_FILE_REMOTE ]]; then
+  ssh -o BatchMode=yes node1 "curl -s -X POST http://127.0.0.1:8080$ENDPOINT -H 'Content-Type: application/json' --data-binary @\$HOME/Downloads/TTDD/benchmark-results/$LABEL-request.json > \$HOME/Downloads/TTDD/benchmark-results/$LABEL-response.json"
+else
+  ssh -o BatchMode=yes node1 "curl -s -X POST http://127.0.0.1:8080$ENDPOINT -H 'Content-Type: application/json' -d '$BODY' > \$HOME/Downloads/TTDD/benchmark-results/$LABEL-response.json"
 fi
-ssh -o BatchMode=yes node1 "curl -s -X POST http://127.0.0.1:8080$ENDPOINT -H 'Content-Type: application/json' -d '$BODY' > \$HOME/Downloads/TTDD/benchmark-results/$LABEL-response.json"
 # The request returned: generation is complete, so the remaining verification
 # and fast-audit failures still own and stop the launched ranks.
 cleanup_required=1
@@ -128,7 +142,11 @@ done
 if [[ -n ${TTDD_AB_TWICE:-} ]]; then
   fast_before=$(ssh -o BatchMode=yes node1 "grep -c 'TP4-FAST' \$HOME/Downloads/TTDD/benchmark-results/$LABEL-rank0.log")
   echo "== warm request =="
-  ssh -o BatchMode=yes node1 "curl -s -X POST http://127.0.0.1:8080$ENDPOINT -H 'Content-Type: application/json' -d '$BODY' > \$HOME/Downloads/TTDD/benchmark-results/$LABEL-warm-response.json"
+  if [[ -n $BODY_FILE_REMOTE ]]; then
+    ssh -o BatchMode=yes node1 "curl -s -X POST http://127.0.0.1:8080$ENDPOINT -H 'Content-Type: application/json' --data-binary @\$HOME/Downloads/TTDD/benchmark-results/$LABEL-request.json > \$HOME/Downloads/TTDD/benchmark-results/$LABEL-warm-response.json"
+  else
+    ssh -o BatchMode=yes node1 "curl -s -X POST http://127.0.0.1:8080$ENDPOINT -H 'Content-Type: application/json' -d '$BODY' > \$HOME/Downloads/TTDD/benchmark-results/$LABEL-warm-response.json"
+  fi
   ssh -o BatchMode=yes node1 "python3 -c '$HASH_CMD' \$HOME/Downloads/TTDD/benchmark-results/$LABEL-warm-response.json"
   warm_fast=0
   for _ in {1..60}; do
