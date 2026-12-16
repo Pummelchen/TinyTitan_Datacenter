@@ -736,6 +736,21 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     }
     public var anePrefillActive = false
 
+    /// The experimental token-share path can avoid its cold first request by
+    /// running that request on the GPU path while the engine/page caches are
+    /// still cold. Production full-M5 registries are excluded so placement
+    /// remains fail-closed on the first request.
+    public var aneShareColdStartEnabled: Bool {
+        guard anePrefillRegistry == nil, canUseFusedTokenPipeline else {
+            return false
+        }
+        let raw = ProcessInfo.processInfo.environment["TTDD_ANE_PREFILL_SHARE"] ?? ""
+        guard let share = Int(raw), (1..<100).contains(share) else {
+            return false
+        }
+        return true
+    }
+
     /// Keeps ANE batch offload within the configured share of UMA bandwidth.
     /// Returns true when no budget is configured or the sampler is unavailable.
     private func anePrefillBatchBandwidthBudgetAllows() -> Bool {

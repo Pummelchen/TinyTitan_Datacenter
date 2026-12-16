@@ -218,6 +218,7 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
     public let configuration: DistributedModelRunConfiguration
     private var _residual: [Float16]
     private var gpuResidualDirty = false
+    private var anePrefillWarm = false
     public var residual: [Float16] {
         get {
             if gpuResidualDirty {
@@ -284,7 +285,8 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         guard !tokens.isEmpty else { throw DistributedModelRunnerError.emptyPrefill }
         try validateCapacity(tokenCount: tokens.count)
         for token in tokens { try validateToken(token) }
-        backend.anePrefillActive = true
+        let coldGPUFirst = !anePrefillWarm && backend.aneShareColdStartEnabled
+        backend.anePrefillActive = !coldGPUFirst
         defer { backend.anePrefillActive = false }
         let saved = configuration.perTokenRollbackCheckpoint ? try checkpoint() : nil
         do {
@@ -401,6 +403,9 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                         results.append(result)
                     }
                 }
+            }
+            if coldGPUFirst {
+                anePrefillWarm = true
             }
             return results
         } catch {
