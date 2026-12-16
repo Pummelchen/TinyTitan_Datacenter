@@ -5,6 +5,7 @@ final class Terminal {
     private static let resetTerminalBackground = "\u{1B}]111\u{1B}\\"
     private var backgroundColor = "\u{1B}[48;2;9;15;23m"
     private var terminalBackgroundColor = "\u{1B}]11;#090F17\u{1B}\\"
+    private var previousLines: [String]?
     private var originalTermios = termios()
     private var active = false
     private let isTTY = isatty(STDIN_FILENO) == 1
@@ -25,6 +26,7 @@ final class Terminal {
             return
         }
         active = true
+        previousLines = nil
         write(
             "\u{1B}[?1049h\u{1B}[?25l" + backgroundColor
                 + terminalBackgroundColor + "\u{1B}[2J\u{1B}[H")
@@ -38,6 +40,7 @@ final class Terminal {
             Terminal.resetTerminalBackground + "\u{1B}[0m\u{1B}[?25h\u{1B}[?1049l")
         _ = tcsetattr(STDIN_FILENO, TCSANOW, &originalTermios)
         active = false
+        previousLines = nil
     }
 
     deinit {
@@ -52,6 +55,7 @@ final class Terminal {
         }
         self.backgroundColor = backgroundColor
         self.terminalBackgroundColor = windowBackground
+        previousLines = nil
         if active {
             write(windowBackground)
         }
@@ -67,8 +71,30 @@ final class Terminal {
     }
 
     func draw(lines: [String]) {
-        let frame = backgroundColor + "\u{1B}[H" + lines.joined(separator: "\u{1B}[K\r\n") + "\u{1B}[K\u{1B}[J"
-        write(frame)
+        // The monitor refreshes every second. Redrawing a full screen (or
+        // writing an identical frame) makes macOS Terminal visibly flash on
+        // the plain black/green theme. Emit only lines that changed, and wrap
+        // each update in the synchronized-output markers where supported.
+        let synchronizedStart = "\u{1B}[?2026h"
+        let synchronizedEnd = "\u{1B}[?2026l"
+        guard let previous = previousLines, previous.count == lines.count else {
+            let frame = backgroundColor + "\u{1B}[H"
+                + lines.joined(separator: "\u{1B}[K\r\n") + "\u{1B}[K\u{1B}[J"
+            write(synchronizedStart + frame + synchronizedEnd)
+            previousLines = lines
+            return
+        }
+        var update = synchronizedStart
+        var changed = false
+        for (index, line) in lines.enumerated() where previous[index] != line {
+            update += backgroundColor + "\u{1B}[\(index + 1);1H" + line + "\u{1B}[K"
+            changed = true
+        }
+        if changed {
+            update += synchronizedEnd
+            write(update)
+        }
+        previousLines = lines
     }
 
     func wait(seconds: TimeInterval) -> UInt8? {
