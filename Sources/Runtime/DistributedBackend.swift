@@ -3480,7 +3480,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             UnsafeMutableRawBufferPointer(start: scratchMoEDescriptors.contents(), count: raw.count).copyMemory(from: raw)
         }
         guard let command = context.commandQueue.makeCommandBuffer() else {
-            throw MetalBackendError.commandBufferCreationFailed
+            throw DistributedBackendError.commandBufferCreationFailed
         }
         let eventValue = event.signaledValue + 1
         guard let enc = context.makeDecodeComputeEncoder(command) else {
