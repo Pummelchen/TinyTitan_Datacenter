@@ -47,8 +47,12 @@ extension OpenAIClusterRouter {
                 type: "invalid_request_error")
         }
         do {
-            return try gateway.forwardProvider(
+            let response = try gateway.forwardProvider(
                 pathComponents: components, body: rewritten)
+            recordQwenCloudTokenUsage(
+                body: response.body, streamed: false,
+                exclusiveInput: false, endpoint: path, defaultModel: model)
+            return response
         } catch let error as QwenCloudGatewayError {
             return providerError(
                 502, "Bad Gateway", error.description, type: "server_error")

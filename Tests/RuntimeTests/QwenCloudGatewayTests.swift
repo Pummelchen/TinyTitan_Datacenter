@@ -476,6 +476,123 @@ final class QwenCloudGatewayTests: XCTestCase {
         XCTAssertEqual(capture.all.count, 1)
     }
 
+    func testRouterRecordsCloudChatUsageInBillingLedger() throws {
+        let gateway = QwenCloudGateway(configuration: configuration()) { _, _, _ in
+            let body = Data(
+                """
+                {"id":"chatcmpl-cloud","model":"qwen4-35b-a3b","choices":[],
+                 "usage":{"prompt_tokens":100,"completion_tokens":20,
+                   "prompt_tokens_details":{"cached_tokens":60,"cache_write_tokens":30}}}
+                """.utf8)
+            return QwenCloudUpstreamResponse(
+                statusCode: 200, statusText: "OK", contentType: "application/json",
+                body: body, streamed: false)
+        }
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("unused", 1, 1) })
+        router.qwenCloudGateway = gateway
+        let body = Data(
+            """
+            {"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/chat/completions", body: body)
+        XCTAssertEqual(response.statusCode, 200)
+        let summary = try decode(
+            router.handle(method: "GET", path: "/v1/usage", body: Data()).body)
+        XCTAssertEqual(summary["request_count"] as? Int, 1)
+        XCTAssertEqual(summary["input_tokens"] as? Int, 10)
+        XCTAssertEqual(summary["output_tokens"] as? Int, 20)
+        XCTAssertEqual(summary["cache_read_tokens"] as? Int, 60)
+        XCTAssertEqual(summary["cache_write_tokens"] as? Int, 30)
+        let records = try XCTUnwrap(summary["requests"] as? [[String: Any]])
+        XCTAssertEqual(records.first?["id"] as? String, "chatcmpl-cloud")
+        XCTAssertEqual(records.first?["model"] as? String, "qwen4-35b-a3b")
+        XCTAssertEqual(records.first?["endpoint"] as? String, "/v1/chat/completions")
+    }
+
+    func testRouterRecordsCloudAnthropicStreamUsage() throws {
+        let sse = Data(
+            """
+            event: message_start
+            data: {"type":"message_start","message":{"id":"msg_cloud","model":"qwen4-35b-a3b","usage":{"input_tokens":10,"output_tokens":0,"cache_read_input_tokens":4,"cache_creation_input_tokens":2}}}
+
+            event: message_delta
+            data: {"type":"message_delta","usage":{"output_tokens":5}}
+
+            event: message_stop
+            data: {"type":"message_stop"}
+
+            """.utf8)
+        let gateway = QwenCloudGateway(configuration: configuration()) { _, streaming, writer in
+            XCTAssertTrue(streaming)
+            try writer?(sse)
+            return QwenCloudUpstreamResponse(
+                statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                body: sse, streamed: true)
+        }
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("unused", 1, 1) })
+        router.qwenCloudGateway = gateway
+        let body = Data(
+            """
+            {"model":"qwen4-35b-a3b","stream":true,"max_tokens":16,
+             "messages":[{"role":"user","content":"hi"}]}
+            """.utf8)
+        var streamed = Data()
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            streamEventWriter: { streamed.append($0) })
+        XCTAssertEqual(response.statusCode, 200)
+        let summary = try decode(
+            router.handle(method: "GET", path: "/v1/usage", body: Data()).body)
+        XCTAssertEqual(summary["request_count"] as? Int, 1)
+        XCTAssertEqual(summary["input_tokens"] as? Int, 10)
+        XCTAssertEqual(summary["output_tokens"] as? Int, 5)
+        XCTAssertEqual(summary["cache_read_tokens"] as? Int, 4)
+        XCTAssertEqual(summary["cache_write_tokens"] as? Int, 2)
+        let records = try XCTUnwrap(summary["requests"] as? [[String: Any]])
+        XCTAssertEqual(records.first?["id"] as? String, "msg_cloud")
+        XCTAssertEqual(records.first?["endpoint"] as? String, "/v1/messages")
+    }
+
+    func testRouterRecordsEmbeddingUsageInBillingLedger() throws {
+        let config = QwenCloudGatewayConfiguration(
+            apiKey: "test-key",
+            openAIBaseURL: URL(string: "https://example.invalid/compatible-mode/v1")
+                ?? URL(fileURLWithPath: "/"),
+            anthropicBaseURL: URL(string: "https://example.invalid/apps/anthropic")
+                ?? URL(fileURLWithPath: "/"),
+            model: cloudModel, embeddingModel: "embedding-test")
+        let gateway = QwenCloudGateway(configuration: config) { _, _, _ in
+            let body = Data(
+                """
+                {"data":[],"usage":{"prompt_tokens":7,"total_tokens":7}}
+                """.utf8)
+            return QwenCloudUpstreamResponse(
+                statusCode: 200, statusText: "OK", contentType: "application/json",
+                body: body, streamed: false)
+        }
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("unused", 1, 1) })
+        router.qwenCloudGateway = gateway
+        let response = router.handle(
+            method: "POST", path: "/v1/embeddings",
+            body: Data(#"{"model":"x","input":"hello"}"#.utf8))
+        XCTAssertEqual(response.statusCode, 200)
+        let summary = try decode(
+            router.handle(method: "GET", path: "/v1/usage", body: Data()).body)
+        XCTAssertEqual(summary["request_count"] as? Int, 1)
+        XCTAssertEqual(summary["input_tokens"] as? Int, 7)
+        XCTAssertEqual(summary["output_tokens"] as? Int, 0)
+        let records = try XCTUnwrap(summary["requests"] as? [[String: Any]])
+        XCTAssertEqual(records.first?["endpoint"] as? String, "/v1/embeddings")
+        XCTAssertEqual(records.first?["model"] as? String, "embedding-test")
+    }
+
     func testRouterRejectsHostedRequestWhenCloudIsNotConfigured() throws {
         let body = Data(
             """

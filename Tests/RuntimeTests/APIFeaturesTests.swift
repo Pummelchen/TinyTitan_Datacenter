@@ -13,6 +13,156 @@ final class APIFeaturesTests: XCTestCase {
         try XCTUnwrap(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
     }
 
+    private func cachedGenerationRouter() -> OpenAIClusterRouter {
+        OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _, emit in
+                try emit("ok")
+                return OpenAIGenerationResult(
+                    text: "ok", promptTokens: 100, completionTokens: 20,
+                    finishReason: .stop, cacheReadTokens: 60, cacheWriteTokens: 30)
+            })
+    }
+
+    func testBillingUsageAPIRecordsChatAndResponsesUsage() throws {
+        let router = cachedGenerationRouter()
+        let chatBody = Data(
+            """
+            {"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"hi"}]}
+            """.utf8)
+        let chat = router.handle(
+            method: "POST", path: "/v1/chat/completions", body: chatBody)
+        XCTAssertEqual(
+            chat.statusCode, 200, String(data: chat.body, encoding: .utf8) ?? "")
+        let chatObject = try object(chat)
+        let chatID = try XCTUnwrap(chatObject["id"] as? String)
+        let chatUsage = try XCTUnwrap(chatObject["usage"] as? [String: Any])
+        XCTAssertEqual(chatUsage["prompt_tokens"] as? Int, 100)
+        XCTAssertEqual(chatUsage["completion_tokens"] as? Int, 20)
+        let chatDetails = try XCTUnwrap(
+            chatUsage["prompt_tokens_details"] as? [String: Any])
+        XCTAssertEqual(chatDetails["cached_tokens"] as? Int, 60)
+        XCTAssertEqual(chatDetails["cache_write_tokens"] as? Int, 30)
+
+        let responsesBody = Data(
+            """
+            {"model":"qwen3.8-flash-next","store":false,"input":"hi"}
+            """.utf8)
+        let responses = router.handle(
+            method: "POST", path: "/v1/responses", body: responsesBody)
+        XCTAssertEqual(
+            responses.statusCode, 200,
+            String(data: responses.body, encoding: .utf8) ?? "")
+        let responsesObject = try object(responses)
+        let responsesID = try XCTUnwrap(responsesObject["id"] as? String)
+        let responsesUsage = try XCTUnwrap(
+            responsesObject["usage"] as? [String: Any])
+        XCTAssertEqual(responsesUsage["input_tokens"] as? Int, 100)
+        let responsesDetails = try XCTUnwrap(
+            responsesUsage["input_tokens_details"] as? [String: Any])
+        XCTAssertEqual(responsesDetails["cached_tokens"] as? Int, 60)
+        XCTAssertEqual(responsesDetails["cache_write_tokens"] as? Int, 30)
+
+        let summaryResponse = router.handle(
+            method: "GET", path: "/v1/usage", body: Data())
+        XCTAssertEqual(summaryResponse.statusCode, 200)
+        let summary = try object(summaryResponse)
+        XCTAssertEqual(summary["input_tokens"] as? Int, 20)
+        XCTAssertEqual(summary["output_tokens"] as? Int, 40)
+        XCTAssertEqual(summary["cache_read_tokens"] as? Int, 120)
+        XCTAssertEqual(summary["cache_write_tokens"] as? Int, 60)
+        XCTAssertEqual(summary["total_input_tokens"] as? Int, 200)
+        XCTAssertEqual(summary["total_tokens"] as? Int, 240)
+        XCTAssertEqual(summary["request_count"] as? Int, 2)
+        let records = try XCTUnwrap(summary["requests"] as? [[String: Any]])
+        XCTAssertEqual(records.count, 2)
+        XCTAssertEqual(records[0]["id"] as? String, chatID)
+        XCTAssertEqual(records[0]["sequence"] as? Int, 1)
+        XCTAssertEqual(records[0]["endpoint"] as? String, "/v1/chat/completions")
+        XCTAssertEqual(records[0]["input_tokens"] as? Int, 10)
+        XCTAssertEqual(records[1]["id"] as? String, responsesID)
+        XCTAssertEqual(records[1]["sequence"] as? Int, 2)
+        XCTAssertEqual(records[1]["endpoint"] as? String, "/v1/responses")
+
+        let recordResponse = router.handle(
+            method: "GET", path: "/v1/usage/\(chatID)", body: Data())
+        XCTAssertEqual(recordResponse.statusCode, 200)
+        let record = try object(recordResponse)
+        XCTAssertEqual(record["object"] as? String, "usage.request")
+        XCTAssertEqual(record["id"] as? String, chatID)
+        XCTAssertEqual(record["cache_read_tokens"] as? Int, 60)
+    }
+
+    func testBillingUsageAPIReportsAnthropicDisjointInput() throws {
+        let router = cachedGenerationRouter()
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":16,
+             "messages":[{"role":"user","content":"hi"}]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            headers: ["anthropic-version": "2026-10-21"])
+        XCTAssertEqual(
+            response.statusCode, 200,
+            String(data: response.body, encoding: .utf8) ?? "")
+        let anthropicObject = try object(response)
+        let id = try XCTUnwrap(anthropicObject["id"] as? String)
+        let usage = try XCTUnwrap(anthropicObject["usage"] as? [String: Any])
+        XCTAssertEqual(usage["input_tokens"] as? Int, 10)
+        XCTAssertEqual(usage["output_tokens"] as? Int, 20)
+        XCTAssertEqual(usage["cache_creation_input_tokens"] as? Int, 30)
+        XCTAssertEqual(usage["cache_read_input_tokens"] as? Int, 60)
+
+        let summary = try object(
+            router.handle(method: "GET", path: "/v1/usage", body: Data()))
+        XCTAssertEqual(summary["input_tokens"] as? Int, 10)
+        XCTAssertEqual(summary["output_tokens"] as? Int, 20)
+        XCTAssertEqual(summary["cache_read_tokens"] as? Int, 60)
+        XCTAssertEqual(summary["cache_write_tokens"] as? Int, 30)
+        let records = try XCTUnwrap(summary["requests"] as? [[String: Any]])
+        XCTAssertEqual(records.first?["id"] as? String, id)
+        XCTAssertEqual(records.first?["endpoint"] as? String, "/v1/messages")
+    }
+
+    func testBillingUsageAPICursorAndLimit() throws {
+        let router = cachedGenerationRouter()
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"hi"}]}
+            """.utf8)
+        for _ in 0..<2 {
+            _ = router.handle(
+                method: "POST", path: "/v1/chat/completions", body: body)
+        }
+        let page = try object(
+            router.handle(
+                method: "GET", path: "/v1/usage", body: Data(),
+                query: "after=1&limit=1"))
+        XCTAssertEqual(page["request_count"] as? Int, 2)
+        XCTAssertEqual(page["has_more"] as? Bool, false)
+        XCTAssertEqual(page["next_cursor"] as? Int, 2)
+        XCTAssertEqual(page["latest_sequence"] as? Int, 2)
+        let records = try XCTUnwrap(page["requests"] as? [[String: Any]])
+        XCTAssertEqual(records.count, 1)
+        XCTAssertEqual(records.first?["sequence"] as? Int, 2)
+        let totalsOnly = try object(
+            router.handle(
+                method: "GET", path: "/v1/usage", body: Data(),
+                query: "limit=0"))
+        XCTAssertEqual(totalsOnly["request_count"] as? Int, 2)
+        XCTAssertEqual(totalsOnly["has_more"] as? Bool, true)
+        XCTAssertEqual(
+            (totalsOnly["requests"] as? [[String: Any]])?.count, 0)
+        let emptyWindow = try object(
+            router.handle(
+                method: "GET", path: "/v1/usage", body: Data(),
+                query: "until=0"))
+        XCTAssertEqual(emptyWindow["request_count"] as? Int, 0)
+        XCTAssertEqual(emptyWindow["input_tokens"] as? Int, 0)
+        XCTAssertEqual(emptyWindow["cache_read_tokens"] as? Int, 0)
+    }
+
     func testHTTPRequestParsesHeadersAndQuery() throws {
         let request = try OpenAIHTTPRequest.parse(
             Data("GET /v1/models?limit=2&after=conv_1 HTTP/1.1\r\nAnthropic-Version: 2026-10-21\r\nX-API-Key: secret\r\nAuthorization: Bearer test\r\n\r\n".utf8))
@@ -229,6 +379,19 @@ final class APIFeaturesTests: XCTestCase {
         let encrypted = try XCTUnwrap(output.first?["encrypted_content"] as? String)
         XCTAssertEqual(OpenAICompactionCipher.decrypt(encrypted), "threshold summary")
         XCTAssertTrue(output.contains { ($0["type"] as? String) == "message" })
+
+        let usageSummary = try XCTUnwrap(
+            JSONSerialization.jsonObject(
+                with: router.handle(
+                    method: "GET", path: "/v1/usage", body: Data()).body)
+                as? [String: Any])
+        XCTAssertEqual(usageSummary["request_count"] as? Int, 1)
+        XCTAssertEqual(usageSummary["input_tokens"] as? Int, 20)
+        XCTAssertEqual(usageSummary["output_tokens"] as? Int, 10)
+        let usageRecords = try XCTUnwrap(
+            usageSummary["requests"] as? [[String: Any]])
+        XCTAssertEqual(usageRecords.first?["id"] as? String, object["id"] as? String)
+        XCTAssertEqual(usageRecords.first?["endpoint"] as? String, "/v1/responses")
     }
 
     func testResponsesContextManagementThresholdCompactsPreviousResponse() throws {

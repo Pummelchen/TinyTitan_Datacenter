@@ -130,19 +130,27 @@ public struct OpenAIGenerationResult: Equatable, Sendable {
     public let finishReason: OpenAIFinishReason
     /// Only when the request asked for logprobs and the engine captured them.
     public let tokenLogprobs: [OpenAITokenLogprob]?
+    /// Prompt tokens restored from the local prefix cache for this generation.
+    public let cacheReadTokens: Int
+    /// Prompt tokens written into the local prefix cache for this generation.
+    public let cacheWriteTokens: Int
 
     public init(
         text: String,
         promptTokens: Int,
         completionTokens: Int,
         finishReason: OpenAIFinishReason,
-        tokenLogprobs: [OpenAITokenLogprob]? = nil
+        tokenLogprobs: [OpenAITokenLogprob]? = nil,
+        cacheReadTokens: Int = 0,
+        cacheWriteTokens: Int = 0
     ) {
         self.text = text
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
         self.finishReason = finishReason
         self.tokenLogprobs = tokenLogprobs
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
     }
 }
 
@@ -1008,6 +1016,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     var vectorStoreStore = OpenAIVectorStoreStore()
     var chatStore = OpenAIChatStore()
     var backgroundResponses = OpenAIBackgroundResponseStore()
+    var usageLedger = OpenAITokenUsageLedger()
 
     public init(
         modelID: String = OpenAIModelIdentity.current,
@@ -1115,6 +1124,14 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         if body.count > Self.maxRequestBytes {
             return errorResponse(413, "Payload Too Large", "request body exceeds \(Self.maxRequestBytes) bytes")
         }
+        let usageSession = OpenAITokenUsageSession(endpoint: path)
+        let previousUsageSession = installOpenAIUsageSession(usageSession)
+        defer {
+            installOpenAIUsageSession(previousUsageSession)
+            if let draft = usageSession.makeDraft() {
+                usageLedger.record(draft)
+            }
+        }
         if ProcessInfo.processInfo.environment["TTDD_OPENAI_TRACE_BODY"] == "1",
             path == "/v1/chat/completions",
             let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
@@ -1143,7 +1160,13 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                         type: "server_error")
                 }
                 do {
-                    return try gateway.forward(plan, writer: streamEventWriter)
+                    let response = try gateway.forward(plan, writer: streamEventWriter)
+                    recordQwenCloudTokenUsage(
+                        body: response.body, streamed: plan.stream,
+                        exclusiveInput: plan.kind == .anthropicMessages,
+                        endpoint: path,
+                        defaultModel: gateway.configuration.model)
+                    return response
                 } catch let error as QwenCloudGatewayError {
                     return errorResponse(
                         502, "Bad Gateway", error.description, type: "server_error")
@@ -1241,6 +1264,10 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 body: body, streamEventWriter: streamEventWriter, headers: headers)
         case ("POST", "/v1/messages/count_tokens"):
             return handleAnthropicCountTokens(body: body)
+        case ("GET", "/v1/usage"):
+            return handleTokenUsage(path: path, query: query)
+        case ("GET", _) where path.hasPrefix("/v1/usage/"):
+            return handleTokenUsage(path: path, query: query)
         default:
             return errorResponse(404, "Not Found", "unknown route \(method) \(path)")
         }
@@ -1489,6 +1516,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         var storedAssistant: OpenAIChatMessage?
         var totalPromptTokens = 0
         var totalCompletionTokens = 0
+        var totalCacheReadTokens = 0
+        var totalCacheWriteTokens = 0
 
         func send(_ event: String) throws {
             let data = Data(event.utf8)
@@ -1762,6 +1791,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     : (legacyFunctionCalling ? .functionCall : .toolCalls)
                 totalPromptTokens = result.promptTokens
                 totalCompletionTokens += result.completionTokens
+                totalCacheReadTokens = result.cacheReadTokens
+                totalCacheWriteTokens = result.cacheWriteTokens
                 if isChat, index == 0 {
                     let storedToolCalls: [SendableJSON]? =
                         toolCalls.isEmpty
@@ -1893,7 +1924,20 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 chatStore.store(id: id, messages: messages)
             }
             let usage = usageJSON(
-                promptTokens: totalPromptTokens, completionTokens: totalCompletionTokens)
+                promptTokens: totalPromptTokens, completionTokens: totalCompletionTokens,
+                cacheReadTokens: totalCacheReadTokens,
+                cacheWriteTokens: totalCacheWriteTokens)
+            recordTokenUsage(
+                id: id,
+                endpoint: isChat ? "/v1/chat/completions" : "/v1/completions",
+                model: modelID,
+                inputTokens: Self.disjointInputTokens(
+                    promptTokens: totalPromptTokens,
+                    cacheReadTokens: totalCacheReadTokens,
+                    cacheWriteTokens: totalCacheWriteTokens),
+                outputTokens: totalCompletionTokens,
+                cacheReadTokens: totalCacheReadTokens,
+                cacheWriteTokens: totalCacheWriteTokens)
             if stream {
                 if includeUsage {
                     // OpenAI sends a final chunk with an empty choices array.
@@ -2177,11 +2221,17 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     }
 
     private func usageJSON(_ result: OpenAIGenerationResult) -> String {
-        usageJSON(promptTokens: result.promptTokens, completionTokens: result.completionTokens)
+        usageJSON(
+            promptTokens: result.promptTokens, completionTokens: result.completionTokens,
+            cacheReadTokens: result.cacheReadTokens,
+            cacheWriteTokens: result.cacheWriteTokens)
     }
 
-    private func usageJSON(promptTokens: Int, completionTokens: Int) -> String {
-        "{\"prompt_tokens\":\(promptTokens),\"completion_tokens\":\(completionTokens),\"total_tokens\":\(promptTokens + completionTokens)}"
+    private func usageJSON(
+        promptTokens: Int, completionTokens: Int,
+        cacheReadTokens: Int = 0, cacheWriteTokens: Int = 0
+    ) -> String {
+        "{\"prompt_tokens\":\(promptTokens),\"completion_tokens\":\(completionTokens),\"total_tokens\":\(promptTokens + completionTokens),\"prompt_tokens_details\":{\"cached_tokens\":\(cacheReadTokens),\"cache_write_tokens\":\(cacheWriteTokens)}}"
     }
 
     private func completionChunk(

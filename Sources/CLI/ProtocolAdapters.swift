@@ -514,14 +514,15 @@ private final class OpenAIAnthropicSSEStream {
 
     func complete(
         stopReason: String, inputTokens: Int, outputTokens: Int,
+        cacheReadTokens: Int = 0, cacheWriteTokens: Int = 0,
         iterations: [[String: Any]]? = nil
     ) throws {
         try startIfNeeded()
         var usage: [String: Any] = [
             "input_tokens": inputTokens,
             "output_tokens": outputTokens,
-            "cache_creation_input_tokens": 0,
-            "cache_read_input_tokens": 0
+            "cache_creation_input_tokens": cacheWriteTokens,
+            "cache_read_input_tokens": cacheReadTokens
         ]
         if let iterations { usage["iterations"] = iterations }
         try send(
@@ -2159,15 +2160,28 @@ extension OpenAIClusterRouter {
             if includeMessage { outputItems.append(messageItem) }
             outputItems.append(contentsOf: toolItems)
         }
+        let cacheReadTokens = generated.result.cacheReadTokens
+        let cacheWriteTokens = generated.result.cacheWriteTokens
         let usage: [String: Any] = [
             "input_tokens": generated.result.promptTokens,
-            "input_tokens_details": ["cached_tokens": 0, "cache_write_tokens": 0],
+            "input_tokens_details": [
+                "cached_tokens": cacheReadTokens,
+                "cache_write_tokens": cacheWriteTokens
+            ],
             "output_tokens": generated.result.completionTokens,
             "output_tokens_details": ["reasoning_tokens": 0],
             "total_tokens": generated.result.promptTokens + generated.result.completionTokens
         ]
         let finalResponse = responseObject(
             status: "completed", completedAt: created, output: outputItems, usage: usage)
+        recordTokenUsage(
+            id: responseID, endpoint: "/v1/responses", model: modelID,
+            inputTokens: Self.disjointInputTokens(
+                promptTokens: generated.result.promptTokens,
+                cacheReadTokens: cacheReadTokens,
+                cacheWriteTokens: cacheWriteTokens),
+            outputTokens: generated.result.completionTokens,
+            cacheReadTokens: cacheReadTokens, cacheWriteTokens: cacheWriteTokens)
         if request.store ?? true {
             let storedToolCalls: [SendableJSON] = limitedCalls.enumerated().compactMap { index, call in
                 guard index < toolItems.count else { return nil }
@@ -2904,6 +2918,14 @@ extension OpenAIClusterRouter {
             cancellation: cancellation)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
+            let usageSession = OpenAITokenUsageSession(endpoint: "/v1/responses")
+            let previousUsageSession = installOpenAIUsageSession(usageSession)
+            defer {
+                installOpenAIUsageSession(previousUsageSession)
+                if let draft = usageSession.makeDraft() {
+                    self.usageLedger.record(draft)
+                }
+            }
             if cancellation.isCancelled {
                 self.responseStore.remove(id)
                 return
@@ -4083,14 +4105,24 @@ extension OpenAIClusterRouter {
         } else {
             reasoning = generated.reasoning ?? ""
         }
+        let cacheReadTokens = generated.result.cacheReadTokens
+        let cacheWriteTokens = generated.result.cacheWriteTokens
+        let inputTokens = Self.disjointInputTokens(
+            promptTokens: generated.result.promptTokens,
+            cacheReadTokens: cacheReadTokens,
+            cacheWriteTokens: cacheWriteTokens)
         let usage: [String: Any] = [
-            "input_tokens": generated.result.promptTokens,
+            "input_tokens": inputTokens,
             "output_tokens": generated.result.completionTokens,
-            "cache_creation_input_tokens": 0,
-            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": cacheWriteTokens,
+            "cache_read_input_tokens": cacheReadTokens,
             "server_tool_use": NSNull(),
             "service_tier": NSNull()
         ]
+        recordTokenUsage(
+            id: messageID, endpoint: "/v1/messages", model: modelID,
+            inputTokens: inputTokens, outputTokens: generated.result.completionTokens,
+            cacheReadTokens: cacheReadTokens, cacheWriteTokens: cacheWriteTokens)
         var parsed: (content: String, calls: [ParsedToolCall])
         if liveStreaming {
             do {
@@ -4248,8 +4280,10 @@ extension OpenAIClusterRouter {
                     try sseStream.emitTools(resolvedTools)
                 }
                 try sseStream.complete(
-                    stopReason: stopReason, inputTokens: generated.result.promptTokens,
-                    outputTokens: generated.result.completionTokens)
+                    stopReason: stopReason, inputTokens: inputTokens,
+                    outputTokens: generated.result.completionTokens,
+                    cacheReadTokens: cacheReadTokens,
+                    cacheWriteTokens: cacheWriteTokens)
             } catch {
                 return OpenAIHTTPResponse(
                     statusCode: 200, statusText: "OK", contentType: "text/event-stream",

@@ -447,13 +447,24 @@ public struct ServeControlAssembler: Sendable {
 }
 
 private final class ServeRequestOperation: @unchecked Sendable {
-    private let operation: () throws -> (tokens: [Int], finishReason: OpenAIFinishReason)
+    private let operation: () throws -> (
+        tokens: [Int], finishReason: OpenAIFinishReason,
+        cacheReadTokens: Int, cacheWriteTokens: Int
+    )
 
-    init(operation: @escaping () throws -> (tokens: [Int], finishReason: OpenAIFinishReason)) {
+    init(
+        operation: @escaping () throws -> (
+            tokens: [Int], finishReason: OpenAIFinishReason,
+            cacheReadTokens: Int, cacheWriteTokens: Int
+        )
+    ) {
         self.operation = operation
     }
 
-    func run() throws -> (tokens: [Int], finishReason: OpenAIFinishReason) {
+    func run() throws -> (
+        tokens: [Int], finishReason: OpenAIFinishReason,
+        cacheReadTokens: Int, cacheWriteTokens: Int
+    ) {
         try operation()
     }
 }
@@ -706,8 +717,14 @@ public enum ServeCommand {
     private static func withRequestWatchdog(
         lifecycle: ServeClusterLifecycle,
         timeoutSeconds: Double,
-        operation: @escaping () throws -> (tokens: [Int], finishReason: OpenAIFinishReason)
-    ) throws -> (tokens: [Int], finishReason: OpenAIFinishReason) {
+        operation: @escaping () throws -> (
+            tokens: [Int], finishReason: OpenAIFinishReason,
+            cacheReadTokens: Int, cacheWriteTokens: Int
+        )
+    ) throws -> (
+        tokens: [Int], finishReason: OpenAIFinishReason,
+        cacheReadTokens: Int, cacheWriteTokens: Int
+    ) {
         let boxed = ServeRequestOperation(operation: operation)
         guard timeoutSeconds > 0 else { return try boxed.run() }
         return try ProductionRuntime.withWholeExecutionWatchdog(
@@ -733,7 +750,10 @@ public enum ServeCommand {
         onProgress: @escaping () -> Void = {},
         onPrefillProgress: @escaping (Int) -> Void = { _ in },
         onDecodeProgress: @escaping (Int) -> Void = { _ in }
-    ) throws -> (tokens: [Int], finishReason: OpenAIFinishReason) {
+    ) throws -> (
+        tokens: [Int], finishReason: OpenAIFinishReason,
+        cacheReadTokens: Int, cacheWriteTokens: Int
+    ) {
         runtime.backend.beginSampling(.greedy)
         defer { runtime.backend.beginSampling(.greedy) }
         let profileDecode = ProcessInfo.processInfo.environment["TTDD_GPU_PROFILE"] == "1"
@@ -759,6 +779,10 @@ public enum ServeCommand {
             prefixCacheEnabled
             ? runtime.backend.tryRestorePrefixCache(matching: promptIDs)
             : 0
+        let cacheReadTokens = cachedPrefixLen
+        let cacheWriteTokens =
+            prefixCacheEnabled && cachedPrefixLen == 0
+            ? max(0, promptIDs.count - 1) : 0
         if cachedPrefixLen == 0 {
             runtime.backend.resetForNewRequest()
         }
@@ -1149,7 +1173,7 @@ public enum ServeCommand {
                     lookupRounds, lookupAccepted, lookupProposed, pct, generated.count))
             fflush(stdout)
         }
-        return (generated, stopped ? .stop : .length)
+        return (generated, stopped ? .stop : .length, cacheReadTokens, cacheWriteTokens)
     }
 
     public static func run(options: ServeOptions) async throws {
@@ -1505,7 +1529,9 @@ public enum ServeCommand {
                                     promptTokens: promptIDs.count,
                                     completionTokens: execution.tokens.count,
                                     finishReason: execution.finishReason,
-                                    tokenLogprobs: tokenLogprobs
+                                    tokenLogprobs: tokenLogprobs,
+                                    cacheReadTokens: execution.cacheReadTokens,
+                                    cacheWriteTokens: execution.cacheWriteTokens
                                 )
                             } catch OpenAIServerError.socketFailed(let operation, let code) {
                                 // A streaming client that stops reading must end only its own
