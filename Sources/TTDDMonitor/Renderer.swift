@@ -180,8 +180,8 @@ enum MonitorRenderer {
         let margin = columns >= 100 ? 2 : (columns >= 80 ? 1 : 0)
         let width = max(20, columns - margin * 2 - (margin == 0 ? 1 : 0))
         let gap = width >= 90 ? 2 : 1
-        let headerHeight = 6
-        let footerHeight = 4
+        let headerHeight = 5
+        let footerHeight = 3
         let panelArea = max(0, rows - headerHeight - footerHeight)
         let topHeight = max(2, (panelArea + 1) / 2)
         let bottomHeight = max(2, panelArea - topHeight)
@@ -243,7 +243,6 @@ enum MonitorRenderer {
             "",
             subheader,
             rule,
-            "",
         ]
         lines.append(contentsOf: combinedRow(
             panel(for: 0, height: topHeight, width: leftWidth),
@@ -258,7 +257,6 @@ enum MonitorRenderer {
         lines.append("")
         lines.append(rule)
         lines.append(footer)
-        lines.append("")
 
         let targetRows = max(1, rows)
         if lines.count < targetRows {
@@ -403,8 +401,10 @@ enum MonitorRenderer {
         if drawGroupRules, tokenRows.count > 1 {
             tokenRows[1] = groupSeparator(tokenRows[1])
         }
-        let includeBottomGap = contentRows >= 11
-        let baseCount = gauges.count + tokens.count + (includeBottomGap ? 1 : 0) + 1
+        let tokenGap = contentRows >= 11 ? 1 : 0
+        let includeBottomGap = contentRows >= 12
+        let baseCount =
+            gauges.count + tokenGap + tokens.count + (includeBottomGap ? 1 : 0) + 1
         let extra = max(0, contentRows - baseCount)
         var gaps: [Int] = []
         let gapCount = 4
@@ -419,7 +419,7 @@ enum MonitorRenderer {
         result.append(contentsOf: Array(gaugeRows[2...3]))
         result.append(contentsOf: Array(repeating: "", count: gaps[1]))
         result.append(contentsOf: Array(gaugeRows[4...6]))
-        result.append(contentsOf: Array(repeating: "", count: gaps[2]))
+        result.append(contentsOf: Array(repeating: "", count: tokenGap + gaps[2]))
         result.append(contentsOf: tokenRows)
         if includeBottomGap {
             result.append("")
