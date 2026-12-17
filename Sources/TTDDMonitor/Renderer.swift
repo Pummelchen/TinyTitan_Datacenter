@@ -362,7 +362,7 @@ enum MonitorRenderer {
             return [
                 fit(
                     MonitorANSI.paint(
-                        "TOKENS (365/12d)  unavailable", MonitorPalette.secondary),
+                        "TOKENS (1 Month)  unavailable", MonitorPalette.secondary),
                     width: width),
                 fit(
                     MonitorANSI.paint("COST (USD)        unavailable", MonitorPalette.secondary),
@@ -376,7 +376,7 @@ enum MonitorRenderer {
             ? Int((Double(usage.cacheReadTokens) / Double(totalInput) * 100.0).rounded())
             : 0
         let labels = ["Total", "Cache Hit", "Input", "Output", "Cache Read", "Cache Write"]
-        let tokenPrefix = "TOKENS (365/12d)"
+        let tokenPrefix = "TOKENS (1 Month)"
         let costPrefix = "COST (USD)"
         let prefixWidth = max(visibleWidth(tokenPrefix), visibleWidth(costPrefix)) + 2
         let cost = usage.allocatedCostCents(pricing)
