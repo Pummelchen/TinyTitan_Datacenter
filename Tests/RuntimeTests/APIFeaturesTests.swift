@@ -1132,6 +1132,66 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertTrue(capturedMessages.contains { $0.content.contains(summary) })
     }
 
+    func testAnthropicBackgroundCompactionClientSwapKeepsLaterTurn() throws {
+        var capturedPrompts: [String] = []
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, _ in
+                let prompt = messages.map(\.content).joined(separator: "\n")
+                capturedPrompts.append(prompt)
+                return prompt
+            },
+            generateText: { prompt, _ in
+                if prompt.contains("Summarize the conversation so far") {
+                    return ("background summary", 6, 3)
+                }
+                return ("answer after swap", 5, 2)
+            })
+        let headers = [
+            "anthropic-version": "2026-10-21",
+            "anthropic-beta": "compact-2026-09-04",
+        ]
+        let snapshot = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":128,
+             "messages":[
+               {"role":"user","content":"old question"},
+               {"role":"assistant","content":"old answer"}
+             ],
+             "compaction":{"type":"summarize"}}
+            """.utf8)
+        let compaction = router.handle(
+            method: "POST", path: "/v1/messages", body: snapshot, headers: headers)
+        XCTAssertEqual(
+            compaction.statusCode, 200,
+            String(data: compaction.body, encoding: .utf8) ?? "")
+        let compactionObject = try object(compaction)
+        XCTAssertEqual(compactionObject["stop_reason"] as? String, "compaction")
+        let compactionBlock = try XCTUnwrap(
+            (compactionObject["content"] as? [[String: Any]])?.first)
+
+        // The client appends a later turn while the compaction request is pending,
+        // then swaps the returned block in place of the summarized messages.
+        let swappedHistory: [[String: Any]] = [
+            ["role": "assistant", "content": [compactionBlock]],
+            ["role": "user", "content": "new question after compaction"],
+        ]
+        let finalRaw: [String: Any] = [
+            "model": "qwen3.8-flash-next",
+            "max_tokens": 128,
+            "messages": swappedHistory,
+        ]
+        let finalBody = try JSONSerialization.data(withJSONObject: finalRaw)
+        let finalResponse = router.handle(
+            method: "POST", path: "/v1/messages", body: finalBody, headers: headers)
+        XCTAssertEqual(
+            finalResponse.statusCode, 200,
+            String(data: finalResponse.body, encoding: .utf8) ?? "")
+        let finalPrompt = try XCTUnwrap(capturedPrompts.last)
+        XCTAssertTrue(finalPrompt.contains("background summary"))
+        XCTAssertTrue(finalPrompt.contains("new question after compaction"))
+    }
+
     func testAnthropicThresholdCompactionPauseAfterCompaction() throws {
         let router = OpenAIClusterRouter(
             readinessCheck: { true },

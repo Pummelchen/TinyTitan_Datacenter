@@ -121,8 +121,9 @@ with the `compact-2026-09-04` beta header), continues appending turns to its
 full history, and — when the signed compaction block returns — replaces exactly
 the messages it sent with that block while keeping later turns. TTDD provides
 the required on-demand endpoint and accepts signed compaction blocks in later
-requests; the existing tests verify both the signed compactions and continuation
-from a compaction block. Local generation remains serialized by TTDD's single
+requests; the tests verify signed compactions, continuation from a compaction
+block, and a client-side background swap that keeps a later turn while replacing
+the summarized messages. Local generation remains serialized by TTDD's single
 model slot, so a normal request issued while a compaction request is running
 may wait behind it. No separate background-compaction server API exists.
 
@@ -200,6 +201,6 @@ local image or embedding models, which the current 8 GiB nodes do not have.
 
 ## Verification
 
-- `APIFeaturesTests` now has 46 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds, cache breakpoints including non-terminal tool-use blocks, vector-store/file_search and web-search tests).
-- Expanded focused regression suite on node1: 286 tests passed, 0 failures.
+- `APIFeaturesTests` now has 47 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds, cache breakpoints including non-terminal tool-use blocks, vector-store/file_search and web-search tests).
+- Expanded focused regression suite on node1: 287 tests passed, 0 failures.
 - SwiftLint clean.
