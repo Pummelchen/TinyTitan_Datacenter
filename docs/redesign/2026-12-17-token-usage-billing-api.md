@@ -12,6 +12,9 @@ uncached input, output, cache read, and cache write. Cache read and cache write
 are disjoint from input, so the four columns add up to the total. The API also
 returns `total_input_tokens` and `total_tokens` for reconciliation.
 
+The API is now deployed on all four nodes; see the
+[deployment record](2026-12-17-token-usage-billing-api-deployment.md).
+
 ## Endpoint contract
 
 `GET /v1/usage` returns:
@@ -132,6 +135,9 @@ scoping in this iteration.
   cache details in Chat/Responses, and threshold-compaction aggregation.
 - `QwenCloudGatewayTests`: 20 tests, including non-stream cloud usage, SSE
   Anthropic usage and embedding usage.
-- Focused regression suite: **257 tests passed**, 0 failures; SwiftLint clean.
+- `DistributedModelRunnerTests`: 28 tests, including the prefix-segment
+  finalization regression exposed by the live cache test.
+- Expanded focused suite: **285 tests passed**, 0 failures; SwiftLint clean.
 
-The running deployment was not changed by this work.
+Deployment and live verification are recorded in
+[token usage/billing API deployment](2026-12-17-token-usage-billing-api-deployment.md).

@@ -65,6 +65,12 @@ prefix, so a later request can restore the longest matching breakpoint-bounded
 prefix. Tool-use blocks that are not the final content block of a message are
 not wired yet.
 
+After live testing exposed a `runFinished` failure when a breakpoint segment
+ended on a stopping token, commit `28b8995f` made non-final prefill segments
+pass `finalizesLastToken: false`; only the final prompt token can finish the
+runner. The deployment and live cache-read/write verification are recorded in
+the [billing API deployment record](2026-12-17-token-usage-billing-api-deployment.md).
+
 ### Anthropic context editing
 Anthropic `context_management` edits are applied before generation:
 
