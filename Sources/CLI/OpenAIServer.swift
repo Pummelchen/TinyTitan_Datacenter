@@ -1430,6 +1430,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             storedChatInput: (req.store ?? true) ? req.messages : nil,
             promptCache: Self.openAIPromptCachePolicy(body: body),
             promptCacheTTL: Self.openAIPromptCacheTTL(body: body),
+            promptCacheBreakpointTexts:
+                Self.openAIChatPromptCacheBreakpointTexts(body: body),
             streamEventWriter: streamEventWriter
         )
     }
@@ -1458,6 +1460,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         storedChatInput: [OpenAIChatMessage]? = nil,
         promptCache: Bool? = nil,
         promptCacheTTL: TimeInterval? = nil,
+        promptCacheBreakpointTexts: [String] = [],
         streamEventWriter: ((Data) throws -> Void)?
     ) -> OpenAIHTTPResponse {
         let id = "\(isChat ? "chatcmpl" : "cmpl")-\(UUID().uuidString.lowercased())"
@@ -1474,6 +1477,13 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         applyPromptCacheTTL?(promptCacheTTL)
         defer { applyPromptCache?(nil) }
         defer { applyPromptCacheTTL?(nil) }
+        defer { applyPromptCacheBreakpoints?(nil) }
+        if !promptCacheBreakpointTexts.isEmpty, let tokenizePrompt {
+            let positions = Self.promptCacheBreakpointPositions(
+                prompt: prompt, texts: promptCacheBreakpointTexts,
+                tokenize: tokenizePrompt)
+            applyPromptCacheBreakpoints?(positions.isEmpty ? nil : positions)
+        }
         let promptOpensScratchpad = QwenReasoningSplitter.opensScratchpad(prompt)
         var choicePayloads: [String] = []
         var storedAssistant: OpenAIChatMessage?

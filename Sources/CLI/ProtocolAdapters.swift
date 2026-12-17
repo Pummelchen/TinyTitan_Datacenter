@@ -785,6 +785,24 @@ extension OpenAIClusterRouter {
         return texts
     }
 
+    static func openAIChatPromptCacheBreakpointTexts(body: Data) -> [String] {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+            let messages = object["messages"] as? [[String: Any]]
+        else { return [] }
+        var texts: [String] = []
+        for message in messages {
+            guard let content = message["content"] as? [[String: Any]] else { continue }
+            for part in content {
+                guard let breakpoint = part["prompt_cache_breakpoint"],
+                    !(breakpoint is NSNull),
+                    let text = part["text"] as? String, !text.isEmpty
+                else { continue }
+                texts.append(text)
+            }
+        }
+        return texts
+    }
+
     static func openAIPromptCacheTTL(body: Data) -> TimeInterval? {
         guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         else { return nil }
@@ -808,6 +826,34 @@ extension OpenAIClusterRouter {
             }
         }
         return candidates.max()
+    }
+
+    static func anthropicPromptCacheBreakpointTexts(body: Data) -> [String] {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else { return [] }
+        var texts: [String] = []
+        func collectBlocks(_ value: Any?) {
+            guard let blocks = value as? [[String: Any]] else { return }
+            for block in blocks {
+                guard let control = block["cache_control"], !(control is NSNull) else { continue }
+                if let text = block["text"] as? String, !text.isEmpty {
+                    texts.append(text)
+                } else if let thinking = block["thinking"] as? String, !thinking.isEmpty {
+                    texts.append(thinking)
+                } else if let content = block["content"] as? String, !content.isEmpty {
+                    texts.append(content)
+                } else if let nested = block["content"] as? [[String: Any]] {
+                    collectBlocks(nested)
+                }
+            }
+        }
+        collectBlocks(object["system"])
+        if let messages = object["messages"] as? [[String: Any]] {
+            for message in messages {
+                collectBlocks(message["content"])
+            }
+        }
+        return texts
     }
 
     static func anthropicPromptCacheTTL(body: Data) -> TimeInterval? {
@@ -888,7 +934,7 @@ extension OpenAIClusterRouter {
         return max(1, textTokens + mediaTokens)
     }
 
-    private static func promptCacheBreakpointPositions(
+    static func promptCacheBreakpointPositions(
         prompt: String, texts: [String],
         tokenize: (String) -> [Int]
     ) -> [Int] {
@@ -3887,6 +3933,8 @@ extension OpenAIClusterRouter {
                 constraint: generationConstraint,
                 promptCache: Self.anthropicPromptCachePolicy(body: effectiveBody),
                 promptCacheTTL: Self.anthropicPromptCacheTTL(body: effectiveBody),
+                promptCacheBreakpointTexts:
+                    Self.anthropicPromptCacheBreakpointTexts(body: effectiveBody),
                 eventHandler: eventHandler)
         } catch {
             if let sseStream, sseStream.startedStreaming {

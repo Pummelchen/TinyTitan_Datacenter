@@ -1306,6 +1306,64 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertEqual(capturedPositions, [5])
     }
 
+    func testChatPromptCacheBreakpointTextsProduceTokenPositions() throws {
+        var capturedPositions: [Int]?
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, _ in
+                messages.map(\.content).joined()
+            },
+            generateText: { _, _ in ("ok", 1, 1) })
+        router.tokenizePrompt = { text in
+            text.unicodeScalars.map { Int($0.value) }
+        }
+        router.applyPromptCacheBreakpoints = { positions in
+            if let positions { capturedPositions = positions }
+        }
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":8,
+             "prompt_cache_options":{"mode":"explicit"},
+             "messages":[{"role":"user","content":[{
+               "type":"text","text":"hello",
+               "prompt_cache_breakpoint":{"mode":"explicit"}
+             }]}]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/chat/completions", body: body)
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(capturedPositions, [5])
+    }
+
+    func testAnthropicPromptCacheBreakpointTextsProduceTokenPositions() throws {
+        var capturedPositions: [Int]?
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, _ in
+                messages.map(\.content).joined()
+            },
+            generateText: { _, _ in ("ok", 1, 1) })
+        router.tokenizePrompt = { text in
+            text.unicodeScalars.map { Int($0.value) }
+        }
+        router.applyPromptCacheBreakpoints = { positions in
+            if let positions { capturedPositions = positions }
+        }
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":8,
+             "messages":[{"role":"user","content":[{
+               "type":"text","text":"hello",
+               "cache_control":{"type":"ephemeral"}
+             }]}]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            headers: ["anthropic-version": "2026-10-21"])
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(capturedPositions, [5])
+    }
+
     func testMultipartParserFindsFileAndFields() throws {
         let boundary = "----ttdd-boundary"
         var body = Data()
