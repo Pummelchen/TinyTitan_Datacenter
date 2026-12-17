@@ -370,7 +370,13 @@ enum MonitorRenderer {
             ]
         }
         let pricing = TTDDUsagePricing.qwen38Flash
+        let totalInput = max(0, usage.totalInputTokens)
+        let cacheHitPercent =
+            totalInput > 0
+            ? Int((Double(usage.cacheReadTokens) / Double(totalInput) * 100.0).rounded())
+            : 0
         let tokenLine = "TOKENS (365/12d)  Total \(groupedInteger(usage.totalTokens))"
+            + "  Cache hit \(cacheHitPercent)%"
             + "  Input \(groupedInteger(usage.inputTokens))"
             + "  Output \(groupedInteger(usage.outputTokens))"
             + "  Cache read \(groupedInteger(usage.cacheReadTokens))"
