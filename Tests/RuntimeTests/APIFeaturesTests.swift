@@ -876,6 +876,76 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertTrue(capturedMessages.contains { $0.content.contains(summary) })
     }
 
+    func testAnthropicThresholdCompactionPauseAfterCompaction() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("threshold summary", 10, 5) })
+        router.countPromptTokens = { _ in 1_000 }
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":256,
+             "messages":[{"role":"user","content":"summarize"}],
+             "context_management":{"edits":[{
+               "type":"compact_20260112",
+               "trigger":{"type":"input_tokens","value":100},
+               "pause_after_compaction":true
+             }]}}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            headers: [
+                "anthropic-version": "2026-10-21",
+                "anthropic-beta": "compact-2026-01-12"
+            ])
+        XCTAssertEqual(
+            response.statusCode, 200, String(data: response.body, encoding: .utf8) ?? "")
+        let object = try object(response)
+        XCTAssertEqual(object["stop_reason"] as? String, "compaction")
+        let content = try XCTUnwrap(object["content"] as? [[String: Any]])
+        XCTAssertEqual(content.first?["type"] as? String, "compaction")
+        XCTAssertEqual(content.first?["content"] as? String, "threshold summary")
+    }
+
+    func testAnthropicThresholdCompactionContinuesWithPrefixBlock() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { prompt, _ in
+                if prompt.contains("Summarize the conversation so far") {
+                    return ("threshold summary", 10, 5)
+                }
+                return ("final answer", 10, 5)
+            })
+        router.countPromptTokens = { _ in 1_000 }
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":256,
+             "messages":[
+               {"role":"user","content":"old context"},
+               {"role":"user","content":"latest question"}
+             ],
+             "context_management":{"edits":[{
+               "type":"compact_20260112",
+               "trigger":{"type":"input_tokens","value":100},
+               "pause_after_compaction":false
+             }]}}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            headers: [
+                "anthropic-version": "2026-10-21",
+                "anthropic-beta": "compact-2026-01-12"
+            ])
+        XCTAssertEqual(
+            response.statusCode, 200, String(data: response.body, encoding: .utf8) ?? "")
+        let object = try object(response)
+        let content = try XCTUnwrap(object["content"] as? [[String: Any]])
+        XCTAssertEqual(content.first?["type"] as? String, "compaction")
+        XCTAssertEqual(content.first?["content"] as? String, "threshold summary")
+        XCTAssertTrue(content.contains {
+            ($0["type"] as? String) == "text" && ($0["text"] as? String) == "final answer"
+        })
+    }
+
     func testAnthropicToolSearchExecutesSearchRoundAndReturnsServerBlocks() throws {
         var capturedToolSets: [[String]] = []
         var generated = 0

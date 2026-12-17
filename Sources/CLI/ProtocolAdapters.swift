@@ -384,6 +384,16 @@ private final class OpenAIAnthropicSSEStream {
             ])
     }
 
+    func emitCompleteBlock(_ block: [String: Any]) throws {
+        try startIfNeeded()
+        let index = nextBlockIndex
+        nextBlockIndex += 1
+        try send(
+            "content_block_start",
+            ["index": index, "content_block": block])
+        try send("content_block_stop", ["index": index])
+    }
+
     func openTextIfNeeded() throws {
         guard !textStarted || textFinalized else { return }
         try startIfNeeded()
@@ -3245,9 +3255,55 @@ extension OpenAIClusterRouter {
         return summary
     }
 
+    private struct AnthropicThresholdCompactionSpec {
+        let trigger: Int
+        let pauseAfterCompaction: Bool
+    }
+
+    private func anthropicThresholdCompactionSpec(
+        _ context: SendableJSON?
+    ) -> AnthropicThresholdCompactionSpec? {
+        guard let context, case .object(let root) = context,
+            case .array(let edits)? = root["edits"]
+        else { return nil }
+        for edit in edits {
+            guard case .object(let fields) = edit,
+                fields["type"]?.stringValue == "compact_20260112"
+            else { continue }
+            var trigger = 150_000
+            if case .object(let triggerFields)? = fields["trigger"],
+                case .number(let value)? = triggerFields["value"]
+            {
+                trigger = max(1, Int(value))
+            }
+            let pause =
+                fields["pause_after_compaction"].flatMap { value -> Bool? in
+                    if case .bool(let flag) = value { return flag }
+                    return nil
+                } ?? false
+            return AnthropicThresholdCompactionSpec(
+                trigger: trigger, pauseAfterCompaction: pause)
+        }
+        return nil
+    }
+
+    private func anthropicContextEditingRequested(_ context: SendableJSON?) -> Bool {
+        guard let context, case .object(let root) = context,
+            case .array(let edits)? = root["edits"]
+        else { return false }
+        return edits.contains { edit in
+            guard case .object(let fields) = edit,
+                let type = fields["type"]?.stringValue
+            else { return false }
+            return type == "clear_tool_uses_20250919"
+                || type == "clear_thinking_20251015"
+        }
+    }
+
     func handleAnthropicMessages(
         body: Data, streamEventWriter: ((Data) throws -> Void)?,
-        headers: [String: String] = [:], allowToolSearch: Bool = true
+        headers: [String: String] = [:], allowToolSearch: Bool = true,
+        prependedBlocks: [[String: Any]] = []
     ) -> OpenAIHTTPResponse {
         guard readinessCheck() else {
             return anthropicError(
@@ -3349,9 +3405,9 @@ extension OpenAIClusterRouter {
             }
         }
         if compactionBlockCount > 0 {
-            guard hasCompactionBeta else {
+            guard hasCompactionBeta || compactionBetas.contains("compact-2026-01-12") else {
                 return anthropicError(
-                    "compaction blocks require the compact-2026-09-04 beta header")
+                    "compaction blocks require the compact-2026-09-04 or compact-2026-01-12 beta header")
             }
             guard compactionBlockCount == 1 else {
                 return anthropicError(
@@ -3395,13 +3451,25 @@ extension OpenAIClusterRouter {
                 body: effectiveBody, request: request, headers: headers,
                 streamEventWriter: streamEventWriter)
         }
+        if let thresholdSpec = anthropicThresholdCompactionSpec(request.contextManagement) {
+            guard compactionBetas.contains("compact-2026-01-12") else {
+                return anthropicError(
+                    "compact_20260112 requires the compact-2026-01-12 beta header")
+            }
+            if let response = handleAnthropicThresholdCompaction(
+                body: effectiveBody, request: request, spec: thresholdSpec,
+                headers: headers, streamEventWriter: streamEventWriter)
+            {
+                return response
+            }
+        }
         if allowToolSearch, request.thread == nil,
             let searched = handleAnthropicToolSearchLoop(
                 body: effectiveBody, headers: headers)
         {
             return searched
         }
-        if request.contextManagement != nil {
+        if anthropicContextEditingRequested(request.contextManagement) {
             let betas =
                 headers["anthropic-beta"]?
                 .split(separator: ",")
@@ -3508,6 +3576,17 @@ extension OpenAIClusterRouter {
                 messageID: messageID, modelID: modelID,
                 eagerToolNames: eagerToolNames, writer: streamEventWriter)
             : nil
+        if let sseStream, !prependedBlocks.isEmpty {
+            do {
+                for block in prependedBlocks {
+                    try sseStream.emitCompleteBlock(block)
+                }
+            } catch {
+                return OpenAIHTTPResponse(
+                    statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                    body: sseStream.body)
+            }
+        }
         let constrainedMode = structuredOutput != nil || toolPlan.requiresToolCall
         let liveStreaming =
             request.stream == true && sseStream != nil
@@ -3722,7 +3801,7 @@ extension OpenAIClusterRouter {
         let resolvedTools: [(id: String, name: String, arguments: String, input: Any)] =
             liveStreaming ? liveResolvedTools : limitedCalls.map(makeResolvedTool)
         let stopReason = resolvedTools.isEmpty ? generated.stop : "tool_use"
-        var content: [[String: Any]] = []
+        var content: [[String: Any]] = prependedBlocks
         if !reasoning.isEmpty {
             content.append([
                 "type": "thinking", "thinking": reasoning,
@@ -3808,6 +3887,67 @@ extension OpenAIClusterRouter {
     }
 
 
+
+    private func handleAnthropicThresholdCompaction(
+        body: Data, request: AnthropicRequest,
+        spec: AnthropicThresholdCompactionSpec, headers: [String: String],
+        streamEventWriter: ((Data) throws -> Void)?
+    ) -> OpenAIHTTPResponse? {
+        guard request.thread == nil, request.compaction == nil else { return nil }
+        let countResponse = handleAnthropicCountTokens(body: body)
+        guard countResponse.statusCode == 200,
+            let countObject = try? JSONSerialization.jsonObject(with: countResponse.body)
+                as? [String: Any],
+            let inputTokens = countObject["input_tokens"] as? Int,
+            inputTokens > spec.trigger
+        else { return nil }
+        if spec.pauseAfterCompaction {
+            return handleAnthropicCompaction(
+                body: body, request: request, headers: headers,
+                streamEventWriter: streamEventWriter)
+        }
+        guard let raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+            var messages = raw["messages"] as? [[String: Any]],
+            messages.count > 1
+        else { return nil }
+        let lastMessage = messages.removeLast()
+        var summaryRaw = raw
+        summaryRaw["messages"] = messages
+        summaryRaw["stream"] = false
+        summaryRaw.removeValue(forKey: "context_management")
+        summaryRaw.removeValue(forKey: "thread")
+        summaryRaw.removeValue(forKey: "output_config")
+        guard JSONSerialization.isValidJSONObject(summaryRaw),
+            let summaryBody = try? JSONSerialization.data(
+                withJSONObject: summaryRaw, options: [.sortedKeys]),
+            let summaryRequest = try? JSONDecoder().decode(
+                AnthropicRequest.self, from: summaryBody)
+        else { return nil }
+        let summaryResponse = handleAnthropicCompaction(
+            body: summaryBody, request: summaryRequest, headers: headers,
+            streamEventWriter: nil)
+        guard summaryResponse.statusCode == 200,
+            let summaryObject = try? JSONSerialization.jsonObject(
+                with: summaryResponse.body) as? [String: Any],
+            let blocks = summaryObject["content"] as? [[String: Any]],
+            let compactionBlock = blocks.first(where: {
+                ($0["type"] as? String) == "compaction"
+            })
+        else { return summaryResponse }
+        var finalRaw = raw
+        finalRaw["messages"] = [
+            ["role": "assistant", "content": [compactionBlock]],
+            lastMessage
+        ]
+        finalRaw.removeValue(forKey: "context_management")
+        guard JSONSerialization.isValidJSONObject(finalRaw),
+            let finalBody = try? JSONSerialization.data(
+                withJSONObject: finalRaw, options: [.sortedKeys])
+        else { return nil }
+        return handleAnthropicMessages(
+            body: finalBody, streamEventWriter: streamEventWriter, headers: headers,
+            allowToolSearch: false, prependedBlocks: [compactionBlock])
+    }
 
     private func handleAnthropicCompaction(
         body: Data, request: AnthropicRequest, headers: [String: String],
