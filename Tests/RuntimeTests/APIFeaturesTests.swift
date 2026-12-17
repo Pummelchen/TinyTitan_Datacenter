@@ -511,6 +511,20 @@ final class APIFeaturesTests: XCTestCase {
             try object(search)["data"] as? [[String: Any]])
         XCTAssertEqual(results.first?["file_id"] as? String, file.id)
         XCTAssertEqual(results.first?["filename"] as? String, "notes.txt")
+        let secondFile = try XCTUnwrap(
+            router.fileStore.create(
+                filename: "batch.txt", mimeType: "text/plain", purpose: "assistants",
+                data: Data("second vector document".utf8), expiresIn: 3_600))
+        let batch = router.handle(
+            method: "POST", path: "/v1/vector_stores/\(storeID)/file_batches",
+            body: Data(#"{"file_ids":["\#(secondFile.id)"]}"#.utf8))
+        XCTAssertEqual(
+            batch.statusCode, 200,
+            String(data: batch.body, encoding: .utf8) ?? "")
+        let batchObject = try object(batch)
+        XCTAssertEqual(batchObject["status"] as? String, "completed")
+        let counts = try XCTUnwrap(batchObject["file_counts"] as? [String: Any])
+        XCTAssertEqual(counts["completed"] as? Int, 1)
     }
 
     func testChatFileIDContentPartResolvesToInlineMedia() throws {

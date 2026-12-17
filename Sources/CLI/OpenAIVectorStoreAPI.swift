@@ -28,6 +28,15 @@ extension OpenAIClusterRouter {
             return addVectorStoreFile(components[2], body: body)
         case ("POST", 4) where components[3] == "search":
             return searchVectorStore(components[2], body: body)
+        case ("GET", 4) where components[3] == "file_batches":
+            return listVectorStoreBatches(components[2])
+        case ("POST", 4) where components[3] == "file_batches":
+            return createVectorStoreBatch(components[2], body: body)
+        case ("GET", 5) where components[3] == "file_batches":
+            return retrieveVectorStoreBatch(components[2], components[4])
+        case ("POST", 6) where components[3] == "file_batches"
+            && components[5] == "cancel":
+            return cancelVectorStoreBatch(components[2], components[4])
         case ("GET", 5) where components[3] == "files":
             return retrieveVectorStoreFile(components[2], components[4])
         case ("DELETE", 5) where components[3] == "files":
@@ -276,6 +285,75 @@ extension OpenAIClusterRouter {
             "has_more": false,
             "next_page": NSNull()
         ])
+    }
+
+    private func listVectorStoreBatches(_ storeID: String) -> OpenAIHTTPResponse {
+        guard vectorStoreStore.retrieveStore(storeID) != nil else {
+            return vectorStoreError("vector store not found", status: 404, code: "not_found")
+        }
+        let batches = vectorStoreStore.allBatches(for: storeID)
+        return vectorStoreJSON([
+            "object": "list",
+            "data": batches.map { vectorStoreBatchObject($0) },
+            "first_id": batches.first?.id ?? NSNull(),
+            "last_id": batches.last?.id ?? NSNull(),
+            "has_more": false
+        ])
+    }
+
+    private func createVectorStoreBatch(
+        _ storeID: String, body: Data
+    ) -> OpenAIHTTPResponse {
+        guard vectorStoreStore.retrieveStore(storeID) != nil else {
+            return vectorStoreError("vector store not found", status: 404, code: "not_found")
+        }
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+            let fileIDs = object["file_ids"] as? [String], !fileIDs.isEmpty
+        else {
+            return vectorStoreError("file_ids is required")
+        }
+        var completed = 0
+        var failed = 0
+        for fileID in fileIDs {
+            let result = addVectorStoreFile(storeID, fileID: fileID)
+            if result.statusCode == 200 { completed += 1 } else { failed += 1 }
+        }
+        let counts = [
+            "in_progress": 0, "completed": completed, "failed": failed,
+            "cancelled": 0, "total": completed + failed
+        ]
+        let record = vectorStoreStore.createBatch(
+            vectorStoreID: storeID, fileCounts: counts)
+        return vectorStoreJSON(vectorStoreBatchObject(record))
+    }
+
+    private func retrieveVectorStoreBatch(
+        _ storeID: String, _ batchID: String
+    ) -> OpenAIHTTPResponse {
+        guard let record = vectorStoreStore.retrieveBatch(batchID, in: storeID) else {
+            return vectorStoreError("vector store batch not found", status: 404, code: "not_found")
+        }
+        return vectorStoreJSON(vectorStoreBatchObject(record))
+    }
+
+    private func cancelVectorStoreBatch(
+        _ storeID: String, _ batchID: String
+    ) -> OpenAIHTTPResponse {
+        guard let record = vectorStoreStore.cancelBatch(batchID, in: storeID) else {
+            return vectorStoreError("vector store batch not found", status: 404, code: "not_found")
+        }
+        return vectorStoreJSON(vectorStoreBatchObject(record))
+    }
+
+    private func vectorStoreBatchObject(
+        _ record: OpenAIVectorStoreBatchRecord
+    ) -> [String: Any] {
+        [
+            "id": record.id, "object": "vector_store.file_batches",
+            "created_at": Int(record.createdAt.timeIntervalSince1970),
+            "vector_store_id": record.vectorStoreID, "status": record.status,
+            "file_counts": record.fileCounts
+        ]
     }
 
     private func findVectorStoreFile(

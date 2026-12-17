@@ -27,6 +27,14 @@ struct OpenAIVectorChunk: Codable, Sendable {
     let embedding: [Float]
 }
 
+struct OpenAIVectorStoreBatchRecord: Codable, Sendable {
+    let id: String
+    let vectorStoreID: String
+    let createdAt: Date
+    var status: String
+    var fileCounts: [String: Int]
+}
+
 /// Local bounded vector-store metadata and chunk embeddings. File bytes remain
 /// in OpenAIFileStore; only text chunks and their embeddings live here.
 final class OpenAIVectorStoreStore: @unchecked Sendable {
@@ -35,6 +43,7 @@ final class OpenAIVectorStoreStore: @unchecked Sendable {
     private var stores: [String: OpenAIVectorStoreRecord] = [:]
     private var files: [String: OpenAIVectorStoreFileRecord] = [:]
     private var chunks: [OpenAIVectorChunk] = []
+    private var batches: [String: OpenAIVectorStoreBatchRecord] = [:]
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
     private let limit = 256
@@ -44,6 +53,7 @@ final class OpenAIVectorStoreStore: @unchecked Sendable {
         var stores: [OpenAIVectorStoreRecord]
         var files: [OpenAIVectorStoreFileRecord]
         var chunks: [OpenAIVectorChunk]
+        var batches: [OpenAIVectorStoreBatchRecord]? = nil
     }
 
     init(directory: URL? = nil) {
@@ -141,6 +151,9 @@ final class OpenAIVectorStoreStore: @unchecked Sendable {
         for file in files.values where file.vectorStoreID == id {
             files.removeValue(forKey: file.id)
         }
+        for batch in batches.values where batch.vectorStoreID == id {
+            batches.removeValue(forKey: batch.id)
+        }
         chunks.removeAll { $0.vectorStoreID == id }
         save()
         return true
@@ -222,6 +235,46 @@ final class OpenAIVectorStoreStore: @unchecked Sendable {
         return true
     }
 
+    func createBatch(
+        vectorStoreID: String, fileCounts: [String: Int]
+    ) -> OpenAIVectorStoreBatchRecord {
+        lock.lock()
+        defer { lock.unlock() }
+        let record = OpenAIVectorStoreBatchRecord(
+            id: "vsfb_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: ""),
+            vectorStoreID: vectorStoreID, createdAt: Date(),
+            status: "completed", fileCounts: fileCounts)
+        batches[record.id] = record
+        save()
+        return record
+    }
+
+    func retrieveBatch(
+        _ id: String, in storeID: String
+    ) -> OpenAIVectorStoreBatchRecord? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let batch = batches[id], batch.vectorStoreID == storeID else { return nil }
+        return batch
+    }
+
+    func allBatches(for storeID: String) -> [OpenAIVectorStoreBatchRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        return batches.values.filter { $0.vectorStoreID == storeID }
+            .sorted { $0.createdAt > $1.createdAt }
+    }
+
+    func cancelBatch(_ id: String, in storeID: String) -> OpenAIVectorStoreBatchRecord? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var batch = batches[id], batch.vectorStoreID == storeID else { return nil }
+        batch.status = "cancelled"
+        batches[id] = batch
+        save()
+        return batch
+    }
+
     func chunks(for storeID: String) -> [OpenAIVectorChunk] {
         lock.lock()
         defer { lock.unlock() }
@@ -245,12 +298,15 @@ final class OpenAIVectorStoreStore: @unchecked Sendable {
         stores = Dictionary(uniqueKeysWithValues: persisted.stores.map { ($0.id, $0) })
         files = Dictionary(uniqueKeysWithValues: persisted.files.map { ($0.id, $0) })
         chunks = persisted.chunks
+        batches = Dictionary(
+            uniqueKeysWithValues: (persisted.batches ?? []).map { ($0.id, $0) })
     }
 
     private func save() {
         guard let directory else { return }
         let persisted = Persisted(
-            stores: Array(stores.values), files: Array(files.values), chunks: chunks)
+            stores: Array(stores.values), files: Array(files.values), chunks: chunks,
+            batches: Array(batches.values))
         guard let data = try? encoder.encode(persisted) else { return }
         let url = directory.appendingPathComponent("state.json")
         try? data.write(to: url, options: [.atomic])

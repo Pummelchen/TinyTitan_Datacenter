@@ -88,14 +88,15 @@ TTDD now has a local vector-store API backed by Qwen Cloud embeddings:
 
 - vector-store create/list/retrieve/update/delete;
 - vector-store file attach/list/retrieve/delete/content;
+- file-batch create/list/retrieve/cancel (synchronous processing);
 - `/v1/vector_stores/{id}/search` with cosine ranking;
 - persisted file/chunk metadata under `TTDD_VECTOR_STORE_DIR` (or the
   Application Support default);
 - embeddings use `QwenCloudGateway.embed(inputs:)` and
   `TTDD_QWENCLOUD_EMBEDDING_MODEL`; missing gateway returns 503.
 
-Ingestion currently requires UTF-8 text files. Vector-store file batches and
-the Responses `file_search` tool loop remain open.
+Ingestion currently requires UTF-8 text files. The Responses `file_search` tool
+loop remains open.
 
 ### OpenAI context_management threshold compaction
 For stateless input-array requests, `context_management` entries of type
@@ -125,8 +126,8 @@ directly.
   snapshot still caches the whole prompt minus the final token rather than
   multiple breakpoint-bounded prefixes).
 - Local or provider-backed vector stores and file search.
-- Vector-store file batches and the Responses `file_search` tool loop (core
-  vector-store CRUD/files/search is now implemented).
+- The Responses `file_search` tool loop (core vector-store
+  CRUD/files/search/file-batches are now implemented).
 
 These are not claimed complete. The provider image/embedding routes avoid adding
 local image or embedding models, which the current 8 GiB nodes do not have.
