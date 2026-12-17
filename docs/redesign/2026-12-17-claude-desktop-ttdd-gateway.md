@@ -1,6 +1,13 @@
 # Claude for Mac -> TTDD gateway on the MacBook
 
-Status: configured on the MacBook against Claude Desktop 19.28495.1. The live
+Status as of 2026-12-17 18:19: **removed locally** at the user's request;
+Claude Desktop was returned to its standard `Claude` profile. The integration
+is inactive. The 3P profile, LaunchAgents, and stable bridge copy were moved to
+`~/Library/Application Support/Claude-3p.ttdd-backup-20261217/`; the repo
+artifacts remain for reference. This document records the prior setup and its
+testing, not a live configuration.
+
+Original status: configured on the MacBook against Claude Desktop 19.28495.1. The live
 TTDD ranks were **not** restarted or redeployed for this work; they remain on the
 `006718e8` build. The Claude app and the two MacBook launch agents are running.
 
