@@ -1213,6 +1213,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             return handleChatCompletion(body: body, streamEventWriter: streamEventWriter)
         case ("POST", "/v1/responses"):
             return handleResponses(body: body, streamEventWriter: streamEventWriter)
+        case ("POST", "/v1/responses/compact"):
+            return handleResponsesCompact(body: body)
         case ("POST", "/v1/responses/input_tokens"):
             return handleResponsesInputTokens(body: body)
         case ("GET", _) where path.hasPrefix("/v1/chat/completions/"):

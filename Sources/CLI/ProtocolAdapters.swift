@@ -1272,6 +1272,18 @@ extension OpenAIClusterRouter {
                 }
             case "tool_search_call", "item_reference":
                 continue
+            case "compaction":
+                flushPendingCalls()
+                flushReasoning()
+                let summary = item.encryptedContent.flatMap {
+                    OpenAICompactionCipher.decrypt($0)
+                }
+                guard let summary, !summary.isEmpty else {
+                    throw OpenAIServerError.invalidRequest(
+                        "compaction item has invalid encrypted_content")
+                }
+                messages.append(
+                    OpenAIChatMessage(role: "assistant", content: summary))
             default:
                 flushPendingCalls()
                 let role: String
@@ -2010,6 +2022,78 @@ extension OpenAIClusterRouter {
         }
         let inputTokens = promptTokenCount(prompt, attachments: messages.flatMap(\.attachments))
         return jsonResponse(["object": "response.input_tokens", "input_tokens": inputTokens])
+    }
+
+    func handleResponsesCompact(body: Data) -> OpenAIHTTPResponse {
+        guard readinessCheck() else {
+            return openAIError(
+                "cluster not ready", status: 503, statusText: "Service Unavailable",
+                type: "service_unavailable")
+        }
+        guard var raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else {
+            return openAIError("invalid Responses compact request JSON")
+        }
+        let instruction =
+            "Compact the conversation so far so it can replace the summarized messages. Preserve the user's goals, decisions, constraints, important code and file paths, tool results, and open tasks. Do not answer the latest request; output only the compacted summary."
+        if let existing = raw["instructions"] as? String {
+            raw["instructions"] = existing + "\n\n" + instruction
+        } else {
+            raw["instructions"] = instruction
+        }
+        raw["stream"] = false
+        raw["store"] = false
+        raw["background"] = false
+        raw.removeValue(forKey: "text")
+        raw.removeValue(forKey: "context_management")
+        if let tools = raw["tools"] as? [Any], !tools.isEmpty {
+            raw["tool_choice"] = "none"
+        } else {
+            raw.removeValue(forKey: "tool_choice")
+        }
+        guard JSONSerialization.isValidJSONObject(raw),
+            let modifiedBody = try? JSONSerialization.data(
+                withJSONObject: raw, options: [.sortedKeys])
+        else {
+            return openAIError("unable to encode the compaction request")
+        }
+        let normal = handleResponses(
+            body: modifiedBody, streamEventWriter: nil)
+        guard normal.statusCode == 200,
+            let object = try? JSONSerialization.jsonObject(with: normal.body)
+                as? [String: Any]
+        else { return normal }
+        let output = object["output"] as? [[String: Any]] ?? []
+        let summary = output.compactMap { item -> String? in
+            guard (item["type"] as? String) == "message" else { return nil }
+            let content = item["content"] as? [[String: Any]] ?? []
+            return content.compactMap { $0["text"] as? String }.joined()
+        }.joined()
+        guard !summary.isEmpty else {
+            return openAIError(
+                "compaction produced no summary", status: 500,
+                statusText: "Internal Server Error", type: "server_error")
+        }
+        guard let encrypted = OpenAICompactionCipher.encrypt(summary) else {
+            return openAIError(
+                "unable to encrypt the compaction summary", status: 500,
+                statusText: "Internal Server Error", type: "server_error")
+        }
+        let created =
+            object["created_at"] as? Int ?? Int(Date().timeIntervalSince1970)
+        let responseID =
+            object["id"] as? String
+            ?? "resp_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let item: [String: Any] = [
+            "id": "cmp_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: ""),
+            "type": "compaction", "encrypted_content": encrypted
+        ]
+        let compact: [String: Any] = [
+            "id": responseID, "object": "response.compaction",
+            "created_at": created, "output": [item],
+            "usage": object["usage"] ?? [:]
+        ]
+        return jsonResponse(compact)
     }
 
 

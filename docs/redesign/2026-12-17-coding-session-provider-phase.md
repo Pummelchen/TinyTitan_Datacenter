@@ -71,6 +71,16 @@ compaction blocks must be first, signed and unique; their summary is included in
 later turns. Context editing, stop sequences, structured output and forced
 tool choice are rejected on compaction requests.
 
+### OpenAI Responses standalone compaction
+`POST /v1/responses/compact` is implemented. The input conversation is
+summarized through the normal local generation path; the endpoint returns a
+`response.compaction` object with a `compaction` output item whose
+`encrypted_content` is AES-GCM protected and `usage` from the summarization
+call. Response input items of type `compaction` are decrypted and included as
+assistant context. This is the standalone endpoint; OpenAI
+`context_management` thresholds and `compaction_trigger` input items remain
+open.
+
 ### Already provided by the opt-in gateway
 Qwen Cloud's hosted web-search/extraction and cloud-model requests are already
 forwarded by the existing gateway. Image generation and embeddings now have
@@ -79,8 +89,8 @@ directly.
 
 ## Still open from the coding-session list
 
-- OpenAI Responses compaction/context management and standalone
-  `/v1/responses/compact`.
+- OpenAI `context_management` thresholds and explicit `compaction_trigger`
+  items (standalone `/v1/responses/compact` is now implemented).
 - Anthropic threshold/background compaction strategies (on-demand compaction is
   now implemented).
 - Exact prompt-cache breakpoint positions (TTL is now enforced, but the local
@@ -94,6 +104,6 @@ local image or embedding models, which the current 8 GiB nodes do not have.
 
 ## Verification
 
-- `APIFeaturesTests` now has 24 tests (background/cancel, two context-editing tests and two compaction tests).
-- Focused regression suite on node1: 233 tests passed, 0 failures.
+- `APIFeaturesTests` now has 26 tests (background/cancel, two context-editing, two Anthropic compaction and two OpenAI compaction tests).
+- Focused regression suite on node1: 235 tests passed, 0 failures.
 - SwiftLint clean.

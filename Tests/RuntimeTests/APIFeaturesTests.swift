@@ -123,6 +123,58 @@ final class APIFeaturesTests: XCTestCase {
             404)
     }
 
+    func testResponsesCompactReturnsEncryptedCompactionItem() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("compact summary text", 5, 3) })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","input":[
+              {"role":"user","content":"summarize the conversation"}
+            ]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/responses/compact", body: body)
+        XCTAssertEqual(
+            response.statusCode, 200, String(data: response.body, encoding: .utf8) ?? "")
+        let object = try object(response)
+        XCTAssertEqual(object["object"] as? String, "response.compaction")
+        let output = try XCTUnwrap(object["output"] as? [[String: Any]])
+        XCTAssertEqual(output.first?["type"] as? String, "compaction")
+        let encrypted = try XCTUnwrap(output.first?["encrypted_content"] as? String)
+        XCTAssertEqual(
+            OpenAICompactionCipher.decrypt(encrypted), "compact summary text")
+        let usage = try XCTUnwrap(object["usage"] as? [String: Any])
+        XCTAssertEqual(usage["input_tokens"] as? Int, 5)
+        XCTAssertEqual(usage["output_tokens"] as? Int, 3)
+    }
+
+    func testResponsesCompactionItemIsUsedAsContext() throws {
+        var capturedMessages: [OpenAIChatMessage] = []
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, _ in
+                capturedMessages = messages
+                return messages.map(\.content).joined(separator: "\n")
+            },
+            generateText: { _, _ in ("continued", 4, 2) })
+        let encrypted = try XCTUnwrap(
+            OpenAICompactionCipher.encrypt("compact summary text"))
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","input":[
+              {"type":"compaction","id":"cmp_1",
+               "encrypted_content":"\(encrypted)"},
+              {"role":"user","content":"next question"}
+            ]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/responses", body: body)
+        XCTAssertEqual(
+            response.statusCode, 200, String(data: response.body, encoding: .utf8) ?? "")
+        XCTAssertTrue(capturedMessages.contains { $0.content.contains("compact summary text") })
+    }
+
     func testBackgroundResponseCompletesAndIsRetrievable() throws {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
