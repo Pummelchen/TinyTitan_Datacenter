@@ -94,7 +94,6 @@ final class TTDDLiveMetrics: @unchecked Sendable {
         if state.prefillEndNs == nil {
             state.prefillEndNs = now
         }
-        state.prefillTokens = state.promptTokens
         state.decodeTokens = max(0, generated)
         state.state = "decode"
         lock.unlock()

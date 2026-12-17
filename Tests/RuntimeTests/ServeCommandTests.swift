@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 import Core
 @testable import CLI
@@ -253,5 +254,39 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertEqual(abortCount, 1)
         XCTAssertThrowsError(try lifecycle.run { throw RunModelCLIError.invalidOptionValue("test", "again") })
         XCTAssertEqual(abortCount, 1)
+    }
+
+    func testLiveMetricsPrefillRateUsesActuallyPrefilledTokens() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-live-metrics-" + UUID().uuidString)
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let metrics = TTDDLiveMetrics(rank: 0, directory: directory)
+        metrics.beginAttempt(
+            promptTokens: 411, maxTokens: 4, attempt: 1, maxAttempts: 0)
+        Thread.sleep(forTimeInterval: 0.1)
+        metrics.prefillProgress(completed: 1)
+        metrics.decodeProgress(generated: 1)
+
+        let path = directory.appendingPathComponent("ttdd-rank0.metrics.json")
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        var snapshot: TTDDLiveMetricsSnapshot?
+        for _ in 0..<40 {
+            if let data = try? Data(contentsOf: path),
+                let decoded = try? decoder.decode(
+                    TTDDLiveMetricsSnapshot.self, from: data),
+                decoded.state == "decode"
+            {
+                snapshot = decoded
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        let decoded = try XCTUnwrap(snapshot)
+        XCTAssertEqual(decoded.promptTokens, 411)
+        XCTAssertEqual(decoded.prefillTokens, 1)
+        XCTAssertLessThan(decoded.prefillTokPerSec, 1_000)
     }
 }

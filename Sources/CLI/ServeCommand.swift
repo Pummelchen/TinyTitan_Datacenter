@@ -893,7 +893,7 @@ public enum ServeCommand {
                     mediaEmbeddings: mediaEmbeddings,
                     onProgress: onProgress,
                     onPrefillProgress: { completed in
-                        onPrefillProgress(cursor + completed)
+                        onPrefillProgress((cursor - cachedPrefixLen) + completed)
                     },
                     finalizesLastToken: false
                 )
@@ -908,7 +908,9 @@ public enum ServeCommand {
                 tokens: [promptIDs[promptIDs.count - 1]],
                 mediaEmbeddings: mediaEmbeddings,
                 onProgress: onProgress,
-                onPrefillProgress: { _ in onPrefillProgress(promptIDs.count) }
+                onPrefillProgress: { _ in
+                    onPrefillProgress((prefixSlice.count - cachedPrefixLen) + 1)
+                }
             )
         } else {
             runtime.backend.beginSampling(sampling, history: promptIDs)
@@ -938,7 +940,7 @@ public enum ServeCommand {
                 onPrefillProgress: onPrefillProgress
             )
         }
-        onPrefillProgress(promptIDs.count)
+        onPrefillProgress(promptIDs.count - cachedPrefixLen)
         guard let last = prefillResults.last else { throw DistributedModelRunnerError.missingGeneratedToken }
         if effectiveMTPDraftK == 0 {
             runtime.backend.releasePrefillBatchScratchBuffers()
