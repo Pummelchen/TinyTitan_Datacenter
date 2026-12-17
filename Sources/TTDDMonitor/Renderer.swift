@@ -375,23 +375,86 @@ enum MonitorRenderer {
             totalInput > 0
             ? Int((Double(usage.cacheReadTokens) / Double(totalInput) * 100.0).rounded())
             : 0
-        let tokenLine = "TOKENS (365/12d)  Total \(groupedInteger(usage.totalTokens))"
-            + "  Cache Hit \(cacheHitPercent)%"
-            + "  Input \(groupedInteger(usage.inputTokens))"
-            + "  Output \(groupedInteger(usage.outputTokens))"
-            + "  Cache Read \(groupedInteger(usage.cacheReadTokens))"
-            + "  Cache Write \(groupedInteger(usage.cacheWriteTokens))"
+        let labels = ["Total", "Cache Hit", "Input", "Output", "Cache Read", "Cache Write"]
+        let tokenPrefix = "TOKENS (365/12d)"
+        let costPrefix = "COST (USD)"
+        let prefixWidth = max(visibleWidth(tokenPrefix), visibleWidth(costPrefix)) + 2
         let cost = usage.allocatedCostCents(pricing)
-        let costLine = String(
-            format: "COST (USD)        Total $%.2f  Input $%.2f  Output $%.2f"
-                + "  Cache Read $%.2f  Cache Write $%.2f",
-            Double(cost.total) / 100.0, Double(cost.input) / 100.0,
-            Double(cost.output) / 100.0, Double(cost.cacheRead) / 100.0,
-            Double(cost.cacheWrite) / 100.0)
+        let costCents = [cost.total, nil, cost.input, cost.output, cost.cacheRead, cost.cacheWrite]
+        let costValues: [String?] = costCents.map { cents in
+            guard let cents else { return nil }
+            return String(format: "$%.2f", Double(cents) / 100.0)
+        }
+        let costGroups = zip(labels, costValues).map { label, value in
+            guard let value else { return "" }
+            return "\(label) \(value)"
+        }
+
+        func values(_ formatter: (Int) -> String) -> [String] {
+            [
+                formatter(usage.totalTokens),
+                "\(cacheHitPercent)%",
+                formatter(usage.inputTokens),
+                formatter(usage.outputTokens),
+                formatter(usage.cacheReadTokens),
+                formatter(usage.cacheWriteTokens),
+            ]
+        }
+        func layout(
+            _ tokenValues: [String]
+        ) -> (tokenGroups: [String], widths: [Int]) {
+            let tokenGroups = zip(labels, tokenValues).map { label, value in
+                "\(label) \(value)"
+            }
+            let widths = zip(tokenGroups, costGroups).map {
+                max(visibleWidth($0), visibleWidth($1))
+            }
+            return (tokenGroups, widths)
+        }
+
+        let selected = layout(values(compactInteger))
+        let available = width - prefixWidth - selected.widths.reduce(0, +)
+        let gap = max(1, min(4, available / max(1, labels.count - 1)))
+        func render(_ prefix: String, _ groups: [String]) -> String {
+            var line = prefix
+            line += String(
+                repeating: " ", count: max(0, prefixWidth - visibleWidth(prefix)))
+            for index in groups.indices {
+                line += groups[index]
+                line += String(
+                    repeating: " ",
+                    count: max(0, selected.widths[index] - visibleWidth(groups[index])))
+                if index < groups.count - 1 {
+                    line += String(repeating: " ", count: gap)
+                }
+            }
+            return line
+        }
         return [
-            fit(MonitorANSI.paint(tokenLine, MonitorPalette.text), width: width),
-            fit(MonitorANSI.paint(costLine, MonitorPalette.text), width: width),
+            fit(
+                MonitorANSI.paint(render(tokenPrefix, selected.tokenGroups), MonitorPalette.text),
+                width: width),
+            fit(
+                MonitorANSI.paint(render(costPrefix, costGroups), MonitorPalette.text),
+                width: width),
         ]
+    }
+
+    private static func compactInteger(_ value: Int) -> String {
+        let magnitude = max(0, value)
+        if magnitude < 1_000 { return groupedInteger(magnitude) }
+        let units = ["K", "M", "B", "T", "P", "E"]
+        var scaled = Double(magnitude)
+        var unitIndex = -1
+        while scaled >= 999.995, unitIndex < units.count - 1 {
+            scaled /= 1_000.0
+            unitIndex += 1
+        }
+        if unitIndex < 0 { return groupedInteger(magnitude) }
+        let number = String(format: "%.2f", scaled)
+            .replacingOccurrences(of: #"(\.\d*?)0+$"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"\.$"#, with: "", options: .regularExpression)
+        return number + units[unitIndex]
     }
 
     private static func groupedInteger(_ value: Int) -> String {
