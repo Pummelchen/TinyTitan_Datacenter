@@ -2364,6 +2364,7 @@ extension OpenAIClusterRouter {
         let thinking: ThinkingConfig?
         let tools: [SendableJSON]?
         let toolChoice: SendableJSON?
+        let contextManagement: SendableJSON?
         let thread: ThreadConfig?
 
         enum CodingKeys: String, CodingKey {
@@ -2376,6 +2377,7 @@ extension OpenAIClusterRouter {
             case outputConfig = "output_config"
             case tools
             case toolChoice = "tool_choice"
+            case contextManagement = "context_management"
             case thread
         }
     }
@@ -2792,6 +2794,16 @@ extension OpenAIClusterRouter {
         {
             return searched
         }
+        if request.contextManagement != nil {
+            let betas =
+                headers["anthropic-beta"]?
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? []
+            guard betas.contains("context-management-2025-06-27") else {
+                return anthropicError(
+                    "context_management requires the context-management-2025-06-27 beta header")
+            }
+        }
         guard let model = request.model else {
             return anthropicError("model: field required")
         }
@@ -2927,6 +2939,7 @@ extension OpenAIClusterRouter {
             liveStreaming && toolsProvided
             ? QwenStreamingToolCallParser(tools: toolSpecs)
             : nil
+        var appliedContextEdits: [[String: Any]] = []
         let generated: (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String)
         do {
             let sampling = try Self.resolveSampling(
@@ -2941,6 +2954,21 @@ extension OpenAIClusterRouter {
             templateOptions.tools = toolSpecs
             if generationConstraint?.constrainsStructuredOutput == true {
                 templateOptions.enableThinking = false
+            }
+            if request.contextManagement != nil {
+                let countMessages: ([OpenAIChatMessage]) -> Int = { candidate in
+                    guard
+                        let prompt = try? self.chatPromptFormatter(
+                            candidate, templateOptions)
+                    else { return 0 }
+                    return self.promptTokenCount(
+                        prompt, attachments: candidate.flatMap(\.attachments))
+                }
+                let outcome = AnthropicContextEditing.apply(
+                    request.contextManagement, messages: messages,
+                    countTokens: countMessages)
+                messages = outcome.messages
+                appliedContextEdits = outcome.appliedEdits
             }
             let eventHandler: (((GenerationEvent) throws -> Void))?
             if liveStreaming {
@@ -3108,7 +3136,7 @@ extension OpenAIClusterRouter {
         if content.isEmpty {
             content.append(["type": "text", "text": generated.text])
         }
-        let message: [String: Any] = [
+        var message: [String: Any] = [
             "id": messageID,
             "type": "message",
             "role": "assistant",
@@ -3118,6 +3146,9 @@ extension OpenAIClusterRouter {
             "stop_sequence": NSNull(),
             "usage": usage
         ]
+        if request.contextManagement != nil {
+            message["context_management"] = ["applied_edits": appliedContextEdits]
+        }
         if let threadContext {
             var history = threadContext.messages
             if let assistant = sendableJSON([

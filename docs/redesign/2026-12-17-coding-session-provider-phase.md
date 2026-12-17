@@ -49,6 +49,17 @@ snapshot; expired snapshots are discarded before restore. Defaults follow the
 provider contracts (OpenAI 30 minutes; Anthropic 5 minutes). The existing
 enable/disable policy is unchanged.
 
+### Anthropic context editing
+Anthropic `context_management` edits are applied before generation:
+
+- `clear_tool_uses_20250919` supports `trigger` (`input_tokens` or `tool_uses`),
+  `keep`, `clear_at_least`, `exclude_tools`, and `clear_tool_inputs`;
+- `clear_thinking_20251015` supports `keep` as `all` or `thinking_turns`;
+- clearing uses the rendered prompt token count for trigger/clear accounting;
+- applied edits are reported in the message's `context_management.applied_edits`;
+- the `context-management-2025-06-27` beta header is required when
+  `context_management` is supplied.
+
 ### Already provided by the opt-in gateway
 Qwen Cloud's hosted web-search/extraction and cloud-model requests are already
 forwarded by the existing gateway. Image generation and embeddings now have
@@ -59,7 +70,7 @@ directly.
 
 - OpenAI Responses compaction/context management and standalone
   `/v1/responses/compact`.
-- Anthropic compaction and context editing.
+- Anthropic compaction (context editing is now implemented).
 - Exact prompt-cache breakpoint positions (TTL is now enforced, but the local
   snapshot still caches the whole prompt minus the final token rather than
   multiple breakpoint-bounded prefixes).
@@ -71,6 +82,6 @@ local image or embedding models, which the current 8 GiB nodes do not have.
 
 ## Verification
 
-- `APIFeaturesTests` now has 20 tests (two background/cancel tests added).
-- Focused regression suite on node1: 229 tests passed, 0 failures.
+- `APIFeaturesTests` now has 22 tests (background/cancel and two context-editing tests).
+- Focused regression suite on node1: 231 tests passed, 0 failures.
 - SwiftLint clean.

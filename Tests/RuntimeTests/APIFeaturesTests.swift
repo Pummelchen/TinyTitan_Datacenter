@@ -77,7 +77,8 @@ final class APIFeaturesTests: XCTestCase {
             """.utf8)
         let response = router.handle(
             method: "POST", path: "/v1/responses/input_tokens", body: body)
-        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(
+            response.statusCode, 200, String(data: response.body, encoding: .utf8) ?? "")
         let result = try object(response)
         XCTAssertEqual(result["object"] as? String, "response.input_tokens")
         XCTAssertEqual(result["input_tokens"] as? Int, 7)
@@ -454,6 +455,110 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertGreaterThan(
             text.components(separatedBy: "\"type\":\"input_json_delta\"").count - 1, 1)
         XCTAssertTrue(text.contains(String(longValue.prefix(64))))
+    }
+
+    func testAnthropicContextEditingClearsOldToolResultsAndInputs() throws {
+        var capturedMessages: [OpenAIChatMessage] = []
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, _ in
+                capturedMessages = messages
+                return messages.map(\.content).joined(separator: "\n")
+            },
+            generateText: { _, _ in ("ok", 3, 2) })
+        router.countPromptTokens = { max(1, $0.count / 4) }
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":32,
+             "messages":[
+               {"role":"user","content":"start"},
+               {"role":"assistant","content":[
+                 {"type":"tool_use","id":"t1","name":"lookup","input":{"q":"old"}}]},
+               {"role":"user","content":[
+                 {"type":"tool_result","tool_use_id":"t1","content":"old result"}]},
+               {"role":"assistant","content":[
+                 {"type":"tool_use","id":"t2","name":"lookup","input":{"q":"new"}}]},
+               {"role":"user","content":[
+                 {"type":"tool_result","tool_use_id":"t2","content":"new result"}]},
+               {"role":"user","content":"next"}
+             ],
+             "tools":[{"name":"lookup","description":"lookup",
+               "input_schema":{"type":"object","properties":{"q":{"type":"string"}}}}],
+             "context_management":{"edits":[{
+               "type":"clear_tool_uses_20250919",
+               "trigger":{"type":"input_tokens","value":1},
+               "keep":{"type":"tool_uses","value":1},
+               "clear_tool_inputs":true
+             }]}}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            headers: [
+                "anthropic-version": "2026-10-21",
+                "anthropic-beta": "context-management-2025-06-27"
+            ])
+        XCTAssertEqual(
+            response.statusCode, 200, String(data: response.body, encoding: .utf8) ?? "")
+        let object = try object(response)
+        let management = try XCTUnwrap(object["context_management"] as? [String: Any])
+        let edits = try XCTUnwrap(management["applied_edits"] as? [[String: Any]])
+        XCTAssertEqual(edits.first?["type"] as? String, "clear_tool_uses_20250919")
+        XCTAssertEqual(edits.first?["cleared_tool_uses"] as? Int, 1)
+        let toolMessages = capturedMessages.filter { $0.role == "tool" }
+        XCTAssertEqual(toolMessages.first?.content, "[Tool result cleared by context management]")
+        XCTAssertEqual(toolMessages.last?.content, "new result")
+        let priorCalls = capturedMessages.flatMap { $0.toolCalls ?? [] }
+        let firstCall = priorCalls.first { $0.objectValue?["id"]?.stringValue == "t1" }
+        let function = firstCall?.objectValue?["function"]?.objectValue
+        let arguments = function?["arguments"]
+        XCTAssertEqual(arguments, .object([:]))
+    }
+
+    func testAnthropicContextEditingClearsOlderThinkingTurns() throws {
+        var capturedMessages: [OpenAIChatMessage] = []
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, _ in
+                capturedMessages = messages
+                return messages.map(\.content).joined(separator: "\n")
+            },
+            generateText: { _, _ in ("ok", 3, 2) })
+        router.countPromptTokens = { max(1, $0.count / 4) }
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":32,
+             "messages":[
+               {"role":"user","content":"start"},
+               {"role":"assistant","content":[
+                 {"type":"thinking","thinking":"old thought"},
+                 {"type":"text","text":"first"}]},
+               {"role":"user","content":"middle"},
+               {"role":"assistant","content":[
+                 {"type":"thinking","thinking":"new thought"},
+                 {"type":"text","text":"second"}]},
+               {"role":"user","content":"question"}
+             ],
+             "context_management":{"edits":[{
+               "type":"clear_thinking_20251015",
+               "keep":{"type":"thinking_turns","value":1}
+             }]}}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            headers: [
+                "anthropic-version": "2026-10-21",
+                "anthropic-beta": "context-management-2025-06-27"
+            ])
+        XCTAssertEqual(
+            response.statusCode, 200, String(data: response.body, encoding: .utf8) ?? "")
+        let object = try object(response)
+        let management = try XCTUnwrap(object["context_management"] as? [String: Any])
+        let edits = try XCTUnwrap(management["applied_edits"] as? [[String: Any]])
+        XCTAssertEqual(edits.first?["type"] as? String, "clear_thinking_20251015")
+        XCTAssertEqual(edits.first?["cleared_thinking_turns"] as? Int, 1)
+        let assistants = capturedMessages.filter { $0.role == "assistant" }
+        XCTAssertNil(assistants.first?.reasoningContent)
+        XCTAssertEqual(assistants.last?.reasoningContent, "new thought")
     }
 
     func testAnthropicToolSearchExecutesSearchRoundAndReturnsServerBlocks() throws {
