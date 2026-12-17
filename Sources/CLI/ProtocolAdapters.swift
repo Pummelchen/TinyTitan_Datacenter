@@ -1417,6 +1417,13 @@ extension OpenAIClusterRouter {
                 prependedOutputItems: prependedOutputItems,
                 streamEventWriter: streamEventWriter)
         }
+        if responsesWebSearchRequested(request.tools) {
+            return handleResponsesWebSearch(
+                body: body, responseIDOverride: responseIDOverride,
+                prependedCompactionItem: prependedCompactionItem,
+                prependedOutputItems: prependedOutputItems,
+                streamEventWriter: streamEventWriter)
+        }
         if let maxToolCalls = request.maxToolCalls, maxToolCalls < 1 {
             return openAIError("max_tool_calls must be positive")
         }
@@ -2127,6 +2134,88 @@ extension OpenAIClusterRouter {
         }
         let inputTokens = promptTokenCount(prompt, attachments: messages.flatMap(\.attachments))
         return jsonResponse(["object": "response.input_tokens", "input_tokens": inputTokens])
+    }
+
+    private func responsesWebSearchRequested(_ tools: [SendableJSON]?) -> Bool {
+        tools?.contains { tool in
+            let type = tool.objectValue?["type"]?.stringValue
+            return type == "web_search" || type == "web_search_preview"
+        } ?? false
+    }
+
+    private func handleResponsesWebSearch(
+        body: Data, responseIDOverride: String?,
+        prependedCompactionItem: [String: Any]?,
+        prependedOutputItems: [[String: Any]],
+        streamEventWriter: ((Data) throws -> Void)?
+    ) -> OpenAIHTTPResponse {
+        guard var raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else { return openAIError("invalid Responses request JSON") }
+        guard let query = responsesFileSearchQuery(raw) else {
+            return openAIError("web_search requires a user query")
+        }
+        guard let gateway = qwenCloudGateway else {
+            return openAIError(
+                "Qwen Cloud hosted tools are not configured; set TTDD_QWENCLOUD_API_KEY or DASHSCOPE_API_KEY",
+                status: 503, statusText: "Service Unavailable", type: "server_error")
+        }
+        let answer: String
+        let sources: [[String: Any]]
+        do {
+            let result = try gateway.webSearch(query: query)
+            answer = result.answer
+            sources = result.sources
+        } catch {
+            return openAIError(
+                "web search failed: \(error)", status: 502,
+                statusText: "Bad Gateway", type: "provider_error")
+        }
+        let sourceText = sources.compactMap { source -> String? in
+            let title = source["title"] as? String ?? ""
+            let url = source["url"] as? String ?? ""
+            if title.isEmpty && url.isEmpty { return nil }
+            return title.isEmpty ? url : "\(title) — \(url)"
+        }.joined(separator: "\n")
+        let note =
+            "The following Qwen Cloud web search answer and sources are relevant to the user request. Use them where applicable and cite sources when useful.\n\n"
+            + answer + (sourceText.isEmpty ? "" : "\n\nSources:\n" + sourceText)
+        if let existing = raw["instructions"] as? String {
+            raw["instructions"] = existing + "\n\n" + note
+        } else {
+            raw["instructions"] = note
+        }
+        if var tools = raw["tools"] as? [[String: Any]] {
+            tools.removeAll {
+                let type = $0["type"] as? String
+                return type == "web_search" || type == "web_search_preview"
+            }
+            if tools.isEmpty {
+                raw.removeValue(forKey: "tools")
+                raw.removeValue(forKey: "tool_choice")
+            } else {
+                raw["tools"] = tools
+            }
+        }
+        guard JSONSerialization.isValidJSONObject(raw),
+            let modifiedBody = try? JSONSerialization.data(
+                withJSONObject: raw, options: [.sortedKeys])
+        else {
+            return openAIError("unable to encode the web_search request")
+        }
+        let callItem: [String: Any] = [
+            "id": "ws_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: ""),
+            "type": "web_search_call", "status": "completed",
+            "action": [
+                "type": "search", "query": query, "sources": sources
+            ]
+        ]
+        var items = prependedOutputItems
+        items.append(callItem)
+        return handleResponses(
+            body: modifiedBody, streamEventWriter: streamEventWriter,
+            responseIDOverride: responseIDOverride,
+            prependedCompactionItem: prependedCompactionItem,
+            prependedOutputItems: items)
     }
 
     private struct ResponsesFileSearchSpec {

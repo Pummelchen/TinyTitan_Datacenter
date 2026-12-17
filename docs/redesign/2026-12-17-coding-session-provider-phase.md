@@ -117,6 +117,15 @@ removes the hosted tool from the local tool plan, and emits a
 retrieval step, not yet a multi-round hosted-tool loop; filters/ranking options
 and cloud-model file_search forwarding are unchanged.
 
+### Local Qwen Cloud-backed web search
+Responses `web_search` and `web_search_preview` tools are handled by the local
+responses path when the request targets the local model: TTDD calls Qwen Cloud's
+hosted `web_search` through `QwenCloudGateway.webSearch(query:)`, injects the
+answer and source URLs into the instructions, removes the hosted tool from the
+local tool plan, and emits a `web_search_call` output item. Cloud-model requests
+still forward the original request to Qwen Cloud. Non-web hosted tools retain
+the existing forwarding path.
+
 ### OpenAI context_management threshold compaction
 For stateless input-array requests, `context_management` entries of type
 `compaction` with `compact_threshold` now trigger a pre-generation compaction.
@@ -146,15 +155,15 @@ directly.
 - Exact prompt-cache breakpoint positions (TTL is now enforced, but the local
   snapshot still caches the whole prompt minus the final token rather than
   multiple breakpoint-bounded prefixes).
-- Local or provider-backed vector stores and file search.
 - Multi-round Responses `file_search` tool loops and filters/ranking options
   (server-side retrieval and file_search_call output are now implemented).
+- Multi-round local web-search tool loops and provider search configuration.
 
 These are not claimed complete. The provider image/embedding routes avoid adding
 local image or embedding models, which the current 8 GiB nodes do not have.
 
 ## Verification
 
-- `APIFeaturesTests` now has 32 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds and vector-store/file_search tests).
-- Focused regression suite on node1: 241 tests passed, 0 failures.
+- `APIFeaturesTests` now has 33 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds, vector-store/file_search and web-search tests).
+- Focused regression suite on node1: 242 tests passed, 0 failures.
 - SwiftLint clean.

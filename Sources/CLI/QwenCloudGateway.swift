@@ -223,7 +223,7 @@ struct QwenCloudRoutePlan: Equatable, Sendable {
 /// local tools unless the request also selects a hosted tool.
 enum QwenCloudRoutePlanner {
     static let responsesHostedTools: Set<String> = [
-        "web_search", "web_search_preview", "web_extractor", "code_interpreter",
+        "web_extractor", "code_interpreter",
         "web_search_image", "image_search", "t2i_search", "i2i_search",
         "pdf_parsing", "mcp",
     ]
@@ -304,7 +304,6 @@ enum QwenCloudRoutePlanner {
             case "web_search_preview":
                 tool["type"] = "web_search"
                 rewritten.append(tool)
-                triggered = true
             case "pdf_parsing":
                 // Qwen Cloud parses input_file/document content directly; there
                 // is no separate pdf_parsing tool type in its Responses API.
@@ -553,6 +552,57 @@ struct QwenCloudGateway: Sendable {
         return OpenAIHTTPResponse(
             statusCode: upstream.statusCode, statusText: upstream.statusText,
             contentType: upstream.contentType, body: upstream.body)
+    }
+
+    /// Runs Qwen Cloud's hosted web search and returns the answer text plus any
+    /// message annotations carrying source URLs.
+    func webSearch(query: String) throws -> (answer: String, sources: [[String: Any]]) {
+        guard
+            let body = try? JSONSerialization.data(
+                withJSONObject: [
+                    "model": configuration.model, "input": query,
+                    "tools": [["type": "web_search"]], "store": false
+                ], options: [.sortedKeys])
+        else {
+            throw QwenCloudGatewayError.invalidRequest(
+                "unable to encode web search input")
+        }
+        let response = try forwardProvider(
+            pathComponents: ["responses"], body: body)
+        guard (200..<300).contains(response.statusCode) else {
+            let detail = String(data: response.body, encoding: .utf8) ?? "unknown error"
+            throw QwenCloudGatewayError.invalidRequest(
+                "web search request failed: \(detail)")
+        }
+        guard let object = try? JSONSerialization.jsonObject(with: response.body)
+            as? [String: Any],
+            let output = object["output"] as? [[String: Any]]
+        else {
+            throw QwenCloudGatewayError.invalidRequest("invalid web search response")
+        }
+        var answer = ""
+        var sources: [[String: Any]] = []
+        for item in output {
+            if (item["type"] as? String) == "web_search_call",
+                let action = item["action"] as? [String: Any],
+                let actionSources = action["sources"] as? [[String: Any]]
+            {
+                sources.append(contentsOf: actionSources)
+            }
+            guard (item["type"] as? String) == "message" else { continue }
+            let content = item["content"] as? [[String: Any]] ?? []
+            for block in content {
+                if let text = block["text"] as? String { answer += text }
+                if let annotations = block["annotations"] as? [[String: Any]] {
+                    sources.append(contentsOf: annotations)
+                }
+            }
+        }
+        guard !answer.isEmpty else {
+            throw QwenCloudGatewayError.invalidRequest(
+                "web search produced no answer")
+        }
+        return (answer, sources)
     }
 
     /// Calls Qwen Cloud's OpenAI-compatible embeddings endpoint and returns

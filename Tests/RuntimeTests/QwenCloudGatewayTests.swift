@@ -369,7 +369,7 @@ final class QwenCloudGatewayTests: XCTestCase {
         let body = Data(
             """
             {"model":"qwen3.8-flash-next","input":"hi",
-             "tools":[{"type":"web_search"}]}
+             "tools":[{"type":"code_interpreter"}]}
             """.utf8)
         let response = router.handle(
             method: "POST", path: "/v1/responses", body: body)
@@ -407,7 +407,7 @@ final class QwenCloudGatewayTests: XCTestCase {
         let body = Data(
             """
             {"model":"qwen3.8-flash-next","input":"hi","stream":true,
-             "tools":[{"type":"web_search"}]}
+             "tools":[{"type":"code_interpreter"}]}
             """.utf8)
         let response = router.handle(
             method: "POST", path: "/v1/responses", body: body,

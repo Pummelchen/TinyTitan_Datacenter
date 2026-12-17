@@ -590,6 +590,44 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertTrue(responseOutput.contains { ($0["type"] as? String) == "message" })
     }
 
+    func testLocalResponsesWebSearchUsesQwenCloudAndEmitsCallItem() throws {
+        var capturedPrompt = ""
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, _ in
+                capturedPrompt = messages.map(\.content).joined(separator: "\n")
+                return "prompt"
+            },
+            generateText: { _, _ in ("local answer", 1, 1) })
+        router.qwenCloudGateway = QwenCloudGateway(
+            configuration: QwenCloudGatewayConfiguration(apiKey: "test"),
+            send: { _, _, _ in
+                let body = try? JSONSerialization.data(
+                    withJSONObject: [
+                        "output": [[
+                            "type": "message",
+                            "content": [["type": "output_text", "text": "web search answer"]]
+                        ]]
+                    ])
+                return QwenCloudUpstreamResponse(
+                    statusCode: 200, statusText: "OK",
+                    contentType: "application/json", body: body ?? Data(), streamed: false)
+            })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","input":"latest question",
+             "tools":[{"type":"web_search"}]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/responses", body: body)
+        XCTAssertEqual(
+            response.statusCode, 200, String(data: response.body, encoding: .utf8) ?? "")
+        let output = try XCTUnwrap(try object(response)["output"] as? [[String: Any]])
+        XCTAssertTrue(output.contains { ($0["type"] as? String) == "web_search_call" })
+        XCTAssertTrue(output.contains { ($0["type"] as? String) == "message" })
+        XCTAssertTrue(capturedPrompt.contains("web search answer"))
+    }
+
     func testChatFileIDContentPartResolvesToInlineMedia() throws {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
