@@ -987,10 +987,13 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     /// Encodes the exact rendered prompt with the model tokenizer. Tests and
     /// standalone routers fall back to the character estimate.
     var countPromptTokens: ((String) -> Int)?
+    /// Tokenizes the rendered prompt for exact prompt-cache breakpoint lookup.
+    var tokenizePrompt: ((String) -> [Int])?
     /// Optional per-request enable/disable switch for the production local
     /// prefix cache. `nil` restores the service's environment default.
     var applyPromptCache: ((Bool?) -> Void)?
     var applyPromptCacheTTL: ((TimeInterval?) -> Void)?
+    var applyPromptCacheBreakpoints: (([Int]?) -> Void)?
     /// Opt-in bridge for Qwen Cloud's provider-managed tools. Local requests
     /// never use it unless the request selects a hosted tool or the configured
     /// cloud model.

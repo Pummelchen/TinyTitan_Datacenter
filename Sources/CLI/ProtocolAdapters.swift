@@ -763,6 +763,28 @@ extension OpenAIClusterRouter {
         return containsJSONKey(object, "cache_control") ? true : nil
     }
 
+    static func openAIPromptCacheBreakpointTexts(body: Data) -> [String] {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else { return [] }
+        var texts: [String] = []
+        func collectContent(_ value: Any) {
+            guard let parts = value as? [[String: Any]] else { return }
+            for part in parts {
+                guard let breakpoint = part["prompt_cache_breakpoint"],
+                    !(breakpoint is NSNull),
+                    let text = part["text"] as? String, !text.isEmpty
+                else { continue }
+                texts.append(text)
+            }
+        }
+        if let items = object["input"] as? [[String: Any]] {
+            for item in items {
+                if let content = item["content"] { collectContent(content) }
+            }
+        }
+        return texts
+    }
+
     static func openAIPromptCacheTTL(body: Data) -> TimeInterval? {
         guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         else { return nil }
@@ -866,6 +888,45 @@ extension OpenAIClusterRouter {
         return max(1, textTokens + mediaTokens)
     }
 
+    private static func promptCacheBreakpointPositions(
+        prompt: String, texts: [String],
+        tokenize: (String) -> [Int]
+    ) -> [Int] {
+        let promptTokens = tokenize(prompt)
+        guard !promptTokens.isEmpty else { return [] }
+        var positions: [Int] = []
+        var searchStart = 0
+        for text in texts {
+            guard !text.isEmpty else { continue }
+            let needle = tokenize(text)
+            guard !needle.isEmpty,
+                let start = subsequenceStart(needle, in: promptTokens, from: searchStart)
+            else { continue }
+            let end = start + needle.count
+            positions.append(end)
+            searchStart = end
+        }
+        return Array(Set(positions)).sorted()
+    }
+
+    private static func subsequenceStart(
+        _ needle: [Int], in haystack: [Int], from start: Int
+    ) -> Int? {
+        guard !needle.isEmpty, start >= 0, start <= haystack.count - needle.count else {
+            return nil
+        }
+        let last = haystack.count - needle.count
+        for candidate in start...last where haystack[candidate] == needle[0] {
+            var matched = true
+            for offset in 1..<needle.count where haystack[candidate + offset] != needle[offset] {
+                matched = false
+                break
+            }
+            if matched { return candidate }
+        }
+        return nil
+    }
+
     private enum GenerationEvent {
         case reasoning(String)
         case content(String)
@@ -879,6 +940,7 @@ extension OpenAIClusterRouter {
         constraint: GenerationConstraint? = nil,
         promptCache: Bool? = nil,
         promptCacheTTL: TimeInterval? = nil,
+        promptCacheBreakpointTexts: [String] = [],
         eventHandler: ((GenerationEvent) throws -> Void)? = nil
     ) throws -> (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String) {
         sessionLock.lock()
@@ -889,6 +951,7 @@ extension OpenAIClusterRouter {
         applyPromptCacheTTL?(promptCacheTTL)
         defer { applyPromptCache?(nil) }
         defer { applyPromptCacheTTL?(nil) }
+        defer { applyPromptCacheBreakpoints?(nil) }
         applyConstraint(constraint)
         defer { applyConstraint(nil) }
         var prompt = try chatPromptFormatter(messages, templateOptions)
@@ -913,6 +976,15 @@ extension OpenAIClusterRouter {
                 prompt += markers
             }
         }
+        let promptCacheBreakpoints: [Int]
+        if !promptCacheBreakpointTexts.isEmpty, let tokenizePrompt {
+            promptCacheBreakpoints = Self.promptCacheBreakpointPositions(
+                prompt: prompt, texts: promptCacheBreakpointTexts,
+                tokenize: tokenizePrompt)
+        } else {
+            promptCacheBreakpoints = []
+        }
+        applyPromptCacheBreakpoints?(promptCacheBreakpoints.isEmpty ? nil : promptCacheBreakpoints)
         if let toolCallPrefill { prompt += toolCallPrefill }
         let trace = ProcessInfo.processInfo.environment["TTDD_ADAPTER_TRACE"] == "1"
         if trace {
@@ -1744,6 +1816,8 @@ extension OpenAIClusterRouter {
                 constraint: generationConstraint,
                 promptCache: Self.openAIPromptCachePolicy(body: body),
                 promptCacheTTL: Self.openAIPromptCacheTTL(body: body),
+                promptCacheBreakpointTexts:
+                    Self.openAIPromptCacheBreakpointTexts(body: body),
                 eventHandler: eventHandler)
         } catch {
             if let sseStream, sseStream.started {

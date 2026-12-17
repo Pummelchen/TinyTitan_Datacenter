@@ -1272,6 +1272,38 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertEqual(
             try assembler.accept(ServeCommand.encodePromptCacheTTLFrame(nil)),
             .promptCacheTTL(nil))
+        XCTAssertEqual(
+            try assembler.accept(ServeCommand.encodePromptCacheBreakpointsFrame([3, 7])),
+            .promptCacheBreakpoints([3, 7]))
+    }
+
+    func testPromptCacheBreakpointTextsProduceTokenPositions() throws {
+        var capturedPositions: [Int]?
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, _ in
+                messages.map(\.content).joined()
+            },
+            generateText: { _, _ in ("ok", 1, 1) })
+        router.tokenizePrompt = { text in
+            text.unicodeScalars.map { Int($0.value) }
+        }
+        router.applyPromptCacheBreakpoints = { positions in
+            if let positions { capturedPositions = positions }
+        }
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next",
+             "prompt_cache_options":{"mode":"explicit"},
+             "input":[{"role":"user","content":[{
+               "type":"input_text","text":"hello",
+               "prompt_cache_breakpoint":{"mode":"explicit"}
+             }]}]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/responses", body: body)
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(capturedPositions, [5])
     }
 
     func testMultipartParserFindsFileAndFields() throws {

@@ -49,6 +49,16 @@ snapshot; expired snapshots are discarded before restore. Defaults follow the
 provider contracts (OpenAI 30 minutes; Anthropic 5 minutes). The existing
 enable/disable policy is unchanged.
 
+### Prompt-cache breakpoint positions (OpenAI Responses text blocks)
+OpenAI Responses `prompt_cache_breakpoint` markers on input text content parts
+now produce token positions from the rendered prompt's tokenizer output. The
+positions are broadcast to every worker rank (control frame kind 6), and the
+local prefix cache stores multiple snapshots (up to 8). During prefix prefill,
+TTDD prefills to each breakpoint, captures a snapshot, and continues to the full
+prefix, so a later request can restore the longest matching breakpoint-bounded
+prefix. Chat Completions/Anthropic `cache_control` and tool-definition
+breakpoints are not wired yet.
+
 ### Anthropic context editing
 Anthropic `context_management` edits are applied before generation:
 
@@ -158,9 +168,9 @@ directly.
 
 - Anthropic background compaction (client-side orchestration on top of
   on-demand compaction).
-- Exact prompt-cache breakpoint positions (TTL is now enforced, but the local
-  snapshot still caches the whole prompt minus the final token rather than
-  multiple breakpoint-bounded prefixes).
+- Prompt-cache breakpoint positions for Chat Completions, Anthropic
+  `cache_control`, and tool-definition blocks (OpenAI Responses text-block
+  breakpoints now capture bounded prefix snapshots).
 - Multi-round Responses `file_search` and local web-search tool loops.
 
 These are not claimed complete. The provider image/embedding routes avoid adding
@@ -168,6 +178,6 @@ local image or embedding models, which the current 8 GiB nodes do not have.
 
 ## Verification
 
-- `APIFeaturesTests` now has 36 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds, vector-store/file_search and web-search tests).
-- Focused regression suite on node1: 245 tests passed, 0 failures.
+- `APIFeaturesTests` now has 37 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds, vector-store/file_search and web-search tests).
+- Focused regression suite on node1: 246 tests passed, 0 failures.
 - SwiftLint clean.

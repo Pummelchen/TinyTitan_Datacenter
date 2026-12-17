@@ -475,7 +475,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     internal var gdnSnapshotRecurrent: [[MTLBuffer]] = []
     internal var gdnSnapshotConv: [[MTLBuffer]] = []
     internal var gdnSnapshotPositions: [[Int]] = []
-    internal var cachedPrefix: PrefixCacheSnapshot?
+    internal var cachedPrefixes: [PrefixCacheSnapshot] = []
     private let manifest: NodePackageManifest
     private let packageRoot: URL
     internal let resolvedPayloads: [PackagePath: URL]
@@ -8019,7 +8019,7 @@ extension DistributedBackend {
     }
 
     public func capturePrefixCache(tokens: [Int], ttlSeconds: TimeInterval? = nil) {
-        cachedPrefix = PrefixCacheSnapshot(
+        let snapshot = PrefixCacheSnapshot(
             tokens: tokens,
             expiresAtUptimeNanoseconds: ttlSeconds.map {
                 DispatchTime.now().uptimeNanoseconds + UInt64(max(0, $0) * 1_000_000_000)
@@ -8033,22 +8033,30 @@ extension DistributedBackend {
             qsaPooledIndexKeys: additionalState.qsaPooledIndexKeys.map(Self.stateData),
             pleHistory: Self.stateData(additionalState.pleState.history)
         )
+        let now = DispatchTime.now().uptimeNanoseconds
+        cachedPrefixes.removeAll { entry in
+            entry.tokens == tokens
+                || entry.expiresAtUptimeNanoseconds.map { now >= $0 } == true
+        }
+        cachedPrefixes.append(snapshot)
+        if cachedPrefixes.count > 8 {
+            cachedPrefixes.removeFirst(cachedPrefixes.count - 8)
+        }
     }
 
-    /// Restores cached exact prefix state if `promptIDs` starts with `cachedPrefix.tokens`
-    /// and has at least 1 suffix token remaining. Returns the restored prefix length (`0` on miss).
+    /// Restores the longest cached exact prefix state whose tokens are a strict
+    /// prefix of `promptIDs`. Returns the restored prefix length (`0` on miss).
     public func tryRestorePrefixCache(matching promptIDs: [Int]) -> Int {
-        guard let snap = cachedPrefix,
-            !snap.tokens.isEmpty,
-            promptIDs.count > snap.tokens.count,
-            promptIDs.starts(with: snap.tokens)
-        else {
-            return 0
+        let now = DispatchTime.now().uptimeNanoseconds
+        cachedPrefixes.removeAll { entry in
+            entry.expiresAtUptimeNanoseconds.map { now >= $0 } == true
         }
-        if let expires = snap.expiresAtUptimeNanoseconds,
-            DispatchTime.now().uptimeNanoseconds >= expires
-        {
-            cachedPrefix = nil
+        guard let snap = cachedPrefixes.filter({ entry in
+            !entry.tokens.isEmpty
+                && promptIDs.count > entry.tokens.count
+                && promptIDs.starts(with: entry.tokens)
+        }).max(by: { $0.tokens.count < $1.tokens.count })
+        else {
             return 0
         }
         timingLedger.removeAll(keepingCapacity: true)
