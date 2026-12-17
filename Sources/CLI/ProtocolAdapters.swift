@@ -890,13 +890,14 @@ extension OpenAIClusterRouter {
         else { return [] }
         var ids: [String] = []
         for message in messages {
-            guard let blocks = message["content"] as? [[String: Any]],
-                let last = blocks.last,
-                (last["type"] as? String) == "tool_use",
-                let control = last["cache_control"], !(control is NSNull),
-                let id = last["id"] as? String, !id.isEmpty
-            else { continue }
-            ids.append(id)
+            guard let blocks = message["content"] as? [[String: Any]] else { continue }
+            for block in blocks {
+                guard (block["type"] as? String) == "tool_use",
+                    let control = block["cache_control"], !(control is NSNull),
+                    let id = block["id"] as? String, !id.isEmpty
+                else { continue }
+                ids.append(id)
+            }
         }
         return ids
     }
@@ -1015,8 +1016,20 @@ extension OpenAIClusterRouter {
                 message.toolCalls?.contains(where: {
                     $0.objectValue?["id"]?.stringValue == id
                 }) == true
-            }) else { continue }
-            let prefixMessages = Array(messages.prefix(index + 1))
+            }), let calls = messages[index].toolCalls,
+                let callIndex = calls.firstIndex(where: {
+                    $0.objectValue?["id"]?.stringValue == id
+                })
+            else { continue }
+            var prefixMessages = Array(messages.prefix(index + 1))
+            let original = prefixMessages[index]
+            prefixMessages[index] = OpenAIChatMessage(
+                role: original.role, content: original.content,
+                attachments: original.attachments,
+                reasoningContent: original.reasoningContent,
+                toolCalls: Array(calls.prefix(callIndex + 1)),
+                toolCallID: original.toolCallID, name: original.name,
+                functionCall: original.functionCall)
             guard let prefixPrompt = try? formatter(prefixMessages, templateOptions)
             else { continue }
             let prefixTokens = tokenize(prefixPrompt)

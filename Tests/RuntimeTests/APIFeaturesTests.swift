@@ -1636,6 +1636,49 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertEqual(capturedPositions, [24])
     }
 
+    func testAnthropicNonTerminalToolUseBreakpointProducesPosition() throws {
+        var capturedPositions: [Int]?
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, _ in
+                messages.map { message in
+                    let calls = (message.toolCalls ?? []).compactMap {
+                        $0.objectValue?["id"]?.stringValue
+                    }.joined(separator: ",")
+                    return message.role + ":" + message.content
+                        + (calls.isEmpty ? "" : ":" + calls)
+                }.joined(separator: "|")
+            },
+            generateText: { _, _ in ("ok", 1, 1) })
+        router.tokenizePrompt = { text in
+            text.unicodeScalars.map { Int($0.value) }
+        }
+        router.applyPromptCacheBreakpoints = { positions in
+            if let positions { capturedPositions = positions }
+        }
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":8,
+             "messages":[
+               {"role":"user","content":"hello"},
+               {"role":"assistant","content":[
+                 {"type":"tool_use","id":"t1","name":"lookup","input":{"q":"x"},
+                  "cache_control":{"type":"ephemeral"}},
+                 {"type":"tool_use","id":"t2","name":"lookup","input":{"q":"y"}}
+               ]},
+               {"role":"user","content":[
+                 {"type":"tool_result","tool_use_id":"t1","content":"one"},
+                 {"type":"tool_result","tool_use_id":"t2","content":"two"}
+               ]}
+             ]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            headers: ["anthropic-version": "2026-10-21"])
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(capturedPositions, [24])
+    }
+
     func testMultipartParserFindsFileAndFields() throws {
         let boundary = "----ttdd-boundary"
         var body = Data()
