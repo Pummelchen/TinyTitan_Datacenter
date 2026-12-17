@@ -273,6 +273,53 @@ system prompt and tool definitions identical, avoid many simultaneous forks
 with distinct breakpoints, and do not count on a cache hit after a long queue or
 a restart.
 
+### Observed Claude Code timeout with a large initial prompt (2026-12-17)
+
+A Claude Code background session started from the Claude app failed and showed
+`Request failed. Retrying now...`. The app and bridge were healthy; this was a
+prefill-time timeout.
+
+- `~/Library/Logs/Claude-3p/cli-diagnostics.jsonl` shows
+  `cli_api_retry` with `error_kind: "api_timeout"`,
+  `cause_name: "ConnectionIdleError"`, and `attempt_duration_ms` of about
+  304,000 ms (5 minutes) for attempts 1 and 2. There was no API response.
+- The bridge log shows `POST /v1/messages?beta=true ... upstream-error=socket
+  hang up` at the same times. That is the client aborting and the bridge
+  closing the upstream request; TTDD did not return an HTTP error.
+- The background Code request had `stream=true`, `max_tokens=32000`,
+  `messages=1`, and 17 tools. TTDD's rank-0 metrics for the active 28,693-token
+  prompt read `prefill_tokens: 3584` at `prefill_elapsed_ms: 285760`, about
+  12.5 tokens/s, after roughly five minutes of prefill. At that rate the full
+  prefill alone would take about 38 minutes; earlier samples were around
+  16-17 tokens/s, still well over the timeout.
+- Claude Code's default gateway stream idle timeout is 300 seconds. Client
+  retries arrive while TTDD is still prefilling, and each retry starts again.
+  The title-generation request for the same huge pasted prompt also timed out,
+  at 15-30 seconds.
+
+This is the single-slot/large-prefill constraint, not a credential or
+configuration failure. Options:
+
+1. Stop the retrying background session. Continuing it just refills the single
+   TTDD slot and prevents other requests from running.
+2. Reduce the initial message and tool schema size. A prompt in the low
+   thousands of tokens should complete prefill in seconds; a ~29k prompt does
+   not fit the Code tab's timeout. Avoid pasting huge instruction files and
+   unused credentials into the opening message; reference files instead.
+3. `inferenceStreamIdleTimeoutSec` can be raised from the 300-second default
+   (the app accepts up to 1800 seconds, and the Code tab's effective limit is
+   about 900 seconds). This is useful for moderate prompts, but it does not fix
+   a 28k prompt at the observed throughput.
+4. A robust long-term fix is an early SSE `message_start`/`: ping` heartbeat
+   from the bridge or TTDD during prefill. That prevents the client's
+   `ConnectionIdle` error while waiting, but it still cannot beat the Code
+   tab's no-output limit for a 28k prompt. TTDD prefill throughput or a much
+   smaller prompt is required.
+
+The session's initial prompt is also large enough to include the pasted setup
+text and multiple live credentials. Those values should be rotated and moved
+out of prompts and session logs; I do not reproduce them here.
+
 ## Re-check recipe
 
 ```sh
