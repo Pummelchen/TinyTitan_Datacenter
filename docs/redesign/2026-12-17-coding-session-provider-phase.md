@@ -192,12 +192,13 @@ forwarded by the existing gateway. Image generation and embeddings now have
 native TTDD endpoints rather than requiring the caller to talk to Qwen Cloud
 directly.
 
-## Still open from the coding-session list
+## Known limitation beyond this goal
 
-- Multi-round Responses `file_search` and local web-search tool loops.
-
-These are not claimed complete. The provider image/embedding routes avoid adding
-local image or embedding models, which the current 8 GiB nodes do not have.
+- Multi-round Responses `file_search` and local web-search tool loops are not
+  implemented. Each request performs one retrieval round and returns the model's
+  answer; a client can issue another request for more retrieval. The provider
+  image/embedding routes avoid adding local image or embedding models, which the
+  current 8 GiB nodes do not have.
 
 ## Verification
 

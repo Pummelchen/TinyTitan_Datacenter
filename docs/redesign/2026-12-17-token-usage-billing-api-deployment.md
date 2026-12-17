@@ -3,15 +3,15 @@
 ## Deployed state
 
 All four nodes now run the `ttdd` release built from source commit
-`28b8995faa5df0579d7364edc8c830760e5b4deb`:
+`db64ca7d3be8b03953d61c583229ed976f69fbd0`:
 
 | Item | Value |
 |---|---|
-| Source commit | `28b8995f` (`fix(cache): keep prefix segments open across stop tokens`) |
-| Deployed binary SHA-256 | `89706685b5b93301f33f695ecf1482e54833fa342030e46ac1c788f3791a3936` |
-| Binary size | 20,223,048 bytes |
-| Build receipt SHA-256 | `53a10ef2eb3c7ebf4889d76bf637bc2be336b523d07ff9abfe7a10a150b89e67` |
-| Build log SHA-256 | `737d9dacf179ba54515d129b17796ff4cd9d6918f515e383cb40c2b9e05f38d3` |
+| Source commit | `db64ca7d` (`test(anthropic): cover background compaction swap`) |
+| Deployed binary SHA-256 | `ea5c7edaef8855a09ef41953dcbbb0c0ffae9b61bd00681f30c737dee2811e56` |
+| Binary size | 20,223,352 bytes |
+| Build receipt SHA-256 | `954f177a458e4caf90b4d30e9ccd08f3543dce401edd69089b65f70ee6815d0a` |
+| Build log SHA-256 | `9b6c0814f61db4601c280f5d71337ceb8f82822badfddf1580c59b934bf21937` |
 | Rollback copy | `~/Downloads/TTDD/bin/ttdd-prev`, SHA-256 `57cf7cfde1dd4bfce424c812b638bfb0642d3d39ff13092303b9d7e92ca35373` (`81cb7dd0`) on all four nodes |
 
 The release was built on node1 from a clean shallow clone of
@@ -22,7 +22,9 @@ The rebuilt command had 72 Swift and 31 C compiler invocations.
 
 The new binary and receipt were copied to all four nodes and activated by
 stopping all four ranks together; the pre-GUI supervisors then relaunched them
-together on the new binary. `/ready` returned HTTP 200 after the restart.
+together on the new binary. `/ready` returned HTTP 200 after the restart. The
+`db64ca7d` build includes the non-terminal Anthropic tool-use breakpoint change
+and the background-compaction client-swap test.
 
 ## Live verification
 
@@ -60,13 +62,17 @@ After the fixed deployment:
   and `GET /v1/usage?after=1&limit=2` returned sequences 2 and 3 with
   `has_more=false`.
 
+After the final `db64ca7d` deployment, a thinking-off Chat smoke returned HTTP
+200, content `OK`, `prompt_tokens=17`, `completion_tokens=2`; `/v1/usage` showed
+one live request record. The binary hash on all four nodes matches the receipt.
+
 ## Tests
 
-- `APIFeaturesTests`: 45 tests passed.
+- `APIFeaturesTests`: 47 tests passed, including background-compaction client swap coverage.
 - `QwenCloudGatewayTests`: 20 tests passed.
 - `DistributedModelRunnerTests`: 28 tests passed, including the new
   non-final-prefill-segment regression.
-- Expanded focused suite on node1: **285 tests passed**, 0 failures.
+- Expanded focused suite on node1: **287 tests passed**, 0 failures.
 - SwiftLint clean; release build receipt generated.
 
 The `ttdd-monitor` binary was not rebuilt or redeployed. It remains v44.

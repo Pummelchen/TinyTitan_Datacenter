@@ -130,14 +130,14 @@ scoping in this iteration.
 
 ## Verification (node1)
 
-- `APIFeaturesTests`: 45 tests, including usage-API shape, cumulative totals,
+- `APIFeaturesTests`: 47 tests, including usage-API shape, cumulative totals,
   per-record lookup, cursor/limit/time filtering, disjoint Anthropic input,
   cache details in Chat/Responses, and threshold-compaction aggregation.
 - `QwenCloudGatewayTests`: 20 tests, including non-stream cloud usage, SSE
   Anthropic usage and embedding usage.
 - `DistributedModelRunnerTests`: 28 tests, including the prefix-segment
   finalization regression exposed by the live cache test.
-- Expanded focused suite: **285 tests passed**, 0 failures; SwiftLint clean.
+- Expanded focused suite: **287 tests passed**, 0 failures; SwiftLint clean.
 
 Deployment and live verification are recorded in
 [token usage/billing API deployment](2026-12-17-token-usage-billing-api-deployment.md).
