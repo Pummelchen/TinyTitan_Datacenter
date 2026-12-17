@@ -176,6 +176,18 @@ pending reset file. The feature was deployed as `ttdd` SHA-256
 The existing production ledger was left intact during deployment (eight records);
 it is cleared only when the user presses `r` in a relaunched monitor.
 
+### Monitor v57 startup SIGKILL from in-place overwrite
+
+After the monitor v57 deployment, starting `/Users/node1/Downloads/TTDD/bin/ttdd-monitor`
+failed immediately with `zsh: killed ttdd-monitor`. The unified log showed
+`CODE SIGNING: cs_invalid_page ... denying page sending SIGKILL` for the monitor.
+The binary itself was valid (`codesign --verify` passed), but it had been copied
+over the path while the previous monitor was still running. Reinstalling the
+same v57 hash into a fresh inode on all four nodes (`mv` a new file into place)
+fixed the launch. Interactive v57 then ran and its `r` key wrote the expected
+reset request in a temporary usage directory. No source or binary hash changed:
+monitor v57 remains `f78c1537…`.
+
 ## Tests
 
 - `APIFeaturesTests`: 53 tests passed, including default cache TTLs, per-breakpoint

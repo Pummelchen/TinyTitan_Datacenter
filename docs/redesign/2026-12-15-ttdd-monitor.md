@@ -268,7 +268,12 @@ supported path: it would silently ship a stale `vNN`. This build is `v57`:
 `v19` was the last pre-refresh build, and the 38 monitor revisions since then
 advance it one per build.
 
-Install on the nodes as `~/Downloads/TTDD/bin/ttdd-monitor`. The agents on
+Install on the nodes as `~/Downloads/TTDD/bin/ttdd-monitor`. Install a freshly
+named file and rename it into place (`mv`), rather than overwriting the existing
+path with `cp` while an old monitor is still running. On macOS an in-place
+overwrite of the linker-signed binary during deployment caused `cs_invalid_page`
+and `SIGKILL` for later launches (v57, 2026-12-17); replacing the path with a
+fresh inode fixed it. The agents on
 ranks 1–3 are started by the per-node
 `com.pummelchen.tinytitan-monitor-agent` LaunchDaemon described in
 `node/README.md`; they are not run on node1 because node1's monitor reads its own
