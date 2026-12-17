@@ -225,7 +225,7 @@ enum QwenCloudRoutePlanner {
     static let responsesHostedTools: Set<String> = [
         "web_search", "web_search_preview", "web_extractor", "code_interpreter",
         "web_search_image", "image_search", "t2i_search", "i2i_search",
-        "pdf_parsing", "mcp", "file_search",
+        "pdf_parsing", "mcp",
     ]
     static let chatHostedTools: Set<String> = [
         "web_search", "web_search_preview", "code_interpreter", "pdf_parsing",

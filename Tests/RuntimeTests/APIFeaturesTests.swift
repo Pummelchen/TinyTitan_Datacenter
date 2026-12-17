@@ -525,6 +525,25 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertEqual(batchObject["status"] as? String, "completed")
         let counts = try XCTUnwrap(batchObject["file_counts"] as? [String: Any])
         XCTAssertEqual(counts["completed"] as? Int, 1)
+        let responseBody = Data(
+            """
+            {"model":"qwen3.8-flash-next","store":false,
+             "input":[{"role":"user","content":"what does the note say?"}],
+             "tools":[{"type":"file_search","vector_store_ids":["\(storeID)"],
+                       "max_num_results":3}]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/responses", body: responseBody)
+        XCTAssertEqual(
+            response.statusCode, 200,
+            String(data: response.body, encoding: .utf8) ?? "")
+        let responseObject = try object(response)
+        let responseOutput = try XCTUnwrap(
+            responseObject["output"] as? [[String: Any]])
+        XCTAssertTrue(responseOutput.contains {
+            ($0["type"] as? String) == "file_search_call"
+        })
+        XCTAssertTrue(responseOutput.contains { ($0["type"] as? String) == "message" })
     }
 
     func testChatFileIDContentPartResolvesToInlineMedia() throws {

@@ -47,6 +47,7 @@ private final class OpenAIResponsesSSEStream {
     private(set) var reasoningIndex: Int?
     private(set) var messageIndex: Int?
     private(set) var compactionIndex: Int?
+    private(set) var prependedOutputItems: [(index: Int, item: [String: Any])] = []
     private(set) var reasoningText = ""
     private(set) var messageText = ""
     var hasMessage: Bool { messageActive }
@@ -258,6 +259,21 @@ private final class OpenAIResponsesSSEStream {
         let outputIndex = nextOutputIndex
         nextOutputIndex += 1
         compactionIndex = outputIndex
+        try send(
+            "response.output_item.added",
+            ["output_index": outputIndex, "item": item])
+        try send(
+            "response.output_item.done",
+            ["output_index": outputIndex, "item": item])
+        return outputIndex
+    }
+
+    @discardableResult
+    func emitCompletedItem(_ item: [String: Any]) throws -> Int {
+        try startIfNeeded()
+        let outputIndex = nextOutputIndex
+        nextOutputIndex += 1
+        prependedOutputItems.append((outputIndex, item))
         try send(
             "response.output_item.added",
             ["output_index": outputIndex, "item": item])
@@ -1341,7 +1357,8 @@ extension OpenAIClusterRouter {
     func handleResponses(
         body: Data, streamEventWriter: ((Data) throws -> Void)?,
         responseIDOverride: String? = nil,
-        prependedCompactionItem: [String: Any]? = nil
+        prependedCompactionItem: [String: Any]? = nil,
+        prependedOutputItems: [[String: Any]] = []
     ) -> OpenAIHTTPResponse {
         guard readinessCheck() else {
             return openAIError(
@@ -1382,6 +1399,13 @@ extension OpenAIClusterRouter {
                 streamEventWriter: streamEventWriter)
         {
             return compacted
+        }
+        if let fileSearch = responsesFileSearchSpec(request.tools) {
+            return handleResponsesFileSearch(
+                body: body, spec: fileSearch, responseIDOverride: responseIDOverride,
+                prependedCompactionItem: prependedCompactionItem,
+                prependedOutputItems: prependedOutputItems,
+                streamEventWriter: streamEventWriter)
         }
         if let maxToolCalls = request.maxToolCalls, maxToolCalls < 1 {
             return openAIError("max_tool_calls must be positive")
@@ -1568,6 +1592,17 @@ extension OpenAIClusterRouter {
         if let item = prependedCompactionItem, let sseStream {
             do {
                 try sseStream.emitCompactionItem(item)
+            } catch {
+                return OpenAIHTTPResponse(
+                    statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                    body: sseStream.body)
+            }
+        }
+        if !prependedOutputItems.isEmpty, let sseStream {
+            do {
+                for item in prependedOutputItems {
+                    try sseStream.emitCompletedItem(item)
+                }
             } catch {
                 return OpenAIHTTPResponse(
                     statusCode: 200, statusText: "OK", contentType: "text/event-stream",
@@ -1845,6 +1880,7 @@ extension OpenAIClusterRouter {
             if let item = prependedCompactionItem, let index = sseStream.compactionIndex {
                 ordered.append((index, item))
             }
+            ordered.append(contentsOf: sseStream.prependedOutputItems)
             if let reasoningItem, let index = sseStream.reasoningIndex {
                 ordered.append((index, reasoningItem))
             }
@@ -1858,6 +1894,7 @@ extension OpenAIClusterRouter {
             outputItems = ordered.map(\.item)
         } else {
             if let prependedCompactionItem { outputItems.append(prependedCompactionItem) }
+            outputItems.append(contentsOf: prependedOutputItems)
             if let reasoningItem { outputItems.append(reasoningItem) }
             if includeMessage { outputItems.append(messageItem) }
             outputItems.append(contentsOf: toolItems)
@@ -2080,6 +2117,143 @@ extension OpenAIClusterRouter {
         }
         let inputTokens = promptTokenCount(prompt, attachments: messages.flatMap(\.attachments))
         return jsonResponse(["object": "response.input_tokens", "input_tokens": inputTokens])
+    }
+
+    private struct ResponsesFileSearchSpec {
+        let vectorStoreIDs: [String]
+        let maxResults: Int
+    }
+
+    private func responsesFileSearchSpec(
+        _ tools: [SendableJSON]?
+    ) -> ResponsesFileSearchSpec? {
+        guard let tools else { return nil }
+        var ids: [String] = []
+        var maxResults = 10
+        var found = false
+        for tool in tools {
+            guard let fields = tool.objectValue,
+                fields["type"]?.stringValue == "file_search"
+            else { continue }
+            found = true
+            if case .array(let values)? = fields["vector_store_ids"] {
+                ids.append(contentsOf: values.compactMap(\.stringValue))
+            }
+            if case .number(let value)? = fields["max_num_results"] {
+                maxResults = max(1, min(Int(value), 50))
+            }
+        }
+        guard found else { return nil }
+        var seen = Set<String>()
+        return ResponsesFileSearchSpec(
+            vectorStoreIDs: ids.filter { seen.insert($0).inserted },
+            maxResults: maxResults)
+    }
+
+    private func responsesFileSearchQuery(_ raw: [String: Any]) -> String? {
+        if let input = raw["input"] as? String {
+            let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        guard let items = raw["input"] as? [[String: Any]] else { return nil }
+        for item in items.reversed() {
+            guard (item["role"] as? String) == "user" else { continue }
+            if let content = item["content"] as? String {
+                let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+            if let parts = item["content"] as? [[String: Any]] {
+                let text = parts.compactMap { $0["text"] as? String }.joined()
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        return nil
+    }
+
+    private func handleResponsesFileSearch(
+        body: Data, spec: ResponsesFileSearchSpec,
+        responseIDOverride: String?, prependedCompactionItem: [String: Any]?,
+        prependedOutputItems: [[String: Any]],
+        streamEventWriter: ((Data) throws -> Void)?
+    ) -> OpenAIHTTPResponse {
+        guard !spec.vectorStoreIDs.isEmpty else {
+            return openAIError("file_search requires at least one vector_store_id")
+        }
+        guard var raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else {
+            return openAIError("invalid Responses request JSON")
+        }
+        guard let query = responsesFileSearchQuery(raw) else {
+            return openAIError("file_search requires a user query")
+        }
+        let results: [[String: Any]]
+        do {
+            results = try fileSearchChunks(
+                vectorStoreIDs: spec.vectorStoreIDs, query: query,
+                maxResults: spec.maxResults)
+        } catch OpenAIVectorStoreSearchError.notFound(let id) {
+            return openAIError(
+                "vector store '\(id)' was not found", status: 404,
+                statusText: "Not Found", code: "vector_store_not_found")
+        } catch OpenAIVectorStoreSearchError.gatewayUnavailable {
+            return openAIError(
+                "Qwen Cloud gateway is not configured", status: 503,
+                statusText: "Service Unavailable", type: "service_unavailable")
+        } catch OpenAIVectorStoreSearchError.embeddingFailed(let detail) {
+            return openAIError(
+                "file_search embedding failed: \(detail)", status: 502,
+                statusText: "Bad Gateway", type: "provider_error")
+        } catch {
+            return openAIError("file_search failed", status: 500,
+                               statusText: "Internal Server Error", type: "server_error")
+        }
+        let context = results.enumerated().map { index, result -> String in
+            let filename = result["filename"] as? String ?? ""
+            let fileID = result["file_id"] as? String ?? ""
+            let text = result["text"] as? String ?? ""
+            return "[\(index + 1)] \(filename) (\(fileID))\n\(text)"
+        }.joined(separator: "\n\n")
+        let note =
+            "The following file search results are relevant source material for this answer. Use them where applicable and cite filenames or file IDs when useful.\n\n"
+            + (context.isEmpty ? "No relevant files were found." : context)
+        if let existing = raw["instructions"] as? String {
+            raw["instructions"] = existing + "\n\n" + note
+        } else {
+            raw["instructions"] = note
+        }
+        if var tools = raw["tools"] as? [[String: Any]] {
+            tools.removeAll { ($0["type"] as? String) == "file_search" }
+            if tools.isEmpty {
+                raw.removeValue(forKey: "tools")
+                raw.removeValue(forKey: "tool_choice")
+            } else {
+                raw["tools"] = tools
+                if let choice = raw["tool_choice"] as? [String: Any],
+                    (choice["type"] as? String) == "file_search"
+                {
+                    raw.removeValue(forKey: "tool_choice")
+                }
+            }
+        }
+        guard JSONSerialization.isValidJSONObject(raw),
+            let modifiedBody = try? JSONSerialization.data(
+                withJSONObject: raw, options: [.sortedKeys])
+        else {
+            return openAIError("unable to encode the file_search request")
+        }
+        let callItem: [String: Any] = [
+            "id": "fs_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: ""),
+            "type": "file_search_call", "status": "completed",
+            "queries": [query], "results": results
+        ]
+        var items = prependedOutputItems
+        items.append(callItem)
+        return handleResponses(
+            body: modifiedBody, streamEventWriter: streamEventWriter,
+            responseIDOverride: responseIDOverride,
+            prependedCompactionItem: prependedCompactionItem,
+            prependedOutputItems: items)
     }
 
     private func responsesCompactionThreshold(

@@ -1,6 +1,51 @@
 import Foundation
 
+enum OpenAIVectorStoreSearchError: Error {
+    case notFound(String)
+    case gatewayUnavailable
+    case embeddingFailed(String)
+}
+
 extension OpenAIClusterRouter {
+    func fileSearchChunks(
+        vectorStoreIDs: [String], query: String, maxResults: Int
+    ) throws -> [[String: Any]] {
+        for id in vectorStoreIDs where vectorStoreStore.retrieveStore(id) == nil {
+            throw OpenAIVectorStoreSearchError.notFound(id)
+        }
+        guard let gateway = qwenCloudGateway else {
+            throw OpenAIVectorStoreSearchError.gatewayUnavailable
+        }
+        let vectors: [[Float]]
+        do {
+            vectors = try gateway.embed(inputs: [query])
+        } catch {
+            throw OpenAIVectorStoreSearchError.embeddingFailed("\(error)")
+        }
+        guard let queryVector = vectors.first, !queryVector.isEmpty else {
+            throw OpenAIVectorStoreSearchError.embeddingFailed("empty embedding")
+        }
+        var found: [(chunk: OpenAIVectorChunk, score: Double)] = []
+        for id in vectorStoreIDs {
+            for chunk in vectorStoreStore.chunks(for: id) {
+                guard let score = cosine(queryVector, chunk.embedding) else { continue }
+                found.append((chunk, score))
+            }
+        }
+        found.sort { $0.score > $1.score }
+        let limit = max(1, min(maxResults, 50))
+        return found.prefix(limit).map { entry in
+            let file = fileStore.retrieve(entry.chunk.fileID)
+            return [
+                "file_id": entry.chunk.fileID,
+                "filename": file?.filename ?? "",
+                "score": entry.score,
+                "text": entry.chunk.text,
+                "attributes": [:]
+            ]
+        }
+    }
+
     func handleVectorStores(
         method: String, path: String, query: String, body: Data
     ) -> OpenAIHTTPResponse {
