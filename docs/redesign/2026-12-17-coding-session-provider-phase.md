@@ -47,7 +47,14 @@ OpenAI `prompt_cache_options.ttl`, `prompt_cache_retention`, and per-breakpoint
 The TTL is propagated to every worker rank and stored with the local prefix
 snapshot; expired snapshots are discarded before restore. Defaults follow the
 provider contracts (OpenAI 30 minutes; Anthropic 5 minutes). The existing
-enable/disable policy is unchanged.
+enable/disable policy is unchanged: the local prefix cache is used only when the
+request opts in (`prompt_cache_options`/`cache_control`) or the service is
+started with `TTDD_PREFIX_CACHE=1`; the current deployment has no global
+override. A breakpoint without its own `ttl` now inherits the request-level TTL
+(fixed in `a9ec2f6b`). With differing breakpoint TTLs, the current
+single-snapshot TTL policy uses the maximum. Snapshots are captured on a miss;
+a partial hit does not capture a longer prefix. Live verification covered a
+5-second TTL expiring after 7 seconds and an immediate hit with a 30-minute TTL.
 
 ### Prompt-cache breakpoint positions
 OpenAI Responses `prompt_cache_breakpoint` markers on input text content parts,

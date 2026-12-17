@@ -3,15 +3,15 @@
 ## Deployed state
 
 All four nodes now run the `ttdd` release built from source commit
-`db64ca7d3be8b03953d61c583229ed976f69fbd0`:
+`a9ec2f6b2b6d3a8d41f7b0d66d172b8aa51b462d`:
 
 | Item | Value |
 |---|---|
-| Source commit | `db64ca7d` (`test(anthropic): cover background compaction swap`) |
-| Deployed binary SHA-256 | `ea5c7edaef8855a09ef41953dcbbb0c0ffae9b61bd00681f30c737dee2811e56` |
+| Source commit | `a9ec2f6b` (`fix(cache): inherit request TTL for breakpoints`) |
+| Deployed binary SHA-256 | `3829f5492ccad301e535af804097282e30e6713aaa143aeb39876a923ad8f1c3` |
 | Binary size | 20,223,352 bytes |
-| Build receipt SHA-256 | `954f177a458e4caf90b4d30e9ccd08f3543dce401edd69089b65f70ee6815d0a` |
-| Build log SHA-256 | `9b6c0814f61db4601c280f5d71337ceb8f82822badfddf1580c59b934bf21937` |
+| Build receipt SHA-256 | `66ce89bd008d72f4b2380ebddfad1d82e34b2cc5fe7039043d4a05d817fb2b78` |
+| Build log SHA-256 | `7ca6054f14f341ccf485d652f5e7e433ab718dd28a1264311f9ad57438f1a917` |
 | Rollback copy | `~/Downloads/TTDD/bin/ttdd-prev`, SHA-256 `57cf7cfde1dd4bfce424c812b638bfb0642d3d39ff13092303b9d7e92ca35373` (`81cb7dd0`) on all four nodes |
 
 The release was built on node1 from a clean shallow clone of
@@ -62,9 +62,21 @@ After the fixed deployment:
   and `GET /v1/usage?after=1&limit=2` returned sequences 2 and 3 with
   `has_more=false`.
 
-After the final `db64ca7d` deployment, a thinking-off Chat smoke returned HTTP
-200, content `OK`, `prompt_tokens=17`, `completion_tokens=2`; `/v1/usage` showed
-one live request record. The binary hash on all four nodes matches the receipt.
+After the `db64ca7d` deployment, a thinking-off Chat smoke returned HTTP 200,
+content `OK`, `prompt_tokens=17`, `completion_tokens=2`; `/v1/usage` showed one
+live request record.
+
+### Prompt-cache TTL fix (a9ec2f6b)
+The deployed `db64ca7d` build used request-level TTL only when breakpoints did
+not supply their own default, so an explicit 5-second request TTL was replaced
+by the 30-minute breakpoint default. `a9ec2f6b` makes breakpoints without their
+own `ttl` inherit the request TTL. After redeploying `3829f549…`:
+
+- an explicit 5-second TTL prompt missed after a 7-second wait
+  (`cached_tokens=0`, `cache_write_tokens=96` on both requests);
+- a 30-minute TTL prompt hit immediately on the second request
+  (`cached_tokens=131`, `cache_write_tokens=0`);
+- the binary hash on all four nodes matches the receipt.
 
 ## Tests
 
