@@ -280,7 +280,8 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         mediaEmbeddings: [Int: [Float16]] = [:],
         onPromptHidden: ((_ tokenIndex: Int, _ residual: [Float16]) throws -> Void)? = nil,
         onProgress: (() -> Void)? = nil,
-        onPrefillProgress: ((Int) -> Void)? = nil
+        onPrefillProgress: ((Int) -> Void)? = nil,
+        finalizesLastToken: Bool = true
     ) throws -> [DistributedModelStepResult] {
         speculativeCommitResidual = nil
         try validateAvailable()
@@ -383,7 +384,9 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                             if !isLast {
                                 try onPromptHidden?(cursor + i, residuals[i])
                             }
-                            let shouldStop = isLast && configuration.stoppingTokenIDs.contains(outputToken)
+                            let shouldStop =
+                                finalizesLastToken && isLast
+                                && configuration.stoppingTokenIDs.contains(outputToken)
                             if shouldStop { phase = .finished }
                             results.append(
                                 DistributedModelStepResult(
@@ -396,7 +399,8 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                     for index in start..<end {
                         let result = try performForward(
                             token: tokens[index], isDecode: false,
-                            isFinalPrefillToken: index == tokens.count - 1,
+                            isFinalPrefillToken:
+                                finalizesLastToken && index == tokens.count - 1,
                             overrideEmbedding: mediaEmbeddings[index]
                         )
                         if index < tokens.count - 1 {

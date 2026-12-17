@@ -846,7 +846,8 @@ public enum ServeCommand {
                         onProgress: onProgress,
                         onPrefillProgress: { completed in
                             onPrefillProgress(cursor + completed)
-                        }
+                        },
+                        finalizesLastToken: false
                     )
                 }
                 runtime.backend.capturePrefixCache(
