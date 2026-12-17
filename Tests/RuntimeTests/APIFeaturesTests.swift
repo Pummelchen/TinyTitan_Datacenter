@@ -200,6 +200,37 @@ final class APIFeaturesTests: XCTestCase {
             OpenAICompactionCipher.decrypt(encrypted), "compact trigger summary")
     }
 
+    func testResponsesContextManagementThresholdCompactsInput() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { prompt, _ in
+                if prompt.contains("Compact the conversation so far") {
+                    return ("threshold summary", 10, 5)
+                }
+                return ("final answer", 10, 5)
+            })
+        router.countPromptTokens = { _ in 1_000 }
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","store":false,
+             "context_management":[{"type":"compaction","compact_threshold":100}],
+             "input":[
+               {"role":"user","content":"old context"},
+               {"role":"user","content":"latest question"}
+             ]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/responses", body: body)
+        XCTAssertEqual(
+            response.statusCode, 200, String(data: response.body, encoding: .utf8) ?? "")
+        let object = try object(response)
+        let output = try XCTUnwrap(object["output"] as? [[String: Any]])
+        XCTAssertEqual(output.first?["type"] as? String, "compaction")
+        let encrypted = try XCTUnwrap(output.first?["encrypted_content"] as? String)
+        XCTAssertEqual(OpenAICompactionCipher.decrypt(encrypted), "threshold summary")
+        XCTAssertTrue(output.contains { ($0["type"] as? String) == "message" })
+    }
+
     func testBackgroundResponseCompletesAndIsRetrievable() throws {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

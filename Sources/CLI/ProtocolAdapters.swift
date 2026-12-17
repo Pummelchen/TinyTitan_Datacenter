@@ -46,6 +46,7 @@ private final class OpenAIResponsesSSEStream {
     private(set) var nextOutputIndex = 0
     private(set) var reasoningIndex: Int?
     private(set) var messageIndex: Int?
+    private(set) var compactionIndex: Int?
     private(set) var reasoningText = ""
     private(set) var messageText = ""
     var hasMessage: Bool { messageActive }
@@ -245,6 +246,21 @@ private final class OpenAIResponsesSSEStream {
                 "response.function_call_arguments.done",
                 ["item_id": itemID, "output_index": outputIndex, "arguments": arguments])
         }
+        try send(
+            "response.output_item.done",
+            ["output_index": outputIndex, "item": item])
+        return outputIndex
+    }
+
+    @discardableResult
+    func emitCompactionItem(_ item: [String: Any]) throws -> Int {
+        try startIfNeeded()
+        let outputIndex = nextOutputIndex
+        nextOutputIndex += 1
+        compactionIndex = outputIndex
+        try send(
+            "response.output_item.added",
+            ["output_index": outputIndex, "item": item])
         try send(
             "response.output_item.done",
             ["output_index": outputIndex, "item": item])
@@ -1035,6 +1051,16 @@ extension OpenAIClusterRouter {
         let metadata: [String: String]?
         let tools: [SendableJSON]?
         let toolChoice: SendableJSON?
+        struct ContextManagement: Decodable {
+            let type: String?
+            let compactThreshold: Int?
+
+            enum CodingKeys: String, CodingKey {
+                case type
+                case compactThreshold = "compact_threshold"
+            }
+        }
+        let contextManagement: [ContextManagement]?
         struct Reasoning: Decodable { let effort: String? }
         let reasoning: Reasoning?
         struct TextConfig: Decodable {
@@ -1067,6 +1093,7 @@ extension OpenAIClusterRouter {
             case maxToolCalls = "max_tool_calls"
             case tools
             case toolChoice = "tool_choice"
+            case contextManagement = "context_management"
             case reasoning, text
         }
     }
@@ -1313,7 +1340,8 @@ extension OpenAIClusterRouter {
 
     func handleResponses(
         body: Data, streamEventWriter: ((Data) throws -> Void)?,
-        responseIDOverride: String? = nil
+        responseIDOverride: String? = nil,
+        prependedCompactionItem: [String: Any]? = nil
     ) -> OpenAIHTTPResponse {
         guard readinessCheck() else {
             return openAIError(
@@ -1347,6 +1375,13 @@ extension OpenAIClusterRouter {
         }
         if compactionTrigger.isLast {
             return handleResponsesCompactionTrigger(body: body, request: request)
+        }
+        if let threshold = responsesCompactionThreshold(request.contextManagement),
+            let compacted = handleResponsesThresholdCompaction(
+                body: body, request: request, threshold: threshold,
+                streamEventWriter: streamEventWriter)
+        {
+            return compacted
         }
         if let maxToolCalls = request.maxToolCalls, maxToolCalls < 1 {
             return openAIError("max_tool_calls must be positive")
@@ -1530,6 +1565,15 @@ extension OpenAIClusterRouter {
                 messageID: messageID, reasoningID: reasoningID,
                 inProgressResponse: inProgressResponse, writer: streamEventWriter)
             : nil
+        if let item = prependedCompactionItem, let sseStream {
+            do {
+                try sseStream.emitCompactionItem(item)
+            } catch {
+                return OpenAIHTTPResponse(
+                    statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                    body: sseStream.body)
+            }
+        }
         let constrainedMode = structuredOutput != nil || toolPlan.requiresToolCall
         let liveStreaming =
             request.stream == true && sseStream != nil
@@ -1798,6 +1842,9 @@ extension OpenAIClusterRouter {
         var outputItems: [[String: Any]] = []
         if liveStreaming, let sseStream {
             var ordered: [(index: Int, item: [String: Any])] = []
+            if let item = prependedCompactionItem, let index = sseStream.compactionIndex {
+                ordered.append((index, item))
+            }
             if let reasoningItem, let index = sseStream.reasoningIndex {
                 ordered.append((index, reasoningItem))
             }
@@ -1810,6 +1857,7 @@ extension OpenAIClusterRouter {
             ordered.sort { $0.index < $1.index }
             outputItems = ordered.map(\.item)
         } else {
+            if let prependedCompactionItem { outputItems.append(prependedCompactionItem) }
             if let reasoningItem { outputItems.append(reasoningItem) }
             if includeMessage { outputItems.append(messageItem) }
             outputItems.append(contentsOf: toolItems)
@@ -2032,6 +2080,97 @@ extension OpenAIClusterRouter {
         }
         let inputTokens = promptTokenCount(prompt, attachments: messages.flatMap(\.attachments))
         return jsonResponse(["object": "response.input_tokens", "input_tokens": inputTokens])
+    }
+
+    private func responsesCompactionThreshold(
+        _ contextManagement: [ResponsesRequest.ContextManagement]?
+    ) -> Int? {
+        contextManagement?.compactMap { entry -> Int? in
+            guard entry.type?.lowercased() == "compaction",
+                let threshold = entry.compactThreshold, threshold > 0
+            else { return nil }
+            return threshold
+        }.min()
+    }
+
+    private func handleResponsesThresholdCompaction(
+        body: Data, request: ResponsesRequest, threshold: Int,
+        streamEventWriter: ((Data) throws -> Void)?
+    ) -> OpenAIHTTPResponse? {
+        guard request.previousResponseID == nil, request.conversation == nil,
+            case .items(let requestItems)? = request.input, requestItems.count > 1
+        else { return nil }
+        let countResponse = handleResponsesInputTokens(body: body)
+        guard countResponse.statusCode == 200,
+            let countObject = try? JSONSerialization.jsonObject(with: countResponse.body)
+                as? [String: Any],
+            let inputTokens = countObject["input_tokens"] as? Int,
+            inputTokens > threshold
+        else { return nil }
+        guard let raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+            var items = raw["input"] as? [[String: Any]], items.count > 1
+        else { return nil }
+        let lastItem = items.removeLast()
+        guard !items.isEmpty else { return nil }
+        let instruction =
+            "Compact the conversation so far so it can replace the summarized messages. Preserve the user's goals, decisions, constraints, important code and file paths, tool results, and open tasks. Do not answer the latest request; output only the compacted summary."
+        var summaryRaw = raw
+        summaryRaw["input"] = items
+        if let existing = summaryRaw["instructions"] as? String {
+            summaryRaw["instructions"] = existing + "\n\n" + instruction
+        } else {
+            summaryRaw["instructions"] = instruction
+        }
+        summaryRaw["stream"] = false
+        summaryRaw["store"] = false
+        summaryRaw["background"] = false
+        summaryRaw.removeValue(forKey: "text")
+        summaryRaw.removeValue(forKey: "context_management")
+        if let tools = summaryRaw["tools"] as? [Any], !tools.isEmpty {
+            summaryRaw["tool_choice"] = "none"
+        } else {
+            summaryRaw.removeValue(forKey: "tool_choice")
+        }
+        guard JSONSerialization.isValidJSONObject(summaryRaw),
+            let summaryBody = try? JSONSerialization.data(
+                withJSONObject: summaryRaw, options: [.sortedKeys])
+        else { return nil }
+        let summaryResponse = handleResponses(
+            body: summaryBody, streamEventWriter: nil)
+        guard summaryResponse.statusCode == 200,
+            let summaryObject = try? JSONSerialization.jsonObject(with: summaryResponse.body)
+                as? [String: Any]
+        else { return summaryResponse }
+        let output = summaryObject["output"] as? [[String: Any]] ?? []
+        let summary = output.compactMap { item -> String? in
+            guard (item["type"] as? String) == "message" else { return nil }
+            let content = item["content"] as? [[String: Any]] ?? []
+            return content.compactMap { $0["text"] as? String }.joined()
+        }.joined()
+        guard !summary.isEmpty else {
+            return openAIError(
+                "compaction produced no summary", status: 500,
+                statusText: "Internal Server Error", type: "server_error")
+        }
+        guard let encrypted = OpenAICompactionCipher.encrypt(summary) else {
+            return openAIError(
+                "unable to encrypt the compaction summary", status: 500,
+                statusText: "Internal Server Error", type: "server_error")
+        }
+        let compactionItem: [String: Any] = [
+            "id": "cmp_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: ""),
+            "type": "compaction", "encrypted_content": encrypted
+        ]
+        var finalRaw = raw
+        finalRaw["input"] = [compactionItem, lastItem]
+        finalRaw.removeValue(forKey: "context_management")
+        guard JSONSerialization.isValidJSONObject(finalRaw),
+            let finalBody = try? JSONSerialization.data(
+                withJSONObject: finalRaw, options: [.sortedKeys])
+        else { return nil }
+        return handleResponses(
+            body: finalBody, streamEventWriter: streamEventWriter,
+            prependedCompactionItem: compactionItem)
     }
 
     private func responsesCompactionTriggerState(
