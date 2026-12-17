@@ -53,4 +53,16 @@ final class QwenStreamingToolCallParserTests: XCTestCase {
         }.joined()
         XCTAssertEqual(content, "prefix <tool_call><function=f>")
     }
+
+    func testRecoversFunctionTagEmittedAsParameter() {
+        var parser = QwenStreamingToolCallParser()
+        let events = parser.consume(
+            "<tool_call><parameter=shell><parameter=command>echo hi</parameter></function></tool_call>")
+        XCTAssertEqual(events.count, 1)
+        guard case .toolCall(let call) = events[0] else {
+            return XCTFail("expected a tool call")
+        }
+        XCTAssertEqual(call.name, "shell")
+        XCTAssertEqual(call.arguments, "{\"command\":\"echo hi\"}")
+    }
 }

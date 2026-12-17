@@ -130,8 +130,15 @@ public enum QwenToolCallParser {
             if cursor == block.endIndex { break }
             guard cursor < block.endIndex,
                 block[cursor...].hasPrefix("<function=")
+                    || block[cursor...].hasPrefix("<parameter=")
             else { return [] }
-            let nameStart = block.index(cursor, offsetBy: "<function=".count)
+            // Qwen occasionally emits the function tag as `<parameter=NAME>`
+            // while still closing the block with `</function>`. Recover that
+            // shape instead of returning an otherwise valid call as raw text.
+            let namePrefix = block[cursor...].hasPrefix("<function=")
+                ? "<function="
+                : "<parameter="
+            let nameStart = block.index(cursor, offsetBy: namePrefix.count)
             guard let nameEnd = block[nameStart...].firstIndex(of: ">") else { return [] }
             let name = String(block[nameStart..<nameEnd])
                 .trimmingCharacters(in: .whitespacesAndNewlines)

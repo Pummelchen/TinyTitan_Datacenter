@@ -148,4 +148,20 @@ final class ToolCallParserTests: XCTestCase {
         XCTAssertTrue(parsed.calls.isEmpty)
         XCTAssertTrue(parsed.content.contains("<tool_call>{\"name\":}</tool_call>"))
     }
+
+    func testRecoversFunctionTagEmittedAsParameter() {
+        let text = """
+            <tool_call>
+            <parameter=shell>
+            <parameter=command>
+            echo hello
+            </parameter>
+            </function>
+            </tool_call>
+            """
+        let parsed = QwenToolCallParser.parse(text)
+        XCTAssertEqual(parsed.calls.count, 1)
+        XCTAssertEqual(parsed.calls.first?.name, "shell")
+        XCTAssertTrue(parsed.calls.first?.arguments.contains("\"command\":\"echo hello\"") ?? false)
+    }
 }
