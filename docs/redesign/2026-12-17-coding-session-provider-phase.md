@@ -143,8 +143,10 @@ before the assistant output, and streaming emits a compaction output item.
 summarization pass keeps the chain so the summary covers prior history, and the
 final generation replaces it with the compaction item plus the current input.
 Input strings work with a chain (no-chain input strings have nothing to
-compact). Mid-response threshold crossings are not covered by this
-pre-generation path yet.
+compact). When a server `file_search` or `web_search` step injects context,
+TTDD re-enters the Responses threshold check before the final generation
+iteration; crossing the threshold then compacts and preserves the search output
+item, background response id and any other prepended output items.
 
 ### Already provided by the opt-in gateway
 Qwen Cloud's hosted web-search/extraction and cloud-model requests are already
@@ -154,8 +156,6 @@ directly.
 
 ## Still open from the coding-session list
 
-- Mid-response OpenAI `context_management` threshold crossings (stateless input
-  arrays and `previous_response_id`/`conversation` chains are now implemented).
 - Anthropic background compaction (client-side orchestration on top of
   on-demand compaction).
 - Exact prompt-cache breakpoint positions (TTL is now enforced, but the local
@@ -168,6 +168,6 @@ local image or embedding models, which the current 8 GiB nodes do not have.
 
 ## Verification
 
-- `APIFeaturesTests` now has 35 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds, vector-store/file_search and web-search tests).
-- Focused regression suite on node1: 244 tests passed, 0 failures.
+- `APIFeaturesTests` now has 36 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds, vector-store/file_search and web-search tests).
+- Focused regression suite on node1: 245 tests passed, 0 failures.
 - SwiftLint clean.

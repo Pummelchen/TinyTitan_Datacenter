@@ -1406,6 +1406,9 @@ extension OpenAIClusterRouter {
         if let threshold = responsesCompactionThreshold(request.contextManagement),
             let compacted = handleResponsesThresholdCompaction(
                 body: body, request: request, threshold: threshold,
+                responseIDOverride: responseIDOverride,
+                prependedCompactionItem: prependedCompactionItem,
+                prependedOutputItems: prependedOutputItems,
                 streamEventWriter: streamEventWriter)
         {
             return compacted
@@ -2381,6 +2384,9 @@ extension OpenAIClusterRouter {
 
     private func handleResponsesThresholdCompaction(
         body: Data, request: ResponsesRequest, threshold: Int,
+        responseIDOverride: String?,
+        prependedCompactionItem: [String: Any]?,
+        prependedOutputItems: [[String: Any]],
         streamEventWriter: ((Data) throws -> Void)?
     ) -> OpenAIHTTPResponse? {
         let hasChain =
@@ -2466,7 +2472,9 @@ extension OpenAIClusterRouter {
         else { return nil }
         return handleResponses(
             body: finalBody, streamEventWriter: streamEventWriter,
-            prependedCompactionItem: compactionItem)
+            responseIDOverride: responseIDOverride,
+            prependedCompactionItem: prependedCompactionItem,
+            prependedOutputItems: prependedOutputItems + [compactionItem])
     }
 
     private func responsesCompactionTriggerState(
