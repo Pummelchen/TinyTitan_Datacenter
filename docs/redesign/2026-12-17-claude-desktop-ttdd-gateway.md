@@ -152,6 +152,59 @@ paths were verified independently.
   the `Claude-3p/configLibrary/_meta.json` and active profile file; the normal
   `Claude` profile remains available. The two LaunchAgents can then be removed.
 
+## Background sessions, forks, and concurrency (2026-12-17 review)
+
+Verdict: the live TTDD server can accept a second Claude session or fork, but it
+is **not ready for parallel background coding**. It has one model generation
+slot and serializes every generation endpoint.
+
+- The deployed process is `ttdd serve`, not the concurrent `serve-pipeline`.
+- `OpenAIClusterRouter.sessionLock` wraps local generation in both
+  `Sources/CLI/OpenAIServer.swift:1613` and
+  `Sources/CLI/ProtocolAdapters.swift:1341`. That covers Chat Completions,
+  Responses, Anthropic Messages, compaction, and the background Responses
+  worker.
+- `OpenAIHTTPServer.acceptConnections()` accepts additional clients on their own
+  threads while one generation runs (`Sources/CLI/OpenAIServer.swift:2635`), so
+  `/health`, `/ready`, discovery, and status polling stay responsive. The
+  queued client's model call blocks on `sessionLock` until the active request
+  finishes.
+- The lock is not a fair, prioritized, or depth-limited queue. A long
+  background generation can block a foreground request, and many forked
+  sessions can accumulate waiting threads with their request bodies retained.
+- OpenAI `background: true` Responses do run on a background DispatchQueue and
+  can be cancelled, but the worker still waits on the same `sessionLock`
+  (`Sources/CLI/ProtocolAdapters.swift:3158`). Claude Desktop uses Anthropic
+  Messages, so that endpoint is not a parallel path for the app anyway.
+- `serve-pipeline` supports up to `--streams` (default 32) concurrent requests,
+  but currently implements only `GET /v1/models` and
+  `POST /v1/chat/completions`, using separate pipeline stage artifacts. It has
+  no Anthropic Messages or Responses surface, so Claude Desktop cannot be
+  pointed at it through the current bridge.
+
+Claude Code's background-session and fork features (`/fork`, `claude --bg`,
+`--fork-session`) are separate Claude Code client sessions. TTDD is stateless
+between Messages calls and has no session/fork object; each client session
+simply becomes another `/v1/messages` request. A fork that shares history with
+its parent can benefit from TTDD's prefix cache only after the first request has
+written that prefix; it still cannot generate concurrently.
+
+At review time TTDD was occupied by a 70,335-token prefill that had been running
+for several minutes, illustrating the queueing problem. The Claude app's health
+state is not a capacity signal because the bridge answers its health probe
+locally after checking `/ready`.
+
+Practical guidance:
+
+- One background session at a time with no competing foreground generation:
+  acceptable on latency, subject to the 262k context limit.
+- Fork plus original, multiple background sessions, or a swarm of subagents:
+  not ready; model turns are strictly serial and can starve each other.
+- True parallel readiness would require a concurrent live server with
+  Anthropic Messages/Responses support, plus explicit queue/priority limits; or
+  a second independent four-node TTDD replica. The current pipeline prototype
+  is not a drop-in replacement.
+
 ## Re-check recipe
 
 ```sh
