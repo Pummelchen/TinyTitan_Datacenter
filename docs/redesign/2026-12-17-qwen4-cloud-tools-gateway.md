@@ -43,6 +43,8 @@ execution are audited in [Node1 LLM tooling prerequisites](2026-12-17-node1-llm-
 | `TTDD_QWENCLOUD_BASE_URL` | OpenAI-compatible base URL, including `/compatible-mode/v1` | Singapore `https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1` |
 | `TTDD_QWENCLOUD_ANTHROPIC_BASE_URL` | Anthropic-compatible base URL | derived from the OpenAI base (`/apps/anthropic`) |
 | `TTDD_QWENCLOUD_MODEL` | Cloud model used for forwarded requests and advertised as `qwen4-35b-a3b` | `qwen4-35b-a3b` |
+| `TTDD_QWENCLOUD_EMBEDDING_MODEL` | Model used by the TTDD `/v1/embeddings` provider route | `text-embedding-v4` |
+| `TTDD_QWENCLOUD_IMAGE_MODEL` | Model used by the TTDD `/v1/images/generations` provider route | `qwen-image-3.0-pro` |
 | `TTDD_QWENCLOUD_TIMEOUT_SECONDS` | Per-request/resource timeout | `600` |
 
 When configured, `/v1/models` advertises the Cloud model alongside the local
