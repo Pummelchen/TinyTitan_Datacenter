@@ -225,6 +225,54 @@ Practical guidance:
   a second independent four-node TTDD replica. The current pipeline prototype
   is not a drop-in replacement.
 
+## Cross-session prompt-cache reuse
+
+Prompt caching is **global to the running TTDD service**, not scoped to a
+Claude session, model route, or API key. A second or third Claude session can
+therefore read a cached prefix when its rendered prompt starts with exactly the
+same tokens. This is implemented by the process-wide `cachedPrefixes` store in
+`Sources/Runtime/DistributedBackend.swift` and used by `ServeCommand` before
+prefill.
+
+What a fork or sibling session can reuse:
+
+- A forked Claude Code session that keeps the parent conversation prefix and
+  appends a new turn can restore the parent snapshot. The restore requires the
+  cached tokens to be a strict prefix of the new prompt; TTDD stores the prompt
+  with its final token excluded, so appending the child turn is the intended
+  case.
+- Independent sessions can share only the prefix that is actually identical
+  before the conversation diverges, usually the system prompt and tool schema.
+  They cannot reuse each other's unique conversation context. That common
+  prefix is cached only at a cache-control breakpoint (or as part of a full
+  prompt that another request happens to extend), so the Claude app needs to
+  mark it with `cache_control`. The Anthropic path is cache-enabled by default
+  including the implicit full prefix, with a 300-second TTL
+  (`Sources/CLI/ProtocolAdapters.swift:4333`); OpenAI defaults to 30 minutes.
+
+Limits that matter with two or three sessions:
+
+- The prompt cache holds at most **eight** exact token-prefix snapshots
+  (`Sources/Runtime/DistributedBackend.swift:8045`), not one per session. Each
+  request can write several snapshots, one per cache breakpoint plus the full
+  prefix. Three sessions with several breakpoints can evict each other's useful
+  prefixes. This is unrelated to the `--cache-capacity 3392` expert-cache budget.
+- A snapshot's TTL starts when it is captured during prefill and is refreshed
+  on a hit. It is not extended by completing the parent generation. A fork that
+  waits behind a long prefill or a long decode can miss the 300-second window.
+- Cache entries live in process memory. A TTDD restart clears them, and image /
+  PDF / video prompts bypass the prefix cache
+  (`ServeCommand.swift:831`).
+- Cache hits improve prefill/TTFT only. They do not relax the single
+  `sessionLock` generation slot: a second or third session still queues behind
+  the active generation. A cache hit is reported through
+  `cache_read_input_tokens` and the `/v1/usage` ledger.
+
+Practical pattern: fork while the parent's last request is still warm, keep the
+system prompt and tool definitions identical, avoid many simultaneous forks
+with distinct breakpoints, and do not count on a cache hit after a long queue or
+a restart.
+
 ## Re-check recipe
 
 ```sh
