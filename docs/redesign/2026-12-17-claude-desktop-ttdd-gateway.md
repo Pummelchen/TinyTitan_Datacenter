@@ -82,6 +82,7 @@ The relevant configuration shape is:
   "inferenceGatewayAuthScheme": "bearer",
   "autoModeEnabled": false,
   "deploymentMode": "3p",
+  "inferenceStreamIdleTimeoutSec": 900,
   "modelDiscoveryEnabled": false,
   "inferenceModels": [
     {
@@ -127,6 +128,13 @@ shape. Use Manual/Plan modes with this bridge.
 - Relays every other method/path and preserves streaming SSE chunks without
   buffering.
 - Handles `HEAD /` locally with 200 for the app's host probe.
+- For streaming `POST /v1/messages` requests, starts a synthetic SSE response
+  after 2 seconds if TTDD has not sent headers, then emits a `:` ping every 10
+  seconds until TTDD starts responding. This keeps the client's stream-idle
+  timer alive through a slow prefill. The timing is configurable with
+  `TTDD_BRIDGE_EARLY_SSE_MS` (default 2000) and `TTDD_BRIDGE_PING_MS` (default
+  10000). If TTDD later returns a non-2xx status, the bridge converts the body
+  into an Anthropic SSE `error` event.
 - The app probes a gateway with a one-message, `max_tokens: 1` request. The
   bridge detects only that shape and returns a minimal valid Messages response
   after checking TTDD `/ready`; it does not invoke a model for the probe. This
@@ -310,11 +318,12 @@ configuration failure. Options:
    (the app accepts up to 1800 seconds, and the Code tab's effective limit is
    about 900 seconds). This is useful for moderate prompts, but it does not fix
    a 28k prompt at the observed throughput.
-4. A robust long-term fix is an early SSE `message_start`/`: ping` heartbeat
-   from the bridge or TTDD during prefill. That prevents the client's
-   `ConnectionIdle` error while waiting, but it still cannot beat the Code
-   tab's no-output limit for a 28k prompt. TTDD prefill throughput or a much
-   smaller prompt is required.
+4. The bridge now implements the early SSE heartbeat (`TTDD_BRIDGE_EARLY_SSE_MS`,
+   default 2 seconds; `TTDD_BRIDGE_PING_MS`, default 10 seconds) and the Claude
+   profile sets `inferenceStreamIdleTimeoutSec: 900`. This removes the
+   connection-idle timeout for slow prefills, but the Code tab still has its
+   own no-output ceiling. TTDD prefill throughput or a much smaller prompt is
+   required for the 28k-prompt case.
 
 The session's initial prompt is also large enough to include the pasted setup
 text and multiple live credentials. Those values should be rotated and moved
@@ -330,12 +339,13 @@ Desktop exposes `inferenceStreamIdleTimeoutSec` (default 300 seconds, maximum
 to wait forever. That is the practical incompatibility—not the Anthropic
 Messages protocol and not TTDD authentication.
 
-There is no way to configure Claude Desktop to wait indefinitely like
-OpenCode's provider settings. For background Claude Code sessions on this
-cluster, the initial context/tool payload must therefore stay small enough to
-finish prefill inside Claude's limits. The alternative is to use OpenCode for
-long-prefill work, or to add SSE keep-alive pings to the bridge and accept the
-Claude app's remaining ceiling.
+There is No way to configure Claude Desktop to wait indefinitely like OpenCode's
+provider settings. For background Claude Code sessions on this cluster, the
+initial context/tool payload must stay small enough to finish prefill inside
+Claude's limits. The bridge now emits SSE keep-alive pings and Claude is set to
+`inferenceStreamIdleTimeoutSec: 900`; this removes the connection-idle failure
+for slow prefills, but the Claude Code tab's own no-output ceiling remains. The
+alternative is to use OpenCode for long-prefill work.
 
 ## Re-check recipe
 

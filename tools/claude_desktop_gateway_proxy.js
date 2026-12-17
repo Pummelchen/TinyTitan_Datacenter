@@ -17,6 +17,8 @@ const listenPort = Number.parseInt(process.env.TTDD_BRIDGE_PORT || '18081', 10);
 const upstream = new URL(process.env.TTDD_BRIDGE_UPSTREAM || 'http://127.0.0.1:18080');
 const targetModel = process.env.TTDD_BRIDGE_MODEL || 'qwen3.8-flash-next';
 const logPath = process.env.TTDD_BRIDGE_LOG || '';
+const prefillPingIntervalMs = Math.max(250, Number.parseInt(process.env.TTDD_BRIDGE_PING_MS || '10000', 10));
+const earlySSEDelayMs = Math.max(0, Number.parseInt(process.env.TTDD_BRIDGE_EARLY_SSE_MS || '2000', 10));
 
 function log(message) {
   const line = `${new Date().toISOString()} ${message}`;
@@ -75,6 +77,73 @@ function parseJSONBody(body) {
   } catch (_) {
     return null;
   }
+}
+
+function isMessagesStream(req, body) {
+  if (req.method !== 'POST') return false;
+  const path = (req.url || '/').split('?')[0];
+  if (path !== '/v1/messages') return false;
+  const parsed = parseJSONBody(body);
+  return parsed !== null && parsed.stream === true;
+}
+
+function startEarlySSE(res, targetPath, sourceModel) {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    'connection': 'keep-alive',
+    'x-accel-buffering': 'no',
+  });
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+  res.write(': ttdd-prefill-ping\n\n');
+  const timer = setInterval(() => {
+    if (!res.writableEnded) res.write(': ttdd-prefill-ping\n\n');
+  }, prefillPingIntervalMs);
+  log(`POST ${targetPath} early-sse model=${sourceModel ?? '-'} -> ${targetModel} ping_ms=${prefillPingIntervalMs}`);
+  return { timer };
+}
+
+function sendEarlySSEError(res, statusCode, message, code) {
+  if (res.writableEnded) return;
+  const type = statusCode >= 500 ? 'api_error' : 'invalid_request_error';
+  const object = {
+    type: 'error',
+    error: {
+      type,
+      message,
+      ...(code !== undefined ? { code } : {}),
+    },
+  };
+  res.write(`event: error\ndata: ${JSON.stringify(object)}\n\n`);
+  res.end();
+}
+
+function relayEarlyError(res, upstreamResponse, statusCode) {
+  const chunks = [];
+  let bytes = 0;
+  upstreamResponse.on('data', (chunk) => {
+    if (bytes < 2_000_000) {
+      chunks.push(chunk);
+      bytes += chunk.length;
+    }
+  });
+  upstreamResponse.on('end', () => {
+    let message = `TTDD gateway returned HTTP ${statusCode}`;
+    let code = String(statusCode);
+    try {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const error = parsed && parsed.error ? parsed.error : parsed;
+      if (error && typeof error.message === 'string') message = error.message;
+      if (error && typeof error.code === 'string') code = error.code;
+    } catch (_) {
+      // Keep the status-based message when the upstream body is not JSON.
+    }
+    log(`POST ${upstreamResponse.req ? upstreamResponse.req.path : '/v1/messages'} early-sse-error status=${statusCode} message=${JSON.stringify(message)}`);
+    sendEarlySSEError(res, statusCode, message, code);
+  });
+  upstreamResponse.on('error', () => {
+    sendEarlySSEError(res, 502, 'TTDD gateway connection failed while reading the error response', '502');
+  });
 }
 
 // Claude Desktop probes a gateway with a one-message, max_tokens=1 request.
@@ -201,6 +270,9 @@ const server = http.createServer((req, res) => {
     headers.host = upstream.host;
 
     const targetPath = req.url || '/';
+    const messagesStream = isMessagesStream(req, body);
+    let earlyTimer = null;
+    let earlyStream = null;
     const upstreamRequest = http.request({
       protocol: upstream.protocol,
       hostname: upstream.hostname,
@@ -209,6 +281,27 @@ const server = http.createServer((req, res) => {
       path: targetPath,
       headers,
     }, (upstreamResponse) => {
+      if (earlyTimer !== null) {
+        clearTimeout(earlyTimer);
+        earlyTimer = null;
+      }
+      if (earlyStream !== null) {
+        clearInterval(earlyStream.timer);
+        earlyStream = null;
+        const statusCode = upstreamResponse.statusCode || 502;
+        if (statusCode >= 200 && statusCode < 300) {
+          upstreamResponse.on('error', () => {
+            sendEarlySSEError(res, 502, 'TTDD gateway connection failed while streaming', '502');
+          });
+          upstreamResponse.pipe(res);
+        } else {
+          relayEarlyError(res, upstreamResponse, statusCode);
+        }
+        res.on('finish', () => {
+          log(`${req.method} ${targetPath} model=${sourceModel ?? '-'} -> ${targetModel} status=${statusCode} ms=${Date.now() - started} early-sse=1`);
+        });
+        return;
+      }
       const responseHeaders = { ...upstreamResponse.headers };
       delete responseHeaders.connection;
       delete responseHeaders['keep-alive'];
@@ -225,7 +318,17 @@ const server = http.createServer((req, res) => {
     });
 
     upstreamRequest.on('error', (error) => {
+      if (earlyTimer !== null) {
+        clearTimeout(earlyTimer);
+        earlyTimer = null;
+      }
       log(`${req.method} ${targetPath} upstream-error=${error.message}`);
+      if (earlyStream !== null) {
+        clearInterval(earlyStream.timer);
+        earlyStream = null;
+        sendEarlySSEError(res, 502, `TTDD gateway unavailable: ${error.message}`, '502');
+        return;
+      }
       sendJSON(res, 502, {
         type: 'error',
         error: {
@@ -237,8 +340,25 @@ const server = http.createServer((req, res) => {
 
     req.on('aborted', () => upstreamRequest.destroy());
     res.on('close', () => {
+      if (earlyTimer !== null) {
+        clearTimeout(earlyTimer);
+        earlyTimer = null;
+      }
+      if (earlyStream !== null) {
+        clearInterval(earlyStream.timer);
+        earlyStream = null;
+      }
       if (!res.writableEnded) upstreamRequest.destroy();
     });
+
+    if (messagesStream) {
+      earlyTimer = setTimeout(() => {
+        earlyTimer = null;
+        if (!res.headersSent && !res.writableEnded) {
+          earlyStream = startEarlySSE(res, targetPath, sourceModel);
+        }
+      }, earlySSEDelayMs);
+    }
 
     upstreamRequest.end(body);
   });
