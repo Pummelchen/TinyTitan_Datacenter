@@ -3,15 +3,15 @@
 ## Deployed state
 
 All four nodes now run the `ttdd` release built from source commit
-`762a165209b119de571717a27818ee941f2ca95e`:
+`936d2328b91028f9681f343c17eb760108de3f2d`:
 
 | Item | Value |
 |---|---|
-| Source commit | `762a1652` (`fix(cache): place text breakpoints at tokenizer-safe prefixes`) |
-| Deployed binary SHA-256 | `ae9ef0336c1d840638fc98c4c68308af1b61d67038587a7e964e0027da7328ec` |
-| Binary size | 20,251,080 bytes |
-| Build receipt SHA-256 | `fdebf7c6bec44d521df0357a6ace8f9f1eada19a86b84809b059d602e164e6f0` |
-| Build log SHA-256 | `dd046a3402a3fb80cca27224d067d36b986875c46b87ae12edfd51315b664040` |
+| Source commit | `936d2328` (`feat(usage): persist rolling monthly usage and show token/cost lines (monitor v46)`) |
+| Deployed binary SHA-256 | `44e2876e11792256b05ca467538d5dac26b24d61c2d504fb922b526154dc58a4` |
+| Binary size | 20,293,560 bytes |
+| Build receipt SHA-256 | `22bc0cfbbb1b9f57ee61711742edd8d6a6c9449a42c2ff36f40e24597fb3cf4b` |
+| Build log SHA-256 | `6d35b93750b55701f4f09952d31c177fe58bad0f7456f12157db2dc9c99a2ba3` |
 | Rollback copy | `~/Downloads/TTDD/bin/ttdd-prev`, SHA-256 `57cf7cfde1dd4bfce424c812b638bfb0642d3d39ff13092303b9d7e92ca35373` (`81cb7dd0`) on all four nodes |
 
 The release was built on node1 from a clean shallow clone of
@@ -103,18 +103,49 @@ Live checks after redeploying `ae9ef033…`:
 - `/ready` returned HTTP 200 and the binary hash on all four nodes matches the
   receipt.
 
+### Rolling monthly usage and monitor v46/v47
+Rank 0 now appends billable requests to `ttdd-usage.jsonl` and atomically
+rewrites `ttdd-usage-monthly.json` under the metrics/run directory every second.
+The ledger and `/v1/usage` retain a rolling `365/12`-day window; a background
+prune removes records that fall out, and both the records and summary survive a
+restart. A request recorded before a full rank restart remained present after
+restart (`request_count=1`, `input_tokens=1`, `output_tokens=2`,
+`cache_write_tokens=16`) and the summary's `window_days` was
+`30.416666666666668`.
+
+`ttdd-monitor` v47 was built with `tools/build_ttdd_monitor.sh`
+(SHA-256 `afb5545b4571bdb3abe57c02743cd060e298ef6f257bf4ba656da73db2d15775`).
+The old `NODE`/`TRANSPORT`/`HISTORY`/`TB4 MAX`/`SSD MAX` subheader and its rule
+were removed, so the four cards move up two lines; their card height remains 15
+rows with eleven content rows. Below the cards are two full-width lines for the
+rolling `365/12`-day token totals (including cache hit) and the Qwen3.8 Flash
+cost. Cost rates per 1M tokens are input $0.150, output $0.470, cache read
+$0.016 (implicit and explicit reads share the rate), and cache write $0.200.
+`Cache hit` is cache-read tokens divided by total input tokens.
+
+A synthetic summary at 134×38 rendered
+`TOKENS (365/12d)  Total 1,860,490  Cache hit 21%  Input 1,234,567  Output 234,567  Cache read 345,678  Cache write 45,678`
+and `COST (USD)  Total $0.310098  ...`. Live usage after a repeated prompt
+reported `cache_read_tokens=16` out of 51 total input tokens, so the monitor
+showed `Cache hit 31%`; the summary's `generated_at` advanced once per second.
+No historical per-request usage existed before this deployment, so the rolling
+window starts with the first persisted request.
+
 ## Tests
 
-- `APIFeaturesTests`: 50 tests passed, including default cache TTLs, per-breakpoint
-  TTL placement, and tokenizer-boundary breakpoint rounding.
+- `APIFeaturesTests`: 52 tests passed, including default cache TTLs, per-breakpoint
+  TTL placement, tokenizer-boundary breakpoint rounding, and persisted rolling
+  usage retention.
 - `QwenCloudGatewayTests`: 20 tests passed.
 - `DistributedModelRunnerTests`: 28 tests passed, including the new
   non-final-prefill-segment regression.
-- Expanded focused suite on node1: **291 tests passed**, 0 failures.
+- Expanded focused suite on node1: **293 tests passed**, 0 failures.
 - SwiftLint clean; release build receipt generated.
 
-The `ttdd-monitor` binary was rebuilt as v45 (SHA-256
-`b33f86e9c4355417dc8531eeb200a4d3194d35b7fc259554a8ee9f73c4cce57f`) with the
-card grid raised one line and an empty line before Cluster Prefill in all four
-cards. Node1's interactive binary was updated; the node2–node4 telemetry agents
+The `ttdd-monitor` binary is v47 (SHA-256
+`afb5545b4571bdb3abe57c02743cd060e298ef6f257bf4ba656da73db2d15775`). The
+earlier v45 layout change raised the card grid and separated Cluster Prefill;
+v46 removed the subheader/rule and added the rolling token/cost lines; v47 added
+the cache-hit percentage. The binary is installed on all four nodes. Node1's
+interactive monitor is launched manually; the node2–node4 telemetry agents
 continue on their existing v44 process until their next supervisor restart.

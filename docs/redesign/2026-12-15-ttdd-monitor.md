@@ -18,7 +18,9 @@ The monitor has two switchable views:
   use 20-cell bars with a temporary 20 tok/s maximum and the real numeric tok/s
   rate at the right (or `0` when idle). Each gauge has 20
   cells (filled count is ceil(ratio × 20)), no brackets, and a right-aligned
-  integer percentage; CPU/GPU/ANE power readouts are not displayed.
+  integer percentage; CPU/GPU/ANE power readouts are not displayed. Below the
+  four cards are two full-width rolling-usage lines: one for the 365/12-day
+  token totals and cache-hit percentage, and one for the Qwen3.8 Flash cost.
 - **HISTORY**: a large vertical-bar chart of the last five minutes for one
   selected 100%-ceiling metric per node, with a current-values summary line and
   the same text readouts. Keys `1`–`7` select P-CPU, E-CPU, GPU, TB4Net, SSD,
@@ -65,13 +67,39 @@ another. With the monochrome theme active, neon frames contain only foreground
 `#39FF14`; no `SGR 2`, `SGR 4`, or `SGR 58` remains.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v45`, with
-the live dot, `N/4 ONLINE` and poll interval at the right; the second rule
-carries `NODE`, `TRANSPORT`, `HISTORY`, `TB4 MAX` and `SSD MAX`. The footer
-shows `[n] Now  [h] 5m History  [r] Reset  [q] Quit  [t] Theme` and
-`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v45`. The
+or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v47`, with
+the live dot, `N/4 ONLINE` and poll interval at the right. The former
+`NODE`/`TRANSPORT`/`HISTORY`/`TB4 MAX`/`SSD MAX` subheader and its rule were
+removed in v46, so the four cards start directly below the title rule and their
+two panel rows move up two lines. The footer shows
+`[n] Now  [h] 5m History  [r] Reset  [q] Quit  [t] Theme` and
+`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v47`. The
 per-node agent supervisors use a loopback SSH launch (not telemetry); that
 workaround is described below.
+
+## Rolling token and cost lines
+
+TTDD rank 0 persists each billable request in `ttdd-usage.jsonl` under the
+metrics/run directory and rewrites `ttdd-usage-monthly.json` once per second.
+The summary covers a rolling `365/12`-day window: on every timer tick, old
+requests fall out, the totals are recomputed, and the JSON is atomically
+replaced. The same ledger now backs `/v1/usage`, so a restart keeps the retained
+window. `--usage-file PATH` overrides the default local summary lookup.
+
+The monitor renders two lines below the four cards:
+
+```text
+TOKENS (365/12d)  Total N  Cache hit P%  Input N  Output N  Cache read N  Cache write N
+COST (USD)        Total $N  Input $N  Output $N  Cache read $N  Cache write $N
+```
+
+`Cache hit` is `cache_read_tokens / (input_tokens + cache_read_tokens +
+cache_write_tokens)`, rounded to a whole percent. The cost rates are Qwen3.8
+Flash per 1M tokens: input $0.150, output $0.470, cache read $0.016 (implicit
+and explicit reads share the rate), and cache write $0.200 (explicit cache
+creation). No historical per-request usage existed before this deployment, so
+the rolling window starts with the first persisted request. The monitor reads
+the local summary, not the HTTP service, preserving the raw-L2 telemetry path.
 
 ## Node latency instead of per-card ONLINE
 
@@ -222,8 +250,8 @@ tools/build_ttdd_monitor.sh
 
 That script increments `MonitorVersion.current` before compiling and verifies
 `ttdd-monitor --version`. A bare `swift build --product ttdd-monitor` is not the
-supported path: it would silently ship a stale `vNN`. This build is `v45`:
-`v19` was the last pre-refresh build, and the 26 monitor revisions since then
+supported path: it would silently ship a stale `vNN`. This build is `v47`:
+`v19` was the last pre-refresh build, and the 28 monitor revisions since then
 advance it one per build.
 
 Install on the nodes as `~/Downloads/TTDD/bin/ttdd-monitor`. The agents on
@@ -250,10 +278,11 @@ Useful options:
 | `--ssd-max-gb-s N` | `1.5` | SSD read ceiling for the % gauge |
 | `--ane-max-gb-s N` | `64` | ANE bandwidth fallback ceiling (only when PMP/power signals are absent) |
 | `--metrics-file PATH` | latest local `ttdd-rank*.metrics.json` | local TTDD overlay |
+| `--usage-file PATH` | latest local `ttdd-usage-monthly.json` | rolling monthly token/cost summary |
 | `--once` | off | print one colored frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
-| `--version` | — | print `TTDD Monitor v45` and exit |
+| `--version` | — | print `TTDD Monitor v47` and exit |
 | `--no-color` | off | strip all ANSI color/background styling |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 

@@ -229,6 +229,6 @@ directly.
 
 ## Verification
 
-- `APIFeaturesTests` now has 50 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds, cache breakpoints including non-terminal tool-use blocks, vector-store/file_search and web-search tests).
-- Expanded focused regression suite on node1: 291 tests passed, 0 failures.
+- `APIFeaturesTests` now has 52 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds, cache breakpoints including non-terminal tool-use blocks, vector-store/file_search and web-search tests).
+- Expanded focused regression suite on node1: 293 tests passed, 0 failures.
 - SwiftLint clean.

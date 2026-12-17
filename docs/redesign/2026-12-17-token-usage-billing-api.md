@@ -106,13 +106,16 @@ are included when the upstream JSON or SSE response reports usage. Direct
 when upstream reports usage. Qwen Cloud helper calls made internally by local
 vector-store search and local web-search retrieval are not included.
 
-## Limitations
+## Persistence and rolling retention
 
-The ledger is process-local and in memory. A TTDD restart clears the totals and
-records. Billing clients should poll with `after`/`latest_sequence` and persist
-records externally; the per-response usage fields remain the per-response
-source of truth. There is no server-side persistence, reset, or client/API-key
-scoping in this iteration.
+Rank 0 appends each billable record to `<metrics-dir>/ttdd-usage.jsonl` and
+atomically rewrites `<metrics-dir>/ttdd-usage-monthly.json` every second. The
+ledger and API retain a rolling `365/12`-day window; records older than that
+fall out of the totals, query results, and the monitor summary. A restart
+reloads the retained window and continues the record sequence. The summary
+file is consumed by `ttdd-monitor` for its token, cache-hit, and cost lines.
+There is still no reset API or client/API-key scoping. The per-response usage
+fields remain the per-response source of truth.
 
 ## Implementation
 
@@ -130,7 +133,7 @@ scoping in this iteration.
 
 ## Verification (node1)
 
-- `APIFeaturesTests`: 50 tests, including usage-API shape, cumulative totals,
+- `APIFeaturesTests`: 52 tests, including usage-API shape, cumulative totals,
   per-record lookup, cursor/limit/time filtering, disjoint Anthropic input,
   cache details in Chat/Responses, and threshold-compaction aggregation.
 - `QwenCloudGatewayTests`: 20 tests, including non-stream cloud usage, SSE
@@ -138,7 +141,7 @@ scoping in this iteration.
 - `DistributedModelRunnerTests`: 28 tests, including the prefix-segment
   finalization regression exposed by the live cache test. Prefix-cache TTL
   refresh/expiry is covered in `DistributedBackendTests`.
-- Expanded focused suite: **291 tests passed**, 0 failures; SwiftLint clean.
+- Expanded focused suite: **293 tests passed**, 0 failures; SwiftLint clean.
 
 Deployment and live verification are recorded in
 [token usage/billing API deployment](2026-12-17-token-usage-billing-api-deployment.md).
