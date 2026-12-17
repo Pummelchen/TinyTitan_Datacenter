@@ -376,15 +376,15 @@ enum MonitorRenderer {
             ? Int((Double(usage.cacheReadTokens) / Double(totalInput) * 100.0).rounded())
             : 0
         let tokenLine = "TOKENS (365/12d)  Total \(groupedInteger(usage.totalTokens))"
-            + "  Cache hit \(cacheHitPercent)%"
+            + "  Cache Hit \(cacheHitPercent)%"
             + "  Input \(groupedInteger(usage.inputTokens))"
             + "  Output \(groupedInteger(usage.outputTokens))"
-            + "  Cache read \(groupedInteger(usage.cacheReadTokens))"
-            + "  Cache write \(groupedInteger(usage.cacheWriteTokens))"
+            + "  Cache Read \(groupedInteger(usage.cacheReadTokens))"
+            + "  Cache Write \(groupedInteger(usage.cacheWriteTokens))"
         let cost = usage.allocatedCostCents(pricing)
         let costLine = String(
             format: "COST (USD)        Total $%.2f  Input $%.2f  Output $%.2f"
-                + "  Cache read $%.2f  Cache write $%.2f",
+                + "  Cache Read $%.2f  Cache Write $%.2f",
             Double(cost.total) / 100.0, Double(cost.input) / 100.0,
             Double(cost.output) / 100.0, Double(cost.cacheRead) / 100.0,
             Double(cost.cacheWrite) / 100.0)

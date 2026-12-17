@@ -103,7 +103,7 @@ Live checks after redeploying `ae9ef033…`:
 - `/ready` returned HTTP 200 and the binary hash on all four nodes matches the
   receipt.
 
-### Rolling monthly usage and monitor v46/v47/v48/v49
+### Rolling monthly usage and monitor v46/v47/v48/v49/v50
 Rank 0 now appends billable requests to `ttdd-usage.jsonl` and atomically
 rewrites `ttdd-usage-monthly.json` under the metrics/run directory every second.
 The ledger and `/v1/usage` retain a rolling `365/12`-day window; a background
@@ -113,21 +113,21 @@ restart (`request_count=1`, `input_tokens=1`, `output_tokens=2`,
 `cache_write_tokens=16`) and the summary's `window_days` was
 `30.416666666666668`.
 
-`ttdd-monitor` v49 was built with `tools/build_ttdd_monitor.sh`
-(SHA-256 `45b27e89698e0e9c477b1978a11ae6f5866af4283ffb1b3cccdefeab9523cedb`).
+`ttdd-monitor` v50 was built with `tools/build_ttdd_monitor.sh`
+(SHA-256 `98e49c6d0fb7e1170ec04117a3e523cce71aeed3464db03e285019b8a25057fe`).
 The old `NODE`/`TRANSPORT`/`HISTORY`/`TB4 MAX`/`SSD MAX` subheader and its rule
 were removed, so the four cards move up two lines; their card height remains 15
 rows with eleven content rows. Below the cards are two full-width lines for the
 rolling `365/12`-day token totals (including cache hit) and the Qwen3.8 Flash
 cost. Cost rates per 1M tokens are input $0.150, output $0.470, cache read
 $0.016 (implicit and explicit reads share the rate), and cache write $0.200.
-`Cache hit` is cache-read tokens divided by total input tokens.
+`Cache Hit` is cache-read tokens divided by total input tokens.
 
 A synthetic summary at 134×38 rendered
-`TOKENS (365/12d)  Total 1,860,490  Cache hit 21%  Input 1,234,567  Output 234,567  Cache read 345,678  Cache write 45,678`
-and `COST (USD)  Total $0.31  Input $0.18  Output $0.11  Cache read $0.01  Cache write $0.01`. v48/v49 format all dollar amounts to two decimal places (`$0.00`); component cents are allocated to sum to the total. Live usage after a repeated prompt
+`TOKENS (365/12d)  Total 1,860,490  Cache Hit 21%  Input 1,234,567  Output 234,567  Cache Read 345,678  Cache Write 45,678`
+and `COST (USD)  Total $0.31  Input $0.18  Output $0.11  Cache Read $0.01  Cache Write $0.01`. v48–v50 format all dollar amounts to two decimal places (`$0.00`); component cents are allocated to sum to the total. v50 normalizes the labels to `Cache Hit`, `Cache Read`, and `Cache Write`. Live usage after a repeated prompt
 reported `cache_read_tokens=16` out of 51 total input tokens, so the monitor
-showed `Cache hit 31%`; the summary's `generated_at` advanced once per second.
+showed `Cache Hit 31%`; the summary's `generated_at` advanced once per second.
 No historical per-request usage existed before this deployment, so the rolling
 window starts with the first persisted request.
 
@@ -142,12 +142,13 @@ window starts with the first persisted request.
 - Expanded focused suite on node1: **293 tests passed**, 0 failures.
 - SwiftLint clean; release build receipt generated.
 
-The `ttdd-monitor` binary is v49 (SHA-256
-`45b27e89698e0e9c477b1978a11ae6f5866af4283ffb1b3cccdefeab9523cedb`). The
+The `ttdd-monitor` binary is v50 (SHA-256
+`98e49c6d0fb7e1170ec04117a3e523cce71aeed3464db03e285019b8a25057fe`). The
 earlier v45 layout change raised the card grid and separated Cluster Prefill;
 v46 removed the subheader/rule and added the rolling token/cost lines; v47 added
-the cache-hit percentage; v48/v49 format cost to two decimal places and allocate
-component cents so the displayed components sum to the rounded total. The
+the cache-hit percentage; v48–v50 format cost to two decimal places and allocate
+component cents so the displayed components sum to the rounded total; v50 fixes
+the `Cache Hit`/`Cache Read`/`Cache Write` label casing. The
 binary is installed on all four nodes. Node1's interactive monitor is launched
 manually; the node2–node4 telemetry agents continue on their existing v44
 process until their next supervisor restart.
