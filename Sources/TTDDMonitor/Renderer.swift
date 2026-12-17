@@ -251,8 +251,8 @@ enum MonitorRenderer {
             panel(for: 3, height: bottomHeight, width: rightWidth),
             height: bottomHeight
         ))
-        lines.append(contentsOf: monthlyUsageLines(usage: monthlyUsage, width: width))
         lines.append("")
+        lines.append(contentsOf: monthlyUsageLines(usage: monthlyUsage, width: width))
         lines.append("")
         lines.append(rule)
         lines.append(footer)
