@@ -763,6 +763,29 @@ extension OpenAIClusterRouter {
         return containsJSONKey(object, "cache_control") ? true : nil
     }
 
+    private static let imageCacheMarker = "<|vision_start|><|image_pad|><|vision_end|>"
+    private static let videoCacheMarker = "<|vision_start|><|video_pad|><|vision_end|>"
+
+    private static func promptCacheBreakpointText(for part: [String: Any]) -> String? {
+        if let text = part["text"] as? String, !text.isEmpty { return text }
+        if part["video_url"] != nil || part["type"] as? String == "input_video" {
+            return videoCacheMarker
+        }
+        if part["image_url"] != nil || part["type"] as? String == "input_image" {
+            return imageCacheMarker
+        }
+        if part["file_data"] != nil || part["file_url"] != nil || part["file_id"] != nil
+            || part["type"] as? String == "input_file"
+        {
+            let filename = (part["filename"] as? String)?.lowercased() ?? ""
+            if ["mp4", "mov", "webm", "m4v"].contains(where: { filename.hasSuffix($0) }) {
+                return videoCacheMarker
+            }
+            return imageCacheMarker
+        }
+        return nil
+    }
+
     static func openAIPromptCacheBreakpointTexts(body: Data) -> [String] {
         guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         else { return [] }
@@ -772,7 +795,7 @@ extension OpenAIClusterRouter {
             for part in parts {
                 guard let breakpoint = part["prompt_cache_breakpoint"],
                     !(breakpoint is NSNull),
-                    let text = part["text"] as? String, !text.isEmpty
+                    let text = promptCacheBreakpointText(for: part)
                 else { continue }
                 texts.append(text)
             }
@@ -795,7 +818,7 @@ extension OpenAIClusterRouter {
             for part in content {
                 guard let breakpoint = part["prompt_cache_breakpoint"],
                     !(breakpoint is NSNull),
-                    let text = part["text"] as? String, !text.isEmpty
+                    let text = promptCacheBreakpointText(for: part)
                 else { continue }
                 texts.append(text)
             }
@@ -844,6 +867,10 @@ extension OpenAIClusterRouter {
                     texts.append(content)
                 } else if let nested = block["content"] as? [[String: Any]] {
                     collectBlocks(nested)
+                } else if let type = block["type"] as? String,
+                    type == "image" || type == "document"
+                {
+                    texts.append(imageCacheMarker)
                 }
             }
         }

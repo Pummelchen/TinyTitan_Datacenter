@@ -1398,6 +1398,40 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertEqual(capturedPositions, [9])
     }
 
+    func testPromptCacheBreakpointSupportsImageAndDocumentMarkers() throws {
+        let marker = "<|vision_start|><|image_pad|><|vision_end|>"
+        let responses = Data(
+            """
+            {"input":[{"role":"user","content":[{
+              "type":"input_image","image_url":"data:image/png;base64,AAAA",
+              "prompt_cache_breakpoint":{"mode":"explicit"}
+            }]}]}
+            """.utf8)
+        XCTAssertEqual(
+            OpenAIClusterRouter.openAIPromptCacheBreakpointTexts(body: responses),
+            [marker])
+        let chat = Data(
+            """
+            {"messages":[{"role":"user","content":[{
+              "type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"},
+              "prompt_cache_breakpoint":{"mode":"explicit"}
+            }]}]}
+            """.utf8)
+        XCTAssertEqual(
+            OpenAIClusterRouter.openAIChatPromptCacheBreakpointTexts(body: chat),
+            [marker])
+        let anthropic = Data(
+            """
+            {"messages":[{"role":"user","content":[{
+              "type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"},
+              "cache_control":{"type":"ephemeral"}
+            }]}]}
+            """.utf8)
+        XCTAssertEqual(
+            OpenAIClusterRouter.anthropicPromptCacheBreakpointTexts(body: anthropic),
+            [marker])
+    }
+
     func testMultipartParserFindsFileAndFields() throws {
         let boundary = "----ttdd-boundary"
         var body = Data()
