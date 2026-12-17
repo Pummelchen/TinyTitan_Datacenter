@@ -382,8 +382,8 @@ enum MonitorRenderer {
             + "  Cache read \(groupedInteger(usage.cacheReadTokens))"
             + "  Cache write \(groupedInteger(usage.cacheWriteTokens))"
         let costLine = String(
-            format: "COST (USD)        Total $%.6f  Input $%.6f  Output $%.6f"
-                + "  Cache read $%.6f  Cache write $%.6f",
+            format: "COST (USD)        Total $%.2f  Input $%.2f  Output $%.2f"
+                + "  Cache read $%.2f  Cache write $%.2f",
             usage.totalCost(pricing), usage.inputCost(pricing),
             usage.outputCost(pricing), usage.cacheReadCost(pricing),
             usage.cacheWriteCost(pricing))
