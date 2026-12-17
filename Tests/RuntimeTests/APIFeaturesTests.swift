@@ -561,6 +561,81 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertEqual(assistants.last?.reasoningContent, "new thought")
     }
 
+    func testAnthropicCompactionReturnsSignedBlockAndIterationUsage() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("compact summary text", 7, 4) })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":256,
+             "system":"You are a coding assistant.",
+             "messages":[{"role":"user","content":"summarize this conversation"}],
+             "compaction":{"type":"summarize"}}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            headers: [
+                "anthropic-version": "2026-10-21",
+                "anthropic-beta": "compact-2026-09-04"
+            ])
+        XCTAssertEqual(
+            response.statusCode, 200, String(data: response.body, encoding: .utf8) ?? "")
+        let object = try object(response)
+        XCTAssertEqual(object["stop_reason"] as? String, "compaction")
+        let content = try XCTUnwrap(object["content"] as? [[String: Any]])
+        XCTAssertEqual(content.first?["type"] as? String, "compaction")
+        XCTAssertEqual(content.first?["content"] as? String, "compact summary text")
+        let signature = try XCTUnwrap(content.first?["signature"] as? String)
+        XCTAssertTrue(
+            AnthropicCompactionSignature.isValid(
+                signature, content: "compact summary text"))
+        let usage = try XCTUnwrap(object["usage"] as? [String: Any])
+        XCTAssertEqual(usage["input_tokens"] as? Int, 0)
+        XCTAssertEqual(usage["output_tokens"] as? Int, 0)
+        let iterations = try XCTUnwrap(usage["iterations"] as? [[String: Any]])
+        XCTAssertEqual(iterations.first?["type"] as? String, "compaction")
+        XCTAssertEqual(iterations.first?["input_tokens"] as? Int, 7)
+        XCTAssertEqual(iterations.first?["output_tokens"] as? Int, 4)
+
+        let missingBeta = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            headers: ["anthropic-version": "2026-10-21"])
+        XCTAssertEqual(missingBeta.statusCode, 400)
+    }
+
+    func testAnthropicCompactionBlockCanContinueConversation() throws {
+        let summary = "compact summary text"
+        let signature = AnthropicCompactionSignature.sign(summary)
+        var capturedMessages: [OpenAIChatMessage] = []
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, _ in
+                capturedMessages = messages
+                return messages.map(\.content).joined(separator: "\n")
+            },
+            generateText: { _, _ in ("continued", 4, 2) })
+        router.countPromptTokens = { max(1, $0.count / 4) }
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":32,
+             "messages":[
+               {"role":"assistant","content":[
+                 {"type":"compaction","content":"\(summary)",
+                  "signature":"\(signature)"}]},
+               {"role":"user","content":"next question"}
+             ]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            headers: [
+                "anthropic-version": "2026-10-21",
+                "anthropic-beta": "compact-2026-09-04"
+            ])
+        XCTAssertEqual(
+            response.statusCode, 200, String(data: response.body, encoding: .utf8) ?? "")
+        XCTAssertTrue(capturedMessages.contains { $0.content.contains(summary) })
+    }
+
     func testAnthropicToolSearchExecutesSearchRoundAndReturnsServerBlocks() throws {
         var capturedToolSets: [[String]] = []
         var generated = 0

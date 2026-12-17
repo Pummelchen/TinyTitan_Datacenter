@@ -440,6 +440,24 @@ private final class OpenAIAnthropicSSEStream {
         }
     }
 
+    /// Compaction blocks arrive whole: one content_block_start with the full
+    /// block, then content_block_stop, and no deltas.
+    func emitCompaction(content: String, signature: String) throws {
+        try startIfNeeded()
+        let index = nextBlockIndex
+        nextBlockIndex += 1
+        try send(
+            "content_block_start",
+            [
+                "index": index,
+                "content_block": [
+                    "type": "compaction", "content": content,
+                    "signature": signature
+                ]
+            ])
+        try send("content_block_stop", ["index": index])
+    }
+
     private static func fragments(_ value: String, size: Int) -> [String] {
         var result: [String] = []
         var index = value.startIndex
@@ -452,18 +470,23 @@ private final class OpenAIAnthropicSSEStream {
         return result
     }
 
-    func complete(stopReason: String, inputTokens: Int, outputTokens: Int) throws {
+    func complete(
+        stopReason: String, inputTokens: Int, outputTokens: Int,
+        iterations: [[String: Any]]? = nil
+    ) throws {
         try startIfNeeded()
+        var usage: [String: Any] = [
+            "input_tokens": inputTokens,
+            "output_tokens": outputTokens,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0
+        ]
+        if let iterations { usage["iterations"] = iterations }
         try send(
             "message_delta",
             [
                 "delta": ["stop_reason": stopReason, "stop_sequence": NSNull()],
-                "usage": [
-                    "input_tokens": inputTokens,
-                    "output_tokens": outputTokens,
-                    "cache_creation_input_tokens": 0,
-                    "cache_read_input_tokens": 0
-                ]
+                "usage": usage
             ])
         try send("message_stop", [:])
     }
@@ -495,6 +518,7 @@ extension OpenAIClusterRouter {
         case emptyMedia
         case remoteFetchFailed(String)
         case invalidThinkingSignature
+        case invalidCompactionSignature
         case unsupportedMedia
         case missingMediaSource
     }
@@ -601,6 +625,8 @@ extension OpenAIClusterRouter {
                 return "remote media URL fetch failed: \(detail)"
             case .invalidThinkingSignature:
                 return "thinking signature verification failed"
+            case .invalidCompactionSignature:
+                return "compaction signature verification failed"
             default:
                 return "unsupported or invalid media input"
             }
@@ -2344,6 +2370,9 @@ extension OpenAIClusterRouter {
         struct ThinkingConfig: Decodable {
             let type: String?
         }
+        struct CompactionConfig: Decodable {
+            let type: String?
+        }
         struct ThreadConfig: Decodable {
             let type: String?
             let previousMessageID: String?
@@ -2365,6 +2394,7 @@ extension OpenAIClusterRouter {
         let tools: [SendableJSON]?
         let toolChoice: SendableJSON?
         let contextManagement: SendableJSON?
+        let compaction: CompactionConfig?
         let thread: ThreadConfig?
 
         enum CodingKeys: String, CodingKey {
@@ -2378,6 +2408,7 @@ extension OpenAIClusterRouter {
             case tools
             case toolChoice = "tool_choice"
             case contextManagement = "context_management"
+            case compaction
             case thread
         }
     }
@@ -2628,6 +2659,11 @@ extension OpenAIClusterRouter {
                         OpenAIChatMessage(
                             role: "tool", content: text, attachments: result.1,
                             toolCallID: block.toolUseID))
+                } else if block.type == "compaction" {
+                    try appendAnthropicTextBlocks(pending, role: "user", to: &messages)
+                    pending.removeAll()
+                    let summary = try anthropicCompactionSummary(block)
+                    messages.append(OpenAIChatMessage(role: "assistant", content: summary))
                 } else {
                     pending.append(block)
                 }
@@ -2666,6 +2702,9 @@ extension OpenAIClusterRouter {
                     if let thinking = block.thinking, !thinking.isEmpty {
                         thoughts.append(thinking)
                     }
+                case "compaction":
+                    let summary = try anthropicCompactionSummary(block)
+                    text += summary
                 case "redacted_thinking":
                     // The ciphertext cannot be decoded by TTDD, but keeping a
                     // stable marker preserves the fact that this turn contained
@@ -2699,6 +2738,18 @@ extension OpenAIClusterRouter {
                     reasoningContent: thoughts.isEmpty ? nil : thoughts.joined(separator: "\n\n"),
                     toolCalls: calls.isEmpty ? nil : calls))
         }
+    }
+
+    private func anthropicCompactionSummary(
+        _ block: AnthropicRequest.Content
+    ) throws -> String {
+        guard case .text(let summary)? = block.content,
+            let signature = block.signature, !signature.isEmpty,
+            AnthropicCompactionSignature.isValid(signature, content: summary)
+        else {
+            throw ProtocolMediaError.invalidCompactionSignature
+        }
+        return summary
     }
 
     func handleAnthropicMessages(
@@ -2787,6 +2838,69 @@ extension OpenAIClusterRouter {
                 return anthropicError(
                     "thread.type must be 'create' or 'continue'")
             }
+        }
+        let compactionBetas =
+            headers["anthropic-beta"]?
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? []
+        let hasCompactionBeta = compactionBetas.contains("compact-2026-09-04")
+        var compactionBlockCount = 0
+        var firstMessageStartsWithCompaction = false
+        for (messageIndex, message) in request.messages.enumerated() {
+            guard case .blocks(let blocks) = message.content else { continue }
+            for (blockIndex, block) in blocks.enumerated() where block.type == "compaction" {
+                compactionBlockCount += 1
+                if messageIndex == 0, blockIndex == 0 {
+                    firstMessageStartsWithCompaction = true
+                }
+            }
+        }
+        if compactionBlockCount > 0 {
+            guard hasCompactionBeta else {
+                return anthropicError(
+                    "compaction blocks require the compact-2026-09-04 beta header")
+            }
+            guard compactionBlockCount == 1 else {
+                return anthropicError(
+                    "messages may contain exactly one compaction block")
+            }
+            guard firstMessageStartsWithCompaction else {
+                return anthropicError(
+                    "compaction_block_misplaced: the compaction block must come first")
+            }
+        }
+        if let compaction = request.compaction {
+            guard hasCompactionBeta else {
+                return anthropicError(
+                    "compaction requires the compact-2026-09-04 beta header")
+            }
+            guard compaction.type?.lowercased() == "summarize" else {
+                return anthropicError("compaction.type must be 'summarize'")
+            }
+            guard request.contextManagement == nil else {
+                return anthropicError(
+                    "compaction cannot be combined with context_management")
+            }
+            guard (request.stopSequences ?? []).isEmpty else {
+                return anthropicError("stop_sequences cannot be combined with compaction")
+            }
+            guard request.outputConfig?.format == nil else {
+                return anthropicError(
+                    "structured output cannot be combined with compaction")
+            }
+            let incompatibleToolChoice =
+                request.toolChoice?.stringValue.map { ["any", "tool"].contains($0) }
+                ?? request.toolChoice?.objectValue?["type"]?.stringValue.map {
+                    ["any", "tool"].contains($0)
+                }
+                ?? false
+            if incompatibleToolChoice {
+                return anthropicError(
+                    "tool_choice any/tool cannot be combined with compaction")
+            }
+            return handleAnthropicCompaction(
+                body: effectiveBody, request: request, headers: headers,
+                streamEventWriter: streamEventWriter)
         }
         if allowToolSearch, request.thread == nil,
             let searched = handleAnthropicToolSearchLoop(
@@ -3200,6 +3314,101 @@ extension OpenAIClusterRouter {
         return jsonResponse(message)
     }
 
+
+
+    private func handleAnthropicCompaction(
+        body: Data, request: AnthropicRequest, headers: [String: String],
+        streamEventWriter: ((Data) throws -> Void)?
+    ) -> OpenAIHTTPResponse {
+        guard var raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else {
+            return anthropicError("invalid Anthropic compaction request JSON")
+        }
+        let instruction =
+            "Summarize the conversation so far so it can replace the summarized messages. Preserve the user's goals, decisions, constraints, important code and file paths, tool results, and open tasks. Do not answer the latest user request; output only the summary."
+        if let system = raw["system"] as? String {
+            raw["system"] = system + "\n\n" + instruction
+        } else if var blocks = raw["system"] as? [[String: Any]] {
+            blocks.append(["type": "text", "text": instruction])
+            raw["system"] = blocks
+        } else {
+            raw["system"] = instruction
+        }
+        raw.removeValue(forKey: "compaction")
+        raw.removeValue(forKey: "context_management")
+        raw.removeValue(forKey: "stop_sequences")
+        raw.removeValue(forKey: "thread")
+        raw["stream"] = false
+        if let tools = raw["tools"] as? [Any], !tools.isEmpty {
+            raw["tool_choice"] = ["type": "none"]
+        } else {
+            raw.removeValue(forKey: "tool_choice")
+        }
+        guard JSONSerialization.isValidJSONObject(raw),
+            let modifiedBody = try? JSONSerialization.data(
+                withJSONObject: raw, options: [.sortedKeys])
+        else {
+            return anthropicError("unable to encode the compaction request")
+        }
+        let normal = handleAnthropicMessages(
+            body: modifiedBody, streamEventWriter: nil, headers: headers,
+            allowToolSearch: false)
+        guard normal.statusCode == 200,
+            let object = try? JSONSerialization.jsonObject(with: normal.body)
+                as? [String: Any]
+        else { return normal }
+        let blocks = object["content"] as? [[String: Any]] ?? []
+        let summary = blocks.compactMap { block -> String? in
+            guard (block["type"] as? String) == "text" else { return nil }
+            return block["text"] as? String
+        }.joined()
+        guard !summary.isEmpty else {
+            return anthropicError(
+                "compaction produced no summary", type: "api_error", status: 500,
+                statusText: "Internal Server Error")
+        }
+        let usage = object["usage"] as? [String: Any] ?? [:]
+        let inputTokens = usage["input_tokens"] as? Int ?? 0
+        let outputTokens = usage["output_tokens"] as? Int ?? 0
+        let iterations: [[String: Any]] = [[
+            "type": "compaction", "input_tokens": inputTokens,
+            "output_tokens": outputTokens
+        ]]
+        let signature = AnthropicCompactionSignature.sign(summary)
+        let messageID =
+            object["id"] as? String
+            ?? "msg_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let resolvedModel = object["model"] as? String ?? request.model ?? modelID
+        if request.stream == true, let streamEventWriter {
+            let sse = OpenAIAnthropicSSEStream(
+                messageID: messageID, modelID: resolvedModel, writer: streamEventWriter)
+            do {
+                try sse.emitCompaction(content: summary, signature: signature)
+                try sse.complete(
+                    stopReason: "compaction", inputTokens: 0, outputTokens: 0,
+                    iterations: iterations)
+            } catch {
+                return OpenAIHTTPResponse(
+                    statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                    body: sse.body)
+            }
+            return OpenAIHTTPResponse(
+                statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                body: sse.body)
+        }
+        let message: [String: Any] = [
+            "id": messageID, "type": "message", "role": "assistant",
+            "model": resolvedModel,
+            "content": [[
+                "type": "compaction", "content": summary, "signature": signature
+            ]],
+            "stop_reason": "compaction", "stop_sequence": NSNull(),
+            "usage": [
+                "input_tokens": 0, "output_tokens": 0, "iterations": iterations
+            ]
+        ]
+        return jsonResponse(message)
+    }
 
     // MARK: - Anthropic server-side tool search
 

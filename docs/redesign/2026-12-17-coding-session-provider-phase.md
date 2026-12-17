@@ -60,6 +60,17 @@ Anthropic `context_management` edits are applied before generation:
 - the `context-management-2025-06-27` beta header is required when
   `context_management` is supplied.
 
+### Anthropic on-demand compaction
+`"compaction": {"type": "summarize"}` is implemented with the
+`compact-2026-09-04` beta header. The conversation is summarized through the
+normal local generation path with a summarization instruction and tool calls
+disabled; the response is a single signed `compaction` content block with
+`stop_reason: "compaction"` and usage under `usage.iterations`. Streaming sends
+the block whole as `content_block_start`/`content_block_stop`. Incoming
+compaction blocks must be first, signed and unique; their summary is included in
+later turns. Context editing, stop sequences, structured output and forced
+tool choice are rejected on compaction requests.
+
 ### Already provided by the opt-in gateway
 Qwen Cloud's hosted web-search/extraction and cloud-model requests are already
 forwarded by the existing gateway. Image generation and embeddings now have
@@ -70,7 +81,8 @@ directly.
 
 - OpenAI Responses compaction/context management and standalone
   `/v1/responses/compact`.
-- Anthropic compaction (context editing is now implemented).
+- Anthropic threshold/background compaction strategies (on-demand compaction is
+  now implemented).
 - Exact prompt-cache breakpoint positions (TTL is now enforced, but the local
   snapshot still caches the whole prompt minus the final token rather than
   multiple breakpoint-bounded prefixes).
@@ -82,6 +94,6 @@ local image or embedding models, which the current 8 GiB nodes do not have.
 
 ## Verification
 
-- `APIFeaturesTests` now has 22 tests (background/cancel and two context-editing tests).
-- Focused regression suite on node1: 231 tests passed, 0 failures.
+- `APIFeaturesTests` now has 24 tests (background/cancel, two context-editing tests and two compaction tests).
+- Focused regression suite on node1: 233 tests passed, 0 failures.
 - SwiftLint clean.
