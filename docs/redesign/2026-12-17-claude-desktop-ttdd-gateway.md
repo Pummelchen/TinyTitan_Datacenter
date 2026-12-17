@@ -1,0 +1,169 @@
+# Claude for Mac -> TTDD gateway on the MacBook
+
+Status: configured on the MacBook against Claude Desktop 19.28495.1. The live
+TTDD ranks were **not** restarted or redeployed for this work; they remain on the
+`006718e8` build. The Claude app and the two MacBook launch agents are running.
+
+## Result
+
+Claude Desktop is in third-party inference mode (the separate `Claude-3p`
+profile) with one model entry:
+
+- Model route sent to the gateway: `claude-sonnet-4-6`
+- Display label: `Qwen3.8 Flash Next (TTDD)`
+- TTDD model actually invoked: `qwen3.8-flash-next`
+- App effort: low / medium / high / max (Max is passed to TTDD as `xhigh`)
+- Health state: `provider_answered_a_test`
+- Model discovery: off; picker is built from `inferenceModels` (`picker = 1`)
+
+The Claude-facing name must look like an Anthropic model. Claude Desktop
+rejected `qwen3.8-flash-next` with:
+
+```text
+inferenceModels: "qwen3.8-flash-next" is not an Anthropic model and was removed
+from the list — expected a gateway model route referencing an Anthropic model
+(e.g. claude-sonnet-5, anthropic/claude-*). Name routes to match the underlying
+model.
+```
+
+Therefore a loopback bridge translates the model route while TTDD itself
+continues to serve its configured model ID. No TTDD code change is required.
+
+## Topology
+
+```text
+Claude Desktop (Claude-3p profile)
+  -> http://127.0.0.1:18081   node bridge (Claude model route -> qwen3.8-flash-next)
+  -> http://127.0.0.1:18080   SSH local-forward LaunchAgent
+  -> node1:8080               live ttdd
+```
+
+Both local listeners bind loopback only. The bridge is:
+
+- Source: [tools/claude_desktop_gateway_proxy.js](../../tools/claude_desktop_gateway_proxy.js)
+- Installed copy: `~/Library/Application Support/TTDD/claude-desktop-gateway-proxy.js`
+- Run by `~/Library/LaunchAgents/com.pummelchen.ttdd-claude-proxy.plist`
+- Tunnel run by `~/Library/LaunchAgents/com.pummelchen.ttdd-claude-gateway.plist`
+
+The tunnel command is:
+
+```sh
+ssh -N -T \
+  -o BatchMode=yes -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+  -L 127.0.0.1:18080:127.0.0.1:8080 node1
+```
+
+Both LaunchAgents use `RunAtLoad` and `KeepAlive`. The bridge rebinds to
+loopback after a restart.
+
+## Claude Desktop local configuration
+
+The configuration is read from the macOS local third-party profile; Developer
+Mode was not needed to make the app consume it:
+
+- `~/Library/Application Support/Claude-3p/configLibrary/_meta.json`
+  - `{"appliedId":"00000000-0000-4000-8000-000000000114"}`
+- `~/Library/Application Support/Claude-3p/configLibrary/00000000-0000-4000-8000-000000000114.json`
+  - the active 3P configuration
+- `~/Library/Application Support/Claude-3p/claude_desktop_config.json`
+  - `deploymentMode: "3p"`
+
+The relevant configuration shape is:
+
+```json
+{
+  "inferenceProvider": "gateway",
+  "inferenceCredentialKind": "static",
+  "inferenceGatewayBaseUrl": "http://127.0.0.1:18081",
+  "inferenceGatewayApiKey": "ttdd-local",
+  "inferenceGatewayAuthScheme": "bearer",
+  "inferenceGatewayAutoModeServerChecks": false,
+  "disableDeploymentModeChooser": true,
+  "modelDiscoveryEnabled": false,
+  "inferenceModels": [
+    {
+      "name": "claude-sonnet-4-6",
+      "labelOverride": "Qwen3.8 Flash Next (TTDD)",
+      "behavesAs": "claude-sonnet-4-6",
+      "maxEffort": "max",
+      "anthropicFamilyTier": "sonnet",
+      "isFamilyDefault": true
+    }
+  ],
+  "defaultModelEffort": "high"
+}
+```
+
+The app replaces the API key value with its own macOS-keychain-sealed value
+(`__sealed__:v1:...`). The local key is only a non-secret placeholder because
+TTDD does not authenticate this loopback endpoint.
+
+## Bridge behavior
+
+- Rewrites the top-level JSON `model` field on POST requests to
+  `qwen3.8-flash-next`. The Claude app therefore keeps its recognised model
+  route while the backend sees its own model ID.
+- Relays every other method/path and preserves streaming SSE chunks without
+  buffering.
+- Handles `HEAD /` locally with 200 for the app's host probe.
+- The app probes a gateway with a one-message, `max_tokens: 1` request. The
+  bridge detects only that shape and returns a minimal valid Messages response
+  after checking TTDD `/ready`; it does not invoke a model for the probe. This
+  prevents a false "unreachable" while TTDD is doing a long prefill. Set
+  `TTDD_BRIDGE_STUB_HEALTH=0` in the LaunchAgent to forward the probe to the
+  model instead.
+- Logs only method, path, model rewrite, and status metadata (no prompts or
+  response bodies) to `~/Library/Logs/ttdd-claude-gateway-proxy.log`.
+
+## Verification performed
+
+1. Tunnel and bridge: `/ready` through `http://127.0.0.1:18081` returned 200.
+2. TTDD `/v1/models` through the tunnel returned the `qwen3.8-flash-next` model
+   with 262,144-token context and effort support including `xhigh`.
+3. `POST /v1/messages/count_tokens` through the bridge with
+   `"model":"claude-sonnet-4-6"` returned `{"input_tokens":53}`, and the bridge
+   log showed the rewrite to `qwen3.8-flash-next`.
+4. A local fake upstream test confirmed SSE pass-through and model rewrite
+   (`stream=true`, `max_tokens=32`, model changed at the upstream).
+5. Claude Desktop logs show:
+   - `[custom-3p] 3P mode active { provider: 'gateway' }`
+   - `Model discovery: off ...; picker = 1 (inferenceModels)`
+   - `ConfigHealth recomputed { state: 'provider_answered_a_test', provider: 'gateway' }`
+   - no `inferenceModels ... not an Anthropic model` warning on the final launch.
+
+Not exercised in this pass: an actual Claude Desktop chat turn against TTDD.
+The MacBook was configured while TTDD was busy with a 70,335-token prefill, so
+the real generation call was not forced. The bridge's token-count and streaming
+paths were verified independently.
+
+## Known limits
+
+- The app recognizes `claude-sonnet-4-6`, whose shipped runtime descriptor is a
+  1,000,000-token input context. TTDD advertises and supports 262,144 tokens.
+  Normal sessions below 262k work; a conversation that the app allows to grow
+  beyond that will be rejected by TTDD rather than auto-compacted by the app.
+- This is the separate `Claude-3p` profile. The standard Claude.ai account
+  profile, its chats, and its `mcpServers` configuration (including the local
+  Gitea MCP server) are not copied into `Claude-3p`. The standard profile was
+  left untouched.
+- `disableDeploymentModeChooser` removes the Claude.ai account choice from the
+  3P profile. To revert to the standard app, quit Claude and remove or rename
+  the `Claude-3p/configLibrary/_meta.json` and active profile file; the normal
+  `Claude` profile remains available. The two LaunchAgents can then be removed.
+
+## Re-check recipe
+
+```sh
+launchctl print gui/$(id -u)/com.pummelchen.ttdd-claude-gateway | grep -E 'state =|pid ='
+launchctl print gui/$(id -u)/com.pummelchen.ttdd-claude-proxy | grep -E 'state =|pid ='
+curl -sS http://127.0.0.1:18081/ready
+curl -sS -H 'anthropic-version: 2023-06-01' \
+  -H 'content-type: application/json' \
+  --data-binary '{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello"}]}' \
+  http://127.0.0.1:18081/v1/messages/count_tokens
+tail -20 "$HOME/Library/Logs/ttdd-claude-gateway-proxy.log"
+```
+
+TTDD's own Anthropic endpoint remains the direct target for non-Claude Desktop
+clients; OpenCode continues to use the local OpenAI-compatible provider.
