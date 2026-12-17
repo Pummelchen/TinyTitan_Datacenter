@@ -830,9 +830,13 @@ extension OpenAIClusterRouter {
     static func openAIPromptCacheTTL(body: Data) -> TimeInterval? {
         guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         else { return nil }
+        let options = object["prompt_cache_options"] as? [String: Any]
+        let requestTTL = promptCacheDuration(options?["ttl"])
         var candidates: [TimeInterval] = []
-        if let options = object["prompt_cache_options"] as? [String: Any] {
-            candidates.append(promptCacheDuration(options["ttl"]) ?? 1_800)
+        if let requestTTL {
+            candidates.append(requestTTL)
+        } else if options != nil {
+            candidates.append(1_800)
         }
         if let retention = object["prompt_cache_retention"] as? String {
             switch retention.lowercased() {
@@ -844,9 +848,9 @@ extension OpenAIClusterRouter {
         let breakpoints = jsonValues(forKey: "prompt_cache_breakpoint", in: object)
         for breakpoint in breakpoints {
             if let dictionary = breakpoint as? [String: Any] {
-                candidates.append(promptCacheDuration(dictionary["ttl"]) ?? 1_800)
+                candidates.append(promptCacheDuration(dictionary["ttl"]) ?? requestTTL ?? 1_800)
             } else {
-                candidates.append(1_800)
+                candidates.append(requestTTL ?? 1_800)
             }
         }
         return candidates.max()

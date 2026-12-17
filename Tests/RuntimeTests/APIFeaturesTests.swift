@@ -1471,6 +1471,11 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertEqual(
             OpenAIClusterRouter.openAIPromptCacheTTL(body: ttlBody),
             43_200)
+        let inheritedTTL = Data(
+            #"{"model":"qwen3.8-flash-next","input":[{"role":"user","content":[{"type":"input_text","text":"x","prompt_cache_breakpoint":{}}]}],"prompt_cache_options":{"mode":"explicit","ttl":"5s"}}"#.utf8)
+        XCTAssertEqual(
+            OpenAIClusterRouter.openAIPromptCacheTTL(body: inheritedTTL),
+            5)
         XCTAssertNil(
             OpenAIClusterRouter.openAIPromptCacheTTL(
                 body: Data(#"{"model":"qwen3.8-flash-next","input":"x"}"#.utf8)))
