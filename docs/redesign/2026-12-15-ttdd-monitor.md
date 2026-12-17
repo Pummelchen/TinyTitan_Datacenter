@@ -200,8 +200,8 @@ No external monitor such as macmon is invoked. The sampler is compiled into
 4 Hz. The fields cover state (`idle`, `prefill`, `decode`, `stalled`, `error`),
 prompt token count, actual newly-prefilled token count (cache-restored tokens
 excluded), decode token count, prefill and decode elapsed time and tokens/s,
-retry attempt, and last error. The cache-aware prefill count is supplied by the
-`9c2e7364` source fix; the running service picks it up after deployment. All four ranks write their own file;
+retry attempt, and last error. The cache-aware prefill count is supplied by the deployed
+`9c2e7364` fix. All four ranks write their own file;
 worker ranks get the same prefill/decode counts because the progress callbacks
 run on every rank.
 

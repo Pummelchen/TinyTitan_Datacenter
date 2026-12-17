@@ -3,15 +3,15 @@
 ## Deployed state
 
 All four nodes now run the `ttdd` release built from source commit
-`936d2328b91028f9681f343c17eb760108de3f2d`:
+`9c2e7364aba75d86dd73c13a846a4478c2dd30b6`:
 
 | Item | Value |
 |---|---|
-| Source commit | `936d2328` (`feat(usage): persist rolling monthly usage and show token/cost lines (monitor v46)`) |
-| Deployed binary SHA-256 | `44e2876e11792256b05ca467538d5dac26b24d61c2d504fb922b526154dc58a4` |
-| Binary size | 20,293,560 bytes |
-| Build receipt SHA-256 | `22bc0cfbbb1b9f57ee61711742edd8d6a6c9449a42c2ff36f40e24597fb3cf4b` |
-| Build log SHA-256 | `6d35b93750b55701f4f09952d31c177fe58bad0f7456f12157db2dc9c99a2ba3` |
+| Source commit | `9c2e7364` (`fix(metrics): exclude cache-restored tokens from prefill rate`) |
+| Deployed binary SHA-256 | `30655dd92c0c7e3df6597ce2bd8b14cc3b3aa02b1971ce2f1f31d7af54b86d67` |
+| Binary size | 20,294,184 bytes |
+| Build receipt SHA-256 | `a7003abe3f90ca1a1cb2630ce75749b25a6062a1e49edd055bf72e75e3ef3ad2` |
+| Build log SHA-256 | `dd027a45a135926cefb3881db79eb7e5ca39af43c3acc7a693198951de17dd02` |
 | Rollback copy | `~/Downloads/TTDD/bin/ttdd-prev`, SHA-256 `57cf7cfde1dd4bfce424c812b638bfb0642d3d39ff13092303b9d7e92ca35373` (`81cb7dd0`) on all four nodes |
 
 The release was built on node1 from a clean shallow clone of
@@ -23,8 +23,8 @@ The rebuilt command had 72 Swift and 31 C compiler invocations.
 The new binary and receipt were copied to all four nodes and activated by
 stopping all four ranks together; the pre-GUI supervisors then relaunched them
 together on the new binary. `/ready` returned HTTP 200 after the restart. The
-`db64ca7d` build includes the non-terminal Anthropic tool-use breakpoint change
-and the background-compaction client-swap test.
+current build includes the cache-aware prefill metric fix and all prior
+API/cloud/cache/billing changes.
 
 ## Live verification
 
@@ -131,7 +131,7 @@ showed `Cache Hit 31%`; the summary's `generated_at` advanced once per second.
 No historical per-request usage existed before this deployment, so the rolling
 window starts with the first persisted request.
 
-### Cache-aware prefill rate fix (9c2e7364, built, not deployed)
+### Cache-aware prefill rate fix (9c2e7364, deployed and live-verified)
 The `ttdd` prefill live metric previously reported all prompt tokens as complete
 when decoding began, including tokens restored from the prefix cache. A
 411-token prompt that restored most of its prefix and prefilled one token could
@@ -146,11 +146,15 @@ full prompt length. A regression test,
 confirms a 411-token/cache-hit-shaped request with one new token reports one
 prefill token and a rate below 1000 tok/s.
 
-The fix is built as `ttdd` SHA-256
+The fix was deployed on all four nodes as `ttdd` SHA-256
 `30655dd92c0c7e3df6597ce2bd8b14cc3b3aa02b1971ce2f1f31d7af54b86d67` from commit
-`9c2e7364` but was **not deployed or restarted** during the productive session;
-all four ranks continue running `44e2876e`. The monitor's five-minute history can
-retain the old spike until it ages out or the user presses `r`.
+`9c2e7364` after a coordinated four-rank restart. Live verification after the
+restart: a 132-token prompt primed the cache (131 written tokens); the next
+identical request hit 131 cached tokens, reported `prompt_tokens=132`, and
+`ttdd-rank0.metrics.json` showed `prefill_tokens=1`, `prefill_elapsed_ms=112.8`,
+and `prefill_tok_per_sec=8.86` while decoding. No >1500 tok/s spike reappeared.
+The monitor's five-minute history can still retain an older spike until it ages
+out or the user presses `r`.
 
 ## Tests
 
