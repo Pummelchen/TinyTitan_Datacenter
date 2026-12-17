@@ -73,9 +73,9 @@ as `after`.
 ## Counting semantics
 
 - `cache_read_tokens`: prompt tokens restored from TTDD's local prefix cache.
-- `cache_write_tokens`: prompt tokens captured into the local prefix cache on a
-  cache miss. TTDD counts the full cached prefix once even when a request
-  defines multiple breakpoints.
+- `cache_write_tokens`: prompt tokens newly captured into the local prefix
+  cache on a miss or partial hit (the prefix beyond the restored length).
+  Multiple breakpoints do not double-count, and a full hit counts zero.
 - `input_tokens`: prompt tokens processed outside those cache categories.
 - `output_tokens`: generated completion tokens.
 - `total_input_tokens`: `input + cache read + cache write`.
@@ -130,14 +130,15 @@ scoping in this iteration.
 
 ## Verification (node1)
 
-- `APIFeaturesTests`: 47 tests, including usage-API shape, cumulative totals,
+- `APIFeaturesTests`: 50 tests, including usage-API shape, cumulative totals,
   per-record lookup, cursor/limit/time filtering, disjoint Anthropic input,
   cache details in Chat/Responses, and threshold-compaction aggregation.
 - `QwenCloudGatewayTests`: 20 tests, including non-stream cloud usage, SSE
   Anthropic usage and embedding usage.
 - `DistributedModelRunnerTests`: 28 tests, including the prefix-segment
-  finalization regression exposed by the live cache test.
-- Expanded focused suite: **287 tests passed**, 0 failures; SwiftLint clean.
+  finalization regression exposed by the live cache test. Prefix-cache TTL
+  refresh/expiry is covered in `DistributedBackendTests`.
+- Expanded focused suite: **291 tests passed**, 0 failures; SwiftLint clean.
 
 Deployment and live verification are recorded in
 [token usage/billing API deployment](2026-12-17-token-usage-billing-api-deployment.md).

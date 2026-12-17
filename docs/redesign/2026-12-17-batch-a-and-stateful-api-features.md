@@ -132,8 +132,10 @@ per-request prefix-cache enable/disable policy. The policy is passed to the
 production generation path and broadcast to workers as control frame kind 4 so
 all ranks agree. Explicit OpenAI mode without a breakpoint disables the local
 prefix cache; other explicit/implicit/Anthropic markers enable it. TTL values and
-exact breakpoint positions are accepted but not honored by the current single
-snapshot prefix cache.
+exact breakpoint positions were accepted but not yet honored by the single
+snapshot prefix cache at the time of this batch; later provider-phase work and
+`762a1652` added per-breakpoint TTLs, TTL refresh/expiry, tokenizer-safe
+positions, and cache extension.
 
 ## Verification
 

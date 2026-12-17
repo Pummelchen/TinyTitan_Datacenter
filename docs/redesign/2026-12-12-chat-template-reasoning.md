@@ -252,7 +252,7 @@ The model card's recommended defaults, all enforced:
 | Min-p | **0.0** | drop candidates below `min_p × peak`; `0` keeps the whole pool |
 | Presence penalty | **0.0** | additive penalty on prompt + generated tokens |
 | Repetition penalty | **1.0** | CTRL-style multiplicative penalty on prompt + generated tokens |
-| Prefix caching | **enabled** | `TTDD_PREFIX_CACHE != "0"`; `tryRestorePrefixCache` reuses the longest matching prefix when there is no media, no MTP draft, and ≥2 prompt tokens |
+| Prefix caching | **enabled** | `TTDD_PREFIX_CACHE != "0"`; `tryRestorePrefixCache` reuses the longest matching prefix when there is no media, no MTP draft, no constrained decoding, and ≥2 prompt tokens |
 
 Sampling is real as of `1ddb5efb` / `4852a6c3`: the vocabulary is sharded, so each
 rank contributes its local top-k, the ring all-gathers them, and every rank

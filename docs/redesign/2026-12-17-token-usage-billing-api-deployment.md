@@ -3,15 +3,15 @@
 ## Deployed state
 
 All four nodes now run the `ttdd` release built from source commit
-`a9ec2f6b2b6d3a8d41f7b0d66d172b8aa51b462d`:
+`762a165209b119de571717a27818ee941f2ca95e`:
 
 | Item | Value |
 |---|---|
-| Source commit | `a9ec2f6b` (`fix(cache): inherit request TTL for breakpoints`) |
-| Deployed binary SHA-256 | `3829f5492ccad301e535af804097282e30e6713aaa143aeb39876a923ad8f1c3` |
-| Binary size | 20,223,352 bytes |
-| Build receipt SHA-256 | `66ce89bd008d72f4b2380ebddfad1d82e34b2cc5fe7039043d4a05d817fb2b78` |
-| Build log SHA-256 | `7ca6054f14f341ccf485d652f5e7e433ab718dd28a1264311f9ad57438f1a917` |
+| Source commit | `762a1652` (`fix(cache): place text breakpoints at tokenizer-safe prefixes`) |
+| Deployed binary SHA-256 | `ae9ef0336c1d840638fc98c4c68308af1b61d67038587a7e964e0027da7328ec` |
+| Binary size | 20,251,080 bytes |
+| Build receipt SHA-256 | `fdebf7c6bec44d521df0357a6ace8f9f1eada19a86b84809b059d602e164e6f0` |
+| Build log SHA-256 | `dd046a3402a3fb80cca27224d067d36b986875c46b87ae12edfd51315b664040` |
 | Rollback copy | `~/Downloads/TTDD/bin/ttdd-prev`, SHA-256 `57cf7cfde1dd4bfce424c812b638bfb0642d3d39ff13092303b9d7e92ca35373` (`81cb7dd0`) on all four nodes |
 
 The release was built on node1 from a clean shallow clone of
@@ -78,13 +78,43 @@ own `ttl` inherit the request TTL. After redeploying `3829f549…`:
   (`cached_tokens=131`, `cache_write_tokens=0`);
 - the binary hash on all four nodes matches the receipt.
 
+### Default-on cache, per-breakpoint TTLs, and extension (762a1652)
+The final build enables the local prompt cache by default (`TTDD_PREFIX_CACHE=0`
+disables the default), uses the provider default TTLs (OpenAI 30 minutes,
+Anthropic 5 minutes) when no fields are supplied, follows per-breakpoint TTLs,
+refreshes an entry's TTL on reuse, and extends a shorter restored prefix by
+capturing new longer snapshots. Text breakpoint ends are tokenized as part of
+the rendered prefix and rounded to the longest common token prefix.
+
+Live checks after redeploying `ae9ef033…`:
+
+- No cache fields: the 17-token "Reply with exactly OK." prompt wrote 16 tokens
+  on request 1 (3.31 s) and read 16 on request 2 (0.26 s).
+- Two-suffix extension probe: request A wrote 51 tokens; request B, with a
+  different suffix, restored the 40-token breakpoint snapshot, wrote 11 new
+  tokens, and took 1.73 s; request C restored all 51 cached tokens and wrote 0
+  in 0.42 s. This verifies breakpoint-bounded restore, tokenizer-safe position
+  rounding, and cache extension on a partial hit.
+- Explicit 5-second TTL: after a 7-second wait, both requests missed and wrote
+  96 tokens each. A 30-minute TTL had hit immediately in the preceding build
+  test.
+- The TTL refresh and expiry path is also covered by
+  `DistributedBackendTests/testPrefixCacheTTLRefreshesOnHitAndExpires`.
+- `/ready` returned HTTP 200 and the binary hash on all four nodes matches the
+  receipt.
+
 ## Tests
 
-- `APIFeaturesTests`: 47 tests passed, including background-compaction client swap coverage.
+- `APIFeaturesTests`: 50 tests passed, including default cache TTLs, per-breakpoint
+  TTL placement, and tokenizer-boundary breakpoint rounding.
 - `QwenCloudGatewayTests`: 20 tests passed.
 - `DistributedModelRunnerTests`: 28 tests passed, including the new
   non-final-prefill-segment regression.
-- Expanded focused suite on node1: **287 tests passed**, 0 failures.
+- Expanded focused suite on node1: **291 tests passed**, 0 failures.
 - SwiftLint clean; release build receipt generated.
 
-The `ttdd-monitor` binary was not rebuilt or redeployed. It remains v44.
+The `ttdd-monitor` binary was rebuilt as v45 (SHA-256
+`b33f86e9c4355417dc8531eeb200a4d3194d35b7fc259554a8ee9f73c4cce57f`) with the
+card grid raised one line and an empty line before Cluster Prefill in all four
+cards. Node1's interactive binary was updated; the node2–node4 telemetry agents
+continue on their existing v44 process until their next supervisor restart.

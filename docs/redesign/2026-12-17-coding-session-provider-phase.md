@@ -41,20 +41,39 @@ in-progress, cancelled or failed state, and
 task that observes cancellation removes any late stored copy. `DELETE` of an
 active background response cancels/removes the job.
 
-### Prompt-cache TTL
-OpenAI `prompt_cache_options.ttl`, `prompt_cache_retention`, and per-breakpoint
-`ttl`, plus Anthropic `cache_control.ttl`, are now parsed into a per-request TTL.
-The TTL is propagated to every worker rank and stored with the local prefix
-snapshot; expired snapshots are discarded before restore. Defaults follow the
-provider contracts (OpenAI 30 minutes; Anthropic 5 minutes). The existing
-enable/disable policy is unchanged: the local prefix cache is used only when the
-request opts in (`prompt_cache_options`/`cache_control`) or the service is
-started with `TTDD_PREFIX_CACHE=1`; the current deployment has no global
-override. A breakpoint without its own `ttl` now inherits the request-level TTL
-(fixed in `a9ec2f6b`). With differing breakpoint TTLs, the current
-single-snapshot TTL policy uses the maximum. Snapshots are captured on a miss;
-a partial hit does not capture a longer prefix. Live verification covered a
-5-second TTL expiring after 7 seconds and an immediate hit with a 30-minute TTL.
+### Prompt-cache policy, TTL, and reuse
+Prefix caching is enabled by default. `TTDD_PREFIX_CACHE=0` disables the local
+default; OpenAI `prompt_cache_options` and Anthropic `cache_control` can enable
+or disable individual requests, and explicit OpenAI mode without a breakpoint
+explicitly disables it. Requests with no cache fields use the provider default
+TTL: OpenAI 30 minutes, Anthropic 5 minutes. OpenAI
+`prompt_cache_options.ttl`, `prompt_cache_retention`, and per-breakpoint `ttl`,
+plus Anthropic `cache_control.ttl`, are parsed separately for every breakpoint.
+Breakpoints without their own `ttl` inherit the request-level TTL. The TTL is
+broadcast to every rank and stored with each snapshot; expired snapshots are
+discarded before restore, and a cache hit refreshes the selected entry's TTL.
+
+TTDD prefills from the restored prefix to every remaining breakpoint and the
+full prefix, so a partial hit now writes new longer snapshots instead of
+stopping at the restored length. Text breakpoint ends are converted through a
+prefix string tokenized together with the rendered prompt, then rounded to the
+longest common token prefix; this avoids invalid positions at BPE merge
+boundaries. Anthropic tool definitions and tool-use blocks use rendered
+LCP boundaries. Cache-write accounting counts newly processed prefix tokens
+(not restored tokens); multiple breakpoints do not double-count. Caching is
+bypassed for media, MTP, constrained decoding, and prompts shorter than two
+tokens, and snapshots remain in-memory and are lost on restart.
+
+Live verification on the deployed build:
+- default-on, no cache fields: a 17-token Chat prompt wrote 16 cache tokens on
+  request 1 (3.31 s) and read 16 on request 2 (0.26 s);
+- a 52-token two-suffix breakpoint test wrote 51 on request A, restored 40 and
+  wrote 11 on request B, then read 51 and wrote 0 on request C, proving
+  breakpoint-bounded restore and cache extension;
+- an explicit 5-second TTL missed after a 7-second wait (both requests
+  `cached_tokens=0`, `cache_write_tokens=96`), while a 30-minute TTL hit
+  immediately;
+- the TTL refresh/expiry path is covered by a backend test.
 
 ### Prompt-cache breakpoint positions
 OpenAI Responses `prompt_cache_breakpoint` markers on input text content parts,
@@ -67,8 +86,9 @@ sequence. Anthropic `tool_use` blocks now use the rendered tool-call boundary:
 the message's tool-call list is truncated at the marked block and the common
 token prefix with the full prompt gives the position. This covers non-terminal
 parallel tool calls as well as terminal tool calls. The
-positions are broadcast to every worker rank (control frame kind 6), and the
-local prefix cache stores multiple snapshots (up to 8). During prefix prefill,
+positions are broadcast to every worker rank (control frame kind 6), their
+per-breakpoint TTLs follow in kind 7, and the local prefix cache stores multiple
+snapshots (up to 8). During prefix prefill,
 TTDD prefills to each breakpoint, captures a snapshot, and continues to the full
 prefix, so a later request can restore the longest matching breakpoint-bounded
 prefix. Tool-use blocks that appear after other non-tool content are normalized
@@ -209,6 +229,6 @@ directly.
 
 ## Verification
 
-- `APIFeaturesTests` now has 47 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds, cache breakpoints including non-terminal tool-use blocks, vector-store/file_search and web-search tests).
-- Expanded focused regression suite on node1: 287 tests passed, 0 failures.
+- `APIFeaturesTests` now has 50 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds, cache breakpoints including non-terminal tool-use blocks, vector-store/file_search and web-search tests).
+- Expanded focused regression suite on node1: 291 tests passed, 0 failures.
 - SwiftLint clean.
