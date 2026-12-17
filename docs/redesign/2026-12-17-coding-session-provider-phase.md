@@ -113,6 +113,19 @@ Message threads require `pause_after_compaction: true` with no custom
 instructions; the pausing compaction response is not stored in the thread store,
 so continuing from its response id returns `thread_not_found`.
 
+### Anthropic background compaction
+Background compaction is a client-side orchestration pattern, not an additional
+Messages API endpoint. The client snapshots the messages it wants summarized,
+sends a normal on-demand compaction request (`compaction: {"type": "summarize"}`
+with the `compact-2026-09-04` beta header), continues appending turns to its
+full history, and — when the signed compaction block returns — replaces exactly
+the messages it sent with that block while keeping later turns. TTDD provides
+the required on-demand endpoint and accepts signed compaction blocks in later
+requests; the existing tests verify both the signed compactions and continuation
+from a compaction block. Local generation remains serialized by TTDD's single
+model slot, so a normal request issued while a compaction request is running
+may wait behind it. No separate background-compaction server API exists.
+
 ### OpenAI Responses standalone compaction
 `POST /v1/responses/compact` is implemented. The input conversation is
 summarized through the normal local generation path; the endpoint returns a
@@ -180,8 +193,6 @@ directly.
 
 ## Still open from the coding-session list
 
-- Anthropic background compaction (client-side orchestration on top of
-  on-demand compaction).
 - Multi-round Responses `file_search` and local web-search tool loops.
 
 These are not claimed complete. The provider image/embedding routes avoid adding
