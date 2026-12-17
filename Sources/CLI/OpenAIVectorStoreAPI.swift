@@ -1,4 +1,5 @@
 import Foundation
+import Runtime
 
 enum OpenAIVectorStoreSearchError: Error {
     case notFound(String)
@@ -8,7 +9,8 @@ enum OpenAIVectorStoreSearchError: Error {
 
 extension OpenAIClusterRouter {
     func fileSearchChunks(
-        vectorStoreIDs: [String], query: String, maxResults: Int
+        vectorStoreIDs: [String], query: String, maxResults: Int,
+        filters: SendableJSON? = nil, scoreThreshold: Double? = nil
     ) throws -> [[String: Any]] {
         for id in vectorStoreIDs where vectorStoreStore.retrieveStore(id) == nil {
             throw OpenAIVectorStoreSearchError.notFound(id)
@@ -29,6 +31,12 @@ extension OpenAIClusterRouter {
         for id in vectorStoreIDs {
             for chunk in vectorStoreStore.chunks(for: id) {
                 guard let score = cosine(queryVector, chunk.embedding) else { continue }
+                if let scoreThreshold, score < scoreThreshold { continue }
+                let fileRecord = vectorStoreStore.retrieveFile(
+                    fileID: chunk.fileID, in: id)
+                guard vectorStoreMatches(
+                    filters, attributes: fileRecord?.attributes ?? [:])
+                else { continue }
                 found.append((chunk, score))
             }
         }
@@ -36,12 +44,14 @@ extension OpenAIClusterRouter {
         let limit = max(1, min(maxResults, 50))
         return found.prefix(limit).map { entry in
             let file = fileStore.retrieve(entry.chunk.fileID)
+            let record = vectorStoreStore.retrieveFile(
+                fileID: entry.chunk.fileID, in: entry.chunk.vectorStoreID)
             return [
                 "file_id": entry.chunk.fileID,
                 "filename": file?.filename ?? "",
                 "score": entry.score,
                 "text": entry.chunk.text,
-                "attributes": [:]
+                "attributes": (record?.attributes ?? [:]).mapValues(\.anyValue)
             ]
         }
     }
@@ -189,11 +199,14 @@ extension OpenAIClusterRouter {
         else {
             return vectorStoreError("file_id is required")
         }
-        return addVectorStoreFile(storeID, fileID: fileID)
+        return addVectorStoreFile(
+            storeID, fileID: fileID,
+            attributes: vectorStoreAttributes(object["attributes"]))
     }
 
     private func addVectorStoreFile(
-        _ storeID: String, fileID: String
+        _ storeID: String, fileID: String,
+        attributes: [String: SendableJSON] = [:]
     ) -> OpenAIHTTPResponse {
         guard vectorStoreStore.retrieveStore(storeID) != nil else {
             return vectorStoreError("vector store not found", status: 404, code: "not_found")
@@ -230,7 +243,7 @@ extension OpenAIClusterRouter {
         guard
             let record = vectorStoreStore.addFile(
                 storeID: storeID, fileID: fileID, usageBytes: data.count,
-                chunks: chunks)
+                attributes: attributes, chunks: chunks)
         else {
             return vectorStoreError(
                 "file is already attached or the vector store is full", status: 409)
@@ -307,19 +320,29 @@ extension OpenAIClusterRouter {
                 type: "provider_error", code: "provider_error")
         }
         let maxResults = max(1, min(Int(object["max_num_results"] as? Int ?? 10), 50))
+        let filters = vectorStoreJSONValue(object["filters"])
+        let scoreThreshold =
+            (object["ranking_options"] as? [String: Any])?["score_threshold"] as? Double
         let ranked = vectorStoreStore.chunks(for: storeID).compactMap { chunk -> (
             OpenAIVectorChunk, Double
         )? in
             guard let score = cosine(queryVector, chunk.embedding) else { return nil }
+            if let scoreThreshold, score < scoreThreshold { return nil }
+            let record = vectorStoreStore.retrieveFile(
+                fileID: chunk.fileID, in: storeID)
+            guard vectorStoreMatches(filters, attributes: record?.attributes ?? [:])
+            else { return nil }
             return (chunk, score)
         }.sorted { $0.1 > $1.1 }.prefix(maxResults)
         let data: [[String: Any]] = ranked.map { chunk, score in
             let file = fileStore.retrieve(chunk.fileID)
+            let record = vectorStoreStore.retrieveFile(
+                fileID: chunk.fileID, in: storeID)
             return [
                 "file_id": chunk.fileID,
                 "filename": file?.filename ?? "",
                 "score": score,
-                "attributes": [:],
+                "attributes": (record?.attributes ?? [:]).mapValues(\.anyValue),
                 "content": [["type": "text", "text": chunk.text]]
             ]
         }
@@ -436,7 +459,7 @@ extension OpenAIClusterRouter {
                 "type": "static",
                 "static": ["max_chunk_size_tokens": 800, "chunk_overlap_tokens": 100]
             ],
-            "attributes": record.attributes
+            "attributes": record.attributes.mapValues(\.anyValue)
         ]
     }
 
@@ -479,6 +502,71 @@ extension OpenAIClusterRouter {
         return dictionary.reduce(into: [:]) { result, entry in
             if let string = entry.value as? String { result[entry.key] = string }
         }
+    }
+
+    private func vectorStoreJSONValue(_ value: Any?) -> SendableJSON? {
+        guard let value,
+            let data = try? JSONSerialization.data(
+                withJSONObject: value, options: [.fragmentsAllowed])
+        else { return nil }
+        return try? JSONDecoder().decode(SendableJSON.self, from: data)
+    }
+
+    private func vectorStoreAttributes(_ value: Any?) -> [String: SendableJSON] {
+        guard let value,
+            let data = try? JSONSerialization.data(
+                withJSONObject: value, options: [.fragmentsAllowed])
+        else { return [:] }
+        return (try? JSONDecoder().decode([String: SendableJSON].self, from: data)) ?? [:]
+    }
+
+    private func vectorStoreMatches(
+        _ filters: SendableJSON?, attributes: [String: SendableJSON]
+    ) -> Bool {
+        guard let filters else { return true }
+        guard case .object(let fields) = filters,
+            let type = fields["type"]?.stringValue
+        else { return false }
+        if type == "and" || type == "or" {
+            guard case .array(let nested)? = fields["filters"] else { return false }
+            let results = nested.map { vectorStoreMatches($0, attributes: attributes) }
+            return type == "and" ? results.allSatisfy { $0 } : results.contains { $0 }
+        }
+        guard let key = fields["key"]?.stringValue, let value = fields["value"]
+        else { return false }
+        guard let attribute = attributes[key] else {
+            return type == "ne" || type == "nin"
+        }
+        switch type {
+        case "eq": return attribute == value
+        case "ne": return attribute != value
+        case "in":
+            guard case .array(let choices) = value else { return false }
+            return choices.contains(attribute)
+        case "nin":
+            guard case .array(let choices) = value else { return false }
+            return !choices.contains(attribute)
+        case "gt", "gte", "lt", "lte":
+            guard let comparison = vectorStoreCompare(attribute, value) else { return false }
+            switch type {
+            case "gt": return comparison > 0
+            case "gte": return comparison >= 0
+            case "lt": return comparison < 0
+            default: return comparison <= 0
+            }
+        default:
+            return false
+        }
+    }
+
+    private func vectorStoreCompare(_ left: SendableJSON, _ right: SendableJSON) -> Int? {
+        if case .number(let a) = left, case .number(let b) = right {
+            return a == b ? 0 : (a < b ? -1 : 1)
+        }
+        if case .string(let a) = left, case .string(let b) = right {
+            return a == b ? 0 : (a < b ? -1 : 1)
+        }
+        return nil
     }
 
     private func vectorStoreError(

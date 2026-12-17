@@ -541,13 +541,15 @@ final class APIFeaturesTests: XCTestCase {
         let storeID = try XCTUnwrap(try object(created)["id"] as? String)
         let attached = router.handle(
             method: "POST", path: "/v1/vector_stores/\(storeID)/files",
-            body: Data(#"{"file_id":"\#(file.id)"}"#.utf8))
+            body: Data(
+                #"{"file_id":"\#(file.id)","attributes":{"category":"notes"}}"#.utf8))
         XCTAssertEqual(
             attached.statusCode, 200,
             String(data: attached.body, encoding: .utf8) ?? "")
         let search = router.handle(
             method: "POST", path: "/v1/vector_stores/\(storeID)/search",
-            body: Data(#"{"query":"vector search","max_num_results":3}"#.utf8))
+            body: Data(
+                #"{"query":"vector search","max_num_results":3,"filters":{"type":"eq","key":"category","value":"notes"},"ranking_options":{"score_threshold":0.0}}"#.utf8))
         XCTAssertEqual(
             search.statusCode, 200,
             String(data: search.body, encoding: .utf8) ?? "")
@@ -555,6 +557,13 @@ final class APIFeaturesTests: XCTestCase {
             try object(search)["data"] as? [[String: Any]])
         XCTAssertEqual(results.first?["file_id"] as? String, file.id)
         XCTAssertEqual(results.first?["filename"] as? String, "notes.txt")
+        let filteredOut = router.handle(
+            method: "POST", path: "/v1/vector_stores/\(storeID)/search",
+            body: Data(
+                #"{"query":"vector search","filters":{"type":"eq","key":"category","value":"other"}}"#.utf8))
+        let filteredData = try XCTUnwrap(
+            try object(filteredOut)["data"] as? [[String: Any]])
+        XCTAssertTrue(filteredData.isEmpty)
         let secondFile = try XCTUnwrap(
             router.fileStore.create(
                 filename: "batch.txt", mimeType: "text/plain", purpose: "assistants",

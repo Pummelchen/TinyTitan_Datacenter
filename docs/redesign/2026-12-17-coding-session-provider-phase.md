@@ -104,6 +104,7 @@ TTDD now has a local vector-store API backed by Qwen Cloud embeddings:
 - vector-store file attach/list/retrieve/delete/content;
 - file-batch create/list/retrieve/cancel (synchronous processing);
 - `/v1/vector_stores/{id}/search` with cosine ranking;
+- attribute comparison/compound filters and `ranking_options.score_threshold`;
 - persisted file/chunk metadata under `TTDD_VECTOR_STORE_DIR` (or the
   Application Support default);
 - embeddings use `QwenCloudGateway.embed(inputs:)` and
@@ -155,9 +156,7 @@ directly.
 - Exact prompt-cache breakpoint positions (TTL is now enforced, but the local
   snapshot still caches the whole prompt minus the final token rather than
   multiple breakpoint-bounded prefixes).
-- Multi-round Responses `file_search` tool loops and filters/ranking options
-  (server-side retrieval and file_search_call output are now implemented).
-- Multi-round local web-search tool loops and provider search configuration.
+- Multi-round Responses `file_search` and local web-search tool loops.
 
 These are not claimed complete. The provider image/embedding routes avoid adding
 local image or embedding models, which the current 8 GiB nodes do not have.

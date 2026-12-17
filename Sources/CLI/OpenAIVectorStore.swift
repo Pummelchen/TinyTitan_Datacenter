@@ -1,4 +1,5 @@
 import Foundation
+import Runtime
 
 struct OpenAIVectorStoreRecord: Codable, Sendable {
     let id: String
@@ -16,7 +17,7 @@ struct OpenAIVectorStoreFileRecord: Codable, Sendable {
     let createdAt: Date
     var status: String
     var usageBytes: Int
-    var attributes: [String: String]
+    var attributes: [String: SendableJSON]
 }
 
 struct OpenAIVectorChunk: Codable, Sendable {
@@ -166,6 +167,16 @@ final class OpenAIVectorStoreStore: @unchecked Sendable {
             .sorted { $0.createdAt > $1.createdAt }
     }
 
+    func retrieveFile(
+        fileID: String, in storeID: String
+    ) -> OpenAIVectorStoreFileRecord? {
+        lock.lock()
+        defer { lock.unlock() }
+        return files.values.first {
+            $0.vectorStoreID == storeID && $0.fileID == fileID
+        }
+    }
+
     func retrieveFile(_ id: String, in storeID: String) -> OpenAIVectorStoreFileRecord? {
         lock.lock()
         defer { lock.unlock() }
@@ -195,6 +206,7 @@ final class OpenAIVectorStoreStore: @unchecked Sendable {
 
     func addFile(
         storeID: String, fileID: String, usageBytes: Int,
+        attributes: [String: SendableJSON] = [:],
         chunks newChunks: [(text: String, embedding: [Float])]
     ) -> OpenAIVectorStoreFileRecord? {
         lock.lock()
@@ -207,7 +219,7 @@ final class OpenAIVectorStoreStore: @unchecked Sendable {
         let id = "vsfile_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
         let record = OpenAIVectorStoreFileRecord(
             id: id, fileID: fileID, vectorStoreID: storeID, createdAt: Date(),
-            status: "completed", usageBytes: usageBytes, attributes: [:])
+            status: "completed", usageBytes: usageBytes, attributes: attributes)
         files[id] = record
         for chunk in newChunks {
             chunks.append(

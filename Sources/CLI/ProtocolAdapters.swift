@@ -2221,6 +2221,8 @@ extension OpenAIClusterRouter {
     private struct ResponsesFileSearchSpec {
         let vectorStoreIDs: [String]
         let maxResults: Int
+        let filters: SendableJSON?
+        let scoreThreshold: Double?
     }
 
     private func responsesFileSearchSpec(
@@ -2229,6 +2231,8 @@ extension OpenAIClusterRouter {
         guard let tools else { return nil }
         var ids: [String] = []
         var maxResults = 10
+        var filters: SendableJSON?
+        var scoreThreshold: Double?
         var found = false
         for tool in tools {
             guard let fields = tool.objectValue,
@@ -2241,12 +2245,20 @@ extension OpenAIClusterRouter {
             if case .number(let value)? = fields["max_num_results"] {
                 maxResults = max(1, min(Int(value), 50))
             }
+            if case .object(let ranking)? = fields["ranking_options"],
+                case .number(let value)? = ranking["score_threshold"]
+            {
+                scoreThreshold = value
+            }
+            if let value = fields["filters"], value != .null {
+                filters = value
+            }
         }
         guard found else { return nil }
         var seen = Set<String>()
         return ResponsesFileSearchSpec(
             vectorStoreIDs: ids.filter { seen.insert($0).inserted },
-            maxResults: maxResults)
+            maxResults: maxResults, filters: filters, scoreThreshold: scoreThreshold)
     }
 
     private func responsesFileSearchQuery(_ raw: [String: Any]) -> String? {
@@ -2290,7 +2302,8 @@ extension OpenAIClusterRouter {
         do {
             results = try fileSearchChunks(
                 vectorStoreIDs: spec.vectorStoreIDs, query: query,
-                maxResults: spec.maxResults)
+                maxResults: spec.maxResults, filters: spec.filters,
+                scoreThreshold: spec.scoreThreshold)
         } catch OpenAIVectorStoreSearchError.notFound(let id) {
             return openAIError(
                 "vector store '\(id)' was not found", status: 404,
