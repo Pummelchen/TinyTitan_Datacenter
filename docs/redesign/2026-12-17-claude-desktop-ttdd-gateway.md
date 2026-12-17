@@ -15,6 +15,8 @@ profile) with one model entry:
 - App effort: low / medium / high / max (Max is passed to TTDD as `xhigh`)
 - Health state: `provider_answered_a_test`
 - Model discovery: off; picker is built from `inferenceModels` (`picker = 1`)
+- Auto mode: deliberately off (`autoModeEnabled: false`); TTDD does not implement
+  the gateway's provider-side Auto-mode safety review (`safeguards`)
 
 The Claude-facing name must look like an Anthropic model. Claude Desktop
 rejected `qwen3.8-flash-next` with:
@@ -78,17 +80,15 @@ The relevant configuration shape is:
   "inferenceGatewayBaseUrl": "http://127.0.0.1:18081",
   "inferenceGatewayApiKey": "ttdd-local",
   "inferenceGatewayAuthScheme": "bearer",
-  "inferenceGatewayAutoModeServerChecks": false,
-  "disableDeploymentModeChooser": true,
+  "autoModeEnabled": false,
+  "deploymentMode": "3p",
   "modelDiscoveryEnabled": false,
   "inferenceModels": [
     {
       "name": "claude-sonnet-4-6",
       "labelOverride": "Qwen3.8 Flash Next (TTDD)",
       "behavesAs": "claude-sonnet-4-6",
-      "maxEffort": "max",
-      "anthropicFamilyTier": "sonnet",
-      "isFamilyDefault": true
+      "maxEffort": "max"
     }
   ],
   "defaultModelEffort": "high"
@@ -98,6 +98,26 @@ The relevant configuration shape is:
 The app replaces the API key value with its own macOS-keychain-sealed value
 (`__sealed__:v1:...`). The local key is only a non-secret placeholder because
 TTDD does not authenticate this loopback endpoint.
+
+### Configuration warning fix (2026-12-17)
+
+Claude Desktop 19.28495.1 showed **Configuration may need attention** on the
+3P profile with the initial hand-written config. Two legacy keys were present:
+
+- `inferenceGatewayAutoModeServerChecks` is deprecated in favor of
+  `autoModeEnabled` on this app version.
+- `disableDeploymentModeChooser` is superseded by `deploymentMode`.
+
+Both keys, plus the now-unneeded Auto-mode tier tags, were removed. The config
+now sets `autoModeEnabled: false` and `deploymentMode: "3p"` in the local
+managed config. The old managed configuration used for the warning was saved
+at `/tmp/claude-3p-config.before-warning-fix.json` during the fix; do not treat
+that temporary file as authoritative.
+
+Auto mode is disabled because TTDD does not implement the gateway's
+provider-side Auto-mode safety review. Leaving it on would eventually make
+Auto-mode turns fail or ask for approval instead of sending the expected review
+shape. Use Manual/Plan modes with this bridge.
 
 ## Bridge behavior
 
