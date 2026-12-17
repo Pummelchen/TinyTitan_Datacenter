@@ -695,6 +695,83 @@ extension OpenAIClusterRouter {
         return containsJSONKey(object, "cache_control") ? true : nil
     }
 
+    static func openAIPromptCacheTTL(body: Data) -> TimeInterval? {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else { return nil }
+        var candidates: [TimeInterval] = []
+        if let options = object["prompt_cache_options"] as? [String: Any] {
+            candidates.append(promptCacheDuration(options["ttl"]) ?? 1_800)
+        }
+        if let retention = object["prompt_cache_retention"] as? String {
+            switch retention.lowercased() {
+            case "24h": candidates.append(86_400)
+            case "in_memory": candidates.append(1_800)
+            default: candidates.append(1_800)
+            }
+        }
+        let breakpoints = jsonValues(forKey: "prompt_cache_breakpoint", in: object)
+        for breakpoint in breakpoints {
+            if let dictionary = breakpoint as? [String: Any] {
+                candidates.append(promptCacheDuration(dictionary["ttl"]) ?? 1_800)
+            } else {
+                candidates.append(1_800)
+            }
+        }
+        return candidates.max()
+    }
+
+    static func anthropicPromptCacheTTL(body: Data) -> TimeInterval? {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else { return nil }
+        let controls = jsonValues(forKey: "cache_control", in: object)
+        guard !controls.isEmpty else { return nil }
+        return controls.map { control in
+            if let dictionary = control as? [String: Any] {
+                return promptCacheDuration(dictionary["ttl"]) ?? 300
+            }
+            return 300
+        }.max() ?? 300
+    }
+
+    private static func promptCacheDuration(_ value: Any?) -> TimeInterval? {
+        guard let text = value as? String, !text.isEmpty else { return nil }
+        let lowered = text.lowercased()
+        var numberText = ""
+        var unit: Character?
+        for character in lowered {
+            if character.isNumber || character == "." {
+                numberText.append(character)
+            } else if character == "s" || character == "m" || character == "h" {
+                unit = character
+                break
+            }
+        }
+        guard let amount = Double(numberText), amount > 0, let unit else { return nil }
+        switch unit {
+        case "s": return amount
+        case "m": return amount * 60
+        case "h": return amount * 3_600
+        default: return nil
+        }
+    }
+
+    private static func jsonValues(forKey key: String, in value: Any) -> [Any] {
+        if let object = value as? [String: Any] {
+            var values: [Any] = []
+            if let direct = object[key], !(direct is NSNull) {
+                values.append(direct)
+            }
+            for nested in object.values where nested is [String: Any] || nested is [Any] {
+                values.append(contentsOf: jsonValues(forKey: key, in: nested))
+            }
+            return values
+        }
+        if let array = value as? [Any] {
+            return array.flatMap { jsonValues(forKey: key, in: $0) }
+        }
+        return []
+    }
+
     private static func containsJSONKey(_ value: Any, _ key: String) -> Bool {
         if let object = value as? [String: Any] {
             if object[key] != nil, !(object[key] is NSNull) { return true }
@@ -733,6 +810,7 @@ extension OpenAIClusterRouter {
         toolCallPrefill: String? = nil,
         constraint: GenerationConstraint? = nil,
         promptCache: Bool? = nil,
+        promptCacheTTL: TimeInterval? = nil,
         eventHandler: ((GenerationEvent) throws -> Void)? = nil
     ) throws -> (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String) {
         sessionLock.lock()
@@ -740,7 +818,9 @@ extension OpenAIClusterRouter {
         applySampling(sampling)
         defer { applySampling(.greedy) }
         applyPromptCache?(promptCache)
+        applyPromptCacheTTL?(promptCacheTTL)
         defer { applyPromptCache?(nil) }
+        defer { applyPromptCacheTTL?(nil) }
         applyConstraint(constraint)
         defer { applyConstraint(nil) }
         var prompt = try chatPromptFormatter(messages, templateOptions)
@@ -1516,6 +1596,7 @@ extension OpenAIClusterRouter {
                 templateOptions: templateOptions, toolCallPrefill: toolCallPrefill,
                 constraint: generationConstraint,
                 promptCache: Self.openAIPromptCachePolicy(body: body),
+                promptCacheTTL: Self.openAIPromptCacheTTL(body: body),
                 eventHandler: eventHandler)
         } catch {
             if let sseStream, sseStream.started {
@@ -2893,6 +2974,7 @@ extension OpenAIClusterRouter {
                 templateOptions: templateOptions, toolCallPrefill: toolCallPrefill,
                 constraint: generationConstraint,
                 promptCache: Self.anthropicPromptCachePolicy(body: effectiveBody),
+                promptCacheTTL: Self.anthropicPromptCacheTTL(body: effectiveBody),
                 eventHandler: eventHandler)
         } catch {
             if let sseStream, sseStream.startedStreaming {

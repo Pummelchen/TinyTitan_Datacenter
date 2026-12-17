@@ -8006,6 +8006,8 @@ extension DistributedBackend {
 
     public struct PrefixCacheSnapshot: Sendable {
         public let tokens: [Int]
+        /// Absolute uptime deadline, or nil for no expiry.
+        let expiresAtUptimeNanoseconds: UInt64?
         let currentPosition: Int
         let gdnPositions: [Int]
         let qsaPositions: [Int]
@@ -8016,9 +8018,12 @@ extension DistributedBackend {
         let pleHistory: Data
     }
 
-    public func capturePrefixCache(tokens: [Int]) {
+    public func capturePrefixCache(tokens: [Int], ttlSeconds: TimeInterval? = nil) {
         cachedPrefix = PrefixCacheSnapshot(
             tokens: tokens,
+            expiresAtUptimeNanoseconds: ttlSeconds.map {
+                DispatchTime.now().uptimeNanoseconds + UInt64(max(0, $0) * 1_000_000_000)
+            },
             currentPosition: state.currentPosition,
             gdnPositions: additionalState.gdnPositions,
             qsaPositions: additionalState.qsaPositions,
@@ -8038,6 +8043,12 @@ extension DistributedBackend {
             promptIDs.count > snap.tokens.count,
             promptIDs.starts(with: snap.tokens)
         else {
+            return 0
+        }
+        if let expires = snap.expiresAtUptimeNanoseconds,
+            DispatchTime.now().uptimeNanoseconds >= expires
+        {
+            cachedPrefix = nil
             return 0
         }
         timingLedger.removeAll(keepingCapacity: true)

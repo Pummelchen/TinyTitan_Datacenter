@@ -171,6 +171,7 @@ public enum ServeControlInput: Equatable, Sendable {
     case sampling(SamplingConfiguration)
     case constraint(Bool)
     case promptCache(Bool?)
+    case promptCacheTTL(TimeInterval?)
 }
 
 /// Hands the per-request sampling parameters from the HTTP layer to the
@@ -198,6 +199,7 @@ final class ServeSamplingBox: @unchecked Sendable {
 final class ServePromptCacheBox: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Bool?
+    private var ttl: TimeInterval?
 
     func set(_ value: Bool?) {
         lock.lock()
@@ -209,6 +211,18 @@ final class ServePromptCacheBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return value
+    }
+
+    func setTTL(_ value: TimeInterval?) {
+        lock.lock()
+        ttl = value
+        lock.unlock()
+    }
+
+    var currentTTL: TimeInterval? {
+        lock.lock()
+        defer { lock.unlock() }
+        return ttl
     }
 }
 
@@ -253,6 +267,16 @@ public struct ServeControlAssembler: Sendable {
             case 2: return .promptCache(false)
             default: return .promptCache(nil)
             }
+        }
+        if kind == 5 {
+            guard frame[2...].allSatisfy({ $0 == 0 }) else {
+                throw ServeControlError.invalidFrame("invalid prompt-cache TTL frame")
+            }
+            let seconds = frame[1]
+            guard seconds.isFinite, seconds >= 0 else {
+                throw ServeControlError.invalidFrame("invalid prompt-cache TTL")
+            }
+            return .promptCacheTTL(seconds == 0 ? nil : TimeInterval(seconds))
         }
         if kind == 2 {
             // Sampling configuration for the next request, broadcast before the
@@ -541,6 +565,13 @@ public enum ServeCommand {
         return frame
     }
 
+    public static func encodePromptCacheTTLFrame(_ value: TimeInterval?) -> [Float] {
+        var frame = [Float](repeating: 0, count: controlFrameLength)
+        frame[0] = 5
+        frame[1] = Float(value ?? 0)
+        return frame
+    }
+
     /// Broadcast before a request's prompt frames; carries the sampling
     /// parameters as raw bit patterns so nothing is lost in Float transport.
     public static func encodeSamplingFrame(_ configuration: SamplingConfiguration) -> [Float] {
@@ -648,6 +679,7 @@ public enum ServeCommand {
         mtpAdapter: MTPDraftPrimitiveAdapter?,
         sampling: SamplingConfiguration = .greedy,
         promptCache: Bool? = nil,
+        promptCacheTTL: TimeInterval? = nil,
         onToken: (Int) throws -> Void,
         onProgress: @escaping () -> Void = {},
         onPrefillProgress: @escaping (Int) -> Void = { _ in },
@@ -733,7 +765,8 @@ public enum ServeCommand {
                 onProgress: onProgress,
                 onPrefillProgress: onPrefillProgress
             )
-            runtime.backend.capturePrefixCache(tokens: prefixSlice)
+            runtime.backend.capturePrefixCache(
+                tokens: prefixSlice, ttlSeconds: promptCacheTTL)
             runner.setPrefixCachePosition(prefixSlice.count)
             runtime.backend.beginSampling(sampling, history: promptIDs)
             prefillResults = try runner.prefill(
@@ -1289,6 +1322,10 @@ public enum ServeCommand {
                                         promptCacheBox.current)
                                     try runtime.coordinatedTransport.broadcastFP32(
                                         &promptCacheFrame, root: rootRank)
+                                    var promptCacheTTLFrame = encodePromptCacheTTLFrame(
+                                        promptCacheBox.currentTTL)
+                                    try runtime.coordinatedTransport.broadcastFP32(
+                                        &promptCacheTTLFrame, root: rootRank)
                                     var constraintFrame = encodeConstraintFrame(
                                         active: preparedConstraint != nil)
                                     try runtime.coordinatedTransport.broadcastFP32(
@@ -1316,6 +1353,7 @@ public enum ServeCommand {
                                         mtpAdapter: mtpAdapter,
                                         sampling: samplingBox.current,
                                         promptCache: promptCacheBox.current,
+                                        promptCacheTTL: promptCacheBox.currentTTL,
                                         onToken: { token in
                                             sseState.lock.lock()
                                             let err = sseState.firstError
@@ -1444,6 +1482,7 @@ public enum ServeCommand {
                 router.supportsTokenConstraints = grammarEngine != nil
                 router.countPromptTokens = { tokenizer.encode($0).count }
                 router.applyPromptCache = { promptCacheBox.set($0) }
+                router.applyPromptCacheTTL = { promptCacheBox.setTTL($0) }
                 do {
                     if let cloud = try QwenCloudGatewayConfiguration.fromEnvironment() {
                         router.qwenCloudGateway = QwenCloudGateway(configuration: cloud)
@@ -1480,6 +1519,7 @@ public enum ServeCommand {
             var sampling = SamplingConfiguration.greedy
             var constraintActive = false
             var promptCacheOverride: Bool?
+            var promptCacheTTLOverride: TimeInterval?
             while true {
                 do {
                     var frame = [Float](repeating: 0, count: controlFrameLength)
@@ -1497,6 +1537,9 @@ public enum ServeCommand {
                         continue
                     case .promptCache(let value):
                         promptCacheOverride = value
+                        continue
+                    case .promptCacheTTL(let value):
+                        promptCacheTTLOverride = value
                         continue
                     case .request(let request):
                         let mediaEmbeddings = try broadcastMediaEmbeddings(
@@ -1524,6 +1567,7 @@ public enum ServeCommand {
                                 mtpAdapter: mtpAdapter,
                                 sampling: sampling,
                                 promptCache: promptCacheOverride,
+                                promptCacheTTL: promptCacheTTLOverride,
                                 onToken: { _ in },
                                 onPrefillProgress: { completed in
                                     liveMetrics.prefillProgress(completed: completed)

@@ -581,6 +581,22 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertEqual(
             OpenAIClusterRouter.anthropicPromptCachePolicy(body: anthropic),
             true)
+        XCTAssertEqual(
+            OpenAIClusterRouter.anthropicPromptCacheTTL(body: anthropic),
+            300)
+        let ttlBody = Data(
+            #"{"model":"qwen3.8-flash-next","input":"x","prompt_cache_options":{"mode":"implicit","ttl":"12h"}}"#.utf8)
+        XCTAssertEqual(
+            OpenAIClusterRouter.openAIPromptCacheTTL(body: ttlBody),
+            43_200)
+        XCTAssertNil(
+            OpenAIClusterRouter.openAIPromptCacheTTL(
+                body: Data(#"{"model":"qwen3.8-flash-next","input":"x"}"#.utf8)))
+        let anthropicHour = Data(
+            #"{"model":"qwen3.8-flash-next","messages":[{"role":"user","content":[{"type":"text","text":"x","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]}"#.utf8)
+        XCTAssertEqual(
+            OpenAIClusterRouter.anthropicPromptCacheTTL(body: anthropicHour),
+            3_600)
     }
 
     func testPromptCacheControlFrameAssembler() throws {
@@ -591,6 +607,12 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertEqual(try assembler.accept(enabled), .promptCache(true))
         XCTAssertEqual(try assembler.accept(disabled), .promptCache(false))
         XCTAssertEqual(try assembler.accept(reset), .promptCache(nil))
+        XCTAssertEqual(
+            try assembler.accept(ServeCommand.encodePromptCacheTTLFrame(3_600)),
+            .promptCacheTTL(3_600))
+        XCTAssertEqual(
+            try assembler.accept(ServeCommand.encodePromptCacheTTLFrame(nil)),
+            .promptCacheTTL(nil))
     }
 
     func testMultipartParserFindsFileAndFields() throws {

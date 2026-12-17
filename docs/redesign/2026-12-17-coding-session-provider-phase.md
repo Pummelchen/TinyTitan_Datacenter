@@ -41,6 +41,14 @@ in-progress, cancelled or failed state, and
 task that observes cancellation removes any late stored copy. `DELETE` of an
 active background response cancels/removes the job.
 
+### Prompt-cache TTL
+OpenAI `prompt_cache_options.ttl`, `prompt_cache_retention`, and per-breakpoint
+`ttl`, plus Anthropic `cache_control.ttl`, are now parsed into a per-request TTL.
+The TTL is propagated to every worker rank and stored with the local prefix
+snapshot; expired snapshots are discarded before restore. Defaults follow the
+provider contracts (OpenAI 30 minutes; Anthropic 5 minutes). The existing
+enable/disable policy is unchanged.
+
 ### Already provided by the opt-in gateway
 Qwen Cloud's hosted web-search/extraction and cloud-model requests are already
 forwarded by the existing gateway. Image generation and embeddings now have
@@ -52,9 +60,9 @@ directly.
 - OpenAI Responses compaction/context management and standalone
   `/v1/responses/compact`.
 - Anthropic compaction and context editing.
-- Prompt-cache TTL and exact breakpoint positions (current TTDD only maps an
-  enable/disable policy; the local prefix snapshot has no TTL/breakpoint
-  positions).
+- Exact prompt-cache breakpoint positions (TTL is now enforced, but the local
+  snapshot still caches the whole prompt minus the final token rather than
+  multiple breakpoint-bounded prefixes).
 - Local or provider-backed vector stores and file search.
 - Vector-store/file-search API and tool-loop integration.
 

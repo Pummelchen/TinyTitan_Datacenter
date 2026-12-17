@@ -990,6 +990,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     /// Optional per-request enable/disable switch for the production local
     /// prefix cache. `nil` restores the service's environment default.
     var applyPromptCache: ((Bool?) -> Void)?
+    var applyPromptCacheTTL: ((TimeInterval?) -> Void)?
     /// Opt-in bridge for Qwen Cloud's provider-managed tools. Local requests
     /// never use it unless the request selects a hosted tool or the configured
     /// cloud model.
@@ -1286,6 +1287,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             choiceCount: options.choiceCount,
             includeUsage: options.includeUsage,
             promptCache: Self.openAIPromptCachePolicy(body: body),
+            promptCacheTTL: Self.openAIPromptCacheTTL(body: body),
             streamEventWriter: streamEventWriter
         )
     }
@@ -1417,6 +1419,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             constraint: generationConstraint,
             storedChatInput: (req.store ?? true) ? req.messages : nil,
             promptCache: Self.openAIPromptCachePolicy(body: body),
+            promptCacheTTL: Self.openAIPromptCacheTTL(body: body),
             streamEventWriter: streamEventWriter
         )
     }
@@ -1444,6 +1447,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         constraint: GenerationConstraint? = nil,
         storedChatInput: [OpenAIChatMessage]? = nil,
         promptCache: Bool? = nil,
+        promptCacheTTL: TimeInterval? = nil,
         streamEventWriter: ((Data) throws -> Void)?
     ) -> OpenAIHTTPResponse {
         let id = "\(isChat ? "chatcmpl" : "cmpl")-\(UUID().uuidString.lowercased())"
@@ -1457,7 +1461,9 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         var streamStarted = false
         defer { applySampling(.greedy) }
         applyPromptCache?(promptCache)
+        applyPromptCacheTTL?(promptCacheTTL)
         defer { applyPromptCache?(nil) }
+        defer { applyPromptCacheTTL?(nil) }
         let promptOpensScratchpad = QwenReasoningSplitter.opensScratchpad(prompt)
         var choicePayloads: [String] = []
         var storedAssistant: OpenAIChatMessage?
