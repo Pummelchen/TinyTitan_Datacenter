@@ -555,4 +555,46 @@ struct QwenCloudGateway: Sendable {
             contentType: upstream.contentType, body: upstream.body)
     }
 
+    /// Calls Qwen Cloud's OpenAI-compatible embeddings endpoint and returns
+    /// vectors in the same order as the supplied input strings.
+    func embed(inputs: [String]) throws -> [[Float]] {
+        guard !inputs.isEmpty else { return [] }
+        guard
+            let body = try? JSONSerialization.data(
+                withJSONObject: [
+                    "model": configuration.embeddingModel, "input": inputs
+                ], options: [.sortedKeys])
+        else {
+            throw QwenCloudGatewayError.invalidRequest(
+                "unable to encode embedding input")
+        }
+        let response = try forwardProvider(
+            pathComponents: ["embeddings"], body: body)
+        guard (200..<300).contains(response.statusCode) else {
+            let detail = String(data: response.body, encoding: .utf8) ?? "unknown error"
+            throw QwenCloudGatewayError.invalidRequest(
+                "embeddings request failed: \(detail)")
+        }
+        guard let object = try? JSONSerialization.jsonObject(with: response.body)
+            as? [String: Any],
+            let data = object["data"] as? [[String: Any]]
+        else {
+            throw QwenCloudGatewayError.invalidRequest(
+                "invalid embeddings response")
+        }
+        let ordered = data.sorted {
+            ($0["index"] as? Int ?? 0) < ($1["index"] as? Int ?? 0)
+        }
+        let vectors = ordered.compactMap { entry -> [Float]? in
+            guard let raw = entry["embedding"] as? [Any] else { return nil }
+            let values = raw.compactMap { ($0 as? NSNumber).map { Float(truncating: $0) } }
+            return values.count == raw.count ? values : nil
+        }
+        guard vectors.count == inputs.count else {
+            throw QwenCloudGatewayError.invalidRequest(
+                "embeddings response count mismatch")
+        }
+        return vectors
+    }
+
 }

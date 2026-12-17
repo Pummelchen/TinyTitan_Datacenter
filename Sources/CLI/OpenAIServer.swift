@@ -1002,6 +1002,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     var conversationStore = OpenAIConversationStore()
     var anthropicThreadStore = AnthropicThreadStore()
     var fileStore = OpenAIFileStore()
+    var vectorStoreStore = OpenAIVectorStoreStore()
     var chatStore = OpenAIChatStore()
     var backgroundResponses = OpenAIBackgroundResponseStore()
 
@@ -1169,6 +1170,10 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             method: method, path: path, body: body)
         {
             return response
+        }
+        if path == "/v1/vector_stores" || path.hasPrefix("/v1/vector_stores/") {
+            return handleVectorStores(
+                method: method, path: path, query: query, body: body)
         }
         switch (method.uppercased(), path) {
         case ("GET", "/health"):

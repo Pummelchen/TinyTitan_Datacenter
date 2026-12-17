@@ -83,6 +83,20 @@ assistant context. This is the standalone endpoint; OpenAI
 object carries the encrypted compaction item instead of a normal assistant
 message.
 
+### Qwen Cloud vector stores
+TTDD now has a local vector-store API backed by Qwen Cloud embeddings:
+
+- vector-store create/list/retrieve/update/delete;
+- vector-store file attach/list/retrieve/delete/content;
+- `/v1/vector_stores/{id}/search` with cosine ranking;
+- persisted file/chunk metadata under `TTDD_VECTOR_STORE_DIR` (or the
+  Application Support default);
+- embeddings use `QwenCloudGateway.embed(inputs:)` and
+  `TTDD_QWENCLOUD_EMBEDDING_MODEL`; missing gateway returns 503.
+
+Ingestion currently requires UTF-8 text files. Vector-store file batches and
+the Responses `file_search` tool loop remain open.
+
 ### Already provided by the opt-in gateway
 Qwen Cloud's hosted web-search/extraction and cloud-model requests are already
 forwarded by the existing gateway. Image generation and embeddings now have
@@ -99,13 +113,14 @@ directly.
   snapshot still caches the whole prompt minus the final token rather than
   multiple breakpoint-bounded prefixes).
 - Local or provider-backed vector stores and file search.
-- Vector-store/file-search API and tool-loop integration.
+- Vector-store file batches and the Responses `file_search` tool loop (core
+  vector-store CRUD/files/search is now implemented).
 
 These are not claimed complete. The provider image/embedding routes avoid adding
 local image or embedding models, which the current 8 GiB nodes do not have.
 
 ## Verification
 
-- `APIFeaturesTests` now has 27 tests (background/cancel, two context-editing, two Anthropic compaction and three OpenAI compaction tests).
-- Focused regression suite on node1: 236 tests passed, 0 failures.
+- `APIFeaturesTests` now has 28 tests (background/cancel, context editing, Anthropic/OpenAI compaction and vector-store tests).
+- Focused regression suite on node1: 237 tests passed, 0 failures.
 - SwiftLint clean.

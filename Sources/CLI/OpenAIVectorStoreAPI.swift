@@ -1,0 +1,390 @@
+import Foundation
+
+extension OpenAIClusterRouter {
+    func handleVectorStores(
+        method: String, path: String, query: String, body: Data
+    ) -> OpenAIHTTPResponse {
+        let components = path.split(separator: "/").map(String.init)
+        guard components.count >= 2, components[0] == "v1",
+            components[1] == "vector_stores"
+        else {
+            return vectorStoreError("unknown vector store route", status: 404, code: "not_found")
+        }
+        let verb = method.uppercased()
+        switch (verb, components.count) {
+        case ("GET", 2):
+            return listVectorStores(query: query)
+        case ("POST", 2):
+            return createVectorStore(body: body)
+        case ("GET", 3):
+            return retrieveVectorStore(components[2])
+        case ("POST", 3):
+            return updateVectorStore(components[2], body: body)
+        case ("DELETE", 3):
+            return deleteVectorStore(components[2])
+        case ("GET", 4) where components[3] == "files":
+            return listVectorStoreFiles(components[2], query: query)
+        case ("POST", 4) where components[3] == "files":
+            return addVectorStoreFile(components[2], body: body)
+        case ("POST", 4) where components[3] == "search":
+            return searchVectorStore(components[2], body: body)
+        case ("GET", 5) where components[3] == "files":
+            return retrieveVectorStoreFile(components[2], components[4])
+        case ("DELETE", 5) where components[3] == "files":
+            return deleteVectorStoreFile(components[2], components[4])
+        case ("GET", 6) where components[3] == "files" && components[5] == "content":
+            return vectorStoreFileContent(components[2], components[4])
+        default:
+            return vectorStoreError(
+                "unknown vector store route", status: 404, code: "not_found")
+        }
+    }
+
+    private func listVectorStores(query: String) -> OpenAIHTTPResponse {
+        let filters = Self.queryDictionary(query)
+        let limit = max(1, min(Int(filters["limit"] ?? "") ?? 20, 100))
+        let ascending = filters["order"]?.lowercased() == "asc"
+        let all = vectorStoreStore.allStores().sorted {
+            ascending ? $0.createdAt < $1.createdAt : $0.createdAt > $1.createdAt
+        }
+        let page = Array(all.prefix(limit))
+        return vectorStoreJSON([
+            "object": "list",
+            "data": page.map { vectorStoreObject($0) },
+            "first_id": page.first?.id ?? NSNull(),
+            "last_id": page.last?.id ?? NSNull(),
+            "has_more": all.count > page.count
+        ])
+    }
+
+    private func createVectorStore(body: Data) -> OpenAIHTTPResponse {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else {
+            return vectorStoreError("invalid vector store request JSON")
+        }
+        let name = object["name"] as? String ?? "vector_store"
+        let metadata = stringDictionary(object["metadata"])
+        let record = vectorStoreStore.createStore(name: name, metadata: metadata)
+        if let fileIDs = object["file_ids"] as? [String] {
+            for fileID in fileIDs {
+                let result = addVectorStoreFile(record.id, fileID: fileID)
+                guard result.statusCode == 200 else {
+                    _ = vectorStoreStore.deleteStore(record.id)
+                    return result
+                }
+            }
+        }
+        return vectorStoreJSON(vectorStoreObject(record))
+    }
+
+    private func retrieveVectorStore(_ id: String) -> OpenAIHTTPResponse {
+        guard let record = vectorStoreStore.retrieveStore(id) else {
+            return vectorStoreError("vector store not found", status: 404, code: "not_found")
+        }
+        return vectorStoreJSON(vectorStoreObject(record))
+    }
+
+    private func updateVectorStore(_ id: String, body: Data) -> OpenAIHTTPResponse {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else {
+            return vectorStoreError("invalid vector store request JSON")
+        }
+        let metadata = object["metadata"].flatMap { stringDictionary($0) }
+        guard let record = vectorStoreStore.updateStore(
+            id, name: object["name"] as? String, metadata: metadata)
+        else {
+            return vectorStoreError("vector store not found", status: 404, code: "not_found")
+        }
+        return vectorStoreJSON(vectorStoreObject(record))
+    }
+
+    private func deleteVectorStore(_ id: String) -> OpenAIHTTPResponse {
+        guard vectorStoreStore.deleteStore(id) else {
+            return vectorStoreError("vector store not found", status: 404, code: "not_found")
+        }
+        return vectorStoreJSON(["id": id, "object": "vector_store.deleted", "deleted": true])
+    }
+
+    private func listVectorStoreFiles(
+        _ storeID: String, query: String
+    ) -> OpenAIHTTPResponse {
+        guard vectorStoreStore.retrieveStore(storeID) != nil else {
+            return vectorStoreError("vector store not found", status: 404, code: "not_found")
+        }
+        let filters = Self.queryDictionary(query)
+        let limit = max(1, min(Int(filters["limit"] ?? "") ?? 20, 100))
+        let ascending = filters["order"]?.lowercased() == "asc"
+        let all = vectorStoreStore.listFiles(for: storeID).sorted {
+            ascending ? $0.createdAt < $1.createdAt : $0.createdAt > $1.createdAt
+        }
+        let page = Array(all.prefix(limit))
+        return vectorStoreJSON([
+            "object": "list",
+            "data": page.map { vectorStoreFileObject($0) },
+            "first_id": page.first?.id ?? NSNull(),
+            "last_id": page.last?.id ?? NSNull(),
+            "has_more": all.count > page.count
+        ])
+    }
+
+    private func addVectorStoreFile(
+        _ storeID: String, body: Data
+    ) -> OpenAIHTTPResponse {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+            let fileID = object["file_id"] as? String, !fileID.isEmpty
+        else {
+            return vectorStoreError("file_id is required")
+        }
+        return addVectorStoreFile(storeID, fileID: fileID)
+    }
+
+    private func addVectorStoreFile(
+        _ storeID: String, fileID: String
+    ) -> OpenAIHTTPResponse {
+        guard vectorStoreStore.retrieveStore(storeID) != nil else {
+            return vectorStoreError("vector store not found", status: 404, code: "not_found")
+        }
+        guard fileStore.retrieve(fileID) != nil, let data = fileStore.data(for: fileID) else {
+            return vectorStoreError("file not found", status: 404, code: "file_not_found")
+        }
+        guard let text = String(data: data, encoding: .utf8), !text.isEmpty else {
+            return vectorStoreError("vector store ingestion requires UTF-8 text files")
+        }
+        let pieces = vectorStoreChunks(text)
+        guard !pieces.isEmpty else {
+            return vectorStoreError("file contains no embeddable text")
+        }
+        guard let gateway = qwenCloudGateway else {
+            return vectorStoreError(
+                "Qwen Cloud gateway is not configured", status: 503,
+                type: "service_unavailable", code: "provider_unavailable")
+        }
+        let vectors: [[Float]]
+        do {
+            vectors = try gateway.embed(inputs: pieces)
+        } catch {
+            return vectorStoreError(
+                "embedding request failed: \(error)", status: 502,
+                type: "provider_error", code: "provider_error")
+        }
+        guard vectors.count == pieces.count else {
+            return vectorStoreError(
+                "embedding response count mismatch", status: 502,
+                type: "provider_error", code: "provider_error")
+        }
+        let chunks = zip(pieces, vectors).map { (text: $0.0, embedding: $0.1) }
+        guard
+            let record = vectorStoreStore.addFile(
+                storeID: storeID, fileID: fileID, usageBytes: data.count,
+                chunks: chunks)
+        else {
+            return vectorStoreError(
+                "file is already attached or the vector store is full", status: 409)
+        }
+        return vectorStoreJSON(vectorStoreFileObject(record))
+    }
+
+    private func retrieveVectorStoreFile(
+        _ storeID: String, _ identifier: String
+    ) -> OpenAIHTTPResponse {
+        guard let record = findVectorStoreFile(storeID, identifier) else {
+            return vectorStoreError(
+                "vector store file not found", status: 404, code: "not_found")
+        }
+        return vectorStoreJSON(vectorStoreFileObject(record))
+    }
+
+    private func deleteVectorStoreFile(
+        _ storeID: String, _ identifier: String
+    ) -> OpenAIHTTPResponse {
+        guard let record = findVectorStoreFile(storeID, identifier) else {
+            return vectorStoreError(
+                "vector store file not found", status: 404, code: "not_found")
+        }
+        guard vectorStoreStore.deleteFile(record.id, in: storeID) else {
+            return vectorStoreError(
+                "vector store file not found", status: 404, code: "not_found")
+        }
+        return vectorStoreJSON([
+            "id": record.id, "object": "vector_store.file.deleted", "deleted": true
+        ])
+    }
+
+    private func vectorStoreFileContent(
+        _ storeID: String, _ identifier: String
+    ) -> OpenAIHTTPResponse {
+        guard let record = findVectorStoreFile(storeID, identifier),
+            let file = fileStore.retrieve(record.fileID),
+            let data = fileStore.data(for: record.fileID)
+        else {
+            return vectorStoreError("vector store file not found", status: 404, code: "not_found")
+        }
+        return OpenAIHTTPResponse(
+            statusCode: 200, statusText: "OK", contentType: file.mimeType, body: data)
+    }
+
+    private func searchVectorStore(
+        _ storeID: String, body: Data
+    ) -> OpenAIHTTPResponse {
+        guard vectorStoreStore.retrieveStore(storeID) != nil else {
+            return vectorStoreError("vector store not found", status: 404, code: "not_found")
+        }
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+            let queryText = object["query"] as? String, !queryText.isEmpty
+        else {
+            return vectorStoreError("query is required")
+        }
+        guard let gateway = qwenCloudGateway else {
+            return vectorStoreError(
+                "Qwen Cloud gateway is not configured", status: 503,
+                type: "service_unavailable", code: "provider_unavailable")
+        }
+        let queryVectors: [[Float]]
+        do {
+            queryVectors = try gateway.embed(inputs: [queryText])
+        } catch {
+            return vectorStoreError(
+                "embedding request failed: \(error)", status: 502,
+                type: "provider_error", code: "provider_error")
+        }
+        guard let queryVector = queryVectors.first, !queryVector.isEmpty else {
+            return vectorStoreError(
+                "embedding response was empty", status: 502,
+                type: "provider_error", code: "provider_error")
+        }
+        let maxResults = max(1, min(Int(object["max_num_results"] as? Int ?? 10), 50))
+        let ranked = vectorStoreStore.chunks(for: storeID).compactMap { chunk -> (
+            OpenAIVectorChunk, Double
+        )? in
+            guard let score = cosine(queryVector, chunk.embedding) else { return nil }
+            return (chunk, score)
+        }.sorted { $0.1 > $1.1 }.prefix(maxResults)
+        let data: [[String: Any]] = ranked.map { chunk, score in
+            let file = fileStore.retrieve(chunk.fileID)
+            return [
+                "file_id": chunk.fileID,
+                "filename": file?.filename ?? "",
+                "score": score,
+                "attributes": [:],
+                "content": [["type": "text", "text": chunk.text]]
+            ]
+        }
+        return vectorStoreJSON([
+            "object": "vector_store.search_results.page",
+            "search_query": [queryText],
+            "data": data,
+            "has_more": false,
+            "next_page": NSNull()
+        ])
+    }
+
+    private func findVectorStoreFile(
+        _ storeID: String, _ identifier: String
+    ) -> OpenAIVectorStoreFileRecord? {
+        vectorStoreStore.listFiles(for: storeID).first {
+            $0.id == identifier || $0.fileID == identifier
+        }
+    }
+
+    private func vectorStoreObject(_ record: OpenAIVectorStoreRecord) -> [String: Any] {
+        [
+            "id": record.id, "object": "vector_store",
+            "created_at": Int(record.createdAt.timeIntervalSince1970),
+            "name": record.name,
+            "usage_bytes": vectorStoreStore.usageBytes(for: record.id),
+            "file_counts": vectorStoreStore.fileCounts(for: record.id),
+            "status": "completed",
+            "expires_after": NSNull(), "expires_at": NSNull(),
+            "last_active_at": Int(record.lastActiveAt.timeIntervalSince1970),
+            "metadata": record.metadata
+        ]
+    }
+
+    private func vectorStoreFileObject(
+        _ record: OpenAIVectorStoreFileRecord
+    ) -> [String: Any] {
+        [
+            "id": record.id, "object": "vector_store.file",
+            "created_at": Int(record.createdAt.timeIntervalSince1970),
+            "vector_store_id": record.vectorStoreID,
+            "status": record.status, "usage_bytes": record.usageBytes,
+            "last_error": NSNull(),
+            "chunking_strategy": [
+                "type": "static",
+                "static": ["max_chunk_size_tokens": 800, "chunk_overlap_tokens": 100]
+            ],
+            "attributes": record.attributes
+        ]
+    }
+
+    private func vectorStoreChunks(_ text: String) -> [String] {
+        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return [] }
+        var result: [String] = []
+        var index = normalized.startIndex
+        while index < normalized.endIndex {
+            let end = normalized.index(index, offsetBy: 800, limitedBy: normalized.endIndex)
+                ?? normalized.endIndex
+            let piece = normalized[index..<end].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !piece.isEmpty { result.append(piece) }
+            if end == normalized.endIndex { break }
+            index =
+                normalized.index(end, offsetBy: -50, limitedBy: normalized.startIndex)
+                ?? normalized.startIndex
+        }
+        return result
+    }
+
+    private func cosine(_ a: [Float], _ b: [Float]) -> Double? {
+        guard a.count == b.count, !a.isEmpty else { return nil }
+        var dot: Double = 0
+        var normA: Double = 0
+        var normB: Double = 0
+        for index in a.indices {
+            let left = Double(a[index])
+            let right = Double(b[index])
+            dot += left * right
+            normA += left * left
+            normB += right * right
+        }
+        guard normA > 0, normB > 0 else { return nil }
+        return dot / (sqrt(normA) * sqrt(normB))
+    }
+
+    private func stringDictionary(_ value: Any?) -> [String: String] {
+        guard let dictionary = value as? [String: Any] else { return [:] }
+        return dictionary.reduce(into: [:]) { result, entry in
+            if let string = entry.value as? String { result[entry.key] = string }
+        }
+    }
+
+    private func vectorStoreError(
+        _ message: String, status: Int = 400,
+        type: String = "invalid_request_error", code: String? = nil
+    ) -> OpenAIHTTPResponse {
+        var error: [String: Any] = ["message": message, "type": type]
+        if let code { error["code"] = code }
+        let data =
+            (try? JSONSerialization.data(
+                withJSONObject: ["error": error], options: [.sortedKeys]))
+            ?? Data()
+        let statusText: String
+        switch status {
+        case 404: statusText = "Not Found"
+        case 409: statusText = "Conflict"
+        case 502: statusText = "Bad Gateway"
+        case 503: statusText = "Service Unavailable"
+        default: statusText = "Bad Request"
+        }
+        return OpenAIHTTPResponse(statusCode: status, statusText: statusText, body: data)
+    }
+
+    private func vectorStoreJSON(
+        _ object: [String: Any], status: Int = 200
+    ) -> OpenAIHTTPResponse {
+        let data =
+            (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
+            ?? Data()
+        return OpenAIHTTPResponse(statusCode: status, statusText: "OK", body: data)
+    }
+}

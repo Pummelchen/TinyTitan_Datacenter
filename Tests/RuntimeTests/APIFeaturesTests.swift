@@ -427,6 +427,61 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertEqual(data.first?["filename"] as? String, "note.txt")
     }
 
+    func testVectorStoreCreateAddFileAndSearch() throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("ok", 1, 1) })
+        router.fileStore = OpenAIFileStore(
+            directory: directory.appendingPathComponent("files", isDirectory: true))
+        router.vectorStoreStore = OpenAIVectorStoreStore(
+            directory: directory.appendingPathComponent("vectors", isDirectory: true))
+        router.qwenCloudGateway = QwenCloudGateway(
+            configuration: QwenCloudGatewayConfiguration(apiKey: "test"),
+            send: { request, _, _ in
+                let inputs =
+                    (request.httpBody.flatMap {
+                        try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+                    }?["input"] as? [String]) ?? []
+                let data = inputs.indices.map { index -> [String: Any] in
+                    ["object": "embedding", "index": index,
+                     "embedding": [1.0, Double(index + 1)]]
+                }
+                let body =
+                    (try? JSONSerialization.data(withJSONObject: ["data": data]))
+                    ?? Data()
+                return QwenCloudUpstreamResponse(
+                    statusCode: 200, statusText: "OK",
+                    contentType: "application/json", body: body, streamed: false)
+            })
+        let file = try XCTUnwrap(
+            router.fileStore.create(
+                filename: "notes.txt", mimeType: "text/plain", purpose: "assistants",
+                data: Data("Swift vector search content".utf8), expiresIn: 3_600))
+        let created = router.handle(
+            method: "POST", path: "/v1/vector_stores",
+            body: Data(#"{"name":"notes"}"#.utf8))
+        XCTAssertEqual(created.statusCode, 200)
+        let storeID = try XCTUnwrap(try object(created)["id"] as? String)
+        let attached = router.handle(
+            method: "POST", path: "/v1/vector_stores/\(storeID)/files",
+            body: Data(#"{"file_id":"\#(file.id)"}"#.utf8))
+        XCTAssertEqual(
+            attached.statusCode, 200,
+            String(data: attached.body, encoding: .utf8) ?? "")
+        let search = router.handle(
+            method: "POST", path: "/v1/vector_stores/\(storeID)/search",
+            body: Data(#"{"query":"vector search","max_num_results":3}"#.utf8))
+        XCTAssertEqual(
+            search.statusCode, 200,
+            String(data: search.body, encoding: .utf8) ?? "")
+        let results = try XCTUnwrap(
+            try object(search)["data"] as? [[String: Any]])
+        XCTAssertEqual(results.first?["file_id"] as? String, file.id)
+        XCTAssertEqual(results.first?["filename"] as? String, "notes.txt")
+    }
+
     func testChatFileIDContentPartResolvesToInlineMedia() throws {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
