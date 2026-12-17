@@ -1026,6 +1026,49 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertFalse(capturedPrompt.contains("Preserve the user's goals"))
     }
 
+    func testAnthropicThreadThresholdCompactionPausesWithoutStoringThread() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("thread summary", 10, 5) })
+        router.countPromptTokens = { _ in 1_000 }
+        let headers = [
+            "anthropic-version": "2026-10-21",
+            "anthropic-beta": "message-threads-2026-08-12,compact-2026-01-12"
+        ]
+        let createBody = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":256,
+             "thread":{"type":"create"},
+             "messages":[{"role":"user","content":"hi"}],
+             "context_management":{"edits":[{
+               "type":"compact_20260112",
+               "trigger":{"type":"input_tokens","value":100},
+               "pause_after_compaction":true
+             }]}}
+            """.utf8)
+        let created = router.handle(
+            method: "POST", path: "/v1/messages", body: createBody, headers: headers)
+        XCTAssertEqual(
+            created.statusCode, 200, String(data: created.body, encoding: .utf8) ?? "")
+        let createdObject = try object(created)
+        XCTAssertEqual(createdObject["stop_reason"] as? String, "compaction")
+        let messageID = try XCTUnwrap(createdObject["id"] as? String)
+        let content = try XCTUnwrap(createdObject["content"] as? [[String: Any]])
+        XCTAssertEqual(content.first?["type"] as? String, "compaction")
+
+        let continueBody = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":256,
+             "thread":{"type":"continue","previous_message_id":"\(messageID)"},
+             "messages":[{"role":"user","content":"next"}]}
+            """.utf8)
+        let continued = router.handle(
+            method: "POST", path: "/v1/messages", body: continueBody, headers: headers)
+        XCTAssertEqual(continued.statusCode, 404)
+        XCTAssertTrue(
+            String(data: continued.body, encoding: .utf8)?.contains("thread_not_found") == true)
+    }
+
     func testAnthropicToolSearchExecutesSearchRoundAndReturnsServerBlocks() throws {
         var capturedToolSets: [[String]] = []
         var generated = 0

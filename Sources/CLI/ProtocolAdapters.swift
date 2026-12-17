@@ -3562,6 +3562,16 @@ extension OpenAIClusterRouter {
                 return anthropicError(
                     "compact_20260112 requires the compact-2026-01-12 beta header")
             }
+            if threadContext != nil {
+                let custom = thresholdSpec.instructions?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard thresholdSpec.pauseAfterCompaction,
+                    custom == nil || custom?.isEmpty == true
+                else {
+                    return anthropicError(
+                        "message threads require pause_after_compaction=true and no custom compaction instructions")
+                }
+            }
             if let response = handleAnthropicThresholdCompaction(
                 body: effectiveBody, request: request, spec: thresholdSpec,
                 headers: headers, streamEventWriter: streamEventWriter)
@@ -3999,7 +4009,7 @@ extension OpenAIClusterRouter {
         spec: AnthropicThresholdCompactionSpec, headers: [String: String],
         streamEventWriter: ((Data) throws -> Void)?
     ) -> OpenAIHTTPResponse? {
-        guard request.thread == nil, request.compaction == nil else { return nil }
+        guard request.compaction == nil else { return nil }
         let countResponse = handleAnthropicCountTokens(body: body)
         guard countResponse.statusCode == 200,
             let countObject = try? JSONSerialization.jsonObject(with: countResponse.body)

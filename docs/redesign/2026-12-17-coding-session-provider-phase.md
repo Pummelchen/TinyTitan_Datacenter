@@ -85,7 +85,9 @@ Anthropic count-tokens path. When the input crosses the configured trigger:
 Incoming compaction blocks are accepted with either `compact-2026-09-04` or
 `compact-2026-01-12`. A non-blank `compact_20260112.instructions` value replaces
 the default summarization prompt for both pausing and continuing attempts.
-Thread-specific threshold rules are not implemented yet.
+Message threads require `pause_after_compaction: true` with no custom
+instructions; the pausing compaction response is not stored in the thread store,
+so continuing from its response id returns `thread_not_found`.
 
 ### OpenAI Responses standalone compaction
 `POST /v1/responses/compact` is implemented. The input conversation is
@@ -154,7 +156,8 @@ directly.
 
 - Mid-response OpenAI `context_management` threshold crossings (stateless input
   arrays and `previous_response_id`/`conversation` chains are now implemented).
-- Anthropic background compaction and thread-specific threshold rules.
+- Anthropic background compaction (client-side orchestration on top of
+  on-demand compaction).
 - Exact prompt-cache breakpoint positions (TTL is now enforced, but the local
   snapshot still caches the whole prompt minus the final token rather than
   multiple breakpoint-bounded prefixes).
@@ -165,6 +168,6 @@ local image or embedding models, which the current 8 GiB nodes do not have.
 
 ## Verification
 
-- `APIFeaturesTests` now has 34 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds, vector-store/file_search and web-search tests).
-- Focused regression suite on node1: 243 tests passed, 0 failures.
+- `APIFeaturesTests` now has 35 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds, vector-store/file_search and web-search tests).
+- Focused regression suite on node1: 244 tests passed, 0 failures.
 - SwiftLint clean.
