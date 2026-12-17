@@ -14,6 +14,8 @@ struct QwenCloudGatewayConfiguration: Equatable, Sendable {
     static let defaultAnthropicBaseURL =
         "https://ap-southeast-1.maas.qwencloudapi.com/apps/anthropic"
     static let defaultModel = "qwen4-35b-a3b"
+    static let defaultEmbeddingModel = "text-embedding-v4"
+    static let defaultImageModel = "qwen-image-3.0-pro"
     static let defaultTimeoutSeconds: TimeInterval = 600
     static let defaultMaxResponseBytes = 64 * 1024 * 1024
     static let cloudContextWindow = 991_000
@@ -26,6 +28,8 @@ struct QwenCloudGatewayConfiguration: Equatable, Sendable {
     let openAIBaseURL: URL
     let anthropicBaseURL: URL
     let model: String
+    let embeddingModel: String
+    let imageModel: String
     let timeoutSeconds: TimeInterval
     let maxResponseBytes: Int
 
@@ -34,6 +38,8 @@ struct QwenCloudGatewayConfiguration: Equatable, Sendable {
         openAIBaseURL: URL = QwenCloudGatewayConfiguration.defaultOpenAIURL,
         anthropicBaseURL: URL = QwenCloudGatewayConfiguration.defaultAnthropicURL,
         model: String = defaultModel,
+        embeddingModel: String = defaultEmbeddingModel,
+        imageModel: String = defaultImageModel,
         timeoutSeconds: TimeInterval = defaultTimeoutSeconds,
         maxResponseBytes: Int = defaultMaxResponseBytes
     ) {
@@ -41,6 +47,8 @@ struct QwenCloudGatewayConfiguration: Equatable, Sendable {
         self.openAIBaseURL = openAIBaseURL
         self.anthropicBaseURL = anthropicBaseURL
         self.model = model
+        self.embeddingModel = embeddingModel
+        self.imageModel = imageModel
         self.timeoutSeconds = timeoutSeconds
         self.maxResponseBytes = maxResponseBytes
     }
@@ -98,6 +106,22 @@ struct QwenCloudGatewayConfiguration: Equatable, Sendable {
         } else {
             model = defaultModel
         }
+        let embeddingModel: String
+        if let value = environment["TTDD_QWENCLOUD_EMBEDDING_MODEL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty
+        {
+            embeddingModel = value
+        } else {
+            embeddingModel = defaultEmbeddingModel
+        }
+        let imageModel: String
+        if let value = environment["TTDD_QWENCLOUD_IMAGE_MODEL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty
+        {
+            imageModel = value
+        } else {
+            imageModel = defaultImageModel
+        }
         let timeoutText =
             environment["TTDD_QWENCLOUD_TIMEOUT_SECONDS"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -114,6 +138,8 @@ struct QwenCloudGatewayConfiguration: Equatable, Sendable {
             openAIBaseURL: openAI,
             anthropicBaseURL: anthropic,
             model: model,
+            embeddingModel: embeddingModel,
+            imageModel: imageModel,
             timeoutSeconds: timeout)
     }
 
@@ -490,6 +516,35 @@ struct QwenCloudGateway: Sendable {
         let upstream: QwenCloudUpstreamResponse
         do {
             upstream = try send(request, plan.stream, plan.stream ? writer : nil)
+        } catch let error as QwenCloudGatewayError {
+            throw error
+        } catch {
+            throw QwenCloudGatewayError.transport(error.localizedDescription)
+        }
+        return OpenAIHTTPResponse(
+            statusCode: upstream.statusCode, statusText: upstream.statusText,
+            contentType: upstream.contentType, body: upstream.body)
+    }
+
+    /// Forwards a non-streaming OpenAI-compatible provider endpoint (images,
+    /// embeddings) under the configured Qwen Cloud OpenAI base URL.
+    func forwardProvider(
+        pathComponents: [String], body: Data
+    ) throws -> OpenAIHTTPResponse {
+        var url = configuration.openAIBaseURL
+        for component in pathComponents {
+            url.appendPathComponent(component)
+        }
+        var request = URLRequest(url: url, timeoutInterval: configuration.timeoutSeconds)
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(
+            "Bearer \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
+        let upstream: QwenCloudUpstreamResponse
+        do {
+            upstream = try send(request, false, nil)
         } catch let error as QwenCloudGatewayError {
             throw error
         } catch {

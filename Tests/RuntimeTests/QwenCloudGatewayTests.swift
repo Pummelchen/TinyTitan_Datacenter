@@ -80,6 +80,105 @@ final class QwenCloudGatewayTests: XCTestCase {
             model: model ?? cloudModel)
     }
 
+    func testRouterForwardsImageGenerationWithConfiguredImageModel() throws {
+        let capture = RequestCapture()
+        let baseURL =
+            URL(string: "https://example.invalid/compatible-mode/v1")
+            ?? URL(fileURLWithPath: "/")
+        let anthropicURL =
+            URL(string: "https://example.invalid/apps/anthropic")
+            ?? URL(fileURLWithPath: "/")
+        let config = QwenCloudGatewayConfiguration(
+            apiKey: "test-key",
+            openAIBaseURL: baseURL,
+            anthropicBaseURL: anthropicURL,
+            model: cloudModel,
+            imageModel: "qwen-image-test")
+        let gateway = QwenCloudGateway(configuration: config) { request, streaming, _ in
+            capture.append(request)
+            XCTAssertFalse(streaming)
+            return QwenCloudUpstreamResponse(
+                statusCode: 200, statusText: "OK", contentType: "application/json",
+                body: Data("{\"data\":[{\"url\":\"https://example/image.png\"}]}".utf8),
+                streamed: false)
+        }
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true }, generateText: { _, _ in ("unused", 1, 1) })
+        router.qwenCloudGateway = gateway
+        let body = Data(
+            """
+            {"model":"dall-e-3","prompt":"a red square","size":"1024x1024"}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/images/generations", body: body)
+        XCTAssertEqual(response.statusCode, 200)
+        let request = try XCTUnwrap(capture.all.first)
+        XCTAssertEqual(request.url?.path, "/compatible-mode/v1/images/generations")
+        XCTAssertEqual(
+            request.value(forHTTPHeaderField: "Authorization"), "Bearer test-key")
+        let sent = try XCTUnwrap(
+            request.httpBody.flatMap {
+                try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+            })
+        XCTAssertEqual(sent["model"] as? String, "qwen-image-test")
+        XCTAssertEqual(sent["prompt"] as? String, "a red square")
+    }
+
+    func testRouterForwardsEmbeddingsWithConfiguredEmbeddingModel() throws {
+        let capture = RequestCapture()
+        let baseURL =
+            URL(string: "https://example.invalid/compatible-mode/v1")
+            ?? URL(fileURLWithPath: "/")
+        let anthropicURL =
+            URL(string: "https://example.invalid/apps/anthropic")
+            ?? URL(fileURLWithPath: "/")
+        let config = QwenCloudGatewayConfiguration(
+            apiKey: "test-key",
+            openAIBaseURL: baseURL,
+            anthropicBaseURL: anthropicURL,
+            model: cloudModel,
+            embeddingModel: "embedding-test")
+        let gateway = QwenCloudGateway(configuration: config) { request, streaming, _ in
+            capture.append(request)
+            XCTAssertFalse(streaming)
+            return QwenCloudUpstreamResponse(
+                statusCode: 200, statusText: "OK", contentType: "application/json",
+                body: Data("{\"data\":[]}".utf8), streamed: false)
+        }
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true }, generateText: { _, _ in ("unused", 1, 1) })
+        router.qwenCloudGateway = gateway
+        let body = Data(
+            """
+            {"model":"text-embedding-3-small","input":"hello"}
+            """.utf8)
+        let response = router.handle(method: "POST", path: "/v1/embeddings", body: body)
+        XCTAssertEqual(response.statusCode, 200)
+        let request = try XCTUnwrap(capture.all.first)
+        XCTAssertEqual(request.url?.path, "/compatible-mode/v1/embeddings")
+        let sent = try XCTUnwrap(
+            request.httpBody.flatMap {
+                try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+            })
+        XCTAssertEqual(sent["model"] as? String, "embedding-test")
+        XCTAssertEqual(sent["input"] as? String, "hello")
+    }
+
+    func testImageAndEmbeddingWithoutCloudKeyFailClosed() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true }, generateText: { _, _ in ("unused", 1, 1) })
+        XCTAssertEqual(
+            router.handle(
+                method: "POST", path: "/v1/images/generations",
+                body: Data(#"{"model":"x","prompt":"y"}"#.utf8)
+            ).statusCode, 503)
+        XCTAssertEqual(
+            router.handle(
+                method: "POST", path: "/v1/embeddings",
+                body: Data(#"{"model":"x","input":"y"}"#.utf8)
+            ).statusCode, 503)
+    }
+
     private func decode(_ data: Data) throws -> [String: Any] {
         let object = try JSONSerialization.jsonObject(with: data)
         return try XCTUnwrap(object as? [String: Any])

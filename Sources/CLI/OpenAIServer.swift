@@ -1163,6 +1163,11 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         {
             return response
         }
+        if let response = handleQwenCloudProviderRoute(
+            method: method, path: path, body: body)
+        {
+            return response
+        }
         switch (method.uppercased(), path) {
         case ("GET", "/health"):
             return jsonResponse(200, "OK", ["status": "ok"])
