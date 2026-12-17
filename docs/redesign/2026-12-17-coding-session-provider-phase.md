@@ -53,13 +53,15 @@ enable/disable policy is unchanged.
 OpenAI Responses `prompt_cache_breakpoint` markers on input text content parts,
 Chat Completions `prompt_cache_breakpoint` text parts, and Anthropic
 `cache_control` text/thinking blocks now produce token positions from the
-rendered prompt's tokenizer output. The
+rendered prompt's tokenizer output, and Anthropic `cache_control` tool
+definitions produce positions by locating their rendered tool-section boundary.
+The
 positions are broadcast to every worker rank (control frame kind 6), and the
 local prefix cache stores multiple snapshots (up to 8). During prefix prefill,
 TTDD prefills to each breakpoint, captures a snapshot, and continues to the full
 prefix, so a later request can restore the longest matching breakpoint-bounded
-prefix. Tool-definition breakpoints and non-text block positions are not wired
-yet.
+prefix. Non-text block positions (for example tool-use or image blocks) are not
+wired yet.
 
 ### Anthropic context editing
 Anthropic `context_management` edits are applied before generation:
@@ -170,8 +172,9 @@ directly.
 
 - Anthropic background compaction (client-side orchestration on top of
   on-demand compaction).
-- Prompt-cache breakpoint positions for tool-definition and non-text blocks
-  (Responses/Chat/Anthropic text blocks now capture bounded prefix snapshots).
+- Prompt-cache breakpoint positions for non-text blocks (Responses/Chat/
+  Anthropic text blocks and Anthropic tool definitions now capture bounded
+  prefix snapshots).
 - Multi-round Responses `file_search` and local web-search tool loops.
 
 These are not claimed complete. The provider image/embedding routes avoid adding
@@ -179,6 +182,6 @@ local image or embedding models, which the current 8 GiB nodes do not have.
 
 ## Verification
 
-- `APIFeaturesTests` now has 39 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds, cache breakpoints, vector-store/file_search and web-search tests).
-- Focused regression suite on node1: 248 tests passed, 0 failures.
+- `APIFeaturesTests` now has 40 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds, cache breakpoints, vector-store/file_search and web-search tests).
+- Focused regression suite on node1: 249 tests passed, 0 failures.
 - SwiftLint clean.

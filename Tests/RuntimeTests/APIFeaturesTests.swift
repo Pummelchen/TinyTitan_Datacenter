@@ -1364,6 +1364,40 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertEqual(capturedPositions, [5])
     }
 
+    func testAnthropicToolDefinitionCacheBreakpointProducesPosition() throws {
+        var capturedPositions: [Int]?
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, options in
+                let names = (options.tools ?? []).compactMap {
+                    $0.objectValue?["function"]?.objectValue?["name"]?.stringValue
+                }.joined(separator: ",")
+                return "T:" + names + "|" + messages.map(\.content).joined()
+            },
+            generateText: { _, _ in ("ok", 1, 1) })
+        router.tokenizePrompt = { text in
+            text.unicodeScalars.map { Int($0.value) }
+        }
+        router.applyPromptCacheBreakpoints = { positions in
+            if let positions { capturedPositions = positions }
+        }
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":8,
+             "messages":[{"role":"user","content":"hello"}],
+             "tools":[{
+               "name":"lookup","description":"look up",
+               "input_schema":{"type":"object"},
+               "cache_control":{"type":"ephemeral"}
+             }]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            headers: ["anthropic-version": "2026-10-21"])
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(capturedPositions, [9])
+    }
+
     func testMultipartParserFindsFileAndFields() throws {
         let boundary = "----ttdd-boundary"
         var body = Data()

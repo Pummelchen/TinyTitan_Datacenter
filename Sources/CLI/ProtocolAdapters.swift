@@ -955,6 +955,36 @@ extension OpenAIClusterRouter {
         return Array(Set(positions)).sorted()
     }
 
+    static func promptCacheToolBreakpointPositions(
+        prompt: String, messages: [OpenAIChatMessage],
+        templateOptions: ChatTemplateOptions, indices: [Int],
+        formatter: ([OpenAIChatMessage], ChatTemplateOptions) throws -> String,
+        tokenize: (String) -> [Int]
+    ) -> [Int] {
+        let tools = templateOptions.tools ?? []
+        guard !indices.isEmpty, !tools.isEmpty else { return [] }
+        let fullTokens = tokenize(prompt)
+        guard !fullTokens.isEmpty else { return [] }
+        let systemMessages = messages.filter {
+            $0.role == "system" || $0.role == "developer"
+        }
+        var positions: [Int] = []
+        for index in Set(indices).sorted() where index >= 0 && index < tools.count {
+            var options = templateOptions
+            options.tools = Array(tools.prefix(index + 1))
+            guard let prefixPrompt = try? formatter(systemMessages, options) else { continue }
+            let prefixTokens = tokenize(prefixPrompt)
+            var common = 0
+            while common < prefixTokens.count, common < fullTokens.count,
+                prefixTokens[common] == fullTokens[common]
+            {
+                common += 1
+            }
+            if common > 0, common < fullTokens.count { positions.append(common) }
+        }
+        return positions
+    }
+
     private static func subsequenceStart(
         _ needle: [Int], in haystack: [Int], from start: Int
     ) -> Int? {
@@ -987,6 +1017,7 @@ extension OpenAIClusterRouter {
         promptCache: Bool? = nil,
         promptCacheTTL: TimeInterval? = nil,
         promptCacheBreakpointTexts: [String] = [],
+        promptCacheToolBreakpointIndices: [Int] = [],
         eventHandler: ((GenerationEvent) throws -> Void)? = nil
     ) throws -> (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String) {
         sessionLock.lock()
@@ -1022,14 +1053,21 @@ extension OpenAIClusterRouter {
                 prompt += markers
             }
         }
-        let promptCacheBreakpoints: [Int]
-        if !promptCacheBreakpointTexts.isEmpty, let tokenizePrompt {
-            promptCacheBreakpoints = Self.promptCacheBreakpointPositions(
-                prompt: prompt, texts: promptCacheBreakpointTexts,
-                tokenize: tokenizePrompt)
-        } else {
-            promptCacheBreakpoints = []
+        var promptCacheBreakpoints: [Int] = []
+        if let tokenizePrompt {
+            if !promptCacheBreakpointTexts.isEmpty {
+                promptCacheBreakpoints.append(contentsOf: Self.promptCacheBreakpointPositions(
+                    prompt: prompt, texts: promptCacheBreakpointTexts,
+                    tokenize: tokenizePrompt))
+            }
+            if !promptCacheToolBreakpointIndices.isEmpty {
+                promptCacheBreakpoints.append(contentsOf: Self.promptCacheToolBreakpointPositions(
+                    prompt: prompt, messages: messages, templateOptions: templateOptions,
+                    indices: promptCacheToolBreakpointIndices,
+                    formatter: chatPromptFormatter, tokenize: tokenizePrompt))
+            }
         }
+        promptCacheBreakpoints = Array(Set(promptCacheBreakpoints)).sorted()
         applyPromptCacheBreakpoints?(promptCacheBreakpoints.isEmpty ? nil : promptCacheBreakpoints)
         if let toolCallPrefill { prompt += toolCallPrefill }
         let trace = ProcessInfo.processInfo.environment["TTDD_ADAPTER_TRACE"] == "1"
@@ -3736,22 +3774,29 @@ extension OpenAIClusterRouter {
         }
         let toolPlan: ToolChoicePlan
         let toolSpecs: [SendableJSON]?
+        let promptCacheToolBreakpoints: [Int]
         do {
             toolPlan = try ToolChoicePlan.anthropic(
                 request.toolChoice, tools: request.tools)
             let filtered = try toolPlan.filtering(request.tools)
-            toolSpecs = filtered?.filter {
-                !Self.isAnthropicToolSearchTool($0)
-            }.map { tool in
+            var converted: [SendableJSON] = []
+            var breakpointIndices: [Int] = []
+            for tool in filtered ?? [] where !Self.isAnthropicToolSearchTool(tool) {
                 let fields = tool.objectValue ?? [:]
+                if let control = fields["cache_control"], control != .null {
+                    breakpointIndices.append(converted.count)
+                }
                 let function: [String: SendableJSON] = [
                     "name": fields["name"] ?? .string(""),
                     "description": fields["description"] ?? .string(""),
                     "parameters": fields["input_schema"] ?? .object([:]),
                     "strict": fields["strict"] ?? .bool(false)
                 ]
-                return .object(["type": .string("function"), "function": .object(function)])
+                converted.append(
+                    .object(["type": .string("function"), "function": .object(function)]))
             }
+            toolSpecs = filtered == nil ? nil : converted
+            promptCacheToolBreakpoints = breakpointIndices
         } catch {
             return anthropicError(String(describing: error))
         }
@@ -3935,6 +3980,7 @@ extension OpenAIClusterRouter {
                 promptCacheTTL: Self.anthropicPromptCacheTTL(body: effectiveBody),
                 promptCacheBreakpointTexts:
                     Self.anthropicPromptCacheBreakpointTexts(body: effectiveBody),
+                promptCacheToolBreakpointIndices: promptCacheToolBreakpoints,
                 eventHandler: eventHandler)
         } catch {
             if let sseStream, sseStream.startedStreaming {
