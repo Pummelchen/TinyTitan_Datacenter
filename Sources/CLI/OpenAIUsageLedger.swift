@@ -13,7 +13,7 @@ struct OpenAITokenUsageDraft: Equatable, Sendable {
     let cacheWriteTokens: Int
 }
 
-struct OpenAITokenUsageRecord: Equatable, Sendable {
+struct OpenAITokenUsageRecord: Codable, Equatable, Sendable {
     let sequence: Int
     let id: String
     let endpoint: String
@@ -30,6 +30,36 @@ struct OpenAITokenUsageRecord: Equatable, Sendable {
 
     var totalTokens: Int {
         totalInputTokens + outputTokens
+    }
+}
+
+struct OpenAITokenUsageMonthlySummary: Codable, Equatable, Sendable {
+    let generatedAt: Double
+    let windowStart: Double
+    let windowEnd: Double
+    let windowDays: Double
+    let latestSequence: Int
+    let requestCount: Int
+    let inputTokens: Int
+    let outputTokens: Int
+    let cacheReadTokens: Int
+    let cacheWriteTokens: Int
+    let totalInputTokens: Int
+    let totalTokens: Int
+
+    enum CodingKeys: String, CodingKey {
+        case generatedAt = "generated_at"
+        case windowStart = "window_start"
+        case windowEnd = "window_end"
+        case windowDays = "window_days"
+        case latestSequence = "latest_sequence"
+        case requestCount = "request_count"
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case cacheReadTokens = "cache_read_tokens"
+        case cacheWriteTokens = "cache_write_tokens"
+        case totalInputTokens = "total_input_tokens"
+        case totalTokens = "total_tokens"
     }
 }
 
@@ -68,24 +98,61 @@ struct OpenAITokenUsageQueryResult: Sendable {
     let until: Double?
 }
 
-/// In-process billing ledger. Records are intentionally kept in insertion
-/// order so a billing client can poll with the `after` cursor.
+/// Billing ledger with a rolling 365/12-day retention window. When a directory
+/// is supplied, records are appended to a durable JSONL file and a compact
+/// monthly summary is written for local monitors. Records are intentionally
+/// kept in insertion order so a billing client can poll with the `after`
+/// cursor.
 final class OpenAITokenUsageLedger: @unchecked Sendable {
     private let lock = NSLock()
     private var records: [OpenAITokenUsageRecord] = []
     private var nextSequence = 1
     private var allTime = OpenAITokenUsageTotals()
+    private let recordsFileURL: URL?
+    private let summaryFileURL: URL?
+    private let retentionSeconds: TimeInterval = (365.0 / 12.0) * 86_400.0
+    private let summaryQueue = DispatchQueue(
+        label: "ttdd.usage-summary", qos: .utility)
+    private var summaryTimer: DispatchSourceTimer?
+
+    init(directory: URL? = nil, startTimer: Bool = true) {
+        if let directory {
+            self.recordsFileURL = directory.appendingPathComponent("ttdd-usage.jsonl")
+            self.summaryFileURL = directory.appendingPathComponent("ttdd-usage-monthly.json")
+            try? FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true)
+        } else {
+            self.recordsFileURL = nil
+            self.summaryFileURL = nil
+        }
+        loadPersisted()
+        if startTimer, summaryFileURL != nil {
+            let timer = DispatchSource.makeTimerSource(queue: summaryQueue)
+            timer.schedule(deadline: .now() + 1, repeating: 1)
+            timer.setEventHandler { [weak self] in
+                self?.refreshMonthlySummary()
+            }
+            timer.resume()
+            summaryTimer = timer
+        }
+    }
+
+    deinit {
+        summaryTimer?.cancel()
+    }
 
     var latestSequence: Int {
         lock.lock()
         defer { lock.unlock() }
-        return records.last?.sequence ?? 0
+        return records.last?.sequence ?? max(0, nextSequence - 1)
     }
 
     @discardableResult
     func record(_ draft: OpenAITokenUsageDraft) -> OpenAITokenUsageRecord {
         lock.lock()
         defer { lock.unlock() }
+        let now = Date().timeIntervalSince1970
+        pruneLocked(now: now)
         let input = max(0, draft.inputTokens)
         let output = max(0, draft.outputTokens)
         let read = max(0, draft.cacheReadTokens)
@@ -99,7 +166,115 @@ final class OpenAITokenUsageLedger: @unchecked Sendable {
         nextSequence += 1
         records.append(record)
         allTime.add(record)
+        appendPersistedLocked(record)
+        writeMonthlySummaryLocked(now: now)
         return record
+    }
+
+    private func loadPersisted() {
+        guard let recordsFileURL else { return }
+        let now = Date().timeIntervalSince1970
+        let cutoff = now - retentionSeconds
+        var loaded: [OpenAITokenUsageRecord] = []
+        var maxSequence = 0
+        if let data = try? Data(contentsOf: recordsFileURL),
+            let text = String(data: data, encoding: .utf8)
+        {
+            for line in text.split(whereSeparator: \.isNewline) {
+                guard let lineData = String(line).data(using: .utf8),
+                    let record = try? JSONDecoder().decode(
+                        OpenAITokenUsageRecord.self, from: lineData)
+                else { continue }
+                maxSequence = max(maxSequence, record.sequence)
+                if Double(record.createdAt) >= cutoff {
+                    loaded.append(record)
+                }
+            }
+        }
+        if let summaryFileURL,
+            let data = try? Data(contentsOf: summaryFileURL),
+            let summary = try? JSONDecoder().decode(
+                OpenAITokenUsageMonthlySummary.self, from: data)
+        {
+            maxSequence = max(maxSequence, summary.latestSequence)
+        }
+        records = loaded.sorted { $0.sequence < $1.sequence }
+        nextSequence = maxSequence + 1
+        recomputeTotalsLocked()
+        writeMonthlySummaryLocked(now: now)
+    }
+
+    private func pruneLocked(now: Double) {
+        let cutoff = now - retentionSeconds
+        guard let oldest = records.first?.createdAt, Double(oldest) < cutoff else {
+            return
+        }
+        let before = records.count
+        records.removeAll { Double($0.createdAt) < cutoff }
+        if records.count != before {
+            recomputeTotalsLocked()
+        }
+    }
+
+    private func recomputeTotalsLocked() {
+        var totals = OpenAITokenUsageTotals()
+        for record in records {
+            totals.add(record)
+        }
+        allTime = totals
+    }
+
+    private func appendPersistedLocked(_ record: OpenAITokenUsageRecord) {
+        guard let recordsFileURL else { return }
+        do {
+            if !FileManager.default.fileExists(atPath: recordsFileURL.path) {
+                FileManager.default.createFile(atPath: recordsFileURL.path, contents: nil)
+            }
+            var data = try JSONEncoder().encode(record)
+            data.append(0x0A)
+            let handle = try FileHandle(forWritingTo: recordsFileURL)
+            defer { try? handle.close() }
+            _ = try handle.seekToEnd()
+            try handle.write(contentsOf: data)
+            try? handle.synchronize()
+        } catch {
+            FileHandle.standardError.write(
+                Data("usage record persistence failed: \(error)\n".utf8))
+        }
+    }
+
+    private func writeMonthlySummaryLocked(now: Double) {
+        guard let summaryFileURL else { return }
+        let summary = OpenAITokenUsageMonthlySummary(
+            generatedAt: now,
+            windowStart: now - retentionSeconds,
+            windowEnd: now,
+            windowDays: retentionSeconds / 86_400.0,
+            latestSequence: nextSequence - 1,
+            requestCount: allTime.requestCount,
+            inputTokens: allTime.inputTokens,
+            outputTokens: allTime.outputTokens,
+            cacheReadTokens: allTime.cacheReadTokens,
+            cacheWriteTokens: allTime.cacheWriteTokens,
+            totalInputTokens: allTime.totalInputTokens,
+            totalTokens: allTime.totalTokens)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(summary) else { return }
+        do {
+            try data.write(to: summaryFileURL, options: [.atomic])
+        } catch {
+            FileHandle.standardError.write(
+                Data("usage summary persistence failed: \(error)\n".utf8))
+        }
+    }
+
+    func refreshMonthlySummary() {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date().timeIntervalSince1970
+        pruneLocked(now: now)
+        writeMonthlySummaryLocked(now: now)
     }
 
     func record(id: String) -> OpenAITokenUsageRecord? {

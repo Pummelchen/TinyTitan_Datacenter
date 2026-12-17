@@ -157,10 +157,96 @@ final class APIFeaturesTests: XCTestCase {
         let emptyWindow = try object(
             router.handle(
                 method: "GET", path: "/v1/usage", body: Data(),
-                query: "until=0"))
+            query: "until=0"))
         XCTAssertEqual(emptyWindow["request_count"] as? Int, 0)
         XCTAssertEqual(emptyWindow["input_tokens"] as? Int, 0)
         XCTAssertEqual(emptyWindow["cache_read_tokens"] as? Int, 0)
+    }
+
+    func testBillingUsageLedgerPersistsRecordsAndMonthlySummary() throws {
+        let directory = temporaryDirectory()
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let timestamp = Int(Date().timeIntervalSince1970)
+        let first = OpenAITokenUsageLedger(directory: directory, startTimer: false)
+        let firstRecord = first.record(
+            OpenAITokenUsageDraft(
+                id: "persisted-1", endpoint: "/v1/chat/completions",
+                model: "qwen3.8-flash-next", createdAt: timestamp,
+                inputTokens: 100, outputTokens: 20,
+                cacheReadTokens: 30, cacheWriteTokens: 5))
+        XCTAssertEqual(firstRecord.sequence, 1)
+
+        let summaryURL = directory.appendingPathComponent("ttdd-usage-monthly.json")
+        let firstSummary = try JSONDecoder().decode(
+            OpenAITokenUsageMonthlySummary.self,
+            from: Data(contentsOf: summaryURL))
+        XCTAssertEqual(firstSummary.inputTokens, 100)
+        XCTAssertEqual(firstSummary.outputTokens, 20)
+        XCTAssertEqual(firstSummary.cacheReadTokens, 30)
+        XCTAssertEqual(firstSummary.cacheWriteTokens, 5)
+        XCTAssertEqual(firstSummary.totalTokens, 155)
+        XCTAssertEqual(firstSummary.windowDays, 365.0 / 12.0, accuracy: 1e-9)
+        XCTAssertEqual(firstSummary.requestCount, 1)
+
+        let second = OpenAITokenUsageLedger(directory: directory, startTimer: false)
+        let secondRecord = second.record(
+            OpenAITokenUsageDraft(
+                id: "persisted-2", endpoint: "/v1/responses",
+                model: "qwen3.8-flash-next", createdAt: timestamp + 1,
+                inputTokens: 50, outputTokens: 10,
+                cacheReadTokens: 0, cacheWriteTokens: 0))
+        XCTAssertEqual(secondRecord.sequence, 2)
+        let query = second.query(after: 0, limit: 100, since: nil, until: nil)
+        XCTAssertEqual(query.requestCount, 2)
+        XCTAssertEqual(query.totals.inputTokens, 150)
+        XCTAssertEqual(query.totals.totalTokens, 215)
+        XCTAssertEqual(second.query(after: 1, limit: 10, since: nil, until: nil).records.first?.id,
+            "persisted-2")
+        let summary = try JSONDecoder().decode(
+            OpenAITokenUsageMonthlySummary.self,
+            from: Data(contentsOf: summaryURL))
+        XCTAssertEqual(summary.latestSequence, 2)
+        XCTAssertEqual(summary.requestCount, 2)
+    }
+
+    func testBillingUsageLedgerDropsRecordsOutsideRollingMonth() throws {
+        let directory = temporaryDirectory()
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = Date().timeIntervalSince1970
+        let ledger = OpenAITokenUsageLedger(directory: directory, startTimer: false)
+        _ = ledger.record(
+            OpenAITokenUsageDraft(
+                id: "expired", endpoint: "/v1/chat/completions",
+                model: "qwen3.8-flash-next",
+                createdAt: Int(now - (365.0 / 12.0) * 86_400.0 - 60),
+                inputTokens: 10, outputTokens: 5,
+                cacheReadTokens: 0, cacheWriteTokens: 0))
+        ledger.refreshMonthlySummary()
+        let summaryURL = directory.appendingPathComponent("ttdd-usage-monthly.json")
+        let expiredSummary = try JSONDecoder().decode(
+            OpenAITokenUsageMonthlySummary.self,
+            from: Data(contentsOf: summaryURL))
+        XCTAssertEqual(expiredSummary.requestCount, 0)
+        XCTAssertEqual(expiredSummary.totalTokens, 0)
+
+        _ = ledger.record(
+            OpenAITokenUsageDraft(
+                id: "current", endpoint: "/v1/chat/completions",
+                model: "qwen3.8-flash-next", createdAt: Int(now),
+                inputTokens: 7, outputTokens: 3,
+                cacheReadTokens: 0, cacheWriteTokens: 0))
+        let currentSummary = try JSONDecoder().decode(
+            OpenAITokenUsageMonthlySummary.self,
+            from: Data(contentsOf: summaryURL))
+        XCTAssertEqual(currentSummary.requestCount, 1)
+        XCTAssertEqual(currentSummary.totalTokens, 10)
+        let query = ledger.query(after: 0, limit: 10, since: nil, until: nil)
+        XCTAssertEqual(query.requestCount, 1)
+        XCTAssertEqual(query.records.first?.id, "current")
     }
 
     func testHTTPRequestParsesHeadersAndQuery() throws {

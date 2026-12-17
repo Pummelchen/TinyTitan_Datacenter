@@ -173,6 +173,7 @@ enum MonitorRenderer {
     static func render(
         nodes: [NodeDisplay],
         histories: [NodeHistory],
+        monthlyUsage: TTDDMonthlyUsage?,
         columns: Int,
         rows: Int,
         options: MonitorRenderOptions
@@ -180,8 +181,8 @@ enum MonitorRenderer {
         let margin = columns >= 100 ? 2 : (columns >= 80 ? 1 : 0)
         let width = max(20, columns - margin * 2 - (margin == 0 ? 1 : 0))
         let gap = width >= 90 ? 2 : 1
-        let headerHeight = 5
-        let footerHeight = 3
+        let headerHeight = 3
+        let footerHeight = 5
         let panelArea = max(0, rows - headerHeight - footerHeight)
         let topHeight = max(2, (panelArea + 1) / 2)
         let bottomHeight = max(2, panelArea - topHeight)
@@ -199,7 +200,6 @@ enum MonitorRenderer {
             + "    " + MonitorANSI.paint("POLL \(pollText)", MonitorPalette.text)
         let title = fit(leftRight(titleLeft, titleRight, width: width), width: width)
         let rule = MonitorANSI.paint(String(repeating: "─", count: width), MonitorPalette.rule)
-        let subheader = subheaderLine(width: width, nodes: nodes, options: options)
 
         func panel(for index: Int, height: Int, width: Int) -> [String] {
             guard nodes.indices.contains(index), height > 0 else {
@@ -241,8 +241,6 @@ enum MonitorRenderer {
             title,
             rule,
             "",
-            subheader,
-            rule,
         ]
         lines.append(contentsOf: combinedRow(
             panel(for: 0, height: topHeight, width: leftWidth),
@@ -254,6 +252,7 @@ enum MonitorRenderer {
             panel(for: 3, height: bottomHeight, width: rightWidth),
             height: bottomHeight
         ))
+        lines.append(contentsOf: monthlyUsageLines(usage: monthlyUsage, width: width))
         lines.append("")
         lines.append(rule)
         lines.append(footer)
@@ -354,6 +353,51 @@ enum MonitorRenderer {
             + fit(content, width: inner)
             + MonitorANSI.paint("│", MonitorPalette.cardBorder)
             + MonitorANSI.resetBackground
+    }
+
+    private static func monthlyUsageLines(
+        usage: TTDDMonthlyUsage?, width: Int
+    ) -> [String] {
+        guard let usage else {
+            return [
+                fit(
+                    MonitorANSI.paint(
+                        "TOKENS (365/12d)  unavailable", MonitorPalette.secondary),
+                    width: width),
+                fit(
+                    MonitorANSI.paint("COST (USD)        unavailable", MonitorPalette.secondary),
+                    width: width),
+            ]
+        }
+        let pricing = TTDDUsagePricing.qwen38Flash
+        let tokenLine = "TOKENS (365/12d)  Total \(groupedInteger(usage.totalTokens))"
+            + "  Input \(groupedInteger(usage.inputTokens))"
+            + "  Output \(groupedInteger(usage.outputTokens))"
+            + "  Cache read \(groupedInteger(usage.cacheReadTokens))"
+            + "  Cache write \(groupedInteger(usage.cacheWriteTokens))"
+        let costLine = String(
+            format: "COST (USD)        Total $%.6f  Input $%.6f  Output $%.6f"
+                + "  Cache read $%.6f  Cache write $%.6f",
+            usage.totalCost(pricing), usage.inputCost(pricing),
+            usage.outputCost(pricing), usage.cacheReadCost(pricing),
+            usage.cacheWriteCost(pricing))
+        return [
+            fit(MonitorANSI.paint(tokenLine, MonitorPalette.text), width: width),
+            fit(MonitorANSI.paint(costLine, MonitorPalette.text), width: width),
+        ]
+    }
+
+    private static func groupedInteger(_ value: Int) -> String {
+        let digits = String(max(0, value))
+        var result = ""
+        let characters = Array(digits)
+        for (index, character) in characters.enumerated() {
+            if index > 0, (characters.count - index) % 3 == 0 {
+                result.append(",")
+            }
+            result.append(character)
+        }
+        return result
     }
 
     private static func nowContent(

@@ -6,6 +6,7 @@ struct MonitorOptions {
     var intervalMilliseconds = 1_000
     var historySeconds = 300.0
     var metricsFile: String?
+    var usageFile: String?
     var once = false
     var noColor = false
     var tb4Gbps = 80.0
@@ -51,6 +52,7 @@ func usage() -> String {
       --interval-ms N          poll interval in milliseconds (default 1000)
       --history-seconds N      history window in seconds (default 300)
       --metrics-file PATH      local TTDD live metrics JSON (default: latest ttdd-rank*.metrics.json)
+      --usage-file PATH         local monthly usage summary JSON (default: latest ttdd-usage-monthly.json)
       --tb4-gbps N             aggregate TB4 capacity for the % gauge (default 80)
       --ssd-max-gb-s N         SSD read peak for the % gauge (default 1.5)
       --view now|history       start in live NOW or 5-minute HISTORY view (default now)
@@ -128,6 +130,12 @@ func parseArguments(_ arguments: [String]) throws -> MonitorOptions {
                 throw MonitorArgumentError.message("missing value for --metrics-file")
             }
             options.metricsFile = arguments[index]
+            index += 1
+        case "--usage-file":
+            guard index < arguments.count else {
+                throw MonitorArgumentError.message("missing value for --usage-file")
+            }
+            options.usageFile = arguments[index]
             index += 1
         case "--tb4-gbps":
             guard index < arguments.count else {
@@ -224,6 +232,7 @@ func updateHistories(
 func runMonitor(_ options: MonitorOptions) throws {
     let localSampler = HardwareSampler()
     let localReader = TTDDMetricsReader(explicitPath: options.metricsFile)
+    let usageReader = TTDDUsageReader(explicitPath: options.usageFile)
     let collector = try TelemetryCollector(rank: 0)
     let localLatency = SSHLatencySampler()
     collector.start()
@@ -264,6 +273,7 @@ func runMonitor(_ options: MonitorOptions) throws {
         let tickStart = Date()
         let localHardware = localSampler?.sample()
         let localMetrics = localReader.current()
+        let monthlyUsage = usageReader.current()
         collector.poll(sequence: sequence)
         sequence = sequence == UInt32.max ? 1 : sequence + 1
         Thread.sleep(forTimeInterval: 0.2)
@@ -313,6 +323,7 @@ func runMonitor(_ options: MonitorOptions) throws {
         let lines = MonitorRenderer.render(
             nodes: displays,
             histories: histories,
+            monthlyUsage: monthlyUsage,
             columns: size.columns,
             rows: size.rows,
             options: MonitorRenderOptions(
