@@ -347,6 +347,22 @@ Claude's limits. The bridge now emits SSE keep-alive pings and Claude is set to
 for slow prefills, but the Claude Code tab's own no-output ceiling remains. The
 alternative is to use OpenCode for long-prefill work.
 
+### Implementation verification (2026-12-17)
+
+- The bridge's early-SSE path was live-tested against TTDD with a 484-token
+  streaming prompt: three `: ttdd-prefill-ping` comments arrived before
+  `message_start`, and the TTDD response then streamed normally.
+- The Claude profile has `inferenceStreamIdleTimeoutSec: 900`; the effective
+  app configuration includes 900 and no configuration-deprecation warnings.
+- The failing background Code session was stopped to reload the app. After
+  that stop, TTDD held an orphaned 28,693-token prefill (rank 0 reported
+  `prefill_tokens: 0` for over six minutes with no client connection). A
+  coordinated kill/restart of all four ranks via their supervisors cleared it;
+  the cluster returned `/ready` 200 and `state: idle`. This remains a
+  cancellation/cleanup risk: if a client dies while TTDD is prefilling, the
+  slot may need an all-rank restart. Do not use a single-rank restart (see the
+  autostart report).
+
 ## Re-check recipe
 
 ```sh
