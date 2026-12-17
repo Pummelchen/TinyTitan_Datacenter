@@ -1002,6 +1002,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     var anthropicThreadStore = AnthropicThreadStore()
     var fileStore = OpenAIFileStore()
     var chatStore = OpenAIChatStore()
+    var backgroundResponses = OpenAIBackgroundResponseStore()
 
     public init(
         modelID: String = OpenAIModelIdentity.current,
@@ -1222,6 +1223,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             return handleResponsesGet(path: path, query: query)
         case ("DELETE", _) where path.hasPrefix("/v1/responses/"):
             return handleResponsesDelete(path: path)
+        case ("POST", _) where path.hasPrefix("/v1/responses/") && path.hasSuffix("/cancel"):
+            return handleResponsesCancel(path: path)
         case ("POST", "/v1/messages"):
             return handleAnthropicMessages(
                 body: body, streamEventWriter: streamEventWriter, headers: headers)

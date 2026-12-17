@@ -32,6 +32,15 @@ Both routes use the same Qwen Cloud bearer key and OpenAI-compatible base URL as
 the existing gateway. Mocked `Send` transport tests verify URL, auth header,
 rewritten model, and fail-closed behavior.
 
+### Background Responses and cancel
+`POST /v1/responses` accepts `background: true` and returns a queued response id;
+generation runs on a background thread and writes the completed response under
+that same id once it finishes. `GET /v1/responses/{id}` polls queued,
+in-progress, cancelled or failed state, and
+`POST /v1/responses/{id}/cancel` cancels the in-flight generation. A background
+task that observes cancellation removes any late stored copy. `DELETE` of an
+active background response cancels/removes the job.
+
 ### Already provided by the opt-in gateway
 Qwen Cloud's hosted web-search/extraction and cloud-model requests are already
 forwarded by the existing gateway. Image generation and embeddings now have
@@ -47,8 +56,13 @@ directly.
   enable/disable policy; the local prefix snapshot has no TTL/breakpoint
   positions).
 - Local or provider-backed vector stores and file search.
-- Background Responses and background cancel semantics.
 - Vector-store/file-search API and tool-loop integration.
 
 These are not claimed complete. The provider image/embedding routes avoid adding
 local image or embedding models, which the current 8 GiB nodes do not have.
+
+## Verification
+
+- `APIFeaturesTests` now has 20 tests (two background/cancel tests added).
+- Focused regression suite on node1: 229 tests passed, 0 failures.
+- SwiftLint clean.

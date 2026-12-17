@@ -122,6 +122,57 @@ final class APIFeaturesTests: XCTestCase {
             404)
     }
 
+    func testBackgroundResponseCompletesAndIsRetrievable() throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("background answer", 3, 2) })
+        router.responseStore = OpenAIResponseStore(directory: directory)
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","input":"hello background",
+             "background":true,"max_output_tokens":16}
+            """.utf8)
+        let started = router.handle(method: "POST", path: "/v1/responses", body: body)
+        XCTAssertEqual(started.statusCode, 200)
+        let initial = try object(started)
+        let id = try XCTUnwrap(initial["id"] as? String)
+        XCTAssertEqual(initial["status"] as? String, "queued")
+        var final: [String: Any] = initial
+        for _ in 0..<200 {
+            let polled = router.handle(
+                method: "GET", path: "/v1/responses/\(id)", body: Data())
+            final = try object(polled)
+            if (final["status"] as? String) == "completed" { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(final["status"] as? String, "completed")
+        XCTAssertEqual(final["id"] as? String, id)
+    }
+
+    func testBackgroundResponseCanBeCancelled() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in
+                while OpenAIGenerationCancellation.current?.isCancelled != true {
+                    Thread.sleep(forTimeInterval: 0.005)
+                }
+                throw OpenAIServerError.cancelled
+            })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","input":"cancel me",
+             "background":true,"max_output_tokens":16}
+            """.utf8)
+        let started = router.handle(method: "POST", path: "/v1/responses", body: body)
+        let id = try XCTUnwrap(try object(started)["id"] as? String)
+        let cancelled = router.handle(
+            method: "POST", path: "/v1/responses/\(id)/cancel", body: Data())
+        XCTAssertEqual(cancelled.statusCode, 200)
+        XCTAssertEqual(try object(cancelled)["status"] as? String, "cancelled")
+    }
+
     func testConversationCRUDAndResponsesUsesConversation() throws {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

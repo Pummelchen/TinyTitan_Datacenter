@@ -916,6 +916,7 @@ extension OpenAIClusterRouter {
         let input: Input?
         let maxOutputTokens: Int?
         let stream: Bool?
+        let background: Bool?
         let preserveThinking: Bool?
         let store: Bool?
         let temperature: Double?
@@ -950,6 +951,7 @@ extension OpenAIClusterRouter {
 
         enum CodingKeys: String, CodingKey {
             case model, instructions, input, stream, store, temperature, truncation, metadata
+            case background
             case maxOutputTokens = "max_output_tokens"
             case preserveThinking = "preserve_thinking"
             case topP = "top_p"
@@ -1192,7 +1194,8 @@ extension OpenAIClusterRouter {
     }
 
     func handleResponses(
-        body: Data, streamEventWriter: ((Data) throws -> Void)?
+        body: Data, streamEventWriter: ((Data) throws -> Void)?,
+        responseIDOverride: String? = nil
     ) -> OpenAIHTTPResponse {
         guard readinessCheck() else {
             return openAIError(
@@ -1213,6 +1216,9 @@ extension OpenAIClusterRouter {
                 "model '\(model)' does not exist", status: 404,
                 statusText: "Not Found", type: "invalid_request_error",
                 code: "model_not_found")
+        }
+        if request.background == true, responseIDOverride == nil {
+            return startBackgroundResponses(body: body, request: request)
         }
         if let maxToolCalls = request.maxToolCalls, maxToolCalls < 1 {
             return openAIError("max_tool_calls must be positive")
@@ -1328,7 +1334,9 @@ extension OpenAIClusterRouter {
             messages.mergingSystemMessages()
                 .addingSystemInstruction(instruction.isEmpty ? nil : instruction))
         let maxTokens = cappedTokens(request.maxOutputTokens ?? 4_096)
-        let responseID = "resp_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let responseID =
+            responseIDOverride
+            ?? "resp_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
         let messageID = "msg_" + String(responseID.dropFirst(5))
         let reasoningID =
             "rs_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
@@ -1897,6 +1905,73 @@ extension OpenAIClusterRouter {
         return jsonResponse(["object": "response.input_tokens", "input_tokens": inputTokens])
     }
 
+
+    /// Starts an asynchronous Responses job and returns the initial queued
+    /// response object. Completion writes the normal response/idempotent store
+    /// entry under the same id; polling GET then returns the completed object.
+    private func startBackgroundResponses(
+        body: Data, request: ResponsesRequest
+    ) -> OpenAIHTTPResponse {
+        guard request.stream != true else {
+            return openAIError(
+                "background responses cannot be combined with stream=true")
+        }
+        let id = "resp_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let created = Int(Date().timeIntervalSince1970)
+        let pending: [String: Any] = [
+            "id": id, "object": "response", "created_at": created,
+            "status": "queued", "background": true,
+            "model": request.model ?? modelID, "output": [],
+            "error": NSNull()
+        ]
+        guard let pendingData = try? JSONSerialization.data(
+            withJSONObject: pending, options: [.sortedKeys]),
+            var raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else {
+            return openAIError("unable to start background response")
+        }
+        raw["background"] = false
+        raw["store"] = true
+        raw["stream"] = false
+        guard let internalBody = try? JSONSerialization.data(
+            withJSONObject: raw, options: [.sortedKeys])
+        else {
+            return openAIError("unable to encode background response request")
+        }
+        let cancellation = OpenAIGenerationCancellation()
+        backgroundResponses.create(
+            id: id, status: "queued", body: pendingData,
+            cancellation: cancellation)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            if cancellation.isCancelled {
+                self.responseStore.remove(id)
+                return
+            }
+            OpenAIGenerationCancellation.setCurrent(cancellation)
+            defer { OpenAIGenerationCancellation.setCurrent(nil) }
+            self.backgroundResponses.updateStatus(id, status: "in_progress")
+            let response = self.handleResponses(
+                body: internalBody, streamEventWriter: nil,
+                responseIDOverride: id)
+            if cancellation.isCancelled {
+                self.responseStore.remove(id)
+                return
+            }
+            if (200..<300).contains(response.statusCode) {
+                self.backgroundResponses.remove(id)
+            } else {
+                let message =
+                    (try? JSONSerialization.jsonObject(with: response.body)
+                        as? [String: Any])?["error"].flatMap {
+                        ($0 as? [String: Any])?["message"] as? String
+                    } ?? "background generation failed"
+                _ = self.backgroundResponses.fail(id, message: message)
+            }
+        }
+        return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: pendingData)
+    }
+
     // MARK: - Stored OpenAI Responses
 
     func handleResponsesGet(path: String, query: String) -> OpenAIHTTPResponse {
@@ -1916,6 +1991,10 @@ extension OpenAIClusterRouter {
         guard !rest.isEmpty, !rest.contains("/") else {
             return openAIError("response not found", status: 404, statusText: "Not Found",
                                code: "response_not_found")
+        }
+        if let job = backgroundResponses.snapshot(rest) {
+            return OpenAIHTTPResponse(
+                statusCode: 200, statusText: "OK", body: job.body)
         }
         guard let entry = responseStore.retrieve(rest) else {
             return openAIError("response '\(rest)' was not found or is no longer stored",
@@ -1941,12 +2020,41 @@ extension OpenAIClusterRouter {
             return openAIError("response not found", status: 404, statusText: "Not Found",
                                code: "response_not_found")
         }
+        if backgroundResponses.snapshot(id) != nil {
+            _ = backgroundResponses.cancel(id)
+            backgroundResponses.remove(id)
+            return jsonResponse(["id": id, "object": "response.deleted", "deleted": true])
+        }
         guard responseStore.remove(id) else {
             return openAIError("response '\(id)' was not found or is no longer stored",
                                status: 404, statusText: "Not Found",
                                code: "response_not_found")
         }
         return jsonResponse(["id": id, "object": "response.deleted", "deleted": true])
+    }
+
+    func handleResponsesCancel(path: String) -> OpenAIHTTPResponse {
+        let prefix = "/v1/responses/"
+        guard path.hasPrefix(prefix), path.hasSuffix("/cancel") else {
+            return openAIError("response not found", status: 404, statusText: "Not Found",
+                               code: "response_not_found")
+        }
+        let id = String(path.dropFirst(prefix.count).dropLast("/cancel".count))
+        guard !id.isEmpty, !id.contains("/") else {
+            return openAIError("response not found", status: 404, statusText: "Not Found",
+                               code: "response_not_found")
+        }
+        if let body = backgroundResponses.cancel(id) {
+            return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: body)
+        }
+        if responseStore.retrieve(id) != nil {
+            return openAIError(
+                "response '\(id)' is not running; only background responses can be cancelled",
+                status: 400, statusText: "Bad Request", type: "invalid_request_error")
+        }
+        return openAIError("response '\(id)' was not found or is no longer stored",
+                           status: 404, statusText: "Not Found",
+                           code: "response_not_found")
     }
 
     private func handleResponsesInputItems(id: String, query: String) -> OpenAIHTTPResponse {
