@@ -320,6 +320,23 @@ The session's initial prompt is also large enough to include the pasted setup
 text and multiple live credentials. Those values should be rotated and moved
 out of prompts and session logs; I do not reproduce them here.
 
+### Claude timeout versus OpenCode (configuration difference)
+
+OpenCode's TTDD-compatible provider in `~/.config/opencode/opencode.jsonc` is
+configured with `timeout: false`, `headerTimeout: false`, and
+`chunkTimeout: false`, so it waits indefinitely for the first response. Claude
+Desktop exposes `inferenceStreamIdleTimeoutSec` (default 300 seconds, maximum
+1800), but the Code tab has an additional no-output limit, so it cannot be set
+to wait forever. That is the practical incompatibility—not the Anthropic
+Messages protocol and not TTDD authentication.
+
+There is no way to configure Claude Desktop to wait indefinitely like
+OpenCode's provider settings. For background Claude Code sessions on this
+cluster, the initial context/tool payload must therefore stay small enough to
+finish prefill inside Claude's limits. The alternative is to use OpenCode for
+long-prefill work, or to add SSE keep-alive pings to the bridge and accept the
+Claude app's remaining ceiling.
+
 ## Re-check recipe
 
 ```sh
