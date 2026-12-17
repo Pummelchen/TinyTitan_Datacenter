@@ -114,12 +114,13 @@ choose between:
 Changing content to an error is a client-visible contract change and should be
 tested for Chat, Responses, and Messages streaming/non-streaming before adoption.
 
-### F-04 (low, observation) exact POST paths and method status codes
+### F-04 (low, partially resolved) POST paths and method status codes
 
-The router does not normalize trailing slashes for POST generation routes, and
-unknown methods return 404 rather than 405. The audited clients use the exact
-paths and are unaffected. Normalizing paths or adding 405 responses is optional
-compatibility hardening, not part of the tool-call fix.
+Known paths with unsupported methods now return 405 and an explanatory code;
+the follow-up POST/command inventory and offline brute-force matrix is in
+[URL API POST endpoint and command inventory](2026-12-17-url-api-post-command-inventory.md).
+Trailing-slash normalization remains intentionally exact and the audited
+clients use the documented paths.
 
 ## Test evidence
 

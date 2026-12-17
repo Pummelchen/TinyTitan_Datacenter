@@ -1563,7 +1563,8 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertEqual(response.statusCode, 404)
         let error = try object(response)
         let nested = try XCTUnwrap(error["error"] as? [String: Any])
-        XCTAssertEqual(nested["code"] as? String, "thread_not_found")
+        XCTAssertEqual(nested["code"] as? String, "404 - thread not found")
+        XCTAssertEqual(nested["legacy_code"] as? String, "thread_not_found")
     }
 
     func testPromptCachePoliciesMapExplicitAndCacheControl() throws {

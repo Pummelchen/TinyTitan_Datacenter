@@ -562,7 +562,8 @@ extension OpenAIClusterRouter {
         let object: [String: Any] = [
             "error": [
                 "message": message, "type": "invalid_request_error",
-                "param": NSNull(), "code": code
+                "param": NSNull(), "code": APIErrorFeedback.code(status: status, legacy: code),
+                "legacy_code": code
             ]
         ]
         let data = (try? JSONSerialization.data(

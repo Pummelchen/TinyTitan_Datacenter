@@ -19,6 +19,18 @@ enum ToolChoiceError: Error, Equatable, CustomStringConvertible, Sendable {
             "unsupported tool definition: \(detail)"
         }
     }
+
+    /// Stable short identifier used by the URL error-code feedback layer.
+    var errorCode: String {
+        switch self {
+        case .invalidValue, .noTools:
+            return "invalid_tool_choice"
+        case .toolNotFound:
+            return "tool_not_available"
+        case .invalidTool:
+            return "unsupported_tool"
+        }
+    }
 }
 
 enum ToolChoiceMode: Equatable, Sendable {

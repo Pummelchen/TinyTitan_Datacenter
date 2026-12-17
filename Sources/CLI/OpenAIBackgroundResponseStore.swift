@@ -70,7 +70,10 @@ final class OpenAIBackgroundResponseStore: @unchecked Sendable {
         job.status = "failed"
         let error: [String: Any] = [
             "id": id, "object": "response", "status": "failed",
-            "error": ["code": "server_error", "message": message]
+            "error": [
+                "code": APIErrorFeedback.code(status: 500, legacy: "server_error"),
+                "legacy_code": "server_error", "message": message
+            ]
         ]
         job.body = (try? JSONSerialization.data(
             withJSONObject: error, options: [.sortedKeys])) ?? job.body

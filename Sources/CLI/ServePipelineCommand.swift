@@ -1202,12 +1202,13 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
         statusCode: Int, statusText: String, message: String,
         type: String = "invalid_request_error", code: String? = nil
     ) -> Data {
-        let error: [String: Any] = [
+        var error: [String: Any] = [
             "message": message,
             "type": type,
             "param": NSNull(),
-            "code": code.map { $0 as Any } ?? NSNull()
+            "code": APIErrorFeedback.code(status: statusCode, legacy: code)
         ]
+        if let code { error["legacy_code"] = code }
         let body =
             (try? JSONSerialization.data(withJSONObject: ["error": error], options: [.sortedKeys]))
             ?? Data("{}".utf8)

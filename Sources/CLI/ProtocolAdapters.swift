@@ -309,7 +309,9 @@ private final class OpenAIResponsesSSEStream {
         try send(
             "error",
             [
-                "code": "server_error", "message": message, "param": NSNull()
+                "code": APIErrorFeedback.code(status: 500, legacy: "server_error"),
+                "legacy_code": "server_error",
+                "message": message, "param": NSNull()
             ])
     }
 
@@ -555,7 +557,10 @@ private final class OpenAIAnthropicSSEStream {
         try send(
             "error",
             [
-                "error": ["type": "api_error", "message": message]
+                "error": [
+                    "type": "api_error", "message": message,
+                    "code": APIErrorFeedback.code(status: 500)
+                ]
             ])
     }
 
@@ -724,11 +729,13 @@ extension OpenAIClusterRouter {
         _ message: String, status: Int = 400, statusText: String = "Bad Request",
         type: String = "invalid_request_error", code: String? = nil
     ) -> OpenAIHTTPResponse {
-        jsonResponse(
+        let formattedCode = APIErrorFeedback.code(status: status, legacy: code)
+        return jsonResponse(
             [
                 "error": [
                     "message": message, "type": type,
-                    "param": NSNull(), "code": code.map { $0 as Any } ?? NSNull()
+                    "param": NSNull(), "code": formattedCode,
+                    "legacy_code": code.map { $0 as Any } ?? NSNull()
                 ]
             ],
             status: status, statusText: statusText)
@@ -738,8 +745,11 @@ extension OpenAIClusterRouter {
         _ message: String, type: String = "invalid_request_error", status: Int = 400,
         statusText: String = "Bad Request", code: String? = nil
     ) -> OpenAIHTTPResponse {
-        var error: [String: Any] = ["type": type, "message": message]
-        if let code { error["code"] = code }
+        var error: [String: Any] = [
+            "type": type, "message": message,
+            "code": APIErrorFeedback.code(status: status, legacy: code)
+        ]
+        if let code { error["legacy_code"] = code }
         return jsonResponse(
             ["type": "error", "error": error],
             status: status, statusText: statusText)
@@ -1940,7 +1950,7 @@ extension OpenAIClusterRouter {
                     items, to: &conversationMessages,
                     loadedTools: &conversationTools)
             } catch let error as ToolChoiceError {
-                return openAIError(String(describing: error))
+                return openAIError(String(describing: error), code: error.errorCode)
             } catch {
                 return openAIError(mediaErrorMessage(error))
             }
@@ -1958,7 +1968,7 @@ extension OpenAIClusterRouter {
                 break
             }
         } catch let error as ToolChoiceError {
-            return openAIError(String(describing: error))
+            return openAIError(String(describing: error), code: error.errorCode)
         } catch {
             return openAIError(mediaErrorMessage(error))
         }
@@ -1973,7 +1983,9 @@ extension OpenAIClusterRouter {
             toolCatalog = try OpenAIToolCatalogBuilder.build(
                 filtered, allowNamespaces: true)
         } catch {
-            return openAIError(String(describing: error))
+            return openAIError(
+                String(describing: error),
+                code: (error as? ToolChoiceError)?.errorCode)
         }
         let templateTools = toolCatalog?.modelTools
         let toolCallLimit: Int?
@@ -2275,12 +2287,14 @@ extension OpenAIClusterRouter {
             if limitedCalls.isEmpty {
                 return openAIError(
                     "tool_choice required a tool call, but none was produced",
-                    status: 500, statusText: "Internal Server Error", type: "server_error")
+                    status: 500, statusText: "Internal Server Error", type: "server_error",
+                    code: "tool_call_unavailable")
             }
             if !known.isEmpty, !limitedCalls.allSatisfy({ known.contains($0.name) }) {
                 return openAIError(
                     "tool_choice produced an unknown tool call",
-                    status: 500, statusText: "Internal Server Error", type: "server_error")
+                    status: 500, statusText: "Internal Server Error", type: "server_error",
+                    code: "tool_not_available")
             }
         }
         if let invalid = firstCustomGrammarViolation(in: limitedCalls, catalog: toolCatalog) {
@@ -2292,7 +2306,8 @@ extension OpenAIClusterRouter {
                     body: sseStream.body)
             }
             return openAIError(
-                message, status: 500, statusText: "Internal Server Error", type: "server_error")
+                message, status: 500, statusText: "Internal Server Error",
+                type: "server_error", code: "invalid_tool_call")
         }
         if let invalid = firstStrictToolSchemaViolation(
             in: limitedCalls, tools: toolCatalog?.modelTools)
@@ -2306,14 +2321,15 @@ extension OpenAIClusterRouter {
             }
             return openAIError(
                 message, status: 500, statusText: "Internal Server Error",
-                type: "server_error")
+                type: "server_error", code: "invalid_tool_call")
         }
         var answerText = parsed.content
         if let structuredOutput, limitedCalls.isEmpty {
             guard let normalized = structuredOutput.normalizedJSON(from: answerText) else {
                 return openAIError(
                     "structured output validation failed", status: 500,
-                    statusText: "Internal Server Error", type: "server_error")
+                    statusText: "Internal Server Error", type: "server_error",
+                    code: "invalid_structured_output")
             }
             if !liveStreaming { answerText = normalized }
         }
@@ -2550,7 +2566,7 @@ extension OpenAIClusterRouter {
                     items, to: &conversationMessages,
                     loadedTools: &conversationTools)
             } catch let error as ToolChoiceError {
-                return openAIError(String(describing: error))
+                return openAIError(String(describing: error), code: error.errorCode)
             } catch {
                 return openAIError(mediaErrorMessage(error))
             }
@@ -2568,7 +2584,7 @@ extension OpenAIClusterRouter {
                 break
             }
         } catch let error as ToolChoiceError {
-            return openAIError(String(describing: error))
+            return openAIError(String(describing: error), code: error.errorCode)
         } catch {
             return openAIError(mediaErrorMessage(error))
         }
@@ -2583,7 +2599,9 @@ extension OpenAIClusterRouter {
             toolCatalog = try OpenAIToolCatalogBuilder.build(
                 filtered, allowNamespaces: true)
         } catch {
-            return openAIError(String(describing: error))
+            return openAIError(
+                String(describing: error),
+                code: (error as? ToolChoiceError)?.errorCode)
         }
         var messages: [OpenAIChatMessage] = []
         if let instructions = request.instructions, !instructions.isEmpty {
@@ -4131,7 +4149,9 @@ extension OpenAIClusterRouter {
             toolSpecs = filtered == nil ? nil : converted
             promptCacheToolBreakpointSpecs = breakpointSpecs
         } catch {
-            return anthropicError(String(describing: error))
+            return anthropicError(
+                String(describing: error),
+                code: (error as? ToolChoiceError)?.errorCode)
         }
         let structuredOutput: StructuredOutputSpec?
         do {
@@ -4402,12 +4422,14 @@ extension OpenAIClusterRouter {
             if limitedCalls.isEmpty {
                 return anthropicError(
                     "tool_choice required a tool call, but none was produced",
-                    type: "api_error", status: 500, statusText: "Internal Server Error")
+                    type: "api_error", status: 500, statusText: "Internal Server Error",
+                    code: "tool_call_unavailable")
             }
             if !known.isEmpty, !limitedCalls.allSatisfy({ known.contains($0.name) }) {
                 return anthropicError(
                     "tool_choice produced an unknown tool call",
-                    type: "api_error", status: 500, statusText: "Internal Server Error")
+                    type: "api_error", status: 500, statusText: "Internal Server Error",
+                    code: "tool_not_available")
             }
         }
         if let invalid = firstStrictToolSchemaViolation(
@@ -4422,14 +4444,15 @@ extension OpenAIClusterRouter {
             }
             return anthropicError(
                 message, type: "api_error", status: 500,
-                statusText: "Internal Server Error")
+                statusText: "Internal Server Error", code: "invalid_tool_call")
         }
         var answerContent = parsed.content
         if let structuredOutput, limitedCalls.isEmpty {
             guard let normalized = structuredOutput.normalizedJSON(from: answerContent) else {
                 return anthropicError(
                     "structured output validation failed", type: "api_error", status: 500,
-                    statusText: "Internal Server Error")
+                    statusText: "Internal Server Error",
+                    code: "invalid_structured_output")
             }
             if !liveStreaming { answerContent = normalized }
         }
@@ -5072,7 +5095,9 @@ extension OpenAIClusterRouter {
                 return .object(["type": .string("function"), "function": .object(function)])
             }
         } catch {
-            return anthropicError(String(describing: error))
+            return anthropicError(
+                String(describing: error),
+                code: (error as? ToolChoiceError)?.errorCode)
         }
         let structuredOutput: StructuredOutputSpec?
         do {

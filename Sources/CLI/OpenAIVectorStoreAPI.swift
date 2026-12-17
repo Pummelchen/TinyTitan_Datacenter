@@ -99,8 +99,48 @@ extension OpenAIClusterRouter {
         case ("GET", 6) where components[3] == "files" && components[5] == "content":
             return vectorStoreFileContent(components[2], components[4])
         default:
+            if let allowed = knownMethods(components), !allowed.contains(verb) {
+                return vectorStoreError(
+                    "\(verb) is not supported for /\(components.joined(separator: "/")); supported methods: \(allowed.joined(separator: ", "))",
+                    status: 405, code: "method_not_supported")
+            }
             return vectorStoreError(
-                "unknown vector store route", status: 404, code: "not_found")
+                "unknown vector store route", status: 404, code: "endpoint_not_found")
+        }
+    }
+
+    private func knownMethods(_ components: [String]) -> [String]? {
+        guard components.count >= 3, components[0] == "v1",
+            components[1] == "vector_stores"
+        else {
+            if components.count == 2 { return ["GET", "POST"] }
+            return nil
+        }
+        switch components.count {
+        case 3:
+            return ["GET", "POST", "DELETE"]
+        case 4:
+            switch components[3] {
+            case "files", "file_batches": return ["GET", "POST"]
+            case "search": return ["POST"]
+            default: return nil
+            }
+        case 5:
+            switch components[3] {
+            case "files": return ["GET", "DELETE"]
+            case "file_batches": return ["GET"]
+            default: return nil
+            }
+        case 6:
+            if components[3] == "file_batches", components[5] == "cancel" {
+                return ["POST"]
+            }
+            if components[3] == "files", components[5] == "content" {
+                return ["GET"]
+            }
+            return nil
+        default:
+            return nil
         }
     }
 
@@ -573,8 +613,11 @@ extension OpenAIClusterRouter {
         _ message: String, status: Int = 400,
         type: String = "invalid_request_error", code: String? = nil
     ) -> OpenAIHTTPResponse {
-        var error: [String: Any] = ["message": message, "type": type]
-        if let code { error["code"] = code }
+        var error: [String: Any] = [
+            "message": message, "type": type,
+            "code": APIErrorFeedback.code(status: status, legacy: code)
+        ]
+        if let code { error["legacy_code"] = code }
         let data =
             (try? JSONSerialization.data(
                 withJSONObject: ["error": error], options: [.sortedKeys]))
@@ -582,6 +625,7 @@ extension OpenAIClusterRouter {
         let statusText: String
         switch status {
         case 404: statusText = "Not Found"
+        case 405: statusText = "Method Not Allowed"
         case 409: statusText = "Conflict"
         case 502: statusText = "Bad Gateway"
         case 503: statusText = "Service Unavailable"

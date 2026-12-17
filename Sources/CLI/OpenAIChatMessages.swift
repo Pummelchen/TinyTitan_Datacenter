@@ -42,9 +42,10 @@ extension OpenAIClusterRouter {
         _ message: String, status: Int, statusText: String, code: String?
     ) -> OpenAIHTTPResponse {
         var error: [String: Any] = [
-            "message": message, "type": "invalid_request_error", "param": NSNull()
+            "message": message, "type": "invalid_request_error", "param": NSNull(),
+            "code": APIErrorFeedback.code(status: status, legacy: code)
         ]
-        if let code { error["code"] = code } else { error["code"] = NSNull() }
+        if let code { error["legacy_code"] = code }
         let data =
             (try? JSONSerialization.data(
                 withJSONObject: ["error": error], options: [.sortedKeys]))

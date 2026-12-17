@@ -230,8 +230,8 @@ retries but does not rewrite existing session history.
   non-final-prefill-segment regression.
 - `ToolCallParserTests`: 10 tests passed; `QwenStreamingToolCallParserTests` 5 tests
   passed.
-- Expanded focused suite on node1: **303 tests passed**, 0 failures; `ServeCommandTests` 14;
-  `URLAPIToolCallRecoveryTests` 6.
+- Expanded focused suite on node1: **310 tests passed**, 0 failures; `ServeCommandTests` 14;
+  `URLAPIToolCallRecoveryTests` 6; `URLAPIErrorBruteForceTests` 7.
 - SwiftLint clean; release build receipt generated.
 
 The `ttdd-monitor` binary is v57 (SHA-256

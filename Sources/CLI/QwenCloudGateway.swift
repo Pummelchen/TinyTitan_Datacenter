@@ -188,6 +188,15 @@ enum QwenCloudGatewayError: Error, Equatable, CustomStringConvertible {
             "Qwen Cloud returned no HTTP response"
         }
     }
+
+    var errorCode: String {
+        switch self {
+        case .unsupportedHostedTool: return "unsupported_tool"
+        case .invalidRequest: return "invalid_request"
+        case .invalidConfiguration: return "provider_not_configured"
+        case .transport, .responseTooLarge, .missingResponse: return "provider_error"
+        }
+    }
 }
 
 enum QwenCloudRouteKind: Equatable, Sendable {

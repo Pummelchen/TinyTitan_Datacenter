@@ -1122,6 +1122,14 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         streamEventWriter: ((Data) throws -> Void)? = nil
     ) -> OpenAIHTTPResponse {
         let path = path.routePath
+        if let allowed = knownMethods(for: path),
+            !allowed.contains(method.uppercased())
+        {
+            return errorResponse(
+                405, "Method Not Allowed",
+                "\(method) is not supported for \(path); supported methods: \(allowed.joined(separator: ", "))",
+                code: "method_not_supported")
+        }
         if body.count > Self.maxRequestBytes {
             return errorResponse(413, "Payload Too Large", "request body exceeds \(Self.maxRequestBytes) bytes")
         }
@@ -1158,7 +1166,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     return errorResponse(
                         503, "Service Unavailable",
                         "Qwen Cloud hosted tools are not configured; set TTDD_QWENCLOUD_API_KEY or DASHSCOPE_API_KEY",
-                        type: "server_error")
+                        type: "server_error", code: "provider_not_configured")
                 }
                 do {
                     let response = try gateway.forward(plan, writer: streamEventWriter)
@@ -1170,13 +1178,17 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     return response
                 } catch let error as QwenCloudGatewayError {
                     return errorResponse(
-                        502, "Bad Gateway", error.description, type: "server_error")
+                        502, "Bad Gateway", error.description, type: "server_error",
+                        code: error.errorCode)
                 }
             }
         } catch let error as QwenCloudGatewayError {
-            return errorResponse(400, "Bad Request", error.description)
+            return errorResponse(
+                400, "Bad Request", error.description, code: error.errorCode)
         } catch {
-            return errorResponse(400, "Bad Request", "invalid Qwen Cloud tool request")
+            return errorResponse(
+                400, "Bad Request", "invalid Qwen Cloud tool request",
+                code: "invalid_request")
         }
         if isAnthropicSurface(headers),
             let response = handleAnthropicModels(path: path, query: query)
@@ -1253,7 +1265,9 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             if let response = handleStoredChatMessages(path: path, query: query) {
                 return response
             }
-            return errorResponse(404, "Not Found", "unknown route \(method) \(path)")
+            return errorResponse(
+                404, "Not Found", "unknown route \(method) \(path)",
+                code: "endpoint_not_found")
         case ("GET", _) where path.hasPrefix("/v1/responses/"):
             return handleResponsesGet(path: path, query: query)
         case ("DELETE", _) where path.hasPrefix("/v1/responses/"):
@@ -1270,8 +1284,44 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         case ("GET", _) where path.hasPrefix("/v1/usage/"):
             return handleTokenUsage(path: path, query: query)
         default:
-            return errorResponse(404, "Not Found", "unknown route \(method) \(path)")
+            if let allowed = knownMethods(for: path),
+                !allowed.contains(method.uppercased())
+            {
+                return errorResponse(
+                    405, "Method Not Allowed",
+                    "\(method) is not supported for \(path); supported methods: \(allowed.joined(separator: ", "))",
+                    code: "method_not_supported")
+            }
+            return errorResponse(
+                404, "Not Found", "unknown route \(method) \(path)",
+                code: "endpoint_not_found")
         }
+    }
+
+    private func knownMethods(for path: String) -> [String]? {
+        switch path {
+        case "/health", "/ready", "/v1/models", "/v1/usage":
+            return ["GET"]
+        case "/v1/completions", "/v1/chat/completions", "/v1/responses",
+            "/v1/responses/compact", "/v1/responses/input_tokens",
+            "/v1/messages", "/v1/messages/count_tokens",
+            "/v1/embeddings", "/v1/images/generations", "/v1/images/edits":
+            return ["POST"]
+        default:
+            break
+        }
+        if path.hasPrefix("/v1/models/") || path.hasPrefix("/v1/usage/") {
+            return ["GET"]
+        }
+        if path.hasPrefix("/v1/chat/completions/"), path.hasSuffix("/messages") {
+            return ["GET"]
+        }
+        if path.hasPrefix("/v1/responses/") {
+            if path.hasSuffix("/cancel") { return ["POST"] }
+            if path.hasSuffix("/input_items") { return ["GET"] }
+            return ["GET", "DELETE"]
+        }
+        return nil
     }
 
     private func qwenCloudModelInfo() -> OpenAIModelInfo? {
@@ -1390,7 +1440,9 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             let filtered = try toolPlan.filtering(requestTools)
             chatToolCatalog = try OpenAIToolCatalogBuilder.build(filtered)
         } catch {
-            return errorResponse(400, "Bad Request", bounded(error))
+            return errorResponse(
+                400, "Bad Request", bounded(error),
+                code: (error as? ToolChoiceError)?.errorCode)
         }
         let effectiveTools = chatToolCatalog?.modelTools
         let generationConstraint = GenerationConstraint.make(
@@ -1757,7 +1809,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     if toolCalls.isEmpty {
                         return errorResponse(
                             500, "Internal Server Error",
-                            "tool_choice required a tool call, but none was produced")
+                            "tool_choice required a tool call, but none was produced",
+                            code: "tool_call_unavailable")
                     }
                     let known = Set(
                         (toolDefinitions ?? []).compactMap { ToolChoicePlan.name(of: $0) })
@@ -1766,7 +1819,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     {
                         return errorResponse(
                             500, "Internal Server Error",
-                            "tool_choice produced an unknown tool call")
+                            "tool_choice produced an unknown tool call",
+                            code: "tool_not_available")
                     }
                 }
                 if let invalid = firstCustomGrammarViolation(
@@ -1774,20 +1828,23 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 {
                     return errorResponse(
                         500, "Internal Server Error",
-                        "custom tool '\(invalid.name)' input does not match its grammar")
+                        "custom tool '\(invalid.name)' input does not match its grammar",
+                        code: "invalid_tool_call")
                 }
                 if let invalid = firstStrictToolSchemaViolation(
                     in: toolCalls, tools: toolDefinitions)
                 {
                     return errorResponse(
                         500, "Internal Server Error",
-                        "tool '\(invalid.name)' input does not match its strict schema")
+                        "tool '\(invalid.name)' input does not match its strict schema",
+                        code: "invalid_tool_call")
                 }
                 if let structuredOutput, toolCalls.isEmpty {
                     guard let normalized = structuredOutput.normalizedJSON(from: content) else {
                         return errorResponse(
                             500, "Internal Server Error",
-                            "structured output validation failed")
+                            "structured output validation failed",
+                            code: "invalid_structured_output")
                     }
                     content = normalized
                 }
@@ -2296,8 +2353,10 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         type: String = "invalid_request_error",
         code errorCode: String? = nil
     ) -> OpenAIHTTPResponse {
-        let codeField = errorCode.map { ",\"code\":\(jsonString($0))" } ?? ""
-        let payload = "{\"error\":{\"message\":\(jsonString(bounded(message))),\"type\":\(jsonString(type))\(codeField)}}"
+        let formattedCode = APIErrorFeedback.code(status: code, legacy: errorCode)
+        let legacyField = errorCode.map { ",\"legacy_code\":\(jsonString($0))" } ?? ""
+        let payload =
+            "{\"error\":{\"message\":\(jsonString(bounded(message))),\"type\":\(jsonString(type)),\"code\":\(jsonString(formattedCode))\(legacyField)}}"
         return OpenAIHTTPResponse(statusCode: code, statusText: text, body: Data(payload.utf8))
     }
 
@@ -2603,7 +2662,10 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
             Self.writeBestEffort(to: client, data: Self.response(for: error).serialize())
             return
         } catch OpenAIServerError.readTimeout {
-            let body = Data("{\"error\":{\"message\":\"request read timed out\",\"type\":\"invalid_request_error\"}}".utf8)
+            let code = APIErrorFeedback.code(status: 408)
+            let body = Data(
+                "{\"error\":{\"message\":\"request read timed out\",\"type\":\"invalid_request_error\",\"code\":\(Self.jsonString(code))}}"
+                    .utf8)
             let response = OpenAIHTTPResponse(statusCode: 408, statusText: "Request Timeout", body: body)
             Self.writeBestEffort(to: client, data: response.serialize())
             return
@@ -2734,7 +2796,9 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
             status = 400
         }
         let text = status == 413 ? "Payload Too Large" : status == 431 ? "Request Header Fields Too Large" : "Bad Request"
-        let payload = "{\"error\":{\"message\":\(jsonString(message)),\"type\":\"invalid_request_error\"}}"
+        let code = APIErrorFeedback.code(status: status)
+        let payload =
+            "{\"error\":{\"message\":\(Self.jsonString(message)),\"type\":\"invalid_request_error\",\"code\":\(Self.jsonString(code))}}"
         return OpenAIHTTPResponse(statusCode: status, statusText: text, body: Data(payload.utf8))
     }
 

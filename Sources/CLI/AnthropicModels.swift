@@ -53,7 +53,9 @@ extension OpenAIClusterRouter {
                 404, "Not Found",
                 ["type": "error", "error": [
                     "type": "not_found_error",
-                    "message": "model '\(requested)' does not exist"
+                    "message": "model '\(requested)' does not exist",
+                    "code": APIErrorFeedback.code(status: 404, legacy: "model_not_found"),
+                    "legacy_code": "model_not_found"
                 ]])
         }
         return anthropicModelJSON(200, "OK", model)

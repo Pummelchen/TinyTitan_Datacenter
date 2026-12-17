@@ -92,6 +92,16 @@ extension OpenAIClusterRouter {
             return conversationNotFound(rest)
         }
         let id = components[0]
+        if components.count == 2, !["GET", "POST"].contains(method) {
+            return conversationError(
+                "method not allowed", status: 405, statusText: "Method Not Allowed",
+                type: "invalid_request_error")
+        }
+        if components.count == 3, !["GET", "DELETE"].contains(method) {
+            return conversationError(
+                "method not allowed", status: 405, statusText: "Method Not Allowed",
+                type: "invalid_request_error")
+        }
         guard let conversation = conversationStore.retrieve(id) else {
             return conversationNotFound(id)
         }
@@ -189,7 +199,12 @@ extension OpenAIClusterRouter {
         type: String = "invalid_request_error"
     ) -> OpenAIHTTPResponse {
         conversationJSON(
-            ["error": ["message": message, "type": type, "param": NSNull(), "code": NSNull()]],
+            [
+                "error": [
+                    "message": message, "type": type, "param": NSNull(),
+                    "code": APIErrorFeedback.code(status: status)
+                ]
+            ],
             status: status, statusText: statusText)
     }
 

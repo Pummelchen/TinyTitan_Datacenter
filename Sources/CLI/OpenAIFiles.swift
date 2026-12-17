@@ -30,7 +30,12 @@ extension OpenAIClusterRouter {
             }
         }
 
-        if components.count == 2, components[1] == "content", method == "GET" {
+        if components.count == 2, components[1] == "content" {
+            guard method == "GET" else {
+                return fileError(
+                    "method not allowed", status: 405, statusText: "Method Not Allowed",
+                    anthropic: anthropic)
+            }
             return downloadFile(components[0], anthropic: anthropic)
         }
         guard components.count == 1 else {
@@ -259,14 +264,21 @@ extension OpenAIClusterRouter {
         _ message: String, status: Int = 400, statusText: String = "Bad Request",
         anthropic: Bool
     ) -> OpenAIHTTPResponse {
+        let formattedCode = APIErrorFeedback.code(status: status)
         if anthropic {
             return fileJSON(
-                ["type": "error", "error": ["type": "invalid_request_error", "message": message]],
+                [
+                    "type": "error",
+                    "error": [
+                        "type": "invalid_request_error", "message": message,
+                        "code": formattedCode
+                    ]
+                ],
                 status: status, statusText: statusText)
         }
         return fileJSON(
             ["error": ["message": message, "type": "invalid_request_error",
-                       "param": NSNull(), "code": NSNull()]],
+                       "param": NSNull(), "code": formattedCode]],
             status: status, statusText: statusText)
     }
 
