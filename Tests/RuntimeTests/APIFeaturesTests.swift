@@ -1670,6 +1670,38 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertEqual(anthropicTTL, 300)
     }
 
+    func testPromptCacheBreakpointPositionRoundsToTokenizerPrefix() throws {
+        var capturedPositions: [Int]?
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, _ in
+                messages.map(\.content).joined()
+            },
+            generateText: { _, _ in ("ok", 1, 1) })
+        router.tokenizePrompt = { text in
+            if text == "abcde" { return [1, 2, 9, 4, 5] }
+            if text == "abc" { return [1, 2, 3] }
+            return text.unicodeScalars.map { Int($0.value) }
+        }
+        router.applyPromptCacheBreakpoints = { positions in
+            if let positions { capturedPositions = positions }
+        }
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":8,
+             "prompt_cache_options":{"mode":"explicit"},
+             "messages":[{"role":"user","content":[
+               {"type":"text","text":"abc",
+                "prompt_cache_breakpoint":{"mode":"explicit"}},
+               {"type":"text","text":"de"}
+             ]}]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/chat/completions", body: body)
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(capturedPositions, [2])
+    }
+
     func testAnthropicPromptCacheBreakpointTextsProduceTokenPositions() throws {
         var capturedPositions: [Int]?
         let router = OpenAIClusterRouter(

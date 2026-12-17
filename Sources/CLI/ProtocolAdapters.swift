@@ -1087,16 +1087,36 @@ extension OpenAIClusterRouter {
             guard case .text(let text) = spec.target else { return nil }
             return (text, spec.ttlSeconds ?? defaultTTL)
         }
-        var searchStart = 0
+        var searchStart = prompt.startIndex
+        var tokenSearchStart = 0
         for spec in textSpecs {
+            if let range = prompt.range(
+                of: spec.text, options: [], range: searchStart..<prompt.endIndex)
+            {
+                let prefixTokens = tokenize(String(prompt[..<range.upperBound]))
+                var common = 0
+                while common < prefixTokens.count, common < fullTokens.count,
+                    prefixTokens[common] == fullTokens[common]
+                {
+                    common += 1
+                }
+                if common > 0, common < fullTokens.count {
+                    placements.append(
+                        PromptCacheBreakpointPlacement(
+                            position: common, ttlSeconds: spec.ttl))
+                    searchStart = range.upperBound
+                    tokenSearchStart = max(tokenSearchStart, common)
+                    continue
+                }
+            }
             let needle = tokenize(spec.text)
             guard !needle.isEmpty,
-                let start = subsequenceStart(needle, in: fullTokens, from: searchStart)
+                let start = subsequenceStart(needle, in: fullTokens, from: tokenSearchStart)
             else { continue }
             let end = start + needle.count
             placements.append(
                 PromptCacheBreakpointPlacement(position: end, ttlSeconds: spec.ttl))
-            searchStart = end
+            tokenSearchStart = end
         }
 
         let definitionSpecs = specs.compactMap { spec -> (index: Int, ttl: TimeInterval?)? in
