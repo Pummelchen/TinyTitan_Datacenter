@@ -198,8 +198,10 @@ No external monitor such as macmon is invoked. The sampler is compiled into
 `ttdd serve` writes an atomic JSON snapshot for its own rank to
 `~/Downloads/TTDD/run/ttdd-rank<N>.metrics.json` (or `TTDD_METRICS_DIR`) at
 4 Hz. The fields cover state (`idle`, `prefill`, `decode`, `stalled`, `error`),
-prompt/prefill/decode token counts, prefill and decode elapsed time and
-tokens/s, retry attempt, and last error. All four ranks write their own file;
+prompt token count, actual newly-prefilled token count (cache-restored tokens
+excluded), decode token count, prefill and decode elapsed time and tokens/s,
+retry attempt, and last error. The cache-aware prefill count is supplied by the
+`9c2e7364` source fix; the running service picks it up after deployment. All four ranks write their own file;
 worker ranks get the same prefill/decode counts because the progress callbacks
 run on every rank.
 

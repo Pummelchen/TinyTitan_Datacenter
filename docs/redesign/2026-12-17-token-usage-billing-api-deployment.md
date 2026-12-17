@@ -131,6 +131,27 @@ showed `Cache Hit 31%`; the summary's `generated_at` advanced once per second.
 No historical per-request usage existed before this deployment, so the rolling
 window starts with the first persisted request.
 
+### Cache-aware prefill rate fix (9c2e7364, built, not deployed)
+The `ttdd` prefill live metric previously reported all prompt tokens as complete
+when decoding began, including tokens restored from the prefix cache. A
+411-token prompt that restored most of its prefix and prefilled one token could
+therefore show over 1500 tok/s in the monitor's Cluster Prefill display.
+
+`9c2e7364` makes the live progress callback report only tokens actually prefilled
+after `cachedPrefixLen`; `promptTokens` still records the full prompt, while
+`prefillTokens` and the derived rate now count only newly prefilled tokens.
+`TTDDLiveMetrics.decodeProgress` no longer overwrites the prefill count with the
+full prompt length. A regression test,
+`ServeCommandTests/testLiveMetricsPrefillRateUsesActuallyPrefilledTokens`,
+confirms a 411-token/cache-hit-shaped request with one new token reports one
+prefill token and a rate below 1000 tok/s.
+
+The fix is built as `ttdd` SHA-256
+`30655dd92c0c7e3df6597ce2bd8b14cc3b3aa02b1971ce2f1f31d7af54b86d67` from commit
+`9c2e7364` but was **not deployed or restarted** during the productive session;
+all four ranks continue running `44e2876e`. The monitor's five-minute history can
+retain the old spike until it ages out or the user presses `r`.
+
 ## Tests
 
 - `APIFeaturesTests`: 52 tests passed, including default cache TTLs, per-breakpoint
@@ -139,7 +160,7 @@ window starts with the first persisted request.
 - `QwenCloudGatewayTests`: 20 tests passed.
 - `DistributedModelRunnerTests`: 28 tests passed, including the new
   non-final-prefill-segment regression.
-- Expanded focused suite on node1: **293 tests passed**, 0 failures.
+- Expanded focused suite on node1: **294 tests passed**, 0 failures; `ServeCommandTests` 14.
 - SwiftLint clean; release build receipt generated.
 
 The `ttdd-monitor` binary is v56 (SHA-256
