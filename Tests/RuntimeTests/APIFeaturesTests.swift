@@ -993,6 +993,39 @@ final class APIFeaturesTests: XCTestCase {
         })
     }
 
+    func testAnthropicThresholdCompactionUsesCustomInstructions() throws {
+        var capturedPrompt = ""
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, _ in
+                capturedPrompt = messages.map(\.content).joined(separator: "\n")
+                return capturedPrompt
+            },
+            generateText: { _, _ in ("custom summary", 10, 5) })
+        router.countPromptTokens = { _ in 1_000 }
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":256,
+             "messages":[{"role":"user","content":"summarize"}],
+             "context_management":{"edits":[{
+               "type":"compact_20260112",
+               "trigger":{"type":"input_tokens","value":100},
+               "pause_after_compaction":true,
+               "instructions":"Custom threshold summary prompt."
+             }]}}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/messages", body: body,
+            headers: [
+                "anthropic-version": "2026-10-21",
+                "anthropic-beta": "compact-2026-01-12"
+            ])
+        XCTAssertEqual(
+            response.statusCode, 200, String(data: response.body, encoding: .utf8) ?? "")
+        XCTAssertTrue(capturedPrompt.contains("Custom threshold summary prompt."))
+        XCTAssertFalse(capturedPrompt.contains("Preserve the user's goals"))
+    }
+
     func testAnthropicToolSearchExecutesSearchRoundAndReturnsServerBlocks() throws {
         var capturedToolSets: [[String]] = []
         var generated = 0

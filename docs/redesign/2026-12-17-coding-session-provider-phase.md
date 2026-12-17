@@ -69,7 +69,8 @@ disabled; the response is a single signed `compaction` content block with
 the block whole as `content_block_start`/`content_block_stop`. Incoming
 compaction blocks must be first, signed and unique; their summary is included in
 later turns. Context editing, stop sequences, structured output and forced
-tool choice are rejected on compaction requests.
+tool choice are rejected on compaction requests. A non-blank
+`compaction.instructions` value replaces the default summarization prompt.
 
 ### Anthropic threshold compaction
 `context_management.edits` entries of type `compact_20260112` are implemented
@@ -82,8 +83,9 @@ Anthropic count-tokens path. When the input crosses the configured trigger:
   the signed compaction block prepended to the assistant output.
 
 Incoming compaction blocks are accepted with either `compact-2026-09-04` or
-`compact-2026-01-12`. Thread-specific threshold rules and custom
-`compact_20260112.instructions` are not implemented yet.
+`compact-2026-01-12`. A non-blank `compact_20260112.instructions` value replaces
+the default summarization prompt for both pausing and continuing attempts.
+Thread-specific threshold rules are not implemented yet.
 
 ### OpenAI Responses standalone compaction
 `POST /v1/responses/compact` is implemented. The input conversation is
@@ -152,7 +154,7 @@ directly.
 
 - Mid-response OpenAI `context_management` threshold crossings (stateless input
   arrays and `previous_response_id`/`conversation` chains are now implemented).
-- Anthropic background compaction and custom threshold instructions.
+- Anthropic background compaction and thread-specific threshold rules.
 - Exact prompt-cache breakpoint positions (TTL is now enforced, but the local
   snapshot still caches the whole prompt minus the final token rather than
   multiple breakpoint-bounded prefixes).
@@ -163,6 +165,6 @@ local image or embedding models, which the current 8 GiB nodes do not have.
 
 ## Verification
 
-- `APIFeaturesTests` now has 33 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds, vector-store/file_search and web-search tests).
-- Focused regression suite on node1: 242 tests passed, 0 failures.
+- `APIFeaturesTests` now has 34 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds, vector-store/file_search and web-search tests).
+- Focused regression suite on node1: 243 tests passed, 0 failures.
 - SwiftLint clean.

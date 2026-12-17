@@ -2977,6 +2977,7 @@ extension OpenAIClusterRouter {
         }
         struct CompactionConfig: Decodable {
             let type: String?
+            let instructions: String?
         }
         struct ThreadConfig: Decodable {
             let type: String?
@@ -3360,6 +3361,7 @@ extension OpenAIClusterRouter {
     private struct AnthropicThresholdCompactionSpec {
         let trigger: Int
         let pauseAfterCompaction: Bool
+        let instructions: String?
     }
 
     private func anthropicThresholdCompactionSpec(
@@ -3384,7 +3386,8 @@ extension OpenAIClusterRouter {
                     return nil
                 } ?? false
             return AnthropicThresholdCompactionSpec(
-                trigger: trigger, pauseAfterCompaction: pause)
+                trigger: trigger, pauseAfterCompaction: pause,
+                instructions: fields["instructions"]?.stringValue)
         }
         return nil
     }
@@ -3551,7 +3554,8 @@ extension OpenAIClusterRouter {
             }
             return handleAnthropicCompaction(
                 body: effectiveBody, request: request, headers: headers,
-                streamEventWriter: streamEventWriter)
+                streamEventWriter: streamEventWriter,
+                instructions: request.compaction?.instructions)
         }
         if let thresholdSpec = anthropicThresholdCompactionSpec(request.contextManagement) {
             guard compactionBetas.contains("compact-2026-01-12") else {
@@ -4006,7 +4010,8 @@ extension OpenAIClusterRouter {
         if spec.pauseAfterCompaction {
             return handleAnthropicCompaction(
                 body: body, request: request, headers: headers,
-                streamEventWriter: streamEventWriter)
+                streamEventWriter: streamEventWriter,
+                instructions: spec.instructions)
         }
         guard let raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
             var messages = raw["messages"] as? [[String: Any]],
@@ -4027,7 +4032,7 @@ extension OpenAIClusterRouter {
         else { return nil }
         let summaryResponse = handleAnthropicCompaction(
             body: summaryBody, request: summaryRequest, headers: headers,
-            streamEventWriter: nil)
+            streamEventWriter: nil, instructions: spec.instructions)
         guard summaryResponse.statusCode == 200,
             let summaryObject = try? JSONSerialization.jsonObject(
                 with: summaryResponse.body) as? [String: Any],
@@ -4053,14 +4058,20 @@ extension OpenAIClusterRouter {
 
     private func handleAnthropicCompaction(
         body: Data, request: AnthropicRequest, headers: [String: String],
-        streamEventWriter: ((Data) throws -> Void)?
+        streamEventWriter: ((Data) throws -> Void)?,
+        instructions: String? = nil
     ) -> OpenAIHTTPResponse {
         guard var raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         else {
             return anthropicError("invalid Anthropic compaction request JSON")
         }
-        let instruction =
+        let defaultInstruction =
             "Summarize the conversation so far so it can replace the summarized messages. Preserve the user's goals, decisions, constraints, important code and file paths, tool results, and open tasks. Do not answer the latest user request; output only the summary."
+        let providedInstruction = instructions?.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        let instruction =
+            providedInstruction.flatMap { $0.isEmpty ? nil : $0 }
+            ?? defaultInstruction
         if let system = raw["system"] as? String {
             raw["system"] = system + "\n\n" + instruction
         } else if var blocks = raw["system"] as? [[String: Any]] {
