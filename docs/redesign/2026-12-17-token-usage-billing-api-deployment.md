@@ -103,7 +103,7 @@ Live checks after redeploying `ae9ef033…`:
 - `/ready` returned HTTP 200 and the binary hash on all four nodes matches the
   receipt.
 
-### Rolling monthly usage and monitor v46/v47
+### Rolling monthly usage and monitor v46/v47/v48/v49
 Rank 0 now appends billable requests to `ttdd-usage.jsonl` and atomically
 rewrites `ttdd-usage-monthly.json` under the metrics/run directory every second.
 The ledger and `/v1/usage` retain a rolling `365/12`-day window; a background
@@ -113,8 +113,8 @@ restart (`request_count=1`, `input_tokens=1`, `output_tokens=2`,
 `cache_write_tokens=16`) and the summary's `window_days` was
 `30.416666666666668`.
 
-`ttdd-monitor` v47 was built with `tools/build_ttdd_monitor.sh`
-(SHA-256 `afb5545b4571bdb3abe57c02743cd060e298ef6f257bf4ba656da73db2d15775`).
+`ttdd-monitor` v49 was built with `tools/build_ttdd_monitor.sh`
+(SHA-256 `45b27e89698e0e9c477b1978a11ae6f5866af4283ffb1b3cccdefeab9523cedb`).
 The old `NODE`/`TRANSPORT`/`HISTORY`/`TB4 MAX`/`SSD MAX` subheader and its rule
 were removed, so the four cards move up two lines; their card height remains 15
 rows with eleven content rows. Below the cards are two full-width lines for the
@@ -125,7 +125,7 @@ $0.016 (implicit and explicit reads share the rate), and cache write $0.200.
 
 A synthetic summary at 134×38 rendered
 `TOKENS (365/12d)  Total 1,860,490  Cache hit 21%  Input 1,234,567  Output 234,567  Cache read 345,678  Cache write 45,678`
-and `COST (USD)  Total $0.310098  ...`. Live usage after a repeated prompt
+and `COST (USD)  Total $0.31  Input $0.18  Output $0.11  Cache read $0.01  Cache write $0.01`. v48/v49 format all dollar amounts to two decimal places (`$0.00`); component cents are allocated to sum to the total. Live usage after a repeated prompt
 reported `cache_read_tokens=16` out of 51 total input tokens, so the monitor
 showed `Cache hit 31%`; the summary's `generated_at` advanced once per second.
 No historical per-request usage existed before this deployment, so the rolling
@@ -142,10 +142,12 @@ window starts with the first persisted request.
 - Expanded focused suite on node1: **293 tests passed**, 0 failures.
 - SwiftLint clean; release build receipt generated.
 
-The `ttdd-monitor` binary is v47 (SHA-256
-`afb5545b4571bdb3abe57c02743cd060e298ef6f257bf4ba656da73db2d15775`). The
+The `ttdd-monitor` binary is v49 (SHA-256
+`45b27e89698e0e9c477b1978a11ae6f5866af4283ffb1b3cccdefeab9523cedb`). The
 earlier v45 layout change raised the card grid and separated Cluster Prefill;
 v46 removed the subheader/rule and added the rolling token/cost lines; v47 added
-the cache-hit percentage. The binary is installed on all four nodes. Node1's
-interactive monitor is launched manually; the node2–node4 telemetry agents
-continue on their existing v44 process until their next supervisor restart.
+the cache-hit percentage; v48/v49 format cost to two decimal places and allocate
+component cents so the displayed components sum to the rounded total. The
+binary is installed on all four nodes. Node1's interactive monitor is launched
+manually; the node2–node4 telemetry agents continue on their existing v44
+process until their next supervisor restart.

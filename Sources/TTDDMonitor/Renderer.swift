@@ -381,12 +381,13 @@ enum MonitorRenderer {
             + "  Output \(groupedInteger(usage.outputTokens))"
             + "  Cache read \(groupedInteger(usage.cacheReadTokens))"
             + "  Cache write \(groupedInteger(usage.cacheWriteTokens))"
+        let cost = usage.allocatedCostCents(pricing)
         let costLine = String(
             format: "COST (USD)        Total $%.2f  Input $%.2f  Output $%.2f"
                 + "  Cache read $%.2f  Cache write $%.2f",
-            usage.totalCost(pricing), usage.inputCost(pricing),
-            usage.outputCost(pricing), usage.cacheReadCost(pricing),
-            usage.cacheWriteCost(pricing))
+            Double(cost.total) / 100.0, Double(cost.input) / 100.0,
+            Double(cost.output) / 100.0, Double(cost.cacheRead) / 100.0,
+            Double(cost.cacheWrite) / 100.0)
         return [
             fit(MonitorANSI.paint(tokenLine, MonitorPalette.text), width: width),
             fit(MonitorANSI.paint(costLine, MonitorPalette.text), width: width),

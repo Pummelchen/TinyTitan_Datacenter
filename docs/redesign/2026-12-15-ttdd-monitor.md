@@ -67,13 +67,13 @@ another. With the monochrome theme active, neon frames contain only foreground
 `#39FF14`; no `SGR 2`, `SGR 4`, or `SGR 58` remains.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v48`, with
+or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v49`, with
 the live dot, `N/4 ONLINE` and poll interval at the right. The former
 `NODE`/`TRANSPORT`/`HISTORY`/`TB4 MAX`/`SSD MAX` subheader and its rule were
 removed in v46, so the four cards start directly below the title rule and their
 two panel rows move up two lines. The footer shows
 `[n] Now  [h] 5m History  [r] Reset  [q] Quit  [t] Theme` and
-`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v48`. The
+`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v49`. The
 per-node agent supervisors use a loopback SSH launch (not telemetry); that
 workaround is described below.
 
@@ -95,7 +95,9 @@ COST (USD)        Total $N  Input $N  Output $N  Cache read $N  Cache write $N
 
 `Cache hit` is `cache_read_tokens / (input_tokens + cache_read_tokens +
 cache_write_tokens)`, rounded to a whole percent. Displayed dollar amounts use two
-decimal places ($0.00). The cost rates are Qwen3.8 Flash per 1M tokens: input
+decimal places ($0.00); per-category cents are allocated by largest remainder
+so the displayed components sum to the rounded total. The cost rates are
+Qwen3.8 Flash per 1M tokens: input
 $0.150, output $0.470, cache read $0.016 (implicit
 and explicit reads share the rate), and cache write $0.200 (explicit cache
 creation). No historical per-request usage existed before this deployment, so
@@ -251,8 +253,8 @@ tools/build_ttdd_monitor.sh
 
 That script increments `MonitorVersion.current` before compiling and verifies
 `ttdd-monitor --version`. A bare `swift build --product ttdd-monitor` is not the
-supported path: it would silently ship a stale `vNN`. This build is `v48`:
-`v19` was the last pre-refresh build, and the 29 monitor revisions since then
+supported path: it would silently ship a stale `vNN`. This build is `v49`:
+`v19` was the last pre-refresh build, and the 30 monitor revisions since then
 advance it one per build.
 
 Install on the nodes as `~/Downloads/TTDD/bin/ttdd-monitor`. The agents on
@@ -283,7 +285,7 @@ Useful options:
 | `--once` | off | print one colored frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
-| `--version` | — | print `TTDD Monitor v48` and exit |
+| `--version` | — | print `TTDD Monitor v49` and exit |
 | `--no-color` | off | strip all ANSI color/background styling |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 

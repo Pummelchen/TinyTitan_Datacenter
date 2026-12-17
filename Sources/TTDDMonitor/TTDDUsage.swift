@@ -53,6 +53,32 @@ extension TTDDMonthlyUsage {
         inputCost(pricing) + outputCost(pricing) + cacheReadCost(pricing)
             + cacheWriteCost(pricing)
     }
+
+    /// Returns input, output, cache-read, cache-write, and total cents. Each
+    /// component is rounded independently, then the remaining cents are
+    /// assigned by largest remainder so the displayed components sum to the
+    /// rounded total.
+    func allocatedCostCents(
+        _ pricing: TTDDUsagePricing = .qwen38Flash
+    ) -> (input: Int, output: Int, cacheRead: Int, cacheWrite: Int, total: Int) {
+        let costs = [
+            inputCost(pricing), outputCost(pricing),
+            cacheReadCost(pricing), cacheWriteCost(pricing),
+        ]
+        let totalCents = Int((costs.reduce(0, +) * 100.0).rounded())
+        var cents = costs.map { Int(($0 * 100.0).rounded(.down)) }
+        var remaining = totalCents - cents.reduce(0, +)
+        let order = costs.indices.sorted { left, right in
+            let leftFraction = costs[left] * 100.0 - Double(cents[left])
+            let rightFraction = costs[right] * 100.0 - Double(cents[right])
+            return leftFraction > rightFraction
+        }
+        for index in order where remaining > 0 {
+            cents[index] += 1
+            remaining -= 1
+        }
+        return (cents[0], cents[1], cents[2], cents[3], totalCents)
+    }
 }
 
 final class TTDDUsageReader {
