@@ -103,7 +103,7 @@ Live checks after redeploying `ae9ef033…`:
 - `/ready` returned HTTP 200 and the binary hash on all four nodes matches the
   receipt.
 
-### Rolling monthly usage and monitor v46–v53
+### Rolling monthly usage and monitor v46–v54
 Rank 0 now appends billable requests to `ttdd-usage.jsonl` and atomically
 rewrites `ttdd-usage-monthly.json` under the metrics/run directory every second.
 The ledger and `/v1/usage` retain a rolling `365/12`-day window; a background
@@ -113,8 +113,8 @@ restart (`request_count=1`, `input_tokens=1`, `output_tokens=2`,
 `cache_write_tokens=16`) and the summary's `window_days` was
 `30.416666666666668`.
 
-`ttdd-monitor` v53 was built with `tools/build_ttdd_monitor.sh`
-(SHA-256 `b1293154e0630321624825343c6b76ffcb13f5063f09bf430280249d0f07291f`).
+`ttdd-monitor` v54 was built with `tools/build_ttdd_monitor.sh`
+(SHA-256 `5da8f2946c0d6e097592677d30fd74c0eb1a30d70027e18333fb5c2681d0455f`).
 The old `NODE`/`TRANSPORT`/`HISTORY`/`TB4 MAX`/`SSD MAX` subheader and its rule
 were removed, so the four cards move up two lines; their card height remains 15
 rows with eleven content rows. Below the cards are two full-width lines for the
@@ -142,14 +142,15 @@ window starts with the first persisted request.
 - Expanded focused suite on node1: **293 tests passed**, 0 failures.
 - SwiftLint clean; release build receipt generated.
 
-The `ttdd-monitor` binary is v53 (SHA-256
-`b1293154e0630321624825343c6b76ffcb13f5063f09bf430280249d0f07291f`). The
+The `ttdd-monitor` binary is v54 (SHA-256
+`5da8f2946c0d6e097592677d30fd74c0eb1a30d70027e18333fb5c2681d0455f`). The
 earlier v45 layout change raised the card grid and separated Cluster Prefill;
 v46 removed the subheader/rule and added the rolling token/cost lines; v47 added
 the cache-hit percentage; v48–v53 format cost to two decimal places and allocate
 component cents so the displayed components sum to the rounded total; v50 fixes
 the `Cache Hit`/`Cache Read`/`Cache Write` label casing; v51–v53 align the
-category columns across both lines and compact large token counts to K/M/B/T/P/E. The
+category columns across both lines and compact large token counts to K/M/B/T/P/E;
+v54 moves the four card blocks up one line while keeping the footer anchored. The
 binary is installed on all four nodes. Node1's interactive monitor is launched
 manually; the node2–node4 telemetry agents continue on their existing v44
 process until their next supervisor restart.
