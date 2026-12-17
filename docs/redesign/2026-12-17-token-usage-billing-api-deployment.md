@@ -3,15 +3,15 @@
 ## Deployed state
 
 All four nodes now run the `ttdd` release built from source commit
-`46768e435160e79715ca7f2b907d06bed0f6ca26`:
+`006718e8e569314f1bf9b734d5765a3c35a94f1f`:
 
 | Item | Value |
 |---|---|
-| Source commit | `46768e43` (`feat(usage): reset rolling token/cost ledger from monitor r (v57)`) |
-| Deployed binary SHA-256 | `0c66c80927d1147d0b1cdb2574e00a9c0bd2a4556d96b1ab40660f49e72a051d` |
+| Source commit | `006718e8` (`fix(tool-calls): recover function tag written as parameter`) |
+| Deployed binary SHA-256 | `1b76b07ba1097eccd46d37beb23a41e377d0200c0e2792d0553dea92e8274598` |
 | Binary size | 20,294,520 bytes |
-| Build receipt SHA-256 | `78c99ad8ee07855a3219474fb16d75823120666072c1644a6855a032e931fc0c` |
-| Build log SHA-256 | `3c7c8a2c3166ffbbb94358a541a471e8972d09c92cdb8f0b3c16ca1ca20dad8b` |
+| Build receipt SHA-256 | `f4a9b2c09058ed6d1178d5d92068b3546e1ec9bbffe3d87220fe0818df62941e` |
+| Build log SHA-256 | `b3fd3ad1736ba5dfa1199e19d02308080a250b8cac12707fce33a283b750490a` |
 | Rollback copy | `~/Downloads/TTDD/bin/ttdd-prev`, SHA-256 `57cf7cfde1dd4bfce424c812b638bfb0642d3d39ff13092303b9d7e92ca35373` (`81cb7dd0`) on all four nodes |
 
 The release was built on node1 from a clean shallow clone of
@@ -24,7 +24,8 @@ The new binary and receipt were copied to all four nodes and activated by
 stopping all four ranks together; the pre-GUI supervisors then relaunched them
 together on the new binary. `/ready` returned HTTP 200 after the restart. The
 current build includes the cache-aware prefill metric fix, destructive usage
-reset from the monitor, and all prior API/cloud/cache/billing changes.
+reset from the monitor, malformed tool-call recovery, and all prior
+API/cloud/cache/billing changes.
 
 ## Live verification
 
@@ -188,6 +189,36 @@ fixed the launch. Interactive v57 then ran and its `r` key wrote the expected
 reset request in a temporary usage directory. No source or binary hash changed:
 monitor v57 remains `f78c1537…`.
 
+### Malformed Qwen function tag recovery (006718e8, deployed)
+
+An OpenCode session (`ses_d7d779293ffeNuGfBKJLwoq9hT`) ended without executing
+its last command. The assistant's final API response contained raw text:
+
+```
+<tool_call>
+<parameter=shell>
+<parameter=command>
+...
+</parameter>
+</function>
+</tool_call>
+```
+
+The Qwen model emitted the function tag as `<parameter=shell>` instead of
+`<function=shell>`. `QwenToolCallParser` treats malformed blocks as answer text,
+so OpenCode received the block as text, recorded `finish: stop`, and showed the
+command without a tool card. The session data itself was intact; the 10:20 turn
+predated this deployment and was not caused by the monitor/usage-reset work.
+The request had a 69,595-token prompt, 68,675 cached tokens, and 720 output
+tokens in `ttdd-usage.jsonl`.
+
+`006718e8` makes `QwenToolCallParser` accept an opening `<parameter=NAME>` as the
+function name when the block closes with `</function>`, recovering the function
+name and arguments. Streaming uses the same parser. Regression tests cover the
+non-streaming and streaming paths. For the already-stored turn, OpenCode must
+retry/revert the final assistant message; the deployed parser fixes future
+retries but does not rewrite existing session history.
+
 ## Tests
 
 - `APIFeaturesTests`: 53 tests passed, including default cache TTLs, per-breakpoint
@@ -196,7 +227,9 @@ monitor v57 remains `f78c1537…`.
 - `QwenCloudGatewayTests`: 20 tests passed.
 - `DistributedModelRunnerTests`: 28 tests passed, including the new
   non-final-prefill-segment regression.
-- Expanded focused suite on node1: **295 tests passed**, 0 failures; `ServeCommandTests` 14.
+- `ToolCallParserTests`: 10 tests passed; `QwenStreamingToolCallParserTests` 5 tests
+  passed.
+- Expanded focused suite on node1: **297 tests passed**, 0 failures; `ServeCommandTests` 14.
 - SwiftLint clean; release build receipt generated.
 
 The `ttdd-monitor` binary is v57 (SHA-256
