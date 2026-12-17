@@ -2271,9 +2271,8 @@ extension OpenAIClusterRouter {
         body: Data, request: ResponsesRequest, threshold: Int,
         streamEventWriter: ((Data) throws -> Void)?
     ) -> OpenAIHTTPResponse? {
-        guard request.previousResponseID == nil, request.conversation == nil,
-            case .items(let requestItems)? = request.input, requestItems.count > 1
-        else { return nil }
+        let hasChain =
+            request.previousResponseID != nil || request.conversation != nil
         let countResponse = handleResponsesInputTokens(body: body)
         guard countResponse.statusCode == 200,
             let countObject = try? JSONSerialization.jsonObject(with: countResponse.body)
@@ -2281,15 +2280,24 @@ extension OpenAIClusterRouter {
             let inputTokens = countObject["input_tokens"] as? Int,
             inputTokens > threshold
         else { return nil }
-        guard let raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-            var items = raw["input"] as? [[String: Any]], items.count > 1
+        guard let raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         else { return nil }
-        let lastItem = items.removeLast()
-        guard !items.isEmpty else { return nil }
+        let olderItems: [[String: Any]]
+        let lastItem: [String: Any]
+        if let items = raw["input"] as? [[String: Any]], !items.isEmpty {
+            guard items.count > 1 || hasChain else { return nil }
+            olderItems = items.count > 1 ? Array(items.dropLast()) : []
+            lastItem = items.last ?? [:]
+        } else if let text = raw["input"] as? String, hasChain {
+            olderItems = []
+            lastItem = ["role": "user", "content": text]
+        } else {
+            return nil
+        }
         let instruction =
             "Compact the conversation so far so it can replace the summarized messages. Preserve the user's goals, decisions, constraints, important code and file paths, tool results, and open tasks. Do not answer the latest request; output only the compacted summary."
         var summaryRaw = raw
-        summaryRaw["input"] = items
+        summaryRaw["input"] = olderItems
         if let existing = summaryRaw["instructions"] as? String {
             summaryRaw["instructions"] = existing + "\n\n" + instruction
         } else {
@@ -2338,6 +2346,8 @@ extension OpenAIClusterRouter {
         var finalRaw = raw
         finalRaw["input"] = [compactionItem, lastItem]
         finalRaw.removeValue(forKey: "context_management")
+        finalRaw.removeValue(forKey: "previous_response_id")
+        finalRaw.removeValue(forKey: "conversation")
         guard JSONSerialization.isValidJSONObject(finalRaw),
             let finalBody = try? JSONSerialization.data(
                 withJSONObject: finalRaw, options: [.sortedKeys])

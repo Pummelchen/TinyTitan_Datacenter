@@ -111,8 +111,12 @@ The rendered input token count uses the same prompt counter as
 replaced with an AES-GCM compaction item; the response output includes that item
 before the assistant output, and streaming emits a compaction output item.
 
-`previous_response_id`/`conversation` chains, input strings and mid-response
-threshold crossings are not covered by this pre-generation path yet.
+`previous_response_id` and `conversation` chains are now included: the
+summarization pass keeps the chain so the summary covers prior history, and the
+final generation replaces it with the compaction item plus the current input.
+Input strings work with a chain (no-chain input strings have nothing to
+compact). Mid-response threshold crossings are not covered by this
+pre-generation path yet.
 
 ### Already provided by the opt-in gateway
 Qwen Cloud's hosted web-search/extraction and cloud-model requests are already
@@ -122,9 +126,8 @@ directly.
 
 ## Still open from the coding-session list
 
-- OpenAI `context_management` thresholds for `previous_response_id`/`conversation`
-  chains and mid-response crossings (stateless input-array thresholds are now
-  implemented).
+- Mid-response OpenAI `context_management` threshold crossings (stateless input
+  arrays and `previous_response_id`/`conversation` chains are now implemented).
 - Anthropic threshold/background compaction strategies (on-demand compaction is
   now implemented).
 - Exact prompt-cache breakpoint positions (TTL is now enforced, but the local
@@ -139,6 +142,6 @@ local image or embedding models, which the current 8 GiB nodes do not have.
 
 ## Verification
 
-- `APIFeaturesTests` now has 29 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds and vector-store tests).
-- Focused regression suite on node1: 238 tests passed, 0 failures.
+- `APIFeaturesTests` now has 30 tests (background/cancel, context editing, Anthropic/OpenAI compaction, thresholds and vector-store/file_search tests).
+- Focused regression suite on node1: 239 tests passed, 0 failures.
 - SwiftLint clean.

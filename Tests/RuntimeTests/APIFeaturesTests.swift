@@ -231,6 +231,50 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertTrue(output.contains { ($0["type"] as? String) == "message" })
     }
 
+    func testResponsesContextManagementThresholdCompactsPreviousResponse() throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { prompt, _ in
+                if prompt.contains("Compact the conversation so far") {
+                    return ("chained summary", 10, 5)
+                }
+                if prompt.contains("historical answer") {
+                    return ("carried answer", 10, 5)
+                }
+                return ("final chain answer", 10, 5)
+            })
+        router.responseStore = OpenAIResponseStore(directory: directory)
+        router.countPromptTokens = { _ in 1_000 }
+        let first = router.handle(
+            method: "POST", path: "/v1/responses",
+            body: Data(
+                """
+                {"model":"qwen3.8-flash-next","store":true,
+                 "input":"historical answer"}
+                """.utf8))
+        XCTAssertEqual(first.statusCode, 200)
+        let previousID = try XCTUnwrap(try object(first)["id"] as? String)
+        let second = router.handle(
+            method: "POST", path: "/v1/responses",
+            body: Data(
+                """
+                {"model":"qwen3.8-flash-next","store":false,
+                 "previous_response_id":"\(previousID)",
+                 "context_management":[{"type":"compaction","compact_threshold":100}],
+                 "input":"latest question"}
+                """.utf8))
+        XCTAssertEqual(
+            second.statusCode, 200,
+            String(data: second.body, encoding: .utf8) ?? "")
+        let output = try XCTUnwrap(try object(second)["output"] as? [[String: Any]])
+        XCTAssertEqual(output.first?["type"] as? String, "compaction")
+        let encrypted = try XCTUnwrap(output.first?["encrypted_content"] as? String)
+        XCTAssertEqual(OpenAICompactionCipher.decrypt(encrypted), "chained summary")
+        XCTAssertTrue(output.contains { ($0["type"] as? String) == "message" })
+    }
+
     func testBackgroundResponseCompletesAndIsRetrievable() throws {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
