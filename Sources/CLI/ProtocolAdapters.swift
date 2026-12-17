@@ -1335,8 +1335,18 @@ extension OpenAIClusterRouter {
                 statusText: "Not Found", type: "invalid_request_error",
                 code: "model_not_found")
         }
+        let compactionTrigger = responsesCompactionTriggerState(request.input)
+        if compactionTrigger.hasAny, !compactionTrigger.isLast {
+            return openAIError("compaction_trigger must be the last input item")
+        }
+        if compactionTrigger.isLast, request.background == true {
+            return openAIError("compaction_trigger cannot be combined with background")
+        }
         if request.background == true, responseIDOverride == nil {
             return startBackgroundResponses(body: body, request: request)
+        }
+        if compactionTrigger.isLast {
+            return handleResponsesCompactionTrigger(body: body, request: request)
         }
         if let maxToolCalls = request.maxToolCalls, maxToolCalls < 1 {
             return openAIError("max_tool_calls must be positive")
@@ -2022,6 +2032,82 @@ extension OpenAIClusterRouter {
         }
         let inputTokens = promptTokenCount(prompt, attachments: messages.flatMap(\.attachments))
         return jsonResponse(["object": "response.input_tokens", "input_tokens": inputTokens])
+    }
+
+    private func responsesCompactionTriggerState(
+        _ input: ResponsesRequest.Input?
+    ) -> (hasAny: Bool, isLast: Bool) {
+        guard case .items(let items)? = input else { return (false, false) }
+        let hasAny = items.contains { $0.type == "compaction_trigger" }
+        return (hasAny, items.last?.type == "compaction_trigger")
+    }
+
+    private func handleResponsesCompactionTrigger(
+        body: Data, request: ResponsesRequest
+    ) -> OpenAIHTTPResponse {
+        guard var raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else {
+            return openAIError("invalid Responses compaction trigger JSON")
+        }
+        if var items = raw["input"] as? [[String: Any]],
+            let last = items.last,
+            (last["type"] as? String) == "compaction_trigger"
+        {
+            items.removeLast()
+            raw["input"] = items
+        } else {
+            return openAIError("compaction_trigger must be the last input item")
+        }
+        let instruction =
+            "Compact the conversation so far so it can replace the summarized messages. Preserve the user's goals, decisions, constraints, important code and file paths, tool results, and open tasks. Do not answer the latest request; output only the compacted summary."
+        if let existing = raw["instructions"] as? String {
+            raw["instructions"] = existing + "\n\n" + instruction
+        } else {
+            raw["instructions"] = instruction
+        }
+        raw["stream"] = false
+        raw["store"] = false
+        raw["background"] = false
+        raw.removeValue(forKey: "text")
+        raw.removeValue(forKey: "context_management")
+        if let tools = raw["tools"] as? [Any], !tools.isEmpty {
+            raw["tool_choice"] = "none"
+        } else {
+            raw.removeValue(forKey: "tool_choice")
+        }
+        guard JSONSerialization.isValidJSONObject(raw),
+            let modifiedBody = try? JSONSerialization.data(
+                withJSONObject: raw, options: [.sortedKeys])
+        else {
+            return openAIError("unable to encode the compaction trigger request")
+        }
+        let normal = handleResponses(
+            body: modifiedBody, streamEventWriter: nil)
+        guard normal.statusCode == 200,
+            var object = try? JSONSerialization.jsonObject(with: normal.body)
+                as? [String: Any]
+        else { return normal }
+        let output = object["output"] as? [[String: Any]] ?? []
+        let summary = output.compactMap { item -> String? in
+            guard (item["type"] as? String) == "message" else { return nil }
+            let content = item["content"] as? [[String: Any]] ?? []
+            return content.compactMap { $0["text"] as? String }.joined()
+        }.joined()
+        guard !summary.isEmpty else {
+            return openAIError(
+                "compaction produced no summary", status: 500,
+                statusText: "Internal Server Error", type: "server_error")
+        }
+        guard let encrypted = OpenAICompactionCipher.encrypt(summary) else {
+            return openAIError(
+                "unable to encrypt the compaction summary", status: 500,
+                statusText: "Internal Server Error", type: "server_error")
+        }
+        object["output"] = [[
+            "id": "cmp_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: ""),
+            "type": "compaction", "encrypted_content": encrypted
+        ]]
+        return jsonResponse(object)
     }
 
     func handleResponsesCompact(body: Data) -> OpenAIHTTPResponse {

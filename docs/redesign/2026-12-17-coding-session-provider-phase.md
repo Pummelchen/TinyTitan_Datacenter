@@ -78,8 +78,10 @@ summarized through the normal local generation path; the endpoint returns a
 `encrypted_content` is AES-GCM protected and `usage` from the summarization
 call. Response input items of type `compaction` are decrypted and included as
 assistant context. This is the standalone endpoint; OpenAI
-`context_management` thresholds and `compaction_trigger` input items remain
-open.
+`context_management` thresholds remain open. An explicit
+`{"type": "compaction_trigger"}` final input item is implemented: the response
+object carries the encrypted compaction item instead of a normal assistant
+message.
 
 ### Already provided by the opt-in gateway
 Qwen Cloud's hosted web-search/extraction and cloud-model requests are already
@@ -89,8 +91,8 @@ directly.
 
 ## Still open from the coding-session list
 
-- OpenAI `context_management` thresholds and explicit `compaction_trigger`
-  items (standalone `/v1/responses/compact` is now implemented).
+- OpenAI `context_management` thresholds (standalone `/v1/responses/compact`
+  and explicit `compaction_trigger` are now implemented).
 - Anthropic threshold/background compaction strategies (on-demand compaction is
   now implemented).
 - Exact prompt-cache breakpoint positions (TTL is now enforced, but the local
@@ -104,6 +106,6 @@ local image or embedding models, which the current 8 GiB nodes do not have.
 
 ## Verification
 
-- `APIFeaturesTests` now has 26 tests (background/cancel, two context-editing, two Anthropic compaction and two OpenAI compaction tests).
-- Focused regression suite on node1: 235 tests passed, 0 failures.
+- `APIFeaturesTests` now has 27 tests (background/cancel, two context-editing, two Anthropic compaction and three OpenAI compaction tests).
+- Focused regression suite on node1: 236 tests passed, 0 failures.
 - SwiftLint clean.

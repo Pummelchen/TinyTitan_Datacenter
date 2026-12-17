@@ -175,6 +175,31 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertTrue(capturedMessages.contains { $0.content.contains("compact summary text") })
     }
 
+    func testResponsesCompactionTriggerReturnsCompactionItem() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("compact trigger summary", 6, 4) })
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","input":[
+              {"role":"user","content":"long conversation"},
+              {"type":"compaction_trigger"}
+            ]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/responses", body: body)
+        XCTAssertEqual(
+            response.statusCode, 200, String(data: response.body, encoding: .utf8) ?? "")
+        let object = try object(response)
+        XCTAssertEqual(object["object"] as? String, "response")
+        let output = try XCTUnwrap(object["output"] as? [[String: Any]])
+        XCTAssertEqual(output.count, 1)
+        XCTAssertEqual(output.first?["type"] as? String, "compaction")
+        let encrypted = try XCTUnwrap(output.first?["encrypted_content"] as? String)
+        XCTAssertEqual(
+            OpenAICompactionCipher.decrypt(encrypted), "compact trigger summary")
+    }
+
     func testBackgroundResponseCompletesAndIsRetrievable() throws {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
