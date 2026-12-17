@@ -215,7 +215,8 @@ tokens in `ttdd-usage.jsonl`.
 `006718e8` makes `QwenToolCallParser` accept an opening `<parameter=NAME>` as the
 function name when the block closes with `</function>`, recovering the function
 name and arguments. Streaming uses the same parser. Regression tests cover the
-non-streaming and streaming paths. For the already-stored turn, OpenCode must
+non-streaming and streaming paths; route-level coverage is in
+`URLAPIToolCallRecoveryTests`. For the already-stored turn, OpenCode must
 retry/revert the final assistant message; the deployed parser fixes future
 retries but does not rewrite existing session history.
 
@@ -229,7 +230,8 @@ retries but does not rewrite existing session history.
   non-final-prefill-segment regression.
 - `ToolCallParserTests`: 10 tests passed; `QwenStreamingToolCallParserTests` 5 tests
   passed.
-- Expanded focused suite on node1: **297 tests passed**, 0 failures; `ServeCommandTests` 14.
+- Expanded focused suite on node1: **303 tests passed**, 0 failures; `ServeCommandTests` 14;
+  `URLAPIToolCallRecoveryTests` 6.
 - SwiftLint clean; release build receipt generated.
 
 The `ttdd-monitor` binary is v57 (SHA-256
