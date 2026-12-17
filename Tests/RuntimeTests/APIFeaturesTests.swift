@@ -249,6 +249,39 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertEqual(query.records.first?.id, "current")
     }
 
+    func testBillingUsageLedgerResetsUsageFromRequestFile() throws {
+        let directory = temporaryDirectory()
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let ledger = OpenAITokenUsageLedger(directory: directory, startTimer: false)
+        _ = ledger.record(
+            OpenAITokenUsageDraft(
+                id: "before-reset", endpoint: "/v1/chat/completions",
+                model: "qwen3.8-flash-next",
+                createdAt: Int(Date().timeIntervalSince1970),
+                inputTokens: 10, outputTokens: 5,
+                cacheReadTokens: 3, cacheWriteTokens: 2))
+        let resetRequest = directory.appendingPathComponent("ttdd-usage-reset.request")
+        try Data().write(to: resetRequest, options: [.atomic])
+
+        ledger.refreshMonthlySummary()
+
+        let query = ledger.query(after: 0, limit: 10, since: nil, until: nil)
+        XCTAssertEqual(query.requestCount, 0)
+        XCTAssertEqual(query.totals.totalTokens, 0)
+        let summary = try JSONDecoder().decode(
+            OpenAITokenUsageMonthlySummary.self,
+            from: Data(contentsOf: directory.appendingPathComponent(
+                "ttdd-usage-monthly.json")))
+        XCTAssertEqual(summary.requestCount, 0)
+        XCTAssertEqual(summary.totalTokens, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: resetRequest.path))
+        XCTAssertTrue(
+            try Data(contentsOf: directory.appendingPathComponent(
+                "ttdd-usage.jsonl")).isEmpty)
+    }
+
     func testHTTPRequestParsesHeadersAndQuery() throws {
         let request = try OpenAIHTTPRequest.parse(
             Data("GET /v1/models?limit=2&after=conv_1 HTTP/1.1\r\nAnthropic-Version: 2026-10-21\r\nX-API-Key: secret\r\nAuthorization: Bearer test\r\n\r\n".utf8))

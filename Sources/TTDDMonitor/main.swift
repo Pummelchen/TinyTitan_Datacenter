@@ -68,7 +68,7 @@ func usage() -> String {
       n                        live NOW view (framed 5%-step current gauges)
       h                        HISTORY view (large 5-minute vertical chart)
       1-7                      HISTORY metric: 1 P-CPU, 2 E-CPU, 3 GPU, 4 TB4Net, 5 SSD, 6 ANE, 7 RAM
-      r                        clear history
+      r                        clear history and reset rolling usage
       t                        toggle black-neon-green / truecolor theme
       q, Esc                   quit
     """
@@ -273,7 +273,10 @@ func runMonitor(_ options: MonitorOptions) throws {
         let tickStart = Date()
         let localHardware = localSampler?.sample()
         let localMetrics = localReader.current()
-        let monthlyUsage = usageReader.current()
+        var monthlyUsage = usageReader.current()
+        if usageReader.isResetPending() {
+            monthlyUsage = .zero()
+        }
         collector.poll(sequence: sequence)
         sequence = sequence == UInt32.max ? 1 : sequence + 1
         Thread.sleep(forTimeInterval: 0.2)
@@ -364,6 +367,7 @@ func runMonitor(_ options: MonitorOptions) throws {
                 for index in histories.indices {
                     histories[index].reset()
                 }
+                usageReader.requestReset()
             case 116, 84:
                 theme = theme == .color ? .neonGreen : .color
                 terminal.setBackground(

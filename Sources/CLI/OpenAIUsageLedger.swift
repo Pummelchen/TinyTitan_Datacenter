@@ -110,6 +110,7 @@ final class OpenAITokenUsageLedger: @unchecked Sendable {
     private var allTime = OpenAITokenUsageTotals()
     private let recordsFileURL: URL?
     private let summaryFileURL: URL?
+    private let resetRequestURL: URL?
     private let retentionSeconds: TimeInterval = (365.0 / 12.0) * 86_400.0
     private let summaryQueue = DispatchQueue(
         label: "ttdd.usage-summary", qos: .utility)
@@ -119,11 +120,14 @@ final class OpenAITokenUsageLedger: @unchecked Sendable {
         if let directory {
             self.recordsFileURL = directory.appendingPathComponent("ttdd-usage.jsonl")
             self.summaryFileURL = directory.appendingPathComponent("ttdd-usage-monthly.json")
+            self.resetRequestURL = directory.appendingPathComponent(
+                "ttdd-usage-reset.request")
             try? FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: true)
         } else {
             self.recordsFileURL = nil
             self.summaryFileURL = nil
+            self.resetRequestURL = nil
         }
         loadPersisted()
         if startTimer, summaryFileURL != nil {
@@ -201,7 +205,22 @@ final class OpenAITokenUsageLedger: @unchecked Sendable {
         records = loaded.sorted { $0.sequence < $1.sequence }
         nextSequence = maxSequence + 1
         recomputeTotalsLocked()
+        if processResetRequestLocked(now: now) { return }
         writeMonthlySummaryLocked(now: now)
+    }
+
+    private func processResetRequestLocked(now: Double) -> Bool {
+        guard let resetRequestURL,
+            FileManager.default.fileExists(atPath: resetRequestURL.path)
+        else { return false }
+        records.removeAll()
+        allTime = OpenAITokenUsageTotals()
+        if let recordsFileURL {
+            try? Data().write(to: recordsFileURL, options: [.atomic])
+        }
+        writeMonthlySummaryLocked(now: now)
+        try? FileManager.default.removeItem(at: resetRequestURL)
+        return true
     }
 
     private func pruneLocked(now: Double) {
@@ -273,6 +292,7 @@ final class OpenAITokenUsageLedger: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         let now = Date().timeIntervalSince1970
+        if processResetRequestLocked(now: now) { return }
         pruneLocked(now: now)
         writeMonthlySummaryLocked(now: now)
     }

@@ -33,6 +33,24 @@ struct TTDDUsagePricing: Sendable {
 }
 
 extension TTDDMonthlyUsage {
+    static func zero(at timestamp: Double = Date().timeIntervalSince1970) -> TTDDMonthlyUsage {
+        let windowDays = 365.0 / 12.0
+        let windowSeconds = windowDays * 86_400.0
+        return TTDDMonthlyUsage(
+            generatedAt: timestamp,
+            windowStart: timestamp - windowSeconds,
+            windowEnd: timestamp,
+            windowDays: windowDays,
+            latestSequence: 0,
+            requestCount: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            totalInputTokens: 0,
+            totalTokens: 0)
+    }
+
     func inputCost(_ pricing: TTDDUsagePricing = .qwen38Flash) -> Double {
         TTDDUsagePricing.cost(tokens: inputTokens, perMillion: pricing.inputPerMillion)
     }
@@ -109,6 +127,36 @@ final class TTDDUsageReader {
             let data = try? Data(contentsOf: path)
         else { return nil }
         return try? decoder().decode(TTDDMonthlyUsage.self, from: data)
+    }
+
+    /// Writes a local reset request consumed by TTDD rank 0 within its
+    /// one-second usage-summary tick.
+    func requestReset() {
+        guard let directory = usageDirectory() else { return }
+        let request = directory.appendingPathComponent("ttdd-usage-reset.request")
+        try? Data().write(to: request, options: [.atomic])
+    }
+
+    func isResetPending() -> Bool {
+        guard let directory = usageDirectory() else { return false }
+        return FileManager.default.fileExists(
+            atPath: directory.appendingPathComponent("ttdd-usage-reset.request").path)
+    }
+
+    private func usageDirectory() -> URL? {
+        let directory: URL
+        if let explicitPath {
+            directory = explicitPath.deletingLastPathComponent()
+        } else if let summary = latestSummaryFile() {
+            directory = summary.deletingLastPathComponent()
+        } else if let first = searchDirectories.first {
+            directory = first
+        } else {
+            return nil
+        }
+        try? FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        return directory
     }
 
     private func decoder() -> JSONDecoder {
