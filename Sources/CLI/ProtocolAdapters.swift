@@ -1,6 +1,22 @@
 import Foundation
 import Runtime
 
+struct PromptCacheBreakpointSpec: Equatable, Sendable {
+    enum Target: Equatable, Sendable {
+        case text(String)
+        case toolUseID(String)
+        case toolDefinitionIndex(Int)
+    }
+
+    let target: Target
+    let ttlSeconds: TimeInterval?
+}
+
+struct PromptCacheBreakpointPlacement: Equatable, Sendable {
+    let position: Int
+    let ttlSeconds: TimeInterval?
+}
+
 /// OpenAI Responses API and Anthropic Messages API adapters.
 ///
 /// Codex 0.174 requires the Responses API and Claude Code requires Anthropic
@@ -787,46 +803,78 @@ extension OpenAIClusterRouter {
         return nil
     }
 
-    static func openAIPromptCacheBreakpointTexts(body: Data) -> [String] {
-        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
-        else { return [] }
-        var texts: [String] = []
-        func collectContent(_ value: Any) {
-            guard let parts = value as? [[String: Any]] else { return }
-            for part in parts {
-                guard let breakpoint = part["prompt_cache_breakpoint"],
-                    !(breakpoint is NSNull),
-                    let text = promptCacheBreakpointText(for: part)
-                else { continue }
-                texts.append(text)
-            }
-        }
-        if let items = object["input"] as? [[String: Any]] {
-            for item in items {
-                if let content = item["content"] { collectContent(content) }
-            }
-        }
-        return texts
+    private static func promptCacheTTLFromValue(_ value: Any?) -> TimeInterval? {
+        guard let dictionary = value as? [String: Any] else { return nil }
+        return promptCacheDuration(dictionary["ttl"])
     }
 
-    static func openAIChatPromptCacheBreakpointTexts(body: Data) -> [String] {
+    private static func openAIRawPromptCacheBreakpointSpecs(
+        body: Data, containerKey: String
+    ) -> [PromptCacheBreakpointSpec] {
         guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-            let messages = object["messages"] as? [[String: Any]]
+            let entries = object[containerKey] as? [[String: Any]]
         else { return [] }
-        var texts: [String] = []
-        for message in messages {
-            guard let content = message["content"] as? [[String: Any]] else { continue }
+        var specs: [PromptCacheBreakpointSpec] = []
+        for entry in entries {
+            guard let content = entry["content"] as? [[String: Any]] else { continue }
             for part in content {
                 guard let breakpoint = part["prompt_cache_breakpoint"],
                     !(breakpoint is NSNull),
                     let text = promptCacheBreakpointText(for: part)
                 else { continue }
-                texts.append(text)
+                specs.append(
+                    PromptCacheBreakpointSpec(
+                        target: .text(text),
+                        ttlSeconds: promptCacheTTLFromValue(breakpoint)))
             }
         }
-        return texts
+        return specs
     }
 
+    static func openAIPromptCacheBreakpointSpecs(body: Data) -> [PromptCacheBreakpointSpec] {
+        openAIRawPromptCacheBreakpointSpecs(body: body, containerKey: "input")
+    }
+
+    static func openAIChatPromptCacheBreakpointSpecs(
+        body: Data
+    ) -> [PromptCacheBreakpointSpec] {
+        openAIRawPromptCacheBreakpointSpecs(body: body, containerKey: "messages")
+    }
+
+    static func openAIPromptCacheBreakpointTexts(body: Data) -> [String] {
+        openAIPromptCacheBreakpointSpecs(body: body).compactMap { spec in
+            guard case .text(let text) = spec.target else { return nil }
+            return text
+        }
+    }
+
+    static func openAIChatPromptCacheBreakpointTexts(body: Data) -> [String] {
+        openAIChatPromptCacheBreakpointSpecs(body: body).compactMap { spec in
+            guard case .text(let text) = spec.target else { return nil }
+            return text
+        }
+    }
+
+    static func openAIPromptCacheDefaultTTL(body: Data) -> TimeInterval? {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else { return nil }
+        if let options = object["prompt_cache_options"] as? [String: Any],
+            let ttl = promptCacheDuration(options["ttl"])
+        {
+            return ttl
+        }
+        if let retention = object["prompt_cache_retention"] as? String {
+            switch retention.lowercased() {
+            case "24h": return 86_400
+            case "in_memory": return 1_800
+            default: return 1_800
+            }
+        }
+        return nil
+    }
+
+    // Retained for the existing policy tests. Production uses
+    // `openAIPromptCacheDefaultTTL` plus per-breakpoint specs.
     static func openAIPromptCacheTTL(body: Data) -> TimeInterval? {
         guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         else { return nil }
@@ -856,26 +904,67 @@ extension OpenAIClusterRouter {
         return candidates.max()
     }
 
-    static func anthropicPromptCacheBreakpointTexts(body: Data) -> [String] {
+    static func anthropicPromptCacheBreakpointSpecs(
+        body: Data
+    ) -> [PromptCacheBreakpointSpec] {
         guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         else { return [] }
-        var texts: [String] = []
+        var specs: [PromptCacheBreakpointSpec] = []
+        func nestedContentText(_ blocks: [[String: Any]]) -> String {
+            var text = ""
+            for block in blocks {
+                if let value = block["text"] as? String {
+                    text += value
+                } else if let value = block["thinking"] as? String {
+                    text += value
+                } else if let value = block["content"] as? String {
+                    text += value
+                } else if let type = block["type"] as? String,
+                    type == "image" || type == "document"
+                {
+                    text += imageCacheMarker
+                }
+            }
+            return text
+        }
         func collectBlocks(_ value: Any?) {
             guard let blocks = value as? [[String: Any]] else { return }
             for block in blocks {
                 guard let control = block["cache_control"], !(control is NSNull) else { continue }
+                let ttl = promptCacheTTLFromValue(control)
+                if (block["type"] as? String) == "tool_use",
+                    let id = block["id"] as? String, !id.isEmpty
+                {
+                    specs.append(
+                        PromptCacheBreakpointSpec(
+                            target: .toolUseID(id), ttlSeconds: ttl))
+                    continue
+                }
                 if let text = block["text"] as? String, !text.isEmpty {
-                    texts.append(text)
+                    specs.append(
+                        PromptCacheBreakpointSpec(
+                            target: .text(text), ttlSeconds: ttl))
                 } else if let thinking = block["thinking"] as? String, !thinking.isEmpty {
-                    texts.append(thinking)
+                    specs.append(
+                        PromptCacheBreakpointSpec(
+                            target: .text(thinking), ttlSeconds: ttl))
                 } else if let content = block["content"] as? String, !content.isEmpty {
-                    texts.append(content)
+                    specs.append(
+                        PromptCacheBreakpointSpec(
+                            target: .text(content), ttlSeconds: ttl))
                 } else if let nested = block["content"] as? [[String: Any]] {
-                    collectBlocks(nested)
+                    let text = nestedContentText(nested)
+                    if !text.isEmpty {
+                        specs.append(
+                            PromptCacheBreakpointSpec(
+                                target: .text(text), ttlSeconds: ttl))
+                    }
                 } else if let type = block["type"] as? String,
                     type == "image" || type == "document"
                 {
-                    texts.append(imageCacheMarker)
+                    specs.append(
+                        PromptCacheBreakpointSpec(
+                            target: .text(imageCacheMarker), ttlSeconds: ttl))
                 }
             }
         }
@@ -885,27 +974,25 @@ extension OpenAIClusterRouter {
                 collectBlocks(message["content"])
             }
         }
-        return texts
+        return specs
+    }
+
+    static func anthropicPromptCacheBreakpointTexts(body: Data) -> [String] {
+        anthropicPromptCacheBreakpointSpecs(body: body).compactMap { spec in
+            guard case .text(let text) = spec.target else { return nil }
+            return text
+        }
     }
 
     static func anthropicToolUseCacheBreakpointIDs(body: Data) -> [String] {
-        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-            let messages = object["messages"] as? [[String: Any]]
-        else { return [] }
-        var ids: [String] = []
-        for message in messages {
-            guard let blocks = message["content"] as? [[String: Any]] else { continue }
-            for block in blocks {
-                guard (block["type"] as? String) == "tool_use",
-                    let control = block["cache_control"], !(control is NSNull),
-                    let id = block["id"] as? String, !id.isEmpty
-                else { continue }
-                ids.append(id)
-            }
+        anthropicPromptCacheBreakpointSpecs(body: body).compactMap { spec in
+            guard case .toolUseID(let id) = spec.target else { return nil }
+            return id
         }
-        return ids
     }
 
+    // Retained for the existing policy tests. Production uses the per-block
+    // specs and the 300-second Anthropic default for the implicit full prefix.
     static func anthropicPromptCacheTTL(body: Data) -> TimeInterval? {
         guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         else { return nil }
@@ -982,6 +1069,115 @@ extension OpenAIClusterRouter {
             }
         }
         return max(1, textTokens + mediaTokens)
+    }
+
+    static func promptCacheBreakpointPlacements(
+        prompt: String, messages: [OpenAIChatMessage],
+        templateOptions: ChatTemplateOptions,
+        specs: [PromptCacheBreakpointSpec], defaultTTL: TimeInterval?,
+        formatter: ([OpenAIChatMessage], ChatTemplateOptions) throws -> String,
+        tokenize: (String) -> [Int]
+    ) -> [PromptCacheBreakpointPlacement] {
+        guard !specs.isEmpty else { return [] }
+        let fullTokens = tokenize(prompt)
+        guard !fullTokens.isEmpty else { return [] }
+        var placements: [PromptCacheBreakpointPlacement] = []
+
+        let textSpecs = specs.compactMap { spec -> (text: String, ttl: TimeInterval?)? in
+            guard case .text(let text) = spec.target else { return nil }
+            return (text, spec.ttlSeconds ?? defaultTTL)
+        }
+        var searchStart = 0
+        for spec in textSpecs {
+            let needle = tokenize(spec.text)
+            guard !needle.isEmpty,
+                let start = subsequenceStart(needle, in: fullTokens, from: searchStart)
+            else { continue }
+            let end = start + needle.count
+            placements.append(
+                PromptCacheBreakpointPlacement(position: end, ttlSeconds: spec.ttl))
+            searchStart = end
+        }
+
+        let definitionSpecs = specs.compactMap { spec -> (index: Int, ttl: TimeInterval?)? in
+            guard case .toolDefinitionIndex(let index) = spec.target else { return nil }
+            return (index, spec.ttlSeconds ?? defaultTTL)
+        }
+        if !definitionSpecs.isEmpty {
+            let tools = templateOptions.tools ?? []
+            let systemMessages = messages.filter {
+                $0.role == "system" || $0.role == "developer"
+            }
+            for spec in definitionSpecs where spec.index >= 0 && spec.index < tools.count {
+                var options = templateOptions
+                options.tools = Array(tools.prefix(spec.index + 1))
+                guard let prefixPrompt = try? formatter(systemMessages, options) else {
+                    continue
+                }
+                let prefixTokens = tokenize(prefixPrompt)
+                var common = 0
+                while common < prefixTokens.count, common < fullTokens.count,
+                    prefixTokens[common] == fullTokens[common]
+                {
+                    common += 1
+                }
+                if common > 0, common < fullTokens.count {
+                    placements.append(
+                        PromptCacheBreakpointPlacement(
+                            position: common, ttlSeconds: spec.ttl))
+                }
+            }
+        }
+
+        let toolUseSpecs = specs.compactMap { spec -> (id: String, ttl: TimeInterval?)? in
+            guard case .toolUseID(let id) = spec.target else { return nil }
+            return (id, spec.ttlSeconds ?? defaultTTL)
+        }
+        for spec in toolUseSpecs {
+            guard let index = messages.firstIndex(where: { message in
+                message.toolCalls?.contains(where: {
+                    $0.objectValue?["id"]?.stringValue == spec.id
+                }) == true
+            }), let calls = messages[index].toolCalls,
+                let callIndex = calls.firstIndex(where: {
+                    $0.objectValue?["id"]?.stringValue == spec.id
+                })
+            else { continue }
+            var prefixMessages = Array(messages.prefix(index + 1))
+            let original = prefixMessages[index]
+            prefixMessages[index] = OpenAIChatMessage(
+                role: original.role, content: original.content,
+                attachments: original.attachments,
+                reasoningContent: original.reasoningContent,
+                toolCalls: Array(calls.prefix(callIndex + 1)),
+                toolCallID: original.toolCallID, name: original.name,
+                functionCall: original.functionCall)
+            guard let prefixPrompt = try? formatter(prefixMessages, templateOptions)
+            else { continue }
+            let prefixTokens = tokenize(prefixPrompt)
+            var common = 0
+            while common < prefixTokens.count, common < fullTokens.count,
+                prefixTokens[common] == fullTokens[common]
+            {
+                common += 1
+            }
+            if common > 0, common < fullTokens.count {
+                placements.append(
+                    PromptCacheBreakpointPlacement(position: common, ttlSeconds: spec.ttl))
+            }
+        }
+
+        var positions: Set<Int> = []
+        var ttls: [Int: TimeInterval] = [:]
+        for placement in placements {
+            positions.insert(placement.position)
+            if let ttl = placement.ttlSeconds {
+                ttls[placement.position] = max(ttls[placement.position] ?? ttl, ttl)
+            }
+        }
+        return positions.sorted().map {
+            PromptCacheBreakpointPlacement(position: $0, ttlSeconds: ttls[$0])
+        }
     }
 
     static func promptCacheBreakpointPositions(
@@ -1109,9 +1305,7 @@ extension OpenAIClusterRouter {
         constraint: GenerationConstraint? = nil,
         promptCache: Bool? = nil,
         promptCacheTTL: TimeInterval? = nil,
-        promptCacheBreakpointTexts: [String] = [],
-        promptCacheToolBreakpointIndices: [Int] = [],
-        promptCacheToolUseBreakpointIDs: [String] = [],
+        promptCacheBreakpoints: [PromptCacheBreakpointSpec] = [],
         eventHandler: ((GenerationEvent) throws -> Void)? = nil
     ) throws -> (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String) {
         sessionLock.lock()
@@ -1123,6 +1317,7 @@ extension OpenAIClusterRouter {
         defer { applyPromptCache?(nil) }
         defer { applyPromptCacheTTL?(nil) }
         defer { applyPromptCacheBreakpoints?(nil) }
+        defer { applyPromptCacheBreakpointTTLs?(nil) }
         applyConstraint(constraint)
         defer { applyConstraint(nil) }
         var prompt = try chatPromptFormatter(messages, templateOptions)
@@ -1147,28 +1342,21 @@ extension OpenAIClusterRouter {
                 prompt += markers
             }
         }
-        var promptCacheBreakpoints: [Int] = []
+        let placements: [PromptCacheBreakpointPlacement]
         if let tokenizePrompt {
-            if !promptCacheBreakpointTexts.isEmpty {
-                promptCacheBreakpoints.append(contentsOf: Self.promptCacheBreakpointPositions(
-                    prompt: prompt, texts: promptCacheBreakpointTexts,
-                    tokenize: tokenizePrompt))
-            }
-            if !promptCacheToolBreakpointIndices.isEmpty {
-                promptCacheBreakpoints.append(contentsOf: Self.promptCacheToolBreakpointPositions(
-                    prompt: prompt, messages: messages, templateOptions: templateOptions,
-                    indices: promptCacheToolBreakpointIndices,
-                    formatter: chatPromptFormatter, tokenize: tokenizePrompt))
-            }
-            if !promptCacheToolUseBreakpointIDs.isEmpty {
-                promptCacheBreakpoints.append(contentsOf: Self.promptCacheToolUseBreakpointPositions(
-                    prompt: prompt, messages: messages, templateOptions: templateOptions,
-                    ids: promptCacheToolUseBreakpointIDs,
-                    formatter: chatPromptFormatter, tokenize: tokenizePrompt))
-            }
+            placements = Self.promptCacheBreakpointPlacements(
+                prompt: prompt, messages: messages, templateOptions: templateOptions,
+                specs: promptCacheBreakpoints, defaultTTL: promptCacheTTL,
+                formatter: chatPromptFormatter, tokenize: tokenizePrompt)
+        } else {
+            placements = []
         }
-        promptCacheBreakpoints = Array(Set(promptCacheBreakpoints)).sorted()
-        applyPromptCacheBreakpoints?(promptCacheBreakpoints.isEmpty ? nil : promptCacheBreakpoints)
+        let promptCacheBreakpointPositions = placements.map(\.position)
+        let promptCacheBreakpointTTLs = placements.map(\.ttlSeconds)
+        applyPromptCacheBreakpoints?(
+            promptCacheBreakpointPositions.isEmpty ? nil : promptCacheBreakpointPositions)
+        applyPromptCacheBreakpointTTLs?(
+            promptCacheBreakpointTTLs.isEmpty ? nil : promptCacheBreakpointTTLs)
         if let toolCallPrefill { prompt += toolCallPrefill }
         let trace = ProcessInfo.processInfo.environment["TTDD_ADAPTER_TRACE"] == "1"
         if trace {
@@ -1999,9 +2187,9 @@ extension OpenAIClusterRouter {
                 templateOptions: templateOptions, toolCallPrefill: toolCallPrefill,
                 constraint: generationConstraint,
                 promptCache: Self.openAIPromptCachePolicy(body: body),
-                promptCacheTTL: Self.openAIPromptCacheTTL(body: body),
-                promptCacheBreakpointTexts:
-                    Self.openAIPromptCacheBreakpointTexts(body: body),
+                promptCacheTTL: Self.openAIPromptCacheDefaultTTL(body: body) ?? 1_800,
+                promptCacheBreakpoints:
+                    Self.openAIPromptCacheBreakpointSpecs(body: body),
                 eventHandler: eventHandler)
         } catch {
             if let sseStream, sseStream.started {
@@ -3895,17 +4083,21 @@ extension OpenAIClusterRouter {
         }
         let toolPlan: ToolChoicePlan
         let toolSpecs: [SendableJSON]?
-        let promptCacheToolBreakpoints: [Int]
+        let promptCacheToolBreakpointSpecs: [PromptCacheBreakpointSpec]
         do {
             toolPlan = try ToolChoicePlan.anthropic(
                 request.toolChoice, tools: request.tools)
             let filtered = try toolPlan.filtering(request.tools)
             var converted: [SendableJSON] = []
-            var breakpointIndices: [Int] = []
+            var breakpointSpecs: [PromptCacheBreakpointSpec] = []
             for tool in filtered ?? [] where !Self.isAnthropicToolSearchTool(tool) {
                 let fields = tool.objectValue ?? [:]
                 if let control = fields["cache_control"], control != .null {
-                    breakpointIndices.append(converted.count)
+                    breakpointSpecs.append(
+                        PromptCacheBreakpointSpec(
+                            target: .toolDefinitionIndex(converted.count),
+                            ttlSeconds: Self.promptCacheDuration(
+                                control.objectValue?["ttl"]?.stringValue)))
                 }
                 let function: [String: SendableJSON] = [
                     "name": fields["name"] ?? .string(""),
@@ -3917,7 +4109,7 @@ extension OpenAIClusterRouter {
                     .object(["type": .string("function"), "function": .object(function)]))
             }
             toolSpecs = filtered == nil ? nil : converted
-            promptCacheToolBreakpoints = breakpointIndices
+            promptCacheToolBreakpointSpecs = breakpointSpecs
         } catch {
             return anthropicError(String(describing: error))
         }
@@ -4098,12 +4290,10 @@ extension OpenAIClusterRouter {
                 templateOptions: templateOptions, toolCallPrefill: toolCallPrefill,
                 constraint: generationConstraint,
                 promptCache: Self.anthropicPromptCachePolicy(body: effectiveBody),
-                promptCacheTTL: Self.anthropicPromptCacheTTL(body: effectiveBody),
-                promptCacheBreakpointTexts:
-                    Self.anthropicPromptCacheBreakpointTexts(body: effectiveBody),
-                promptCacheToolBreakpointIndices: promptCacheToolBreakpoints,
-                promptCacheToolUseBreakpointIDs:
-                    Self.anthropicToolUseCacheBreakpointIDs(body: effectiveBody),
+                promptCacheTTL: 300,
+                promptCacheBreakpoints:
+                    Self.anthropicPromptCacheBreakpointSpecs(body: effectiveBody)
+                    + promptCacheToolBreakpointSpecs,
                 eventHandler: eventHandler)
         } catch {
             if let sseStream, sseStream.startedStreaming {

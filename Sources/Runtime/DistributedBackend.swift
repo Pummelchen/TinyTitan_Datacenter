@@ -8007,7 +8007,9 @@ extension DistributedBackend {
     public struct PrefixCacheSnapshot: Sendable {
         public let tokens: [Int]
         /// Absolute uptime deadline, or nil for no expiry.
-        let expiresAtUptimeNanoseconds: UInt64?
+        var expiresAtUptimeNanoseconds: UInt64?
+        /// Original TTL, used to refresh the deadline when the entry is reused.
+        let ttlSeconds: TimeInterval?
         let currentPosition: Int
         let gdnPositions: [Int]
         let qsaPositions: [Int]
@@ -8024,6 +8026,7 @@ extension DistributedBackend {
             expiresAtUptimeNanoseconds: ttlSeconds.map {
                 DispatchTime.now().uptimeNanoseconds + UInt64(max(0, $0) * 1_000_000_000)
             },
+            ttlSeconds: ttlSeconds,
             currentPosition: state.currentPosition,
             gdnPositions: additionalState.gdnPositions,
             qsaPositions: additionalState.qsaPositions,
@@ -8051,14 +8054,21 @@ extension DistributedBackend {
         cachedPrefixes.removeAll { entry in
             entry.expiresAtUptimeNanoseconds.map { now >= $0 } == true
         }
-        guard let snap = cachedPrefixes.filter({ entry in
-            !entry.tokens.isEmpty
+        guard let index = cachedPrefixes.indices.filter({ index in
+            let entry = cachedPrefixes[index]
+            return !entry.tokens.isEmpty
                 && promptIDs.count > entry.tokens.count
                 && promptIDs.starts(with: entry.tokens)
-        }).max(by: { $0.tokens.count < $1.tokens.count })
-        else {
+        }).max(by: {
+            cachedPrefixes[$0].tokens.count < cachedPrefixes[$1].tokens.count
+        }) else {
             return 0
         }
+        if let ttl = cachedPrefixes[index].ttlSeconds {
+            cachedPrefixes[index].expiresAtUptimeNanoseconds =
+                now + UInt64(max(0, ttl) * 1_000_000_000)
+        }
+        let snap = cachedPrefixes[index]
         timingLedger.removeAll(keepingCapacity: true)
         _ = try? drainPendingClaimedIO()
         prefetchLaunchQueue.sync {}

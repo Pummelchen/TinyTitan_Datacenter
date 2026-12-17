@@ -1002,6 +1002,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     var applyPromptCache: ((Bool?) -> Void)?
     var applyPromptCacheTTL: ((TimeInterval?) -> Void)?
     var applyPromptCacheBreakpoints: (([Int]?) -> Void)?
+    var applyPromptCacheBreakpointTTLs: (([TimeInterval?]?) -> Void)?
     /// Opt-in bridge for Qwen Cloud's provider-managed tools. Local requests
     /// never use it unless the request selects a hosted tool or the configured
     /// cloud model.
@@ -1324,7 +1325,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             choiceCount: options.choiceCount,
             includeUsage: options.includeUsage,
             promptCache: Self.openAIPromptCachePolicy(body: body),
-            promptCacheTTL: Self.openAIPromptCacheTTL(body: body),
+            promptCacheTTL: Self.openAIPromptCacheDefaultTTL(body: body) ?? 1_800,
             streamEventWriter: streamEventWriter
         )
     }
@@ -1456,9 +1457,9 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             constraint: generationConstraint,
             storedChatInput: (req.store ?? true) ? req.messages : nil,
             promptCache: Self.openAIPromptCachePolicy(body: body),
-            promptCacheTTL: Self.openAIPromptCacheTTL(body: body),
-            promptCacheBreakpointTexts:
-                Self.openAIChatPromptCacheBreakpointTexts(body: body),
+            promptCacheTTL: Self.openAIPromptCacheDefaultTTL(body: body) ?? 1_800,
+            promptCacheBreakpoints:
+                Self.openAIChatPromptCacheBreakpointSpecs(body: body),
             streamEventWriter: streamEventWriter
         )
     }
@@ -1487,7 +1488,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         storedChatInput: [OpenAIChatMessage]? = nil,
         promptCache: Bool? = nil,
         promptCacheTTL: TimeInterval? = nil,
-        promptCacheBreakpointTexts: [String] = [],
+        promptCacheBreakpoints: [PromptCacheBreakpointSpec] = [],
         streamEventWriter: ((Data) throws -> Void)?
     ) -> OpenAIHTTPResponse {
         let id = "\(isChat ? "chatcmpl" : "cmpl")-\(UUID().uuidString.lowercased())"
@@ -1505,11 +1506,16 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         defer { applyPromptCache?(nil) }
         defer { applyPromptCacheTTL?(nil) }
         defer { applyPromptCacheBreakpoints?(nil) }
-        if !promptCacheBreakpointTexts.isEmpty, let tokenizePrompt {
-            let positions = Self.promptCacheBreakpointPositions(
-                prompt: prompt, texts: promptCacheBreakpointTexts,
-                tokenize: tokenizePrompt)
+        defer { applyPromptCacheBreakpointTTLs?(nil) }
+        if !promptCacheBreakpoints.isEmpty, let tokenizePrompt {
+            let placements = Self.promptCacheBreakpointPlacements(
+                prompt: prompt, messages: [], templateOptions: ChatTemplateOptions(),
+                specs: promptCacheBreakpoints, defaultTTL: promptCacheTTL,
+                formatter: chatPromptFormatter, tokenize: tokenizePrompt)
+            let positions = placements.map(\.position)
+            let ttls = placements.map(\.ttlSeconds)
             applyPromptCacheBreakpoints?(positions.isEmpty ? nil : positions)
+            applyPromptCacheBreakpointTTLs?(ttls.isEmpty ? nil : ttls)
         }
         let promptOpensScratchpad = QwenReasoningSplitter.opensScratchpad(prompt)
         var choicePayloads: [String] = []

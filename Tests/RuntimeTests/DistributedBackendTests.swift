@@ -26,6 +26,21 @@ final class DistributedBackendTests: XCTestCase {
         XCTAssertEqual(transport.broadcastCount, 1)
     }
 
+    func testPrefixCacheTTLRefreshesOnHitAndExpires() throws {
+        let fixture = try DistributedBackendFixture(configuration: .parity)
+        let backend = try fixture.makeBackend()
+        backend.capturePrefixCache(tokens: [1, 2], ttlSeconds: 60)
+        let before = try XCTUnwrap(backend.cachedPrefixes.first?.expiresAtUptimeNanoseconds)
+        Thread.sleep(forTimeInterval: 0.02)
+        XCTAssertEqual(backend.tryRestorePrefixCache(matching: [1, 2, 3]), 2)
+        let after = try XCTUnwrap(backend.cachedPrefixes.first?.expiresAtUptimeNanoseconds)
+        XCTAssertGreaterThan(after, before)
+
+        backend.capturePrefixCache(tokens: [1, 2], ttlSeconds: 0.05)
+        Thread.sleep(forTimeInterval: 0.1)
+        XCTAssertEqual(backend.tryRestorePrefixCache(matching: [1, 2, 3]), 0)
+    }
+
     func testHCReadWriteUsePackageWeightsAndMatchIndependentFP16Oracle() throws {
         let fixture = try DistributedBackendFixture(configuration: .parity)
         let prefix = "model.language_model.layers.0.attn_hyper_connection"

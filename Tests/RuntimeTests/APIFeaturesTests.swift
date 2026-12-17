@@ -1476,9 +1476,22 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertEqual(
             OpenAIClusterRouter.openAIPromptCacheTTL(body: inheritedTTL),
             5)
+        XCTAssertEqual(
+            OpenAIClusterRouter.openAIPromptCacheDefaultTTL(body: inheritedTTL),
+            5)
         XCTAssertNil(
             OpenAIClusterRouter.openAIPromptCacheTTL(
                 body: Data(#"{"model":"qwen3.8-flash-next","input":"x"}"#.utf8)))
+        XCTAssertNil(
+            OpenAIClusterRouter.openAIPromptCacheDefaultTTL(
+                body: Data(#"{"model":"qwen3.8-flash-next","input":"x"}"#.utf8)))
+        XCTAssertTrue(ServeCommand.promptCacheDefaultEnabled(environment: [:]))
+        XCTAssertTrue(
+            ServeCommand.promptCacheDefaultEnabled(
+                environment: ["TTDD_PREFIX_CACHE": "1"]))
+        XCTAssertFalse(
+            ServeCommand.promptCacheDefaultEnabled(
+                environment: ["TTDD_PREFIX_CACHE": "0"]))
         let anthropicHour = Data(
             #"{"model":"qwen3.8-flash-next","messages":[{"role":"user","content":[{"type":"text","text":"x","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]}"#.utf8)
         XCTAssertEqual(
@@ -1503,10 +1516,15 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertEqual(
             try assembler.accept(ServeCommand.encodePromptCacheBreakpointsFrame([3, 7])),
             .promptCacheBreakpoints([3, 7]))
+        XCTAssertEqual(
+            try assembler.accept(
+                ServeCommand.encodePromptCacheBreakpointTTLsFrame([300, nil])),
+            .promptCacheBreakpointTTLs([300, nil]))
     }
 
     func testPromptCacheBreakpointTextsProduceTokenPositions() throws {
         var capturedPositions: [Int]?
+        var capturedTTLs: [TimeInterval?]?
         let router = OpenAIClusterRouter(
             readinessCheck: { true },
             chatPromptFormatter: { messages, _ in
@@ -1519,10 +1537,13 @@ final class APIFeaturesTests: XCTestCase {
         router.applyPromptCacheBreakpoints = { positions in
             if let positions { capturedPositions = positions }
         }
+        router.applyPromptCacheBreakpointTTLs = { ttls in
+            if let ttls { capturedTTLs = ttls }
+        }
         let body = Data(
             """
             {"model":"qwen3.8-flash-next",
-             "prompt_cache_options":{"mode":"explicit"},
+             "prompt_cache_options":{"mode":"explicit","ttl":"5s"},
              "input":[{"role":"user","content":[{
                "type":"input_text","text":"hello",
                "prompt_cache_breakpoint":{"mode":"explicit"}
@@ -1532,6 +1553,7 @@ final class APIFeaturesTests: XCTestCase {
             method: "POST", path: "/v1/responses", body: body)
         XCTAssertEqual(response.statusCode, 200)
         XCTAssertEqual(capturedPositions, [5])
+        XCTAssertEqual(capturedTTLs, [5])
     }
 
     func testChatPromptCacheBreakpointTextsProduceTokenPositions() throws {
@@ -1561,6 +1583,91 @@ final class APIFeaturesTests: XCTestCase {
             method: "POST", path: "/v1/chat/completions", body: body)
         XCTAssertEqual(response.statusCode, 200)
         XCTAssertEqual(capturedPositions, [5])
+    }
+
+    func testChatPromptCacheBreakpointTTLsStayPerBreakpoint() throws {
+        var capturedPositions: [Int]?
+        var capturedTTLs: [TimeInterval?]?
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, _ in
+                messages.map(\.content).joined()
+            },
+            generateText: { _, _ in ("ok", 1, 1) })
+        router.tokenizePrompt = { text in
+            text.unicodeScalars.map { Int($0.value) }
+        }
+        router.applyPromptCacheBreakpoints = { positions in
+            if let positions { capturedPositions = positions }
+        }
+        router.applyPromptCacheBreakpointTTLs = { ttls in
+            if let ttls { capturedTTLs = ttls }
+        }
+        let body = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":8,
+             "prompt_cache_options":{"mode":"explicit"},
+             "messages":[{"role":"user","content":[
+               {"type":"text","text":"hello",
+                "prompt_cache_breakpoint":{"ttl":"5s"}},
+               {"type":"text","text":"world",
+                "prompt_cache_breakpoint":{"ttl":"7s"}}
+             ]}]}
+            """.utf8)
+        let response = router.handle(
+            method: "POST", path: "/v1/chat/completions", body: body)
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(capturedPositions, [5, 10])
+        XCTAssertEqual(capturedTTLs, [5, 7])
+    }
+
+    func testPromptCacheDefaultsToProviderTTL() throws {
+        var chatTTL: TimeInterval?
+        let chatRouter = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, _ in
+                messages.map(\.content).joined()
+            },
+            generateText: { _, _ in ("ok", 1, 1) })
+        chatRouter.tokenizePrompt = { text in
+            text.unicodeScalars.map { Int($0.value) }
+        }
+        chatRouter.applyPromptCacheTTL = { ttl in
+            if let ttl { chatTTL = ttl }
+        }
+        let chatBody = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":8,
+             "messages":[{"role":"user","content":"hello"}]}
+            """.utf8)
+        let chatResponse = chatRouter.handle(
+            method: "POST", path: "/v1/chat/completions", body: chatBody)
+        XCTAssertEqual(chatResponse.statusCode, 200)
+        XCTAssertEqual(chatTTL, 1_800)
+
+        var anthropicTTL: TimeInterval?
+        let anthropicRouter = OpenAIClusterRouter(
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, _ in
+                messages.map(\.content).joined()
+            },
+            generateText: { _, _ in ("ok", 1, 1) })
+        anthropicRouter.tokenizePrompt = { text in
+            text.unicodeScalars.map { Int($0.value) }
+        }
+        anthropicRouter.applyPromptCacheTTL = { ttl in
+            if let ttl { anthropicTTL = ttl }
+        }
+        let anthropicBody = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":8,
+             "messages":[{"role":"user","content":"hello"}]}
+            """.utf8)
+        let anthropicResponse = anthropicRouter.handle(
+            method: "POST", path: "/v1/messages", body: anthropicBody,
+            headers: ["anthropic-version": "2026-10-21"])
+        XCTAssertEqual(anthropicResponse.statusCode, 200)
+        XCTAssertEqual(anthropicTTL, 300)
     }
 
     func testAnthropicPromptCacheBreakpointTextsProduceTokenPositions() throws {
@@ -1594,6 +1701,7 @@ final class APIFeaturesTests: XCTestCase {
 
     func testAnthropicToolDefinitionCacheBreakpointProducesPosition() throws {
         var capturedPositions: [Int]?
+        var capturedTTLs: [TimeInterval?]?
         let router = OpenAIClusterRouter(
             readinessCheck: { true },
             chatPromptFormatter: { messages, options in
@@ -1609,6 +1717,9 @@ final class APIFeaturesTests: XCTestCase {
         router.applyPromptCacheBreakpoints = { positions in
             if let positions { capturedPositions = positions }
         }
+        router.applyPromptCacheBreakpointTTLs = { ttls in
+            if let ttls { capturedTTLs = ttls }
+        }
         let body = Data(
             """
             {"model":"qwen3.8-flash-next","max_tokens":8,
@@ -1616,7 +1727,7 @@ final class APIFeaturesTests: XCTestCase {
              "tools":[{
                "name":"lookup","description":"look up",
                "input_schema":{"type":"object"},
-               "cache_control":{"type":"ephemeral"}
+               "cache_control":{"type":"ephemeral","ttl":"1h"}
              }]}
             """.utf8)
         let response = router.handle(
@@ -1624,6 +1735,7 @@ final class APIFeaturesTests: XCTestCase {
             headers: ["anthropic-version": "2026-10-21"])
         XCTAssertEqual(response.statusCode, 200)
         XCTAssertEqual(capturedPositions, [9])
+        XCTAssertEqual(capturedTTLs, [3_600])
     }
 
     func testPromptCacheBreakpointSupportsImageAndDocumentMarkers() throws {
@@ -1662,6 +1774,7 @@ final class APIFeaturesTests: XCTestCase {
 
     func testAnthropicToolUseCacheBreakpointProducesPosition() throws {
         var capturedPositions: [Int]?
+        var capturedTTLs: [TimeInterval?]?
         let router = OpenAIClusterRouter(
             readinessCheck: { true },
             chatPromptFormatter: { messages, _ in
@@ -1680,6 +1793,9 @@ final class APIFeaturesTests: XCTestCase {
         router.applyPromptCacheBreakpoints = { positions in
             if let positions { capturedPositions = positions }
         }
+        router.applyPromptCacheBreakpointTTLs = { ttls in
+            if let ttls { capturedTTLs = ttls }
+        }
         let body = Data(
             """
             {"model":"qwen3.8-flash-next","max_tokens":8,
@@ -1687,7 +1803,7 @@ final class APIFeaturesTests: XCTestCase {
                {"role":"user","content":"hello"},
                {"role":"assistant","content":[{
                  "type":"tool_use","id":"t1","name":"lookup","input":{"q":"x"},
-                 "cache_control":{"type":"ephemeral"}
+                 "cache_control":{"type":"ephemeral","ttl":"1h"}
                }]},
                {"role":"user","content":[{
                  "type":"tool_result","tool_use_id":"t1","content":"result"
@@ -1699,6 +1815,7 @@ final class APIFeaturesTests: XCTestCase {
             headers: ["anthropic-version": "2026-10-21"])
         XCTAssertEqual(response.statusCode, 200)
         XCTAssertEqual(capturedPositions, [24])
+        XCTAssertEqual(capturedTTLs, [3_600])
     }
 
     func testAnthropicNonTerminalToolUseBreakpointProducesPosition() throws {

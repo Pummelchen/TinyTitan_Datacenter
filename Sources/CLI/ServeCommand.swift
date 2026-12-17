@@ -173,6 +173,7 @@ public enum ServeControlInput: Equatable, Sendable {
     case promptCache(Bool?)
     case promptCacheTTL(TimeInterval?)
     case promptCacheBreakpoints([Int])
+    case promptCacheBreakpointTTLs([TimeInterval?])
 }
 
 /// Hands the per-request sampling parameters from the HTTP layer to the
@@ -202,6 +203,7 @@ final class ServePromptCacheBox: @unchecked Sendable {
     private var value: Bool?
     private var ttl: TimeInterval?
     private var breakpoints: [Int]?
+    private var breakpointTTLs: [TimeInterval?]?
 
     func set(_ value: Bool?) {
         lock.lock()
@@ -237,6 +239,18 @@ final class ServePromptCacheBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return breakpoints
+    }
+
+    func setBreakpointTTLs(_ value: [TimeInterval?]?) {
+        lock.lock()
+        breakpointTTLs = value
+        lock.unlock()
+    }
+
+    var currentBreakpointTTLs: [TimeInterval?]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return breakpointTTLs
     }
 }
 
@@ -314,6 +328,26 @@ public struct ServeControlAssembler: Sendable {
                 throw ServeControlError.invalidFrame("invalid prompt-cache breakpoint frame")
             }
             return .promptCacheBreakpoints(positions)
+        }
+        if kind == 7 {
+            guard frame[1].isFinite, frame[1] >= 0,
+                frame[1] <= Float(ServeCommand.controlFrameLength - 2)
+            else {
+                throw ServeControlError.invalidFrame("invalid prompt-cache breakpoint TTL frame")
+            }
+            let count = Int(frame[1])
+            var ttls: [TimeInterval?] = []
+            for index in 0..<count {
+                let value = frame[2 + index]
+                guard value.isFinite, value >= 0 else {
+                    throw ServeControlError.invalidFrame("invalid prompt-cache breakpoint TTL")
+                }
+                ttls.append(value == 0 ? nil : TimeInterval(value))
+            }
+            guard frame[(2 + count)...].allSatisfy({ $0 == 0 }) else {
+                throw ServeControlError.invalidFrame("invalid prompt-cache breakpoint TTL frame")
+            }
+            return .promptCacheBreakpointTTLs(ttls)
         }
         if kind == 2 {
             // Sampling configuration for the next request, broadcast before the
@@ -631,6 +665,19 @@ public enum ServeCommand {
         return frame
     }
 
+    public static func encodePromptCacheBreakpointTTLsFrame(
+        _ values: [TimeInterval?]?
+    ) -> [Float] {
+        var frame = [Float](repeating: 0, count: controlFrameLength)
+        frame[0] = 7
+        let ttls = Array((values ?? []).prefix(controlFrameLength - 2))
+        frame[1] = Float(ttls.count)
+        for (index, ttl) in ttls.enumerated() {
+            frame[2 + index] = Float(ttl ?? 0)
+        }
+        return frame
+    }
+
     /// Broadcast before a request's prompt frames; carries the sampling
     /// parameters as raw bit patterns so nothing is lost in Float transport.
     public static func encodeSamplingFrame(_ configuration: SamplingConfiguration) -> [Float] {
@@ -734,6 +781,12 @@ public enum ServeCommand {
         )
     }
 
+    static func promptCacheDefaultEnabled(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        environment["TTDD_PREFIX_CACHE"] != "0"
+    }
+
     private static func executeRequest(
         runtime: ProductionRuntime,
         config: DistributedModelRunConfiguration,
@@ -746,6 +799,7 @@ public enum ServeCommand {
         promptCache: Bool? = nil,
         promptCacheTTL: TimeInterval? = nil,
         promptCacheBreakpoints: [Int]? = nil,
+        promptCacheBreakpointTTLs: [TimeInterval?]? = nil,
         onToken: (Int) throws -> Void,
         onProgress: @escaping () -> Void = {},
         onPrefillProgress: @escaping (Int) -> Void = { _ in },
@@ -773,7 +827,7 @@ public enum ServeCommand {
                 skipNonTerminalPrefillDecisions: true)
             : config
         let prefixCacheEnabled =
-            (promptCache ?? (ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] == "1"))
+            (promptCache ?? Self.promptCacheDefaultEnabled())
             && mediaEmbeddings.isEmpty && !constrained && mtpDraftK == 0 && promptIDs.count >= 2
         let cachedPrefixLen =
             prefixCacheEnabled
@@ -781,8 +835,19 @@ public enum ServeCommand {
             : 0
         let cacheReadTokens = cachedPrefixLen
         let cacheWriteTokens =
-            prefixCacheEnabled && cachedPrefixLen == 0
-            ? max(0, promptIDs.count - 1) : 0
+            prefixCacheEnabled
+            ? max(0, promptIDs.count - 1 - cachedPrefixLen) : 0
+        var promptCacheTTLByPosition: [Int: TimeInterval] = [:]
+        if let positions = promptCacheBreakpoints,
+            let ttls = promptCacheBreakpointTTLs
+        {
+            for (index, position) in positions.enumerated() where index < ttls.count {
+                if let ttl = ttls[index] {
+                    promptCacheTTLByPosition[position] = max(
+                        promptCacheTTLByPosition[position] ?? ttl, ttl)
+                }
+            }
+        }
         if cachedPrefixLen == 0 {
             runtime.backend.resetForNewRequest()
         }
@@ -811,48 +876,30 @@ public enum ServeCommand {
         }
 
         let prefillResults: [DistributedModelStepResult]
-        if cachedPrefixLen > 0 {
-            runtime.backend.beginSampling(sampling, history: promptIDs)
-            prefillResults = try runner.prefill(
-                tokens: Array(promptIDs[cachedPrefixLen...]),
-                mediaEmbeddings: mediaEmbeddings,
-                onProgress: onProgress,
-                onPrefillProgress: { completed in
-                    onPrefillProgress(min(promptIDs.count, cachedPrefixLen + completed))
-                }
-            )
-        } else if prefixCacheEnabled {
+        if prefixCacheEnabled {
             let prefixSlice = Array(promptIDs[0..<(promptIDs.count - 1)])
-            let prefixRunner = try DistributedModelRunner(
-                backend: runtime.backend,
-                transport: runtime.coordinatedTransport,
-                layerExecutor: runtime.executor,
-                configuration: runnerConfig
-            )
             // Keep greedy active while prefilling the discarded prefix slice so
             // `samplingDraw` and `samplingSeenTokens` are untouched until the
             // terminal prompt token's real decision.
             let breakpoints = Array(
                 Set((promptCacheBreakpoints ?? []).filter {
-                    $0 > 0 && $0 < prefixSlice.count
+                    $0 > 0 && $0 <= prefixSlice.count
                 })
             ).sorted()
-            var cursor = 0
-            for endpoint in breakpoints + [prefixSlice.count] {
-                if endpoint > cursor {
-                    _ = try prefixRunner.prefill(
-                        tokens: Array(prefixSlice[cursor..<endpoint]),
-                        mediaEmbeddings: mediaEmbeddings,
-                        onProgress: onProgress,
-                        onPrefillProgress: { completed in
-                            onPrefillProgress(cursor + completed)
-                        },
-                        finalizesLastToken: false
-                    )
-                }
+            var cursor = cachedPrefixLen
+            for endpoint in breakpoints + [prefixSlice.count] where endpoint > cursor {
+                _ = try runner.prefill(
+                    tokens: Array(prefixSlice[cursor..<endpoint]),
+                    mediaEmbeddings: mediaEmbeddings,
+                    onProgress: onProgress,
+                    onPrefillProgress: { completed in
+                        onPrefillProgress(cursor + completed)
+                    },
+                    finalizesLastToken: false
+                )
                 runtime.backend.capturePrefixCache(
                     tokens: Array(prefixSlice[0..<endpoint]),
-                    ttlSeconds: promptCacheTTL)
+                    ttlSeconds: promptCacheTTLByPosition[endpoint] ?? promptCacheTTL)
                 cursor = endpoint
             }
             runner.setPrefixCachePosition(prefixSlice.count)
@@ -1419,6 +1466,11 @@ public enum ServeCommand {
                                             promptCacheBox.currentBreakpoints)
                                     try runtime.coordinatedTransport.broadcastFP32(
                                         &promptCacheBreakpointsFrame, root: rootRank)
+                                    var promptCacheBreakpointTTLsFrame =
+                                        encodePromptCacheBreakpointTTLsFrame(
+                                            promptCacheBox.currentBreakpointTTLs)
+                                    try runtime.coordinatedTransport.broadcastFP32(
+                                        &promptCacheBreakpointTTLsFrame, root: rootRank)
                                     var constraintFrame = encodeConstraintFrame(
                                         active: preparedConstraint != nil)
                                     try runtime.coordinatedTransport.broadcastFP32(
@@ -1448,6 +1500,8 @@ public enum ServeCommand {
                                         promptCache: promptCacheBox.current,
                                         promptCacheTTL: promptCacheBox.currentTTL,
                                         promptCacheBreakpoints: promptCacheBox.currentBreakpoints,
+                                        promptCacheBreakpointTTLs:
+                                            promptCacheBox.currentBreakpointTTLs,
                                         onToken: { token in
                                             sseState.lock.lock()
                                             let err = sseState.firstError
@@ -1580,6 +1634,9 @@ public enum ServeCommand {
                 router.applyPromptCache = { promptCacheBox.set($0) }
                 router.applyPromptCacheTTL = { promptCacheBox.setTTL($0) }
                 router.applyPromptCacheBreakpoints = { promptCacheBox.setBreakpoints($0) }
+                router.applyPromptCacheBreakpointTTLs = {
+                    promptCacheBox.setBreakpointTTLs($0)
+                }
                 router.tokenizePrompt = { tokenizer.encode($0) }
                 do {
                     if let cloud = try QwenCloudGatewayConfiguration.fromEnvironment() {
@@ -1619,6 +1676,7 @@ public enum ServeCommand {
             var promptCacheOverride: Bool?
             var promptCacheTTLOverride: TimeInterval?
             var promptCacheBreakpointsOverride: [Int] = []
+            var promptCacheBreakpointTTLOverrides: [TimeInterval?] = []
             while true {
                 do {
                     var frame = [Float](repeating: 0, count: controlFrameLength)
@@ -1642,6 +1700,9 @@ public enum ServeCommand {
                         continue
                     case .promptCacheBreakpoints(let value):
                         promptCacheBreakpointsOverride = value
+                        continue
+                    case .promptCacheBreakpointTTLs(let value):
+                        promptCacheBreakpointTTLOverrides = value
                         continue
                     case .request(let request):
                         let mediaEmbeddings = try broadcastMediaEmbeddings(
@@ -1671,6 +1732,7 @@ public enum ServeCommand {
                                 promptCache: promptCacheOverride,
                                 promptCacheTTL: promptCacheTTLOverride,
                                 promptCacheBreakpoints: promptCacheBreakpointsOverride,
+                                promptCacheBreakpointTTLs: promptCacheBreakpointTTLOverrides,
                                 onToken: { _ in },
                                 onPrefillProgress: { completed in
                                     liveMetrics.prefillProgress(completed: completed)
