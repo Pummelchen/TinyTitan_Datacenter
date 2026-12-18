@@ -114,6 +114,9 @@ This estimate has not been validated with a 1,048,576-token execution.
 `Mistral5NanoFileKVCacheStorage` and `Mistral5NanoIndexerKeyStorage` enforce
 their per-rank maximum row counts.
 
+`ttdd run-mistral` now includes `residentBytes` and `maxResidentBytes` in its
+JSON report so the physical 1M-context run can supply measured RAM evidence.
+
 ## 6. Verification evidence
 
 Current automated checks:

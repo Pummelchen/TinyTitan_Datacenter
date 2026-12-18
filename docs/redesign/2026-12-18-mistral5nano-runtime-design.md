@@ -681,6 +681,9 @@ deployment decision is made.
 - 2026-12-18: added context-length guards for prefill and token advance, plus
   tests for the 1,048,576-position DCP mapping, indexer-key slot growth, and
   GPU BF16 key packing. Test count is now 61 run / 6 skips / 0 failures.
+- 2026-12-18: `ttdd run-mistral` now reports current resident bytes and
+  maximum resident bytes in its JSON report for later 1M-context memory
+  measurements.
 - 2026-12-18: indexer scores now stay in a Metal buffer through top-k
   selection. Only the selected candidate scores are copied back to CPU instead
   of transferring the full per-rank score vector twice per sparse layer.
