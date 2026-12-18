@@ -110,3 +110,11 @@ destination and copying with SCP over the same TB4 SSH path, or replacing the
 file inode, produced an executable that ran normally. Future executable
 deployments should use TB4 SSH SCP with inode replacement until the bulk-copy
 receiver's executable-file provenance issue is investigated.
+
+## Final service state
+
+The production TTDD supervisor and `ttdd serve` processes were restored on all
+four ranks after these benchmarks. Rank 0 returned `/ready` with
+`{"model":"qwen3.8-flash-next","status":"ready"}`; ranks 1–3 logged
+`TTDD worker rank N ready and awaiting cluster requests`. Any further physical
+Mistral ring run must stop TTDD serving again first.
