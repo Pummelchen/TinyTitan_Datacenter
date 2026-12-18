@@ -103,6 +103,23 @@ final class Mistral5NanoPackageReaderTests: XCTestCase {
         XCTAssertEqual(geometry.mtpExpertBlocks.count, 1)
     }
 
+    func testActualSourceParamsValidateAgainstClusterAndReadAsMetadata() throws {
+        let fixture = try makeFixture()
+        let reader = try Mistral5NanoPackageReader(rootDirectory: fixture.root, rank: 0)
+        let paramsData = try mistral5NanoParamsFixtureData()
+        let params = try Mistral5NanoModelParams(data: paramsData)
+        try params.validate(cluster: reader.cluster)
+
+        let metadata = fixture.root.appendingPathComponent("metadata", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: metadata, withIntermediateDirectories: true)
+        try paramsData.write(to: metadata.appendingPathComponent("params.json"))
+        XCTAssertEqual(
+            try reader.readMetadataFile(named: "params.json"), paramsData)
+        XCTAssertEqual(
+            try Mistral5NanoModelParams(reader: reader), params)
+    }
+
     private struct Fixture {
         let root: URL
         let trunkData: Data

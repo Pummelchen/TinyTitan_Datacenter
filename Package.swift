@@ -150,6 +150,7 @@ let package = Package(
         .testTarget(
             name: "PackageTests",
             dependencies: ["Package", "Core"],
+            resources: [.copy("Fixtures")],
             swiftSettings: swiftSettings
         ),
         .testTarget(

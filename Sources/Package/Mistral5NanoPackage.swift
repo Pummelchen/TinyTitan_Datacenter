@@ -171,6 +171,7 @@ public enum Mistral5NanoExpertKind: String, Sendable {
 public struct Mistral5NanoPackageReader: Sendable {
     public let cluster: Mistral5NanoClusterManifest
     public let node: Mistral5NanoNodeManifest
+    public let rootURL: URL
     public let rank: Int
     public let nodeName: String
     public let fileSizes: [String: UInt64]
@@ -309,6 +310,7 @@ public struct Mistral5NanoPackageReader: Sendable {
 
         self.cluster = cluster
         self.node = node
+        self.rootURL = rootURL
         self.rank = rank
         self.nodeName = nodeName
         self.fileSizes = fileSizes
@@ -326,6 +328,16 @@ public struct Mistral5NanoPackageReader: Sendable {
         }
         return try Self.readRange(
             url: url, offset: shard.offset, length: shard.length, context: name)
+    }
+
+    public func readMetadataFile(
+        named name: String, maximumBytes: UInt64 = 16 * 1024 * 1024
+    ) throws -> Data {
+        let relative = try Self.packagePath(
+            "metadata/\(name)", context: "metadata file")
+        return try Self.readMetadata(
+            relativePath: relative.rawValue, under: rootURL,
+            maximumBytes: maximumBytes)
     }
 
     public func readExpertRecord(
