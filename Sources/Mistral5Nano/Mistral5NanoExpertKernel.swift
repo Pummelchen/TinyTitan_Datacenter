@@ -34,6 +34,7 @@ public enum Mistral5NanoMetalError: Error, CustomStringConvertible, Sendable {
 /// The two projections are separate command buffers in this first correctness
 /// pass; this is intentionally not the final latency-optimized schedule.
 public final class Mistral5NanoExpertKernel {
+    private let context: MetalContext
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let w1Pipeline: MTLComputePipelineState
@@ -63,6 +64,7 @@ public final class Mistral5NanoExpertKernel {
         } else {
             resolved = try MetalContext()
         }
+        self.context = resolved
         let device = resolved.device
         let queue = resolved.specCommandQueue
         let library: MTLLibrary
@@ -146,12 +148,8 @@ public final class Mistral5NanoExpertKernel {
             pipeline: w2Pipeline,
             buffers: [(recordBuffer, 0), (intermediateBuffer, 1), (outputBuffer, 2)],
             rows: Mistral5NanoExpertWeights.w2Rows, command: command)
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "expert command failed")
-        }
+        try Mistral5NanoCommandWait.commitAndSpin(
+            command, context: context, failure: "expert command failed")
         let pointer = outputBuffer.contents().bindMemory(
             to: Float.self, capacity: Mistral5NanoExpertWeights.w2Rows)
         return Array(UnsafeBufferPointer(start: pointer, count: Mistral5NanoExpertWeights.w2Rows))
@@ -193,12 +191,9 @@ public final class Mistral5NanoExpertKernel {
             pipeline: topKReducePipeline,
             buffers: [(expertOutputBuffer, 0), (weightsBuffer, 1), (outputBuffer, 2)],
             rows: Mistral5NanoExpertWeights.w2Rows, command: command)
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "top-k expert command failed")
-        }
+        try Mistral5NanoCommandWait.commitAndSpin(
+            command, context: context,
+            failure: "top-k expert command failed")
         let pointer = outputBuffer.contents().bindMemory(
             to: Float.self, capacity: Mistral5NanoExpertWeights.w2Rows)
         return Array(UnsafeBufferPointer(start: pointer, count: Mistral5NanoExpertWeights.w2Rows))
@@ -254,13 +249,10 @@ public final class Mistral5NanoExpertKernel {
             pipeline: topK2ReduceSplitPipeline, buffers: w2Buffers,
             rows: Mistral5NanoExpertWeights.w2Rows, command: command,
             warpPerRow: true)
-        command.commit()
-        command.waitUntilCompleted()
+        try Mistral5NanoCommandWait.commitAndSpin(
+            command, context: context,
+            failure: "split top-k command failed")
         withExtendedLifetime(recordBuffers) {}
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "split top-k command failed")
-        }
         let pointer = outputBuffer.contents().bindMemory(
             to: Float.self, capacity: Mistral5NanoExpertWeights.w2Rows)
         return Array(UnsafeBufferPointer(

@@ -154,12 +154,9 @@ public final class Mistral5NanoGDPAttention {
             weights: weights.wo, inputBuffer: normedBuffer,
             outputBuffer: outputBuffer, rows: hidden, columns: outDim,
             command: command)
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "GDP output command failed")
-        }
+        try Mistral5NanoCommandWait.commitAndSpin(
+            command, context: context,
+            failure: "GDP output command failed")
         let pointer = outputBuffer.contents().bindMemory(
             to: Float.self, capacity: hidden)
         return Array(UnsafeBufferPointer(start: pointer, count: hidden))

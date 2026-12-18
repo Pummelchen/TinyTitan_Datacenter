@@ -29,6 +29,7 @@ public typealias Mistral5NanoExpertRecordProvider = (Int) throws -> Data
 /// latent partial; callers must sum it across the four ranks before
 /// `normAndUp`. This is why the stages are exposed separately.
 public final class Mistral5NanoRoutedMoE {
+    private let context: MetalContext
     private let gate: Mistral5NanoGateKernel
     private let downLinear: Mistral5NanoBF16LinearKernel
     private let upLinear: Mistral5NanoBF16LinearKernel
@@ -42,6 +43,7 @@ public final class Mistral5NanoRoutedMoE {
         } else {
             resolvedContext = try MetalContext()
         }
+        self.context = resolvedContext
         self.gate = try Mistral5NanoGateKernel(context: resolvedContext)
         self.downLinear = try Mistral5NanoBF16LinearKernel(context: resolvedContext)
         self.upLinear = try Mistral5NanoBF16LinearKernel(context: resolvedContext)
@@ -169,12 +171,9 @@ public final class Mistral5NanoRoutedMoE {
             outputBuffer: outputBuffer, rows: hidden,
             columns: Mistral5NanoModelGeometry.expertLatentSize,
             command: command)
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "MoE norm/up command failed")
-        }
+        try Mistral5NanoCommandWait.commitAndSpin(
+            command, context: context,
+            failure: "MoE norm/up command failed")
         let pointer = outputBuffer.contents().bindMemory(
             to: Float.self, capacity: hidden)
         return Array(UnsafeBufferPointer(start: pointer, count: hidden))

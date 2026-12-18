@@ -16,6 +16,7 @@ public struct Mistral5NanoSparseMQADCPStage: Sendable {
 /// row. Each rank returns its local indexer candidates; the caller merges them
 /// across ranks, then calls `finalize` with the merged global top-k.
 public final class Mistral5NanoSparseMQADCP {
+    private let context: MetalContext
     public let rank: Int
     public let worldSize: Int
     private let indexer: Mistral5NanoIndexer
@@ -41,6 +42,7 @@ public final class Mistral5NanoSparseMQADCP {
         } else {
             resolved = try MetalContext()
         }
+        self.context = resolved
         self.rank = rank
         self.worldSize = worldSize
         self.indexer = try Mistral5NanoIndexer(context: resolved)
@@ -137,12 +139,9 @@ public final class Mistral5NanoSparseMQADCP {
         } else {
             candidateBuffers = nil
         }
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "sparse stage command failed")
-        }
+        try Mistral5NanoCommandWait.commitAndSpin(
+            command, context: context,
+            failure: "sparse stage command failed")
         let projection = attention.finalizeProjection(
             query: projectionBuffers.query,
             key: projectionBuffers.key,

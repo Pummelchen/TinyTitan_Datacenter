@@ -59,12 +59,8 @@ public final class Mistral5NanoBF16LinearKernel {
         } catch {
             throw Mistral5NanoMetalError.commandFailed("\(error)")
         }
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "linear command failed")
-        }
+        try Mistral5NanoCommandWait.commitAndSpin(
+            command, context: context, failure: "linear command failed")
         let pointer = outputBuffer.contents().bindMemory(to: Float.self, capacity: rows)
         return Array(UnsafeBufferPointer(start: pointer, count: rows))
     }
@@ -115,12 +111,9 @@ public final class Mistral5NanoBF16LinearKernel {
             weightBuffers.append(weightBuffer)
             outputBuffers.append(outputBuffer)
         }
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "batched GEMV command failed")
-        }
+        try Mistral5NanoCommandWait.commitAndSpin(
+            command, context: context,
+            failure: "batched GEMV command failed")
         withExtendedLifetime(weightBuffers) {}
         return outputBuffers.enumerated().map { index, buffer in
             let pointer = buffer.contents().bindMemory(

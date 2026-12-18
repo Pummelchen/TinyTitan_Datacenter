@@ -80,6 +80,7 @@ public final class Mistral5NanoModel {
     private let executors: [Mistral5NanoBlockExecutor]
     private let finalReadout: Mistral5NanoFinalReadout
     private let lmHead: Mistral5NanoLMHead
+    private let context: MetalContext
     private let embeddingBatchTokens: Int
     private let contextLimit: Int
     private let expertRecordAt: (Int, Int) throws -> Data
@@ -131,6 +132,7 @@ public final class Mistral5NanoModel {
         } else {
             resolvedContext = try MetalContext()
         }
+        self.context = resolvedContext
         self.executors = try blocks.map { block in
             try Mistral5NanoBlockExecutor(
                 block: block, rank: collectives.rank,
@@ -247,12 +249,9 @@ public final class Mistral5NanoModel {
         let logitsBuffer = try lmHead.encodeLocalLogits(
             hiddenBuffer: hiddenBuffer, weights: topLevel.lmHead,
             command: command)
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "final logits command failed")
-        }
+        try Mistral5NanoCommandWait.commitAndSpin(
+            command, context: context,
+            failure: "final logits command failed")
         let count = topLevel.lmHead.localRows
         let pointer = logitsBuffer.contents().bindMemory(
             to: Float.self, capacity: count)

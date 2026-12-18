@@ -130,6 +130,7 @@ public struct Mistral5NanoClampedFFNWeights: Sendable {
 /// The returned hidden vector is a per-rank partial and must be summed across
 /// the four ranks.
 public final class Mistral5NanoClampedFFN {
+    private let context: MetalContext
     private let linear: Mistral5NanoBF16LinearKernel
     private let activation: Mistral5NanoClampedReLU2Kernel
 
@@ -140,6 +141,7 @@ public final class Mistral5NanoClampedFFN {
         } else {
             resolved = try MetalContext()
         }
+        self.context = resolved
         self.linear = try Mistral5NanoBF16LinearKernel(context: resolved)
         self.activation = try Mistral5NanoClampedReLU2Kernel(context: resolved)
     }
@@ -150,12 +152,9 @@ public final class Mistral5NanoClampedFFN {
         let command = try linear.makeCommandBuffer()
         let outputBuffer = try encodeForward(
             input: input, weights: weights, command: command)
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "clamped FFN command failed")
-        }
+        try Mistral5NanoCommandWait.commitAndSpin(
+            command, context: context,
+            failure: "clamped FFN command failed")
         let pointer = outputBuffer.contents().bindMemory(
             to: Float.self, capacity: Mistral5NanoModelGeometry.hiddenSize)
         return Array(UnsafeBufferPointer(
