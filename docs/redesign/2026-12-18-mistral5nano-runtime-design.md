@@ -706,6 +706,10 @@ deployment decision is made.
   three sparse-attention projections, and the indexer key + weight projections.
   Batched results match individual GEMVs; existing GDP and sparse CPU parity
   tests pass.
+- 2026-12-18: fused dense and shared clamped-FFN execution: W1 GEMV, clamped
+  activation, and W2 GEMV now share one command buffer and one wait. This
+  removes two waits per dense/shared FFN layer. Activation and CPU parity tests
+  pass.
 - 2026-12-18: MoE packed its 768-float routed latent and 3,072-float shared
   hidden partials into one all-reduce per layer (`forwardCombined`), halving
   MoE reduction collectives from two to one. The combined result matches the
