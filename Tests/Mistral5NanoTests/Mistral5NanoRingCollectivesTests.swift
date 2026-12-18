@@ -20,7 +20,7 @@ final class Mistral5NanoRingCollectivesTests: XCTestCase {
                 clusterDigest: digest,
                 sockNext: next[rank],
                 sockPrev: previous[rank],
-                maxPayloadBytes: 1 << 20,
+                maxPayloadBytes: 4 << 20,
                 forceFP32Wire: true)
         }
         let group = DispatchGroup()
@@ -75,6 +75,18 @@ final class Mistral5NanoRingCollectivesTests: XCTestCase {
                         [Float(rank)])
                     guard logits == [0, 1, 2, 3] else {
                         throw TestError.message("bad logit gather \(logits)")
+                    }
+                    let longLogits = (0..<65536).map {
+                        Float(($0 % 251) + rank * 1000)
+                    }
+                    let gatheredLogits = try collectives.allGatherLogits(longLogits)
+                    guard gatheredLogits.count == 4 * 65536,
+                        gatheredLogits[0] == 0,
+                        gatheredLogits[65536] == 1000,
+                        gatheredLogits[2 * 65536 + 123] == 2123,
+                        gatheredLogits[3 * 65536] == 3000
+                    else {
+                        throw TestError.message("bad full-logit gather")
                     }
                     let argmax = try collectives.globalArgmax(
                         localLogits: [Float(rank), Float(rank) + 3])
