@@ -80,6 +80,52 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         XCTAssertGreaterThan(total, 0)
     }
 
+    func testActualLMHeadTimingWhenAvailable() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
+            let rankValue = environment["MISTRAL5NANO_RANK"],
+            let rank = Int(rankValue)
+        else {
+            throw XCTSkip("set MISTRAL5NANO_PACKAGE_ROOT and MISTRAL5NANO_RANK")
+        }
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: URL(fileURLWithPath: root), rank: rank)
+        let loader = Mistral5NanoModelLoader(reader: reader)
+        let context = try MetalContext()
+        let topLevel = try loader.loadTopLevel(rank: rank)
+        let readout = try Mistral5NanoFinalReadout()
+        let lmHead = try Mistral5NanoLMHead(context: context)
+        let streams = makeStreams()
+        let hidden = try readout.read(
+            streams: streams, readLogit: topLevel.finalReadLogit,
+            normWeight: topLevel.finalNorm)
+        _ = try lmHead.localLogits(
+            hidden: hidden, weights: topLevel.lmHead)
+        let oldStart = Date()
+        _ = try lmHead.localLogits(
+            hidden: hidden, weights: topLevel.lmHead)
+        let oldSeconds = Date().timeIntervalSince(oldStart)
+
+        let fusedStart = Date()
+        let command = try lmHead.makeCommandBuffer()
+        let hiddenBuffer = try readout.encodeRead(
+            streams: streams, readLogit: topLevel.finalReadLogit,
+            normWeight: topLevel.finalNorm, command: command)
+        let logitsBuffer = try lmHead.encodeLocalLogits(
+            hiddenBuffer: hiddenBuffer, weights: topLevel.lmHead,
+            command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        let fusedSeconds = Date().timeIntervalSince(fusedStart)
+        XCTAssertEqual(command.status, .completed)
+        XCTAssertEqual(
+            logitsBuffer.length,
+            topLevel.lmHead.localRows * MemoryLayout<Float>.stride)
+        print("MISTRAL_LMHEAD_TIMING old=\(oldSeconds) fused=\(fusedSeconds)")
+        XCTAssertGreaterThan(oldSeconds, 0)
+        XCTAssertGreaterThan(fusedSeconds, 0)
+    }
+
     func testActualNodeBlockExecutesWhenAvailable() throws {
         let environment = ProcessInfo.processInfo.environment
         guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
