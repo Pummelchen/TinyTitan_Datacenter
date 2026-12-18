@@ -52,7 +52,8 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         _ = try model.forward(token: 1)
         let secondSeconds = Date().timeIntervalSince(secondStart)
         print("MISTRAL_LOCAL_ALLOC after_second=\(context.device.currentAllocatedSize)")
-        print("MISTRAL_LOCAL_TIMING cacheSlots=\(cacheSlots) fixedExperts=\(fixedExperts) first=\(firstSeconds) second=\(secondSeconds)")
+        let statistics = cache.statistics
+        print("MISTRAL_LOCAL_TIMING cacheSlots=\(cacheSlots) fixedExperts=\(fixedExperts) first=\(firstSeconds) second=\(secondSeconds) hits=\(statistics.hits) misses=\(statistics.misses)")
         XCTAssertGreaterThan(firstSeconds, 0)
         XCTAssertGreaterThan(secondSeconds, 0)
     }
