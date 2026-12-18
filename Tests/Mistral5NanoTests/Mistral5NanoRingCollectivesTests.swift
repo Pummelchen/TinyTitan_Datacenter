@@ -8,8 +8,8 @@ import Transport
 final class Mistral5NanoRingCollectivesTests: XCTestCase {
     func testFourRankCollectivesOverInProcessRing() throws {
         let digest = Digest.sha256(Data("mistral-ring-collectives".utf8))
-        var next = (0..<4).map { _ in FakeFrameChannel() }
-        var previous = (0..<4).map { _ in FakeFrameChannel() }
+        let next = (0..<4).map { _ in FakeFrameChannel() }
+        let previous = (0..<4).map { _ in FakeFrameChannel() }
         for rank in 0..<4 {
             next[rank].peer = previous[(rank + 1) % 4]
             previous[(rank + 1) % 4].peer = next[rank]
