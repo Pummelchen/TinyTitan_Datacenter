@@ -54,10 +54,8 @@ public final class Mistral5NanoExpertKernel {
         let address: Int
         let length: Int
         let buffer: MTLBuffer
-        let data: Data
     }
     private var recordBuffers: [RecordBufferEntry] = []
-    private let recordBufferLimit: Int
 
     public init(context: MetalContext? = nil) throws {
         let resolved: MetalContext
@@ -69,10 +67,6 @@ public final class Mistral5NanoExpertKernel {
         self.context = resolved
         let device = resolved.device
         let queue = resolved.specCommandQueue
-        self.recordBufferLimit = max(
-            1,
-            Int(ProcessInfo.processInfo.environment[
-                "MISTRAL5NANO_EXPERT_BUFFER_SLOTS"] ?? "10") ?? 10)
         let library: MTLLibrary
         do {
             library = try device.makeLibrary(source: Self.shaderSource, options: nil)
@@ -320,11 +314,9 @@ public final class Mistral5NanoExpertKernel {
         else {
             return makeRecordBuffer(record)
         }
-        if let index = recordBuffers.firstIndex(where: {
+        if let existing = recordBuffers.first(where: {
             $0.address == address && $0.length == record.count
         }) {
-            let existing = recordBuffers.remove(at: index)
-            recordBuffers.append(existing)
             return existing.buffer
         }
         guard let pointer = UnsafeMutableRawPointer(bitPattern: address),
@@ -334,13 +326,12 @@ public final class Mistral5NanoExpertKernel {
         else {
             return makeRecordBuffer(record)
         }
-        if recordBuffers.count >= recordBufferLimit {
+        if recordBuffers.count >= Mistral5NanoModelGeometry.topKExperts {
             recordBuffers.removeFirst()
         }
         recordBuffers.append(
             RecordBufferEntry(
-                address: address, length: record.count, buffer: buffer,
-                data: record))
+                address: address, length: record.count, buffer: buffer))
         return buffer
     }
 
