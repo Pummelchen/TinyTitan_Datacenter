@@ -165,24 +165,28 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
             count: Mistral5NanoModelGeometry.hiddenSize)
         let streams = try Mistral5NanoResidualInitialization.initialStreams(
             embeddingBF16: embeddingBits.withUnsafeBytes { Data($0) })
-        func runToken(_ token: Int) throws {
+        func runToken(_ token: Int) throws -> [Double] {
             var current = streams
+            var times: [Double] = []
             for (index, block) in geometry.blocks.enumerated() {
                 let recordAt: (Int) throws -> Data = { expert in
                     try cache.record(block: block.block, expert: expert)
                 }
+                let blockStart = Date()
                 current = try executors[index].forward(
                     streams: current, position: token,
                     weights: weights[index], collectives: collectives,
                     expertRecordAt: recordAt)
+                times.append(Date().timeIntervalSince(blockStart))
             }
             _ = current
+            return times
         }
-        try runToken(0)
+        _ = try runToken(0)
         let start = Date()
-        try runToken(1)
+        let blockTimes = try runToken(1)
         let seconds = Date().timeIntervalSince(start)
-        print("MISTRAL_ALL_RESIDENT_TIMING second=\(seconds)")
+        print("MISTRAL_ALL_RESIDENT_TIMING second=\(seconds) perblock_total=\(blockTimes.reduce(0, +)) max=\(blockTimes.max() ?? 0)")
         XCTAssertGreaterThan(seconds, 0)
     }
 
