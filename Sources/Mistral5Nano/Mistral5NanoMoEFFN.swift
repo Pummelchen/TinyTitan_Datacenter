@@ -310,7 +310,6 @@ public final class Mistral5NanoMoEFFN {
     public func forwardCombined(
         ffnInput: [Float], shortcut: [Float],
         weights: Mistral5NanoMoEFFNWeights,
-        routing: Mistral5NanoRouterResult,
         experts: Mistral5NanoPendingExperts,
         allReduce: ([Float]) throws -> [Float]
     ) throws -> [Float] {
