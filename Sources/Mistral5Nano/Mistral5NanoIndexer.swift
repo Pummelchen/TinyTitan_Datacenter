@@ -1,0 +1,228 @@
+import Foundation
+import Metal
+import MetalBackend
+import Package
+
+public struct Mistral5NanoIndexerWeights: Sendable {
+    public let qInputNormWeight: Data
+    public let qInputNormBias: Data
+    public let wqB: Data
+    public let wk: Data
+    public let kNormWeight: Data
+    public let kNormBias: Data
+    public let weightsProj: Data
+
+    public init(
+        qInputNormWeight: Data, qInputNormBias: Data, wqB: Data,
+        wk: Data, kNormWeight: Data, kNormBias: Data, weightsProj: Data
+    ) {
+        self.qInputNormWeight = qInputNormWeight
+        self.qInputNormBias = qInputNormBias
+        self.wqB = wqB
+        self.wk = wk
+        self.kNormWeight = kNormWeight
+        self.kNormBias = kNormBias
+        self.weightsProj = weightsProj
+    }
+}
+
+public struct Mistral5NanoIndexerPreparation: Equatable, Sendable {
+    /// [4, 128] BF16-rounded query.
+    public let query: [Float]
+    /// [128] BF16-rounded LayerNormed key.
+    public let key: [Float]
+    /// [4] scaled head weights.
+    public let weights: [Float]
+}
+
+/// Mistral DSA indexer: local projections, key normalization, score generation
+/// and exact top-k selection. The key cache is supplied by the caller.
+public final class Mistral5NanoIndexer {
+    private let context: MetalContext
+    private let linear: Mistral5NanoBF16LinearKernel
+    private let layerNorm: Mistral5NanoLayerNormKernel
+    private let scorePipeline: MTLComputePipelineState
+
+    public init(context: MetalContext? = nil) throws {
+        let resolved: MetalContext
+        if let context {
+            resolved = context
+        } else {
+            resolved = try MetalContext()
+        }
+        let library: MTLLibrary
+        do {
+            library = try resolved.device.makeLibrary(
+                source: Self.scoreShaderSource, options: nil)
+        } catch {
+            throw Mistral5NanoMetalError.shaderCompilation("\(error)")
+        }
+        guard let function = library.makeFunction(name: "indexer_scores") else {
+            throw Mistral5NanoMetalError.missingFunction("indexer_scores")
+        }
+        self.context = resolved
+        self.linear = try Mistral5NanoBF16LinearKernel(context: resolved)
+        self.layerNorm = try Mistral5NanoLayerNormKernel()
+        self.scorePipeline = try resolved.device.makeComputePipelineState(
+            function: function)
+    }
+
+    public func prepare(
+        hidden: [Float], weights: Mistral5NanoIndexerWeights
+    ) throws -> Mistral5NanoIndexerPreparation {
+        guard hidden.count == Mistral5NanoModelGeometry.hiddenSize else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "indexer input must have 3072 elements")
+        }
+        let normalized = try layerNorm.norm(
+            input: hidden, weightBF16: weights.qInputNormWeight,
+            biasBF16: weights.qInputNormBias, eps: 1e-6)
+        let query = roundToBF16(try linear.gemv(
+            weights: weights.wqB, input: normalized, rows: 512, columns: 3072))
+        let key = roundToBF16(try linear.gemv(
+            weights: weights.wk, input: hidden, rows: 128, columns: 3072))
+        let normalizedKey = try layerNorm.norm(
+            input: key, weightBF16: weights.kNormWeight,
+            biasBF16: weights.kNormBias, eps: 1e-6)
+        let rawWeights = roundToBF16(try linear.gemv(
+            weights: weights.weightsProj, input: hidden, rows: 4, columns: 3072))
+        let scale = Float(1.0 / (128.0 * 4.0).squareRoot())
+        return Mistral5NanoIndexerPreparation(
+            query: query, key: normalizedKey,
+            weights: rawWeights.map { $0 * scale })
+    }
+
+    public func scores(
+        query: [Float], weights: [Float],
+        keyCacheBF16: Data, keyCount: Int
+    ) throws -> [Float] {
+        guard query.count == 512, weights.count == 4, keyCount > 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer("invalid indexer score inputs")
+        }
+        guard keyCacheBF16.count == keyCount * 128 * 2 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "indexer key cache has \(keyCacheBF16.count) bytes, expected \(keyCount * 256)")
+        }
+        let queryBuffer = makeBuffer(query)
+        let keysBuffer = makeBuffer(keyCacheBF16)
+        let weightsBuffer = makeBuffer(weights)
+        guard let scoresBuffer = context.device.makeBuffer(
+            length: keyCount * MemoryLayout<Float>.stride,
+            options: .storageModeShared),
+            let command = context.commandQueue.makeCommandBuffer(),
+            let encoder = command.makeComputeCommandEncoder()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("cannot allocate indexer score buffers")
+        }
+        var count = UInt32(keyCount)
+        encoder.setComputePipelineState(scorePipeline)
+        encoder.setBuffer(queryBuffer, offset: 0, index: 0)
+        encoder.setBuffer(keysBuffer, offset: 0, index: 1)
+        encoder.setBuffer(weightsBuffer, offset: 0, index: 2)
+        encoder.setBuffer(scoresBuffer, offset: 0, index: 3)
+        encoder.setBytes(&count, length: 4, index: 4)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (keyCount + 63) / 64, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "indexer score command failed")
+        }
+        let pointer = scoresBuffer.contents().bindMemory(
+            to: Float.self, capacity: keyCount)
+        return Array(UnsafeBufferPointer(start: pointer, count: keyCount))
+    }
+
+    public func selectTopK(
+        query: [Float], weights: [Float],
+        keyCacheBF16: Data, keyCount: Int, topK: Int = 2048
+    ) throws -> [Int] {
+        guard topK > 0, topK <= keyCount else {
+            throw Mistral5NanoMetalError.invalidBuffer("invalid indexer top-k budget")
+        }
+        let scoreValues = try scores(
+            query: query, weights: weights,
+            keyCacheBF16: keyCacheBF16, keyCount: keyCount)
+        let scoresBuffer = makeBuffer(scoreValues)
+        guard let keepBuffer = context.device.makeBuffer(
+            length: keyCount, options: .storageModeShared),
+            let command = context.commandQueue.makeCommandBuffer()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("cannot allocate indexer keep buffer")
+        }
+        do {
+            try MetalOps.encodeQSAIndexerSelect(
+                context: context, commandBuffer: command,
+                scores: scoresBuffer, keep: keepBuffer,
+                visibleKeys: keyCount, budget: topK, blockRatio: 1)
+        } catch {
+            throw Mistral5NanoMetalError.commandFailed("\(error)")
+        }
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "indexer select command failed")
+        }
+        let pointer = keepBuffer.contents().bindMemory(
+            to: UInt8.self, capacity: keyCount)
+        var selected: [Int] = []
+        selected.reserveCapacity(topK)
+        for index in 0..<keyCount where pointer[index] != 0 {
+            selected.append(index)
+        }
+        return selected
+    }
+
+    private func roundToBF16(_ values: [Float]) -> [Float] {
+        values.map { BF16.toFloat(BF16.fromFloat($0)) }
+    }
+
+    private func makeBuffer(_ data: Data) -> MTLBuffer {
+        data.withUnsafeBytes { raw in
+            context.device.makeBuffer(
+                bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)!
+        }
+    }
+
+    private func makeBuffer(_ values: [Float]) -> MTLBuffer {
+        values.withUnsafeBytes { raw in
+            context.device.makeBuffer(
+                bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)!
+        }
+    }
+
+    private static let scoreShaderSource = """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        inline float bf16_value(ushort bits) {
+            return as_type<float>(uint(bits) << 16);
+        }
+
+        kernel void indexer_scores(
+            device const float* q [[buffer(0)]],
+            device const ushort* keys [[buffer(1)]],
+            device const float* weights [[buffer(2)]],
+            device float* scores [[buffer(3)]],
+            constant uint& count [[buffer(4)]],
+            uint index [[thread_position_in_grid]])
+        {
+            if (index >= count) return;
+            float result = 0.0f;
+            const uint keyBase = index * 128u;
+            for (uint head = 0u; head < 4u; ++head) {
+                float dot = 0.0f;
+                const uint qBase = head * 128u;
+                for (uint d = 0u; d < 128u; ++d) {
+                    dot = fma(q[qBase + d], bf16_value(keys[keyBase + d]), dot);
+                }
+                result = fma(weights[head], dot, result);
+            }
+            scores[index] = result;
+        }
+        """
+}

@@ -1,0 +1,135 @@
+import Foundation
+import Metal
+
+/// Generic LayerNorm over F32 values with BF16 weight/bias and BF16-rounded
+/// output, matching the indexer's normalized projections.
+public final class Mistral5NanoLayerNormKernel {
+    private let device: MTLDevice
+    private let queue: MTLCommandQueue
+    private let pipeline: MTLComputePipelineState
+
+    public init() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw Mistral5NanoMetalError.noDevice
+        }
+        guard let queue = device.makeCommandQueue() else {
+            throw Mistral5NanoMetalError.noDevice
+        }
+        let library: MTLLibrary
+        do {
+            library = try device.makeLibrary(source: Self.shaderSource, options: nil)
+        } catch {
+            throw Mistral5NanoMetalError.shaderCompilation("\(error)")
+        }
+        guard let function = library.makeFunction(name: "layernorm_generic") else {
+            throw Mistral5NanoMetalError.missingFunction("layernorm_generic")
+        }
+        self.device = device
+        self.queue = queue
+        self.pipeline = try device.makeComputePipelineState(function: function)
+    }
+
+    public func norm(
+        input: [Float], weightBF16: Data, biasBF16: Data, eps: Float
+    ) throws -> [Float] {
+        let dimension = input.count
+        guard dimension > 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer("LayerNorm input is empty")
+        }
+        guard weightBF16.count == dimension * 2,
+            biasBF16.count == dimension * 2
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "LayerNorm weight/bias must have \(dimension) BF16 values")
+        }
+        let inputBuffer = makeBuffer(input)
+        let weightBuffer = makeBuffer(weightBF16)
+        let biasBuffer = makeBuffer(biasBF16)
+        guard let outputBuffer = device.makeBuffer(
+            length: dimension * 4, options: .storageModeShared),
+            let command = queue.makeCommandBuffer(),
+            let encoder = command.makeComputeCommandEncoder()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("cannot allocate LayerNorm buffers")
+        }
+        var dimensionValue = UInt32(dimension)
+        var epsValue = eps
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(inputBuffer, offset: 0, index: 0)
+        encoder.setBuffer(weightBuffer, offset: 0, index: 1)
+        encoder.setBuffer(biasBuffer, offset: 0, index: 2)
+        encoder.setBuffer(outputBuffer, offset: 0, index: 3)
+        encoder.setBytes(&dimensionValue, length: 4, index: 4)
+        encoder.setBytes(&epsValue, length: 4, index: 5)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: 1, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "LayerNorm command failed")
+        }
+        let pointer = outputBuffer.contents().bindMemory(to: Float.self, capacity: dimension)
+        return Array(UnsafeBufferPointer(start: pointer, count: dimension))
+    }
+
+    private func makeBuffer(_ data: Data) -> MTLBuffer {
+        data.withUnsafeBytes { raw in
+            device.makeBuffer(
+                bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)!
+        }
+    }
+
+    private func makeBuffer(_ values: [Float]) -> MTLBuffer {
+        values.withUnsafeBytes { raw in
+            device.makeBuffer(
+                bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)!
+        }
+    }
+
+    private static let shaderSource = """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        inline float bf16_value(ushort bits) {
+            return as_type<float>(uint(bits) << 16);
+        }
+
+        inline ushort bf16_round(float value) {
+            uint bits = as_type<uint>(value);
+            uint lsb = (bits >> 16) & 1u;
+            return ushort((bits + 0x7FFFu + lsb) >> 16);
+        }
+
+        kernel void layernorm_generic(
+            device const float* x [[buffer(0)]],
+            device const ushort* weight [[buffer(1)]],
+            device const ushort* bias [[buffer(2)]],
+            device float* y [[buffer(3)]],
+            constant uint& n [[buffer(4)]],
+            constant float& eps [[buffer(5)]],
+            uint lane [[thread_index_in_threadgroup]])
+        {
+            float sum = 0.0f;
+            for (uint i = lane; i < n; i += 32u) {
+                sum += x[i];
+            }
+            sum = simd_sum(sum);
+            float mean = sum / float(n);
+            float variance = 0.0f;
+            for (uint i = lane; i < n; i += 32u) {
+                float delta = x[i] - mean;
+                variance = fma(delta, delta, variance);
+            }
+            variance = simd_sum(variance);
+            float inverse = rsqrt(variance / float(n) + eps);
+            for (uint i = lane; i < n; i += 32u) {
+                float value = (x[i] - mean) * inverse * bf16_value(weight[i])
+                    + bf16_value(bias[i]);
+                y[i] = bf16_value(bf16_round(value));
+            }
+        }
+        """
+}
