@@ -18,7 +18,7 @@ public struct Mistral5NanoExpertCacheStatistics: Sendable {
 public final class Mistral5NanoExpertRecordCache {
     public typealias Provider = (Int, Int) throws -> Data
 
-    private struct BlockState {
+    private final class BlockState {
         var records: [Int: Data] = [:]
         var order: [Int] = []
     }
@@ -69,36 +69,40 @@ public final class Mistral5NanoExpertRecordCache {
 
     public func record(block: Int, expert: Int) throws -> Data {
         lock.lock()
-        var state = blocks[block] ?? BlockState()
+        let state = blocks[block] ?? {
+            let created = BlockState()
+            blocks[block] = created
+            return created
+        }()
         if let cached = state.records[expert] {
             hits += 1
             state.order.removeAll { $0 == expert }
             state.order.append(expert)
-            blocks[block] = state
             lock.unlock()
             return cached
         }
-        lock.unlock()
-        lock.lock()
         misses += 1
         lock.unlock()
         let data = try provider(block, expert)
         lock.lock()
-        defer { lock.unlock() }
-        state = blocks[block] ?? BlockState()
-        if let cached = state.records[expert] {
-            state.order.removeAll { $0 == expert }
-            state.order.append(expert)
-            blocks[block] = state
+        let current = blocks[block] ?? {
+            let created = BlockState()
+            blocks[block] = created
+            return created
+        }()
+        if let cached = current.records[expert] {
+            current.order.removeAll { $0 == expert }
+            current.order.append(expert)
+            lock.unlock()
             return cached
         }
-        state.records[expert] = data
-        state.order.append(expert)
-        if state.order.count > capacityPerBlock {
-            let evicted = state.order.removeFirst()
-            state.records.removeValue(forKey: evicted)
+        current.records[expert] = data
+        current.order.append(expert)
+        if current.order.count > capacityPerBlock {
+            let evicted = current.order.removeFirst()
+            current.records.removeValue(forKey: evicted)
         }
-        blocks[block] = state
+        lock.unlock()
         return data
     }
 }
