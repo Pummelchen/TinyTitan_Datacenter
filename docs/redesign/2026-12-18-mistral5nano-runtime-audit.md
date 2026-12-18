@@ -312,6 +312,18 @@ Round-10 rejected experiments (the verified 9.85 tok/s binary was restored):
 - the restored bc0ccfa binary confirmed 9.90 tok/s, 3.43 s prefill and the
   unchanged token stream in a final physical run
 
+Round-11 rejected experiments (the 9.85 tok/s binary was again restored):
+
+- large app caches paired with persistent Metal record-buffer caches: cache-16
+  with a 16-entry buffer cache reached 7.24 s local 64-token extra time, and
+  physical cache-64 fell to **7.37 tok/s** (peak 2.71–3.88 GiB/rank) despite
+  16.3k hits/8.6k misses; reverted
+- whole-file mmap expert reads to avoid the pread copy: local two-token
+  steady state regressed to 0.200 s/token; reverted
+- the expert-file page pool remains pread-based; direct mmap does not help
+  because Metal reads file-backed mapped pages more slowly than resident
+  anonymous buffers
+
 Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:

@@ -967,3 +967,7 @@ deployment decision is made.
   add a sequential KV-read fast path did not improve real 64-token decode;
   all were reverted. The restored 9.85 tok/s binary re-confirmed 9.90 tok/s
   in a final physical run with unchanged tokens.
+- 2026-12-18: round-11 cache work (persistent Metal record buffers matching a
+  large app cache, and whole-file mmap expert reads) both regressed; cache-64
+  with persistent buffers fell to 7.37 tok/s. The verified 9.85 tok/s binary
+  was restored.
