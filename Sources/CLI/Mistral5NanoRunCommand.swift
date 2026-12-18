@@ -35,6 +35,7 @@ public enum Mistral5NanoRunCommand {
         var timeoutSeconds = 120
         var temperature: Float = 0
         var topK: Int?
+        var reasoningEffort = "high"
         var seed: UInt64 = 0
         var auditSeedPosition: Int?
         var index = 0
@@ -90,6 +91,12 @@ public enum Mistral5NanoRunCommand {
                         option, "expected positive integer")
                 }
                 topK = parsed
+            case "--reasoning-effort":
+                guard ["low", "high", "max"].contains(value) else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        option, "expected low, high, or max")
+                }
+                reasoningEffort = value
             case "--seed":
                 guard let parsed = UInt64(value) else {
                     throw RunModelCLIError.invalidOptionValue(
@@ -114,7 +121,7 @@ public enum Mistral5NanoRunCommand {
         else {
             throw RunModelCLIError.invalidOptionValue(
                 "run-mistral",
-                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds] [--temperature F] [--top-k N] [--seed N] [--audit-seed-position N]")
+                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds] [--temperature F] [--top-k N] [--reasoning-effort low|high|max] [--seed N] [--audit-seed-position N]")
         }
 
         let reader = try Mistral5NanoPackageReader(
@@ -124,9 +131,10 @@ public enum Mistral5NanoRunCommand {
         let loader = Mistral5NanoModelLoader(reader: reader)
         let tokenizer = try Mistral5NanoTokenizer(reader: reader)
         let promptTokens = auditSeedPosition == nil
-            ? try tokenizer.encodeChat(messages: [
-                Mistral5NanoChatMessage(role: .user, content: prompt),
-            ])
+            ? try tokenizer.encodeChat(
+                messages: [
+                    Mistral5NanoChatMessage(role: .user, content: prompt),
+                ], reasoningEffort: reasoningEffort)
             : []
         let topLevel = try loader.loadTopLevel(rank: Int(rank.rawValue))
         let blockWeights = try loader.loadAllBlocks(geometry: geometry)
