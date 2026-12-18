@@ -409,6 +409,17 @@ Round-18 cache microbenchmark:
 - this makes a private cache only useful if it retains and feeds records for
   reuse; it cannot eliminate first-touch reads of the unique working set
 
+Scope-1 slot-cache A/B (2026-12-18):
+
+- an initial prefill-warmed global slot-cache run showed 10.30 tok/s, but the
+  result did not reproduce on repeat (9.57-9.60 tok/s)
+- interleaved A/B on the same nodes: baseline **9.83 / 9.94 tok/s** versus
+  slot-512 **9.45 / 9.55 tok/s**; the slot cache is a regression and was
+  rejected
+- both arms produced identical 64-token IDs; prefill was similar
+- baseline source/binary restored; current binary SHA-256
+  `fe039f3efd1c19b194dd85afccdfba7484195896f4168f7eab7b96c994560c5a`
+
 Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:
