@@ -105,7 +105,7 @@ public final class Mistral5NanoSparseMQADCP {
                 "DCP attention output must contain all rank heads")
         }
         let start = rank * 1024
-        try attention.applyOutputProjection(
+        return try attention.applyOutputProjection(
             attended: Array(attended[start..<(start + 1024)]),
             weights: weights.attention)
     }
