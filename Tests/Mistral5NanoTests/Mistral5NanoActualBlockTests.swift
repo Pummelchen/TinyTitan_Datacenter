@@ -25,7 +25,12 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         let cache = loader.makeExpertCache(capacityPerBlock: 16)
         let fixedExperts =
             ProcessInfo.processInfo.environment["MISTRAL5NANO_LOCAL_FIXED_EXPERTS"] == "1"
-        let fixedRecord = Data(count: Int(Mistral5NanoLayout.expertRecordBytes))
+        let moeBlock = try XCTUnwrap(geometry.blocks.first { block in
+            if case .moe = block.ffn { return true }
+            return false
+        })
+        let fixedRecord = try reader.readExpertRecord(
+            kind: .routed, block: moeBlock.block, expert: 0)
         let expertProvider: (Int, Int) throws -> Data = fixedExperts
             ? { _, _ in fixedRecord }
             : { block, expert in
