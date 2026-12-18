@@ -85,6 +85,24 @@ final class Mistral5NanoPackageReaderTests: XCTestCase {
         }
     }
 
+    func testTypedGeometryMapsFortyBlocksAndExpertLayout() throws {
+        let fixture = try makeFixture()
+        let reader = try Mistral5NanoPackageReader(rootDirectory: fixture.root, rank: 0)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+
+        XCTAssertEqual(geometry.blocks.count, 40)
+        XCTAssertEqual(geometry.blocks.map(\.block), Array(0..<40))
+        XCTAssertEqual(geometry.sparseBlockIndices, [3, 7, 12, 17, 22, 27, 32, 36])
+        XCTAssertEqual(geometry.gdpBlockIndices.count, 32)
+        XCTAssertEqual(geometry.moeBlockIndices.count, 28)
+        XCTAssertEqual(geometry.denseBlockIndices, [0, 1, 38, 39])
+        XCTAssertEqual(geometry.noFFNBlockIndices, [2, 6, 11, 16, 21, 26, 31, 35])
+        XCTAssertEqual(geometry.sublayerToBlock.count, 72)
+        XCTAssertEqual(geometry.sublayerToBlock[5], 3)
+        XCTAssertEqual(geometry.routedExpertBlocksByBlock[3]?.recordBytes, 835_584)
+        XCTAssertEqual(geometry.mtpExpertBlocks.count, 1)
+    }
+
     private struct Fixture {
         let root: URL
         let trunkData: Data
