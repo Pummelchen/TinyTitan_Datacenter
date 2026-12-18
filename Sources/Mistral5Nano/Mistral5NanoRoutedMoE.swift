@@ -156,9 +156,18 @@ public final class Mistral5NanoRoutedMoE {
     }
 
 
-    public func normAndUp(
+    public final class PendingNormUp: @unchecked Sendable {
+        fileprivate let command: MTLCommandBuffer
+        fileprivate let outputBuffer: MTLBuffer
+        fileprivate init(command: MTLCommandBuffer, outputBuffer: MTLBuffer) {
+            self.command = command
+            self.outputBuffer = outputBuffer
+        }
+    }
+
+    public func startNormAndUp(
         weights: Mistral5NanoRoutedMoEWeights, latent: [Float]
-    ) throws -> [Float] {
+    ) throws -> PendingNormUp {
         let hidden = Mistral5NanoModelGeometry.hiddenSize
         let command = try upLinear.makeCommandBuffer()
         let normalizedBuffer = try rmsNorm.encodeNorm(
@@ -172,11 +181,27 @@ public final class Mistral5NanoRoutedMoE {
             outputBuffer: outputBuffer, rows: hidden,
             columns: Mistral5NanoModelGeometry.expertLatentSize,
             command: command)
-        try Mistral5NanoCommandWait.commitAndSpin(
-            command, context: context,
-            failure: "MoE norm/up command failed")
-        let pointer = outputBuffer.contents().bindMemory(
+        command.commit()
+        return PendingNormUp(command: command, outputBuffer: outputBuffer)
+    }
+
+    public func waitNormAndUp(_ pending: PendingNormUp) throws -> [Float] {
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        pending.command.waitUntilCompleted()
+        guard pending.command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                pending.command.error?.localizedDescription
+                    ?? "MoE norm/up command failed")
+        }
+        let pointer = pending.outputBuffer.contents().bindMemory(
             to: Float.self, capacity: hidden)
         return Array(UnsafeBufferPointer(start: pointer, count: hidden))
+    }
+
+    public func normAndUp(
+        weights: Mistral5NanoRoutedMoEWeights, latent: [Float]
+    ) throws -> [Float] {
+        let pending = try startNormAndUp(weights: weights, latent: latent)
+        return try waitNormAndUp(pending)
     }
 }

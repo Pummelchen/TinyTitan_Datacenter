@@ -289,6 +289,9 @@ public final class Mistral5NanoMoEFFN {
             sharedCommand.waitUntilCompleted()
             throw error
         }
+        let routedReduced = try allReduce(routedLatent)
+        let pendingNormUp = try routed.startNormAndUp(
+            weights: weights.routed, latent: routedReduced)
         sharedCommand.waitUntilCompleted()
         guard sharedCommand.status == .completed else {
             throw Mistral5NanoMetalError.commandFailed(
@@ -297,17 +300,13 @@ public final class Mistral5NanoMoEFFN {
         }
         let sharedHidden = readFloats(
             sharedBuffer, count: Mistral5NanoModelGeometry.hiddenSize)
-        let combined = routedLatent + sharedHidden
-        let reduced = try allReduce(combined)
-        let latentCount = routedLatent.count
-        guard reduced.count == combined.count else {
+        let sharedReduced = try allReduce(sharedHidden)
+        let routedHidden = try routed.waitNormAndUp(pendingNormUp)
+        guard routedHidden.count == sharedReduced.count else {
             throw Mistral5NanoMetalError.invalidBuffer(
-                "combined MoE all-reduce changed the payload size")
+                "routed and shared hidden outputs differ")
         }
-        return try finish(
-            routedLatentReduced: Array(reduced[..<latentCount]),
-            sharedHidden: Array(reduced[latentCount...]),
-            weights: weights)
+        return zip(routedHidden, sharedReduced).map { $0 + $1 }
     }
 
     private func readFloats(_ buffer: MTLBuffer, count: Int) -> [Float] {
