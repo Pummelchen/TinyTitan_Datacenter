@@ -655,3 +655,10 @@ deployment decision is made.
 - 2026-12-18: indexer scores now stay in a Metal buffer through top-k
   selection. Only the selected candidate scores are copied back to CPU instead
   of transferring the full per-rank score vector twice per sparse layer.
+- 2026-12-18: added a four-rank, two-block end-to-end model test over the
+  in-process frame-channel ring. Four `Mistral5NanoModel` instances run
+  concurrently through real ring all-reduce/all-gather calls for embedding,
+  GDP attention/FFN, sparse DCP attention + MoE, final readout, and LM-head
+  logits. The test passes in 0.6 seconds and returns 16 finite gathered logits
+  per rank. Weights are synthetic zeros; this validates orchestration, not
+  model quality.
