@@ -175,11 +175,11 @@ public final class Mistral5NanoBlockExecutor {
                         throw Mistral5NanoMetalError.invalidBuffer(
                             "MoE block requires a prepared shortcut input")
                     }
-                    let records = try prepared.prefetch.wait()
                     return try moeFFN.forwardCombined(
                         ffnInput: input, shortcut: shortcut,
                         weights: moeWeights,
-                        routing: prepared.routing, records: records,
+                        routing: prepared.routing,
+                        records: { try prepared.prefetch.wait() },
                         allReduce: {
                             try collectives.allReduce(
                                 $0, layer: layer, phase: .ffn)

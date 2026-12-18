@@ -134,7 +134,8 @@ public final class Mistral5NanoMoEFFN {
     public func forwardCombined(
         ffnInput: [Float], shortcut: [Float],
         weights: Mistral5NanoMoEFFNWeights,
-        routing: Mistral5NanoRouterResult, records: [Data],
+        routing: Mistral5NanoRouterResult,
+        records: () throws -> [Data],
         allReduce: ([Float]) throws -> [Float]
     ) throws -> [Float] {
         let command = try routed.makeCommandBuffer()
@@ -143,6 +144,13 @@ public final class Mistral5NanoMoEFFN {
         let sharedBuffer = try shared.encodeForward(
             input: ffnInput, weights: weights.shared, command: command)
         command.commit()
+        let expertRecords: [Data]
+        do {
+            expertRecords = try records()
+        } catch {
+            command.waitUntilCompleted()
+            throw error
+        }
         command.waitUntilCompleted()
         guard command.status == .completed else {
             throw Mistral5NanoMetalError.commandFailed(
@@ -154,7 +162,7 @@ public final class Mistral5NanoMoEFFN {
         let sharedHidden = readFloats(
             sharedBuffer, count: Mistral5NanoModelGeometry.hiddenSize)
         let routedLatent = try routed.routedExperts(
-            latent: latent, routing: routing, records: records)
+            latent: latent, routing: routing, records: expertRecords)
         let combined = routedLatent + sharedHidden
         let reduced = try allReduce(combined)
         let latentCount = routedLatent.count

@@ -28,7 +28,7 @@ public enum Mistral5NanoRunCommand {
         var prompt: String?
         var maxTokens = 64
         var kvCacheDirectory: String?
-        var expertCacheSlots = 16
+        var expertCacheSlots = 1
         var timeoutSeconds = 120
         var temperature: Float = 0
         var topK: Int?

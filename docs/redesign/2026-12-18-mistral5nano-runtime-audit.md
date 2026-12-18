@@ -179,7 +179,7 @@ Thunderbolt ring is free. Use the same command on each node with its rank:
   --prompt "difference swift vs c++ in detail in 10 chapters" \
   --max-tokens 64 \
   --kv-cache-dir ~/Downloads/TTDD/kv-mistral/rankN \
-  --expert-cache-slots 16 \
+  --expert-cache-slots 1 \
   --timeout 120
 ```
 
