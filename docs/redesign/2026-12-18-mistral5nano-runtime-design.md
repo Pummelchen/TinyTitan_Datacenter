@@ -648,3 +648,7 @@ deployment decision is made.
   hidden sums, query gather, indexer top-k merge, sparse partial gather, and
   logit gather. This validates the ring adapter without touching the physical
   TTDD ring.
+- 2026-12-18: the real 40-block + readout + LM-head probe also passes on
+  node2 rank 1 (11.7 s) and node4 rank 3 (11.6 s), in addition to node1 rank 0
+  (11.9 s). Node3 rank 2 remains pending. Each produces 65,536 finite local
+  logits.
