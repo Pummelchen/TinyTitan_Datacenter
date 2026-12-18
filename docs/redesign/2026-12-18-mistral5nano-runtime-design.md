@@ -477,3 +477,10 @@ deployment decision is made.
   communication. Tests compare all callback inputs and the final streams
   against direct wide-residual kernel calls for both MoE-style and no-FFN
   blocks. Thirty-one Mistral tests passed on node1 at commit `1cdd46ea`.
+- 2026-12-18: `Mistral5NanoMoEFFN` composes the routed latent MoE and shared
+  clamped FFN. Its `local` stage returns the routing, channel-sliced routed
+  latent partial, and shared hidden partial; callers reduce those across ranks
+  and call `finish` to apply latent RMSNorm/up-projection and add the shared
+  hidden update. The test verifies both reduction callbacks are invoked once
+  and that the final update follows the supplied reductions. Thirty-two
+  Mistral tests passed on node1 at commit `84535aed`.
