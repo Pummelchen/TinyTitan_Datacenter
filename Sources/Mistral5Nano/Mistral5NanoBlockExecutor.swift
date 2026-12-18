@@ -1,4 +1,5 @@
 import Foundation
+import Core
 import MetalBackend
 import Package
 
@@ -255,9 +256,14 @@ private final class Mistral5NanoExpertPrefetch: @unchecked Sendable {
                 Int(ProcessInfo.processInfo.environment[
                     "MISTRAL5NANO_PREFETCH_WORKERS"] ?? "4") ?? 4)
             let workers = DispatchSemaphore(value: workerLimit)
+            let pinWorkers = ProcessInfo.processInfo.environment[
+                "MISTRAL5NANO_PIN_PREFETCH"] == "1"
             DispatchQueue.concurrentPerform(iterations: ids.count) { index in
                 workers.wait()
                 defer { workers.signal() }
+                if pinWorkers {
+                    AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 7)
+                }
                 do {
                     let data = try box.value(ids[index])
                     results.store(index, data)
