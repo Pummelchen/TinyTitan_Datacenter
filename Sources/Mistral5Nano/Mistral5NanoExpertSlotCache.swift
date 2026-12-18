@@ -23,7 +23,10 @@ public final class Mistral5NanoExpertSlotCache: @unchecked Sendable {
     private let lock = NSLock()
     private var slots: [Slot] = []
     private var freeSlots: [Int] = []
-    private var order: [Int] = []
+    private var previous: [Int] = []
+    private var next: [Int] = []
+    private var head = -1
+    private var tail = -1
     private var keyToSlot: [Int64: Int] = [:]
     private var hits = 0
     private var misses = 0
@@ -36,6 +39,8 @@ public final class Mistral5NanoExpertSlotCache: @unchecked Sendable {
         self.device = context.device
         self.slots.reserveCapacity(self.capacity)
         self.freeSlots = Array((0..<self.capacity).reversed())
+        self.previous = Array(repeating: -1, count: self.capacity)
+        self.next = Array(repeating: -1, count: self.capacity)
         for _ in 0..<self.capacity {
             guard let buffer = context.device.makeBuffer(
                 length: recordBytes, options: .storageModeShared)
@@ -61,8 +66,27 @@ public final class Mistral5NanoExpertSlotCache: @unchecked Sendable {
     public func clear() {
         lock.lock(); defer { lock.unlock() }
         keyToSlot.removeAll()
-        order.removeAll()
+        previous = Array(repeating: -1, count: capacity)
+        next = Array(repeating: -1, count: capacity)
+        head = -1
+        tail = -1
         freeSlots = Array((0..<capacity).reversed())
+    }
+
+    private func removeFromLRU(_ index: Int) {
+        let p = previous[index]
+        let n = next[index]
+        if p >= 0 { next[p] = n } else { head = n }
+        if n >= 0 { previous[n] = p } else { tail = p }
+        previous[index] = -1
+        next[index] = -1
+    }
+
+    private func appendToLRU(_ index: Int) {
+        previous[index] = tail
+        next[index] = -1
+        if tail >= 0 { next[tail] = index } else { head = index }
+        tail = index
     }
 
     private func key(block: Int, expert: Int) -> Int64 {
@@ -81,10 +105,8 @@ public final class Mistral5NanoExpertSlotCache: @unchecked Sendable {
         lock.lock()
         if let index = keyToSlot[wanted] {
             hits += 1
-            if let position = order.firstIndex(of: index) {
-                order.remove(at: position)
-                order.append(index)
-            }
+            removeFromLRU(index)
+            appendToLRU(index)
             let buffer = slots[index].buffer
             lock.unlock()
             return data(for: Slot(buffer: buffer))
@@ -94,7 +116,8 @@ public final class Mistral5NanoExpertSlotCache: @unchecked Sendable {
         if let free = freeSlots.popLast() {
             index = free
         } else {
-            index = order.removeFirst()
+            index = head
+            removeFromLRU(index)
             let evicted = slots[index]
             if evicted.key >= 0 {
                 keyToSlot.removeValue(forKey: evicted.key)
@@ -105,7 +128,7 @@ public final class Mistral5NanoExpertSlotCache: @unchecked Sendable {
         let slot = slots[index]
         slot.key = wanted
         keyToSlot[wanted] = index
-        order.append(index)
+        appendToLRU(index)
         let buffer = slot.buffer
         lock.unlock()
         try reader.readExpertRecordInto(
