@@ -38,7 +38,7 @@ final class Mistral5NanoDCPIntegrationTests: XCTestCase {
                 } else {
                     storage = nil
                 }
-                try Mistral5NanoSparseMQADCP(
+                return try Mistral5NanoSparseMQADCP(
                     rank: rank, worldSize: 4, context: context,
                     kvStorage: storage)
             }
