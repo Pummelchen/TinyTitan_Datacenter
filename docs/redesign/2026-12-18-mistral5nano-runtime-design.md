@@ -976,3 +976,5 @@ deployment decision is made.
   reverted. The 9.85 tok/s path remains.
 - 2026-12-18: round-13 keyed fixed-size buffer pool regressed to 0.527 s/token
   local; reverted. The verified 9.85 tok/s source was restored.
+- 2026-12-18: round-14 configurable record-buffer capacity also failed to beat
+  the cache-16 baseline (5.70 s / 6.26 s local 64-token extra time); reverted.

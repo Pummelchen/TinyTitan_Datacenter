@@ -346,6 +346,13 @@ Round-13 rejected experiment:
   for the 64-token extra time; much slower than the ~0.17 s/~5.6 s baseline;
   reverted. The verified 9.85 tok/s source was restored unchanged.
 
+Round-14 rejected experiment:
+
+- configurable no-copy record-buffer capacity matched to the app cache:
+  cache-16 + 16 buffers gave 5.70 s local 64-token extra time; cache-64 + 64
+  buffers gave 6.26 s, still slower than the ~5.56 s cache-16 baseline. The
+  buffer-cache capacity is not the limiting factor; reverted.
+
 Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:
