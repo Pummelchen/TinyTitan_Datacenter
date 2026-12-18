@@ -652,3 +652,6 @@ deployment decision is made.
   node2 rank 1 (11.7 s) and node4 rank 3 (11.6 s), in addition to node1 rank 0
   (11.9 s). Node3 rank 2 remains pending. Each produces 65,536 finite local
   logits.
+- 2026-12-18: indexer scores now stay in a Metal buffer through top-k
+  selection. Only the selected candidate scores are copied back to CPU instead
+  of transferring the full per-rank score vector twice per sparse layer.
