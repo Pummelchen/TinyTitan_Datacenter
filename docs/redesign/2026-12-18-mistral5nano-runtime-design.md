@@ -386,3 +386,11 @@ deployment decision is made.
   `Mistral5NanoMXFP4Tests` covers nibble order, scale exponent, and record
   length. All eight Mistral package tests passed on node1 at commit
   `9b824949`.
+- 2026-12-18: added a standalone `Mistral5Nano` library target with
+  `Mistral5NanoExpertKernel`. The Metal shader performs the native-MXFP4 `w1`
+  projection, the exact `relu(16*tanh(x/16))^2` clamped squared-ReLU, and the
+  native-MXFP4 `w2` projection against the CPU reference. Its node1 test passed
+  at commit `aaf9fcba`; the two projections currently use separate command
+  buffers and this is a correctness baseline, not the final decode/prefill
+  schedule. Together with the eight package tests, 10 Mistral tests passed on
+  node1.
