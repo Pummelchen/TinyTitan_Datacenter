@@ -706,6 +706,11 @@ deployment decision is made.
   three sparse-attention projections, and the indexer key + weight projections.
   Batched results match individual GEMVs; existing GDP and sparse CPU parity
   tests pass.
+- 2026-12-18: MoE packed its 768-float routed latent and 3,072-float shared
+  hidden partials into one all-reduce per layer (`forwardCombined`), halving
+  MoE reduction collectives from two to one. The combined result matches the
+  separate reduction/scaling test, and the four-rank in-process ring model
+  test passes.
 - 2026-12-18: fused expert execution phases into one command buffer: W1/W2
   for single experts and top-k W1/W2/reduce for routed experts. This removes
   two Metal waits per MoE layer. Expert CPU parity tests pass; the 40-block
