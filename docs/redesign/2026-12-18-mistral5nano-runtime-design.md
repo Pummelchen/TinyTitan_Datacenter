@@ -614,3 +614,9 @@ deployment decision is made.
   plus generated text as JSON. The command builds but has not been run because
   TTDD currently owns the ring. A missing-argument smoke check verifies command
   registration.
+- 2026-12-18: added a real-weight block probe that loads actual rank packages
+  and executes block 0 (GDP + dense) and block 3 (sparse MQA + MoE) with the
+  in-process collective stub. It passes on node1 rank 0, node2 rank 1, and
+  node4 rank 3 (including real top-10 expert records). Node3 rank 2 is pending
+  its package upload. This is real block execution, not a full-model or
+  quality result.
