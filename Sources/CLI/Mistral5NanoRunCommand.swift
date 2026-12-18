@@ -19,6 +19,8 @@ public struct Mistral5NanoRunReport: Codable, Sendable {
     public let generatedTokenIDs: [Int]
     public let residentBytes: UInt64?
     public let maxResidentBytes: UInt64?
+    public let expertCacheHits: Int?
+    public let expertCacheMisses: Int?
     public let auditSeedPosition: Int?
 }
 
@@ -199,6 +201,7 @@ public enum Mistral5NanoRunCommand {
             decodeSeconds = Date().timeIntervalSince(decodeStart)
         }
         let memory = currentMemory()
+        let cacheStatistics = expertCache.statistics
         let report = Mistral5NanoRunReport(
             rank: Int(rank.rawValue),
             promptTokens: promptTokens.count,
@@ -213,6 +216,8 @@ public enum Mistral5NanoRunCommand {
             generatedTokenIDs: generated,
             residentBytes: memory.current,
             maxResidentBytes: memory.maximum,
+            expertCacheHits: cacheStatistics.hits,
+            expertCacheMisses: cacheStatistics.misses,
             auditSeedPosition: auditSeedPosition)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
