@@ -1,0 +1,133 @@
+import Foundation
+
+public protocol Mistral5NanoKVCacheStorage: AnyObject {
+    var count: Int { get }
+    func append(keyBF16: Data, valueBF16: Data) throws
+    func readRows(_ indices: [Int]) throws -> (keys: Data, values: Data)
+    func reset()
+}
+
+/// In-memory sparse KV rows. Rows are 256 BF16 key values then 256 BF16 value
+/// values.
+public final class Mistral5NanoMemoryKVCacheStorage: Mistral5NanoKVCacheStorage {
+    private var keys = Data()
+    private var values = Data()
+    private var rows = 0
+
+    public init() {}
+
+    public var count: Int { rows }
+
+    public func append(keyBF16: Data, valueBF16: Data) throws {
+        guard keyBF16.count == 256 * 2, valueBF16.count == 256 * 2 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "sparse KV row must contain 256 BF16 keys and values")
+        }
+        keys.append(keyBF16)
+        values.append(valueBF16)
+        rows += 1
+    }
+
+    public func readRows(
+        _ indices: [Int]
+    ) throws -> (keys: Data, values: Data) {
+        var outKeys = Data()
+        var outValues = Data()
+        outKeys.reserveCapacity(indices.count * 256 * 2)
+        outValues.reserveCapacity(indices.count * 256 * 2)
+        for index in indices {
+            guard index >= 0, index < rows else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "sparse KV row \(index) is out of range")
+            }
+            let offset = index * 256 * 2
+            outKeys.append(keys.subdata(in: offset..<(offset + 256 * 2)))
+            outValues.append(values.subdata(in: offset..<(offset + 256 * 2)))
+        }
+        return (outKeys, outValues)
+    }
+
+    public func reset() {
+        keys = Data()
+        values = Data()
+        rows = 0
+    }
+}
+
+/// File-backed selected-row sparse KV cache. One 1024-byte record per token
+/// holds a 512-byte BF16 key row and a 512-byte BF16 value row.
+public final class Mistral5NanoFileKVCacheStorage: Mistral5NanoKVCacheStorage {
+    public let url: URL
+    public let maximumRows: Int?
+    private let handle: FileHandle
+    private var rows = 0
+
+    public init(url: URL, maximumRows: Int? = nil) throws {
+        self.url = url
+        self.maximumRows = maximumRows
+        let parent = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: parent, withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: url.path) {
+            guard FileManager.default.createFile(atPath: url.path, contents: nil)
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "cannot create sparse KV cache \(url.path)")
+            }
+        }
+        let handle = try FileHandle(forUpdating: url)
+        try handle.truncate(atOffset: 0)
+        self.handle = handle
+    }
+
+    deinit {
+        try? handle.close()
+    }
+
+    public var count: Int { rows }
+
+    public func append(keyBF16: Data, valueBF16: Data) throws {
+        guard keyBF16.count == 256 * 2, valueBF16.count == 256 * 2 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "sparse KV row must contain 256 BF16 keys and values")
+        }
+        if let maximumRows, rows >= maximumRows {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "sparse KV cache reached its row limit")
+        }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: keyBF16)
+        try handle.write(contentsOf: valueBF16)
+        rows += 1
+    }
+
+    public func readRows(
+        _ indices: [Int]
+    ) throws -> (keys: Data, values: Data) {
+        var outKeys = Data()
+        var outValues = Data()
+        outKeys.reserveCapacity(indices.count * 256 * 2)
+        outValues.reserveCapacity(indices.count * 256 * 2)
+        for index in indices {
+            guard index >= 0, index < rows else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "sparse KV row \(index) is out of range")
+            }
+            try handle.seek(toOffset: UInt64(index) * 1024)
+            guard let record = try handle.read(upToCount: 1024),
+                record.count == 1024
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "short sparse KV cache read")
+            }
+            outKeys.append(record.prefix(256 * 2))
+            outValues.append(record.suffix(256 * 2))
+        }
+        return (outKeys, outValues)
+    }
+
+    public func reset() {
+        try? handle.truncate(atOffset: 0)
+        rows = 0
+    }
+}

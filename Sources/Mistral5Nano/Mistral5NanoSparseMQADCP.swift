@@ -25,7 +25,8 @@ public final class Mistral5NanoSparseMQADCP {
 
     public init(
         rank: Int, worldSize: Int = Mistral5NanoDCP.worldSize,
-        context: MetalContext? = nil
+        context: MetalContext? = nil,
+        kvStorage: (any Mistral5NanoKVCacheStorage)? = nil
     ) throws {
         guard rank >= 0, rank < worldSize else {
             throw Mistral5NanoMetalError.invalidBuffer("invalid DCP rank")
@@ -33,7 +34,8 @@ public final class Mistral5NanoSparseMQADCP {
         self.rank = rank
         self.worldSize = worldSize
         self.indexer = try Mistral5NanoIndexer(context: context)
-        self.attention = try Mistral5NanoSparseAttention(context: context)
+        self.attention = try Mistral5NanoSparseAttention(
+            context: context, kvStorage: kvStorage)
     }
 
     public func reset() {

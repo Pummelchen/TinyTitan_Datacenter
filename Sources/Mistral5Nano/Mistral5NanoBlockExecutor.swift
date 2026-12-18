@@ -22,7 +22,8 @@ public final class Mistral5NanoBlockExecutor {
         block: Mistral5NanoModelGeometry.Block,
         rank: Int, worldSize: Int = Mistral5NanoDCP.worldSize,
         topK: Int = 2048,
-        context: MetalContext? = nil
+        context: MetalContext? = nil,
+        kvCacheDirectory: URL? = nil
     ) throws {
         guard rank >= 0, rank < worldSize, topK > 0 else {
             throw Mistral5NanoMetalError.invalidBuffer(
@@ -39,8 +40,17 @@ public final class Mistral5NanoBlockExecutor {
             self.sparseAttention = nil
         case .sparseMQA:
             self.gdpAttention = nil
+            var storage: (any Mistral5NanoKVCacheStorage)?
+            if let kvCacheDirectory {
+                storage = try Mistral5NanoFileKVCacheStorage(
+                    url: kvCacheDirectory.appendingPathComponent(
+                        "block-\(block.block).kv"),
+                    maximumRows:
+                        Mistral5NanoModelGeometry.contextLength / worldSize)
+            }
             self.sparseAttention = try Mistral5NanoSparseMQADCP(
-                rank: rank, worldSize: worldSize, context: context)
+                rank: rank, worldSize: worldSize, context: context,
+                kvStorage: storage)
         }
         switch block.ffn {
         case .dense:

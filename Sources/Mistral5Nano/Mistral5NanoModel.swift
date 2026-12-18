@@ -80,6 +80,7 @@ public final class Mistral5NanoModel {
         topLevel: Mistral5NanoTopLevelWeights,
         collectives: Mistral5NanoCollectives,
         context: MetalContext? = nil,
+        kvCacheDirectory: URL? = nil,
         expertRecordAt: @escaping (Int, Int) throws -> Data = { _, _ in
             throw Mistral5NanoMetalError.invalidBuffer(
                 "MoE expert record provider was not supplied")
@@ -105,7 +106,8 @@ public final class Mistral5NanoModel {
         self.executors = try blocks.map { block in
             try Mistral5NanoBlockExecutor(
                 block: block, rank: collectives.rank,
-                worldSize: collectives.worldSize, context: context)
+                worldSize: collectives.worldSize, context: context,
+                kvCacheDirectory: kvCacheDirectory)
         }
         self.finalReadout = try Mistral5NanoFinalReadout()
         self.lmHead = try Mistral5NanoLMHead(context: context)

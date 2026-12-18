@@ -39,11 +39,12 @@ public final class Mistral5NanoSparseAttention {
     private let scorePipeline: MTLComputePipelineState
     private let softmaxPipeline: MTLComputePipelineState
     private let outputPipeline: MTLComputePipelineState
-    private var keyCache = Data()
-    private var valueCache = Data()
-    private var tokenCount = 0
+    private let storage: any Mistral5NanoKVCacheStorage
 
-    public init(context: MetalContext? = nil) throws {
+    public init(
+        context: MetalContext? = nil,
+        kvStorage: (any Mistral5NanoKVCacheStorage)? = nil
+    ) throws {
         let resolved: MetalContext
         if let context {
             resolved = context
@@ -65,16 +66,15 @@ public final class Mistral5NanoSparseAttention {
             resolved.device, library, "sparse_softmax")
         self.outputPipeline = try Self.makePipeline(
             resolved.device, library, "sparse_output")
+        self.storage = kvStorage ?? Mistral5NanoMemoryKVCacheStorage()
     }
 
     public var cachedTokenCount: Int {
-        tokenCount
+        storage.count
     }
 
     public func reset() {
-        keyCache = Data()
-        valueCache = Data()
-        tokenCount = 0
+        storage.reset()
     }
 
     public func appendAndAttend(
@@ -116,9 +116,8 @@ public final class Mistral5NanoSparseAttention {
         }
         let k = roundToBF16(key)
         let v = roundToBF16(value)
-        appendBF16(k, to: &keyCache)
-        appendBF16(v, to: &valueCache)
-        tokenCount += 1
+        try storage.append(
+            keyBF16: bf16Data(k), valueBF16: bf16Data(v))
     }
 
     public func partialAttention(
@@ -140,26 +139,20 @@ public final class Mistral5NanoSparseAttention {
                 attended: [Float](repeating: 0, count: headCount * 256),
                 lse: [Float](repeating: -Float.infinity, count: headCount))
         }
-        for index in localIndices {
-            guard index >= 0, index < tokenCount else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "sparse attention index \(index) is out of range")
-            }
-        }
-        guard keyCache.count == tokenCount * 256 * 2,
-            valueCache.count == tokenCount * 256 * 2
-        else {
-            throw Mistral5NanoMetalError.invalidBuffer("sparse KV cache size mismatch")
-        }
-
         let count = localIndices.count
         guard count <= 2048 else {
             throw Mistral5NanoMetalError.invalidBuffer("sparse attention selection exceeds 2048")
         }
+        let rows = try storage.readRows(localIndices)
+        guard rows.keys.count == count * 256 * 2,
+            rows.values.count == count * 256 * 2
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("sparse KV row read size mismatch")
+        }
         let qBuffer = makeBuffer(query)
-        let keyBuffer = makeBuffer(keyCache)
-        let valueBuffer = makeBuffer(valueCache)
-        let indicesBuffer = makeBuffer(localIndices.map { Int32($0) })
+        let keyBuffer = makeBuffer(rows.keys)
+        let valueBuffer = makeBuffer(rows.values)
+        let indicesBuffer = makeBuffer((0..<count).map { Int32($0) })
         guard let scoresBuffer = context.device.makeBuffer(
             length: headCount * count * 4, options: .storageModeShared),
             let lseBuffer = context.device.makeBuffer(
@@ -248,9 +241,9 @@ public final class Mistral5NanoSparseAttention {
         values.map { BF16.toFloat(BF16.fromFloat($0)) }
     }
 
-    private func appendBF16(_ values: [Float], to data: inout Data) {
+    private func bf16Data(_ values: [Float]) -> Data {
         let bits = values.map { BF16.fromFloat($0) }
-        bits.withUnsafeBytes { data.append(contentsOf: $0) }
+        return bits.withUnsafeBytes { Data($0) }
     }
 
     private func makeBuffer(_ data: Data) -> MTLBuffer {
