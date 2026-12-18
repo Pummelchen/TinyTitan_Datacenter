@@ -400,3 +400,11 @@ deployment decision is made.
   aggregation contract; it is not yet the router, shared-expert, latent-
   projection, cache-slab, or final fused latency path. Eleven Mistral tests
   passed on node1 at commit `2de664e2`.
+- 2026-12-18: `Sources/Package/Mistral5NanoModelParams.swift` validates the real
+  source `params.json` (dimensions, 72-sublayer pattern, MoE/GDP/DSA/vision/MTP
+  settings, wide-residual retention, quantization policy). It cross-checks the
+  hybrid pattern and every DSA sharing entry against the split cluster
+  architecture. `Mistral5NanoPackageReader.readMetadataFile` reads the contained
+  `metadata/params.json`, and `Mistral5NanoModelParams(reader:)` combines both
+  checks. The actual source config fixture is now a PackageTests resource.
+  Fourteen Mistral tests passed on node1 at commit `c3d7cfa4`.
