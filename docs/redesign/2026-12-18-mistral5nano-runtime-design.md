@@ -529,3 +529,10 @@ deployment decision is made.
   with top-k 2 reconstructs the full-sequence sparse-MQA output after LSE
   combination and local output projection. Forty-four Mistral tests passed on
   node1 at commit `71f7cb37`.
+- 2026-12-18: `Mistral5NanoBlockLoader` maps the catalog names into typed
+  attention/FFN/wide-residual weight structs for one decoder block, including
+  GDP attention, sparse MQA + indexer, dense FFN, shared + routed MoE, and the
+  shortcut readout. It accepts either a package reader or a tensor-name
+  provider. The test checks both GDP+dense and sparse+MoE name mappings with
+  distinct tensor markers. Forty-five Mistral tests passed on node1 at commit
+  `3974728d`.
