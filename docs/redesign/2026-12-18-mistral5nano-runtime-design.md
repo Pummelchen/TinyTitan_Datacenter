@@ -601,3 +601,8 @@ deployment decision is made.
   convenience wired to `readExpertRecord`. This avoids re-reading the same
   ~835 KB MXFP4 record on every token while keeping cache memory bounded per
   block. Eviction, hit/miss, per-block isolation, and clear behavior are tested.
+- 2026-12-18: added deterministic greedy sampling (`NaN` treated as negative
+  infinity, lower token id wins ties) and `Mistral5NanoModel.generate`, which
+  prefills the prompt, samples greedily, forwards newly generated tokens, and
+  stops on an optional EOS id or token budget. Temperature/top-k sampling is
+  not implemented.
