@@ -35,6 +35,11 @@ final class Mistral5NanoRoutedMoETests: XCTestCase {
 
         let routing = try moe.route(weights: weights, shortcut: shortcut)
         XCTAssertEqual(routing.expertIDs.count, 10)
+        let combined = try moe.routeAndDown(weights: weights, input: shortcut)
+        XCTAssertEqual(combined.routing, routing)
+        XCTAssertEqual(
+            combined.latent,
+            try moe.down(weights: weights, input: shortcut))
         let gpuLatent = try moe.down(weights: weights, input: downInput)
         let cpuLatent = cpuGEMV(
             weights: downWeights.bits, rows: 768, columns: 3072, input: downInput)

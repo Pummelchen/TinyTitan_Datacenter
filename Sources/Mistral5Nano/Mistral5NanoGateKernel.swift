@@ -33,4 +33,21 @@ public final class Mistral5NanoGateKernel {
         return try router.route(logits: logits, biases: biases)
     }
 
+    public func routeAndDown(
+        gateWeightsBF16: Data, downWeightsBF16: Data, input: [Float],
+        biases: [Float], downRows: Int, downColumns: Int
+    ) throws -> (routing: Mistral5NanoRouterResult, down: [Float]) {
+        guard downColumns == input.count else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "gate/down input width mismatch")
+        }
+        let outputs = try linear.gemvBatch(
+            weights: [gateWeightsBF16, downWeightsBF16],
+            input: input,
+            rows: [Mistral5NanoModelGeometry.routedExperts, downRows])
+        let routing = try router.route(
+            logits: outputs[0], biases: biases)
+        return (routing, outputs[1])
+    }
+
 }

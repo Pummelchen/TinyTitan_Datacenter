@@ -65,6 +65,18 @@ public final class Mistral5NanoRoutedMoE {
             columns: Mistral5NanoModelGeometry.hiddenSize)
     }
 
+    public func routeAndDown(
+        weights: Mistral5NanoRoutedMoEWeights, input: [Float]
+    ) throws -> (routing: Mistral5NanoRouterResult, latent: [Float]) {
+        let result = try gate.routeAndDown(
+            gateWeightsBF16: weights.gate,
+            downWeightsBF16: weights.down,
+            input: input, biases: weights.routerBiases,
+            downRows: Mistral5NanoModelGeometry.expertLatentSize,
+            downColumns: Mistral5NanoModelGeometry.hiddenSize)
+        return (result.routing, result.down)
+    }
+
     public func routedExperts(
         latent: [Float],
         routing: Mistral5NanoRouterResult,

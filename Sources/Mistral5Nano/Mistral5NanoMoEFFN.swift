@@ -46,8 +46,10 @@ public final class Mistral5NanoMoEFFN {
         weights: Mistral5NanoMoEFFNWeights,
         recordAt: Mistral5NanoExpertRecordProvider
     ) throws -> Mistral5NanoMoEFFNLocal {
-        let routing = try routed.route(weights: weights.routed, shortcut: shortcut)
-        let latent = try routed.down(weights: weights.routed, input: shortcut)
+        let routingAndLatent = try routed.routeAndDown(
+            weights: weights.routed, input: shortcut)
+        let routing = routingAndLatent.routing
+        let latent = routingAndLatent.latent
         let routedLatent = try routed.routedExperts(
             latent: latent, routing: routing, recordAt: recordAt)
         let sharedHidden = try shared.forward(
