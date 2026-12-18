@@ -375,3 +375,14 @@ deployment decision is made.
   record geometry, declared file-size mismatch, and out-of-file tensor range.
   The tests run on a side build; the productive Qwen TTDD ranks were not
   restarted or reconfigured.
+- 2026-12-18: `Sources/Package/Mistral5NanoGeometry.swift` adds the typed
+  40-block execution geometry (mixer/FFN/sublayer map, GDP/sparse/MoE/dense/no-
+  FFN indices, routed expert-block lookup, MTP blocks). The geometry currently
+  comes from the validated cluster manifest; `params.json` cross-validation is
+  still pending.
+- 2026-12-18: `Sources/Package/Mistral5NanoMXFP4.swift` adds a CPU reference
+  decoder for the 816 KiB native-MXFP4 expert record: E2M1 LUT, low-nibble-
+  first order, E8M0 block scales, 1024×768 `w1`, and 768×1024 `w2`.
+  `Mistral5NanoMXFP4Tests` covers nibble order, scale exponent, and record
+  length. All eight Mistral package tests passed on node1 at commit
+  `9b824949`.
