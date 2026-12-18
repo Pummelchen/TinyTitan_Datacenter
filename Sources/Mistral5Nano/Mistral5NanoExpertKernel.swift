@@ -44,6 +44,11 @@ public final class Mistral5NanoExpertKernel {
     private let topK1SplitPipeline: MTLComputePipelineState
     private let topK2SplitPipeline: MTLComputePipelineState
     private let topK2ReduceSplitPipeline: MTLComputePipelineState
+    private let inputBuffer: MTLBuffer
+    private let weightsBuffer: MTLBuffer
+    private let intermediateBuffer: MTLBuffer
+    private let expertOutputBuffer: MTLBuffer
+    private let outputBuffer: MTLBuffer
 
     public init(context: MetalContext? = nil) throws {
         let resolved: MetalContext
@@ -80,6 +85,35 @@ public final class Mistral5NanoExpertKernel {
         self.topK2ReduceSplitPipeline = try Self.makePipeline(
             device: device, library: library,
             name: "mxfp4_topk_w2_reduce_split")
+        let topK = Mistral5NanoModelGeometry.topKExperts
+        guard let inputBuffer = device.makeBuffer(
+                length: Mistral5NanoExpertWeights.w1Columns
+                    * MemoryLayout<Float>.stride,
+                options: .storageModeShared),
+            let weightsBuffer = device.makeBuffer(
+                length: topK * MemoryLayout<Float>.stride,
+                options: .storageModeShared),
+            let intermediateBuffer = device.makeBuffer(
+                length: topK * Mistral5NanoExpertWeights.w1Rows
+                    * MemoryLayout<Float>.stride,
+                options: .storageModeShared),
+            let expertOutputBuffer = device.makeBuffer(
+                length: topK * Mistral5NanoExpertWeights.w2Rows
+                    * MemoryLayout<Float>.stride,
+                options: .storageModeShared),
+            let outputBuffer = device.makeBuffer(
+                length: Mistral5NanoExpertWeights.w2Rows
+                    * MemoryLayout<Float>.stride,
+                options: .storageModeShared)
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate persistent expert scratch buffers")
+        }
+        self.inputBuffer = inputBuffer
+        self.weightsBuffer = weightsBuffer
+        self.intermediateBuffer = intermediateBuffer
+        self.expertOutputBuffer = expertOutputBuffer
+        self.outputBuffer = outputBuffer
     }
 
     public func forward(record: Data, input: [Float]) throws -> [Float] {
@@ -92,16 +126,7 @@ public final class Mistral5NanoExpertKernel {
                 "input has \(input.count) elements, expected \(Mistral5NanoExpertWeights.w1Columns)")
         }
         let recordBuffer = makeRecordBuffer(record)
-        let inputBuffer = makeBuffer(input)
-        guard let intermediateBuffer = device.makeBuffer(
-            length: Mistral5NanoExpertWeights.w1Rows * MemoryLayout<Float>.stride,
-            options: .storageModeShared),
-            let outputBuffer = device.makeBuffer(
-                length: Mistral5NanoExpertWeights.w2Rows * MemoryLayout<Float>.stride,
-                options: .storageModeShared)
-        else {
-            throw Mistral5NanoMetalError.invalidBuffer("cannot allocate working buffers")
-        }
+        copy(input, into: inputBuffer)
 
         guard let command = queue.makeCommandBuffer() else {
             throw Mistral5NanoMetalError.commandFailed(
@@ -143,20 +168,8 @@ public final class Mistral5NanoExpertKernel {
                 "input has \(input.count) elements")
         }
         let recordsBuffer = makeRecordBuffer(records)
-        let inputBuffer = makeBuffer(input)
-        let weightsBuffer = makeBuffer(weights)
-        guard let intermediateBuffer = device.makeBuffer(
-            length: topK * Mistral5NanoExpertWeights.w1Rows * MemoryLayout<Float>.stride,
-            options: .storageModeShared),
-            let expertOutputBuffer = device.makeBuffer(
-                length: topK * Mistral5NanoExpertWeights.w2Rows * MemoryLayout<Float>.stride,
-                options: .storageModeShared),
-            let outputBuffer = device.makeBuffer(
-                length: Mistral5NanoExpertWeights.w2Rows * MemoryLayout<Float>.stride,
-                options: .storageModeShared)
-        else {
-            throw Mistral5NanoMetalError.invalidBuffer("cannot allocate top-k buffers")
-        }
+        copy(input, into: inputBuffer)
+        copy(weights, into: weightsBuffer)
 
         guard let command = queue.makeCommandBuffer() else {
             throw Mistral5NanoMetalError.commandFailed(
@@ -209,15 +222,9 @@ public final class Mistral5NanoExpertKernel {
             }
             return makeRecordBuffer(record)
         }
-        let inputBuffer = makeBuffer(input)
-        let weightsBuffer = makeBuffer(weights)
-        guard let intermediateBuffer = device.makeBuffer(
-            length: topK * Mistral5NanoExpertWeights.w1Rows * MemoryLayout<Float>.stride,
-            options: .storageModeShared),
-            let outputBuffer = device.makeBuffer(
-                length: Mistral5NanoExpertWeights.w2Rows * MemoryLayout<Float>.stride,
-                options: .storageModeShared),
-            let command = queue.makeCommandBuffer()
+        copy(input, into: inputBuffer)
+        copy(weights, into: weightsBuffer)
+        guard let command = queue.makeCommandBuffer()
         else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "cannot allocate split top-k buffers")
@@ -261,6 +268,13 @@ public final class Mistral5NanoExpertKernel {
                 length: raw.count,
                 options: .storageModeShared
             )!
+        }
+    }
+
+    private func copy(_ values: [Float], into buffer: MTLBuffer) {
+        values.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress, raw.count > 0 else { return }
+            memcpy(buffer.contents(), base, raw.count)
         }
     }
 
