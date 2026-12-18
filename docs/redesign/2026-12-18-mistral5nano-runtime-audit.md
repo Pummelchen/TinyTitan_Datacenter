@@ -131,7 +131,9 @@ Latest real 40-block + readout + LM-head probes:
 
 These are one-token probe timings including package weight loading, not
 decode/prefill throughput measurements. These probes were run after the final
-sparse-stage fusion and wide-read batching.
+sparse-stage fusion and wide-read batching. They load block weights one block
+at a time, so they validate execution of all 40 blocks but not fully
+resident all-block model memory.
 
 Other validated properties:
 

@@ -1,4 +1,5 @@
 import Core
+import Darwin
 import Foundation
 import MetalBackend
 import Mistral5Nano
@@ -15,6 +16,8 @@ public struct Mistral5NanoRunReport: Codable, Sendable {
     public let decodeSeconds: Double
     public let decodeTokensPerSecond: Double
     public let generatedText: String
+    public let residentBytes: UInt64?
+    public let maxResidentBytes: UInt64?
 }
 
 public enum Mistral5NanoRunCommand {
@@ -168,6 +171,7 @@ public enum Mistral5NanoRunCommand {
             }
         }
         let decodeSeconds = Date().timeIntervalSince(decodeStart)
+        let memory = currentMemory()
         let report = Mistral5NanoRunReport(
             rank: Int(rank.rawValue),
             promptTokens: promptTokens.count,
@@ -178,9 +182,33 @@ public enum Mistral5NanoRunCommand {
             decodeSeconds: decodeSeconds,
             decodeTokensPerSecond: decodeSeconds > 0
                 ? Double(generated.count) / decodeSeconds : 0,
-            generatedText: try tokenizer.decode(ids: generated))
+            generatedText: try tokenizer.decode(ids: generated),
+            residentBytes: memory.current,
+            maxResidentBytes: memory.maximum)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         print(String(decoding: try encoder.encode(report), as: UTF8.self))
+    }
+
+    private static func currentMemory() -> (current: UInt64?, maximum: UInt64?) {
+        var info = mach_task_basic_info_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<mach_task_basic_info_data_t>.size
+                / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(
+                to: integer_t.self, capacity: Int(count)
+            ) { rebound in
+                task_info(
+                    mach_task_self_,
+                    task_flavor_t(MACH_TASK_BASIC_INFO),
+                    rebound, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return (nil, nil) }
+        return (
+            UInt64(info.resident_size),
+            UInt64(info.resident_size_max)
+        )
     }
 }
