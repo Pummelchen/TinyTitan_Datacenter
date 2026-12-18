@@ -127,6 +127,11 @@ public final class Mistral5NanoModel {
     }
 
     public func forward(token: Int) throws -> [Float] {
+        let streams = try advanceStreams(token: token)
+        return try outputLogits(streams: streams)
+    }
+
+    private func advanceStreams(token: Int) throws -> Data {
         let localEmbedding = try Mistral5NanoEmbedding.localEmbedding(
             token: token, weights: topLevel.embedding)
         let embedding = try collectives.allReduce(
@@ -144,13 +149,17 @@ public final class Mistral5NanoModel {
                 streams: streams, position: position, weights: weights[index],
                 collectives: collectives, expertRecordAt: recordProvider)
         }
+        processedTokens += 1
+        return streams
+    }
+
+    private func outputLogits(streams: Data) throws -> [Float] {
         let hidden = try finalReadout.read(
             streams: streams, readLogit: topLevel.finalReadLogit,
             normWeight: topLevel.finalNorm)
         let localLogits = try lmHead.localLogits(
             hidden: hidden, weights: topLevel.lmHead)
         let logits = try collectives.allGatherLogits(localLogits)
-        processedTokens += 1
         return logits
     }
 
@@ -158,10 +167,11 @@ public final class Mistral5NanoModel {
         guard !tokens.isEmpty else {
             throw Mistral5NanoMetalError.invalidBuffer("prefill requires at least one token")
         }
-        var logits: [Float] = []
+        var streams = Data()
         for token in tokens {
-            logits = try forward(token: token)
+            streams = try advanceStreams(token: token)
         }
+        let logits = try outputLogits(streams: streams)
         return logits
     }
 

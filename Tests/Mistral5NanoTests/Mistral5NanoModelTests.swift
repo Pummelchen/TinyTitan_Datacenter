@@ -77,6 +77,43 @@ final class Mistral5NanoModelTests: XCTestCase {
         XCTAssertEqual(model.processedTokens, 2)
     }
 
+    func testPrefillMatchesSequentialForwardLogits() throws {
+        let context = try MetalContext()
+        let blocks = [
+            Mistral5NanoModelGeometry.Block(
+                block: 0, mixer: .gdp, ffn: .dense, sublayers: [0, 1]),
+            Mistral5NanoModelGeometry.Block(
+                block: 3, mixer: .sparseMQA, ffn: .moe, sublayers: [5, 6]),
+        ]
+        let makeModel = {
+            try Mistral5NanoModel(
+                blocks: blocks,
+                weights: [self.makeGDPDenseWeights(), self.makeSparseMoEWeights()],
+                topLevel: Mistral5NanoTopLevelWeights(
+                    embedding: Mistral5NanoEmbeddingWeights(
+                        weightBF16: Data(count: 4 * 3072 * 2),
+                        localStart: 0, localRows: 4),
+                    lmHead: Mistral5NanoLMHeadWeights(
+                        weightBF16: Data(count: 4 * 3072 * 2),
+                        localStart: 0, localRows: 4),
+                    finalNorm: Data(count: 3072 * 2),
+                    finalReadLogit: Data(count: 6)),
+                collectives: FakeCollectives(), context: context,
+                expertRecordAt: { _, _ in
+                    Data(count: Int(Mistral5NanoLayout.expertRecordBytes))
+                })
+        }
+        let prefillModel = try makeModel()
+        let sequentialModel = try makeModel()
+        let prefilled = try prefillModel.prefill(tokens: [0, 1, 2])
+        _ = try sequentialModel.forward(token: 0)
+        _ = try sequentialModel.forward(token: 1)
+        let sequential = try sequentialModel.forward(token: 2)
+        XCTAssertEqual(prefilled, sequential)
+        XCTAssertEqual(prefillModel.processedTokens, 3)
+        XCTAssertEqual(sequentialModel.processedTokens, 3)
+    }
+
     func testFourRankTwoBlockModelOverInProcessRing() throws {
         let digest = Digest.sha256(Data("mistral-model-ring".utf8))
         let next = (0..<4).map { _ in ModelRingChannel() }

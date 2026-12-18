@@ -138,10 +138,7 @@ public enum Mistral5NanoRunCommand {
             })
 
         let prefillStart = Date()
-        var logits: [Float] = []
-        for token in promptTokens {
-            logits = try model.forward(token: token)
-        }
+        var logits = try model.prefill(tokens: promptTokens)
         let prefillSeconds = Date().timeIntervalSince(prefillStart)
         var generated: [Int] = []
         let decodeStart = Date()
