@@ -904,3 +904,9 @@ deployment decision is made.
   and produces the same changed token at index 21, so it was reverted. Exact
   preservation of the old stream requires a parallel GPU router with GPU
   weight normalization.
+- 2026-12-18: pooled persistent GPU scratch for the wide residual, BF16 linear,
+  GDP prepare/delta and attention, shared/dense FFN, routed down/up, and
+  RMSNorm paths. The no-FFN GDP probe fell from 1.53 ms to 1.24 ms per block;
+  canonical physical decode rose from 5.76 to 6.32 tok/s and prefill fell from
+  4.79 to 4.57 s. Fixed-expert local steady state is ~0.121 s/token while the
+  file-backed path remains ~0.189 s/token due to exposed expert fetch.

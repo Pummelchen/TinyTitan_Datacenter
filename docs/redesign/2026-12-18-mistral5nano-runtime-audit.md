@@ -122,7 +122,7 @@ It also reports `generatedTokenIDs` for exact cross-rank comparison.
 
 Current automated checks:
 
-- `Mistral5NanoTests`: 73 run, 17 environment-gated skips, 0 failures
+- `Mistral5NanoTests`: 74 run, 18 environment-gated skips, 0 failures
 - `PackageTests`: 36 run, 0 failures (including the 12 Mistral package tests)
 - combined Mistral/package coverage: all non-gated tests pass
 
@@ -155,6 +155,22 @@ Latest CPU-router physical run (commit `7d1ad41f`, `--expert-cache-slots 1`):
   (5.61 tok/s), so it was reverted. Exact preservation of the old stream
   while keeping the speedup requires a parallel GPU router with GPU weight
   normalization.
+
+Latest scratch-pooling physical run (commit `6e0e21c0`, `--expert-cache-slots 1`):
+
+- canonical 26-token prompt, 64 generated tokens, file KV:
+  prefill **4.57 s**, decode **6.32 tok/s** on every rank
+- all four ranks returned identical generated token IDs; peak resident
+  memory 2.48–2.92 GiB per rank
+- local full model: **0.189 s/token** file-backed and **0.121 s/token** with
+  fixed in-memory experts
+- persistent wide-residual, BF16 linear, GDP prepare/delta, GDP attention,
+  shared/dense FFN, routed down/up, and RMSNorm scratch buffers removed
+  per-layer buffer allocation; the no-FFN GDP probe improved from 1.53 ms to
+  1.24 ms per block
+- expert prefetch worker sweep at the faster compute point still favored four
+  workers; expert caches of 2–64 slots remained slower than one slot, so the
+  cache policy is unchanged
 
 Historical four-rank ring evidence after the Qwen transfer work:
 
@@ -260,7 +276,7 @@ bytes from each rank. All four ranks must report identical generated token IDs.
 
 The `run-mistral` binary is staged separately at
 `~/Downloads/TTDD/mistral-run/ttdd` on all four nodes (SHA-256
-`586340ed6b3cb32a95454ad59843af318a643a4bae7b71badff5d12939b713ae`).
+`bd2e7d2a7636484aad816a6d9a4c834998987ab3e73b238c598394906a639782`).
 For an audit-only high-position decode, add
 `--audit-seed-position 1048575`; this seeds the full 262,144-row per-rank
 indexer/KV boundary and returns one greedy token.
