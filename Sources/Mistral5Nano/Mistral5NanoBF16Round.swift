@@ -78,22 +78,6 @@ public final class Mistral5NanoBF16RoundKernel {
         encoder.endEncoding()
     }
 
-    public func encodeAllocated(
-        input: MTLBuffer, count: Int, command: MTLCommandBuffer
-    ) throws -> MTLBuffer {
-        guard count > 0,
-            let output = device.makeBuffer(
-                length: count * MemoryLayout<Float>.stride,
-                options: .storageModeShared)
-        else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "cannot allocate BF16 widen output")
-        }
-        try encode(
-            input: input, output: output, count: count, command: command)
-        return output
-    }
-
     private func makeBuffer(_ values: [Float]) -> MTLBuffer {
         values.withUnsafeBytes { raw in
             device.makeBuffer(
@@ -164,6 +148,22 @@ public final class Mistral5NanoBF16WidenKernel {
             MTLSize(width: (count + 63) / 64, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
         encoder.endEncoding()
+    }
+
+    public func encodeAllocated(
+        input: MTLBuffer, count: Int, command: MTLCommandBuffer
+    ) throws -> MTLBuffer {
+        guard count > 0,
+            let output = device.makeBuffer(
+                length: count * MemoryLayout<Float>.stride,
+                options: .storageModeShared)
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate BF16 widen output")
+        }
+        try encode(
+            input: input, output: output, count: count, command: command)
+        return output
     }
 
     private static let shaderSource = """
