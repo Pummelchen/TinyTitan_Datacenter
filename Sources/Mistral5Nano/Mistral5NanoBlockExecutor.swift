@@ -106,6 +106,13 @@ public final class Mistral5NanoBlockExecutor {
         )?
         let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
             [self] input, shortcut in
+            let delayDown = ProcessInfo.processInfo.environment[
+                "MISTRAL5NANO_DOWN_AFTER_ATTN"] == "1"
+            var moeStart: (
+                weights: Mistral5NanoMoEFFNWeights,
+                shortcut: [Float],
+                ffn: Mistral5NanoMoEFFN
+            )?
             if let shortcut,
                 case .moe(let moeWeights) = weights.ffn,
                 let moeFFN = self.moeFFN
@@ -113,20 +120,24 @@ public final class Mistral5NanoBlockExecutor {
                 let routing = try moeFFN.routing(
                     weights: moeWeights, shortcut: shortcut)
                 prefetch.start(ids: routing.expertIDs, recordAt: expertRecordAt)
-                let down = try moeFFN.startDown(
-                    weights: moeWeights, shortcut: shortcut)
-                moePrepared = (routing, prefetch, down)
+                moeStart = (moeWeights, shortcut, moeFFN)
+                if !delayDown {
+                    let down = try moeFFN.startDown(
+                        weights: moeWeights, shortcut: shortcut)
+                    moePrepared = (routing, prefetch, down)
+                } else {
+                    moePrepared = (routing, prefetch, nil)
+                }
             }
+            let local: [Float]
             switch weights.attention {
             case .gdp(let attentionWeights):
                 guard let gdpAttention = self.gdpAttention else {
                     throw Mistral5NanoMetalError.invalidBuffer(
                         "GDP weights loaded into a non-GDP block")
                 }
-                let local = try gdpAttention.decode(
+                local = try gdpAttention.decode(
                     input: input, weights: attentionWeights)
-                return try collectives.allReduce(
-                    local, layer: layer, phase: .attention)
             case .sparse(let attentionWeights):
                 guard let sparseAttention = self.sparseAttention else {
                     throw Mistral5NanoMetalError.invalidBuffer(
@@ -155,11 +166,16 @@ public final class Mistral5NanoBlockExecutor {
                 let combined = try Mistral5NanoLSECombine.combine(
                     outputs: partials.map(\.attended),
                     lseValues: partials.map(\.lse), headDim: 256)
-                let local = try sparseAttention.applyOutputProjection(
+                local = try sparseAttention.applyOutputProjection(
                     attended: combined, weights: attentionWeights)
-                return try collectives.allReduce(
-                    local, layer: layer, phase: .attention)
             }
+            if delayDown, let moeStart, let prepared = moePrepared {
+                let down = try moeStart.ffn.startDown(
+                    weights: moeStart.weights, shortcut: moeStart.shortcut)
+                moePrepared = (prepared.routing, prepared.prefetch, down)
+            }
+            return try collectives.allReduce(
+                local, layer: layer, phase: .attention)
         }
 
         let ffnUpdate: (([Float], [Float]?) throws -> [Float])?
