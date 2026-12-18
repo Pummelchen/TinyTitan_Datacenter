@@ -81,6 +81,7 @@ public final class Mistral5NanoModel {
     private let finalReadout: Mistral5NanoFinalReadout
     private let lmHead: Mistral5NanoLMHead
     private let embeddingBatchTokens: Int
+    private let layerBatchTokens: Int
     private let contextLimit: Int
     private let expertRecordAt: (Int, Int) throws -> Data
 
@@ -92,6 +93,7 @@ public final class Mistral5NanoModel {
         context: MetalContext? = nil,
         kvCacheDirectory: URL? = nil,
         embeddingBatchTokens: Int = 64,
+        layerBatchTokens: Int = 16,
         contextLimit: Int = Mistral5NanoModelGeometry.contextLength,
         expertRecordAt: @escaping (Int, Int) throws -> Data = { _, _ in
             throw Mistral5NanoMetalError.invalidBuffer(
@@ -105,6 +107,10 @@ public final class Mistral5NanoModel {
         guard embeddingBatchTokens > 0 else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "embedding batch size must be positive")
+        }
+        guard layerBatchTokens > 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "layer batch size must be positive")
         }
         guard contextLimit > 0 else {
             throw Mistral5NanoMetalError.invalidBuffer(
@@ -123,6 +129,7 @@ public final class Mistral5NanoModel {
         self.topLevel = topLevel
         self.collectives = collectives
         self.embeddingBatchTokens = embeddingBatchTokens
+        self.layerBatchTokens = layerBatchTokens
         self.contextLimit = contextLimit
         self.expertRecordAt = expertRecordAt
         let resolvedContext: MetalContext
@@ -197,8 +204,46 @@ public final class Mistral5NanoModel {
         return streams
     }
 
+    private func advanceStreamsBatch(embeddings: [[Float]]) throws -> [Data] {
+        guard !embeddings.isEmpty else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "empty prefill batch")
+        }
+        guard embeddings.count <= contextLimit - processedTokens else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "model context length exceeded")
+        }
+        let count = embeddings.count
+        let startPosition = processedTokens
+        var streams: [Data] = []
+        streams.reserveCapacity(count)
+        for embedding in embeddings {
+            guard embedding.count == Mistral5NanoModelGeometry.hiddenSize else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "embedding must have 3072 elements")
+            }
+            let bits = embedding.map { BF16.fromFloat($0) }
+            let data = bits.withUnsafeBytes { Data($0) }
+            streams.append(
+                try Mistral5NanoResidualInitialization.initialStreams(
+                    embeddingBF16: data))
+        }
+        let positions = (0..<count).map { startPosition + $0 }
+        for (index, block) in blocks.enumerated() {
+            let recordProvider: (Int) throws -> Data = { expert in
+                try self.expertRecordAt(block.block, expert)
+            }
+            streams = try executors[index].forwardBatch(
+                streams: streams, positions: positions,
+                weights: weights[index], collectives: collectives,
+                expertRecordAt: recordProvider)
+        }
+        processedTokens += count
+        return streams
+    }
+
     private func prefillStreams(tokens: [Int]) throws -> Data {
-        let batchTokens = embeddingBatchTokens
+        let batchTokens = min(embeddingBatchTokens, layerBatchTokens)
         guard tokens.count
             <= contextLimit - processedTokens
         else {
@@ -223,12 +268,15 @@ public final class Mistral5NanoModel {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "batched embedding all-reduce changed payload size")
             }
+            var batchEmbeddings: [[Float]] = []
+            batchEmbeddings.reserveCapacity(count)
             for offset in 0..<count {
                 let base = offset * Mistral5NanoModelGeometry.hiddenSize
-                let embedding = Array(
-                    embeddings[base..<(base + Mistral5NanoModelGeometry.hiddenSize)])
-                streams = try advanceStreams(embedding: embedding)
+                batchEmbeddings.append(Array(
+                    embeddings[base..<(base + Mistral5NanoModelGeometry.hiddenSize)]))
             }
+            let outputs = try advanceStreamsBatch(embeddings: batchEmbeddings)
+            streams = outputs.last!
             start = end
         }
         return streams

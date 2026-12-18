@@ -37,6 +37,58 @@ public final class Mistral5NanoDecoderBlock {
         self.wide = try Mistral5NanoWideResidualKernel(context: context)
     }
 
+    public func readInputs(
+        streams: Data,
+        attention: Mistral5NanoWideConnectionWeights,
+        shortcut: Mistral5NanoWideReadWeights? = nil
+    ) throws -> (mixer: [Float], shortcut: [Float]?) {
+        let eps = Float(Mistral5NanoModelGeometry.rmsNormEps)
+        if let shortcut {
+            let reads = try wide.readBatch(
+                streams: streams,
+                requests: [
+                    (attention.read.readLogit, attention.read.normWeight),
+                    (shortcut.readLogit, shortcut.normWeight),
+                ], eps: eps)
+            return (decode(reads[0]), decode(reads[1]))
+        }
+        let mixer = decode(try wide.read(
+            streams: streams, readLogit: attention.read.readLogit,
+            normWeight: attention.read.normWeight, eps: eps))
+        return (mixer, nil)
+    }
+
+    public func writeAttentionAndReadFFN(
+        streams: Data,
+        update: [Float],
+        attention: Mistral5NanoWideConnectionWeights,
+        ffn: Mistral5NanoWideConnectionWeights
+    ) throws -> (streams: Data, normed: [Float]) {
+        let maxForget = Float(Mistral5NanoModelGeometry.wideResidualMaxForget)
+        let eps = Float(Mistral5NanoModelGeometry.rmsNormEps)
+        let after = try wide.writeAndRead(
+            streams: streams, update: encode(update),
+            writeLogit: attention.writeLogit,
+            retentionLogit: attention.retentionLogit,
+            readLogit: ffn.read.readLogit,
+            normWeight: ffn.read.normWeight,
+            eps: eps, maxForget: maxForget)
+        return (after.streams, decode(after.normed))
+    }
+
+    public func writeUpdate(
+        streams: Data,
+        update: [Float],
+        connection: Mistral5NanoWideConnectionWeights
+    ) throws -> Data {
+        let maxForget = Float(Mistral5NanoModelGeometry.wideResidualMaxForget)
+        return try wide.write(
+            streams: streams, update: encode(update),
+            writeLogit: connection.writeLogit,
+            retentionLogit: connection.retentionLogit,
+            maxForget: maxForget)
+    }
+
     public func forward(
         streams: Data,
         attention: Mistral5NanoWideConnectionWeights,
@@ -56,52 +108,25 @@ public final class Mistral5NanoDecoderBlock {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "FFN connection requires an FFN update callback")
         }
-        let maxForget = Float(Mistral5NanoModelGeometry.wideResidualMaxForget)
-        let eps = Float(Mistral5NanoModelGeometry.rmsNormEps)
+        let inputs = try readInputs(
+            streams: streams, attention: attention, shortcut: shortcut)
 
-        let mixerInput: [Float]
-        let shortcutInput: [Float]?
-        if let shortcut {
-            let reads = try wide.readBatch(
-                streams: streams,
-                requests: [
-                    (attention.read.readLogit, attention.read.normWeight),
-                    (shortcut.readLogit, shortcut.normWeight),
-                ], eps: eps)
-            mixerInput = decode(reads[0])
-            shortcutInput = decode(reads[1])
-        } else {
-            mixerInput = decode(try wide.read(
-                streams: streams, readLogit: attention.read.readLogit,
-                normWeight: attention.read.normWeight, eps: eps))
-            shortcutInput = nil
-        }
-
-        let attentionUpdateValues = try attentionUpdate(mixerInput, shortcutInput)
-        let attentionUpdateData = encode(attentionUpdateValues)
+        let attentionUpdateValues = try attentionUpdate(
+            inputs.mixer, inputs.shortcut)
         guard let ffn, let ffnUpdate else {
-            return try wide.write(
-                streams: streams, update: attentionUpdateData,
-                writeLogit: attention.writeLogit,
-                retentionLogit: attention.retentionLogit,
-                maxForget: maxForget)
+            return try writeUpdate(
+                streams: streams, update: attentionUpdateValues,
+                connection: attention)
         }
 
-        let afterAttention = try wide.writeAndRead(
-            streams: streams, update: attentionUpdateData,
-            writeLogit: attention.writeLogit,
-            retentionLogit: attention.retentionLogit,
-            readLogit: ffn.read.readLogit,
-            normWeight: ffn.read.normWeight,
-            eps: eps, maxForget: maxForget)
-        let ffnInput = decode(afterAttention.normed)
-        let ffnUpdateValues = try ffnUpdate(ffnInput, shortcutInput)
-        return try wide.write(
+        let afterAttention = try writeAttentionAndReadFFN(
+            streams: streams, update: attentionUpdateValues,
+            attention: attention, ffn: ffn)
+        let ffnUpdateValues = try ffnUpdate(
+            afterAttention.normed, inputs.shortcut)
+        return try writeUpdate(
             streams: afterAttention.streams,
-            update: encode(ffnUpdateValues),
-            writeLogit: ffn.writeLogit,
-            retentionLogit: ffn.retentionLogit,
-            maxForget: maxForget)
+            update: ffnUpdateValues, connection: ffn)
     }
 
     private func encode(_ values: [Float]) -> Data {

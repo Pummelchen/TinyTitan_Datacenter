@@ -79,6 +79,35 @@ public final class Mistral5NanoMoEFFN {
         try routed.route(weights: weights.routed, shortcut: shortcut)
     }
 
+    public func local(
+        ffnInput: [Float], shortcut: [Float],
+        weights: Mistral5NanoMoEFFNWeights,
+        routing: Mistral5NanoRouterResult, records: [Data]
+    ) throws -> Mistral5NanoMoEFFNLocal {
+        let command = try routed.makeCommandBuffer()
+        let downBuffer = try routed.encodeDown(
+            weights: weights.routed, input: shortcut, command: command)
+        let sharedBuffer = try shared.encodeForward(
+            input: ffnInput, weights: weights.shared, command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription
+                    ?? "prepared MoE local command failed")
+        }
+        let latent = readFloats(
+            downBuffer,
+            count: Mistral5NanoModelGeometry.expertLatentSize)
+        let sharedHidden = readFloats(
+            sharedBuffer, count: Mistral5NanoModelGeometry.hiddenSize)
+        let routedLatent = try routed.routedExperts(
+            latent: latent, routing: routing, records: records)
+        return Mistral5NanoMoEFFNLocal(
+            routing: routing, routedLatent: routedLatent,
+            sharedHidden: sharedHidden)
+    }
+
     public func finish(
         routedLatentReduced: [Float], sharedHidden: [Float],
         weights: Mistral5NanoMoEFFNWeights
