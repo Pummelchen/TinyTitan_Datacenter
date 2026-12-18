@@ -368,8 +368,8 @@ deployment decision is made.
   40-block/28-MoE geometry, four-way 816 KiB expert records, per-node manifest
   identity, contained file paths, declared file sizes, tensor byte lengths,
   MXFP8 block-32 packing, non-overlapping ranges, and expert-block ranges. It
-  exposes zero-copy-style range reads for tensor shards and routed/MTP expert
-  records without loading the full package.
+  exposes bounded range reads for tensor shards and routed/MTP expert records
+  without loading the full package.
 - Four tests in `Mistral5NanoPackageReaderTests` passed on node1 from commit
   `67cc0a87`: valid synthetic fast package tensor/expert reads, invalid expert
   record geometry, declared file-size mismatch, and out-of-file tensor range.
