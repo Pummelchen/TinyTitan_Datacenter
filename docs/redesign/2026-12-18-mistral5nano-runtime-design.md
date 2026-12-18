@@ -497,3 +497,9 @@ deployment decision is made.
   partial. Tests compare a four-token sequence with selected-row attention to a
   CPU reference. Thirty-five Mistral tests passed on node1 at commit
   `21602ed4`.
+- 2026-12-18: `Mistral5NanoSparseMQA` now composes the local sparse-MQA path:
+  indexer preparation, indexer key-cache append, exact top-k selection over the
+  current cache, KV append, sparse attention, and local output projection. Top-k
+  is clamped to the current visible token count. The test verifies composition
+  against a reference indexer + sparse-attention sequence. Thirty-six Mistral
+  tests passed on node1 at commit `2ada8c85`.
