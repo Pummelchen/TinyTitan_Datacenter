@@ -1,0 +1,222 @@
+import Foundation
+import Metal
+import Package
+
+public enum Mistral5NanoMetalError: Error, CustomStringConvertible, Sendable {
+    case noDevice
+    case invalidBuffer(String)
+    case commandFailed(String)
+    case missingFunction(String)
+    case shaderCompilation(String)
+
+    public var description: String {
+        switch self {
+        case .noDevice:
+            return "no Metal device available"
+        case .invalidBuffer(let message):
+            return "invalid Metal buffer: \(message)"
+        case .commandFailed(let message):
+            return "Metal command failed: \(message)"
+        case .missingFunction(let name):
+            return "Metal function not found: \(name)"
+        case .shaderCompilation(let message):
+            return "Metal shader compilation failed: \(message)"
+        }
+    }
+}
+
+/// Standalone Metal execution of one native-MXFP4 expert record.
+///
+/// Input is the MoE latent vector (768 floats). The kernel runs:
+/// `w1` (1024×768) -> clamped squared ReLU -> `w2` (768×1024).
+/// The two projections are separate command buffers in this first correctness
+/// pass; this is intentionally not the final latency-optimized schedule.
+public final class Mistral5NanoExpertKernel {
+    private let device: MTLDevice
+    private let queue: MTLCommandQueue
+    private let w1Pipeline: MTLComputePipelineState
+    private let w2Pipeline: MTLComputePipelineState
+
+    public init() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw Mistral5NanoMetalError.noDevice
+        }
+        guard let queue = device.makeCommandQueue() else {
+            throw Mistral5NanoMetalError.noDevice
+        }
+        let library: MTLLibrary
+        do {
+            library = try device.makeLibrary(source: Self.shaderSource, options: nil)
+        } catch {
+            throw Mistral5NanoMetalError.shaderCompilation("\(error)")
+        }
+        self.device = device
+        self.queue = queue
+        self.w1Pipeline = try Self.makePipeline(
+            device: device, library: library, name: "mxfp4_w1_activation")
+        self.w2Pipeline = try Self.makePipeline(
+            device: device, library: library, name: "mxfp4_w2")
+    }
+
+    public func forward(record: Data, input: [Float]) throws -> [Float] {
+        guard record.count == Int(Mistral5NanoLayout.expertRecordBytes) else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "expert record has \(record.count) bytes")
+        }
+        guard input.count == Mistral5NanoExpertWeights.w1Columns else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "input has \(input.count) elements, expected \(Mistral5NanoExpertWeights.w1Columns)")
+        }
+        let recordBuffer = makeBuffer(record)
+        let inputBuffer = makeBuffer(input)
+        guard let intermediateBuffer = device.makeBuffer(
+            length: Mistral5NanoExpertWeights.w1Rows * MemoryLayout<Float>.stride,
+            options: .storageModeShared),
+            let outputBuffer = device.makeBuffer(
+                length: Mistral5NanoExpertWeights.w2Rows * MemoryLayout<Float>.stride,
+                options: .storageModeShared)
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("cannot allocate working buffers")
+        }
+
+        try encode(
+            pipeline: w1Pipeline,
+            record: recordBuffer,
+            input: inputBuffer,
+            output: intermediateBuffer,
+            rows: Mistral5NanoExpertWeights.w1Rows)
+        try encode(
+            pipeline: w2Pipeline,
+            record: recordBuffer,
+            input: intermediateBuffer,
+            output: outputBuffer,
+            rows: Mistral5NanoExpertWeights.w2Rows)
+        let pointer = outputBuffer.contents().bindMemory(
+            to: Float.self, capacity: Mistral5NanoExpertWeights.w2Rows)
+        return Array(UnsafeBufferPointer(start: pointer, count: Mistral5NanoExpertWeights.w2Rows))
+    }
+
+    private func makeBuffer(_ data: Data) -> MTLBuffer {
+        data.withUnsafeBytes { raw in
+            device.makeBuffer(
+                bytes: raw.baseAddress!,
+                length: raw.count,
+                options: .storageModeShared
+            )!
+        }
+    }
+
+    private func makeBuffer(_ values: [Float]) -> MTLBuffer {
+        values.withUnsafeBytes { raw in
+            device.makeBuffer(
+                bytes: raw.baseAddress!,
+                length: raw.count,
+                options: .storageModeShared
+            )!
+        }
+    }
+
+    private func encode(
+        pipeline: MTLComputePipelineState,
+        record: MTLBuffer,
+        input: MTLBuffer,
+        output: MTLBuffer,
+        rows: Int
+    ) throws {
+        guard let command = queue.makeCommandBuffer(),
+            let encoder = command.makeComputeCommandEncoder()
+        else {
+            throw Mistral5NanoMetalError.commandFailed("cannot create command buffer")
+        }
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(record, offset: 0, index: 0)
+        encoder.setBuffer(input, offset: 0, index: 1)
+        encoder.setBuffer(output, offset: 0, index: 2)
+        let threadsPerGroup = MTLSize(width: 64, height: 1, depth: 1)
+        let groups = MTLSize(width: (rows + 63) / 64, height: 1, depth: 1)
+        encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threadsPerGroup)
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "unknown command status")
+        }
+    }
+
+    private static func makePipeline(
+        device: MTLDevice, library: MTLLibrary, name: String
+    ) throws -> MTLComputePipelineState {
+        guard let function = library.makeFunction(name: name) else {
+            throw Mistral5NanoMetalError.missingFunction(name)
+        }
+        do {
+            return try device.makeComputePipelineState(function: function)
+        } catch {
+            throw Mistral5NanoMetalError.commandFailed("\(error)")
+        }
+    }
+
+    private static let shaderSource = """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        inline float mxfp4_value(uint code) {
+            const float table[16] = {
+                0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+            };
+            return table[code & 15u];
+        }
+
+        inline float e8m0_scale(uchar exponent) {
+            return as_type<float>(uint(exponent) << 23);
+        }
+
+        kernel void mxfp4_w1_activation(
+            device const uchar* record [[buffer(0)]],
+            device const float* x [[buffer(1)]],
+            device float* y [[buffer(2)]],
+            uint row [[thread_position_in_grid]])
+        {
+            if (row >= 1024u) return;
+            const uint base = row * 24u * 17u;
+            float acc = 0.0f;
+            for (uint block = 0u; block < 24u; ++block) {
+                const uint offset = base + block * 17u;
+                const float scale = e8m0_scale(record[offset + 16u]);
+                const uint xBase = block * 32u;
+                for (uint j = 0u; j < 16u; ++j) {
+                    const uchar b = record[offset + j];
+                    acc = fma(mxfp4_value(uint(b & 15u)) * scale, x[xBase + j * 2u], acc);
+                    acc = fma(mxfp4_value(uint(b >> 4)) * scale, x[xBase + j * 2u + 1u], acc);
+                }
+            }
+            const float clamped = 16.0f * tanh(acc * (1.0f / 16.0f));
+            const float relu = max(0.0f, clamped);
+            y[row] = relu * relu;
+        }
+
+        kernel void mxfp4_w2(
+            device const uchar* record [[buffer(0)]],
+            device const float* x [[buffer(1)]],
+            device float* y [[buffer(2)]],
+            uint row [[thread_position_in_grid]])
+        {
+            if (row >= 768u) return;
+            const uint base = 417792u + row * 32u * 17u;
+            float acc = 0.0f;
+            for (uint block = 0u; block < 32u; ++block) {
+                const uint offset = base + block * 17u;
+                const float scale = e8m0_scale(record[offset + 16u]);
+                const uint xBase = block * 32u;
+                for (uint j = 0u; j < 16u; ++j) {
+                    const uchar b = record[offset + j];
+                    acc = fma(mxfp4_value(uint(b & 15u)) * scale, x[xBase + j * 2u], acc);
+                    acc = fma(mxfp4_value(uint(b >> 4)) * scale, x[xBase + j * 2u + 1u], acc);
+                }
+            }
+            y[row] = acc;
+        }
+        """
+}
