@@ -572,6 +572,70 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         XCTAssertGreaterThan(combinedSeconds, 0)
     }
 
+    func testActualGDPBlockComponentTimingWhenAvailable() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
+            let rankValue = environment["MISTRAL5NANO_RANK"],
+            let rank = Int(rankValue)
+        else {
+            throw XCTSkip("set MISTRAL5NANO_PACKAGE_ROOT and MISTRAL5NANO_RANK")
+        }
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: URL(fileURLWithPath: root), rank: rank)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let block = try XCTUnwrap(geometry.blocks.first { candidate in
+            if case .gdp = candidate.mixer, case .none = candidate.ffn {
+                return true
+            }
+            return false
+        })
+        let loader = Mistral5NanoBlockLoader(reader: reader)
+        let blockWeights = try loader.load(block: block)
+        guard case .gdp(let attentionWeights) = blockWeights.attention else {
+            XCTFail("expected a GDP block")
+            return
+        }
+        let streams = makeStreams()
+        let context = try MetalContext()
+        let decoder = try Mistral5NanoDecoderBlock(context: context)
+        let gdp = try Mistral5NanoGDPAttention(context: context)
+        let inputs = try decoder.readInputs(
+            streams: streams, attention: blockWeights.wide.attention,
+            shortcut: blockWeights.wide.shortcut)
+        let update = try gdp.decode(
+            input: inputs.mixer, weights: attentionWeights)
+        _ = try decoder.writeUpdate(
+            streams: streams, update: update,
+            connection: blockWeights.wide.attention)
+        let repetitions = 4
+        func average(_ body: () throws -> Void) rethrows -> Double {
+            let start = Date()
+            for _ in 0..<repetitions {
+                try body()
+            }
+            return Date().timeIntervalSince(start) / Double(repetitions)
+        }
+        let readSeconds = try average {
+            _ = try decoder.readInputs(
+                streams: streams, attention: blockWeights.wide.attention,
+                shortcut: blockWeights.wide.shortcut)
+        }
+        let attentionSeconds = try average {
+            _ = try gdp.decode(
+                input: inputs.mixer, weights: attentionWeights)
+        }
+        let writeSeconds = try average {
+            _ = try decoder.writeUpdate(
+                streams: streams, update: update,
+                connection: blockWeights.wide.attention)
+        }
+        print(
+            "MISTRAL_GDP_COMPONENT read=\(readSeconds) "
+                + "attention=\(attentionSeconds) write=\(writeSeconds) "
+                + "sum=\(readSeconds + attentionSeconds + writeSeconds)")
+        XCTAssertGreaterThan(attentionSeconds, 0)
+    }
+
     private func auditResidentBytes() -> UInt64? {
         var info = mach_task_basic_info_data_t()
         var count = mach_msg_type_number_t(
