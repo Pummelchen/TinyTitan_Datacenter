@@ -110,11 +110,11 @@ public final class Mistral5NanoBlockExecutor {
                 case .moe(let moeWeights) = weights.ffn,
                 let moeFFN = self.moeFFN
             {
+                let down = try moeFFN.startDown(
+                    weights: moeWeights, shortcut: shortcut)
                 let routing = try moeFFN.routing(
                     weights: moeWeights, shortcut: shortcut)
                 prefetch.start(ids: routing.expertIDs, recordAt: expertRecordAt)
-                let down = try moeFFN.startDown(
-                    weights: moeWeights, shortcut: shortcut)
                 let experts = moeFFN.startRoutedExperts(
                     weights: moeWeights, routing: routing,
                     records: { try prefetch.wait() }, down: down)
