@@ -710,3 +710,7 @@ deployment decision is made.
   for single experts and top-k W1/W2/reduce for routed experts. This removes
   two Metal waits per MoE layer. Expert CPU parity tests pass; the 40-block
   real depth probe improved from 2.80 s to 2.50 s.
+- 2026-12-18: MoE gate and down projections now share one batched GEMV command
+  buffer because both consume the shortcut input. Routing and latent outputs
+  match the separate projection paths; gate, router, routed-MoE, and MoE FFN
+  tests pass.
