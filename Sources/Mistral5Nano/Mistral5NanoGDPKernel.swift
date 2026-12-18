@@ -145,6 +145,34 @@ public final class Mistral5NanoGDPKernel {
         aLogBF16: Data, dtBiasBF16: Data,
         state: MTLBuffer
     ) throws -> [Float] {
+        guard let command = queue.makeCommandBuffer() else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate GDP prepare/delta command")
+        }
+        let yBuffer = try encodePrepareAndDelta(
+            qConv: makeBuffer(qConv), kConv: makeBuffer(kConv),
+            vConv: makeBuffer(vConv),
+            decayLogits: makeBuffer(decayLogits),
+            betaLogits: makeBuffer(betaLogits),
+            aLogBF16: aLogBF16, dtBiasBF16: dtBiasBF16,
+            state: state, command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "GDP delta command failed")
+        }
+        return readFloats(yBuffer, count: Mistral5NanoModelGeometry.gdpVHeads
+            / Mistral5NanoModelGeometry.ranks
+            * Mistral5NanoModelGeometry.gdpVHeadDim)
+    }
+
+    public func encodePrepareAndDelta(
+        qConv: MTLBuffer, kConv: MTLBuffer, vConv: MTLBuffer,
+        decayLogits: MTLBuffer, betaLogits: MTLBuffer,
+        aLogBF16: Data, dtBiasBF16: Data,
+        state: MTLBuffer, command: MTLCommandBuffer
+    ) throws -> MTLBuffer {
         let keyHeads = Mistral5NanoModelGeometry.gdpQKHeads
             / Mistral5NanoModelGeometry.ranks
         let valueHeads = Mistral5NanoModelGeometry.gdpVHeads
@@ -153,11 +181,14 @@ public final class Mistral5NanoGDPKernel {
         let valueDim = Mistral5NanoModelGeometry.gdpVHeadDim
         let householders = Mistral5NanoModelGeometry.gdpHouseholderCount
         guard keyHeads == valueHeads,
-            qConv.count == keyHeads * keyDim,
-            kConv.count == keyHeads * householders * keyDim,
-            vConv.count == valueHeads * householders * valueDim,
-            decayLogits.count == valueHeads,
-            betaLogits.count == valueHeads * householders,
+            qConv.length >= keyHeads * keyDim * MemoryLayout<Float>.stride,
+            kConv.length
+                >= keyHeads * householders * keyDim * MemoryLayout<Float>.stride,
+            vConv.length
+                >= valueHeads * householders * valueDim * MemoryLayout<Float>.stride,
+            decayLogits.length >= valueHeads * MemoryLayout<Float>.stride,
+            betaLogits.length
+                >= valueHeads * householders * MemoryLayout<Float>.stride,
             aLogBF16.count == valueHeads * 2,
             dtBiasBF16.count == valueHeads * 2,
             state.length
@@ -166,19 +197,16 @@ public final class Mistral5NanoGDPKernel {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "invalid GDP prepare/delta inputs")
         }
-        let qConvBuffer = makeBuffer(qConv)
-        let kConvBuffer = makeBuffer(kConv)
-        let vConvBuffer = makeBuffer(vConv)
-        let decayLogitBuffer = makeBuffer(decayLogits)
-        let betaLogitBuffer = makeBuffer(betaLogits)
         let aLogBuffer = makeBuffer(aLogBF16)
         let dtBiasBuffer = makeBuffer(dtBiasBF16)
         guard let queryBuffer = device.makeBuffer(
-            length: qConv.count * 4, options: .storageModeShared),
+            length: keyHeads * keyDim * 4, options: .storageModeShared),
             let keysBuffer = device.makeBuffer(
-                length: kConv.count * 4, options: .storageModeShared),
+                length: keyHeads * householders * keyDim * 4,
+                options: .storageModeShared),
             let valuesBuffer = device.makeBuffer(
-                length: vConv.count * 4, options: .storageModeShared),
+                length: valueHeads * householders * valueDim * 4,
+                options: .storageModeShared),
             let decayBuffer = device.makeBuffer(
                 length: valueHeads * householders * 4, options: .storageModeShared),
             let betaBuffer = device.makeBuffer(
@@ -187,7 +215,6 @@ public final class Mistral5NanoGDPKernel {
                 length: valueHeads * keyDim * 4, options: .storageModeShared),
             let yBuffer = device.makeBuffer(
                 length: valueHeads * valueDim * 4, options: .storageModeShared),
-            let command = queue.makeCommandBuffer(),
             let encoder = command.makeComputeCommandEncoder()
         else {
             throw Mistral5NanoMetalError.invalidBuffer(
@@ -195,29 +222,29 @@ public final class Mistral5NanoGDPKernel {
         }
         memset(zeroQueryBuffer.contents(), 0, zeroQueryBuffer.length)
         encoder.setComputePipelineState(normQPipeline)
-        encoder.setBuffer(qConvBuffer, offset: 0, index: 0)
+        encoder.setBuffer(qConv, offset: 0, index: 0)
         encoder.setBuffer(queryBuffer, offset: 0, index: 1)
         encoder.dispatchThreads(
             MTLSize(width: keyHeads, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
 
         encoder.setComputePipelineState(normKPipeline)
-        encoder.setBuffer(kConvBuffer, offset: 0, index: 0)
+        encoder.setBuffer(kConv, offset: 0, index: 0)
         encoder.setBuffer(keysBuffer, offset: 0, index: 1)
         encoder.dispatchThreads(
             MTLSize(width: keyHeads * householders, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
 
         encoder.setComputePipelineState(reorderVPipeline)
-        encoder.setBuffer(vConvBuffer, offset: 0, index: 0)
+        encoder.setBuffer(vConv, offset: 0, index: 0)
         encoder.setBuffer(valuesBuffer, offset: 0, index: 1)
         encoder.dispatchThreads(
             MTLSize(width: valueHeads * householders, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
 
         encoder.setComputePipelineState(gatesPipeline)
-        encoder.setBuffer(decayLogitBuffer, offset: 0, index: 0)
-        encoder.setBuffer(betaLogitBuffer, offset: 0, index: 1)
+        encoder.setBuffer(decayLogits, offset: 0, index: 0)
+        encoder.setBuffer(betaLogits, offset: 0, index: 1)
         encoder.setBuffer(aLogBuffer, offset: 0, index: 2)
         encoder.setBuffer(dtBiasBuffer, offset: 0, index: 3)
         encoder.setBuffer(decayBuffer, offset: 0, index: 4)
@@ -247,13 +274,7 @@ public final class Mistral5NanoGDPKernel {
                 throw Mistral5NanoMetalError.commandFailed("\(error)")
             }
         }
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "GDP delta command failed")
-        }
-        return readFloats(yBuffer, count: valueHeads * valueDim)
+        return yBuffer
     }
 
     public func gatedNorm(
@@ -289,9 +310,27 @@ public final class Mistral5NanoGDPKernel {
         }
         let yBuffer = makeBuffer(y)
         let gateBuffer = makeBuffer(gate)
+        return try encodeGatedNorm(
+            yBuffer: yBuffer, gateBuffer: gateBuffer,
+            weightBF16: weightBF16, eps: eps, command: command)
+    }
+
+    public func encodeGatedNorm(
+        yBuffer: MTLBuffer, gateBuffer: MTLBuffer,
+        weightBF16: Data, eps: Float, command: MTLCommandBuffer
+    ) throws -> MTLBuffer {
+        let valueHeads = Mistral5NanoModelGeometry.gdpVHeads / Mistral5NanoModelGeometry.ranks
+        let headDim = Mistral5NanoModelGeometry.gdpVHeadDim
+        guard yBuffer.length >= valueHeads * headDim * MemoryLayout<Float>.stride,
+            gateBuffer.length >= valueHeads * headDim * MemoryLayout<Float>.stride,
+            weightBF16.count == valueHeads * headDim * 2
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "invalid GDP gated norm buffers")
+        }
         let weightBuffer = makeBuffer(weightBF16)
         guard let outputBuffer = device.makeBuffer(
-            length: y.count * 4, options: .storageModeShared),
+            length: valueHeads * headDim * 4, options: .storageModeShared),
             let encoder = command.makeComputeCommandEncoder()
         else {
             throw Mistral5NanoMetalError.invalidBuffer("cannot allocate GDP norm buffers")

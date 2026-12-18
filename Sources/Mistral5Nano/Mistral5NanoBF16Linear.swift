@@ -182,6 +182,37 @@ public final class Mistral5NanoBF16LinearKernel {
         }
     }
 
+    public func encodeGEMVBatch(
+        weights: [Data], input: [Float], rows: [Int],
+        command: MTLCommandBuffer
+    ) throws -> [MTLBuffer] {
+        guard !weights.isEmpty, weights.count == rows.count, !input.isEmpty else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batched encoded GEMV requires matching nonempty inputs")
+        }
+        let columns = input.count
+        let inputBuffer = try makeFloatBuffer(input)
+        var outputs: [MTLBuffer] = []
+        outputs.reserveCapacity(weights.count)
+        for index in 0..<weights.count {
+            guard rows[index] > 0,
+                weights[index].count
+                    == rows[index] * columns * MemoryLayout<UInt16>.stride
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "batched encoded GEMV weight \(index) has invalid shape")
+            }
+            let outputBuffer = try makeSharedBuffer(
+                length: rows[index] * MemoryLayout<Float>.stride)
+            try encodeGEMV(
+                weights: weights[index], inputBuffer: inputBuffer,
+                outputBuffer: outputBuffer, rows: rows[index],
+                columns: columns, command: command)
+            outputs.append(outputBuffer)
+        }
+        return outputs
+    }
+
     private func makeBuffer(_ data: Data) -> MTLBuffer {
         data.withUnsafeBytes { raw in
             context.device.makeBuffer(

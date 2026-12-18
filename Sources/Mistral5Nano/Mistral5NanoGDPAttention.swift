@@ -119,7 +119,8 @@ public final class Mistral5NanoGDPAttention {
         let vDim = localValueHeads * householders * valueDim
         let outDim = localValueHeads * valueDim
 
-        let projections = try linear.gemvBatch(
+        let command = try linear.makeCommandBuffer()
+        let projections = try linear.encodeGEMVBatch(
             weights: [
                 weights.wq, weights.wk, weights.wv, weights.woGate,
                 weights.wDecay, weights.wBeta,
@@ -128,30 +129,22 @@ public final class Mistral5NanoGDPAttention {
             rows: [
                 qDim, kDim, vDim, outDim,
                 localValueHeads, localValueHeads * householders,
-            ])
-        let qProjection = projections[0]
-        let kProjection = projections[1]
-        let vProjection = projections[2]
-        let gate = projections[3]
-        let decayLogits = projections[4]
-        let betaLogits = projections[5]
-
+            ],
+            command: command)
         let convolutions = try convolveBatch(
-            inputs: [qProjection, kProjection, vProjection],
+            inputs: Array(projections[0..<3]),
             states: [qConvState, kConvState, vConvState],
             weights: [weights.qConv, weights.kConv, weights.vConv],
-            channels: [qDim, kDim, vDim])
-        let qConv = convolutions[0]
-        let kConv = convolutions[1]
-        let vConv = convolutions[2]
-        let deltaOut = try gdp.prepareAndDelta(
-            qConv: qConv, kConv: kConv, vConv: vConv,
-            decayLogits: decayLogits, betaLogits: betaLogits,
-            aLogBF16: weights.aLog, dtBiasBF16: weights.dtBias,
-            state: recurrentState)
-        let command = try linear.makeCommandBuffer()
+            channels: [qDim, kDim, vDim], command: command)
+        let deltaBuffer = try gdp.encodePrepareAndDelta(
+            qConv: convolutions[0], kConv: convolutions[1],
+            vConv: convolutions[2], decayLogits: projections[4],
+            betaLogits: projections[5], aLogBF16: weights.aLog,
+            dtBiasBF16: weights.dtBias, state: recurrentState,
+            command: command)
         let normedBuffer = try gdp.encodeGatedNorm(
-            y: deltaOut, gate: gate, weightBF16: weights.oNorm,
+            yBuffer: deltaBuffer, gateBuffer: projections[3],
+            weightBF16: weights.oNorm,
             eps: Float(Mistral5NanoModelGeometry.rmsNormEps),
             command: command)
         let outputBuffer = try linear.makeSharedBuffer(
@@ -172,9 +165,9 @@ public final class Mistral5NanoGDPAttention {
     }
 
     private func convolveBatch(
-        inputs: [[Float]], states: [MTLBuffer], weights: [Data],
-        channels: [Int]
-    ) throws -> [[Float]] {
+        inputs: [MTLBuffer], states: [MTLBuffer], weights: [Data],
+        channels: [Int], command: MTLCommandBuffer
+    ) throws -> [MTLBuffer] {
         guard inputs.count == states.count,
             inputs.count == weights.count,
             inputs.count == channels.count
@@ -182,16 +175,11 @@ public final class Mistral5NanoGDPAttention {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "GDP convolution batch dimensions do not match")
         }
-        guard let command = context.commandQueue.makeCommandBuffer() else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "cannot allocate GDP conv command")
-        }
         var outputs: [MTLBuffer] = []
         for index in inputs.indices {
-            let xBuffer = makeBuffer(inputs[index])
             let weightBuffer = makeBuffer(weights[index])
             guard let outBuffer = context.device.makeBuffer(
-                length: inputs[index].count * MemoryLayout<Float>.stride,
+                length: inputs[index].length,
                 options: .storageModeShared)
             else {
                 throw Mistral5NanoMetalError.invalidBuffer(
@@ -200,22 +188,15 @@ public final class Mistral5NanoGDPAttention {
             do {
                 try MetalOps.encodeGDNConvDecode(
                     context: context, commandBuffer: command,
-                    x: xBuffer, state: states[index], weightBF16: weightBuffer,
+                    x: inputs[index], state: states[index],
+                    weightBF16: weightBuffer,
                     out: outBuffer, channels: channels[index])
             } catch {
                 throw Mistral5NanoMetalError.commandFailed("\(error)")
             }
             outputs.append(outBuffer)
         }
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "GDP conv command failed")
-        }
-        return inputs.indices.map { index in
-            readFloats(outputs[index], count: inputs[index].count)
-        }
+        return outputs
     }
 
     private func makeBuffer(_ data: Data) -> MTLBuffer {
