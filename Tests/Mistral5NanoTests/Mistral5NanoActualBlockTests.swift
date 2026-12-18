@@ -356,7 +356,11 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         let model = try Mistral5NanoModel(
             blocks: geometry.blocks, weights: weights, topLevel: topLevel,
             collectives: collectives, context: context,
-            kvCacheDirectory: directory)
+            kvCacheDirectory: directory,
+            expertRecordAt: { block, expert in
+                try reader.readExpertRecord(
+                    kind: .routed, block: block, expert: expert)
+            })
         let modelResident = auditResidentBytes()
         let modelMetal = context.device.currentAllocatedSize
         let worldSize = 4
@@ -465,7 +469,11 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         let model = try Mistral5NanoModel(
             blocks: geometry.blocks, weights: weights, topLevel: topLevel,
             collectives: collectives, context: context,
-            kvCacheDirectory: directory)
+            kvCacheDirectory: directory,
+            expertRecordAt: { block, expert in
+                try reader.readExpertRecord(
+                    kind: .routed, block: block, expert: expert)
+            })
         let position = Mistral5NanoModelGeometry.contextLength - 1
         try model.seedContextForAudit(position: position)
         let seededResident = auditResidentBytes()
