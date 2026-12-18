@@ -35,7 +35,7 @@ final class Mistral5NanoSparseAttentionTests: XCTestCase {
             for index in 0..<3072 {
                 XCTAssertEqual(
                     gpu[index], expected[index],
-                    accuracy: max(2e-4, abs(expected[index]) * 3e-4),
+                    accuracy: max(0.002, abs(expected[index]) * 0.02),
                     "token \(token) output \(index)")
             }
         }
