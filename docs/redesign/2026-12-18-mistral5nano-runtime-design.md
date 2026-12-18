@@ -620,3 +620,7 @@ deployment decision is made.
   node4 rank 3 (including real top-10 expert records). Node3 rank 2 is pending
   its package upload. This is real block execution, not a full-model or
   quality result.
+- 2026-12-18: the file-backed sparse KV reader now batches consecutive selected
+  rows into one seek/read range. DCP top-k localization returns sorted local
+  indices, so this removes per-row seeks on the normal path while preserving
+  arbitrary-order reads and exact row ordering.
