@@ -619,6 +619,8 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
             attentionWeights.wk.count / 2 / hidden,
             attentionWeights.wv.count / 2 / hidden,
             attentionWeights.woGate.count / 2 / hidden,
+            attentionWeights.wDecay.count / 2 / hidden,
+            attentionWeights.wBeta.count / 2 / hidden,
         ]
         let totalRows = rows.reduce(0, +)
         var combined = Data()
@@ -627,6 +629,8 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         combined.append(attentionWeights.wk)
         combined.append(attentionWeights.wv)
         combined.append(attentionWeights.woGate)
+        combined.append(attentionWeights.wDecay)
+        combined.append(attentionWeights.wBeta)
         let outputBuffer = context.device.makeBuffer(
             length: totalRows * MemoryLayout<Float>.stride,
             options: .storageModeShared)!
@@ -642,6 +646,7 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
                 weights: [
                     attentionWeights.wq, attentionWeights.wk,
                     attentionWeights.wv, attentionWeights.woGate,
+                    attentionWeights.wDecay, attentionWeights.wBeta,
                 ],
                 input: input, rows: rows, command: command)
             guard context.commitAndSpinWait(command) else {
