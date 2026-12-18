@@ -1,0 +1,361 @@
+# Mistral 5 Nano TTDD runtime design (2026-12-18)
+
+Status: **design only**. The converter and split packages exist; this document
+describes how the runtime should execute them. It does not claim that Mistral
+serving or any of its kernels are implemented.
+
+## Fixed constraints
+
+- Four M2 nodes with 8 GiB unified memory each, a raw-L2 Thunderbolt ring, and
+  the productive Qwen 3.8 TTDD deployment. No TTDD rank may be stopped for this
+  work.
+- Model: `mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95.2B total / 6.7B active,
+  1M context, 512 routed experts per MoE block, top-10 + 1 shared expert.
+- The four-way fast package is already available. Per node it is 16.192 GB:
+  **12.407 GB routed + MTP experts** and **3.785 GB trunk**. Routed experts stay
+  native MXFP4; no second quantization is allowed.
+- Important geometry: the 72 sublayers collapse to **40 decoder blocks**: 32 GDP
+  linear-attention, 8 sparse MQA, 28 MoE, 4 dense FFN, 8 without FFN. A runtime
+  must not create 72 layers.
+- Sparse MQA details: 16 query heads × 256, one KV head, top-k **2048**, and
+  four indexer heads × 128. All eight sparse layers have their own `full`
+  indexer in `dsa.sharing`; there are no shared indexers in this checkpoint.
+- GDP details: 24 QK heads × 128, 24 V heads × 64, conv width 4, three
+  Householder updates, recurrent state. Its state is bounded, not context-sized.
+- MoE: latent width 768, expert hidden width 4096, squared-ReLU clamp at 16,
+  routed scale 3.16, normalized-sigmoid routing with load-balancing bias and a
+  shared expert. Converter layout keeps all 512 experts on every node with
+  1024 of 4096 intermediate channels per rank; each record is 816 KiB.
+- Quality constraint: no quality reduction beyond the checkpoint's own
+  MXFP4/BF16 precision and ordinary floating-point rounding. In particular:
+  no new Q4/Q8 conversion, no KV quantization, no approximate top-k, no
+  activation quantization, and no pruning.
+
+## Decision summary
+
+1. **Default precision is the `fast` profile**: BF16 trunk, native MXFP4 routed
+   experts and MTP experts, BF16 K/V and BF16 indexer keys. The official FP8
+   KV/indexer and MXFP8 trunk remain reference/comparison modes, not the
+   quality-default path.
+2. **Keep the four-way channel-sliced expert layout.** Every rank computes a
+   partial result for every routed expert and the latency contribution is
+   reduced over the ring. This avoids expert all-to-all routing at batch size 1.
+3. **Sparse MQA uses exact four-way decode-context parallelism (DCP).** Each
+   rank owns one quarter of the token positions for K/V and indexer keys. Every
+   rank computes the exact global top-2048, attends the selected rows it owns,
+   and contributes its partial attention. FP32 LSE combination produces the
+   exact softmax result. This is the same high-level contract as the reference
+   `MistralSparseMQABackend` DCP path.
+4. **BF16 K/V is stored on SSD, not in the 8 GiB of RAM.** Indexer keys stay in
+   RAM because every decode step scans them. Only the selected top-k K/V rows
+   are read from SSD. A small RAM row/page cache holds the hot rows.
+5. **Text trunk weights stay resident; experts are paged.** Keep the text
+   attention, routers, controls, dense FFN, shared experts, and LM head in RAM.
+   Embeddings, vision, and MTP weights are mapped from SSD unless active. The
+   expert L1/L2 cache receives the remaining RAM budget.
+6. **Decode prefetches selected expert records and selected KV rows.** The
+   runtime maximizes the 816 KiB expert cache, overlaps SSD reads with the
+   current block, and keeps the LM head resident. MTP is an optional exact
+   speculative path, not a prerequisite.
+7. **Prefill is chunked and expert-grouped.** Large token chunks amortize the
+   expert-weight sweep. A 512-token chunk can activate nearly all 512 routed
+   experts, so the per-node expert sweep is about 11.98 GB regardless of how
+   those tokens are grouped. Chunk size is therefore the main prefill knob.
+8. **A 1M prompt prefill is an exact but long-running capacity path, not an
+   interactive target.** The DSA indexer remains exact and therefore has an
+   O(T²) score/top-k cost. 1M **decode** from an existing cache is the real
+   memory/performance target.
+
+## Precision policy
+
+| Component | Default quality mode | Optional reference mode | Reason |
+|---|---|---|---|
+| Attention/GDP/dense trunk | BF16 weights, FP32 accumulation | Official MXFP8 trunk | Fast avoids MXFP8 decode; BF16 is the higher-precision source form |
+| Routed/MTP experts | Native MXFP4 + E8M0 | Same | This is the checkpoint format; never re-quantize |
+| Sparse K/V | BF16 | Official FP8 KV | BF16 is lossless relative to the source; SSD capacity is adequate |
+| Indexer keys | BF16 | Official FP8 indexer | BF16 keeps selection faithful; 0.5 GiB/node at 1M is affordable |
+| Softmax/top-k | FP32 score and LSE | Same | Exact top-2048 and stable cross-rank combination |
+| Residual streams | FP32 combine, BF16 storage where the model uses it | Same | Preserve wide-residual semantics |
+| Embedding/output logits | BF16 embedding; FP32 final logits per `unemb_logits_in_fp32` | Same | Model requirement |
+| MTP | Off by default | Exact speculative on/off A/B | Current TTDD evidence for MTP is negative; benchmark Mistral separately |
+
+The optional FP8 modes are useful for matching the official reference and for
+later memory experiments, but they are not silently used in the quality path.
+
+## The 1M-context memory design
+
+### Memory arithmetic
+
+For the eight sparse layers with one KV head:
+
+```
+KV per token, all eight layers, replicated:
+  8 layers * (256 K + 256 V) * 2 bytes = 8 KiB/token
+1M replicated KV: 8 GiB
+With exact four-way token-sharded DCP:
+  8 KiB / 4 = 2 KiB/token/rank
+1M DCP KV per node: 2 GiB
+```
+
+The indexer key row is one 128-element vector per token per sparse layer:
+
+```
+BF16 indexer keys, all eight layers: 8 * 128 * 2 = 2 KiB/token
+DCP-sharded per node at 1M: 512 MiB
+The 4 indexer query heads all use this one key row.
+```
+
+The selected attention rows are only:
+
+```
+8 layers * (2048 top-k / 4 ranks) * 1024-byte BF16 K/V row
+  = 4 MiB/token/rank when all top-k rows miss cache
+```
+
+### Storage and resident state
+
+Each rank's KV file is laid out as 8 layer files with one 1024-byte BF16
+`[K | V]` row per owned position. DCP ownership is token-interleaved
+(`position % 4 == rank`) so selected rows are balanced across ranks. A per-layer
+indexer-key array in RAM uses the same ownership. The row offset is derived
+from the request's global position and rank, so no full 1M KV allocation is
+needed in memory.
+
+At 1M context with the quality-default precision:
+
+| Per-node item | RAM / SSD | Approx. size |
+|---|---|---:|
+| Text trunk resident (attention, routers, controls, dense FFN, shared experts, LM head) | RAM | ~2.24 GiB |
+| Embedding table | mmap/page cache | ~0.38 GiB if resident |
+| BF16 indexer keys (DCP shard, 1M) | RAM | 0.50 GiB |
+| Selected K/V hot-row cache | RAM | 0.125 GiB |
+| Expert L1/L2 cache | RAM | 1.50 GiB |
+| Decode workspace | RAM | 0.25 GiB |
+| **Resident total, excluding embedding pages** | **RAM** | **~4.62 GiB** |
+| Full BF16 K/V, DCP shard | SSD | 2.00 GiB |
+| Model package | SSD | 16.19 GB |
+
+The resident total is deliberately below the existing Qwen physical-footprint
+allowance (5,222.4 MiB). The exact trunk split is from the fast manifest:
+attention 1.066 GiB, control 0.329 GiB, dense FFN 0.141 GiB, LM head 0.375 GiB,
+and shared experts 0.328 GiB. Vision (~0.824 GiB) and MTP (~0.49 GiB including
+expert weights) are not part of the text-resident set.
+
+For comparison, the DCP-sharded CPU/view sizes would be:
+
+- official FP8 KV on SSD: ~1.0 GiB/node at 1M;
+- official FP8 indexer in RAM: ~0.25 GiB/node at 1M.
+
+Those are reference modes. The quality path uses BF16 because it still fits the
+node and avoids an unexplained approximation relative to the source weights.
+
+### KV lifecycle
+
+- **Prefill:** each rank computes and writes only its owned K/V rows. Indexer
+  keys are appended to the RAM array. One layer's 1M BF16 KV shard is only
+  256 MiB, so a layer can be streamed through SSD without holding all eight
+  layers in RAM.
+- **Decode:** the global top-k is merged first; each rank filters to rows it
+  owns, reads them from the SSD row store (or the hot-row cache), runs its
+  partial attention, and participates in the FP32 LSE combine.
+- **Hot rows:** recent tokens and recently selected rows stay in RAM. The
+  normal short/medium-context case therefore keeps all K/V in RAM and pays no
+  SSD gather latency; only long contexts exercise the cold row store.
+- **Prefix cache:** prefix pages are also four-way sharded. A cached prefix
+  reuses its own rank-local rows and indexer keys; branch requests must not
+  copy the full 1M K/V into every rank.
+- **Capacity:** one 1M sequence costs 2 GiB of SSD per node. Multiple concurrent
+  1M sequences must be limited or evicted; the indexer RAM cost scales with
+  each active context.
+
+## Decode path: maximize tokens/s
+
+### Block execution
+
+For each of the 40 blocks, execute the mixer and its FFN in the model's order:
+
+1. **Wide residual read/RMSNorm**: three residual streams are mixed with the
+   model's read/write/retention parameters. Fuse the read with RMSNorm.
+2. **GDP block (32 total)**: convolutions, decay/beta, three Householder
+   updates, recurrent state update, output gate, O projection, and the ring
+   reduction. GDP state is small and sharded by heads; it does not use DCP.
+3. **Sparse MQA block (8 total)**: local query heads, DCP query gather, indexer
+   scan on the local indexer-key shard, global top-2048 merge, selected local
+   K/V gather, sparse attention, LSE combine, local O projection, and ring
+   reduction.
+4. **MoE block (28 total)**): replicate the router, compute normalized-sigmoid
+   top-10 + shared choice deterministically, prefetch the selected 816 KiB
+   records from the expert cache/SSD, run native MXFP4 gate/up and down
+   projections, apply clamped squared-ReLU, and reduce the partial latent
+   updates over the ring.
+5. **Dense FFN (4) or no-FFN (8)**: dense FFN uses four-way intermediate
+   splitting; no-FFN blocks continue directly to the next mixer.
+
+### Exact DCP sparse attention
+
+Each rank holds four of the 16 query heads. The single KV head is replicated in
+the weight package, but its cache rows are sharded by token. For a layer:
+
+1. Every rank computes its local Q heads and participates in the ring
+   all-gather so every rank has all 16 query heads for the row shard it owns.
+2. The indexer uses four query heads × 128 dimensions against the local
+   128-element indexer key rows. Each rank computes local top-2048 candidates
+   and the ring merges them into the global top-2048. This is exact: a global
+   top-2048 item must be in its owner's local top-2048.
+3. Each rank filters the global top-k to positions it owns, reads those K/V
+   rows, runs sparse attention for all query heads, and produces an FP32 LSE.
+4. The ranks combine partial outputs and LSEs. Each rank then keeps its own
+   four-head slice for the local O projection.
+
+This is the exact DCP result, not a quality tradeoff. At short context the
+filtered local row set fits in the hot-row cache; at 1M the average selected row
+count per rank is 512 rows per layer. The top-k merge is tiny (2048 candidates
+per rank), while the indexer scan is local and parallel.
+
+### Expert cache and prefetch
+
+- Keep the existing L1/L2 concept, but use the group-32, 816 KiB Mistral expert
+  record. Do not reinterpret it as the Qwen group-64 layout.
+- Allocate roughly **1.5 GiB** to expert cache at 1M context; at shorter context
+  the cache can grow as indexer and KV hot state shrink.
+- A decode step selects at most 10 routed experts per MoE block. After the
+  router result is known, issue all selected record reads together. The shared
+  expert is already resident and can run while routed records arrive.
+- Prefetch the next token's expert set speculatively from the previous route,
+  but discard on a miss. Correctness depends only on the actual route.
+
+The active I/O budget is:
+
+```
+routed records per token per node:
+  28 MoE blocks * 10 experts * 835,584 bytes = 223.1 MiB
+```
+
+The text trunk is touched through RAM (about 2.4 GiB/token/node), not through
+the SSD path. Indexer scanning at 1M costs about 0.5 GiB/token/node of RAM
+reads. Selected K/V adds at most 4 MiB/token/node when cold.
+
+### Ring and overlap
+
+- Keep the channel-sliced expert layout and reduce partial expert latents once
+  per MoE block.
+- Fuse wide-residual read/write with RMSNorm and, where possible, with the
+  adjacent additive update so the residual streams do not make extra passes.
+- Overlap expert SSD fetches with shared-expert/dense work and the ring
+  reduction of the preceding block where dependencies allow.
+- Do not add pipeline stages that replicate the full model on multiple nodes or
+  add unmeasured collectives. DCP adds only the query gather, top-k merge, and
+  LSE combine; all are small relative to the MoE traffic.
+
+### Engineering targets
+
+These are gates to measure, not current results:
+
+- 512-token single-stream decode: at least the current Qwen 11.31–11.37 tok/s;
+  target 15–20 tok/s with a warm expert cache.
+- 1M-context decode: no swap, resident footprint near the 5.2 GiB class; target
+  5–10 tok/s from a prebuilt cache. Indexer scanning and cold expert reads are
+  the expected limits.
+- No additional quantization mode is used to reach these targets.
+
+## Prefill path: maximize tokens/s
+
+1. **Chunked prefill.** Use GPU-friendly chunks (start at 512 and tune toward
+   4K tokens) so expert weights are reused over many tokens. A bigger chunk
+   amortizes the unavoidable all-expert sweep.
+2. **Expert grouping.** For each MoE block, route all chunk tokens, group token
+   assignments by expert, and run one weight-stationary native-MXFP4 GEMM per
+   active expert. The four channel-sliced ranks each process their local 1024
+   channels, then reduce the latent updates.
+3. **Dense trunk and dense FFN.** Use BF16 matrix kernels with FP32 accumulation.
+   Keep the LM head and text trunk resident.
+4. **Sparse attention.** Use the same exact DCP top-k/attention/LSE contract as
+   decode. Prefill may run the attention kernel on the BF16 shard and write the
+   K/V rows to the SSD store as it goes; the indexer cache grows in RAM.
+5. **One layer at a time.** A 1M context needs only one layer's 1M BF16 KV shard
+   in a transient workspace (about 256 MiB per rank), not all eight layers.
+6. **Prefix reuse.** Reuse DCP-sharded prefix K/V and indexer keys for repeated
+   prompts; this is the main way to make long-prompt prefill useful.
+7. **Do not depend on ANE for the first delivery.** Evaluate ANE offload for
+   dense BF16 trunk/FFN prefill after the Metal path is measured. Any ANE path
+   must preserve the same precision contract and be gated separately.
+
+### The 1M prefill reality
+
+The DSA indexer is exact and causal: for every query it must score all prior
+indexer keys before choosing top-2048. At 1M tokens that is about
+`0.5 * 10^12` query/key pairs per sparse layer, across eight indexer layers,
+with four 128-dimensional indexer query heads. The arithmetic alone is on the
+order of `2e15` multiply-adds, before the top-k selection and attention work.
+On four M2 GPUs this is a long-running job, not an interactive prefill target.
+
+The implementation should still make it correct and memory-bounded: chunked,
+exact top-k, SSD KV writes, RAM indexer keys, no approximation. “Max prefill”
+should be interpreted as maximizing interactive prefill for normal contexts;
+full 1M prompt ingestion is a separate background mode. If an interactive 1M
+prefill is required, it needs substantially more compute than the four M2
+nodes provide.
+
+## Quality and validation
+
+### Exactness invariants
+
+- Use **native MXFP4** routed and MTP experts with no re-quantization.
+- Use **BF16** for trunk, KV, and indexer keys in the quality path.
+- Compute indexer scores and top-k in FP32; use exact top-2048, never a
+  sampled or block-approximate indexer.
+- Combine DCP attention with FP32 log-sum-exp. Empty local shards contribute
+  zero weight.
+- Preserve the router's normalized-sigmoid/bias semantics and deterministic
+  top-k ordering.
+- Preserve GDP's decay, Householder count, convolution, and output gate;
+  preserve the three wide-residual streams and their retention/forget rules.
+- Preserve squared-ReLU's clamp scale, the latent RMSNorm, and shortcut path.
+- Use FP32 final logits and the model's `unemb_logits_in_fp32` behavior.
+- Keep vision and MTP out of the text precision path unless explicitly enabled.
+
+### Reference gates
+
+1. Verify package reader/manifest invariants against the fast split bundle.
+2. Compare per-layer and final logits against the official Mistral reference
+   (preferably with the official FP8 modes disabled when checking the BF16
+   path), on short and long prompts.
+3. Require exact top-k sets and deterministic tokens under fixed sampling.
+4. Run the frozen golden-prompt suite and the existing media/corpus gates.
+5. Measure no-swap and resident-footprint requirements at 32K and 1M.
+6. Benchmark decode/prefill at 128, 512, 4K, 32K, and 1M and report the
+   official FP8 reference separately.
+
+## Implementation sequence
+
+1. **Package/geometry layer:** add a Mistral-5-Nano reader for
+   `ttdd.mistral5nano.split`, the 40-block geometry, expert-record layout, and
+   strict manifest validation. No serving changes.
+2. **Kernels and single-block correctness:** BF16 GEMV/GEMM, native-MXFP4
+   expert kernels, router, squared-ReLU, wide residual, GDP recurrent/chunked
+   scan, sparse-MQA/indexer kernels.
+3. **MoE and cache:** channel-sliced expert execution, 816 KiB L1/L2 cache,
+   prefetch, LM head/embedding split.
+4. **DCP and long-context memory:** token-interleaved KV/indexer ownership,
+   exact top-k merge, FP32 LSE combine, SSD row store, hot-row cache, prefix
+   cache.
+5. **Performance:** decode overlap/cache tuning, prefill chunk/expert grouping,
+   ring latency and kernel profiling.
+6. **Optional exact extensions:** MTP speculative decoding, vision, official
+   FP8 reference modes, and ANE experiments. Each is separately gated.
+
+No step requires stopping the productive Qwen TTDD ranks until a separate
+deployment decision is made.
+
+## Open decisions
+
+- Confirm that the exact 1M prompt prefill is acceptable as a long-running
+  background operation rather than an interactive requirement.
+- Confirm BF16 KV/indexer as the production quality mode; keep official FP8 as
+  an explicit reference mode.
+- Decide whether MTP is in scope for the first decode target after measuring its
+  acceptance rate on M2.
+- Decide whether the 30-layer vision tower is in the first Mistral release or
+  remains a separate media milestone.
+- Measure the real M2 SSD random-read bandwidth for the KV row store and expert
+  cache before fixing the final L1/L2 split.
