@@ -455,3 +455,9 @@ deployment decision is made.
   accepts that optional field, fixing a real-package decode failure that the
   synthetic fixture had missed. Twenty-six Mistral tests passed on node1 at
   commit `379fea7d`.
+- 2026-12-18: `Mistral5NanoGDPKernel` adds the GDP decode preparation path:
+  Q normalization with the source scale, K normalization with Householder
+  update-major layout, V update-major layout, decay/beta gate computation,
+  and the SiLU-gated grouped RMSNorm (64-wide groups, BF16-rounded output).
+  Tests compare the preparation outputs and gated norm to CPU references.
+  Twenty-eight Mistral tests passed on node1 at commit `d3e3c349`.
