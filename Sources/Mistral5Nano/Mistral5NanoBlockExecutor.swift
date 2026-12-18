@@ -110,14 +110,18 @@ public final class Mistral5NanoBlockExecutor {
                     weights: attentionWeights,
                     allVisible: position + 1 <= self.topK)
                 let global: [Int]
+                let queries: [Float]
                 if position + 1 <= self.topK {
                     global = Array(0...position)
+                    queries = try collectives.allGatherQueries(
+                        stage.attentionQuery)
                 } else {
-                    global = try collectives.globalIndexerTopK(
-                        stage.candidates, topK: self.topK)
+                    let gathered = try collectives.gatherSparseStage(
+                        localCandidates: stage.candidates,
+                        localQuery: stage.attentionQuery, topK: self.topK)
+                    global = gathered.globalTopK
+                    queries = gathered.allQueries
                 }
-                let queries = try collectives.allGatherQueries(
-                    stage.attentionQuery)
                 let partial = try sparseAttention.finalize(
                     stage: stage, globalTopK: global, allQueries: queries)
                 let partials = try collectives.allGatherSparsePartials(partial)

@@ -66,6 +66,17 @@ final class Mistral5NanoRingCollectivesTests: XCTestCase {
                     guard logits == [0, 1, 2, 3] else {
                         throw TestError.message("bad logit gather \(logits)")
                     }
+                    let sparseStage = try collectives.gatherSparseStage(
+                        localCandidates: [Mistral5NanoIndexerCandidate(
+                            score: Float(4 - rank), position: rank)],
+                        localQuery: [Float(rank), Float(rank) + 0.5],
+                        topK: 2)
+                    guard sparseStage.globalTopK == [0, 1],
+                        sparseStage.allQueries
+                            == [0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5]
+                    else {
+                        throw TestError.message("bad combined sparse gather")
+                    }
                 } catch {
                     errors.append("rank \(rank): \(error)")
                 }

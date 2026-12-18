@@ -14,6 +14,10 @@ public protocol Mistral5NanoCollectives: AnyObject {
         _ values: [Float], layer: Int, phase: Mistral5NanoReductionPhase
     ) throws -> [Float]
     func allGatherQueries(_ local: [Float]) throws -> [Float]
+    func gatherSparseStage(
+        localCandidates: [Mistral5NanoIndexerCandidate],
+        localQuery: [Float], topK: Int
+    ) throws -> (globalTopK: [Int], allQueries: [Float])
     func globalIndexerTopK(
         _ localCandidates: [Mistral5NanoIndexerCandidate], topK: Int
     ) throws -> [Int]
@@ -21,6 +25,17 @@ public protocol Mistral5NanoCollectives: AnyObject {
         _ local: Mistral5NanoSparsePartial
     ) throws -> [Mistral5NanoSparsePartial]
     func allGatherLogits(_ local: [Float]) throws -> [Float]
+}
+
+public extension Mistral5NanoCollectives {
+    func gatherSparseStage(
+        localCandidates: [Mistral5NanoIndexerCandidate],
+        localQuery: [Float], topK: Int
+    ) throws -> (globalTopK: [Int], allQueries: [Float]) {
+        let globalTopK = try globalIndexerTopK(localCandidates, topK: topK)
+        let allQueries = try allGatherQueries(localQuery)
+        return (globalTopK, allQueries)
+    }
 }
 
 enum Mistral5NanoCollectiveWire {
@@ -152,6 +167,53 @@ public final class Mistral5NanoRingCollectives: Mistral5NanoCollectives {
 
     public func allGatherQueries(_ local: [Float]) throws -> [Float] {
         try allGatherFloats(local)
+    }
+
+    public func gatherSparseStage(
+        localCandidates: [Mistral5NanoIndexerCandidate],
+        localQuery: [Float], topK: Int
+    ) throws -> (globalTopK: [Int], allQueries: [Float]) {
+        guard !localQuery.isEmpty else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "empty sparse query gather payload")
+        }
+        let candidatePayload = try Mistral5NanoCollectiveWire.encodeCandidates(
+            localCandidates, width: topK)
+        let queryPayload = localQuery.withUnsafeBytes { Data($0) }
+        var local = Data()
+        local.reserveCapacity(candidatePayload.count + queryPayload.count)
+        local.append(candidatePayload)
+        local.append(queryPayload)
+        let gathered = try gatherBytes(local)
+        let recordBytes = local.count
+        guard recordBytes > queryPayload.count else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "invalid sparse stage gather layout")
+        }
+        let candidateBytes = candidatePayload.count
+        var packedCandidates = Data()
+        packedCandidates.reserveCapacity(worldSize * candidateBytes)
+        var allQueries = [Float]()
+        allQueries.reserveCapacity(worldSize * localQuery.count)
+        for rank in 0..<worldSize {
+            let base = rank * recordBytes
+            packedCandidates.append(
+                gathered[base..<(base + candidateBytes)])
+            let queryStart = base + candidateBytes
+            let queryEnd = queryStart + queryPayload.count
+            gathered[queryStart..<queryEnd].withUnsafeBytes { raw in
+                let values = (0..<(queryPayload.count / 4)).map { index in
+                    raw.loadUnaligned(
+                        fromByteOffset: index * 4, as: Float.self)
+                }
+                allQueries.append(contentsOf: values)
+            }
+        }
+        let candidateLists = try Mistral5NanoCollectiveWire.decodeCandidates(
+            packedCandidates, ranks: worldSize, width: topK)
+        let globalTopK = try Mistral5NanoTopKMerge.merge(
+            candidateLists, topK: topK)
+        return (globalTopK, allQueries)
     }
 
     public func globalIndexerTopK(
