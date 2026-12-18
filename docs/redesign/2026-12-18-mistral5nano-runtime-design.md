@@ -714,6 +714,11 @@ deployment decision is made.
 - 2026-12-18: all four node packages are now complete. The real 40-block +
   readout + LM-head probe passes on node3 rank 2 as well (6.3 s), completing
   four-rank coverage; all four ranks have produced 65,536 finite local logits.
+- 2026-12-18: added a GPU BF16 rounding kernel so indexer query/key/weight
+  rounding can stay on device. Full indexer preparation, including key
+  normalization, now runs in one command buffer; the short-context key path
+  also runs key projection, BF16 rounding, and key normalization in one
+  command. GPU rounding matches `BF16.fromFloat`; indexer and DCP tests pass.
 - 2026-12-18: fused dense and shared clamped-FFN execution: W1 GEMV, clamped
   activation, and W2 GEMV now share one command buffer and one wait. This
   removes two waits per dense/shared FFN layer. Activation and CPU parity tests
