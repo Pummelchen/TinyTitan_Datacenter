@@ -45,7 +45,7 @@ final class Mistral5NanoRoutedMoETests: XCTestCase {
                 accuracy: max(1e-5, abs(cpuLatent[index]) * 2e-4), "latent \(index)")
         }
 
-        var records: [[Int: Data]] = [:]
+        var records = [Int: [Int: Data]]()
         for rank in 0..<4 {
             var byExpert: [Int: Data] = [:]
             for (slot, id) in routing.expertIDs.enumerated() {
