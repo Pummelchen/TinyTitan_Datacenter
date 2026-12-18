@@ -246,7 +246,14 @@ private final class Mistral5NanoExpertPrefetch: @unchecked Sendable {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             defer { group.leave() }
             let results = ReadResults(count: ids.count)
+            let workerLimit = max(
+                1,
+                Int(ProcessInfo.processInfo.environment[
+                    "MISTRAL5NANO_PREFETCH_WORKERS"] ?? "10") ?? 10)
+            let workers = DispatchSemaphore(value: workerLimit)
             DispatchQueue.concurrentPerform(iterations: ids.count) { index in
+                workers.wait()
+                defer { workers.signal() }
                 do {
                     let data = try box.value(ids[index])
                     results.store(index, data)
