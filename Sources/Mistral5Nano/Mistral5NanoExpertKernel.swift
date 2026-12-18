@@ -57,6 +57,15 @@ public final class Mistral5NanoExpertKernel {
         let data: Data
     }
     private var recordBuffers: [RecordBufferEntry] = []
+    private var pooledEntries: [RecordBufferEntry] = []
+    private let poolLimit: Int = {
+        guard let value = getenv("MISTRAL5NANO_EXPERT_POOL_BUFFERS") else { return 16 }
+        return max(1, Int(String(cString: value)) ?? 16)
+    }()
+    private let usePool: Bool = {
+        guard let value = getenv("MISTRAL5NANO_EXPERT_COPY_POOL") else { return false }
+        return String(cString: value) == "1"
+    }()
     private let recordBufferLimit: Int
 
     public init(context: MetalContext? = nil) throws {
@@ -231,7 +240,7 @@ public final class Mistral5NanoExpertKernel {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "expert record has \(record.count) bytes, expected \(recordBytes)")
             }
-            return cachedRecordBuffer(record)
+            return usePool ? pooledRecordBuffer(record) : cachedRecordBuffer(record)
         }
         copy(input, into: inputBuffer)
         copy(weights, into: weightsBuffer)
@@ -344,6 +353,39 @@ public final class Mistral5NanoExpertKernel {
             RecordBufferEntry(
                 address: address, length: record.count, buffer: buffer,
                 data: record))
+        return buffer
+    }
+
+    private func pooledRecordBuffer(_ record: Data) -> MTLBuffer {
+        let pageSize = Int(getpagesize())
+        let address = record.withUnsafeBytes {
+            $0.baseAddress.map { Int(bitPattern: $0) }
+        }
+        if let address, let index = pooledEntries.firstIndex(where: {
+            $0.address == address && $0.length == record.count
+        }) {
+            let existing = pooledEntries.remove(at: index)
+            pooledEntries.append(existing)
+            return existing.buffer
+        }
+        let buffer: MTLBuffer
+        if pooledEntries.count >= poolLimit {
+            let evicted = pooledEntries.removeFirst()
+            buffer = evicted.buffer
+        } else if let created = device.makeBuffer(
+            length: record.count, options: .storageModeShared) {
+            buffer = created
+        } else {
+            return makeRecordBuffer(record)
+        }
+        record.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress, record.count > 0 else { return }
+            memcpy(buffer.contents(), base, record.count)
+        }
+        pooledEntries.append(
+            RecordBufferEntry(
+                address: address ?? 0, length: record.count,
+                buffer: buffer))
         return buffer
     }
 
