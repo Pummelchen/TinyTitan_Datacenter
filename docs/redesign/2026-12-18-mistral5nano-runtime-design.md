@@ -439,3 +439,9 @@ deployment decision is made.
   FFN local shape (3072 intermediate channels). Shared-expert and dense-FFN
   outputs are per-rank hidden partials until the four-rank sum. Twenty-four
   Mistral tests passed on node1 at commit `81f047e4`.
+- 2026-12-18: `Mistral5NanoWideResidualKernel` implements the three-stream BF16
+  wide residual: sigmoid read mixing with the BF16 rounding point, read+RMSNorm,
+  write/retention update, and write-then-read. Tests cover exact BF16 write
+  parity, read+RMSNorm parity to one BF16 ULP (the GPU uses fused multiply-add
+  and `rsqrt`), and write-and-read composition. Twenty-five Mistral tests passed
+  on node1 at commit `1dc2682a`.
