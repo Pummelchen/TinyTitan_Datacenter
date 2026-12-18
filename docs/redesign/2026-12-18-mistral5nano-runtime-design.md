@@ -469,3 +469,11 @@ deployment decision is made.
   formula `x / sqrt(sum(x²)+1e-6)` (with `q` additionally scaled by
   `1/sqrt(128)`). A full synthetic decode matches the CPU reference. Twenty-nine
   Mistral tests passed on node1 at commit `fb8c466d`.
+- 2026-12-18: `Mistral5NanoDecoderBlock` adds the single-token block
+  orchestration: pre-attention mixer read, pre-attention MoE shortcut read,
+  attention write, post-attention FFN read, FFN update write, and the no-FFN
+  path. Attention and FFN are injected as callbacks that must return complete
+  (already all-reduced) updates; the block performs no collective
+  communication. Tests compare all callback inputs and the final streams
+  against direct wide-residual kernel calls for both MoE-style and no-FFN
+  blocks. Thirty-one Mistral tests passed on node1 at commit `1cdd46ea`.
