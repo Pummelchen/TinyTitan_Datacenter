@@ -94,10 +94,11 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         let reader = try Mistral5NanoPackageReader(
             rootDirectory: URL(fileURLWithPath: root), rank: rank)
         let geometry = try Mistral5NanoModelGeometry(reader: reader)
-        let loader = Mistral5NanoModelLoader(reader: reader)
+        let blockLoader = Mistral5NanoBlockLoader(reader: reader)
+        let modelLoader = Mistral5NanoModelLoader(reader: reader)
         let context = try MetalContext()
         let collectives = StubCollectives(rank: rank, worldSize: 4)
-        let topLevel = try loader.loadTopLevel(rank: rank)
+        let topLevel = try modelLoader.loadTopLevel(rank: rank)
         let localEmbedding = try Mistral5NanoEmbedding.localEmbedding(
             token: 0, weights: topLevel.embedding)
         let embedding = try collectives.allReduce(
@@ -108,7 +109,7 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         for block in geometry.blocks {
             let executor = try Mistral5NanoBlockExecutor(
                 block: block, rank: rank, worldSize: 4, context: context)
-            let weights = try loader.load(block: block)
+            let weights = try blockLoader.load(block: block)
             let recordAt: (Int) throws -> Data = { expert in
                 try reader.readExpertRecord(
                     kind: .routed, block: block.block, expert: expert)
