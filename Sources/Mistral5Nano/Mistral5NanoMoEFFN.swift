@@ -88,4 +88,26 @@ public final class Mistral5NanoMoEFFN {
             routedLatentReduced: reducedLatent,
             sharedHidden: reducedShared, weights: weights)
     }
+
+    public func forwardCombined(
+        ffnInput: [Float], shortcut: [Float],
+        weights: Mistral5NanoMoEFFNWeights,
+        recordAt: Mistral5NanoExpertRecordProvider,
+        allReduce: ([Float]) throws -> [Float]
+    ) throws -> [Float] {
+        let local = try local(
+            ffnInput: ffnInput, shortcut: shortcut,
+            weights: weights, recordAt: recordAt)
+        let combined = local.routedLatent + local.sharedHidden
+        let reduced = try allReduce(combined)
+        let latentCount = local.routedLatent.count
+        guard reduced.count == combined.count else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "combined MoE all-reduce changed the payload size")
+        }
+        return try finish(
+            routedLatentReduced: Array(reduced[..<latentCount]),
+            sharedHidden: Array(reduced[latentCount...]),
+            weights: weights)
+    }
 }

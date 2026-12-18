@@ -149,14 +149,10 @@ public final class Mistral5NanoBlockExecutor {
                         throw Mistral5NanoMetalError.invalidBuffer(
                             "MoE block requires a shortcut input")
                     }
-                    return try moeFFN.forward(
+                    return try moeFFN.forwardCombined(
                         ffnInput: input, shortcut: shortcut,
                         weights: moeWeights, recordAt: expertRecordAt,
-                        allReduceLatent: {
-                            try collectives.allReduce(
-                                $0, layer: layer, phase: .ffn)
-                        },
-                        allReduceHidden: {
+                        allReduce: {
                             try collectives.allReduce(
                                 $0, layer: layer, phase: .ffn)
                         })

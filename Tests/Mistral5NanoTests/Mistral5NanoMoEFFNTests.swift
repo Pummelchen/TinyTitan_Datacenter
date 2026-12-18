@@ -67,6 +67,12 @@ final class Mistral5NanoMoEFFNTests: XCTestCase {
         XCTAssertEqual(latentCalls, 1)
         XCTAssertEqual(hiddenCalls, 1)
         XCTAssertEqual(gpu, expected)
+        XCTAssertEqual(
+            try moe.forwardCombined(
+                ffnInput: ffnInput, shortcut: shortcut,
+                weights: weights, recordAt: provider,
+                allReduce: { $0 }),
+            expected)
 
         let scaled = try moe.forward(
             ffnInput: ffnInput, shortcut: shortcut,
