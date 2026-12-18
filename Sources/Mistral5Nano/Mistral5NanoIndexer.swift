@@ -273,20 +273,80 @@ public final class Mistral5NanoIndexer {
             throw Mistral5NanoMetalError.invalidBuffer("invalid DCP candidate budget")
         }
         if keyCount == 0 { return [] }
-        let scoresBuffer = try scoreBuffer(
-            query: query, weights: weights,
-            keyBuffer: keyBuffer, keyCount: keyCount)
         let budget = min(topK, keyCount)
-        let selected = try selectTopK(
-            scoresBuffer: scoresBuffer, keyCount: keyCount, topK: budget)
-        let pointer = scoresBuffer.contents().bindMemory(
+        let combined = try scoreAndSelect(
+            query: query, weights: weights,
+            keyBuffer: keyBuffer, keyCount: keyCount, topK: budget)
+        let pointer = combined.scores.contents().bindMemory(
             to: Float.self, capacity: keyCount)
-        return selected.map { localIndex in
+        return combined.selected.map { localIndex in
             Mistral5NanoIndexerCandidate(
                 score: pointer[localIndex],
                 position: Mistral5NanoDCP.globalPosition(
                     localIndex: localIndex, rank: rank, worldSize: worldSize))
         }
+    }
+
+    private func scoreAndSelect(
+        query: [Float], weights: [Float],
+        keyBuffer: MTLBuffer, keyCount: Int, topK: Int
+    ) throws -> (scores: MTLBuffer, selected: [Int]) {
+        guard query.count == 512, weights.count == 4, keyCount > 0,
+            topK > 0, topK <= keyCount
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "invalid indexer score/select inputs")
+        }
+        guard keyBuffer.length >= keyCount * 128 * 2 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "indexer key buffer is smaller than keyCount")
+        }
+        let queryBuffer = makeBuffer(query)
+        let weightsBuffer = makeBuffer(weights)
+        guard let scoresBuffer = context.device.makeBuffer(
+            length: keyCount * MemoryLayout<Float>.stride,
+            options: .storageModeShared),
+            let keepBuffer = context.device.makeBuffer(
+                length: keyCount, options: .storageModeShared),
+            let command = context.commandQueue.makeCommandBuffer(),
+            let encoder = command.makeComputeCommandEncoder()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate indexer score/select buffers")
+        }
+        var count = UInt32(keyCount)
+        encoder.setComputePipelineState(scorePipeline)
+        encoder.setBuffer(queryBuffer, offset: 0, index: 0)
+        encoder.setBuffer(keyBuffer, offset: 0, index: 1)
+        encoder.setBuffer(weightsBuffer, offset: 0, index: 2)
+        encoder.setBuffer(scoresBuffer, offset: 0, index: 3)
+        encoder.setBytes(&count, length: 4, index: 4)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (keyCount + 63) / 64, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        encoder.endEncoding()
+        do {
+            try MetalOps.encodeQSAIndexerSelect(
+                context: context, commandBuffer: command,
+                scores: scoresBuffer, keep: keepBuffer,
+                visibleKeys: keyCount, budget: topK, blockRatio: 1)
+        } catch {
+            throw Mistral5NanoMetalError.commandFailed("\(error)")
+        }
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "indexer score/select failed")
+        }
+        let pointer = keepBuffer.contents().bindMemory(
+            to: UInt8.self, capacity: keyCount)
+        var selected: [Int] = []
+        selected.reserveCapacity(topK)
+        for index in 0..<keyCount where pointer[index] != 0 {
+            selected.append(index)
+        }
+        return (scoresBuffer, selected)
     }
 
     private func candidates(
