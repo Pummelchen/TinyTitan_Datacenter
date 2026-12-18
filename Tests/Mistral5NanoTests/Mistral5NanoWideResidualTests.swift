@@ -90,8 +90,35 @@ final class Mistral5NanoWideResidualTests: XCTestCase {
             maximum = max(maximum, abs(expected[index] - observed[index]))
         }
         print("MISTRAL_WIDE_CPU_DIFF count=\(differences) max=\(maximum)")
+        let updateValues = (0..<3072).map { index in
+            Float(((index * 17) % 151) - 75) / 17.0
+        }
+        let expectedWrite = try reference.write(
+            streams: streams, update: bf16Values(updateValues),
+            writeLogit: attention.writeLogit,
+            retentionLogit: attention.retentionLogit,
+            maxForget: Float(Mistral5NanoModelGeometry.wideResidualMaxForget))
+        let observedWrite = try block.writeUpdate(
+            streams: streams, update: updateValues, connection: attention)
+        var writeDifferences = 0
+        if expectedWrite.count == observedWrite.count {
+            expectedWrite.withUnsafeBytes { expectedRaw in
+                observedWrite.withUnsafeBytes { observedRaw in
+                    for index in 0..<expectedWrite.count
+                    where expectedRaw[index] != observedRaw[index] {
+                        writeDifferences += 1
+                    }
+                }
+            }
+        }
+        print("MISTRAL_WIDE_CPU_WRITE_DIFF bytes=\(writeDifferences) counts=\(expectedWrite.count)/\(observedWrite.count)")
+        XCTAssertEqual(expectedWrite, observedWrite)
         XCTAssertLessThanOrEqual(differences, 32)
         XCTAssertLessThan(maximum, 0.01)
+    }
+
+    private func bf16Values(_ values: [Float]) -> Data {
+        bf16Data(values)
     }
 
     private func bf16Data(_ values: [Float]) -> Data {
