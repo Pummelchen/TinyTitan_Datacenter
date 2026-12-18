@@ -79,17 +79,28 @@ public final class Mistral5NanoIndexer {
             biasBF16: weights.qInputNormBias, eps: 1e-6)
         let query = roundToBF16(try linear.gemv(
             weights: weights.wqB, input: normalized, rows: 512, columns: 3072))
-        let key = roundToBF16(try linear.gemv(
-            weights: weights.wk, input: hidden, rows: 128, columns: 3072))
-        let normalizedKey = try layerNorm.norm(
-            input: key, weightBF16: weights.kNormWeight,
-            biasBF16: weights.kNormBias, eps: 1e-6)
+        let normalizedKey = try prepareKey(
+            hidden: hidden, weights: weights)
         let rawWeights = roundToBF16(try linear.gemv(
             weights: weights.weightsProj, input: hidden, rows: 4, columns: 3072))
         let scale = Float(1.0 / (128.0 * 4.0).squareRoot())
         return Mistral5NanoIndexerPreparation(
             query: query, key: normalizedKey,
             weights: rawWeights.map { $0 * scale })
+    }
+
+    public func prepareKey(
+        hidden: [Float], weights: Mistral5NanoIndexerWeights
+    ) throws -> [Float] {
+        guard hidden.count == Mistral5NanoModelGeometry.hiddenSize else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "indexer input must have 3072 elements")
+        }
+        let key = roundToBF16(try linear.gemv(
+            weights: weights.wk, input: hidden, rows: 128, columns: 3072))
+        return try layerNorm.norm(
+            input: key, weightBF16: weights.kNormWeight,
+            biasBF16: weights.kNormBias, eps: 1e-6)
     }
 
     public func scores(

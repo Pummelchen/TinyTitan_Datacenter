@@ -61,10 +61,16 @@ final class Mistral5NanoDCPIntegrationTests: XCTestCase {
             for (index, rank) in ranks.enumerated() {
                 stages.append(try rank.stage(
                     input: input, position: token, topK: 2,
-                    weights: weights[index]))
+                    weights: weights[index],
+                    allVisible: token + 1 <= 2))
             }
-            let merged = try Mistral5NanoTopKMerge.merge(
-                stages.map(\.candidates), topK: 2)
+            let merged: [Int]
+            if token + 1 <= 2 {
+                merged = Array(0...token)
+            } else {
+                merged = try Mistral5NanoTopKMerge.merge(
+                    stages.map(\.candidates), topK: 2)
+            }
             let allQueries = stages.flatMap(\.attentionQuery)
             let partials = try zip(ranks, stages).map { rank, stage in
                 try rank.finalize(

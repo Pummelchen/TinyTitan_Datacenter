@@ -59,7 +59,8 @@ public final class Mistral5NanoSparseMQADCP {
 
     public func stage(
         input: [Float], position: Int, topK: Int,
-        weights: Mistral5NanoSparseMQAWeights
+        weights: Mistral5NanoSparseMQAWeights,
+        allVisible: Bool = false
     ) throws -> Mistral5NanoSparseMQADCPStage {
         guard position == nextPosition else {
             throw Mistral5NanoMetalError.invalidBuffer(
@@ -69,10 +70,15 @@ public final class Mistral5NanoSparseMQADCP {
             throw Mistral5NanoMetalError.invalidBuffer("DCP sparse-MQA top-k must be positive")
         }
         nextPosition += 1
-        let prepared = try indexer.prepare(
-            hidden: input, weights: weights.indexer)
         let projection = try attention.project(
             input: input, weights: weights.attention)
+        let prepared: Mistral5NanoIndexerPreparation?
+        if allVisible {
+            prepared = nil
+        } else {
+            prepared = try indexer.prepare(
+                hidden: input, weights: weights.indexer)
+        }
         if Mistral5NanoDCP.owns(
             position: position, rank: rank, worldSize: worldSize)
         {
@@ -82,15 +88,27 @@ public final class Mistral5NanoSparseMQADCP {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "DCP local index sequence is inconsistent")
             }
-            try indexerKeys.append(prepared.key)
+            let key: [Float]
+            if let prepared {
+                key = prepared.key
+            } else {
+                key = try indexer.prepareKey(
+                    hidden: input, weights: weights.indexer)
+            }
+            try indexerKeys.append(key)
             localKeyCount += 1
             try attention.appendKeyValue(
                 key: projection.key, value: projection.value)
         }
-        let candidates = try indexer.localCandidates(
-            query: prepared.query, weights: prepared.weights,
-            keyBuffer: indexerKeys.bf16Buffer, keyCount: indexerKeys.count,
-            topK: topK, rank: rank, worldSize: worldSize)
+        let candidates: [Mistral5NanoIndexerCandidate]
+        if let prepared {
+            candidates = try indexer.localCandidates(
+                query: prepared.query, weights: prepared.weights,
+                keyBuffer: indexerKeys.bf16Buffer, keyCount: indexerKeys.count,
+                topK: topK, rank: rank, worldSize: worldSize)
+        } else {
+            candidates = []
+        }
         return Mistral5NanoSparseMQADCPStage(
             position: position, attentionQuery: projection.query,
             candidates: candidates)
