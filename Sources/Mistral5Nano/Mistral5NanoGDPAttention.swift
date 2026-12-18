@@ -136,12 +136,14 @@ public final class Mistral5NanoGDPAttention {
         let decayLogits = projections[4]
         let betaLogits = projections[5]
 
-        let qConv = try convolve(
-            x: qProjection, state: qConvState, weight: weights.qConv, channels: qDim)
-        let kConv = try convolve(
-            x: kProjection, state: kConvState, weight: weights.kConv, channels: kDim)
-        let vConv = try convolve(
-            x: vProjection, state: vConvState, weight: weights.vConv, channels: vDim)
+        let convolutions = try convolveBatch(
+            inputs: [qProjection, kProjection, vProjection],
+            states: [qConvState, kConvState, vConvState],
+            weights: [weights.qConv, weights.kConv, weights.vConv],
+            channels: [qDim, kDim, vDim])
+        let qConv = convolutions[0]
+        let kConv = convolutions[1]
+        let vConv = convolutions[2]
         let prepared = try gdp.prepare(
             qConv: qConv, kConv: kConv, vConv: vConv,
             decayLogits: decayLogits, betaLogits: betaLogits,
@@ -156,25 +158,41 @@ public final class Mistral5NanoGDPAttention {
             weights: weights.wo, input: normed, rows: hidden, columns: outDim)
     }
 
-    private func convolve(
-        x: [Float], state: MTLBuffer, weight: Data, channels: Int
-    ) throws -> [Float] {
-        let xBuffer = makeBuffer(x)
-        let weightBuffer = makeBuffer(weight)
-        guard let outBuffer = context.device.makeBuffer(
-            length: x.count * MemoryLayout<Float>.stride,
-            options: .storageModeShared),
-            let command = context.commandQueue.makeCommandBuffer()
+    private func convolveBatch(
+        inputs: [[Float]], states: [MTLBuffer], weights: [Data],
+        channels: [Int]
+    ) throws -> [[Float]] {
+        guard inputs.count == states.count,
+            inputs.count == weights.count,
+            inputs.count == channels.count
         else {
-            throw Mistral5NanoMetalError.invalidBuffer("cannot allocate GDP conv buffers")
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "GDP convolution batch dimensions do not match")
         }
-        do {
-            try MetalOps.encodeGDNConvDecode(
-                context: context, commandBuffer: command,
-                x: xBuffer, state: state, weightBF16: weightBuffer,
-                out: outBuffer, channels: channels)
-        } catch {
-            throw Mistral5NanoMetalError.commandFailed("\(error)")
+        guard let command = context.commandQueue.makeCommandBuffer() else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate GDP conv command")
+        }
+        var outputs: [MTLBuffer] = []
+        for index in inputs.indices {
+            let xBuffer = makeBuffer(inputs[index])
+            let weightBuffer = makeBuffer(weights[index])
+            guard let outBuffer = context.device.makeBuffer(
+                length: inputs[index].count * MemoryLayout<Float>.stride,
+                options: .storageModeShared)
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "cannot allocate GDP conv output")
+            }
+            do {
+                try MetalOps.encodeGDNConvDecode(
+                    context: context, commandBuffer: command,
+                    x: xBuffer, state: states[index], weightBF16: weightBuffer,
+                    out: outBuffer, channels: channels[index])
+            } catch {
+                throw Mistral5NanoMetalError.commandFailed("\(error)")
+            }
+            outputs.append(outBuffer)
         }
         command.commit()
         command.waitUntilCompleted()
@@ -182,7 +200,9 @@ public final class Mistral5NanoGDPAttention {
             throw Mistral5NanoMetalError.commandFailed(
                 command.error?.localizedDescription ?? "GDP conv command failed")
         }
-        return readFloats(outBuffer, count: x.count)
+        return inputs.indices.map { index in
+            readFloats(outputs[index], count: inputs[index].count)
+        }
     }
 
     private func runDelta(
@@ -209,10 +229,10 @@ public final class Mistral5NanoGDPAttention {
         else {
             throw Mistral5NanoMetalError.invalidBuffer("cannot allocate GDP delta output")
         }
+        guard let command = context.commandQueue.makeCommandBuffer() else {
+            throw Mistral5NanoMetalError.commandFailed("cannot create GDP delta command")
+        }
         for update in 0..<householders {
-            guard let command = context.commandQueue.makeCommandBuffer() else {
-                throw Mistral5NanoMetalError.commandFailed("cannot create GDP delta command")
-            }
             do {
                 try MetalOps.encodeGDNDeltaDecode(
                     context: context, commandBuffer: command,
@@ -227,12 +247,12 @@ public final class Mistral5NanoGDPAttention {
             } catch {
                 throw Mistral5NanoMetalError.commandFailed("\(error)")
             }
-            command.commit()
-            command.waitUntilCompleted()
-            guard command.status == .completed else {
-                throw Mistral5NanoMetalError.commandFailed(
-                    command.error?.localizedDescription ?? "GDP delta command failed")
-            }
+        }
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "GDP delta command failed")
         }
         return readFloats(y, count: localHeads * valueDim)
     }
