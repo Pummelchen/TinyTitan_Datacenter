@@ -565,3 +565,11 @@ deployment decision is made.
   the full head set, and each rank projects only its four-head output slice
   through its local `o_proj`. The DCP integration test now uses distinct
   per-rank query/output weights and matches a full 16-head reference.
+- 2026-12-18: added `Mistral5NanoCollectives` and `Mistral5NanoRingCollectives`.
+  The contribution contract covers hidden/latent all-reduce, query-head gather,
+  fixed-width indexer candidate gather + global top-k, sparse partial gather,
+  and vocabulary-logit gather. The ring adapter uses the existing
+  `BidirectionalRingTransport` all-reduce/all-gather primitives. Wire codecs for
+  candidates and sparse partials are unit-tested; the live ring path has not
+  been exercised because TTDD currently owns it. The Mistral target now
+  depends on `Core` and `Transport`.
