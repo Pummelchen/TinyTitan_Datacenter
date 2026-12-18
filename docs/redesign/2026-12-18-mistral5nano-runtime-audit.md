@@ -122,7 +122,7 @@ It also reports `generatedTokenIDs` for exact cross-rank comparison.
 
 Current automated checks:
 
-- `Mistral5NanoTests`: 74 run, 18 environment-gated skips, 0 failures
+- `Mistral5NanoTests`: 75 run, 18 environment-gated skips, 0 failures
 - `PackageTests`: 36 run, 0 failures (including the 12 Mistral package tests)
 - combined Mistral/package coverage: all non-gated tests pass
 
@@ -171,6 +171,27 @@ Latest scratch-pooling physical run (commit `6e0e21c0`, `--expert-cache-slots 1`
 - expert prefetch worker sweep at the faster compute point still favored four
   workers; expert caches of 2–64 slots remained slower than one slot, so the
   cache policy is unchanged
+
+Latest CPU-wide-residual physical run (`MISTRAL5NANO_WIDE_CPU` default,
+`--expert-cache-slots 1`):
+
+- canonical 26-token prompt, 64 generated tokens, file KV:
+  prefill **3.98 s**, decode **7.65 tok/s** on every rank
+- all four ranks returned identical generated token IDs; the token stream is
+  unchanged from the CPU-router baseline (index 21 remains `14536`); peak
+  resident memory 2.15–2.53 GiB per rank
+- local full model: **0.171 s/token** file-backed and **0.088 s/token** with
+  fixed in-memory experts
+- the tiny wide-residual read/write moved from GPU commands to a CPU SIMD
+  implementation with matching BF16 rounding and lane-sum order: read
+  0.281 -> 0.027 ms, write 0.165 -> 0.018 ms, and the no-FFN GDP probe
+  1.24 -> 0.84 ms per block
+- read and write are bit-exact against the GPU reference on the diagnostic
+  probe; CPU writes apply the same BF16 rounding to the update as the GPU path
+- a per-layer MTLBuffer wrapper cache for record page-pool pointers reduced
+  the expert kernel from ~0.87 to ~0.66 ms per block locally, but the physical
+  run remained I/O-bound; mmap expert records were retested and regressed to
+  0.307–0.326 s/token locally, so they stay reverted
 
 Historical four-rank ring evidence after the Qwen transfer work:
 
@@ -276,7 +297,7 @@ bytes from each rank. All four ranks must report identical generated token IDs.
 
 The `run-mistral` binary is staged separately at
 `~/Downloads/TTDD/mistral-run/ttdd` on all four nodes (SHA-256
-`bd2e7d2a7636484aad816a6d9a4c834998987ab3e73b238c598394906a639782`).
+`d817c7db9074c396ccbfc4864bb1c27df6eff96ef0fa1a593f8162bcd1c70cb1`).
 For an audit-only high-position decode, add
 `--audit-seed-position 1048575`; this seeds the full 262,144-row per-rank
 indexer/KV boundary and returns one greedy token.

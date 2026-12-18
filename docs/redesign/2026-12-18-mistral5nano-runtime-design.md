@@ -910,3 +910,12 @@ deployment decision is made.
   canonical physical decode rose from 5.76 to 6.32 tok/s and prefill fell from
   4.79 to 4.57 s. Fixed-expert local steady state is ~0.121 s/token while the
   file-backed path remains ~0.189 s/token due to exposed expert fetch.
+- 2026-12-18: moved the tiny wide-residual read/write from GPU commands to a
+  bit-exact CPU SIMD path (matching BF16 rounding, update rounding, and lane
+  reduction), and cached expert record MTLBuffer wrappers. The no-FFN GDP probe
+  fell from 1.24 to 0.84 ms per block; canonical physical decode rose from 6.32
+  to 7.65 tok/s and prefill fell from 4.57 to 3.98 s. The generated token
+  stream is unchanged from the CPU-router baseline. Local fixed-expert compute
+  is now ~0.088 s/token (about 11.4 tok/s ceiling); file-backed steady state is
+  ~0.171 s/token because expert fetch is still exposed. Larger caches and mmap
+  records were re-tested and remain slower.
