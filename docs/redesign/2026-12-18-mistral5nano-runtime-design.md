@@ -1,7 +1,8 @@
 # Mistral 5 Nano TTDD runtime design (2026-12-18)
 
-Status: **design only**. The converter and split packages exist; this document
-describes how the runtime should execute them. It does not claim that Mistral
+Status: **design plus first implementation slice**. The converter, split
+packages, and strict split-package reader now exist. This document describes
+how the remaining runtime should execute them; it does not claim that Mistral
 serving or any of its kernels are implemented.
 
 ## Fixed constraints
@@ -359,3 +360,18 @@ deployment decision is made.
   remains a separate media milestone.
 - Measure the real M2 SSD random-read bandwidth for the KV row store and expert
   cache before fixing the final L1/L2 split.
+
+## Implementation progress
+
+- 2026-12-18: `Sources/Package/Mistral5NanoPackage.swift` adds the strict
+  `Mistral5NanoPackageReader`. It validates the four-node cluster manifest,
+  40-block/28-MoE geometry, four-way 816 KiB expert records, per-node manifest
+  identity, contained file paths, declared file sizes, tensor byte lengths,
+  MXFP8 block-32 packing, non-overlapping ranges, and expert-block ranges. It
+  exposes zero-copy-style range reads for tensor shards and routed/MTP expert
+  records without loading the full package.
+- Four tests in `Mistral5NanoPackageReaderTests` passed on node1 from commit
+  `67cc0a87`: valid synthetic fast package tensor/expert reads, invalid expert
+  record geometry, declared file-size mismatch, and out-of-file tensor range.
+  The tests run on a side build; the productive Qwen TTDD ranks were not
+  restarted or reconfigured.
