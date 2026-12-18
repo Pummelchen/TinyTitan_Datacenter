@@ -55,6 +55,45 @@ final class Mistral5NanoWideResidualTests: XCTestCase {
         XCTAssertEqual(combined.normed, gpuNormalized)
     }
 
+
+    func testCPUWideResidualMatchesGPUWithinRounding() throws {
+        let block: Mistral5NanoDecoderBlock
+        let reference: Mistral5NanoWideResidualKernel
+        do {
+            block = try Mistral5NanoDecoderBlock()
+            reference = try Mistral5NanoWideResidualKernel()
+        } catch Mistral5NanoMetalError.noDevice {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let streams = bf16Data((0..<(3 * 3072)).map { index in
+            let integer = (index * 31) % 211 - 105
+            return Float(integer) / 31.0
+        })
+        let attention = Mistral5NanoWideConnectionWeights(
+            read: Mistral5NanoWideReadWeights(
+                readLogit: bf16Data([0.4, -0.2, 0.7]),
+                normWeight: bf16Data((0..<3072).map { index in
+                    1.0 + Float((index * 7) % 19 - 9) / 100.0
+                })),
+            writeLogit: bf16Data([-0.4, 0.5, 1.1]),
+            retentionLogit: bf16Data([-0.9, 0.1, 0.8]))
+        let eps = Float(Mistral5NanoModelGeometry.rmsNormEps)
+        let expected = decode(try reference.read(
+            streams: streams, readLogit: attention.read.readLogit,
+            normWeight: attention.read.normWeight, eps: eps))
+        let observed = try block.readInputs(
+            streams: streams, attention: attention).mixer
+        var differences = 0
+        var maximum: Float = 0
+        for index in expected.indices where expected[index] != observed[index] {
+            differences += 1
+            maximum = max(maximum, abs(expected[index] - observed[index]))
+        }
+        print("MISTRAL_WIDE_CPU_DIFF count=\(differences) max=\(maximum)")
+        XCTAssertLessThanOrEqual(differences, 32)
+        XCTAssertLessThan(maximum, 0.01)
+    }
+
     private func bf16Data(_ values: [Float]) -> Data {
         let bits = values.map { BF16.fromFloat($0) }
         return bits.withUnsafeBytes { Data($0) }
