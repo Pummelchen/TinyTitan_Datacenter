@@ -1,0 +1,157 @@
+import Foundation
+import MetalBackend
+import Package
+
+public struct Mistral5NanoTopLevelWeights: Sendable {
+    public let embedding: Mistral5NanoEmbeddingWeights
+    public let lmHead: Mistral5NanoLMHeadWeights
+    public let finalNorm: Data
+    public let finalReadLogit: Data
+
+    public init(
+        embedding: Mistral5NanoEmbeddingWeights,
+        lmHead: Mistral5NanoLMHeadWeights,
+        finalNorm: Data, finalReadLogit: Data
+    ) {
+        self.embedding = embedding
+        self.lmHead = lmHead
+        self.finalNorm = finalNorm
+        self.finalReadLogit = finalReadLogit
+    }
+}
+
+public final class Mistral5NanoModelLoader {
+    private let reader: Mistral5NanoPackageReader
+    private let blockLoader: Mistral5NanoBlockLoader
+
+    public init(reader: Mistral5NanoPackageReader) {
+        self.reader = reader
+        self.blockLoader = Mistral5NanoBlockLoader(reader: reader)
+    }
+
+    public func loadTopLevel(rank: Int) throws -> Mistral5NanoTopLevelWeights {
+        guard rank >= 0, rank < Mistral5NanoModelGeometry.ranks else {
+            throw Mistral5NanoMetalError.invalidBuffer("invalid model rank")
+        }
+        let localRows = Mistral5NanoModelGeometry.vocabularySize
+            / Mistral5NanoModelGeometry.ranks
+        let localStart = rank * localRows
+        return Mistral5NanoTopLevelWeights(
+            embedding: Mistral5NanoEmbeddingWeights(
+                weightBF16: try reader.readTensorBytes(
+                    named: Mistral5NanoGlobalTensorNames.embedding),
+                localStart: localStart, localRows: localRows),
+            lmHead: Mistral5NanoLMHeadWeights(
+                weightBF16: try reader.readTensorBytes(
+                    named: Mistral5NanoGlobalTensorNames.output),
+                localStart: localStart, localRows: localRows),
+            finalNorm: try reader.readTensorBytes(
+                named: Mistral5NanoGlobalTensorNames.finalNorm),
+            finalReadLogit: try reader.readTensorBytes(
+                named: Mistral5NanoGlobalTensorNames.finalReadLogit))
+    }
+
+    public func loadAllBlocks(
+        geometry: Mistral5NanoModelGeometry
+    ) throws -> [Mistral5NanoLoadedBlockWeights] {
+        try geometry.blocks.map { try blockLoader.load(block: $0) }
+    }
+}
+
+/// Full token forward across a block list. Tests may use a reduced block list;
+/// production uses all 40 blocks from the geometry with all weights loaded.
+public final class Mistral5NanoModel {
+    public let rank: Int
+    public let worldSize: Int
+    public let blocks: [Mistral5NanoModelGeometry.Block]
+    public private(set) var processedTokens = 0
+
+    private let weights: [Mistral5NanoLoadedBlockWeights]
+    private let topLevel: Mistral5NanoTopLevelWeights
+    private let collectives: Mistral5NanoCollectives
+    private let executors: [Mistral5NanoBlockExecutor]
+    private let finalReadout: Mistral5NanoFinalReadout
+    private let lmHead: Mistral5NanoLMHead
+    private let expertRecordAt: (Int, Int) throws -> Data
+
+    public init(
+        blocks: [Mistral5NanoModelGeometry.Block],
+        weights: [Mistral5NanoLoadedBlockWeights],
+        topLevel: Mistral5NanoTopLevelWeights,
+        collectives: Mistral5NanoCollectives,
+        context: MetalContext? = nil,
+        expertRecordAt: @escaping (Int, Int) throws -> Data = { _, _ in
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "MoE expert record provider was not supplied")
+        }
+    ) throws {
+        guard !blocks.isEmpty, blocks.count == weights.count else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "blocks and block weights must be nonempty and matched")
+        }
+        for (block, weight) in zip(blocks, weights) {
+            guard block.block == weight.block else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "block \(block.block) has weights for block \(weight.block)")
+            }
+        }
+        self.rank = collectives.rank
+        self.worldSize = collectives.worldSize
+        self.blocks = blocks
+        self.weights = weights
+        self.topLevel = topLevel
+        self.collectives = collectives
+        self.expertRecordAt = expertRecordAt
+        self.executors = try blocks.map { block in
+            try Mistral5NanoBlockExecutor(
+                block: block, rank: collectives.rank,
+                worldSize: collectives.worldSize, context: context)
+        }
+        self.finalReadout = try Mistral5NanoFinalReadout()
+        self.lmHead = try Mistral5NanoLMHead(context: context)
+    }
+
+    public func reset() {
+        processedTokens = 0
+        for executor in executors { executor.reset() }
+    }
+
+    public func forward(token: Int) throws -> [Float] {
+        let localEmbedding = try Mistral5NanoEmbedding.localEmbedding(
+            token: token, weights: topLevel.embedding)
+        let embedding = try collectives.allReduce(
+            localEmbedding, layer: 0xFF, phase: .attention)
+        let embeddingBits = embedding.map { BF16.fromFloat($0) }
+        let embeddingBF16 = embeddingBits.withUnsafeBytes { Data($0) }
+        var streams = try Mistral5NanoResidualInitialization.initialStreams(
+            embeddingBF16: embeddingBF16)
+        let position = processedTokens
+        for (index, block) in blocks.enumerated() {
+            let recordProvider: (Int) throws -> Data = { expert in
+                try self.expertRecordAt(block.block, expert)
+            }
+            streams = try executors[index].forward(
+                streams: streams, position: position, weights: weights[index],
+                collectives: collectives, expertRecordAt: recordProvider)
+        }
+        let hidden = try finalReadout.read(
+            streams: streams, readLogit: topLevel.finalReadLogit,
+            normWeight: topLevel.finalNorm)
+        let localLogits = try lmHead.localLogits(
+            hidden: hidden, weights: topLevel.lmHead)
+        let logits = try collectives.allGatherLogits(localLogits)
+        processedTokens += 1
+        return logits
+    }
+
+    public func prefill(tokens: [Int]) throws -> [Float] {
+        guard !tokens.isEmpty else {
+            throw Mistral5NanoMetalError.invalidBuffer("prefill requires at least one token")
+        }
+        var logits: [Float] = []
+        for token in tokens {
+            logits = try forward(token: token)
+        }
+        return logits
+    }
+}

@@ -25,6 +25,12 @@ final class Mistral5NanoBlockLoaderTests: XCTestCase {
             rootDirectory: URL(fileURLWithPath: rootPath), rank: rank)
         let geometry = try Mistral5NanoModelGeometry(reader: reader)
         let loader = Mistral5NanoBlockLoader(reader: reader)
+        let topLevel = try Mistral5NanoModelLoader(reader: reader)
+            .loadTopLevel(rank: rank)
+        XCTAssertEqual(topLevel.embedding.weightBF16.count, 65536 * 3072 * 2)
+        XCTAssertEqual(topLevel.lmHead.weightBF16.count, 65536 * 3072 * 2)
+        XCTAssertEqual(topLevel.finalNorm.count, 3072 * 2)
+        XCTAssertEqual(topLevel.finalReadLogit.count, 6)
 
         let denseBlock = try loader.load(block: geometry.blocks[0])
         guard case .gdp(let gdp) = denseBlock.attention,
