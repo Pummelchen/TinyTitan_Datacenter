@@ -80,6 +80,7 @@ public final class Mistral5NanoModel {
     private let executors: [Mistral5NanoBlockExecutor]
     private let finalReadout: Mistral5NanoFinalReadout
     private let lmHead: Mistral5NanoLMHead
+    private let embeddingBatchTokens: Int
     private let expertRecordAt: (Int, Int) throws -> Data
 
     public init(
@@ -89,6 +90,7 @@ public final class Mistral5NanoModel {
         collectives: Mistral5NanoCollectives,
         context: MetalContext? = nil,
         kvCacheDirectory: URL? = nil,
+        embeddingBatchTokens: Int = 64,
         expertRecordAt: @escaping (Int, Int) throws -> Data = { _, _ in
             throw Mistral5NanoMetalError.invalidBuffer(
                 "MoE expert record provider was not supplied")
@@ -97,6 +99,10 @@ public final class Mistral5NanoModel {
         guard !blocks.isEmpty, blocks.count == weights.count else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "blocks and block weights must be nonempty and matched")
+        }
+        guard embeddingBatchTokens > 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "embedding batch size must be positive")
         }
         for (block, weight) in zip(blocks, weights) {
             guard block.block == weight.block else {
@@ -110,6 +116,7 @@ public final class Mistral5NanoModel {
         self.weights = weights
         self.topLevel = topLevel
         self.collectives = collectives
+        self.embeddingBatchTokens = embeddingBatchTokens
         self.expertRecordAt = expertRecordAt
         self.executors = try blocks.map { block in
             try Mistral5NanoBlockExecutor(
@@ -162,7 +169,7 @@ public final class Mistral5NanoModel {
     }
 
     private func prefillStreams(tokens: [Int]) throws -> Data {
-        let batchTokens = 64
+        let batchTokens = embeddingBatchTokens
         var streams = Data()
         var start = 0
         while start < tokens.count {

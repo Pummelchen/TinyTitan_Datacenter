@@ -134,6 +134,7 @@ public enum Mistral5NanoRunCommand {
             kvCacheDirectory: kvCacheDirectory.map {
                 URL(fileURLWithPath: $0, isDirectory: true)
             },
+            embeddingBatchTokens: 256,
             expertRecordAt: { block, expert in
                 try expertCache.record(block: block, expert: expert)
             })
