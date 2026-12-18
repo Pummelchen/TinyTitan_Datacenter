@@ -334,6 +334,133 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         }
     }
 
+    func testActualOneMillionContextCapacityWhenAvailable() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
+            let rankValue = environment["MISTRAL5NANO_RANK"],
+            let rank = Int(rankValue)
+        else {
+            throw XCTSkip("set MISTRAL5NANO_PACKAGE_ROOT and MISTRAL5NANO_RANK")
+        }
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: URL(fileURLWithPath: root), rank: rank)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let loader = Mistral5NanoModelLoader(reader: reader)
+        let context = try MetalContext()
+        let collectives = StubCollectives(rank: rank, worldSize: 4)
+        let topLevel = try loader.loadTopLevel(rank: rank)
+        let weights = try loader.loadAllBlocks(geometry: geometry)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try Mistral5NanoModel(
+            blocks: geometry.blocks, weights: weights, topLevel: topLevel,
+            collectives: collectives, context: context,
+            kvCacheDirectory: directory)
+        let modelResident = auditResidentBytes()
+        let modelMetal = context.device.currentAllocatedSize
+        let worldSize = 4
+        let maximumRows = Mistral5NanoModelGeometry.contextLength / worldSize
+        let sparseBlocks = geometry.blocks.filter { block in
+            if case .sparseMQA = block.mixer { return true }
+            return false
+        }
+        let maximumBytes = UInt64(maximumRows * 1024)
+        for block in sparseBlocks {
+            let file = directory.appendingPathComponent("block-\(block.block).kv")
+            let handle = try FileHandle(forUpdating: file)
+            try handle.truncate(atOffset: maximumBytes)
+            try handle.close()
+        }
+        var keyStorages: [Mistral5NanoIndexerKeyStorage] = []
+        keyStorages.reserveCapacity(sparseBlocks.count)
+        for _ in sparseBlocks {
+            let storage = try Mistral5NanoIndexerKeyStorage(
+                device: context.device, maximumRows: maximumRows,
+                initialCapacity: maximumRows)
+            for _ in 0..<maximumRows {
+                _ = try storage.reserveSlot()
+            }
+            XCTAssertEqual(storage.count, maximumRows)
+            keyStorages.append(storage)
+        }
+        withExtendedLifetime((model, keyStorages)) {}
+        let finalResident = auditResidentBytes()
+        let finalMetal = context.device.currentAllocatedSize
+        let indexerBytes = UInt64(sparseBlocks.count) * UInt64(maximumRows * 128 * 2)
+        let kvBytes = UInt64(sparseBlocks.count) * maximumBytes
+        print(
+            "MISTRAL_1M_CAPACITY model_resident=\(modelResident ?? 0) "
+                + "final_resident=\(finalResident ?? 0) "
+                + "model_metal=\(modelMetal) final_metal=\(finalMetal) "
+                + "indexer_bytes=\(indexerBytes) kv_file_bytes=\(kvBytes) "
+                + "sparse_layers=\(sparseBlocks.count) rows=\(maximumRows)")
+        XCTAssertEqual(sparseBlocks.count, 8)
+        XCTAssertEqual(indexerBytes, 536_870_912)
+        XCTAssertEqual(kvBytes, 2_147_483_648)
+    }
+
+    func testActualFullModelIOPathInvarianceWhenAvailable() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
+            let rankValue = environment["MISTRAL5NANO_RANK"],
+            let rank = Int(rankValue)
+        else {
+            throw XCTSkip("set MISTRAL5NANO_PACKAGE_ROOT and MISTRAL5NANO_RANK")
+        }
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: URL(fileURLWithPath: root), rank: rank)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let loader = Mistral5NanoModelLoader(reader: reader)
+        let context = try MetalContext()
+        let collectives = StubCollectives(rank: rank, worldSize: 4)
+        let topLevel = try loader.loadTopLevel(rank: rank)
+        let weights = try loader.loadAllBlocks(geometry: geometry)
+        let cache = loader.makeExpertCache(capacityPerBlock: 1)
+        var cachedModel: Mistral5NanoModel? = try Mistral5NanoModel(
+            blocks: geometry.blocks, weights: weights, topLevel: topLevel,
+            collectives: collectives, context: context,
+            expertRecordAt: { block, expert in
+                try cache.record(block: block, expert: expert)
+            })
+        let cachedLogits = try cachedModel!.forward(token: 0)
+        let cacheStatistics = cache.statistics
+        cachedModel = nil
+        let directModel = try Mistral5NanoModel(
+            blocks: geometry.blocks, weights: weights, topLevel: topLevel,
+            collectives: collectives, context: context,
+            expertRecordAt: { block, expert in
+                try reader.readExpertRecord(
+                    kind: .routed, block: block, expert: expert)
+            })
+        let directLogits = try directModel.forward(token: 0)
+        print(
+            "MISTRAL_IO_INVARIANCE equal=\(cachedLogits == directLogits) "
+                + "logits=\(cachedLogits.count) hits=\(cacheStatistics.hits) "
+                + "misses=\(cacheStatistics.misses)")
+        XCTAssertEqual(cachedLogits.count, 65_536)
+        XCTAssertEqual(cachedLogits, directLogits)
+    }
+
+    private func auditResidentBytes() -> UInt64? {
+        var info = mach_task_basic_info_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<mach_task_basic_info_data_t>.size
+                / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(
+                to: integer_t.self, capacity: Int(count)
+            ) { rebound in
+                task_info(
+                    mach_task_self_,
+                    task_flavor_t(MACH_TASK_BASIC_INFO),
+                    rebound, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return nil }
+        return UInt64(info.resident_size)
+    }
+
     func testActualNodeBlockExecutesWhenAvailable() throws {
         let environment = ProcessInfo.processInfo.environment
         guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
