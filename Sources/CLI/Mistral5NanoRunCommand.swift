@@ -137,7 +137,7 @@ public enum Mistral5NanoRunCommand {
             clusterDigest: digest,
             maxPayloadBytes: 4 * 1024 * 1024,
             timeoutSeconds: timeoutSeconds,
-            forceFP32Wire: true)
+            forceFP32Wire: false)
         defer { ring.close() }
         let collectives = Mistral5NanoRingCollectives(transport: ring)
         let context = try MetalContext()

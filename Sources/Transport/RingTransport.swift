@@ -10,6 +10,8 @@ import Synchronization
 public final class BidirectionalRingTransport: @unchecked Sendable {
     public static let traceEnabled = ProcessInfo.processInfo.environment["TTDD_RING_TRACE"] != nil
     private static let useFP32WireEnv = ProcessInfo.processInfo.environment["TTDD_RING_FP32"] == "1"
+    private static let useFP16WireAnyCount =
+        ProcessInfo.processInfo.environment["TTDD_RING_FP16_ANY"] == "1"
     private static let syncInlineEnabled = ProcessInfo.processInfo.environment["TTDD_SYNC_RING"] != "0"
     public static func trace(_ message: String) {
         FileHandle.standardError.write(Data("RINGTRACE \(message)\n".utf8))
@@ -249,7 +251,10 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         guard count >= 0, !overflow else { throw TransportError.invalidElementCount(count) }
         // Fast 1-frame FP16 wire path for hiddenDim=2560 (5,120 B + 32 B hdr <= 8,832 B -> single L2 inline frame!).
         // Uses Accelerate AMX/NEON vImageConvert + vDSP_vadd + vDSP_sve finiteness check.
-        if count > 0 && count % 2560 == 0 && count <= 2560 * 64 && !useFP32Wire {
+        if count > 0
+            && (count % 2560 == 0 || Self.useFP16WireAnyCount)
+            && count <= 2560 * 64 && !useFP32Wire
+        {
             // Split at whole hidden vectors so every FP16 slice fits in the receive buffers.
             let maxSliceCount = min(2560 * 64, (maxPayloadBytes / (2 * 2560)) * 2560)
             if maxSliceCount >= 2560 && count > maxSliceCount {
