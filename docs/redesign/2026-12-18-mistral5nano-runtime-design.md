@@ -771,6 +771,10 @@ deployment decision is made.
   one command buffer because both stages are independent of routing. This
   removes one wait per MoE layer; gate, routed-MoE, shared FFN, and MoE FFN
   parity tests pass, and the node1 real-depth probe runs in 4.02 s.
+- 2026-12-18: re-ran the real 40-block + readout + LM-head probe on all four
+  ranks with the fully fused GDP, sparse, and MoE runtime: node1 5.01 s,
+  node2 4.45 s, node3 4.02 s, node4 4.04 s; all pass with 65,536 finite local
+  logits.
 - 2026-12-18: fused dense and shared clamped-FFN execution: W1 GEMV, clamped
   activation, and W2 GEMV now share one command buffer and one wait. This
   removes two waits per dense/shared FFN layer. Activation and CPU parity tests
