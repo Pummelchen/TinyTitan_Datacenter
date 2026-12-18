@@ -746,6 +746,9 @@ deployment decision is made.
 - 2026-12-18: increased the embedding prefill batch to 64 tokens (786 KiB
   local payload). A 65-token prefill matches sequential forwards and the
   four-rank ring test validates a 64-token batched reduction.
+- 2026-12-18: re-ran the latest real 40-block + readout + LM-head probe on all
+  four ranks after the GDP fusion, split expert records, and batched embedding
+  changes: node1 5.26 s, node2 7.97 s, node3 5.49 s, node4 4.84 s; all pass.
 - 2026-12-18: fused dense and shared clamped-FFN execution: W1 GEMV, clamped
   activation, and W2 GEMV now share one command buffer and one wait. This
   removes two waits per dense/shared FFN layer. Activation and CPU parity tests
