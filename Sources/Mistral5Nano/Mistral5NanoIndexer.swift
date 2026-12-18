@@ -112,6 +112,18 @@ public final class Mistral5NanoIndexer {
         query: [Float], weights: [Float],
         keyBuffer: MTLBuffer, keyCount: Int
     ) throws -> [Float] {
+        let scoresBuffer = try scoreBuffer(
+            query: query, weights: weights,
+            keyBuffer: keyBuffer, keyCount: keyCount)
+        let pointer = scoresBuffer.contents().bindMemory(
+            to: Float.self, capacity: keyCount)
+        return Array(UnsafeBufferPointer(start: pointer, count: keyCount))
+    }
+
+    private func scoreBuffer(
+        query: [Float], weights: [Float],
+        keyBuffer: MTLBuffer, keyCount: Int
+    ) throws -> MTLBuffer {
         guard query.count == 512, weights.count == 4, keyCount > 0 else {
             throw Mistral5NanoMetalError.invalidBuffer("invalid indexer score inputs")
         }
@@ -146,9 +158,7 @@ public final class Mistral5NanoIndexer {
             throw Mistral5NanoMetalError.commandFailed(
                 command.error?.localizedDescription ?? "indexer score command failed")
         }
-        let pointer = scoresBuffer.contents().bindMemory(
-            to: Float.self, capacity: keyCount)
-        return Array(UnsafeBufferPointer(start: pointer, count: keyCount))
+        return scoresBuffer
     }
 
     public func selectTopK(
@@ -173,7 +183,19 @@ public final class Mistral5NanoIndexer {
         else {
             throw Mistral5NanoMetalError.invalidBuffer("invalid indexer top-k budget")
         }
-        let scoresBuffer = makeBuffer(scoreValues)
+        return try selectTopK(
+            scoresBuffer: makeBuffer(scoreValues),
+            keyCount: keyCount, topK: topK)
+    }
+
+    public func selectTopK(
+        scoresBuffer: MTLBuffer, keyCount: Int, topK: Int
+    ) throws -> [Int] {
+        guard topK > 0, topK <= keyCount,
+            scoresBuffer.length >= keyCount * MemoryLayout<Float>.size
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("invalid indexer top-k budget")
+        }
         guard let keepBuffer = context.device.makeBuffer(
             length: keyCount, options: .storageModeShared),
             let command = context.commandQueue.makeCommandBuffer()
@@ -236,12 +258,20 @@ public final class Mistral5NanoIndexer {
             throw Mistral5NanoMetalError.invalidBuffer("invalid DCP candidate budget")
         }
         if keyCount == 0 { return [] }
-        let scoreValues = try scores(
+        let scoresBuffer = try scoreBuffer(
             query: query, weights: weights,
             keyBuffer: keyBuffer, keyCount: keyCount)
-        return try candidates(
-            scores: scoreValues, keyCount: keyCount, topK: topK,
-            rank: rank, worldSize: worldSize)
+        let budget = min(topK, keyCount)
+        let selected = try selectTopK(
+            scoresBuffer: scoresBuffer, keyCount: keyCount, topK: budget)
+        let pointer = scoresBuffer.contents().bindMemory(
+            to: Float.self, capacity: keyCount)
+        return selected.map { localIndex in
+            Mistral5NanoIndexerCandidate(
+                score: pointer[localIndex],
+                position: Mistral5NanoDCP.globalPosition(
+                    localIndex: localIndex, rank: rank, worldSize: worldSize))
+        }
     }
 
     private func candidates(
