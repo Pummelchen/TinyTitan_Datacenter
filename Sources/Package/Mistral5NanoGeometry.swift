@@ -45,6 +45,7 @@ public struct Mistral5NanoModelGeometry: Equatable, Sendable {
     public static let sharedExperts = 1
     public static let expertHiddenSize = 4096
     public static let expertLatentSize = 768
+    public static let rmsNormEps = 1e-5
     public static let routedScale = 3.16
     public static let wideResidualStreams = 3
     public static let squaredReLUTanhClampScale = 16.0
