@@ -669,6 +669,9 @@ deployment decision is made.
   Query/key/weight preparation now stays on device with GPU weight scaling.
   This removes one wait per sparse layer and the CPU key/weight round trips;
   memory/file-backed DCP, indexer, model, and node1 real-depth probes pass.
+- 2026-12-18: re-ran the real 40-block + readout + LM-head probe on all four
+  ranks after the final sparse-stage fusion: node1 4.26 s, node2 5.03 s,
+  node3 4.66 s, node4 6.21 s; all pass.
 - 2026-12-18: indexer scores now stay in a Metal buffer through top-k
   selection. Only the selected candidate scores are copied back to CPU instead
   of transferring the full per-rank score vector twice per sparse layer.
