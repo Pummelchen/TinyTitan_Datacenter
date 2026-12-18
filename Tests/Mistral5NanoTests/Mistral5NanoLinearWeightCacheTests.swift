@@ -21,7 +21,7 @@ final class Mistral5NanoLinearWeightCacheTests: XCTestCase {
         var raw: UnsafeMutableRawPointer?
         XCTAssertEqual(posix_memalign(&raw, pageSize, byteCount), 0)
         let pointer = try XCTUnwrap(raw)
-        bits.withUnsafeBytes { source in
+        _ = bits.withUnsafeBytes { source in
             memcpy(pointer, source.baseAddress!, byteCount)
         }
         let aligned = Data(
