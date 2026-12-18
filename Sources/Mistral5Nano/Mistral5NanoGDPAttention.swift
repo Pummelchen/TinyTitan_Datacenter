@@ -4,6 +4,7 @@ import MetalBackend
 import Package
 
 public struct Mistral5NanoGDPAttentionWeights: Sendable {
+    public let projection: Data
     public let wq: Data
     public let wk: Data
     public let wv: Data
@@ -24,16 +25,32 @@ public struct Mistral5NanoGDPAttentionWeights: Sendable {
         wBeta: Data, wDecay: Data, aLog: Data, dtBias: Data,
         oNorm: Data
     ) {
-        self.wq = wq
-        self.wk = wk
-        self.wv = wv
+        var combined = Data()
+        combined.reserveCapacity(
+            wq.count + wk.count + wv.count + woGate.count
+                + wDecay.count + wBeta.count)
+        combined.append(wq)
+        combined.append(wk)
+        combined.append(wv)
+        combined.append(woGate)
+        combined.append(wDecay)
+        combined.append(wBeta)
+        let qEnd = wq.count
+        let kEnd = qEnd + wk.count
+        let vEnd = kEnd + wv.count
+        let gateEnd = vEnd + woGate.count
+        let decayEnd = gateEnd + wDecay.count
+        self.projection = combined
+        self.wq = combined[..<qEnd]
+        self.wk = combined[qEnd..<kEnd]
+        self.wv = combined[kEnd..<vEnd]
+        self.woGate = combined[vEnd..<gateEnd]
+        self.wDecay = combined[gateEnd..<decayEnd]
+        self.wBeta = combined[decayEnd...]
         self.wo = wo
-        self.woGate = woGate
         self.qConv = qConv
         self.kConv = kConv
         self.vConv = vConv
-        self.wBeta = wBeta
-        self.wDecay = wDecay
         self.aLog = aLog
         self.dtBias = dtBias
         self.oNorm = oNorm
@@ -121,13 +138,9 @@ public final class Mistral5NanoGDPAttention {
         let outDim = localValueHeads * valueDim
 
         let command = try linear.makeCommandBuffer()
-        let projections = try linear.encodeGEMVBatch(
-            weights: [
-                weights.wq, weights.wk, weights.wv, weights.woGate,
-                weights.wDecay, weights.wBeta,
-            ],
-            input: input,
-            rows: [
+        let projections = try linear.encodeProjectionSplit(
+            weights: weights.projection, input: input,
+            splitRows: [
                 qDim, kDim, vDim, outDim,
                 localValueHeads, localValueHeads * householders,
             ],

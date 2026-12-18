@@ -190,6 +190,56 @@ public final class Mistral5NanoBF16LinearKernel {
         }
     }
 
+    /// Single fused BF16 GEMV followed by GPU blits that split the result into
+    /// the caller's logical projection buffers.
+    public func encodeProjectionSplit(
+        weights: Data, input: [Float], splitRows: [Int],
+        command: MTLCommandBuffer
+    ) throws -> [MTLBuffer] {
+        guard !splitRows.isEmpty, splitRows.allSatisfy({ $0 > 0 }), !input.isEmpty
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "projection split requires positive rows and input")
+        }
+        let columns = input.count
+        let totalRows = splitRows.reduce(0, +)
+        guard weights.count == totalRows * columns * MemoryLayout<UInt16>.stride
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "fused projection weight has invalid shape")
+        }
+        let inputBuffer = try scratchBuffer(
+            "projectionSplit.input", length: columns * MemoryLayout<Float>.stride)
+        upload(input, into: inputBuffer)
+        let fused = try scratchBuffer(
+            "projectionSplit.output",
+            length: totalRows * MemoryLayout<Float>.stride)
+        try encodeGEMV(
+            weights: weights, inputBuffer: inputBuffer,
+            outputBuffer: fused, rows: totalRows, columns: columns,
+            command: command)
+        guard let blit = command.makeBlitCommandEncoder() else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot create projection split blit encoder")
+        }
+        var outputs: [MTLBuffer] = []
+        outputs.reserveCapacity(splitRows.count)
+        var sourceRow = 0
+        for rows in splitRows {
+            let output = try scratchBuffer(
+                "projectionSplit.part.\(outputs.count)",
+                length: rows * MemoryLayout<Float>.stride)
+            blit.copy(
+                from: fused, sourceOffset: sourceRow * MemoryLayout<Float>.stride,
+                to: output, destinationOffset: 0,
+                size: rows * MemoryLayout<Float>.stride)
+            outputs.append(output)
+            sourceRow += rows
+        }
+        blit.endEncoding()
+        return outputs
+    }
+
     public func encodeGEMVBatch(
         weights: [Data], input: [Float], rows: [Int],
         command: MTLCommandBuffer
