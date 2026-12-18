@@ -137,7 +137,7 @@ public final class Mistral5NanoMoEFFN {
                     "cannot allocate background MoE down command")
             }
             let downBuffer = try routed.encodeDown(
-                weights: weights.routed, shortcut: shortcut,
+                weights: weights.routed, input: shortcut,
                 command: downCommand)
             downCommand.commit()
             downCommand.waitUntilCompleted()
