@@ -151,6 +151,10 @@ public final class Mistral5NanoModel {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "embedding must have 3072 elements")
         }
+        guard processedTokens < Mistral5NanoModelGeometry.contextLength else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "model context length exceeded")
+        }
         let embeddingBits = embedding.map { BF16.fromFloat($0) }
         let embeddingBF16 = embeddingBits.withUnsafeBytes { Data($0) }
         var streams = try Mistral5NanoResidualInitialization.initialStreams(
@@ -170,6 +174,12 @@ public final class Mistral5NanoModel {
 
     private func prefillStreams(tokens: [Int]) throws -> Data {
         let batchTokens = embeddingBatchTokens
+        guard tokens.count
+            <= Mistral5NanoModelGeometry.contextLength - processedTokens
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "prefill exceeds model context length")
+        }
         var streams = Data()
         var start = 0
         while start < tokens.count {
