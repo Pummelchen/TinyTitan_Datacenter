@@ -358,10 +358,10 @@ public final class Mistral5NanoExpertKernel {
             encoder.setBuffer(buffer, offset: 0, index: index)
         }
         let threadsPerGroup = warpPerRow
-            ? MTLSize(width: 256, height: 1, depth: 1)
+            ? MTLSize(width: 128, height: 1, depth: 1)
             : MTLSize(width: 64, height: 1, depth: 1)
         let groups = warpPerRow
-            ? MTLSize(width: (rows + 7) / 8, height: 1, depth: 1)
+            ? MTLSize(width: (rows + 3) / 4, height: 1, depth: 1)
             : MTLSize(width: (rows + 63) / 64, height: 1, depth: 1)
         encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threadsPerGroup)
         encoder.endEncoding()
@@ -527,7 +527,7 @@ public final class Mistral5NanoExpertKernel {
             uint simd_id [[simdgroup_index_in_threadgroup]],
             uint simd_lane [[thread_index_in_simdgroup]])
         {
-            const uint row = tgid * 8u + simd_id;
+            const uint row = tgid * 4u + simd_id;
             if (row >= 10240u) return;
             const uint slot = row / 1024u;
             const uint localRow = row % 1024u;
@@ -579,7 +579,7 @@ public final class Mistral5NanoExpertKernel {
             uint simd_id [[simdgroup_index_in_threadgroup]],
             uint simd_lane [[thread_index_in_simdgroup]])
         {
-            const uint row = tgid * 8u + simd_id;
+            const uint row = tgid * 4u + simd_id;
             if (row >= 7680u) return;
             const uint slot = row / 768u;
             const uint localRow = row % 768u;
@@ -630,7 +630,7 @@ public final class Mistral5NanoExpertKernel {
             uint simd_id [[simdgroup_index_in_threadgroup]],
             uint simd_lane [[thread_index_in_simdgroup]])
         {
-            const uint row = tgid * 8u + simd_id;
+            const uint row = tgid * 4u + simd_id;
             if (row >= 768u) return;
             const uint block = simd_lane;
             const uint base = 417792u + row * 32u * 17u;
