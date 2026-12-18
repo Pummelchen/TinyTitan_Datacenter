@@ -706,3 +706,7 @@ deployment decision is made.
   three sparse-attention projections, and the indexer key + weight projections.
   Batched results match individual GEMVs; existing GDP and sparse CPU parity
   tests pass.
+- 2026-12-18: fused expert execution phases into one command buffer: W1/W2
+  for single experts and top-k W1/W2/reduce for routed experts. This removes
+  two Metal waits per MoE layer. Expert CPU parity tests pass; the 40-block
+  real depth probe improved from 2.80 s to 2.50 s.
