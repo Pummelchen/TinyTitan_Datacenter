@@ -140,7 +140,7 @@ public final class Mistral5NanoRoutedMoE {
 
     public func routedExperts(
         latent: [Float], routing: Mistral5NanoRouterResult,
-        records: [Data]
+        records: [Data], useEventWait: Bool = true
     ) throws -> [Float] {
         let topK = Mistral5NanoModelGeometry.topKExperts
         guard routing.expertIDs.count == topK,
@@ -151,7 +151,8 @@ public final class Mistral5NanoRoutedMoE {
                 "routed experts require \(topK) ids, weights, and records")
         }
         return try experts.forwardTopK(
-            records: records, weights: routing.weights, input: latent)
+            records: records, weights: routing.weights, input: latent,
+            useEventWait: useEventWait)
     }
 
 

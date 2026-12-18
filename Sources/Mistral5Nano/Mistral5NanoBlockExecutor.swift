@@ -102,17 +102,10 @@ public final class Mistral5NanoBlockExecutor {
         var moePrepared: (
             routing: Mistral5NanoRouterResult,
             prefetch: Mistral5NanoExpertPrefetch,
-            down: Mistral5NanoMoEPendingDown?
+            experts: Mistral5NanoPendingExperts?
         )?
         let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
             [self] input, shortcut in
-            let delayDown = ProcessInfo.processInfo.environment[
-                "MISTRAL5NANO_DOWN_AFTER_ATTN"] == "1"
-            var moeStart: (
-                weights: Mistral5NanoMoEFFNWeights,
-                shortcut: [Float],
-                ffn: Mistral5NanoMoEFFN
-            )?
             if let shortcut,
                 case .moe(let moeWeights) = weights.ffn,
                 let moeFFN = self.moeFFN
@@ -120,14 +113,12 @@ public final class Mistral5NanoBlockExecutor {
                 let routing = try moeFFN.routing(
                     weights: moeWeights, shortcut: shortcut)
                 prefetch.start(ids: routing.expertIDs, recordAt: expertRecordAt)
-                moeStart = (moeWeights, shortcut, moeFFN)
-                if !delayDown {
-                    let down = try moeFFN.startDown(
-                        weights: moeWeights, shortcut: shortcut)
-                    moePrepared = (routing, prefetch, down)
-                } else {
-                    moePrepared = (routing, prefetch, nil)
-                }
+                let down = try moeFFN.startDown(
+                    weights: moeWeights, shortcut: shortcut)
+                let experts = moeFFN.startRoutedExperts(
+                    weights: moeWeights, routing: routing,
+                    records: { try prefetch.wait() }, down: down)
+                moePrepared = (routing, prefetch, experts)
             }
             let local: [Float]
             switch weights.attention {
@@ -169,11 +160,6 @@ public final class Mistral5NanoBlockExecutor {
                 local = try sparseAttention.applyOutputProjection(
                     attended: combined, weights: attentionWeights)
             }
-            if delayDown, let moeStart, let prepared = moePrepared {
-                let down = try moeStart.ffn.startDown(
-                    weights: moeStart.weights, shortcut: moeStart.shortcut)
-                moePrepared = (prepared.routing, prepared.prefetch, down)
-            }
             return try collectives.allReduce(
                 local, layer: layer, phase: .attention)
         }
@@ -193,7 +179,8 @@ public final class Mistral5NanoBlockExecutor {
                         local, layer: layer, phase: .ffn)
                 case .moe(let moeWeights):
                     guard let moeFFN = self.moeFFN, let shortcut,
-                        let prepared = moePrepared, let down = prepared.down
+                        let prepared = moePrepared,
+                        let experts = prepared.experts
                     else {
                         throw Mistral5NanoMetalError.invalidBuffer(
                             "MoE block requires a prepared shortcut input")
@@ -202,8 +189,7 @@ public final class Mistral5NanoBlockExecutor {
                         ffnInput: input, shortcut: shortcut,
                         weights: moeWeights,
                         routing: prepared.routing,
-                        records: { try prepared.prefetch.wait() },
-                        down: down,
+                        experts: experts,
                         allReduce: {
                             try collectives.allReduce(
                                 $0, layer: layer, phase: .ffn)

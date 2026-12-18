@@ -27,6 +27,49 @@ public struct Mistral5NanoMoEPendingDown: @unchecked Sendable {
     fileprivate let buffer: MTLBuffer
 }
 
+public final class Mistral5NanoPendingExperts: @unchecked Sendable {
+    fileprivate let group = DispatchGroup()
+    private let lock = NSLock()
+    private var result: [Float]?
+    private var failure: Error?
+
+    fileprivate init() {
+        group.enter()
+    }
+
+    fileprivate func complete(_ outcome: Result<[Float], Error>) {
+        lock.lock()
+        switch outcome {
+        case .success(let value): result = value
+        case .failure(let error): failure = error
+        }
+        lock.unlock()
+        group.leave()
+    }
+
+    public func wait() throws -> [Float] {
+        group.wait()
+        lock.lock()
+        let error = failure
+        let value = result
+        lock.unlock()
+        if let error { throw error }
+        guard let value else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "pending routed experts produced no result")
+        }
+        return value
+    }
+}
+
+private final class Mistral5NanoExpertWork: @unchecked Sendable {
+    let body: () throws -> [Float]
+
+    init(_ body: @escaping () throws -> [Float]) {
+        self.body = body
+    }
+}
+
 /// Shared + routed MoE FFN for one rank.
 ///
 /// `local` produces the channel-sliced routed latent partial and the shared
@@ -60,6 +103,38 @@ public final class Mistral5NanoMoEFFN {
             weights: weights.routed, input: shortcut, command: command)
         command.commit()
         return Mistral5NanoMoEPendingDown(command: command, buffer: buffer)
+    }
+
+    public func startRoutedExperts(
+        weights: Mistral5NanoMoEFFNWeights,
+        routing: Mistral5NanoRouterResult,
+        records: @escaping () throws -> [Data],
+        down: Mistral5NanoMoEPendingDown
+    ) -> Mistral5NanoPendingExperts {
+        let pending = Mistral5NanoPendingExperts()
+        let work = Mistral5NanoExpertWork { [self] in
+            down.command.waitUntilCompleted()
+            guard down.command.status == .completed else {
+                throw Mistral5NanoMetalError.commandFailed(
+                    down.command.error?.localizedDescription
+                        ?? "background MoE down command failed")
+            }
+            let latent = readFloats(
+                down.buffer,
+                count: Mistral5NanoModelGeometry.expertLatentSize)
+            let expertRecords = try records()
+            return try routed.routedExperts(
+                latent: latent, routing: routing, records: expertRecords,
+                useEventWait: false)
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                pending.complete(.success(try work.body()))
+            } catch {
+                pending.complete(.failure(error))
+            }
+        }
+        return pending
     }
 
     public func local(
@@ -200,32 +275,20 @@ public final class Mistral5NanoMoEFFN {
         ffnInput: [Float], shortcut: [Float],
         weights: Mistral5NanoMoEFFNWeights,
         routing: Mistral5NanoRouterResult,
-        records: () throws -> [Data],
-        down: Mistral5NanoMoEPendingDown,
+        experts: Mistral5NanoPendingExperts,
         allReduce: ([Float]) throws -> [Float]
     ) throws -> [Float] {
-        down.command.waitUntilCompleted()
-        guard down.command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                down.command.error?.localizedDescription
-                    ?? "early MoE down command failed")
-        }
-        let latent = readFloats(
-            down.buffer,
-            count: Mistral5NanoModelGeometry.expertLatentSize)
         let sharedCommand = try routed.makeCommandBuffer()
         let sharedBuffer = try shared.encodeForward(
             input: ffnInput, weights: weights.shared, command: sharedCommand)
         sharedCommand.commit()
-        let expertRecords: [Data]
+        let routedLatent: [Float]
         do {
-            expertRecords = try records()
+            routedLatent = try experts.wait()
         } catch {
             sharedCommand.waitUntilCompleted()
             throw error
         }
-        let routedLatent = try routed.routedExperts(
-            latent: latent, routing: routing, records: expertRecords)
         sharedCommand.waitUntilCompleted()
         guard sharedCommand.status == .completed else {
             throw Mistral5NanoMetalError.commandFailed(

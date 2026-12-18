@@ -200,7 +200,8 @@ public final class Mistral5NanoExpertKernel {
     }
 
     public func forwardTopK(
-        records: [Data], weights: [Float], input: [Float]
+        records: [Data], weights: [Float], input: [Float],
+        useEventWait: Bool = true
     ) throws -> [Float] {
         let topK = Mistral5NanoModelGeometry.topKExperts
         guard records.count == topK else {
@@ -249,9 +250,19 @@ public final class Mistral5NanoExpertKernel {
             pipeline: topK2ReduceSplitPipeline, buffers: w2Buffers,
             rows: Mistral5NanoExpertWeights.w2Rows, command: command,
             warpPerRow: true)
-        try Mistral5NanoCommandWait.commitAndSpin(
-            command, context: context,
-            failure: "split top-k command failed")
+        if useEventWait {
+            try Mistral5NanoCommandWait.commitAndSpin(
+                command, context: context,
+                failure: "split top-k command failed")
+        } else {
+            command.commit()
+            command.waitUntilCompleted()
+            guard command.status == .completed else {
+                throw Mistral5NanoMetalError.commandFailed(
+                    command.error?.localizedDescription
+                        ?? "split top-k command failed")
+            }
+        }
         withExtendedLifetime(recordBuffers) {}
         let pointer = outputBuffer.contents().bindMemory(
             to: Float.self, capacity: Mistral5NanoExpertWeights.w2Rows)
