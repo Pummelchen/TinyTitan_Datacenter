@@ -388,6 +388,16 @@ Scope-1 direct-MTLIO probe (2026-12-18, rank 0, block 3, 10 distinct experts):
   to beat the current shared cache path. The buffer-based kernel overload and
   record-location API remain as diagnostics; production is unchanged.
 
+Scope-2 split-reduction trial (2026-12-18):
+
+- split the MoE combined FFN allreduce into routed-latent and shared-hidden
+  reductions, overlapping the routed reduction with the shared FFN GPU command
+  and the shared reduction with the routed norm/up GPU command
+- fixed-expert local compute improved to 0.0672 s/token, but the real
+  file-backed 64-token path regressed badly to 8.25 s extra time; reverted
+- the arithmetic was unchanged, but the extra reduction and deferred norm/up
+  wait did not overlap as intended once expert fetch was present
+
 Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:

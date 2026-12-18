@@ -981,3 +981,6 @@ deployment decision is made.
 - 2026-12-18: round-15 global preallocated Metal slot caches (512/2048/3200
   slots) and a coalesced shared-memory expert shader did not beat the 5.56 s
   cache-16 local baseline; reverted.
+- 2026-12-18: scope-2 split MoE allreduce trial improved fixed compute
+  (0.0672 s/token) but regressed real file-backed 64-token timing to 8.25 s;
+  reverted.
