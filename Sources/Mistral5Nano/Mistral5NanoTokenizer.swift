@@ -74,7 +74,7 @@ public final class Mistral5NanoTokenizer {
     private let specialTokens: [String]
     private let specialTokenIDs: [String: Int]
 
-    public init(contentsOf url: URL) throws {
+    public convenience init(contentsOf url: URL) throws {
         try self.init(data: Data(contentsOf: url))
     }
 
