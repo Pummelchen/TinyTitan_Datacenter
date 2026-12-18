@@ -729,6 +729,10 @@ deployment decision is made.
   `prefillGreedy`, and `forwardGreedy`; the CLI defaults to this path when
   temperature is zero, and `generate` uses it. Greedy output still matches the
   full-logit path; payload per rank drops from 1 MiB to 8 bytes.
+- 2026-12-18: routed experts no longer concatenate ten 835,584-byte records
+  into an 8 MB CPU table per MoE layer. The top-k Metal kernels now take ten
+  directly bound page-aligned record buffers; split and table kernels match,
+  and routed-MoE/FFN tests pass.
 - 2026-12-18: fused dense and shared clamped-FFN execution: W1 GEMV, clamped
   activation, and W2 GEMV now share one command buffer and one wait. This
   removes two waits per dense/shared FFN layer. Activation and CPU parity tests
