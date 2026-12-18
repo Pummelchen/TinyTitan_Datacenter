@@ -142,8 +142,6 @@ public final class Mistral5NanoModel {
         self.finalReadout = try Mistral5NanoFinalReadout(
             context: resolvedContext)
         self.lmHead = try Mistral5NanoLMHead(context: resolvedContext)
-        let cpuRows = topLevel.lmHead.localRows / 4
-        self.lmHead.prepareCPULogits(weights: topLevel.lmHead, cpuRows: cpuRows)
     }
 
     public func reset() {
@@ -248,46 +246,16 @@ public final class Mistral5NanoModel {
         let hiddenBuffer = try finalReadout.encodeRead(
             streams: streams, readLogit: topLevel.finalReadLogit,
             normWeight: topLevel.finalNorm, command: command)
-        try Mistral5NanoCommandWait.commitAndSpin(
-            command, context: context,
-            failure: "final readout command failed")
-        let hidden = Array(UnsafeBufferPointer(
-            start: hiddenBuffer.contents().bindMemory(
-                to: Float.self, capacity: Mistral5NanoModelGeometry.hiddenSize),
-            count: Mistral5NanoModelGeometry.hiddenSize))
-        let cpuRows = lmHead.cpuRowCountPrepared
-        let totalRows = topLevel.lmHead.localRows
-        let gpuRows = max(0, totalRows - cpuRows)
-        guard gpuRows > 0 else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "LM head has no GPU rows after CPU split")
-        }
-        let logitsCommand = try lmHead.makeCommandBuffer()
         let logitsBuffer = try lmHead.encodeLocalLogits(
             hiddenBuffer: hiddenBuffer, weights: topLevel.lmHead,
-            command: logitsCommand, rowCount: gpuRows)
-        logitsCommand.commit()
-        let cpuLogits = cpuRows > 0 ? lmHead.cpuLogits(hidden: hidden) : []
-        logitsCommand.waitUntilCompleted()
-        guard logitsCommand.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                logitsCommand.error?.localizedDescription
-                    ?? "split logits command failed")
-        }
-        var result = [Float](repeating: 0, count: totalRows)
-        let gpuPointer = logitsBuffer.contents().bindMemory(
-            to: Float.self, capacity: gpuRows)
-        result.withUnsafeMutableBufferPointer { out in
-            out.baseAddress!.update(
-                from: gpuPointer, count: gpuRows)
-            if !cpuLogits.isEmpty {
-                cpuLogits.withUnsafeBufferPointer { cpu in
-                    (out.baseAddress! + gpuRows).update(
-                        from: cpu.baseAddress!, count: cpuLogits.count)
-                }
-            }
-        }
-        return result
+            command: command)
+        try Mistral5NanoCommandWait.commitAndSpin(
+            command, context: context,
+            failure: "final logits command failed")
+        let count = topLevel.lmHead.localRows
+        let pointer = logitsBuffer.contents().bindMemory(
+            to: Float.self, capacity: count)
+        return Array(UnsafeBufferPointer(start: pointer, count: count))
     }
 
     public func forwardGreedy(token: Int) throws -> Int {
