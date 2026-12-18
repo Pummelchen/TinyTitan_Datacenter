@@ -25,13 +25,13 @@ final class Mistral5NanoSparseMQATests: XCTestCase {
                 wv: makeWeight(rows: 256, columns: 3072, seed: 3).data,
                 wo: makeWeight(rows: 3072, columns: 1024, seed: 4).data),
             indexer: Mistral5NanoIndexerWeights(
-                qInputNormWeight: makeBF16(count: 3072, seed: 5, base: 1),
-                qInputNormBias: makeBF16(count: 3072, seed: 6),
-                wqB: makeBF16(count: 512 * 3072, seed: 7),
-                wk: makeBF16(count: 128 * 3072, seed: 8),
-                kNormWeight: makeBF16(count: 128, seed: 9, base: 1),
-                kNormBias: makeBF16(count: 128, seed: 10),
-                weightsProj: makeBF16(count: 4 * 3072, seed: 11)))
+                qInputNormWeight: makeBF16(count: 3072, seed: 5, base: 1).data,
+                qInputNormBias: makeBF16(count: 3072, seed: 6).data,
+                wqB: makeBF16(count: 512 * 3072, seed: 7).data,
+                wk: makeBF16(count: 128 * 3072, seed: 8).data,
+                kNormWeight: makeBF16(count: 128, seed: 9, base: 1).data,
+                kNormBias: makeBF16(count: 128, seed: 10).data,
+                weightsProj: makeBF16(count: 4 * 3072, seed: 11).data))
 
         var indexerKeys = Data()
         var keyCount = 0
