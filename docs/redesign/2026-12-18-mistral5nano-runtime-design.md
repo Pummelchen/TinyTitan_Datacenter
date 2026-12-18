@@ -656,6 +656,9 @@ deployment decision is made.
   LM-head projection into one command buffer, removing one wait per generated
   token. Model, top-level, and wide-residual parity tests pass; the node1 real
   depth probe runs in 3.99 s.
+- 2026-12-18: extended the four-rank in-process ring model test to compare
+  distributed `prefillGreedy` against the greedy token from the gathered
+  full-logit path; both agree.
 - 2026-12-18: indexer scores now stay in a Metal buffer through top-k
   selection. Only the selected candidate scores are copied back to CPU instead
   of transferring the full per-rank score vector twice per sparse layer.
