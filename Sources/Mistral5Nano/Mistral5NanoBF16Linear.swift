@@ -57,8 +57,17 @@ public final class Mistral5NanoBF16LinearKernel {
         } catch {
             throw Mistral5NanoMetalError.commandFailed("\(error)")
         }
-        command.commit()
-        command.waitUntilCompleted()
+        if ProcessInfo.processInfo.environment["MISTRAL5NANO_SPIN_WAIT"] == "1" {
+            let completed = context.commitAndSpinWait(command)
+            guard completed, command.status == .completed else {
+                throw Mistral5NanoMetalError.commandFailed(
+                    "spin-wait linear failed status=\(command.status.rawValue) "
+                        + "error=\(String(describing: command.error))")
+            }
+        } else {
+            command.commit()
+            command.waitUntilCompleted()
+        }
         guard command.status == .completed else {
             throw Mistral5NanoMetalError.commandFailed(
                 command.error?.localizedDescription ?? "linear command failed")
