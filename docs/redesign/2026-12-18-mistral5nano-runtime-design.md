@@ -696,6 +696,9 @@ deployment decision is made.
   `~/Downloads/TTDD/mistral-run/ttdd` on all four nodes, verified the same
   SHA-256 on every node, and confirmed the subcommand is present without
   touching the production serving binary.
+- 2026-12-18: extended the real-weight probe to compare the fused final
+  readout/LM-head path with the separate readout path; all four ranks match
+  bit-for-bit, with probe times 4.31/4.33/4.20/4.05 s.
 - 2026-12-18: indexer scores now stay in a Metal buffer through top-k
   selection. Only the selected candidate scores are copied back to CPU instead
   of transferring the full per-rank score vector twice per sparse layer.

@@ -128,10 +128,10 @@ Current automated checks:
 
 Latest real 40-block + readout + LM-head probes:
 
-- node1 rank 0: 5.22 s
-- node2 rank 1: 5.03 s
-- node3 rank 2: 4.50 s
-- node4 rank 3: 4.20 s
+- node1 rank 0: 4.31 s
+- node2 rank 1: 4.33 s
+- node3 rank 2: 4.20 s
+- node4 rank 3: 4.05 s
 
 These are one-token probe timings including package weight loading, not
 decode/prefill throughput measurements. These probes were run after the final
@@ -151,6 +151,8 @@ Other validated properties:
 - model prefill/advance context-limit guards
 - all four node packages match the source split by SHA-256 for trunk,
   experts, MTP, and manifest files
+- the fused final readout + LM-head path matches the separate readout and
+  local-logit path bit-for-bit on all four ranks with real weights
 
 ## 7. Open gates
 
