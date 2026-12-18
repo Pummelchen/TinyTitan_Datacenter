@@ -121,9 +121,9 @@ JSON report so the physical 1M-context run can supply measured RAM evidence.
 
 Current automated checks:
 
-- `Mistral5NanoTests`: 61 run, 6 environment-gated skips, 0 failures
+- `Mistral5NanoTests`: 62 run, 6 environment-gated skips, 0 failures
 - `Package` Mistral tests: 12 passed
-- combined Mistral/package selection: 67 passed, 6 skipped
+- combined Mistral/package selection: 68 passed, 6 skipped
 
 Latest real 40-block + readout + LM-head probes:
 
@@ -147,6 +147,7 @@ Other validated properties:
 - DCP sparse attention with both memory and file KV stores
 - 1M-context DCP row mapping at position 1,048,575 and GPU BF16 indexer-key
   packing
+- model prefill/advance context-limit guards
 
 ## 7. Open gates
 
