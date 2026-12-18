@@ -107,7 +107,7 @@ public final class Mistral5NanoSparseMQADCP {
                 outputOffset: row * 128 * 2, count: 128, command: command)
         }
         let candidateBuffers: (scores: MTLBuffer, keep: MTLBuffer)?
-        if let preparedBuffers {
+        if let preparedBuffers, indexerKeys.count > 0 {
             candidateBuffers = try indexer.encodeCandidates(
                 query: preparedBuffers.query,
                 weights: preparedBuffers.weights,
