@@ -57,8 +57,7 @@ public final class Mistral5NanoBF16LinearKernel {
         } catch {
             throw Mistral5NanoMetalError.commandFailed("\(error)")
         }
-        command.commit()
-        command.waitUntilCompleted()
+        _ = context.commitAndSpinWait(command)
         guard command.status == .completed else {
             throw Mistral5NanoMetalError.commandFailed(
                 command.error?.localizedDescription ?? "linear command failed")
@@ -115,8 +114,7 @@ public final class Mistral5NanoBF16LinearKernel {
             weightBuffers.append(weightBuffer)
             outputBuffers.append(outputBuffer)
         }
-        command.commit()
-        command.waitUntilCompleted()
+        _ = context.commitAndSpinWait(command)
         guard command.status == .completed else {
             throw Mistral5NanoMetalError.commandFailed(
                 command.error?.localizedDescription ?? "batched GEMV command failed")
