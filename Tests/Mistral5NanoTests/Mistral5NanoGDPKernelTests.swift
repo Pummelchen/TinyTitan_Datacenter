@@ -12,15 +12,15 @@ final class Mistral5NanoGDPKernelTests: XCTestCase {
         } catch Mistral5NanoMetalError.noDevice {
             throw XCTSkip("Metal device unavailable")
         }
-        let q = (0..<(6 * 128)).map { index in
-            Float(((index * 17) % 211) - 105) / 31.0
-        }
-        let k = (0..<(6 * 3 * 128)).map { index in
-            Float(((index * 19) % 223) - 111) / 29.0
-        }
-        let v = (0..<(6 * 3 * 64)).map { index in
-            Float(((index * 23) % 199) - 99) / 37.0
-        }
+        let q = makeValues(
+            count: 6 * 128, multiplier: 17, modulus: 211, divisor: 31,
+            offset: 105)
+        let k = makeValues(
+            count: 6 * 3 * 128, multiplier: 19, modulus: 223, divisor: 29,
+            offset: 111)
+        let v = makeValues(
+            count: 6 * 3 * 64, multiplier: 23, modulus: 199, divisor: 37,
+            offset: 99)
         let decayLogits: [Float] = [-0.4, 0.1, 0.7, -1.2, 0.3, 1.4]
         let betaLogits = (0..<18).map { index in
             Float(((index * 7) % 37) - 18) / 9.0
@@ -93,15 +93,15 @@ final class Mistral5NanoGDPKernelTests: XCTestCase {
         } catch Mistral5NanoMetalError.noDevice {
             throw XCTSkip("Metal device unavailable")
         }
-        let y = (0..<(6 * 64)).map { index in
-            Float(((index * 13) % 97) - 48) / 13.0
-        }
-        let gate = (0..<(6 * 64)).map { index in
-            Float(((index * 11) % 83) - 41) / 17.0
-        }
-        let weightValues = (0..<(6 * 64)).map { index in
-            1.0 + Float(((index * 5) % 13) - 6) / 100.0
-        }
+        let y = makeValues(
+            count: 6 * 64, multiplier: 13, modulus: 97, divisor: 13,
+            offset: 48)
+        let gate = makeValues(
+            count: 6 * 64, multiplier: 11, modulus: 83, divisor: 17,
+            offset: 41)
+        let weightValues = makeValues(
+            count: 6 * 64, multiplier: 5, modulus: 13, divisor: 100,
+            offset: 6, base: 1.0)
         let weightBits = weightValues.map { BF16.fromFloat($0) }
         let weightData = weightBits.withUnsafeBytes { Data($0) }
         let eps: Float = 1e-5
@@ -132,6 +132,16 @@ final class Mistral5NanoGDPKernelTests: XCTestCase {
     private func bf16Data(_ values: [Float]) -> Data {
         let bits = values.map { BF16.fromFloat($0) }
         return bits.withUnsafeBytes { Data($0) }
+    }
+
+    private func makeValues(
+        count: Int, multiplier: Int, modulus: Int, divisor: Float,
+        offset: Int = 0, base: Float = 0
+    ) -> [Float] {
+        (0..<count).map { index in
+            let integer = (index * multiplier) % modulus - offset
+            return base + Float(integer) / divisor
+        }
     }
 
     private func floatValues(_ data: Data) -> [Float] {
