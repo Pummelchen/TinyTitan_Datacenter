@@ -584,6 +584,85 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         XCTAssertGreaterThan(combinedSeconds, 0)
     }
 
+    func testActualGDPProjectionConcatTimingWhenAvailable() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
+            let rankValue = environment["MISTRAL5NANO_RANK"],
+            let rank = Int(rankValue)
+        else {
+            throw XCTSkip("set MISTRAL5NANO_PACKAGE_ROOT and MISTRAL5NANO_RANK")
+        }
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: URL(fileURLWithPath: root), rank: rank)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let block = try XCTUnwrap(geometry.blocks.first { candidate in
+            if case .gdp = candidate.mixer, case .none = candidate.ffn {
+                return true
+            }
+            return false
+        })
+        let loader = Mistral5NanoBlockLoader(reader: reader)
+        let blockWeights = try loader.load(block: block)
+        guard case .gdp(let attentionWeights) = blockWeights.attention else {
+            XCTFail("expected a GDP block")
+            return
+        }
+        let context = try MetalContext()
+        let kernel = try Mistral5NanoBF16LinearKernel(context: context)
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        var input = [Float](repeating: 0.01, count: hidden)
+        let inputBuffer = context.device.makeBuffer(
+            bytes: &input, length: input.count * MemoryLayout<Float>.stride,
+            options: .storageModeShared)!
+        let rows = [
+            attentionWeights.wq.count / 2 / hidden,
+            attentionWeights.wk.count / 2 / hidden,
+            attentionWeights.wv.count / 2 / hidden,
+            attentionWeights.woGate.count / 2 / hidden,
+        ]
+        let totalRows = rows.reduce(0, +)
+        var combined = Data()
+        combined.reserveCapacity(totalRows * hidden * 2)
+        combined.append(attentionWeights.wq)
+        combined.append(attentionWeights.wk)
+        combined.append(attentionWeights.wv)
+        combined.append(attentionWeights.woGate)
+        let outputBuffer = context.device.makeBuffer(
+            length: totalRows * MemoryLayout<Float>.stride,
+            options: .storageModeShared)!
+        let repetitions = 20
+        func measure(_ body: () throws -> Void) rethrows -> Double {
+            let start = Date()
+            for _ in 0..<repetitions { try body() }
+            return Date().timeIntervalSince(start) / Double(repetitions)
+        }
+        let batch = try measure {
+            let command = try kernel.makeCommandBuffer()
+            _ = try kernel.encodeGEMVBatch(
+                weights: [
+                    attentionWeights.wq, attentionWeights.wk,
+                    attentionWeights.wv, attentionWeights.woGate,
+                ],
+                input: input, rows: rows, command: command)
+            guard context.commitAndSpinWait(command) else {
+                throw Mistral5NanoMetalError.commandFailed("batch command failed")
+            }
+        }
+        let fused = try measure {
+            let command = try kernel.makeCommandBuffer()
+            try kernel.encodeGEMV(
+                weights: combined, inputBuffer: inputBuffer,
+                outputBuffer: outputBuffer, rows: totalRows,
+                columns: hidden, command: command)
+            guard context.commitAndSpinWait(command) else {
+                throw Mistral5NanoMetalError.commandFailed("fused command failed")
+            }
+        }
+        print(
+            "MISTRAL_GDP_PROJECTION batch=\(batch) fused=\(fused) "
+                + "rows=\(rows) totalRows=\(totalRows)")
+    }
+
     func testActualGDPBlockComponentTimingWhenAvailable() throws {
         let environment = ProcessInfo.processInfo.environment
         guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
