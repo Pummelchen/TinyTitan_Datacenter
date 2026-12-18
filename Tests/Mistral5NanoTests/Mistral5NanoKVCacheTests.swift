@@ -8,7 +8,7 @@ final class Mistral5NanoKVCacheTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let file = Mistral5NanoFileKVCacheStorage(
+        let file = try Mistral5NanoFileKVCacheStorage(
             url: directory.appendingPathComponent("kv.bin"), maximumRows: 8)
         let memory = Mistral5NanoMemoryKVCacheStorage()
         var rows: [(keys: Data, values: Data)] = []
