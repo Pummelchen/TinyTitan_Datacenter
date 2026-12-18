@@ -114,21 +114,22 @@ final class Mistral5NanoSparseAttentionTests: XCTestCase {
         }
     }
 
-    private func cpuGEMV(
-        _ data: Data, rows: Int, columns: Int, input: [Float]
-    ) -> [Float] {
-        let weights = data.withUnsafeBytes { raw in
-            Array(raw.bindMemory(to: UInt16.self))
-        }
-        var output = [Float](repeating: 0, count: rows)
-        for row in 0..<rows {
-            let base = row * columns
-            var acc: Float = 0
-            for column in 0..<columns {
-                acc += BF16.toFloat(weights[base + column]) * input[column]
-            }
-            output[row] = BF16.toFloat(BF16.fromFloat(acc))
-        }
-        return output
+}
+
+private func cpuGEMV(
+    _ data: Data, rows: Int, columns: Int, input: [Float]
+) -> [Float] {
+    let weights = data.withUnsafeBytes { raw in
+        Array(raw.bindMemory(to: UInt16.self))
     }
+    var output = [Float](repeating: 0, count: rows)
+    for row in 0..<rows {
+        let base = row * columns
+        var acc: Float = 0
+        for column in 0..<columns {
+            acc += BF16.toFloat(weights[base + column]) * input[column]
+        }
+        output[row] = BF16.toFloat(BF16.fromFloat(acc))
+    }
+    return output
 }
