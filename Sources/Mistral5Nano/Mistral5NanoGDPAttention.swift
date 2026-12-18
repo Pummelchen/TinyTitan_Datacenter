@@ -144,13 +144,11 @@ public final class Mistral5NanoGDPAttention {
         let qConv = convolutions[0]
         let kConv = convolutions[1]
         let vConv = convolutions[2]
-        let prepared = try gdp.prepare(
+        let deltaOut = try gdp.prepareAndDelta(
             qConv: qConv, kConv: kConv, vConv: vConv,
             decayLogits: decayLogits, betaLogits: betaLogits,
-            aLogBF16: weights.aLog, dtBiasBF16: weights.dtBias)
-        let deltaOut = try runDelta(
-            prepared: prepared, localHeads: localValueHeads, keyDim: keyDim,
-            valueDim: valueDim, householders: householders)
+            aLogBF16: weights.aLog, dtBiasBF16: weights.dtBias,
+            state: recurrentState)
         let command = try linear.makeCommandBuffer()
         let normedBuffer = try gdp.encodeGatedNorm(
             y: deltaOut, gate: gate, weightBF16: weights.oNorm,
@@ -218,58 +216,6 @@ public final class Mistral5NanoGDPAttention {
         return inputs.indices.map { index in
             readFloats(outputs[index], count: inputs[index].count)
         }
-    }
-
-    private func runDelta(
-        prepared: Mistral5NanoGDPPrepOutput,
-        localHeads: Int, keyDim: Int, valueDim: Int, householders: Int
-    ) throws -> [Float] {
-        guard prepared.keys.count == householders * localHeads * keyDim,
-            prepared.values.count == householders * localHeads * valueDim,
-            prepared.decay.count == householders * localHeads,
-            prepared.beta.count == householders * localHeads,
-            prepared.query.count == localHeads * keyDim
-        else {
-            throw Mistral5NanoMetalError.invalidBuffer("invalid GDP prep layout")
-        }
-        let q = makeBuffer(prepared.query)
-        let zeroQ = makeBuffer([Float](repeating: 0, count: localHeads * keyDim))
-        let keys = makeBuffer(prepared.keys)
-        let values = makeBuffer(prepared.values)
-        let decay = makeBuffer(prepared.decay)
-        let beta = makeBuffer(prepared.beta)
-        guard let y = context.device.makeBuffer(
-            length: localHeads * valueDim * MemoryLayout<Float>.stride,
-            options: .storageModeShared)
-        else {
-            throw Mistral5NanoMetalError.invalidBuffer("cannot allocate GDP delta output")
-        }
-        guard let command = context.commandQueue.makeCommandBuffer() else {
-            throw Mistral5NanoMetalError.commandFailed("cannot create GDP delta command")
-        }
-        for update in 0..<householders {
-            do {
-                try MetalOps.encodeGDNDeltaDecode(
-                    context: context, commandBuffer: command,
-                    q: update == householders - 1 ? q : zeroQ,
-                    k: keys, kOffset: update * localHeads * keyDim * 4,
-                    v: values, vOffset: update * localHeads * valueDim * 4,
-                    decay: decay, decayOffset: update * localHeads * 4,
-                    beta: beta, betaOffset: update * localHeads * 4,
-                    state: recurrentState, y: y,
-                    localHeads: localHeads, keyDim: keyDim,
-                    valueDim: valueDim, qkRepeat: 1)
-            } catch {
-                throw Mistral5NanoMetalError.commandFailed("\(error)")
-            }
-        }
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "GDP delta command failed")
-        }
-        return readFloats(y, count: localHeads * valueDim)
     }
 
     private func makeBuffer(_ data: Data) -> MTLBuffer {

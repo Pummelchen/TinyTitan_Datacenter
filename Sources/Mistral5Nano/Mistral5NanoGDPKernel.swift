@@ -1,5 +1,6 @@
 import Foundation
 import Metal
+import MetalBackend
 import Package
 
 public struct Mistral5NanoGDPPrepOutput: Equatable, Sendable {
@@ -20,6 +21,7 @@ public struct Mistral5NanoGDPPrepOutput: Equatable, Sendable {
 public final class Mistral5NanoGDPKernel {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
+    private let metalContext: MetalContext
     private let normQPipeline: MTLComputePipelineState
     private let normKPipeline: MTLComputePipelineState
     private let reorderVPipeline: MTLComputePipelineState
@@ -41,6 +43,7 @@ public final class Mistral5NanoGDPKernel {
         }
         self.device = device
         self.queue = queue
+        self.metalContext = try MetalContext()
         self.normQPipeline = try Self.makePipeline(device, library, "gdp_norm_q")
         self.normKPipeline = try Self.makePipeline(device, library, "gdp_norm_k")
         self.reorderVPipeline = try Self.makePipeline(device, library, "gdp_reorder_v")
@@ -134,6 +137,123 @@ public final class Mistral5NanoGDPKernel {
             values: readFloats(valuesBuffer, count: vConv.count),
             decay: readFloats(decayBuffer, count: valueHeads * householders),
             beta: readFloats(betaBuffer, count: valueHeads * householders))
+    }
+
+    public func prepareAndDelta(
+        qConv: [Float], kConv: [Float], vConv: [Float],
+        decayLogits: [Float], betaLogits: [Float],
+        aLogBF16: Data, dtBiasBF16: Data,
+        state: MTLBuffer
+    ) throws -> [Float] {
+        let keyHeads = Mistral5NanoModelGeometry.gdpQKHeads
+            / Mistral5NanoModelGeometry.ranks
+        let valueHeads = Mistral5NanoModelGeometry.gdpVHeads
+            / Mistral5NanoModelGeometry.ranks
+        let keyDim = Mistral5NanoModelGeometry.gdpQKHeadDim
+        let valueDim = Mistral5NanoModelGeometry.gdpVHeadDim
+        let householders = Mistral5NanoModelGeometry.gdpHouseholderCount
+        guard keyHeads == valueHeads,
+            qConv.count == keyHeads * keyDim,
+            kConv.count == keyHeads * householders * keyDim,
+            vConv.count == valueHeads * householders * valueDim,
+            decayLogits.count == valueHeads,
+            betaLogits.count == valueHeads * householders,
+            aLogBF16.count == valueHeads * 2,
+            dtBiasBF16.count == valueHeads * 2,
+            state.length
+                >= keyHeads * keyDim * valueDim * MemoryLayout<Float>.stride
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "invalid GDP prepare/delta inputs")
+        }
+        let qConvBuffer = makeBuffer(qConv)
+        let kConvBuffer = makeBuffer(kConv)
+        let vConvBuffer = makeBuffer(vConv)
+        let decayLogitBuffer = makeBuffer(decayLogits)
+        let betaLogitBuffer = makeBuffer(betaLogits)
+        let aLogBuffer = makeBuffer(aLogBF16)
+        let dtBiasBuffer = makeBuffer(dtBiasBF16)
+        guard let queryBuffer = device.makeBuffer(
+            length: qConv.count * 4, options: .storageModeShared),
+            let keysBuffer = device.makeBuffer(
+                length: kConv.count * 4, options: .storageModeShared),
+            let valuesBuffer = device.makeBuffer(
+                length: vConv.count * 4, options: .storageModeShared),
+            let decayBuffer = device.makeBuffer(
+                length: valueHeads * householders * 4, options: .storageModeShared),
+            let betaBuffer = device.makeBuffer(
+                length: valueHeads * householders * 4, options: .storageModeShared),
+            let zeroQueryBuffer = device.makeBuffer(
+                length: valueHeads * keyDim * 4, options: .storageModeShared),
+            let yBuffer = device.makeBuffer(
+                length: valueHeads * valueDim * 4, options: .storageModeShared),
+            let command = queue.makeCommandBuffer(),
+            let encoder = command.makeComputeCommandEncoder()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate GDP prepare/delta buffers")
+        }
+        memset(zeroQueryBuffer.contents(), 0, zeroQueryBuffer.length)
+        encoder.setComputePipelineState(normQPipeline)
+        encoder.setBuffer(qConvBuffer, offset: 0, index: 0)
+        encoder.setBuffer(queryBuffer, offset: 0, index: 1)
+        encoder.dispatchThreads(
+            MTLSize(width: keyHeads, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+
+        encoder.setComputePipelineState(normKPipeline)
+        encoder.setBuffer(kConvBuffer, offset: 0, index: 0)
+        encoder.setBuffer(keysBuffer, offset: 0, index: 1)
+        encoder.dispatchThreads(
+            MTLSize(width: keyHeads * householders, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+
+        encoder.setComputePipelineState(reorderVPipeline)
+        encoder.setBuffer(vConvBuffer, offset: 0, index: 0)
+        encoder.setBuffer(valuesBuffer, offset: 0, index: 1)
+        encoder.dispatchThreads(
+            MTLSize(width: valueHeads * householders, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+
+        encoder.setComputePipelineState(gatesPipeline)
+        encoder.setBuffer(decayLogitBuffer, offset: 0, index: 0)
+        encoder.setBuffer(betaLogitBuffer, offset: 0, index: 1)
+        encoder.setBuffer(aLogBuffer, offset: 0, index: 2)
+        encoder.setBuffer(dtBiasBuffer, offset: 0, index: 3)
+        encoder.setBuffer(decayBuffer, offset: 0, index: 4)
+        encoder.setBuffer(betaBuffer, offset: 0, index: 5)
+        encoder.dispatchThreads(
+            MTLSize(width: valueHeads, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+        encoder.endEncoding()
+
+        for update in 0..<householders {
+            do {
+                try MetalOps.encodeGDNDeltaDecode(
+                    context: metalContext, commandBuffer: command,
+                    q: update == householders - 1
+                        ? queryBuffer : zeroQueryBuffer,
+                    k: keysBuffer, kOffset: update * valueHeads * keyDim * 4,
+                    v: valuesBuffer,
+                    vOffset: update * valueHeads * valueDim * 4,
+                    decay: decayBuffer,
+                    decayOffset: update * valueHeads * 4,
+                    beta: betaBuffer,
+                    betaOffset: update * valueHeads * 4,
+                    state: state, y: yBuffer,
+                    localHeads: valueHeads, keyDim: keyDim,
+                    valueDim: valueDim, qkRepeat: 1)
+            } catch {
+                throw Mistral5NanoMetalError.commandFailed("\(error)")
+            }
+        }
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "GDP delta command failed")
+        }
+        return readFloats(yBuffer, count: valueHeads * valueDim)
     }
 
     public func gatedNorm(
