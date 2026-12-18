@@ -52,9 +52,21 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         let secondStart = Date()
         _ = try model.forward(token: 1)
         let secondSeconds = Date().timeIntervalSince(secondStart)
+        let localTokens = Int(
+            ProcessInfo.processInfo.environment["MISTRAL5NANO_LOCAL_TOKENS"]
+                ?? "2") ?? 2
+        var extraSeconds = 0.0
+        for token in 2..<max(2, localTokens) {
+            let start = Date()
+            _ = try model.forward(token: token)
+            extraSeconds += Date().timeIntervalSince(start)
+        }
         print("MISTRAL_LOCAL_ALLOC after_second=\(context.device.currentAllocatedSize)")
         let statistics = cache.statistics
         print("MISTRAL_LOCAL_TIMING cacheSlots=\(cacheSlots) fixedExperts=\(fixedExperts) first=\(firstSeconds) second=\(secondSeconds) hits=\(statistics.hits) misses=\(statistics.misses)")
+        if localTokens > 2 {
+            print("MISTRAL_LOCAL_MULTI tokens=\(localTokens) extraSeconds=\(extraSeconds) hits=\(statistics.hits) misses=\(statistics.misses)")
+        }
         XCTAssertGreaterThan(firstSeconds, 0)
         XCTAssertGreaterThan(secondSeconds, 0)
     }

@@ -241,6 +241,12 @@ private final class Mistral5NanoExpertFileReader: @unchecked Sendable {
         }
         lock.unlock()
         let descriptor = open(name, O_RDONLY)
+        if descriptor >= 0,
+            ProcessInfo.processInfo.environment[
+                "MISTRAL5NANO_F_NOCACHE"] == "1"
+        {
+            _ = fcntl(descriptor, F_NOCACHE, 1)
+        }
         guard descriptor >= 0 else {
             throw Mistral5NanoPackageError.invalidFile(
                 "cannot open \(name) for expert reads: errno \(errno)")
