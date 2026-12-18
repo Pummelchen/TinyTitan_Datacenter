@@ -130,6 +130,40 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         XCTAssertTrue(logits.allSatisfy(\.isFinite))
     }
 
+    func testActualMultiTokenBlockStateWhenAvailable() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
+            let rankValue = environment["MISTRAL5NANO_RANK"],
+            let rank = Int(rankValue)
+        else {
+            throw XCTSkip("set MISTRAL5NANO_PACKAGE_ROOT and MISTRAL5NANO_RANK")
+        }
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: URL(fileURLWithPath: root), rank: rank)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let loader = Mistral5NanoBlockLoader(reader: reader)
+        let context = try MetalContext()
+        let collectives = StubCollectives(rank: rank, worldSize: 4)
+        let streams = makeStreams()
+        for blockIndex in [0, 3] {
+            let block = geometry.blocks[blockIndex]
+            let executor = try Mistral5NanoBlockExecutor(
+                block: block, rank: rank, worldSize: 4, context: context)
+            let weights = try loader.load(block: block)
+            let recordAt: (Int) throws -> Data = { expert in
+                try reader.readExpertRecord(
+                    kind: .routed, block: block.block, expert: expert)
+            }
+            for position in 0..<4 {
+                let output = try executor.forward(
+                    streams: streams, position: position, weights: weights,
+                    collectives: collectives, expertRecordAt: recordAt)
+                XCTAssertEqual(output.count, streams.count)
+                assertFinite(output)
+            }
+        }
+    }
+
     private func makeStreams() -> Data {
         let bits = [UInt16](
             repeating: BF16.fromFloat(0.001),
