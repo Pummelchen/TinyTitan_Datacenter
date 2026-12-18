@@ -119,7 +119,7 @@ public enum Mistral5NanoRunCommand {
             rank: rank,
             topology: .productionThunderbolt(),
             clusterDigest: digest,
-            maxPayloadBytes: 512 * 1024,
+            maxPayloadBytes: 4 * 1024 * 1024,
             timeoutSeconds: timeoutSeconds)
         defer { ring.close() }
         let collectives = Mistral5NanoRingCollectives(transport: ring)

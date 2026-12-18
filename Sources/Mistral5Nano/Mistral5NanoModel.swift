@@ -136,6 +136,14 @@ public final class Mistral5NanoModel {
             token: token, weights: topLevel.embedding)
         let embedding = try collectives.allReduce(
             localEmbedding, layer: 0xFF, phase: .attention)
+        return try advanceStreams(embedding: embedding)
+    }
+
+    private func advanceStreams(embedding: [Float]) throws -> Data {
+        guard embedding.count == Mistral5NanoModelGeometry.hiddenSize else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "embedding must have 3072 elements")
+        }
         let embeddingBits = embedding.map { BF16.fromFloat($0) }
         let embeddingBF16 = embeddingBits.withUnsafeBytes { Data($0) }
         var streams = try Mistral5NanoResidualInitialization.initialStreams(
@@ -150,6 +158,37 @@ public final class Mistral5NanoModel {
                 collectives: collectives, expertRecordAt: recordProvider)
         }
         processedTokens += 1
+        return streams
+    }
+
+    private func prefillStreams(tokens: [Int]) throws -> Data {
+        let batchTokens = 32
+        var streams = Data()
+        var start = 0
+        while start < tokens.count {
+            let end = min(start + batchTokens, tokens.count)
+            let count = end - start
+            var local = [Float]()
+            local.reserveCapacity(
+                count * Mistral5NanoModelGeometry.hiddenSize)
+            for token in tokens[start..<end] {
+                local.append(contentsOf: try Mistral5NanoEmbedding.localEmbedding(
+                    token: token, weights: topLevel.embedding))
+            }
+            let embeddings = try collectives.allReduce(
+                local, layer: 0xFF, phase: .attention)
+            guard embeddings.count == local.count else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "batched embedding all-reduce changed payload size")
+            }
+            for offset in 0..<count {
+                let base = offset * Mistral5NanoModelGeometry.hiddenSize
+                let embedding = Array(
+                    embeddings[base..<(base + Mistral5NanoModelGeometry.hiddenSize)])
+                streams = try advanceStreams(embedding: embedding)
+            }
+            start = end
+        }
         return streams
     }
 
@@ -177,10 +216,7 @@ public final class Mistral5NanoModel {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "prefill requires at least one token")
         }
-        var streams = Data()
-        for token in tokens {
-            streams = try advanceStreams(token: token)
-        }
+        let streams = try prefillStreams(tokens: tokens)
         let local = try localLogits(streams: streams)
         return try collectives.globalArgmax(localLogits: local)
     }
@@ -189,10 +225,7 @@ public final class Mistral5NanoModel {
         guard !tokens.isEmpty else {
             throw Mistral5NanoMetalError.invalidBuffer("prefill requires at least one token")
         }
-        var streams = Data()
-        for token in tokens {
-            streams = try advanceStreams(token: token)
-        }
+        let streams = try prefillStreams(tokens: tokens)
         let logits = try outputLogits(streams: streams)
         return logits
     }

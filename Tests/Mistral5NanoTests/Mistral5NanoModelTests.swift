@@ -116,13 +116,15 @@ final class Mistral5NanoModelTests: XCTestCase {
         }
         let prefillModel = try makeModel()
         let sequentialModel = try makeModel()
-        let prefilled = try prefillModel.prefill(tokens: [0, 1, 2])
-        _ = try sequentialModel.forward(token: 0)
-        _ = try sequentialModel.forward(token: 1)
-        let sequential = try sequentialModel.forward(token: 2)
+        let tokens = (0..<33).map { $0 % 4 }
+        let prefilled = try prefillModel.prefill(tokens: tokens)
+        var sequential: [Float] = []
+        for token in tokens {
+            sequential = try sequentialModel.forward(token: token)
+        }
         XCTAssertEqual(prefilled, sequential)
-        XCTAssertEqual(prefillModel.processedTokens, 3)
-        XCTAssertEqual(sequentialModel.processedTokens, 3)
+        XCTAssertEqual(prefillModel.processedTokens, tokens.count)
+        XCTAssertEqual(sequentialModel.processedTokens, tokens.count)
     }
 
     func testFourRankTwoBlockModelOverInProcessRing() throws {
