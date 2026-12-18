@@ -79,7 +79,6 @@ public final class Mistral5NanoMoEFFN {
     private let context: MetalContext
     private let routed: Mistral5NanoRoutedMoE
     private let shared: Mistral5NanoClampedFFN
-    private let downQueue: MTLCommandQueue
 
     public init(context: MetalContext? = nil) throws {
         let resolved: MetalContext
@@ -88,14 +87,9 @@ public final class Mistral5NanoMoEFFN {
         } else {
             resolved = try MetalContext()
         }
-        guard let downQueue = resolved.device.makeCommandQueue() else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "cannot create the MoE down command queue")
-        }
         self.context = resolved
         self.routed = try Mistral5NanoRoutedMoE(context: resolved)
         self.shared = try Mistral5NanoClampedFFN(context: resolved)
-        self.downQueue = downQueue
     }
 
     public func startDown(
@@ -109,64 +103,6 @@ public final class Mistral5NanoMoEFFN {
             weights: weights.routed, input: shortcut, command: command)
         command.commit()
         return Mistral5NanoMoEPendingDown(command: command, buffer: buffer)
-    }
-
-    public func startRoutedWork(
-        weights: Mistral5NanoMoEFFNWeights,
-        shortcut: [Float],
-        recordAt: @escaping Mistral5NanoExpertRecordProvider
-    ) -> Mistral5NanoPendingExperts {
-        let pending = Mistral5NanoPendingExperts()
-        let work = Mistral5NanoExpertWork { [self] in
-            guard let gateCommand = context.specCommandQueue.makeCommandBuffer()
-            else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "cannot allocate background MoE gate command")
-            }
-            let gateBuffer = try routed.encodeGate(
-                weights: weights.routed, shortcut: shortcut,
-                command: gateCommand)
-            guard let downCommand = downQueue.makeCommandBuffer() else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "cannot allocate background MoE down command")
-            }
-            let downBuffer = try routed.encodeDown(
-                weights: weights.routed, input: shortcut,
-                command: downCommand)
-            gateCommand.commit()
-            downCommand.commit()
-            gateCommand.waitUntilCompleted()
-            guard gateCommand.status == .completed else {
-                throw Mistral5NanoMetalError.commandFailed(
-                    gateCommand.error?.localizedDescription
-                        ?? "background MoE gate command failed")
-            }
-            let routing = try routed.routing(
-                gateBuffer: gateBuffer, weights: weights.routed)
-            let prefetch = Mistral5NanoExpertPrefetch()
-            prefetch.start(ids: routing.expertIDs, recordAt: recordAt)
-            downCommand.waitUntilCompleted()
-            guard downCommand.status == .completed else {
-                throw Mistral5NanoMetalError.commandFailed(
-                    downCommand.error?.localizedDescription
-                        ?? "background MoE down command failed")
-            }
-            let latent = readFloats(
-                downBuffer,
-                count: Mistral5NanoModelGeometry.expertLatentSize)
-            let records = try prefetch.wait()
-            return try routed.routedExperts(
-                latent: latent, routing: routing, records: records,
-                useEventWait: false)
-        }
-        DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                pending.complete(.success(try work.body()))
-            } catch {
-                pending.complete(.failure(error))
-            }
-        }
-        return pending
     }
 
     public func startRoutedExperts(
@@ -338,6 +274,7 @@ public final class Mistral5NanoMoEFFN {
     public func forwardCombined(
         ffnInput: [Float], shortcut: [Float],
         weights: Mistral5NanoMoEFFNWeights,
+        routing: Mistral5NanoRouterResult,
         experts: Mistral5NanoPendingExperts,
         allReduce: ([Float]) throws -> [Float]
     ) throws -> [Float] {

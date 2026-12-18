@@ -63,14 +63,6 @@ public final class Mistral5NanoRoutedMoE {
         try gate.makeCommandBuffer()
     }
 
-    public func encodeGate(
-        weights: Mistral5NanoRoutedMoEWeights, shortcut: [Float],
-        command: MTLCommandBuffer
-    ) throws -> MTLBuffer {
-        try gate.encodeGate(
-            weightsBF16: weights.gate, input: shortcut, command: command)
-    }
-
     public func encodeRouteAndDown(
         weights: Mistral5NanoRoutedMoEWeights, shortcut: [Float],
         command: MTLCommandBuffer
