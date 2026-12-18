@@ -324,6 +324,21 @@ Round-11 rejected experiments (the 9.85 tok/s binary was again restored):
   because Metal reads file-backed mapped pages more slowly than resident
   anonymous buffers
 
+Round-12 rejected experiments (the 9.85 tok/s binary remains in place):
+
+- whole-file mmap with a CPU page-touch during prefetch: local two-token
+  steady state regressed to 0.392 s/token (file-backed Metal reads are slower
+  even after touching); reverted
+- persistent Metal record-buffer caches with the buffer limit correctly read
+  dynamically: cache-64 with 64 buffers reached 6.55 s local 64-token extra
+  time, versus ~5.6 s baseline; reverted
+- fixed 10-buffer copy pool per expert kernel: local 64-token extra time
+  6.03 s versus ~5.68 s baseline; reverted
+- conclusion: the remaining decode cost is dominated by the expert-record
+  page-cache copy and the ring collective chain; incremental cache/mmap
+  changes have not improved it. A larger global preallocated-slot cache or a
+  ring redesign would be needed for another step change.
+
 Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:

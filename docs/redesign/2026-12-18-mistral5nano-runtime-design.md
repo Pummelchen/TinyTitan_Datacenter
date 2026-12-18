@@ -971,3 +971,6 @@ deployment decision is made.
   large app cache, and whole-file mmap expert reads) both regressed; cache-64
   with persistent buffers fell to 7.37 tok/s. The verified 9.85 tok/s binary
   was restored.
+- 2026-12-18: round-12 mmap page-touch and fixed copy-pool experiments also
+  regressed (0.392 s/token local and 6.03 s local 64-token extra time);
+  reverted. The 9.85 tok/s path remains.
