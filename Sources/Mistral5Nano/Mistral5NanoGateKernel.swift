@@ -6,6 +6,7 @@ import Package
 /// BF16 gate projection followed by the exact top-10 router.
 public final class Mistral5NanoGateKernel {
     private let linear: Mistral5NanoBF16LinearKernel
+    private let router: Mistral5NanoRouterKernel
 
     public init(context: MetalContext? = nil) throws {
         let resolvedContext: MetalContext
@@ -15,6 +16,7 @@ public final class Mistral5NanoGateKernel {
             resolvedContext = try MetalContext()
         }
         self.linear = try Mistral5NanoBF16LinearKernel(context: resolvedContext)
+        self.router = try Mistral5NanoRouterKernel(context: resolvedContext)
     }
 
     public func gateLogits(weightsBF16: Data, input: [Float]) throws -> [Float] {
@@ -27,8 +29,36 @@ public final class Mistral5NanoGateKernel {
     public func route(
         weightsBF16: Data, input: [Float], biases: [Float]
     ) throws -> Mistral5NanoRouterResult {
-        let logits = try gateLogits(weightsBF16: weightsBF16, input: input)
-        return try Mistral5NanoRouterCPU.route(logits: logits, biases: biases)
+        guard biases.count == Mistral5NanoModelGeometry.routedExperts else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "router bias count is \(biases.count)")
+        }
+        let command = try linear.makeCommandBuffer()
+        let gateBuffer = try linear.encodeGEMVBatch(
+            weights: [weightsBF16], input: input,
+            rows: [Mistral5NanoModelGeometry.routedExperts],
+            command: command).first!
+        let biasesBuffer = try linear.makeFloatBuffer(biases)
+        let scoresBuffer = try linear.makeSharedBuffer(
+            length: Mistral5NanoModelGeometry.routedExperts
+                * MemoryLayout<Float>.stride)
+        try router.encodeScores(
+            logitsBuffer: gateBuffer, biasesBuffer: biasesBuffer,
+            scoresBuffer: scoresBuffer, command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "gate route command failed")
+        }
+        let pointer = scoresBuffer.contents().bindMemory(
+            to: Float.self,
+            capacity: Mistral5NanoModelGeometry.routedExperts)
+        let scores = Array(UnsafeBufferPointer(
+            start: pointer,
+            count: Mistral5NanoModelGeometry.routedExperts))
+        return try Mistral5NanoRouterCPU.route(
+            scores: scores, biases: biases)
     }
 
     public func makeCommandBuffer() throws -> MTLCommandBuffer {
@@ -53,13 +83,32 @@ public final class Mistral5NanoGateKernel {
     public func routeFromGateBuffer(
         _ gateBuffer: MTLBuffer, biases: [Float]
     ) throws -> Mistral5NanoRouterResult {
-        let pointer = gateBuffer.contents().bindMemory(
+        guard biases.count == Mistral5NanoModelGeometry.routedExperts else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "router bias count is \(biases.count)")
+        }
+        let command = try linear.makeCommandBuffer()
+        let biasesBuffer = try linear.makeFloatBuffer(biases)
+        let scoresBuffer = try linear.makeSharedBuffer(
+            length: Mistral5NanoModelGeometry.routedExperts
+                * MemoryLayout<Float>.stride)
+        try router.encodeScores(
+            logitsBuffer: gateBuffer, biasesBuffer: biasesBuffer,
+            scoresBuffer: scoresBuffer, command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "router score command failed")
+        }
+        let pointer = scoresBuffer.contents().bindMemory(
             to: Float.self,
             capacity: Mistral5NanoModelGeometry.routedExperts)
-        let logits = Array(UnsafeBufferPointer(
+        let scores = Array(UnsafeBufferPointer(
             start: pointer,
             count: Mistral5NanoModelGeometry.routedExperts))
-        return try Mistral5NanoRouterCPU.route(logits: logits, biases: biases)
+        return try Mistral5NanoRouterCPU.route(
+            scores: scores, biases: biases)
     }
 
     public func routeAndDown(
