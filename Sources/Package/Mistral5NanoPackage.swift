@@ -1,0 +1,798 @@
+import Foundation
+
+public enum Mistral5NanoPackageError: Error, Equatable, Sendable, CustomStringConvertible {
+    case directoryNotFound(String)
+    case invalidManifest(String)
+    case invalidNodeIdentity(String)
+    case invalidGeometry(String)
+    case invalidFile(String)
+    case invalidRange(String)
+    case overlappingRange(String)
+    case duplicateTensor(String)
+    case invalidTensor(String)
+    case unsupportedDtype(String)
+    case shortRead(String)
+
+    public var description: String {
+        switch self {
+        case .directoryNotFound(let path):
+            return "Mistral package directory not found: \(path)"
+        case .invalidManifest(let message):
+            return "invalid Mistral package manifest: \(message)"
+        case .invalidNodeIdentity(let message):
+            return "invalid Mistral node identity: \(message)"
+        case .invalidGeometry(let message):
+            return "invalid Mistral geometry: \(message)"
+        case .invalidFile(let message):
+            return "invalid Mistral package file: \(message)"
+        case .invalidRange(let message):
+            return "invalid Mistral byte range: \(message)"
+        case .overlappingRange(let message):
+            return "overlapping Mistral byte ranges: \(message)"
+        case .duplicateTensor(let name):
+            return "duplicate Mistral tensor shard: \(name)"
+        case .invalidTensor(let message):
+            return "invalid Mistral tensor shard: \(message)"
+        case .unsupportedDtype(let dtype):
+            return "unsupported Mistral output dtype: \(dtype)"
+        case .shortRead(let message):
+            return "short Mistral read: \(message)"
+        }
+    }
+}
+
+public enum Mistral5NanoLayout {
+    public static let format = "ttdd.mistral5nano.split"
+    public static let nodeFormat = "ttdd.mistral5nano.node"
+    public static let version = 1
+    public static let modelName = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+    public static let nodeNames = ["node1", "node2", "node3", "node4"]
+    public static let blockCount = 40
+    public static let routedExpertBlockCount = 28
+    public static let expertCount = 512
+    public static let expertIntermediateWidth = 4096
+    public static let localExpertWidth = 1024
+    public static let expertGroupSize = 32
+    public static let expertRecordBytes: UInt64 = 835_584
+    public static let expertW1Bytes: UInt64 = 417_792
+    public static let expertW2Bytes: UInt64 = 417_792
+}
+
+public struct Mistral5NanoFileRecord: Decodable, Equatable, Sendable {
+    public let path: String
+    public let size: UInt64
+}
+
+public struct Mistral5NanoQuantization: Decodable, Equatable, Sendable {
+    public let groupSize: Int
+    public let scale: String
+    public let weight: String
+}
+
+public struct Mistral5NanoExpertBlock: Decodable, Equatable, Sendable {
+    public let block: Int
+    public let file: String
+    public let index: Int
+    public let kind: String
+    public let offset: UInt64
+    public let rawSublayer: Int
+    public let recordBytes: UInt64
+    public let recordCount: Int
+}
+
+public struct Mistral5NanoExpertLayout: Decodable, Equatable, Sendable {
+    public let blockSize: Int
+    public let channelsPerRank: Int
+    public let expertsPerBlock: Int
+    public let intermediateSize: Int
+    public let layout: String
+    public let mtpBlocks: [Mistral5NanoExpertBlock]
+    public let recordBytes: UInt64
+    public let routedBlocks: [Mistral5NanoExpertBlock]
+    public let w1Bytes: UInt64
+    public let w2Bytes: UInt64
+}
+
+public struct Mistral5NanoBlock: Decodable, Equatable, Sendable {
+    public let block: Int
+    public let mixer: String
+    public let ffn: String
+    public let sublayers: [Int]
+}
+
+public struct Mistral5NanoArchitecture: Decodable, Equatable, Sendable {
+    public let blockCount: Int
+    public let blocks: [Mistral5NanoBlock]
+}
+
+public struct Mistral5NanoSkipped: Decodable, Equatable, Sendable {
+    public let mtp: Bool?
+    public let vision: Bool?
+}
+
+public struct Mistral5NanoClusterManifest: Decodable, Equatable, Sendable {
+    public let format: String
+    public let version: Int
+    public let model: String
+    public let profile: String
+    public let nodes: [String]
+    public let ranks: Int
+    public let nodeManifests: [String: String]
+    public let expertLayout: Mistral5NanoExpertLayout
+    public let architecture: Mistral5NanoArchitecture
+    public let skipped: Mistral5NanoSkipped?
+}
+
+public struct Mistral5NanoTensorShard: Decodable, Equatable, Sendable {
+    public let block: Int?
+    public let component: String
+    public let file: String
+    public let layout: String
+    public let length: UInt64
+    public let name: String
+    public let node: String
+    public let offset: UInt64
+    public let outputDtype: String
+    public let quant: Mistral5NanoQuantization?
+    public let rank: Int
+    public let replicated: Bool
+    public let shape: [Int]
+    public let sourceDtype: String
+    public let sourceName: String
+    public let sourceRange: [Int]
+    public let sourceShape: [Int]
+    public let splitDim: Int?
+}
+
+public struct Mistral5NanoNodeManifest: Decodable, Equatable, Sendable {
+    public let format: String
+    public let version: Int
+    public let node: String
+    public let rank: Int
+    public let model: String
+    public let profile: String
+    public let tensorShards: [Mistral5NanoTensorShard]
+    public let expertBlocks: [Mistral5NanoExpertBlock]
+    public let mtpExpertBlocks: [Mistral5NanoExpertBlock]
+    public let files: [Mistral5NanoFileRecord]
+}
+
+public enum Mistral5NanoExpertKind: String, Sendable {
+    case routed
+    case mtp
+}
+
+/// Strict reader for one four-way Mistral 5 Nano node package.
+///
+/// The model root contains `cluster.json` and `nodeN/manifest.json`. This
+/// reader validates the complete metadata geometry and file ranges before
+/// exposing tensor or expert-record reads. It never loads the full package
+/// into memory.
+public struct Mistral5NanoPackageReader: Sendable {
+    public let cluster: Mistral5NanoClusterManifest
+    public let node: Mistral5NanoNodeManifest
+    public let rank: Int
+    public let nodeName: String
+    public let fileSizes: [String: UInt64]
+    public let tensorShards: [String: Mistral5NanoTensorShard]
+
+    private let fileURLs: [String: URL]
+
+    public init(rootDirectory: URL, rank: Int) throws {
+        guard Mistral5NanoLayout.nodeNames.indices.contains(rank) else {
+            throw Mistral5NanoPackageError.invalidNodeIdentity("rank \(rank) is outside 0...3")
+        }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: rootDirectory.path, isDirectory: &isDirectory),
+            isDirectory.boolValue
+        else {
+            throw Mistral5NanoPackageError.directoryNotFound(rootDirectory.path)
+        }
+        let rootURL = rootDirectory.standardizedFileURL
+        let nodeName = Mistral5NanoLayout.nodeNames[rank]
+        let nodeDirectoryURL = rootURL.appendingPathComponent(nodeName, isDirectory: true)
+
+        let clusterData = try Self.readMetadata(
+            relativePath: "cluster.json", under: rootURL, maximumBytes: 16 * 1024 * 1024)
+        let cluster: Mistral5NanoClusterManifest
+        do {
+            cluster = try Self.decoder().decode(
+                Mistral5NanoClusterManifest.self, from: clusterData)
+        } catch {
+            throw Mistral5NanoPackageError.invalidManifest("cluster.json: \(error)")
+        }
+        try Self.validateCluster(cluster)
+
+        guard let manifestRelativePath = cluster.nodeManifests[nodeName],
+            let manifestPath = try? PackagePath(rawValue: manifestRelativePath)
+        else {
+            throw Mistral5NanoPackageError.invalidManifest(
+                "missing node manifest for \(nodeName)")
+        }
+        guard manifestPath.rawValue == "\(nodeName)/manifest.json" else {
+            throw Mistral5NanoPackageError.invalidManifest(
+                "unexpected node manifest path \(manifestRelativePath)")
+        }
+        let nodeData = try Self.readMetadata(
+            relativePath: manifestPath.rawValue, under: rootURL, maximumBytes: 128 * 1024 * 1024)
+        let node: Mistral5NanoNodeManifest
+        do {
+            node = try Self.decoder().decode(Mistral5NanoNodeManifest.self, from: nodeData)
+        } catch {
+            throw Mistral5NanoPackageError.invalidManifest(
+                "\(manifestRelativePath): \(error)")
+        }
+        try Self.validateNodeIdentity(
+            node: node, cluster: cluster, rank: rank, nodeName: nodeName)
+
+        var fileSizes: [String: UInt64] = [:]
+        var fileURLs: [String: URL] = [:]
+        for file in node.files {
+            let path = try Self.packagePath(file.path, context: "node file")
+            guard fileSizes[file.path] == nil else {
+                throw Mistral5NanoPackageError.invalidFile("duplicate file \(file.path)")
+            }
+            let resolved = try Self.resolveFile(path, under: nodeDirectoryURL)
+            guard resolved.size == file.size else {
+                throw Mistral5NanoPackageError.invalidFile(
+                    "\(file.path) size \(resolved.size) != manifest \(file.size)")
+            }
+            fileSizes[file.path] = resolved.size
+            fileURLs[file.path] = resolved.url
+        }
+
+        var tensorShards: [String: Mistral5NanoTensorShard] = [:]
+        var rangesByFile: [String: [(offset: UInt64, length: UInt64, name: String)]] = [:]
+
+        for shard in node.tensorShards {
+            guard tensorShards[shard.name] == nil else {
+                throw Mistral5NanoPackageError.duplicateTensor(shard.name)
+            }
+            guard let fileSize = fileSizes[shard.file] else {
+                throw Mistral5NanoPackageError.invalidTensor(
+                    "\(shard.name) references unknown file \(shard.file)")
+            }
+            guard shard.node == nodeName, shard.rank == rank else {
+                throw Mistral5NanoPackageError.invalidNodeIdentity(
+                    "\(shard.name) belongs to \(shard.node) rank \(shard.rank)")
+            }
+            try Self.validateTensorShard(
+                shard, profile: cluster.profile, fileSize: fileSize)
+            rangesByFile[shard.file, default: []].append(
+                (shard.offset, shard.length, shard.name))
+            tensorShards[shard.name] = shard
+        }
+
+        let routedByBlock = try Self.checkExpertBlocks(
+            node.expertBlocks, clusterBlocks: cluster.expertLayout.routedBlocks,
+            kind: .routed, node: node, fileSizes: fileSizes)
+        let mtpByBlock = try Self.checkExpertBlocks(
+            node.mtpExpertBlocks, clusterBlocks: cluster.expertLayout.mtpBlocks,
+            kind: .mtp, node: node, fileSizes: fileSizes)
+        guard routedByBlock.count == Mistral5NanoLayout.routedExpertBlockCount else {
+            throw Mistral5NanoPackageError.invalidGeometry(
+                "routed expert block count \(routedByBlock.count)")
+        }
+        let mtpSkipped = cluster.skipped?.mtp ?? false
+        if mtpSkipped {
+            guard mtpByBlock.isEmpty else {
+                throw Mistral5NanoPackageError.invalidGeometry(
+                    "MTP blocks present while skipped.mtp is true")
+            }
+        } else {
+            guard mtpByBlock.count == 1 else {
+                throw Mistral5NanoPackageError.invalidGeometry(
+                    "MTP expert block count \(mtpByBlock.count)")
+            }
+        }
+
+        for block in node.expertBlocks + node.mtpExpertBlocks {
+            let byteLength = UInt64(block.recordBytes) * UInt64(block.recordCount)
+            guard let fileSize = fileSizes[block.file] else {
+                throw Mistral5NanoPackageError.invalidTensor(
+                    "expert block references unknown file \(block.file)")
+            }
+            guard byteLength > 0 else {
+                throw Mistral5NanoPackageError.invalidGeometry(
+                    "expert block \(block.block) has empty record range")
+            }
+            _ = try Self.checkedRange(
+                offset: block.offset, length: byteLength, fileSize: fileSize,
+                context: "expert block \(block.block)")
+            rangesByFile[block.file, default: []].append(
+                (block.offset, byteLength, "expert-block-\(block.block)"))
+        }
+
+        for (file, ranges) in rangesByFile {
+            try Self.validateNoOverlap(ranges, file: file)
+        }
+
+        self.cluster = cluster
+        self.node = node
+        self.rank = rank
+        self.nodeName = nodeName
+        self.fileSizes = fileSizes
+        self.tensorShards = tensorShards
+        self.fileURLs = fileURLs
+    }
+
+    public func readTensorBytes(named name: String) throws -> Data {
+        guard let shard = tensorShards[name] else {
+            throw Mistral5NanoPackageError.invalidManifest("unknown tensor \(name)")
+        }
+        guard let url = fileURLs[shard.file] else {
+            throw Mistral5NanoPackageError.invalidFile(
+                "unknown file \(shard.file) for \(name)")
+        }
+        return try Self.readRange(
+            url: url, offset: shard.offset, length: shard.length, context: name)
+    }
+
+    public func readExpertRecord(
+        kind: Mistral5NanoExpertKind, block: Int, expert: Int
+    ) throws -> Data {
+        let blocks = kind == .routed ? node.expertBlocks : node.mtpExpertBlocks
+        guard let blockRecord = blocks.first(where: { $0.block == block }) else {
+            throw Mistral5NanoPackageError.invalidGeometry(
+                "unknown \(kind.rawValue) expert block \(block)")
+        }
+        guard expert >= 0, expert < blockRecord.recordCount else {
+            throw Mistral5NanoPackageError.invalidGeometry(
+                "expert \(expert) outside 0..<\(blockRecord.recordCount)")
+        }
+        guard let url = fileURLs[blockRecord.file] else {
+            throw Mistral5NanoPackageError.invalidFile(
+                "unknown file \(blockRecord.file) for expert block \(block)")
+        }
+        let offset = blockRecord.offset
+            + UInt64(expert) * UInt64(blockRecord.recordBytes)
+        return try Self.readRange(
+            url: url, offset: offset, length: blockRecord.recordBytes,
+            context: "\(kind.rawValue) block \(block) expert \(expert)")
+    }
+
+    private static func decoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return decoder
+    }
+
+    private static func validateCluster(_ cluster: Mistral5NanoClusterManifest) throws {
+        guard cluster.format == Mistral5NanoLayout.format else {
+            throw Mistral5NanoPackageError.invalidManifest(
+                "unsupported format \(cluster.format)")
+        }
+        guard cluster.version == Mistral5NanoLayout.version else {
+            throw Mistral5NanoPackageError.invalidManifest(
+                "unsupported version \(cluster.version)")
+        }
+        guard cluster.model == Mistral5NanoLayout.modelName else {
+            throw Mistral5NanoPackageError.invalidManifest(
+                "unsupported model \(cluster.model)")
+        }
+        guard cluster.profile == "fast" || cluster.profile == "parity" else {
+            throw Mistral5NanoPackageError.invalidManifest(
+                "unsupported profile \(cluster.profile)")
+        }
+        guard cluster.ranks == 4, cluster.nodes == Mistral5NanoLayout.nodeNames else {
+            throw Mistral5NanoPackageError.invalidManifest(
+                "cluster must contain exactly node1...node4")
+        }
+        guard cluster.nodeManifests.count == 4,
+            cluster.nodeManifests.keys.allSatisfy({ Mistral5NanoLayout.nodeNames.contains($0) })
+        else {
+            throw Mistral5NanoPackageError.invalidManifest(
+                "node_manifests must cover node1...node4")
+        }
+        try validateExpertLayout(cluster.expertLayout)
+        try validateArchitecture(
+            cluster.architecture, expertLayout: cluster.expertLayout,
+            skipped: cluster.skipped)
+    }
+
+    private static func validateExpertLayout(
+        _ layout: Mistral5NanoExpertLayout
+    ) throws {
+        guard layout.blockSize == Mistral5NanoLayout.expertGroupSize,
+            layout.channelsPerRank == Mistral5NanoLayout.localExpertWidth,
+            layout.expertsPerBlock == Mistral5NanoLayout.expertCount,
+            layout.intermediateSize == Mistral5NanoLayout.expertIntermediateWidth,
+            layout.recordBytes == Mistral5NanoLayout.expertRecordBytes,
+            layout.w1Bytes == Mistral5NanoLayout.expertW1Bytes,
+            layout.w2Bytes == Mistral5NanoLayout.expertW2Bytes,
+            layout.w1Bytes + layout.w2Bytes == layout.recordBytes
+        else {
+            throw Mistral5NanoPackageError.invalidGeometry(
+                "expert record layout is not the four-way group-32 geometry")
+        }
+        guard layout.routedBlocks.count == Mistral5NanoLayout.routedExpertBlockCount else {
+            throw Mistral5NanoPackageError.invalidGeometry(
+                "routed expert block count \(layout.routedBlocks.count)")
+        }
+        try validateExpertBlocks(layout.routedBlocks, kind: .routed)
+        try validateExpertBlocks(layout.mtpBlocks, kind: .mtp)
+    }
+
+    private static func validateExpertBlocks(
+        _ blocks: [Mistral5NanoExpertBlock], kind: Mistral5NanoExpertKind
+    ) throws {
+        var expectedIndex = 0
+        var expectedBlock = 0
+        var expectedOffset: UInt64 = 0
+        let ordered = blocks.sorted { $0.index < $1.index }
+        for block in ordered {
+            guard block.kind == kind.rawValue else {
+                throw Mistral5NanoPackageError.invalidGeometry(
+                    "\(kind.rawValue) block has kind \(block.kind)")
+            }
+            guard block.index == expectedIndex else {
+                throw Mistral5NanoPackageError.invalidGeometry(
+                    "\(kind.rawValue) expert block index \(block.index) != \(expectedIndex)")
+            }
+            if kind == .routed {
+                guard block.recordBytes == Mistral5NanoLayout.expertRecordBytes,
+                    block.recordCount == Mistral5NanoLayout.expertCount,
+                    block.offset == expectedOffset
+                else {
+                    throw Mistral5NanoPackageError.invalidGeometry(
+                        "routed block \(block.block) has an invalid record range")
+                }
+            } else {
+                guard block.block == expectedBlock,
+                    block.recordBytes == Mistral5NanoLayout.expertRecordBytes,
+                    block.recordCount == Mistral5NanoLayout.expertCount,
+                    block.offset == expectedOffset
+                else {
+                    throw Mistral5NanoPackageError.invalidGeometry(
+                        "MTP block \(block.block) has an invalid record range")
+                }
+            }
+            expectedIndex += 1
+            expectedBlock += 1
+            expectedOffset += block.recordBytes * UInt64(block.recordCount)
+        }
+    }
+
+    private static func validateArchitecture(
+        _ architecture: Mistral5NanoArchitecture,
+        expertLayout: Mistral5NanoExpertLayout,
+        skipped: Mistral5NanoSkipped?
+    ) throws {
+        guard architecture.blockCount == Mistral5NanoLayout.blockCount,
+            architecture.blocks.count == Mistral5NanoLayout.blockCount
+        else {
+            throw Mistral5NanoPackageError.invalidGeometry(
+                "decoder block count is not 40")
+        }
+        var gdp = 0
+        var sparse = 0
+        var moe = 0
+        var dense = 0
+        var none = 0
+        var sublayerCount = 0
+        var moeBlocks = Set<Int>()
+        for (index, block) in architecture.blocks.enumerated() {
+            guard block.block == index else {
+                throw Mistral5NanoPackageError.invalidGeometry(
+                    "block list is not ordered 0...39")
+            }
+            switch block.mixer {
+            case "gdp": gdp += 1
+            case "sparse": sparse += 1
+            default:
+                throw Mistral5NanoPackageError.invalidGeometry(
+                    "block \(index) has unknown mixer \(block.mixer)")
+            }
+            switch block.ffn {
+            case "moe":
+                moe += 1
+                moeBlocks.insert(index)
+            case "dense": dense += 1
+            case "none": none += 1
+            default:
+                throw Mistral5NanoPackageError.invalidGeometry(
+                    "block \(index) has unknown FFN \(block.ffn)")
+            }
+            guard !block.sublayers.isEmpty else {
+                throw Mistral5NanoPackageError.invalidGeometry(
+                    "block \(index) has no sublayers")
+            }
+            sublayerCount += block.sublayers.count
+        }
+        guard gdp == 32, sparse == 8, moe == 28, dense == 4, none == 8,
+            sublayerCount == 72
+        else {
+            throw Mistral5NanoPackageError.invalidGeometry(
+                "block families are not 32 GDP / 8 sparse / 28 MoE / 4 dense / 8 no-FFN")
+        }
+        let routedBlocks = Set(expertLayout.routedBlocks.map(\.block))
+        guard routedBlocks == moeBlocks else {
+            throw Mistral5NanoPackageError.invalidGeometry(
+                "routed expert blocks do not match the MoE block set")
+        }
+        let mtpSkipped = skipped?.mtp ?? false
+        if mtpSkipped {
+            guard expertLayout.mtpBlocks.isEmpty else {
+                throw Mistral5NanoPackageError.invalidGeometry(
+                    "MTP blocks present while skipped.mtp is true")
+            }
+        } else {
+            guard expertLayout.mtpBlocks.count == 1 else {
+                throw Mistral5NanoPackageError.invalidGeometry(
+                    "MTP block count \(expertLayout.mtpBlocks.count)")
+            }
+        }
+    }
+
+    private static func validateNodeIdentity(
+        node: Mistral5NanoNodeManifest,
+        cluster: Mistral5NanoClusterManifest,
+        rank: Int,
+        nodeName: String
+    ) throws {
+        guard node.format == Mistral5NanoLayout.nodeFormat else {
+            throw Mistral5NanoPackageError.invalidNodeIdentity(
+                "unsupported node format \(node.format)")
+        }
+        guard node.version == Mistral5NanoLayout.version else {
+            throw Mistral5NanoPackageError.invalidNodeIdentity(
+                "unsupported node version \(node.version)")
+        }
+        guard node.node == nodeName, node.rank == rank else {
+            throw Mistral5NanoPackageError.invalidNodeIdentity(
+                "manifest is \(node.node) rank \(node.rank), expected \(nodeName) rank \(rank)")
+        }
+        guard node.model == cluster.model, node.profile == cluster.profile else {
+            throw Mistral5NanoPackageError.invalidNodeIdentity(
+                "node model/profile does not match cluster")
+        }
+    }
+
+    private static func validateTensorShard(
+        _ shard: Mistral5NanoTensorShard,
+        profile: String,
+        fileSize: UInt64
+    ) throws {
+        guard shard.shape.allSatisfy({ $0 > 0 }), !shard.shape.isEmpty else {
+            throw Mistral5NanoPackageError.invalidGeometry(
+                "\(shard.name) has an invalid shape")
+        }
+        if let splitDim = shard.splitDim,
+            !(0..<shard.shape.count).contains(splitDim)
+        {
+            throw Mistral5NanoPackageError.invalidGeometry(
+                "\(shard.name) has invalid split_dim \(splitDim)")
+        }
+        if let block = shard.block,
+            !(0..<Mistral5NanoLayout.blockCount).contains(block)
+        {
+            throw Mistral5NanoPackageError.invalidGeometry(
+                "\(shard.name) has invalid block \(block)")
+        }
+        _ = try checkedRange(
+            offset: shard.offset, length: shard.length, fileSize: fileSize,
+            context: shard.name)
+        guard shard.length > 0 else {
+            throw Mistral5NanoPackageError.invalidGeometry(
+                "\(shard.name) has an empty shard")
+        }
+        let dtype = shard.outputDtype.uppercased()
+        let expectedLength: UInt64
+        switch dtype {
+        case "BF16", "FP16", "F16":
+            guard shard.layout == "row_major", shard.quant == nil else {
+                throw Mistral5NanoPackageError.invalidGeometry(
+                    "\(shard.name) has inconsistent BF16 layout metadata")
+            }
+            expectedLength = try Self.elementCount(shard.shape)
+                .multiplied(by: 2, context: shard.name)
+        case "F32":
+            guard shard.layout == "row_major", shard.quant == nil else {
+                throw Mistral5NanoPackageError.invalidGeometry(
+                    "\(shard.name) has inconsistent F32 layout metadata")
+            }
+            expectedLength = try Self.elementCount(shard.shape)
+                .multiplied(by: 4, context: shard.name)
+        case "MXFP8":
+            guard shard.layout == "block32_interleaved",
+                let quant = shard.quant,
+                quant.groupSize == 32,
+                quant.scale == "E8M0",
+                quant.weight == "FP8_E4M3",
+                shard.shape.count == 2,
+                shard.shape[1] % 32 == 0
+            else {
+                throw Mistral5NanoPackageError.invalidGeometry(
+                    "\(shard.name) has invalid MXFP8 layout metadata")
+            }
+            let rowGroups = UInt64(shard.shape[1] / 32)
+            let groups = UInt64(shard.shape[0]) * rowGroups
+            expectedLength = groups * 33
+        default:
+            throw Mistral5NanoPackageError.unsupportedDtype(shard.outputDtype)
+        }
+        guard shard.length == expectedLength else {
+            throw Mistral5NanoPackageError.invalidGeometry(
+                "\(shard.name) length \(shard.length) != expected \(expectedLength)")
+        }
+        if profile == "fast" {
+            guard shard.quant == nil, dtype != "MXFP8" else {
+                throw Mistral5NanoPackageError.invalidGeometry(
+                    "\(shard.name) is quantized in the fast profile")
+            }
+        }
+    }
+
+    private static func checkExpertBlocks(
+        _ nodeBlocks: [Mistral5NanoExpertBlock],
+        clusterBlocks: [Mistral5NanoExpertBlock],
+        kind: Mistral5NanoExpertKind,
+        node: Mistral5NanoNodeManifest,
+        fileSizes: [String: UInt64]
+    ) throws -> [Int: Mistral5NanoExpertBlock] {
+        guard nodeBlocks.count == clusterBlocks.count else {
+            throw Mistral5NanoPackageError.invalidGeometry(
+                "\(kind.rawValue) expert block count mismatch \(nodeBlocks.count) vs \(clusterBlocks.count)")
+        }
+        var nodeByBlock: [Int: Mistral5NanoExpertBlock] = [:]
+        for block in nodeBlocks {
+            guard nodeByBlock[block.block] == nil else {
+                throw Mistral5NanoPackageError.invalidGeometry(
+                    "duplicate \(kind.rawValue) expert block \(block.block)")
+            }
+            guard let fileSize = fileSizes[block.file] else {
+                throw Mistral5NanoPackageError.invalidFile(
+                    "\(kind.rawValue) block \(block.block) references unknown file \(block.file)")
+            }
+            let length = block.recordBytes * UInt64(block.recordCount)
+            _ = try checkedRange(
+                offset: block.offset, length: length, fileSize: fileSize,
+                context: "\(kind.rawValue) block \(block.block)")
+            nodeByBlock[block.block] = block
+        }
+        for clusterBlock in clusterBlocks {
+            guard let nodeBlock = nodeByBlock[clusterBlock.block],
+                nodeBlock.kind == clusterBlock.kind,
+                nodeBlock.file == clusterBlock.file,
+                nodeBlock.index == clusterBlock.index,
+                nodeBlock.offset == clusterBlock.offset,
+                nodeBlock.rawSublayer == clusterBlock.rawSublayer,
+                nodeBlock.recordBytes == clusterBlock.recordBytes,
+                nodeBlock.recordCount == clusterBlock.recordCount
+            else {
+                throw Mistral5NanoPackageError.invalidGeometry(
+                    "node \(node.node) does not match cluster \(kind.rawValue) block \(clusterBlock.block)")
+            }
+        }
+        return nodeByBlock
+    }
+
+    private static func validateNoOverlap(
+        _ ranges: [(offset: UInt64, length: UInt64, name: String)], file: String
+    ) throws {
+        let sorted = ranges.sorted { left, right in
+            if left.offset == right.offset { return left.length < right.length }
+            return left.offset < right.offset
+        }
+        var previousEnd: UInt64 = 0
+        var previousName = ""
+        for range in sorted {
+            let end = try checkedEnd(
+                offset: range.offset, length: range.length, context: range.name)
+            if range.offset < previousEnd {
+                throw Mistral5NanoPackageError.overlappingRange(
+                    "\(file): \(range.name) overlaps \(previousName)")
+            }
+            previousEnd = end
+            previousName = range.name
+        }
+    }
+
+    private static func elementCount(
+        _ shape: [Int]
+    ) throws -> UInt64 {
+        var result: UInt64 = 1
+        for dimension in shape {
+            result = try result.multiplied(by: UInt64(dimension), context: "shape")
+        }
+        return result
+    }
+
+    private static func checkedRange(
+        offset: UInt64, length: UInt64, fileSize: UInt64, context: String
+    ) throws -> UInt64 {
+        let end = try checkedEnd(offset: offset, length: length, context: context)
+        guard end <= fileSize else {
+            throw Mistral5NanoPackageError.invalidRange(
+                "\(context): end \(end) exceeds file size \(fileSize)")
+        }
+        return end
+    }
+
+    private static func checkedEnd(
+        offset: UInt64, length: UInt64, context: String
+    ) throws -> UInt64 {
+        let (end, overflow) = offset.addingReportingOverflow(length)
+        guard !overflow else {
+            throw Mistral5NanoPackageError.invalidRange(
+                "\(context): range overflows UInt64")
+        }
+        return end
+    }
+
+    private static func readMetadata(
+        relativePath: String, under root: URL, maximumBytes: UInt64
+    ) throws -> Data {
+        let path = try packagePath(relativePath, context: "metadata path")
+        return try PathContainment.withContainedFile(relativePath: path, under: root) {
+            _, url, size in
+            guard size <= maximumBytes else {
+                throw Mistral5NanoPackageError.invalidManifest(
+                    "\(relativePath) is too large (\(size) bytes)")
+            }
+            return try Data(contentsOf: url)
+        }
+    }
+
+    private static func resolveFile(
+        _ path: PackagePath, under nodeDirectory: URL
+    ) throws -> (url: URL, size: UInt64) {
+        try PathContainment.withContainedFile(relativePath: path, under: nodeDirectory) {
+            _, url, size in
+            (url, size)
+        }
+    }
+
+    private static func packagePath(
+        _ value: String, context: String
+    ) throws -> PackagePath {
+        do {
+            return try PackagePath(rawValue: value)
+        } catch {
+            throw Mistral5NanoPackageError.invalidFile("\(context) \(value): \(error)")
+        }
+    }
+
+    private static func readRange(
+        url: URL, offset: UInt64, length: UInt64, context: String
+    ) throws -> Data {
+        guard let count = Int(exactly: length) else {
+            throw Mistral5NanoPackageError.invalidRange(
+                "\(context): length \(length) exceeds addressable memory")
+        }
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: url)
+        } catch {
+            throw Mistral5NanoPackageError.invalidFile(
+                "cannot open \(url.path): \(error)")
+        }
+        defer { try? handle.close() }
+        do {
+            try handle.seek(toOffset: offset)
+            guard let data = try handle.read(upToCount: count),
+                data.count == count
+            else {
+                throw Mistral5NanoPackageError.shortRead(
+                    "\(context): expected \(length) bytes at offset \(offset)")
+            }
+            return data
+        } catch let error as Mistral5NanoPackageError {
+            throw error
+        } catch {
+            throw Mistral5NanoPackageError.shortRead(
+                "\(context): \(error)")
+        }
+    }
+}
+
+private extension UInt64 {
+    func multiplied(by value: UInt64, context: String) throws -> UInt64 {
+        let (result, overflow) = multiplyingReportingOverflow(value)
+        guard !overflow else {
+            throw Mistral5NanoPackageError.invalidGeometry(
+                "\(context): element count overflows UInt64")
+        }
+        return result
+    }
+}
