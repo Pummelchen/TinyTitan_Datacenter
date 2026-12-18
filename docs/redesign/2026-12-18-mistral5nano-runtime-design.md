@@ -433,3 +433,9 @@ deployment decision is made.
   simulates the all-reduce and matches the CPU reference for each rank, the
   down projection, the summed latent, and the final hidden output. Twenty-one
   Mistral tests passed on node1 at commit `f80fb2a1`.
+- 2026-12-18: `Mistral5NanoClampedFFN.swift` adds the clamped squared-ReLU
+  activation and a reusable BF16 clamped FFN. Tests cover the shared-expert
+  local shape (1024 intermediate channels, four-rank partial sum) and the dense
+  FFN local shape (3072 intermediate channels). Shared-expert and dense-FFN
+  outputs are per-rank hidden partials until the four-rank sum. Twenty-four
+  Mistral tests passed on node1 at commit `81f047e4`.
