@@ -72,18 +72,9 @@ public final class Mistral5NanoGateKernel {
             cpuGateWeights = (address, rows * columns, values)
         }
         var output = [Float](repeating: 0, count: rows)
-        values.withUnsafeBufferPointer { weights in
-            input.withUnsafeBufferPointer { x in
-                output.withUnsafeMutableBufferPointer { y in
-                    for row in 0..<rows {
-                        vDSP_dotpr(
-                            weights.baseAddress! + row * columns, 1,
-                            x.baseAddress!, 1, &y[row],
-                            vDSP_Length(columns))
-                    }
-                }
-            }
-        }
+        cblas_sgemv(
+            CblasRowMajor, CblasNoTrans, Int32(rows), Int32(columns),
+            1.0, values, Int32(columns), input, 1, 0.0, &output, 1)
         return output
     }
 
