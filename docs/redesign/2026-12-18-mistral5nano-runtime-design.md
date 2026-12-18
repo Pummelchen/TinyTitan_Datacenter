@@ -445,3 +445,13 @@ deployment decision is made.
   parity, read+RMSNorm parity to one BF16 ULP (the GPU uses fused multiply-add
   and `rsqrt`), and write-and-read composition. Twenty-five Mistral tests passed
   on node1 at commit `1dc2682a`.
+- 2026-12-18: `Mistral5NanoTensorCatalog` derives every required trunk tensor
+  name from the 40-block geometry, including the source layer mapping: mixers
+  use the first sublayer, dense FFNs use the second, and MoE FFNs use the first
+  (shared with the mixer). It also lists the embedding, output, final norm, and
+  final wide-readout names. The catalog was validated against the real
+  `node1` manifest fixture for all blocks. That real manifest exposed that
+  replicated tensor entries carry a null `source_range`; the package reader now
+  accepts that optional field, fixing a real-package decode failure that the
+  synthetic fixture had missed. Twenty-six Mistral tests passed on node1 at
+  commit `379fea7d`.
