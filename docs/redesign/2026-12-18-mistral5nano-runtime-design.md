@@ -667,3 +667,10 @@ deployment decision is made.
   on `ttdd run-mistral`. Greedy remains the default. Sampling determinism,
   top-k filtering, temperature-zero fallback, and invalid-budget errors are
   tested.
+- 2026-12-18: package tensor/expert reads now use page-aligned allocations,
+  and `Mistral5NanoBF16LinearKernel` caches no-copy MTLBuffers for page-aligned
+  page-multiple weights instead of copying weights into a fresh Metal buffer on
+  every GEMV. Small or non-page-multiple tensors keep the copy fallback.
+  Node1 rank-0 real-weight probes dropped from 11.9 s to 4.5 s for the full
+  40-block + readout + logits path, and from 6.3 s to 2.8 s for the 40-block
+  depth probe. PackageTests (36) and the real block probes pass.
