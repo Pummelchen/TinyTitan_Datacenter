@@ -176,6 +176,12 @@ Environment-gated node1 probes on the full 40-block real-weight model:
   swap was 96.81 MiB before and after (no increase). This exercises the
   live 1M-position indexer/key/KV read path and memory footprint; it is not a
   quality/reference run and not a literal 1M-token prompt prefill.
+- Four-rank ring 1M-position audit (`--audit-seed-position 1048575`): all four
+  nodes ran the real 40-block model with file KV and seeded boundary state.
+  Every rank returned the same greedy token **6907** (`" change"`), in
+  0.558-0.568 s. Peak resident memory was 2.80-3.34 GB per rank. Post-run
+  system swap on the four nodes was 78.94 / 138.81 / 125.69 / 129.56 MiB
+  (the baseline immediately before the ring run was not captured).
 
 The external official Mistral reference-logit comparison and an actual
 1,048,576-token prompt execution remain open.
@@ -232,5 +238,8 @@ bytes from each rank. All four ranks must report identical generated token IDs.
 
 The `run-mistral` binary is staged separately at
 `~/Downloads/TTDD/mistral-run/ttdd` on all four nodes (SHA-256
-`c5369cdeb4004b48aadde3907451385e01ca18717da752d7d5610134a5d98ef4`).
+`55524b439ba14c67aca4fbfdfecc6a10e50c0b0f826b7c0414af8f41077c2c9a`).
+For an audit-only high-position decode, add
+`--audit-seed-position 1048575`; this seeds the full 262,144-row per-rank
+indexer/KV boundary and returns one greedy token.
 The production `~/Downloads/TTDD/bin/ttdd` serving binary is left untouched.

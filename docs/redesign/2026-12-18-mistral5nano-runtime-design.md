@@ -887,3 +887,7 @@ deployment decision is made.
   (token 41,313), peak RSS 2.65 GB, Metal allocation 3.50 GB, and swap
   unchanged at 96.81 MiB. This validates the boundary state path, not a
   literal 1M-token prompt prefill or quality/reference parity.
+- 2026-12-18: added `--audit-seed-position` to `ttdd run-mistral` and ran the
+  seeded 1,048,575-position decode across the four-node ring. All ranks
+  returned token 6907 (`" change"`) in 0.558-0.568 s; peak resident memory was
+  2.80-3.34 GB per rank.
