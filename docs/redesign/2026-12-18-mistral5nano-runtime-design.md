@@ -749,6 +749,11 @@ deployment decision is made.
 - 2026-12-18: re-ran the latest real 40-block + readout + LM-head probe on all
   four ranks after the GDP fusion, split expert records, and batched embedding
   changes: node1 5.26 s, node2 7.97 s, node3 5.49 s, node4 4.84 s; all pass.
+- 2026-12-18: fused sparse attention Q/K/V projection with indexer
+  preparation into one command buffer. The DCP stage now waits once for
+  projection, indexer query/key/weight preparation, and owner key
+  normalization instead of separate projection and indexer waits. Memory and
+  file-backed DCP integration, model, and node1 real-depth probes pass.
 - 2026-12-18: fused dense and shared clamped-FFN execution: W1 GEMV, clamped
   activation, and W2 GEMV now share one command buffer and one wait. This
   removes two waits per dense/shared FFN layer. Activation and CPU parity tests
