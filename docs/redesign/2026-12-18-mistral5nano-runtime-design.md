@@ -767,6 +767,10 @@ deployment decision is made.
   (196,608) payloads already avoid the transport's 2,560-multiple FP16 wire
   path; forcing FP32 makes that quality guarantee independent of future
   payload-size changes.
+- 2026-12-18: fused MoE gate/down projection with the shared clamped FFN into
+  one command buffer because both stages are independent of routing. This
+  removes one wait per MoE layer; gate, routed-MoE, shared FFN, and MoE FFN
+  parity tests pass, and the node1 real-depth probe runs in 4.02 s.
 - 2026-12-18: fused dense and shared clamped-FFN execution: W1 GEMV, clamped
   activation, and W2 GEMV now share one command buffer and one wait. This
   removes two waits per dense/shared FFN layer. Activation and CPU parity tests
