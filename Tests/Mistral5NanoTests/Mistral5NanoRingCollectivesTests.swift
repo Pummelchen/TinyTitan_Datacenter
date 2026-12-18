@@ -66,6 +66,17 @@ final class Mistral5NanoRingCollectivesTests: XCTestCase {
                     guard logits == [0, 1, 2, 3] else {
                         throw TestError.message("bad logit gather \(logits)")
                     }
+                    let argmax = try collectives.globalArgmax(
+                        localLogits: [Float(rank), Float(rank) + 3])
+                    guard argmax == 7 else {
+                        throw TestError.message("bad distributed argmax \(argmax)")
+                    }
+                    let tiedArgmax = try collectives.globalArgmax(
+                        localLogits: [5, 5])
+                    guard tiedArgmax == 0 else {
+                        throw TestError.message(
+                            "bad distributed tie argmax \(tiedArgmax)")
+                    }
                     let sparseStage = try collectives.gatherSparseStage(
                         localCandidates: [Mistral5NanoIndexerCandidate(
                             score: Float(4 - rank), position: rank)],

@@ -75,6 +75,17 @@ final class Mistral5NanoModelTests: XCTestCase {
             promptTokens: [0], maxNewTokens: 2, eosID: 2)
         XCTAssertEqual(generated, [0, 0])
         XCTAssertEqual(model.processedTokens, 2)
+
+        model.reset()
+        let fullLogits = try model.prefill(tokens: [0])
+        let firstExpected = try Mistral5NanoSampler.greedy(logits: fullLogits)
+        let secondExpected = try Mistral5NanoSampler.greedy(
+            logits: try model.forward(token: firstExpected))
+        model.reset()
+        let firstGreedy = try model.prefillGreedy(tokens: [0])
+        let secondGreedy = try model.forwardGreedy(token: firstGreedy)
+        XCTAssertEqual([firstGreedy, secondGreedy], [firstExpected, secondExpected])
+        XCTAssertEqual(model.processedTokens, 2)
     }
 
     func testPrefillMatchesSequentialForwardLogits() throws {

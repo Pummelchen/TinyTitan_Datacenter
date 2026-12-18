@@ -154,13 +154,35 @@ public final class Mistral5NanoModel {
     }
 
     private func outputLogits(streams: Data) throws -> [Float] {
+        let localLogits = try localLogits(streams: streams)
+        return try collectives.allGatherLogits(localLogits)
+    }
+
+    private func localLogits(streams: Data) throws -> [Float] {
         let hidden = try finalReadout.read(
             streams: streams, readLogit: topLevel.finalReadLogit,
             normWeight: topLevel.finalNorm)
-        let localLogits = try lmHead.localLogits(
+        return try lmHead.localLogits(
             hidden: hidden, weights: topLevel.lmHead)
-        let logits = try collectives.allGatherLogits(localLogits)
-        return logits
+    }
+
+    public func forwardGreedy(token: Int) throws -> Int {
+        let streams = try advanceStreams(token: token)
+        let local = try localLogits(streams: streams)
+        return try collectives.globalArgmax(localLogits: local)
+    }
+
+    public func prefillGreedy(tokens: [Int]) throws -> Int {
+        guard !tokens.isEmpty else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "prefill requires at least one token")
+        }
+        var streams = Data()
+        for token in tokens {
+            streams = try advanceStreams(token: token)
+        }
+        let local = try localLogits(streams: streams)
+        return try collectives.globalArgmax(localLogits: local)
     }
 
     public func prefill(tokens: [Int]) throws -> [Float] {
@@ -182,15 +204,14 @@ public final class Mistral5NanoModel {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "generation requires a nonempty prompt and nonnegative token budget")
         }
-        var logits = try prefill(tokens: promptTokens)
         var generated: [Int] = []
         generated.reserveCapacity(maxNewTokens)
+        var token = try prefillGreedy(tokens: promptTokens)
         for index in 0..<maxNewTokens {
-            let token = try Mistral5NanoSampler.greedy(logits: logits)
             generated.append(token)
             if token == eosID { break }
             if index + 1 < maxNewTokens {
-                logits = try forward(token: token)
+                token = try forwardGreedy(token: token)
             }
         }
         return generated

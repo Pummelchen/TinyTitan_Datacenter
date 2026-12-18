@@ -25,6 +25,7 @@ public protocol Mistral5NanoCollectives: AnyObject {
         _ local: Mistral5NanoSparsePartial
     ) throws -> [Mistral5NanoSparsePartial]
     func allGatherLogits(_ local: [Float]) throws -> [Float]
+    func globalArgmax(localLogits: [Float]) throws -> Int
 }
 
 public extension Mistral5NanoCollectives {
@@ -35,6 +36,11 @@ public extension Mistral5NanoCollectives {
         let globalTopK = try globalIndexerTopK(localCandidates, topK: topK)
         let allQueries = try allGatherQueries(localQuery)
         return (globalTopK, allQueries)
+    }
+
+    func globalArgmax(localLogits: [Float]) throws -> Int {
+        let logits = try allGatherLogits(localLogits)
+        return try Mistral5NanoSampler.greedy(logits: logits)
     }
 }
 
@@ -243,6 +249,57 @@ public final class Mistral5NanoRingCollectives: Mistral5NanoCollectives {
 
     public func allGatherLogits(_ local: [Float]) throws -> [Float] {
         try allGatherFloats(local)
+    }
+
+    public func globalArgmax(localLogits: [Float]) throws -> Int {
+        guard !localLogits.isEmpty else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "empty local logits for argmax")
+        }
+        var localBestValue = -Float.infinity
+        var localBestIndex = 0
+        for index in localLogits.indices {
+            let value = localLogits[index].isNaN
+                ? -Float.infinity : localLogits[index]
+            if value > localBestValue {
+                localBestValue = value
+                localBestIndex = index
+            }
+        }
+        var record = Data(count: 8)
+        record.withUnsafeMutableBytes { raw in
+            var valueBits = localBestValue.bitPattern
+            let indexBits = UInt32(localBestIndex)
+            withUnsafeBytes(of: &valueBits) {
+                raw.copyBytes(from: $0, count: 4)
+            }
+            raw.storeBytes(of: indexBits, toByteOffset: 4, as: UInt32.self)
+        }
+        let gathered = try gatherBytes(record)
+        var bestValue = -Float.infinity
+        var bestGlobalIndex = Int.max
+        for rank in 0..<worldSize {
+            gathered.withUnsafeBytes { raw in
+                let base = rank * 8
+                let valueBits = raw.loadUnaligned(
+                    fromByteOffset: base, as: UInt32.self)
+                let indexBits = raw.loadUnaligned(
+                    fromByteOffset: base + 4, as: UInt32.self)
+                let value = Float(bitPattern: valueBits)
+                let globalIndex = rank * localLogits.count + Int(indexBits)
+                if value > bestValue
+                    || (value == bestValue && globalIndex < bestGlobalIndex)
+                {
+                    bestValue = value
+                    bestGlobalIndex = globalIndex
+                }
+            }
+        }
+        guard bestValue.isFinite else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "distributed argmax found no finite logits")
+        }
+        return bestGlobalIndex
     }
 
     private func allGatherFloats(_ local: [Float]) throws -> [Float] {

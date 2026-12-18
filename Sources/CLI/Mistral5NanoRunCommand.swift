@@ -138,19 +138,32 @@ public enum Mistral5NanoRunCommand {
             })
 
         let prefillStart = Date()
-        var logits = try model.prefill(tokens: promptTokens)
+        var logits: [Float] = []
+        var firstGreedyToken: Int?
+        if temperature == 0 {
+            firstGreedyToken = try model.prefillGreedy(tokens: promptTokens)
+        } else {
+            logits = try model.prefill(tokens: promptTokens)
+        }
         let prefillSeconds = Date().timeIntervalSince(prefillStart)
         var generated: [Int] = []
         let decodeStart = Date()
-        for index in 0..<maxTokens {
-            let token = temperature > 0
-                ? try Mistral5NanoSampler.sample(
+        if let firstGreedyToken {
+            var token = firstGreedyToken
+            for index in 0..<maxTokens {
+                generated.append(token)
+                if token == tokenizer.eosID || index + 1 == maxTokens { break }
+                token = try model.forwardGreedy(token: token)
+            }
+        } else {
+            for index in 0..<maxTokens {
+                let token = try Mistral5NanoSampler.sample(
                     logits: logits, temperature: temperature,
                     topK: topK, seed: seed &+ UInt64(index))
-                : try Mistral5NanoSampler.greedy(logits: logits)
-            generated.append(token)
-            if token == tokenizer.eosID || index + 1 == maxTokens { break }
-            logits = try model.forward(token: token)
+                generated.append(token)
+                if token == tokenizer.eosID || index + 1 == maxTokens { break }
+                logits = try model.forward(token: token)
+            }
         }
         let decodeSeconds = Date().timeIntervalSince(decodeStart)
         let report = Mistral5NanoRunReport(
