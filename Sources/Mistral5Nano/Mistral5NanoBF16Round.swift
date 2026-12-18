@@ -1,0 +1,106 @@
+import Foundation
+import Metal
+
+/// Rounds F32 values to BF16 and widens them back to F32.
+public final class Mistral5NanoBF16RoundKernel {
+    private let device: MTLDevice
+    private let queue: MTLCommandQueue
+    private let pipeline: MTLComputePipelineState
+
+    public init() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw Mistral5NanoMetalError.noDevice
+        }
+        guard let queue = device.makeCommandQueue() else {
+            throw Mistral5NanoMetalError.noDevice
+        }
+        let library: MTLLibrary
+        do {
+            library = try device.makeLibrary(source: Self.shaderSource, options: nil)
+        } catch {
+            throw Mistral5NanoMetalError.shaderCompilation("\(error)")
+        }
+        guard let function = library.makeFunction(name: "bf16_round_values") else {
+            throw Mistral5NanoMetalError.missingFunction("bf16_round_values")
+        }
+        self.device = device
+        self.queue = queue
+        self.pipeline = try device.makeComputePipelineState(function: function)
+    }
+
+    public func roundValues(_ input: [Float]) throws -> [Float] {
+        guard !input.isEmpty else {
+            throw Mistral5NanoMetalError.invalidBuffer("BF16 round input is empty")
+        }
+        let inputBuffer = makeBuffer(input)
+        guard let outputBuffer = device.makeBuffer(
+            length: input.count * MemoryLayout<Float>.stride,
+            options: .storageModeShared),
+            let command = queue.makeCommandBuffer()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate BF16 round buffers")
+        }
+        try encode(
+            input: inputBuffer, output: outputBuffer,
+            count: input.count, command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "BF16 round command failed")
+        }
+        let pointer = outputBuffer.contents().bindMemory(
+            to: Float.self, capacity: input.count)
+        return Array(UnsafeBufferPointer(start: pointer, count: input.count))
+    }
+
+    public func encode(
+        input: MTLBuffer, output: MTLBuffer, count: Int,
+        command: MTLCommandBuffer
+    ) throws {
+        guard count > 0,
+            input.length >= count * MemoryLayout<Float>.stride,
+            output.length >= count * MemoryLayout<Float>.stride,
+            let encoder = command.makeComputeCommandEncoder()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "invalid BF16 round inputs")
+        }
+        var countValue = UInt32(count)
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(input, offset: 0, index: 0)
+        encoder.setBuffer(output, offset: 0, index: 1)
+        encoder.setBytes(&countValue, length: 4, index: 2)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (count + 63) / 64, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        encoder.endEncoding()
+    }
+
+    private func makeBuffer(_ values: [Float]) -> MTLBuffer {
+        values.withUnsafeBytes { raw in
+            device.makeBuffer(
+                bytes: raw.baseAddress!, length: raw.count,
+                options: .storageModeShared)!
+        }
+    }
+
+    private static let shaderSource = """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        kernel void bf16_round_values(
+            device const float* x [[buffer(0)]],
+            device float* y [[buffer(1)]],
+            constant uint& n [[buffer(2)]],
+            uint index [[thread_position_in_grid]])
+        {
+            if (index >= n) return;
+            const uint bits = as_type<uint>(x[index]);
+            const uint rounding = ((bits >> 16) & 1u) + 0x7fffu;
+            const uint rounded = (bits + rounding) & 0xffff0000u;
+            y[index] = as_type<float>(rounded);
+        }
+        """
+}

@@ -41,6 +41,7 @@ public final class Mistral5NanoIndexer {
     private let context: MetalContext
     private let linear: Mistral5NanoBF16LinearKernel
     private let layerNorm: Mistral5NanoLayerNormKernel
+    private let bf16Round: Mistral5NanoBF16RoundKernel
     private let scorePipeline: MTLComputePipelineState
 
     public init(context: MetalContext? = nil) throws {
@@ -63,6 +64,7 @@ public final class Mistral5NanoIndexer {
         self.context = resolved
         self.linear = try Mistral5NanoBF16LinearKernel(context: resolved)
         self.layerNorm = try Mistral5NanoLayerNormKernel()
+        self.bf16Round = try Mistral5NanoBF16RoundKernel()
         self.scorePipeline = try resolved.device.makeComputePipelineState(
             function: function)
     }
@@ -99,18 +101,35 @@ public final class Mistral5NanoIndexer {
             weights: weights.weightsProj, inputBuffer: hiddenBuffer,
             outputBuffer: rawWeightsBuffer, rows: 4, columns: hidden.count,
             command: command)
+        let queryRoundedBuffer = try linear.makeSharedBuffer(
+            length: 512 * MemoryLayout<Float>.stride)
+        try bf16Round.encode(
+            input: queryBuffer, output: queryRoundedBuffer,
+            count: 512, command: command)
+        let keyRoundedBuffer = try linear.makeSharedBuffer(
+            length: 128 * MemoryLayout<Float>.stride)
+        try bf16Round.encode(
+            input: keyBuffer, output: keyRoundedBuffer,
+            count: 128, command: command)
+        let weightsRoundedBuffer = try linear.makeSharedBuffer(
+            length: 4 * MemoryLayout<Float>.stride)
+        try bf16Round.encode(
+            input: rawWeightsBuffer, output: weightsRoundedBuffer,
+            count: 4, command: command)
+        let normalizedKeyBuffer = try layerNorm.encodeNorm(
+            inputBuffer: keyRoundedBuffer, dimension: 128,
+            weightBF16: weights.kNormWeight,
+            biasBF16: weights.kNormBias, eps: 1e-6,
+            command: command)
         command.commit()
         command.waitUntilCompleted()
         guard command.status == .completed else {
             throw Mistral5NanoMetalError.commandFailed(
                 command.error?.localizedDescription ?? "indexer prepare command failed")
         }
-        let query = roundToBF16(readFloats(queryBuffer, count: 512))
-        let key = roundToBF16(readFloats(keyBuffer, count: 128))
-        let normalizedKey = try layerNorm.norm(
-            input: key, weightBF16: weights.kNormWeight,
-            biasBF16: weights.kNormBias, eps: 1e-6)
-        let rawWeights = roundToBF16(readFloats(rawWeightsBuffer, count: 4))
+        let query = readFloats(queryRoundedBuffer, count: 512)
+        let normalizedKey = readFloats(normalizedKeyBuffer, count: 128)
+        let rawWeights = readFloats(weightsRoundedBuffer, count: 4)
         let scale = Float(1.0 / (128.0 * 4.0).squareRoot())
         return Mistral5NanoIndexerPreparation(
             query: query, key: normalizedKey,
@@ -124,11 +143,31 @@ public final class Mistral5NanoIndexer {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "indexer input must have 3072 elements")
         }
-        let key = roundToBF16(try linear.gemv(
-            weights: weights.wk, input: hidden, rows: 128, columns: 3072))
-        return try layerNorm.norm(
-            input: key, weightBF16: weights.kNormWeight,
-            biasBF16: weights.kNormBias, eps: 1e-6)
+        let command = try linear.makeCommandBuffer()
+        let hiddenBuffer = try linear.makeFloatBuffer(hidden)
+        let keyBuffer = try linear.makeSharedBuffer(
+            length: 128 * MemoryLayout<Float>.stride)
+        try linear.encodeGEMV(
+            weights: weights.wk, inputBuffer: hiddenBuffer,
+            outputBuffer: keyBuffer, rows: 128, columns: hidden.count,
+            command: command)
+        let roundedKeyBuffer = try linear.makeSharedBuffer(
+            length: 128 * MemoryLayout<Float>.stride)
+        try bf16Round.encode(
+            input: keyBuffer, output: roundedKeyBuffer,
+            count: 128, command: command)
+        let normalizedKeyBuffer = try layerNorm.encodeNorm(
+            inputBuffer: roundedKeyBuffer, dimension: 128,
+            weightBF16: weights.kNormWeight,
+            biasBF16: weights.kNormBias, eps: 1e-6,
+            command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "indexer key command failed")
+        }
+        return readFloats(normalizedKeyBuffer, count: 128)
     }
 
     public func scores(
@@ -386,10 +425,6 @@ public final class Mistral5NanoIndexer {
                 position: Mistral5NanoDCP.globalPosition(
                     localIndex: localIndex, rank: rank, worldSize: worldSize))
         }
-    }
-
-    private func roundToBF16(_ values: [Float]) -> [Float] {
-        values.map { BF16.toFloat(BF16.fromFloat($0)) }
     }
 
     private func readFloats(_ buffer: MTLBuffer, count: Int) -> [Float] {
