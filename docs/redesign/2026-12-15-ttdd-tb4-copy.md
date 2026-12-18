@@ -44,6 +44,9 @@ The tool refuses to run unless both node1 TB4 addresses (`10.44.12.1` and
   directory. A relative destination is rejected.
 - Sending is sequential across nodes 2, 3 and 4. The built-in timeout defaults to
   300 seconds per receiver; `--timeout-seconds` overrides it.
+- By default one invocation sends to all three nodes. `--target node4` (or
+  `--target node2,node3`) restricts that invocation to the named target(s);
+  targets are still processed in ring order.
 - The receiver uses a temporary file/directory-parent path for atomicity of
   regular files. A failed transfer leaves no final regular file.
 
@@ -77,6 +80,7 @@ Options:
 | `--fec-k N` | `16` | FEC stripe width |
 | `--lanes N` | `4` | TB4 bulk lanes (1–8) |
 | `--remote-binary PATH` | `/Users/{user}/Downloads/TTDD/bin/ttdd-tb4-copy` | receiver executable on each node |
+| `--target NAMES` | all targets | comma-separated subset of `node2`, `node3`, `node4` |
 | `--version` | — | print `TTDD TB4 Copy v1` |
 | `--help`, `-h` | — | print usage |
 

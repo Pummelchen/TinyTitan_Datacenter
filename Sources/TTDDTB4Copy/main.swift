@@ -52,6 +52,8 @@ private func usage() -> String {
       --fec-k N                FEC stripe width (default 16)
       --lanes N                TB4 bulk lanes (default 4)
       --remote-binary PATH     receiver binary path (default /Users/{user}/Downloads/TTDD/bin/ttdd-tb4-copy)
+      --target NAME            send only to the named target(s): node2, node3, node4
+                                (comma-separated; default all three)
       --version                print the tool version and exit
       --help, -h               show this help
 
@@ -274,6 +276,7 @@ private struct SenderOptions {
     var fecK = 16
     var lanes = 4
     var remoteBinary = "/Users/{user}/Downloads/TTDD/bin/ttdd-tb4-copy"
+    var targets: Set<Int> = []
 }
 
 private func runSender(_ arguments: [String]) throws {
@@ -319,6 +322,20 @@ private func runSender(_ arguments: [String]) throws {
             guard index < arguments.count else { throw fail("missing --remote-binary value") }
             options.remoteBinary = arguments[index]
             index += 1
+        case "--target":
+            guard index < arguments.count else { throw fail("missing --target value") }
+            let value = arguments[index]
+            index += 1
+            for token in value.split(separator: ",") {
+                let normalized = token.lowercased()
+                let numberText = normalized.hasPrefix("node")
+                    ? String(normalized.dropFirst(4))
+                    : normalized
+                guard let number = Int(numberText), (2...4).contains(number) else {
+                    throw fail("invalid --target \(token); choose node2, node3 or node4")
+                }
+                options.targets.insert(number)
+            }
         default:
             if argument.hasPrefix("--") {
                 throw fail("unknown option: \(argument)")
@@ -341,6 +358,13 @@ private func runSender(_ arguments: [String]) throws {
         throw fail("destination must be an absolute path or begin with ~/")
     }
     let sourceURL = URL(fileURLWithPath: source).standardizedFileURL
+    let selectedTargets = options.targets.isEmpty
+        ? allTargets
+        : allTargets.filter { options.targets.contains($0.rank + 1) }
+    guard !selectedTargets.isEmpty else {
+        throw fail("--target selected no TB4 nodes")
+    }
+    let targetLabel = selectedTargets.map { "node\($0.rank + 1)" }.joined(separator: ", ")
     let sourceAttributes: [FileAttributeKey: Any]
     do {
         sourceAttributes = try FileManager.default.attributesOfItem(atPath: sourceURL.path)
@@ -381,7 +405,7 @@ private func runSender(_ arguments: [String]) throws {
     let payload = archivePath ?? sourceURL.path
     let payloadBytes = (try? FileManager.default.attributesOfItem(atPath: payload)[.size] as? NSNumber)?.uint64Value
     print(
-        "TTDD TB4 Copy \(version): \(isDirectory ? "directory" : "file") \(sourceURL.path) -> \(destination) on nodes 2-4"
+        "TTDD TB4 Copy \(version): \(isDirectory ? "directory" : "file") \(sourceURL.path) -> \(destination) on \(targetLabel)"
     )
     if let payloadBytes {
         print(
@@ -389,7 +413,7 @@ private func runSender(_ arguments: [String]) throws {
         )
     }
 
-    for target in allTargets {
+    for target in selectedTargets {
         let remoteBinary: String
         if options.remoteBinary.hasPrefix("~/") {
             remoteBinary = "/Users/\(target.user)/" + options.remoteBinary.dropFirst(2)
@@ -492,7 +516,7 @@ private func runSender(_ arguments: [String]) throws {
             )
         )
     }
-    print("TB4 copy complete on nodes 2-4")
+    print("TB4 copy complete on \(targetLabel)")
 }
 
 @main
