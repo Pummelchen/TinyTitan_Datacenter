@@ -85,7 +85,7 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         let loader = Mistral5NanoBlockLoader(reader: reader)
         let context = try MetalContext()
         let collectives = StubCollectives(rank: rank, worldSize: 4)
-        let cache = Mistral5NanoModelLoader(reader: reader)
+        let cache = try Mistral5NanoModelLoader(reader: reader)
             .makeExpertCache(capacityPerBlock: 16)
         let fixedExperts =
             environment["MISTRAL5NANO_LOCAL_FIXED_EXPERTS"] == "1"
