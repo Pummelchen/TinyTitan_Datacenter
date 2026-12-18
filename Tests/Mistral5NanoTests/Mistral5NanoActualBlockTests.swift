@@ -83,6 +83,52 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         }
     }
 
+    func testActualFortyBlockReadoutAndLogitsWhenAvailable() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
+            let rankValue = environment["MISTRAL5NANO_RANK"],
+            let rank = Int(rankValue)
+        else {
+            throw XCTSkip("set MISTRAL5NANO_PACKAGE_ROOT and MISTRAL5NANO_RANK")
+        }
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: URL(fileURLWithPath: root), rank: rank)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let loader = Mistral5NanoModelLoader(reader: reader)
+        let context = try MetalContext()
+        let collectives = StubCollectives(rank: rank, worldSize: 4)
+        let topLevel = try loader.loadTopLevel(rank: rank)
+        let localEmbedding = try Mistral5NanoEmbedding.localEmbedding(
+            token: 0, weights: topLevel.embedding)
+        let embedding = try collectives.allReduce(
+            localEmbedding, layer: 0xFF, phase: .attention)
+        let embeddingBits = embedding.map { BF16.fromFloat($0) }
+        var streams = try Mistral5NanoResidualInitialization.initialStreams(
+            embeddingBF16: embeddingBits.withUnsafeBytes { Data($0) })
+        for block in geometry.blocks {
+            let executor = try Mistral5NanoBlockExecutor(
+                block: block, rank: rank, worldSize: 4, context: context)
+            let weights = try loader.load(block: block)
+            let recordAt: (Int) throws -> Data = { expert in
+                try reader.readExpertRecord(
+                    kind: .routed, block: block.block, expert: expert)
+            }
+            streams = try executor.forward(
+                streams: streams, position: 0, weights: weights,
+                collectives: collectives, expertRecordAt: recordAt)
+        }
+        let readout = try Mistral5NanoFinalReadout()
+        let hidden = try readout.read(
+            streams: streams, readLogit: topLevel.finalReadLogit,
+            normWeight: topLevel.finalNorm)
+        let lmHead = try Mistral5NanoLMHead(context: context)
+        let localLogits = try lmHead.localLogits(
+            hidden: hidden, weights: topLevel.lmHead)
+        let logits = try collectives.allGatherLogits(localLogits)
+        XCTAssertEqual(logits.count, 65_536)
+        XCTAssertTrue(logits.allSatisfy(\.isFinite))
+    }
+
     private func makeStreams() -> Data {
         let bits = [UInt16](
             repeating: BF16.fromFloat(0.001),
