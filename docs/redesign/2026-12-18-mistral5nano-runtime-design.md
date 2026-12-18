@@ -678,3 +678,7 @@ deployment decision is made.
   with no-copy MTLBuffers by the expert kernel, removing the per-token 8 MB
   GPU copy per MoE layer. The node1 real 40-block + readout + logits probe is
   now 4.25 s (from 4.5 s); the 40-block depth probe is 2.80 s.
+- 2026-12-18: added a real-weight multi-token block-state probe. GDP+dense and
+  sparse+MoE blocks execute four sequential positions each with persistent
+  conv/recurrent and KV/indexer state; outputs remain finite. It passes on
+  node1 rank 0 in 0.31 s.
