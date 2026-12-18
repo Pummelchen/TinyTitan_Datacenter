@@ -710,6 +710,9 @@ deployment decision is made.
   activation, and W2 GEMV now share one command buffer and one wait. This
   removes two waits per dense/shared FFN layer. Activation and CPU parity tests
   pass.
+- 2026-12-18: fused GDP gated norm and `o_proj` GEMV into one command buffer,
+  removing one more wait per GDP layer. Single-token and stateful three-token
+  CPU parity tests still pass.
 - 2026-12-18: MoE packed its 768-float routed latent and 3,072-float shared
   hidden partials into one all-reduce per layer (`forwardCombined`), halving
   MoE reduction collectives from two to one. The combined result matches the
