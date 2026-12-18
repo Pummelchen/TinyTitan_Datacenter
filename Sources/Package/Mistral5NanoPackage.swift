@@ -163,6 +163,128 @@ public enum Mistral5NanoExpertKind: String, Sendable {
     case mtp
 }
 
+private final class Mistral5NanoExpertFileReader: @unchecked Sendable {
+    private struct BufferEntry {
+        let pointer: UnsafeMutableRawPointer
+        let capacity: Int
+    }
+
+    private let lock = NSLock()
+    private var descriptors: [String: Int32] = [:]
+    private var buffers: [BufferEntry] = []
+    private let pageSize: Int
+    private let maximumBuffers: Int
+
+    init(maximumBuffers: Int = 128) {
+        pageSize = Int(getpagesize())
+        self.maximumBuffers = max(1, maximumBuffers)
+    }
+
+    deinit {
+        lock.lock()
+        let openDescriptors = Array(descriptors.values)
+        let pooledBuffers = buffers
+        descriptors.removeAll()
+        buffers.removeAll()
+        lock.unlock()
+        for descriptor in openDescriptors {
+            close(descriptor)
+        }
+        for buffer in pooledBuffers {
+            free(buffer.pointer)
+        }
+    }
+
+    func read(
+        url: URL, offset: UInt64, length: Int, context: String
+    ) throws -> Data {
+        guard length >= 0, offset <= UInt64(Int64.max) else {
+            throw Mistral5NanoPackageError.invalidRange(context)
+        }
+        let descriptor = try descriptor(for: url)
+        let allocation = max(pageSize, ((length + pageSize - 1) / pageSize) * pageSize)
+        let entry = try acquire(capacity: allocation)
+        var completed = 0
+        while completed < length {
+            let result = pread(
+                descriptor, entry.pointer.advanced(by: completed),
+                length - completed, off_t(offset) + off_t(completed))
+            if result < 0 {
+                if errno == EINTR { continue }
+                recycle(entry.pointer, capacity: entry.capacity)
+                throw Mistral5NanoPackageError.shortRead(
+                    "\(context): pread failed errno \(errno)")
+            }
+            if result == 0 { break }
+            completed += result
+        }
+        guard completed == length else {
+            recycle(entry.pointer, capacity: entry.capacity)
+            throw Mistral5NanoPackageError.shortRead(
+                "\(context): expected \(length) bytes, read \(completed)")
+        }
+        let pointer = entry.pointer
+        let capacity = entry.capacity
+        return Data(
+            bytesNoCopy: pointer, count: length,
+            deallocator: .custom { _, _ in
+                self.recycle(pointer, capacity: capacity)
+            })
+    }
+
+    private func descriptor(for url: URL) throws -> Int32 {
+        let name = url.path
+        lock.lock()
+        if let descriptor = descriptors[name] {
+            lock.unlock()
+            return descriptor
+        }
+        lock.unlock()
+        let descriptor = open(name, O_RDONLY)
+        guard descriptor >= 0 else {
+            throw Mistral5NanoPackageError.invalidFile(
+                "cannot open \(name) for expert reads: errno \(errno)")
+        }
+        lock.lock()
+        if let existing = descriptors[name] {
+            lock.unlock()
+            close(descriptor)
+            return existing
+        }
+        descriptors[name] = descriptor
+        lock.unlock()
+        return descriptor
+    }
+
+    private func acquire(capacity: Int) throws -> BufferEntry {
+        lock.lock()
+        for index in buffers.indices.reversed() where buffers[index].capacity >= capacity {
+            let entry = buffers.remove(at: index)
+            lock.unlock()
+            return entry
+        }
+        lock.unlock()
+        var pointer: UnsafeMutableRawPointer?
+        let status = posix_memalign(&pointer, pageSize, capacity)
+        guard status == 0, let pointer else {
+            throw Mistral5NanoPackageError.invalidFile(
+                "cannot allocate \(capacity) bytes for expert record")
+        }
+        return BufferEntry(pointer: pointer, capacity: capacity)
+    }
+
+    private func recycle(_ pointer: UnsafeMutableRawPointer, capacity: Int) {
+        lock.lock()
+        if buffers.count < maximumBuffers {
+            buffers.append(BufferEntry(pointer: pointer, capacity: capacity))
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        free(pointer)
+    }
+}
+
 /// Strict reader for one four-way Mistral 5 Nano node package.
 ///
 /// The model root contains `cluster.json` and `nodeN/manifest.json`. This
@@ -179,6 +301,7 @@ public struct Mistral5NanoPackageReader: Sendable {
     public let tensorShards: [String: Mistral5NanoTensorShard]
 
     private let fileURLs: [String: URL]
+    private let expertFileReader: Mistral5NanoExpertFileReader
 
     public init(rootDirectory: URL, rank: Int) throws {
         guard Mistral5NanoLayout.nodeNames.indices.contains(rank) else {
@@ -317,6 +440,7 @@ public struct Mistral5NanoPackageReader: Sendable {
         self.fileSizes = fileSizes
         self.tensorShards = tensorShards
         self.fileURLs = fileURLs
+        self.expertFileReader = Mistral5NanoExpertFileReader()
     }
 
     public func readTensorBytes(named name: String) throws -> Data {
@@ -359,8 +483,12 @@ public struct Mistral5NanoPackageReader: Sendable {
         }
         let offset = blockRecord.offset
             + UInt64(expert) * UInt64(blockRecord.recordBytes)
-        return try Self.readRange(
-            url: url, offset: offset, length: blockRecord.recordBytes,
+        guard let length = Int(exactly: blockRecord.recordBytes) else {
+            throw Mistral5NanoPackageError.invalidRange(
+                "\(kind.rawValue) block \(block) expert \(expert)")
+        }
+        return try expertFileReader.read(
+            url: url, offset: offset, length: length,
             context: "\(kind.rawValue) block \(block) expert \(expert)")
     }
 
