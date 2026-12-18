@@ -86,11 +86,13 @@ private struct AnyMistral5NanoKVCache {
     private let countClosure: () -> Int
     private let readClosure: ([Int]) throws -> (keys: Data, values: Data)
     private let resetClosure: () -> Void
+    private let appendClosure: (Data, Data) throws -> Void
 
     init(_ storage: any Mistral5NanoKVCacheStorage) {
         countClosure = { storage.count }
         readClosure = { try storage.readRows($0) }
         resetClosure = { storage.reset() }
+        appendClosure = { try storage.append(keyBF16: $0, valueBF16: $1) }
     }
 
     var count: Int { countClosure() }
@@ -98,4 +100,7 @@ private struct AnyMistral5NanoKVCache {
         try readClosure(indices)
     }
     func reset() { resetClosure() }
+    func append(keyBF16: Data, valueBF16: Data) throws {
+        try appendClosure(keyBF16, valueBF16)
+    }
 }
