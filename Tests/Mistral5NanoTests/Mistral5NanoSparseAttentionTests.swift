@@ -41,6 +41,65 @@ final class Mistral5NanoSparseAttentionTests: XCTestCase {
         }
     }
 
+    func testShardPartialAttentionLSECombineMatchesFullAttention() throws {
+        let full: Mistral5NanoSparseAttention
+        let shardA: Mistral5NanoSparseAttention
+        let shardB: Mistral5NanoSparseAttention
+        do {
+            full = try Mistral5NanoSparseAttention()
+            shardA = try Mistral5NanoSparseAttention()
+            shardB = try Mistral5NanoSparseAttention()
+        } catch MetalBackendError.noMetalDevice {
+            throw XCTSkip("Metal device unavailable")
+        } catch Mistral5NanoMetalError.noDevice {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let weights = Mistral5NanoSparseAttentionWeights(
+            wq: makeWeight(rows: 1024, columns: 3072, seed: 21).data,
+            wk: makeWeight(rows: 256, columns: 3072, seed: 22).data,
+            wv: makeWeight(rows: 256, columns: 3072, seed: 23).data,
+            wo: makeWeight(rows: 3072, columns: 1024, seed: 24).data)
+        var projections: [Mistral5NanoSparseProjection] = []
+        for token in 0..<4 {
+            let input = makeValues(
+                count: 3072, multiplier: 31 + token, modulus: 101,
+                divisor: 49, offset: 50)
+            projections.append(try full.project(input: input, weights: weights))
+        }
+        for projection in projections {
+            try full.appendKeyValue(key: projection.key, value: projection.value)
+        }
+        for index in [0, 2] {
+            try shardA.appendKeyValue(
+                key: projections[index].key, value: projections[index].value)
+        }
+        for index in [1, 3] {
+            try shardB.appendKeyValue(
+                key: projections[index].key, value: projections[index].value)
+        }
+        let query = projections[3].query
+        let fullPartial = try full.partialAttention(
+            query: query, localIndices: [0, 1, 2, 3])
+        let partialA = try shardA.partialAttention(
+            query: query, localIndices: [0, 1])
+        let partialB = try shardB.partialAttention(
+            query: query, localIndices: [0, 1])
+        let combined = try Mistral5NanoLSECombine.combine(
+            outputs: [partialA.attended, partialB.attended],
+            lseValues: [partialA.lse, partialB.lse],
+            headDim: 256)
+        let expected = try full.applyOutputProjection(
+            attended: fullPartial.attended, weights: weights)
+        let actual = try full.applyOutputProjection(
+            attended: combined, weights: weights)
+        for index in 0..<3072 {
+            XCTAssertEqual(
+                actual[index], expected[index],
+                accuracy: max(0.002, abs(expected[index]) * 0.02),
+                "element \(index)")
+        }
+    }
+
     private struct Weight {
         let data: Data
         let bits: [UInt16]

@@ -17,6 +17,19 @@ public struct Mistral5NanoSparseAttentionWeights: Sendable {
     }
 }
 
+public struct Mistral5NanoSparseProjection: Sendable {
+    public let query: [Float]
+    public let key: [Float]
+    public let value: [Float]
+}
+
+public struct Mistral5NanoSparsePartial: Sendable {
+    /// [4 * 256] normalized output over the local selected rows.
+    public let attended: [Float]
+    /// [4] log-sum-exp of the local selected scores.
+    public let lse: [Float]
+}
+
 /// Sparse MQA attention over selected cached rows. `appendAndAttend` appends
 /// the current BF16 K/V rows, attends the supplied selected positions, and
 /// returns the local `o_proj` hidden partial.
@@ -54,6 +67,10 @@ public final class Mistral5NanoSparseAttention {
             resolved.device, library, "sparse_output")
     }
 
+    public var cachedTokenCount: Int {
+        tokenCount
+    }
+
     public func reset() {
         keyCache = Data()
         valueCache = Data()
@@ -64,6 +81,20 @@ public final class Mistral5NanoSparseAttention {
         input: [Float], topKIndices: [Int],
         weights: Mistral5NanoSparseAttentionWeights
     ) throws -> [Float] {
+        let projection = try project(input: input, weights: weights)
+        try appendKeyValue(key: projection.key, value: projection.value)
+        guard !topKIndices.isEmpty else {
+            throw Mistral5NanoMetalError.invalidBuffer("sparse attention selection is empty")
+        }
+        let partial = try partialAttention(
+            query: projection.query, localIndices: topKIndices)
+        return try applyOutputProjection(
+            attended: partial.attended, weights: weights)
+    }
+
+    public func project(
+        input: [Float], weights: Mistral5NanoSparseAttentionWeights
+    ) throws -> Mistral5NanoSparseProjection {
         let hidden = Mistral5NanoModelGeometry.hiddenSize
         guard input.count == hidden else {
             throw Mistral5NanoMetalError.invalidBuffer("sparse attention input must be 3072")
@@ -74,14 +105,34 @@ public final class Mistral5NanoSparseAttention {
             weights: weights.wk, input: input, rows: 256, columns: hidden))
         let v = roundToBF16(try linear.gemv(
             weights: weights.wv, input: input, rows: 256, columns: hidden))
+        return Mistral5NanoSparseProjection(query: q, key: k, value: v)
+    }
+
+    public func appendKeyValue(
+        key: [Float], value: [Float]
+    ) throws {
+        guard key.count == 256, value.count == 256 else {
+            throw Mistral5NanoMetalError.invalidBuffer("sparse KV row must have 256 values")
+        }
+        let k = roundToBF16(key)
+        let v = roundToBF16(value)
         appendBF16(k, to: &keyCache)
         appendBF16(v, to: &valueCache)
         tokenCount += 1
+    }
 
-        guard !topKIndices.isEmpty else {
-            throw Mistral5NanoMetalError.invalidBuffer("sparse attention selection is empty")
+    public func partialAttention(
+        query: [Float], localIndices: [Int]
+    ) throws -> Mistral5NanoSparsePartial {
+        guard query.count == 1024 else {
+            throw Mistral5NanoMetalError.invalidBuffer("sparse query must have 1024 values")
         }
-        for index in topKIndices {
+        if localIndices.isEmpty {
+            return Mistral5NanoSparsePartial(
+                attended: [Float](repeating: 0, count: 1024),
+                lse: [Float](repeating: -Float.infinity, count: 4))
+        }
+        for index in localIndices {
             guard index >= 0, index < tokenCount else {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "sparse attention index \(index) is out of range")
@@ -93,16 +144,18 @@ public final class Mistral5NanoSparseAttention {
             throw Mistral5NanoMetalError.invalidBuffer("sparse KV cache size mismatch")
         }
 
-        let count = topKIndices.count
+        let count = localIndices.count
         guard count <= 2048 else {
             throw Mistral5NanoMetalError.invalidBuffer("sparse attention selection exceeds 2048")
         }
-        let qBuffer = makeBuffer(q)
+        let qBuffer = makeBuffer(query)
         let keyBuffer = makeBuffer(keyCache)
         let valueBuffer = makeBuffer(valueCache)
-        let indicesBuffer = makeBuffer(topKIndices.map { Int32($0) })
+        let indicesBuffer = makeBuffer(localIndices.map { Int32($0) })
         guard let scoresBuffer = context.device.makeBuffer(
             length: 4 * count * 4, options: .storageModeShared),
+            let lseBuffer = context.device.makeBuffer(
+                length: 4 * 4, options: .storageModeShared),
             let outputBuffer = context.device.makeBuffer(
                 length: 1024 * 4, options: .storageModeShared),
             let command = context.commandQueue.makeCommandBuffer(),
@@ -126,6 +179,7 @@ public final class Mistral5NanoSparseAttention {
         encoder.setComputePipelineState(softmaxPipeline)
         encoder.setBuffer(scoresBuffer, offset: 0, index: 0)
         encoder.setBytes(&countValue, length: 4, index: 1)
+        encoder.setBuffer(lseBuffer, offset: 0, index: 2)
         encoder.dispatchThreads(
             MTLSize(width: 4, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 4, height: 1, depth: 1))
@@ -147,10 +201,23 @@ public final class Mistral5NanoSparseAttention {
                 command.error?.localizedDescription ?? "sparse attention command failed")
         }
         let pointer = outputBuffer.contents().bindMemory(to: Float.self, capacity: 1024)
-        let attended = roundToBF16(Array(
-            UnsafeBufferPointer(start: pointer, count: 1024)))
+        let lsePointer = lseBuffer.contents().bindMemory(to: Float.self, capacity: 4)
+        return Mistral5NanoSparsePartial(
+            attended: Array(UnsafeBufferPointer(start: pointer, count: 1024)),
+            lse: Array(UnsafeBufferPointer(start: lsePointer, count: 4)))
+    }
+
+    public func applyOutputProjection(
+        attended: [Float], weights: Mistral5NanoSparseAttentionWeights
+    ) throws -> [Float] {
+        guard attended.count == 1024 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "sparse attention output must have 1024 values")
+        }
+        let rounded = roundToBF16(attended)
         return try linear.gemv(
-            weights: weights.wo, input: attended, rows: hidden, columns: 1024)
+            weights: weights.wo, input: rounded,
+            rows: Mistral5NanoModelGeometry.hiddenSize, columns: 1024)
     }
 
     private static func makePipeline(
@@ -229,6 +296,7 @@ public final class Mistral5NanoSparseAttention {
         kernel void sparse_softmax(
             device float* scores [[buffer(0)]],
             constant uint& count [[buffer(1)]],
+            device float* lse [[buffer(2)]],
             uint head [[thread_position_in_grid]])
         {
             if (head >= 4u) return;
@@ -243,6 +311,7 @@ public final class Mistral5NanoSparseAttention {
                 scores[base + pos] = value;
                 sum += value;
             }
+            lse[head] = maximum + log(sum);
             for (uint pos = 0u; pos < count; ++pos) {
                 scores[base + pos] /= sum;
             }
