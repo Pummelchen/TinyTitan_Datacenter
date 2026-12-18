@@ -398,6 +398,17 @@ Scope-2 split-reduction trial (2026-12-18):
 - the arithmetic was unchanged, but the extra reduction and deferred norm/up
   wait did not overlap as intended once expert fetch was present
 
+Round-18 cache microbenchmark:
+
+- 280 host cache-hit lookups: **17 µs total**
+- 280 no-copy Data objects (835,584 B each): **0.124 ms total**
+- cache lookup and Data construction are not the ~21 ms/token gap
+- the gap therefore is unique expert-record I/O/GPU traffic: the 64-token
+  window touched 3,188 unique records (~2.6 GB) and a large cache still has to
+  read each unique record at least once
+- this makes a private cache only useful if it retains and feeds records for
+  reuse; it cannot eliminate first-touch reads of the unique working set
+
 Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:

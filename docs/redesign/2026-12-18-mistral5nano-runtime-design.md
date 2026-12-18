@@ -984,3 +984,7 @@ deployment decision is made.
 - 2026-12-18: scope-2 split MoE allreduce trial improved fixed compute
   (0.0672 s/token) but regressed real file-backed 64-token timing to 8.25 s;
   reverted.
+- 2026-12-18: round-18 cache microbenchmark measured 280 hits at 17 us and
+  280 no-copy Data objects at 0.124 ms; cache/Data overhead is negligible.
+  The remaining gap is unique expert-record I/O/GPU traffic (~3,188 unique
+  records, ~2.6 GB in the 64-token window).
