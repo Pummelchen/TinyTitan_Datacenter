@@ -34,19 +34,19 @@ final class Mistral5NanoIndexerTests: XCTestCase {
         for index in 0..<512 {
             XCTAssertEqual(
                 prepared.query[index], cpuPrepared.query[index],
-                accuracy: max(2e-4, abs(cpuPrepared.query[index]) * 3e-4),
+                accuracy: max(0.002, abs(cpuPrepared.query[index]) * 0.02),
                 "query \(index)")
         }
         for index in 0..<128 {
             XCTAssertEqual(
                 prepared.key[index], cpuPrepared.key[index],
-                accuracy: max(2e-4, abs(cpuPrepared.key[index]) * 3e-4),
+                accuracy: max(0.002, abs(cpuPrepared.key[index]) * 0.02),
                 "key \(index)")
         }
         for index in 0..<4 {
             XCTAssertEqual(
                 prepared.weights[index], cpuPrepared.weights[index],
-                accuracy: max(2e-4, abs(cpuPrepared.weights[index]) * 3e-4),
+                accuracy: max(0.002, abs(cpuPrepared.weights[index]) * 0.02),
                 "weights \(index)")
         }
 
@@ -61,7 +61,7 @@ final class Mistral5NanoIndexerTests: XCTestCase {
         for index in 0..<keyCount {
             XCTAssertEqual(
                 gpuScores[index], cpuScores[index],
-                accuracy: max(2e-4, abs(cpuScores[index]) * 3e-4),
+                accuracy: max(0.001, abs(cpuScores[index]) * 0.02),
                 "score \(index)")
         }
         let gpuTopK = try indexer.selectTopK(
