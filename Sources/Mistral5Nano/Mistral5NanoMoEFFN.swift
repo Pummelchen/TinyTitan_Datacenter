@@ -22,12 +22,18 @@ public struct Mistral5NanoMoEFFNLocal: Sendable {
     public let sharedHidden: [Float]
 }
 
+public struct Mistral5NanoMoEPendingDown: @unchecked Sendable {
+    fileprivate let command: MTLCommandBuffer
+    fileprivate let buffer: MTLBuffer
+}
+
 /// Shared + routed MoE FFN for one rank.
 ///
 /// `local` produces the channel-sliced routed latent partial and the shared
 /// hidden partial. Callers reduce both across ranks, then call `finish` to
 /// normalize/project the routed latent and add the shared hidden vector.
 public final class Mistral5NanoMoEFFN {
+    private let context: MetalContext
     private let routed: Mistral5NanoRoutedMoE
     private let shared: Mistral5NanoClampedFFN
 
@@ -38,8 +44,22 @@ public final class Mistral5NanoMoEFFN {
         } else {
             resolved = try MetalContext()
         }
+        self.context = resolved
         self.routed = try Mistral5NanoRoutedMoE(context: resolved)
         self.shared = try Mistral5NanoClampedFFN(context: resolved)
+    }
+
+    public func startDown(
+        weights: Mistral5NanoMoEFFNWeights, shortcut: [Float]
+    ) throws -> Mistral5NanoMoEPendingDown {
+        guard let command = context.specCommandQueue.makeCommandBuffer() else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate early MoE down command")
+        }
+        let buffer = try routed.encodeDown(
+            weights: weights.routed, input: shortcut, command: command)
+        command.commit()
+        return Mistral5NanoMoEPendingDown(command: command, buffer: buffer)
     }
 
     public func local(
@@ -163,6 +183,57 @@ public final class Mistral5NanoMoEFFN {
             sharedBuffer, count: Mistral5NanoModelGeometry.hiddenSize)
         let routedLatent = try routed.routedExperts(
             latent: latent, routing: routing, records: expertRecords)
+        let combined = routedLatent + sharedHidden
+        let reduced = try allReduce(combined)
+        let latentCount = routedLatent.count
+        guard reduced.count == combined.count else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "combined MoE all-reduce changed the payload size")
+        }
+        return try finish(
+            routedLatentReduced: Array(reduced[..<latentCount]),
+            sharedHidden: Array(reduced[latentCount...]),
+            weights: weights)
+    }
+
+    public func forwardCombined(
+        ffnInput: [Float], shortcut: [Float],
+        weights: Mistral5NanoMoEFFNWeights,
+        routing: Mistral5NanoRouterResult,
+        records: () throws -> [Data],
+        down: Mistral5NanoMoEPendingDown,
+        allReduce: ([Float]) throws -> [Float]
+    ) throws -> [Float] {
+        down.command.waitUntilCompleted()
+        guard down.command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                down.command.error?.localizedDescription
+                    ?? "early MoE down command failed")
+        }
+        let latent = readFloats(
+            down.buffer,
+            count: Mistral5NanoModelGeometry.expertLatentSize)
+        let sharedCommand = try routed.makeCommandBuffer()
+        let sharedBuffer = try shared.encodeForward(
+            input: ffnInput, weights: weights.shared, command: sharedCommand)
+        sharedCommand.commit()
+        let expertRecords: [Data]
+        do {
+            expertRecords = try records()
+        } catch {
+            sharedCommand.waitUntilCompleted()
+            throw error
+        }
+        let routedLatent = try routed.routedExperts(
+            latent: latent, routing: routing, records: expertRecords)
+        sharedCommand.waitUntilCompleted()
+        guard sharedCommand.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                sharedCommand.error?.localizedDescription
+                    ?? "overlapped shared FFN command failed")
+        }
+        let sharedHidden = readFloats(
+            sharedBuffer, count: Mistral5NanoModelGeometry.hiddenSize)
         let combined = routedLatent + sharedHidden
         let reduced = try allReduce(combined)
         let latentCount = routedLatent.count

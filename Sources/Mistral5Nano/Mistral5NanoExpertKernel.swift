@@ -64,7 +64,7 @@ public final class Mistral5NanoExpertKernel {
             resolved = try MetalContext()
         }
         let device = resolved.device
-        let queue = resolved.commandQueue
+        let queue = resolved.specCommandQueue
         let library: MTLLibrary
         do {
             library = try device.makeLibrary(source: Self.shaderSource, options: nil)
