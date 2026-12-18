@@ -934,3 +934,12 @@ deployment decision is made.
   steady state fell from ~0.088 to 0.0778 s/token; canonical physical decode
   rose from 8.38 to 8.84 tok/s and prefill from 3.68 to 3.60 s. The 64-token
   token stream is unchanged.
+- 2026-12-18: adopted Qwen-style shared-event command completion on the hot
+  BF16 GEMV, GDP attention, sparse stage, expert, dense-FFN, RMSNorm/up and
+  LM-head waits (status checked only on fallback). Fixed-expert local steady
+  state reached 0.0762 s/token; canonical physical decode reached 8.88 tok/s
+  and prefill 3.43 s with an unchanged token stream. Added expert cache
+  hit/miss counts to the CLI report; physical cache-16 measured 9,522 hits /
+  15,398 misses but did not beat cache 1 consistently. Rejected slower options:
+  8-row and 2-row expert threadgroups, CPU vDSP gate GEMV, pinned prefetch
+  workers, delayed down during ring, and F_NOCACHE.

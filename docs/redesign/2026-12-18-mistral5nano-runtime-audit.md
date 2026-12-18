@@ -226,6 +226,24 @@ Latest MoE-overlap physical run (asynchronous down + shared/expert overlap):
   attention; after attention, the shared FFN (main queue) and routed experts
   (second queue) overlap; all arithmetic and all-reduce order are unchanged
 
+Latest shared-event-wait physical run (cache fields added to the report):
+
+- canonical 26-token prompt, 64 generated tokens, file KV:
+  prefill **3.43 s**, decode **8.88 tok/s** on every rank
+- all four ranks returned identical generated token IDs; peak resident
+  2.31–2.65 GiB per rank
+- local fixed-expert steady state reached **0.0762 s/token**
+- hot BF16 GEMV, GDP attention, sparse stage, expert, dense-FFN, RMSNorm/up
+  and LM-head commands now use shared-event completion; status is checked
+  only on fallback
+- physical cache report (64-token run): cache 1 = 114 hits / 24,806 misses;
+  cache 16 = 9,522 hits / 15,398 misses. Cache 16 helps local 64-token
+  sequences strongly but physical gain was within run-to-run noise; cache 1
+  remains the default.
+- additional rejected experiments: 8-row and 2-row expert threadgroups, CPU
+  vDSP gate GEMV, pinned prefetch workers, delayed down during ring, and
+  `F_NOCACHE`. Each was slower or inconclusive on paired physical runs.
+
 Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:
@@ -330,7 +348,7 @@ bytes from each rank. All four ranks must report identical generated token IDs.
 
 The `run-mistral` binary is staged separately at
 `~/Downloads/TTDD/mistral-run/ttdd` on all four nodes (SHA-256
-`83f0b599a751146ef89554c6d7691095e32fb6e601d6dbf76e6918bcc35740ff`).
+`2ab4a26b9e7dbe06a8ae91e10d2bd93e19e25bdf4c7ee56158a33b5e24e9eb0f`).
 For an audit-only high-position decode, add
 `--audit-seed-position 1048575`; this seeds the full 262,144-row per-rank
 indexer/KV boundary and returns one greedy token.
