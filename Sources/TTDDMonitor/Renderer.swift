@@ -512,8 +512,7 @@ enum MonitorRenderer {
         if drawGroupRules, tokenRows.count > 1 {
             tokenRows[1] = groupSeparator(tokenRows[1])
         }
-        let tokenGap = contentRows >= 11 ? 1 : 0
-        let baseCount = gauges.count + tokenGap + tokens.count
+        let baseCount = gauges.count + tokens.count
         let extra = max(0, contentRows - baseCount)
         var gaps: [Int] = []
         let gapCount = 3
@@ -528,7 +527,7 @@ enum MonitorRenderer {
         result.append(contentsOf: Array(gaugeRows[2...3]))
         result.append(contentsOf: Array(repeating: "", count: gaps[1]))
         result.append(contentsOf: Array(gaugeRows[4...6]))
-        result.append(contentsOf: Array(repeating: "", count: tokenGap + gaps[2]))
+        result.append(contentsOf: Array(repeating: "", count: gaps[2]))
         result.append(contentsOf: tokenRows)
         if contentRows < 10 {
             result = Array(result.prefix(contentRows))
