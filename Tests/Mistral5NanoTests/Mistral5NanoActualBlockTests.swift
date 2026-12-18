@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import XCTest
 @testable import Mistral5Nano
 @testable import MetalBackend
@@ -125,6 +126,21 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         let lmHead = try Mistral5NanoLMHead(context: context)
         let localLogits = try lmHead.localLogits(
             hidden: hidden, weights: topLevel.lmHead)
+        let command = try lmHead.makeCommandBuffer()
+        let hiddenBuffer = try readout.encodeRead(
+            streams: streams, readLogit: topLevel.finalReadLogit,
+            normWeight: topLevel.finalNorm, command: command)
+        let logitsBuffer = try lmHead.encodeLocalLogits(
+            hiddenBuffer: hiddenBuffer, weights: topLevel.lmHead,
+            command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertEqual(command.status, .completed)
+        let fusedPointer = logitsBuffer.contents().bindMemory(
+            to: Float.self, capacity: localLogits.count)
+        let fusedLogits = Array(UnsafeBufferPointer(
+            start: fusedPointer, count: localLogits.count))
+        XCTAssertEqual(fusedLogits, localLogits)
         let logits = try collectives.allGatherLogits(localLogits)
         XCTAssertEqual(logits.count, 65_536)
         XCTAssertTrue(logits.allSatisfy(\.isFinite))
