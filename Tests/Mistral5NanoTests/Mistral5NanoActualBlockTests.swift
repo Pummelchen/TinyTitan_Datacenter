@@ -193,6 +193,47 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         XCTAssertGreaterThan(seconds, 0)
     }
 
+    func testActualExpertKernelTimingWhenAvailable() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
+            let rankValue = environment["MISTRAL5NANO_RANK"],
+            let rank = Int(rankValue)
+        else {
+            throw XCTSkip("set MISTRAL5NANO_PACKAGE_ROOT and MISTRAL5NANO_RANK")
+        }
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: URL(fileURLWithPath: root), rank: rank)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let moeBlock = try XCTUnwrap(geometry.blocks.first { block in
+            if case .moe = block.ffn { return true }
+            return false
+        })
+        let records = try (0..<10).map { expert in
+            try reader.readExpertRecord(
+                kind: .routed, block: moeBlock.block, expert: expert)
+        }
+        let sameRecords = [Data](repeating: records[0], count: 10)
+        let context = try MetalContext()
+        let kernel = try Mistral5NanoExpertKernel(context: context)
+        let weights = [Float](repeating: 0.1, count: 10)
+        let input = [Float](repeating: 0.01, count: 768)
+        _ = try kernel.forwardTopK(
+            records: records, weights: weights, input: input)
+        let distinctStart = Date()
+        _ = try kernel.forwardTopK(
+            records: records, weights: weights, input: input)
+        let distinctSeconds = Date().timeIntervalSince(distinctStart)
+        _ = try kernel.forwardTopK(
+            records: sameRecords, weights: weights, input: input)
+        let sameStart = Date()
+        _ = try kernel.forwardTopK(
+            records: sameRecords, weights: weights, input: input)
+        let sameSeconds = Date().timeIntervalSince(sameStart)
+        print("MISTRAL_EXPERT_TIMING distinct=\(distinctSeconds) same=\(sameSeconds)")
+        XCTAssertGreaterThan(distinctSeconds, 0)
+        XCTAssertGreaterThan(sameSeconds, 0)
+    }
+
     func testActualNodeBlockExecutesWhenAvailable() throws {
         let environment = ProcessInfo.processInfo.environment
         guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
