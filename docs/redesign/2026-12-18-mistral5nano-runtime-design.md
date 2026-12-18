@@ -573,3 +573,11 @@ deployment decision is made.
   candidates and sparse partials are unit-tested; the live ring path has not
   been exercised because TTDD currently owns it. The Mistral target now
   depends on `Core` and `Transport`.
+- 2026-12-18: added `Mistral5NanoBlockExecutor`, which owns one block's
+  persistent per-rank state (GDP conv/recurrent buffers or sparse KV/indexer
+  caches) plus dense/MoE FFN and wide-residual execution. It routes GDP and
+  dense updates through hidden all-reduce, sparse DCP through query/candidate/
+  partial collectives and LSE combine, and MoE through latent + shared-hidden
+  all-reduce. Integration tests execute a GDP+dense block and a sparse+MoE
+  block on node1 using an in-process identity collective. These are execution
+  wiring tests, not full-model quality evidence.
