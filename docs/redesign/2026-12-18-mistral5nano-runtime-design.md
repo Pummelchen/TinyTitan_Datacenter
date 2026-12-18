@@ -543,3 +543,11 @@ deployment decision is made.
   3.5 GB trunk in 8.6 seconds and verified the GDP/dense and sparse/MoE tensor
   lengths. Node1's normal suite reports 45 passed and one environment-gated
   skip.
+- 2026-12-18: `Mistral5NanoTokenizer` implements the Tekken byte-level BPE
+  tokenizer: merge-rank loading from `tekken.json`, the source regex
+  pre-tokenizer, special tokens at IDs 0..<1000, vocabulary IDs offset by 1000,
+  BOS/EOS, and decode. Seven reference samples were tokenized against the
+  installed `mistral_common` reference implementation and matched bit-for-bit,
+  including multilingual, numeric, whitespace, newline, and code text.
+  Round-trip decoding also passes. This is raw tokenization; the Mistral chat
+  template wrapper remains.
