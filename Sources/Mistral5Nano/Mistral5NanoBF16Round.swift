@@ -78,6 +78,22 @@ public final class Mistral5NanoBF16RoundKernel {
         encoder.endEncoding()
     }
 
+    public func encodeAllocated(
+        input: MTLBuffer, count: Int, command: MTLCommandBuffer
+    ) throws -> MTLBuffer {
+        guard count > 0,
+            let output = device.makeBuffer(
+                length: count * MemoryLayout<Float>.stride,
+                options: .storageModeShared)
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate BF16 widen output")
+        }
+        try encode(
+            input: input, output: output, count: count, command: command)
+        return output
+    }
+
     private func makeBuffer(_ values: [Float]) -> MTLBuffer {
         values.withUnsafeBytes { raw in
             device.makeBuffer(
@@ -101,6 +117,67 @@ public final class Mistral5NanoBF16RoundKernel {
             const uint rounding = ((bits >> 16) & 1u) + 0x7fffu;
             const uint rounded = (bits + rounding) & 0xffff0000u;
             y[index] = as_type<float>(rounded);
+        }
+        """
+}
+
+/// Widens BF16 values stored as ushorts back to F32.
+public final class Mistral5NanoBF16WidenKernel {
+    private let device: MTLDevice
+    private let pipeline: MTLComputePipelineState
+
+    public init() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw Mistral5NanoMetalError.noDevice
+        }
+        let library: MTLLibrary
+        do {
+            library = try device.makeLibrary(source: Self.shaderSource, options: nil)
+        } catch {
+            throw Mistral5NanoMetalError.shaderCompilation("\(error)")
+        }
+        guard let function = library.makeFunction(name: "bf16_widen_values") else {
+            throw Mistral5NanoMetalError.missingFunction("bf16_widen_values")
+        }
+        self.device = device
+        self.pipeline = try device.makeComputePipelineState(function: function)
+    }
+
+    public func encode(
+        input: MTLBuffer, output: MTLBuffer, count: Int,
+        command: MTLCommandBuffer
+    ) throws {
+        guard count > 0,
+            input.length >= count * MemoryLayout<UInt16>.stride,
+            output.length >= count * MemoryLayout<Float>.stride,
+            let encoder = command.makeComputeCommandEncoder()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "invalid BF16 widen inputs")
+        }
+        var countValue = UInt32(count)
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(input, offset: 0, index: 0)
+        encoder.setBuffer(output, offset: 0, index: 1)
+        encoder.setBytes(&countValue, length: 4, index: 2)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (count + 63) / 64, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        encoder.endEncoding()
+    }
+
+    private static let shaderSource = """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        kernel void bf16_widen_values(
+            device const ushort* x [[buffer(0)]],
+            device float* y [[buffer(1)]],
+            constant uint& n [[buffer(2)]],
+            uint index [[thread_position_in_grid]])
+        {
+            if (index >= n) return;
+            y[index] = as_type<float>(uint(x[index]) << 16);
         }
         """
 }

@@ -36,6 +36,26 @@ public final class Mistral5NanoWideResidualKernel {
     public func read(
         streams: Data, readLogit: Data, normWeight: Data, eps: Float
     ) throws -> Data {
+        guard let command = queue.makeCommandBuffer() else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate wide read command")
+        }
+        let outputBuffer = try encodeRead(
+            streams: streams, readLogit: readLogit,
+            normWeight: normWeight, eps: eps, command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "wide read command failed")
+        }
+        return Data(bytes: outputBuffer.contents(), count: outputBuffer.length)
+    }
+
+    public func encodeRead(
+        streams: Data, readLogit: Data, normWeight: Data, eps: Float,
+        command: MTLCommandBuffer
+    ) throws -> MTLBuffer {
         let width = Mistral5NanoModelGeometry.hiddenSize
         let streamCount = Mistral5NanoModelGeometry.wideResidualStreams
         let tokenWidth = streamCount * width
@@ -61,7 +81,6 @@ public final class Mistral5NanoWideResidualKernel {
         guard let outputBuffer = device.makeBuffer(
             length: tokens * width * 2,
             options: .storageModeShared),
-            let command = queue.makeCommandBuffer(),
             let encoder = command.makeComputeCommandEncoder()
         else {
             throw Mistral5NanoMetalError.invalidBuffer("cannot allocate wide read buffers")
@@ -79,14 +98,7 @@ public final class Mistral5NanoWideResidualKernel {
             MTLSize(width: tokens, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         encoder.endEncoding()
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "wide read command failed")
-        }
-        return Data(
-            bytes: outputBuffer.contents(), count: tokens * width * 2)
+        return outputBuffer
     }
 
     public func write(

@@ -1,13 +1,16 @@
 import Foundation
+import Metal
 import MetalBackend
 import Package
 
 /// Final wide-residual readout followed by the replicated final RMSNorm.
 public final class Mistral5NanoFinalReadout {
     private let wide: Mistral5NanoWideResidualKernel
+    private let widen: Mistral5NanoBF16WidenKernel
 
     public init() throws {
         self.wide = try Mistral5NanoWideResidualKernel()
+        self.widen = try Mistral5NanoBF16WidenKernel()
     }
 
     public func read(
@@ -22,5 +25,19 @@ public final class Mistral5NanoFinalReadout {
                 $0.loadUnaligned(fromByteOffset: index * 2, as: UInt16.self)
             })
         }
+    }
+
+    public func encodeRead(
+        streams: Data, readLogit: Data, normWeight: Data,
+        command: MTLCommandBuffer
+    ) throws -> MTLBuffer {
+        let normalized = try wide.encodeRead(
+            streams: streams, readLogit: readLogit,
+            normWeight: normWeight,
+            eps: Float(Mistral5NanoModelGeometry.rmsNormEps),
+            command: command)
+        return try widen.encodeAllocated(
+            input: normalized, count: normalized.length / 2,
+            command: command)
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import MetalBackend
 import Package
 
@@ -33,5 +34,31 @@ public final class Mistral5NanoLMHead {
         return try linear.gemv(
             weights: weights.weightBF16, input: hidden,
             rows: weights.localRows, columns: Mistral5NanoModelGeometry.hiddenSize)
+    }
+
+    public func makeCommandBuffer() throws -> MTLCommandBuffer {
+        try linear.makeCommandBuffer()
+    }
+
+    public func encodeLocalLogits(
+        hiddenBuffer: MTLBuffer, weights: Mistral5NanoLMHeadWeights,
+        command: MTLCommandBuffer
+    ) throws -> MTLBuffer {
+        guard weights.localRows > 0,
+            hiddenBuffer.length
+                >= Mistral5NanoModelGeometry.hiddenSize
+                    * MemoryLayout<Float>.stride
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "invalid LM head encode inputs")
+        }
+        let output = try linear.makeSharedBuffer(
+            length: weights.localRows * MemoryLayout<Float>.stride)
+        try linear.encodeGEMV(
+            weights: weights.weightBF16, inputBuffer: hiddenBuffer,
+            outputBuffer: output, rows: weights.localRows,
+            columns: Mistral5NanoModelGeometry.hiddenSize,
+            command: command)
+        return output
     }
 }

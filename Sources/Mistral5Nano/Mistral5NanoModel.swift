@@ -198,11 +198,23 @@ public final class Mistral5NanoModel {
     }
 
     private func localLogits(streams: Data) throws -> [Float] {
-        let hidden = try finalReadout.read(
+        let command = try lmHead.makeCommandBuffer()
+        let hiddenBuffer = try finalReadout.encodeRead(
             streams: streams, readLogit: topLevel.finalReadLogit,
-            normWeight: topLevel.finalNorm)
-        return try lmHead.localLogits(
-            hidden: hidden, weights: topLevel.lmHead)
+            normWeight: topLevel.finalNorm, command: command)
+        let logitsBuffer = try lmHead.encodeLocalLogits(
+            hiddenBuffer: hiddenBuffer, weights: topLevel.lmHead,
+            command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "final logits command failed")
+        }
+        let count = topLevel.lmHead.localRows
+        let pointer = logitsBuffer.contents().bindMemory(
+            to: Float.self, capacity: count)
+        return Array(UnsafeBufferPointer(start: pointer, count: count))
     }
 
     public func forwardGreedy(token: Int) throws -> Int {
