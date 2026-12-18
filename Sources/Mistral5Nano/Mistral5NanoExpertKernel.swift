@@ -49,6 +49,12 @@ public final class Mistral5NanoExpertKernel {
     private let intermediateBuffer: MTLBuffer
     private let expertOutputBuffer: MTLBuffer
     private let outputBuffer: MTLBuffer
+    private struct RecordBufferEntry {
+        let address: Int
+        let length: Int
+        let buffer: MTLBuffer
+    }
+    private var recordBuffers: [RecordBufferEntry] = []
 
     public init(context: MetalContext? = nil) throws {
         let resolved: MetalContext
@@ -220,7 +226,7 @@ public final class Mistral5NanoExpertKernel {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "expert record has \(record.count) bytes, expected \(recordBytes)")
             }
-            return makeRecordBuffer(record)
+            return cachedRecordBuffer(record)
         }
         copy(input, into: inputBuffer)
         copy(weights, into: weightsBuffer)
@@ -293,6 +299,37 @@ public final class Mistral5NanoExpertKernel {
             return buffer
         }
         return makeBuffer(records)
+    }
+
+    private func cachedRecordBuffer(_ record: Data) -> MTLBuffer {
+        let pageSize = Int(getpagesize())
+        let address = record.withUnsafeBytes {
+            $0.baseAddress.map { Int(bitPattern: $0) }
+        }
+        guard let address, address % pageSize == 0,
+            record.count % pageSize == 0
+        else {
+            return makeRecordBuffer(record)
+        }
+        if let existing = recordBuffers.first(where: {
+            $0.address == address && $0.length == record.count
+        }) {
+            return existing.buffer
+        }
+        guard let pointer = UnsafeMutableRawPointer(bitPattern: address),
+            let buffer = device.makeBuffer(
+                bytesNoCopy: pointer, length: record.count,
+                options: .storageModeShared, deallocator: nil)
+        else {
+            return makeRecordBuffer(record)
+        }
+        if recordBuffers.count >= Mistral5NanoModelGeometry.topKExperts {
+            recordBuffers.removeFirst()
+        }
+        recordBuffers.append(
+            RecordBufferEntry(
+                address: address, length: record.count, buffer: buffer))
+        return buffer
     }
 
     private func makeBuffer(_ values: [Float]) -> MTLBuffer {
