@@ -67,7 +67,7 @@ another. With the monochrome theme active, neon frames contain only foreground
 `#39FF14`; no `SGR 2`, `SGR 4`, or `SGR 58` remains.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v57`, with
+or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v58`, with
 the live dot, `N/4 ONLINE` and poll interval at the right. The former
 `NODE`/`TRANSPORT`/`HISTORY`/`TB4 MAX`/`SSD MAX` subheader and its rule were
 removed in v46. The remaining blank line between the title rule and the cards
@@ -76,7 +76,7 @@ and their two panel rows move up one more line. v55 inserts a blank row between
 the four cards and the rolling usage lines, moving those two lines down one
 line while the footer remains anchored. The footer shows
 `[n] Now  [h] 5m History  [r] Reset  [q] Quit  [t] Theme` and
-`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v57`. The
+`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v58`. The
 per-node agent supervisors use a loopback SSH launch (not telemetry); that
 workaround is described below.
 
@@ -89,15 +89,16 @@ requests fall out, the totals are recomputed, and the JSON is atomically
 replaced. The same ledger now backs `/v1/usage`, so a restart keeps the retained
 window. `--usage-file PATH` overrides the default local summary lookup.
 
-The monitor renders two lines below the four cards:
+The monitor renders three lines below the four cards:
 
 ```text
 TOKENS (1 Month)  Total 1.86M   Cache Hit 21%  Input 1.23M  Output 234.57K  Cache Read 345.68K  Cache Write 45.68K
-COST (USD)        Total $0.31                 Input $0.18  Output $0.11  Cache Read $0.01    Cache Write $0.01
+COST QWEN 3.8 (USD)      Total $0.31                     Input $0.18    Output $0.11    Cache Read $0.01    Cache Write $0.01
+COST MISTRAL NANO (USD)  Total $0.00                     Input $0.00    Output $0.00    Cache Read $0.00    Cache Write $0.00
 ```
 
-The category labels are column-aligned across both lines; the cost line leaves
-the Cache Hit column blank. The rolling `365/12`-day window is displayed as
+The category labels are column-aligned across all three lines; each cost line
+leaves the Cache Hit column blank. The rolling `365/12`-day window is displayed as
 `(1 Month)`. Token counts above 999 use compact `K`, `M`, `B`,
 `T`, `P`, or `E` units with trailing zeros removed (`1K`, `1M`, `1.86M`), so
 the columns stay aligned as counts grow. Cost values remain two-decimal dollars.
@@ -109,9 +110,17 @@ so the displayed components sum to the rounded total. The cost rates are
 Qwen3.8 Flash per 1M tokens: input
 $0.150, output $0.470, cache read $0.016 (implicit
 and explicit reads share the rate), and cache write $0.200 (explicit cache
-creation). No historical per-request usage existed before this deployment, so
+creation). Mistral 5 Nano per 1M tokens: input $0.105, output $0.300, cache
+read $0.0125, and cache write $0.105. Mistral has no separate cache-creation
+fee; its cache-write tokens use the normal uncached-input rate. The monitor
+derives per-model totals from the `ttdd-usage.jsonl` records, filtered to the
+summary's rolling window; the model name selects `MISTRAL NANO` when it
+contains `mistral` or `nemochonk`, otherwise `QWEN 3.8`. If the per-request
+ledger is unavailable, the aggregate is billed as Qwen 3.8 as before. No
+historical per-request usage existed before this deployment, so
 the rolling window starts with the first persisted request. The monitor reads
-the local summary, not the HTTP service, preserving the raw-L2 telemetry path.
+the local summary and its sibling ledger, not the HTTP service, preserving the
+raw-L2 telemetry path.
 
 ## Node latency instead of per-card ONLINE
 
@@ -264,8 +273,8 @@ tools/build_ttdd_monitor.sh
 
 That script increments `MonitorVersion.current` before compiling and verifies
 `ttdd-monitor --version`. A bare `swift build --product ttdd-monitor` is not the
-supported path: it would silently ship a stale `vNN`. This build is `v57`:
-`v19` was the last pre-refresh build, and the 38 monitor revisions since then
+supported path: it would silently ship a stale `vNN`. This build is `v58`:
+`v19` was the last pre-refresh build, and the 39 monitor revisions since then
 advance it one per build.
 
 Install on the nodes as `~/Downloads/TTDD/bin/ttdd-monitor`. Install a freshly
@@ -301,7 +310,7 @@ Useful options:
 | `--once` | off | print one colored frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
-| `--version` | — | print `TTDD Monitor v57` and exit |
+| `--version` | — | print `TTDD Monitor v58` and exit |
 | `--no-color` | off | strip all ANSI color/background styling |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 

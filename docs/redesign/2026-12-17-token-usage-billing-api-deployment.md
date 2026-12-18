@@ -189,6 +189,43 @@ fixed the launch. Interactive v57 then ran and its `r` key wrote the expected
 reset request in a temporary usage directory. No source or binary hash changed:
 monitor v57 remains `f78c1537…`.
 
+### Monitor v58 per-model cost separation
+
+`ttdd-monitor` v58 replaces the single Qwen-priced cost line with separate
+detailed lines for the two local model families:
+
+- `COST QWEN 3.8 (USD)` — input $0.150, output $0.470, cache read $0.016,
+  cache write $0.200 per 1M tokens (unchanged).
+- `COST MISTRAL NANO (USD)` — uncached input $0.105, output $0.300, cache read
+  $0.0125, and cache write $0.105 per 1M tokens. There is no separate
+  cache-creation fee: TTDD cache-write tokens are newly processed prompt tokens
+  and use the normal input rate.
+
+The combined `TOKENS (1 Month)` line is unchanged. The current monthly summary
+still stores only aggregate totals, so the monitor derives per-model totals from
+`ttdd-usage.jsonl` using each record's model name, filters records to the
+summary's rolling window, and caches the parsed record list by file
+size/modification time. Records whose names contain `mistral` or `nemochonk`
+use the Nano rates; the remaining records use the Qwen 3.8 rates. If no sibling
+ledger exists, the old behavior is retained by billing the aggregate as Qwen
+3.8. A pending reset still zeroes both model lines immediately.
+
+Validation on node1:
+
+- Synthetic pair: 1,000,000 tokens in each of input, output, cache-read, and
+  cache-write categories for both models. The monitor rendered
+  `COST QWEN 3.8 (USD) Total $0.84` (Input $0.15, Output $0.47, Cache Read
+  $0.02, Cache Write $0.20) and `COST MISTRAL NANO (USD) Total $0.52`
+  (Input $0.11, Output $0.30, Cache Read $0.01, Cache Write $0.10). All
+  component cents sum to the displayed model total.
+- Live usage summary: the monitor rendered Qwen 3.8 `Total $0.21` and Mistral
+  Nano `Total $0.00`, with the existing `TOKENS` line at 7.53M and 96% cache
+  hit.
+
+The source build ran on node1 through `tools/build_ttdd_monitor.sh`; the v58
+binary is `3ebfc54790948a71412a7b71d25a230ebdf0f5fb6c2d71abe5ad361548fed21b`.
+No TTDD serving rank was restarted for this change.
+
 ### Malformed Qwen function tag recovery (006718e8, deployed)
 
 An OpenCode session (`ses_d7d779293ffeNuGfBKJLwoq9hT`) ended without executing
@@ -234,8 +271,8 @@ retries but does not rewrite existing session history.
   `URLAPIToolCallRecoveryTests` 6; `URLAPIErrorBruteForceTests` 7.
 - SwiftLint clean; release build receipt generated.
 
-The `ttdd-monitor` binary is v57 (SHA-256
-`f78c15378418576c28ed37f399839dfadaca9197cf0aed9b187dcf8ac4293d18`). The
+The `ttdd-monitor` binary is v58 (SHA-256
+`3ebfc54790948a71412a7b71d25a230ebdf0f5fb6c2d71abe5ad361548fed21b`). The
 earlier v45 layout change raised the card grid and separated Cluster Prefill;
 v46 removed the subheader/rule and added the rolling token/cost lines; v47 added
 the cache-hit percentage; v48–v53 format cost to two decimal places and allocate
@@ -245,7 +282,9 @@ category columns across both lines and compact large token counts to K/M/B/T/P/E
 v54 moves the four card blocks up one line while keeping the footer anchored;
 v55 moves the token/cost lines one line down; v56 changes the token window label
 to `(1 Month)`; v57 makes `r` clear the five-minute histories and write the
-destructive rolling-usage reset request. The
-binary is installed on all four nodes. Node1's interactive monitor is launched
-manually; the node2–node4 telemetry agents continue on their existing v44
-process until their next supervisor restart.
+destructive rolling-usage reset request; v58 separates Qwen 3.8 and Mistral
+Nano costs (the extra cost row reduces the card area by one line). The v58
+binary is installed on node1 for the interactive monitor; node2–node4 retain
+the v57 telemetry-agent binaries until the monitor rollout is extended. Node1's
+currently running interactive monitor was left on its existing v57 process so
+the open terminal is not interrupted; relaunching it picks up v58.
