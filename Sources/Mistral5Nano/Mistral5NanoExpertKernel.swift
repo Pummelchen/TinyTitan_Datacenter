@@ -56,17 +56,6 @@ public final class Mistral5NanoExpertKernel {
         let buffer: MTLBuffer
     }
     private var recordBuffers: [RecordBufferEntry] = []
-    private let usePrivateRecords: Bool = {
-        guard let value = getenv("MISTRAL5NANO_PRIVATE_EXPERTS") else { return false }
-        return String(cString: value) == "1"
-    }()
-    private var stagingRecordBuffers: [MTLBuffer] = []
-    private var privateRecordBuffers: [MTLBuffer] = []
-    private var privateEntries: [(address: Int, length: Int, buffer: MTLBuffer)] = []
-    private let privateCacheLimit: Int = {
-        guard let value = getenv("MISTRAL5NANO_PRIVATE_CACHE") else { return 16 }
-        return max(1, Int(String(cString: value)) ?? 16)
-    }()
 
     public init(context: MetalContext? = nil) throws {
         let resolved: MetalContext
@@ -78,18 +67,6 @@ public final class Mistral5NanoExpertKernel {
         self.context = resolved
         let device = resolved.device
         let queue = resolved.specCommandQueue
-        if ProcessInfo.processInfo.environment["MISTRAL5NANO_PRIVATE_EXPERTS"] == "1" {
-            for _ in 0..<Mistral5NanoModelGeometry.topKExperts {
-                stagingRecordBuffers.append(device.makeBuffer(
-                    length: Int(Mistral5NanoLayout.expertRecordBytes),
-                    options: .storageModeShared)!)
-            }
-            for _ in 0..<privateCacheLimit {
-                privateRecordBuffers.append(device.makeBuffer(
-                    length: Int(Mistral5NanoLayout.expertRecordBytes),
-                    options: .storageModePrivate)!)
-            }
-        }
         let library: MTLLibrary
         do {
             library = try device.makeLibrary(source: Self.shaderSource, options: nil)
@@ -240,52 +217,12 @@ public final class Mistral5NanoExpertKernel {
                 "input has \(input.count) elements")
         }
         let recordBytes = Int(Mistral5NanoLayout.expertRecordBytes)
-        let recordBuffers: [MTLBuffer]
-        var privateMisses: [(target: MTLBuffer, stagingIndex: Int)] = []
-        if usePrivateRecords, !stagingRecordBuffers.isEmpty {
-            var buffers: [MTLBuffer] = []
-            buffers.reserveCapacity(records.count)
-            for (index, record) in records.enumerated() {
-                guard record.count == recordBytes else {
-                    throw Mistral5NanoMetalError.invalidBuffer(
-                        "expert record has \(record.count) bytes, expected \(recordBytes)")
-                }
-                let address = record.withUnsafeBytes {
-                    $0.baseAddress.map { Int(bitPattern: $0) } ?? 0
-                }
-                if let entryIndex = privateEntries.firstIndex(where: {
-                    $0.address == address && $0.length == recordBytes
-                }) {
-                    let entry = privateEntries.remove(at: entryIndex)
-                    privateEntries.append(entry)
-                    buffers.append(entry.buffer)
-                } else {
-                    let target: MTLBuffer
-                    if privateEntries.count < privateCacheLimit {
-                        target = privateRecordBuffers[privateEntries.count]
-                    } else {
-                        let evicted = privateEntries.removeFirst()
-                        target = evicted.buffer
-                    }
-                    record.withUnsafeBytes { raw in
-                        guard let base = raw.baseAddress else { return }
-                        memcpy(stagingRecordBuffers[index].contents(), base, recordBytes)
-                    }
-                    privateEntries.append(
-                        (address: address, length: recordBytes, buffer: target))
-                    privateMisses.append((target: target, stagingIndex: index))
-                    buffers.append(target)
-                }
+        let recordBuffers = try records.map { record -> MTLBuffer in
+            guard record.count == recordBytes else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "expert record has \(record.count) bytes, expected \(recordBytes)")
             }
-            recordBuffers = buffers
-        } else {
-            recordBuffers = try records.map { record -> MTLBuffer in
-                guard record.count == recordBytes else {
-                    throw Mistral5NanoMetalError.invalidBuffer(
-                        "expert record has \(record.count) bytes, expected \(recordBytes)")
-                }
-                return cachedRecordBuffer(record)
-            }
+            return cachedRecordBuffer(record)
         }
         copy(input, into: inputBuffer)
         copy(weights, into: weightsBuffer)
@@ -293,19 +230,6 @@ public final class Mistral5NanoExpertKernel {
         else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "cannot allocate split top-k buffers")
-        }
-        if usePrivateRecords, !privateMisses.isEmpty {
-            guard let blit = command.makeBlitCommandEncoder() else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "cannot allocate expert staging blit")
-            }
-            for miss in privateMisses {
-                blit.copy(
-                    from: stagingRecordBuffers[miss.stagingIndex], sourceOffset: 0,
-                    to: miss.target, destinationOffset: 0,
-                    size: recordBytes)
-            }
-            blit.endEncoding()
         }
         var w1Buffers = recordBuffers.enumerated().map {
             ($0.element, $0.offset)
