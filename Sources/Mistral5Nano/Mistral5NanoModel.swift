@@ -162,7 +162,7 @@ public final class Mistral5NanoModel {
     }
 
     private func prefillStreams(tokens: [Int]) throws -> Data {
-        let batchTokens = 32
+        let batchTokens = 64
         var streams = Data()
         var start = 0
         while start < tokens.count {

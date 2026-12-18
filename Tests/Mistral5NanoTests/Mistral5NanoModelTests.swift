@@ -116,7 +116,7 @@ final class Mistral5NanoModelTests: XCTestCase {
         }
         let prefillModel = try makeModel()
         let sequentialModel = try makeModel()
-        let tokens = (0..<33).map { $0 % 4 }
+        let tokens = (0..<65).map { $0 % 4 }
         let prefilled = try prefillModel.prefill(tokens: tokens)
         var sequential: [Float] = []
         for token in tokens {
