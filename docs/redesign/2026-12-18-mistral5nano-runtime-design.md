@@ -723,6 +723,12 @@ deployment decision is made.
   four ranks with the fully fused runtime and complete packages: node1 rank 0
   5.11 s, node2 rank 1 7.82 s, node3 rank 2 8.63 s, node4 rank 3 6.27 s; all
   pass with 65,536 finite local logits.
+- 2026-12-18: greedy decode no longer all-gathers the 262,144-logit vector.
+  Each rank computes its local argmax and exchanges an 8-byte record; the ring
+  combines values with lower-token-id tie-breaking. Added `globalArgmax`,
+  `prefillGreedy`, and `forwardGreedy`; the CLI defaults to this path when
+  temperature is zero, and `generate` uses it. Greedy output still matches the
+  full-logit path; payload per rank drops from 1 MiB to 8 bytes.
 - 2026-12-18: fused dense and shared clamped-FFN execution: W1 GEMV, clamped
   activation, and W2 GEMV now share one command buffer and one wait. This
   removes two waits per dense/shared FFN layer. Activation and CPU parity tests
