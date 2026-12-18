@@ -38,7 +38,7 @@ public final class Mistral5NanoDecoderBlock {
     public init(context: MetalContext? = nil) throws {
         self.wide = try Mistral5NanoWideResidualKernel(context: context)
         self.useCPUWide = ProcessInfo.processInfo.environment[
-            "MISTRAL5NANO_WIDE_CPU"] == "1"
+            "MISTRAL5NANO_WIDE_CPU"] != "0"
     }
 
     public func readInputs(
