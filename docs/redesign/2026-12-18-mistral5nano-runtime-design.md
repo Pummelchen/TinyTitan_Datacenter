@@ -721,6 +721,10 @@ deployment decision is made.
   its three recurrent delta updates into one command buffer. This removes four
   Metal waits per GDP layer. Single-token and stateful three-token CPU parity
   tests still pass.
+- 2026-12-18: fused indexer scoring and QSA top-k selection into one command
+  buffer for the DCP local-candidate path, removing one Metal wait per sparse
+  layer. Memory/file-backed DCP integration and growable key-buffer parity
+  tests pass.
 - 2026-12-18: fused expert execution phases into one command buffer: W1/W2
   for single experts and top-k W1/W2/reduce for routed experts. This removes
   two Metal waits per MoE layer. Expert CPU parity tests pass; the 40-block
