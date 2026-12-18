@@ -628,3 +628,8 @@ deployment decision is made.
   computes the full local score vector once and selects top-k from that vector,
   instead of `selectTopK` recomputing scores and re-copying the full indexer key
   cache. This halves the indexer score pass per sparse layer per token.
+- 2026-12-18: indexer keys now live in a persistent growable MTLBuffer
+  (`Mistral5NanoIndexerKeyStorage`) instead of a Data cache copied into a new
+  Metal buffer on every score pass. Appends copy only the new 256-byte row;
+  capacity doubles up to the 1M-context per-rank row limit. The score/sample
+  path is validated against the Data path, and local top-k candidates match.
