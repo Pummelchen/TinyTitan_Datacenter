@@ -104,7 +104,7 @@ public final class Mistral5NanoExpertKernel {
     public func forwardTopK(
         records: Data, weights: [Float], input: [Float]
     ) throws -> [Float] {
-        let topK = Mistral5NanoGeometry.topKExperts
+        let topK = Mistral5NanoModelGeometry.topKExperts
         guard records.count == topK * Int(Mistral5NanoLayout.expertRecordBytes) else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "top-k record table has \(records.count) bytes")
