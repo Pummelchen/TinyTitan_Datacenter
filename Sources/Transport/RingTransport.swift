@@ -10,8 +10,9 @@ import Synchronization
 public final class BidirectionalRingTransport: @unchecked Sendable {
     public static let traceEnabled = ProcessInfo.processInfo.environment["TTDD_RING_TRACE"] != nil
     private static let useFP32WireEnv = ProcessInfo.processInfo.environment["TTDD_RING_FP32"] == "1"
-    private static let useFP16WireAnyCount =
+    private static var useFP16WireAnyCount: Bool {
         ProcessInfo.processInfo.environment["TTDD_RING_FP16_ANY"] == "1"
+    }
     private static let syncInlineEnabled = ProcessInfo.processInfo.environment["TTDD_SYNC_RING"] != "0"
     public static func trace(_ message: String) {
         FileHandle.standardError.write(Data("RINGTRACE \(message)\n".utf8))
