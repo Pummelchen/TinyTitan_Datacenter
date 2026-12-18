@@ -309,6 +309,12 @@ public final class Mistral5NanoExpertKernel {
         let address = record.withUnsafeBytes {
             $0.baseAddress.map { Int(bitPattern: $0) }
         }
+        if let address,
+            let registered = Mistral5NanoExpertBufferRegistry.shared.buffer(
+                address: address, length: record.count)
+        {
+            return registered
+        }
         guard let address, address % pageSize == 0,
             record.count % pageSize == 0
         else {
