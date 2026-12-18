@@ -6,10 +6,10 @@ import XCTest
 
 final class Mistral5NanoBlockTests: XCTestCase {
     func testMoEBlockOrderingMatchesDirectWideResidualCalls() throws {
-        let block: Mistral5NanoBlock
+        let block: Mistral5NanoDecoderBlock
         let reference: Mistral5NanoWideResidualKernel
         do {
-            block = try Mistral5NanoBlock()
+            block = try Mistral5NanoDecoderBlock()
             reference = try Mistral5NanoWideResidualKernel()
         } catch Mistral5NanoMetalError.noDevice {
             throw XCTSkip("Metal device unavailable")
@@ -77,10 +77,10 @@ final class Mistral5NanoBlockTests: XCTestCase {
     }
 
     func testBlockWithoutFFNOnlyWritesAttentionUpdate() throws {
-        let block: Mistral5NanoBlock
+        let block: Mistral5NanoDecoderBlock
         let reference: Mistral5NanoWideResidualKernel
         do {
-            block = try Mistral5NanoBlock()
+            block = try Mistral5NanoDecoderBlock()
             reference = try Mistral5NanoWideResidualKernel()
         } catch Mistral5NanoMetalError.noDevice {
             throw XCTSkip("Metal device unavailable")

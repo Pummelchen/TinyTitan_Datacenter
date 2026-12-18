@@ -30,7 +30,7 @@ public struct Mistral5NanoWideConnectionWeights: Sendable {
 ///
 /// The callbacks must return a complete update (already all-reduced across the
 /// four ranks). The block itself performs no collective communication.
-public final class Mistral5NanoBlock {
+public final class Mistral5NanoDecoderBlock {
     private let wide: Mistral5NanoWideResidualKernel
 
     public init() throws {
