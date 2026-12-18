@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Metal
 import XCTest
 @testable import Mistral5Nano
@@ -211,6 +212,12 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         let records = try (0..<10).map { expert in
             try reader.readExpertRecord(
                 kind: .routed, block: moeBlock.block, expert: expert)
+        }
+        for record in records {
+            let address = record.withUnsafeBytes {
+                Int(bitPattern: $0.baseAddress!)
+            }
+            XCTAssertEqual(address % Int(getpagesize()), 0)
         }
         let sameRecords = [Data](repeating: records[0], count: 10)
         let context = try MetalContext()
