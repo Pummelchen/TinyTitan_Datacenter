@@ -581,3 +581,10 @@ deployment decision is made.
   all-reduce. Integration tests execute a GDP+dense block and a sparse+MoE
   block on node1 using an in-process identity collective. These are execution
   wiring tests, not full-model quality evidence.
+- 2026-12-18: added `Mistral5NanoModelLoader` top-level loading (embedding,
+  LM head, final norm, final read logit) and `Mistral5NanoModel` token forward:
+  local embedding + all-reduce, block loop, final wide readout, local LM-head
+  logits + gather. A reduced two-block GDP/dense + sparse/MoE test validates
+  forward, prefill, position advance, and reset determinism. On node4, the
+  real top-level tensors loaded with the expected 65,536-row embedding/output
+  slices, and all 40 real blocks plus top-level tensors loaded in 10.8 seconds.
