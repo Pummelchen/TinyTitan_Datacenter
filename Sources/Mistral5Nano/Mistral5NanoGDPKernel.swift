@@ -53,8 +53,8 @@ public final class Mistral5NanoGDPKernel {
         decayLogits: [Float], betaLogits: [Float],
         aLogBF16: Data, dtBiasBF16: Data
     ) throws -> Mistral5NanoGDPPrepOutput {
-        let keyHeads = Mistral5NanoModelGeometry.gdpKeyHeads / Mistral5NanoModelGeometry.ranks
-        let valueHeads = Mistral5NanoModelGeometry.gdpValueHeads / Mistral5NanoModelGeometry.ranks
+        let keyHeads = Mistral5NanoModelGeometry.gdpQKHeads / Mistral5NanoModelGeometry.ranks
+        let valueHeads = Mistral5NanoModelGeometry.gdpVHeads / Mistral5NanoModelGeometry.ranks
         let keyDim = Mistral5NanoModelGeometry.gdpQKHeadDim
         let valueDim = Mistral5NanoModelGeometry.gdpVHeadDim
         let householders = Mistral5NanoModelGeometry.gdpHouseholderCount
@@ -139,7 +139,7 @@ public final class Mistral5NanoGDPKernel {
     public func gatedNorm(
         y: [Float], gate: [Float], weightBF16: Data, eps: Float
     ) throws -> [Float] {
-        let valueHeads = Mistral5NanoModelGeometry.gdpValueHeads / Mistral5NanoModelGeometry.ranks
+        let valueHeads = Mistral5NanoModelGeometry.gdpVHeads / Mistral5NanoModelGeometry.ranks
         let headDim = Mistral5NanoModelGeometry.gdpVHeadDim
         guard y.count == valueHeads * headDim,
             gate.count == valueHeads * headDim,
