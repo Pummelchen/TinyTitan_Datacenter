@@ -691,3 +691,7 @@ deployment decision is made.
   match the full-sequence 16-head reference attention and per-rank output
   projection. This validates the SSD-backed selected-row path inside the
   distributed attention math.
+- 2026-12-18: prompt prefill now advances all prompt tokens through the blocks
+  but performs final readout, LM-head projection, and vocabulary-logit gather
+  only for the last prompt token. `ttdd run-mistral` uses this path. A test
+  verifies prefill logits equal the last token from sequential forwards.
