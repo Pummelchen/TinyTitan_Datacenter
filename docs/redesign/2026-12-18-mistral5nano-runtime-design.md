@@ -733,6 +733,10 @@ deployment decision is made.
   into an 8 MB CPU table per MoE layer. The top-k Metal kernels now take ten
   directly bound page-aligned record buffers; split and table kernels match,
   and routed-MoE/FFN tests pass.
+- 2026-12-18: fused GDP preparation and all three recurrent delta updates into
+  one command buffer. Prepared queries, keys, values, decay, and beta stay on
+  device; this removes one wait and the prepared-output CPU round trip per GDP
+  layer. Single-token and stateful three-token CPU parity tests pass.
 - 2026-12-18: fused dense and shared clamped-FFN execution: W1 GEMV, clamped
   activation, and W2 GEMV now share one command buffer and one wait. This
   removes two waits per dense/shared FFN layer. Activation and CPU parity tests
