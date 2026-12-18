@@ -131,6 +131,9 @@ public enum Mistral5NanoRunCommand {
         let expertCache = loader.makeExpertCache(
             capacityPerBlock: expertCacheSlots)
         let digest = Digest.sha256(Data("TTDD-Mistral5Nano-run-v1".utf8))
+        if ProcessInfo.processInfo.environment["TTDD_RING_FP16_ANY"] == nil {
+            setenv("TTDD_RING_FP16_ANY", "1", 1)
+        }
         let ring = try BidirectionalRingTransport.connect(
             rank: rank,
             topology: .productionThunderbolt(),
