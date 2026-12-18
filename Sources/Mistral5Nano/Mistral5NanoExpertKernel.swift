@@ -357,7 +357,6 @@ public final class Mistral5NanoExpertKernel {
     }
 
     private func pooledRecordBuffer(_ record: Data) -> MTLBuffer {
-        let pageSize = Int(getpagesize())
         let address = record.withUnsafeBytes {
             $0.baseAddress.map { Int(bitPattern: $0) }
         }
