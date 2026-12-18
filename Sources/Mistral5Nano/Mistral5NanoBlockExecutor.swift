@@ -138,27 +138,36 @@ public final class Mistral5NanoBlockExecutor {
                     input: input, position: position, topK: self.topK,
                     weights: attentionWeights,
                     allVisible: position + 1 <= self.topK)
-                let global: [Int]
-                let queries: [Float]
-                if position + 1 <= self.topK {
-                    global = Array(0...position)
-                    queries = try collectives.allGatherQueries(
-                        stage.attentionQuery)
+                if position + 1 <= self.topK,
+                    sparseAttention.replicatedReady(for: position + 1)
+                {
+                    let partial = try sparseAttention.finalizeAllVisible(
+                        stage: stage)
+                    local = try sparseAttention.applyLocalOutputProjection(
+                        attended: partial.attended, weights: attentionWeights)
                 } else {
-                    let gathered = try collectives.gatherSparseStage(
-                        localCandidates: stage.candidates,
-                        localQuery: stage.attentionQuery, topK: self.topK)
-                    global = gathered.globalTopK
-                    queries = gathered.allQueries
+                    let global: [Int]
+                    let queries: [Float]
+                    if position + 1 <= self.topK {
+                        global = Array(0...position)
+                        queries = try collectives.allGatherQueries(
+                            stage.attentionQuery)
+                    } else {
+                        let gathered = try collectives.gatherSparseStage(
+                            localCandidates: stage.candidates,
+                            localQuery: stage.attentionQuery, topK: self.topK)
+                        global = gathered.globalTopK
+                        queries = gathered.allQueries
+                    }
+                    let partial = try sparseAttention.finalize(
+                        stage: stage, globalTopK: global, allQueries: queries)
+                    let partials = try collectives.allGatherSparsePartials(partial)
+                    let combined = try Mistral5NanoLSECombine.combine(
+                        outputs: partials.map(\.attended),
+                        lseValues: partials.map(\.lse), headDim: 256)
+                    local = try sparseAttention.applyOutputProjection(
+                        attended: combined, weights: attentionWeights)
                 }
-                let partial = try sparseAttention.finalize(
-                    stage: stage, globalTopK: global, allQueries: queries)
-                let partials = try collectives.allGatherSparsePartials(partial)
-                let combined = try Mistral5NanoLSECombine.combine(
-                    outputs: partials.map(\.attended),
-                    lseValues: partials.map(\.lse), headDim: 256)
-                local = try sparseAttention.applyOutputProjection(
-                    attended: combined, weights: attentionWeights)
             }
             return try collectives.allReduce(
                 local, layer: layer, phase: .attention)

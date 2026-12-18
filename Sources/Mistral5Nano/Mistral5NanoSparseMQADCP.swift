@@ -22,6 +22,7 @@ public final class Mistral5NanoSparseMQADCP {
     private let indexer: Mistral5NanoIndexer
     private let attention: Mistral5NanoSparseAttention
     private let indexerKeys: Mistral5NanoIndexerKeyStorage
+    private let replicatedAttention: Mistral5NanoSparseAttention
     private let commandQueue: MTLCommandQueue
     private let bf16Round: Mistral5NanoBF16RoundKernel
     private var localKeyCount = 0
@@ -53,6 +54,8 @@ public final class Mistral5NanoSparseMQADCP {
             maximumRows: maxIndexerRows
                 ?? (Mistral5NanoModelGeometry.contextLength / worldSize),
             initialCapacity: 1024)
+        self.replicatedAttention = try Mistral5NanoSparseAttention(
+            context: resolved, kvStorage: Mistral5NanoMemoryKVCacheStorage())
         self.commandQueue = resolved.commandQueue
         self.bf16Round = try Mistral5NanoBF16RoundKernel(context: resolved)
     }
@@ -62,6 +65,7 @@ public final class Mistral5NanoSparseMQADCP {
         localKeyCount = 0
         nextPosition = 0
         attention.reset()
+        replicatedAttention.reset()
     }
 
     public func seedContextForAudit(position: Int) throws {
@@ -151,6 +155,10 @@ public final class Mistral5NanoSparseMQADCP {
             try attention.appendKeyValue(
                 key: projection.key, value: projection.value)
         }
+        if allVisible, position + 1 <= topK {
+            try replicatedAttention.appendKeyValue(
+                key: projection.key, value: projection.value)
+        }
         let candidates: [Mistral5NanoIndexerCandidate]
         if let candidateBuffers {
             candidates = try indexer.readCandidates(
@@ -178,6 +186,34 @@ public final class Mistral5NanoSparseMQADCP {
         return try attention.partialAttention(
             query: allQueries, localIndices: localIndices,
             headCount: worldSize * 4)
+    }
+
+    public func replicatedReady(for rows: Int) -> Bool {
+        replicatedAttention.cachedTokenCount == rows
+    }
+
+    public func finalizeAllVisible(
+        stage: Mistral5NanoSparseMQADCPStage
+    ) throws -> Mistral5NanoSparsePartial {
+        let rows = replicatedAttention.cachedTokenCount
+        guard rows == stage.position + 1, rows > 0, rows <= 2048 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "replicated sparse KV is not ready for all-visible attention")
+        }
+        return try replicatedAttention.partialAttention(
+            query: stage.attentionQuery,
+            localIndices: Array(0..<rows), headCount: 4)
+    }
+
+    public func applyLocalOutputProjection(
+        attended: [Float], weights: Mistral5NanoSparseMQAWeights
+    ) throws -> [Float] {
+        guard attended.count == 1024 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "local sparse attention output must have 1024 values")
+        }
+        return try attention.applyOutputProjection(
+            attended: attended, weights: weights.attention)
     }
 
     public func applyOutputProjection(
