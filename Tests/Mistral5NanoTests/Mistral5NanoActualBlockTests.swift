@@ -382,6 +382,7 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
                 _ = try storage.reserveSlot()
             }
             XCTAssertEqual(storage.count, maximumRows)
+            memset(storage.bf16Buffer.contents(), 0, maximumRows * 128 * 2)
             keyStorages.append(storage)
         }
         withExtendedLifetime((model, keyStorages)) {}
