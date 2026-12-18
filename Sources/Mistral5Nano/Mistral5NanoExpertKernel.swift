@@ -77,7 +77,7 @@ public final class Mistral5NanoExpertKernel {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "input has \(input.count) elements, expected \(Mistral5NanoExpertWeights.w1Columns)")
         }
-        let recordBuffer = makeBuffer(record)
+        let recordBuffer = makeRecordBuffer(record)
         let inputBuffer = makeBuffer(input)
         guard let intermediateBuffer = device.makeBuffer(
             length: Mistral5NanoExpertWeights.w1Rows * MemoryLayout<Float>.stride,
@@ -89,14 +89,24 @@ public final class Mistral5NanoExpertKernel {
             throw Mistral5NanoMetalError.invalidBuffer("cannot allocate working buffers")
         }
 
+        guard let command = queue.makeCommandBuffer() else {
+            throw Mistral5NanoMetalError.commandFailed(
+                "cannot create expert command buffer")
+        }
         try encode(
             pipeline: w1Pipeline,
             buffers: [(recordBuffer, 0), (inputBuffer, 1), (intermediateBuffer, 2)],
-            rows: Mistral5NanoExpertWeights.w1Rows)
+            rows: Mistral5NanoExpertWeights.w1Rows, command: command)
         try encode(
             pipeline: w2Pipeline,
             buffers: [(recordBuffer, 0), (intermediateBuffer, 1), (outputBuffer, 2)],
-            rows: Mistral5NanoExpertWeights.w2Rows)
+            rows: Mistral5NanoExpertWeights.w2Rows, command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "expert command failed")
+        }
         let pointer = outputBuffer.contents().bindMemory(
             to: Float.self, capacity: Mistral5NanoExpertWeights.w2Rows)
         return Array(UnsafeBufferPointer(start: pointer, count: Mistral5NanoExpertWeights.w2Rows))
@@ -118,7 +128,7 @@ public final class Mistral5NanoExpertKernel {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "input has \(input.count) elements")
         }
-        let recordsBuffer = recordBuffer(records)
+        let recordsBuffer = makeRecordBuffer(records)
         let inputBuffer = makeBuffer(input)
         let weightsBuffer = makeBuffer(weights)
         guard let intermediateBuffer = device.makeBuffer(
@@ -134,18 +144,28 @@ public final class Mistral5NanoExpertKernel {
             throw Mistral5NanoMetalError.invalidBuffer("cannot allocate top-k buffers")
         }
 
+        guard let command = queue.makeCommandBuffer() else {
+            throw Mistral5NanoMetalError.commandFailed(
+                "cannot create top-k expert command buffer")
+        }
         try encode(
             pipeline: topK1Pipeline,
             buffers: [(recordsBuffer, 0), (inputBuffer, 1), (intermediateBuffer, 2)],
-            rows: topK * Mistral5NanoExpertWeights.w1Rows)
+            rows: topK * Mistral5NanoExpertWeights.w1Rows, command: command)
         try encode(
             pipeline: topK2Pipeline,
             buffers: [(recordsBuffer, 0), (intermediateBuffer, 1), (expertOutputBuffer, 2)],
-            rows: topK * Mistral5NanoExpertWeights.w2Rows)
+            rows: topK * Mistral5NanoExpertWeights.w2Rows, command: command)
         try encode(
             pipeline: topKReducePipeline,
             buffers: [(expertOutputBuffer, 0), (weightsBuffer, 1), (outputBuffer, 2)],
-            rows: Mistral5NanoExpertWeights.w2Rows)
+            rows: Mistral5NanoExpertWeights.w2Rows, command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "top-k expert command failed")
+        }
         let pointer = outputBuffer.contents().bindMemory(
             to: Float.self, capacity: Mistral5NanoExpertWeights.w2Rows)
         return Array(UnsafeBufferPointer(start: pointer, count: Mistral5NanoExpertWeights.w2Rows))
@@ -161,7 +181,7 @@ public final class Mistral5NanoExpertKernel {
         }
     }
 
-    private func recordBuffer(_ records: Data) -> MTLBuffer {
+    private func makeRecordBuffer(_ records: Data) -> MTLBuffer {
         let pageSize = Int(getpagesize())
         let address = records.withUnsafeBytes {
             $0.baseAddress.map { Int(bitPattern: $0) }
@@ -191,12 +211,12 @@ public final class Mistral5NanoExpertKernel {
     private func encode(
         pipeline: MTLComputePipelineState,
         buffers: [(MTLBuffer, Int)],
-        rows: Int
+        rows: Int,
+        command: MTLCommandBuffer
     ) throws {
-        guard let command = queue.makeCommandBuffer(),
-            let encoder = command.makeComputeCommandEncoder()
+        guard let encoder = command.makeComputeCommandEncoder()
         else {
-            throw Mistral5NanoMetalError.commandFailed("cannot create command buffer")
+            throw Mistral5NanoMetalError.commandFailed("cannot create expert encoder")
         }
         encoder.setComputePipelineState(pipeline)
         for (buffer, index) in buffers {
@@ -206,12 +226,6 @@ public final class Mistral5NanoExpertKernel {
         let groups = MTLSize(width: (rows + 63) / 64, height: 1, depth: 1)
         encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threadsPerGroup)
         encoder.endEncoding()
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "unknown command status")
-        }
     }
 
     private static func makePipeline(
