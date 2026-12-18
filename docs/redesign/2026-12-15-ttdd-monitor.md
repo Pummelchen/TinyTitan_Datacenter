@@ -8,12 +8,14 @@ instance runs on node1 and displays four labelled node panels.
 The monitor has two switchable views:
 
 - **NOW**: a 2×2 grid of rounded, translucent-looking dark cards. Each card
-  has a `nodeN • SSH` or `nodeN • TB4` header and a green latency status
+  has a `nodeN • SSH • Swap used/total` or `nodeN • TB4 • Swap used/total`
+  header and a green latency status
   (`● 0.8 ms`), followed by GPU, ANE, P-CPU, E-CPU, RAM, SSD, TB4Net, Cluster Prefill,
-  Cluster Decode and Swap rows. At the target 134×38 terminal each card is 15 rows high with eleven
-  content rows, with an empty line before Cluster Prefill, with bright group-separator rules after ANE, E-CPU, TB4Net
+  and Cluster Decode rows. At the target 134×36 terminal the two panel rows are
+  14 and 13 rows high with ten and nine content rows, with an empty line before Cluster Prefill when
+  room allows, with bright group-separator rules after ANE, E-CPU, TB4Net
   and Cluster Decode (omitted in the monochrome theme); additional terminal height is distributed as group gaps after
-  ANE, after E-CPU, after TB4Net and before Swap. P-CPU and E-CPU are
+  ANE, after E-CPU and after TB4Net. P-CPU and E-CPU are
   adjacent. No TTDD state/age row is rendered. Cluster Prefill and Cluster Decode
   use 20-cell bars with a temporary 20 tok/s maximum and the real numeric tok/s
   rate at the right (or `0` when idle). Each gauge has 20

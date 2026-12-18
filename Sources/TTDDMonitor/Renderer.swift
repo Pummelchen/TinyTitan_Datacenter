@@ -283,9 +283,12 @@ enum MonitorRenderer {
         let online = display.hardware != nil || display.metrics != nil
         let nodeName = "node\(display.rank + 1)"
         let tag = display.isLocal ? "SSH" : "TB4"
+        let swap = "Swap " + swapDetail(display: display)
         let nodeLeft = MonitorANSI.paint(nodeName, MonitorPalette.title, bold: true)
             + " " + MonitorANSI.paint("•", MonitorPalette.title)
             + " " + MonitorANSI.paint(tag, MonitorPalette.title, bold: true)
+            + " " + MonitorANSI.paint("•", MonitorPalette.title)
+            + " " + MonitorANSI.paint(swap, MonitorPalette.text)
         let nodeRight: String
         if !online {
             nodeRight = MonitorANSI.paint("●", MonitorPalette.offline)
@@ -500,7 +503,6 @@ enum MonitorRenderer {
                 inner: inner, style: style),
         ]
         let tokens = tokenMetricLines(metrics: display.metrics, inner: inner)
-        let swap = swapLine(display: display, inner: inner)
         let drawGroupRules = options.theme != .neonGreen
         let gaugeRows = drawGroupRules ? [
             gauges[0], groupSeparator(gauges[1]),
@@ -512,12 +514,10 @@ enum MonitorRenderer {
             tokenRows[1] = groupSeparator(tokenRows[1])
         }
         let tokenGap = contentRows >= 11 ? 1 : 0
-        let includeBottomGap = contentRows >= 12
-        let baseCount =
-            gauges.count + tokenGap + tokens.count + (includeBottomGap ? 1 : 0) + 1
+        let baseCount = gauges.count + tokenGap + tokens.count
         let extra = max(0, contentRows - baseCount)
         var gaps: [Int] = []
-        let gapCount = 4
+        let gapCount = 3
         for gapIndex in 0..<gapCount {
             let before = extra * gapIndex / gapCount
             let after = extra * (gapIndex + 1) / gapCount
@@ -531,11 +531,6 @@ enum MonitorRenderer {
         result.append(contentsOf: Array(gaugeRows[4...6]))
         result.append(contentsOf: Array(repeating: "", count: tokenGap + gaps[2]))
         result.append(contentsOf: tokenRows)
-        if includeBottomGap {
-            result.append("")
-            result.append(contentsOf: Array(repeating: "", count: gaps[3]))
-        }
-        result.append(swap)
         if contentRows < 10 {
             result = Array(result.prefix(contentRows))
         }
@@ -682,15 +677,6 @@ enum MonitorRenderer {
             line(label: "Cluster Prefill", rate: prefillRate),
             line(label: "Cluster Decode", rate: decodeRate),
         ]
-    }
-
-    private static func swapLine(display: NodeDisplay, inner: Int) -> String {
-        let detail = swapDetail(display: display)
-        let lead = inner >= 62 ? " " : ""
-        return fit(
-            lead + MonitorANSI.paint("Swap ", MonitorPalette.text)
-                + MonitorANSI.paint(detail, MonitorPalette.text),
-            width: inner)
     }
 
     private static func subheaderLine(width: Int, nodes: [NodeDisplay], options: MonitorRenderOptions) -> String {
