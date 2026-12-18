@@ -695,3 +695,9 @@ deployment decision is made.
   but performs final readout, LM-head projection, and vocabulary-logit gather
   only for the last prompt token. `ttdd run-mistral` uses this path. A test
   verifies prefill logits equal the last token from sequential forwards.
+- 2026-12-18: added an exact short-context shortcut. While `position + 1 <= topK`,
+  every visible key must be selected, so the indexer score/top-k pass and ring
+  candidate merge are skipped; the owner still computes and caches the key for
+  later tokens. DCP integration now exercises the short path for the first two
+  tokens and the full indexer path afterward, for both memory and file-backed
+  KV.
