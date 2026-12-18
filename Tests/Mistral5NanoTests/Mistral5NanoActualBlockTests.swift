@@ -1,0 +1,105 @@
+import Foundation
+import XCTest
+@testable import Mistral5Nano
+@testable import MetalBackend
+@testable import Package
+
+final class Mistral5NanoActualBlockTests: XCTestCase {
+    func testActualNodeBlockExecutesWhenAvailable() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
+            let rankValue = environment["MISTRAL5NANO_RANK"],
+            let rank = Int(rankValue)
+        else {
+            throw XCTSkip("set MISTRAL5NANO_PACKAGE_ROOT and MISTRAL5NANO_RANK")
+        }
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: URL(fileURLWithPath: root), rank: rank)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let loader = Mistral5NanoBlockLoader(reader: reader)
+        let context = try MetalContext()
+        let collectives = StubCollectives(rank: rank, worldSize: 4)
+        let streams = makeStreams()
+
+        let gdpBlock = geometry.blocks[0]
+        let gdpExecutor = try Mistral5NanoBlockExecutor(
+            block: gdpBlock, rank: rank, worldSize: 4, context: context)
+        let gdpOutput = try gdpExecutor.forward(
+            streams: streams, position: 0,
+            weights: try loader.load(block: gdpBlock),
+            collectives: collectives)
+        XCTAssertEqual(gdpOutput.count, streams.count)
+        assertFinite(gdpOutput)
+
+        let sparseBlock = geometry.blocks[3]
+        let sparseExecutor = try Mistral5NanoBlockExecutor(
+            block: sparseBlock, rank: rank, worldSize: 4, context: context)
+        let sparseWeights = try loader.load(block: sparseBlock)
+        let recordAt: (Int) throws -> Data = { expert in
+            try reader.readExpertRecord(
+                kind: .routed, block: sparseBlock.block, expert: expert)
+        }
+        var sparseOutput = Data()
+        for position in 0...rank {
+            sparseOutput = try sparseExecutor.forward(
+                streams: streams, position: position,
+                weights: sparseWeights, collectives: collectives,
+                expertRecordAt: recordAt)
+        }
+        XCTAssertEqual(sparseOutput.count, streams.count)
+        assertFinite(sparseOutput)
+    }
+
+    private func makeStreams() -> Data {
+        let bits = [UInt16](
+            repeating: BF16.fromFloat(0.001),
+            count: Mistral5NanoModelGeometry.wideResidualStreams
+                * Mistral5NanoModelGeometry.hiddenSize)
+        return bits.withUnsafeBytes { Data($0) }
+    }
+
+    private func assertFinite(_ data: Data) {
+        XCTAssertTrue(data.withUnsafeBytes { raw in
+            (0..<(raw.count / 2)).allSatisfy { index in
+                BF16.toFloat(raw.loadUnaligned(
+                    fromByteOffset: index * 2, as: UInt16.self)).isFinite
+            }
+        })
+    }
+
+    private final class StubCollectives: Mistral5NanoCollectives {
+        let rank: Int
+        let worldSize: Int
+
+        init(rank: Int, worldSize: Int) {
+            self.rank = rank
+            self.worldSize = worldSize
+        }
+
+        func allReduce(
+            _ values: [Float], layer: Int, phase: Mistral5NanoReductionPhase
+        ) throws -> [Float] {
+            values
+        }
+
+        func allGatherQueries(_ local: [Float]) throws -> [Float] {
+            Array(repeating: local, count: worldSize).flatMap { $0 }
+        }
+
+        func globalIndexerTopK(
+            _ localCandidates: [Mistral5NanoIndexerCandidate], topK: Int
+        ) throws -> [Int] {
+            try Mistral5NanoTopKMerge.merge([localCandidates], topK: topK)
+        }
+
+        func allGatherSparsePartials(
+            _ local: Mistral5NanoSparsePartial
+        ) throws -> [Mistral5NanoSparsePartial] {
+            Array(repeating: local, count: worldSize)
+        }
+
+        func allGatherLogits(_ local: [Float]) throws -> [Float] {
+            local
+        }
+    }
+}
