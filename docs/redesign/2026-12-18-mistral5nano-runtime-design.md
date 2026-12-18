@@ -491,3 +491,9 @@ deployment decision is made.
   exact top-k selection. The existing QSA selection kernel is reused with
   `blockRatio=1` for individual token selection. Thirty-four Mistral tests
   passed on node1 at commit `208ca731`.
+- 2026-12-18: `Mistral5NanoSparseAttention` adds the local sparse-MQA path:
+  BF16 q/k/v projections, BF16 KV cache, exact softmax over a supplied selected
+  row list (up to 2048), weighted V accumulation, and the local `o_proj` hidden
+  partial. Tests compare a four-token sequence with selected-row attention to a
+  CPU reference. Thirty-five Mistral tests passed on node1 at commit
+  `21602ed4`.
