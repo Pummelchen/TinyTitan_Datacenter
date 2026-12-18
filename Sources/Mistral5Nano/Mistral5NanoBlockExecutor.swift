@@ -1,0 +1,161 @@
+import Foundation
+import MetalBackend
+import Package
+
+/// Persistent per-rank state and execution for one decoder block.
+///
+/// Attention state (GDP conv/recurrent buffers or sparse KV/indexer caches)
+/// survives across tokens. FFN and wide-residual kernels are stateless.
+public final class Mistral5NanoBlockExecutor {
+    public let block: Mistral5NanoModelGeometry.Block
+    public let rank: Int
+    public let worldSize: Int
+    public let topK: Int
+
+    private let decoder: Mistral5NanoDecoderBlock
+    private let gdpAttention: Mistral5NanoGDPAttention?
+    private let sparseAttention: Mistral5NanoSparseMQADCP?
+    private let denseFFN: Mistral5NanoClampedFFN?
+    private let moeFFN: Mistral5NanoMoEFFN?
+
+    public init(
+        block: Mistral5NanoModelGeometry.Block,
+        rank: Int, worldSize: Int = Mistral5NanoDCP.worldSize,
+        topK: Int = 2048,
+        context: MetalContext? = nil
+    ) throws {
+        guard rank >= 0, rank < worldSize, topK > 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "invalid block executor rank or top-k")
+        }
+        self.block = block
+        self.rank = rank
+        self.worldSize = worldSize
+        self.topK = topK
+        self.decoder = try Mistral5NanoDecoderBlock()
+        switch block.mixer {
+        case .gdp:
+            self.gdpAttention = try Mistral5NanoGDPAttention(context: context)
+            self.sparseAttention = nil
+        case .sparseMQA:
+            self.gdpAttention = nil
+            self.sparseAttention = try Mistral5NanoSparseMQADCP(
+                rank: rank, worldSize: worldSize, context: context)
+        }
+        switch block.ffn {
+        case .dense:
+            self.denseFFN = try Mistral5NanoClampedFFN(context: context)
+            self.moeFFN = nil
+        case .moe:
+            self.denseFFN = nil
+            self.moeFFN = try Mistral5NanoMoEFFN(context: context)
+        case .none:
+            self.denseFFN = nil
+            self.moeFFN = nil
+        }
+    }
+
+    public func reset() {
+        gdpAttention?.resetState()
+        sparseAttention?.reset()
+    }
+
+    public func forward(
+        streams: Data, position: Int,
+        weights: Mistral5NanoLoadedBlockWeights,
+        collectives: Mistral5NanoCollectives,
+        expertRecordAt: @escaping Mistral5NanoExpertRecordProvider = { _ in
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "MoE expert record provider was not supplied")
+        }
+    ) throws -> Data {
+        guard weights.block == block.block else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "loaded block \(weights.block) does not match executor \(block.block)")
+        }
+        guard collectives.rank == rank, collectives.worldSize == worldSize else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "collective rank/world does not match block executor")
+        }
+        let layer = block.block
+        let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
+            [self] input, _ in
+            switch weights.attention {
+            case .gdp(let attentionWeights):
+                guard let gdpAttention = self.gdpAttention else {
+                    throw Mistral5NanoMetalError.invalidBuffer(
+                        "GDP weights loaded into a non-GDP block")
+                }
+                let local = try gdpAttention.decode(
+                    input: input, weights: attentionWeights)
+                return try collectives.allReduce(
+                    local, layer: layer, phase: .attention)
+            case .sparse(let attentionWeights):
+                guard let sparseAttention = self.sparseAttention else {
+                    throw Mistral5NanoMetalError.invalidBuffer(
+                        "sparse weights loaded into a non-sparse block")
+                }
+                let stage = try sparseAttention.stage(
+                    input: input, position: position, topK: self.topK,
+                    weights: attentionWeights)
+                let global = try collectives.globalIndexerTopK(
+                    stage.candidates, topK: self.topK)
+                let queries = try collectives.allGatherQueries(
+                    stage.attentionQuery)
+                let partial = try sparseAttention.finalize(
+                    stage: stage, globalTopK: global, allQueries: queries)
+                let partials = try collectives.allGatherSparsePartials(partial)
+                let combined = try Mistral5NanoLSECombine.combine(
+                    outputs: partials.map(\.attended),
+                    lseValues: partials.map(\.lse), headDim: 256)
+                let local = try sparseAttention.applyOutputProjection(
+                    attended: combined, weights: attentionWeights)
+                return try collectives.allReduce(
+                    local, layer: layer, phase: .attention)
+            }
+        }
+
+        let ffnUpdate: (([Float], [Float]?) throws -> [Float])?
+        if let ffnWeights = weights.ffn {
+            ffnUpdate = { [self] input, shortcut in
+                switch ffnWeights {
+                case .dense(let denseWeights):
+                    guard let denseFFN = self.denseFFN else {
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "dense weights loaded into a non-dense block")
+                    }
+                    let local = try denseFFN.forward(
+                        input: input, weights: denseWeights)
+                    return try collectives.allReduce(
+                        local, layer: layer, phase: .ffn)
+                case .moe(let moeWeights):
+                    guard let moeFFN = self.moeFFN, let shortcut else {
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "MoE block requires a shortcut input")
+                    }
+                    return try moeFFN.forward(
+                        ffnInput: input, shortcut: shortcut,
+                        weights: moeWeights, recordAt: expertRecordAt,
+                        allReduceLatent: {
+                            try collectives.allReduce(
+                                $0, layer: layer, phase: .ffn)
+                        },
+                        allReduceHidden: {
+                            try collectives.allReduce(
+                                $0, layer: layer, phase: .ffn)
+                        })
+                }
+            }
+        } else {
+            ffnUpdate = nil
+        }
+
+        return try decoder.forward(
+            streams: streams,
+            attention: weights.wide.attention,
+            ffn: weights.wide.ffn,
+            shortcut: weights.wide.shortcut,
+            attentionUpdate: attentionUpdate,
+            ffnUpdate: ffnUpdate)
+    }
+}

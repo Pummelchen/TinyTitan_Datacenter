@@ -8,6 +8,7 @@ public enum Mistral5NanoReductionPhase: Sendable {
 }
 
 public protocol Mistral5NanoCollectives: AnyObject {
+    var rank: Int { get }
     var worldSize: Int { get }
     func allReduce(
         _ values: [Float], layer: Int, phase: Mistral5NanoReductionPhase
@@ -118,6 +119,8 @@ enum Mistral5NanoCollectiveWire {
 public final class Mistral5NanoRingCollectives: Mistral5NanoCollectives {
     public let worldSize = Mistral5NanoDCP.worldSize
     private let transport: BidirectionalRingTransport
+
+    public var rank: Int { Int(transport.rank.rawValue) }
 
     public init(transport: BidirectionalRingTransport) {
         self.transport = transport
