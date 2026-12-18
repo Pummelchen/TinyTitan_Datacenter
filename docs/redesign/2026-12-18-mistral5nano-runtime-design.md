@@ -484,3 +484,10 @@ deployment decision is made.
   hidden update. The test verifies both reduction callbacks are invoked once
   and that the final update follows the supplied reductions. Thirty-two
   Mistral tests passed on node1 at commit `84535aed`.
+- 2026-12-18: `Mistral5NanoLayerNormKernel` adds generic BF16-weight LayerNorm
+  with the BF16 rounding point. `Mistral5NanoIndexer` adds the DSA indexer
+  query path: LayerNormed hidden → `wq_b`, hidden → `wk`, hidden →
+  `weights_proj`, k LayerNorm, scaled head weights, BF16 key-cache scoring, and
+  exact top-k selection. The existing QSA selection kernel is reused with
+  `blockRatio=1` for individual token selection. Thirty-four Mistral tests
+  passed on node1 at commit `208ca731`.
