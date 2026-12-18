@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum Mistral5NanoPackageError: Error, Equatable, Sendable, CustomStringConvertible {
@@ -772,6 +773,7 @@ public struct Mistral5NanoPackageReader: Sendable {
             throw Mistral5NanoPackageError.invalidRange(
                 "\(context): length \(length) exceeds addressable memory")
         }
+        if count == 0 { return Data() }
         let handle: FileHandle
         do {
             handle = try FileHandle(forReadingFrom: url)
@@ -780,21 +782,43 @@ public struct Mistral5NanoPackageReader: Sendable {
                 "cannot open \(url.path): \(error)")
         }
         defer { try? handle.close() }
-        do {
-            try handle.seek(toOffset: offset)
-            guard let data = try handle.read(upToCount: count),
-                data.count == count
-            else {
-                throw Mistral5NanoPackageError.shortRead(
-                    "\(context): expected \(length) bytes at offset \(offset)")
-            }
-            return data
-        } catch let error as Mistral5NanoPackageError {
-            throw error
-        } catch {
+        let pageSize = getpagesize()
+        let allocation = ((count + pageSize - 1) / pageSize) * pageSize
+        var raw: UnsafeMutableRawPointer?
+        guard posix_memalign(&raw, pageSize, allocation) == 0,
+            let pointer = raw
+        else {
             throw Mistral5NanoPackageError.shortRead(
-                "\(context): \(error)")
+                "\(context): cannot allocate page-aligned tensor buffer")
         }
+        memset(pointer, 0, allocation)
+        var total = 0
+        while total < count {
+            let read = pread(
+                handle.fileDescriptor,
+                pointer.advanced(by: total),
+                count - total,
+                off_t(offset + UInt64(total)))
+            if read < 0 {
+                if errno == EINTR { continue }
+                free(pointer)
+                throw Mistral5NanoPackageError.shortRead(
+                    "\(context): pread failed at offset \(offset + UInt64(total))")
+            }
+            if read == 0 { break }
+            total += read
+        }
+        guard total == count else {
+            free(pointer)
+            throw Mistral5NanoPackageError.shortRead(
+                "\(context): expected \(length) bytes at offset \(offset)")
+        }
+        return Data(
+            bytesNoCopy: pointer, count: count,
+            deallocator: .custom { pointer, _ in
+                free(pointer)
+            }
+        )
     }
 }
 

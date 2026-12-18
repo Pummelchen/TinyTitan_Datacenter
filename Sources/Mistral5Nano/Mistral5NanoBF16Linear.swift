@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Metal
 import MetalBackend
@@ -5,6 +6,12 @@ import MetalBackend
 /// Reusable BF16-weight / F32-activation GEMV backed by the optimized MetalBackend kernel.
 public final class Mistral5NanoBF16LinearKernel {
     private let context: MetalContext
+    private struct WeightKey: Hashable {
+        let address: Int
+        let byteCount: Int
+    }
+    private var weightCache: [WeightKey: (data: Data, buffer: MTLBuffer)] = [:]
+    private let weightCacheLock = NSLock()
 
     public init(context: MetalContext? = nil) throws {
         if let context {
@@ -29,7 +36,7 @@ public final class Mistral5NanoBF16LinearKernel {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "linear input has \(input.count) elements, expected \(columns)")
         }
-        let weightsBuffer = makeBuffer(weights)
+        let weightsBuffer = try weightBuffer(weights)
         let inputBuffer = makeBuffer(input)
         guard let outputBuffer = context.device.makeBuffer(
             length: rows * MemoryLayout<Float>.stride,
@@ -68,6 +75,41 @@ public final class Mistral5NanoBF16LinearKernel {
                 options: .storageModeShared
             )!
         }
+    }
+
+    private func weightBuffer(_ weights: Data) throws -> MTLBuffer {
+        let pageSize = getpagesize()
+        let address = weights.withUnsafeBytes {
+            $0.baseAddress.map { Int(bitPattern: $0) }
+        }
+        if let address, address % pageSize == 0,
+            weights.count % pageSize == 0
+        {
+            let key = WeightKey(address: address, byteCount: weights.count)
+            weightCacheLock.lock()
+            if let cached = weightCache[key] {
+                weightCacheLock.unlock()
+                return cached.buffer
+            }
+            weightCacheLock.unlock()
+            guard let pointer = UnsafeMutableRawPointer(bitPattern: address),
+                let buffer = context.device.makeBuffer(
+                    bytesNoCopy: pointer, length: weights.count,
+                    options: .storageModeShared, deallocator: nil)
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "cannot wrap page-aligned BF16 weights")
+            }
+            weightCacheLock.lock()
+            if let existing = weightCache[key] {
+                weightCacheLock.unlock()
+                return existing.buffer
+            }
+            weightCache[key] = (weights, buffer)
+            weightCacheLock.unlock()
+            return buffer
+        }
+        return makeBuffer(weights)
     }
 
     private func makeBuffer(_ values: [Float]) -> MTLBuffer {
