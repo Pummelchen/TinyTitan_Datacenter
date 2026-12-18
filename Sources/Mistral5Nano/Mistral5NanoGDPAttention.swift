@@ -151,11 +151,26 @@ public final class Mistral5NanoGDPAttention {
         let deltaOut = try runDelta(
             prepared: prepared, localHeads: localValueHeads, keyDim: keyDim,
             valueDim: valueDim, householders: householders)
-        let normed = try gdp.gatedNorm(
+        let command = try linear.makeCommandBuffer()
+        let normedBuffer = try gdp.encodeGatedNorm(
             y: deltaOut, gate: gate, weightBF16: weights.oNorm,
-            eps: Float(Mistral5NanoModelGeometry.rmsNormEps))
-        return try linear.gemv(
-            weights: weights.wo, input: normed, rows: hidden, columns: outDim)
+            eps: Float(Mistral5NanoModelGeometry.rmsNormEps),
+            command: command)
+        let outputBuffer = try linear.makeSharedBuffer(
+            length: hidden * MemoryLayout<Float>.stride)
+        try linear.encodeGEMV(
+            weights: weights.wo, inputBuffer: normedBuffer,
+            outputBuffer: outputBuffer, rows: hidden, columns: outDim,
+            command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "GDP output command failed")
+        }
+        let pointer = outputBuffer.contents().bindMemory(
+            to: Float.self, capacity: hidden)
+        return Array(UnsafeBufferPointer(start: pointer, count: hidden))
     }
 
     private func convolveBatch(

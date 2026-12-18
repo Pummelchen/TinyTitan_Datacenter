@@ -139,6 +139,26 @@ public final class Mistral5NanoGDPKernel {
     public func gatedNorm(
         y: [Float], gate: [Float], weightBF16: Data, eps: Float
     ) throws -> [Float] {
+        guard let command = queue.makeCommandBuffer() else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate GDP norm command")
+        }
+        let outputBuffer = try encodeGatedNorm(
+            y: y, gate: gate, weightBF16: weightBF16, eps: eps,
+            command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "GDP norm command failed")
+        }
+        return readFloats(outputBuffer, count: y.count)
+    }
+
+    public func encodeGatedNorm(
+        y: [Float], gate: [Float], weightBF16: Data, eps: Float,
+        command: MTLCommandBuffer
+    ) throws -> MTLBuffer {
         let valueHeads = Mistral5NanoModelGeometry.gdpVHeads / Mistral5NanoModelGeometry.ranks
         let headDim = Mistral5NanoModelGeometry.gdpVHeadDim
         guard y.count == valueHeads * headDim,
@@ -152,7 +172,6 @@ public final class Mistral5NanoGDPKernel {
         let weightBuffer = makeBuffer(weightBF16)
         guard let outputBuffer = device.makeBuffer(
             length: y.count * 4, options: .storageModeShared),
-            let command = queue.makeCommandBuffer(),
             let encoder = command.makeComputeCommandEncoder()
         else {
             throw Mistral5NanoMetalError.invalidBuffer("cannot allocate GDP norm buffers")
@@ -168,13 +187,7 @@ public final class Mistral5NanoGDPKernel {
             MTLSize(width: valueHeads, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
         encoder.endEncoding()
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "GDP norm command failed")
-        }
-        return readFloats(outputBuffer, count: y.count)
+        return outputBuffer
     }
 
     private static func makePipeline(
