@@ -329,7 +329,7 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         let page = Int(getpagesize())
         let shapes = [
             (4, 3072), (18, 3072), (128, 3072), (256, 3072),
-            (512, 3072), (768, 3072), (1024, 3072), (3072, 3072),
+            (512, 3072), (768, 3072), (1024, 3072), (2304, 3072), (3072, 3072),
             (256, 3072), (1024, 1024), (768, 1024),
         ]
         for (rows, columns) in shapes {
