@@ -56,10 +56,6 @@ public final class Mistral5NanoExpertKernel {
         let buffer: MTLBuffer
     }
     private var recordBuffers: [RecordBufferEntry] = []
-    private let recordBufferLimit: Int = {
-        guard let value = getenv("MISTRAL5NANO_EXPERT_BUFFER_SLOTS") else { return 10 }
-        return max(1, Int(String(cString: value)) ?? 10)
-    }()
 
     public init(context: MetalContext? = nil) throws {
         let resolved: MetalContext
@@ -330,7 +326,7 @@ public final class Mistral5NanoExpertKernel {
         else {
             return makeRecordBuffer(record)
         }
-        if recordBuffers.count >= recordBufferLimit {
+        if recordBuffers.count >= Mistral5NanoModelGeometry.topKExperts {
             recordBuffers.removeFirst()
         }
         recordBuffers.append(
