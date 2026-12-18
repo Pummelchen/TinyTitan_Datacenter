@@ -13,6 +13,7 @@ struct TTDDMonthlyUsage: Codable, Sendable {
     let cacheWriteTokens: Int
     let totalInputTokens: Int
     let totalTokens: Int
+    var modelUsage: [TTDDModelUsage]? = nil
 }
 
 struct TTDDUsagePricing: Sendable {
@@ -27,9 +28,149 @@ struct TTDDUsagePricing: Sendable {
         cacheReadPerMillion: 0.016,
         cacheWritePerMillion: 0.200)
 
+    /// Mistral 5 Nano has no separate cache-creation fee. TTDD's cache-write
+    /// tokens are newly processed prompt tokens, so they use the normal
+    /// uncached-input rate rather than a separate cache-creation price.
+    static let mistral5Nano = TTDDUsagePricing(
+        inputPerMillion: 0.105,
+        outputPerMillion: 0.300,
+        cacheReadPerMillion: 0.0125,
+        cacheWritePerMillion: 0.105)
+
     static func cost(tokens: Int, perMillion: Double) -> Double {
         Double(max(0, tokens)) / 1_000_000.0 * perMillion
     }
+}
+
+enum TTDDUsageModel: String, CaseIterable, Codable, Sendable {
+    case qwen38Flash
+    case mistral5Nano
+
+    var displayName: String {
+        switch self {
+        case .qwen38Flash: return "Qwen 3.8"
+        case .mistral5Nano: return "Mistral Nano"
+        }
+    }
+
+    var costPrefix: String {
+        "COST \(displayName.uppercased()) (USD)"
+    }
+
+    var pricing: TTDDUsagePricing {
+        switch self {
+        case .qwen38Flash: return .qwen38Flash
+        case .mistral5Nano: return .mistral5Nano
+        }
+    }
+
+    static func classify(_ model: String) -> TTDDUsageModel {
+        let normalized = model.lowercased()
+        if normalized.contains("mistral") || normalized.contains("nemochonk") {
+            return .mistral5Nano
+        }
+        return .qwen38Flash
+    }
+}
+
+struct TTDDModelUsage: Codable, Equatable, Sendable {
+    let model: TTDDUsageModel
+    var requestCount: Int
+    var inputTokens: Int
+    var outputTokens: Int
+    var cacheReadTokens: Int
+    var cacheWriteTokens: Int
+
+    init(
+        model: TTDDUsageModel,
+        requestCount: Int = 0,
+        inputTokens: Int = 0,
+        outputTokens: Int = 0,
+        cacheReadTokens: Int = 0,
+        cacheWriteTokens: Int = 0
+    ) {
+        self.model = model
+        self.requestCount = requestCount
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+    }
+
+    var totalInputTokens: Int {
+        inputTokens + cacheReadTokens + cacheWriteTokens
+    }
+
+    var totalTokens: Int {
+        totalInputTokens + outputTokens
+    }
+
+    mutating func add(
+        inputTokens: Int,
+        outputTokens: Int,
+        cacheReadTokens: Int,
+        cacheWriteTokens: Int
+    ) {
+        requestCount += 1
+        self.inputTokens += max(0, inputTokens)
+        self.outputTokens += max(0, outputTokens)
+        self.cacheReadTokens += max(0, cacheReadTokens)
+        self.cacheWriteTokens += max(0, cacheWriteTokens)
+    }
+
+    mutating func merge(_ other: TTDDModelUsage) {
+        requestCount += other.requestCount
+        inputTokens += other.inputTokens
+        outputTokens += other.outputTokens
+        cacheReadTokens += other.cacheReadTokens
+        cacheWriteTokens += other.cacheWriteTokens
+    }
+
+    func inputCost() -> Double {
+        TTDDUsagePricing.cost(
+            tokens: inputTokens, perMillion: model.pricing.inputPerMillion)
+    }
+
+    func outputCost() -> Double {
+        TTDDUsagePricing.cost(
+            tokens: outputTokens, perMillion: model.pricing.outputPerMillion)
+    }
+
+    func cacheReadCost() -> Double {
+        TTDDUsagePricing.cost(
+            tokens: cacheReadTokens, perMillion: model.pricing.cacheReadPerMillion)
+    }
+
+    func cacheWriteCost() -> Double {
+        TTDDUsagePricing.cost(
+            tokens: cacheWriteTokens, perMillion: model.pricing.cacheWritePerMillion)
+    }
+
+    func allocatedCostCents() -> (
+        input: Int, output: Int, cacheRead: Int, cacheWrite: Int, total: Int
+    ) {
+        allocateCostCents([
+            inputCost(), outputCost(), cacheReadCost(), cacheWriteCost(),
+        ])
+    }
+}
+
+private func allocateCostCents(
+    _ costs: [Double]
+) -> (input: Int, output: Int, cacheRead: Int, cacheWrite: Int, total: Int) {
+    let totalCents = Int((costs.reduce(0, +) * 100.0).rounded())
+    var cents = costs.map { Int(($0 * 100.0).rounded(.down)) }
+    var remaining = totalCents - cents.reduce(0, +)
+    let order = costs.indices.sorted { left, right in
+        let leftFraction = costs[left] * 100.0 - Double(cents[left])
+        let rightFraction = costs[right] * 100.0 - Double(cents[right])
+        return leftFraction > rightFraction
+    }
+    for index in order where remaining > 0 {
+        cents[index] += 1
+        remaining -= 1
+    }
+    return (cents[0], cents[1], cents[2], cents[3], totalCents)
 }
 
 extension TTDDMonthlyUsage {
@@ -79,29 +220,44 @@ extension TTDDMonthlyUsage {
     func allocatedCostCents(
         _ pricing: TTDDUsagePricing = .qwen38Flash
     ) -> (input: Int, output: Int, cacheRead: Int, cacheWrite: Int, total: Int) {
-        let costs = [
+        allocateCostCents([
             inputCost(pricing), outputCost(pricing),
             cacheReadCost(pricing), cacheWriteCost(pricing),
-        ]
-        let totalCents = Int((costs.reduce(0, +) * 100.0).rounded())
-        var cents = costs.map { Int(($0 * 100.0).rounded(.down)) }
-        var remaining = totalCents - cents.reduce(0, +)
-        let order = costs.indices.sorted { left, right in
-            let leftFraction = costs[left] * 100.0 - Double(cents[left])
-            let rightFraction = costs[right] * 100.0 - Double(cents[right])
-            return leftFraction > rightFraction
+        ])
+    }
+
+    /// Model totals from the per-request ledger. If an old/copied summary has
+    /// no sibling ledger, preserve the previous behavior by billing the
+    /// aggregate summary as the configured Qwen 3.8 model.
+    func modelUsageByModel() -> [TTDDUsageModel: TTDDModelUsage] {
+        var result: [TTDDUsageModel: TTDDModelUsage] = [:]
+        if let modelUsage {
+            for entry in modelUsage {
+                var aggregate = result[entry.model] ?? TTDDModelUsage(model: entry.model)
+                aggregate.merge(entry)
+                result[entry.model] = aggregate
+            }
         }
-        for index in order where remaining > 0 {
-            cents[index] += 1
-            remaining -= 1
+        if result.isEmpty {
+            result[.qwen38Flash] = TTDDModelUsage(
+                model: .qwen38Flash,
+                requestCount: requestCount,
+                inputTokens: inputTokens,
+                outputTokens: outputTokens,
+                cacheReadTokens: cacheReadTokens,
+                cacheWriteTokens: cacheWriteTokens)
         }
-        return (cents[0], cents[1], cents[2], cents[3], totalCents)
+        for model in TTDDUsageModel.allCases where result[model] == nil {
+            result[model] = TTDDModelUsage(model: model)
+        }
+        return result
     }
 }
 
 final class TTDDUsageReader {
     private let explicitPath: URL?
     private let searchDirectories: [URL]
+    private var recordsCache: [String: (signature: String, records: [TTDDUsageRecord])] = [:]
 
     init(explicitPath: String?) {
         if let explicitPath, !explicitPath.isEmpty {
@@ -124,9 +280,11 @@ final class TTDDUsageReader {
 
     func current() -> TTDDMonthlyUsage? {
         guard let path = explicitPath ?? latestSummaryFile(),
-            let data = try? Data(contentsOf: path)
+            let data = try? Data(contentsOf: path),
+            var usage = try? decoder().decode(TTDDMonthlyUsage.self, from: data)
         else { return nil }
-        return try? decoder().decode(TTDDMonthlyUsage.self, from: data)
+        usage.modelUsage = modelUsage(for: path, windowStart: usage.windowStart)
+        return usage
     }
 
     /// Writes a local reset request consumed by TTDD rank 0 within its
@@ -179,4 +337,58 @@ final class TTDDUsageReader {
         }
         return best?.0
     }
+
+    private func modelUsage(
+        for summaryPath: URL, windowStart: Double
+    ) -> [TTDDModelUsage]? {
+        let recordsPath = summaryPath.deletingLastPathComponent()
+            .appendingPathComponent("ttdd-usage.jsonl")
+        guard let records = records(at: recordsPath) else { return nil }
+        var result: [TTDDUsageModel: TTDDModelUsage] = [:]
+        for record in records where Double(record.createdAt) >= windowStart {
+            let model = TTDDUsageModel.classify(record.model)
+            var usage = result[model] ?? TTDDModelUsage(model: model)
+            usage.add(
+                inputTokens: record.inputTokens,
+                outputTokens: record.outputTokens,
+                cacheReadTokens: record.cacheReadTokens,
+                cacheWriteTokens: record.cacheWriteTokens)
+            result[model] = usage
+        }
+        return Array(result.values)
+    }
+
+    private func records(at url: URL) -> [TTDDUsageRecord]? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else {
+            return nil
+        }
+        let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+        let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let signature = "\(size):\(modified)"
+        if let cached = recordsCache[url.path], cached.signature == signature {
+            return cached.records
+        }
+        guard let data = try? Data(contentsOf: url),
+            let text = String(data: data, encoding: .utf8)
+        else { return nil }
+        let lineDecoder = JSONDecoder()
+        var records: [TTDDUsageRecord] = []
+        for line in text.split(whereSeparator: \.isNewline) {
+            guard let lineData = String(line).data(using: .utf8),
+                let record = try? lineDecoder.decode(TTDDUsageRecord.self, from: lineData)
+            else { continue }
+            records.append(record)
+        }
+        recordsCache[url.path] = (signature, records)
+        return records
+    }
+}
+
+private struct TTDDUsageRecord: Decodable {
+    let model: String
+    let createdAt: Int
+    let inputTokens: Int
+    let outputTokens: Int
+    let cacheReadTokens: Int
+    let cacheWriteTokens: Int
 }

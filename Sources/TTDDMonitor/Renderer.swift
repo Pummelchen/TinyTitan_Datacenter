@@ -182,7 +182,7 @@ enum MonitorRenderer {
         let width = max(20, columns - margin * 2 - (margin == 0 ? 1 : 0))
         let gap = width >= 90 ? 2 : 1
         let headerHeight = 2
-        let footerHeight = 6
+        let footerHeight = 7
         let panelArea = max(0, rows - headerHeight - footerHeight)
         let topHeight = max(2, (panelArea + 1) / 2)
         let bottomHeight = max(2, panelArea - topHeight)
@@ -358,62 +358,61 @@ enum MonitorRenderer {
     private static func monthlyUsageLines(
         usage: TTDDMonthlyUsage?, width: Int
     ) -> [String] {
+        let tokenPrefix = "TOKENS (1 Month)"
+        let qwenPrefix = TTDDUsageModel.qwen38Flash.costPrefix
+        let nanoPrefix = TTDDUsageModel.mistral5Nano.costPrefix
         guard let usage else {
             return [
                 fit(
                     MonitorANSI.paint(
-                        "TOKENS (1 Month)  unavailable", MonitorPalette.secondary),
+                        "\(tokenPrefix) unavailable", MonitorPalette.secondary),
                     width: width),
                 fit(
-                    MonitorANSI.paint("COST (USD)        unavailable", MonitorPalette.secondary),
+                    MonitorANSI.paint("\(qwenPrefix) unavailable", MonitorPalette.secondary),
+                    width: width),
+                fit(
+                    MonitorANSI.paint("\(nanoPrefix) unavailable", MonitorPalette.secondary),
                     width: width),
             ]
         }
-        let pricing = TTDDUsagePricing.qwen38Flash
         let totalInput = max(0, usage.totalInputTokens)
         let cacheHitPercent =
             totalInput > 0
             ? Int((Double(usage.cacheReadTokens) / Double(totalInput) * 100.0).rounded())
             : 0
         let labels = ["Total", "Cache Hit", "Input", "Output", "Cache Read", "Cache Write"]
-        let tokenPrefix = "TOKENS (1 Month)"
-        let costPrefix = "COST (USD)"
-        let prefixWidth = max(visibleWidth(tokenPrefix), visibleWidth(costPrefix)) + 2
-        let cost = usage.allocatedCostCents(pricing)
-        let costCents = [cost.total, nil, cost.input, cost.output, cost.cacheRead, cost.cacheWrite]
-        let costValues: [String?] = costCents.map { cents in
-            guard let cents else { return nil }
-            return String(format: "$%.2f", Double(cents) / 100.0)
+        let tokenValues = [
+            compactInteger(usage.totalTokens),
+            "\(cacheHitPercent)%",
+            compactInteger(usage.inputTokens),
+            compactInteger(usage.outputTokens),
+            compactInteger(usage.cacheReadTokens),
+            compactInteger(usage.cacheWriteTokens),
+        ]
+        let tokenGroups = zip(labels, tokenValues).map { label, value in
+            "\(label) \(value)"
         }
-        let costGroups = zip(labels, costValues).map { label, value in
-            guard let value else { return "" }
-            return "\(label) \(value)"
-        }
-
-        func values(_ formatter: (Int) -> String) -> [String] {
-            [
-                formatter(usage.totalTokens),
-                "\(cacheHitPercent)%",
-                formatter(usage.inputTokens),
-                formatter(usage.outputTokens),
-                formatter(usage.cacheReadTokens),
-                formatter(usage.cacheWriteTokens),
-            ]
-        }
-        func layout(
-            _ tokenValues: [String]
-        ) -> (tokenGroups: [String], widths: [Int]) {
-            let tokenGroups = zip(labels, tokenValues).map { label, value in
-                "\(label) \(value)"
+        let usageByModel = usage.modelUsageByModel()
+        let costRows = TTDDUsageModel.allCases.map { model in
+            let modelUsage = usageByModel[model] ?? TTDDModelUsage(model: model)
+            let cost = modelUsage.allocatedCostCents()
+            let costCents = [cost.total, nil, cost.input, cost.output, cost.cacheRead, cost.cacheWrite]
+            let costValues: [String?] = costCents.map { cents in
+                guard let cents else { return nil }
+                return String(format: "$%.2f", Double(cents) / 100.0)
             }
-            let widths = zip(tokenGroups, costGroups).map {
-                max(visibleWidth($0), visibleWidth($1))
+            let groups = zip(labels, costValues).map { label, value in
+                guard let value else { return "" }
+                return "\(label) \(value)"
             }
-            return (tokenGroups, widths)
+            return (prefix: model.costPrefix, groups: groups)
         }
-
-        let selected = layout(values(compactInteger))
-        let available = width - prefixWidth - selected.widths.reduce(0, +)
+        let rows = [(prefix: tokenPrefix, groups: tokenGroups)] + costRows
+        let prefixWidth = (rows.map { visibleWidth($0.prefix) }.max() ?? 0) + 2
+        let widths = labels.indices.map { index in
+            rows.map { visibleWidth($0.groups[index]) }.max() ?? 0
+        }
+        let available = width - prefixWidth - widths.reduce(0, +)
         let gap = max(1, min(4, available / max(1, labels.count - 1)))
         func render(_ prefix: String, _ groups: [String]) -> String {
             var line = prefix
@@ -423,21 +422,18 @@ enum MonitorRenderer {
                 line += groups[index]
                 line += String(
                     repeating: " ",
-                    count: max(0, selected.widths[index] - visibleWidth(groups[index])))
+                    count: max(0, widths[index] - visibleWidth(groups[index])))
                 if index < groups.count - 1 {
                     line += String(repeating: " ", count: gap)
                 }
             }
             return line
         }
-        return [
+        return rows.map { row in
             fit(
-                MonitorANSI.paint(render(tokenPrefix, selected.tokenGroups), MonitorPalette.text),
-                width: width),
-            fit(
-                MonitorANSI.paint(render(costPrefix, costGroups), MonitorPalette.text),
-                width: width),
-        ]
+                MonitorANSI.paint(render(row.prefix, row.groups), MonitorPalette.text),
+                width: width)
+        }
     }
 
     private static func compactInteger(_ value: Int) -> String {
