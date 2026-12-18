@@ -294,6 +294,24 @@ Latest fused-GDP and down-before-gate run:
 - `Mistral5NanoTests`: 76 run, 19 environment-gated skips, 0 failures;
   `PackageTests`: 36 run, 0 failures
 
+Round-10 rejected experiments (the verified 9.85 tok/s binary was restored):
+
+- background GPU gate routing with down on the same queue: fixed compute
+  improved to 0.0636 s/token, but the 64-token local cache-1 run slowed to
+  ~6.06 s and cache-16 to ~7.13 s because prefetch/expert scheduling shifted;
+  rejected
+- third Metal queue for background gate/down: fixed compute improved
+  (~0.0636 s/token), but local 64-token runs remained slower (~6.06 s cache-1);
+  rejected
+- CPU routing gate with preconverted FP32 weights in background: local
+  two-token steady state regressed to 0.216 s/token; rejected
+- fused sparse q/k/v projection: no fixed or 64-token improvement; reverted
+- sequential all-rows fast path in the replicated memory KV store: fixed
+  ~0.0693 s/token, but physical runs were 9.79/9.69 tok/s versus the 9.84/9.85
+  baseline; reverted
+- the restored bc0ccfa binary confirmed 9.90 tok/s, 3.43 s prefill and the
+  unchanged token stream in a final physical run
+
 Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:

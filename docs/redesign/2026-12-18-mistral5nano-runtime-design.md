@@ -962,3 +962,8 @@ deployment decision is made.
   depends only on the shortcut. Fixed compute reached 0.0703 s/token and
   paired physical decode reached 9.84–9.85 tok/s with unchanged tokens.
   Interleaved cache-16 runs were slower (9.21/8.91 tok/s); cache 1 stays.
+- 2026-12-18: round-10 attempts to move the gate/routing off the main queue
+  (background GPU gate, third Metal queue, CPU gate), fuse sparse q/k/v, and
+  add a sequential KV-read fast path did not improve real 64-token decode;
+  all were reverted. The restored 9.85 tok/s binary re-confirmed 9.90 tok/s
+  in a final physical run with unchanged tokens.
