@@ -80,14 +80,15 @@ public enum Mistral5NanoRunCommand {
         }
 
         let reader = try Mistral5NanoPackageReader(
-            rootDirectory: URL(fileURLWithPath: packageRoot), rank: rank.rawValue)
+            rootDirectory: URL(fileURLWithPath: packageRoot),
+            rank: Int(rank.rawValue))
         let geometry = try Mistral5NanoModelGeometry(reader: reader)
         let loader = Mistral5NanoModelLoader(reader: reader)
         let tokenizer = try Mistral5NanoTokenizer(reader: reader)
         let promptTokens = try tokenizer.encodeChat(messages: [
             Mistral5NanoChatMessage(role: .user, content: prompt),
         ])
-        let topLevel = try loader.loadTopLevel(rank: rank.rawValue)
+        let topLevel = try loader.loadTopLevel(rank: Int(rank.rawValue))
         let blockWeights = try loader.loadAllBlocks(geometry: geometry)
         let expertCache = loader.makeExpertCache(
             capacityPerBlock: expertCacheSlots)
@@ -130,7 +131,7 @@ public enum Mistral5NanoRunCommand {
         }
         let decodeSeconds = Date().timeIntervalSince(decodeStart)
         let report = Mistral5NanoRunReport(
-            rank: rank.rawValue,
+            rank: Int(rank.rawValue),
             promptTokens: promptTokens.count,
             prefillSeconds: prefillSeconds,
             prefillTokensPerSecond: prefillSeconds > 0
