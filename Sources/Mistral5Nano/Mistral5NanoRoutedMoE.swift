@@ -90,6 +90,23 @@ public final class Mistral5NanoRoutedMoE {
             columns: Mistral5NanoModelGeometry.hiddenSize)
     }
 
+    public func encodeDown(
+        weights: Mistral5NanoRoutedMoEWeights, input: [Float],
+        command: MTLCommandBuffer
+    ) throws -> MTLBuffer {
+        let inputBuffer = try downLinear.makeFloatBuffer(input)
+        let outputBuffer = try downLinear.makeSharedBuffer(
+            length: Mistral5NanoModelGeometry.expertLatentSize
+                * MemoryLayout<Float>.stride)
+        try downLinear.encodeGEMV(
+            weights: weights.down, inputBuffer: inputBuffer,
+            outputBuffer: outputBuffer,
+            rows: Mistral5NanoModelGeometry.expertLatentSize,
+            columns: Mistral5NanoModelGeometry.hiddenSize,
+            command: command)
+        return outputBuffer
+    }
+
     public func routeAndDown(
         weights: Mistral5NanoRoutedMoEWeights, input: [Float]
     ) throws -> (routing: Mistral5NanoRouterResult, latent: [Float]) {
@@ -113,6 +130,22 @@ public final class Mistral5NanoRoutedMoE {
                 "routed experts require \(topK) ids and weights")
         }
         let records = try routing.expertIDs.map { try recordAt($0) }
+        return try experts.forwardTopK(
+            records: records, weights: routing.weights, input: latent)
+    }
+
+    public func routedExperts(
+        latent: [Float], routing: Mistral5NanoRouterResult,
+        records: [Data]
+    ) throws -> [Float] {
+        let topK = Mistral5NanoModelGeometry.topKExperts
+        guard routing.expertIDs.count == topK,
+            records.count == topK,
+            routing.weights.count == topK
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "routed experts require \(topK) ids, weights, and records")
+        }
         return try experts.forwardTopK(
             records: records, weights: routing.weights, input: latent)
     }

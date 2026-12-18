@@ -95,6 +95,10 @@ public final class Mistral5NanoBlockExecutor {
         }
         let layer = block.block
         let prefetch = Mistral5NanoExpertPrefetch()
+        var moePrepared: (
+            routing: Mistral5NanoRouterResult,
+            prefetch: Mistral5NanoExpertPrefetch
+        )?
         let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
             [self] input, shortcut in
             if let shortcut,
@@ -103,8 +107,8 @@ public final class Mistral5NanoBlockExecutor {
             {
                 let routing = try moeFFN.routing(
                     weights: moeWeights, shortcut: shortcut)
-                prefetch.start(
-                    ids: routing.expertIDs, recordAt: expertRecordAt)
+                prefetch.start(ids: routing.expertIDs, recordAt: expertRecordAt)
+                moePrepared = (routing, prefetch)
             }
             switch weights.attention {
             case .gdp(let attentionWeights):
@@ -165,14 +169,17 @@ public final class Mistral5NanoBlockExecutor {
                     return try collectives.allReduce(
                         local, layer: layer, phase: .ffn)
                 case .moe(let moeWeights):
-                    guard let moeFFN = self.moeFFN, let shortcut else {
+                    guard let moeFFN = self.moeFFN, let shortcut,
+                        let prepared = moePrepared
+                    else {
                         throw Mistral5NanoMetalError.invalidBuffer(
-                            "MoE block requires a shortcut input")
+                            "MoE block requires a prepared shortcut input")
                     }
-                    try prefetch.wait()
+                    let records = try prepared.prefetch.wait()
                     return try moeFFN.forwardCombined(
                         ffnInput: input, shortcut: shortcut,
-                        weights: moeWeights, recordAt: expertRecordAt,
+                        weights: moeWeights,
+                        routing: prepared.routing, records: records,
                         allReduce: {
                             try collectives.allReduce(
                                 $0, layer: layer, phase: .ffn)
@@ -201,6 +208,7 @@ private final class Mistral5NanoExpertPrefetch: @unchecked Sendable {
     private let group = DispatchGroup()
     private let lock = NSLock()
     private var failure: Error?
+    private var records: [Data]?
 
     func start(
         ids: [Int], recordAt: @escaping (Int) throws -> Data
@@ -210,9 +218,14 @@ private final class Mistral5NanoExpertPrefetch: @unchecked Sendable {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             defer { group.leave() }
             do {
+                var values: [Data] = []
+                values.reserveCapacity(ids.count)
                 for id in ids {
-                    _ = try box.value(id)
+                    values.append(try box.value(id))
                 }
+                lock.lock()
+                records = values
+                lock.unlock()
             } catch {
                 lock.lock()
                 failure = error
@@ -221,13 +234,19 @@ private final class Mistral5NanoExpertPrefetch: @unchecked Sendable {
         }
     }
 
-    func wait() throws {
+    func wait() throws -> [Data] {
         group.wait()
         lock.lock()
         let error = failure
+        let values = records
         lock.unlock()
         if let error {
             throw error
         }
+        guard let values else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "expert prefetch did not produce records")
+        }
+        return values
     }
 }

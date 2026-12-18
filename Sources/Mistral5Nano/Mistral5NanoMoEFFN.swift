@@ -131,6 +131,43 @@ public final class Mistral5NanoMoEFFN {
             weights: weights)
     }
 
+    public func forwardCombined(
+        ffnInput: [Float], shortcut: [Float],
+        weights: Mistral5NanoMoEFFNWeights,
+        routing: Mistral5NanoRouterResult, records: [Data],
+        allReduce: ([Float]) throws -> [Float]
+    ) throws -> [Float] {
+        let command = try routed.makeCommandBuffer()
+        let downBuffer = try routed.encodeDown(
+            weights: weights.routed, input: shortcut, command: command)
+        let sharedBuffer = try shared.encodeForward(
+            input: ffnInput, weights: weights.shared, command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "prefetched MoE command failed")
+        }
+        let latent = readFloats(
+            downBuffer,
+            count: Mistral5NanoModelGeometry.expertLatentSize)
+        let sharedHidden = readFloats(
+            sharedBuffer, count: Mistral5NanoModelGeometry.hiddenSize)
+        let routedLatent = try routed.routedExperts(
+            latent: latent, routing: routing, records: records)
+        let combined = routedLatent + sharedHidden
+        let reduced = try allReduce(combined)
+        let latentCount = routedLatent.count
+        guard reduced.count == combined.count else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "combined MoE all-reduce changed the payload size")
+        }
+        return try finish(
+            routedLatentReduced: Array(reduced[..<latentCount]),
+            sharedHidden: Array(reduced[latentCount...]),
+            weights: weights)
+    }
+
     private func readFloats(_ buffer: MTLBuffer, count: Int) -> [Float] {
         let pointer = buffer.contents().bindMemory(
             to: Float.self, capacity: count)
