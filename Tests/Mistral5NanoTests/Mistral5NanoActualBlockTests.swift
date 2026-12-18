@@ -22,7 +22,10 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         let collectives = StubCollectives(rank: rank, worldSize: 4)
         let topLevel = try loader.loadTopLevel(rank: rank)
         let weights = try loader.loadAllBlocks(geometry: geometry)
-        let cache = loader.makeExpertCache(capacityPerBlock: 16)
+        let cacheSlots = Int(
+            ProcessInfo.processInfo.environment["MISTRAL5NANO_LOCAL_CACHE_SLOTS"]
+                ?? "16") ?? 16
+        let cache = loader.makeExpertCache(capacityPerBlock: cacheSlots)
         let fixedExperts =
             ProcessInfo.processInfo.environment["MISTRAL5NANO_LOCAL_FIXED_EXPERTS"] == "1"
         let moeBlock = try XCTUnwrap(geometry.blocks.first { block in
@@ -49,7 +52,7 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         _ = try model.forward(token: 1)
         let secondSeconds = Date().timeIntervalSince(secondStart)
         print("MISTRAL_LOCAL_ALLOC after_second=\(context.device.currentAllocatedSize)")
-        print("MISTRAL_LOCAL_TIMING fixedExperts=\(fixedExperts) first=\(firstSeconds) second=\(secondSeconds)")
+        print("MISTRAL_LOCAL_TIMING cacheSlots=\(cacheSlots) fixedExperts=\(fixedExperts) first=\(firstSeconds) second=\(secondSeconds)")
         XCTAssertGreaterThan(firstSeconds, 0)
         XCTAssertGreaterThan(secondSeconds, 0)
     }
