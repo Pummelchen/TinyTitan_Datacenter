@@ -675,6 +675,9 @@ deployment decision is made.
 - 2026-12-18: batched the mixer and shortcut wide-residual reads of MoE blocks
   into one command buffer, removing one wait per MoE block. Wide-residual and
   model parity tests pass.
+- 2026-12-18: re-ran the real full-depth probe on all four ranks after
+  wide-read batching: node1 5.22 s, node2 5.03 s, node3 4.50 s, node4
+  4.20 s; all pass.
 - 2026-12-18: indexer scores now stay in a Metal buffer through top-k
   selection. Only the selected candidate scores are copied back to CPU instead
   of transferring the full per-rank score vector twice per sparse layer.

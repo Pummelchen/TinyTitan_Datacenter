@@ -124,14 +124,14 @@ Current automated checks:
 
 Latest real 40-block + readout + LM-head probes:
 
-- node1 rank 0: 4.26 s
+- node1 rank 0: 5.22 s
 - node2 rank 1: 5.03 s
-- node3 rank 2: 4.66 s
-- node4 rank 3: 6.21 s
+- node3 rank 2: 4.50 s
+- node4 rank 3: 4.20 s
 
 These are one-token probe timings including package weight loading, not
 decode/prefill throughput measurements. These probes were run after the final
-sparse-stage fusion.
+sparse-stage fusion and wide-read batching.
 
 Other validated properties:
 
