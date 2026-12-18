@@ -385,7 +385,7 @@ public final class Mistral5NanoExpertKernel {
         pooledEntries.append(
             RecordBufferEntry(
                 address: address ?? 0, length: record.count,
-                buffer: buffer))
+                buffer: buffer, data: Data()))
         return buffer
     }
 
