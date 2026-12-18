@@ -3,6 +3,7 @@ import Metal
 import XCTest
 @testable import Mistral5Nano
 @testable import MetalBackend
+@testable import Package
 
 final class Mistral5NanoContextCapacityTests: XCTestCase {
     func testOneMillionContextDCPMapping() {
