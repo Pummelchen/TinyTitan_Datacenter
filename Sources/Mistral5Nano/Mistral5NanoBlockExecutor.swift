@@ -202,239 +202,6 @@ public final class Mistral5NanoBlockExecutor {
             attentionUpdate: attentionUpdate,
             ffnUpdate: ffnUpdate)
     }
-
-    public func forwardBatch(
-        streams: [Data], positions: [Int],
-        weights: Mistral5NanoLoadedBlockWeights,
-        collectives: Mistral5NanoCollectives,
-        expertRecordAt: @escaping Mistral5NanoExpertRecordProvider = { _ in
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "MoE expert record provider was not supplied")
-        }
-    ) throws -> [Data] {
-        guard weights.block == block.block else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "loaded block \(weights.block) does not match executor \(block.block)")
-        }
-        guard collectives.rank == rank, collectives.worldSize == worldSize else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "collective rank/world does not match block executor")
-        }
-        guard !streams.isEmpty, streams.count == positions.count else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "batch streams and positions must be nonempty and equal")
-        }
-        let count = streams.count
-        let layer = block.block
-        let hidden = Mistral5NanoModelGeometry.hiddenSize
-        let latent = Mistral5NanoModelGeometry.expertLatentSize
-        var mixerInputs: [[Float]] = []
-        var shortcutInputs: [[Float]?] = []
-        mixerInputs.reserveCapacity(count)
-        shortcutInputs.reserveCapacity(count)
-        for index in 0..<count {
-            let inputs = try decoder.readInputs(
-                streams: streams[index], attention: weights.wide.attention,
-                shortcut: weights.wide.shortcut)
-            mixerInputs.append(inputs.mixer)
-            shortcutInputs.append(inputs.shortcut)
-        }
-
-        var attentionUpdates: [[Float]] = []
-        attentionUpdates.reserveCapacity(count)
-        switch weights.attention {
-        case .gdp(let attentionWeights):
-            guard let gdpAttention else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "GDP weights loaded into a non-GDP block")
-            }
-            var flattened: [Float] = []
-            flattened.reserveCapacity(count * hidden)
-            for index in 0..<count {
-                let local = try gdpAttention.decode(
-                    input: mixerInputs[index], weights: attentionWeights)
-                flattened.append(contentsOf: local)
-            }
-            let reduced = try collectives.allReduce(
-                flattened, layer: layer, phase: .attention)
-            guard reduced.count == flattened.count else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "batched GDP attention reduction changed the payload size")
-            }
-            for index in 0..<count {
-                let base = index * hidden
-                attentionUpdates.append(
-                    Array(reduced[base..<(base + hidden)]))
-            }
-        case .sparse(let attentionWeights):
-            guard let sparseAttention else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "sparse weights loaded into a non-sparse block")
-            }
-            for index in 0..<count {
-                let position = positions[index]
-                let stage = try sparseAttention.stage(
-                    input: mixerInputs[index], position: position,
-                    topK: topK, weights: attentionWeights,
-                    allVisible: position + 1 <= topK)
-                let global: [Int]
-                let queries: [Float]
-                if position + 1 <= topK {
-                    global = Array(0...position)
-                    queries = try collectives.allGatherQueries(
-                        stage.attentionQuery)
-                } else {
-                    let gathered = try collectives.gatherSparseStage(
-                        localCandidates: stage.candidates,
-                        localQuery: stage.attentionQuery, topK: topK)
-                    global = gathered.globalTopK
-                    queries = gathered.allQueries
-                }
-                let partial = try sparseAttention.finalize(
-                    stage: stage, globalTopK: global, allQueries: queries)
-                let partials = try collectives.allGatherSparsePartials(partial)
-                let combined = try Mistral5NanoLSECombine.combine(
-                    outputs: partials.map(\.attended),
-                    lseValues: partials.map(\.lse), headDim: 256)
-                let local = try sparseAttention.applyOutputProjection(
-                    attended: combined, weights: attentionWeights)
-                attentionUpdates.append(
-                    try collectives.allReduce(
-                        local, layer: layer, phase: .attention))
-            }
-        }
-
-        guard let ffnWeights = weights.ffn else {
-            var outputs: [Data] = []
-            outputs.reserveCapacity(count)
-            for index in 0..<count {
-                outputs.append(
-                    try decoder.writeUpdate(
-                        streams: streams[index],
-                        update: attentionUpdates[index],
-                        connection: weights.wide.attention))
-            }
-            return outputs
-        }
-        guard let ffnWide = weights.wide.ffn else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "FFN weights require an FFN wide connection")
-        }
-        var afterAttentionStreams: [Data] = []
-        afterAttentionStreams.reserveCapacity(count)
-        switch ffnWeights {
-        case .dense(let denseWeights):
-            guard let denseFFN else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "dense weights loaded into a non-dense block")
-            }
-            var locals: [[Float]] = []
-            locals.reserveCapacity(count)
-            for index in 0..<count {
-                let after = try decoder.writeAttentionAndReadFFN(
-                    streams: streams[index], update: attentionUpdates[index],
-                    attention: weights.wide.attention, ffn: ffnWide)
-                afterAttentionStreams.append(after.streams)
-                locals.append(
-                    try denseFFN.forward(
-                        input: after.normed, weights: denseWeights))
-            }
-            let flattened = locals.flatMap { $0 }
-            let reduced = try collectives.allReduce(
-                flattened, layer: layer, phase: .ffn)
-            guard reduced.count == flattened.count else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "batched dense FFN reduction changed the payload size")
-            }
-            var outputs: [Data] = []
-            outputs.reserveCapacity(count)
-            for index in 0..<count {
-                let base = index * hidden
-                outputs.append(
-                    try decoder.writeUpdate(
-                        streams: afterAttentionStreams[index],
-                        update: Array(reduced[base..<(base + hidden)]),
-                        connection: ffnWide))
-            }
-            return outputs
-        case .moe(let moeWeights):
-            guard let moeFFN else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "MoE weights loaded into a non-MoE block")
-            }
-            var ffnInputs: [[Float]] = []
-            var ffnShortcuts: [[Float]] = []
-            var routings: [Mistral5NanoRouterResult] = []
-            var uniqueIDs: [Int] = []
-            var seen = Set<Int>()
-            ffnInputs.reserveCapacity(count)
-            ffnShortcuts.reserveCapacity(count)
-            routings.reserveCapacity(count)
-            for index in 0..<count {
-                guard let shortcut = shortcutInputs[index] else {
-                    throw Mistral5NanoMetalError.invalidBuffer(
-                        "MoE block requires a shortcut input")
-                }
-                let after = try decoder.writeAttentionAndReadFFN(
-                    streams: streams[index], update: attentionUpdates[index],
-                    attention: weights.wide.attention, ffn: ffnWide)
-                afterAttentionStreams.append(after.streams)
-                ffnInputs.append(after.normed)
-                ffnShortcuts.append(shortcut)
-                let routing = try moeFFN.routing(
-                    weights: moeWeights, shortcut: shortcut)
-                routings.append(routing)
-                for expert in routing.expertIDs where seen.insert(expert).inserted {
-                    uniqueIDs.append(expert)
-                }
-            }
-            let prefetch = Mistral5NanoExpertPrefetch(workerLimit: 4)
-            prefetch.start(ids: uniqueIDs, recordAt: expertRecordAt)
-            let uniqueRecords = try prefetch.wait()
-            var recordsByExpert: [Int: Data] = [:]
-            recordsByExpert.reserveCapacity(uniqueIDs.count)
-            for (expert, record) in zip(uniqueIDs, uniqueRecords) {
-                recordsByExpert[expert] = record
-            }
-            let combinedCount = latent + hidden
-            var flattened: [Float] = []
-            flattened.reserveCapacity(count * combinedCount)
-            for index in 0..<count {
-                let records = routings[index].expertIDs.map { expert in
-                    recordsByExpert[expert]!
-                }
-                let local = try moeFFN.local(
-                    ffnInput: ffnInputs[index],
-                    shortcut: ffnShortcuts[index],
-                    weights: moeWeights, routing: routings[index],
-                    records: records)
-                flattened.append(contentsOf: local.routedLatent)
-                flattened.append(contentsOf: local.sharedHidden)
-            }
-            let reduced = try collectives.allReduce(
-                flattened, layer: layer, phase: .ffn)
-            guard reduced.count == flattened.count else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "batched MoE reduction changed the payload size")
-            }
-            var outputs: [Data] = []
-            outputs.reserveCapacity(count)
-            for index in 0..<count {
-                let base = index * combinedCount
-                let routed = Array(reduced[base..<(base + latent)])
-                let shared = Array(
-                    reduced[(base + latent)..<(base + combinedCount)])
-                let update = try moeFFN.finish(
-                    routedLatentReduced: routed, sharedHidden: shared,
-                    weights: moeWeights)
-                outputs.append(
-                    try decoder.writeUpdate(
-                        streams: afterAttentionStreams[index],
-                        update: update, connection: ffnWide))
-            }
-            return outputs
-        }
-    }
 }
 
 private final class Mistral5NanoExpertPrefetch: @unchecked Sendable {
@@ -468,16 +235,8 @@ private final class Mistral5NanoExpertPrefetch: @unchecked Sendable {
 
     private let group = DispatchGroup()
     private let lock = NSLock()
-    private let workerLimit: Int
     private var failure: Error?
     private var records: [Data]?
-
-    init(workerLimit: Int? = nil) {
-        let configured = workerLimit ?? Int(
-            ProcessInfo.processInfo.environment[
-                "MISTRAL5NANO_PREFETCH_WORKERS"] ?? "4") ?? 4
-        self.workerLimit = max(1, configured)
-    }
 
     func start(
         ids: [Int], recordAt: @escaping (Int) throws -> Data
@@ -487,6 +246,10 @@ private final class Mistral5NanoExpertPrefetch: @unchecked Sendable {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             defer { group.leave() }
             let results = ReadResults(count: ids.count)
+            let workerLimit = max(
+                1,
+                Int(ProcessInfo.processInfo.environment[
+                    "MISTRAL5NANO_PREFETCH_WORKERS"] ?? "4") ?? 4)
             let workers = DispatchSemaphore(value: workerLimit)
             DispatchQueue.concurrentPerform(iterations: ids.count) { index in
                 workers.wait()
