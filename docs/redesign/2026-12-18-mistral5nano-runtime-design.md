@@ -706,6 +706,14 @@ deployment decision is made.
   three sparse-attention projections, and the indexer key + weight projections.
   Batched results match individual GEMVs; existing GDP and sparse CPU parity
   tests pass.
+- 2026-12-18: fused indexer preparation. The hidden LayerNorm, query
+  projection, key projection, and weight projection now share one command
+  buffer; the existing BF16 rounding before key normalization is preserved.
+  Indexer CPU parity, LayerNorm, and memory/file-backed DCP integration tests
+  pass.
+- 2026-12-18: all four node packages are now complete. The real 40-block +
+  readout + LM-head probe passes on node3 rank 2 as well (6.3 s), completing
+  four-rank coverage; all four ranks have produced 65,536 finite local logits.
 - 2026-12-18: fused dense and shared clamped-FFN execution: W1 GEMV, clamped
   activation, and W2 GEMV now share one command buffer and one wait. This
   removes two waits per dense/shared FFN layer. Activation and CPU parity tests
