@@ -754,6 +754,9 @@ deployment decision is made.
   projection, indexer query/key/weight preparation, and owner key
   normalization instead of separate projection and indexer waits. Memory and
   file-backed DCP integration, model, and node1 real-depth probes pass.
+- 2026-12-18: validated the non-greedy sampling path over the in-process ring
+  with the new 4 MiB transport capacity: all-gathering 65,536 logits per rank
+  (1 MiB local payload) returns the correct four-rank order and values.
 - 2026-12-18: fused dense and shared clamped-FFN execution: W1 GEMV, clamped
   activation, and W2 GEMV now share one command buffer and one wait. This
   removes two waits per dense/shared FFN layer. Activation and CPU parity tests
