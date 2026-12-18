@@ -103,8 +103,23 @@ public final class Mistral5NanoIndexer {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "indexer key cache has \(keyCacheBF16.count) bytes, expected \(keyCount * 256)")
         }
+        return try scores(
+            query: query, weights: weights,
+            keyBuffer: makeBuffer(keyCacheBF16), keyCount: keyCount)
+    }
+
+    public func scores(
+        query: [Float], weights: [Float],
+        keyBuffer: MTLBuffer, keyCount: Int
+    ) throws -> [Float] {
+        guard query.count == 512, weights.count == 4, keyCount > 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer("invalid indexer score inputs")
+        }
+        guard keyBuffer.length >= keyCount * 128 * 2 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "indexer key buffer is smaller than keyCount")
+        }
         let queryBuffer = makeBuffer(query)
-        let keysBuffer = makeBuffer(keyCacheBF16)
         let weightsBuffer = makeBuffer(weights)
         guard let scoresBuffer = context.device.makeBuffer(
             length: keyCount * MemoryLayout<Float>.stride,
@@ -117,7 +132,7 @@ public final class Mistral5NanoIndexer {
         var count = UInt32(keyCount)
         encoder.setComputePipelineState(scorePipeline)
         encoder.setBuffer(queryBuffer, offset: 0, index: 0)
-        encoder.setBuffer(keysBuffer, offset: 0, index: 1)
+        encoder.setBuffer(keyBuffer, offset: 0, index: 1)
         encoder.setBuffer(weightsBuffer, offset: 0, index: 2)
         encoder.setBuffer(scoresBuffer, offset: 0, index: 3)
         encoder.setBytes(&count, length: 4, index: 4)
@@ -204,6 +219,35 @@ public final class Mistral5NanoIndexer {
         let scoreValues = try scores(
             query: query, weights: weights,
             keyCacheBF16: keyCacheBF16, keyCount: keyCount)
+        return try candidates(
+            scores: scoreValues, keyCount: keyCount, topK: topK,
+            rank: rank, worldSize: worldSize)
+    }
+
+    public func localCandidates(
+        query: [Float], weights: [Float],
+        keyBuffer: MTLBuffer, keyCount: Int, topK: Int,
+        rank: Int, worldSize: Int = Mistral5NanoDCP.worldSize
+    ) throws -> [Mistral5NanoIndexerCandidate] {
+        guard rank >= 0, rank < worldSize else {
+            throw Mistral5NanoMetalError.invalidBuffer("invalid DCP rank")
+        }
+        guard topK > 0, keyCount >= 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer("invalid DCP candidate budget")
+        }
+        if keyCount == 0 { return [] }
+        let scoreValues = try scores(
+            query: query, weights: weights,
+            keyBuffer: keyBuffer, keyCount: keyCount)
+        return try candidates(
+            scores: scoreValues, keyCount: keyCount, topK: topK,
+            rank: rank, worldSize: worldSize)
+    }
+
+    private func candidates(
+        scores scoreValues: [Float], keyCount: Int, topK: Int,
+        rank: Int, worldSize: Int
+    ) throws -> [Mistral5NanoIndexerCandidate] {
         let budget = min(topK, keyCount)
         let selected = try selectTopK(
             scores: scoreValues, keyCount: keyCount, topK: budget)

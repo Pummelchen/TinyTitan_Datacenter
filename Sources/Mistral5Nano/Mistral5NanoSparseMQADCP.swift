@@ -19,27 +19,39 @@ public final class Mistral5NanoSparseMQADCP {
     public let worldSize: Int
     private let indexer: Mistral5NanoIndexer
     private let attention: Mistral5NanoSparseAttention
-    private var indexerKeyCache = Data()
+    private let indexerKeys: Mistral5NanoIndexerKeyStorage
     private var localKeyCount = 0
     private var nextPosition = 0
 
     public init(
         rank: Int, worldSize: Int = Mistral5NanoDCP.worldSize,
         context: MetalContext? = nil,
-        kvStorage: (any Mistral5NanoKVCacheStorage)? = nil
+        kvStorage: (any Mistral5NanoKVCacheStorage)? = nil,
+        maxIndexerRows: Int? = nil
     ) throws {
         guard rank >= 0, rank < worldSize else {
             throw Mistral5NanoMetalError.invalidBuffer("invalid DCP rank")
         }
+        let resolved: MetalContext
+        if let context {
+            resolved = context
+        } else {
+            resolved = try MetalContext()
+        }
         self.rank = rank
         self.worldSize = worldSize
-        self.indexer = try Mistral5NanoIndexer(context: context)
+        self.indexer = try Mistral5NanoIndexer(context: resolved)
         self.attention = try Mistral5NanoSparseAttention(
-            context: context, kvStorage: kvStorage)
+            context: resolved, kvStorage: kvStorage)
+        self.indexerKeys = try Mistral5NanoIndexerKeyStorage(
+            device: resolved.device,
+            maximumRows: maxIndexerRows
+                ?? (Mistral5NanoModelGeometry.contextLength / worldSize),
+            initialCapacity: 1024)
     }
 
     public func reset() {
-        indexerKeyCache = Data()
+        indexerKeys.reset()
         localKeyCount = 0
         nextPosition = 0
         attention.reset()
@@ -70,14 +82,14 @@ public final class Mistral5NanoSparseMQADCP {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "DCP local index sequence is inconsistent")
             }
-            appendIndexerKey(prepared.key)
+            try indexerKeys.append(prepared.key)
             localKeyCount += 1
             try attention.appendKeyValue(
                 key: projection.key, value: projection.value)
         }
         let candidates = try indexer.localCandidates(
             query: prepared.query, weights: prepared.weights,
-            keyCacheBF16: indexerKeyCache, keyCount: localKeyCount,
+            keyBuffer: indexerKeys.bf16Buffer, keyCount: indexerKeys.count,
             topK: topK, rank: rank, worldSize: worldSize)
         return Mistral5NanoSparseMQADCPStage(
             position: position, attentionQuery: projection.query,
@@ -112,8 +124,4 @@ public final class Mistral5NanoSparseMQADCP {
             weights: weights.attention)
     }
 
-    private func appendIndexerKey(_ key: [Float]) {
-        let bits = key.map { BF16.fromFloat($0) }
-        bits.withUnsafeBytes { indexerKeyCache.append(contentsOf: $0) }
-    }
 }
