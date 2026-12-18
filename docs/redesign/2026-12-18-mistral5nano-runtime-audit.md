@@ -149,6 +149,8 @@ Other validated properties:
 - 1M-context DCP row mapping at position 1,048,575 and GPU BF16 indexer-key
   packing
 - model prefill/advance context-limit guards
+- all four node packages match the source split by SHA-256 for trunk,
+  experts, MTP, and manifest files
 
 ## 7. Open gates
 
