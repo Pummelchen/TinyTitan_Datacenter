@@ -366,6 +366,17 @@ Round-15 rejected experiments:
 - the data points to fetch/scheduling overhead per distinct record, not the
   GPU load pattern alone; the verified 9.85 tok/s path remains
 
+Scope-1 private-GPU expert-hierarchy experiments (authorized 2026-12-18):
+
+- staging shared records and blitting every call into private MTLBuffers:
+  local two-token steady state 0.295 s/token (from ~0.17 s); rejected
+- caching private record tiles keyed by record so only misses copy/blit:
+  local two-token steady state 0.198 s/token and 8.52 s for the 64-token
+  extra time, versus ~5.56 s cache-16 baseline; rejected
+- direct MTLIO into private buffers and a ring transport/scheduling redesign
+  remain the two untried architectural paths. Current ring cost is ~10 ms per
+  token across ~73 allreduces (~0.14 ms each).
+
 Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:
