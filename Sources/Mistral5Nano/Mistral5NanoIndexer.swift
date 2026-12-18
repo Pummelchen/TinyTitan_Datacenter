@@ -72,11 +72,28 @@ public final class Mistral5NanoIndexer {
     public func prepare(
         hidden: [Float], weights: Mistral5NanoIndexerWeights
     ) throws -> Mistral5NanoIndexerPreparation {
+        let command = try linear.makeCommandBuffer()
+        let buffers = try encodePrepare(
+            hidden: hidden, weights: weights, command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "indexer prepare command failed")
+        }
+        return readPreparation(
+            query: buffers.query, key: buffers.key,
+            weights: buffers.weights)
+    }
+
+    public func encodePrepare(
+        hidden: [Float], weights: Mistral5NanoIndexerWeights,
+        command: MTLCommandBuffer
+    ) throws -> (query: MTLBuffer, key: MTLBuffer, weights: MTLBuffer) {
         guard hidden.count == Mistral5NanoModelGeometry.hiddenSize else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "indexer input must have 3072 elements")
         }
-        let command = try linear.makeCommandBuffer()
         let hiddenBuffer = try linear.makeFloatBuffer(hidden)
         let normalizedBuffer = try layerNorm.encodeNorm(
             inputBuffer: hiddenBuffer, dimension: hidden.count,
@@ -121,29 +138,42 @@ public final class Mistral5NanoIndexer {
             weightBF16: weights.kNormWeight,
             biasBF16: weights.kNormBias, eps: 1e-6,
             command: command)
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "indexer prepare command failed")
-        }
-        let query = readFloats(queryRoundedBuffer, count: 512)
-        let normalizedKey = readFloats(normalizedKeyBuffer, count: 128)
-        let rawWeights = readFloats(weightsRoundedBuffer, count: 4)
+        return (queryRoundedBuffer, normalizedKeyBuffer, weightsRoundedBuffer)
+    }
+
+    public func readPreparation(
+        query: MTLBuffer, key: MTLBuffer, weights: MTLBuffer
+    ) -> Mistral5NanoIndexerPreparation {
         let scale = Float(1.0 / (128.0 * 4.0).squareRoot())
         return Mistral5NanoIndexerPreparation(
-            query: query, key: normalizedKey,
-            weights: rawWeights.map { $0 * scale })
+            query: readFloats(query, count: 512),
+            key: readFloats(key, count: 128),
+            weights: readFloats(weights, count: 4).map { $0 * scale })
     }
 
     public func prepareKey(
         hidden: [Float], weights: Mistral5NanoIndexerWeights
     ) throws -> [Float] {
+        let command = try linear.makeCommandBuffer()
+        let buffer = try encodeKey(
+            hidden: hidden, weights: weights, command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "indexer key command failed")
+        }
+        return readFloats(buffer, count: 128)
+    }
+
+    public func encodeKey(
+        hidden: [Float], weights: Mistral5NanoIndexerWeights,
+        command: MTLCommandBuffer
+    ) throws -> MTLBuffer {
         guard hidden.count == Mistral5NanoModelGeometry.hiddenSize else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "indexer input must have 3072 elements")
         }
-        let command = try linear.makeCommandBuffer()
         let hiddenBuffer = try linear.makeFloatBuffer(hidden)
         let keyBuffer = try linear.makeSharedBuffer(
             length: 128 * MemoryLayout<Float>.stride)
@@ -161,13 +191,11 @@ public final class Mistral5NanoIndexer {
             weightBF16: weights.kNormWeight,
             biasBF16: weights.kNormBias, eps: 1e-6,
             command: command)
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "indexer key command failed")
-        }
-        return readFloats(normalizedKeyBuffer, count: 128)
+        return normalizedKeyBuffer
+    }
+
+    public func readKey(_ buffer: MTLBuffer) -> [Float] {
+        readFloats(buffer, count: 128)
     }
 
     public func scores(

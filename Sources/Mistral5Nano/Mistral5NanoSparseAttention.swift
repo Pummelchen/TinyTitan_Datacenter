@@ -95,17 +95,56 @@ public final class Mistral5NanoSparseAttention {
     public func project(
         input: [Float], weights: Mistral5NanoSparseAttentionWeights
     ) throws -> Mistral5NanoSparseProjection {
+        let command = try linear.makeCommandBuffer()
+        let buffers = try encodeProject(
+            input: input, weights: weights, command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "sparse projection command failed")
+        }
+        return finalizeProjection(
+            query: buffers.query, key: buffers.key, value: buffers.value)
+    }
+
+    public func encodeProject(
+        input: [Float], weights: Mistral5NanoSparseAttentionWeights,
+        command: MTLCommandBuffer
+    ) throws -> (query: MTLBuffer, key: MTLBuffer, value: MTLBuffer) {
         let hidden = Mistral5NanoModelGeometry.hiddenSize
         guard input.count == hidden else {
             throw Mistral5NanoMetalError.invalidBuffer("sparse attention input must be 3072")
         }
-        let projections = try linear.gemvBatch(
-            weights: [weights.wq, weights.wk, weights.wv],
-            input: input, rows: [1024, 256, 256])
-        let q = roundToBF16(projections[0])
-        let k = roundToBF16(projections[1])
-        let v = roundToBF16(projections[2])
-        return Mistral5NanoSparseProjection(query: q, key: k, value: v)
+        let inputBuffer = try linear.makeFloatBuffer(input)
+        let queryBuffer = try linear.makeSharedBuffer(
+            length: 1024 * MemoryLayout<Float>.stride)
+        let keyBuffer = try linear.makeSharedBuffer(
+            length: 256 * MemoryLayout<Float>.stride)
+        let valueBuffer = try linear.makeSharedBuffer(
+            length: 256 * MemoryLayout<Float>.stride)
+        try linear.encodeGEMV(
+            weights: weights.wq, inputBuffer: inputBuffer,
+            outputBuffer: queryBuffer, rows: 1024, columns: hidden,
+            command: command)
+        try linear.encodeGEMV(
+            weights: weights.wk, inputBuffer: inputBuffer,
+            outputBuffer: keyBuffer, rows: 256, columns: hidden,
+            command: command)
+        try linear.encodeGEMV(
+            weights: weights.wv, inputBuffer: inputBuffer,
+            outputBuffer: valueBuffer, rows: 256, columns: hidden,
+            command: command)
+        return (queryBuffer, keyBuffer, valueBuffer)
+    }
+
+    public func finalizeProjection(
+        query: MTLBuffer, key: MTLBuffer, value: MTLBuffer
+    ) -> Mistral5NanoSparseProjection {
+        Mistral5NanoSparseProjection(
+            query: roundToBF16(readFloats(query, count: 1024)),
+            key: roundToBF16(readFloats(key, count: 256)),
+            value: roundToBF16(readFloats(value, count: 256)))
     }
 
     public func appendKeyValue(
@@ -239,6 +278,12 @@ public final class Mistral5NanoSparseAttention {
 
     private func roundToBF16(_ values: [Float]) -> [Float] {
         values.map { BF16.toFloat(BF16.fromFloat($0)) }
+    }
+
+    private func readFloats(_ buffer: MTLBuffer, count: Int) -> [Float] {
+        let pointer = buffer.contents().bindMemory(
+            to: Float.self, capacity: count)
+        return Array(UnsafeBufferPointer(start: pointer, count: count))
     }
 
     private func bf16Data(_ values: [Float]) -> Data {

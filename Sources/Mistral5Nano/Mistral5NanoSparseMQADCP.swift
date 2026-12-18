@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import MetalBackend
 import Package
 
@@ -20,6 +21,7 @@ public final class Mistral5NanoSparseMQADCP {
     private let indexer: Mistral5NanoIndexer
     private let attention: Mistral5NanoSparseAttention
     private let indexerKeys: Mistral5NanoIndexerKeyStorage
+    private let commandQueue: MTLCommandQueue
     private var localKeyCount = 0
     private var nextPosition = 0
 
@@ -48,6 +50,7 @@ public final class Mistral5NanoSparseMQADCP {
             maximumRows: maxIndexerRows
                 ?? (Mistral5NanoModelGeometry.contextLength / worldSize),
             initialCapacity: 1024)
+        self.commandQueue = resolved.commandQueue
     }
 
     public func reset() {
@@ -70,31 +73,49 @@ public final class Mistral5NanoSparseMQADCP {
             throw Mistral5NanoMetalError.invalidBuffer("DCP sparse-MQA top-k must be positive")
         }
         nextPosition += 1
-        let projection = try attention.project(
-            input: input, weights: weights.attention)
-        let prepared: Mistral5NanoIndexerPreparation?
-        if allVisible {
-            prepared = nil
-        } else {
-            prepared = try indexer.prepare(
-                hidden: input, weights: weights.indexer)
+        guard let command = commandQueue.makeCommandBuffer() else {
+            throw Mistral5NanoMetalError.commandFailed(
+                "cannot create sparse stage command")
         }
-        if Mistral5NanoDCP.owns(
+        let projectionBuffers = try attention.encodeProject(
+            input: input, weights: weights.attention, command: command)
+        let preparedBuffers = allVisible
+            ? nil
+            : try indexer.encodePrepare(
+                hidden: input, weights: weights.indexer, command: command)
+        let owns = Mistral5NanoDCP.owns(
             position: position, rank: rank, worldSize: worldSize)
-        {
+        var keyBuffer: MTLBuffer?
+        if owns {
+            if let preparedKey = preparedBuffers?.key {
+                keyBuffer = preparedKey
+            } else {
+                keyBuffer = try indexer.encodeKey(
+                    hidden: input, weights: weights.indexer, command: command)
+            }
+        }
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "sparse stage command failed")
+        }
+        let projection = attention.finalizeProjection(
+            query: projectionBuffers.query,
+            key: projectionBuffers.key,
+            value: projectionBuffers.value)
+        let prepared = preparedBuffers.map {
+            indexer.readPreparation(
+                query: $0.query, key: $0.key, weights: $0.weights)
+        }
+        if owns {
             let expectedLocalIndex = Mistral5NanoDCP.localIndex(
                 of: position, worldSize: worldSize)
             guard expectedLocalIndex == localKeyCount else {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "DCP local index sequence is inconsistent")
             }
-            let key: [Float]
-            if let prepared {
-                key = prepared.key
-            } else {
-                key = try indexer.prepareKey(
-                    hidden: input, weights: weights.indexer)
-            }
+            let key = prepared?.key ?? indexer.readKey(keyBuffer!)
             try indexerKeys.append(key)
             localKeyCount += 1
             try attention.appendKeyValue(
