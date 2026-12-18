@@ -13,6 +13,55 @@ final class Mistral5NanoBlockLoaderTests: XCTestCase {
         try verify(block: sparseBlock)
     }
 
+    func testActualNodePackageWhenAvailable() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let rootPath = environment["MISTRAL5NANO_PACKAGE_ROOT"],
+            let rankValue = environment["MISTRAL5NANO_RANK"],
+            let rank = Int(rankValue)
+        else {
+            throw XCTSkip("set MISTRAL5NANO_PACKAGE_ROOT and MISTRAL5NANO_RANK")
+        }
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: URL(fileURLWithPath: rootPath), rank: rank)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let loader = Mistral5NanoBlockLoader(reader: reader)
+
+        let denseBlock = try loader.load(block: geometry.blocks[0])
+        guard case .gdp(let gdp) = denseBlock.attention,
+            case .dense(let dense) = denseBlock.ffn
+        else {
+            return XCTFail("block 0 did not load as GDP + dense")
+        }
+        XCTAssertEqual(gdp.wq.count, 768 * 3072 * 2)
+        XCTAssertEqual(gdp.wk.count, 2304 * 3072 * 2)
+        XCTAssertEqual(gdp.wv.count, 1152 * 3072 * 2)
+        XCTAssertEqual(gdp.wo.count, 3072 * 384 * 2)
+        XCTAssertEqual(gdp.qConv.count, 768 * 4 * 2)
+        XCTAssertEqual(dense.w1.count, 3072 * 3072 * 2)
+        XCTAssertEqual(dense.w2.count, 3072 * 3072 * 2)
+
+        let sparseBlock = try loader.load(block: geometry.blocks[3])
+        guard case .sparse(let sparse) = sparseBlock.attention,
+            case .moe(let moe) = sparseBlock.ffn
+        else {
+            return XCTFail("block 3 did not load as sparse MQA + MoE")
+        }
+        XCTAssertEqual(sparse.attention.wq.count, 1024 * 3072 * 2)
+        XCTAssertEqual(sparse.indexer.wqB.count, 512 * 3072 * 2)
+        XCTAssertEqual(sparse.indexer.wk.count, 128 * 3072 * 2)
+        XCTAssertEqual(moe.routed.gate.count, 512 * 3072 * 2)
+        XCTAssertEqual(moe.routed.routerBiases.count, 512)
+        XCTAssertEqual(moe.routed.down.count, 768 * 3072 * 2)
+        XCTAssertEqual(moe.shared.w1.count, 1024 * 3072 * 2)
+        XCTAssertEqual(moe.shared.w2.count, 3072 * 1024 * 2)
+
+        if environment["MISTRAL5NANO_LOAD_ALL_BLOCKS"] == "1" {
+            for block in geometry.blocks where block.block > 3 {
+                _ = try loader.load(block: block)
+            }
+        }
+    }
+
     private func verify(block: Mistral5NanoModelGeometry.Block) throws {
         let names = Mistral5NanoTensorCatalog.blockNames(for: block)
         var entries: [String: Data] = [:]
