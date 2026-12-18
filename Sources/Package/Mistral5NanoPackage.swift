@@ -782,7 +782,7 @@ public struct Mistral5NanoPackageReader: Sendable {
                 "cannot open \(url.path): \(error)")
         }
         defer { try? handle.close() }
-        let pageSize = getpagesize()
+        let pageSize = Int(getpagesize())
         let allocation = ((count + pageSize - 1) / pageSize) * pageSize
         var raw: UnsafeMutableRawPointer?
         guard posix_memalign(&raw, pageSize, allocation) == 0,

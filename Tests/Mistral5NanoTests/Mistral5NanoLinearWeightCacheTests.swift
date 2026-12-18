@@ -12,7 +12,7 @@ final class Mistral5NanoLinearWeightCacheTests: XCTestCase {
         let rows = 64
         let columns = 256
         let byteCount = rows * columns * 2
-        let pageSize = getpagesize()
+        let pageSize = Int(getpagesize())
         XCTAssertEqual(byteCount % pageSize, 0)
         let bits = (0..<(rows * columns)).map { index in
             BF16.fromFloat(Float((index * 13) % 101 - 50) / 100)

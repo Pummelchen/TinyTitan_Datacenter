@@ -78,7 +78,7 @@ public final class Mistral5NanoBF16LinearKernel {
     }
 
     private func weightBuffer(_ weights: Data) throws -> MTLBuffer {
-        let pageSize = getpagesize()
+        let pageSize = Int(getpagesize())
         let address = weights.withUnsafeBytes {
             $0.baseAddress.map { Int(bitPattern: $0) }
         }
