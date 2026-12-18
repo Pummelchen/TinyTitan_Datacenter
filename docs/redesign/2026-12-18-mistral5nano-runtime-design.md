@@ -596,3 +596,8 @@ deployment decision is made.
   Indexer key caches remain in RAM per the design. File-backed and memory
   attention outputs match in tests, and the sparse+MoE block executor runs
   against a file-backed cache.
+- 2026-12-18: added `Mistral5NanoExpertRecordCache`, a per-block LRU cache for
+  routed-expert records, plus a `Mistral5NanoModelLoader.makeExpertCache`
+  convenience wired to `readExpertRecord`. This avoids re-reading the same
+  ~835 KB MXFP4 record on every token while keeping cache memory bounded per
+  block. Eviction, hit/miss, per-block isolation, and clear behavior are tested.
