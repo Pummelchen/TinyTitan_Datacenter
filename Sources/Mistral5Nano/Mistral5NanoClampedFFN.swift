@@ -39,20 +39,13 @@ public final class Mistral5NanoClampedReLU2Kernel {
         guard let outputBuffer = device.makeBuffer(
             length: input.count * MemoryLayout<Float>.stride,
             options: .storageModeShared),
-            let command = queue.makeCommandBuffer(),
-            let encoder = command.makeComputeCommandEncoder()
+            let command = queue.makeCommandBuffer()
         else {
             throw Mistral5NanoMetalError.invalidBuffer("cannot allocate activation buffers")
         }
-        var count = UInt32(input.count)
-        encoder.setComputePipelineState(pipeline)
-        encoder.setBuffer(inputBuffer, offset: 0, index: 0)
-        encoder.setBuffer(outputBuffer, offset: 0, index: 1)
-        encoder.setBytes(&count, length: 4, index: 2)
-        encoder.dispatchThreadgroups(
-            MTLSize(width: (input.count + 63) / 64, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
-        encoder.endEncoding()
+        try encode(
+            input: inputBuffer, output: outputBuffer,
+            count: input.count, command: command)
         command.commit()
         command.waitUntilCompleted()
         guard command.status == .completed else {
@@ -62,6 +55,29 @@ public final class Mistral5NanoClampedReLU2Kernel {
         let pointer = outputBuffer.contents().bindMemory(
             to: Float.self, capacity: input.count)
         return Array(UnsafeBufferPointer(start: pointer, count: input.count))
+    }
+
+    public func encode(
+        input: MTLBuffer, output: MTLBuffer, count: Int,
+        command: MTLCommandBuffer
+    ) throws {
+        guard count > 0,
+            input.length >= count * MemoryLayout<Float>.stride,
+            output.length >= count * MemoryLayout<Float>.stride,
+            let encoder = command.makeComputeCommandEncoder()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "invalid activation encode inputs")
+        }
+        var countValue = UInt32(count)
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(input, offset: 0, index: 0)
+        encoder.setBuffer(output, offset: 0, index: 1)
+        encoder.setBytes(&countValue, length: 4, index: 2)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (count + 63) / 64, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        encoder.endEncoding()
     }
 
     private func makeBuffer(_ values: [Float]) -> MTLBuffer {
@@ -123,14 +139,40 @@ public final class Mistral5NanoClampedFFN {
     public func forward(
         input: [Float], weights: Mistral5NanoClampedFFNWeights
     ) throws -> [Float] {
-        let intermediate = try linear.gemv(
-            weights: weights.w1, input: input,
-            rows: weights.localIntermediateSize,
-            columns: Mistral5NanoModelGeometry.hiddenSize)
-        let activated = try activation.apply(intermediate)
-        return try linear.gemv(
-            weights: weights.w2, input: activated,
-            rows: Mistral5NanoModelGeometry.hiddenSize,
-            columns: weights.localIntermediateSize)
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        guard input.count == hidden, weights.localIntermediateSize > 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "invalid clamped FFN input shape")
+        }
+        let command = try linear.makeCommandBuffer()
+        let inputBuffer = try linear.makeFloatBuffer(input)
+        let intermediateBuffer = try linear.makeSharedBuffer(
+            length: weights.localIntermediateSize * MemoryLayout<Float>.stride)
+        let activatedBuffer = try linear.makeSharedBuffer(
+            length: weights.localIntermediateSize * MemoryLayout<Float>.stride)
+        let outputBuffer = try linear.makeSharedBuffer(
+            length: hidden * MemoryLayout<Float>.stride)
+        try linear.encodeGEMV(
+            weights: weights.w1, inputBuffer: inputBuffer,
+            outputBuffer: intermediateBuffer,
+            rows: weights.localIntermediateSize, columns: hidden,
+            command: command)
+        try activation.encode(
+            input: intermediateBuffer, output: activatedBuffer,
+            count: weights.localIntermediateSize, command: command)
+        try linear.encodeGEMV(
+            weights: weights.w2, inputBuffer: activatedBuffer,
+            outputBuffer: outputBuffer,
+            rows: hidden, columns: weights.localIntermediateSize,
+            command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "clamped FFN command failed")
+        }
+        let pointer = outputBuffer.contents().bindMemory(
+            to: Float.self, capacity: hidden)
+        return Array(UnsafeBufferPointer(start: pointer, count: hidden))
     }
 }

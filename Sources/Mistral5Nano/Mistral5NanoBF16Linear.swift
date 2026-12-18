@@ -130,6 +130,58 @@ public final class Mistral5NanoBF16LinearKernel {
         }
     }
 
+    public func makeCommandBuffer() throws -> MTLCommandBuffer {
+        guard let command = context.commandQueue.makeCommandBuffer() else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate BF16 command buffer")
+        }
+        return command
+    }
+
+    public func makeFloatBuffer(_ values: [Float]) throws -> MTLBuffer {
+        guard let buffer = context.device.makeBuffer(
+            bytes: values, length: values.count * MemoryLayout<Float>.stride,
+            options: .storageModeShared)
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate BF16 float buffer")
+        }
+        return buffer
+    }
+
+    public func makeSharedBuffer(length: Int) throws -> MTLBuffer {
+        guard let buffer = context.device.makeBuffer(
+            length: max(16, length), options: .storageModeShared)
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate BF16 shared buffer")
+        }
+        return buffer
+    }
+
+    public func encodeGEMV(
+        weights: Data, inputBuffer: MTLBuffer, outputBuffer: MTLBuffer,
+        rows: Int, columns: Int, command: MTLCommandBuffer
+    ) throws {
+        guard rows > 0, columns > 0,
+            weights.count == rows * columns * MemoryLayout<UInt16>.stride,
+            inputBuffer.length >= columns * MemoryLayout<Float>.stride,
+            outputBuffer.length >= rows * MemoryLayout<Float>.stride
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "invalid encoded BF16 GEMV shape")
+        }
+        let weightBuffer = try weightBuffer(weights)
+        do {
+            try MetalOps.encodeBF16GEMV(
+                context: context, commandBuffer: command,
+                weights: weightBuffer, x: inputBuffer, y: outputBuffer,
+                rows: rows, cols: columns)
+        } catch {
+            throw Mistral5NanoMetalError.commandFailed("\(error)")
+        }
+    }
+
     private func makeBuffer(_ data: Data) -> MTLBuffer {
         data.withUnsafeBytes { raw in
             context.device.makeBuffer(
