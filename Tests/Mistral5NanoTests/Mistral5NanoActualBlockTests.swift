@@ -443,6 +443,45 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         XCTAssertEqual(cachedLogits, directLogits)
     }
 
+    func testActualOneMillionPositionDecodeWhenAvailable() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
+            let rankValue = environment["MISTRAL5NANO_RANK"],
+            let rank = Int(rankValue)
+        else {
+            throw XCTSkip("set MISTRAL5NANO_PACKAGE_ROOT and MISTRAL5NANO_RANK")
+        }
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: URL(fileURLWithPath: root), rank: rank)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let loader = try Mistral5NanoModelLoader(reader: reader)
+        let context = try MetalContext()
+        let collectives = StubCollectives(rank: rank, worldSize: 4)
+        let topLevel = try loader.loadTopLevel(rank: rank)
+        let weights = try loader.loadAllBlocks(geometry: geometry)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try Mistral5NanoModel(
+            blocks: geometry.blocks, weights: weights, topLevel: topLevel,
+            collectives: collectives, context: context,
+            kvCacheDirectory: directory)
+        let position = Mistral5NanoModelGeometry.contextLength - 1
+        try model.seedContextForAudit(position: position)
+        let seededResident = auditResidentBytes()
+        let start = Date()
+        let token = try model.forwardGreedy(token: 0)
+        let seconds = Date().timeIntervalSince(start)
+        let finalResident = auditResidentBytes()
+        print(
+            "MISTRAL_1M_DECODE position=\(position) seconds=\(seconds) "
+                + "token=\(token) seeded_resident=\(seededResident ?? 0) "
+                + "final_resident=\(finalResident ?? 0) "
+                + "metal=\(context.device.currentAllocatedSize)")
+        XCTAssertGreaterThanOrEqual(token, 0)
+        XCTAssertLessThan(token, 262_144)
+    }
+
     private func auditResidentBytes() -> UInt64? {
         var info = mach_task_basic_info_data_t()
         var count = mach_msg_type_number_t(

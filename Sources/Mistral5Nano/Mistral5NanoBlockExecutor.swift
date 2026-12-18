@@ -76,6 +76,10 @@ public final class Mistral5NanoBlockExecutor {
         sparseAttention?.reset()
     }
 
+    public func seedContextForAudit(position: Int) throws {
+        try sparseAttention?.seedContextForAudit(position: position)
+    }
+
     public func forward(
         streams: Data, position: Int,
         weights: Mistral5NanoLoadedBlockWeights,

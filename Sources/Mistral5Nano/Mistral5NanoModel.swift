@@ -147,6 +147,17 @@ public final class Mistral5NanoModel {
         for executor in executors { executor.reset() }
     }
 
+    public func seedContextForAudit(position: Int) throws {
+        guard position >= 0, position < contextLimit else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "audit context position exceeds the model limit")
+        }
+        for executor in executors {
+            try executor.seedContextForAudit(position: position)
+        }
+        processedTokens = position
+    }
+
     public func forward(token: Int) throws -> [Float] {
         let streams = try advanceStreams(token: token)
         return try outputLogits(streams: streams)

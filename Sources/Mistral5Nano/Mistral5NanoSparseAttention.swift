@@ -77,6 +77,14 @@ public final class Mistral5NanoSparseAttention {
         storage.reset()
     }
 
+    public func setRowsForAudit(_ rows: Int) throws {
+        guard let file = storage as? Mistral5NanoFileKVCacheStorage else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "audit 1M decode requires file-backed sparse KV")
+        }
+        try file.setRowsForAudit(rows)
+    }
+
     public func appendAndAttend(
         input: [Float], topKIndices: [Int],
         weights: Mistral5NanoSparseAttentionWeights

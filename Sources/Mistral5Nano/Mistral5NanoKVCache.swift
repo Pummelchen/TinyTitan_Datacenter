@@ -142,4 +142,17 @@ public final class Mistral5NanoFileKVCacheStorage: Mistral5NanoKVCacheStorage {
         try? handle.truncate(atOffset: 0)
         rows = 0
     }
+
+    public func setRowsForAudit(_ newRows: Int) throws {
+        guard newRows >= 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "negative audit KV row count")
+        }
+        if let maximumRows, newRows > maximumRows {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "audit KV row count exceeds the per-rank limit")
+        }
+        try handle.truncate(atOffset: UInt64(newRows) * 1024)
+        rows = newRows
+    }
 }

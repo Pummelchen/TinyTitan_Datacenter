@@ -62,6 +62,27 @@ public final class Mistral5NanoSparseMQADCP {
         attention.reset()
     }
 
+    public func seedContextForAudit(position: Int) throws {
+        guard position >= 0,
+            position < Mistral5NanoModelGeometry.contextLength
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "audit context position is out of range")
+        }
+        let ownedRows = position > rank
+            ? (position - 1 - rank) / worldSize + 1
+            : 0
+        while indexerKeys.count < ownedRows {
+            _ = try indexerKeys.reserveSlot()
+        }
+        memset(
+            indexerKeys.bf16Buffer.contents(), 0,
+            indexerKeys.maximumRows * 128 * 2)
+        localKeyCount = ownedRows
+        nextPosition = position
+        try attention.setRowsForAudit(ownedRows)
+    }
+
     public func stage(
         input: [Float], position: Int, topK: Int,
         weights: Mistral5NanoSparseMQAWeights,
