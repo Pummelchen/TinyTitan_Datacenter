@@ -78,7 +78,7 @@ final class Mistral5NanoWideResidualTests: XCTestCase {
             writeLogit: bf16Data([-0.4, 0.5, 1.1]),
             retentionLogit: bf16Data([-0.9, 0.1, 0.8]))
         let eps = Float(Mistral5NanoModelGeometry.rmsNormEps)
-        let expected = decode(try reference.read(
+        let expected = floatValues(try reference.read(
             streams: streams, readLogit: attention.read.readLogit,
             normWeight: attention.read.normWeight, eps: eps))
         let observed = try block.readInputs(
