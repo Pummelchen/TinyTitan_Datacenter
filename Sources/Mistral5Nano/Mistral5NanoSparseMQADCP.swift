@@ -83,19 +83,31 @@ public final class Mistral5NanoSparseMQADCP {
     }
 
     public func finalize(
-        stage: Mistral5NanoSparseMQADCPStage, globalTopK: [Int]
+        stage: Mistral5NanoSparseMQADCPStage,
+        globalTopK: [Int], allQueries: [Float]
     ) throws -> Mistral5NanoSparsePartial {
+        guard allQueries.count == worldSize * 1024 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "DCP query gather must contain all rank query heads")
+        }
         let localIndices = Mistral5NanoDCP.localize(
             globalTopK, rank: rank, worldSize: worldSize)
         return try attention.partialAttention(
-            query: stage.attentionQuery, localIndices: localIndices)
+            query: allQueries, localIndices: localIndices,
+            headCount: worldSize * 4)
     }
 
     public func applyOutputProjection(
         attended: [Float], weights: Mistral5NanoSparseMQAWeights
     ) throws -> [Float] {
+        guard attended.count == worldSize * 1024 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "DCP attention output must contain all rank heads")
+        }
+        let start = rank * 1024
         try attention.applyOutputProjection(
-            attended: attended, weights: weights.attention)
+            attended: Array(attended[start..<(start + 1024)]),
+            weights: weights.attention)
     }
 
     private func appendIndexerKey(_ key: [Float]) {

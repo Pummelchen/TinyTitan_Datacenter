@@ -124,13 +124,21 @@ public final class Mistral5NanoSparseAttention {
     public func partialAttention(
         query: [Float], localIndices: [Int]
     ) throws -> Mistral5NanoSparsePartial {
-        guard query.count == 1024 else {
-            throw Mistral5NanoMetalError.invalidBuffer("sparse query must have 1024 values")
+        try partialAttention(
+            query: query, localIndices: localIndices, headCount: 4)
+    }
+
+    public func partialAttention(
+        query: [Float], localIndices: [Int], headCount: Int
+    ) throws -> Mistral5NanoSparsePartial {
+        guard headCount > 0, query.count == headCount * 256 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "sparse query must have headCount * 256 values")
         }
         if localIndices.isEmpty {
             return Mistral5NanoSparsePartial(
-                attended: [Float](repeating: 0, count: 1024),
-                lse: [Float](repeating: -Float.infinity, count: 4))
+                attended: [Float](repeating: 0, count: headCount * 256),
+                lse: [Float](repeating: -Float.infinity, count: headCount))
         }
         for index in localIndices {
             guard index >= 0, index < tokenCount else {
@@ -153,17 +161,18 @@ public final class Mistral5NanoSparseAttention {
         let valueBuffer = makeBuffer(valueCache)
         let indicesBuffer = makeBuffer(localIndices.map { Int32($0) })
         guard let scoresBuffer = context.device.makeBuffer(
-            length: 4 * count * 4, options: .storageModeShared),
+            length: headCount * count * 4, options: .storageModeShared),
             let lseBuffer = context.device.makeBuffer(
-                length: 4 * 4, options: .storageModeShared),
+                length: headCount * 4, options: .storageModeShared),
             let outputBuffer = context.device.makeBuffer(
-                length: 1024 * 4, options: .storageModeShared),
+                length: headCount * 256 * 4, options: .storageModeShared),
             let command = context.commandQueue.makeCommandBuffer(),
             let encoder = command.makeComputeCommandEncoder()
         else {
             throw Mistral5NanoMetalError.invalidBuffer("cannot allocate sparse attention buffers")
         }
         var countValue = UInt32(count)
+        var headCountValue = UInt32(headCount)
         var scale = Float(1.0 / 256.0).squareRoot()
         encoder.setComputePipelineState(scorePipeline)
         encoder.setBuffer(qBuffer, offset: 0, index: 0)
@@ -172,17 +181,19 @@ public final class Mistral5NanoSparseAttention {
         encoder.setBuffer(scoresBuffer, offset: 0, index: 3)
         encoder.setBytes(&countValue, length: 4, index: 4)
         encoder.setBytes(&scale, length: 4, index: 5)
+        encoder.setBytes(&headCountValue, length: 4, index: 6)
         encoder.dispatchThreads(
-            MTLSize(width: 4 * count, height: 1, depth: 1),
+            MTLSize(width: headCount * count, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
 
         encoder.setComputePipelineState(softmaxPipeline)
         encoder.setBuffer(scoresBuffer, offset: 0, index: 0)
         encoder.setBytes(&countValue, length: 4, index: 1)
         encoder.setBuffer(lseBuffer, offset: 0, index: 2)
+        encoder.setBytes(&headCountValue, length: 4, index: 3)
         encoder.dispatchThreads(
-            MTLSize(width: 4, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 4, height: 1, depth: 1))
+            MTLSize(width: headCount, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: headCount, height: 1, depth: 1))
 
         encoder.setComputePipelineState(outputPipeline)
         encoder.setBuffer(scoresBuffer, offset: 0, index: 0)
@@ -190,8 +201,9 @@ public final class Mistral5NanoSparseAttention {
         encoder.setBuffer(indicesBuffer, offset: 0, index: 2)
         encoder.setBuffer(outputBuffer, offset: 0, index: 3)
         encoder.setBytes(&countValue, length: 4, index: 4)
+        encoder.setBytes(&headCountValue, length: 4, index: 5)
         encoder.dispatchThreads(
-            MTLSize(width: 256, height: 4, depth: 1),
+            MTLSize(width: 256, height: headCount, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         encoder.endEncoding()
         command.commit()
@@ -200,11 +212,14 @@ public final class Mistral5NanoSparseAttention {
             throw Mistral5NanoMetalError.commandFailed(
                 command.error?.localizedDescription ?? "sparse attention command failed")
         }
-        let pointer = outputBuffer.contents().bindMemory(to: Float.self, capacity: 1024)
-        let lsePointer = lseBuffer.contents().bindMemory(to: Float.self, capacity: 4)
+        let pointer = outputBuffer.contents().bindMemory(
+            to: Float.self, capacity: headCount * 256)
+        let lsePointer = lseBuffer.contents().bindMemory(
+            to: Float.self, capacity: headCount)
         return Mistral5NanoSparsePartial(
-            attended: Array(UnsafeBufferPointer(start: pointer, count: 1024)),
-            lse: Array(UnsafeBufferPointer(start: lsePointer, count: 4)))
+            attended: Array(UnsafeBufferPointer(
+                start: pointer, count: headCount * 256)),
+            lse: Array(UnsafeBufferPointer(start: lsePointer, count: headCount)))
     }
 
     public func applyOutputProjection(
@@ -274,9 +289,10 @@ public final class Mistral5NanoSparseAttention {
             device float* scores [[buffer(3)]],
             constant uint& count [[buffer(4)]],
             constant float& scale [[buffer(5)]],
+            constant uint& heads [[buffer(6)]],
             uint gid [[thread_position_in_grid]])
         {
-            if (gid >= 4u * count) return;
+            if (gid >= heads * count) return;
             const uint head = gid / count;
             const uint pos = gid % count;
             const int keyIndex = indices[pos];
@@ -297,9 +313,10 @@ public final class Mistral5NanoSparseAttention {
             device float* scores [[buffer(0)]],
             constant uint& count [[buffer(1)]],
             device float* lse [[buffer(2)]],
+            constant uint& heads [[buffer(3)]],
             uint head [[thread_position_in_grid]])
         {
-            if (head >= 4u) return;
+            if (head >= heads) return;
             const uint base = head * count;
             float maximum = -INFINITY;
             for (uint pos = 0u; pos < count; ++pos) {
@@ -323,11 +340,12 @@ public final class Mistral5NanoSparseAttention {
             device const int* indices [[buffer(2)]],
             device float* output [[buffer(3)]],
             constant uint& count [[buffer(4)]],
+            constant uint& heads [[buffer(5)]],
             uint2 gid [[thread_position_in_grid]])
         {
             const uint head = gid.y;
             const uint d = gid.x;
-            if (head >= 4u || d >= 256u) return;
+            if (head >= heads || d >= 256u) return;
             float acc = 0.0f;
             for (uint pos = 0u; pos < count; ++pos) {
                 int index = indices[pos];

@@ -7,11 +7,9 @@ import XCTest
 final class Mistral5NanoDCPIntegrationTests: XCTestCase {
     func testDCPShardedSparseMQAMatchesFullSequence() throws {
         let context: MetalContext
-        let reference: Mistral5NanoSparseMQA
         let ranks: [Mistral5NanoSparseMQADCP]
         do {
             context = try MetalContext()
-            reference = try Mistral5NanoSparseMQA(context: context)
             ranks = try (0..<4).map { rank in
                 try Mistral5NanoSparseMQADCP(
                     rank: rank, worldSize: 4, context: context)
@@ -21,33 +19,53 @@ final class Mistral5NanoDCPIntegrationTests: XCTestCase {
         } catch Mistral5NanoMetalError.noDevice {
             throw XCTSkip("Metal device unavailable")
         }
-        let weights = makeWeights()
+        let weights = (0..<4).map { makeWeights(rank: $0) }
+        let full = try Mistral5NanoSparseAttention(context: context)
         for token in 0..<4 {
             let input = makeValues(
                 count: 3072, multiplier: 29 + token, modulus: 103,
                 divisor: 51, offset: 51)
-            let expected = try reference.appendAndAttend(
-                input: input, topK: 2, weights: weights)
+            let fullProjection = try full.project(
+                input: input, weights: weights[0].attention)
+            try full.appendKeyValue(
+                key: fullProjection.key, value: fullProjection.value)
             var stages: [Mistral5NanoSparseMQADCPStage] = []
-            for rank in ranks {
+            for (index, rank) in ranks.enumerated() {
                 stages.append(try rank.stage(
-                    input: input, position: token, topK: 2, weights: weights))
+                    input: input, position: token, topK: 2,
+                    weights: weights[index]))
             }
             let merged = try Mistral5NanoTopKMerge.merge(
                 stages.map(\.candidates), topK: 2)
+            let allQueries = stages.flatMap(\.attentionQuery)
             let partials = try zip(ranks, stages).map { rank, stage in
-                try rank.finalize(stage: stage, globalTopK: merged)
+                try rank.finalize(
+                    stage: stage, globalTopK: merged, allQueries: allQueries)
             }
             let combined = try Mistral5NanoLSECombine.combine(
                 outputs: partials.map(\.attended),
                 lseValues: partials.map(\.lse), headDim: 256)
-            let actual = try ranks[0].applyOutputProjection(
-                attended: combined, weights: weights)
-            for index in 0..<3072 {
+            let expectedAttended = try full.partialAttention(
+                query: allQueries, localIndices: merged, headCount: 16)
+            for index in 0..<4096 {
                 XCTAssertEqual(
-                    actual[index], expected[index],
-                    accuracy: max(0.002, abs(expected[index]) * 0.02),
-                    "token \(token) element \(index)")
+                    combined[index], expectedAttended.attended[index],
+                    accuracy: max(0.002, abs(expectedAttended.attended[index]) * 0.02),
+                    "token \(token) attended \(index)")
+            }
+            for rankIndex in 0..<4 {
+                let actual = try ranks[rankIndex].applyOutputProjection(
+                    attended: combined, weights: weights[rankIndex])
+                let start = rankIndex * 1024
+                let expected = try full.applyOutputProjection(
+                    attended: Array(expectedAttended.attended[start..<(start + 1024)]),
+                    weights: weights[rankIndex].attention)
+                for index in 0..<3072 {
+                    XCTAssertEqual(
+                        actual[index], expected[index],
+                        accuracy: max(0.002, abs(expected[index]) * 0.02),
+                        "token \(token) rank \(rankIndex) output \(index)")
+                }
             }
         }
     }
@@ -57,13 +75,13 @@ final class Mistral5NanoDCPIntegrationTests: XCTestCase {
         let bits: [UInt16]
     }
 
-    private func makeWeights() -> Mistral5NanoSparseMQAWeights {
+    private func makeWeights(rank: Int) -> Mistral5NanoSparseMQAWeights {
         Mistral5NanoSparseMQAWeights(
             attention: Mistral5NanoSparseAttentionWeights(
-                wq: makeWeight(rows: 1024, columns: 3072, seed: 1).data,
+                wq: makeWeight(rows: 1024, columns: 3072, seed: 1 + rank).data,
                 wk: makeWeight(rows: 256, columns: 3072, seed: 2).data,
                 wv: makeWeight(rows: 256, columns: 3072, seed: 3).data,
-                wo: makeWeight(rows: 3072, columns: 1024, seed: 4).data),
+                wo: makeWeight(rows: 3072, columns: 1024, seed: 4 + rank).data),
             indexer: Mistral5NanoIndexerWeights(
                 qInputNormWeight: makeBF16(count: 3072, seed: 5, base: 1).data,
                 qInputNormBias: makeBF16(count: 3072, seed: 6).data,
