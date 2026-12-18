@@ -624,3 +624,7 @@ deployment decision is made.
   rows into one seek/read range. DCP top-k localization returns sorted local
   indices, so this removes per-row seeks on the normal path while preserving
   arbitrary-order reads and exact row ordering.
+- 2026-12-18: removed a duplicate indexer score pass. `localCandidates` now
+  computes the full local score vector once and selects top-k from that vector,
+  instead of `selectTopK` recomputing scores and re-copying the full indexer key
+  cache. This halves the indexer score pass per sparse layer per token.
