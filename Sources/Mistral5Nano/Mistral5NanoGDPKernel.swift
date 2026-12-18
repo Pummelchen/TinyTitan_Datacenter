@@ -174,7 +174,9 @@ public final class Mistral5NanoGDPKernel {
         qConv: MTLBuffer, kConv: MTLBuffer, vConv: MTLBuffer,
         decayLogits: MTLBuffer, betaLogits: MTLBuffer,
         aLogBF16: Data, dtBiasBF16: Data,
-        state: MTLBuffer, command: MTLCommandBuffer
+        state: MTLBuffer, command: MTLCommandBuffer,
+        qOffset: Int = 0, kOffset: Int = 0, vOffset: Int = 0,
+        decayOffset: Int = 0, betaOffset: Int = 0
     ) throws -> MTLBuffer {
         let keyHeads = Mistral5NanoModelGeometry.gdpQKHeads
             / Mistral5NanoModelGeometry.ranks
@@ -225,29 +227,29 @@ public final class Mistral5NanoGDPKernel {
         }
         memset(zeroQueryBuffer.contents(), 0, zeroQueryBuffer.length)
         encoder.setComputePipelineState(normQPipeline)
-        encoder.setBuffer(qConv, offset: 0, index: 0)
+        encoder.setBuffer(qConv, offset: qOffset, index: 0)
         encoder.setBuffer(queryBuffer, offset: 0, index: 1)
         encoder.dispatchThreads(
             MTLSize(width: keyHeads, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
 
         encoder.setComputePipelineState(normKPipeline)
-        encoder.setBuffer(kConv, offset: 0, index: 0)
+        encoder.setBuffer(kConv, offset: kOffset, index: 0)
         encoder.setBuffer(keysBuffer, offset: 0, index: 1)
         encoder.dispatchThreads(
             MTLSize(width: keyHeads * householders, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
 
         encoder.setComputePipelineState(reorderVPipeline)
-        encoder.setBuffer(vConv, offset: 0, index: 0)
+        encoder.setBuffer(vConv, offset: vOffset, index: 0)
         encoder.setBuffer(valuesBuffer, offset: 0, index: 1)
         encoder.dispatchThreads(
             MTLSize(width: valueHeads * householders, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
 
         encoder.setComputePipelineState(gatesPipeline)
-        encoder.setBuffer(decayLogits, offset: 0, index: 0)
-        encoder.setBuffer(betaLogits, offset: 0, index: 1)
+        encoder.setBuffer(decayLogits, offset: decayOffset, index: 0)
+        encoder.setBuffer(betaLogits, offset: betaOffset, index: 1)
         encoder.setBuffer(aLogBuffer, offset: 0, index: 2)
         encoder.setBuffer(dtBiasBuffer, offset: 0, index: 3)
         encoder.setBuffer(decayBuffer, offset: 0, index: 4)
@@ -320,7 +322,8 @@ public final class Mistral5NanoGDPKernel {
 
     public func encodeGatedNorm(
         yBuffer: MTLBuffer, gateBuffer: MTLBuffer,
-        weightBF16: Data, eps: Float, command: MTLCommandBuffer
+        weightBF16: Data, eps: Float, command: MTLCommandBuffer,
+        gateOffset: Int = 0
     ) throws -> MTLBuffer {
         let valueHeads = Mistral5NanoModelGeometry.gdpVHeads / Mistral5NanoModelGeometry.ranks
         let headDim = Mistral5NanoModelGeometry.gdpVHeadDim
@@ -341,7 +344,7 @@ public final class Mistral5NanoGDPKernel {
         var epsValue = eps
         encoder.setComputePipelineState(gatedNormPipeline)
         encoder.setBuffer(yBuffer, offset: 0, index: 0)
-        encoder.setBuffer(gateBuffer, offset: 0, index: 1)
+        encoder.setBuffer(gateBuffer, offset: gateOffset, index: 1)
         encoder.setBuffer(weightBuffer, offset: 0, index: 2)
         encoder.setBuffer(outputBuffer, offset: 0, index: 3)
         encoder.setBytes(&epsValue, length: 4, index: 4)

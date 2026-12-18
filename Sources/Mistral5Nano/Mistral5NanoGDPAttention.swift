@@ -138,29 +138,33 @@ public final class Mistral5NanoGDPAttention {
         let outDim = localValueHeads * valueDim
 
         let command = try linear.makeCommandBuffer()
-        let projections = try linear.encodeProjectionSplit(
+        let totalRows = qDim + kDim + vDim + outDim
+            + localValueHeads + localValueHeads * householders
+        let fused = try linear.encodeProjectionFused(
             weights: weights.projection, input: input,
-            splitRows: [
-                qDim, kDim, vDim, outDim,
-                localValueHeads, localValueHeads * householders,
-            ],
-            command: command)
+            rows: totalRows, command: command)
+        let kRow = qDim
+        let vRow = kRow + kDim
+        let gateRow = vRow + vDim
+        let decayRow = gateRow + outDim
+        let betaRow = decayRow + localValueHeads
         let convolutions = try convolveBatch(
-            inputs: Array(projections[0..<3]),
+            input: fused, offsets: [0, kRow, vRow],
             states: [qConvState, kConvState, vConvState],
             weights: [weights.qConv, weights.kConv, weights.vConv],
             channels: [qDim, kDim, vDim], command: command)
         let deltaBuffer = try gdp.encodePrepareAndDelta(
-            qConv: convolutions[0], kConv: convolutions[1],
-            vConv: convolutions[2], decayLogits: projections[4],
-            betaLogits: projections[5], aLogBF16: weights.aLog,
-            dtBiasBF16: weights.dtBias, state: recurrentState,
-            command: command)
+            qConv: fused, kConv: fused, vConv: fused,
+            decayLogits: fused, betaLogits: fused,
+            aLogBF16: weights.aLog, dtBiasBF16: weights.dtBias,
+            state: recurrentState, command: command,
+            qOffset: 0, kOffset: kRow * 4, vOffset: vRow * 4,
+            decayOffset: decayRow * 4, betaOffset: betaRow * 4)
         let normedBuffer = try gdp.encodeGatedNorm(
-            yBuffer: deltaBuffer, gateBuffer: projections[3],
+            yBuffer: deltaBuffer, gateBuffer: fused,
             weightBF16: weights.oNorm,
             eps: Float(Mistral5NanoModelGeometry.rmsNormEps),
-            command: command)
+            command: command, gateOffset: gateRow * 4)
         let outputBuffer = try scratchBuffer(
             "gdp.output", length: hidden * MemoryLayout<Float>.stride)
         try linear.encodeGEMV(
@@ -176,26 +180,28 @@ public final class Mistral5NanoGDPAttention {
     }
 
     private func convolveBatch(
-        inputs: [MTLBuffer], states: [MTLBuffer], weights: [Data],
-        channels: [Int], command: MTLCommandBuffer
+        input: MTLBuffer, offsets: [Int], states: [MTLBuffer],
+        weights: [Data], channels: [Int], command: MTLCommandBuffer
     ) throws -> [MTLBuffer] {
-        guard inputs.count == states.count,
-            inputs.count == weights.count,
-            inputs.count == channels.count
+        guard offsets.count == states.count,
+            offsets.count == weights.count,
+            offsets.count == channels.count
         else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "GDP convolution batch dimensions do not match")
         }
         var outputs: [MTLBuffer] = []
-        for index in inputs.indices {
+        for index in offsets.indices {
             let weightBuffer = try scratchData(
                 "conv.weight.\(index)", data: weights[index])
             let outBuffer = try scratchBuffer(
-                "conv.output.\(index)", length: inputs[index].length)
+                "conv.output.\(index)",
+                length: channels[index] * MemoryLayout<Float>.stride)
             do {
                 try MetalOps.encodeGDNConvDecode(
                     context: context, commandBuffer: command,
-                    x: inputs[index], state: states[index],
+                    x: input, xOffset: offsets[index] * 4,
+                    state: states[index],
                     weightBF16: weightBuffer,
                     out: outBuffer, channels: channels[index])
             } catch {
