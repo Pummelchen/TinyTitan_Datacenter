@@ -6,13 +6,41 @@ import XCTest
 
 final class Mistral5NanoDCPIntegrationTests: XCTestCase {
     func testDCPShardedSparseMQAMatchesFullSequence() throws {
+        try runDCPIntegration(fileBacked: false)
+    }
+
+    func testFileBackedDCPShardedSparseMQAMatchesFullSequence() throws {
+        try runDCPIntegration(fileBacked: true)
+    }
+
+    private func runDCPIntegration(fileBacked: Bool) throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        if fileBacked {
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true)
+        }
+        defer {
+            if fileBacked {
+                try? FileManager.default.removeItem(at: directory)
+            }
+        }
         let context: MetalContext
         let ranks: [Mistral5NanoSparseMQADCP]
         do {
             context = try MetalContext()
             ranks = try (0..<4).map { rank in
+                let storage: (any Mistral5NanoKVCacheStorage)?
+                if fileBacked {
+                    storage = try Mistral5NanoFileKVCacheStorage(
+                        url: directory.appendingPathComponent("rank-\(rank).kv"),
+                        maximumRows: 262_144)
+                } else {
+                    storage = nil
+                }
                 try Mistral5NanoSparseMQADCP(
-                    rank: rank, worldSize: 4, context: context)
+                    rank: rank, worldSize: 4, context: context,
+                    kvStorage: storage)
             }
         } catch MetalBackendError.noMetalDevice {
             throw XCTSkip("Metal device unavailable")
