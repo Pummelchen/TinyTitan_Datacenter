@@ -101,6 +101,38 @@ public final class Mistral5NanoWideResidualKernel {
         return outputBuffer
     }
 
+    public func readBatch(
+        streams: Data,
+        requests: [(readLogit: Data, normWeight: Data)],
+        eps: Float
+    ) throws -> [Data] {
+        guard !requests.isEmpty else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "wide read batch is empty")
+        }
+        guard let command = queue.makeCommandBuffer() else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate wide read batch command")
+        }
+        var outputs: [MTLBuffer] = []
+        outputs.reserveCapacity(requests.count)
+        for request in requests {
+            outputs.append(try encodeRead(
+                streams: streams, readLogit: request.readLogit,
+                normWeight: request.normWeight, eps: eps,
+                command: command))
+        }
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "wide read batch command failed")
+        }
+        return outputs.map {
+            Data(bytes: $0.contents(), count: $0.length)
+        }
+    }
+
     public func write(
         streams: Data, update: Data,
         writeLogit: Data, retentionLogit: Data, maxForget: Float

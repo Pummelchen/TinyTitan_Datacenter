@@ -59,16 +59,21 @@ public final class Mistral5NanoDecoderBlock {
         let maxForget = Float(Mistral5NanoModelGeometry.wideResidualMaxForget)
         let eps = Float(Mistral5NanoModelGeometry.rmsNormEps)
 
-        let mixerReadData = try wide.read(
-            streams: streams, readLogit: attention.read.readLogit,
-            normWeight: attention.read.normWeight, eps: eps)
-        let mixerInput = decode(mixerReadData)
+        let mixerInput: [Float]
         let shortcutInput: [Float]?
         if let shortcut {
-            shortcutInput = decode(try wide.read(
-                streams: streams, readLogit: shortcut.readLogit,
-                normWeight: shortcut.normWeight, eps: eps))
+            let reads = try wide.readBatch(
+                streams: streams,
+                requests: [
+                    (attention.read.readLogit, attention.read.normWeight),
+                    (shortcut.readLogit, shortcut.normWeight),
+                ], eps: eps)
+            mixerInput = decode(reads[0])
+            shortcutInput = decode(reads[1])
         } else {
+            mixerInput = decode(try wide.read(
+                streams: streams, readLogit: attention.read.readLogit,
+                normWeight: attention.read.normWeight, eps: eps))
             shortcutInput = nil
         }
 
