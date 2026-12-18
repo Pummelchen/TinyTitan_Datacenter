@@ -11,7 +11,8 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     public static let traceEnabled = ProcessInfo.processInfo.environment["TTDD_RING_TRACE"] != nil
     private static let useFP32WireEnv = ProcessInfo.processInfo.environment["TTDD_RING_FP32"] == "1"
     private static var useFP16WireAnyCount: Bool {
-        ProcessInfo.processInfo.environment["TTDD_RING_FP16_ANY"] == "1"
+        guard let value = getenv("TTDD_RING_FP16_ANY") else { return false }
+        return String(cString: value) == "1"
     }
     private static let syncInlineEnabled = ProcessInfo.processInfo.environment["TTDD_SYNC_RING"] != "0"
     public static func trace(_ message: String) {
