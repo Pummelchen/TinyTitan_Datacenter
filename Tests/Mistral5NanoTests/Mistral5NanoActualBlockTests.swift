@@ -26,7 +26,7 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         let cacheSlots = Int(
             ProcessInfo.processInfo.environment["MISTRAL5NANO_LOCAL_CACHE_SLOTS"]
                 ?? "16") ?? 16
-        let cache = loader.makeExpertCache(capacityPerBlock: cacheSlots)
+        let cache = try loader.makeExpertCache(capacityPerBlock: cacheSlots)
         let fixedExperts =
             ProcessInfo.processInfo.environment["MISTRAL5NANO_LOCAL_FIXED_EXPERTS"] == "1"
         let moeBlock = try XCTUnwrap(geometry.blocks.first { block in
@@ -187,7 +187,7 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
             try Mistral5NanoBlockExecutor(
                 block: block, rank: rank, worldSize: 4, context: context)
         }
-        let cache = modelLoader.makeExpertCache(capacityPerBlock: 16)
+        let cache = try modelLoader.makeExpertCache(capacityPerBlock: 16)
         let embeddingBits = [UInt16](
             repeating: BF16.fromFloat(0.001),
             count: Mistral5NanoModelGeometry.hiddenSize)
@@ -444,7 +444,7 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         let collectives = StubCollectives(rank: rank, worldSize: 4)
         let topLevel = try loader.loadTopLevel(rank: rank)
         let weights = try loader.loadAllBlocks(geometry: geometry)
-        let cache = loader.makeExpertCache(capacityPerBlock: 1)
+        let cache = try loader.makeExpertCache(capacityPerBlock: 16)
         var cachedModel: Mistral5NanoModel? = try Mistral5NanoModel(
             blocks: geometry.blocks, weights: weights, topLevel: topLevel,
             collectives: collectives, context: context,
