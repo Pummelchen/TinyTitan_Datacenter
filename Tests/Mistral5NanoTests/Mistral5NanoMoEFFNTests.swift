@@ -36,7 +36,7 @@ final class Mistral5NanoMoEFFNTests: XCTestCase {
         var cachedRecords: [Int: Data] = [:]
         let provider: Mistral5NanoExpertRecordProvider = { id in
             if let existing = cachedRecords[id] { return existing }
-            let record = makeRecord(seed: UInt64(id) &* 0x9E3779B97F4A7C15)
+            let record = self.makeRecord(seed: UInt64(id) &* 0x9E3779B97F4A7C15)
             cachedRecords[id] = record
             return record
         }
