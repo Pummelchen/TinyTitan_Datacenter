@@ -69,6 +69,10 @@ final class Mistral5NanoIndexerTests: XCTestCase {
             keyCacheBF16: keyCache, keyCount: keyCount, topK: 2048)
         let expected = cpuTopK(scores: gpuScores, topK: 2048)
         XCTAssertEqual(gpuTopK, expected)
+        XCTAssertEqual(
+            try indexer.selectTopK(
+                scores: gpuScores, keyCount: keyCount, topK: 2048),
+            expected)
     }
 
     private struct BF16Vector {

@@ -146,6 +146,18 @@ public final class Mistral5NanoIndexer {
         let scoreValues = try scores(
             query: query, weights: weights,
             keyCacheBF16: keyCacheBF16, keyCount: keyCount)
+        return try selectTopK(
+            scores: scoreValues, keyCount: keyCount, topK: topK)
+    }
+
+    public func selectTopK(
+        scores scoreValues: [Float], keyCount: Int, topK: Int
+    ) throws -> [Int] {
+        guard topK > 0, topK <= keyCount,
+            scoreValues.count == keyCount
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("invalid indexer top-k budget")
+        }
         let scoresBuffer = makeBuffer(scoreValues)
         guard let keepBuffer = context.device.makeBuffer(
             length: keyCount, options: .storageModeShared),
@@ -194,8 +206,7 @@ public final class Mistral5NanoIndexer {
             keyCacheBF16: keyCacheBF16, keyCount: keyCount)
         let budget = min(topK, keyCount)
         let selected = try selectTopK(
-            query: query, weights: weights,
-            keyCacheBF16: keyCacheBF16, keyCount: keyCount, topK: budget)
+            scores: scoreValues, keyCount: keyCount, topK: budget)
         return selected.map { localIndex in
             Mistral5NanoIndexerCandidate(
                 score: scoreValues[localIndex],
