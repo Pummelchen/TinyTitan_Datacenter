@@ -37,11 +37,12 @@ final class Mistral5NanoGDPAttentionTests: XCTestCase {
         let input = makeValues(
             count: 3072, multiplier: 29, modulus: 103, divisor: 51, offset: 51)
         let gpu = try attention.decode(input: input, weights: weights)
+        var cpuState = CPUState()
         let cpu = cpuDecode(
             input: input, wq: wq, wk: wk, wv: wv, wo: wo, woGate: woGate,
             qConv: qConv, kConv: kConv, vConv: vConv,
             wBeta: wBeta, wDecay: wDecay, aLog: aLog, dtBias: dtBias,
-            oNorm: oNorm)
+            oNorm: oNorm, state: &cpuState)
         XCTAssertEqual(gpu.count, 3072)
         for index in 0..<3072 {
             XCTAssertEqual(
@@ -51,9 +52,57 @@ final class Mistral5NanoGDPAttentionTests: XCTestCase {
         }
     }
 
+    func testGDPMultiTokenMatchesStatefulCPUReference() throws {
+        let attention = try Mistral5NanoGDPAttention()
+        let wq = makeWeight(rows: 768, columns: 3072, seed: 1)
+        let wk = makeWeight(rows: 2304, columns: 3072, seed: 2)
+        let wv = makeWeight(rows: 1152, columns: 3072, seed: 3)
+        let wo = makeWeight(rows: 3072, columns: 384, seed: 4)
+        let woGate = makeWeight(rows: 384, columns: 3072, seed: 5)
+        let qConv = makeWeight(rows: 768, columns: 4, seed: 6)
+        let kConv = makeWeight(rows: 2304, columns: 4, seed: 7)
+        let vConv = makeWeight(rows: 1152, columns: 4, seed: 8)
+        let wBeta = makeWeight(rows: 18, columns: 3072, seed: 9)
+        let wDecay = makeWeight(rows: 6, columns: 3072, seed: 10)
+        let oNorm = makeWeight(rows: 1, columns: 384, seed: 11, base: 1.0)
+        let aLog = bf16Values([-0.4, -0.1, 0.2, 0.5, -0.7, 0.3])
+        let dtBias = bf16Values([0.2, -0.5, 0.1, 0.4, -0.2, 0.6])
+        let weights = Mistral5NanoGDPAttentionWeights(
+            wq: wq.data, wk: wk.data, wv: wv.data,
+            wo: wo.data, woGate: woGate.data,
+            qConv: qConv.data, kConv: kConv.data, vConv: vConv.data,
+            wBeta: wBeta.data, wDecay: wDecay.data,
+            aLog: aLog, dtBias: dtBias, oNorm: oNorm.data)
+        var cpuState = CPUState()
+        for token in 0..<3 {
+            let input = makeValues(
+                count: 3072, multiplier: 29 + token * 2,
+                modulus: 103, divisor: 51, offset: 51)
+            let gpu = try attention.decode(input: input, weights: weights)
+            let cpu = cpuDecode(
+                input: input, wq: wq, wk: wk, wv: wv, wo: wo,
+                woGate: woGate, qConv: qConv, kConv: kConv, vConv: vConv,
+                wBeta: wBeta, wDecay: wDecay, aLog: aLog, dtBias: dtBias,
+                oNorm: oNorm, state: &cpuState)
+            for index in 0..<3072 {
+                XCTAssertEqual(
+                    gpu[index], cpu[index],
+                    accuracy: max(2e-4, abs(cpu[index]) * 3e-4),
+                    "token \(token) output \(index)")
+            }
+        }
+    }
+
     private struct Weight {
         let data: Data
         let bits: [UInt16]
+    }
+
+    private struct CPUState {
+        var qConv = [Float](repeating: 0, count: 768 * 3)
+        var kConv = [Float](repeating: 0, count: 2304 * 3)
+        var vConv = [Float](repeating: 0, count: 1152 * 3)
+        var recurrent = [Float](repeating: 0, count: 6 * 128 * 64)
     }
 
     private func makeWeight(
@@ -77,7 +126,8 @@ final class Mistral5NanoGDPAttentionTests: XCTestCase {
         input: [Float], wq: Weight, wk: Weight, wv: Weight,
         wo: Weight, woGate: Weight, qConv: Weight, kConv: Weight,
         vConv: Weight, wBeta: Weight, wDecay: Weight,
-        aLog: Data, dtBias: Data, oNorm: Weight
+        aLog: Data, dtBias: Data, oNorm: Weight,
+        state: inout CPUState
     ) -> [Float] {
         let qProjection = cpuGEMV(wq.bits, rows: 768, columns: 3072, input: input)
         let kProjection = cpuGEMV(wk.bits, rows: 2304, columns: 3072, input: input)
@@ -85,9 +135,12 @@ final class Mistral5NanoGDPAttentionTests: XCTestCase {
         let gate = cpuGEMV(woGate.bits, rows: 384, columns: 3072, input: input)
         let decayLogits = cpuGEMV(wDecay.bits, rows: 6, columns: 3072, input: input)
         let betaLogits = cpuGEMV(wBeta.bits, rows: 18, columns: 3072, input: input)
-        let qConvOut = cpuConvZeroState(qProjection, qConv, channels: 768)
-        let kConvOut = cpuConvZeroState(kProjection, kConv, channels: 2304)
-        let vConvOut = cpuConvZeroState(vProjection, vConv, channels: 1152)
+        let qConvOut = cpuConvStateful(
+            qProjection, qConv, channels: 768, state: &state.qConv)
+        let kConvOut = cpuConvStateful(
+            kProjection, kConv, channels: 2304, state: &state.kConv)
+        let vConvOut = cpuConvStateful(
+            vProjection, vConv, channels: 1152, state: &state.vConv)
 
         var qNorm = [Float](repeating: 0, count: 768)
         for head in 0..<6 {
@@ -126,7 +179,6 @@ final class Mistral5NanoGDPAttentionTests: XCTestCase {
             }
         }
 
-        var state = [Float](repeating: 0, count: 6 * 128 * 64)
         var y = [Float](repeating: 0, count: 384)
         for t in 0..<3 {
             for head in 0..<6 {
@@ -138,14 +190,16 @@ final class Mistral5NanoGDPAttentionTests: XCTestCase {
                 for j in 0..<64 {
                     var pred: Float = 0
                     for k in 0..<128 {
-                        pred += state[head * 128 * 64 + k * 64 + j] * g * keys[kBase + k]
+                        pred += state.recurrent[
+                            head * 128 * 64 + k * 64 + j] * g * keys[kBase + k]
                     }
                     let delta = (values[vBase + j] - pred) * b
                     var out: Float = 0
                     for k in 0..<128 {
                         let index = head * 128 * 64 + k * 64 + j
-                        let updated = state[index] * g + keys[kBase + k] * delta
-                        state[index] = updated
+                        let updated = state.recurrent[index] * g
+                            + keys[kBase + k] * delta
+                        state.recurrent[index] = updated
                         if t == 2 {
                             out += updated * qNorm[qBase + k]
                         }
@@ -173,13 +227,28 @@ final class Mistral5NanoGDPAttentionTests: XCTestCase {
         return cpuGEMV(wo.bits, rows: 3072, columns: 384, input: normalized)
     }
 
-    private func cpuConvZeroState(
-        _ input: [Float], _ weight: Weight, channels: Int
+    private func cpuConvStateful(
+        _ input: [Float], _ weight: Weight, channels: Int,
+        state: inout [Float]
     ) -> [Float] {
-        (0..<channels).map { channel in
-            let value = input[channel] * BF16.toFloat(weight.bits[channel * 4 + 3])
-            return value / (1.0 + exp(-value))
+        var output = [Float](repeating: 0, count: channels)
+        for channel in 0..<channels {
+            let stateBase = channel * 3
+            let weightBase = channel * 4
+            let s0 = state[stateBase]
+            let s1 = state[stateBase + 1]
+            let s2 = state[stateBase + 2]
+            let x = input[channel]
+            let acc = s0 * BF16.toFloat(weight.bits[weightBase])
+                + s1 * BF16.toFloat(weight.bits[weightBase + 1])
+                + s2 * BF16.toFloat(weight.bits[weightBase + 2])
+                + x * BF16.toFloat(weight.bits[weightBase + 3])
+            state[stateBase] = s1
+            state[stateBase + 1] = s2
+            state[stateBase + 2] = x
+            output[channel] = acc / (1.0 + exp(-acc))
         }
+        return output
     }
 
     private func cpuGEMV(
