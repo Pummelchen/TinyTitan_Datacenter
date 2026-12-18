@@ -249,7 +249,7 @@ private final class Mistral5NanoExpertPrefetch: @unchecked Sendable {
             let workerLimit = max(
                 1,
                 Int(ProcessInfo.processInfo.environment[
-                    "MISTRAL5NANO_PREFETCH_WORKERS"] ?? "10") ?? 10)
+                    "MISTRAL5NANO_PREFETCH_WORKERS"] ?? "4") ?? 4)
             let workers = DispatchSemaphore(value: workerLimit)
             DispatchQueue.concurrentPerform(iterations: ids.count) { index in
                 workers.wait()

@@ -28,6 +28,7 @@ to transfer.
 | Early routing and overlap | MoE gate routing is computed before the block's attention phase, the expert prefetch runs in the background while attention executes, the prefetched records are passed directly to the FFN, and the prefetched wait overlaps the down/shared GPU command. | `b4ee6412`, `d6d4d729`, `9d985c86` |
 | Q4 fused down+reduce | The split MXFP4 top-k W2 path now writes the weighted 768-row output directly, eliminating the ten-slot intermediate and the separate reduce dispatch. Table-reference parity tests still pass. | `58a72305` |
 | Qwen Q4 row/SIMD vectorization | Mistral's split MXFP4 W1/W2 kernels use a warp per output row, with lanes covering the 24/32 MXFP4 blocks. This improved coalescing without changing the E2M1/E8M0 arithmetic. | `e3147020` |
+| Qwen bounded worker pool | Expert prefetch reads are capped at four concurrent workers by default (override with `MISTRAL5NANO_PREFETCH_WORKERS`). A local full-model sweep measured 0.248 s/token at four workers, 0.251 s/token at ten, and 0.339 s/token at one. | `861ab9bf` |
 | Preallocated scratch buffers | The routed-expert kernel reuses fixed-size input, weight, intermediate, table-output, and output MTL buffers across calls. | `9bb441fa` |
 | Qwen GPU-stage collapse | The wide-file residual `writeAndRead` operation now encodes the write and read dispatches into one command and one wait. | `d8323a45` |
 
