@@ -588,3 +588,11 @@ deployment decision is made.
   forward, prefill, position advance, and reset determinism. On node4, the
   real top-level tensors loaded with the expected 65,536-row embedding/output
   slices, and all 40 real blocks plus top-level tensors loaded in 10.8 seconds.
+- 2026-12-18: added sparse KV cache storage abstraction with in-memory and
+  file-backed implementations. File rows are 1,024 bytes (256 BF16 keys +
+  256 BF16 values); attention reads only selected local rows for each step.
+  Block executors and the model runner accept a per-node cache directory, and
+  the file store enforces the 1M-context per-rank row limit (262,144 rows).
+  Indexer key caches remain in RAM per the design. File-backed and memory
+  attention outputs match in tests, and the sparse+MoE block executor runs
+  against a file-backed cache.
