@@ -268,11 +268,9 @@ public final class Mistral5NanoRingCollectives: Mistral5NanoCollectives {
         }
         var record = Data(count: 8)
         record.withUnsafeMutableBytes { raw in
-            var valueBits = localBestValue.bitPattern
+            let valueBits = localBestValue.bitPattern
             let indexBits = UInt32(localBestIndex)
-            withUnsafeBytes(of: &valueBits) {
-                raw.copyBytes(from: $0, count: 4)
-            }
+            raw.storeBytes(of: valueBits, toByteOffset: 0, as: UInt32.self)
             raw.storeBytes(of: indexBits, toByteOffset: 4, as: UInt32.self)
         }
         let gathered = try gatherBytes(record)
