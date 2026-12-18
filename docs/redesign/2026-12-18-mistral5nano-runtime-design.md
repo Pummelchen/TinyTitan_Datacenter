@@ -659,6 +659,10 @@ deployment decision is made.
 - 2026-12-18: extended the four-rank in-process ring model test to compare
   distributed `prefillGreedy` against the greedy token from the gathered
   full-logit path; both agree.
+- 2026-12-18: made the prefill embedding batch configurable and set the CLI to
+  256 tokens (3 MiB local payload, within the 4 MiB ring capacity). Model
+  default remains 64 for tests. The four-rank ring test validates a 256-token
+  batched reduction.
 - 2026-12-18: indexer scores now stay in a Metal buffer through top-k
   selection. Only the selected candidate scores are copied back to CPU instead
   of transferring the full per-rank score vector twice per sparse layer.
