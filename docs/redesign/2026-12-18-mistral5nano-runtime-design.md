@@ -875,3 +875,9 @@ deployment decision is made.
   lookahead predictor, BF16 GEMV dispatch variants, the shared-event spin wait,
   and a short-context memory-KV tier for the current Mistral memory envelope.
   Details are recorded in `2026-12-18-mistral5nano-qwen-transfer.md`.
+- 2026-12-18: added and ran a full-model 1M-context capacity probe: all eight
+  sparse layers reserve and touch 262,144 BF16 indexer-key rows (512 MiB
+  total) and expand their per-rank KV files to 2 GiB logical; system swap
+  stayed unchanged (101.50 MiB). Added a full-model I/O-invariance probe; the
+  cached/prefetched path and direct-read provider matched bit-for-bit across
+  all 65,536 local logits.

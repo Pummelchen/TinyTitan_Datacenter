@@ -122,7 +122,7 @@ It also reports `generatedTokenIDs` for exact cross-rank comparison.
 
 Current automated checks:
 
-- `Mistral5NanoTests`: 69 run, 13 environment-gated skips, 0 failures
+- `Mistral5NanoTests`: 71 run, 15 environment-gated skips, 0 failures
 - `PackageTests`: 36 run, 0 failures (including the 12 Mistral package tests)
 - combined Mistral/package coverage: all non-gated tests pass
 
@@ -151,6 +151,27 @@ Physical four-rank ring evidence after the Qwen transfer work:
 The Qwen 3.8 transfer audit and the measured accept/reject decisions are in
 `docs/redesign/2026-12-18-mistral5nano-qwen-transfer.md`.
 
+### 1M-context capacity and full-model I/O invariance
+
+Environment-gated node1 probes on the full 40-block real-weight model:
+
+- `MISTRAL_1M_CAPACITY`: loaded the full model, reserved and touched all eight
+  BF16 indexer-key stores at 262,144 rows each (536,870,912 bytes total), and
+  expanded the eight per-rank file KV stores to 262,144 rows each
+  (2,147,483,648 bytes logical). Metal allocation rose from 18,546,688 to
+  555,417,600 bytes; process resident memory measured 1,877,803,008 bytes
+  before and 2,059,960,320 bytes after the indexer allocation. System swap
+  usage was 101.50 MiB before and after (no increase). This validates the
+  capacity/configuration path, not a literal 1,048,576-token prompt prefill or
+  decode.
+- `MISTRAL_IO_INVARIANCE`: the full model with the file-cache/prefetch path
+  and the same real weights with a direct-read provider both produced
+  bit-identical 65,536 local logits (`equal=true`, cache `hits=0`, `misses=280`).
+  This confirms the performance I/O path does not alter model arithmetic.
+
+The external official Mistral reference-logit comparison and an actual
+1,048,576-token prompt execution remain open.
+
 Other validated properties:
 
 - four-rank in-process ring all-reduce, all-gather, sparse partial gather,
@@ -170,9 +191,11 @@ Other validated properties:
 
 The following require the Thunderbolt ring to be free of TTDD serving:
 
-1. Actual 1,048,576-token context run and resident-memory measurement.
+1. Actual 1,048,576-token prompt execution and decode at that live context;
+   the full-capacity RAM/KV configuration is now measured above.
 2. Full-model quality/reference parity beyond component, tokenizer, DCP, and
-   real-weight local probes.
+   real-weight local probes (the cache/direct I/O invariance probe passes; the
+   external official Mistral reference comparison remains open).
 3. Qwen-style batched prefill / expert dedup (not implemented in this pass).
 
 Full 40-block, 4-rank physical-ring execution and real prefill/decode
