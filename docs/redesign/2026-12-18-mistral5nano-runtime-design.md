@@ -420,3 +420,9 @@ deployment decision is made.
   down/up projections, shared expert, wide residual, and router-ID record
   gathering remain. Eighteen Mistral tests passed on node1 at commit
   `148751e9`.
+- 2026-12-18: `Mistral5NanoBF16LinearKernel` now provides a reusable BF16/F32
+  GEMV for the down (`768×3072`) and up (`3072×768`) projections, and the gate
+  path was refactored to use it. `Mistral5NanoRMSNormKernel` adds generic F32
+  RMSNorm with BF16 weights for the 768-element routed latent projection.
+  CPU-reference tests cover both projection shapes and RMSNorm. Twenty Mistral
+  tests passed on node1 at commit `a6bef8de`.
