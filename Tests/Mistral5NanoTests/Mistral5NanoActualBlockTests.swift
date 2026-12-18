@@ -35,12 +35,15 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
             blocks: geometry.blocks, weights: weights, topLevel: topLevel,
             collectives: collectives, context: context,
             expertRecordAt: expertProvider)
+        print("MISTRAL_LOCAL_ALLOC model=\(context.device.currentAllocatedSize)")
         let firstStart = Date()
         _ = try model.forward(token: 0)
+        print("MISTRAL_LOCAL_ALLOC after_first=\(context.device.currentAllocatedSize)")
         let firstSeconds = Date().timeIntervalSince(firstStart)
         let secondStart = Date()
         _ = try model.forward(token: 1)
         let secondSeconds = Date().timeIntervalSince(secondStart)
+        print("MISTRAL_LOCAL_ALLOC after_second=\(context.device.currentAllocatedSize)")
         print("MISTRAL_LOCAL_TIMING fixedExperts=\(fixedExperts) first=\(firstSeconds) second=\(secondSeconds)")
         XCTAssertGreaterThan(firstSeconds, 0)
         XCTAssertGreaterThan(secondSeconds, 0)
