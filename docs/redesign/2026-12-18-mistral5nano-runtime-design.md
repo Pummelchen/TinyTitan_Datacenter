@@ -974,3 +974,5 @@ deployment decision is made.
 - 2026-12-18: round-12 mmap page-touch and fixed copy-pool experiments also
   regressed (0.392 s/token local and 6.03 s local 64-token extra time);
   reverted. The 9.85 tok/s path remains.
+- 2026-12-18: round-13 keyed fixed-size buffer pool regressed to 0.527 s/token
+  local; reverted. The verified 9.85 tok/s source was restored.

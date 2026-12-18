@@ -339,6 +339,13 @@ Round-12 rejected experiments (the 9.85 tok/s binary remains in place):
   changes have not improved it. A larger global preallocated-slot cache or a
   ring redesign would be needed for another step change.
 
+Round-13 rejected experiment:
+
+- keyed fixed-size expert record buffer pool (cache-64 with 64 preallocated
+  buffers, copy on miss): local two-token steady state 0.527 s/token and 8.63 s
+  for the 64-token extra time; much slower than the ~0.17 s/~5.6 s baseline;
+  reverted. The verified 9.85 tok/s source was restored unchanged.
+
 Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:
