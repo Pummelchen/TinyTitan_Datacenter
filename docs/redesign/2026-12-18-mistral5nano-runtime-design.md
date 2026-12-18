@@ -638,3 +638,7 @@ deployment decision is made.
   routed-expert records. All 40 blocks completed with finite wide-residual
   streams in 6.3 seconds. This is one-token block-depth execution with the
   collective stub, not a full distributed forward or quality result.
+- 2026-12-18: extended the real-weight depth probe through the actual
+  embedding, all 40 blocks, final wide readout, and LM head. Node1 rank 0
+  produced 65,536 finite local logits in 11.9 seconds. The collective stub
+  means this is still not a distributed or quality result.
