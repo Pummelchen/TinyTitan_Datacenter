@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Metal
 import XCTest
 @testable import Mistral5Nano
@@ -292,6 +293,45 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         print("MISTRAL_EXPERT_READ_TIMING sequential=\(sequentialSeconds) parallel=\(parallelSeconds)")
         XCTAssertGreaterThan(sequentialSeconds, 0)
         XCTAssertGreaterThan(parallelSeconds, 0)
+    }
+
+    func testActualBF16GEMVShapeTimingWhenAvailable() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["MISTRAL5NANO_PACKAGE_ROOT"] != nil
+        else {
+            throw XCTSkip("set MISTRAL5NANO_PACKAGE_ROOT and MISTRAL5NANO_RANK")
+        }
+        let context = try MetalContext()
+        let kernel = try Mistral5NanoBF16LinearKernel(context: context)
+        let page = Int(getpagesize())
+        let shapes = [
+            (4, 3072), (18, 3072), (128, 3072), (256, 3072),
+            (512, 3072), (768, 3072), (1024, 3072), (3072, 3072),
+            (256, 3072), (1024, 1024), (768, 1024),
+        ]
+        for (rows, columns) in shapes {
+            let byteCount = rows * columns * 2
+            let allocation = ((byteCount + page - 1) / page) * page
+            var pointer: UnsafeMutableRawPointer?
+            let status = posix_memalign(&pointer, page, allocation)
+            guard status == 0, let pointer else {
+                throw Mistral5NanoMetalError.invalidBuffer("allocation failed")
+            }
+            memset(pointer, 0, allocation)
+            let weights = Data(
+                bytesNoCopy: pointer, count: byteCount,
+                deallocator: .custom { pointer, _ in free(pointer) })
+            let input = [Float](repeating: 0.01, count: columns)
+            _ = try kernel.gemv(
+                weights: weights, input: input, rows: rows, columns: columns)
+            let start = Date()
+            for _ in 0..<5 {
+                _ = try kernel.gemv(
+                    weights: weights, input: input, rows: rows, columns: columns)
+            }
+            let seconds = Date().timeIntervalSince(start) / 5
+            print("MISTRAL_BF16_GEMV_TIMING rows=\(rows) cols=\(columns) seconds=\(seconds)")
+        }
     }
 
     func testActualNodeBlockExecutesWhenAvailable() throws {
