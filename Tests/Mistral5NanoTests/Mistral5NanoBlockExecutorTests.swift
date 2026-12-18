@@ -27,10 +27,14 @@ final class Mistral5NanoBlockExecutorTests: XCTestCase {
 
     func testSparseMoEBlockExecutes() throws {
         let context = try MetalContext()
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
         let block = Mistral5NanoModelGeometry.Block(
             block: 3, mixer: .sparseMQA, ffn: .moe, sublayers: [5, 6])
         let executor = try Mistral5NanoBlockExecutor(
-            block: block, rank: 0, worldSize: 4, context: context)
+            block: block, rank: 0, worldSize: 4, context: context,
+            kvCacheDirectory: directory)
         let weights = makeSparseMoEWeights()
         let streams = makeStreams()
         let record = Data(count: Int(Mistral5NanoLayout.expertRecordBytes))
@@ -39,6 +43,8 @@ final class Mistral5NanoBlockExecutorTests: XCTestCase {
             collectives: FakeCollectives(),
             expertRecordAt: { _ in record })
         XCTAssertEqual(output.count, streams.count)
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: directory.appendingPathComponent("block-3.kv").path))
         XCTAssertTrue(output.withUnsafeBytes { raw in
             (0..<(raw.count / 2)).allSatisfy { index in
                 BF16.toFloat(raw.loadUnaligned(
