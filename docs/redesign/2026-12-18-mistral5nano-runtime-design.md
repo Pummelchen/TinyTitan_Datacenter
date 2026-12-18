@@ -701,3 +701,8 @@ deployment decision is made.
   later tokens. DCP integration now exercises the short path for the first two
   tokens and the full indexer path afterward, for both memory and file-backed
   KV.
+- 2026-12-18: added `Mistral5NanoBF16LinearKernel.gemvBatch` and used it to
+  combine related projections into one command buffer: six GDP projections,
+  three sparse-attention projections, and the indexer key + weight projections.
+  Batched results match individual GEMVs; existing GDP and sparse CPU parity
+  tests pass.
