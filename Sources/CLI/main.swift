@@ -101,6 +101,13 @@ struct CLI {
                 fputs("run-pipeline-q4 failed: \(error)\n", stderr)
                 exit(1)
             }
+        case "run-mistral":
+            do {
+                try Mistral5NanoRunCommand.run(arguments: Array(args.dropFirst()))
+            } catch {
+                fputs("run-mistral failed: \(error)\n", stderr)
+                exit(1)
+            }
         case "pack-pipeline-q3":
             do {
                 let arguments = Array(args.dropFirst())
@@ -721,6 +728,7 @@ struct CLI {
               bench-ring    Verify/benchmark TB4Net with --rank and optional rounds/payload/warmup/timeout
               run           Execute full 48-layer distributed inference with --rank and --prompt-tokens
               run-layer     Execute one layer against --expected with --rank and --layer
+              run-mistral   Execute the Mistral 5 Nano ring runner
               compare       Compare --expected and --actual TT, JSON, or JSONL captures
               pack          Pack --source <verified-ssdai> into --output <local-root>
               verify        Verify four packages under --packages <local-root>

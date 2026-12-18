@@ -1,0 +1,147 @@
+import Core
+import Foundation
+import MetalBackend
+import Mistral5Nano
+import Package
+import TB4Net
+import Transport
+
+public struct Mistral5NanoRunReport: Codable, Sendable {
+    public let rank: Int
+    public let promptTokens: Int
+    public let prefillSeconds: Double
+    public let prefillTokensPerSecond: Double
+    public let generatedTokens: Int
+    public let decodeSeconds: Double
+    public let decodeTokensPerSecond: Double
+    public let generatedText: String
+}
+
+public enum Mistral5NanoRunCommand {
+    public static func run(arguments: [String]) throws {
+        var rankValue: UInt8?
+        var packageRoot: String?
+        var prompt: String?
+        var maxTokens = 64
+        var kvCacheDirectory: String?
+        var expertCacheSlots = 16
+        var timeoutSeconds = 120
+        var index = 0
+        while index < arguments.count {
+            let option = arguments[index]
+            guard index + 1 < arguments.count else {
+                throw RunModelCLIError.invalidOptionValue(
+                    option, "missing value")
+            }
+            let value = arguments[index + 1]
+            switch option {
+            case "--rank":
+                guard let parsed = UInt8(value), let rank = Rank(rawValue: parsed)
+                else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        option, "expected rank 0..<4")
+                }
+                rankValue = rank.rawValue
+            case "--package-root":
+                packageRoot = value
+            case "--prompt":
+                prompt = value
+            case "--max-tokens":
+                guard let parsed = Int(value), parsed >= 0 else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        option, "expected nonnegative integer")
+                }
+                maxTokens = parsed
+            case "--kv-cache-dir":
+                kvCacheDirectory = value
+            case "--expert-cache-slots":
+                guard let parsed = Int(value), parsed > 0 else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        option, "expected positive integer")
+                }
+                expertCacheSlots = parsed
+            case "--timeout":
+                guard let parsed = Int(value), parsed > 0 else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        option, "expected positive integer")
+                }
+                timeoutSeconds = parsed
+            default:
+                throw RunModelCLIError.unknownOption(option)
+            }
+            index += 2
+        }
+        guard let rawRank = rankValue, let rank = Rank(rawValue: rawRank),
+            let packageRoot, let prompt, !prompt.isEmpty
+        else {
+            throw RunModelCLIError.invalidOptionValue(
+                "run-mistral",
+                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds]")
+        }
+
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: URL(fileURLWithPath: packageRoot), rank: rank.rawValue)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let loader = Mistral5NanoModelLoader(reader: reader)
+        let tokenizer = try Mistral5NanoTokenizer(reader: reader)
+        let promptTokens = try tokenizer.encodeChat(messages: [
+            Mistral5NanoChatMessage(role: .user, content: prompt),
+        ])
+        let topLevel = try loader.loadTopLevel(rank: rank.rawValue)
+        let blockWeights = try loader.loadAllBlocks(geometry: geometry)
+        let expertCache = loader.makeExpertCache(
+            capacityPerBlock: expertCacheSlots)
+        let digest = Digest.sha256(Data("TTDD-Mistral5Nano-run-v1".utf8))
+        let ring = try BidirectionalRingTransport.connect(
+            rank: rank,
+            topology: .productionThunderbolt(),
+            clusterDigest: digest,
+            maxPayloadBytes: 512 * 1024,
+            timeoutSeconds: timeoutSeconds)
+        defer { ring.close() }
+        let collectives = Mistral5NanoRingCollectives(transport: ring)
+        let context = try MetalContext()
+        let model = try Mistral5NanoModel(
+            blocks: geometry.blocks,
+            weights: blockWeights,
+            topLevel: topLevel,
+            collectives: collectives,
+            context: context,
+            kvCacheDirectory: kvCacheDirectory.map {
+                URL(fileURLWithPath: $0, isDirectory: true)
+            },
+            expertRecordAt: { block, expert in
+                try expertCache.record(block: block, expert: expert)
+            })
+
+        let prefillStart = Date()
+        var logits: [Float] = []
+        for token in promptTokens {
+            logits = try model.forward(token: token)
+        }
+        let prefillSeconds = Date().timeIntervalSince(prefillStart)
+        var generated: [Int] = []
+        let decodeStart = Date()
+        for index in 0..<maxTokens {
+            let token = try Mistral5NanoSampler.greedy(logits: logits)
+            generated.append(token)
+            if token == tokenizer.eosID || index + 1 == maxTokens { break }
+            logits = try model.forward(token: token)
+        }
+        let decodeSeconds = Date().timeIntervalSince(decodeStart)
+        let report = Mistral5NanoRunReport(
+            rank: rank.rawValue,
+            promptTokens: promptTokens.count,
+            prefillSeconds: prefillSeconds,
+            prefillTokensPerSecond: prefillSeconds > 0
+                ? Double(promptTokens.count) / prefillSeconds : 0,
+            generatedTokens: generated.count,
+            decodeSeconds: decodeSeconds,
+            decodeTokensPerSecond: decodeSeconds > 0
+                ? Double(generated.count) / decodeSeconds : 0,
+            generatedText: try tokenizer.decode(ids: generated))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        print(String(decoding: try encoder.encode(report), as: UTF8.self))
+    }
+}

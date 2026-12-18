@@ -106,6 +106,7 @@ let package = Package(
             name: "CLI",
             dependencies: [
                 "Core", "Package", "Transport", "TB4Net", "MetalBackend", "Packer", "Runtime",
+                "Mistral5Nano",
                 .product(name: "XGrammar", package: "swift-xgrammar"),
             ],
             swiftSettings: swiftSettings
