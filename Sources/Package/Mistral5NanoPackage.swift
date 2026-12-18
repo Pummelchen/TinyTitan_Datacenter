@@ -139,7 +139,7 @@ public struct Mistral5NanoTensorShard: Decodable, Equatable, Sendable {
     public let shape: [Int]
     public let sourceDtype: String
     public let sourceName: String
-    public let sourceRange: [Int]
+    public let sourceRange: [Int]?
     public let sourceShape: [Int]
     public let splitDim: Int?
 }
