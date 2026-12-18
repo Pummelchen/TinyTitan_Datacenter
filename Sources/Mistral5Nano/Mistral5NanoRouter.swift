@@ -13,29 +13,17 @@ public enum Mistral5NanoRouterCPU {
         logits: [Float], biases: [Float]
     ) throws -> Mistral5NanoRouterResult {
         let expertCount = Mistral5NanoModelGeometry.routedExperts
+        let topK = Mistral5NanoModelGeometry.topKExperts
         guard logits.count == expertCount, biases.count == expertCount else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "router expects \(expertCount) logits and biases")
         }
         var scores = [Float](repeating: 0, count: expertCount)
-        for expert in 0..<expertCount {
-            scores[expert] = sigmoid(logits[expert])
-        }
-        return try route(scores: scores, biases: biases)
-    }
-
-    public static func route(
-        scores: [Float], biases: [Float]
-    ) throws -> Mistral5NanoRouterResult {
-        let expertCount = Mistral5NanoModelGeometry.routedExperts
-        let topK = Mistral5NanoModelGeometry.topKExperts
-        guard scores.count == expertCount, biases.count == expertCount else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "router expects \(expertCount) scores and biases")
-        }
         var keys = [Float](repeating: 0, count: expertCount)
         for expert in 0..<expertCount {
-            var key = scores[expert] + biases[expert]
+            let score = sigmoid(logits[expert])
+            scores[expert] = score
+            var key = score + biases[expert]
             if key.isNaN { key = .infinity }
             keys[expert] = key
         }
@@ -80,7 +68,6 @@ public final class Mistral5NanoRouterKernel {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pipeline: MTLComputePipelineState
-    private let scorePipeline: MTLComputePipelineState
 
     public init(context: MetalContext? = nil) throws {
         let resolved: MetalContext
@@ -100,32 +87,9 @@ public final class Mistral5NanoRouterKernel {
         guard let function = library.makeFunction(name: "router_topk_score_bias") else {
             throw Mistral5NanoMetalError.missingFunction("router_topk_score_bias")
         }
-        guard let scoreFunction = library.makeFunction(name: "router_scores") else {
-            throw Mistral5NanoMetalError.missingFunction("router_scores")
-        }
         self.device = device
         self.queue = queue
         self.pipeline = try device.makeComputePipelineState(function: function)
-        self.scorePipeline = try device.makeComputePipelineState(
-            function: scoreFunction)
-    }
-
-    public func encodeScores(
-        logitsBuffer: MTLBuffer, biasesBuffer: MTLBuffer,
-        scoresBuffer: MTLBuffer, command: MTLCommandBuffer
-    ) throws {
-        guard let encoder = command.makeComputeCommandEncoder() else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "cannot allocate router score encoder")
-        }
-        encoder.setComputePipelineState(scorePipeline)
-        encoder.setBuffer(logitsBuffer, offset: 0, index: 0)
-        encoder.setBuffer(biasesBuffer, offset: 0, index: 1)
-        encoder.setBuffer(scoresBuffer, offset: 0, index: 2)
-        encoder.dispatchThreadgroups(
-            MTLSize(width: 1, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1))
-        encoder.endEncoding()
     }
 
     public func route(logits: [Float], biases: [Float]) throws -> Mistral5NanoRouterResult {
@@ -181,15 +145,6 @@ public final class Mistral5NanoRouterKernel {
 
         inline float router_sigmoid(float x) {
             return 1.0f / (1.0f + exp(-x));
-        }
-
-        kernel void router_scores(
-            device const float* logits [[buffer(0)]],
-            device const float* biases [[buffer(1)]],
-            device float* scores [[buffer(2)]],
-            uint expert [[thread_position_in_threadgroup]])
-        {
-            scores[expert] = router_sigmoid(logits[expert]);
         }
 
         kernel void router_topk_score_bias(
