@@ -142,12 +142,27 @@ public final class Mistral5NanoRoutedMoE {
     public func normAndUp(
         weights: Mistral5NanoRoutedMoEWeights, latent: [Float]
     ) throws -> [Float] {
-        let normalized = try rmsNorm.norm(
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        let command = try upLinear.makeCommandBuffer()
+        let normalizedBuffer = try rmsNorm.encodeNorm(
             input: latent, weightBF16: weights.latentNorm,
-            eps: Float(Mistral5NanoModelGeometry.rmsNormEps))
-        return try upLinear.gemv(
-            weights: weights.up, input: normalized,
-            rows: Mistral5NanoModelGeometry.hiddenSize,
-            columns: Mistral5NanoModelGeometry.expertLatentSize)
+            eps: Float(Mistral5NanoModelGeometry.rmsNormEps),
+            command: command)
+        let outputBuffer = try upLinear.makeSharedBuffer(
+            length: hidden * MemoryLayout<Float>.stride)
+        try upLinear.encodeGEMV(
+            weights: weights.up, inputBuffer: normalizedBuffer,
+            outputBuffer: outputBuffer, rows: hidden,
+            columns: Mistral5NanoModelGeometry.expertLatentSize,
+            command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "MoE norm/up command failed")
+        }
+        let pointer = outputBuffer.contents().bindMemory(
+            to: Float.self, capacity: hidden)
+        return Array(UnsafeBufferPointer(start: pointer, count: hidden))
     }
 }

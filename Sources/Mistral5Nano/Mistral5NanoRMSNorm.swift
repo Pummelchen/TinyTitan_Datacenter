@@ -31,6 +31,28 @@ public final class Mistral5NanoRMSNormKernel {
     public func norm(
         input: [Float], weightBF16: Data, eps: Float
     ) throws -> [Float] {
+        guard let command = queue.makeCommandBuffer() else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate RMSNorm command")
+        }
+        let outputBuffer = try encodeNorm(
+            input: input, weightBF16: weightBF16, eps: eps,
+            command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "RMSNorm command failed")
+        }
+        let pointer = outputBuffer.contents().bindMemory(
+            to: Float.self, capacity: input.count)
+        return Array(UnsafeBufferPointer(start: pointer, count: input.count))
+    }
+
+    public func encodeNorm(
+        input: [Float], weightBF16: Data, eps: Float,
+        command: MTLCommandBuffer
+    ) throws -> MTLBuffer {
         let dimension = input.count
         guard dimension > 0 else {
             throw Mistral5NanoMetalError.invalidBuffer("RMSNorm input is empty")
@@ -44,7 +66,6 @@ public final class Mistral5NanoRMSNormKernel {
         guard let outputBuffer = device.makeBuffer(
             length: dimension * MemoryLayout<Float>.stride,
             options: .storageModeShared),
-            let command = queue.makeCommandBuffer(),
             let encoder = command.makeComputeCommandEncoder()
         else {
             throw Mistral5NanoMetalError.invalidBuffer("cannot allocate RMSNorm buffers")
@@ -61,14 +82,7 @@ public final class Mistral5NanoRMSNormKernel {
             MTLSize(width: 1, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         encoder.endEncoding()
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "RMSNorm command failed")
-        }
-        let pointer = outputBuffer.contents().bindMemory(to: Float.self, capacity: dimension)
-        return Array(UnsafeBufferPointer(start: pointer, count: dimension))
+        return outputBuffer
     }
 
     private func makeBuffer(_ data: Data) -> MTLBuffer {
