@@ -859,3 +859,19 @@ deployment decision is made.
   buffer because both consume the shortcut input. Routing and latent outputs
   match the separate projection paths; gate, router, routed-MoE, and MoE FFN
   tests pass.
+- 2026-12-18: replaced the per-block/per-kernel Metal queues with one shared
+  model `MetalContext` and command queue. The all-resident 40-block local token
+  time fell from ~1.94 s to ~0.40 s and wired-memory pressure dropped.
+- 2026-12-18: ported Qwen 3.8's parallel expert I/O pattern. MoE routing now
+  starts before attention, prefetched top-10 records are read with four-worker
+  concurrency, persistent file descriptors and reusable page-aligned buffers
+  replace per-record open/alloc/memset, and the FFN consumes the prefetched
+  records directly. The canonical 64-token physical run reached 3.98 tok/s
+  decode and 6.85 s prefill on all four ranks.
+- 2026-12-18: added the Qwen-derived fused MXFP4 top-k W2/weighted-reduce path,
+  warp-per-row expert loads, persistent expert scratch buffers, and a fused
+  wide-residual write/read command. All Mistral and package parity tests pass.
+- 2026-12-18: measured and rejected larger expert caches, Qwen's predictive
+  lookahead predictor, BF16 GEMV dispatch variants, the shared-event spin wait,
+  and a short-context memory-KV tier for the current Mistral memory envelope.
+  Details are recorded in `2026-12-18-mistral5nano-qwen-transfer.md`.

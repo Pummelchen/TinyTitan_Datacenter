@@ -122,9 +122,9 @@ It also reports `generatedTokenIDs` for exact cross-rank comparison.
 
 Current automated checks:
 
-- `Mistral5NanoTests`: 62 run, 6 environment-gated skips, 0 failures
-- `Package` Mistral tests: 12 passed
-- combined Mistral/package selection: 68 passed, 6 skipped
+- `Mistral5NanoTests`: 69 run, 13 environment-gated skips, 0 failures
+- `PackageTests`: 36 run, 0 failures (including the 12 Mistral package tests)
+- combined Mistral/package coverage: all non-gated tests pass
 
 Latest real 40-block + readout + LM-head probes:
 
@@ -138,6 +138,18 @@ decode/prefill throughput measurements. These probes were run after the final
 sparse-stage fusion and wide-read batching. They load block weights one block
 at a time, so they validate execution of all 40 blocks but not fully
 resident all-block model memory.
+
+Physical four-rank ring evidence after the Qwen transfer work:
+
+- canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:
+  prefill 6.85 s, decode 3.98 tok/s on every rank
+- all four ranks returned identical generated token IDs and 64 generated tokens
+- peak resident memory was 2.24–2.45 GiB per rank
+- short `Hello`/4-token smoke: decode ~5.41 tok/s, prefill ~4.27 s
+- local no-collective steady state with the real package: ~0.25 s/token
+
+The Qwen 3.8 transfer audit and the measured accept/reject decisions are in
+`docs/redesign/2026-12-18-mistral5nano-qwen-transfer.md`.
 
 Other validated properties:
 
@@ -158,14 +170,14 @@ Other validated properties:
 
 The following require the Thunderbolt ring to be free of TTDD serving:
 
-1. Full 40-block, 4-rank physical-ring execution with real weights.
-2. Real prefill/decode throughput measurements.
-3. Actual 1,048,576-token context run and resident-memory measurement.
-4. Full-model quality/reference parity beyond component, tokenizer, DCP, and
+1. Actual 1,048,576-token context run and resident-memory measurement.
+2. Full-model quality/reference parity beyond component, tokenizer, DCP, and
    real-weight local probes.
+3. Qwen-style batched prefill / expert dedup (not implemented in this pass).
 
-Until those gates run, the runtime is audited at component, ring-collective,
-real-weight local, and distribution levels, not end-to-end physical serving.
+Full 40-block, 4-rank physical-ring execution and real prefill/decode
+throughput are now measured on all four ranks; the remaining gates are the 1M
+context run and the full-model quality/reference comparison.
 
 ### Suggested physical run command
 
@@ -188,5 +200,5 @@ bytes from each rank. All four ranks must report identical generated token IDs.
 
 The `run-mistral` binary is staged separately at
 `~/Downloads/TTDD/mistral-run/ttdd` on all four nodes (SHA-256
-`a5afa761717b715cbaf183e166241c4f14f5691a58947ade132323fb794bf9ea`).
+`c5369cdeb4004b48aadde3907451385e01ca18717da752d7d5610134a5d98ef4`).
 The production `~/Downloads/TTDD/bin/ttdd` serving binary is left untouched.
