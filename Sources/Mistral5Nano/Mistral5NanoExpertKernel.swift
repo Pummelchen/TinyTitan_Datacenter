@@ -54,19 +54,8 @@ public final class Mistral5NanoExpertKernel {
         let address: Int
         let length: Int
         let buffer: MTLBuffer
-        let data: Data
     }
     private var recordBuffers: [RecordBufferEntry] = []
-    private var pooledEntries: [RecordBufferEntry] = []
-    private let poolLimit: Int = {
-        guard let value = getenv("MISTRAL5NANO_EXPERT_POOL_BUFFERS") else { return 16 }
-        return max(1, Int(String(cString: value)) ?? 16)
-    }()
-    private let usePool: Bool = {
-        guard let value = getenv("MISTRAL5NANO_EXPERT_COPY_POOL") else { return false }
-        return String(cString: value) == "1"
-    }()
-    private let recordBufferLimit: Int
 
     public init(context: MetalContext? = nil) throws {
         let resolved: MetalContext
@@ -78,13 +67,6 @@ public final class Mistral5NanoExpertKernel {
         self.context = resolved
         let device = resolved.device
         let queue = resolved.specCommandQueue
-        let rawLimit: String
-        if let value = getenv("MISTRAL5NANO_EXPERT_BUFFER_SLOTS") {
-            rawLimit = String(cString: value)
-        } else {
-            rawLimit = "10"
-        }
-        self.recordBufferLimit = max(1, Int(rawLimit) ?? 10)
         let library: MTLLibrary
         do {
             library = try device.makeLibrary(source: Self.shaderSource, options: nil)
@@ -240,7 +222,7 @@ public final class Mistral5NanoExpertKernel {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "expert record has \(record.count) bytes, expected \(recordBytes)")
             }
-            return usePool ? pooledRecordBuffer(record) : cachedRecordBuffer(record)
+            return cachedRecordBuffer(record)
         }
         copy(input, into: inputBuffer)
         copy(weights, into: weightsBuffer)
@@ -332,11 +314,9 @@ public final class Mistral5NanoExpertKernel {
         else {
             return makeRecordBuffer(record)
         }
-        if let index = recordBuffers.firstIndex(where: {
+        if let existing = recordBuffers.first(where: {
             $0.address == address && $0.length == record.count
         }) {
-            let existing = recordBuffers.remove(at: index)
-            recordBuffers.append(existing)
             return existing.buffer
         }
         guard let pointer = UnsafeMutableRawPointer(bitPattern: address),
@@ -346,45 +326,12 @@ public final class Mistral5NanoExpertKernel {
         else {
             return makeRecordBuffer(record)
         }
-        if recordBuffers.count >= recordBufferLimit {
+        if recordBuffers.count >= Mistral5NanoModelGeometry.topKExperts {
             recordBuffers.removeFirst()
         }
         recordBuffers.append(
             RecordBufferEntry(
-                address: address, length: record.count, buffer: buffer,
-                data: record))
-        return buffer
-    }
-
-    private func pooledRecordBuffer(_ record: Data) -> MTLBuffer {
-        let address = record.withUnsafeBytes {
-            $0.baseAddress.map { Int(bitPattern: $0) }
-        }
-        if let address, let index = pooledEntries.firstIndex(where: {
-            $0.address == address && $0.length == record.count
-        }) {
-            let existing = pooledEntries.remove(at: index)
-            pooledEntries.append(existing)
-            return existing.buffer
-        }
-        let buffer: MTLBuffer
-        if pooledEntries.count >= poolLimit {
-            let evicted = pooledEntries.removeFirst()
-            buffer = evicted.buffer
-        } else if let created = device.makeBuffer(
-            length: record.count, options: .storageModeShared) {
-            buffer = created
-        } else {
-            return makeRecordBuffer(record)
-        }
-        record.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress, record.count > 0 else { return }
-            memcpy(buffer.contents(), base, record.count)
-        }
-        pooledEntries.append(
-            RecordBufferEntry(
-                address: address ?? 0, length: record.count,
-                buffer: buffer, data: Data()))
+                address: address, length: record.count, buffer: buffer))
         return buffer
     }
 
