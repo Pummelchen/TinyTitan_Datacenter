@@ -32,7 +32,7 @@ public struct Mistral5NanoSparseProjection: Sendable {
     public let value: [Float]
 }
 
-public struct Mistral5NanoSparseProjectionBuffers: Sendable {
+public struct Mistral5NanoSparseProjectionBuffers: @unchecked Sendable {
     public let fused: MTLBuffer
 }
 
