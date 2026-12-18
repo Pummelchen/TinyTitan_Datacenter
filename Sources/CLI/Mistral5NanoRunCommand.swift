@@ -16,6 +16,7 @@ public struct Mistral5NanoRunReport: Codable, Sendable {
     public let decodeSeconds: Double
     public let decodeTokensPerSecond: Double
     public let generatedText: String
+    public let generatedTokenIDs: [Int]
     public let residentBytes: UInt64?
     public let maxResidentBytes: UInt64?
 }
@@ -183,6 +184,7 @@ public enum Mistral5NanoRunCommand {
             decodeTokensPerSecond: decodeSeconds > 0
                 ? Double(generated.count) / decodeSeconds : 0,
             generatedText: try tokenizer.decode(ids: generated),
+            generatedTokenIDs: generated,
             residentBytes: memory.current,
             maxResidentBytes: memory.maximum)
         let encoder = JSONEncoder()

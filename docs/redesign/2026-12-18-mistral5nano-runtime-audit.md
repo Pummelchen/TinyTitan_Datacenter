@@ -116,6 +116,7 @@ their per-rank maximum row counts.
 
 `ttdd run-mistral` now includes `residentBytes` and `maxResidentBytes` in its
 JSON report so the physical 1M-context run can supply measured RAM evidence.
+It also reports `generatedTokenIDs` for exact cross-rank comparison.
 
 ## 6. Verification evidence
 
@@ -161,3 +162,22 @@ The following require the Thunderbolt ring to be free of TTDD serving:
 
 Until those gates run, the runtime is audited at component, ring-collective,
 real-weight local, and distribution levels, not end-to-end physical serving.
+
+### Suggested physical run command
+
+Only run after the owning TTDD serving process has been stopped and the
+Thunderbolt ring is free. Use the same command on each node with its rank:
+
+```text
+ttdd run-mistral \
+  --rank N \
+  --package-root ~/Downloads/TTDD/models/mistral5nano-fast \
+  --prompt "difference swift vs c++ in detail in 10 chapters" \
+  --max-tokens 64 \
+  --kv-cache-dir ~/Downloads/TTDD/kv-mistral/rankN \
+  --expert-cache-slots 16 \
+  --timeout 120
+```
+
+Record prefill/decode seconds, generated token IDs, and resident/max-resident
+bytes from each rank. All four ranks must report identical generated token IDs.
