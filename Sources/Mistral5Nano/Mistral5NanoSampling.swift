@@ -81,6 +81,10 @@ public enum Mistral5NanoSampler {
 private struct SplitMix64 {
     var state: UInt64
 
+    init(seed: UInt64) {
+        state = seed
+    }
+
     mutating func next() -> UInt64 {
         state &+= 0x9E37_79B9_7F4A_7C15
         var value = state
