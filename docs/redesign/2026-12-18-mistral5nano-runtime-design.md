@@ -757,6 +757,11 @@ deployment decision is made.
 - 2026-12-18: validated the non-greedy sampling path over the in-process ring
   with the new 4 MiB transport capacity: all-gathering 65,536 logits per rank
   (1 MiB local payload) returns the correct four-rank order and values.
+- 2026-12-18: collapsed the full GDP attention decode into one command buffer:
+  six projections, three causal convolutions, preparation, three delta
+  updates, gated norm, and `o_proj`. This removes three waits and all
+  intermediate CPU round trips per GDP layer. GDP CPU parity tests and the
+  node1 real-depth probe pass (4.27 s).
 - 2026-12-18: fused dense and shared clamped-FFN execution: W1 GEMV, clamped
   activation, and W2 GEMV now share one command buffer and one wait. This
   removes two waits per dense/shared FFN layer. Activation and CPU parity tests
