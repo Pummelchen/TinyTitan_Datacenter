@@ -394,3 +394,9 @@ deployment decision is made.
   buffers and this is a correctness baseline, not the final decode/prefill
   schedule. Together with the eight package tests, 10 Mistral tests passed on
   node1.
+- 2026-12-18: `Mistral5NanoExpertKernel.forwardTopK` adds a fixed top-10
+  execution path for ten MXFP4 records in slot order, weighted latent
+  reduction, and a CPU-reference parity test. This validates the multi-expert
+  aggregation contract; it is not yet the router, shared-expert, latent-
+  projection, cache-slab, or final fused latency path. Eleven Mistral tests
+  passed on node1 at commit `2de664e2`.
