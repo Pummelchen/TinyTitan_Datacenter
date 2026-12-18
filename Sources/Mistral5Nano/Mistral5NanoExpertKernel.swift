@@ -309,12 +309,6 @@ public final class Mistral5NanoExpertKernel {
         let address = record.withUnsafeBytes {
             $0.baseAddress.map { Int(bitPattern: $0) }
         }
-        if let address,
-            let registered = Mistral5NanoExpertBufferRegistry.shared.buffer(
-                address: address, length: record.count)
-        {
-            return registered
-        }
         guard let address, address % pageSize == 0,
             record.count % pageSize == 0
         else {
@@ -536,8 +530,8 @@ public final class Mistral5NanoExpertKernel {
             uint simd_id [[simdgroup_index_in_threadgroup]],
             uint simd_lane [[thread_index_in_simdgroup]])
         {
+            threadgroup uchar rowCache[1664];
             const uint row = tgid * 4u + simd_id;
-            if (row >= 10240u) return;
             const uint slot = row / 1024u;
             const uint localRow = row % 1024u;
             device const uchar* record = r0;
@@ -551,14 +545,19 @@ public final class Mistral5NanoExpertKernel {
             else if (slot == 8u) record = r8;
             else if (slot == 9u) record = r9;
             const uint base = localRow * 24u * 17u;
+            threadgroup uchar* cached = rowCache + simd_id * 416u;
+            for (uint byteIndex = simd_lane; byteIndex < 408u; byteIndex += 32u) {
+                cached[byteIndex] = record[base + byteIndex];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             float acc = 0.0f;
             if (simd_lane < 24u) {
                 const uint block = simd_lane;
-                const uint offset = base + block * 17u;
-                const float scale = e8m0_scale(record[offset + 16u]);
+                const uint offset = block * 17u;
+                const float scale = e8m0_scale(cached[offset + 16u]);
                 const uint xBase = block * 32u;
                 for (uint j = 0u; j < 16u; ++j) {
-                    const uchar b = record[offset + j];
+                    const uchar b = cached[offset + j];
                     acc = fma(mxfp4_value(uint(b & 15u)) * scale, x[xBase + j * 2u], acc);
                     acc = fma(mxfp4_value(uint(b >> 4)) * scale, x[xBase + j * 2u + 1u], acc);
                 }
@@ -588,8 +587,8 @@ public final class Mistral5NanoExpertKernel {
             uint simd_id [[simdgroup_index_in_threadgroup]],
             uint simd_lane [[thread_index_in_simdgroup]])
         {
+            threadgroup uchar rowCache[2176];
             const uint row = tgid * 4u + simd_id;
-            if (row >= 7680u) return;
             const uint slot = row / 768u;
             const uint localRow = row % 768u;
             device const uchar* record = r0;
@@ -604,12 +603,17 @@ public final class Mistral5NanoExpertKernel {
             else if (slot == 9u) record = r9;
             const uint base = 417792u + localRow * 32u * 17u;
             const uint xBase = slot * 1024u;
+            threadgroup uchar* cached = rowCache + simd_id * 544u;
+            for (uint byteIndex = simd_lane; byteIndex < 544u; byteIndex += 32u) {
+                cached[byteIndex] = record[base + byteIndex];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             float acc = 0.0f;
             const uint block = simd_lane;
-            const uint offset = base + block * 17u;
-            const float scale = e8m0_scale(record[offset + 16u]);
+            const uint offset = block * 17u;
+            const float scale = e8m0_scale(cached[offset + 16u]);
             for (uint j = 0u; j < 16u; ++j) {
-                const uchar b = record[offset + j];
+                const uchar b = cached[offset + j];
                 acc = fma(
                     mxfp4_value(uint(b & 15u)) * scale,
                     x[xBase + block * 32u + j * 2u], acc);

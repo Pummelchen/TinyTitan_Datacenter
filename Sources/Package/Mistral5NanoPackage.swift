@@ -232,30 +232,6 @@ private final class Mistral5NanoExpertFileReader: @unchecked Sendable {
             })
     }
 
-    func readInto(
-        url: URL, offset: UInt64, length: Int,
-        destination: UnsafeMutableRawPointer, context: String
-    ) throws {
-        let descriptor = try descriptor(for: url)
-        var completed = 0
-        while completed < length {
-            let result = pread(
-                descriptor, destination.advanced(by: completed),
-                length - completed, off_t(offset) + off_t(completed))
-            if result < 0 {
-                if errno == EINTR { continue }
-                throw Mistral5NanoPackageError.shortRead(
-                    "\(context): pread failed errno \(errno)")
-            }
-            if result == 0 { break }
-            completed += result
-        }
-        guard completed == length else {
-            throw Mistral5NanoPackageError.shortRead(
-                "\(context): expected \(length) bytes, read \(completed)")
-        }
-    }
-
     private func descriptor(for url: URL) throws -> Int32 {
         let name = url.path
         lock.lock()
@@ -519,35 +495,6 @@ public struct Mistral5NanoPackageReader: Sendable {
         }
         return try expertFileReader.read(
             url: url, offset: offset, length: length,
-            context: "\(kind.rawValue) block \(block) expert \(expert)")
-    }
-
-    public func readExpertRecordInto(
-        kind: Mistral5NanoExpertKind = .routed, block: Int, expert: Int,
-        destination: UnsafeMutableRawPointer, length: Int
-    ) throws {
-        let blocks = kind == .routed ? node.expertBlocks : node.mtpExpertBlocks
-        guard let blockRecord = blocks.first(where: { $0.block == block }) else {
-            throw Mistral5NanoPackageError.invalidGeometry(
-                "unknown \(kind.rawValue) expert block \(block)")
-        }
-        guard expert >= 0, expert < blockRecord.recordCount else {
-            throw Mistral5NanoPackageError.invalidGeometry(
-                "expert \(expert) outside 0..<\(blockRecord.recordCount) for block \(block)")
-        }
-        guard let url = fileURLs[blockRecord.file] else {
-            throw Mistral5NanoPackageError.invalidFile(
-                "unknown file \(blockRecord.file) for expert block \(block)")
-        }
-        let offset = blockRecord.offset
-            + UInt64(expert) * UInt64(blockRecord.recordBytes)
-        guard Int(blockRecord.recordBytes) == length else {
-            throw Mistral5NanoPackageError.invalidRange(
-                "\(kind.rawValue) block \(block) expert \(expert)")
-        }
-        try expertFileReader.readInto(
-            url: url, offset: offset, length: length,
-            destination: destination,
             context: "\(kind.rawValue) block \(block) expert \(expert)")
     }
 
