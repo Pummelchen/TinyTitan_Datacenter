@@ -182,6 +182,9 @@ Environment-gated node1 probes on the full 40-block real-weight model:
   0.558-0.568 s. Peak resident memory was 2.80-3.34 GB per rank. Post-run
   system swap on the four nodes was 78.94 / 138.81 / 125.69 / 129.56 MiB
   (the baseline immediately before the ring run was not captured).
+- Expert prefetch worker sweep (full local model, cache 1): 4 workers
+  0.248 s/token, 10 workers 0.251 s/token, 1 worker 0.339 s/token. The
+  default is now 4, with `MISTRAL5NANO_PREFETCH_WORKERS` as an override.
 
 The external official Mistral reference-logit comparison and an actual
 1,048,576-token prompt execution remain open.
@@ -238,7 +241,7 @@ bytes from each rank. All four ranks must report identical generated token IDs.
 
 The `run-mistral` binary is staged separately at
 `~/Downloads/TTDD/mistral-run/ttdd` on all four nodes (SHA-256
-`55524b439ba14c67aca4fbfdfecc6a10e50c0b0f826b7c0414af8f41077c2c9a`).
+`aeb2c0a2ecc164aef860d84bb4843a7e2a9bd4bb43ca013d1a74c86e04f4b394`).
 For an audit-only high-position decode, add
 `--audit-seed-position 1048575`; this seeds the full 262,144-row per-rank
 indexer/KV boundary and returns one greedy token.
