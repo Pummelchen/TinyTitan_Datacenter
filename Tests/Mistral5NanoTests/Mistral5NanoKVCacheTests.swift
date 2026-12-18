@@ -36,6 +36,12 @@ final class Mistral5NanoKVCacheTests: XCTestCase {
             store.reset()
             XCTAssertEqual(store.count, 0)
             XCTAssertThrowsError(try store.read([0]))
+            try store.append(keyBF16: rows[0].keys, valueBF16: rows[0].values)
+            try store.append(keyBF16: rows[1].keys, valueBF16: rows[1].values)
+            let contiguous = try store.read([0, 1])
+            XCTAssertEqual(contiguous.keys, rows[0].keys + rows[1].keys)
+            XCTAssertEqual(contiguous.values, rows[0].values + rows[1].values)
+            store.reset()
         }
     }
 

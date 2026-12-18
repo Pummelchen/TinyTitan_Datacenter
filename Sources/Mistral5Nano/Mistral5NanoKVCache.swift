@@ -108,20 +108,32 @@ public final class Mistral5NanoFileKVCacheStorage: Mistral5NanoKVCacheStorage {
         var outValues = Data()
         outKeys.reserveCapacity(indices.count * 256 * 2)
         outValues.reserveCapacity(indices.count * 256 * 2)
-        for index in indices {
-            guard index >= 0, index < rows else {
+        var cursor = 0
+        while cursor < indices.count {
+            let start = indices[cursor]
+            guard start >= 0, start < rows else {
                 throw Mistral5NanoMetalError.invalidBuffer(
-                    "sparse KV row \(index) is out of range")
+                    "sparse KV row \(start) is out of range")
             }
-            try handle.seek(toOffset: UInt64(index) * 1024)
-            guard let record = try handle.read(upToCount: 1024),
-                record.count == 1024
+            var end = start
+            while cursor + 1 < indices.count, indices[cursor + 1] == end + 1 {
+                cursor += 1
+                end += 1
+            }
+            let count = end - start + 1
+            try handle.seek(toOffset: UInt64(start) * 1024)
+            guard let records = try handle.read(upToCount: count * 1024),
+                records.count == count * 1024
             else {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "short sparse KV cache read")
             }
-            outKeys.append(record.prefix(256 * 2))
-            outValues.append(record.suffix(256 * 2))
+            for row in 0..<count {
+                let base = row * 1024
+                outKeys.append(records[base..<(base + 256 * 2)])
+                outValues.append(records[(base + 256 * 2)..<(base + 1024)])
+            }
+            cursor += 1
         }
         return (outKeys, outValues)
     }
