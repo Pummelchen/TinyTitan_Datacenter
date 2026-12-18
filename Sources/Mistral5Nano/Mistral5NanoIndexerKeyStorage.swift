@@ -35,6 +35,28 @@ public final class Mistral5NanoIndexerKeyStorage {
         buffer
     }
 
+    public func reserveSlot() throws -> Int {
+        guard count < maximumRows else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "indexer key cache reached its row limit")
+        }
+        if count == capacity {
+            let next = min(maximumRows, capacity * 2)
+            guard let grown = device.makeBuffer(
+                length: next * 128 * 2, options: .storageModeShared)
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "cannot grow indexer key buffer")
+            }
+            memcpy(grown.contents(), buffer.contents(), count * 128 * 2)
+            buffer = grown
+            capacity = next
+        }
+        let row = count
+        count += 1
+        return row
+    }
+
     public func append(_ key: [Float]) throws {
         guard key.count == 128 else {
             throw Mistral5NanoMetalError.invalidBuffer(

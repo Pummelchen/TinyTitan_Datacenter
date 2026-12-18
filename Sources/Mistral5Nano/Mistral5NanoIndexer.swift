@@ -133,22 +133,27 @@ public final class Mistral5NanoIndexer {
         try bf16Round.encode(
             input: rawWeightsBuffer, output: weightsRoundedBuffer,
             count: 4, command: command)
+        let scaledWeightsBuffer = try linear.makeSharedBuffer(
+            length: 4 * MemoryLayout<Float>.stride)
+        try bf16Round.encodeScale(
+            input: weightsRoundedBuffer, output: scaledWeightsBuffer,
+            scale: Float(1.0 / (128.0 * 4.0).squareRoot()),
+            count: 4, command: command)
         let normalizedKeyBuffer = try layerNorm.encodeNorm(
             inputBuffer: keyRoundedBuffer, dimension: 128,
             weightBF16: weights.kNormWeight,
             biasBF16: weights.kNormBias, eps: 1e-6,
             command: command)
-        return (queryRoundedBuffer, normalizedKeyBuffer, weightsRoundedBuffer)
+        return (queryRoundedBuffer, normalizedKeyBuffer, scaledWeightsBuffer)
     }
 
     public func readPreparation(
         query: MTLBuffer, key: MTLBuffer, weights: MTLBuffer
     ) -> Mistral5NanoIndexerPreparation {
-        let scale = Float(1.0 / (128.0 * 4.0).squareRoot())
         return Mistral5NanoIndexerPreparation(
             query: readFloats(query, count: 512),
             key: readFloats(key, count: 128),
-            weights: readFloats(weights, count: 4).map { $0 * scale })
+            weights: readFloats(weights, count: 4))
     }
 
     public func prepareKey(
@@ -376,6 +381,79 @@ public final class Mistral5NanoIndexer {
                 position: Mistral5NanoDCP.globalPosition(
                     localIndex: localIndex, rank: rank, worldSize: worldSize))
         }
+    }
+
+    public func encodeCandidates(
+        query: MTLBuffer, weights: MTLBuffer, keyBuffer: MTLBuffer,
+        keyCount: Int, topK: Int, command: MTLCommandBuffer
+    ) throws -> (scores: MTLBuffer, keep: MTLBuffer) {
+        guard keyCount > 0, topK > 0,
+            query.length >= 512 * MemoryLayout<Float>.stride,
+            weights.length >= 4 * MemoryLayout<Float>.stride,
+            keyBuffer.length >= keyCount * 128 * 2
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "invalid encoded indexer candidate inputs")
+        }
+        guard let scoresBuffer = context.device.makeBuffer(
+            length: keyCount * MemoryLayout<Float>.stride,
+            options: .storageModeShared),
+            let keepBuffer = context.device.makeBuffer(
+                length: keyCount, options: .storageModeShared),
+            let encoder = command.makeComputeCommandEncoder()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate encoded candidate buffers")
+        }
+        let budget = min(topK, keyCount)
+        var count = UInt32(keyCount)
+        encoder.setComputePipelineState(scorePipeline)
+        encoder.setBuffer(query, offset: 0, index: 0)
+        encoder.setBuffer(keyBuffer, offset: 0, index: 1)
+        encoder.setBuffer(weights, offset: 0, index: 2)
+        encoder.setBuffer(scoresBuffer, offset: 0, index: 3)
+        encoder.setBytes(&count, length: 4, index: 4)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (keyCount + 63) / 64, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        encoder.endEncoding()
+        do {
+            try MetalOps.encodeQSAIndexerSelect(
+                context: context, commandBuffer: command,
+                scores: scoresBuffer, keep: keepBuffer,
+                visibleKeys: keyCount, budget: budget, blockRatio: 1)
+        } catch {
+            throw Mistral5NanoMetalError.commandFailed("\(error)")
+        }
+        return (scoresBuffer, keepBuffer)
+    }
+
+    public func readCandidates(
+        scores: MTLBuffer, keep: MTLBuffer, keyCount: Int, topK: Int,
+        rank: Int, worldSize: Int = Mistral5NanoDCP.worldSize
+    ) throws -> [Mistral5NanoIndexerCandidate] {
+        guard keyCount > 0, topK > 0,
+            scores.length >= keyCount * MemoryLayout<Float>.stride,
+            keep.length >= keyCount
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "invalid encoded candidate buffers")
+        }
+        let scorePointer = scores.contents().bindMemory(
+            to: Float.self, capacity: keyCount)
+        let keepPointer = keep.contents().bindMemory(
+            to: UInt8.self, capacity: keyCount)
+        let budget = min(topK, keyCount)
+        var candidates: [Mistral5NanoIndexerCandidate] = []
+        candidates.reserveCapacity(budget)
+        for localIndex in 0..<keyCount where keepPointer[localIndex] != 0 {
+            candidates.append(Mistral5NanoIndexerCandidate(
+                score: scorePointer[localIndex],
+                position: Mistral5NanoDCP.globalPosition(
+                    localIndex: localIndex, rank: rank, worldSize: worldSize)))
+            if candidates.count == budget { break }
+        }
+        return candidates
     }
 
     private func scoreAndSelect(
