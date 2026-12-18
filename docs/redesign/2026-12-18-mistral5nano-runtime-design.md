@@ -682,3 +682,7 @@ deployment decision is made.
   sparse+MoE blocks execute four sequential positions each with persistent
   conv/recurrent and KV/indexer state; outputs remain finite. It passes on
   node1 rank 0 in 0.31 s.
+- 2026-12-18: extended the GDP attention test to a stateful three-token CPU
+  reference, including the 3-tap causal conv state and the per-head recurrent
+  delta state. GPU outputs match within the established tolerance for every
+  token. This adds multi-token quality evidence for GDP, not just finiteness.
