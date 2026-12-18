@@ -79,6 +79,7 @@ public final class Mistral5NanoMoEFFN {
     private let context: MetalContext
     private let routed: Mistral5NanoRoutedMoE
     private let shared: Mistral5NanoClampedFFN
+    private let downQueue: MTLCommandQueue
 
     public init(context: MetalContext? = nil) throws {
         let resolved: MetalContext
@@ -87,9 +88,14 @@ public final class Mistral5NanoMoEFFN {
         } else {
             resolved = try MetalContext()
         }
+        guard let downQueue = resolved.device.makeCommandQueue() else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot create the MoE down command queue")
+        }
         self.context = resolved
         self.routed = try Mistral5NanoRoutedMoE(context: resolved)
         self.shared = try Mistral5NanoClampedFFN(context: resolved)
+        self.downQueue = downQueue
     }
 
     public func startDown(
@@ -120,7 +126,15 @@ public final class Mistral5NanoMoEFFN {
             let gateBuffer = try routed.encodeGate(
                 weights: weights.routed, shortcut: shortcut,
                 command: gateCommand)
+            guard let downCommand = downQueue.makeCommandBuffer() else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "cannot allocate background MoE down command")
+            }
+            let downBuffer = try routed.encodeDown(
+                weights: weights.routed, input: shortcut,
+                command: downCommand)
             gateCommand.commit()
+            downCommand.commit()
             gateCommand.waitUntilCompleted()
             guard gateCommand.status == .completed else {
                 throw Mistral5NanoMetalError.commandFailed(
@@ -131,15 +145,6 @@ public final class Mistral5NanoMoEFFN {
                 gateBuffer: gateBuffer, weights: weights.routed)
             let prefetch = Mistral5NanoExpertPrefetch()
             prefetch.start(ids: routing.expertIDs, recordAt: recordAt)
-            guard let downCommand = context.specCommandQueue.makeCommandBuffer()
-            else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "cannot allocate background MoE down command")
-            }
-            let downBuffer = try routed.encodeDown(
-                weights: weights.routed, input: shortcut,
-                command: downCommand)
-            downCommand.commit()
             downCommand.waitUntilCompleted()
             guard downCommand.status == .completed else {
                 throw Mistral5NanoMetalError.commandFailed(
