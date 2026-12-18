@@ -4,24 +4,15 @@ import MetalBackend
 import Package
 
 public struct Mistral5NanoSparseAttentionWeights: Sendable {
-    public let projection: Data
     public let wq: Data
     public let wk: Data
     public let wv: Data
     public let wo: Data
 
     public init(wq: Data, wk: Data, wv: Data, wo: Data) {
-        var combined = Data()
-        combined.reserveCapacity(wq.count + wk.count + wv.count)
-        combined.append(wq)
-        combined.append(wk)
-        combined.append(wv)
-        let qEnd = wq.count
-        let kEnd = qEnd + wk.count
-        self.projection = combined
-        self.wq = combined[..<qEnd]
-        self.wk = combined[qEnd..<kEnd]
-        self.wv = combined[kEnd...]
+        self.wq = wq
+        self.wk = wk
+        self.wv = wv
         self.wo = wo
     }
 }
@@ -30,10 +21,6 @@ public struct Mistral5NanoSparseProjection: Sendable {
     public let query: [Float]
     public let key: [Float]
     public let value: [Float]
-}
-
-public struct Mistral5NanoSparseProjectionBuffers: @unchecked Sendable {
-    public let fused: MTLBuffer
 }
 
 public struct Mistral5NanoSparsePartial: Sendable {
@@ -125,39 +112,47 @@ public final class Mistral5NanoSparseAttention {
             throw Mistral5NanoMetalError.commandFailed(
                 command.error?.localizedDescription ?? "sparse projection command failed")
         }
-        return finalizeProjection(buffers)
+        return finalizeProjection(
+            query: buffers.query, key: buffers.key, value: buffers.value)
     }
 
     public func encodeProject(
         input: [Float], weights: Mistral5NanoSparseAttentionWeights,
         command: MTLCommandBuffer
-    ) throws -> Mistral5NanoSparseProjectionBuffers {
+    ) throws -> (query: MTLBuffer, key: MTLBuffer, value: MTLBuffer) {
         let hidden = Mistral5NanoModelGeometry.hiddenSize
         guard input.count == hidden else {
             throw Mistral5NanoMetalError.invalidBuffer("sparse attention input must be 3072")
         }
         let inputBuffer = try linear.makeFloatBuffer(input)
-        let fused = try linear.makeSharedBuffer(
-            length: 1536 * MemoryLayout<Float>.stride)
+        let queryBuffer = try linear.makeSharedBuffer(
+            length: 1024 * MemoryLayout<Float>.stride)
+        let keyBuffer = try linear.makeSharedBuffer(
+            length: 256 * MemoryLayout<Float>.stride)
+        let valueBuffer = try linear.makeSharedBuffer(
+            length: 256 * MemoryLayout<Float>.stride)
         try linear.encodeGEMV(
-            weights: weights.projection, inputBuffer: inputBuffer,
-            outputBuffer: fused, rows: 1536, columns: hidden,
+            weights: weights.wq, inputBuffer: inputBuffer,
+            outputBuffer: queryBuffer, rows: 1024, columns: hidden,
             command: command)
-        return Mistral5NanoSparseProjectionBuffers(fused: fused)
+        try linear.encodeGEMV(
+            weights: weights.wk, inputBuffer: inputBuffer,
+            outputBuffer: keyBuffer, rows: 256, columns: hidden,
+            command: command)
+        try linear.encodeGEMV(
+            weights: weights.wv, inputBuffer: inputBuffer,
+            outputBuffer: valueBuffer, rows: 256, columns: hidden,
+            command: command)
+        return (queryBuffer, keyBuffer, valueBuffer)
     }
 
     public func finalizeProjection(
-        _ buffers: Mistral5NanoSparseProjectionBuffers
+        query: MTLBuffer, key: MTLBuffer, value: MTLBuffer
     ) -> Mistral5NanoSparseProjection {
-        let pointer = buffers.fused.contents().bindMemory(
-            to: Float.self, capacity: 1536)
-        return Mistral5NanoSparseProjection(
-            query: roundToBF16(Array(UnsafeBufferPointer(
-                start: pointer, count: 1024))),
-            key: roundToBF16(Array(UnsafeBufferPointer(
-                start: pointer.advanced(by: 1024), count: 256))),
-            value: roundToBF16(Array(UnsafeBufferPointer(
-                start: pointer.advanced(by: 1280), count: 256))))
+        Mistral5NanoSparseProjection(
+            query: roundToBF16(readFloats(query, count: 1024)),
+            key: roundToBF16(readFloats(key, count: 256)),
+            value: roundToBF16(readFloats(value, count: 256)))
     }
 
     public func appendKeyValue(
