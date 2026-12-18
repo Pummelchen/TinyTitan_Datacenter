@@ -124,7 +124,9 @@ final class Mistral5NanoPackageReaderTests: XCTestCase {
         let fixture = try makeFixture()
         let reader = try Mistral5NanoPackageReader(rootDirectory: fixture.root, rank: 0)
         let geometry = try Mistral5NanoModelGeometry(reader: reader)
-        let manifest = try JSONDecoder().decode(
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let manifest = try decoder.decode(
             Mistral5NanoNodeManifest.self,
             from: mistral5NanoNode1ManifestFixtureData())
         let shards = Dictionary(
