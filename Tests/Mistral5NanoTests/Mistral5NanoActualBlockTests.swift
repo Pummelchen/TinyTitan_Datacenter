@@ -629,14 +629,12 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
                 length: recordBytes, options: .storageModePrivate)!
         }
         func loadPrivate() throws {
-            guard let command = ioQueue.makeCommandBuffer() else {
-                throw NSError(domain: "mtlio", code: 1)
-            }
+            let command = ioQueue.makeCommandBuffer()
             for (index, location) in locations.enumerated() {
                 command.load(
                     privateBuffers[index], offset: 0, size: recordBytes,
                     sourceHandle: handles[location.url]!,
-                    sourceHandleOffset: location.offset)
+                    sourceHandleOffset: Int(location.offset))
             }
             command.commit()
             command.waitUntilCompleted()
