@@ -686,3 +686,8 @@ deployment decision is made.
   reference, including the 3-tap causal conv state and the per-head recurrent
   delta state. GPU outputs match within the established tolerance for every
   token. This adds multi-token quality evidence for GDP, not just finiteness.
+- 2026-12-18: extended the four-rank DCP integration test to create file-backed
+  sparse KV caches for every rank. Four interleaved tokens with top-k 2 still
+  match the full-sequence 16-head reference attention and per-rank output
+  projection. This validates the SSD-backed selected-row path inside the
+  distributed attention math.
