@@ -134,8 +134,14 @@ public final class Mistral5NanoClampedFFN {
     private let activation: Mistral5NanoClampedReLU2Kernel
 
     public init(context: MetalContext? = nil) throws {
-        self.linear = try Mistral5NanoBF16LinearKernel(context: context)
-        self.activation = try Mistral5NanoClampedReLU2Kernel(context: resolvedContext)
+        let resolved: MetalContext
+        if let context {
+            resolved = context
+        } else {
+            resolved = try MetalContext()
+        }
+        self.linear = try Mistral5NanoBF16LinearKernel(context: resolved)
+        self.activation = try Mistral5NanoClampedReLU2Kernel(context: resolved)
     }
 
     public func forward(
