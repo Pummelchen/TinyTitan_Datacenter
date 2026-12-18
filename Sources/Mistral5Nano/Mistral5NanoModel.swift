@@ -81,6 +81,7 @@ public final class Mistral5NanoModel {
     private let finalReadout: Mistral5NanoFinalReadout
     private let lmHead: Mistral5NanoLMHead
     private let embeddingBatchTokens: Int
+    private let contextLimit: Int
     private let expertRecordAt: (Int, Int) throws -> Data
 
     public init(
@@ -91,6 +92,7 @@ public final class Mistral5NanoModel {
         context: MetalContext? = nil,
         kvCacheDirectory: URL? = nil,
         embeddingBatchTokens: Int = 64,
+        contextLimit: Int = Mistral5NanoModelGeometry.contextLength,
         expertRecordAt: @escaping (Int, Int) throws -> Data = { _, _ in
             throw Mistral5NanoMetalError.invalidBuffer(
                 "MoE expert record provider was not supplied")
@@ -103,6 +105,10 @@ public final class Mistral5NanoModel {
         guard embeddingBatchTokens > 0 else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "embedding batch size must be positive")
+        }
+        guard contextLimit > 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "context limit must be positive")
         }
         for (block, weight) in zip(blocks, weights) {
             guard block.block == weight.block else {
@@ -117,6 +123,7 @@ public final class Mistral5NanoModel {
         self.topLevel = topLevel
         self.collectives = collectives
         self.embeddingBatchTokens = embeddingBatchTokens
+        self.contextLimit = contextLimit
         self.expertRecordAt = expertRecordAt
         self.executors = try blocks.map { block in
             try Mistral5NanoBlockExecutor(
@@ -151,7 +158,7 @@ public final class Mistral5NanoModel {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "embedding must have 3072 elements")
         }
-        guard processedTokens < Mistral5NanoModelGeometry.contextLength else {
+        guard processedTokens < contextLimit else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "model context length exceeded")
         }
@@ -175,7 +182,7 @@ public final class Mistral5NanoModel {
     private func prefillStreams(tokens: [Int]) throws -> Data {
         let batchTokens = embeddingBatchTokens
         guard tokens.count
-            <= Mistral5NanoModelGeometry.contextLength - processedTokens
+            <= contextLimit - processedTokens
         else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "prefill exceeds model context length")

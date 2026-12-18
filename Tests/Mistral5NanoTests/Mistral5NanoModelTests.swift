@@ -127,6 +127,40 @@ final class Mistral5NanoModelTests: XCTestCase {
         XCTAssertEqual(sequentialModel.processedTokens, tokens.count)
     }
 
+    func testContextLimitIsEnforced() throws {
+        let context = try MetalContext()
+        let blocks = [
+            Mistral5NanoModelGeometry.Block(
+                block: 0, mixer: .gdp, ffn: .dense, sublayers: [0, 1]),
+            Mistral5NanoModelGeometry.Block(
+                block: 3, mixer: .sparseMQA, ffn: .moe, sublayers: [5, 6]),
+        ]
+        let model = try Mistral5NanoModel(
+            blocks: blocks,
+            weights: [makeGDPDenseWeights(), makeSparseMoEWeights()],
+            topLevel: Mistral5NanoTopLevelWeights(
+                embedding: Mistral5NanoEmbeddingWeights(
+                    weightBF16: Data(count: 4 * 3072 * 2),
+                    localStart: 0, localRows: 4),
+                lmHead: Mistral5NanoLMHeadWeights(
+                    weightBF16: Data(count: 4 * 3072 * 2),
+                    localStart: 0, localRows: 4),
+                finalNorm: Data(count: 3072 * 2),
+                finalReadLogit: Data(count: 6)),
+            collectives: FakeCollectives(), context: context,
+            contextLimit: 2,
+            expertRecordAt: { _, _ in
+                Data(count: Int(Mistral5NanoLayout.expertRecordBytes))
+            })
+        _ = try model.prefill(tokens: [0, 0])
+        XCTAssertEqual(model.processedTokens, 2)
+        XCTAssertThrowsError(try model.forward(token: 0))
+        model.reset()
+        XCTAssertEqual(model.processedTokens, 0)
+        XCTAssertThrowsError(try model.prefill(tokens: [0, 0, 0]))
+        XCTAssertEqual(model.processedTokens, 0)
+    }
+
     func testFourRankTwoBlockModelOverInProcessRing() throws {
         let digest = Digest.sha256(Data("mistral-model-ring".utf8))
         let next = (0..<4).map { _ in ModelRingChannel() }
