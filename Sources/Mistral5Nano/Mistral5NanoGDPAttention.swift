@@ -119,19 +119,22 @@ public final class Mistral5NanoGDPAttention {
         let vDim = localValueHeads * householders * valueDim
         let outDim = localValueHeads * valueDim
 
-        let qProjection = try linear.gemv(
-            weights: weights.wq, input: input, rows: qDim, columns: hidden)
-        let kProjection = try linear.gemv(
-            weights: weights.wk, input: input, rows: kDim, columns: hidden)
-        let vProjection = try linear.gemv(
-            weights: weights.wv, input: input, rows: vDim, columns: hidden)
-        let gate = try linear.gemv(
-            weights: weights.woGate, input: input, rows: outDim, columns: hidden)
-        let decayLogits = try linear.gemv(
-            weights: weights.wDecay, input: input, rows: localValueHeads, columns: hidden)
-        let betaLogits = try linear.gemv(
-            weights: weights.wBeta, input: input,
-            rows: localValueHeads * householders, columns: hidden)
+        let projections = try linear.gemvBatch(
+            weights: [
+                weights.wq, weights.wk, weights.wv, weights.woGate,
+                weights.wDecay, weights.wBeta,
+            ],
+            input: input,
+            rows: [
+                qDim, kDim, vDim, outDim,
+                localValueHeads, localValueHeads * householders,
+            ])
+        let qProjection = projections[0]
+        let kProjection = projections[1]
+        let vProjection = projections[2]
+        let gate = projections[3]
+        let decayLogits = projections[4]
+        let betaLogits = projections[5]
 
         let qConv = try convolve(
             x: qProjection, state: qConvState, weight: weights.qConv, channels: qDim)

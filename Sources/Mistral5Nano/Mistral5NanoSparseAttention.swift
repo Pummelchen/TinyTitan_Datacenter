@@ -99,12 +99,12 @@ public final class Mistral5NanoSparseAttention {
         guard input.count == hidden else {
             throw Mistral5NanoMetalError.invalidBuffer("sparse attention input must be 3072")
         }
-        let q = roundToBF16(try linear.gemv(
-            weights: weights.wq, input: input, rows: 1024, columns: hidden))
-        let k = roundToBF16(try linear.gemv(
-            weights: weights.wk, input: input, rows: 256, columns: hidden))
-        let v = roundToBF16(try linear.gemv(
-            weights: weights.wv, input: input, rows: 256, columns: hidden))
+        let projections = try linear.gemvBatch(
+            weights: [weights.wq, weights.wk, weights.wv],
+            input: input, rows: [1024, 256, 256])
+        let q = roundToBF16(projections[0])
+        let k = roundToBF16(projections[1])
+        let v = roundToBF16(projections[2])
         return Mistral5NanoSparseProjection(query: q, key: k, value: v)
     }
 

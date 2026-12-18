@@ -43,4 +43,30 @@ final class Mistral5NanoLinearWeightCacheTests: XCTestCase {
                 fromAlignedAgain[index], fromAligned[index], accuracy: 1e-5)
         }
     }
+
+    func testBatchedGemvMatchesIndividualCalls() throws {
+        let context = try MetalContext()
+        let linear = try Mistral5NanoBF16LinearKernel(context: context)
+        let rows = [64, 32, 16]
+        let columns = 256
+        let input = (0..<columns).map {
+            Float(($0 * 17) % 31 - 15) / 13
+        }
+        var weights: [Data] = []
+        for (index, rowCount) in rows.enumerated() {
+            let bits = (0..<(rowCount * columns)).map { element in
+                BF16.fromFloat(
+                    Float((element * (11 + index) + index * 7) % 101 - 50) / 100)
+            }
+            weights.append(bits.withUnsafeBytes { Data($0) })
+        }
+        let batch = try linear.gemvBatch(
+            weights: weights, input: input, rows: rows)
+        for index in 0..<rows.count {
+            let individual = try linear.gemv(
+                weights: weights[index], input: input,
+                rows: rows[index], columns: columns)
+            XCTAssertEqual(batch[index], individual)
+        }
+    }
 }

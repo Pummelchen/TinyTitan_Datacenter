@@ -79,10 +79,14 @@ public final class Mistral5NanoIndexer {
             biasBF16: weights.qInputNormBias, eps: 1e-6)
         let query = roundToBF16(try linear.gemv(
             weights: weights.wqB, input: normalized, rows: 512, columns: 3072))
-        let normalizedKey = try prepareKey(
-            hidden: hidden, weights: weights)
-        let rawWeights = roundToBF16(try linear.gemv(
-            weights: weights.weightsProj, input: hidden, rows: 4, columns: 3072))
+        let keyAndWeights = try linear.gemvBatch(
+            weights: [weights.wk, weights.weightsProj],
+            input: hidden, rows: [128, 4])
+        let key = roundToBF16(keyAndWeights[0])
+        let normalizedKey = try layerNorm.norm(
+            input: key, weightBF16: weights.kNormWeight,
+            biasBF16: weights.kNormBias, eps: 1e-6)
+        let rawWeights = roundToBF16(keyAndWeights[1])
         let scale = Float(1.0 / (128.0 * 4.0).squareRoot())
         return Mistral5NanoIndexerPreparation(
             query: query, key: normalizedKey,
