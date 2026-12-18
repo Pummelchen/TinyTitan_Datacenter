@@ -44,6 +44,36 @@ final class Mistral5NanoModelTests: XCTestCase {
         XCTAssertEqual(afterReset, logits)
     }
 
+    func testGreedyGenerationLoop() throws {
+        let context = try MetalContext()
+        let blocks = [
+            Mistral5NanoModelGeometry.Block(
+                block: 0, mixer: .gdp, ffn: .dense, sublayers: [0, 1]),
+            Mistral5NanoModelGeometry.Block(
+                block: 3, mixer: .sparseMQA, ffn: .moe, sublayers: [5, 6]),
+        ]
+        let model = try Mistral5NanoModel(
+            blocks: blocks,
+            weights: [makeGDPDenseWeights(), makeSparseMoEWeights()],
+            topLevel: Mistral5NanoTopLevelWeights(
+                embedding: Mistral5NanoEmbeddingWeights(
+                    weightBF16: Data(count: 4 * 3072 * 2),
+                    localStart: 0, localRows: 4),
+                lmHead: Mistral5NanoLMHeadWeights(
+                    weightBF16: Data(count: 4 * 3072 * 2),
+                    localStart: 0, localRows: 4),
+                finalNorm: Data(count: 3072 * 2),
+                finalReadLogit: Data(count: 6)),
+            collectives: FakeCollectives(), context: context,
+            expertRecordAt: { _, _ in
+                Data(count: Int(Mistral5NanoLayout.expertRecordBytes))
+            })
+        let generated = try model.generate(
+            promptTokens: [0], maxNewTokens: 2, eosID: 2)
+        XCTAssertEqual(generated, [0, 0])
+        XCTAssertEqual(model.processedTokens, 2)
+    }
+
     private final class FakeCollectives: Mistral5NanoCollectives {
         let rank = 0
         let worldSize = 4

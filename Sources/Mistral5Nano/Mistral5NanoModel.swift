@@ -164,4 +164,25 @@ public final class Mistral5NanoModel {
         }
         return logits
     }
+
+    public func generate(
+        promptTokens: [Int], maxNewTokens: Int, eosID: Int? = nil
+    ) throws -> [Int] {
+        guard !promptTokens.isEmpty, maxNewTokens >= 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "generation requires a nonempty prompt and nonnegative token budget")
+        }
+        var logits = try prefill(tokens: promptTokens)
+        var generated: [Int] = []
+        generated.reserveCapacity(maxNewTokens)
+        for index in 0..<maxNewTokens {
+            let token = try Mistral5NanoSampler.greedy(logits: logits)
+            generated.append(token)
+            if token == eosID { break }
+            if index + 1 < maxNewTokens {
+                logits = try forward(token: token)
+            }
+        }
+        return generated
+    }
 }
