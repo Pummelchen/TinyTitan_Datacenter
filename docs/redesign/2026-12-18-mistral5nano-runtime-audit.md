@@ -118,9 +118,9 @@ their per-rank maximum row counts.
 
 Current automated checks:
 
-- `Mistral5NanoTests`: 59 run, 6 environment-gated skips, 0 failures
+- `Mistral5NanoTests`: 61 run, 6 environment-gated skips, 0 failures
 - `Package` Mistral tests: 12 passed
-- combined Mistral/package selection: 65 passed, 6 skipped
+- combined Mistral/package selection: 67 passed, 6 skipped
 
 Latest real 40-block + readout + LM-head probes:
 
@@ -140,6 +140,8 @@ Other validated properties:
 - full 65,536-logit-per-rank all-gather at the 4 MiB transport capacity
 - distributed greedy argmax matches full-logit greedy in the ring model test
 - DCP sparse attention with both memory and file KV stores
+- 1M-context DCP row mapping at position 1,048,575 and GPU BF16 indexer-key
+  packing
 
 ## 7. Open gates
 
