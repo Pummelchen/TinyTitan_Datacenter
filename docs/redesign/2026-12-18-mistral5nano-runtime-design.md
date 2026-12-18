@@ -551,3 +551,9 @@ deployment decision is made.
   including multilingual, numeric, whitespace, newline, and code text.
   Round-trip decoding also passes. This is raw tokenization; the Mistral chat
   template wrapper remains.
+- 2026-12-18: added the V15 Mistral chat wrapper: BOS, optional
+  `[SYSTEM_PROMPT]` blocks, first-user `[MODEL_SETTINGS]{"reasoning_effort":
+  "..."}[/MODEL_SETTINGS]`, `[INST]`/`[/INST]` user blocks, and assistant EOS.
+  The reference `mistral_common` V15 tokenizer produced identical IDs for a
+  system+history conversation and for a single-user prompt. Tools, think
+  blocks, and non-default JSON-schema settings are not yet exposed.
