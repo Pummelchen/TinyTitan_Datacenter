@@ -154,11 +154,10 @@ public final class Mistral5NanoGDPAttention {
             weights: [weights.qConv, weights.kConv, weights.vConv],
             channels: [qDim, kDim, vDim], command: command)
         let deltaBuffer = try gdp.encodePrepareAndDelta(
-            qConv: fused, kConv: fused, vConv: fused,
-            decayLogits: fused, betaLogits: fused,
+            qConv: convolutions[0], kConv: convolutions[1],
+            vConv: convolutions[2], decayLogits: fused, betaLogits: fused,
             aLogBF16: weights.aLog, dtBiasBF16: weights.dtBias,
             state: recurrentState, command: command,
-            qOffset: 0, kOffset: kRow * 4, vOffset: vRow * 4,
             decayOffset: decayRow * 4, betaOffset: betaRow * 4)
         let normedBuffer = try gdp.encodeGatedNorm(
             yBuffer: deltaBuffer, gateBuffer: fused,
