@@ -69,10 +69,10 @@ public final class Mistral5NanoBF16LinearKernel {
         } else {
             command.commit()
             command.waitUntilCompleted()
-        }
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "linear command failed")
+            guard command.status == .completed else {
+                throw Mistral5NanoMetalError.commandFailed(
+                    command.error?.localizedDescription ?? "linear command failed")
+            }
         }
         let pointer = outputBuffer.contents().bindMemory(to: Float.self, capacity: rows)
         return Array(UnsafeBufferPointer(start: pointer, count: rows))
