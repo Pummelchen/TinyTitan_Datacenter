@@ -296,8 +296,10 @@ public final class Mistral5NanoDecoderBlock {
                 for column in 0..<width {
                     let old = bf16Value(
                         streamBits[streamBase + column])
+                    let updateValue = bf16Value(
+                        bf16Bits(update[token * width + column]))
                     let updated = fmaf(
-                        update[token * width + column],
+                        updateValue,
                         writeFactors[stream],
                         old * retentionFactors[stream])
                     output[streamBase + column] = bf16Bits(updated)
