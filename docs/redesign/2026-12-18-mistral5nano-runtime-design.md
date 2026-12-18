@@ -662,3 +662,8 @@ deployment decision is made.
   logits. The test passes in 0.6 seconds and returns 16 finite gathered logits
   per rank. Weights are synthetic zeros; this validates orchestration, not
   model quality.
+- 2026-12-18: added deterministic temperature and top-k sampling with a seeded
+  SplitMix64 generator, plus `--temperature`, `--top-k`, and `--seed` options
+  on `ttdd run-mistral`. Greedy remains the default. Sampling determinism,
+  top-k filtering, temperature-zero fallback, and invalid-budget errors are
+  tested.
