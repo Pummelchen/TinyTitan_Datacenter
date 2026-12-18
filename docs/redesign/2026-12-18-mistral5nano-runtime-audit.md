@@ -258,6 +258,23 @@ Latest background-expert physical run:
 - physical cache-16 with background experts was slower (8.68 tok/s), so cache
   1 remains the default
 
+Latest replicated short-context sparse-KV run:
+
+- canonical 26-token prompt, 64 generated tokens, file KV:
+  prefill **3.53 s**, decode **9.57 tok/s** on every rank
+- all four ranks returned identical generated token IDs; peak resident
+  2.28–2.80 GiB per rank
+- for the ≤2048 all-visible regime, every rank appends the replicated
+  `wk`/`wv` row locally and computes only its own four query heads over all
+  local keys, removing both sparse query and partial all-gathers (16 fewer
+  collectives per token). Contexts above 2048 still use the DCP path.
+- replicated KV costs 16 MiB for eight sparse layers and 2048 rows; local
+  no-collective timing regressed slightly (fixed 0.0768 vs 0.0759 s/token),
+  but fewer ring collectives raised physical decode by ~1.7%
+- one generated token at index 21 changed back (`14536` → `11609`) because
+  direct full-key softmax and DCP LSE-combine round slightly differently;
+  external quality/reference parity is still unmeasured
+
 Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:
@@ -362,7 +379,7 @@ bytes from each rank. All four ranks must report identical generated token IDs.
 
 The `run-mistral` binary is staged separately at
 `~/Downloads/TTDD/mistral-run/ttdd` on all four nodes (SHA-256
-`8456c6ad874968cb158056850663fe84be983edad9beade409558c6d9931d016`).
+`4b1805a431546072b168a5110b09f4b4912c3bb4c30d8c1d05bbe67a63e145f1`).
 For an audit-only high-position decode, add
 `--audit-seed-position 1048575`; this seeds the full 262,144-row per-rank
 indexer/KV boundary and returns one greedy token.

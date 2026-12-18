@@ -949,3 +949,10 @@ deployment decision is made.
   time was 0.0759 s/token; local 64-token cache-16 extra time improved to
   ~5.49 s. Physical decode rose to 9.41 tok/s with 3.46 s prefill and unchanged
   tokens. Cache-16 with this overlap was slower (8.68 tok/s); cache 1 remains.
+- 2026-12-18: added a replicated KV fast path for the sparse all-visible
+  (≤2048) regime. Because sparse `wk`/`wv` are replicated, every rank stores
+  each KV row locally and computes only its own four query heads over all
+  local keys, removing sparse query and partial all-gathers. Physical decode
+  reached 9.57 tok/s, but one token at index 21 changed (`14536` → `11609`)
+  due to direct softmax vs DCP LSE-combine rounding. Contexts above 2048 keep
+  the DCP gather path and the local no-collective timing regressed slightly.
