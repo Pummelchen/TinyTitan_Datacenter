@@ -521,3 +521,11 @@ deployment decision is made.
   combines their partial attention/LSE, and matches the full attention +
   `o_proj` result. Forty-three Mistral tests passed on node1 at commit
   `ceca3968`.
+- 2026-12-18: `Mistral5NanoSparseMQADCP` adds rank-local DCP staging. Every rank
+  processes each global position; only the owner appends the indexer key and
+  K/V row. `stage` returns local indexer candidates and the attention query;
+  the caller merges candidates, then `finalize` filters the global top-k to
+  local rows and returns partial attention/LSE. A four-rank, four-token test
+  with top-k 2 reconstructs the full-sequence sparse-MQA output after LSE
+  combination and local output projection. Forty-four Mistral tests passed on
+  node1 at commit `71f7cb37`.
