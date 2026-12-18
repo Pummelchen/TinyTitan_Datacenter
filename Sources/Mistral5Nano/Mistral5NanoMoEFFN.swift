@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import MetalBackend
 import Package
 
@@ -46,14 +47,27 @@ public final class Mistral5NanoMoEFFN {
         weights: Mistral5NanoMoEFFNWeights,
         recordAt: Mistral5NanoExpertRecordProvider
     ) throws -> Mistral5NanoMoEFFNLocal {
-        let routingAndLatent = try routed.routeAndDown(
-            weights: weights.routed, input: shortcut)
-        let routing = routingAndLatent.routing
-        let latent = routingAndLatent.latent
+        let command = try routed.makeCommandBuffer()
+        let gateAndLatent = try routed.encodeRouteAndDown(
+            weights: weights.routed, shortcut: shortcut, command: command)
+        let sharedBuffer = try shared.encodeForward(
+            input: ffnInput, weights: weights.shared, command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "MoE local command failed")
+        }
+        let routing = try routed.routing(
+            gateBuffer: gateAndLatent.gate, weights: weights.routed)
+        let latent = readFloats(
+            gateAndLatent.down,
+            count: Mistral5NanoModelGeometry.expertLatentSize)
+        let sharedHidden = readFloats(
+            sharedBuffer,
+            count: Mistral5NanoModelGeometry.hiddenSize)
         let routedLatent = try routed.routedExperts(
             latent: latent, routing: routing, recordAt: recordAt)
-        let sharedHidden = try shared.forward(
-            input: ffnInput, weights: weights.shared)
         return Mistral5NanoMoEFFNLocal(
             routing: routing, routedLatent: routedLatent,
             sharedHidden: sharedHidden)
@@ -109,5 +123,11 @@ public final class Mistral5NanoMoEFFN {
             routedLatentReduced: Array(reduced[..<latentCount]),
             sharedHidden: Array(reduced[latentCount...]),
             weights: weights)
+    }
+
+    private func readFloats(_ buffer: MTLBuffer, count: Int) -> [Float] {
+        let pointer = buffer.contents().bindMemory(
+            to: Float.self, capacity: count)
+        return Array(UnsafeBufferPointer(start: pointer, count: count))
     }
 }

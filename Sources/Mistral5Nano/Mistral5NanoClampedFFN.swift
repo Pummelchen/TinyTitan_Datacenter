@@ -139,12 +139,30 @@ public final class Mistral5NanoClampedFFN {
     public func forward(
         input: [Float], weights: Mistral5NanoClampedFFNWeights
     ) throws -> [Float] {
+        let command = try linear.makeCommandBuffer()
+        let outputBuffer = try encodeForward(
+            input: input, weights: weights, command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "clamped FFN command failed")
+        }
+        let pointer = outputBuffer.contents().bindMemory(
+            to: Float.self, capacity: Mistral5NanoModelGeometry.hiddenSize)
+        return Array(UnsafeBufferPointer(
+            start: pointer, count: Mistral5NanoModelGeometry.hiddenSize))
+    }
+
+    public func encodeForward(
+        input: [Float], weights: Mistral5NanoClampedFFNWeights,
+        command: MTLCommandBuffer
+    ) throws -> MTLBuffer {
         let hidden = Mistral5NanoModelGeometry.hiddenSize
         guard input.count == hidden, weights.localIntermediateSize > 0 else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "invalid clamped FFN input shape")
         }
-        let command = try linear.makeCommandBuffer()
         let inputBuffer = try linear.makeFloatBuffer(input)
         let intermediateBuffer = try linear.makeSharedBuffer(
             length: weights.localIntermediateSize * MemoryLayout<Float>.stride)
@@ -165,14 +183,6 @@ public final class Mistral5NanoClampedFFN {
             outputBuffer: outputBuffer,
             rows: hidden, columns: weights.localIntermediateSize,
             command: command)
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "clamped FFN command failed")
-        }
-        let pointer = outputBuffer.contents().bindMemory(
-            to: Float.self, capacity: hidden)
-        return Array(UnsafeBufferPointer(start: pointer, count: hidden))
+        return outputBuffer
     }
 }

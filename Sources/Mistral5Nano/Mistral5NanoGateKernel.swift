@@ -33,6 +33,37 @@ public final class Mistral5NanoGateKernel {
         return try router.route(logits: logits, biases: biases)
     }
 
+    public func makeCommandBuffer() throws -> MTLCommandBuffer {
+        try linear.makeCommandBuffer()
+    }
+
+    public func encodeGateAndDown(
+        gateWeightsBF16: Data, downWeightsBF16: Data, input: [Float],
+        downRows: Int, downColumns: Int, command: MTLCommandBuffer
+    ) throws -> (gate: MTLBuffer, down: MTLBuffer) {
+        guard downColumns == input.count else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "gate/down input width mismatch")
+        }
+        let outputs = try linear.encodeGEMVBatch(
+            weights: [gateWeightsBF16, downWeightsBF16], input: input,
+            rows: [Mistral5NanoModelGeometry.routedExperts, downRows],
+            command: command)
+        return (outputs[0], outputs[1])
+    }
+
+    public func routeFromGateBuffer(
+        _ gateBuffer: MTLBuffer, biases: [Float]
+    ) throws -> Mistral5NanoRouterResult {
+        let pointer = gateBuffer.contents().bindMemory(
+            to: Float.self,
+            capacity: Mistral5NanoModelGeometry.routedExperts)
+        let logits = Array(UnsafeBufferPointer(
+            start: pointer,
+            count: Mistral5NanoModelGeometry.routedExperts))
+        return try router.route(logits: logits, biases: biases)
+    }
+
     public func routeAndDown(
         gateWeightsBF16: Data, downWeightsBF16: Data, input: [Float],
         biases: [Float], downRows: Int, downColumns: Int

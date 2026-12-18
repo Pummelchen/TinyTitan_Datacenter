@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Metal
 import MetalBackend
 import Package
 
@@ -54,6 +55,30 @@ public final class Mistral5NanoRoutedMoE {
         try gate.route(
             weightsBF16: weights.gate, input: shortcut,
             biases: weights.routerBiases)
+    }
+
+    public func makeCommandBuffer() throws -> MTLCommandBuffer {
+        try gate.makeCommandBuffer()
+    }
+
+    public func encodeRouteAndDown(
+        weights: Mistral5NanoRoutedMoEWeights, shortcut: [Float],
+        command: MTLCommandBuffer
+    ) throws -> (gate: MTLBuffer, down: MTLBuffer) {
+        try gate.encodeGateAndDown(
+            gateWeightsBF16: weights.gate,
+            downWeightsBF16: weights.down,
+            input: shortcut,
+            downRows: Mistral5NanoModelGeometry.expertLatentSize,
+            downColumns: Mistral5NanoModelGeometry.hiddenSize,
+            command: command)
+    }
+
+    public func routing(
+        gateBuffer: MTLBuffer, weights: Mistral5NanoRoutedMoEWeights
+    ) throws -> Mistral5NanoRouterResult {
+        try gate.routeFromGateBuffer(
+            gateBuffer, biases: weights.routerBiases)
     }
 
     public func down(
