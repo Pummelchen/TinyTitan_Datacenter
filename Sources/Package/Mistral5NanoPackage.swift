@@ -163,58 +163,6 @@ public enum Mistral5NanoExpertKind: String, Sendable {
     case mtp
 }
 
-private final class Mistral5NanoMappedFile {
-    let pointer: UnsafeMutableRawPointer
-    let length: Int
-
-    init(url: URL) throws {
-        let fd = open(url.path, O_RDONLY)
-        guard fd >= 0 else {
-            throw Mistral5NanoPackageError.invalidFile(
-                "cannot open \(url.path) for mapped experts")
-        }
-        defer { close(fd) }
-        var status = stat()
-        guard fstat(fd, &status) == 0,
-            status.st_size > 0,
-            let mapped = mmap(
-                nil, Int(status.st_size), PROT_READ, MAP_PRIVATE, fd, 0),
-            mapped != MAP_FAILED
-        else {
-            throw Mistral5NanoPackageError.invalidFile(
-                "cannot map expert file \(url.path)")
-        }
-        self.pointer = mapped
-        self.length = Int(status.st_size)
-    }
-
-    deinit {
-        munmap(pointer, length)
-    }
-}
-
-private final class Mistral5NanoMappedFileCache: @unchecked Sendable {
-    private let lock = NSLock()
-    private var files: [String: Mistral5NanoMappedFile] = [:]
-
-    func mappedFile(named name: String, url: URL) throws -> Mistral5NanoMappedFile {
-        lock.lock()
-        if let existing = files[name] {
-            lock.unlock()
-            return existing
-        }
-        lock.unlock()
-        let mapped = try Mistral5NanoMappedFile(url: url)
-        lock.lock()
-        defer { lock.unlock() }
-        if let existing = files[name] {
-            return existing
-        }
-        files[name] = mapped
-        return mapped
-    }
-}
-
 /// Strict reader for one four-way Mistral 5 Nano node package.
 ///
 /// The model root contains `cluster.json` and `nodeN/manifest.json`. This
@@ -231,7 +179,6 @@ public struct Mistral5NanoPackageReader: Sendable {
     public let tensorShards: [String: Mistral5NanoTensorShard]
 
     private let fileURLs: [String: URL]
-    private let mappedFiles: Mistral5NanoMappedFileCache
 
     public init(rootDirectory: URL, rank: Int) throws {
         guard Mistral5NanoLayout.nodeNames.indices.contains(rank) else {
@@ -370,7 +317,6 @@ public struct Mistral5NanoPackageReader: Sendable {
         self.fileSizes = fileSizes
         self.tensorShards = tensorShards
         self.fileURLs = fileURLs
-        self.mappedFiles = Mistral5NanoMappedFileCache()
     }
 
     public func readTensorBytes(named name: String) throws -> Data {
@@ -413,24 +359,6 @@ public struct Mistral5NanoPackageReader: Sendable {
         }
         let offset = blockRecord.offset
             + UInt64(expert) * UInt64(blockRecord.recordBytes)
-        let pageSize = UInt64(Int(getpagesize()))
-        if offset % pageSize == 0, blockRecord.recordBytes % pageSize == 0,
-            let length = Int(exactly: blockRecord.recordBytes),
-            let start = Int(exactly: offset)
-        {
-            let mapped = try mappedFiles.mappedFile(
-                named: blockRecord.file, url: url)
-            guard start + length <= mapped.length else {
-                throw Mistral5NanoPackageError.shortRead(
-                    "\(kind.rawValue) block \(block) expert \(expert): mapped range exceeds file")
-            }
-            let pointer = mapped.pointer.advanced(by: start)
-            return Data(
-                bytesNoCopy: pointer, count: length,
-                deallocator: .custom { _, _ in
-                    withExtendedLifetime(mapped) {}
-                })
-        }
         return try Self.readRange(
             url: url, offset: offset, length: blockRecord.recordBytes,
             context: "\(kind.rawValue) block \(block) expert \(expert)")
