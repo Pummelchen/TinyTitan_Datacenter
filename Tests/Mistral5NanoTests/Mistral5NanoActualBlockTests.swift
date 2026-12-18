@@ -454,7 +454,7 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         let reader = try Mistral5NanoPackageReader(
             rootDirectory: URL(fileURLWithPath: root), rank: rank)
         let geometry = try Mistral5NanoModelGeometry(reader: reader)
-        let loader = try Mistral5NanoModelLoader(reader: reader)
+        let loader = Mistral5NanoModelLoader(reader: reader)
         let context = try MetalContext()
         let collectives = StubCollectives(rank: rank, worldSize: 4)
         let topLevel = try loader.loadTopLevel(rank: rank)
