@@ -74,19 +74,43 @@ public final class Mistral5NanoIndexer {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "indexer input must have 3072 elements")
         }
-        let normalized = try layerNorm.norm(
-            input: hidden, weightBF16: weights.qInputNormWeight,
-            biasBF16: weights.qInputNormBias, eps: 1e-6)
-        let query = roundToBF16(try linear.gemv(
-            weights: weights.wqB, input: normalized, rows: 512, columns: 3072))
-        let keyAndWeights = try linear.gemvBatch(
-            weights: [weights.wk, weights.weightsProj],
-            input: hidden, rows: [128, 4])
-        let key = roundToBF16(keyAndWeights[0])
+        let command = try linear.makeCommandBuffer()
+        let hiddenBuffer = try linear.makeFloatBuffer(hidden)
+        let normalizedBuffer = try layerNorm.encodeNorm(
+            inputBuffer: hiddenBuffer, dimension: hidden.count,
+            weightBF16: weights.qInputNormWeight,
+            biasBF16: weights.qInputNormBias, eps: 1e-6,
+            command: command)
+        let queryBuffer = try linear.makeSharedBuffer(
+            length: 512 * MemoryLayout<Float>.stride)
+        try linear.encodeGEMV(
+            weights: weights.wqB, inputBuffer: normalizedBuffer,
+            outputBuffer: queryBuffer, rows: 512, columns: hidden.count,
+            command: command)
+        let keyBuffer = try linear.makeSharedBuffer(
+            length: 128 * MemoryLayout<Float>.stride)
+        try linear.encodeGEMV(
+            weights: weights.wk, inputBuffer: hiddenBuffer,
+            outputBuffer: keyBuffer, rows: 128, columns: hidden.count,
+            command: command)
+        let rawWeightsBuffer = try linear.makeSharedBuffer(
+            length: 4 * MemoryLayout<Float>.stride)
+        try linear.encodeGEMV(
+            weights: weights.weightsProj, inputBuffer: hiddenBuffer,
+            outputBuffer: rawWeightsBuffer, rows: 4, columns: hidden.count,
+            command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "indexer prepare command failed")
+        }
+        let query = roundToBF16(readFloats(queryBuffer, count: 512))
+        let key = roundToBF16(readFloats(keyBuffer, count: 128))
         let normalizedKey = try layerNorm.norm(
             input: key, weightBF16: weights.kNormWeight,
             biasBF16: weights.kNormBias, eps: 1e-6)
-        let rawWeights = roundToBF16(keyAndWeights[1])
+        let rawWeights = roundToBF16(readFloats(rawWeightsBuffer, count: 4))
         let scale = Float(1.0 / (128.0 * 4.0).squareRoot())
         return Mistral5NanoIndexerPreparation(
             query: query, key: normalizedKey,
@@ -366,6 +390,12 @@ public final class Mistral5NanoIndexer {
 
     private func roundToBF16(_ values: [Float]) -> [Float] {
         values.map { BF16.toFloat(BF16.fromFloat($0)) }
+    }
+
+    private func readFloats(_ buffer: MTLBuffer, count: Int) -> [Float] {
+        let pointer = buffer.contents().bindMemory(
+            to: Float.self, capacity: count)
+        return Array(UnsafeBufferPointer(start: pointer, count: count))
     }
 
     private func makeBuffer(_ data: Data) -> MTLBuffer {

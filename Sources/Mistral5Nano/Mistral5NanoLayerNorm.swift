@@ -36,18 +36,47 @@ public final class Mistral5NanoLayerNormKernel {
         guard dimension > 0 else {
             throw Mistral5NanoMetalError.invalidBuffer("LayerNorm input is empty")
         }
+        guard let command = queue.makeCommandBuffer() else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate LayerNorm command")
+        }
+        let outputBuffer = try encodeNorm(
+            inputBuffer: makeBuffer(input), dimension: dimension,
+            weightBF16: weightBF16, biasBF16: biasBF16, eps: eps,
+            command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "LayerNorm command failed")
+        }
+        let pointer = outputBuffer.contents().bindMemory(
+            to: Float.self, capacity: dimension)
+        return Array(UnsafeBufferPointer(start: pointer, count: dimension))
+    }
+
+    public func encodeNorm(
+        inputBuffer: MTLBuffer, dimension: Int,
+        weightBF16: Data, biasBF16: Data, eps: Float,
+        command: MTLCommandBuffer
+    ) throws -> MTLBuffer {
+        guard dimension > 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer("LayerNorm input is empty")
+        }
         guard weightBF16.count == dimension * 2,
             biasBF16.count == dimension * 2
         else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "LayerNorm weight/bias must have \(dimension) BF16 values")
         }
-        let inputBuffer = makeBuffer(input)
         let weightBuffer = makeBuffer(weightBF16)
         let biasBuffer = makeBuffer(biasBF16)
+        guard inputBuffer.length >= dimension * MemoryLayout<Float>.stride else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "LayerNorm input buffer is too small")
+        }
         guard let outputBuffer = device.makeBuffer(
             length: dimension * 4, options: .storageModeShared),
-            let command = queue.makeCommandBuffer(),
             let encoder = command.makeComputeCommandEncoder()
         else {
             throw Mistral5NanoMetalError.invalidBuffer("cannot allocate LayerNorm buffers")
@@ -65,14 +94,7 @@ public final class Mistral5NanoLayerNormKernel {
             MTLSize(width: 1, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         encoder.endEncoding()
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "LayerNorm command failed")
-        }
-        let pointer = outputBuffer.contents().bindMemory(to: Float.self, capacity: dimension)
-        return Array(UnsafeBufferPointer(start: pointer, count: dimension))
+        return outputBuffer
     }
 
     private func makeBuffer(_ data: Data) -> MTLBuffer {
