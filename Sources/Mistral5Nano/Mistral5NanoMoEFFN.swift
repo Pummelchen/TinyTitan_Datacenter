@@ -1,0 +1,89 @@
+import Foundation
+import MetalBackend
+import Package
+
+public struct Mistral5NanoMoEFFNWeights: Sendable {
+    public let routed: Mistral5NanoRoutedMoEWeights
+    public let shared: Mistral5NanoClampedFFNWeights
+
+    public init(
+        routed: Mistral5NanoRoutedMoEWeights,
+        shared: Mistral5NanoClampedFFNWeights
+    ) {
+        self.routed = routed
+        self.shared = shared
+    }
+}
+
+public struct Mistral5NanoMoEFFNLocal: Sendable {
+    public let routing: Mistral5NanoRouterResult
+    public let routedLatent: [Float]
+    public let sharedHidden: [Float]
+}
+
+/// Shared + routed MoE FFN for one rank.
+///
+/// `local` produces the channel-sliced routed latent partial and the shared
+/// hidden partial. Callers reduce both across ranks, then call `finish` to
+/// normalize/project the routed latent and add the shared hidden vector.
+public final class Mistral5NanoMoEFFN {
+    private let routed: Mistral5NanoRoutedMoE
+    private let shared: Mistral5NanoClampedFFN
+
+    public init(context: MetalContext? = nil) throws {
+        let resolved: MetalContext
+        if let context {
+            resolved = context
+        } else {
+            resolved = try MetalContext()
+        }
+        self.routed = try Mistral5NanoRoutedMoE(context: resolved)
+        self.shared = try Mistral5NanoClampedFFN(context: resolved)
+    }
+
+    public func local(
+        ffnInput: [Float], shortcut: [Float],
+        weights: Mistral5NanoMoEFFNWeights,
+        recordAt: Mistral5NanoExpertRecordProvider
+    ) throws -> Mistral5NanoMoEFFNLocal {
+        let routing = try routed.route(weights: weights.routed, shortcut: shortcut)
+        let latent = try routed.down(weights: weights.routed, input: shortcut)
+        let routedLatent = try routed.routedExperts(
+            latent: latent, routing: routing, recordAt: recordAt)
+        let sharedHidden = try shared.forward(
+            input: ffnInput, weights: weights.shared)
+        return Mistral5NanoMoEFFNLocal(
+            routing: routing, routedLatent: routedLatent,
+            sharedHidden: sharedHidden)
+    }
+
+    public func finish(
+        routedLatentReduced: [Float], sharedHidden: [Float],
+        weights: Mistral5NanoMoEFFNWeights
+    ) throws -> [Float] {
+        let routedHidden = try routed.normAndUp(
+            weights: weights.routed, latent: routedLatentReduced)
+        guard routedHidden.count == sharedHidden.count else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "routed and shared hidden outputs differ")
+        }
+        return zip(routedHidden, sharedHidden).map { $0 + $1 }
+    }
+
+    public func forward(
+        ffnInput: [Float], shortcut: [Float],
+        weights: Mistral5NanoMoEFFNWeights,
+        recordAt: Mistral5NanoExpertRecordProvider,
+        allReduceLatent: ([Float]) throws -> [Float],
+        allReduceHidden: ([Float]) throws -> [Float]
+    ) throws -> [Float] {
+        let local = try local(
+            ffnInput: ffnInput, shortcut: shortcut,
+            weights: weights, recordAt: recordAt)
+        let reducedLatent = try allReduceLatent(local.routedLatent)
+        let reducedShared = try allReduceHidden(local.sharedHidden)
+        return try finish(
+            routedLatentReduced: reducedLatent,
+            sharedHidden: reducedShared, weights: weights)
+    }
+}
