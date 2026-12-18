@@ -420,6 +420,16 @@ Scope-1 slot-cache A/B (2026-12-18):
 - baseline source/binary restored; current binary SHA-256
   `fe039f3efd1c19b194dd85afccdfba7484195896f4168f7eab7b96c994560c5a`
 
+Round-20 scope-closing measurements:
+
+- expert kernel same vs distinct records (same block, 10 records):
+  same **0.597 ms**, distinct **0.450 ms**; the kernel is not slower for
+  distinct records
+- slot-128 A/B: baseline **10.07 / 10.05 tok/s**, slot-128 **10.05 / 10.09
+  tok/s**; neutral after pairing, so the direct-slot cache is not accepted
+- baseline restored; current binary SHA-256
+  `fe039f3efd1c19b194dd85afccdfba7484195896f4168f7eab7b96c994560c5a`
+
 Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:
