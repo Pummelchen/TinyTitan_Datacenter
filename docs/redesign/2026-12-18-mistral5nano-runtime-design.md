@@ -642,3 +642,9 @@ deployment decision is made.
   embedding, all 40 blocks, final wide readout, and LM head. Node1 rank 0
   produced 65,536 finite local logits in 11.9 seconds. The collective stub
   means this is still not a distributed or quality result.
+- 2026-12-18: added an in-process four-rank frame-channel ring test for
+  `Mistral5NanoRingCollectives`. It exercises real
+  `BidirectionalRingTransport` handshake/all-reduce/all-gather paths for
+  hidden sums, query gather, indexer top-k merge, sparse partial gather, and
+  logit gather. This validates the ring adapter without touching the physical
+  TTDD ring.
