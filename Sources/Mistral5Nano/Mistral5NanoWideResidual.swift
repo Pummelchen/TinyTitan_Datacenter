@@ -202,14 +202,90 @@ public final class Mistral5NanoWideResidualKernel {
         writeLogit: Data, retentionLogit: Data,
         readLogit: Data, normWeight: Data, eps: Float, maxForget: Float
     ) throws -> (streams: Data, normed: Data) {
-        let newStreams = try write(
-            streams: streams, update: update,
-            writeLogit: writeLogit, retentionLogit: retentionLogit,
-            maxForget: maxForget)
-        let normed = try read(
-            streams: newStreams, readLogit: readLogit,
-            normWeight: normWeight, eps: eps)
-        return (newStreams, normed)
+        let width = Mistral5NanoModelGeometry.hiddenSize
+        let streamCount = Mistral5NanoModelGeometry.wideResidualStreams
+        let tokenWidth = streamCount * width
+        guard streams.count % (tokenWidth * 2) == 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "wide streams have invalid byte count")
+        }
+        let tokens = streams.count / (tokenWidth * 2)
+        guard tokens > 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer("wide streams are empty")
+        }
+        guard update.count == tokens * width * 2 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "wide update must have \(tokens * width) BF16 values")
+        }
+        guard writeLogit.count == streamCount * 2,
+            retentionLogit.count == streamCount * 2,
+            readLogit.count == streamCount * 2,
+            normWeight.count == width * 2
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "wide write/read metadata has invalid byte count")
+        }
+        let streamsBuffer = makeBuffer(streams)
+        let updateBuffer = makeBuffer(update)
+        let writeBuffer = makeBuffer(writeLogit)
+        let retentionBuffer = makeBuffer(retentionLogit)
+        let readLogitBuffer = makeBuffer(readLogit)
+        let normWeightBuffer = makeBuffer(normWeight)
+        guard let newStreamsBuffer = device.makeBuffer(
+                length: streams.count, options: .storageModeShared),
+            let normedBuffer = device.makeBuffer(
+                length: tokens * width * 2, options: .storageModeShared),
+            let command = queue.makeCommandBuffer()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate fused wide write/read buffers")
+        }
+        var tokensValue = UInt32(tokens)
+        var maxForgetValue = maxForget
+        guard let writeEncoder = command.makeComputeCommandEncoder() else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot create wide write encoder")
+        }
+        writeEncoder.setComputePipelineState(writePipeline)
+        writeEncoder.setBuffer(streamsBuffer, offset: 0, index: 0)
+        writeEncoder.setBuffer(updateBuffer, offset: 0, index: 1)
+        writeEncoder.setBuffer(writeBuffer, offset: 0, index: 2)
+        writeEncoder.setBuffer(retentionBuffer, offset: 0, index: 3)
+        writeEncoder.setBuffer(newStreamsBuffer, offset: 0, index: 4)
+        writeEncoder.setBytes(&tokensValue, length: 4, index: 5)
+        writeEncoder.setBytes(&maxForgetValue, length: 4, index: 6)
+        let total = tokens * width
+        writeEncoder.dispatchThreadgroups(
+            MTLSize(width: (total + 63) / 64, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        writeEncoder.endEncoding()
+        var epsValue = eps
+        guard let readEncoder = command.makeComputeCommandEncoder() else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot create wide read encoder")
+        }
+        readEncoder.setComputePipelineState(readPipeline)
+        readEncoder.setBuffer(newStreamsBuffer, offset: 0, index: 0)
+        readEncoder.setBuffer(readLogitBuffer, offset: 0, index: 1)
+        readEncoder.setBuffer(normWeightBuffer, offset: 0, index: 2)
+        readEncoder.setBuffer(normedBuffer, offset: 0, index: 3)
+        readEncoder.setBytes(&tokensValue, length: 4, index: 4)
+        readEncoder.setBytes(&epsValue, length: 4, index: 5)
+        readEncoder.dispatchThreadgroups(
+            MTLSize(width: tokens, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        readEncoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription
+                    ?? "fused wide write/read command failed")
+        }
+        return (
+            Data(bytes: newStreamsBuffer.contents(), count: newStreamsBuffer.length),
+            Data(bytes: normedBuffer.contents(), count: normedBuffer.length)
+        )
     }
 
     private func makeBuffer(_ data: Data) -> MTLBuffer {
