@@ -33,7 +33,7 @@ final class Mistral5NanoExpertKernelTests: XCTestCase {
             throw XCTSkip("Metal device unavailable")
         }
         let records = (0..<10).map { index in
-            makeRecord(seed: 0x5DEECE66D &+ UInt64(index) * 0x9E3779B97F4A7C15)
+            makeRecord(seed: 0x5DEECE66D &+ UInt64(index) &* 0x9E3779B97F4A7C15)
         }
         var table = Data()
         for record in records {
