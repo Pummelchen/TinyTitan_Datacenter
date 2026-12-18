@@ -224,28 +224,6 @@ public final class Mistral5NanoExpertKernel {
             }
             return cachedRecordBuffer(record)
         }
-        return try forwardTopK(
-            recordBuffers: recordBuffers, weights: weights, input: input,
-            useEventWait: useEventWait)
-    }
-
-    public func forwardTopK(
-        recordBuffers: [MTLBuffer], weights: [Float], input: [Float],
-        useEventWait: Bool = true
-    ) throws -> [Float] {
-        let topK = Mistral5NanoModelGeometry.topKExperts
-        guard recordBuffers.count == topK else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "split top-k expects \(topK) record buffers")
-        }
-        guard weights.count == topK else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "top-k weight count is \(weights.count)")
-        }
-        guard input.count == Mistral5NanoExpertWeights.w1Columns else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "input has \(input.count) elements")
-        }
         copy(input, into: inputBuffer)
         copy(weights, into: weightsBuffer)
         guard let command = queue.makeCommandBuffer()
@@ -330,6 +308,12 @@ public final class Mistral5NanoExpertKernel {
         let pageSize = Int(getpagesize())
         let address = record.withUnsafeBytes {
             $0.baseAddress.map { Int(bitPattern: $0) }
+        }
+        if let address,
+            let registered = Mistral5NanoExpertBufferRegistry.shared.buffer(
+                address: address, length: record.count)
+        {
+            return registered
         }
         guard let address, address % pageSize == 0,
             record.count % pageSize == 0

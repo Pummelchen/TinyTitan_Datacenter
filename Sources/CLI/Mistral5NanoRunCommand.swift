@@ -130,7 +130,7 @@ public enum Mistral5NanoRunCommand {
             : []
         let topLevel = try loader.loadTopLevel(rank: Int(rank.rawValue))
         let blockWeights = try loader.loadAllBlocks(geometry: geometry)
-        let expertCache = loader.makeExpertCache(
+        let expertCache = try loader.makeExpertCache(
             capacityPerBlock: expertCacheSlots)
         let digest = Digest.sha256(Data("TTDD-Mistral5Nano-run-v1".utf8))
         if ProcessInfo.processInfo.environment["TTDD_RING_FP16_ANY"] == nil {
