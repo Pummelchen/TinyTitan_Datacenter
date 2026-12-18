@@ -214,7 +214,9 @@ The following require the Thunderbolt ring to be free of TTDD serving:
 2. Full-model quality/reference parity beyond component, tokenizer, DCP, and
    real-weight local probes (the cache/direct I/O invariance probe passes; the
    external official Mistral reference comparison remains open).
-3. Qwen-style batched prefill / expert dedup (not implemented in this pass).
+3. Qwen-style batched prefill / expert dedup beyond the measured Phase A
+   experiment (which was exact but slower at 7.14 s vs 6.85 s and was reverted);
+   a retry needs batched trunk GEMM and prefetch-overlapped deduplicated loads.
 
 Full 40-block, 4-rank physical-ring execution and real prefill/decode
 throughput are now measured on all four ranks; the remaining gates are the 1M

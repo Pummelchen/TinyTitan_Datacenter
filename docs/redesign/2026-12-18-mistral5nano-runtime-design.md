@@ -891,3 +891,9 @@ deployment decision is made.
   seeded 1,048,575-position decode across the four-node ring. All ranks
   returned token 6907 (`" change"`) in 0.558-0.568 s; peak resident memory was
   2.80-3.34 GB per rank.
+- 2026-12-18: built and evaluated a layer-major batched prefill Phase A
+  (batched GDP/FFN collectives and deduplicated MoE reads). Output token IDs
+  matched exactly on all four ranks, but prefill regressed from 6.85 s to
+  7.14 s because the record prefetch was no longer overlapped with attention
+  and trunk GEMVs were still per-token. Reverted; sequential prefill remains
+  the default.

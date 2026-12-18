@@ -56,11 +56,13 @@ record per block and relies on the parallel prefetch for the current top-10.
 - **Shared-event spin wait:** `MetalContext.commitAndSpinWait` failed command
   status on Mistral's BF16 GEMV path; the A/B commit was reverted
   (`bc3d58ed` / `e08d9c57`) rather than keeping an unverified sync change.
-- **Qwen prefill batch/dedup:** Phase A/B layer-major batched prefill was not
-  implemented in this pass. Qwen's batched-expert and BF16-GEMM gains are real,
-  but Mistral's sparse/DCP causal state and expert-read layout require a larger
-  refactor. The Qwen `PrefillExpertBatch` design remains the next prefill
-  target; it is not claimed as implemented.
+- **Qwen prefill batch/dedup:** A layer-major Phase A implementation was built
+  and tested (`cf1ba0a2`, reverted by `84306b08`). It produced exact token IDs
+  across all four ranks, but physical prefill was 7.14 s versus 6.85 s for the
+  sequential prefetch path. Deduplicating expert records without batched BF16
+  GEMM and without overlapping record prefetch with attention regressed the
+  26-token prompt, so the sequential path remains the default. A retry needs
+  batched trunk GEMM plus overlapped deduplicated expert loading.
 - **Memory KV tier:** at 64 tokens, physical decode with memory KV was
   3.992 tok/s versus 3.995 tok/s with the file KV store, and prefill was
   statistically identical. No memory tier was added for short contexts.
