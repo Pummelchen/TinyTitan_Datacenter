@@ -897,3 +897,10 @@ deployment decision is made.
   7.14 s because the record prefetch was no longer overlapped with attention
   and trunk GEMVs were still per-token. Reverted; sequential prefill remains
   the default.
+- 2026-12-18: replaced the single-thread Metal top-k router with the CPU
+  reference router. Gate routing fell from 2.63 ms to 0.236 ms per MoE block;
+  canonical physical decode rose from 3.98 to 5.76 tok/s and prefill fell from
+  6.85 to 4.79 s. A GPU-score/CPU-top-k hybrid is slightly slower (5.61 tok/s)
+  and produces the same changed token at index 21, so it was reverted. Exact
+  preservation of the old stream requires a parallel GPU router with GPU
+  weight normalization.

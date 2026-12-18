@@ -122,7 +122,7 @@ It also reports `generatedTokenIDs` for exact cross-rank comparison.
 
 Current automated checks:
 
-- `Mistral5NanoTests`: 72 run, 16 environment-gated skips, 0 failures
+- `Mistral5NanoTests`: 73 run, 17 environment-gated skips, 0 failures
 - `PackageTests`: 36 run, 0 failures (including the 12 Mistral package tests)
 - combined Mistral/package coverage: all non-gated tests pass
 
@@ -139,7 +139,24 @@ sparse-stage fusion and wide-read batching. They load block weights one block
 at a time, so they validate execution of all 40 blocks but not fully
 resident all-block model memory.
 
-Physical four-rank ring evidence after the Qwen transfer work:
+Latest CPU-router physical run (commit `7d1ad41f`, `--expert-cache-slots 1`):
+
+- canonical 26-token prompt, 64 generated tokens, file KV:
+  prefill **4.79 s**, decode **5.76 tok/s** on every rank
+- all four ranks returned identical generated token IDs; peak resident
+  memory 2.13–3.33 GiB per rank
+- local full model: **0.192 s/token** file-backed and **0.127 s/token** with
+  fixed in-memory experts
+- the CPU top-k router replaced the single-thread Metal top-k: gate routing
+  fell from 2.63 ms to 0.236 ms per MoE block
+- one token at index 21 differs from the GPU-router baseline
+  (`11609` -> `14536`); the other 63 tokens and all cross-rank parity match.
+  A GPU-score/CPU-top-k hybrid also produced `14536` and was slower
+  (5.61 tok/s), so it was reverted. Exact preservation of the old stream
+  while keeping the speedup requires a parallel GPU router with GPU weight
+  normalization.
+
+Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:
   prefill 6.85 s, decode 3.98 tok/s on every rank
@@ -243,7 +260,7 @@ bytes from each rank. All four ranks must report identical generated token IDs.
 
 The `run-mistral` binary is staged separately at
 `~/Downloads/TTDD/mistral-run/ttdd` on all four nodes (SHA-256
-`aeb2c0a2ecc164aef860d84bb4843a7e2a9bd4bb43ca013d1a74c86e04f4b394`).
+`586340ed6b3cb32a95454ad59843af318a643a4bae7b71badff5d12939b713ae`).
 For an audit-only high-position decode, add
 `--audit-seed-position 1048575`; this seeds the full 262,144-row per-rank
 indexer/KV boundary and returns one greedy token.
