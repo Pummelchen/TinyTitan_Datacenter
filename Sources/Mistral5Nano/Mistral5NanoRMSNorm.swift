@@ -7,6 +7,7 @@ public final class Mistral5NanoRMSNormKernel {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pipeline: MTLComputePipelineState
+    private var scratch: [String: MTLBuffer] = [:]
 
     public init(context: MetalContext? = nil) throws {
         let resolved: MetalContext
@@ -64,12 +65,15 @@ public final class Mistral5NanoRMSNormKernel {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "RMSNorm weight buffer has \(weightBF16.count) bytes, expected \(dimension * 2)")
         }
-        let inputBuffer = makeBuffer(input)
-        let weightBuffer = makeBuffer(weightBF16)
-        guard let outputBuffer = device.makeBuffer(
-            length: dimension * MemoryLayout<Float>.stride,
-            options: .storageModeShared),
-            let encoder = command.makeComputeCommandEncoder()
+        let inputBuffer = try scratchBuffer(
+            "norm.input", length: dimension * MemoryLayout<Float>.stride)
+        upload(input, into: inputBuffer)
+        let weightBuffer = try scratchBuffer(
+            "norm.weight", length: weightBF16.count)
+        upload(weightBF16, into: weightBuffer)
+        let outputBuffer = try scratchBuffer(
+            "norm.output", length: dimension * MemoryLayout<Float>.stride)
+        guard let encoder = command.makeComputeCommandEncoder()
         else {
             throw Mistral5NanoMetalError.invalidBuffer("cannot allocate RMSNorm buffers")
         }
@@ -88,23 +92,31 @@ public final class Mistral5NanoRMSNormKernel {
         return outputBuffer
     }
 
-    private func makeBuffer(_ data: Data) -> MTLBuffer {
+    private func scratchBuffer(_ key: String, length: Int) throws -> MTLBuffer {
+        if let buffer = scratch[key], buffer.length >= length {
+            return buffer
+        }
+        guard let buffer = device.makeBuffer(
+            length: max(16, length), options: .storageModeShared)
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate RMSNorm scratch")
+        }
+        scratch[key] = buffer
+        return buffer
+    }
+
+    private func upload(_ data: Data, into buffer: MTLBuffer) {
         data.withUnsafeBytes { raw in
-            device.makeBuffer(
-                bytes: raw.baseAddress!,
-                length: raw.count,
-                options: .storageModeShared
-            )!
+            guard let base = raw.baseAddress, data.count > 0 else { return }
+            memcpy(buffer.contents(), base, data.count)
         }
     }
 
-    private func makeBuffer(_ values: [Float]) -> MTLBuffer {
+    private func upload(_ values: [Float], into buffer: MTLBuffer) {
         values.withUnsafeBytes { raw in
-            device.makeBuffer(
-                bytes: raw.baseAddress!,
-                length: raw.count,
-                options: .storageModeShared
-            )!
+            guard let base = raw.baseAddress, !values.isEmpty else { return }
+            memcpy(buffer.contents(), base, values.count * MemoryLayout<Float>.stride)
         }
     }
 

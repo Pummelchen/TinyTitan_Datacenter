@@ -94,8 +94,10 @@ public final class Mistral5NanoRoutedMoE {
         weights: Mistral5NanoRoutedMoEWeights, input: [Float],
         command: MTLCommandBuffer
     ) throws -> MTLBuffer {
-        let inputBuffer = try downLinear.makeFloatBuffer(input)
-        let outputBuffer = try downLinear.makeSharedBuffer(
+        let inputBuffer = try downLinear.scratchFloatBuffer(
+            "down.input", values: input)
+        let outputBuffer = try downLinear.scratchSharedBuffer(
+            "down.output",
             length: Mistral5NanoModelGeometry.expertLatentSize
                 * MemoryLayout<Float>.stride)
         try downLinear.encodeGEMV(
@@ -160,8 +162,8 @@ public final class Mistral5NanoRoutedMoE {
             input: latent, weightBF16: weights.latentNorm,
             eps: Float(Mistral5NanoModelGeometry.rmsNormEps),
             command: command)
-        let outputBuffer = try upLinear.makeSharedBuffer(
-            length: hidden * MemoryLayout<Float>.stride)
+        let outputBuffer = try upLinear.scratchSharedBuffer(
+            "up.output", length: hidden * MemoryLayout<Float>.stride)
         try upLinear.encodeGEMV(
             weights: weights.up, inputBuffer: normalizedBuffer,
             outputBuffer: outputBuffer, rows: hidden,

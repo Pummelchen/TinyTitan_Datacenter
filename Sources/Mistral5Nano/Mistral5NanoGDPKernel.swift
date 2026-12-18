@@ -27,6 +27,7 @@ public final class Mistral5NanoGDPKernel {
     private let reorderVPipeline: MTLComputePipelineState
     private let gatesPipeline: MTLComputePipelineState
     private let gatedNormPipeline: MTLComputePipelineState
+    private var scratch: [String: MTLBuffer] = [:]
 
     public init(context: MetalContext? = nil) throws {
         let resolved: MetalContext
@@ -199,25 +200,25 @@ public final class Mistral5NanoGDPKernel {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "invalid GDP prepare/delta inputs")
         }
-        let aLogBuffer = makeBuffer(aLogBF16)
-        let dtBiasBuffer = makeBuffer(dtBiasBF16)
-        guard let queryBuffer = device.makeBuffer(
-            length: keyHeads * keyDim * 4, options: .storageModeShared),
-            let keysBuffer = device.makeBuffer(
-                length: keyHeads * householders * keyDim * 4,
-                options: .storageModeShared),
-            let valuesBuffer = device.makeBuffer(
-                length: valueHeads * householders * valueDim * 4,
-                options: .storageModeShared),
-            let decayBuffer = device.makeBuffer(
-                length: valueHeads * householders * 4, options: .storageModeShared),
-            let betaBuffer = device.makeBuffer(
-                length: valueHeads * householders * 4, options: .storageModeShared),
-            let zeroQueryBuffer = device.makeBuffer(
-                length: valueHeads * keyDim * 4, options: .storageModeShared),
-            let yBuffer = device.makeBuffer(
-                length: valueHeads * valueDim * 4, options: .storageModeShared),
-            let encoder = command.makeComputeCommandEncoder()
+        let aLogBuffer = try scratchData("prepare.aLog", data: aLogBF16)
+        let dtBiasBuffer = try scratchData("prepare.dtBias", data: dtBiasBF16)
+        let queryBuffer = try scratchBuffer(
+            "prepare.query", length: keyHeads * keyDim * 4)
+        let keysBuffer = try scratchBuffer(
+            "prepare.keys",
+            length: keyHeads * householders * keyDim * 4)
+        let valuesBuffer = try scratchBuffer(
+            "prepare.values",
+            length: valueHeads * householders * valueDim * 4)
+        let decayBuffer = try scratchBuffer(
+            "prepare.decay", length: valueHeads * householders * 4)
+        let betaBuffer = try scratchBuffer(
+            "prepare.beta", length: valueHeads * householders * 4)
+        let zeroQueryBuffer = try scratchBuffer(
+            "prepare.zeroQuery", length: valueHeads * keyDim * 4)
+        let yBuffer = try scratchBuffer(
+            "prepare.y", length: valueHeads * valueDim * 4)
+        guard let encoder = command.makeComputeCommandEncoder()
         else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "cannot allocate GDP prepare/delta buffers")
@@ -330,10 +331,10 @@ public final class Mistral5NanoGDPKernel {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "invalid GDP gated norm buffers")
         }
-        let weightBuffer = makeBuffer(weightBF16)
-        guard let outputBuffer = device.makeBuffer(
-            length: valueHeads * headDim * 4, options: .storageModeShared),
-            let encoder = command.makeComputeCommandEncoder()
+        let weightBuffer = try scratchData("norm.weight", data: weightBF16)
+        let outputBuffer = try scratchBuffer(
+            "norm.output", length: valueHeads * headDim * 4)
+        guard let encoder = command.makeComputeCommandEncoder()
         else {
             throw Mistral5NanoMetalError.invalidBuffer("cannot allocate GDP norm buffers")
         }
@@ -372,6 +373,29 @@ public final class Mistral5NanoGDPKernel {
             device.makeBuffer(
                 bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)!
         }
+    }
+
+    private func scratchBuffer(_ key: String, length: Int) throws -> MTLBuffer {
+        if let buffer = scratch[key], buffer.length >= length {
+            return buffer
+        }
+        guard let buffer = device.makeBuffer(
+            length: max(16, length), options: .storageModeShared)
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate GDP scratch")
+        }
+        scratch[key] = buffer
+        return buffer
+    }
+
+    private func scratchData(_ key: String, data: Data) throws -> MTLBuffer {
+        let buffer = try scratchBuffer(key, length: data.count)
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress, data.count > 0 else { return }
+            memcpy(buffer.contents(), base, data.count)
+        }
+        return buffer
     }
 
     private func readFloats(_ buffer: MTLBuffer, count: Int) -> [Float] {

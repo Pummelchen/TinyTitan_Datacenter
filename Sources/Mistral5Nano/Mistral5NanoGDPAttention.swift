@@ -50,6 +50,7 @@ public final class Mistral5NanoGDPAttention {
     private let kConvState: MTLBuffer
     private let vConvState: MTLBuffer
     private let recurrentState: MTLBuffer
+    private var scratch: [String: MTLBuffer] = [:]
 
     public init(context: MetalContext? = nil) throws {
         let resolved: MetalContext
@@ -147,8 +148,8 @@ public final class Mistral5NanoGDPAttention {
             weightBF16: weights.oNorm,
             eps: Float(Mistral5NanoModelGeometry.rmsNormEps),
             command: command)
-        let outputBuffer = try linear.makeSharedBuffer(
-            length: hidden * MemoryLayout<Float>.stride)
+        let outputBuffer = try scratchBuffer(
+            "gdp.output", length: hidden * MemoryLayout<Float>.stride)
         try linear.encodeGEMV(
             weights: weights.wo, inputBuffer: normedBuffer,
             outputBuffer: outputBuffer, rows: hidden, columns: outDim,
@@ -177,14 +178,10 @@ public final class Mistral5NanoGDPAttention {
         }
         var outputs: [MTLBuffer] = []
         for index in inputs.indices {
-            let weightBuffer = makeBuffer(weights[index])
-            guard let outBuffer = context.device.makeBuffer(
-                length: inputs[index].length,
-                options: .storageModeShared)
-            else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "cannot allocate GDP conv output")
-            }
+            let weightBuffer = try scratchData(
+                "conv.weight.\(index)", data: weights[index])
+            let outBuffer = try scratchBuffer(
+                "conv.output.\(index)", length: inputs[index].length)
             do {
                 try MetalOps.encodeGDNConvDecode(
                     context: context, commandBuffer: command,
@@ -199,18 +196,27 @@ public final class Mistral5NanoGDPAttention {
         return outputs
     }
 
-    private func makeBuffer(_ data: Data) -> MTLBuffer {
-        data.withUnsafeBytes { raw in
-            context.device.makeBuffer(
-                bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)!
+    private func scratchBuffer(_ key: String, length: Int) throws -> MTLBuffer {
+        if let buffer = scratch[key], buffer.length >= length {
+            return buffer
         }
+        guard let buffer = context.device.makeBuffer(
+            length: max(16, length), options: .storageModeShared)
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate GDP attention scratch")
+        }
+        scratch[key] = buffer
+        return buffer
     }
 
-    private func makeBuffer(_ values: [Float]) -> MTLBuffer {
-        values.withUnsafeBytes { raw in
-            context.device.makeBuffer(
-                bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)!
+    private func scratchData(_ key: String, data: Data) throws -> MTLBuffer {
+        let buffer = try scratchBuffer(key, length: data.count)
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress, data.count > 0 else { return }
+            memcpy(buffer.contents(), base, data.count)
         }
+        return buffer
     }
 
     private func readFloats(_ buffer: MTLBuffer, count: Int) -> [Float] {

@@ -171,13 +171,16 @@ public final class Mistral5NanoClampedFFN {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "invalid clamped FFN input shape")
         }
-        let inputBuffer = try linear.makeFloatBuffer(input)
-        let intermediateBuffer = try linear.makeSharedBuffer(
+        let inputBuffer = try linear.scratchFloatBuffer(
+            "ffn.input", values: input)
+        let intermediateBuffer = try linear.scratchSharedBuffer(
+            "ffn.intermediate",
             length: weights.localIntermediateSize * MemoryLayout<Float>.stride)
-        let activatedBuffer = try linear.makeSharedBuffer(
+        let activatedBuffer = try linear.scratchSharedBuffer(
+            "ffn.activated",
             length: weights.localIntermediateSize * MemoryLayout<Float>.stride)
-        let outputBuffer = try linear.makeSharedBuffer(
-            length: hidden * MemoryLayout<Float>.stride)
+        let outputBuffer = try linear.scratchSharedBuffer(
+            "ffn.output", length: hidden * MemoryLayout<Float>.stride)
         try linear.encodeGEMV(
             weights: weights.w1, inputBuffer: inputBuffer,
             outputBuffer: intermediateBuffer,

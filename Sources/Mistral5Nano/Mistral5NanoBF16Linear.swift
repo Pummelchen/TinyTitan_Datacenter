@@ -159,6 +159,21 @@ public final class Mistral5NanoBF16LinearKernel {
         return buffer
     }
 
+    public func scratchFloatBuffer(
+        _ key: String, values: [Float]
+    ) throws -> MTLBuffer {
+        let buffer = try scratchBuffer(
+            key, length: values.count * MemoryLayout<Float>.stride)
+        upload(values, into: buffer)
+        return buffer
+    }
+
+    public func scratchSharedBuffer(
+        _ key: String, length: Int
+    ) throws -> MTLBuffer {
+        try scratchBuffer(key, length: length)
+    }
+
     public func encodeGEMV(
         weights: Data, inputBuffer: MTLBuffer, outputBuffer: MTLBuffer,
         rows: Int, columns: Int, command: MTLCommandBuffer
