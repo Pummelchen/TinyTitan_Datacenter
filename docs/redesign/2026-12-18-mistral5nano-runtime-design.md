@@ -536,3 +536,10 @@ deployment decision is made.
   provider. The test checks both GDP+dense and sparse+MoE name mappings with
   distinct tensor markers. Forty-five Mistral tests passed on node1 at commit
   `3974728d`.
+- 2026-12-18: added an environment-gated real-package loader test. The built
+  test bundle was copied to node4 (which now has the complete package) and ran
+  with `MISTRAL5NANO_PACKAGE_ROOT=/Users/node4/Downloads/TTDD/models/mistral5nano-fast`,
+  rank 3, and all 40 blocks enabled. It loaded every block from the real
+  3.5 GB trunk in 8.6 seconds and verified the GDP/dense and sparse/MoE tensor
+  lengths. Node1's normal suite reports 45 passed and one environment-gated
+  skip.
