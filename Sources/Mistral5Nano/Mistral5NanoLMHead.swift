@@ -132,10 +132,18 @@ public final class Mistral5NanoLMHead {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "invalid LM head encode inputs")
         }
+        let prefixBytes = gpuRows
+            * Mistral5NanoModelGeometry.hiddenSize
+            * MemoryLayout<UInt16>.stride
+        guard weights.weightBF16.count >= prefixBytes else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "LM head weight prefix is out of range")
+        }
+        let prefixWeights = weights.weightBF16[..<prefixBytes]
         let output = try linear.makeSharedBuffer(
             length: gpuRows * MemoryLayout<Float>.stride)
         try linear.encodeGEMV(
-            weights: weights.weightBF16, inputBuffer: hiddenBuffer,
+            weights: prefixWeights, inputBuffer: hiddenBuffer,
             outputBuffer: output, rows: gpuRows,
             columns: Mistral5NanoModelGeometry.hiddenSize,
             command: command)
