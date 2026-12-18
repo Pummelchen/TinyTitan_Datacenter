@@ -59,20 +59,24 @@ public final class Mistral5NanoBF16LinearKernel {
         }
         if ProcessInfo.processInfo.environment["MISTRAL5NANO_SPIN_WAIT"] == "1" {
             let completed = context.commitAndSpinWait(command)
-            if !completed {
-                guard command.status == .completed else {
-                    throw Mistral5NanoMetalError.commandFailed(
-                        "spin-wait linear failed status=\(command.status.rawValue) "
-                            + "error=\(String(describing: command.error))")
+            if completed {
+                var settle = 0
+                while command.status != .completed && settle < 100_000 {
+                    settle += 1
                 }
+                if command.status != .completed {
+                    command.waitUntilCompleted()
+                }
+            } else {
+                command.waitUntilCompleted()
             }
         } else {
             command.commit()
             command.waitUntilCompleted()
-            guard command.status == .completed else {
-                throw Mistral5NanoMetalError.commandFailed(
-                    command.error?.localizedDescription ?? "linear command failed")
-            }
+        }
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "linear command failed")
         }
         let pointer = outputBuffer.contents().bindMemory(to: Float.self, capacity: rows)
         return Array(UnsafeBufferPointer(start: pointer, count: rows))
