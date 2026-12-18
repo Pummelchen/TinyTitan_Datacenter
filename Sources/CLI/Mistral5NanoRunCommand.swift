@@ -120,7 +120,8 @@ public enum Mistral5NanoRunCommand {
             topology: .productionThunderbolt(),
             clusterDigest: digest,
             maxPayloadBytes: 4 * 1024 * 1024,
-            timeoutSeconds: timeoutSeconds)
+            timeoutSeconds: timeoutSeconds,
+            forceFP32Wire: true)
         defer { ring.close() }
         let collectives = Mistral5NanoRingCollectives(transport: ring)
         let context = try MetalContext()

@@ -762,6 +762,11 @@ deployment decision is made.
   updates, gated norm, and `o_proj`. This removes three waits and all
   intermediate CPU round trips per GDP layer. GDP CPU parity tests and the
   node1 real-depth probe pass (4.27 s).
+- 2026-12-18: the Mistral CLI now forces the ring's FP32 reduction path.
+  Mistral hidden (3,072), combined MoE (3,840), and 64-token embedding
+  (196,608) payloads already avoid the transport's 2,560-multiple FP16 wire
+  path; forcing FP32 makes that quality guarantee independent of future
+  payload-size changes.
 - 2026-12-18: fused dense and shared clamped-FFN execution: W1 GEMV, clamped
   activation, and W2 GEMV now share one command buffer and one wait. This
   removes two waits per dense/shared FFN layer. Activation and CPU parity tests
