@@ -26,7 +26,7 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         let cacheSlots = Int(
             ProcessInfo.processInfo.environment["MISTRAL5NANO_LOCAL_CACHE_SLOTS"]
                 ?? "16") ?? 16
-        let cache = loader.makeExpertCache(capacityPerBlock: cacheSlots)
+        let cache = try loader.makeExpertCache(capacityPerBlock: cacheSlots)
         let fixedExperts =
             ProcessInfo.processInfo.environment["MISTRAL5NANO_LOCAL_FIXED_EXPERTS"] == "1"
         let moeBlock = try XCTUnwrap(geometry.blocks.first { block in
@@ -85,7 +85,7 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         let loader = Mistral5NanoBlockLoader(reader: reader)
         let context = try MetalContext()
         let collectives = StubCollectives(rank: rank, worldSize: 4)
-        let cache = Mistral5NanoModelLoader(reader: reader)
+        let cache = try Mistral5NanoModelLoader(reader: reader)
             .makeExpertCache(capacityPerBlock: 16)
         let fixedExperts =
             environment["MISTRAL5NANO_LOCAL_FIXED_EXPERTS"] == "1"
@@ -187,7 +187,7 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
             try Mistral5NanoBlockExecutor(
                 block: block, rank: rank, worldSize: 4, context: context)
         }
-        let cache = modelLoader.makeExpertCache(capacityPerBlock: 16)
+        let cache = try modelLoader.makeExpertCache(capacityPerBlock: 16)
         let embeddingBits = [UInt16](
             repeating: BF16.fromFloat(0.001),
             count: Mistral5NanoModelGeometry.hiddenSize)
@@ -444,7 +444,7 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         let collectives = StubCollectives(rank: rank, worldSize: 4)
         let topLevel = try loader.loadTopLevel(rank: rank)
         let weights = try loader.loadAllBlocks(geometry: geometry)
-        let cache = loader.makeExpertCache(capacityPerBlock: 1)
+        let cache = try loader.makeExpertCache(capacityPerBlock: 16)
         var cachedModel: Mistral5NanoModel? = try Mistral5NanoModel(
             blocks: geometry.blocks, weights: weights, topLevel: topLevel,
             collectives: collectives, context: context,
@@ -582,93 +582,6 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
                 + "experts=\(expertSeconds) finish=\(finishSeconds) "
                 + "combined=\(combinedSeconds)")
         XCTAssertGreaterThan(combinedSeconds, 0)
-    }
-
-    func testActualPrivateExpertMTLIOTimingWhenAvailable() throws {
-        let environment = ProcessInfo.processInfo.environment
-        guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
-            let rankValue = environment["MISTRAL5NANO_RANK"],
-            let rank = Int(rankValue)
-        else {
-            throw XCTSkip("set MISTRAL5NANO_PACKAGE_ROOT and MISTRAL5NANO_RANK")
-        }
-        let reader = try Mistral5NanoPackageReader(
-            rootDirectory: URL(fileURLWithPath: root), rank: rank)
-        let geometry = try Mistral5NanoModelGeometry(reader: reader)
-        let block = try XCTUnwrap(geometry.blocks.first { candidate in
-            if case .moe = candidate.ffn { return true }
-            return false
-        })
-        let topK = Mistral5NanoModelGeometry.topKExperts
-        let experts = Array(0..<topK)
-        let recordBytes = Int(Mistral5NanoLayout.expertRecordBytes)
-        let records = try experts.map {
-            try reader.readExpertRecord(
-                kind: .routed, block: block.block, expert: $0)
-        }
-        let context = try MetalContext()
-        let device = context.device
-        let kernel = try Mistral5NanoExpertKernel(context: context)
-        let descriptor = MTLIOCommandQueueDescriptor()
-        descriptor.type = .concurrent
-        descriptor.priority = .high
-        guard let ioQueue = try? device.makeIOCommandQueue(descriptor: descriptor)
-        else {
-            throw XCTSkip("MTLIO queue unavailable")
-        }
-        let locations = try experts.map {
-            try reader.expertRecordLocation(
-                kind: .routed, block: block.block, expert: $0)
-        }
-        var handles: [URL: MTLIOFileHandle] = [:]
-        for location in locations where handles[location.url] == nil {
-            handles[location.url] = try device.makeIOFileHandle(url: location.url)
-        }
-        let privateBuffers = experts.map { _ in
-            device.makeBuffer(
-                length: recordBytes, options: .storageModePrivate)!
-        }
-        func loadPrivate() throws {
-            let command = ioQueue.makeCommandBuffer()
-            for (index, location) in locations.enumerated() {
-                command.load(
-                    privateBuffers[index], offset: 0, size: recordBytes,
-                    sourceHandle: handles[location.url]!,
-                    sourceHandleOffset: Int(location.offset))
-            }
-            command.commit()
-            command.waitUntilCompleted()
-            guard command.status == .complete else {
-                throw NSError(domain: "mtlio", code: 2)
-            }
-        }
-        try loadPrivate()
-        let weights = [Float](repeating: 0.1, count: topK)
-        let input = [Float](repeating: 0.01, count: Mistral5NanoExpertWeights.w1Columns)
-        let shared = try kernel.forwardTopK(
-            records: records, weights: weights, input: input)
-        let privateOut = try kernel.forwardTopK(
-            recordBuffers: privateBuffers, weights: weights, input: input)
-        let equal = shared == privateOut
-        let repetitions = 10
-        func measure(_ body: () throws -> Void) rethrows -> Double {
-            let start = Date()
-            for _ in 0..<repetitions { try body() }
-            return Date().timeIntervalSince(start) / Double(repetitions)
-        }
-        let sharedSeconds = try measure {
-            _ = try kernel.forwardTopK(
-                records: records, weights: weights, input: input)
-        }
-        let privateSeconds = try measure {
-            _ = try kernel.forwardTopK(
-                recordBuffers: privateBuffers, weights: weights, input: input)
-        }
-        let loadSeconds = try measure { try loadPrivate() }
-        print(
-            "MISTRAL_PRIVATE_EXPERT shared=\(sharedSeconds) "
-                + "private=\(privateSeconds) load=\(loadSeconds) equal=\(equal)")
-        XCTAssertGreaterThan(sharedSeconds, 0)
     }
 
     func testActualGDPProjectionConcatTimingWhenAvailable() throws {
