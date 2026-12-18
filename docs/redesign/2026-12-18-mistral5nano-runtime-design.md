@@ -413,3 +413,10 @@ deployment decision is made.
   tie-breaking, routed scale 3.16, and a Metal kernel matching the CPU
   reference. The router still consumes router logits; the BF16/f32 gate GEMV is
   a later step. Seventeen Mistral tests passed on node1 at commit `2d46f00f`.
+- 2026-12-18: `Mistral5NanoGateKernel` now runs the BF16 gate projection
+  (`512×3072`) through the existing optimized `MetalBackend` BF16 GEMV and feeds
+  its F32 logits into the exact router. A CPU reference gate/router comparison
+  passes on node1. The router is now wired to a real gate projection, but the
+  down/up projections, shared expert, wide residual, and router-ID record
+  gathering remain. Eighteen Mistral tests passed on node1 at commit
+  `148751e9`.
