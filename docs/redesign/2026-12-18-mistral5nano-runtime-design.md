@@ -461,3 +461,11 @@ deployment decision is made.
   and the SiLU-gated grouped RMSNorm (64-wide groups, BF16-rounded output).
   Tests compare the preparation outputs and gated norm to CPU references.
   Twenty-eight Mistral tests passed on node1 at commit `d3e3c349`.
+- 2026-12-18: `Mistral5NanoGDPAttention` now runs a complete one-rank GDP decode:
+  BF16 q/k/v/gate/decay/beta projections, causal convolution state, Householder
+  preparation, three delta-rule updates, SiLU-gated norm, and the local `o_proj`
+  hidden partial. State buffers persist across calls. An audit correction
+  replaced the Qwen-style normalized-variance L2 formula with the source FLA
+  formula `x / sqrt(sum(x²)+1e-6)` (with `q` additionally scaled by
+  `1/sqrt(128)`). A full synthetic decode matches the CPU reference. Twenty-nine
+  Mistral tests passed on node1 at commit `fb8c466d`.
