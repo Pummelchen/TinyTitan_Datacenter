@@ -74,7 +74,7 @@ public final class Mistral5NanoGateKernel {
             weights: [gateWeightsBF16, downWeightsBF16],
             input: input,
             rows: [Mistral5NanoModelGeometry.routedExperts, downRows])
-        let routing = try router.route(
+        let routing = try Mistral5NanoRouterCPU.route(
             logits: outputs[0], biases: biases)
         return (routing, outputs[1])
     }
