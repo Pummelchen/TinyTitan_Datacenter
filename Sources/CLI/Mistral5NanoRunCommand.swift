@@ -31,7 +31,7 @@ public enum Mistral5NanoRunCommand {
         var prompt: String?
         var maxTokens = 64
         var kvCacheDirectory: String?
-        var expertCacheSlots = 128
+        var expertCacheSlots = 1
         var timeoutSeconds = 120
         var temperature: Float = 0
         var topK: Int?
@@ -130,7 +130,7 @@ public enum Mistral5NanoRunCommand {
             : []
         let topLevel = try loader.loadTopLevel(rank: Int(rank.rawValue))
         let blockWeights = try loader.loadAllBlocks(geometry: geometry)
-        let expertCache = try loader.makeExpertCache(
+        let expertCache = loader.makeExpertCache(
             capacityPerBlock: expertCacheSlots)
         let digest = Digest.sha256(Data("TTDD-Mistral5Nano-run-v1".utf8))
         if ProcessInfo.processInfo.environment["TTDD_RING_FP16_ANY"] == nil {

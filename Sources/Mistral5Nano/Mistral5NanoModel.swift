@@ -59,9 +59,10 @@ public final class Mistral5NanoModelLoader {
 
     public func makeExpertCache(
         capacityPerBlock: Int = 16
-    ) throws -> Mistral5NanoExpertSlotCache {
-        try Mistral5NanoExpertSlotCache(
-            reader: reader, capacity: capacityPerBlock)
+    ) -> Mistral5NanoExpertRecordCache {
+        Mistral5NanoExpertRecordCache(
+            reader: reader, kind: .routed,
+            capacityPerBlock: capacityPerBlock)
     }
 }
 
