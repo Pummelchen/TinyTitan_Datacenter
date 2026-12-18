@@ -171,7 +171,7 @@ Only run after the owning TTDD serving process has been stopped and the
 Thunderbolt ring is free. Use the same command on each node with its rank:
 
 ```text
-ttdd run-mistral \
+~/Downloads/TTDD/mistral-run/ttdd run-mistral \
   --rank N \
   --package-root ~/Downloads/TTDD/models/mistral5nano-fast \
   --prompt "difference swift vs c++ in detail in 10 chapters" \
@@ -183,3 +183,8 @@ ttdd run-mistral \
 
 Record prefill/decode seconds, generated token IDs, and resident/max-resident
 bytes from each rank. All four ranks must report identical generated token IDs.
+
+The `run-mistral` binary is staged separately at
+`~/Downloads/TTDD/mistral-run/ttdd` on all four nodes (SHA-256
+`a5afa761717b715cbaf183e166241c4f14f5691a58947ade132323fb794bf9ea`).
+The production `~/Downloads/TTDD/bin/ttdd` serving binary is left untouched.

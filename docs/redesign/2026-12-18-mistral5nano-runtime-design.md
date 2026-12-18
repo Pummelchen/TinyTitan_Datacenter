@@ -692,6 +692,10 @@ deployment decision is made.
 - 2026-12-18: verified SHA-256 hashes of trunk, experts, MTP, and manifest
   files for all four installed node packages against the source split; all
   match.
+- 2026-12-18: staged the latest `run-mistral` CLI separately at
+  `~/Downloads/TTDD/mistral-run/ttdd` on all four nodes, verified the same
+  SHA-256 on every node, and confirmed the subcommand is present without
+  touching the production serving binary.
 - 2026-12-18: indexer scores now stay in a Metal buffer through top-k
   selection. Only the selected candidate scores are copied back to CPU instead
   of transferring the full per-rank score vector twice per sparse layer.
