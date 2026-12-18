@@ -213,6 +213,19 @@ the Mistral CLI, opt-out with `TTDD_RING_FP16_ANY=0`):
   unchanged, but this has not been validated on longer generations or an
   official reference.
 
+Latest MoE-overlap physical run (asynchronous down + shared/expert overlap):
+
+- canonical 26-token prompt, 64 generated tokens, file KV:
+  prefill **3.60 s**, decode **8.84 tok/s** on every rank
+- all four ranks returned identical generated token IDs; the 64-token stream
+  matches the prior runs; peak resident 2.49–3.03 GiB per rank
+- local fixed-expert steady state fell from ~0.088 to **0.0778 s/token**;
+  file-backed second-token local timing was ~0.176 s/token (cache 1) and
+  0.172 s/token (cache 16)
+- the routed down projection runs on the second Metal queue concurrently with
+  attention; after attention, the shared FFN (main queue) and routed experts
+  (second queue) overlap; all arithmetic and all-reduce order are unchanged
+
 Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:
@@ -317,7 +330,7 @@ bytes from each rank. All four ranks must report identical generated token IDs.
 
 The `run-mistral` binary is staged separately at
 `~/Downloads/TTDD/mistral-run/ttdd` on all four nodes (SHA-256
-`d9a32fb057d40c18a8b1bf5c967092b026dcef0f5d55436122d4c68e79c2aa8c`).
+`83f0b599a751146ef89554c6d7691095e32fb6e601d6dbf76e6918bcc35740ff`).
 For an audit-only high-position decode, add
 `--audit-seed-position 1048575`; this seeds the full 262,144-row per-rank
 indexer/KV boundary and returns one greedy token.

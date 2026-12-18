@@ -927,3 +927,10 @@ deployment decision is made.
   the 64-token generated-token stream is unchanged. Local 64-token cache probes
   showed 50%/78% hit rates at 16/64 slots, but paired physical runs still
   favored cache 1; F_NOCACHE was slower.
+- 2026-12-18: overlapped MoE work across two Metal queues. The down projection
+  starts on the second queue while attention runs; after attention, the shared
+  FFN on the main queue overlaps the routed-expert kernel on the second queue.
+  Arithmetic and combined all-reduce order are unchanged. Fixed-expert local
+  steady state fell from ~0.088 to 0.0778 s/token; canonical physical decode
+  rose from 8.38 to 8.84 tok/s and prefill from 3.68 to 3.60 s. The 64-token
+  token stream is unchanged.
