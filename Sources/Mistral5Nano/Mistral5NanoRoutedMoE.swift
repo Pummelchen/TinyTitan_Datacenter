@@ -45,8 +45,8 @@ public final class Mistral5NanoRoutedMoE {
         self.gate = try Mistral5NanoGateKernel(context: resolvedContext)
         self.downLinear = try Mistral5NanoBF16LinearKernel(context: resolvedContext)
         self.upLinear = try Mistral5NanoBF16LinearKernel(context: resolvedContext)
-        self.rmsNorm = try Mistral5NanoRMSNormKernel()
-        self.experts = try Mistral5NanoExpertKernel()
+        self.rmsNorm = try Mistral5NanoRMSNormKernel(context: resolvedContext)
+        self.experts = try Mistral5NanoExpertKernel(context: resolvedContext)
     }
 
     public func route(

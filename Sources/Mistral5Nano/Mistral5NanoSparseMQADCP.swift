@@ -52,7 +52,7 @@ public final class Mistral5NanoSparseMQADCP {
                 ?? (Mistral5NanoModelGeometry.contextLength / worldSize),
             initialCapacity: 1024)
         self.commandQueue = resolved.commandQueue
-        self.bf16Round = try Mistral5NanoBF16RoundKernel()
+        self.bf16Round = try Mistral5NanoBF16RoundKernel(context: resolved)
     }
 
     public func reset() {

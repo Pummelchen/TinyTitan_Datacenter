@@ -33,10 +33,16 @@ public final class Mistral5NanoBlockExecutor {
         self.rank = rank
         self.worldSize = worldSize
         self.topK = topK
-        self.decoder = try Mistral5NanoDecoderBlock()
+        let resolvedContext: MetalContext
+        if let context {
+            resolvedContext = context
+        } else {
+            resolvedContext = try MetalContext()
+        }
+        self.decoder = try Mistral5NanoDecoderBlock(context: resolvedContext)
         switch block.mixer {
         case .gdp:
-            self.gdpAttention = try Mistral5NanoGDPAttention(context: context)
+            self.gdpAttention = try Mistral5NanoGDPAttention(context: resolvedContext)
             self.sparseAttention = nil
         case .sparseMQA:
             self.gdpAttention = nil
@@ -49,16 +55,16 @@ public final class Mistral5NanoBlockExecutor {
                         Mistral5NanoModelGeometry.contextLength / worldSize)
             }
             self.sparseAttention = try Mistral5NanoSparseMQADCP(
-                rank: rank, worldSize: worldSize, context: context,
+                rank: rank, worldSize: worldSize, context: resolvedContext,
                 kvStorage: storage)
         }
         switch block.ffn {
         case .dense:
-            self.denseFFN = try Mistral5NanoClampedFFN(context: context)
+            self.denseFFN = try Mistral5NanoClampedFFN(context: resolvedContext)
             self.moeFFN = nil
         case .moe:
             self.denseFFN = nil
-            self.moeFFN = try Mistral5NanoMoEFFN(context: context)
+            self.moeFFN = try Mistral5NanoMoEFFN(context: resolvedContext)
         case .none:
             self.denseFFN = nil
             self.moeFFN = nil

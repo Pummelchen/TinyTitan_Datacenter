@@ -8,9 +8,9 @@ public final class Mistral5NanoFinalReadout {
     private let wide: Mistral5NanoWideResidualKernel
     private let widen: Mistral5NanoBF16WidenKernel
 
-    public init() throws {
-        self.wide = try Mistral5NanoWideResidualKernel()
-        self.widen = try Mistral5NanoBF16WidenKernel()
+    public init(context: MetalContext? = nil) throws {
+        self.wide = try Mistral5NanoWideResidualKernel(context: context)
+        self.widen = try Mistral5NanoBF16WidenKernel(context: context)
     }
 
     public func read(

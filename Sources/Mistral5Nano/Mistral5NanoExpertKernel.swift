@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Metal
+import MetalBackend
 import Package
 
 public enum Mistral5NanoMetalError: Error, CustomStringConvertible, Sendable {
@@ -43,13 +44,15 @@ public final class Mistral5NanoExpertKernel {
     private let topK1SplitPipeline: MTLComputePipelineState
     private let topK2SplitPipeline: MTLComputePipelineState
 
-    public init() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            throw Mistral5NanoMetalError.noDevice
+    public init(context: MetalContext? = nil) throws {
+        let resolved: MetalContext
+        if let context {
+            resolved = context
+        } else {
+            resolved = try MetalContext()
         }
-        guard let queue = device.makeCommandQueue() else {
-            throw Mistral5NanoMetalError.noDevice
-        }
+        let device = resolved.device
+        let queue = resolved.commandQueue
         let library: MTLLibrary
         do {
             library = try device.makeLibrary(source: Self.shaderSource, options: nil)

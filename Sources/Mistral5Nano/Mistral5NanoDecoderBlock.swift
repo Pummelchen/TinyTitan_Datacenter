@@ -33,8 +33,8 @@ public struct Mistral5NanoWideConnectionWeights: Sendable {
 public final class Mistral5NanoDecoderBlock {
     private let wide: Mistral5NanoWideResidualKernel
 
-    public init() throws {
-        self.wide = try Mistral5NanoWideResidualKernel()
+    public init(context: MetalContext? = nil) throws {
+        self.wide = try Mistral5NanoWideResidualKernel(context: context)
     }
 
     public func forward(

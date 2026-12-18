@@ -63,8 +63,8 @@ public final class Mistral5NanoIndexer {
         }
         self.context = resolved
         self.linear = try Mistral5NanoBF16LinearKernel(context: resolved)
-        self.layerNorm = try Mistral5NanoLayerNormKernel()
-        self.bf16Round = try Mistral5NanoBF16RoundKernel()
+        self.layerNorm = try Mistral5NanoLayerNormKernel(context: resolved)
+        self.bf16Round = try Mistral5NanoBF16RoundKernel(context: resolved)
         self.scorePipeline = try resolved.device.makeComputePipelineState(
             function: function)
     }

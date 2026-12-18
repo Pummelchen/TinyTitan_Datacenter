@@ -125,14 +125,21 @@ public final class Mistral5NanoModel {
         self.embeddingBatchTokens = embeddingBatchTokens
         self.contextLimit = contextLimit
         self.expertRecordAt = expertRecordAt
+        let resolvedContext: MetalContext
+        if let context {
+            resolvedContext = context
+        } else {
+            resolvedContext = try MetalContext()
+        }
         self.executors = try blocks.map { block in
             try Mistral5NanoBlockExecutor(
                 block: block, rank: collectives.rank,
-                worldSize: collectives.worldSize, context: context,
+                worldSize: collectives.worldSize, context: resolvedContext,
                 kvCacheDirectory: kvCacheDirectory)
         }
-        self.finalReadout = try Mistral5NanoFinalReadout()
-        self.lmHead = try Mistral5NanoLMHead(context: context)
+        self.finalReadout = try Mistral5NanoFinalReadout(
+            context: resolvedContext)
+        self.lmHead = try Mistral5NanoLMHead(context: resolvedContext)
     }
 
     public func reset() {

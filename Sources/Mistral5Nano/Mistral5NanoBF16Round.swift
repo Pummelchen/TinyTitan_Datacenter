@@ -1,5 +1,6 @@
 import Foundation
 import Metal
+import MetalBackend
 
 /// Rounds F32 values to BF16 and widens them back to F32.
 public final class Mistral5NanoBF16RoundKernel {
@@ -9,13 +10,15 @@ public final class Mistral5NanoBF16RoundKernel {
     private let packPipeline: MTLComputePipelineState
     private let scalePipeline: MTLComputePipelineState
 
-    public init() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            throw Mistral5NanoMetalError.noDevice
+    public init(context: MetalContext? = nil) throws {
+        let resolved: MetalContext
+        if let context {
+            resolved = context
+        } else {
+            resolved = try MetalContext()
         }
-        guard let queue = device.makeCommandQueue() else {
-            throw Mistral5NanoMetalError.noDevice
-        }
+        let device = resolved.device
+        let queue = resolved.commandQueue
         let library: MTLLibrary
         do {
             library = try device.makeLibrary(source: Self.shaderSource, options: nil)
@@ -193,10 +196,14 @@ public final class Mistral5NanoBF16WidenKernel {
     private let device: MTLDevice
     private let pipeline: MTLComputePipelineState
 
-    public init() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            throw Mistral5NanoMetalError.noDevice
+    public init(context: MetalContext? = nil) throws {
+        let resolved: MetalContext
+        if let context {
+            resolved = context
+        } else {
+            resolved = try MetalContext()
         }
+        let device = resolved.device
         let library: MTLLibrary
         do {
             library = try device.makeLibrary(source: Self.shaderSource, options: nil)

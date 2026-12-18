@@ -60,7 +60,7 @@ public final class Mistral5NanoGDPAttention {
         }
         self.context = resolved
         self.linear = try Mistral5NanoBF16LinearKernel(context: resolved)
-        self.gdp = try Mistral5NanoGDPKernel()
+        self.gdp = try Mistral5NanoGDPKernel(context: resolved)
         let qChannels = Mistral5NanoModelGeometry.gdpQKHeads
             / Mistral5NanoModelGeometry.ranks * Mistral5NanoModelGeometry.gdpQKHeadDim
         let kChannels = Mistral5NanoModelGeometry.gdpQKHeads

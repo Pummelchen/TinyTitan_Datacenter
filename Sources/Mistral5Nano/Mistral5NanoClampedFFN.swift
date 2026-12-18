@@ -10,13 +10,15 @@ public final class Mistral5NanoClampedReLU2Kernel {
     private let queue: MTLCommandQueue
     private let pipeline: MTLComputePipelineState
 
-    public init() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            throw Mistral5NanoMetalError.noDevice
+    public init(context: MetalContext? = nil) throws {
+        let resolved: MetalContext
+        if let context {
+            resolved = context
+        } else {
+            resolved = try MetalContext()
         }
-        guard let queue = device.makeCommandQueue() else {
-            throw Mistral5NanoMetalError.noDevice
-        }
+        let device = resolved.device
+        let queue = resolved.commandQueue
         let library: MTLLibrary
         do {
             library = try device.makeLibrary(source: Self.shaderSource, options: nil)
@@ -133,7 +135,7 @@ public final class Mistral5NanoClampedFFN {
 
     public init(context: MetalContext? = nil) throws {
         self.linear = try Mistral5NanoBF16LinearKernel(context: context)
-        self.activation = try Mistral5NanoClampedReLU2Kernel()
+        self.activation = try Mistral5NanoClampedReLU2Kernel(context: resolvedContext)
     }
 
     public func forward(

@@ -16,7 +16,7 @@ public final class Mistral5NanoGateKernel {
             resolvedContext = try MetalContext()
         }
         self.linear = try Mistral5NanoBF16LinearKernel(context: resolvedContext)
-        self.router = try Mistral5NanoRouterKernel()
+        self.router = try Mistral5NanoRouterKernel(context: resolvedContext)
     }
 
     public func gateLogits(weightsBF16: Data, input: [Float]) throws -> [Float] {

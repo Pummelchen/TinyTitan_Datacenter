@@ -1,5 +1,6 @@
 import Foundation
 import Metal
+import MetalBackend
 import Package
 
 /// BF16 three-stream wide residual: write/retention update and read+RMSNorm.
@@ -9,13 +10,15 @@ public final class Mistral5NanoWideResidualKernel {
     private let readPipeline: MTLComputePipelineState
     private let writePipeline: MTLComputePipelineState
 
-    public init() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            throw Mistral5NanoMetalError.noDevice
+    public init(context: MetalContext? = nil) throws {
+        let resolved: MetalContext
+        if let context {
+            resolved = context
+        } else {
+            resolved = try MetalContext()
         }
-        guard let queue = device.makeCommandQueue() else {
-            throw Mistral5NanoMetalError.noDevice
-        }
+        let device = resolved.device
+        let queue = resolved.commandQueue
         let library: MTLLibrary
         do {
             library = try device.makeLibrary(source: Self.shaderSource, options: nil)

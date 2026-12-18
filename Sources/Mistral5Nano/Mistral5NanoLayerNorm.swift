@@ -1,5 +1,6 @@
 import Foundation
 import Metal
+import MetalBackend
 
 /// Generic LayerNorm over F32 values with BF16 weight/bias and BF16-rounded
 /// output, matching the indexer's normalized projections.
@@ -8,13 +9,15 @@ public final class Mistral5NanoLayerNormKernel {
     private let queue: MTLCommandQueue
     private let pipeline: MTLComputePipelineState
 
-    public init() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            throw Mistral5NanoMetalError.noDevice
+    public init(context: MetalContext? = nil) throws {
+        let resolved: MetalContext
+        if let context {
+            resolved = context
+        } else {
+            resolved = try MetalContext()
         }
-        guard let queue = device.makeCommandQueue() else {
-            throw Mistral5NanoMetalError.noDevice
-        }
+        let device = resolved.device
+        let queue = resolved.commandQueue
         let library: MTLLibrary
         do {
             library = try device.makeLibrary(source: Self.shaderSource, options: nil)
