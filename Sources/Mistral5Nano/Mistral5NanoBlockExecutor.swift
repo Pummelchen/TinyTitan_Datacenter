@@ -94,8 +94,18 @@ public final class Mistral5NanoBlockExecutor {
                 "collective rank/world does not match block executor")
         }
         let layer = block.block
+        let prefetch = Mistral5NanoExpertPrefetch()
         let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
-            [self] input, _ in
+            [self] input, shortcut in
+            if let shortcut,
+                case .moe(let moeWeights) = weights.ffn,
+                let moeFFN = self.moeFFN
+            {
+                let routing = try moeFFN.routing(
+                    weights: moeWeights, shortcut: shortcut)
+                prefetch.start(
+                    ids: routing.expertIDs, recordAt: expertRecordAt)
+            }
             switch weights.attention {
             case .gdp(let attentionWeights):
                 guard let gdpAttention = self.gdpAttention else {
@@ -159,6 +169,7 @@ public final class Mistral5NanoBlockExecutor {
                         throw Mistral5NanoMetalError.invalidBuffer(
                             "MoE block requires a shortcut input")
                     }
+                    try prefetch.wait()
                     return try moeFFN.forwardCombined(
                         ffnInput: input, shortcut: shortcut,
                         weights: moeWeights, recordAt: expertRecordAt,
@@ -179,5 +190,44 @@ public final class Mistral5NanoBlockExecutor {
             shortcut: weights.wide.shortcut,
             attentionUpdate: attentionUpdate,
             ffnUpdate: ffnUpdate)
+    }
+}
+
+private final class Mistral5NanoExpertPrefetch: @unchecked Sendable {
+    private struct Box<T>: @unchecked Sendable {
+        let value: T
+    }
+
+    private let group = DispatchGroup()
+    private let lock = NSLock()
+    private var failure: Error?
+
+    func start(
+        ids: [Int], recordAt: @escaping (Int) throws -> Data
+    ) {
+        group.enter()
+        let box = Box(value: recordAt)
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            defer { group.leave() }
+            do {
+                for id in ids {
+                    _ = try box.value(id)
+                }
+            } catch {
+                lock.lock()
+                failure = error
+                lock.unlock()
+            }
+        }
+    }
+
+    func wait() throws {
+        group.wait()
+        lock.lock()
+        let error = failure
+        lock.unlock()
+        if let error {
+            throw error
+        }
     }
 }

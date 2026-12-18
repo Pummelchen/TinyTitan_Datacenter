@@ -73,6 +73,12 @@ public final class Mistral5NanoMoEFFN {
             sharedHidden: sharedHidden)
     }
 
+    public func routing(
+        weights: Mistral5NanoMoEFFNWeights, shortcut: [Float]
+    ) throws -> Mistral5NanoRouterResult {
+        try routed.route(weights: weights.routed, shortcut: shortcut)
+    }
+
     public func finish(
         routedLatentReduced: [Float], sharedHidden: [Float],
         weights: Mistral5NanoMoEFFNWeights
