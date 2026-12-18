@@ -557,3 +557,11 @@ deployment decision is made.
   The reference `mistral_common` V15 tokenizer produced identical IDs for a
   system+history conversation and for a single-user prompt. Tools, think
   blocks, and non-default JSON-schema settings are not yet exposed.
+- 2026-12-18: corrected a DCP sparse-attention correctness issue. Query heads
+  are rank-sharded (four per rank), so combining each rank's own four-head
+  partials across KV shards was invalid. The sparse attention now supports
+  arbitrary head counts; DCP gathers all 16 query heads, each rank computes
+  partial attention for all 16 heads against its local KV shard, LSE combines
+  the full head set, and each rank projects only its four-head output slice
+  through its local `o_proj`. The DCP integration test now uses distinct
+  per-rank query/output weights and matches a full 16-head reference.
