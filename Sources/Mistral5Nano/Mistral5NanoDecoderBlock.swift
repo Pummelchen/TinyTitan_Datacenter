@@ -237,7 +237,7 @@ public final class Mistral5NanoDecoderBlock {
                     sum[lane] += sum[lane + offset]
                 }
             }
-            let inverse = 1.0 / sqrtf(sum[0] * inverseWidth + eps)
+            let inverse = rsqrtf(sum[0] * inverseWidth + eps)
             let outputBase = token * width
             for column in 0..<width {
                 var mix: Float = 0
