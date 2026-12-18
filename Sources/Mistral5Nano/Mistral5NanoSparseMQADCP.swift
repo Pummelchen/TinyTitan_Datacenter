@@ -146,10 +146,7 @@ public final class Mistral5NanoSparseMQADCP {
         try Mistral5NanoCommandWait.commitAndSpin(
             command, context: context,
             failure: "sparse stage command failed")
-        let projection = attention.finalizeProjection(
-            query: projectionBuffers.query,
-            key: projectionBuffers.key,
-            value: projectionBuffers.value)
+        let projection = attention.finalizeProjection(projectionBuffers)
         if owns {
             localKeyCount += 1
             try attention.appendKeyValue(
