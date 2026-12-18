@@ -160,7 +160,7 @@ let package = Package(
         ),
         .testTarget(
             name: "Mistral5NanoTests",
-            dependencies: ["Mistral5Nano", "Package", "MetalBackend"],
+            dependencies: ["Mistral5Nano", "Package", "MetalBackend", "Core", "Transport"],
             swiftSettings: swiftSettings
         ),
         .testTarget(
