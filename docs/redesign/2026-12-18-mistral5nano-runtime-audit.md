@@ -430,6 +430,18 @@ Round-20 scope-closing measurements:
 - baseline restored; current binary SHA-256
   `fe039f3efd1c19b194dd85afccdfba7484195896f4168f7eab7b96c994560c5a`
 
+CPU/GPU heterogeneous LM-head trial (2026-12-18):
+
+- CPU-only parallel LM-head GEMV (FP32 preconverted weights, 8 workers):
+  **12.6 ms** for the full 65,536-row local head
+- GPU LM head is ~4.8 ms; a 75% GPU / 25% CPU split was implemented to
+  overlap the two
+- full-model local steady state regressed to **0.211 s/token** from ~0.173 s;
+  reverted
+- on Apple unified memory the CPU and GPU share memory bandwidth, so adding
+  CPU threads does not raise the memory-bound GEMV throughput and creates
+  contention
+
 Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:
