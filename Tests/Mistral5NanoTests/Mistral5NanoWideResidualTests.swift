@@ -42,7 +42,9 @@ final class Mistral5NanoWideResidualTests: XCTestCase {
         let expectedNormalized = cpuRead(
             streams: expectedWritten, readLogit: readLogit,
             normWeight: normWeight, eps: 1e-5)
-        assertBF16Equal(gpuNormalized, expectedNormalized, tolerance: 2e-4)
+        // The GPU uses fused multiply-add and rsqrt; one BF16 ULP is expected
+        // in a few RMSNorm output elements.
+        assertBF16Equal(gpuNormalized, expectedNormalized, tolerance: 0.01)
 
         let combined = try kernel.writeAndRead(
             streams: streams, update: update,
