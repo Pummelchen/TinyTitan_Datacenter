@@ -23,19 +23,25 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         let topLevel = try loader.loadTopLevel(rank: rank)
         let weights = try loader.loadAllBlocks(geometry: geometry)
         let cache = loader.makeExpertCache(capacityPerBlock: 16)
+        let fixedExperts =
+            ProcessInfo.processInfo.environment["MISTRAL5NANO_LOCAL_FIXED_EXPERTS"] == "1"
+        let fixedRecord = Data(count: Int(Mistral5NanoLayout.expertRecordBytes))
+        let expertProvider: (Int, Int) throws -> Data = fixedExperts
+            ? { _, _ in fixedRecord }
+            : { block, expert in
+                try cache.record(block: block, expert: expert)
+            }
         let model = try Mistral5NanoModel(
             blocks: geometry.blocks, weights: weights, topLevel: topLevel,
             collectives: collectives, context: context,
-            expertRecordAt: { block, expert in
-                try cache.record(block: block, expert: expert)
-            })
+            expertRecordAt: expertProvider)
         let firstStart = Date()
         _ = try model.forward(token: 0)
         let firstSeconds = Date().timeIntervalSince(firstStart)
         let secondStart = Date()
         _ = try model.forward(token: 1)
         let secondSeconds = Date().timeIntervalSince(secondStart)
-        print("MISTRAL_LOCAL_TIMING first=\(firstSeconds) second=\(secondSeconds)")
+        print("MISTRAL_LOCAL_TIMING fixedExperts=\(fixedExperts) first=\(firstSeconds) second=\(secondSeconds)")
         XCTAssertGreaterThan(firstSeconds, 0)
         XCTAssertGreaterThan(secondSeconds, 0)
     }
