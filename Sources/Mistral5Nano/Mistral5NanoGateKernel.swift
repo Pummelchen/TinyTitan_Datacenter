@@ -1,5 +1,4 @@
 import Foundation
-import Accelerate
 import Metal
 import MetalBackend
 import Package
@@ -7,7 +6,6 @@ import Package
 /// BF16 gate projection followed by the exact top-10 router.
 public final class Mistral5NanoGateKernel {
     private let linear: Mistral5NanoBF16LinearKernel
-    private var cpuGateWeights: (address: Int, count: Int, values: [Float])?
 
     public init(context: MetalContext? = nil) throws {
         let resolvedContext: MetalContext
@@ -29,53 +27,8 @@ public final class Mistral5NanoGateKernel {
     public func route(
         weightsBF16: Data, input: [Float], biases: [Float]
     ) throws -> Mistral5NanoRouterResult {
-        if ProcessInfo.processInfo.environment["MISTRAL5NANO_GATE_CPU"] == "1" {
-            let logits = try cpuGateLogits(weightsBF16: weightsBF16, input: input)
-            return try Mistral5NanoRouterCPU.route(
-                logits: logits, biases: biases)
-        }
         let logits = try gateLogits(weightsBF16: weightsBF16, input: input)
         return try Mistral5NanoRouterCPU.route(logits: logits, biases: biases)
-    }
-
-    private func cpuGateLogits(
-        weightsBF16: Data, input: [Float]
-    ) throws -> [Float] {
-        let rows = Mistral5NanoModelGeometry.routedExperts
-        let columns = Mistral5NanoModelGeometry.hiddenSize
-        guard input.count == columns,
-            weightsBF16.count == rows * columns * MemoryLayout<UInt16>.stride
-        else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "invalid CPU gate GEMV shape")
-        }
-        let address = weightsBF16.withUnsafeBytes {
-            $0.baseAddress.map { Int(bitPattern: $0) } ?? 0
-        }
-        let values: [Float]
-        if let cached = cpuGateWeights, cached.address == address,
-            cached.count == rows * columns
-        {
-            values = cached.values
-        } else {
-            values = [Float](unsafeUninitializedCapacity: rows * columns) {
-                buffer, count in
-                weightsBF16.withUnsafeBytes { raw in
-                    for index in 0..<(rows * columns) {
-                        let bits = raw.loadUnaligned(
-                            fromByteOffset: index * 2, as: UInt16.self)
-                        buffer[index] = Float(bitPattern: UInt32(bits) << 16)
-                    }
-                }
-                count = rows * columns
-            }
-            cpuGateWeights = (address, rows * columns, values)
-        }
-        var output = [Float](repeating: 0, count: rows)
-        cblas_sgemv(
-            CblasRowMajor, CblasNoTrans, Int32(rows), Int32(columns),
-            1.0, values, Int32(columns), input, 1, 0.0, &output, 1)
-        return output
     }
 
     public func makeCommandBuffer() throws -> MTLCommandBuffer {
