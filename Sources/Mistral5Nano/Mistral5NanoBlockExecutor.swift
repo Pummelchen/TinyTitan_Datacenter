@@ -205,6 +205,30 @@ private final class Mistral5NanoExpertPrefetch: @unchecked Sendable {
         let value: T
     }
 
+    private final class ReadResults: @unchecked Sendable {
+        let lock = NSLock()
+        var values: [Data?]
+        var failure: Error?
+
+        init(count: Int) {
+            values = [Data?](repeating: nil, count: count)
+        }
+
+        func store(_ index: Int, _ data: Data) {
+            lock.lock()
+            values[index] = data
+            lock.unlock()
+        }
+
+        func fail(_ error: Error) {
+            lock.lock()
+            if failure == nil {
+                failure = error
+            }
+            lock.unlock()
+        }
+    }
+
     private let group = DispatchGroup()
     private let lock = NSLock()
     private var failure: Error?
@@ -217,18 +241,31 @@ private final class Mistral5NanoExpertPrefetch: @unchecked Sendable {
         let box = Box(value: recordAt)
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             defer { group.leave() }
-            do {
-                var values: [Data] = []
-                values.reserveCapacity(ids.count)
-                for id in ids {
-                    values.append(try box.value(id))
+            let results = ReadResults(count: ids.count)
+            DispatchQueue.concurrentPerform(iterations: ids.count) { index in
+                do {
+                    let data = try box.value(ids[index])
+                    results.store(index, data)
+                } catch {
+                    results.fail(error)
                 }
+            }
+            results.lock.lock()
+            let failure = results.failure
+            let values = results.values
+            results.lock.unlock()
+            if let failure {
                 lock.lock()
-                records = values
+                self.failure = failure
                 lock.unlock()
-            } catch {
+            } else if values.contains(where: { $0 == nil }) {
                 lock.lock()
-                failure = error
+                self.failure = Mistral5NanoMetalError.invalidBuffer(
+                    "expert prefetch omitted a record")
+                lock.unlock()
+            } else {
+                lock.lock()
+                records = values.compactMap { $0 }
                 lock.unlock()
             }
         }

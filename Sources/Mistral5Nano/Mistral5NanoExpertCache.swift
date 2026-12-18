@@ -51,15 +51,25 @@ public final class Mistral5NanoExpertRecordCache {
 
     public func record(block: Int, expert: Int) throws -> Data {
         lock.lock()
-        defer { lock.unlock() }
         var state = blocks[block] ?? BlockState()
+        if let cached = state.records[expert] {
+            state.order.removeAll { $0 == expert }
+            state.order.append(expert)
+            blocks[block] = state
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+        let data = try provider(block, expert)
+        lock.lock()
+        defer { lock.unlock() }
+        state = blocks[block] ?? BlockState()
         if let cached = state.records[expert] {
             state.order.removeAll { $0 == expert }
             state.order.append(expert)
             blocks[block] = state
             return cached
         }
-        let data = try provider(block, expert)
         state.records[expert] = data
         state.order.append(expert)
         if state.order.count > capacityPerBlock {
