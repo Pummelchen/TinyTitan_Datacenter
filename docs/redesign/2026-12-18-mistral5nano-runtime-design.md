@@ -633,3 +633,8 @@ deployment decision is made.
   Metal buffer on every score pass. Appends copy only the new 256-byte row;
   capacity doubles up to the 1M-context per-rank row limit. The score/sample
   path is validated against the Data path, and local top-k candidates match.
+- 2026-12-18: an environment-gated test now executes all 40 real decoder blocks
+  in sequence on node1 rank 0, loading each block's actual weights and real
+  routed-expert records. All 40 blocks completed with finite wide-residual
+  streams in 6.3 seconds. This is one-token block-depth execution with the
+  collective stub, not a full distributed forward or quality result.
