@@ -377,6 +377,17 @@ Scope-1 private-GPU expert-hierarchy experiments (authorized 2026-12-18):
   remain the two untried architectural paths. Current ring cost is ~10 ms per
   token across ~73 allreduces (~0.14 ms each).
 
+Scope-1 direct-MTLIO probe (2026-12-18, rank 0, block 3, 10 distinct experts):
+
+- shared-memory expert kernel: **0.641 ms**
+- GPU-private expert kernel: **0.585 ms** (~8.8% faster)
+- MTLIO load of the 10 records into private buffers: **0.746 ms**
+- outputs identical (`equal=true`); the private kernel path is exact
+- the per-call private speedup is too small to repay the 0.746 ms MTLIO load;
+  a private cache would need to avoid the load on most blocks and still has
+  to beat the current shared cache path. The buffer-based kernel overload and
+  record-location API remain as diagnostics; production is unchanged.
+
 Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:
