@@ -426,3 +426,10 @@ deployment decision is made.
   RMSNorm with BF16 weights for the 768-element routed latent projection.
   CPU-reference tests cover both projection shapes and RMSNorm. Twenty Mistral
   tests passed on node1 at commit `a6bef8de`.
+- 2026-12-18: `Mistral5NanoRoutedMoE` assembles the routed latent block:
+  BF16 gate → exact router → record provider → four-rank channel-sliced MXFP4
+  experts → latent partial, followed by latent RMSNorm and the BF16 up
+  projection after the inter-rank latent sum. A synthetic four-rank test
+  simulates the all-reduce and matches the CPU reference for each rank, the
+  down projection, the summed latent, and the final hidden output. Twenty-one
+  Mistral tests passed on node1 at commit `f80fb2a1`.
