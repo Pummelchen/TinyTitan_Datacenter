@@ -43,6 +43,7 @@ public final class Mistral5NanoExpertKernel {
     private let topKReducePipeline: MTLComputePipelineState
     private let topK1SplitPipeline: MTLComputePipelineState
     private let topK2SplitPipeline: MTLComputePipelineState
+    private let topK2ReduceSplitPipeline: MTLComputePipelineState
 
     public init(context: MetalContext? = nil) throws {
         let resolved: MetalContext
@@ -76,6 +77,9 @@ public final class Mistral5NanoExpertKernel {
             name: "mxfp4_topk_w1_activation_split")
         self.topK2SplitPipeline = try Self.makePipeline(
             device: device, library: library, name: "mxfp4_topk_w2_split")
+        self.topK2ReduceSplitPipeline = try Self.makePipeline(
+            device: device, library: library,
+            name: "mxfp4_topk_w2_reduce_split")
     }
 
     public func forward(record: Data, input: [Float]) throws -> [Float] {
@@ -210,10 +214,7 @@ public final class Mistral5NanoExpertKernel {
         guard let intermediateBuffer = device.makeBuffer(
             length: topK * Mistral5NanoExpertWeights.w1Rows * MemoryLayout<Float>.stride,
             options: .storageModeShared),
-            let expertOutputBuffer = device.makeBuffer(
-                length: topK * Mistral5NanoExpertWeights.w2Rows * MemoryLayout<Float>.stride,
-                options: .storageModeShared),
-        let outputBuffer = device.makeBuffer(
+            let outputBuffer = device.makeBuffer(
                 length: Mistral5NanoExpertWeights.w2Rows * MemoryLayout<Float>.stride,
                 options: .storageModeShared),
             let command = queue.makeCommandBuffer()
@@ -234,17 +235,12 @@ public final class Mistral5NanoExpertKernel {
             ($0.element, $0.offset)
         }
         w2Buffers.append((intermediateBuffer, topK))
-        w2Buffers.append((expertOutputBuffer, topK + 1))
+        w2Buffers.append((weightsBuffer, topK + 1))
+        w2Buffers.append((outputBuffer, topK + 2))
         try encode(
-            pipeline: topK2SplitPipeline, buffers: w2Buffers,
-            rows: topK * Mistral5NanoExpertWeights.w2Rows, command: command,
+            pipeline: topK2ReduceSplitPipeline, buffers: w2Buffers,
+            rows: Mistral5NanoExpertWeights.w2Rows, command: command,
             warpPerRow: true)
-        try encode(
-            pipeline: topKReducePipeline,
-            buffers: [
-                (expertOutputBuffer, 0), (weightsBuffer, 1), (outputBuffer, 2),
-            ],
-            rows: Mistral5NanoExpertWeights.w2Rows, command: command)
         command.commit()
         command.waitUntilCompleted()
         withExtendedLifetime(recordBuffers) {}
@@ -560,6 +556,59 @@ public final class Mistral5NanoExpertKernel {
                 acc = fma(
                     mxfp4_value(uint(b >> 4)) * scale,
                     x[xBase + block * 32u + j * 2u + 1u], acc);
+            }
+            acc = simd_sum(acc);
+            if (simd_lane == 0u) y[row] = acc;
+        }
+
+        kernel void mxfp4_topk_w2_reduce_split(
+            device const uchar* r0 [[buffer(0)]],
+            device const uchar* r1 [[buffer(1)]],
+            device const uchar* r2 [[buffer(2)]],
+            device const uchar* r3 [[buffer(3)]],
+            device const uchar* r4 [[buffer(4)]],
+            device const uchar* r5 [[buffer(5)]],
+            device const uchar* r6 [[buffer(6)]],
+            device const uchar* r7 [[buffer(7)]],
+            device const uchar* r8 [[buffer(8)]],
+            device const uchar* r9 [[buffer(9)]],
+            device const float* x [[buffer(10)]],
+            device const float* weights [[buffer(11)]],
+            device float* y [[buffer(12)]],
+            uint tgid [[threadgroup_position_in_grid]],
+            uint simd_id [[simdgroup_index_in_threadgroup]],
+            uint simd_lane [[thread_index_in_simdgroup]])
+        {
+            const uint row = tgid * 4u + simd_id;
+            if (row >= 768u) return;
+            const uint block = simd_lane;
+            const uint base = 417792u + row * 32u * 17u;
+            float acc = 0.0f;
+            for (uint slot = 0u; slot < 10u; ++slot) {
+                device const uchar* record = r0;
+                if (slot == 1u) record = r1;
+                else if (slot == 2u) record = r2;
+                else if (slot == 3u) record = r3;
+                else if (slot == 4u) record = r4;
+                else if (slot == 5u) record = r5;
+                else if (slot == 6u) record = r6;
+                else if (slot == 7u) record = r7;
+                else if (slot == 8u) record = r8;
+                else if (slot == 9u) record = r9;
+                const uint offset = base + block * 17u;
+                const float scale = e8m0_scale(record[offset + 16u]);
+                const uint xBase = slot * 1024u + block * 32u;
+                float dot = 0.0f;
+                for (uint j = 0u; j < 16u; ++j) {
+                    const uchar b = record[offset + j];
+                    dot = fma(
+                        mxfp4_value(uint(b & 15u)) * scale,
+                        x[xBase + j * 2u], dot);
+                    dot = fma(
+                        mxfp4_value(uint(b >> 4)) * scale,
+                        x[xBase + j * 2u + 1u], dot);
+                }
+                acc = fma(weights[slot], dot, acc);
             }
             acc = simd_sum(acc);
             if (simd_lane == 0u) y[row] = acc;
