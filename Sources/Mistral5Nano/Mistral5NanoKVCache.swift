@@ -31,11 +31,6 @@ public final class Mistral5NanoMemoryKVCacheStorage: Mistral5NanoKVCacheStorage 
     public func readRows(
         _ indices: [Int]
     ) throws -> (keys: Data, values: Data) {
-        if indices.count == rows, indices.first == 0, indices.last == rows - 1,
-            indices.allSatisfy({ $0 >= 0 && $0 < rows })
-        {
-            return (keys, values)
-        }
         var outKeys = Data()
         var outValues = Data()
         outKeys.reserveCapacity(indices.count * 256 * 2)
