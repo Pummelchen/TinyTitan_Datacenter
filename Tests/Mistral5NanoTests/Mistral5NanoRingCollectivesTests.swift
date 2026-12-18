@@ -39,6 +39,16 @@ final class Mistral5NanoRingCollectivesTests: XCTestCase {
                     guard reduced == [Float](repeating: 10, count: 4) else {
                         throw TestError.message("bad all-reduce \(reduced)")
                     }
+                    let batch = [Float](
+                        repeating: Float(rank + 1), count: 32 * 3072)
+                    let batchReduced = try collectives.allReduce(
+                        batch, layer: 0xFF, phase: .attention)
+                    guard batchReduced.count == batch.count,
+                        batchReduced.allSatisfy({ $0 == 10 })
+                    else {
+                        throw TestError.message(
+                            "bad batched embedding all-reduce")
+                    }
                     let query = try collectives.allGatherQueries(
                         [Float(rank), Float(rank) + 0.5])
                     guard query == [0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5]
