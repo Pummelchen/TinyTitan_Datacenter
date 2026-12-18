@@ -56,6 +56,14 @@ public final class Mistral5NanoModelLoader {
     ) throws -> [Mistral5NanoLoadedBlockWeights] {
         try geometry.blocks.map { try blockLoader.load(block: $0) }
     }
+
+    public func makeExpertCache(
+        capacityPerBlock: Int = 16
+    ) -> Mistral5NanoExpertRecordCache {
+        Mistral5NanoExpertRecordCache(
+            reader: reader, kind: .routed,
+            capacityPerBlock: capacityPerBlock)
+    }
 }
 
 /// Full token forward across a block list. Tests may use a reduced block list;
