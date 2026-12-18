@@ -503,3 +503,9 @@ deployment decision is made.
   is clamped to the current visible token count. The test verifies composition
   against a reference indexer + sparse-attention sequence. Thirty-six Mistral
   tests passed on node1 at commit `2ada8c85`.
+- 2026-12-18: added the model boundary pieces: vocab-sharded local embedding
+  lookup with zero vectors outside the local slice, three-stream initial
+  residual construction, local LM-head logits, and the final wide-residual
+  readout plus replicated RMSNorm. Embedding still needs the four-rank
+  all-reduce and LM-head logits need the vocabulary gather in the runtime.
+  Thirty-nine Mistral tests passed on node1 at commit `0f9d070c`.
