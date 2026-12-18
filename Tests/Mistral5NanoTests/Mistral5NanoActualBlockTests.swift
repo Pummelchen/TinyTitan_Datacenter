@@ -234,6 +234,65 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         XCTAssertGreaterThan(sameSeconds, 0)
     }
 
+    func testActualExpertRecordReadTimingWhenAvailable() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
+            let rankValue = environment["MISTRAL5NANO_RANK"],
+            let rank = Int(rankValue)
+        else {
+            throw XCTSkip("set MISTRAL5NANO_PACKAGE_ROOT and MISTRAL5NANO_RANK")
+        }
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: URL(fileURLWithPath: root), rank: rank)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let blocks = geometry.blocks.filter { block in
+            if case .moe = block.ffn { return true }
+            return false
+        }
+        let ids: [(block: Int, expert: Int)] = blocks.flatMap { block in
+            (0..<10).map { (block.block, (block.block + $0 * 17) % 512) }
+        }
+        let sequentialStart = Date()
+        for id in ids {
+            _ = try reader.readExpertRecord(
+                kind: .routed, block: id.block, expert: id.expert)
+        }
+        let sequentialSeconds = Date().timeIntervalSince(sequentialStart)
+
+        final class ReadErrorBox: @unchecked Sendable {
+            let lock = NSLock()
+            var failure: Error?
+            func set(_ error: Error) {
+                lock.lock()
+                failure = error
+                lock.unlock()
+            }
+            func get() -> Error? {
+                lock.lock()
+                defer { lock.unlock() }
+                return failure
+            }
+        }
+        let errorBox = ReadErrorBox()
+        let parallelStart = Date()
+        DispatchQueue.concurrentPerform(iterations: ids.count) { index in
+            do {
+                let id = ids[index]
+                _ = try reader.readExpertRecord(
+                    kind: .routed, block: id.block, expert: id.expert)
+            } catch {
+                errorBox.set(error)
+            }
+        }
+        let parallelSeconds = Date().timeIntervalSince(parallelStart)
+        if let error = errorBox.get() {
+            throw error
+        }
+        print("MISTRAL_EXPERT_READ_TIMING sequential=\(sequentialSeconds) parallel=\(parallelSeconds)")
+        XCTAssertGreaterThan(sequentialSeconds, 0)
+        XCTAssertGreaterThan(parallelSeconds, 0)
+    }
+
     func testActualNodeBlockExecutesWhenAvailable() throws {
         let environment = ProcessInfo.processInfo.environment
         guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
