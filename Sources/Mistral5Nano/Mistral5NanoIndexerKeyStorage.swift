@@ -1,5 +1,6 @@
 import Foundation
 import Metal
+import MetalBackend
 import Package
 
 /// Growable BF16 indexer-key cache held in one Metal buffer.
@@ -67,7 +68,7 @@ public final class Mistral5NanoIndexerKeyStorage {
             buffer = grown
             capacity = next
         }
-        keyBF16.withUnsafeBytes { raw in
+        _ = keyBF16.withUnsafeBytes { raw in
             memcpy(
                 buffer.contents().advanced(by: count * 128 * 2),
                 raw.baseAddress!, 128 * 2)
