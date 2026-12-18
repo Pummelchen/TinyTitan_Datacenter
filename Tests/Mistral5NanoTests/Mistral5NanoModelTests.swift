@@ -181,6 +181,15 @@ final class Mistral5NanoModelTests: XCTestCase {
                 do {
                     try transports[rank].performHandshake()
                     let logits = try boxes[rank].value.forward(token: 0)
+                    let expected = try Mistral5NanoSampler.greedy(
+                        logits: logits)
+                    boxes[rank].value.reset()
+                    let greedy = try boxes[rank].value.prefillGreedy(
+                        tokens: [0])
+                    guard greedy == expected else {
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "distributed greedy mismatch rank \(rank)")
+                    }
                     results.set(rank, logits)
                 } catch {
                     errors.append("rank \(rank): \(error)")
