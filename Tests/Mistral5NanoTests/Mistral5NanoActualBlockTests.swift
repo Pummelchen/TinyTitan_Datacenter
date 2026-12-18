@@ -54,7 +54,7 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         let loader = Mistral5NanoBlockLoader(reader: reader)
         let context = try MetalContext()
         let collectives = StubCollectives(rank: rank, worldSize: 4)
-        let cache = try Mistral5NanoModelLoader(reader: reader)
+        let cache = Mistral5NanoModelLoader(reader: reader)
             .makeExpertCache(capacityPerBlock: 16)
         var total = 0.0
         for block in geometry.blocks {
