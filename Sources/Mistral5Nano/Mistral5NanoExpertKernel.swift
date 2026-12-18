@@ -54,13 +54,10 @@ public final class Mistral5NanoExpertKernel {
         let address: Int
         let length: Int
         let buffer: MTLBuffer
+        let data: Data
     }
     private var recordBuffers: [RecordBufferEntry] = []
-    private var copyPool: [MTLBuffer] = []
-    private let useCopyPool: Bool = {
-        guard let value = getenv("MISTRAL5NANO_EXPERT_COPY_POOL") else { return false }
-        return String(cString: value) == "1"
-    }()
+    private let recordBufferLimit: Int
 
     public init(context: MetalContext? = nil) throws {
         let resolved: MetalContext
@@ -72,6 +69,13 @@ public final class Mistral5NanoExpertKernel {
         self.context = resolved
         let device = resolved.device
         let queue = resolved.specCommandQueue
+        let rawLimit: String
+        if let value = getenv("MISTRAL5NANO_EXPERT_BUFFER_SLOTS") {
+            rawLimit = String(cString: value)
+        } else {
+            rawLimit = "10"
+        }
+        self.recordBufferLimit = max(1, Int(rawLimit) ?? 10)
         let library: MTLLibrary
         do {
             library = try device.makeLibrary(source: Self.shaderSource, options: nil)
@@ -222,38 +226,12 @@ public final class Mistral5NanoExpertKernel {
                 "input has \(input.count) elements")
         }
         let recordBytes = Int(Mistral5NanoLayout.expertRecordBytes)
-        let recordBuffers: [MTLBuffer]
-        if useCopyPool {
-            if copyPool.isEmpty {
-                for _ in 0..<topK {
-                    guard let buffer = device.makeBuffer(
-                        length: recordBytes, options: .storageModeShared)
-                    else {
-                        throw Mistral5NanoMetalError.invalidBuffer(
-                            "cannot allocate expert record pool")
-                    }
-                    copyPool.append(buffer)
-                }
+        let recordBuffers = try records.map { record -> MTLBuffer in
+            guard record.count == recordBytes else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "expert record has \(record.count) bytes, expected \(recordBytes)")
             }
-            for (index, record) in records.enumerated() {
-                guard record.count == recordBytes else {
-                    throw Mistral5NanoMetalError.invalidBuffer(
-                        "expert record has \(record.count) bytes, expected \(recordBytes)")
-                }
-                record.withUnsafeBytes { raw in
-                    guard let base = raw.baseAddress else { return }
-                    memcpy(copyPool[index].contents(), base, recordBytes)
-                }
-            }
-            recordBuffers = copyPool
-        } else {
-            recordBuffers = try records.map { record -> MTLBuffer in
-                guard record.count == recordBytes else {
-                    throw Mistral5NanoMetalError.invalidBuffer(
-                        "expert record has \(record.count) bytes, expected \(recordBytes)")
-                }
-                return cachedRecordBuffer(record)
-            }
+            return cachedRecordBuffer(record)
         }
         copy(input, into: inputBuffer)
         copy(weights, into: weightsBuffer)
@@ -345,9 +323,11 @@ public final class Mistral5NanoExpertKernel {
         else {
             return makeRecordBuffer(record)
         }
-        if let existing = recordBuffers.first(where: {
+        if let index = recordBuffers.firstIndex(where: {
             $0.address == address && $0.length == record.count
         }) {
+            let existing = recordBuffers.remove(at: index)
+            recordBuffers.append(existing)
             return existing.buffer
         }
         guard let pointer = UnsafeMutableRawPointer(bitPattern: address),
@@ -357,12 +337,13 @@ public final class Mistral5NanoExpertKernel {
         else {
             return makeRecordBuffer(record)
         }
-        if recordBuffers.count >= Mistral5NanoModelGeometry.topKExperts {
+        if recordBuffers.count >= recordBufferLimit {
             recordBuffers.removeFirst()
         }
         recordBuffers.append(
             RecordBufferEntry(
-                address: address, length: record.count, buffer: buffer))
+                address: address, length: record.count, buffer: buffer,
+                data: record))
         return buffer
     }
 
