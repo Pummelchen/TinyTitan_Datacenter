@@ -167,7 +167,7 @@ public final class Mistral5NanoSparseAttention {
     }
 
     private func appendBF16(_ values: [Float], to data: inout Data) {
-        var bits = values.map { BF16.fromFloat($0) }
+        let bits = values.map { BF16.fromFloat($0) }
         bits.withUnsafeBytes { data.append(contentsOf: $0) }
     }
 
