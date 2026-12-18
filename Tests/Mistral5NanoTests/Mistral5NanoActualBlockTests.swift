@@ -6,6 +6,40 @@ import XCTest
 @testable import Package
 
 final class Mistral5NanoActualBlockTests: XCTestCase {
+    func testActualFullModelLocalTimingWhenAvailable() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
+            let rankValue = environment["MISTRAL5NANO_RANK"],
+            let rank = Int(rankValue)
+        else {
+            throw XCTSkip("set MISTRAL5NANO_PACKAGE_ROOT and MISTRAL5NANO_RANK")
+        }
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: URL(fileURLWithPath: root), rank: rank)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let loader = Mistral5NanoModelLoader(reader: reader)
+        let context = try MetalContext()
+        let collectives = StubCollectives(rank: rank, worldSize: 4)
+        let topLevel = try loader.loadTopLevel(rank: rank)
+        let weights = try loader.loadAllBlocks(geometry: geometry)
+        let cache = loader.makeExpertCache(capacityPerBlock: 16)
+        let model = try Mistral5NanoModel(
+            blocks: geometry.blocks, weights: weights, topLevel: topLevel,
+            collectives: collectives, context: context,
+            expertRecordAt: { block, expert in
+                try cache.record(block: block, expert: expert)
+            })
+        let firstStart = Date()
+        _ = try model.forward(token: 0)
+        let firstSeconds = Date().timeIntervalSince(firstStart)
+        let secondStart = Date()
+        _ = try model.forward(token: 1)
+        let secondSeconds = Date().timeIntervalSince(secondStart)
+        print("MISTRAL_LOCAL_TIMING first=\(firstSeconds) second=\(secondSeconds)")
+        XCTAssertGreaterThan(firstSeconds, 0)
+        XCTAssertGreaterThan(secondSeconds, 0)
+    }
+
     func testActualNodeBlockExecutesWhenAvailable() throws {
         let environment = ProcessInfo.processInfo.environment
         guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
