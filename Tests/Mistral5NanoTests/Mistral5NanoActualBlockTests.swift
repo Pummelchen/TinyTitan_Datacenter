@@ -83,10 +83,13 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
             let executor = try Mistral5NanoBlockExecutor(
                 block: block, rank: rank, worldSize: 4, context: context)
             let streams = makeStreams()
-            let fixedRecord = fixedExperts
-                ? try reader.readExpertRecord(
+            let fixedRecord: Data?
+            if fixedExperts, case .moe = block.ffn {
+                fixedRecord = try reader.readExpertRecord(
                     kind: .routed, block: block.block, expert: 0)
-                : nil
+            } else {
+                fixedRecord = nil
+            }
             let recordAt: (Int) throws -> Data = fixedExperts
                 ? { _ in fixedRecord! }
                 : { expert in
