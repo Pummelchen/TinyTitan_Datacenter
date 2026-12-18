@@ -1,4 +1,5 @@
 import Darwin
+import Accelerate
 import Foundation
 import Metal
 import MetalBackend
@@ -6,6 +7,7 @@ import Package
 
 public struct Mistral5NanoRoutedMoEWeights: Sendable {
     public let gate: Data
+    public let gateFloat: [Float]
     public let routerBiases: [Float]
     public let down: Data
     public let latentNorm: Data
@@ -16,6 +18,15 @@ public struct Mistral5NanoRoutedMoEWeights: Sendable {
         latentNorm: Data, up: Data
     ) {
         self.gate = gate
+        var converted = [Float]()
+        converted.reserveCapacity(gate.count / 2)
+        gate.withUnsafeBytes { raw in
+            let bits = raw.bindMemory(to: UInt16.self)
+            for index in 0..<bits.count {
+                converted.append(Float(bitPattern: UInt32(bits[index]) << 16))
+            }
+        }
+        self.gateFloat = converted
         self.routerBiases = routerBiases
         self.down = down
         self.latentNorm = latentNorm
@@ -57,6 +68,33 @@ public final class Mistral5NanoRoutedMoE {
         try gate.route(
             weightsBF16: weights.gate, input: shortcut,
             biases: weights.routerBiases)
+    }
+
+    public func routeCPU(
+        weights: Mistral5NanoRoutedMoEWeights, shortcut: [Float]
+    ) throws -> Mistral5NanoRouterResult {
+        let rows = Mistral5NanoModelGeometry.routedExperts
+        let columns = Mistral5NanoModelGeometry.hiddenSize
+        guard shortcut.count == columns, weights.gateFloat.count == rows * columns
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "CPU router gate shape mismatch")
+        }
+        var logits = [Float](repeating: 0, count: rows)
+        shortcut.withUnsafeBufferPointer { x in
+            weights.gateFloat.withUnsafeBufferPointer { w in
+                guard let xBase = x.baseAddress, let wBase = w.baseAddress else { return }
+                for row in 0..<rows {
+                    var dot: Float = 0
+                    vDSP_dotpr(
+                        wBase + row * columns, 1, xBase, 1, &dot,
+                        vDSP_Length(columns))
+                    logits[row] = dot
+                }
+            }
+        }
+        return try Mistral5NanoRouterCPU.route(
+            logits: logits, biases: weights.routerBiases)
     }
 
     public func makeCommandBuffer() throws -> MTLCommandBuffer {

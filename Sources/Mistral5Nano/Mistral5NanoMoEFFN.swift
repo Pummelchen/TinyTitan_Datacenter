@@ -105,6 +105,42 @@ public final class Mistral5NanoMoEFFN {
         return Mistral5NanoMoEPendingDown(command: command, buffer: buffer)
     }
 
+    public func startRoutedWorkCPU(
+        weights: Mistral5NanoMoEFFNWeights,
+        shortcut: [Float],
+        down: Mistral5NanoMoEPendingDown,
+        recordAt: @escaping Mistral5NanoExpertRecordProvider
+    ) -> Mistral5NanoPendingExperts {
+        let pending = Mistral5NanoPendingExperts()
+        let work = Mistral5NanoExpertWork { [self] in
+            let routing = try routed.routeCPU(
+                weights: weights.routed, shortcut: shortcut)
+            let prefetch = Mistral5NanoExpertPrefetch()
+            prefetch.start(ids: routing.expertIDs, recordAt: recordAt)
+            down.command.waitUntilCompleted()
+            guard down.command.status == .completed else {
+                throw Mistral5NanoMetalError.commandFailed(
+                    down.command.error?.localizedDescription
+                        ?? "background MoE down command failed")
+            }
+            let latent = readFloats(
+                down.buffer,
+                count: Mistral5NanoModelGeometry.expertLatentSize)
+            let records = try prefetch.wait()
+            return try routed.routedExperts(
+                latent: latent, routing: routing, records: records,
+                useEventWait: false)
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                pending.complete(.success(try work.body()))
+            } catch {
+                pending.complete(.failure(error))
+            }
+        }
+        return pending
+    }
+
     public func startRoutedExperts(
         weights: Mistral5NanoMoEFFNWeights,
         routing: Mistral5NanoRouterResult,
