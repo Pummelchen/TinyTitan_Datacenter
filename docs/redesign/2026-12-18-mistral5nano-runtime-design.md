@@ -717,6 +717,10 @@ deployment decision is made.
   unpacks rank records, merges global top-k, and returns all queries. The
   in-process four-rank ring test validates the combined gather; fakes retain a
   default implementation through the protocol extension.
+- 2026-12-18: fused GDP's three causal-conv decodes into one command buffer and
+  its three recurrent delta updates into one command buffer. This removes four
+  Metal waits per GDP layer. Single-token and stateful three-token CPU parity
+  tests still pass.
 - 2026-12-18: fused expert execution phases into one command buffer: W1/W2
   for single experts and top-k W1/W2/reduce for routed experts. This removes
   two Metal waits per MoE layer. Expert CPU parity tests pass; the 40-block
