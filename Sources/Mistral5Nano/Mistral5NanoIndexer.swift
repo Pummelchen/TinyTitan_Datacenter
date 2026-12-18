@@ -177,6 +177,33 @@ public final class Mistral5NanoIndexer {
         return selected
     }
 
+    public func localCandidates(
+        query: [Float], weights: [Float],
+        keyCacheBF16: Data, keyCount: Int, topK: Int,
+        rank: Int, worldSize: Int = Mistral5NanoDCP.worldSize
+    ) throws -> [Mistral5NanoIndexerCandidate] {
+        guard rank >= 0, rank < worldSize else {
+            throw Mistral5NanoMetalError.invalidBuffer("invalid DCP rank")
+        }
+        guard topK > 0, keyCount >= 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer("invalid DCP candidate budget")
+        }
+        if keyCount == 0 { return [] }
+        let scoreValues = try scores(
+            query: query, weights: weights,
+            keyCacheBF16: keyCacheBF16, keyCount: keyCount)
+        let budget = min(topK, keyCount)
+        let selected = try selectTopK(
+            query: query, weights: weights,
+            keyCacheBF16: keyCacheBF16, keyCount: keyCount, topK: budget)
+        return selected.map { localIndex in
+            Mistral5NanoIndexerCandidate(
+                score: scoreValues[localIndex],
+                position: Mistral5NanoDCP.globalPosition(
+                    localIndex: localIndex, rank: rank, worldSize: worldSize))
+        }
+    }
+
     private func roundToBF16(_ values: [Float]) -> [Float] {
         values.map { BF16.toFloat(BF16.fromFloat($0)) }
     }
