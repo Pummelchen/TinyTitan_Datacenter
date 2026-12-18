@@ -11,8 +11,8 @@ The monitor has two switchable views:
   has a `nodeN • SSH • Swap used/total` or `nodeN • TB4 • Swap used/total`
   header and a green latency status
   (`● 0.8 ms`), followed by GPU, ANE, P-CPU, E-CPU, RAM, SSD, TB4Net, Cluster Prefill,
-  and Cluster Decode rows. At the target 134×36 terminal the two panel rows are
-  14 and 13 rows high with ten and nine content rows, with an empty line before Cluster Prefill when
+  and Cluster Decode rows. At the target 134×36 terminal both panel rows are
+  14 rows high with ten content rows each, with an empty line before Cluster Prefill when
   room allows, with bright group-separator rules after ANE, E-CPU, TB4Net
   and Cluster Decode (omitted in the monochrome theme); additional terminal height is distributed as group gaps after
   ANE, after E-CPU and after TB4Net. P-CPU and E-CPU are

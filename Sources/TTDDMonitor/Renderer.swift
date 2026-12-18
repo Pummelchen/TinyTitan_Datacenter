@@ -182,7 +182,7 @@ enum MonitorRenderer {
         let width = max(20, columns - margin * 2 - (margin == 0 ? 1 : 0))
         let gap = width >= 90 ? 2 : 1
         let headerHeight = 2
-        let footerHeight = 7
+        let footerHeight = 6
         let panelArea = max(0, rows - headerHeight - footerHeight)
         let topHeight = max(2, (panelArea + 1) / 2)
         let bottomHeight = max(2, panelArea - topHeight)
@@ -253,7 +253,6 @@ enum MonitorRenderer {
         ))
         lines.append("")
         lines.append(contentsOf: monthlyUsageLines(usage: monthlyUsage, width: width))
-        lines.append("")
         lines.append(rule)
         lines.append(footer)
 
