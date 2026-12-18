@@ -43,6 +43,7 @@ public struct Mistral5NanoModelGeometry: Equatable, Sendable {
     }
 
     public static let hiddenSize = 3072
+    public static let ranks = 4
     public static let denseFFNIntermediateSize = 12_288
     public static let vocabularySize = 262_144
     public static let contextLength = 1_048_576

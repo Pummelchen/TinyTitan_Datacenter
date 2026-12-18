@@ -1,0 +1,322 @@
+import Foundation
+import Metal
+import Package
+
+public struct Mistral5NanoGDPPrepOutput: Equatable, Sendable {
+    /// [local key heads * 128], normalized and scaled for the last Householder read.
+    public let query: [Float]
+    /// [householder, local key heads, 128], update-major.
+    public let keys: [Float]
+    /// [householder, local value heads, 64], update-major.
+    public let values: [Float]
+    /// [householder, local value heads], exp(log decay) for the first update,
+    /// 1 for the remaining Householder updates.
+    public let decay: [Float]
+    /// [householder, local value heads], sigmoid(beta logits).
+    public let beta: [Float]
+}
+
+/// GDP decode preparation and gated output norm kernels.
+public final class Mistral5NanoGDPKernel {
+    private let device: MTLDevice
+    private let queue: MTLCommandQueue
+    private let normQPipeline: MTLComputePipelineState
+    private let normKPipeline: MTLComputePipelineState
+    private let reorderVPipeline: MTLComputePipelineState
+    private let gatesPipeline: MTLComputePipelineState
+    private let gatedNormPipeline: MTLComputePipelineState
+
+    public init() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw Mistral5NanoMetalError.noDevice
+        }
+        guard let queue = device.makeCommandQueue() else {
+            throw Mistral5NanoMetalError.noDevice
+        }
+        let library: MTLLibrary
+        do {
+            library = try device.makeLibrary(source: Self.shaderSource, options: nil)
+        } catch {
+            throw Mistral5NanoMetalError.shaderCompilation("\(error)")
+        }
+        self.device = device
+        self.queue = queue
+        self.normQPipeline = try Self.makePipeline(device, library, "gdp_norm_q")
+        self.normKPipeline = try Self.makePipeline(device, library, "gdp_norm_k")
+        self.reorderVPipeline = try Self.makePipeline(device, library, "gdp_reorder_v")
+        self.gatesPipeline = try Self.makePipeline(device, library, "gdp_gates")
+        self.gatedNormPipeline = try Self.makePipeline(device, library, "gdp_gated_norm64")
+    }
+
+    public func prepare(
+        qConv: [Float], kConv: [Float], vConv: [Float],
+        decayLogits: [Float], betaLogits: [Float],
+        aLogBF16: Data, dtBiasBF16: Data
+    ) throws -> Mistral5NanoGDPPrepOutput {
+        let keyHeads = Mistral5NanoModelGeometry.gdpKeyHeads / Mistral5NanoModelGeometry.ranks
+        let valueHeads = Mistral5NanoModelGeometry.gdpValueHeads / Mistral5NanoModelGeometry.ranks
+        let keyDim = Mistral5NanoModelGeometry.gdpQKHeadDim
+        let valueDim = Mistral5NanoModelGeometry.gdpVHeadDim
+        let householders = Mistral5NanoModelGeometry.gdpHouseholderCount
+        guard qConv.count == keyHeads * keyDim,
+            kConv.count == keyHeads * householders * keyDim,
+            vConv.count == valueHeads * householders * valueDim,
+            decayLogits.count == valueHeads,
+            betaLogits.count == valueHeads * householders,
+            aLogBF16.count == valueHeads * 2,
+            dtBiasBF16.count == valueHeads * 2
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("invalid GDP preparation inputs")
+        }
+        let qConvBuffer = makeBuffer(qConv)
+        let kConvBuffer = makeBuffer(kConv)
+        let vConvBuffer = makeBuffer(vConv)
+        let decayLogitBuffer = makeBuffer(decayLogits)
+        let betaLogitBuffer = makeBuffer(betaLogits)
+        let aLogBuffer = makeBuffer(aLogBF16)
+        let dtBiasBuffer = makeBuffer(dtBiasBF16)
+        guard let queryBuffer = device.makeBuffer(
+            length: qConv.count * 4, options: .storageModeShared),
+            let keysBuffer = device.makeBuffer(
+                length: kConv.count * 4, options: .storageModeShared),
+            let valuesBuffer = device.makeBuffer(
+                length: vConv.count * 4, options: .storageModeShared),
+            let decayBuffer = device.makeBuffer(
+                length: valueHeads * householders * 4, options: .storageModeShared),
+            let betaBuffer = device.makeBuffer(
+                length: valueHeads * householders * 4, options: .storageModeShared),
+            let command = queue.makeCommandBuffer(),
+            let encoder = command.makeComputeCommandEncoder()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("cannot allocate GDP prep buffers")
+        }
+        encoder.setComputePipelineState(normQPipeline)
+        encoder.setBuffer(qConvBuffer, offset: 0, index: 0)
+        encoder.setBuffer(queryBuffer, offset: 0, index: 1)
+        encoder.dispatchThreads(
+            MTLSize(width: keyHeads, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+
+        encoder.setComputePipelineState(normKPipeline)
+        encoder.setBuffer(kConvBuffer, offset: 0, index: 0)
+        encoder.setBuffer(keysBuffer, offset: 0, index: 1)
+        encoder.dispatchThreads(
+            MTLSize(width: keyHeads * householders, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+
+        encoder.setComputePipelineState(reorderVPipeline)
+        encoder.setBuffer(vConvBuffer, offset: 0, index: 0)
+        encoder.setBuffer(valuesBuffer, offset: 0, index: 1)
+        encoder.dispatchThreads(
+            MTLSize(width: valueHeads * householders, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+
+        encoder.setComputePipelineState(gatesPipeline)
+        encoder.setBuffer(decayLogitBuffer, offset: 0, index: 0)
+        encoder.setBuffer(betaLogitBuffer, offset: 0, index: 1)
+        encoder.setBuffer(aLogBuffer, offset: 0, index: 2)
+        encoder.setBuffer(dtBiasBuffer, offset: 0, index: 3)
+        encoder.setBuffer(decayBuffer, offset: 0, index: 4)
+        encoder.setBuffer(betaBuffer, offset: 0, index: 5)
+        encoder.dispatchThreads(
+            MTLSize(width: valueHeads, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "GDP prep command failed")
+        }
+        return Mistral5NanoGDPPrepOutput(
+            query: readFloats(queryBuffer, count: qConv.count),
+            keys: readFloats(keysBuffer, count: kConv.count),
+            values: readFloats(valuesBuffer, count: vConv.count),
+            decay: readFloats(decayBuffer, count: valueHeads * householders),
+            beta: readFloats(betaBuffer, count: valueHeads * householders))
+    }
+
+    public func gatedNorm(
+        y: [Float], gate: [Float], weightBF16: Data, eps: Float
+    ) throws -> [Float] {
+        let valueHeads = Mistral5NanoModelGeometry.gdpValueHeads / Mistral5NanoModelGeometry.ranks
+        let headDim = Mistral5NanoModelGeometry.gdpVHeadDim
+        guard y.count == valueHeads * headDim,
+            gate.count == valueHeads * headDim,
+            weightBF16.count == valueHeads * headDim * 2
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("invalid GDP gated norm inputs")
+        }
+        let yBuffer = makeBuffer(y)
+        let gateBuffer = makeBuffer(gate)
+        let weightBuffer = makeBuffer(weightBF16)
+        guard let outputBuffer = device.makeBuffer(
+            length: y.count * 4, options: .storageModeShared),
+            let command = queue.makeCommandBuffer(),
+            let encoder = command.makeComputeCommandEncoder()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("cannot allocate GDP norm buffers")
+        }
+        var epsValue = eps
+        encoder.setComputePipelineState(gatedNormPipeline)
+        encoder.setBuffer(yBuffer, offset: 0, index: 0)
+        encoder.setBuffer(gateBuffer, offset: 0, index: 1)
+        encoder.setBuffer(weightBuffer, offset: 0, index: 2)
+        encoder.setBuffer(outputBuffer, offset: 0, index: 3)
+        encoder.setBytes(&epsValue, length: 4, index: 4)
+        encoder.dispatchThreads(
+            MTLSize(width: valueHeads, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "GDP norm command failed")
+        }
+        return readFloats(outputBuffer, count: y.count)
+    }
+
+    private static func makePipeline(
+        _ device: MTLDevice, _ library: MTLLibrary, _ name: String
+    ) throws -> MTLComputePipelineState {
+        guard let function = library.makeFunction(name: name) else {
+            throw Mistral5NanoMetalError.missingFunction(name)
+        }
+        return try device.makeComputePipelineState(function: function)
+    }
+
+    private func makeBuffer(_ data: Data) -> MTLBuffer {
+        data.withUnsafeBytes { raw in
+            device.makeBuffer(
+                bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)!
+        }
+    }
+
+    private func makeBuffer(_ values: [Float]) -> MTLBuffer {
+        values.withUnsafeBytes { raw in
+            device.makeBuffer(
+                bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)!
+        }
+    }
+
+    private func readFloats(_ buffer: MTLBuffer, count: Int) -> [Float] {
+        let pointer = buffer.contents().bindMemory(to: Float.self, capacity: count)
+        return Array(UnsafeBufferPointer(start: pointer, count: count))
+    }
+
+    private static let shaderSource = """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        inline float bf16_value(ushort bits) {
+            return as_type<float>(uint(bits) << 16);
+        }
+
+        inline ushort bf16_round(float value) {
+            uint bits = as_type<uint>(value);
+            uint lsb = (bits >> 16) & 1u;
+            return ushort((bits + 0x7FFFu + lsb) >> 16);
+        }
+
+        inline float silu_value(float value) {
+            return value / (1.0f + exp(-value));
+        }
+
+        kernel void gdp_norm_q(
+            device const float* q [[buffer(0)]],
+            device float* out [[buffer(1)]],
+            uint head [[thread_position_in_grid]])
+        {
+            const uint base = head * 128u;
+            float sum = 0.0f;
+            for (uint d = 0u; d < 128u; ++d) {
+                float value = q[base + d];
+                sum = fma(value, value, sum);
+            }
+            float rms = rsqrt(sum / 128.0f + 1e-6f);
+            float scale = rms * (1.0f / 128.0f);
+            for (uint d = 0u; d < 128u; ++d) {
+                out[base + d] = q[base + d] * scale;
+            }
+        }
+
+        kernel void gdp_norm_k(
+            device const float* k [[buffer(0)]],
+            device float* out [[buffer(1)]],
+            uint index [[thread_position_in_grid]])
+        {
+            const uint head = index / 3u;
+            const uint householder = index % 3u;
+            const uint sourceBase = index * 128u;
+            const uint targetBase = (householder * 6u + head) * 128u;
+            float sum = 0.0f;
+            for (uint d = 0u; d < 128u; ++d) {
+                float value = k[sourceBase + d];
+                sum = fma(value, value, sum);
+            }
+            float scale = rsqrt(sum / 128.0f + 1e-6f) * rsqrt(128.0f);
+            for (uint d = 0u; d < 128u; ++d) {
+                out[targetBase + d] = k[sourceBase + d] * scale;
+            }
+        }
+
+        kernel void gdp_reorder_v(
+            device const float* v [[buffer(0)]],
+            device float* out [[buffer(1)]],
+            uint index [[thread_position_in_grid]])
+        {
+            const uint valueHead = index / 3u;
+            const uint householder = index % 3u;
+            const uint sourceBase = index * 64u;
+            const uint targetBase = (householder * 6u + valueHead) * 64u;
+            for (uint d = 0u; d < 64u; ++d) {
+                out[targetBase + d] = v[sourceBase + d];
+            }
+        }
+
+        kernel void gdp_gates(
+            device const float* decayLogits [[buffer(0)]],
+            device const float* betaLogits [[buffer(1)]],
+            device const ushort* aLog [[buffer(2)]],
+            device const ushort* dtBias [[buffer(3)]],
+            device float* decay [[buffer(4)]],
+            device float* beta [[buffer(5)]],
+            uint head [[thread_position_in_grid]])
+        {
+            float a = bf16_value(aLog[head]);
+            float x = decayLogits[head] + bf16_value(dtBias[head]);
+            float softplus = x > 20.0f ? x : log(1.0f + exp(x));
+            float g = -exp(a) * softplus;
+            decay[head] = exp(g);
+            decay[6u + head] = 1.0f;
+            decay[12u + head] = 1.0f;
+            for (uint t = 0u; t < 3u; ++t) {
+                beta[t * 6u + head] = 1.0f / (1.0f + exp(-betaLogits[head * 3u + t]));
+            }
+        }
+
+        kernel void gdp_gated_norm64(
+            device const float* y [[buffer(0)]],
+            device const float* gate [[buffer(1)]],
+            device const ushort* weight [[buffer(2)]],
+            device float* out [[buffer(3)]],
+            constant float& eps [[buffer(4)]],
+            uint head [[thread_position_in_grid]])
+        {
+            const uint base = head * 64u;
+            float values[64];
+            float sum = 0.0f;
+            for (uint d = 0u; d < 64u; ++d) {
+                float value = y[base + d] * silu_value(gate[base + d]);
+                values[d] = value;
+                sum = fma(value, value, sum);
+            }
+            float inv = rsqrt(sum / 64.0f + eps);
+            for (uint d = 0u; d < 64u; ++d) {
+                float normed = values[d] * inv * bf16_value(weight[base + d]);
+                out[base + d] = bf16_value(bf16_round(normed));
+            }
+        }
+        """
+}
