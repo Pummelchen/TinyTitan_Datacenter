@@ -87,11 +87,12 @@ Hardware: four 8 GB M2 nodes, four-rank DCP ring, file-backed sparse KV,
 | Generalized FP16 wire (Mistral-only opt-in) | 0.171 s/token | **8.38 tok/s** | **3.68 s / 26 tokens** |
 | MoE down/shared/expert overlap | **0.172 s/token** (fixed 0.078) | **8.84 tok/s** | **3.60 s / 26 tokens** |
 | Shared-event command waits | **0.171 s/token** (fixed 0.076) | **8.88 tok/s** | **3.43 s / 26 tokens** |
+| Background routed experts during attention | **0.168 s/token** (fixed 0.076) | **9.41 tok/s** | **3.46 s / 26 tokens** |
 
 The final 64-token run returned identical token IDs on all four ranks; all
 ranks reported 64 generated tokens. Rank resident peaks were 2.24–2.45 GiB.
 The current staged binary on all four nodes is
-`2ab4a26b9e7dbe06a8ae91e10d2bd93e19e25bdf4c7ee56158a33b5e24e9eb0f`
+`8456c6ad874968cb158056850663fe84be983edad9beade409558c6d9931d016`
 (`~/Downloads/TTDD/mistral-run/ttdd`). The production
 `~/Downloads/TTDD/bin/ttdd` serving binary remains untouched.
 

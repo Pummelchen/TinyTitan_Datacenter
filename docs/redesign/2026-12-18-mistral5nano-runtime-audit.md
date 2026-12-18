@@ -244,6 +244,20 @@ Latest shared-event-wait physical run (cache fields added to the report):
   vDSP gate GEMV, pinned prefetch workers, delayed down during ring, and
   `F_NOCACHE`. Each was slower or inconclusive on paired physical runs.
 
+Latest background-expert physical run:
+
+- canonical 26-token prompt, 64 generated tokens, file KV:
+  prefill **3.46 s**, decode **9.41 tok/s** on every rank
+- all four ranks returned identical generated token IDs; peak resident
+  2.28–2.90 GiB per rank
+- the routed down projection and routed-expert kernel run in a background task
+  on the second Metal queue while attention runs on the main queue; the
+  shared FFN starts after attention and overlaps any remaining expert work
+- local fixed-expert steady state was **0.0759 s/token**; local 64-token
+  cache-16 extra time improved to ~5.49 s from ~5.9–6.0 s
+- physical cache-16 with background experts was slower (8.68 tok/s), so cache
+  1 remains the default
+
 Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:
@@ -348,7 +362,7 @@ bytes from each rank. All four ranks must report identical generated token IDs.
 
 The `run-mistral` binary is staged separately at
 `~/Downloads/TTDD/mistral-run/ttdd` on all four nodes (SHA-256
-`2ab4a26b9e7dbe06a8ae91e10d2bd93e19e25bdf4c7ee56158a33b5e24e9eb0f`).
+`8456c6ad874968cb158056850663fe84be983edad9beade409558c6d9931d016`).
 For an audit-only high-position decode, add
 `--audit-seed-position 1048575`; this seeds the full 262,144-row per-rank
 indexer/KV boundary and returns one greedy token.

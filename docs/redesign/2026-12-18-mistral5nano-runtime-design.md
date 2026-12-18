@@ -943,3 +943,9 @@ deployment decision is made.
   15,398 misses but did not beat cache 1 consistently. Rejected slower options:
   8-row and 2-row expert threadgroups, CPU vDSP gate GEMV, pinned prefetch
   workers, delayed down during ring, and F_NOCACHE.
+- 2026-12-18: moved routed down and the routed-expert kernel into a background
+  task on the second Metal queue while attention runs; the shared FFN starts
+  after attention and overlaps any remaining expert work. Fixed-expert local
+  time was 0.0759 s/token; local 64-token cache-16 extra time improved to
+  ~5.49 s. Physical decode rose to 9.41 tok/s with 3.46 s prefill and unchanged
+  tokens. Cache-16 with this overlap was slower (8.68 tok/s); cache 1 remains.
