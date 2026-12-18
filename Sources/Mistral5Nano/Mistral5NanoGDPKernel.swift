@@ -234,8 +234,7 @@ public final class Mistral5NanoGDPKernel {
                 float value = q[base + d];
                 sum = fma(value, value, sum);
             }
-            float rms = rsqrt(sum / 128.0f + 1e-6f);
-            float scale = rms * (1.0f / 128.0f);
+            float scale = rsqrt(sum + 1e-6f) * rsqrt(128.0f);
             for (uint d = 0u; d < 128u; ++d) {
                 out[base + d] = q[base + d] * scale;
             }
@@ -255,7 +254,7 @@ public final class Mistral5NanoGDPKernel {
                 float value = k[sourceBase + d];
                 sum = fma(value, value, sum);
             }
-            float scale = rsqrt(sum / 128.0f + 1e-6f) * rsqrt(128.0f);
+            float scale = rsqrt(sum + 1e-6f);
             for (uint d = 0u; d < 128u; ++d) {
                 out[targetBase + d] = k[sourceBase + d] * scale;
             }

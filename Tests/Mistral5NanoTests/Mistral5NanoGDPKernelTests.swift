@@ -36,7 +36,7 @@ final class Mistral5NanoGDPKernelTests: XCTestCase {
         for head in 0..<6 {
             let base = head * 128
             let sum = (0..<128).reduce(Float(0)) { $0 + q[base + $1] * q[base + $1] }
-            let scale = (1.0 / (sum / 128.0 + 1e-6).squareRoot()) * (1.0 / 128.0)
+            let scale = (1.0 / (sum + 1e-6).squareRoot()) * (1.0 / 128.0).squareRoot()
             for d in 0..<128 {
                 XCTAssertEqual(
                     gpu.query[base + d], q[base + d] * scale,
@@ -51,8 +51,7 @@ final class Mistral5NanoGDPKernelTests: XCTestCase {
                 let sum = (0..<128).reduce(Float(0)) {
                     $0 + k[sourceBase + $1] * k[sourceBase + $1]
                 }
-                let scale = (1.0 / (sum / 128.0 + 1e-6).squareRoot())
-                    * (1.0 / 128.0).squareRoot()
+                let scale = 1.0 / (sum + 1e-6).squareRoot()
                 for d in 0..<128 {
                     XCTAssertEqual(
                         gpu.keys[targetBase + d], k[sourceBase + d] * scale,

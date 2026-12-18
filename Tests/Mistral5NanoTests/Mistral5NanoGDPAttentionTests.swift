@@ -93,7 +93,7 @@ final class Mistral5NanoGDPAttentionTests: XCTestCase {
         for head in 0..<6 {
             let base = head * 128
             let sum = (0..<128).reduce(Float(0)) { $0 + qConvOut[base + $1] * qConvOut[base + $1] }
-            let scale = (1.0 / (sum / 128.0 + 1e-6).squareRoot()) * (1.0 / 128.0)
+            let scale = (1.0 / (sum + 1e-6).squareRoot()) * (1.0 / 128.0).squareRoot()
             for d in 0..<128 { qNorm[base + d] = qConvOut[base + d] * scale }
         }
         var keys = [Float](repeating: 0, count: 2304)
@@ -105,7 +105,7 @@ final class Mistral5NanoGDPAttentionTests: XCTestCase {
                 let sum = (0..<128).reduce(Float(0)) {
                     $0 + kConvOut[source + $1] * kConvOut[source + $1]
                 }
-                let scale = (1.0 / (sum / 128.0 + 1e-6).squareRoot()) * (1.0 / 128.0).squareRoot()
+                let scale = 1.0 / (sum + 1e-6).squareRoot()
                 for d in 0..<128 { keys[target + d] = kConvOut[source + d] * scale }
                 let vSource = (head * 3 + t) * 64
                 let vTarget = (t * 6 + head) * 64
