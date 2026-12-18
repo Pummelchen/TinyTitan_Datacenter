@@ -515,3 +515,9 @@ deployment decision is made.
   sparse attention. The test splits a 4096-key indexer cache across four ranks
   and verifies that merged local candidates exactly reproduce the full top-2048
   selection. Forty-two Mistral tests passed on node1 at commit `4589d235`.
+- 2026-12-18: sparse attention now exposes `project`, `appendKeyValue`,
+  `partialAttention` (normalized local rows plus per-head LSE), and
+  `applyOutputProjection` separately. A test splits the cache into two shards,
+  combines their partial attention/LSE, and matches the full attention +
+  `o_proj` result. Forty-three Mistral tests passed on node1 at commit
+  `ceca3968`.
