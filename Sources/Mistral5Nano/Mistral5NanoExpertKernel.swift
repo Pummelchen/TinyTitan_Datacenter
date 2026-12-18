@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Metal
 import Package
@@ -117,7 +118,7 @@ public final class Mistral5NanoExpertKernel {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "input has \(input.count) elements")
         }
-        let recordsBuffer = makeBuffer(records)
+        let recordsBuffer = recordBuffer(records)
         let inputBuffer = makeBuffer(input)
         let weightsBuffer = makeBuffer(weights)
         guard let intermediateBuffer = device.makeBuffer(
@@ -158,6 +159,23 @@ public final class Mistral5NanoExpertKernel {
                 options: .storageModeShared
             )!
         }
+    }
+
+    private func recordBuffer(_ records: Data) -> MTLBuffer {
+        let pageSize = Int(getpagesize())
+        let address = records.withUnsafeBytes {
+            $0.baseAddress.map { Int(bitPattern: $0) }
+        }
+        if let address, address % pageSize == 0,
+            records.count % pageSize == 0,
+            let pointer = UnsafeMutableRawPointer(bitPattern: address),
+            let buffer = device.makeBuffer(
+                bytesNoCopy: pointer, length: records.count,
+                options: .storageModeShared, deallocator: nil)
+        {
+            return buffer
+        }
+        return makeBuffer(records)
     }
 
     private func makeBuffer(_ values: [Float]) -> MTLBuffer {

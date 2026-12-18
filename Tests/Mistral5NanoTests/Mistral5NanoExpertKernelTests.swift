@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import Mistral5Nano
@@ -44,6 +45,23 @@ final class Mistral5NanoExpertKernelTests: XCTestCase {
             Float((index * 17) % 101 - 50) / 50.0
         }
         let gpu = try kernel.forwardTopK(records: table, weights: weights, input: input)
+        let pageSize = Int(getpagesize())
+        if table.count % pageSize == 0 {
+            var raw: UnsafeMutableRawPointer?
+            XCTAssertEqual(posix_memalign(&raw, pageSize, table.count), 0)
+            let pointer = try XCTUnwrap(raw)
+            _ = table.withUnsafeBytes { source in
+                memcpy(pointer, source.baseAddress!, table.count)
+            }
+            let pageAligned = Data(
+                bytesNoCopy: pointer, count: table.count,
+                deallocator: .custom { pointer, _ in free(pointer) })
+            let pageGpu = try kernel.forwardTopK(
+                records: pageAligned, weights: weights, input: input)
+            for index in 0..<768 {
+                XCTAssertEqual(pageGpu[index], gpu[index], accuracy: 1e-5)
+            }
+        }
         var cpu = [Float](repeating: 0, count: 768)
         for slot in 0..<10 {
             let output = cpuForward(record: records[slot], input: input)
