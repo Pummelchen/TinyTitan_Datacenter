@@ -674,3 +674,7 @@ deployment decision is made.
   Node1 rank-0 real-weight probes dropped from 11.9 s to 4.5 s for the full
   40-block + readout + logits path, and from 6.3 s to 2.8 s for the 40-block
   depth probe. PackageTests (36) and the real block probes pass.
+- 2026-12-18: MoE top-10 record tables are now built page-aligned and wrapped
+  with no-copy MTLBuffers by the expert kernel, removing the per-token 8 MB
+  GPU copy per MoE layer. The node1 real 40-block + readout + logits probe is
+  now 4.25 s (from 4.5 s); the 40-block depth probe is 2.80 s.
