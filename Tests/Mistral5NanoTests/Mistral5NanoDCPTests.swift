@@ -70,8 +70,8 @@ final class Mistral5NanoDCPTests: XCTestCase {
         let combined = try Mistral5NanoLSECombine.combine(
             outputs: [rank0Output, rank1Output],
             lseValues: [lse0, lse1], headDim: headDim)
-        let w0 = 1.0 / (1.0 + exp(1.0))
-        let w1 = 1.0 - w0
+        let w0: Float = 1.0 / (1.0 + exp(1.0))
+        let w1: Float = 1.0 - w0
         XCTAssertEqual(combined[0], w0 * 1 + w1 * 5, accuracy: 1e-6)
         XCTAssertEqual(combined[1], w0 * 2 + w1 * 6, accuracy: 1e-6)
         XCTAssertEqual(combined[2], 7, accuracy: 1e-6)
