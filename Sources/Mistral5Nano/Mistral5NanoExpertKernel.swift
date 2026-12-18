@@ -40,6 +40,8 @@ public final class Mistral5NanoExpertKernel {
     private let topK1Pipeline: MTLComputePipelineState
     private let topK2Pipeline: MTLComputePipelineState
     private let topKReducePipeline: MTLComputePipelineState
+    private let topK1SplitPipeline: MTLComputePipelineState
+    private let topK2SplitPipeline: MTLComputePipelineState
 
     public init() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
@@ -66,6 +68,11 @@ public final class Mistral5NanoExpertKernel {
             device: device, library: library, name: "mxfp4_topk_w2")
         self.topKReducePipeline = try Self.makePipeline(
             device: device, library: library, name: "mxfp4_topk_reduce")
+        self.topK1SplitPipeline = try Self.makePipeline(
+            device: device, library: library,
+            name: "mxfp4_topk_w1_activation_split")
+        self.topK2SplitPipeline = try Self.makePipeline(
+            device: device, library: library, name: "mxfp4_topk_w2_split")
     }
 
     public func forward(record: Data, input: [Float]) throws -> [Float] {
@@ -169,6 +176,81 @@ public final class Mistral5NanoExpertKernel {
         let pointer = outputBuffer.contents().bindMemory(
             to: Float.self, capacity: Mistral5NanoExpertWeights.w2Rows)
         return Array(UnsafeBufferPointer(start: pointer, count: Mistral5NanoExpertWeights.w2Rows))
+    }
+
+    public func forwardTopK(
+        records: [Data], weights: [Float], input: [Float]
+    ) throws -> [Float] {
+        let topK = Mistral5NanoModelGeometry.topKExperts
+        guard records.count == topK else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "split top-k needs \(topK) records, got \(records.count)")
+        }
+        guard weights.count == topK else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "top-k weight count is \(weights.count)")
+        }
+        guard input.count == Mistral5NanoExpertWeights.w1Columns else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "input has \(input.count) elements")
+        }
+        let recordBytes = Int(Mistral5NanoLayout.expertRecordBytes)
+        let recordBuffers = try records.map { record -> MTLBuffer in
+            guard record.count == recordBytes else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "expert record has \(record.count) bytes, expected \(recordBytes)")
+            }
+            return makeRecordBuffer(record)
+        }
+        let inputBuffer = makeBuffer(input)
+        let weightsBuffer = makeBuffer(weights)
+        guard let intermediateBuffer = device.makeBuffer(
+            length: topK * Mistral5NanoExpertWeights.w1Rows * MemoryLayout<Float>.stride,
+            options: .storageModeShared),
+            let expertOutputBuffer = device.makeBuffer(
+                length: topK * Mistral5NanoExpertWeights.w2Rows * MemoryLayout<Float>.stride,
+                options: .storageModeShared),
+            let outputBuffer = device.makeBuffer(
+                length: Mistral5NanoExpertWeights.w2Rows * MemoryLayout<Float>.stride,
+                options: .storageModeShared),
+            let command = queue.makeCommandBuffer()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate split top-k buffers")
+        }
+        var w1Buffers = recordBuffers.enumerated().map {
+            ($0.element, $0.offset)
+        }
+        w1Buffers.append((inputBuffer, topK))
+        w1Buffers.append((intermediateBuffer, topK + 1))
+        try encode(
+            pipeline: topK1SplitPipeline, buffers: w1Buffers,
+            rows: topK * Mistral5NanoExpertWeights.w1Rows, command: command)
+        var w2Buffers = recordBuffers.enumerated().map {
+            ($0.element, $0.offset)
+        }
+        w2Buffers.append((intermediateBuffer, topK))
+        w2Buffers.append((expertOutputBuffer, topK + 1))
+        try encode(
+            pipeline: topK2SplitPipeline, buffers: w2Buffers,
+            rows: topK * Mistral5NanoExpertWeights.w2Rows, command: command)
+        try encode(
+            pipeline: topKReducePipeline,
+            buffers: [
+                (expertOutputBuffer, 0), (weightsBuffer, 1), (outputBuffer, 2),
+            ],
+            rows: Mistral5NanoExpertWeights.w2Rows, command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        withExtendedLifetime(recordBuffers) {}
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "split top-k command failed")
+        }
+        let pointer = outputBuffer.contents().bindMemory(
+            to: Float.self, capacity: Mistral5NanoExpertWeights.w2Rows)
+        return Array(UnsafeBufferPointer(
+            start: pointer, count: Mistral5NanoExpertWeights.w2Rows))
     }
 
     private func makeBuffer(_ data: Data) -> MTLBuffer {
@@ -367,6 +449,96 @@ public final class Mistral5NanoExpertKernel {
             float acc = 0.0f;
             for (uint slot = 0u; slot < 10u; ++slot) {
                 acc = fma(expertOutputs[slot * 768u + row], weights[slot], acc);
+            }
+            y[row] = acc;
+        }
+
+        kernel void mxfp4_topk_w1_activation_split(
+            device const uchar* r0 [[buffer(0)]],
+            device const uchar* r1 [[buffer(1)]],
+            device const uchar* r2 [[buffer(2)]],
+            device const uchar* r3 [[buffer(3)]],
+            device const uchar* r4 [[buffer(4)]],
+            device const uchar* r5 [[buffer(5)]],
+            device const uchar* r6 [[buffer(6)]],
+            device const uchar* r7 [[buffer(7)]],
+            device const uchar* r8 [[buffer(8)]],
+            device const uchar* r9 [[buffer(9)]],
+            device const float* x [[buffer(10)]],
+            device float* y [[buffer(11)]],
+            uint row [[thread_position_in_grid]])
+        {
+            const uint slot = row / 1024u;
+            const uint localRow = row % 1024u;
+            device const uchar* record = r0;
+            if (slot == 1u) record = r1;
+            else if (slot == 2u) record = r2;
+            else if (slot == 3u) record = r3;
+            else if (slot == 4u) record = r4;
+            else if (slot == 5u) record = r5;
+            else if (slot == 6u) record = r6;
+            else if (slot == 7u) record = r7;
+            else if (slot == 8u) record = r8;
+            else if (slot == 9u) record = r9;
+            const uint base = localRow * 24u * 17u;
+            float acc = 0.0f;
+            for (uint block = 0u; block < 24u; ++block) {
+                const uint offset = base + block * 17u;
+                const float scale = e8m0_scale(record[offset + 16u]);
+                const uint xBase = block * 32u;
+                for (uint j = 0u; j < 16u; ++j) {
+                    const uchar b = record[offset + j];
+                    acc = fma(mxfp4_value(uint(b & 15u)) * scale, x[xBase + j * 2u], acc);
+                    acc = fma(mxfp4_value(uint(b >> 4)) * scale, x[xBase + j * 2u + 1u], acc);
+                }
+            }
+            const float clamped = 16.0f * tanh(acc * (1.0f / 16.0f));
+            const float relu = max(0.0f, clamped);
+            y[row] = relu * relu;
+        }
+
+        kernel void mxfp4_topk_w2_split(
+            device const uchar* r0 [[buffer(0)]],
+            device const uchar* r1 [[buffer(1)]],
+            device const uchar* r2 [[buffer(2)]],
+            device const uchar* r3 [[buffer(3)]],
+            device const uchar* r4 [[buffer(4)]],
+            device const uchar* r5 [[buffer(5)]],
+            device const uchar* r6 [[buffer(6)]],
+            device const uchar* r7 [[buffer(7)]],
+            device const uchar* r8 [[buffer(8)]],
+            device const uchar* r9 [[buffer(9)]],
+            device const float* x [[buffer(10)]],
+            device float* y [[buffer(11)]],
+            uint row [[thread_position_in_grid]])
+        {
+            const uint slot = row / 768u;
+            const uint localRow = row % 768u;
+            device const uchar* record = r0;
+            if (slot == 1u) record = r1;
+            else if (slot == 2u) record = r2;
+            else if (slot == 3u) record = r3;
+            else if (slot == 4u) record = r4;
+            else if (slot == 5u) record = r5;
+            else if (slot == 6u) record = r6;
+            else if (slot == 7u) record = r7;
+            else if (slot == 8u) record = r8;
+            else if (slot == 9u) record = r9;
+            const uint base = 417792u + localRow * 32u * 17u;
+            const uint xBase = slot * 1024u;
+            float acc = 0.0f;
+            for (uint block = 0u; block < 32u; ++block) {
+                const uint offset = base + block * 17u;
+                const float scale = e8m0_scale(record[offset + 16u]);
+                for (uint j = 0u; j < 16u; ++j) {
+                    const uchar b = record[offset + j];
+                    acc = fma(
+                        mxfp4_value(uint(b & 15u)) * scale,
+                        x[xBase + block * 32u + j * 2u], acc);
+                    acc = fma(
+                        mxfp4_value(uint(b >> 4)) * scale,
+                        x[xBase + block * 32u + j * 2u + 1u], acc);
+                }
             }
             y[row] = acc;
         }

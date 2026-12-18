@@ -87,57 +87,11 @@ public final class Mistral5NanoRoutedMoE {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "routed experts require \(topK) ids and weights")
         }
-        let table = try recordTable(
-            ids: routing.expertIDs, recordAt: recordAt)
+        let records = try routing.expertIDs.map { try recordAt($0) }
         return try experts.forwardTopK(
-            records: table, weights: routing.weights, input: latent)
+            records: records, weights: routing.weights, input: latent)
     }
 
-    private func recordTable(
-        ids: [Int], recordAt: Mistral5NanoExpertRecordProvider
-    ) throws -> Data {
-        let recordBytes = Int(Mistral5NanoLayout.expertRecordBytes)
-        let count = ids.count * recordBytes
-        let pageSize = Int(getpagesize())
-        if count % pageSize == 0 {
-            var raw: UnsafeMutableRawPointer?
-            if posix_memalign(&raw, pageSize, count) == 0, let pointer = raw {
-                var offset = 0
-                do {
-                    for id in ids {
-                        let record = try recordAt(id)
-                        guard record.count == recordBytes else {
-                            throw Mistral5NanoMetalError.invalidBuffer(
-                                "expert record has \(record.count) bytes, expected \(recordBytes)")
-                        }
-                        _ = record.withUnsafeBytes { source in
-                            memcpy(
-                                pointer.advanced(by: offset),
-                                source.baseAddress!, recordBytes)
-                        }
-                        offset += recordBytes
-                    }
-                    return Data(
-                        bytesNoCopy: pointer, count: count,
-                        deallocator: .custom { pointer, _ in free(pointer) })
-                } catch {
-                    free(pointer)
-                    throw error
-                }
-            }
-        }
-        var table = Data()
-        table.reserveCapacity(count)
-        for id in ids {
-            let record = try recordAt(id)
-            guard record.count == recordBytes else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "expert record has \(record.count) bytes, expected \(recordBytes)")
-            }
-            table.append(record)
-        }
-        return table
-    }
 
     public func normAndUp(
         weights: Mistral5NanoRoutedMoEWeights, latent: [Float]

@@ -45,6 +45,9 @@ final class Mistral5NanoExpertKernelTests: XCTestCase {
             Float((index * 17) % 101 - 50) / 50.0
         }
         let gpu = try kernel.forwardTopK(records: table, weights: weights, input: input)
+        let splitGpu = try kernel.forwardTopK(
+            records: records, weights: weights, input: input)
+        XCTAssertEqual(splitGpu, gpu)
         let pageSize = Int(getpagesize())
         if table.count % pageSize == 0 {
             var raw: UnsafeMutableRawPointer?
