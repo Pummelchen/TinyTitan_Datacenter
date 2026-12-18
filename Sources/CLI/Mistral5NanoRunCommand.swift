@@ -26,6 +26,9 @@ public enum Mistral5NanoRunCommand {
         var kvCacheDirectory: String?
         var expertCacheSlots = 16
         var timeoutSeconds = 120
+        var temperature: Float = 0
+        var topK: Int?
+        var seed: UInt64 = 0
         var index = 0
         while index < arguments.count {
             let option = arguments[index]
@@ -66,6 +69,25 @@ public enum Mistral5NanoRunCommand {
                         option, "expected positive integer")
                 }
                 timeoutSeconds = parsed
+            case "--temperature":
+                guard let parsed = Float(value), parsed.isFinite, parsed >= 0
+                else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        option, "expected nonnegative finite number")
+                }
+                temperature = parsed
+            case "--top-k":
+                guard let parsed = Int(value), parsed > 0 else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        option, "expected positive integer")
+                }
+                topK = parsed
+            case "--seed":
+                guard let parsed = UInt64(value) else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        option, "expected unsigned integer")
+                }
+                seed = parsed
             default:
                 throw RunModelCLIError.unknownOption(option)
             }
@@ -76,7 +98,7 @@ public enum Mistral5NanoRunCommand {
         else {
             throw RunModelCLIError.invalidOptionValue(
                 "run-mistral",
-                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds]")
+                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds] [--temperature F] [--top-k N] [--seed N]")
         }
 
         let reader = try Mistral5NanoPackageReader(
@@ -124,7 +146,11 @@ public enum Mistral5NanoRunCommand {
         var generated: [Int] = []
         let decodeStart = Date()
         for index in 0..<maxTokens {
-            let token = try Mistral5NanoSampler.greedy(logits: logits)
+            let token = temperature > 0
+                ? try Mistral5NanoSampler.sample(
+                    logits: logits, temperature: temperature,
+                    topK: topK, seed: seed &+ UInt64(index))
+                : try Mistral5NanoSampler.greedy(logits: logits)
             generated.append(token)
             if token == tokenizer.eosID || index + 1 == maxTokens { break }
             logits = try model.forward(token: token)
