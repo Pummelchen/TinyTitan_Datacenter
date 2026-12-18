@@ -956,3 +956,9 @@ deployment decision is made.
   reached 9.57 tok/s, but one token at index 21 changed (`14536` → `11609`)
   due to direct softmax vs DCP LSE-combine rounding. Contexts above 2048 keep
   the DCP gather path and the local no-collective timing regressed slightly.
+- 2026-12-18: fused the GDP query/key/value/gate/decay/beta projections into
+  one BF16 GEMV and passed byte offsets into the downstream kernels, avoiding
+  a blit split. Started the MoE down projection before routing because it
+  depends only on the shortcut. Fixed compute reached 0.0703 s/token and
+  paired physical decode reached 9.84–9.85 tok/s with unchanged tokens.
+  Interleaved cache-16 runs were slower (9.21/8.91 tok/s); cache 1 stays.

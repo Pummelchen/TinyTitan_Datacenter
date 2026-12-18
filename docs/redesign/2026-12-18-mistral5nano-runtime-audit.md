@@ -275,6 +275,25 @@ Latest replicated short-context sparse-KV run:
   direct full-key softmax and DCP LSE-combine round slightly differently;
   external quality/reference parity is still unmeasured
 
+Latest fused-GDP and down-before-gate run:
+
+- canonical 26-token prompt, 64 generated tokens, file KV, cache 1:
+  prefill **3.44–3.48 s**, decode **9.84–9.85 tok/s** on paired runs
+- all four ranks returned identical generated token IDs; peak resident
+  2.24–2.43 GiB/rank; the 64-token stream is unchanged from the replicated
+  sparse-KV run (index 21 remains `11609`)
+- GDP query/key/value/gate/decay/beta weights are concatenated once and the
+  six projections run as one fused BF16 GEMV. Subsequent GDP kernels read the
+  fused output with byte offsets, avoiding a blit split. The isolated six-way
+  GEMV was 0.479 ms fused vs 0.655 ms batched; fixed compute fell to
+  **0.0703 s/token**
+- the MoE down projection now starts before the routing gate because it only
+  needs the shortcut; this reduced fixed compute and raised physical decode
+- interleaved cache-1/cache-16 pairs measured cache-1 9.84/9.85 tok/s and
+  cache-16 9.21/8.91 tok/s; cache-16 remains slower and cache-1 stays default
+- `Mistral5NanoTests`: 76 run, 19 environment-gated skips, 0 failures;
+  `PackageTests`: 36 run, 0 failures
+
 Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:
@@ -379,7 +398,7 @@ bytes from each rank. All four ranks must report identical generated token IDs.
 
 The `run-mistral` binary is staged separately at
 `~/Downloads/TTDD/mistral-run/ttdd` on all four nodes (SHA-256
-`4b1805a431546072b168a5110b09f4b4912c3bb4c30d8c1d05bbe67a63e145f1`).
+`bc0ccfa5c047a71736490f2c97752566dd15861c90ed43ffe3af5fd0e4b31de2`).
 For an audit-only high-position decode, add
 `--audit-seed-position 1048575`; this seeds the full 262,144-row per-rank
 indexer/KV boundary and returns one greedy token.
