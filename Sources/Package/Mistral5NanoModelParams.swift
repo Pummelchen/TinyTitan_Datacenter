@@ -109,7 +109,7 @@ public struct Mistral5NanoModelParams: Decodable, Equatable, Sendable {
         public let qformatWeight: String
         public let qdynamicAct: Bool
         public let qschemeWeight: String
-        public let useUe8m0ForQscales: Bool
+        public let useUe8M0ForQscales: Bool
         public let blockSizeOut: Int
         public let blockSizeIn: Int
         public let quantizeKvA: Bool
@@ -304,7 +304,7 @@ public struct Mistral5NanoModelParams: Decodable, Equatable, Sendable {
             check(quantization.qformatWeight == "fp8_e4m3", "quantization.qformat_weight")
             check(quantization.qdynamicAct, "quantization.qdynamic_act")
             check(quantization.qschemeWeight == "BLOCK", "quantization.qscheme_weight")
-            check(quantization.useUe8m0ForQscales, "quantization.use_ue8m0_for_qscales")
+            check(quantization.useUe8M0ForQscales, "quantization.use_ue8m0_for_qscales")
             check(quantization.blockSizeOut == 1, "quantization.block_size_out")
             check(quantization.blockSizeIn == 32, "quantization.block_size_in")
             check(!quantization.quantizeKvA, "quantization.quantize_kv_a")
