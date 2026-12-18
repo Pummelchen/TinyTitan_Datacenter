@@ -881,3 +881,9 @@ deployment decision is made.
   stayed unchanged (101.50 MiB). Added a full-model I/O-invariance probe; the
   cached/prefetched path and direct-read provider matched bit-for-bit across
   all 65,536 local logits.
+- 2026-12-18: added and ran a synthetic live decode at model position
+  1,048,575 with the real 40-block model, full 262,144-row per-layer indexer
+  and KV storage, and file-backed KV. Decode completed in 0.477-0.553 s
+  (token 41,313), peak RSS 2.65 GB, Metal allocation 3.50 GB, and swap
+  unchanged at 96.81 MiB. This validates the boundary state path, not a
+  literal 1M-token prompt prefill or quality/reference parity.

@@ -122,7 +122,7 @@ It also reports `generatedTokenIDs` for exact cross-rank comparison.
 
 Current automated checks:
 
-- `Mistral5NanoTests`: 71 run, 15 environment-gated skips, 0 failures
+- `Mistral5NanoTests`: 72 run, 16 environment-gated skips, 0 failures
 - `PackageTests`: 36 run, 0 failures (including the 12 Mistral package tests)
 - combined Mistral/package coverage: all non-gated tests pass
 
@@ -168,6 +168,14 @@ Environment-gated node1 probes on the full 40-block real-weight model:
   and the same real weights with a direct-read provider both produced
   bit-identical 65,536 local logits (`equal=true`, cache `hits=0`, `misses=280`).
   This confirms the performance I/O path does not alter model arithmetic.
+- `MISTRAL_1M_DECODE` (synthetic state): with the real full model, the model
+  position set to 1,048,575, all eight sparse layers seeded to their 262,144
+  token-owned indexer-key/KV boundary with synthetic zero state, a live greedy
+  decode completed in 0.477-0.553 s and returned token 41,313. Peak process RSS
+  was 2,652,962,816 bytes; Metal allocation was 3,500,605,440 bytes; system
+  swap was 96.81 MiB before and after (no increase). This exercises the
+  live 1M-position indexer/key/KV read path and memory footprint; it is not a
+  quality/reference run and not a literal 1M-token prompt prefill.
 
 The external official Mistral reference-logit comparison and an actual
 1,048,576-token prompt execution remain open.
@@ -191,8 +199,9 @@ Other validated properties:
 
 The following require the Thunderbolt ring to be free of TTDD serving:
 
-1. Actual 1,048,576-token prompt execution and decode at that live context;
-   the full-capacity RAM/KV configuration is now measured above.
+1. Actual 1,048,576-token prompt prefill; the synthetic live decode at
+   position 1,048,575, capacity floorplan, RAM/KV storage, and position mapping
+   are now measured above.
 2. Full-model quality/reference parity beyond component, tokenizer, DCP, and
    real-weight local probes (the cache/direct I/O invariance probe passes; the
    external official Mistral reference comparison remains open).
