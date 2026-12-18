@@ -132,6 +132,9 @@ public enum Mistral5NanoRunCommand {
         let blockWeights = try loader.loadAllBlocks(geometry: geometry)
         let expertCache = loader.makeExpertCache(
             capacityPerBlock: expertCacheSlots)
+        setenv(
+            "MISTRAL5NANO_EXPERT_BUFFER_SLOTS",
+            String(expertCacheSlots), 1)
         let digest = Digest.sha256(Data("TTDD-Mistral5Nano-run-v1".utf8))
         if ProcessInfo.processInfo.environment["TTDD_RING_FP16_ANY"] == nil {
             setenv("TTDD_RING_FP16_ANY", "1", 1)
