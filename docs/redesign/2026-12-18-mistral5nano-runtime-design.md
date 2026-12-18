@@ -408,3 +408,8 @@ deployment decision is made.
   `metadata/params.json`, and `Mistral5NanoModelParams(reader:)` combines both
   checks. The actual source config fixture is now a PackageTests resource.
   Fourteen Mistral tests passed on node1 at commit `c3d7cfa4`.
+- 2026-12-18: `Mistral5NanoRouter.swift` adds exact normalized-sigmoid routing
+  with score-space load-balancing bias, deterministic top-10 lower-index
+  tie-breaking, routed scale 3.16, and a Metal kernel matching the CPU
+  reference. The router still consumes router logits; the BF16/f32 gate GEMV is
+  a later step. Seventeen Mistral tests passed on node1 at commit `2d46f00f`.
