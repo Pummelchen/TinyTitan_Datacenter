@@ -98,27 +98,16 @@ public final class Mistral5NanoBlockExecutor {
                 "collective rank/world does not match block executor")
         }
         let layer = block.block
-        let prefetch = Mistral5NanoExpertPrefetch()
-        var moePrepared: (
-            routing: Mistral5NanoRouterResult,
-            prefetch: Mistral5NanoExpertPrefetch,
-            experts: Mistral5NanoPendingExperts?
-        )?
+        var moePrepared: Mistral5NanoPendingExperts?
         let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
             [self] input, shortcut in
             if let shortcut,
                 case .moe(let moeWeights) = weights.ffn,
                 let moeFFN = self.moeFFN
             {
-                let down = try moeFFN.startDown(
-                    weights: moeWeights, shortcut: shortcut)
-                let routing = try moeFFN.routing(
-                    weights: moeWeights, shortcut: shortcut)
-                prefetch.start(ids: routing.expertIDs, recordAt: expertRecordAt)
-                let experts = moeFFN.startRoutedExperts(
-                    weights: moeWeights, routing: routing,
-                    records: { try prefetch.wait() }, down: down)
-                moePrepared = (routing, prefetch, experts)
+                moePrepared = moeFFN.startRoutedWork(
+                    weights: moeWeights, shortcut: shortcut,
+                    recordAt: expertRecordAt)
             }
             let local: [Float]
             switch weights.attention {
@@ -188,8 +177,7 @@ public final class Mistral5NanoBlockExecutor {
                         local, layer: layer, phase: .ffn)
                 case .moe(let moeWeights):
                     guard let moeFFN = self.moeFFN, let shortcut,
-                        let prepared = moePrepared,
-                        let experts = prepared.experts
+                        let experts = moePrepared
                     else {
                         throw Mistral5NanoMetalError.invalidBuffer(
                             "MoE block requires a prepared shortcut input")
@@ -197,7 +185,6 @@ public final class Mistral5NanoBlockExecutor {
                     return try moeFFN.forwardCombined(
                         ffnInput: input, shortcut: shortcut,
                         weights: moeWeights,
-                        routing: prepared.routing,
                         experts: experts,
                         allReduce: {
                             try collectives.allReduce(
@@ -219,7 +206,7 @@ public final class Mistral5NanoBlockExecutor {
     }
 }
 
-private final class Mistral5NanoExpertPrefetch: @unchecked Sendable {
+final class Mistral5NanoExpertPrefetch: @unchecked Sendable {
     private struct Box<T>: @unchecked Sendable {
         let value: T
     }

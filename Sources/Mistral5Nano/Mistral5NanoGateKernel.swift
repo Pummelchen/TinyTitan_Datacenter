@@ -35,6 +35,14 @@ public final class Mistral5NanoGateKernel {
         try linear.makeCommandBuffer()
     }
 
+    public func encodeGate(
+        weightsBF16: Data, input: [Float], command: MTLCommandBuffer
+    ) throws -> MTLBuffer {
+        try linear.encodeProjectionFused(
+            weights: weightsBF16, input: input,
+            rows: Mistral5NanoModelGeometry.routedExperts, command: command)
+    }
+
     public func encodeGateAndDown(
         gateWeightsBF16: Data, downWeightsBF16: Data, input: [Float],
         downRows: Int, downColumns: Int, command: MTLCommandBuffer
