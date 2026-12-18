@@ -353,6 +353,19 @@ Round-14 rejected experiment:
   buffers gave 6.26 s, still slower than the ~5.56 s cache-16 baseline. The
   buffer-cache capacity is not the limiting factor; reverted.
 
+Round-15 rejected experiments:
+
+- global LRU cache of preallocated Metal record buffers with O(1) LRU:
+  capacity 512 -> 5.60 s local 64-token extra time (8949 hits/8971 misses);
+  capacity 2048 -> 6.13 s (14357/3563); capacity 3200 -> 5.68 s
+  (14732/3188). None beat the ~5.56 s cache-16 baseline, despite much higher
+  hit rates; reverted
+- coalesced W1/W2 expert shader loads through shared memory: fixed compute
+  stayed 0.0703 s/token and cache-16 64-token extra time stayed 5.56 s;
+  reverted
+- the data points to fetch/scheduling overhead per distinct record, not the
+  GPU load pattern alone; the verified 9.85 tok/s path remains
+
 Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:

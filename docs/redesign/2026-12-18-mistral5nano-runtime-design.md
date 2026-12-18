@@ -978,3 +978,6 @@ deployment decision is made.
   local; reverted. The verified 9.85 tok/s source was restored.
 - 2026-12-18: round-14 configurable record-buffer capacity also failed to beat
   the cache-16 baseline (5.70 s / 6.26 s local 64-token extra time); reverted.
+- 2026-12-18: round-15 global preallocated Metal slot caches (512/2048/3200
+  slots) and a coalesced shared-memory expert shader did not beat the 5.56 s
+  cache-16 local baseline; reverted.
