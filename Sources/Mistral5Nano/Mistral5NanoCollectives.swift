@@ -1,0 +1,217 @@
+import Core
+import Foundation
+import Transport
+
+public enum Mistral5NanoReductionPhase: Sendable {
+    case attention
+    case ffn
+}
+
+public protocol Mistral5NanoCollectives: AnyObject {
+    var worldSize: Int { get }
+    func allReduce(
+        _ values: [Float], layer: Int, phase: Mistral5NanoReductionPhase
+    ) throws -> [Float]
+    func allGatherQueries(_ local: [Float]) throws -> [Float]
+    func globalIndexerTopK(
+        _ localCandidates: [Mistral5NanoIndexerCandidate], topK: Int
+    ) throws -> [Int]
+    func allGatherSparsePartials(
+        _ local: Mistral5NanoSparsePartial
+    ) throws -> [Mistral5NanoSparsePartial]
+    func allGatherLogits(_ local: [Float]) throws -> [Float]
+}
+
+enum Mistral5NanoCollectiveWire {
+    static func encodeCandidates(
+        _ candidates: [Mistral5NanoIndexerCandidate], width: Int
+    ) throws -> Data {
+        guard width > 0, candidates.count <= width else {
+            throw Mistral5NanoMetalError.invalidBuffer("invalid indexer candidate width")
+        }
+        var data = Data(count: width * 8)
+        data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for index in 0..<width {
+                let candidate = index < candidates.count
+                    ? candidates[index]
+                    : Mistral5NanoIndexerCandidate(score: -.infinity, position: -1)
+                base.storeBytes(
+                    of: candidate.score, toByteOffset: index * 8, as: Float.self)
+                base.storeBytes(
+                    of: Int32(candidate.position), toByteOffset: index * 8 + 4,
+                    as: Int32.self)
+            }
+        }
+        return data
+    }
+
+    static func decodeCandidates(
+        _ data: Data, ranks: Int, width: Int
+    ) throws -> [[Mistral5NanoIndexerCandidate]] {
+        guard ranks > 0, width > 0, data.count == ranks * width * 8 else {
+            throw Mistral5NanoMetalError.invalidBuffer("invalid candidate gather payload")
+        }
+        return data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return [] }
+            return (0..<ranks).map { rank in
+                (0..<width).compactMap { index in
+                    let offset = (rank * width + index) * 8
+                    let score = base.loadUnaligned(
+                        fromByteOffset: offset, as: Float.self)
+                    let position = Int(
+                        base.loadUnaligned(fromByteOffset: offset + 4, as: Int32.self))
+                    guard position >= 0 else { return nil }
+                    return Mistral5NanoIndexerCandidate(
+                        score: score, position: position)
+                }
+            }
+        }
+    }
+
+    static func encodePartial(_ partial: Mistral5NanoSparsePartial) -> Data {
+        var data = Data(count: (partial.attended.count + partial.lse.count) * 4)
+        data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for (index, value) in partial.attended.enumerated() {
+                base.storeBytes(
+                    of: value, toByteOffset: index * 4, as: Float.self)
+            }
+            let offset = partial.attended.count * 4
+            for (index, value) in partial.lse.enumerated() {
+                base.storeBytes(
+                    of: value, toByteOffset: offset + index * 4, as: Float.self)
+            }
+        }
+        return data
+    }
+
+    static func decodePartials(
+        _ data: Data, ranks: Int, headCount: Int, headDim: Int
+    ) throws -> [Mistral5NanoSparsePartial] {
+        let attendedCount = headCount * headDim
+        let perRankFloats = attendedCount + headCount
+        guard ranks > 0, headCount > 0, headDim > 0,
+            data.count == ranks * perRankFloats * 4
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("invalid sparse partial gather payload")
+        }
+        return data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return [] }
+            return (0..<ranks).map { rank in
+                let baseFloat = rank * perRankFloats
+                let attended = (0..<attendedCount).map { index in
+                    base.loadUnaligned(
+                        fromByteOffset: (baseFloat + index) * 4, as: Float.self)
+                }
+                let lse = (0..<headCount).map { index in
+                    base.loadUnaligned(
+                        fromByteOffset: (baseFloat + attendedCount + index) * 4,
+                        as: Float.self)
+                }
+                return Mistral5NanoSparsePartial(attended: attended, lse: lse)
+            }
+        }
+    }
+}
+
+public final class Mistral5NanoRingCollectives: Mistral5NanoCollectives {
+    public let worldSize = Mistral5NanoDCP.worldSize
+    private let transport: BidirectionalRingTransport
+
+    public init(transport: BidirectionalRingTransport) {
+        self.transport = transport
+    }
+
+    public func allReduce(
+        _ values: [Float], layer: Int, phase: Mistral5NanoReductionPhase
+    ) throws -> [Float] {
+        guard !values.isEmpty else {
+            throw Mistral5NanoMetalError.invalidBuffer("empty all-reduce payload")
+        }
+        var result = values
+        let count = result.count
+        let flags = phase == .ffn
+            ? CausalEventFlags.ringPhaseMoE
+            : CausalEventFlags.ringPhaseAttn
+        try result.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else {
+                throw Mistral5NanoMetalError.invalidBuffer("nil all-reduce buffer")
+            }
+            try transport.allReduceFP32(
+                inPlace: base.assumingMemoryBound(to: Float.self),
+                count: count,
+                layer: UInt8(clamping: layer),
+                causalPhaseFlags: flags)
+        }
+        return result
+    }
+
+    public func allGatherQueries(_ local: [Float]) throws -> [Float] {
+        try allGatherFloats(local)
+    }
+
+    public func globalIndexerTopK(
+        _ localCandidates: [Mistral5NanoIndexerCandidate], topK: Int
+    ) throws -> [Int] {
+        let payload = try Mistral5NanoCollectiveWire.encodeCandidates(
+            localCandidates, width: topK)
+        let gathered = try gatherBytes(payload)
+        let candidates = try Mistral5NanoCollectiveWire.decodeCandidates(
+            gathered, ranks: worldSize, width: topK)
+        return try Mistral5NanoTopKMerge.merge(candidates, topK: topK)
+    }
+
+    public func allGatherSparsePartials(
+        _ local: Mistral5NanoSparsePartial
+    ) throws -> [Mistral5NanoSparsePartial] {
+        let headCount = local.lse.count
+        guard headCount > 0,
+            local.attended.count == headCount * 256
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("invalid local sparse partial")
+        }
+        let gathered = try gatherBytes(Mistral5NanoCollectiveWire.encodePartial(local))
+        return try Mistral5NanoCollectiveWire.decodePartials(
+            gathered, ranks: worldSize, headCount: headCount, headDim: 256)
+    }
+
+    public func allGatherLogits(_ local: [Float]) throws -> [Float] {
+        try allGatherFloats(local)
+    }
+
+    private func allGatherFloats(_ local: [Float]) throws -> [Float] {
+        guard !local.isEmpty else {
+            throw Mistral5NanoMetalError.invalidBuffer("empty all-gather payload")
+        }
+        let gathered = try gatherBytes(local.withUnsafeBytes { Data($0) })
+        return gathered.withUnsafeBytes { raw in
+            (0..<(gathered.count / 4)).map { index in
+                raw.loadUnaligned(
+                    fromByteOffset: index * 4, as: Float.self)
+            }
+        }
+    }
+
+    private func gatherBytes(_ local: Data) throws -> Data {
+        guard !local.isEmpty, local.count <= transport.maxPayloadBytes else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "all-gather payload exceeds ring capacity")
+        }
+        var members = Data(count: worldSize * local.count)
+        try local.withUnsafeBytes { source in
+            try members.withUnsafeMutableBytes { destination in
+                guard let sourceBase = source.baseAddress,
+                    let destinationBase = destination.baseAddress
+                else {
+                    throw Mistral5NanoMetalError.invalidBuffer(
+                        "nil all-gather buffer")
+                }
+                try transport.allGather(
+                    local: sourceBase, output: destinationBase,
+                    chunkBytes: local.count, layer: 0xFF)
+            }
+        }
+        return members
+    }
+}

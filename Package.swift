@@ -88,7 +88,7 @@ let package = Package(
         .target(name: "Package", dependencies: ["Core"], swiftSettings: swiftSettings),
         .target(
             name: "Mistral5Nano",
-            dependencies: ["Package", "MetalBackend"],
+            dependencies: ["Package", "MetalBackend", "Core", "Transport"],
             swiftSettings: swiftSettings
         ),
         .target(name: "Transport", dependencies: ["Core"], swiftSettings: swiftSettings),
