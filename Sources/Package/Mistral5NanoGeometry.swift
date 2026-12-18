@@ -67,6 +67,7 @@ public struct Mistral5NanoModelGeometry: Equatable, Sendable {
     public static let rmsNormEps = 1e-5
     public static let routedScale = 3.16
     public static let wideResidualStreams = 3
+    public static let wideResidualMaxForget = 0.1
     public static let squaredReLUTanhClampScale = 16.0
     public static let visionLayers = 30
     public static let visionHiddenSize = 2048
