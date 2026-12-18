@@ -193,6 +193,26 @@ Latest CPU-wide-residual physical run (`MISTRAL5NANO_WIDE_CPU` default,
   run remained I/O-bound; mmap expert records were retested and regressed to
   0.307–0.326 s/token locally, so they stay reverted
 
+Latest generalized-FP16-wire physical run (`TTDD_RING_FP16_ANY` default for
+the Mistral CLI, opt-out with `TTDD_RING_FP16_ANY=0`):
+
+- canonical 26-token prompt, 64 generated tokens, file KV:
+  prefill **3.68 s**, decode **8.38 tok/s** on every rank
+- all four ranks returned identical generated token IDs; the 64-token stream
+  matches the FP32-wire run; peak resident 2.23–2.70 GiB per rank
+- the transport FP16 fast path now accepts Mistral's 3,072/3,840-element
+  reductions (in addition to Qwen's 2,560-element vectors); they fit one
+  inline frame, while the previous FP32 path missed the inline limit
+- Qwen TTDD behavior is unchanged unless the new environment switch is set
+- 64-token local cache probe: cache 1 = 83 hits, cache 16 = 9,062 hits,
+  cache 64 = 13,900 hits; cache 16 was 0.1024 s/token and cache 64 page-cache
+  0.1208 s/token over the probe. `F_NOCACHE` cache-64 was 0.1103 s/token.
+  Paired physical A/B still favored cache 1, so the default remains one slot.
+- FP16 wire is a precision change to the reduction path (FP16 transport
+  operands, FP32 local accumulation); the canonical 64-token stream is
+  unchanged, but this has not been validated on longer generations or an
+  official reference.
+
 Historical four-rank ring evidence after the Qwen transfer work:
 
 - canonical 26-token prompt, 64 generated tokens, file KV, `--expert-cache-slots 1`:
@@ -297,7 +317,7 @@ bytes from each rank. All four ranks must report identical generated token IDs.
 
 The `run-mistral` binary is staged separately at
 `~/Downloads/TTDD/mistral-run/ttdd` on all four nodes (SHA-256
-`d817c7db9074c396ccbfc4864bb1c27df6eff96ef0fa1a593f8162bcd1c70cb1`).
+`d9a32fb057d40c18a8b1bf5c967092b026dcef0f5d55436122d4c68e79c2aa8c`).
 For an audit-only high-position decode, add
 `--audit-seed-position 1048575`; this seeds the full 262,144-row per-rank
 indexer/KV boundary and returns one greedy token.

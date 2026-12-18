@@ -919,3 +919,11 @@ deployment decision is made.
   is now ~0.088 s/token (about 11.4 tok/s ceiling); file-backed steady state is
   ~0.171 s/token because expert fetch is still exposed. Larger caches and mmap
   records were re-tested and remain slower.
+- 2026-12-18: generalized the transport FP16-wire fast path to Mistral's
+  3,072/3,840-element reductions and enabled it by default only for the
+  Mistral CLI (`TTDD_RING_FP16_ANY`; Qwen behavior is unchanged). The
+  previously FP32 two-hop path becomes one inline FP16 frame. Canonical
+  physical decode rose from 7.65 to 8.38 tok/s and prefill from 3.98 to 3.68 s;
+  the 64-token generated-token stream is unchanged. Local 64-token cache probes
+  showed 50%/78% hit rates at 16/64 slots, but paired physical runs still
+  favored cache 1; F_NOCACHE was slower.

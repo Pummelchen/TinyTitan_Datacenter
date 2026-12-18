@@ -83,12 +83,13 @@ Hardware: four 8 GB M2 nodes, four-rank DCP ring, file-backed sparse KV,
 | Parallel + persistent expert I/O and stage fusion | ~0.25 s/token | 3.98 tok/s | 6.85 s / 26 tokens |
 | CPU top-k router (commit `7d1ad41f`) | **0.192 s/token** (fixed experts 0.127) | **5.76 tok/s** | **4.79 s / 26 tokens** |
 | Persistent GPU scratch pools (commit `6e0e21c0`) | 0.189 s/token (fixed experts 0.121) | 6.32 tok/s | 4.57 s / 26 tokens |
-| CPU wide residual + record wrapper cache | **0.171 s/token** (fixed experts 0.088) | **7.65 tok/s** | **3.98 s / 26 tokens** |
+| CPU wide residual + record wrapper cache | 0.171 s/token (fixed experts 0.088) | 7.65 tok/s | 3.98 s / 26 tokens |
+| Generalized FP16 wire (Mistral-only opt-in) | 0.171 s/token | **8.38 tok/s** | **3.68 s / 26 tokens** |
 
 The final 64-token run returned identical token IDs on all four ranks; all
 ranks reported 64 generated tokens. Rank resident peaks were 2.24–2.45 GiB.
 The current staged binary on all four nodes is
-`d817c7db9074c396ccbfc4864bb1c27df6eff96ef0fa1a593f8162bcd1c70cb1`
+`d9a32fb057d40c18a8b1bf5c967092b026dcef0f5d55436122d4c68e79c2aa8c`
 (`~/Downloads/TTDD/mistral-run/ttdd`). The production
 `~/Downloads/TTDD/bin/ttdd` serving binary remains untouched.
 
