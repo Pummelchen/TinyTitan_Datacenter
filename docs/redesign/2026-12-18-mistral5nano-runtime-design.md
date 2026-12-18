@@ -737,6 +737,12 @@ deployment decision is made.
   one command buffer. Prepared queries, keys, values, decay, and beta stay on
   device; this removes one wait and the prepared-output CPU round trip per GDP
   layer. Single-token and stateful three-token CPU parity tests pass.
+- 2026-12-18: prompt prefill now batches up to 32 token embeddings into one
+  all-reduce instead of one 3,072-float all-reduce per token, then processes
+  the tokens sequentially through the blocks. A 33-token prefill matches
+  sequential forwards, and the four-rank ring test validates the batched
+  payload. The CLI ring capacity was raised from 512 KiB to 4 MiB so full
+  logits (1 MiB/rank) remain available for non-greedy sampling.
 - 2026-12-18: fused dense and shared clamped-FFN execution: W1 GEMV, clamped
   activation, and W2 GEMV now share one command buffer and one wait. This
   removes two waits per dense/shared FFN layer. Activation and CPU parity tests
