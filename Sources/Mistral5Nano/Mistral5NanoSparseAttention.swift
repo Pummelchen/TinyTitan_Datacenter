@@ -1,0 +1,273 @@
+import Foundation
+import Metal
+import MetalBackend
+import Package
+
+public struct Mistral5NanoSparseAttentionWeights: Sendable {
+    public let wq: Data
+    public let wk: Data
+    public let wv: Data
+    public let wo: Data
+
+    public init(wq: Data, wk: Data, wv: Data, wo: Data) {
+        self.wq = wq
+        self.wk = wk
+        self.wv = wv
+        self.wo = wo
+    }
+}
+
+/// Sparse MQA attention over selected cached rows. `appendAndAttend` appends
+/// the current BF16 K/V rows, attends the supplied selected positions, and
+/// returns the local `o_proj` hidden partial.
+public final class Mistral5NanoSparseAttention {
+    private let context: MetalContext
+    private let linear: Mistral5NanoBF16LinearKernel
+    private let scorePipeline: MTLComputePipelineState
+    private let softmaxPipeline: MTLComputePipelineState
+    private let outputPipeline: MTLComputePipelineState
+    private var keyCache = Data()
+    private var valueCache = Data()
+    private var tokenCount = 0
+
+    public init(context: MetalContext? = nil) throws {
+        let resolved: MetalContext
+        if let context {
+            resolved = context
+        } else {
+            resolved = try MetalContext()
+        }
+        let library: MTLLibrary
+        do {
+            library = try resolved.device.makeLibrary(
+                source: Self.shaderSource, options: nil)
+        } catch {
+            throw Mistral5NanoMetalError.shaderCompilation("\(error)")
+        }
+        self.context = resolved
+        self.linear = try Mistral5NanoBF16LinearKernel(context: resolved)
+        self.scorePipeline = try Self.makePipeline(
+            resolved.device, library, "sparse_scores")
+        self.softmaxPipeline = try Self.makePipeline(
+            resolved.device, library, "sparse_softmax")
+        self.outputPipeline = try Self.makePipeline(
+            resolved.device, library, "sparse_output")
+    }
+
+    public func reset() {
+        keyCache = Data()
+        valueCache = Data()
+        tokenCount = 0
+    }
+
+    public func appendAndAttend(
+        input: [Float], topKIndices: [Int],
+        weights: Mistral5NanoSparseAttentionWeights
+    ) throws -> [Float] {
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        guard input.count == hidden else {
+            throw Mistral5NanoMetalError.invalidBuffer("sparse attention input must be 3072")
+        }
+        let q = roundToBF16(try linear.gemv(
+            weights: weights.wq, input: input, rows: 1024, columns: hidden))
+        let k = roundToBF16(try linear.gemv(
+            weights: weights.wk, input: input, rows: 256, columns: hidden))
+        let v = roundToBF16(try linear.gemv(
+            weights: weights.wv, input: input, rows: 256, columns: hidden))
+        appendBF16(k, to: &keyCache)
+        appendBF16(v, to: &valueCache)
+        tokenCount += 1
+
+        guard !topKIndices.isEmpty else {
+            throw Mistral5NanoMetalError.invalidBuffer("sparse attention selection is empty")
+        }
+        for index in topKIndices {
+            guard index >= 0, index < tokenCount else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "sparse attention index \(index) is out of range")
+            }
+        }
+        guard keyCache.count == tokenCount * 256 * 2,
+            valueCache.count == tokenCount * 256 * 2
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("sparse KV cache size mismatch")
+        }
+
+        let count = topKIndices.count
+        guard count <= 2048 else {
+            throw Mistral5NanoMetalError.invalidBuffer("sparse attention selection exceeds 2048")
+        }
+        let qBuffer = makeBuffer(q)
+        let keyBuffer = makeBuffer(keyCache)
+        let valueBuffer = makeBuffer(valueCache)
+        let indicesBuffer = makeBuffer(topKIndices.map { Int32($0) })
+        guard let scoresBuffer = context.device.makeBuffer(
+            length: 4 * count * 4, options: .storageModeShared),
+            let outputBuffer = context.device.makeBuffer(
+                length: 1024 * 4, options: .storageModeShared),
+            let command = context.commandQueue.makeCommandBuffer(),
+            let encoder = command.makeComputeCommandEncoder()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("cannot allocate sparse attention buffers")
+        }
+        var countValue = UInt32(count)
+        var scale = Float(1.0 / 256.0).squareRoot()
+        encoder.setComputePipelineState(scorePipeline)
+        encoder.setBuffer(qBuffer, offset: 0, index: 0)
+        encoder.setBuffer(keyBuffer, offset: 0, index: 1)
+        encoder.setBuffer(indicesBuffer, offset: 0, index: 2)
+        encoder.setBuffer(scoresBuffer, offset: 0, index: 3)
+        encoder.setBytes(&countValue, length: 4, index: 4)
+        encoder.setBytes(&scale, length: 4, index: 5)
+        encoder.dispatchThreads(
+            MTLSize(width: 4 * count, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+
+        encoder.setComputePipelineState(softmaxPipeline)
+        encoder.setBuffer(scoresBuffer, offset: 0, index: 0)
+        encoder.setBytes(&countValue, length: 4, index: 1)
+        encoder.dispatchThreads(
+            MTLSize(width: 4, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 4, height: 1, depth: 1))
+
+        encoder.setComputePipelineState(outputPipeline)
+        encoder.setBuffer(scoresBuffer, offset: 0, index: 0)
+        encoder.setBuffer(valueBuffer, offset: 0, index: 1)
+        encoder.setBuffer(indicesBuffer, offset: 0, index: 2)
+        encoder.setBuffer(outputBuffer, offset: 0, index: 3)
+        encoder.setBytes(&countValue, length: 4, index: 4)
+        encoder.dispatchThreads(
+            MTLSize(width: 256, height: 4, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "sparse attention command failed")
+        }
+        let pointer = outputBuffer.contents().bindMemory(to: Float.self, capacity: 1024)
+        let attended = roundToBF16(Array(
+            UnsafeBufferPointer(start: pointer, count: 1024)))
+        return try linear.gemv(
+            weights: weights.wo, input: attended, rows: hidden, columns: 1024)
+    }
+
+    private static func makePipeline(
+        _ device: MTLDevice, _ library: MTLLibrary, _ name: String
+    ) throws -> MTLComputePipelineState {
+        guard let function = library.makeFunction(name: name) else {
+            throw Mistral5NanoMetalError.missingFunction(name)
+        }
+        return try device.makeComputePipelineState(function: function)
+    }
+
+    private func roundToBF16(_ values: [Float]) -> [Float] {
+        values.map { BF16.toFloat(BF16.fromFloat($0)) }
+    }
+
+    private func appendBF16(_ values: [Float], to data: inout Data) {
+        var bits = values.map { BF16.fromFloat($0) }
+        bits.withUnsafeBytes { data.append(contentsOf: $0) }
+    }
+
+    private func makeBuffer(_ data: Data) -> MTLBuffer {
+        data.withUnsafeBytes { raw in
+            context.device.makeBuffer(
+                bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)!
+        }
+    }
+
+    private func makeBuffer(_ values: [Float]) -> MTLBuffer {
+        values.withUnsafeBytes { raw in
+            context.device.makeBuffer(
+                bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)!
+        }
+    }
+
+    private func makeBuffer(_ values: [Int32]) -> MTLBuffer {
+        values.withUnsafeBytes { raw in
+            context.device.makeBuffer(
+                bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)!
+        }
+    }
+
+    private static let shaderSource = """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        inline float bf16_value(ushort bits) {
+            return as_type<float>(uint(bits) << 16);
+        }
+
+        kernel void sparse_scores(
+            device const float* q [[buffer(0)]],
+            device const ushort* keys [[buffer(1)]],
+            device const int* indices [[buffer(2)]],
+            device float* scores [[buffer(3)]],
+            constant uint& count [[buffer(4)]],
+            constant float& scale [[buffer(5)]],
+            uint gid [[thread_position_in_grid]])
+        {
+            if (gid >= 4u * count) return;
+            const uint head = gid / count;
+            const uint pos = gid % count;
+            const int keyIndex = indices[pos];
+            if (keyIndex < 0) {
+                scores[gid] = -INFINITY;
+                return;
+            }
+            const uint qBase = head * 256u;
+            const uint kBase = uint(keyIndex) * 256u;
+            float dot = 0.0f;
+            for (uint d = 0u; d < 256u; ++d) {
+                dot = fma(q[qBase + d], bf16_value(keys[kBase + d]), dot);
+            }
+            scores[gid] = dot * scale;
+        }
+
+        kernel void sparse_softmax(
+            device float* scores [[buffer(0)]],
+            constant uint& count [[buffer(1)]],
+            uint head [[thread_position_in_grid]])
+        {
+            if (head >= 4u) return;
+            const uint base = head * count;
+            float maximum = -INFINITY;
+            for (uint pos = 0u; pos < count; ++pos) {
+                maximum = max(maximum, scores[base + pos]);
+            }
+            float sum = 0.0f;
+            for (uint pos = 0u; pos < count; ++pos) {
+                float value = exp(scores[base + pos] - maximum);
+                scores[base + pos] = value;
+                sum += value;
+            }
+            for (uint pos = 0u; pos < count; ++pos) {
+                scores[base + pos] /= sum;
+            }
+        }
+
+        kernel void sparse_output(
+            device const float* weights [[buffer(0)]],
+            device const ushort* values [[buffer(1)]],
+            device const int* indices [[buffer(2)]],
+            device float* output [[buffer(3)]],
+            constant uint& count [[buffer(4)]],
+            uint2 gid [[thread_position_in_grid]])
+        {
+            const uint head = gid.y;
+            const uint d = gid.x;
+            if (head >= 4u || d >= 256u) return;
+            float acc = 0.0f;
+            for (uint pos = 0u; pos < count; ++pos) {
+                int index = indices[pos];
+                if (index < 0) continue;
+                acc = fma(
+                    weights[head * count + pos],
+                    bf16_value(values[uint(index) * 256u + d]), acc);
+            }
+            output[head * 256u + d] = acc;
+        }
+        """
+}
