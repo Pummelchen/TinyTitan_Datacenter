@@ -9,6 +9,7 @@ public final class Mistral5NanoWideResidualKernel {
     private let queue: MTLCommandQueue
     private let readPipeline: MTLComputePipelineState
     private let writePipeline: MTLComputePipelineState
+    private var scratch: [String: MTLBuffer] = [:]
 
     public init(context: MetalContext? = nil) throws {
         let resolved: MetalContext
@@ -57,7 +58,7 @@ public final class Mistral5NanoWideResidualKernel {
 
     public func encodeRead(
         streams: Data, readLogit: Data, normWeight: Data, eps: Float,
-        command: MTLCommandBuffer
+        command: MTLCommandBuffer, scratchSuffix: String = "single"
     ) throws -> MTLBuffer {
         let width = Mistral5NanoModelGeometry.hiddenSize
         let streamCount = Mistral5NanoModelGeometry.wideResidualStreams
@@ -78,13 +79,18 @@ public final class Mistral5NanoWideResidualKernel {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "wide norm weight must have \(width) BF16 values")
         }
-        let streamsBuffer = makeBuffer(streams)
-        let logitBuffer = makeBuffer(readLogit)
-        let weightBuffer = makeBuffer(normWeight)
-        guard let outputBuffer = device.makeBuffer(
-            length: tokens * width * 2,
-            options: .storageModeShared),
-            let encoder = command.makeComputeCommandEncoder()
+        let streamsBuffer = try scratchBuffer(
+            "read.streams", length: streams.count)
+        let logitBuffer = try scratchBuffer(
+            "read.logit.\(scratchSuffix)", length: readLogit.count)
+        let weightBuffer = try scratchBuffer(
+            "read.weight.\(scratchSuffix)", length: normWeight.count)
+        upload(streams, into: streamsBuffer)
+        upload(readLogit, into: logitBuffer)
+        upload(normWeight, into: weightBuffer)
+        let outputBuffer = try scratchBuffer(
+            "read.output.\(scratchSuffix)", length: tokens * width * 2)
+        guard let encoder = command.makeComputeCommandEncoder()
         else {
             throw Mistral5NanoMetalError.invalidBuffer("cannot allocate wide read buffers")
         }
@@ -119,11 +125,11 @@ public final class Mistral5NanoWideResidualKernel {
         }
         var outputs: [MTLBuffer] = []
         outputs.reserveCapacity(requests.count)
-        for request in requests {
+        for (index, request) in requests.enumerated() {
             outputs.append(try encodeRead(
                 streams: streams, readLogit: request.readLogit,
                 normWeight: request.normWeight, eps: eps,
-                command: command))
+                command: command, scratchSuffix: "batch.\(index)"))
         }
         command.commit()
         command.waitUntilCompleted()
@@ -161,14 +167,21 @@ public final class Mistral5NanoWideResidualKernel {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "wide write/retention logit must have \(streamCount) BF16 values")
         }
-        let streamsBuffer = makeBuffer(streams)
-        let updateBuffer = makeBuffer(update)
-        let writeBuffer = makeBuffer(writeLogit)
-        let retentionBuffer = makeBuffer(retentionLogit)
-        guard let outputBuffer = device.makeBuffer(
-            length: streams.count,
-            options: .storageModeShared),
-            let command = queue.makeCommandBuffer(),
+        let streamsBuffer = try scratchBuffer(
+            "write.streams", length: streams.count)
+        let updateBuffer = try scratchBuffer(
+            "write.update", length: update.count)
+        let writeBuffer = try scratchBuffer(
+            "write.logit", length: writeLogit.count)
+        let retentionBuffer = try scratchBuffer(
+            "write.retention", length: retentionLogit.count)
+        upload(streams, into: streamsBuffer)
+        upload(update, into: updateBuffer)
+        upload(writeLogit, into: writeBuffer)
+        upload(retentionLogit, into: retentionBuffer)
+        let outputBuffer = try scratchBuffer(
+            "write.output", length: streams.count)
+        guard let command = queue.makeCommandBuffer(),
             let encoder = command.makeComputeCommandEncoder()
         else {
             throw Mistral5NanoMetalError.invalidBuffer("cannot allocate wide write buffers")
@@ -225,16 +238,29 @@ public final class Mistral5NanoWideResidualKernel {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "wide write/read metadata has invalid byte count")
         }
-        let streamsBuffer = makeBuffer(streams)
-        let updateBuffer = makeBuffer(update)
-        let writeBuffer = makeBuffer(writeLogit)
-        let retentionBuffer = makeBuffer(retentionLogit)
-        let readLogitBuffer = makeBuffer(readLogit)
-        let normWeightBuffer = makeBuffer(normWeight)
-        guard let newStreamsBuffer = device.makeBuffer(
-                length: streams.count, options: .storageModeShared),
-            let normedBuffer = device.makeBuffer(
-                length: tokens * width * 2, options: .storageModeShared),
+        let streamsBuffer = try scratchBuffer(
+            "writeRead.streams", length: streams.count)
+        let updateBuffer = try scratchBuffer(
+            "writeRead.update", length: update.count)
+        let writeBuffer = try scratchBuffer(
+            "writeRead.logit", length: writeLogit.count)
+        let retentionBuffer = try scratchBuffer(
+            "writeRead.retention", length: retentionLogit.count)
+        let readLogitBuffer = try scratchBuffer(
+            "writeRead.readLogit", length: readLogit.count)
+        let normWeightBuffer = try scratchBuffer(
+            "writeRead.weight", length: normWeight.count)
+        upload(streams, into: streamsBuffer)
+        upload(update, into: updateBuffer)
+        upload(writeLogit, into: writeBuffer)
+        upload(retentionLogit, into: retentionBuffer)
+        upload(readLogit, into: readLogitBuffer)
+        upload(normWeight, into: normWeightBuffer)
+        let newStreamsBuffer = try scratchBuffer(
+            "writeRead.output", length: streams.count)
+        let normedBuffer = try scratchBuffer(
+            "writeRead.normed", length: tokens * width * 2)
+        guard
             let command = queue.makeCommandBuffer()
         else {
             throw Mistral5NanoMetalError.invalidBuffer(
@@ -288,10 +314,24 @@ public final class Mistral5NanoWideResidualKernel {
         )
     }
 
-    private func makeBuffer(_ data: Data) -> MTLBuffer {
+    private func scratchBuffer(_ key: String, length: Int) throws -> MTLBuffer {
+        if let buffer = scratch[key], buffer.length >= length {
+            return buffer
+        }
+        guard let buffer = device.makeBuffer(
+            length: max(16, length), options: .storageModeShared)
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate wide residual scratch")
+        }
+        scratch[key] = buffer
+        return buffer
+    }
+
+    private func upload(_ data: Data, into buffer: MTLBuffer) {
         data.withUnsafeBytes { raw in
-            device.makeBuffer(
-                bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)!
+            guard let base = raw.baseAddress, data.count > 0 else { return }
+            memcpy(buffer.contents(), base, data.count)
         }
     }
 
