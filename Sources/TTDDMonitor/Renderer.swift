@@ -184,8 +184,10 @@ enum MonitorRenderer {
         let headerHeight = 2
         let footerHeight = 6
         let panelArea = max(0, rows - headerHeight - footerHeight)
-        let topHeight = max(2, (panelArea + 1) / 2)
-        let bottomHeight = max(2, panelArea - topHeight)
+        let maximumCardHeight = 14
+        let topHeight = min(maximumCardHeight, max(2, (panelArea + 1) / 2))
+        let bottomHeight = min(maximumCardHeight, max(2, panelArea - topHeight))
+        let targetRows = max(1, rows)
         let leftWidth = max(4, (width - gap) / 2)
         let rightWidth = max(4, width - gap - leftWidth)
         let online = nodes.filter { $0.hardware != nil || $0.metrics != nil }.count
@@ -253,10 +255,11 @@ enum MonitorRenderer {
         ))
         lines.append("")
         lines.append(contentsOf: monthlyUsageLines(usage: monthlyUsage, width: width))
+        let footerPadding = max(0, targetRows - (lines.count + 2))
+        lines.append(contentsOf: Array(repeating: "", count: footerPadding))
         lines.append(rule)
         lines.append(footer)
 
-        let targetRows = max(1, rows)
         if lines.count < targetRows {
             lines.append(contentsOf: Array(repeating: "", count: targetRows - lines.count))
         }

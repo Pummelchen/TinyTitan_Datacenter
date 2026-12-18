@@ -12,9 +12,9 @@ The monitor has two switchable views:
   header and a green latency status
   (`● 0.8 ms`), followed by GPU, ANE, P-CPU, E-CPU, RAM, SSD, TB4Net, Cluster Prefill,
   and Cluster Decode rows. At the target 134×36 terminal both panel rows are
-  14 rows high with ten content rows each, with exactly one empty line before Cluster Prefill at the target heights, with bright group-separator rules after ANE, E-CPU, TB4Net
-  and Cluster Decode (omitted in the monochrome theme); additional terminal height is distributed as group gaps after
-  ANE, after E-CPU and after TB4Net. P-CPU and E-CPU are
+  14 rows high with ten content rows each, with exactly one empty line before Cluster Prefill, with bright group-separator rules after ANE, E-CPU, TB4Net
+  and Cluster Decode (omitted in the monochrome theme); taller terminals keep the
+  same 14-row card cap and place the surplus as padding above the footer. P-CPU and E-CPU are
   adjacent. No TTDD state/age row is rendered. Cluster Prefill and Cluster Decode
   use 20-cell bars with a temporary 20 tok/s maximum and the real numeric tok/s
   rate at the right (or `0` when idle). Each gauge has 20
