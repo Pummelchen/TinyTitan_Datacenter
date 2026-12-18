@@ -15,6 +15,22 @@ public enum Mistral5NanoTokenizerError: Error, CustomStringConvertible, Sendable
     }
 }
 
+public enum Mistral5NanoChatRole: String, Sendable {
+    case system
+    case user
+    case assistant
+}
+
+public struct Mistral5NanoChatMessage: Sendable {
+    public let role: Mistral5NanoChatRole
+    public let content: String
+
+    public init(role: Mistral5NanoChatRole, content: String) {
+        self.role = role
+        self.content = content
+    }
+}
+
 /// Mistral Tekken tokenizer (byte-level BPE with special tokens at IDs 0..<1000).
 public final class Mistral5NanoTokenizer {
     private struct File: Decodable {
@@ -156,6 +172,55 @@ public final class Mistral5NanoTokenizer {
         specialTokenIDs[token]
     }
 
+    public func encodeChat(
+        systemPrompt: String? = nil,
+        messages: [Mistral5NanoChatMessage],
+        reasoningEffort: String = "high"
+    ) throws -> [Int] {
+        guard ["low", "high", "max"].contains(reasoningEffort) else {
+            throw Mistral5NanoTokenizerError.invalidFile(
+                "unsupported reasoning effort \(reasoningEffort)")
+        }
+        let beginSystem = try requiredSpecial("[SYSTEM_PROMPT]")
+        let endSystem = try requiredSpecial("[/SYSTEM_PROMPT]")
+        let beginInst = try requiredSpecial("[INST]")
+        let endInst = try requiredSpecial("[/INST]")
+        let beginSettings = try requiredSpecial("[MODEL_SETTINGS]")
+        let endSettings = try requiredSpecial("[/MODEL_SETTINGS]")
+        var result = [bosID]
+        if let systemPrompt {
+            result += [beginSystem]
+            result += encode(systemPrompt)
+            result += [endSystem]
+        }
+        var settingsEmitted = false
+        for message in messages {
+            switch message.role {
+            case .system:
+                result += [beginSystem]
+                result += encode(message.content)
+                result += [endSystem]
+            case .user:
+                if !settingsEmitted {
+                    let settings = "{\"reasoning_effort\": \"\(reasoningEffort)\"}"
+                    result += [beginSettings]
+                    result += encode(settings)
+                    result += [endSettings]
+                    settingsEmitted = true
+                }
+                result += [beginInst]
+                result += encode(message.content)
+                result += [endInst]
+            case .assistant:
+                var content = message.content
+                while content.last == " " { content.removeLast() }
+                result += encode(content)
+                result += [eosID]
+            }
+        }
+        return result
+    }
+
     public func encode(
         _ text: String, bos: Bool = false, eos: Bool = false
     ) -> [Int] {
@@ -237,5 +302,13 @@ public final class Mistral5NanoTokenizer {
         return pieces.compactMap { piece in
             mergeRanks[piece].map { $0 + specialTokenCount }
         }
+    }
+
+    private func requiredSpecial(_ token: String) throws -> Int {
+        guard let id = specialTokenIDs[token] else {
+            throw Mistral5NanoTokenizerError.invalidFile(
+                "missing special token \(token)")
+        }
+        return id
     }
 }

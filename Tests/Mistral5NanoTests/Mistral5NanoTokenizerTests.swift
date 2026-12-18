@@ -38,5 +38,26 @@ final class Mistral5NanoTokenizerTests: XCTestCase {
         let special = tokenizer.encode("Hello", bos: true, eos: true)
         XCTAssertEqual(special.first, 1)
         XCTAssertEqual(special.last, 2)
+
+        let chat = try tokenizer.encodeChat(
+            systemPrompt: "You are helpful.",
+            messages: [
+                Mistral5NanoChatMessage(role: .user, content: "Hello"),
+                Mistral5NanoChatMessage(role: .assistant, content: "Hi!"),
+                Mistral5NanoChatMessage(role: .user, content: "How are you?"),
+            ])
+        XCTAssertEqual(chat, [
+            1, 17, 8683, 1907, 30469, 1046, 18,
+            36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37,
+            3, 21424, 4,
+            25415, 1033, 2,
+            3, 14137, 1907, 2072, 1063, 4,
+        ])
+        let simple = try tokenizer.encodeChat(
+            messages: [Mistral5NanoChatMessage(role: .user, content: "Hello")])
+        XCTAssertEqual(simple, [
+            1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37,
+            3, 21424, 4,
+        ])
     }
 }
