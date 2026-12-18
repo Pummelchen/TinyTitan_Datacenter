@@ -40,6 +40,46 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         XCTAssertGreaterThan(secondSeconds, 0)
     }
 
+    func testActualBlockTimingBreakdownWhenAvailable() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
+            let rankValue = environment["MISTRAL5NANO_RANK"],
+            let rank = Int(rankValue)
+        else {
+            throw XCTSkip("set MISTRAL5NANO_PACKAGE_ROOT and MISTRAL5NANO_RANK")
+        }
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: URL(fileURLWithPath: root), rank: rank)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let loader = Mistral5NanoBlockLoader(reader: reader)
+        let context = try MetalContext()
+        let collectives = StubCollectives(rank: rank, worldSize: 4)
+        let cache = try Mistral5NanoModelLoader(reader: reader)
+            .makeExpertCache(capacityPerBlock: 16)
+        var total = 0.0
+        for block in geometry.blocks {
+            let weights = try loader.load(block: block)
+            let executor = try Mistral5NanoBlockExecutor(
+                block: block, rank: rank, worldSize: 4, context: context)
+            let streams = makeStreams()
+            let recordAt: (Int) throws -> Data = { expert in
+                try cache.record(block: block.block, expert: expert)
+            }
+            _ = try executor.forward(
+                streams: streams, position: 0, weights: weights,
+                collectives: collectives, expertRecordAt: recordAt)
+            let start = Date()
+            _ = try executor.forward(
+                streams: streams, position: 1, weights: weights,
+                collectives: collectives, expertRecordAt: recordAt)
+            let seconds = Date().timeIntervalSince(start)
+            total += seconds
+            print("MISTRAL_BLOCK_TIMING block=\(block.block) mixer=\(block.mixer) ffn=\(String(describing: block.ffn)) second=\(seconds)")
+        }
+        print("MISTRAL_BLOCK_TIMING_TOTAL \(total)")
+        XCTAssertGreaterThan(total, 0)
+    }
+
     func testActualNodeBlockExecutesWhenAvailable() throws {
         let environment = ProcessInfo.processInfo.environment
         guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
