@@ -1,0 +1,264 @@
+import Foundation
+import Metal
+import Package
+
+/// BF16 three-stream wide residual: write/retention update and read+RMSNorm.
+public final class Mistral5NanoWideResidualKernel {
+    private let device: MTLDevice
+    private let queue: MTLCommandQueue
+    private let readPipeline: MTLComputePipelineState
+    private let writePipeline: MTLComputePipelineState
+
+    public init() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw Mistral5NanoMetalError.noDevice
+        }
+        guard let queue = device.makeCommandQueue() else {
+            throw Mistral5NanoMetalError.noDevice
+        }
+        let library: MTLLibrary
+        do {
+            library = try device.makeLibrary(source: Self.shaderSource, options: nil)
+        } catch {
+            throw Mistral5NanoMetalError.shaderCompilation("\(error)")
+        }
+        guard let readFunction = library.makeFunction(name: "wide_read_norm_bf16"),
+            let writeFunction = library.makeFunction(name: "wide_write_bf16")
+        else {
+            throw Mistral5NanoMetalError.missingFunction("wide residual function")
+        }
+        self.device = device
+        self.queue = queue
+        self.readPipeline = try device.makeComputePipelineState(function: readFunction)
+        self.writePipeline = try device.makeComputePipelineState(function: writeFunction)
+    }
+
+    public func read(
+        streams: Data, readLogit: Data, normWeight: Data, eps: Float
+    ) throws -> Data {
+        let width = Mistral5NanoModelGeometry.hiddenSize
+        let streamCount = Mistral5NanoModelGeometry.wideResidualStreams
+        let tokenWidth = streamCount * width
+        guard streams.count % (tokenWidth * 2) == 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "wide streams have invalid byte count")
+        }
+        let tokens = streams.count / (tokenWidth * 2)
+        guard tokens > 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer("wide streams are empty")
+        }
+        guard readLogit.count == streamCount * 2 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "wide read logit must have \(streamCount) BF16 values")
+        }
+        guard normWeight.count == width * 2 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "wide norm weight must have \(width) BF16 values")
+        }
+        let streamsBuffer = makeBuffer(streams)
+        let logitBuffer = makeBuffer(readLogit)
+        let weightBuffer = makeBuffer(normWeight)
+        guard let outputBuffer = device.makeBuffer(
+            length: tokens * width * 2,
+            options: .storageModeShared),
+            let command = queue.makeCommandBuffer(),
+            let encoder = command.makeComputeCommandEncoder()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("cannot allocate wide read buffers")
+        }
+        var tokensValue = UInt32(tokens)
+        var epsValue = eps
+        encoder.setComputePipelineState(readPipeline)
+        encoder.setBuffer(streamsBuffer, offset: 0, index: 0)
+        encoder.setBuffer(logitBuffer, offset: 0, index: 1)
+        encoder.setBuffer(weightBuffer, offset: 0, index: 2)
+        encoder.setBuffer(outputBuffer, offset: 0, index: 3)
+        encoder.setBytes(&tokensValue, length: 4, index: 4)
+        encoder.setBytes(&epsValue, length: 4, index: 5)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: tokens, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "wide read command failed")
+        }
+        return Data(
+            bytes: outputBuffer.contents(), count: tokens * width * 2)
+    }
+
+    public func write(
+        streams: Data, update: Data,
+        writeLogit: Data, retentionLogit: Data, maxForget: Float
+    ) throws -> Data {
+        let width = Mistral5NanoModelGeometry.hiddenSize
+        let streamCount = Mistral5NanoModelGeometry.wideResidualStreams
+        let tokenWidth = streamCount * width
+        guard streams.count % (tokenWidth * 2) == 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "wide streams have invalid byte count")
+        }
+        let tokens = streams.count / (tokenWidth * 2)
+        guard tokens > 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer("wide streams are empty")
+        }
+        guard update.count == tokens * width * 2 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "wide update must have \(tokens * width) BF16 values")
+        }
+        guard writeLogit.count == streamCount * 2,
+            retentionLogit.count == streamCount * 2
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "wide write/retention logit must have \(streamCount) BF16 values")
+        }
+        let streamsBuffer = makeBuffer(streams)
+        let updateBuffer = makeBuffer(update)
+        let writeBuffer = makeBuffer(writeLogit)
+        let retentionBuffer = makeBuffer(retentionLogit)
+        guard let outputBuffer = device.makeBuffer(
+            length: streams.count,
+            options: .storageModeShared),
+            let command = queue.makeCommandBuffer(),
+            let encoder = command.makeComputeCommandEncoder()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("cannot allocate wide write buffers")
+        }
+        var tokensValue = UInt32(tokens)
+        var maxForgetValue = maxForget
+        encoder.setComputePipelineState(writePipeline)
+        encoder.setBuffer(streamsBuffer, offset: 0, index: 0)
+        encoder.setBuffer(updateBuffer, offset: 0, index: 1)
+        encoder.setBuffer(writeBuffer, offset: 0, index: 2)
+        encoder.setBuffer(retentionBuffer, offset: 0, index: 3)
+        encoder.setBuffer(outputBuffer, offset: 0, index: 4)
+        encoder.setBytes(&tokensValue, length: 4, index: 5)
+        encoder.setBytes(&maxForgetValue, length: 4, index: 6)
+        let total = tokens * width
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (total + 63) / 64, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "wide write command failed")
+        }
+        return Data(bytes: outputBuffer.contents(), count: streams.count)
+    }
+
+    public func writeAndRead(
+        streams: Data, update: Data,
+        writeLogit: Data, retentionLogit: Data,
+        readLogit: Data, normWeight: Data, eps: Float, maxForget: Float
+    ) throws -> (streams: Data, normed: Data) {
+        let newStreams = try write(
+            streams: streams, update: update,
+            writeLogit: writeLogit, retentionLogit: retentionLogit,
+            maxForget: maxForget)
+        let normed = try read(
+            streams: newStreams, readLogit: readLogit,
+            normWeight: normWeight, eps: eps)
+        return (newStreams, normed)
+    }
+
+    private func makeBuffer(_ data: Data) -> MTLBuffer {
+        data.withUnsafeBytes { raw in
+            device.makeBuffer(
+                bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)!
+        }
+    }
+
+    private static let shaderSource = """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        inline float bf16_value(ushort bits) {
+            return as_type<float>(uint(bits) << 16);
+        }
+
+        inline ushort bf16_round(float value) {
+            uint bits = as_type<uint>(value);
+            uint lsb = (bits >> 16) & 1u;
+            return ushort((bits + 0x7FFFu + lsb) >> 16);
+        }
+
+        kernel void wide_read_norm_bf16(
+            device const ushort* streams [[buffer(0)]],
+            device const ushort* readLogit [[buffer(1)]],
+            device const ushort* normWeight [[buffer(2)]],
+            device ushort* output [[buffer(3)]],
+            constant uint& tokens [[buffer(4)]],
+            constant float& eps [[buffer(5)]],
+            uint token [[threadgroup_position_in_grid]],
+            uint lane [[thread_index_in_threadgroup]])
+        {
+            if (token >= tokens) return;
+            float factors[3];
+            for (uint stream = 0u; stream < 3u; ++stream) {
+                float logit = bf16_value(readLogit[stream]);
+                float factor = 1.0f / (1.0f + exp(-logit));
+                factors[stream] = bf16_value(bf16_round(factor));
+            }
+            const uint base = token * 3u * 3072u;
+            float sum = 0.0f;
+            for (uint column = lane; column < 3072u; column += 32u) {
+                float mix = 0.0f;
+                for (uint stream = 0u; stream < 3u; ++stream) {
+                    mix = fma(
+                        factors[stream],
+                        bf16_value(streams[base + stream * 3072u + column]),
+                        mix);
+                }
+                float rounded = bf16_value(bf16_round(mix));
+                sum = fma(rounded, rounded, sum);
+            }
+            sum = simd_sum(sum);
+            float inverse = rsqrt(sum / 3072.0f + eps);
+            for (uint column = lane; column < 3072u; column += 32u) {
+                float mix = 0.0f;
+                for (uint stream = 0u; stream < 3u; ++stream) {
+                    mix = fma(
+                        factors[stream],
+                        bf16_value(streams[base + stream * 3072u + column]),
+                        mix);
+                }
+                float rounded = bf16_value(bf16_round(mix));
+                float weight = bf16_value(normWeight[column]);
+                output[token * 3072u + column] =
+                    bf16_round(rounded * inverse * weight);
+            }
+        }
+
+        kernel void wide_write_bf16(
+            device const ushort* streams [[buffer(0)]],
+            device const ushort* update [[buffer(1)]],
+            device const ushort* writeLogit [[buffer(2)]],
+            device const ushort* retentionLogit [[buffer(3)]],
+            device ushort* output [[buffer(4)]],
+            constant uint& tokens [[buffer(5)]],
+            constant float& maxForget [[buffer(6)]],
+            uint index [[thread_position_in_grid]])
+        {
+            if (index >= tokens * 3072u) return;
+            const uint column = index % 3072u;
+            const uint token = index / 3072u;
+            const float updateValue = bf16_value(update[index]);
+            const uint base = token * 3u * 3072u;
+            for (uint stream = 0u; stream < 3u; ++stream) {
+                float writeLogitValue = bf16_value(writeLogit[stream]);
+                float write = bf16_value(bf16_round(
+                    2.0f / (1.0f + exp(-writeLogitValue))));
+                float retentionLogitValue = bf16_value(retentionLogit[stream]);
+                float retention = bf16_value(bf16_round(
+                    1.0f - maxForget / (1.0f + exp(retentionLogitValue))));
+                float old = bf16_value(streams[base + stream * 3072u + column]);
+                float updated = fma(updateValue, write, old * retention);
+                output[base + stream * 3072u + column] = bf16_round(updated);
+            }
+        }
+        """
+}
