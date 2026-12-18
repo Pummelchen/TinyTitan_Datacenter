@@ -120,6 +120,35 @@ final class Mistral5NanoPackageReaderTests: XCTestCase {
             try Mistral5NanoModelParams(reader: reader), params)
     }
 
+    func testTensorCatalogCoversAllActualNodeTensorNames() throws {
+        let fixture = try makeFixture()
+        let reader = try Mistral5NanoPackageReader(rootDirectory: fixture.root, rank: 0)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let manifest = try JSONDecoder().decode(
+            Mistral5NanoNodeManifest.self,
+            from: mistral5NanoNode1ManifestFixtureData())
+        let shards = Dictionary(
+            uniqueKeysWithValues: manifest.tensorShards.map { ($0.name, $0) })
+        try Mistral5NanoTensorCatalog.validate(
+            geometry: geometry, tensorShards: shards)
+
+        let block0 = geometry.blocks[0]
+        XCTAssertEqual(block0.mixerLayer, 0)
+        XCTAssertEqual(block0.ffnLayer, 1)
+        let block3 = geometry.blocks[3]
+        XCTAssertEqual(block3.mixerLayer, 5)
+        XCTAssertEqual(block3.ffnLayer, 5)
+        let block39 = geometry.blocks[39]
+        XCTAssertEqual(block39.mixerLayer, 70)
+        XCTAssertEqual(block39.ffnLayer, 71)
+
+        var missing = shards
+        missing.removeValue(forKey: "layers.0.attention.wq.weight")
+        XCTAssertThrowsError(
+            try Mistral5NanoTensorCatalog.validate(
+                geometry: geometry, tensorShards: missing))
+    }
+
     private struct Fixture {
         let root: URL
         let trunkData: Data

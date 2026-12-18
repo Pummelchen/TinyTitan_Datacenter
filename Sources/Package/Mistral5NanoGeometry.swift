@@ -22,6 +22,24 @@ public struct Mistral5NanoModelGeometry: Equatable, Sendable {
         public let mixer: Mixer
         public let ffn: FFN
         public let sublayers: [Int]
+
+        /// The source checkpoint names the mixer on the first sublayer.
+        public var mixerLayer: Int {
+            sublayers[0]
+        }
+
+        /// Source naming uses the second sublayer for a dense FFN and the first
+        /// (shared with the mixer) for a MoE FFN.
+        public var ffnLayer: Int? {
+            switch ffn {
+            case .none:
+                return nil
+            case .moe:
+                return sublayers[0]
+            case .dense:
+                return sublayers.last
+            }
+        }
     }
 
     public static let hiddenSize = 3072
