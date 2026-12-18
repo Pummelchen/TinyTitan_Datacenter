@@ -606,3 +606,11 @@ deployment decision is made.
   prefills the prompt, samples greedily, forwards newly generated tokens, and
   stops on an optional EOS id or token budget. Temperature/top-k sampling is
   not implemented.
+- 2026-12-18: added `ttdd run-mistral`. It loads the node package, Tekken
+  tokenizer, all 40 real blocks and top-level weights, connects
+  `BidirectionalRingTransport` with a dedicated Mistral digest, uses the ring
+  collectives, file-backed KV directory, and expert LRU cache, prefills the
+  V15 user chat prompt, greedily decodes, and reports prefill/decode timings
+  plus generated text as JSON. The command builds but has not been run because
+  TTDD currently owns the ring. A missing-argument smoke check verifies command
+  registration.
