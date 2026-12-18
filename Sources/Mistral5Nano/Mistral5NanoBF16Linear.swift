@@ -12,6 +12,7 @@ public final class Mistral5NanoBF16LinearKernel {
     }
     private var weightCache: [WeightKey: (data: Data, buffer: MTLBuffer)] = [:]
     private let weightCacheLock = NSLock()
+    private var scratch: [String: MTLBuffer] = [:]
 
     public init(context: MetalContext? = nil) throws {
         if let context {
@@ -37,13 +38,14 @@ public final class Mistral5NanoBF16LinearKernel {
                 "linear input has \(input.count) elements, expected \(columns)")
         }
         let weightsBuffer = try weightBuffer(weights)
-        let inputBuffer = makeBuffer(input)
-        guard let outputBuffer = context.device.makeBuffer(
-            length: rows * MemoryLayout<Float>.stride,
-            options: .storageModeShared),
-            let command = context.commandQueue.makeCommandBuffer()
-        else {
-            throw Mistral5NanoMetalError.invalidBuffer("cannot allocate linear buffers")
+        let inputBuffer = try scratchBuffer(
+            "gemv.input", length: columns * MemoryLayout<Float>.stride)
+        upload(input, into: inputBuffer)
+        let outputBuffer = try scratchBuffer(
+            "gemv.output", length: rows * MemoryLayout<Float>.stride)
+        guard let command = context.commandQueue.makeCommandBuffer() else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate linear command buffer")
         }
         do {
             try MetalOps.encodeBF16GEMV(
@@ -75,7 +77,9 @@ public final class Mistral5NanoBF16LinearKernel {
                 "batched GEMV requires matching nonempty weights, rows, and input")
         }
         let columns = input.count
-        let inputBuffer = makeBuffer(input)
+        let inputBuffer = try scratchBuffer(
+            "gemvBatch.input", length: columns * MemoryLayout<Float>.stride)
+        upload(input, into: inputBuffer)
         guard let command = context.commandQueue.makeCommandBuffer() else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "cannot allocate batched GEMV command buffer")
@@ -93,13 +97,9 @@ public final class Mistral5NanoBF16LinearKernel {
                     "batched GEMV weight \(index) has invalid shape")
             }
             let weightBuffer = try weightBuffer(weights[index])
-            guard let outputBuffer = context.device.makeBuffer(
-                length: rows[index] * MemoryLayout<Float>.stride,
-                options: .storageModeShared)
-            else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "cannot allocate batched GEMV output")
-            }
+            let outputBuffer = try scratchBuffer(
+                "gemvBatch.output.\(index)",
+                length: rows[index] * MemoryLayout<Float>.stride)
             do {
                 try MetalOps.encodeBF16GEMV(
                     context: context,
@@ -191,7 +191,9 @@ public final class Mistral5NanoBF16LinearKernel {
                 "batched encoded GEMV requires matching nonempty inputs")
         }
         let columns = input.count
-        let inputBuffer = try makeFloatBuffer(input)
+        let inputBuffer = try scratchBuffer(
+            "encodeBatch.input", length: columns * MemoryLayout<Float>.stride)
+        upload(input, into: inputBuffer)
         var outputs: [MTLBuffer] = []
         outputs.reserveCapacity(weights.count)
         for index in 0..<weights.count {
@@ -202,7 +204,8 @@ public final class Mistral5NanoBF16LinearKernel {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "batched encoded GEMV weight \(index) has invalid shape")
             }
-            let outputBuffer = try makeSharedBuffer(
+            let outputBuffer = try scratchBuffer(
+                "encodeBatch.output.\(index)",
                 length: rows[index] * MemoryLayout<Float>.stride)
             try encodeGEMV(
                 weights: weights[index], inputBuffer: inputBuffer,
@@ -258,13 +261,24 @@ public final class Mistral5NanoBF16LinearKernel {
         return makeBuffer(weights)
     }
 
-    private func makeBuffer(_ values: [Float]) -> MTLBuffer {
+    private func scratchBuffer(_ key: String, length: Int) throws -> MTLBuffer {
+        if let buffer = scratch[key], buffer.length >= length {
+            return buffer
+        }
+        guard let buffer = context.device.makeBuffer(
+            length: max(16, length), options: .storageModeShared)
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate BF16 scratch")
+        }
+        scratch[key] = buffer
+        return buffer
+    }
+
+    private func upload(_ values: [Float], into buffer: MTLBuffer) {
         values.withUnsafeBytes { raw in
-            context.device.makeBuffer(
-                bytes: raw.baseAddress!,
-                length: raw.count,
-                options: .storageModeShared
-            )!
+            guard let base = raw.baseAddress, !values.isEmpty else { return }
+            memcpy(buffer.contents(), base, values.count * MemoryLayout<Float>.stride)
         }
     }
 }
