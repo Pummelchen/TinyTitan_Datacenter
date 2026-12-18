@@ -86,7 +86,11 @@ let package = Package(
             ]
         ),
         .target(name: "Package", dependencies: ["Core"], swiftSettings: swiftSettings),
-        .target(name: "Mistral5Nano", dependencies: ["Package"], swiftSettings: swiftSettings),
+        .target(
+            name: "Mistral5Nano",
+            dependencies: ["Package", "MetalBackend"],
+            swiftSettings: swiftSettings
+        ),
         .target(name: "Transport", dependencies: ["Core"], swiftSettings: swiftSettings),
         .target(name: "MetalBackend", dependencies: ["Core", "Package"], swiftSettings: swiftSettings),
         .target(name: "Packer", dependencies: ["Core", "Package"], swiftSettings: swiftSettings),
@@ -155,7 +159,7 @@ let package = Package(
         ),
         .testTarget(
             name: "Mistral5NanoTests",
-            dependencies: ["Mistral5Nano", "Package"],
+            dependencies: ["Mistral5Nano", "Package", "MetalBackend"],
             swiftSettings: swiftSettings
         ),
         .testTarget(
