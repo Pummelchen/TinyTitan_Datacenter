@@ -719,6 +719,10 @@ deployment decision is made.
   normalization, now runs in one command buffer; the short-context key path
   also runs key projection, BF16 rounding, and key normalization in one
   command. GPU rounding matches `BF16.fromFloat`; indexer and DCP tests pass.
+- 2026-12-18: re-ran the real 40-block + final readout + LM-head probe on all
+  four ranks with the fully fused runtime and complete packages: node1 rank 0
+  5.11 s, node2 rank 1 7.82 s, node3 rank 2 8.63 s, node4 rank 3 6.27 s; all
+  pass with 65,536 finite local logits.
 - 2026-12-18: fused dense and shared clamped-FFN execution: W1 GEMV, clamped
   activation, and W2 GEMV now share one command buffer and one wait. This
   removes two waits per dense/shared FFN layer. Activation and CPU parity tests
