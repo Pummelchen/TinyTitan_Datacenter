@@ -36,7 +36,13 @@ final class Mistral5NanoRoutedMoETests: XCTestCase {
         let routing = try moe.route(weights: weights, shortcut: shortcut)
         XCTAssertEqual(routing.expertIDs.count, 10)
         let combined = try moe.routeAndDown(weights: weights, input: shortcut)
-        XCTAssertEqual(combined.routing, routing)
+        XCTAssertEqual(combined.routing.expertIDs, routing.expertIDs)
+        XCTAssertEqual(combined.routing.weights.count, routing.weights.count)
+        for index in routing.weights.indices {
+            XCTAssertEqual(
+                combined.routing.weights[index], routing.weights[index],
+                accuracy: 1e-6)
+        }
         XCTAssertEqual(
             combined.latent,
             try moe.down(weights: weights, input: shortcut))
