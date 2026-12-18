@@ -713,6 +713,9 @@ deployment decision is made.
 - 2026-12-18: fused GDP gated norm and `o_proj` GEMV into one command buffer,
   removing one more wait per GDP layer. Single-token and stateful three-token
   CPU parity tests still pass.
+- 2026-12-18: fused MoE latent RMSNorm and up projection into one command
+  buffer, removing another wait per MoE layer. Routed-MoE assembly and MoE FFN
+  tests pass.
 - 2026-12-18: MoE packed its 768-float routed latent and 3,072-float shared
   hidden partials into one all-reduce per layer (`forwardCombined`), halving
   MoE reduction collectives from two to one. The combined result matches the
