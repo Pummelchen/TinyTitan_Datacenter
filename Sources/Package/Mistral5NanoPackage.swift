@@ -788,7 +788,7 @@ public struct Mistral5NanoPackageReader: Sendable {
 
 private extension UInt64 {
     func multiplied(by value: UInt64, context: String) throws -> UInt64 {
-        let (result, overflow) = multiplyingReportingOverflow(value)
+        let (result, overflow) = multipliedReportingOverflow(by: value)
         guard !overflow else {
             throw Mistral5NanoPackageError.invalidGeometry(
                 "\(context): element count overflows UInt64")
