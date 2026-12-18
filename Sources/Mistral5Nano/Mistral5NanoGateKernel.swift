@@ -5,58 +5,25 @@ import Package
 
 /// BF16 gate projection followed by the exact top-10 router.
 public final class Mistral5NanoGateKernel {
-    private let context: MetalContext
+    private let linear: Mistral5NanoBF16LinearKernel
     private let router: Mistral5NanoRouterKernel
 
     public init(context: MetalContext? = nil) throws {
+        let resolvedContext: MetalContext
         if let context {
-            self.context = context
+            resolvedContext = context
         } else {
-            self.context = try MetalContext()
+            resolvedContext = try MetalContext()
         }
+        self.linear = try Mistral5NanoBF16LinearKernel(context: resolvedContext)
         self.router = try Mistral5NanoRouterKernel()
     }
 
     public func gateLogits(weightsBF16: Data, input: [Float]) throws -> [Float] {
         let rows = Mistral5NanoModelGeometry.routedExperts
         let columns = Mistral5NanoModelGeometry.hiddenSize
-        guard weightsBF16.count == rows * columns * MemoryLayout<UInt16>.stride else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "gate weight buffer has \(weightsBF16.count) bytes, expected \(rows * columns * 2)")
-        }
-        guard input.count == columns else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "gate input has \(input.count) elements, expected \(columns)")
-        }
-        let weightsBuffer = makeBuffer(weightsBF16)
-        let inputBuffer = makeBuffer(input)
-        guard let outputBuffer = context.device.makeBuffer(
-            length: rows * MemoryLayout<Float>.stride,
-            options: .storageModeShared),
-            let command = context.commandQueue.makeCommandBuffer()
-        else {
-            throw Mistral5NanoMetalError.invalidBuffer("cannot allocate gate buffers")
-        }
-        do {
-            try MetalOps.encodeBF16GEMV(
-                context: context,
-                commandBuffer: command,
-                weights: weightsBuffer,
-                x: inputBuffer,
-                y: outputBuffer,
-                rows: rows,
-                cols: columns)
-        } catch {
-            throw Mistral5NanoMetalError.commandFailed("\(error)")
-        }
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw Mistral5NanoMetalError.commandFailed(
-                command.error?.localizedDescription ?? "gate command failed")
-        }
-        let pointer = outputBuffer.contents().bindMemory(to: Float.self, capacity: rows)
-        return Array(UnsafeBufferPointer(start: pointer, count: rows))
+        return try linear.gemv(
+            weights: weightsBF16, input: input, rows: rows, columns: columns)
     }
 
     public func route(
@@ -66,23 +33,4 @@ public final class Mistral5NanoGateKernel {
         return try router.route(logits: logits, biases: biases)
     }
 
-    private func makeBuffer(_ data: Data) -> MTLBuffer {
-        data.withUnsafeBytes { raw in
-            context.device.makeBuffer(
-                bytes: raw.baseAddress!,
-                length: raw.count,
-                options: .storageModeShared
-            )!
-        }
-    }
-
-    private func makeBuffer(_ values: [Float]) -> MTLBuffer {
-        values.withUnsafeBytes { raw in
-            context.device.makeBuffer(
-                bytes: raw.baseAddress!,
-                length: raw.count,
-                options: .storageModeShared
-            )!
-        }
-    }
 }
