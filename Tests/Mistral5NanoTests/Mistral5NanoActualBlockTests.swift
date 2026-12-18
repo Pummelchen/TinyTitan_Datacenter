@@ -75,15 +75,23 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         let collectives = StubCollectives(rank: rank, worldSize: 4)
         let cache = Mistral5NanoModelLoader(reader: reader)
             .makeExpertCache(capacityPerBlock: 16)
+        let fixedExperts =
+            environment["MISTRAL5NANO_LOCAL_FIXED_EXPERTS"] == "1"
         var total = 0.0
         for block in geometry.blocks {
             let weights = try loader.load(block: block)
             let executor = try Mistral5NanoBlockExecutor(
                 block: block, rank: rank, worldSize: 4, context: context)
             let streams = makeStreams()
-            let recordAt: (Int) throws -> Data = { expert in
-                try cache.record(block: block.block, expert: expert)
-            }
+            let fixedRecord = fixedExperts
+                ? try reader.readExpertRecord(
+                    kind: .routed, block: block.block, expert: 0)
+                : nil
+            let recordAt: (Int) throws -> Data = fixedExperts
+                ? { _ in fixedRecord! }
+                : { expert in
+                    try cache.record(block: block.block, expert: expert)
+                }
             _ = try executor.forward(
                 streams: streams, position: 0, weights: weights,
                 collectives: collectives, expertRecordAt: recordAt)
@@ -488,6 +496,77 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
                 + "metal=\(context.device.currentAllocatedSize)")
         XCTAssertGreaterThanOrEqual(token, 0)
         XCTAssertLessThan(token, 262_144)
+    }
+
+    func testActualMoEComponentTimingWhenAvailable() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
+            let rankValue = environment["MISTRAL5NANO_RANK"],
+            let rank = Int(rankValue)
+        else {
+            throw XCTSkip("set MISTRAL5NANO_PACKAGE_ROOT and MISTRAL5NANO_RANK")
+        }
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: URL(fileURLWithPath: root), rank: rank)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let block = try XCTUnwrap(geometry.blocks.first { candidate in
+            if case .moe = candidate.ffn { return true }
+            return false
+        })
+        let loader = Mistral5NanoBlockLoader(reader: reader)
+        let blockWeights = try loader.load(block: block)
+        guard case .moe(let weights) = blockWeights.ffn else {
+            XCTFail("expected an MoE block")
+            return
+        }
+        let record = try reader.readExpertRecord(
+            kind: .routed, block: block.block, expert: 0)
+        let records = [Data](repeating: record, count: 10)
+        let shortcut = [Float](repeating: 0.01, count: 3072)
+        let ffnInput = [Float](repeating: 0.02, count: 3072)
+        let context = try MetalContext()
+        let moe = try Mistral5NanoMoEFFN(context: context)
+        let routed = try Mistral5NanoRoutedMoE(context: context)
+        let shared = try Mistral5NanoClampedFFN(context: context)
+        let repetitions = 4
+        let routing = try moe.routing(weights: weights, shortcut: shortcut)
+        func average(_ body: () throws -> Void) rethrows -> Double {
+            let start = Date()
+            for _ in 0..<repetitions {
+                try body()
+            }
+            return Date().timeIntervalSince(start) / Double(repetitions)
+        }
+        let routeSeconds = try average {
+            _ = try moe.routing(weights: weights, shortcut: shortcut)
+        }
+        let downSeconds = try average {
+            _ = try routed.down(weights: weights.routed, input: shortcut)
+        }
+        let sharedSeconds = try average {
+            _ = try shared.forward(input: ffnInput, weights: weights.shared)
+        }
+        let latent = [Float](repeating: 0.01, count: 768)
+        let expertSeconds = try average {
+            _ = try routed.routedExperts(
+                latent: latent, routing: routing, records: records)
+        }
+        let finishSeconds = try average {
+            _ = try routed.normAndUp(
+                weights: weights.routed, latent: latent)
+        }
+        let combinedSeconds = try average {
+            _ = try moe.forwardCombined(
+                ffnInput: ffnInput, shortcut: shortcut, weights: weights,
+                routing: routing, records: { records },
+                allReduce: { $0 })
+        }
+        print(
+            "MISTRAL_MOE_COMPONENT route=\(routeSeconds) "
+                + "down=\(downSeconds) shared=\(sharedSeconds) "
+                + "experts=\(expertSeconds) finish=\(finishSeconds) "
+                + "combined=\(combinedSeconds)")
+        XCTAssertGreaterThan(combinedSeconds, 0)
     }
 
     private func auditResidentBytes() -> UInt64? {
