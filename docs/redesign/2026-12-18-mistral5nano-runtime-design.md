@@ -509,3 +509,9 @@ deployment decision is made.
   readout plus replicated RMSNorm. Embedding still needs the four-rank
   all-reduce and LM-head logits need the vocabulary gather in the runtime.
   Thirty-nine Mistral tests passed on node1 at commit `0f9d070c`.
+- 2026-12-18: `Mistral5NanoDCP` adds token interleave ownership/local-index
+  mapping (`position % 4`, `position / 4`), per-rank indexer candidates with
+  global positions, exact global top-k merge, and LSE combine for sharded
+  sparse attention. The test splits a 4096-key indexer cache across four ranks
+  and verifies that merged local candidates exactly reproduce the full top-2048
+  selection. Forty-two Mistral tests passed on node1 at commit `4589d235`.
