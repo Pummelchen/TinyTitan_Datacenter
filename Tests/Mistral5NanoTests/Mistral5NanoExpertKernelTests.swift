@@ -12,7 +12,7 @@ final class Mistral5NanoExpertKernelTests: XCTestCase {
             throw XCTSkip("Metal device unavailable")
         }
 
-        let record = makeRecord()
+        let record = makeRecord(seed: 0x5DEECE66D)
         let input = (0..<768).map { index in
             Float((index * 17) % 101 - 50) / 50.0
         }
@@ -21,6 +21,39 @@ final class Mistral5NanoExpertKernelTests: XCTestCase {
         XCTAssertEqual(gpu.count, 768)
         for index in 0..<768 {
             let allowed = max(1e-4, abs(cpu[index]) * 2e-4)
+            XCTAssertEqual(gpu[index], cpu[index], accuracy: allowed, "row \(index)")
+        }
+    }
+
+    func testTopKExpertKernelMatchesCPUReference() throws {
+        let kernel: Mistral5NanoExpertKernel
+        do {
+            kernel = try Mistral5NanoExpertKernel()
+        } catch Mistral5NanoMetalError.noDevice {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let records = (0..<10).map { index in
+            makeRecord(seed: 0x5DEECE66D &+ UInt64(index) * 0x9E3779B97F4A7C15)
+        }
+        var table = Data()
+        for record in records {
+            table.append(record)
+        }
+        let weights = (0..<10).map { Float($0 + 1) / 55.0 }
+        let input = (0..<768).map { index in
+            Float((index * 17) % 101 - 50) / 50.0
+        }
+        let gpu = try kernel.forwardTopK(records: table, weights: weights, input: input)
+        var cpu = [Float](repeating: 0, count: 768)
+        for slot in 0..<10 {
+            let output = cpuForward(record: records[slot], input: input)
+            for row in 0..<768 {
+                cpu[row] += output[row] * weights[slot]
+            }
+        }
+        XCTAssertEqual(gpu.count, 768)
+        for index in 0..<768 {
+            let allowed = max(1e-4, abs(cpu[index]) * 3e-4)
             XCTAssertEqual(gpu[index], cpu[index], accuracy: allowed, "row \(index)")
         }
     }
@@ -35,10 +68,10 @@ final class Mistral5NanoExpertKernelTests: XCTestCase {
         XCTAssertThrowsError(try kernel.forward(record: Data(), input: [0]))
     }
 
-    private func makeRecord() -> Data {
+    private func makeRecord(seed: UInt64) -> Data {
         var bytes = [UInt8](
             repeating: 0, count: Int(Mistral5NanoLayout.expertRecordBytes))
-        var state: UInt64 = 0x5DEECE66D
+        var state: UInt64 = seed
         func next() -> UInt64 {
             state = state &* 6364136223846793005 &+ 1442695040888963407
             return state

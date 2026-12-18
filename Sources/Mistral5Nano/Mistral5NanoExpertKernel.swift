@@ -36,6 +36,9 @@ public final class Mistral5NanoExpertKernel {
     private let queue: MTLCommandQueue
     private let w1Pipeline: MTLComputePipelineState
     private let w2Pipeline: MTLComputePipelineState
+    private let topK1Pipeline: MTLComputePipelineState
+    private let topK2Pipeline: MTLComputePipelineState
+    private let topKReducePipeline: MTLComputePipelineState
 
     public init() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
@@ -56,6 +59,12 @@ public final class Mistral5NanoExpertKernel {
             device: device, library: library, name: "mxfp4_w1_activation")
         self.w2Pipeline = try Self.makePipeline(
             device: device, library: library, name: "mxfp4_w2")
+        self.topK1Pipeline = try Self.makePipeline(
+            device: device, library: library, name: "mxfp4_topk_w1_activation")
+        self.topK2Pipeline = try Self.makePipeline(
+            device: device, library: library, name: "mxfp4_topk_w2")
+        self.topKReducePipeline = try Self.makePipeline(
+            device: device, library: library, name: "mxfp4_topk_reduce")
     }
 
     public func forward(record: Data, input: [Float]) throws -> [Float] {
@@ -81,15 +90,60 @@ public final class Mistral5NanoExpertKernel {
 
         try encode(
             pipeline: w1Pipeline,
-            record: recordBuffer,
-            input: inputBuffer,
-            output: intermediateBuffer,
+            buffers: [(recordBuffer, 0), (inputBuffer, 1), (intermediateBuffer, 2)],
             rows: Mistral5NanoExpertWeights.w1Rows)
         try encode(
             pipeline: w2Pipeline,
-            record: recordBuffer,
-            input: intermediateBuffer,
-            output: outputBuffer,
+            buffers: [(recordBuffer, 0), (intermediateBuffer, 1), (outputBuffer, 2)],
+            rows: Mistral5NanoExpertWeights.w2Rows)
+        let pointer = outputBuffer.contents().bindMemory(
+            to: Float.self, capacity: Mistral5NanoExpertWeights.w2Rows)
+        return Array(UnsafeBufferPointer(start: pointer, count: Mistral5NanoExpertWeights.w2Rows))
+    }
+
+    public func forwardTopK(
+        records: Data, weights: [Float], input: [Float]
+    ) throws -> [Float] {
+        let topK = Mistral5NanoGeometry.topKExperts
+        guard records.count == topK * Int(Mistral5NanoLayout.expertRecordBytes) else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "top-k record table has \(records.count) bytes")
+        }
+        guard weights.count == topK else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "top-k weight count is \(weights.count)")
+        }
+        guard input.count == Mistral5NanoExpertWeights.w1Columns else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "input has \(input.count) elements")
+        }
+        let recordsBuffer = makeBuffer(records)
+        let inputBuffer = makeBuffer(input)
+        let weightsBuffer = makeBuffer(weights)
+        guard let intermediateBuffer = device.makeBuffer(
+            length: topK * Mistral5NanoExpertWeights.w1Rows * MemoryLayout<Float>.stride,
+            options: .storageModeShared),
+            let expertOutputBuffer = device.makeBuffer(
+                length: topK * Mistral5NanoExpertWeights.w2Rows * MemoryLayout<Float>.stride,
+                options: .storageModeShared),
+            let outputBuffer = device.makeBuffer(
+                length: Mistral5NanoExpertWeights.w2Rows * MemoryLayout<Float>.stride,
+                options: .storageModeShared)
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("cannot allocate top-k buffers")
+        }
+
+        try encode(
+            pipeline: topK1Pipeline,
+            buffers: [(recordsBuffer, 0), (inputBuffer, 1), (intermediateBuffer, 2)],
+            rows: topK * Mistral5NanoExpertWeights.w1Rows)
+        try encode(
+            pipeline: topK2Pipeline,
+            buffers: [(recordsBuffer, 0), (intermediateBuffer, 1), (expertOutputBuffer, 2)],
+            rows: topK * Mistral5NanoExpertWeights.w2Rows)
+        try encode(
+            pipeline: topKReducePipeline,
+            buffers: [(expertOutputBuffer, 0), (weightsBuffer, 1), (outputBuffer, 2)],
             rows: Mistral5NanoExpertWeights.w2Rows)
         let pointer = outputBuffer.contents().bindMemory(
             to: Float.self, capacity: Mistral5NanoExpertWeights.w2Rows)
@@ -118,9 +172,7 @@ public final class Mistral5NanoExpertKernel {
 
     private func encode(
         pipeline: MTLComputePipelineState,
-        record: MTLBuffer,
-        input: MTLBuffer,
-        output: MTLBuffer,
+        buffers: [(MTLBuffer, Int)],
         rows: Int
     ) throws {
         guard let command = queue.makeCommandBuffer(),
@@ -129,9 +181,9 @@ public final class Mistral5NanoExpertKernel {
             throw Mistral5NanoMetalError.commandFailed("cannot create command buffer")
         }
         encoder.setComputePipelineState(pipeline)
-        encoder.setBuffer(record, offset: 0, index: 0)
-        encoder.setBuffer(input, offset: 0, index: 1)
-        encoder.setBuffer(output, offset: 0, index: 2)
+        for (buffer, index) in buffers {
+            encoder.setBuffer(buffer, offset: 0, index: index)
+        }
         let threadsPerGroup = MTLSize(width: 64, height: 1, depth: 1)
         let groups = MTLSize(width: (rows + 63) / 64, height: 1, depth: 1)
         encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threadsPerGroup)
@@ -215,6 +267,74 @@ public final class Mistral5NanoExpertKernel {
                     acc = fma(mxfp4_value(uint(b & 15u)) * scale, x[xBase + j * 2u], acc);
                     acc = fma(mxfp4_value(uint(b >> 4)) * scale, x[xBase + j * 2u + 1u], acc);
                 }
+            }
+            y[row] = acc;
+        }
+
+        kernel void mxfp4_topk_w1_activation(
+            device const uchar* records [[buffer(0)]],
+            device const float* x [[buffer(1)]],
+            device float* y [[buffer(2)]],
+            uint row [[thread_position_in_grid]])
+        {
+            const uint slot = row / 1024u;
+            const uint localRow = row % 1024u;
+            const uint recordBase = slot * 835584u;
+            const uint base = recordBase + localRow * 24u * 17u;
+            float acc = 0.0f;
+            for (uint block = 0u; block < 24u; ++block) {
+                const uint offset = base + block * 17u;
+                const float scale = e8m0_scale(records[offset + 16u]);
+                const uint xBase = block * 32u;
+                for (uint j = 0u; j < 16u; ++j) {
+                    const uchar b = records[offset + j];
+                    acc = fma(mxfp4_value(uint(b & 15u)) * scale, x[xBase + j * 2u], acc);
+                    acc = fma(mxfp4_value(uint(b >> 4)) * scale, x[xBase + j * 2u + 1u], acc);
+                }
+            }
+            const float clamped = 16.0f * tanh(acc * (1.0f / 16.0f));
+            const float relu = max(0.0f, clamped);
+            y[row] = relu * relu;
+        }
+
+        kernel void mxfp4_topk_w2(
+            device const uchar* records [[buffer(0)]],
+            device const float* x [[buffer(1)]],
+            device float* y [[buffer(2)]],
+            uint row [[thread_position_in_grid]])
+        {
+            const uint slot = row / 768u;
+            const uint localRow = row % 768u;
+            const uint recordBase = slot * 835584u + 417792u;
+            const uint base = recordBase + localRow * 32u * 17u;
+            const uint xBase = slot * 1024u;
+            float acc = 0.0f;
+            for (uint block = 0u; block < 32u; ++block) {
+                const uint offset = base + block * 17u;
+                const float scale = e8m0_scale(records[offset + 16u]);
+                for (uint j = 0u; j < 16u; ++j) {
+                    const uchar b = records[offset + j];
+                    acc = fma(
+                        mxfp4_value(uint(b & 15u)) * scale,
+                        x[xBase + block * 32u + j * 2u], acc);
+                    acc = fma(
+                        mxfp4_value(uint(b >> 4)) * scale,
+                        x[xBase + block * 32u + j * 2u + 1u], acc);
+                }
+            }
+            y[row] = acc;
+        }
+
+        kernel void mxfp4_topk_reduce(
+            device const float* expertOutputs [[buffer(0)]],
+            device const float* weights [[buffer(1)]],
+            device float* y [[buffer(2)]],
+            uint row [[thread_position_in_grid]])
+        {
+            if (row >= 768u) return;
+            float acc = 0.0f;
+            for (uint slot = 0u; slot < 10u; ++slot) {
+                acc = fma(expertOutputs[slot * 768u + row], weights[slot], acc);
             }
             y[row] = acc;
         }
