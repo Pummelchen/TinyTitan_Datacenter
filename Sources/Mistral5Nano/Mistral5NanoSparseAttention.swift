@@ -36,6 +36,8 @@ public struct Mistral5NanoSparsePartial: Sendable {
 public final class Mistral5NanoSparseAttention {
     private let context: MetalContext
     private let linear: Mistral5NanoBF16LinearKernel
+    private let batch2GEMV: Mistral5NanoBatch2GEMV
+    private var batch2WeightCache: [String: MTLBuffer] = [:]
     private let scorePipeline: MTLComputePipelineState
     private let allScorePipeline: MTLComputePipelineState
     private let softmaxPipeline: MTLComputePipelineState
@@ -62,6 +64,7 @@ public final class Mistral5NanoSparseAttention {
         }
         self.context = resolved
         self.linear = try Mistral5NanoBF16LinearKernel(context: resolved)
+        self.batch2GEMV = try Mistral5NanoBatch2GEMV(context: resolved)
         self.scorePipeline = try Self.makePipeline(
             resolved.device, library, "sparse_scores")
         self.allScorePipeline = try Self.makePipeline(
@@ -165,6 +168,59 @@ public final class Mistral5NanoSparseAttention {
             outputBuffer: valueBuffer, rows: 256, columns: hidden,
             command: command)
         return (queryBuffer, keyBuffer, valueBuffer)
+    }
+
+    public func encodeProjectBatch2(
+        inputA: [Float], inputB: [Float],
+        weights: Mistral5NanoSparseAttentionWeights,
+        command: MTLCommandBuffer
+    ) throws -> (
+        a: (query: MTLBuffer, key: MTLBuffer, value: MTLBuffer),
+        b: (query: MTLBuffer, key: MTLBuffer, value: MTLBuffer)
+    ) {
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        guard inputA.count == hidden, inputB.count == hidden else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "sparse batch-2 inputs must each have 3072 elements")
+        }
+        let inputABuffer = try batch2GEMV.makeFloatBuffer(inputA)
+        let inputBBuffer = try batch2GEMV.makeFloatBuffer(inputB)
+        func outputBuffer(_ count: Int) throws -> MTLBuffer {
+            guard let buffer = context.device.makeBuffer(
+                length: count * MemoryLayout<Float>.stride,
+                options: .storageModeShared)
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "cannot allocate sparse batch-2 projection")
+            }
+            return buffer
+        }
+        let qA = try outputBuffer(1024), qB = try outputBuffer(1024)
+        let kA = try outputBuffer(256), kB = try outputBuffer(256)
+        let vA = try outputBuffer(256), vB = try outputBuffer(256)
+        try batch2GEMV.encodeGEMV(
+            weights: try batch2Weight("wq", data: weights.wq),
+            inputA: inputABuffer, inputB: inputBBuffer,
+            outputA: qA, outputB: qB,
+            rows: 1024, columns: hidden, command: command)
+        try batch2GEMV.encodeGEMV(
+            weights: try batch2Weight("wk", data: weights.wk),
+            inputA: inputABuffer, inputB: inputBBuffer,
+            outputA: kA, outputB: kB,
+            rows: 256, columns: hidden, command: command)
+        try batch2GEMV.encodeGEMV(
+            weights: try batch2Weight("wv", data: weights.wv),
+            inputA: inputABuffer, inputB: inputBBuffer,
+            outputA: vA, outputB: vB,
+            rows: 256, columns: hidden, command: command)
+        return ((qA, kA, vA), (qB, kB, vB))
+    }
+
+    private func batch2Weight(_ key: String, data: Data) throws -> MTLBuffer {
+        if let cached = batch2WeightCache[key] { return cached }
+        let buffer = try batch2GEMV.makeWeightBuffer(data)
+        batch2WeightCache[key] = buffer
+        return buffer
     }
 
     public func finalizeProjection(
