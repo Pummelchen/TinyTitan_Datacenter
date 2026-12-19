@@ -2,6 +2,11 @@ import Foundation
 import MetalBackend
 import Package
 
+public struct Mistral5NanoBatch2BlockSnapshot: Sendable {
+    public let gdp: Mistral5NanoGDPStateSnapshot?
+    public let sparse: Mistral5NanoSparseMQADCPAllVisibleSnapshot?
+}
+
 /// Two-position shared-sequence decoder block using the batch2 GDP/sparse-MQA,
 /// dense-FFN and local-MoE kernels. The exact paired allreduce is used for
 /// both attention and FFN reductions.
@@ -67,6 +72,23 @@ public final class Mistral5NanoBatch2BlockExecutor {
     public func reset() {
         gdpAttention?.resetState()
         sparseAttention?.reset()
+    }
+
+    public func snapshotState() throws -> Mistral5NanoBatch2BlockSnapshot {
+        Mistral5NanoBatch2BlockSnapshot(
+            gdp: gdpAttention?.snapshotState(),
+            sparse: try sparseAttention?.snapshotAllVisibleState())
+    }
+
+    public func restoreState(
+        _ snapshot: Mistral5NanoBatch2BlockSnapshot
+    ) throws {
+        if let gdp = snapshot.gdp, let gdpAttention {
+            try gdpAttention.restoreState(gdp)
+        }
+        if let sparse = snapshot.sparse, let sparseAttention {
+            try sparseAttention.restoreAllVisibleState(sparse)
+        }
     }
 
     public func forward(

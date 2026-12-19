@@ -57,6 +57,13 @@ public struct Mistral5NanoGDPAttentionWeights: Sendable {
     }
 }
 
+public struct Mistral5NanoGDPStateSnapshot: Sendable {
+    public let qConv: Data
+    public let kConv: Data
+    public let vConv: Data
+    public let recurrent: Data
+}
+
 /// One-rank GDP attention decode. The returned hidden vector is the local
 /// `o_proj` partial and must be summed across the four ranks.
 public final class Mistral5NanoGDPAttention {
@@ -112,6 +119,29 @@ public final class Mistral5NanoGDPAttention {
         self.vConvState = vConvState
         self.recurrentState = recurrentState
         resetState()
+    }
+
+    public func snapshotState() -> Mistral5NanoGDPStateSnapshot {
+        Mistral5NanoGDPStateSnapshot(
+            qConv: Data(bytes: qConvState.contents(), count: qConvState.length),
+            kConv: Data(bytes: kConvState.contents(), count: kConvState.length),
+            vConv: Data(bytes: vConvState.contents(), count: vConvState.length),
+            recurrent: Data(bytes: recurrentState.contents(), count: recurrentState.length))
+    }
+
+    public func restoreState(_ snapshot: Mistral5NanoGDPStateSnapshot) throws {
+        guard snapshot.qConv.count == qConvState.length,
+            snapshot.kConv.count == kConvState.length,
+            snapshot.vConv.count == vConvState.length,
+            snapshot.recurrent.count == recurrentState.length
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "GDP state snapshot size mismatch")
+        }
+        snapshot.qConv.withUnsafeBytes { memcpy(qConvState.contents(), $0.baseAddress!, snapshot.qConv.count) }
+        snapshot.kConv.withUnsafeBytes { memcpy(kConvState.contents(), $0.baseAddress!, snapshot.kConv.count) }
+        snapshot.vConv.withUnsafeBytes { memcpy(vConvState.contents(), $0.baseAddress!, snapshot.vConv.count) }
+        snapshot.recurrent.withUnsafeBytes { memcpy(recurrentState.contents(), $0.baseAddress!, snapshot.recurrent.count) }
     }
 
     public func resetState() {

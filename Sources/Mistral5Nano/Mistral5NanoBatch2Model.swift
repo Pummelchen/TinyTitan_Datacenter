@@ -2,6 +2,11 @@ import Foundation
 import MetalBackend
 import Package
 
+public struct Mistral5NanoBatch2ModelSnapshot: Sendable {
+    public let processedTokens: Int
+    public let blocks: [Mistral5NanoBatch2BlockSnapshot]
+}
+
 /// Two-position shared-sequence model forward. State is separate from the
 /// single-token model; both use the same loaded weights.
 public final class Mistral5NanoBatch2Model {
@@ -61,6 +66,25 @@ public final class Mistral5NanoBatch2Model {
     public func reset() {
         processedTokens = 0
         for executor in executors { executor.reset() }
+    }
+
+    public func snapshotState() throws -> Mistral5NanoBatch2ModelSnapshot {
+        Mistral5NanoBatch2ModelSnapshot(
+            processedTokens: processedTokens,
+            blocks: try executors.map { try $0.snapshotState() })
+    }
+
+    public func restoreState(
+        _ snapshot: Mistral5NanoBatch2ModelSnapshot
+    ) throws {
+        guard snapshot.blocks.count == executors.count else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch2 model snapshot block count mismatch")
+        }
+        for (executor, state) in zip(executors, snapshot.blocks) {
+            try executor.restoreState(state)
+        }
+        processedTokens = snapshot.processedTokens
     }
 
     /// Single-token prefix step on the batch2 model's own state, producing
