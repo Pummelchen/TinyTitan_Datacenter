@@ -106,7 +106,7 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
                     fromByteOffset: index * 4, as: Float.self)
             }
         }
-        let command = Int(rootHeader[0].bitPattern)
+        let command = Int(rootHeader[0])
         guard command != 0 else { return nil }
         guard command == 1 else {
             throw Mistral5NanoMetalError.invalidBuffer(
