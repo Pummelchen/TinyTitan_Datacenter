@@ -164,6 +164,15 @@ public enum Mistral5NanoServeCommand {
                         "MISTRAL_SERVE_GENERATE_ERROR \(error)\n".utf8))
                     throw error
                 }
+                if ProcessInfo.processInfo.environment[
+                    "MISTRAL_SERVE_TRACE_TOKENS"] == "1"
+                {
+                    let promptText = promptIDs.map(String.init).joined(separator: ",")
+                    let generatedText = output.tokens.map(String.init)
+                        .joined(separator: ",")
+                    FileHandle.standardError.write(Data(
+                        "MISTRAL_SERVE_TRACE prompt=\(promptText) generated=\(generatedText) stopped=\(output.stopped)\n".utf8))
+                }
                 var emitted = ""
                 var full = ""
                 for token in output.tokens {
