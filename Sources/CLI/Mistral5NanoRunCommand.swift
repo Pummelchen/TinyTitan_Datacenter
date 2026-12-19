@@ -382,19 +382,22 @@ public enum Mistral5NanoRunCommand {
         }
         let collectives = Mistral5NanoRingCollectives(transport: ring)
         let context = try MetalContext()
-        let model = try Mistral5NanoModel(
-            blocks: geometry.blocks,
-            weights: blockWeights,
-            topLevel: topLevel,
-            collectives: collectives,
-            context: context,
-            kvCacheDirectory: kvCacheDirectory.map {
-                URL(fileURLWithPath: $0, isDirectory: true)
-            },
-            embeddingBatchTokens: 256,
-            expertRecordAt: { block, expert in
-                try expertCache.record(block: block, expert: expert)
-            })
+        var model: Mistral5NanoModel!
+        if !mtpSpeculate && !mtpSpeculate3 {
+            model = try Mistral5NanoModel(
+                blocks: geometry.blocks,
+                weights: blockWeights,
+                topLevel: topLevel,
+                collectives: collectives,
+                context: context,
+                kvCacheDirectory: kvCacheDirectory.map {
+                    URL(fileURLWithPath: $0, isDirectory: true)
+                },
+                embeddingBatchTokens: 256,
+                expertRecordAt: { block, expert in
+                    try expertCache.record(block: block, expert: expert)
+                })
+        }
 
         if batch2Check {
             let batchModel = try Mistral5NanoBatch2Model(
