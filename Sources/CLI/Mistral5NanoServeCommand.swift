@@ -215,8 +215,14 @@ public enum Mistral5NanoServeCommand {
             topology: .productionThunderbolt(),
             clusterDigest: digest,
             maxPayloadBytes: 4 * 1024 * 1024,
-            timeoutSeconds: options.timeoutSeconds > 0
-                ? Int(options.timeoutSeconds.rounded(.up)) : 300,
+            // Long idle periods are normal for an API server. Workers sit in
+            // the control all-gather between requests; a short ring timeout
+            // would retire them and hang the next request. Keep the control
+            // wait alive for weeks rather than minutes.
+            timeoutSeconds: max(
+                options.timeoutSeconds > 0
+                    ? Int(options.timeoutSeconds.rounded(.up)) : 300,
+                4_000_000),
             forceFP32Wire: false)
         defer { ring.close() }
         let collectives = Mistral5NanoRingCollectives(transport: ring)
