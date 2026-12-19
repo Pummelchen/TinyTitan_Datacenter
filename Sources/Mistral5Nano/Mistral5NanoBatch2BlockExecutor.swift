@@ -182,7 +182,6 @@ public final class Mistral5NanoBatch2BlockExecutor {
         let ffnUpdate: (([Float], [Float]?) throws -> [Float])?
         if let ffnWeights = weights.ffn {
             ffnUpdate = { [self] input, shortcut in
-                let ffnStart = Date()
                 guard input.count == 2 * hidden else {
                     throw Mistral5NanoMetalError.invalidBuffer(
                         "batch2 FFN input must contain two tokens")
