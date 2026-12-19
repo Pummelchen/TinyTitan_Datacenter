@@ -621,6 +621,8 @@ public enum Mistral5NanoRunCommand {
             return
         }
         if batch8Speculate || batch8AdaptiveMargin != nil {
+            let traceTargetExpertReads = ProcessInfo.processInfo.environment[
+                "MISTRAL5NANO_TARGET_IO_TRACE"] == "1"
             let expertReadLock = NSLock()
             var targetExpertReadSeconds = 0.0
             var targetExpertReadCount = 0
@@ -629,6 +631,10 @@ public enum Mistral5NanoRunCommand {
                 topLevel: topLevel, collectives: collectives,
                 context: context,
                 expertRecordAt: { block, expert in
+                    if !traceTargetExpertReads {
+                        return try expertCache.record(
+                            block: block, expert: expert)
+                    }
                     let readStart = Date()
                     let data = try expertCache.record(
                         block: block, expert: expert)
