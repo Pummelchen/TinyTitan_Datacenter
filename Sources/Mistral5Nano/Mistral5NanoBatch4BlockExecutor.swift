@@ -152,18 +152,10 @@ public final class Mistral5NanoBatch4BlockExecutor {
                 preparedMoE = prepared
                 pendingMoE = moeFFNBatch.startRoutedExperts(
                     prepared: prepared,
-                    recordA: { [prefetchA] in {
-                        try prefetchA.wait()
-                    } },
-                    recordB: { [prefetchB] in {
-                        try prefetchB.wait()
-                    } },
-                    recordC: { [prefetchC] in {
-                        try prefetchC.wait()
-                    } },
-                    recordD: { [prefetchD] in {
-                        try prefetchD.wait()
-                    } })
+                    recordsA: { [prefetchA] in try prefetchA.wait() },
+                    recordsB: { [prefetchB] in try prefetchB.wait() },
+                    recordsC: { [prefetchC] in try prefetchC.wait() },
+                    recordsD: { [prefetchD] in try prefetchD.wait() })
             }
             let outputs: [[Float]]
             switch weights.attention {
