@@ -166,6 +166,51 @@ public final class Mistral5NanoDecoderBlock {
             update: ffnUpdateValues, connection: ffn)
     }
 
+    /// Multi-token decoder-block forward. The wide-residual kernels already
+    /// support multiple tokens; callbacks receive flat token-major attention /
+    /// FFN inputs and return flat outputs.
+    public func forwardBatch(
+        streams: Data,
+        attention: Mistral5NanoWideConnectionWeights,
+        ffn: Mistral5NanoWideConnectionWeights? = nil,
+        shortcut: Mistral5NanoWideReadWeights? = nil,
+        attentionUpdate: ([Float], [Float]?) throws -> [Float],
+        ffnUpdate: (([Float], [Float]?) throws -> [Float])? = nil
+    ) throws -> Data {
+        let tokens = streams.count
+            / (Mistral5NanoModelGeometry.wideResidualStreams
+                * Mistral5NanoModelGeometry.hiddenSize * 2)
+        guard tokens > 0,
+            streams.count
+                == tokens * Mistral5NanoModelGeometry.wideResidualStreams
+                    * Mistral5NanoModelGeometry.hiddenSize * 2
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "decoder block batch streams have invalid size")
+        }
+        if ffn != nil, ffnUpdate == nil {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "FFN connection requires an FFN update callback")
+        }
+        let inputs = try readInputs(
+            streams: streams, attention: attention, shortcut: shortcut)
+        let attentionUpdateValues = try attentionUpdate(
+            inputs.mixer, inputs.shortcut)
+        guard let ffn, let ffnUpdate else {
+            return try writeUpdate(
+                streams: streams, update: attentionUpdateValues,
+                connection: attention)
+        }
+        let afterAttention = try writeAttentionAndReadFFN(
+            streams: streams, update: attentionUpdateValues,
+            attention: attention, ffn: ffn)
+        let ffnUpdateValues = try ffnUpdate(
+            afterAttention.normed, inputs.shortcut)
+        return try writeUpdate(
+            streams: afterAttention.streams,
+            update: ffnUpdateValues, connection: ffn)
+    }
+
     private func encode(_ values: [Float]) -> Data {
         let bits = values.map { BF16.fromFloat($0) }
         return bits.withUnsafeBytes { Data($0) }
