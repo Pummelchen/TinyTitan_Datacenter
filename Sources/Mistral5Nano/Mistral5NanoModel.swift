@@ -84,7 +84,6 @@ public final class Mistral5NanoModel {
     private let embeddingBatchTokens: Int
     private let contextLimit: Int
     private let expertRecordAt: (Int, Int) throws -> Data
-    private let expertBufferStore: Mistral5NanoMTLIOExpertStore?
 
     public init(
         blocks: [Mistral5NanoModelGeometry.Block],
@@ -98,8 +97,7 @@ public final class Mistral5NanoModel {
         expertRecordAt: @escaping (Int, Int) throws -> Data = { _, _ in
             throw Mistral5NanoMetalError.invalidBuffer(
                 "MoE expert record provider was not supplied")
-        },
-        expertBufferStore: Mistral5NanoMTLIOExpertStore? = nil
+        }
     ) throws {
         guard !blocks.isEmpty, blocks.count == weights.count else {
             throw Mistral5NanoMetalError.invalidBuffer(
@@ -128,7 +126,6 @@ public final class Mistral5NanoModel {
         self.embeddingBatchTokens = embeddingBatchTokens
         self.contextLimit = contextLimit
         self.expertRecordAt = expertRecordAt
-        self.expertBufferStore = expertBufferStore
         let resolvedContext: MetalContext
         if let context {
             resolvedContext = context
@@ -140,8 +137,7 @@ public final class Mistral5NanoModel {
             try Mistral5NanoBlockExecutor(
                 block: block, rank: collectives.rank,
                 worldSize: collectives.worldSize, context: resolvedContext,
-                kvCacheDirectory: kvCacheDirectory,
-                expertBufferStore: expertBufferStore)
+                kvCacheDirectory: kvCacheDirectory)
         }
         self.finalReadout = try Mistral5NanoFinalReadout(
             context: resolvedContext)

@@ -17,15 +17,13 @@ public final class Mistral5NanoBlockExecutor {
     private let sparseAttention: Mistral5NanoSparseMQADCP?
     private let denseFFN: Mistral5NanoClampedFFN?
     private let moeFFN: Mistral5NanoMoEFFN?
-    private let expertBufferStore: Mistral5NanoMTLIOExpertStore?
 
     public init(
         block: Mistral5NanoModelGeometry.Block,
         rank: Int, worldSize: Int = Mistral5NanoDCP.worldSize,
         topK: Int = 2048,
         context: MetalContext? = nil,
-        kvCacheDirectory: URL? = nil,
-        expertBufferStore: Mistral5NanoMTLIOExpertStore? = nil
+        kvCacheDirectory: URL? = nil
     ) throws {
         guard rank >= 0, rank < worldSize, topK > 0 else {
             throw Mistral5NanoMetalError.invalidBuffer(
@@ -35,7 +33,6 @@ public final class Mistral5NanoBlockExecutor {
         self.rank = rank
         self.worldSize = worldSize
         self.topK = topK
-        self.expertBufferStore = expertBufferStore
         let resolvedContext: MetalContext
         if let context {
             resolvedContext = context
@@ -106,6 +103,7 @@ public final class Mistral5NanoBlockExecutor {
         let prefetch = Mistral5NanoExpertPrefetch()
         var moePrepared: (
             routing: Mistral5NanoRouterResult,
+            prefetch: Mistral5NanoExpertPrefetch,
             experts: Mistral5NanoPendingExperts?
         )?
         let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
@@ -120,31 +118,18 @@ public final class Mistral5NanoBlockExecutor {
                 let routing = try moeFFN.routing(
                     weights: moeWeights, shortcut: shortcut)
                 trace.record("block.route", position: position, since: routeStart)
-                if let expertBufferStore {
-                    let batch = try expertBufferStore.load(
-                        block: block.block, ids: routing.expertIDs)
-                    let experts = moeFFN.startRoutedExpertsPrivate(
-                        weights: moeWeights, routing: routing,
-                        recordBuffers: batch.buffers,
-                        waitForEvent: batch.event,
-                        eventValue: batch.eventValue, down: down,
-                        tracePosition: position)
-                    moePrepared = (routing, experts)
-                } else {
-                    let fetchStart = Date()
-                    prefetch.start(
-                        ids: routing.expertIDs, recordAt: expertRecordAt)
-                    let experts = moeFFN.startRoutedExperts(
-                        weights: moeWeights, routing: routing,
-                        records: {
-                            let records = try prefetch.wait()
-                            trace.record(
-                                "block.fetch_wait", position: position,
-                                since: fetchStart)
-                            return records
-                        }, down: down, tracePosition: position)
-                    moePrepared = (routing, experts)
-                }
+                let fetchStart = Date()
+                prefetch.start(ids: routing.expertIDs, recordAt: expertRecordAt)
+                let experts = moeFFN.startRoutedExperts(
+                    weights: moeWeights, routing: routing,
+                    records: {
+                        let records = try prefetch.wait()
+                        trace.record(
+                            "block.fetch_wait", position: position,
+                            since: fetchStart)
+                        return records
+                    }, down: down, tracePosition: position)
+                moePrepared = (routing, prefetch, experts)
             }
             let local: [Float]
             let mixerStart = Date()

@@ -156,56 +156,6 @@ public final class Mistral5NanoMoEFFN {
         return pending
     }
 
-    public func startRoutedExpertsPrivate(
-        weights: Mistral5NanoMoEFFNWeights,
-        routing: Mistral5NanoRouterResult,
-        recordBuffers: [MTLBuffer], waitForEvent: MTLSharedEvent?,
-        eventValue: UInt64, down: Mistral5NanoMoEPendingDown,
-        tracePosition: Int? = nil
-    ) -> Mistral5NanoPendingExperts {
-        let pending = Mistral5NanoPendingExperts()
-        let backgroundStart = Date()
-        let trace = Mistral5NanoDecodeTrace.shared
-        let work = Mistral5NanoExpertWork { [self] in
-            let downWaitStart = Date()
-            down.command.waitUntilCompleted()
-            if let tracePosition {
-                trace.record(
-                    "expert.down_wait", position: tracePosition,
-                    since: downWaitStart)
-            }
-            guard down.command.status == .completed else {
-                throw Mistral5NanoMetalError.commandFailed(
-                    down.command.error?.localizedDescription
-                        ?? "background MoE down command failed")
-            }
-            let latent = readFloats(
-                down.buffer,
-                count: Mistral5NanoModelGeometry.expertLatentSize)
-            let kernelStart = Date()
-            let result = try routed.routedExperts(
-                latent: latent, routing: routing, recordBuffers: recordBuffers,
-                waitForEvent: waitForEvent, eventValue: eventValue)
-            if let tracePosition {
-                trace.record(
-                    "expert.kernel", position: tracePosition,
-                    since: kernelStart)
-                trace.record(
-                    "expert.background", position: tracePosition,
-                    since: backgroundStart)
-            }
-            return result
-        }
-        DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                pending.complete(.success(try work.body()))
-            } catch {
-                pending.complete(.failure(error))
-            }
-        }
-        return pending
-    }
-
     public func local(
         ffnInput: [Float], shortcut: [Float],
         weights: Mistral5NanoMoEFFNWeights,

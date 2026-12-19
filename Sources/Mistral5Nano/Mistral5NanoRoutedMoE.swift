@@ -156,24 +156,6 @@ public final class Mistral5NanoRoutedMoE {
     }
 
 
-    public func routedExperts(
-        latent: [Float], routing: Mistral5NanoRouterResult,
-        recordBuffers: [MTLBuffer], waitForEvent: MTLSharedEvent? = nil,
-        eventValue: UInt64 = 0
-    ) throws -> [Float] {
-        let topK = Mistral5NanoModelGeometry.topKExperts
-        guard routing.expertIDs.count == topK,
-            recordBuffers.count == topK,
-            routing.weights.count == topK
-        else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "routed private experts require \(topK) ids, buffers, and weights")
-        }
-        return try experts.forwardTopK(
-            recordBuffers: recordBuffers, weights: routing.weights,
-            input: latent, waitForEvent: waitForEvent, eventValue: eventValue)
-    }
-
     public func normAndUp(
         weights: Mistral5NanoRoutedMoEWeights, latent: [Float]
     ) throws -> [Float] {
