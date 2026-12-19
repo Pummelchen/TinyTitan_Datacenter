@@ -88,3 +88,16 @@ Real sparse block 3, positions 0-7:
 
 All individual batch8 primitives are now present: GEMV, dense FFN, MoE local,
 GDP, and sparse MQA. The batch8 block executor and model forward are next.
+
+## Batch8 block executor and all-block validation
+
+`Mistral5NanoBatch8BlockExecutor` composes the batch8 GDP/sparse-MQA, dense
+FFN, and MoE stages. Reductions use four exact paired allreduces.
+
+Validation with real weights for **all 40 blocks**, eight sequential
+single-token block forwards versus one eight-token batch8 block forward:
+
+- **All 40 blocks: exact equality**
+- Covered GDP+dense, GDP+MoE, GDP+no-FFN, and sparse-MQA+MoE
+
+The batch8 model forward and prefix/state support are next.
