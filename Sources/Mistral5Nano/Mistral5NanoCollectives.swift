@@ -145,6 +145,12 @@ public final class Mistral5NanoRingCollectives: Mistral5NanoCollectives {
     private var ringProfileSeconds: [Mistral5NanoReductionPhase: Double] = [:]
     private var ringProfileCalls: [Mistral5NanoReductionPhase: Int] = [:]
     private var ringProfileBytes: [Mistral5NanoReductionPhase: Int] = [:]
+    private let skipAttentionRing =
+        ProcessInfo.processInfo.environment["TTDD_MISTRAL_SKIP_ATTN_RING"] == "1"
+    private let skipFFNRing =
+        ProcessInfo.processInfo.environment["TTDD_MISTRAL_SKIP_FFN_RING"] == "1"
+    private let skipAllGather =
+        ProcessInfo.processInfo.environment["TTDD_MISTRAL_SKIP_ALL_GATHER"] == "1"
 
     public var rank: Int { Int(transport.rank.rawValue) }
 
