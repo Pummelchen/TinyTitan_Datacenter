@@ -71,9 +71,15 @@ public enum Mistral5NanoServeCommand {
                 guard let request = try control.broadcast(request: nil) else {
                     return
                 }
-                _ = try generate(
-                    request: request, model: model, collectives: collectives,
-                    cache: cache)
+                do {
+                    _ = try generate(
+                        request: request, model: model, collectives: collectives,
+                        cache: cache)
+                } catch {
+                    FileHandle.standardError.write(Data(
+                        "MISTRAL_SERVE_WORKER_ERROR \(error)\n".utf8))
+                    throw error
+                }
             }
         }
         let tokenizer = try Mistral5NanoTokenizer(reader: reader)
@@ -88,7 +94,13 @@ public enum Mistral5NanoServeCommand {
                     options.maxContextLength)),
             readinessCheck: { true },
             chatPromptFormatter: { messages, _ in
-                try encodeChatPrompt(messages: messages)
+                do {
+                    return try encodeChatPrompt(messages: messages)
+                } catch {
+                    FileHandle.standardError.write(Data(
+                        "MISTRAL_SERVE_FORMAT_ERROR \(error)\n".utf8))
+                    throw error
+                }
             },
             applySampling: { configuration in
                 samplingBox.set(configuration)
@@ -106,6 +118,8 @@ public enum Mistral5NanoServeCommand {
                 do {
                     promptIDs = try tokenizePrompt(prompt, tokenizer: tokenizer)
                 } catch {
+                    FileHandle.standardError.write(Data(
+                        "MISTRAL_SERVE_TOKENIZE_ERROR \(error)\n".utf8))
                     throw OpenAIServerError.invalidRequest(
                         "invalid Mistral prompt")
                 }
@@ -129,6 +143,8 @@ public enum Mistral5NanoServeCommand {
                     !sampling.captureLogprobs,
                     sampling.temperature == 0 || sampling.topP == 1
                 else {
+                    FileHandle.standardError.write(Data(
+                        "MISTRAL_SERVE_SAMPLING_UNSUPPORTED temp=\(sampling.temperature) topP=\(sampling.topP) topK=\(sampling.topK) minP=\(sampling.minP) presence=\(sampling.presencePenalty) repetition=\(sampling.repetitionPenalty) frequency=\(sampling.frequencyPenalty) bias=\(sampling.logitBias.count) capture=\(sampling.captureLogprobs)\n".utf8))
                     throw OpenAIServerError.invalidRequest(
                         "Mistral 5 Nano serving supports greedy/temperature/top-k/seed sampling only")
                 }
@@ -137,10 +153,17 @@ public enum Mistral5NanoServeCommand {
                     temperature: sampling.temperature,
                     topK: sampling.topK > 0 ? sampling.topK : nil,
                     seed: sampling.seed, eosID: tokenizer.eosID)
-                _ = try control.broadcast(request: request)
-                let output = try generate(
-                    request: request, model: model, collectives: collectives,
-                    cache: cache)
+                let output: (tokens: [Int], stopped: Bool)
+                do {
+                    _ = try control.broadcast(request: request)
+                    output = try generate(
+                        request: request, model: model, collectives: collectives,
+                        cache: cache)
+                } catch {
+                    FileHandle.standardError.write(Data(
+                        "MISTRAL_SERVE_GENERATE_ERROR \(error)\n".utf8))
+                    throw error
+                }
                 var emitted = ""
                 var full = ""
                 for token in output.tokens {
