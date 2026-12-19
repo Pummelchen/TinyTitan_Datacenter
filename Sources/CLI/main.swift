@@ -386,6 +386,8 @@ struct CLI {
             }
         case "bench-ring":
             do {
+                AppleSiliconThreading.configureProcessThreading()
+                AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 1)
                 let options = try parseRingBenchmarkOptions(Array(args.dropFirst()))
                 let report = try TB4NetRingBenchmark.run(
                     configuration: TB4NetRingBenchmarkConfiguration(

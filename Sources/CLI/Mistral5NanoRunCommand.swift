@@ -26,6 +26,8 @@ public struct Mistral5NanoRunReport: Codable, Sendable {
 
 public enum Mistral5NanoRunCommand {
     public static func run(arguments: [String]) throws {
+        AppleSiliconThreading.configureProcessThreading()
+        AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 1)
         var rankValue: UInt8?
         var packageRoot: String?
         var prompt: String?
