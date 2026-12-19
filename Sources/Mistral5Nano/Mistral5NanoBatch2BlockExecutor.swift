@@ -76,7 +76,6 @@ public final class Mistral5NanoBatch2BlockExecutor {
         recordAtA: @escaping Mistral5NanoExpertRecordProvider,
         recordAtB: @escaping Mistral5NanoExpertRecordProvider
     ) throws -> Data {
-        let hidden = Mistral5NanoModelGeometry.hiddenSize
         guard weights.block == block.block,
             collectives.rank == rank, collectives.worldSize == worldSize
         else {
