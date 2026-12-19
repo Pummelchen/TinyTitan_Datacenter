@@ -38,3 +38,30 @@ second forward pass/batch and the current paired prototype verifies two
 A real draft model or an MTP-style head would be required. MTP is already
 dropped (all K=1/2/3 configurations were slower). No speculative implementation
 was added.
+
+## Multi-token draft simulation
+
+A prompt-lookup match can draft more than one token. Simulating sequential
+speculation against the 64-token target (greedy), with draft length K and
+target calls counted per verification batch:
+
+| n | K | Target calls / 64 tokens | Tokens accepted | Draft batches |
+|---:|---:|---:|---:|---:|
+| 1 | 2 | 57 | 15 | 14 |
+| 1 | 4 | 54 | 15 | 11 |
+| 1 | 8 | **53** | 15 | 10 |
+| 2 | 2 | 59 | 12 | 10 |
+| 2 | 4 | 57 | 12 | 8 |
+| 2 | 8 | 56 | 12 | 7 |
+| 3 | 2 | 60 | 9 | 8 |
+| 4 | 2 | 61 | 7 | 6 |
+| 5 | 2 | 61 | 6 | 4 |
+
+The best case is n=1, K=8: 53 target calls instead of 64, a 17% call reduction
+**only if verifying a draft batch costs the same as one target token**. A real
+shared-sequence verification computes K+1 positions and pays extra attention/
+expert work; paired MoE expert overlap is only ~32%, so this cannot be assumed.
+No speculative implementation was added.
+
+Next requirement: a real draft model/head with materially higher acceptance, or
+a two-token verification kernel whose measured cost is below the saved calls.
