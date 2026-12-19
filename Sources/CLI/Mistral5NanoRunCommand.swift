@@ -108,6 +108,7 @@ public enum Mistral5NanoRunCommand {
         var batch4Check = false
         var mtpSpeculate = false
         var mtpSpeculate3 = false
+        var batch4Speculate = false
         var index = 0
         while index < arguments.count {
             let option = arguments[index]
@@ -203,6 +204,12 @@ public enum Mistral5NanoRunCommand {
                         option, "expected 1")
                 }
                 batch4Check = true
+            case "--batch4-speculate":
+                guard value == "1" else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        option, "expected 1 (batch4 K=3)")
+                }
+                batch4Speculate = true
             case "--mtp-speculate":
                 switch value {
                 case "1": mtpSpeculate = true
@@ -233,14 +240,14 @@ public enum Mistral5NanoRunCommand {
         if pairedRequests {
             guard temperature == 0, auditSeedPosition == nil, requestCount == 1,
                 mtpEvalDrafts == 0, !batch2Check, !batch4Check, !batch2Bench,
-                !mtpSpeculate, !mtpSpeculate3
+                !mtpSpeculate, !mtpSpeculate3, !batch4Speculate
             else {
                 throw RunModelCLIError.invalidOptionValue(
                     "--paired-requests",
                     "paired mode supports one greedy request only and no MTP eval")
             }
         }
-        if mtpSpeculate || mtpSpeculate3 {
+        if mtpSpeculate || mtpSpeculate3 || batch4Speculate {
             guard temperature == 0, auditSeedPosition == nil, requestCount == 1,
                 mtpEvalDrafts == 0, !pairedRequests, !batch2Check,
                 !batch4Check, !batch2Bench
@@ -260,7 +267,8 @@ public enum Mistral5NanoRunCommand {
         if batch2Bench {
             guard temperature == 0, auditSeedPosition == nil, requestCount == 1,
                 mtpEvalDrafts == 0, !pairedRequests, !batch2Check,
-                !batch4Check, !mtpSpeculate, !mtpSpeculate3
+                !batch4Check, !mtpSpeculate, !mtpSpeculate3,
+                !batch4Speculate
             else {
                 throw RunModelCLIError.invalidOptionValue(
                     "--batch2-bench", "batch2 bench supports one greedy request only")
@@ -278,7 +286,7 @@ public enum Mistral5NanoRunCommand {
         else {
             throw RunModelCLIError.invalidOptionValue(
                 "run-mistral",
-                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds] [--temperature F] [--top-k N] [--reasoning-effort low|high|max] [--seed N] [--audit-seed-position N] [--repeat-requests N] [--paired-requests 2] [--mtp-eval 1..3] [--batch2-check 1] [--batch4-check 1] [--mtp-speculate 1]")
+                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds] [--temperature F] [--top-k N] [--reasoning-effort low|high|max] [--seed N] [--audit-seed-position N] [--repeat-requests N] [--paired-requests 2] [--mtp-eval 1..3] [--batch2-check 1] [--batch4-check 1] [--mtp-speculate 1] [--batch4-speculate 1]")
         }
 
         let reader = try Mistral5NanoPackageReader(
@@ -400,7 +408,7 @@ public enum Mistral5NanoRunCommand {
         let collectives = Mistral5NanoRingCollectives(transport: ring)
         let context = try MetalContext()
         var model: Mistral5NanoModel!
-        if !mtpSpeculate && !mtpSpeculate3 {
+        if !mtpSpeculate && !mtpSpeculate3 && !batch4Speculate {
             model = try Mistral5NanoModel(
                 blocks: geometry.blocks,
                 weights: blockWeights,
@@ -526,6 +534,185 @@ public enum Mistral5NanoRunCommand {
                     ? Double(tokens.count) / singleGreedy : 0,
                 batchTokensPerSecond: batchPair > 0
                     ? Double(measuredTokens) / batchPair : 0)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            print(String(decoding: try encoder.encode(report), as: UTF8.self))
+            return
+        }
+        if batch4Speculate {
+            let batchModel = try Mistral5NanoBatch4Model(
+                blocks: geometry.blocks, weights: weights,
+                topLevel: topLevel, collectives: collectives,
+                context: context,
+                expertRecordAt: { block, expert in
+                    try expertCache.record(block: block, expert: expert)
+                })
+            let mtpWeights = try Mistral5NanoMTPLoader(reader: reader).load()
+            let mtpCache = Mistral5NanoExpertRecordCache(capacityPerBlock: 4) {
+                _, expert in
+                try reader.readExpertRecord(kind: .mtp, block: 0, expert: expert)
+            }
+            let mtpBlock = try Mistral5NanoMTPBlock(rank: Int(rank.rawValue))
+            let lmHead = try Mistral5NanoLMHead(context: context)
+            let promptCount = promptTokens.count
+            var promptHiddens: [[Float]] = []
+            var lastLogits: [Float] = []
+            for token in promptTokens {
+                let result = try batchModel.forwardSingleTokenWithHidden(token: token)
+                promptHiddens.append(result.hidden)
+                lastLogits = result.logits
+            }
+            var bonus = try collectives.globalArgmax(localLogits: lastLogits)
+            for index in 0..<(promptCount - 1) {
+                _ = try mtpBlock.forward(
+                    embedding: try batchModel.fullEmbeddingForToken(
+                        promptTokens[index + 1]),
+                    hidden: promptHiddens[index], position: index,
+                    weights: mtpWeights, collectives: collectives,
+                    expertRecordAt: { expert in
+                        try mtpCache.record(block: 0, expert: expert)
+                    })
+            }
+            var lastHidden = promptHiddens[promptCount - 1]
+            var position = promptCount
+            var generated: [Int] = []
+            var accepted = 0
+            var rejected = 0
+            var targetSeconds = 0.0
+            var proposalSeconds = 0.0
+            var prefixSeconds = 0.0
+            var snapshotSeconds = 0.0
+            var rollbackSeconds = 0.0
+            func draftToken(_ hidden: [Float]) throws -> Int {
+                try collectives.globalArgmax(
+                    localLogits: try lmHead.localLogits(
+                        hidden: hidden, weights: topLevel.lmHead))
+            }
+            func proposedDrafts() throws -> (d: [Int], snapshot: Mistral5NanoMTPBlockSnapshot) {
+                let h1 = try mtpBlock.forward(
+                    embedding: try batchModel.fullEmbeddingForToken(bonus),
+                    hidden: lastHidden, position: position - 1,
+                    weights: mtpWeights, collectives: collectives,
+                    expertRecordAt: { expert in
+                        try mtpCache.record(block: 0, expert: expert)
+                    })
+                let d1 = try draftToken(h1)
+                let snapshot = try mtpBlock.snapshotAllVisibleState()
+                let h2 = try mtpBlock.forward(
+                    embedding: try batchModel.fullEmbeddingForToken(d1),
+                    hidden: h1, position: position,
+                    weights: mtpWeights, collectives: collectives,
+                    expertRecordAt: { expert in
+                        try mtpCache.record(block: 0, expert: expert)
+                    })
+                let d2 = try draftToken(h2)
+                let h3 = try mtpBlock.forward(
+                    embedding: try batchModel.fullEmbeddingForToken(d2),
+                    hidden: h2, position: position + 1,
+                    weights: mtpWeights, collectives: collectives,
+                    expertRecordAt: { expert in
+                        try mtpCache.record(block: 0, expert: expert)
+                    })
+                let d3 = try draftToken(h3)
+                return ([d1, d2, d3], snapshot)
+            }
+            let decodeStart = Date()
+            while generated.count < maxTokens {
+                let proposalStart = Date()
+                let proposed = try proposedDrafts()
+                let drafts = proposed.d
+                proposalSeconds += Date().timeIntervalSince(proposalStart)
+                let snapStart = Date()
+                let targetSnapshot = try batchModel.snapshotState()
+                snapshotSeconds += Date().timeIntervalSince(snapStart)
+                let targetStart = Date()
+                let target = try batchModel.forwardFourTokens(
+                    [bonus, drafts[0], drafts[1], drafts[2]])
+                let targetArg = try (0..<4).map {
+                    try collectives.globalArgmax(
+                        localLogits: target.logits[$0])
+                }
+                targetSeconds += Date().timeIntervalSince(targetStart)
+                var acceptedCount = 0
+                while acceptedCount < 3,
+                    targetArg[acceptedCount] == drafts[acceptedCount]
+                {
+                    acceptedCount += 1
+                }
+                accepted += acceptedCount
+                rejected += (3 - acceptedCount)
+                for token in [bonus, drafts[0], drafts[1], drafts[2]]
+                    .prefix(acceptedCount + 1)
+                    where generated.count < maxTokens
+                {
+                    generated.append(token)
+                }
+                let mtpRestoreStart = Date()
+                try mtpBlock.restoreAllVisibleState(proposed.snapshot)
+                prefixSeconds += Date().timeIntervalSince(mtpRestoreStart)
+                let replayTokens = [bonus, drafts[0], drafts[1], drafts[2]]
+                    .prefix(acceptedCount + 1)
+                var replayedHiddens: [[Float]] = []
+                if acceptedCount < 3 {
+                    let rollbackStart = Date()
+                    try batchModel.restoreState(targetSnapshot)
+                    for token in replayTokens {
+                        let result = try batchModel.forwardSingleTokenWithHidden(
+                            token: token)
+                        replayedHiddens.append(result.hidden)
+                        lastLogits = result.logits
+                    }
+                    lastHidden = replayedHiddens.last ?? target.hidden[acceptedCount]
+                    bonus = try collectives.globalArgmax(localLogits: lastLogits)
+                    position += acceptedCount + 1
+                    // Add accepted MTP prefix positions P..P+a-1.
+                    let prefixStart = Date()
+                    if acceptedCount > 0 {
+                        for offset in 0..<acceptedCount {
+                            _ = try mtpBlock.forward(
+                                embedding: try batchModel.fullEmbeddingForToken(
+                                    drafts[offset]),
+                                hidden: replayedHiddens[offset],
+                                position: position - acceptedCount - 1 + offset,
+                                weights: mtpWeights, collectives: collectives,
+                                expertRecordAt: { expert in
+                                    try mtpCache.record(block: 0, expert: expert)
+                                })
+                        }
+                    }
+                    prefixSeconds += Date().timeIntervalSince(prefixStart)
+                    rollbackSeconds += Date().timeIntervalSince(rollbackStart)
+                } else {
+                    lastHidden = target.hidden[3]
+                    bonus = targetArg[3]
+                    position += 4
+                    let prefixStart = Date()
+                    for offset in 0..<3 {
+                        _ = try mtpBlock.forward(
+                            embedding: try batchModel.fullEmbeddingForToken(
+                                drafts[offset]),
+                            hidden: target.hidden[offset],
+                            position: position - 4 + offset,
+                            weights: mtpWeights, collectives: collectives,
+                            expertRecordAt: { expert in
+                                try mtpCache.record(block: 0, expert: expert)
+                            })
+                    }
+                    prefixSeconds += Date().timeIntervalSince(prefixStart)
+                }
+            }
+            let decodeSeconds = Date().timeIntervalSince(decodeStart)
+            let report = Mistral5NanoSpeculativeReport(
+                rank: Int(rank.rawValue), promptTokens: promptCount,
+                generatedTokenIDs: generated, decodeSeconds: decodeSeconds,
+                decodeTokensPerSecond: decodeSeconds > 0
+                    ? Double(generated.count) / decodeSeconds : 0,
+                acceptedDrafts: accepted, rejectedDrafts: rejected,
+                targetPairSeconds: targetSeconds,
+                mtpProposalSeconds: proposalSeconds,
+                mtpPrefixUpdateSeconds: prefixSeconds,
+                snapshotSeconds: snapshotSeconds,
+                rollbackReplaySeconds: rollbackSeconds)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             print(String(decoding: try encoder.encode(report), as: UTF8.self))
