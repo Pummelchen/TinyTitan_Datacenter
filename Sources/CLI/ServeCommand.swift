@@ -8,6 +8,17 @@ public enum ServeEngine: String, Equatable, Sendable {
     case mistral
 }
 
+/// Mistral serving paths. The previous single-stream path is the default; the
+/// eight-parallel scheduler is opt-in so the two behaviors cannot be confused.
+public enum MistralServingPath: String, Equatable, Sendable {
+    /// Previous single-stream serving path: one active request at a time,
+    /// sequenceCount 1, single-token decode.
+    case singleStream = "single-stream"
+    /// New batched server: coalesce up to 8 concurrent requests and decode all
+    /// active sequences together.
+    case parallelEight = "parallel-eight"
+}
+
 public enum ANEPrefillBatchMode: String, Equatable, Sendable {
     case off
     case shared
@@ -16,6 +27,8 @@ public enum ANEPrefillBatchMode: String, Equatable, Sendable {
 
 public struct ServeOptions: Equatable, Sendable {
     public let engine: ServeEngine
+    /// Only meaningful when `engine == .mistral`.
+    public let mistralServingPath: MistralServingPath
     public let rank: Rank
     public let packagesDirectory: URL
     public let tokenizerPath: URL
@@ -40,6 +53,7 @@ public struct ServeOptions: Equatable, Sendable {
 
     public static func parse(_ args: [String]) throws -> ServeOptions {
         var engine: ServeEngine = .qwen
+        var mistralServingPath: MistralServingPath = .singleStream
         var rank: Rank?
         var packages: String?
         var tokenizer: String?
@@ -69,6 +83,17 @@ public struct ServeOptions: Equatable, Sendable {
                         arg, "expected qwen or mistral")
                 }
                 engine = parsed
+            case "--mistral-serving":
+                let v = try nextValue().lowercased()
+                switch v {
+                case "single-stream", "single":
+                    mistralServingPath = .singleStream
+                case "parallel-eight", "parallel":
+                    mistralServingPath = .parallelEight
+                default:
+                    throw RunModelCLIError.invalidOptionValue(
+                        arg, "expected single-stream or parallel-eight")
+                }
             case "--rank":
                 let v = try nextValue()
                 guard let raw = UInt8(v), let r = Rank(rawValue: raw) else {
@@ -142,6 +167,7 @@ public struct ServeOptions: Equatable, Sendable {
             ?? pkgURL.appendingPathComponent("tokenizer", isDirectory: true)
         return ServeOptions(
             engine: engine,
+            mistralServingPath: mistralServingPath,
             rank: rank,
             packagesDirectory: pkgURL,
             tokenizerPath: tokURL,

@@ -154,6 +154,11 @@ public enum Mistral5NanoServeCommand {
     private static let chatPrefix = "MISTRAL_CHAT_WIRE_V1:"
 
     public static func run(options: ServeOptions) async throws {
+        let servingPath = options.mistralServingPath
+        let pathLabel = servingPath == .parallelEight
+            ? "eight-parallel sessions (new batch scheduler)" : "single-stream peak (default; previous path)"
+        FileHandle.standardError.write(Data(
+            "TTDD Mistral 5 Nano serving path: \(pathLabel)\n".utf8))
         if ProcessInfo.processInfo.environment[
             "MISTRAL5NANO_MMAP_WEIGHTS"] == nil
         {
@@ -189,10 +194,11 @@ public enum Mistral5NanoServeCommand {
         defer { ring.close() }
         let collectives = Mistral5NanoRingCollectives(transport: ring)
         let context = try MetalContext()
+        let sequenceCount = servingPath == .parallelEight ? 8 : 1
         let model = try Mistral5NanoBatch64Model(
             blocks: geometry.blocks, weights: blockWeights,
             topLevel: topLevel, collectives: collectives,
-            sequenceCount: 8, context: context,
+            sequenceCount: sequenceCount, context: context,
             expertRecordAt: { block, expert in
                 try cache.record(block: block, expert: expert)
             }, resetExpertCache: { cache.clear() })
@@ -205,9 +211,15 @@ public enum Mistral5NanoServeCommand {
                     return
                 }
                 do {
-                    _ = try generateBatch(
-                        request: request, model: model,
-                        collectives: collectives, cache: cache)
+                    if servingPath == .parallelEight {
+                        _ = try generateBatch(
+                            request: request, model: model,
+                            collectives: collectives, cache: cache)
+                    } else {
+                        _ = try generateSingle(
+                            request: request, model: model,
+                            collectives: collectives, cache: cache)
+                    }
                 } catch {
                     FileHandle.standardError.write(Data(
                         "MISTRAL_SERVE_WORKER_ERROR \(error)\n".utf8))
@@ -216,10 +228,14 @@ public enum Mistral5NanoServeCommand {
             }
         }
         let tokenizer = try Mistral5NanoTokenizer(reader: reader)
-        let scheduler = MistralServeScheduler(
-            model: model, collectives: collectives, cache: cache,
-            control: control)
-        scheduler.start()
+        var scheduler: MistralServeScheduler?
+        if servingPath == .parallelEight {
+            let parallelScheduler = MistralServeScheduler(
+                model: model, collectives: collectives, cache: cache,
+                control: control)
+            parallelScheduler.start()
+            scheduler = parallelScheduler
+        }
         let router = OpenAIClusterRouter(
             modelID: "mistral-5-nano",
             modelCapabilities: OpenAIModelCapabilities(
@@ -288,9 +304,22 @@ public enum Mistral5NanoServeCommand {
                     temperature: sampling.temperature,
                     topK: sampling.topK > 0 ? sampling.topK : nil,
                     seed: sampling.seed)
-                let output = try scheduler.submit(
-                    prompt: promptIDs, maxTokens: limit,
-                    sampling: serviceSampling, eosID: tokenizer.eosID)
+                let output: (tokens: [Int], stopped: Bool)
+                if let scheduler {
+                    output = try scheduler.submit(
+                        prompt: promptIDs, maxTokens: limit,
+                        sampling: serviceSampling, eosID: tokenizer.eosID)
+                } else {
+                    let request = Mistral5NanoServeRequest(
+                        requestID: 1, prompts: [promptIDs], maxTokens: limit,
+                        temperature: sampling.temperature,
+                        topK: sampling.topK > 0 ? sampling.topK : nil,
+                        seed: sampling.seed, eosID: tokenizer.eosID)
+                    _ = try control.broadcast(request: request)
+                    output = try generateSingle(
+                        request: request, model: model,
+                        collectives: collectives, cache: cache)
+                }
                 if ProcessInfo.processInfo.environment[
                     "MISTRAL_SERVE_TRACE_TOKENS"] == "1"
                 {
@@ -335,14 +364,14 @@ public enum Mistral5NanoServeCommand {
                     completionTokens: output.tokens.count,
                     finishReason: output.stopped ? .stop : .length)
             })
-        router.serializeGeneration = false
+        router.serializeGeneration = servingPath != .parallelEight
         router.countPromptTokens = { prompt in
             (try? tokenizePrompt(prompt, tokenizer: tokenizer))?.count ?? 0
         }
         let server = try OpenAIHTTPServer(
             host: options.host, port: options.port, router: router)
         print(
-            "TTDD Mistral 5 Nano server listening on http://\(options.host):\(server.port)")
+            "TTDD Mistral 5 Nano server listening on http://\(options.host):\(server.port) [\(pathLabel)]")
         fflush(stdout)
         try server.acceptConnections()
     }
@@ -396,6 +425,58 @@ public enum Mistral5NanoServeCommand {
                 messages: messages, reasoningEffort: "high")
         }
         return tokenizer.encode(prompt, bos: true)
+    }
+
+    /// Previous single-stream serving path (default): one request, sequence 0,
+    /// single-token forward, no batching. This is intentionally kept separate
+    /// from the eight-parallel scheduler path.
+    static func generateSingle(
+        request: Mistral5NanoServeRequest,
+        model: Mistral5NanoBatch64Model,
+        collectives: Mistral5NanoCollectives,
+        cache: Mistral5NanoExpertRecordCache
+    ) throws -> (tokens: [Int], stopped: Bool) {
+        guard let prompt = request.prompts.first, !prompt.isEmpty else {
+            throw MistralServeError.unsupported("empty single-stream prompt")
+        }
+        model.reset()
+        cache.clear()
+        defer {
+            model.reset()
+            cache.clear()
+        }
+        let maximum = min(
+            request.maxTokens[0],
+            max(0, Mistral5NanoModelGeometry.contextLength - prompt.count))
+        guard maximum > 0 else {
+            throw MistralServeError.unsupported("single-stream context exceeded")
+        }
+        var logits = try model.prefill(sequence: 0, tokens: prompt).logits
+        var generated: [Int] = []
+        var stopped = false
+        let sampling = request.samplings[0]
+        for step in 0..<maximum {
+            let token: Int
+            if sampling.temperature == 0 {
+                token = try collectives.globalArgmax(localLogits: logits)
+            } else {
+                let all = try collectives.allGatherLogits(logits)
+                token = try Mistral5NanoSampler.sample(
+                    logits: all, temperature: sampling.temperature,
+                    topK: sampling.topK,
+                    seed: sampling.seed &+ UInt64(step))
+            }
+            if token == request.eosID {
+                stopped = true
+                break
+            }
+            generated.append(token)
+            if step + 1 < maximum {
+                logits = try model.forwardSingleTokenWithHidden(
+                    token: token, sequence: 0).logits
+            }
+        }
+        return (generated, stopped)
     }
 
     static func generateBatch(
