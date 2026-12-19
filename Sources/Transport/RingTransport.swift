@@ -45,6 +45,12 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     private let bLocalFP16: UnsafeMutablePointer<Float16>
     private let bAcc0: UnsafeMutablePointer<Float>
     private let bAcc1: UnsafeMutablePointer<Float>
+    private let bPrevB: UnsafeMutableRawPointer
+    private let bNextB: UnsafeMutableRawPointer
+    private let bOppB: UnsafeMutableRawPointer
+    private let bLocalFP16B: UnsafeMutablePointer<Float16>
+    private let bAcc2: UnsafeMutablePointer<Float>
+    private let bAcc3: UnsafeMutablePointer<Float>
     private var sequenceID: UInt64 = 1
     private let useFP32Wire: Bool
     private static let inlinePayloadLimit = 8_832 - WireFrameHeader.byteCount
@@ -76,6 +82,12 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         self.bLocalFP16 = UnsafeMutablePointer<Float16>.allocate(capacity: 2560 * 64)
         self.bAcc0 = UnsafeMutablePointer<Float>.allocate(capacity: 2560 * 64)
         self.bAcc1 = UnsafeMutablePointer<Float>.allocate(capacity: 2560 * 64)
+        self.bPrevB = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
+        self.bNextB = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
+        self.bOppB = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
+        self.bLocalFP16B = UnsafeMutablePointer<Float16>.allocate(capacity: 2560 * 64)
+        self.bAcc2 = UnsafeMutablePointer<Float>.allocate(capacity: 2560 * 64)
+        self.bAcc3 = UnsafeMutablePointer<Float>.allocate(capacity: 2560 * 64)
     }
 
     public func dumpPhaseTiming() {
@@ -102,6 +114,12 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         bLocalFP16.deallocate()
         bAcc0.deallocate()
         bAcc1.deallocate()
+        bPrevB.deallocate()
+        bNextB.deallocate()
+        bOppB.deallocate()
+        bLocalFP16B.deallocate()
+        bAcc2.deallocate()
+        bAcc3.deallocate()
     }
 
     public func close() {
@@ -257,6 +275,141 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         guard bytes >= 0, bytes <= capacity else {
             throw TransportError.bufferCapacityExceeded(required: bytes, capacity: capacity)
         }
+    }
+
+    /// Two independent inline allreduces interleaved in one two-hop exchange.
+    /// This is a batched-transport prototype: each payload stays below the
+    /// inline limit, unlike concatenating both payloads into one bulk message.
+    public func allReduceFP32Pair(
+        inPlaceA ptrA: UnsafeMutablePointer<Float>,
+        inPlaceB ptrB: UnsafeMutablePointer<Float>,
+        count: Int,
+        layer: UInt8 = 0xFF,
+        causalPhaseFlags: UInt8 = CausalEventFlags.ringPhaseAttn
+    ) throws {
+        guard count > 0 else { throw TransportError.invalidElementCount(count) }
+        let fp16Bytes = count * MemoryLayout<Float16>.size
+        guard fp16Bytes <= Self.inlinePayloadLimit else {
+            throw TransportError.bufferCapacityExceeded(
+                required: fp16Bytes, capacity: Self.inlinePayloadLimit)
+        }
+        let width = vImagePixelCount(count)
+        var srcA = vImage_Buffer(
+            data: ptrA, height: 1, width: width, rowBytes: count * 4)
+        var srcB = vImage_Buffer(
+            data: ptrB, height: 1, width: width, rowBytes: count * 4)
+        var dst16A = vImage_Buffer(
+            data: bLocalFP16, height: 1, width: width, rowBytes: fp16Bytes)
+        var dst16B = vImage_Buffer(
+            data: bLocalFP16B, height: 1, width: width, rowBytes: fp16Bytes)
+        vImageConvert_PlanarFtoPlanar16F(&srcA, &dst16A, vImage_Flags(kvImageNoFlags))
+        vImageConvert_PlanarFtoPlanar16F(&srcB, &dst16B, vImage_Flags(kvImageNoFlags))
+        let seqA0 = nextSeq()
+        let seqB0 = nextSeq()
+        let seqA1 = nextSeq()
+        let seqB1 = nextSeq()
+        func header(seq: UInt64, hop: UInt8) -> WireFrameHeader {
+            WireFrameHeader(
+                messageType: .allReduce, senderRank: rank, hopIndex: hop,
+                layer: layer, payloadLength: UInt32(fp16Bytes),
+                sequenceID: seq, clusterDigestPrefix: digestPrefix)
+        }
+        let a0 = UnsafeRawPointer(bLocalFP16)
+        let b0 = UnsafeRawPointer(bLocalFP16B)
+        for (sock, seqA, seqB) in [
+            (sockNext, seqA0, seqB0), (sockPrev, seqA0, seqB0)
+        ] {
+            try sock.sendFrame(header: header(seq: seqA, hop: 0), payload: a0)
+            try sock.sendFrame(header: header(seq: seqB, hop: 0), payload: b0)
+        }
+        let prev = (rank.rawValue + 3) & 3
+        let next = (rank.rawValue + 1) & 3
+        _ = try sockPrev.recvFrame(
+            expectedType: .allReduce, expectedSequenceID: seqA0,
+            expectedDigestPrefix: digestPrefix, expectedLayer: layer,
+            expectedHop: 0, expectedLength: UInt32(fp16Bytes),
+            payloadBuffer: bPrev, expectedSenderRank: prev)
+        _ = try sockPrev.recvFrame(
+            expectedType: .allReduce, expectedSequenceID: seqB0,
+            expectedDigestPrefix: digestPrefix, expectedLayer: layer,
+            expectedHop: 0, expectedLength: UInt32(fp16Bytes),
+            payloadBuffer: bPrevB, expectedSenderRank: prev)
+        _ = try sockNext.recvFrame(
+            expectedType: .allReduce, expectedSequenceID: seqA0,
+            expectedDigestPrefix: digestPrefix, expectedLayer: layer,
+            expectedHop: 0, expectedLength: UInt32(fp16Bytes),
+            payloadBuffer: bNext, expectedSenderRank: next)
+        _ = try sockNext.recvFrame(
+            expectedType: .allReduce, expectedSequenceID: seqB0,
+            expectedDigestPrefix: digestPrefix, expectedLayer: layer,
+            expectedHop: 0, expectedLength: UInt32(fp16Bytes),
+            payloadBuffer: bNextB, expectedSenderRank: next)
+        try sockNext.sendFrame(header: header(seq: seqA1, hop: 1), payload: UnsafeRawPointer(bPrev))
+        try sockNext.sendFrame(header: header(seq: seqB1, hop: 1), payload: UnsafeRawPointer(bPrevB))
+        _ = try sockPrev.recvFrame(
+            expectedType: .allReduce, expectedSequenceID: seqA1,
+            expectedDigestPrefix: digestPrefix, expectedLayer: layer,
+            expectedHop: 1, expectedLength: UInt32(fp16Bytes),
+            payloadBuffer: bOpp, expectedSenderRank: prev)
+        _ = try sockPrev.recvFrame(
+            expectedType: .allReduce, expectedSequenceID: seqB1,
+            expectedDigestPrefix: digestPrefix, expectedLayer: layer,
+            expectedHop: 1, expectedLength: UInt32(fp16Bytes),
+            payloadBuffer: bOppB, expectedSenderRank: prev)
+
+        func decode(
+            self16: UnsafeRawPointer, prev: UnsafeRawPointer,
+            prev2: UnsafeRawPointer, next: UnsafeRawPointer,
+            out: UnsafeMutablePointer<Float>
+        ) throws {
+            var srcSelf = vImage_Buffer(
+                data: UnsafeMutableRawPointer(mutating: self16), height: 1,
+                width: width, rowBytes: fp16Bytes)
+            var srcPrev = vImage_Buffer(
+                data: UnsafeMutableRawPointer(mutating: prev), height: 1,
+                width: width, rowBytes: fp16Bytes)
+            var srcPrev2 = vImage_Buffer(
+                data: UnsafeMutableRawPointer(mutating: prev2), height: 1,
+                width: width, rowBytes: fp16Bytes)
+            var srcNext = vImage_Buffer(
+                data: UnsafeMutableRawPointer(mutating: next), height: 1,
+                width: width, rowBytes: fp16Bytes)
+            var d0 = vImage_Buffer(
+                data: bAcc0, height: 1, width: width, rowBytes: count * 4)
+            var d1 = vImage_Buffer(
+                data: bAcc1, height: 1, width: width, rowBytes: count * 4)
+            var d2 = vImage_Buffer(
+                data: bAcc2, height: 1, width: width, rowBytes: count * 4)
+            var d3 = vImage_Buffer(
+                data: bAcc3, height: 1, width: width, rowBytes: count * 4)
+            vImageConvert_Planar16FtoPlanarF(&srcSelf, &d0, vImage_Flags(kvImageNoFlags))
+            vImageConvert_Planar16FtoPlanarF(&srcPrev, &d1, vImage_Flags(kvImageNoFlags))
+            vImageConvert_Planar16FtoPlanarF(&srcPrev2, &d2, vImage_Flags(kvImageNoFlags))
+            vImageConvert_Planar16FtoPlanarF(&srcNext, &d3, vImage_Flags(kvImageNoFlags))
+            let (p0, p1, p2, p3): (UnsafePointer<Float>, UnsafePointer<Float>, UnsafePointer<Float>, UnsafePointer<Float>)
+            switch rank.rawValue {
+            case 0: (p0, p1, p2, p3) = (bAcc0, bAcc3, bAcc2, bAcc1)
+            case 1: (p0, p1, p2, p3) = (bAcc1, bAcc0, bAcc3, bAcc2)
+            case 2: (p0, p1, p2, p3) = (bAcc2, bAcc1, bAcc0, bAcc3)
+            default: (p0, p1, p2, p3) = (bAcc3, bAcc2, bAcc1, bAcc0)
+            }
+            var nonFinite = false
+            for i in 0..<count {
+                let v = (p0[i] + p1[i]) + (p2[i] + p3[i])
+                out[i] = v
+                if !v.isFinite { nonFinite = true }
+            }
+            if nonFinite {
+                throw TransportError.ioFailed(
+                    operation: "allReduceFP32Pair.nonFinite", errno: EINVAL)
+            }
+        }
+        try decode(
+            self16: a0, prev: UnsafeRawPointer(bPrev),
+            prev2: UnsafeRawPointer(bNext), next: UnsafeRawPointer(bOpp), out: ptrA)
+        try decode(
+            self16: b0, prev: UnsafeRawPointer(bPrevB),
+            prev2: UnsafeRawPointer(bNextB), next: UnsafeRawPointer(bOppB), out: ptrB)
     }
 
     /// Unidirectional 3-step rotating allreduce. Each step sends one frame to
