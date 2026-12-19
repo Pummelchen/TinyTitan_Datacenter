@@ -7,6 +7,17 @@ import Package
 import TB4Net
 import Transport
 
+public struct Mistral5NanoBatch2BenchReport: Codable, Sendable {
+    public let rank: Int
+    public let tokens: Int
+    public let singleGreedySeconds: Double
+    public let singleGreedyWithHiddenSeconds: Double
+    public let batchPairSeconds: Double
+    public let batchPairWithHiddenSeconds: Double
+    public let singleTokensPerSecond: Double
+    public let batchTokensPerSecond: Double
+}
+
 public struct Mistral5NanoSpeculativeReport: Codable, Sendable {
     public let rank: Int
     public let promptTokens: Int
@@ -84,6 +95,7 @@ public enum Mistral5NanoRunCommand {
         var pairedRequests = false
         var mtpEvalDrafts = 0
         var batch2Check = false
+        var batch2Bench = false
         var mtpSpeculate = false
         var mtpSpeculate3 = false
         var index = 0
@@ -169,6 +181,12 @@ public enum Mistral5NanoRunCommand {
                         option, "expected 1")
                 }
                 batch2Check = true
+            case "--batch2-bench":
+                guard value == "1" else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        option, "expected 1")
+                }
+                batch2Bench = true
             case "--mtp-speculate":
                 switch value {
                 case "1": mtpSpeculate = true
@@ -198,7 +216,8 @@ public enum Mistral5NanoRunCommand {
         }
         if pairedRequests {
             guard temperature == 0, auditSeedPosition == nil, requestCount == 1,
-                mtpEvalDrafts == 0, !batch2Check, !mtpSpeculate, !mtpSpeculate3
+                mtpEvalDrafts == 0, !batch2Check, !batch2Bench, !mtpSpeculate,
+                !mtpSpeculate3
             else {
                 throw RunModelCLIError.invalidOptionValue(
                     "--paired-requests",
@@ -207,7 +226,7 @@ public enum Mistral5NanoRunCommand {
         }
         if mtpSpeculate || mtpSpeculate3 {
             guard temperature == 0, auditSeedPosition == nil, requestCount == 1,
-                mtpEvalDrafts == 0, !pairedRequests, !batch2Check
+                mtpEvalDrafts == 0, !pairedRequests, !batch2Check, !batch2Bench
             else {
                 throw RunModelCLIError.invalidOptionValue(
                     "--mtp-speculate", "speculation supports one greedy request only")
@@ -215,10 +234,19 @@ public enum Mistral5NanoRunCommand {
         }
         if batch2Check {
             guard temperature == 0, auditSeedPosition == nil, requestCount == 1,
-                mtpEvalDrafts == 0, !pairedRequests
+                mtpEvalDrafts == 0, !pairedRequests, !batch2Bench
             else {
                 throw RunModelCLIError.invalidOptionValue(
                     "--batch2-check", "batch2 check supports one greedy request only")
+            }
+        }
+        if batch2Bench {
+            guard temperature == 0, auditSeedPosition == nil, requestCount == 1,
+                mtpEvalDrafts == 0, !pairedRequests, !batch2Check,
+                !mtpSpeculate, !mtpSpeculate3
+            else {
+                throw RunModelCLIError.invalidOptionValue(
+                    "--batch2-bench", "batch2 bench supports one greedy request only")
             }
         }
         if mtpEvalDrafts > 0 {
@@ -393,6 +421,61 @@ public enum Mistral5NanoRunCommand {
                 logitsPerToken: singleA.count, maxDiffA: diffA,
                 maxDiffB: diffB, singleSeconds: singleSeconds,
                 batchSeconds: batchSeconds)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            print(String(decoding: try encoder.encode(report), as: UTF8.self))
+            return
+        }
+        if batch2Bench {
+            let batchModel = try Mistral5NanoBatch2Model(
+                blocks: geometry.blocks, weights: blockWeights,
+                topLevel: topLevel, collectives: collectives,
+                context: context,
+                expertRecordAt: { block, expert in
+                    try expertCache.record(block: block, expert: expert)
+                })
+            let tokens = promptTokens
+            let pairCount = tokens.count / 2
+            func timed(_ body: () throws -> Void) rethrows -> Double {
+                let start = Date()
+                try body()
+                return Date().timeIntervalSince(start)
+            }
+            model.reset()
+            let singleGreedy = try timed {
+                for token in tokens { _ = try model.forwardGreedy(token: token) }
+            }
+            model.reset()
+            let singleHidden = try timed {
+                for token in tokens {
+                    _ = try model.forwardGreedyWithHidden(token: token)
+                }
+            }
+            batchModel.reset()
+            let batchPair = try timed {
+                for index in 0..<pairCount {
+                    _ = try batchModel.forwardTwoTokens(
+                        tokenA: tokens[index * 2], tokenB: tokens[index * 2 + 1])
+                }
+            }
+            batchModel.reset()
+            let batchHidden = try timed {
+                for index in 0..<pairCount {
+                    _ = try batchModel.forwardTwoTokensWithHidden(
+                        tokenA: tokens[index * 2], tokenB: tokens[index * 2 + 1])
+                }
+            }
+            let measuredTokens = pairCount * 2
+            let report = Mistral5NanoBatch2BenchReport(
+                rank: Int(rank.rawValue), tokens: measuredTokens,
+                singleGreedySeconds: singleGreedy,
+                singleGreedyWithHiddenSeconds: singleHidden,
+                batchPairSeconds: batchPair,
+                batchPairWithHiddenSeconds: batchHidden,
+                singleTokensPerSecond: singleGreedy > 0
+                    ? Double(tokens.count) / singleGreedy : 0,
+                batchTokensPerSecond: batchPair > 0
+                    ? Double(measuredTokens) / batchPair : 0)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             print(String(decoding: try encoder.encode(report), as: UTF8.self))
