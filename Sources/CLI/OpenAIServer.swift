@@ -967,6 +967,9 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     public static let maxGenerationTokens = 262_144
 
     let sessionLock = NSLock()
+    /// When false, concurrent HTTP requests may enter generation at once.
+    /// Mistral serving uses this to let its own scheduler batch requests.
+    public var serializeGeneration = true
     let readinessCheck: () -> Bool
     let generateText:
         (
@@ -1610,8 +1613,9 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 ))
         }
 
-        sessionLock.lock()
-        defer { sessionLock.unlock() }
+        let lockHeld = serializeGeneration
+        if lockHeld { sessionLock.lock() }
+        defer { if lockHeld { sessionLock.unlock() } }
         applyConstraint(constraint)
         defer { applyConstraint(nil) }
         do {

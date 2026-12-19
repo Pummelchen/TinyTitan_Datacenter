@@ -111,6 +111,7 @@ public final class Mistral5NanoBatch64Model {
                 recordAt: { expert in
                     try self.expertRecordAt(blockIndex, expert)
                 })
+            resetExpertCache?()
         }
         processedTokensBySequence[sequence] += 1
         processedTokens = processedTokensBySequence.reduce(0, +)
