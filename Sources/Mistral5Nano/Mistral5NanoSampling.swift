@@ -24,7 +24,7 @@ public enum Mistral5NanoSampler {
 
     public static func sample(
         logits: [Float], temperature: Float, topK: Int? = nil,
-        seed: UInt64
+        topP: Float = 1, seed: UInt64
     ) throws -> Int {
         guard !logits.isEmpty, temperature.isFinite, temperature >= 0 else {
             throw Mistral5NanoMetalError.invalidBuffer(
@@ -37,19 +37,25 @@ public enum Mistral5NanoSampler {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "top-k sampling requires a positive budget")
         }
+        guard topP.isFinite, topP > 0, topP <= 1 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "top-p sampling requires a threshold in (0, 1]")
+        }
         let values = logits.map { $0.isNaN ? -Float.infinity : $0 }
         var indices = Array(values.indices).filter { values[$0].isFinite }
         guard !indices.isEmpty else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "sampling found no finite logits")
         }
-        if let topK {
+        if topK != nil || topP < 1 {
             indices.sort { lhs, rhs in
                 if values[lhs] != values[rhs] {
                     return values[lhs] > values[rhs]
                 }
                 return lhs < rhs
             }
+        }
+        if let topK {
             indices = Array(indices.prefix(topK))
         }
         let maximum = indices.map { values[$0] }.max() ?? -Float.infinity
@@ -65,6 +71,20 @@ public enum Mistral5NanoSampler {
         guard total.isFinite, total > 0 else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "sampling produced an invalid probability total")
+        }
+        if topP < 1 {
+            var keptIndices: [Int] = []
+            var keptWeights: [Float] = []
+            var cumulative = 0.0
+            for (position, index) in indices.enumerated() {
+                keptIndices.append(index)
+                keptWeights.append(weights[position])
+                cumulative += Double(weights[position]) / total
+                if cumulative >= Double(topP) { break }
+            }
+            indices = keptIndices
+            weights = keptWeights
+            total = weights.reduce(0.0) { $0 + Double($1) }
         }
         var rng = SplitMix64(seed: seed)
         var target = rng.nextUnit() * total

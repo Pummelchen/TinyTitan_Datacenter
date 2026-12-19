@@ -292,8 +292,7 @@ public enum Mistral5NanoServeCommand {
                     sampling.repetitionPenalty == 1,
                     sampling.frequencyPenalty == 0,
                     sampling.logitBias.isEmpty,
-                    !sampling.captureLogprobs,
-                    sampling.temperature == 0 || sampling.topP == 1
+                    !sampling.captureLogprobs
                 else {
                     FileHandle.standardError.write(Data(
                         "MISTRAL_SERVE_SAMPLING_UNSUPPORTED temp=\(sampling.temperature) topP=\(sampling.topP) topK=\(sampling.topK) minP=\(sampling.minP) presence=\(sampling.presencePenalty) repetition=\(sampling.repetitionPenalty) frequency=\(sampling.frequencyPenalty) bias=\(sampling.logitBias.count) capture=\(sampling.captureLogprobs)\n".utf8))
@@ -303,7 +302,7 @@ public enum Mistral5NanoServeCommand {
                 let serviceSampling = Mistral5NanoServeSampling(
                     temperature: sampling.temperature,
                     topK: sampling.topK > 0 ? sampling.topK : nil,
-                    seed: sampling.seed)
+                    topP: sampling.topP, seed: sampling.seed)
                 let output: (tokens: [Int], stopped: Bool)
                 if let scheduler {
                     output = try scheduler.submit(
@@ -463,7 +462,7 @@ public enum Mistral5NanoServeCommand {
                 let all = try collectives.allGatherLogits(logits)
                 token = try Mistral5NanoSampler.sample(
                     logits: all, temperature: sampling.temperature,
-                    topK: sampling.topK,
+                    topK: sampling.topK, topP: sampling.topP,
                     seed: sampling.seed &+ UInt64(step))
             }
             if token == request.eosID {

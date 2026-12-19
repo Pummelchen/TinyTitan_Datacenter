@@ -5,11 +5,15 @@ import Transport
 public struct Mistral5NanoServeSampling: Sendable {
     public let temperature: Float
     public let topK: Int?
+    public let topP: Float
     public let seed: UInt64
 
-    public init(temperature: Float, topK: Int?, seed: UInt64) {
+    public init(
+        temperature: Float, topK: Int?, topP: Float = 1, seed: UInt64
+    ) {
         self.temperature = temperature
         self.topK = topK
+        self.topP = topP
         self.seed = seed
     }
 }
@@ -42,7 +46,7 @@ public struct Mistral5NanoServeRequest: Sendable {
         self.maxTokens = [Int](repeating: maxTokens, count: prompts.count)
         self.samplings = [Mistral5NanoServeSampling](
             repeating: Mistral5NanoServeSampling(
-                temperature: temperature, topK: topK, seed: seed),
+                temperature: temperature, topK: topK, topP: 1, seed: seed),
             count: prompts.count)
         self.eosID = eosID
     }
@@ -111,6 +115,8 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
                     UInt32(truncatingIfNeeded: request.samplings[index].seed >> 32))
                 header[45 + index] = Float(bitPattern:
                     UInt32(truncatingIfNeeded: request.samplings[index].seed))
+                header[53 + index] = Float(bitPattern:
+                    request.samplings[index].topP.bitPattern)
                 total += prompt.count
             }
             header[4] = Float(bitPattern: UInt32(truncatingIfNeeded: total))
@@ -164,6 +170,7 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
             let topK = topKRaw < 0 ? nil : Int(topKRaw)
             let seed = UInt64(rootHeader[37 + index].bitPattern) << 32
                 | UInt64(rootHeader[45 + index].bitPattern)
+            let topP = Float(bitPattern: rootHeader[53 + index].bitPattern)
             guard count > 0, limit > 0 else {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "Mistral serve prompt/max-token count must be positive")
@@ -171,7 +178,7 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
             promptCounts.append(count)
             maxTokens.append(limit)
             samplings.append(Mistral5NanoServeSampling(
-                temperature: temperature, topK: topK, seed: seed))
+                temperature: temperature, topK: topK, topP: topP, seed: seed))
         }
         guard promptCounts.reduce(0, +) == totalPrompt else {
             throw Mistral5NanoMetalError.invalidBuffer(
