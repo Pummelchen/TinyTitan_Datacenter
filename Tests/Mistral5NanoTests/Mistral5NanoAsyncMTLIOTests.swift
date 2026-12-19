@@ -75,7 +75,7 @@ final class Mistral5NanoAsyncMTLIOTests: XCTestCase {
             for _ in 0..<reps { try body() }
             return Date().timeIntervalSince(start) / Double(reps)
         }
-        let loadTime = try measure {
+        let loadTime = measure {
             let command = loadCommand(value: 2, signal: false)
             command.commit(); command.waitUntilCompleted()
         }
@@ -106,7 +106,7 @@ final class Mistral5NanoAsyncMTLIOTests: XCTestCase {
         let maxDifference = zip(overlapResult, expected).map {
             abs($0 - $1)
         }.max() ?? 0
-        print("MISTRAL_ASYNC_MTLIO load=\\(loadTime) compute=\\(computeTime) sequential=\\(sequentialTime) overlap=\\(overlapTime) maxdiff=\\(maxDifference)")
+        print("MISTRAL_ASYNC_MTLIO load=\(loadTime) compute=\(computeTime) sequential=\(sequentialTime) overlap=\(overlapTime) maxdiff=\(maxDifference)")
         XCTAssertEqual(maxDifference, 0, accuracy: 1e-7)
     }
 }
