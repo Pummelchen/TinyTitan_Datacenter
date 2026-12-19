@@ -74,6 +74,8 @@ public final class Mistral5NanoGDPAttention {
     private var batch2Weights: [String: MTLBuffer] = [:]
     private let batch4GEMV: Mistral5NanoBatch4GEMV
     private var batch4Weights: [String: MTLBuffer] = [:]
+    private let batch8GEMV: Mistral5NanoBatch8GEMV
+    private var batch8Weights: [String: MTLBuffer] = [:]
     private let qConvState: MTLBuffer
     private let kConvState: MTLBuffer
     private let vConvState: MTLBuffer
@@ -92,6 +94,7 @@ public final class Mistral5NanoGDPAttention {
         self.gdp = try Mistral5NanoGDPKernel(context: resolved)
         self.batch2GEMV = try Mistral5NanoBatch2GEMV(context: resolved)
         self.batch4GEMV = try Mistral5NanoBatch4GEMV(context: resolved)
+        self.batch8GEMV = try Mistral5NanoBatch8GEMV(context: resolved)
         let qChannels = Mistral5NanoModelGeometry.gdpQKHeads
             / Mistral5NanoModelGeometry.ranks * Mistral5NanoModelGeometry.gdpQKHeadDim
         let kChannels = Mistral5NanoModelGeometry.gdpQKHeads
@@ -427,6 +430,111 @@ public final class Mistral5NanoGDPAttention {
                 to: Float.self, capacity: hidden)
             return Array(UnsafeBufferPointer(start: pointer, count: hidden))
         }
+    }
+
+    public func decodeBatch8(
+        inputs: [[Float]],
+        weights: Mistral5NanoGDPAttentionWeights
+    ) throws -> [[Float]] {
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        guard inputs.count == 8, inputs.allSatisfy({ $0.count == hidden }) else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch-8 GDP inputs must each have 3072 elements")
+        }
+        let localKeyHeads = Mistral5NanoModelGeometry.gdpQKHeads
+            / Mistral5NanoModelGeometry.ranks
+        let localValueHeads = Mistral5NanoModelGeometry.gdpVHeads
+            / Mistral5NanoModelGeometry.ranks
+        let keyDim = Mistral5NanoModelGeometry.gdpQKHeadDim
+        let valueDim = Mistral5NanoModelGeometry.gdpVHeadDim
+        let householders = Mistral5NanoModelGeometry.gdpHouseholderCount
+        let qDim = localKeyHeads * keyDim
+        let kDim = localKeyHeads * householders * keyDim
+        let vDim = localValueHeads * householders * valueDim
+        let outDim = localValueHeads * valueDim
+        let totalRows = qDim + kDim + vDim + outDim
+            + localValueHeads + localValueHeads * householders
+        let kRow = qDim
+        let vRow = kRow + kDim
+        let gateRow = vRow + vDim
+        let decayRow = gateRow + outDim
+        let betaRow = decayRow + localValueHeads
+        let command = try linear.makeCommandBuffer()
+        let inputBuffers = try inputs.map { try batch8GEMV.makeFloatBuffer($0) }
+        var fusedBuffers: [MTLBuffer] = []
+        for _ in 0..<8 {
+            guard let fused = context.device.makeBuffer(
+                    length: totalRows * 4, options: .storageModeShared)
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "cannot allocate batch-8 GDP fused buffer")
+            }
+            fusedBuffers.append(fused)
+        }
+        let projectionWeights = try batch8Weight(
+            "projection", data: weights.projection)
+        try batch8GEMV.encodeGEMV(
+            weights: projectionWeights, inputs: inputBuffers,
+            outputs: fusedBuffers, rows: totalRows, columns: hidden,
+            command: command)
+        var normedBuffers: [MTLBuffer] = []
+        for token in 0..<8 {
+            let fused = fusedBuffers[token]
+            let convolutions = try convolveBatch(
+                input: fused, offsets: [0, kRow, vRow],
+                states: [qConvState, kConvState, vConvState],
+                weights: [weights.qConv, weights.kConv, weights.vConv],
+                channels: [qDim, kDim, vDim], command: command)
+            let delta = try gdp.encodePrepareAndDelta(
+                qConv: convolutions[0], kConv: convolutions[1],
+                vConv: convolutions[2], decayLogits: fused,
+                betaLogits: fused,
+                aLogBF16: weights.aLog, dtBiasBF16: weights.dtBias,
+                state: recurrentState, command: command,
+                decayOffset: decayRow * 4, betaOffset: betaRow * 4)
+            guard let normed = context.device.makeBuffer(
+                    length: outDim * 4, options: .storageModeShared)
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "cannot allocate batch-8 GDP norm buffer")
+            }
+            _ = try gdp.encodeGatedNorm(
+                yBuffer: delta, gateBuffer: fused,
+                weightBF16: weights.oNorm,
+                eps: Float(Mistral5NanoModelGeometry.rmsNormEps),
+                command: command, gateOffset: gateRow * 4,
+                outputBuffer: normed)
+            normedBuffers.append(normed)
+        }
+        var outputBuffers: [MTLBuffer] = []
+        for _ in 0..<8 {
+            guard let output = context.device.makeBuffer(
+                    length: hidden * 4, options: .storageModeShared)
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "cannot allocate batch-8 GDP output")
+            }
+            outputBuffers.append(output)
+        }
+        let woWeights = try batch8Weight("wo", data: weights.wo)
+        try batch8GEMV.encodeGEMV(
+            weights: woWeights, inputs: normedBuffers, outputs: outputBuffers,
+            rows: hidden, columns: outDim, command: command)
+        try Mistral5NanoCommandWait.commitAndSpin(
+            command, context: context,
+            failure: "batch-8 GDP decode command failed")
+        return outputBuffers.map { buffer in
+            let pointer = buffer.contents().bindMemory(
+                to: Float.self, capacity: hidden)
+            return Array(UnsafeBufferPointer(start: pointer, count: hidden))
+        }
+    }
+
+    private func batch8Weight(_ key: String, data: Data) throws -> MTLBuffer {
+        if let cached = batch8Weights[key] { return cached }
+        let buffer = try batch8GEMV.makeWeightBuffer(data)
+        batch8Weights[key] = buffer
+        return buffer
     }
 
     private func batch4Weight(_ key: String, data: Data) throws -> MTLBuffer {
