@@ -10,6 +10,8 @@ import Synchronization
 public final class BidirectionalRingTransport: @unchecked Sendable {
     public static let traceEnabled = ProcessInfo.processInfo.environment["TTDD_RING_TRACE"] != nil
     private static let useFP32WireEnv = ProcessInfo.processInfo.environment["TTDD_RING_FP32"] == "1"
+    private static let unidirectionalRing =
+        ProcessInfo.processInfo.environment["TTDD_RING_UNIDIRECTIONAL"] == "1"
     private static var useFP16WireAnyCount: Bool {
         guard let value = getenv("TTDD_RING_FP16_ANY") else { return false }
         return String(cString: value) == "1"
@@ -255,6 +257,81 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         }
     }
 
+    /// Unidirectional 3-step rotating allreduce. Each step sends one frame to
+    /// the next rank and receives one from the previous rank; the received
+    /// value becomes the next step's send value.
+    public func allReduceFP32Rotating(
+        inPlace ptr: UnsafeMutablePointer<Float>,
+        count: Int,
+        layer: UInt8 = 0xFF,
+        causalPhaseFlags: UInt8 = CausalEventFlags.ringPhaseAttn
+    ) throws {
+        guard count > 0 else { throw TransportError.invalidElementCount(count) }
+        let (byteCount, overflow) = count.multipliedReportingOverflow(by: MemoryLayout<Float>.size)
+        guard !overflow else { throw TransportError.invalidElementCount(count) }
+        try validatePayloadBytes(byteCount)
+        let lenU32 = UInt32(byteCount)
+        var sequenceIDs: [UInt64] = []
+        sequenceIDs.reserveCapacity(3)
+        for _ in 0..<3 { sequenceIDs.append(nextSeq()) }
+        let send0 = UnsafeRawPointer(ptr)
+        let recv0 = bPrev
+        let send1 = UnsafeRawPointer(bPrev)
+        let recv1 = bNext
+        let send2 = UnsafeRawPointer(bNext)
+        let recv2 = bOpp
+        for step in 0..<3 {
+            let sendPtr: UnsafeRawPointer
+            let recvPtr: UnsafeMutableRawPointer
+            switch step {
+            case 0: sendPtr = send0; recvPtr = recv0
+            case 1: sendPtr = send1; recvPtr = recv1
+            default: sendPtr = send2; recvPtr = recv2
+            }
+            let hdr = WireFrameHeader(
+                messageType: .allReduce,
+                senderRank: rank,
+                hopIndex: UInt8(step),
+                layer: layer,
+                payloadLength: lenU32,
+                sequenceID: sequenceIDs[step],
+                clusterDigestPrefix: digestPrefix
+            )
+            try sockNext.sendFrame(header: hdr, payload: sendPtr)
+            _ = try sockPrev.recvFrame(
+                expectedType: .allReduce,
+                expectedSequenceID: sequenceIDs[step],
+                expectedDigestPrefix: digestPrefix,
+                expectedLayer: layer,
+                expectedHop: UInt8(step),
+                expectedLength: lenU32,
+                payloadBuffer: recvPtr,
+                expectedSenderRank: (self.rank.rawValue + 3) & 3
+            )
+        }
+        let pSelf = UnsafePointer(ptr)
+        let pPrev = UnsafePointer(bPrev.assumingMemoryBound(to: Float.self))
+        let pPrev2 = UnsafePointer(bNext.assumingMemoryBound(to: Float.self))
+        let pNext = UnsafePointer(bOpp.assumingMemoryBound(to: Float.self))
+        let (p0, p1, p2, p3): (UnsafePointer<Float>, UnsafePointer<Float>, UnsafePointer<Float>, UnsafePointer<Float>)
+        switch rank.rawValue {
+        case 0: (p0, p1, p2, p3) = (pSelf, pNext, pPrev2, pPrev)
+        case 1: (p0, p1, p2, p3) = (pPrev, pSelf, pNext, pPrev2)
+        case 2: (p0, p1, p2, p3) = (pPrev2, pPrev, pSelf, pNext)
+        default: (p0, p1, p2, p3) = (pNext, pPrev2, pPrev, pSelf)
+        }
+        var hasNonFinite = false
+        for i in 0..<count {
+            let v = (p0[i] + p1[i]) + (p2[i] + p3[i])
+            ptr[i] = v
+            if !v.isFinite { hasNonFinite = true }
+        }
+        if hasNonFinite {
+            throw TransportError.ioFailed(operation: "allReduceFP32Rotating.nonFinite", errno: EINVAL)
+        }
+    }
+
+    /// Performs a 2-hop bidirectional all-gather into `(ptr, bPrev, bNext, bOpp)` and reduces
     /// Performs a 2-hop bidirectional all-gather into `(ptr, bPrev, bNext, bOpp)` and reduces
     /// in fixed rank order `((p0 + p1) + (p2 + p3))` so all 4 ranks produce bit-identical FP32.
     public func allReduceFP32(
@@ -270,6 +347,12 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         }
         let (byteCount, overflow) = count.multipliedReportingOverflow(by: MemoryLayout<Float>.size)
         guard count >= 0, !overflow else { throw TransportError.invalidElementCount(count) }
+        if Self.unidirectionalRing, count > 0 {
+            try allReduceFP32Rotating(
+                inPlace: ptr, count: count, layer: layer,
+                causalPhaseFlags: causalPhaseFlags)
+            return
+        }
         // Fast 1-frame FP16 wire path for hiddenDim=2560 (5,120 B + 32 B hdr <= 8,832 B -> single L2 inline frame!).
         // Uses Accelerate AMX/NEON vImageConvert + vDSP_vadd + vDSP_sve finiteness check.
         if count > 0
