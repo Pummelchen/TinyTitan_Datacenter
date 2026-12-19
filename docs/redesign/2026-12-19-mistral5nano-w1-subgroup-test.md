@@ -97,3 +97,18 @@ baseline exactly (`exact6=0.0`). Speed stayed baseline-like/slower:
 The bit-exact 6-lane kernel is therefore rejected: no verified speedup. The
 fast 8-lane kernel remains the only speed-positive variant and stays opt-in
 because of its rounding change.
+
+### Follow-up: simd_shuffle reduction
+
+The exact 6-lane kernel's shared-memory barrier was replaced with `simd_shuffle`
+to combine the six group values inside the warp. Output remained bit-exact
+(`exact6=0.0`), but timing was baseline-like:
+
+| Pair | Baseline distinct | exact6 distinct |
+|---|---:|---:|
+| 1 | 0.73206 ms | 0.75006 ms |
+| 2 | 0.75805 ms | 0.71704 ms |
+| 3 | 0.73898 ms | 0.75102 ms |
+
+No verified speedup; rejected. The fast 8-lane kernel remains the only
+speed-positive variant and stays opt-in due to its rounding change.
