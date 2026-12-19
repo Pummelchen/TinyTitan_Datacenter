@@ -323,7 +323,7 @@ public final class Mistral5NanoGDPKernel {
     public func encodeGatedNorm(
         yBuffer: MTLBuffer, gateBuffer: MTLBuffer,
         weightBF16: Data, eps: Float, command: MTLCommandBuffer,
-        gateOffset: Int = 0
+        gateOffset: Int = 0, outputBuffer: MTLBuffer? = nil
     ) throws -> MTLBuffer {
         let valueHeads = Mistral5NanoModelGeometry.gdpVHeads / Mistral5NanoModelGeometry.ranks
         let headDim = Mistral5NanoModelGeometry.gdpVHeadDim
@@ -335,8 +335,12 @@ public final class Mistral5NanoGDPKernel {
                 "invalid GDP gated norm buffers")
         }
         let weightBuffer = try scratchData("norm.weight", data: weightBF16)
-        let outputBuffer = try scratchBuffer(
+        let outputBuffer = try outputBuffer ?? scratchBuffer(
             "norm.output", length: valueHeads * headDim * 4)
+        guard outputBuffer.length >= valueHeads * headDim * 4 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "GDP norm output buffer is too small")
+        }
         guard let encoder = command.makeComputeCommandEncoder()
         else {
             throw Mistral5NanoMetalError.invalidBuffer("cannot allocate GDP norm buffers")

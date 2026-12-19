@@ -236,11 +236,14 @@ public final class Mistral5NanoGDPAttention {
             aLogBF16: weights.aLog, dtBiasBF16: weights.dtBias,
             state: recurrentState, command: command,
             decayOffset: decayRow * 4, betaOffset: betaRow * 4)
+        let normedAOutput = try scratchBuffer(
+            "gdp.batch2.normedA", length: outDim * 4)
         let normedA = try gdp.encodeGatedNorm(
             yBuffer: deltaA, gateBuffer: fusedA,
             weightBF16: weights.oNorm,
             eps: Float(Mistral5NanoModelGeometry.rmsNormEps),
-            command: command, gateOffset: gateRow * 4)
+            command: command, gateOffset: gateRow * 4,
+            outputBuffer: normedAOutput)
         let convolutionsB = try convolveBatch(
             input: fusedB, offsets: [0, kRow, vRow],
             states: [qConvState, kConvState, vConvState],
@@ -252,11 +255,14 @@ public final class Mistral5NanoGDPAttention {
             aLogBF16: weights.aLog, dtBiasBF16: weights.dtBias,
             state: recurrentState, command: command,
             decayOffset: decayRow * 4, betaOffset: betaRow * 4)
+        let normedBOutput = try scratchBuffer(
+            "gdp.batch2.normedB", length: outDim * 4)
         let normedB = try gdp.encodeGatedNorm(
             yBuffer: deltaB, gateBuffer: fusedB,
             weightBF16: weights.oNorm,
             eps: Float(Mistral5NanoModelGeometry.rmsNormEps),
-            command: command, gateOffset: gateRow * 4)
+            command: command, gateOffset: gateRow * 4,
+            outputBuffer: normedBOutput)
         let outputABuffer = try scratchBuffer(
             "gdp.batch2.outA", length: hidden * 4)
         let outputBBuffer = try scratchBuffer(
