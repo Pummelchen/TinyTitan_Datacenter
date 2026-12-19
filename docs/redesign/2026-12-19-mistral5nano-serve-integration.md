@@ -136,3 +136,21 @@ serving is currently much slower than the 9.16 tok/s single-stream decode
 reference and swap usage is not production-qualified. The dominant missing
 piece is a true batched independent-token attention/GDP/MoE decode kernel;
 current decode still uses the single-token attention path per sequence.
+
+## Batched independent-token decode
+
+Added `forwardIndependentOneToken` to the batch8 block executor: per-sequence
+attention/GDP/sparse state is still independent, but FFN, dense/MoE kernels,
+and the wide residual now batch across 8 sequences. Updated the batch64 model
+to call it for one-token-per-sequence decode.
+
+- full-model independent-decode exactness test: maxDiff 0, hiddenDiff 0
+- 8 concurrent serving requests, canonical prompt, max_tokens 8, temperature 0:
+  all 8 responses correct; wall time **34.31 s** (previous 35.25 s)
+- aggregate generated throughput: ~**1.87 tok/s**
+- after batch: node1 swap ~918 MB used, rank-0 RSS ~206 MB; node2 swap ~236 MB,
+  rank-2 RSS ~399 MB
+
+The wider batch path is exact but only marginally faster. Prompt prefill and
+per-token attention/communication still dominate; serving is not yet
+production-competitive with the 9.16 tok/s single-stream decode reference.
