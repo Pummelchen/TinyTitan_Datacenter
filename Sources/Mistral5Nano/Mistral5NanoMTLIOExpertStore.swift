@@ -54,7 +54,7 @@ public final class Mistral5NanoMTLIOExpertStore: @unchecked Sendable {
     public func load(block: Int, ids: [Int]) throws -> Mistral5NanoMTLIOBatch {
         var buffers: [MTLBuffer] = []
         buffers.reserveCapacity(ids.count)
-        var missLocations: [(key: Key, buffer: MTLBuffer, location: (url: URL, offset: UInt64, length: Int))] = []
+        var missLocations: [(key: Key, buffer: MTLBuffer)] = []
         lock.lock()
         for expert in ids {
             let key = Key(block: block, expert: expert)
@@ -76,7 +76,7 @@ public final class Mistral5NanoMTLIOExpertStore: @unchecked Sendable {
                     "cannot allocate private expert slot")
             }
             buffers.append(buffer)
-            missLocations.append((key, buffer, (URL(fileURLWithPath: "/"), 0, 0)))
+            missLocations.append((key, buffer))
         }
         lock.unlock()
         guard !missLocations.isEmpty else {
@@ -111,7 +111,7 @@ public final class Mistral5NanoMTLIOExpertStore: @unchecked Sendable {
                 handle = created
             }
             command.load(
-                item.buffer, offset: 0, size: Int(item.location.length),
+                item.buffer, offset: 0, size: Int(location.length),
                 sourceHandle: handle,
                 sourceHandleOffset: Int(location.offset))
         }
