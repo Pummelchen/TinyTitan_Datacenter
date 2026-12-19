@@ -43,12 +43,7 @@ final class Mistral5NanoBatch2BlockTests: XCTestCase {
             rootDirectory: URL(fileURLWithPath: root), rank: rank)
         let geometry = try Mistral5NanoModelGeometry(reader: reader)
         let loader = Mistral5NanoBlockLoader(reader: reader)
-        let selected = geometry.blocks.filter { block in
-            switch (block.mixer, block.ffn) {
-            case (.gdp, .dense), (.sparseMQA, .moe): return true
-            default: return false
-            }
-        }
+        let selected = geometry.blocks
         let collectives = Batch2BlockStubCollectives(rank: rank, worldSize: 4)
         let hidden = Mistral5NanoModelGeometry.hiddenSize
         func embedding(_ seed: Int) throws -> Data {
