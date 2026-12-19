@@ -74,3 +74,21 @@ values instead of 3,072. The reader now returns the exact token byte count.
 
 This gives the target batch2 path prefix state; the MTP draft/verify loop with
 rejection and rollback is the next integration step.
+
+## Physical batch2 model timing
+
+`--batch2-check 1` also reports the two-token batch forward against two
+sequential single-token forwards (full model, real ring, pair allreduce,
+positions 0 and 1):
+
+| Rank | Two single forwards | Batch2 forward | Speedup |
+|---:|---:|---:|---:|
+| 0 | 0.4885 s | 0.4231 s | 1.155× |
+| 1 | 0.4866 s | 0.4231 s | 1.150× |
+| 2 | 0.4795 s | 0.4231 s | 1.133× |
+| 3 | 0.4977 s | 0.4230 s | 1.177× |
+
+This is the first integrated batch2 speedup on the physical model path. The
+logits are exactly equal (max diff 0 on all ranks). It is not yet a
+single-stream speculative throughput number: MTP drafting, verification,
+rejection/rollback, and prefix maintenance still need to be wired together.
