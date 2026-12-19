@@ -46,6 +46,27 @@ final class Mistral5NanoAsyncMTLIOTests: XCTestCase {
                 length: recordBytes, options: .storageModePrivate)!
         }
         let expert = try Mistral5NanoExpertKernel(context: context)
+        let gemvColumns = 3072
+        let gemvRows = 3072
+        let gemvWeights = device.makeBuffer(
+            bytes: [UInt16](repeating: 0, count: gemvRows * gemvColumns),
+            length: gemvRows * gemvColumns * 2,
+            options: .storageModeShared)!
+        let gemvInput = device.makeBuffer(
+            bytes: [Float](repeating: 0.01, count: gemvColumns),
+            length: gemvColumns * 4, options: .storageModeShared)!
+        let gemvOutput = device.makeBuffer(
+            length: gemvRows * 4, options: .storageModeShared)!
+        func runGEMV() throws {
+            guard let command = context.commandQueue.makeCommandBuffer() else {
+                throw NSError(domain: "gemv", code: 1)
+            }
+            try MetalOps.encodeBF16GEMV(
+                context: context, commandBuffer: command,
+                weights: gemvWeights, x: gemvInput, y: gemvOutput,
+                rows: gemvRows, cols: gemvColumns)
+            command.commit(); command.waitUntilCompleted()
+        }
         let input = (0..<768).map { Float(($0 % 89) - 44) / 127.0 }
         let weights = (0..<10).map { Float($0 + 1) / 55.0 }
         let records = try ids.map {
@@ -79,6 +100,18 @@ final class Mistral5NanoAsyncMTLIOTests: XCTestCase {
             let command = loadCommand(value: 2, signal: false)
             command.commit(); command.waitUntilCompleted()
         }
+        let gemvTime = try measure { try runGEMV() }
+        let gemvThenLoadTime = try measure {
+            try runGEMV()
+            let command = loadCommand(value: 2, signal: false)
+            command.commit(); command.waitUntilCompleted()
+        }
+        let concurrentTime = try measure {
+            let command = loadCommand(value: 2, signal: false)
+            command.commit()
+            try runGEMV()
+            command.waitUntilCompleted()
+        }
         let computeTime = try measure {
             _ = try expert.forwardTopK(
                 recordBuffers: buffers, weights: weights, input: input)
@@ -106,7 +139,7 @@ final class Mistral5NanoAsyncMTLIOTests: XCTestCase {
         let maxDifference = zip(overlapResult, expected).map {
             abs($0 - $1)
         }.max() ?? 0
-        print("MISTRAL_ASYNC_MTLIO load=\(loadTime) compute=\(computeTime) sequential=\(sequentialTime) overlap=\(overlapTime) maxdiff=\(maxDifference)")
+        print("MISTRAL_ASYNC_MTLIO load=\(loadTime) gemv=\(gemvTime) gemvThenLoad=\(gemvThenLoadTime) concurrent=\(concurrentTime) compute=\(computeTime) sequential=\(sequentialTime) overlap=\(overlapTime) maxdiff=\(maxDifference)")
         XCTAssertEqual(maxDifference, 0, accuracy: 1e-7)
     }
 }
