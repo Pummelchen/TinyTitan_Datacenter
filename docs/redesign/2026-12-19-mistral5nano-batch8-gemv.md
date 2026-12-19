@@ -60,3 +60,16 @@ Real MoE block 3:
 
 Per token MoE is ~1.24 ms versus ~1.28 ms for batch4. Routed expert work still
 dominates and is not batched across tokens.
+
+## Batch8 GDP attention
+
+`Mistral5NanoGDPAttention.decodeBatch8` batches the fused input projection
+and output projection across eight positions; convolution and recurrent state
+updates remain sequential in token order.
+
+Real GDP block 0:
+
+- Eight sequential single-token decodes: 4.917 ms
+- One batch8 decode: **1.459 ms**
+- Speedup: **3.37×**
+- Max diff: **0.0**
