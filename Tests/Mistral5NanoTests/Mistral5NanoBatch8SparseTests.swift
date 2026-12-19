@@ -109,7 +109,7 @@ final class Mistral5NanoBatch8SparseTests: XCTestCase {
             let stage2 = try batch.stage(
                 input: value, position: position, topK: 2048,
                 weights: weights, allVisible: true)
-            _ = try batch.finalizeAllVisible(stage=stage2)
+            _ = try batch.finalizeAllVisible(stage: stage2)
         }
         let singleStart = Date()
         for offset in 0..<8 {
