@@ -8,6 +8,7 @@ Current state: `main` as of 2026-12-12 (the promoted-bf16 dispatch layer landed 
 
 ## Current (V3 — 2026-11-29)
 
+- **[Mistral 5 Nano batch-4 BF16 GEMV (2026-12-19)](2026-12-19-mistral5nano-batch4-gemv.md)** — one weight read across four inputs, exact vs four single GEMVs, 4.72 ms vs 17.75 ms (3.76×); first batch4+ primitive.
 - **[Mistral 5 Nano batch2 target overlap and MTP profile (2026-12-19)](2026-12-19-mistral5nano-target-overlap-and-mtp-profile.md)** — batch2 target improved ~1.48× but remains ~14% slower per token than single; clean 64-token K=1 3.34 tok/s vs 9.16 baseline; negative async-down/union/parallel-expert experiments reverted.
 - **[Mistral 5 Nano K=1 MTP speculative loop (2026-12-19)](2026-12-19-mistral5nano-mtp-speculation-k1.md)** — complete token-exact verify/rollback loop, 8/8 drafts accepted, but only 3.70 tok/s vs ~9.5 single; K=1 does not amortize MTP overhead.
 - **[Mistral 5 Nano model-level batch-2 forward (2026-12-19)](2026-12-19-mistral5nano-batch2-model.md)** — all 40 blocks and 65,536 logits per position match two sequential single-token forwards exactly; pair allreduce wrapper tested over in-process ring; physical model run/MTP verification remain.
