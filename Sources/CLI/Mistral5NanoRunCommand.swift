@@ -541,7 +541,7 @@ public enum Mistral5NanoRunCommand {
         }
         if batch4Speculate {
             let batchModel = try Mistral5NanoBatch4Model(
-                blocks: geometry.blocks, weights: weights,
+                blocks: geometry.blocks, weights: blockWeights,
                 topLevel: topLevel, collectives: collectives,
                 context: context,
                 expertRecordAt: { block, expert in
