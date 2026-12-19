@@ -377,6 +377,15 @@ Scope-1 private-GPU expert-hierarchy experiments (authorized 2026-12-18):
   remain the two untried architectural paths. Current ring cost is ~10 ms per
   token across ~73 allreduces (~0.14 ms each).
 
+2026-12-19 correction: the ring was measured directly on the 26-prompt +
+64-decode path. Ordinary collectives took 6,472 calls / 1.2599 s of wall time,
+about **14 ms/token** (pure network ~10 ms plus ~4 ms peer wait/skew). The
+composite physical-minus-local comparison of ~1.7 ms/token is not a ring
+measurement because page-cache warming and cache-slot counts differ. Fresh
+fixed compute is ~72.5 ms/token and residual expert I/O + scheduling is
+~17.5 ms/token. See
+[Mistral 5 Nano decode-12 research](2026-12-19-mistral5nano-decode-12-research.md).
+
 Scope-1 direct-MTLIO probe (2026-12-18, rank 0, block 3, 10 distinct experts):
 
 - shared-memory expert kernel: **0.641 ms**
