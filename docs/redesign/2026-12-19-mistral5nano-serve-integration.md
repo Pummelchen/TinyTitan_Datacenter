@@ -384,3 +384,12 @@ Notes:
   activity.
 - Tokens/cost update only when a request finishes and writes the usage ledger;
   they remain zero during an in-flight long prefill.
+
+
+## Model-aware monitor
+
+`TTDDLiveMetrics` now records the active model ID. `ttdd-monitor` v63 reads it
+from `ttdd-rank0.metrics.json` and renders `SERVING Mistral 5 Nano` (or
+`SERVING Qwen 3.8`) in the title plus `[served]` on the active cost row. This is
+local filesystem discovery from TTDD's own metrics, not a hardcoded model
+guess. Verified with `model: "mistral-5-nano"`.
