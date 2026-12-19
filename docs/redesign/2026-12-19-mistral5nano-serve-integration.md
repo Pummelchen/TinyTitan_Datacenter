@@ -324,3 +324,26 @@ values still succeed, but the overrides are ignored and logged as
 topK=nil minP=0.005`. Verified with a request sending
 `temperature=0, top_p=0.5, top_k=5, min_p=0.5`: it returned normally and the
 logged enforced policy was the fixed one.
+
+## Monitor cost audit
+
+The monitor pricing table was already implemented in `Sources/TTDDMonitor/TTDDUsage.swift`:
+
+- Mistral uncached input $0.105 / 1M
+- output $0.300 / 1M
+- cache read $0.0125 / 1M
+- cache write $0.105 / 1M
+- model names containing `mistral` or `nemochonk` classify to Mistral Nano; everything else uses Qwen 3.8 rates
+
+However, `ttdd serve --engine mistral` constructed its router without
+`router.usageLedger`, so Mistral requests were not persisted and the monitor's
+`COST MISTRAL NANO` line had no Mistral usage to bill. Fixed by attaching
+`OpenAITokenUsageLedger(directory:)` using the same `TTDD_METRICS_DIR` or
+`~/Downloads/TTDD/run` resolution as Qwen serving.
+
+Verified on node1: a canonical Mistral request produced ledger sequence 203
+with `model: "mistral-5-nano"`, 26 input tokens and 8 output tokens. At the
+table rates this costs $0.00000513, so a two-decimal monitor display correctly
+shows `$0.00` for that small request. Larger accumulations will show nonzero
+Mistral cost; the monitor must read the node1 metrics directory (or be given
+`TTDD_METRICS_DIR`).
