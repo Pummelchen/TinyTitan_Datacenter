@@ -40,6 +40,7 @@ public enum Mistral5NanoRunCommand {
         var reasoningEffort = "high"
         var seed: UInt64 = 0
         var auditSeedPosition: Int?
+        var requestCount = 1
         var index = 0
         while index < arguments.count {
             let option = arguments[index]
@@ -99,6 +100,12 @@ public enum Mistral5NanoRunCommand {
                         option, "expected low, high, or max")
                 }
                 reasoningEffort = value
+            case "--repeat-requests":
+                guard let parsed = Int(value), parsed > 0 else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        option, "expected positive integer")
+                }
+                requestCount = parsed
             case "--seed":
                 guard let parsed = UInt64(value) else {
                     throw RunModelCLIError.invalidOptionValue(
@@ -123,7 +130,7 @@ public enum Mistral5NanoRunCommand {
         else {
             throw RunModelCLIError.invalidOptionValue(
                 "run-mistral",
-                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds] [--temperature F] [--top-k N] [--reasoning-effort low|high|max] [--seed N] [--audit-seed-position N]")
+                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds] [--temperature F] [--top-k N] [--reasoning-effort low|high|max] [--seed N] [--audit-seed-position N] [--repeat-requests N]")
         }
 
         let reader = try Mistral5NanoPackageReader(
@@ -170,71 +177,82 @@ public enum Mistral5NanoRunCommand {
                 try expertCache.record(block: block, expert: expert)
             })
 
-        var prefillSeconds = 0.0
-        var decodeSeconds = 0.0
-        var generated: [Int] = []
-        if let auditSeedPosition {
-            let seedStart = Date()
-            try model.seedContextForAudit(position: auditSeedPosition)
-            prefillSeconds = Date().timeIntervalSince(seedStart)
-            let decodeStart = Date()
-            generated.append(try model.forwardGreedy(token: 0))
-            decodeSeconds = Date().timeIntervalSince(decodeStart)
-        } else {
-            let prefillStart = Date()
-            var logits: [Float] = []
-            var firstGreedyToken: Int?
-            if temperature == 0 {
-                firstGreedyToken = try model.prefillGreedy(tokens: promptTokens)
-            } else {
-                logits = try model.prefill(tokens: promptTokens)
+        var reports: [Mistral5NanoRunReport] = []
+        reports.reserveCapacity(requestCount)
+        for requestIndex in 0..<requestCount {
+            if requestIndex > 0 {
+                model.reset()
             }
-            prefillSeconds = Date().timeIntervalSince(prefillStart)
-            Mistral5NanoDecodeTrace.shared.setDecodeStart(
-                position: promptTokens.count)
-            let decodeStart = Date()
-            if let firstGreedyToken {
-                var token = firstGreedyToken
-                for index in 0..<maxTokens {
-                    generated.append(token)
-                    if token == tokenizer.eosID || index + 1 == maxTokens { break }
-                    token = try model.forwardGreedy(token: token)
-                }
+            var prefillSeconds = 0.0
+            var decodeSeconds = 0.0
+            var generated: [Int] = []
+            if let auditSeedPosition {
+                let seedStart = Date()
+                try model.seedContextForAudit(position: auditSeedPosition)
+                prefillSeconds = Date().timeIntervalSince(seedStart)
+                let decodeStart = Date()
+                generated.append(try model.forwardGreedy(token: 0))
+                decodeSeconds = Date().timeIntervalSince(decodeStart)
             } else {
-                for index in 0..<maxTokens {
-                    let token = try Mistral5NanoSampler.sample(
-                        logits: logits, temperature: temperature,
-                        topK: topK, seed: seed &+ UInt64(index))
-                    generated.append(token)
-                    if token == tokenizer.eosID || index + 1 == maxTokens { break }
-                    logits = try model.forward(token: token)
+                let prefillStart = Date()
+                var logits: [Float] = []
+                var firstGreedyToken: Int?
+                if temperature == 0 {
+                    firstGreedyToken = try model.prefillGreedy(tokens: promptTokens)
+                } else {
+                    logits = try model.prefill(tokens: promptTokens)
                 }
+                prefillSeconds = Date().timeIntervalSince(prefillStart)
+                Mistral5NanoDecodeTrace.shared.setDecodeStart(
+                    position: promptTokens.count)
+                let decodeStart = Date()
+                if let firstGreedyToken {
+                    var token = firstGreedyToken
+                    for index in 0..<maxTokens {
+                        generated.append(token)
+                        if token == tokenizer.eosID || index + 1 == maxTokens { break }
+                        token = try model.forwardGreedy(token: token)
+                    }
+                } else {
+                    for index in 0..<maxTokens {
+                        let token = try Mistral5NanoSampler.sample(
+                            logits: logits, temperature: temperature,
+                            topK: topK, seed: seed &+ UInt64(index))
+                        generated.append(token)
+                        if token == tokenizer.eosID || index + 1 == maxTokens { break }
+                        logits = try model.forward(token: token)
+                    }
+                }
+                decodeSeconds = Date().timeIntervalSince(decodeStart)
             }
-            decodeSeconds = Date().timeIntervalSince(decodeStart)
+            let memory = currentMemory()
+            let cacheStatistics = expertCache.statistics
+            reports.append(Mistral5NanoRunReport(
+                rank: Int(rank.rawValue),
+                promptTokens: promptTokens.count,
+                prefillSeconds: prefillSeconds,
+                prefillTokensPerSecond: prefillSeconds > 0
+                    ? Double(promptTokens.count) / prefillSeconds : 0,
+                generatedTokens: generated.count,
+                decodeSeconds: decodeSeconds,
+                decodeTokensPerSecond: decodeSeconds > 0
+                    ? Double(generated.count) / decodeSeconds : 0,
+                generatedText: try tokenizer.decode(ids: generated),
+                generatedTokenIDs: generated,
+                residentBytes: memory.current,
+                maxResidentBytes: memory.maximum,
+                expertCacheHits: cacheStatistics.hits,
+                expertCacheMisses: cacheStatistics.misses,
+                auditSeedPosition: auditSeedPosition))
         }
         Mistral5NanoDecodeTrace.shared.report()
-        let memory = currentMemory()
-        let cacheStatistics = expertCache.statistics
-        let report = Mistral5NanoRunReport(
-            rank: Int(rank.rawValue),
-            promptTokens: promptTokens.count,
-            prefillSeconds: prefillSeconds,
-            prefillTokensPerSecond: prefillSeconds > 0
-                ? Double(promptTokens.count) / prefillSeconds : 0,
-            generatedTokens: generated.count,
-            decodeSeconds: decodeSeconds,
-            decodeTokensPerSecond: decodeSeconds > 0
-                ? Double(generated.count) / decodeSeconds : 0,
-            generatedText: try tokenizer.decode(ids: generated),
-            generatedTokenIDs: generated,
-            residentBytes: memory.current,
-            maxResidentBytes: memory.maximum,
-            expertCacheHits: cacheStatistics.hits,
-            expertCacheMisses: cacheStatistics.misses,
-            auditSeedPosition: auditSeedPosition)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        print(String(decoding: try encoder.encode(report), as: UTF8.self))
+        if reports.count == 1 {
+            print(String(decoding: try encoder.encode(reports[0]), as: UTF8.self))
+        } else {
+            print(String(decoding: try encoder.encode(reports), as: UTF8.self))
+        }
     }
 
     private static func currentMemory() -> (current: UInt64?, maximum: UInt64?) {
