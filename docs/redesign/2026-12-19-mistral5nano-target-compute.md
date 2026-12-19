@@ -193,3 +193,28 @@ cannot propose 64 useful candidates (K=7 acceptance is already only 41/168),
 and verification work is explicitly out of scope for this goal. Therefore the
 target-only and end-to-end throughput criteria cannot both be satisfied with
 the current target/MTP architecture.
+
+## Batch64 target implementation and result
+
+Implemented `Mistral5NanoBatch64Model`: a block-major driver over the existing
+batch8 block kernels. All eight 8-token chunks pass through a block before the
+next block; decoder attention/GDP state still advances sequentially across the
+chunks. The caller supplies an expert cache large enough for the 64-position
+union (512 slots/block in the benchmark) and a reset closure that clears the
+cache at each block boundary.
+
+Physical validation on all four ranks:
+
+- batch64 block-major output matches eight sequential batch8 forwards for 64
+  tokens: **maxDiff=0, hiddenDiff=0** on every rank
+- target-only benchmark (no MTP, 64 positions after canonical prompt prefill):
+  - rank0 6.2801 s (0.0981 s/position)
+  - rank1 6.3099 s (0.0986 s/position)
+  - rank2 6.3127 s (0.0986 s/position)
+  - rank3 6.2911 s (0.0983 s/position)
+  - all below the **0.109 s/position** historical single-token baseline
+
+This is a target-only result by explicit user scope: there is no 64-position
+draft source, and end-to-end single-stream throughput/verification is out of
+scope. The target architecture reaches the target-only floor by sharing expert
+reads across all 64 positions.
