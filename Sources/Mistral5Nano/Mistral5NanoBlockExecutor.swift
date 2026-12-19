@@ -301,9 +301,18 @@ private final class Mistral5NanoExpertPrefetch: @unchecked Sendable {
                 Int(ProcessInfo.processInfo.environment[
                     "MISTRAL5NANO_PREFETCH_WORKERS"] ?? "4") ?? 4)
             let workers = DispatchSemaphore(value: workerLimit)
-            DispatchQueue.concurrentPerform(iterations: ids.count) { index in
+            let sorted = ProcessInfo.processInfo.environment[
+                "MISTRAL5NANO_SORTED_EXPERT_READS"] == "1"
+            let order: [Int]
+            if sorted {
+                order = ids.indices.sorted { ids[$0] < ids[$1] }
+            } else {
+                order = Array(ids.indices)
+            }
+            DispatchQueue.concurrentPerform(iterations: ids.count) { slot in
                 workers.wait()
                 defer { workers.signal() }
+                let index = order[slot]
                 do {
                     let data = try box.value(ids[index])
                     results.store(index, data)
