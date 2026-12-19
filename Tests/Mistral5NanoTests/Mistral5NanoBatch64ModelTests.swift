@@ -92,4 +92,72 @@ final class Mistral5NanoBatch64ModelTests: XCTestCase {
         XCTAssertEqual(maxDiff, 0)
         XCTAssertEqual(hiddenDiff, 0)
     }
+
+    func testIndependentDecodeWhenAvailable() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
+            let rankValue = environment["MISTRAL5NANO_RANK"],
+            let rank = Int(rankValue)
+        else {
+            throw XCTSkip("set MISTRAL5NANO_PACKAGE_ROOT and MISTRAL5NANO_RANK")
+        }
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: URL(fileURLWithPath: root), rank: rank)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let loader = Mistral5NanoModelLoader(reader: reader)
+        let topLevel = try loader.loadTopLevel(rank: rank)
+        let weights = try loader.loadAllBlocks(geometry: geometry)
+        let collectives = Batch64ModelStubCollectives(rank: rank, worldSize: 4)
+        let tokens = [34, 1073, 2731, 14852, 1376, 3236, 1058, 1418]
+        var referenceLogits: [[Float]] = []
+        var referenceHidden: [[Float]] = []
+        do {
+            let referenceCache = Mistral5NanoExpertRecordCache(
+                capacityPerBlock: 4) { block, expert in
+                try reader.readExpertRecord(
+                    kind: .routed, block: block, expert: expert)
+            }
+            let reference = try Mistral5NanoBatch8Model(
+                blocks: geometry.blocks, weights: weights, topLevel: topLevel,
+                collectives: collectives, expertRecordAt: { block, expert in
+                    try referenceCache.record(block: block, expert: expert)
+                })
+            for token in tokens {
+                reference.reset()
+                let result = try reference.forwardSingleTokenWithHidden(
+                    token: token)
+                referenceLogits.append(result.logits)
+                referenceHidden.append(result.hidden)
+            }
+        }
+        let cache = Mistral5NanoExpertRecordCache(capacityPerBlock: 512) {
+            block, expert in
+            try reader.readExpertRecord(
+                kind: .routed, block: block, expert: expert)
+        }
+        let batch64 = try Mistral5NanoBatch64Model(
+            blocks: geometry.blocks, weights: weights, topLevel: topLevel,
+            collectives: collectives, sequenceCount: 8,
+            expertRecordAt: { block, expert in
+                try cache.record(block: block, expert: expert)
+            }, resetExpertCache: { cache.clear() })
+        let actual = try batch64.forwardIndependentTokens(tokens)
+        var maxDiff = Float(0)
+        var hiddenDiff = Float(0)
+        for sequence in 0..<8 {
+            for i in 0..<referenceLogits[sequence].count {
+                maxDiff = max(maxDiff, abs(
+                    referenceLogits[sequence][i]
+                        - actual.logits[sequence][i]))
+            }
+            for i in 0..<referenceHidden[sequence].count {
+                hiddenDiff = max(hiddenDiff, abs(
+                    referenceHidden[sequence][i]
+                        - actual.hidden[sequence][i]))
+            }
+        }
+        print("MISTRAL_INDEPENDENT_DECODE maxdiff=\(maxDiff) hiddenDiff=\(hiddenDiff)")
+        XCTAssertEqual(maxDiff, 0)
+        XCTAssertEqual(hiddenDiff, 0)
+    }
 }
