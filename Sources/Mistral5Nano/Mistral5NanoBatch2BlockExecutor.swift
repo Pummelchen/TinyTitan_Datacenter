@@ -108,9 +108,9 @@ public final class Mistral5NanoBatch2BlockExecutor {
                     inputA: inputA, inputB: inputB, position: position,
                     weights: attentionWeights)
                 localA = try sparseAttention.applyLocalOutputProjection(
-                    attended: partials.a.attended, weights: attentionWeights.attention)
+                    attended: partials.a.attended, weights: attentionWeights)
                 localB = try sparseAttention.applyLocalOutputProjection(
-                    attended: partials.b.attended, weights: attentionWeights.attention)
+                    attended: partials.b.attended, weights: attentionWeights)
             }
             let reduced = try collectives.allReducePair(
                 localA, localB, layer: block.block, phase: .attention)
