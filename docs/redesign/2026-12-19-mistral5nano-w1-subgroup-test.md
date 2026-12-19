@@ -61,3 +61,24 @@ as an opt-in candidate for a speed/rounding tradeoff decision.
 The 8-lane subgroup kernel is a real fixed-compute speedup (12–23% kernel,
 ~2% end-to-end at 64 tokens), but it is not strictly token-exact. Do not adopt
 as default without accepting the documented rounding/stream divergence.
+
+## Bit-exact variants (round 3)
+
+`simd_sum` was probed with a controlled 32-lane shader: its result matched a
+pairwise-balanced reduction (adjacent pairs, then pairs of pair sums), not
+sequential or offset-butterfly order.
+
+Two exactness attempts followed:
+
+- `mxfp4_topk_w1_activation_split8exact`: 8-lane compute, stores 24 block
+  partials into shared memory, then one lane per row reproduces the 32-value
+  pairwise tree. Output difference vs baseline: **0.0** (bit-exact). Speed:
+  **0.988 ms** vs baseline 0.675–0.780 ms; slower due the shared-memory/serial
+  reduction. Not adopted.
+- `mxfp4_topk_w1_activation_split6exact`: 6-lane groups of four blocks, using
+  the mathematically equivalent six-group association
+  `((g0+g1)+(g2+g3))+(g4+g5)`. Output difference: **1.3e-8**, still not exact
+  under the compiler's arithmetic; not adopted.
+
+The fast 8-lane subgroup kernel remains the only speed-positive variant and is
+still opt-in because it changes the 256-token stream at index 86.
