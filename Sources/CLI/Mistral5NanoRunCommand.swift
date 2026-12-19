@@ -124,6 +124,17 @@ public struct Mistral5NanoMTPEvalReport: Codable, Sendable {
     public let evaluations: [Evaluation]
 }
 
+public struct Mistral5NanoServeControlCheckReport: Codable, Sendable {
+    public let rank: Int
+    public let received: Bool
+    public let prompts: [[Int]]
+    public let maxTokens: Int
+    public let temperature: Float
+    public let topK: Int?
+    public let seed: UInt64
+    public let eosID: Int
+}
+
 public struct Mistral5NanoRunReport: Codable, Sendable {
     public let rank: Int
     public let promptTokens: Int
@@ -400,6 +411,30 @@ public enum Mistral5NanoRunCommand {
             timeoutSeconds: timeoutSeconds,
             forceFP32Wire: false)
         defer { ring.close() }
+        if ProcessInfo.processInfo.environment[
+            "MISTRAL5NANO_SERVE_CONTROL_CHECK"] == "1"
+        {
+            let control = Mistral5NanoServeControl(
+                transport: ring, rank: Int(rank.rawValue))
+            let request = Int(rank.rawValue) == 0
+                ? Mistral5NanoServeRequest(
+                    requestID: 7, prompts: [[34, 1073, 2731], [14852, 1376]],
+                    maxTokens: 16, temperature: 0.0, topK: nil,
+                    seed: 42, eosID: 2)
+                : nil
+            let received = try control.broadcast(request: request)
+            let report = Mistral5NanoServeControlCheckReport(
+                rank: Int(rank.rawValue), received: received != nil,
+                prompts: received?.prompts ?? [],
+                maxTokens: received?.maxTokens ?? 0,
+                temperature: received?.temperature ?? 0,
+                topK: received?.topK, seed: received?.seed ?? 0,
+                eosID: received?.eosID ?? 0)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            print(String(decoding: try encoder.encode(report), as: UTF8.self))
+            return
+        }
         if pairedRequests {
             let coordinator = Mistral5NanoPairedCoordinator(transport: ring)
             let directories: (URL?, URL?) = {
