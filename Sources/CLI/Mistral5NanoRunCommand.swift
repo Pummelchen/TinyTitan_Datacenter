@@ -7,6 +7,15 @@ import Package
 import TB4Net
 import Transport
 
+public struct Mistral5NanoBatch8CheckReport: Codable, Sendable {
+    public let rank: Int
+    public let tokens: [Int]
+    public let logitsPerToken: Int
+    public let maxDiffs: [Float]
+    public let singleSeconds: Double
+    public let batchSeconds: Double
+}
+
 public struct Mistral5NanoBatch4CheckReport: Codable, Sendable {
     public let rank: Int
     public let tokens: [Int]
@@ -106,6 +115,7 @@ public enum Mistral5NanoRunCommand {
         var batch2Check = false
         var batch2Bench = false
         var batch4Check = false
+        var batch8Check = false
         var mtpSpeculate = false
         var mtpSpeculate3 = false
         var batch4Speculate = false
@@ -204,6 +214,12 @@ public enum Mistral5NanoRunCommand {
                         option, "expected 1")
                 }
                 batch4Check = true
+            case "--batch8-check":
+                guard value == "1" else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        option, "expected 1")
+                }
+                batch8Check = true
             case "--batch4-speculate":
                 guard value == "1" else {
                     throw RunModelCLIError.invalidOptionValue(
@@ -239,8 +255,8 @@ public enum Mistral5NanoRunCommand {
         }
         if pairedRequests {
             guard temperature == 0, auditSeedPosition == nil, requestCount == 1,
-                mtpEvalDrafts == 0, !batch2Check, !batch4Check, !batch2Bench,
-                !mtpSpeculate, !mtpSpeculate3, !batch4Speculate
+                mtpEvalDrafts == 0, !batch2Check, !batch4Check, !batch8Check,
+                !batch2Bench, !mtpSpeculate, !mtpSpeculate3, !batch4Speculate
             else {
                 throw RunModelCLIError.invalidOptionValue(
                     "--paired-requests",
@@ -250,7 +266,7 @@ public enum Mistral5NanoRunCommand {
         if mtpSpeculate || mtpSpeculate3 || batch4Speculate {
             guard temperature == 0, auditSeedPosition == nil, requestCount == 1,
                 mtpEvalDrafts == 0, !pairedRequests, !batch2Check,
-                !batch4Check, !batch2Bench
+                !batch4Check, !batch8Check, !batch2Bench
             else {
                 throw RunModelCLIError.invalidOptionValue(
                     "--mtp-speculate", "speculation supports one greedy request only")
@@ -258,7 +274,8 @@ public enum Mistral5NanoRunCommand {
         }
         if batch2Check {
             guard temperature == 0, auditSeedPosition == nil, requestCount == 1,
-                mtpEvalDrafts == 0, !pairedRequests, !batch4Check, !batch2Bench
+                mtpEvalDrafts == 0, !pairedRequests, !batch4Check,
+                !batch8Check, !batch2Bench
             else {
                 throw RunModelCLIError.invalidOptionValue(
                     "--batch2-check", "batch2 check supports one greedy request only")
@@ -267,7 +284,7 @@ public enum Mistral5NanoRunCommand {
         if batch2Bench {
             guard temperature == 0, auditSeedPosition == nil, requestCount == 1,
                 mtpEvalDrafts == 0, !pairedRequests, !batch2Check,
-                !batch4Check, !mtpSpeculate, !mtpSpeculate3,
+                !batch4Check, !batch8Check, !mtpSpeculate, !mtpSpeculate3,
                 !batch4Speculate
             else {
                 throw RunModelCLIError.invalidOptionValue(
@@ -286,7 +303,7 @@ public enum Mistral5NanoRunCommand {
         else {
             throw RunModelCLIError.invalidOptionValue(
                 "run-mistral",
-                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds] [--temperature F] [--top-k N] [--reasoning-effort low|high|max] [--seed N] [--audit-seed-position N] [--repeat-requests N] [--paired-requests 2] [--mtp-eval 1..3] [--batch2-check 1] [--batch4-check 1] [--mtp-speculate 1] [--batch4-speculate 1]")
+                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds] [--temperature F] [--top-k N] [--reasoning-effort low|high|max] [--seed N] [--audit-seed-position N] [--repeat-requests N] [--paired-requests 2] [--mtp-eval 1..3] [--batch2-check 1] [--batch4-check 1] [--batch8-check 1] [--mtp-speculate 1] [--batch4-speculate 1]")
         }
 
         let reader = try Mistral5NanoPackageReader(
@@ -424,6 +441,36 @@ public enum Mistral5NanoRunCommand {
                 })
         }
 
+        if batch8Check {
+            let batchModel = try Mistral5NanoBatch8Model(
+                blocks: geometry.blocks, weights: blockWeights,
+                topLevel: topLevel, collectives: collectives,
+                context: context,
+                expertRecordAt: { block, expert in
+                    try expertCache.record(block: block, expert: expert)
+                })
+            let tokens = [34, 1073, 2731, 14852, 1376, 3236, 1058, 1418]
+            let singleStart = Date()
+            let single = try tokens.map {
+                try model.forwardLocalLogits(token: $0)
+            }
+            let singleSeconds = Date().timeIntervalSince(singleStart)
+            let batchStart = Date()
+            let batch = try batchModel.forwardEightTokens(tokens)
+            let batchSeconds = Date().timeIntervalSince(batchStart)
+            let maxDiffs = (0..<8).map { position in
+                zip(single[position], batch.logits[position])
+                    .map { abs($0 - $1) }.max() ?? 0
+            }
+            let report = Mistral5NanoBatch8CheckReport(
+                rank: Int(rank.rawValue), tokens: tokens,
+                logitsPerToken: single[0].count, maxDiffs: maxDiffs,
+                singleSeconds: singleSeconds, batchSeconds: batchSeconds)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            print(String(decoding: try encoder.encode(report), as: UTF8.self))
+            return
+        }
         if batch4Check {
             let batchModel = try Mistral5NanoBatch4Model(
                 blocks: geometry.blocks, weights: blockWeights,
