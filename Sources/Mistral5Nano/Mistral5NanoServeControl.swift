@@ -1,15 +1,37 @@
 import Foundation
 import Transport
 
+/// Per-sequence sampling parameters in a serve request.
+public struct Mistral5NanoServeSampling: Sendable {
+    public let temperature: Float
+    public let topK: Int?
+    public let seed: UInt64
+
+    public init(temperature: Float, topK: Int?, seed: UInt64) {
+        self.temperature = temperature
+        self.topK = topK
+        self.seed = seed
+    }
+}
+
 /// One batched serve request broadcast by rank 0.
 public struct Mistral5NanoServeRequest: Sendable {
     public let requestID: Int
     public let prompts: [[Int]]
-    public let maxTokens: Int
-    public let temperature: Float
-    public let topK: Int?
-    public let seed: UInt64
+    public let maxTokens: [Int]
+    public let samplings: [Mistral5NanoServeSampling]
     public let eosID: Int
+
+    public init(
+        requestID: Int, prompts: [[Int]], maxTokens: [Int],
+        samplings: [Mistral5NanoServeSampling], eosID: Int
+    ) {
+        self.requestID = requestID
+        self.prompts = prompts
+        self.maxTokens = maxTokens
+        self.samplings = samplings
+        self.eosID = eosID
+    }
 
     public init(
         requestID: Int, prompts: [[Int]], maxTokens: Int,
@@ -17,10 +39,11 @@ public struct Mistral5NanoServeRequest: Sendable {
     ) {
         self.requestID = requestID
         self.prompts = prompts
-        self.maxTokens = maxTokens
-        self.temperature = temperature
-        self.topK = topK
-        self.seed = seed
+        self.maxTokens = [Int](repeating: maxTokens, count: prompts.count)
+        self.samplings = [Mistral5NanoServeSampling](
+            repeating: Mistral5NanoServeSampling(
+                temperature: temperature, topK: topK, seed: seed),
+            count: prompts.count)
         self.eosID = eosID
     }
 }
@@ -57,33 +80,40 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
         var header = [Float](repeating: 0, count: Self.headerWords)
         if rank == 0, let request {
             guard request.prompts.count <= Self.maximumSequences,
-                request.maxTokens > 0
+                request.prompts.count == request.maxTokens.count,
+                request.prompts.count == request.samplings.count,
+                !request.prompts.isEmpty
             else {
                 throw Mistral5NanoMetalError.invalidBuffer(
-                    "serve request exceeds batch header capacity")
+                    "serve request arrays do not match prompt count")
             }
             header[0] = 1
             header[1] = Float(bitPattern: UInt32(truncatingIfNeeded: request.requestID))
             header[2] = Float(request.prompts.count)
-            header[3] = Float(bitPattern: UInt32(clamping: request.maxTokens))
-            header[4] = Float(bitPattern: request.temperature.bitPattern)
-            header[5] = Float(bitPattern:
-                UInt32(truncatingIfNeeded: request.topK ?? -1))
-            header[6] = Float(bitPattern: UInt32(truncatingIfNeeded: request.seed >> 32))
-            header[7] = Float(bitPattern: UInt32(truncatingIfNeeded: request.seed))
-            header[8] = Float(bitPattern: UInt32(truncatingIfNeeded: request.eosID))
+            header[3] = Float(bitPattern: UInt32(truncatingIfNeeded: request.eosID))
             var total = 0
             for (index, prompt) in request.prompts.enumerated() {
                 guard !prompt.isEmpty,
-                    prompt.count <= Int(UInt32.max)
+                    prompt.count <= Int(UInt32.max),
+                    request.maxTokens[index] > 0
                 else {
                     throw Mistral5NanoMetalError.invalidBuffer(
                         "serve prompt must be nonempty and fit UInt32")
                 }
-                header[9 + index] = Float(bitPattern: UInt32(prompt.count))
+                header[5 + index] = Float(bitPattern: UInt32(prompt.count))
+                header[13 + index] = Float(bitPattern:
+                    UInt32(clamping: request.maxTokens[index]))
+                header[21 + index] = Float(bitPattern:
+                    request.samplings[index].temperature.bitPattern)
+                header[29 + index] = Float(bitPattern:
+                    UInt32(truncatingIfNeeded: request.samplings[index].topK ?? -1))
+                header[37 + index] = Float(bitPattern:
+                    UInt32(truncatingIfNeeded: request.samplings[index].seed >> 32))
+                header[45 + index] = Float(bitPattern:
+                    UInt32(truncatingIfNeeded: request.samplings[index].seed))
                 total += prompt.count
             }
-            header[17] = Float(bitPattern: UInt32(truncatingIfNeeded: total))
+            header[4] = Float(bitPattern: UInt32(truncatingIfNeeded: total))
         }
         let headerData = header.withUnsafeBytes { Data($0) }
         var gatheredHeader = Data(count: worldSize * headerData.count)
@@ -117,26 +147,31 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "invalid Mistral serve sequence count")
         }
-        let maxTokens = Int(rootHeader[3].bitPattern)
-        let temperature = Float(bitPattern: rootHeader[4].bitPattern)
-        let topKRaw = Int32(bitPattern: rootHeader[5].bitPattern)
-        let topK = topKRaw < 0 ? nil : Int(topKRaw)
-        let seed = UInt64(rootHeader[6].bitPattern) << 32
-            | UInt64(rootHeader[7].bitPattern)
-        let eosID = Int(rootHeader[8].bitPattern)
-        let totalPrompt = Int(rootHeader[17].bitPattern)
+        let eosID = Int(rootHeader[3].bitPattern)
+        let totalPrompt = Int(rootHeader[4].bitPattern)
         guard totalPrompt > 0 else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "Mistral serve prompt is empty")
         }
         var promptCounts: [Int] = []
+        var maxTokens: [Int] = []
+        var samplings: [Mistral5NanoServeSampling] = []
         for index in 0..<sequenceCount {
-            let count = Int(rootHeader[9 + index].bitPattern)
-            guard count > 0 else {
+            let count = Int(rootHeader[5 + index].bitPattern)
+            let limit = Int(rootHeader[13 + index].bitPattern)
+            let temperature = Float(bitPattern: rootHeader[21 + index].bitPattern)
+            let topKRaw = Int32(bitPattern: rootHeader[29 + index].bitPattern)
+            let topK = topKRaw < 0 ? nil : Int(topKRaw)
+            let seed = UInt64(rootHeader[37 + index].bitPattern) << 32
+                | UInt64(rootHeader[45 + index].bitPattern)
+            guard count > 0, limit > 0 else {
                 throw Mistral5NanoMetalError.invalidBuffer(
-                    "Mistral serve prompt count must be positive")
+                    "Mistral serve prompt/max-token count must be positive")
             }
             promptCounts.append(count)
+            maxTokens.append(limit)
+            samplings.append(Mistral5NanoServeSampling(
+                temperature: temperature, topK: topK, seed: seed))
         }
         guard promptCounts.reduce(0, +) == totalPrompt else {
             throw Mistral5NanoMetalError.invalidBuffer(
@@ -187,7 +222,6 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
         return Mistral5NanoServeRequest(
             requestID: Int(rootHeader[1].bitPattern),
             prompts: prompts, maxTokens: maxTokens,
-            temperature: temperature, topK: topK,
-            seed: seed, eosID: eosID)
+            samplings: samplings, eosID: eosID)
     }
 }
