@@ -391,7 +391,7 @@ private final class Mistral5NanoPairedRequestRunner: @unchecked Sendable {
 
     func run() {
         if ProcessInfo.processInfo.environment[
-            "MISTRAL5NANO_PAIRED_PIN_WORKERS"] != "0"
+            "MISTRAL5NANO_PAIRED_PIN_WORKERS"] == "1"
         {
             AppleSiliconThreading.pinCurrentThreadToPCore(
                 affinityTag: affinityTag)
