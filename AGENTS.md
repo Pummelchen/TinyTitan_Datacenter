@@ -22,6 +22,19 @@ TinyTitan Datacenter (**TTDD**) implements the clean-sheet Plan V3 proposal in `
 - Run historical code only when a task explicitly requires a reference experiment. Run it from `legacy/pre-redesign/` and follow `legacy/pre-redesign/AGENTS.md`; model-dependent checks still require already installed models.
 - New design work belongs in `docs/redesign/`. Proposed behavior must not be presented as implemented; implemented contracts must not be presented as architecture approval or model correctness evidence.
 
+## Node shutdown (explicit user request only)
+
+To gracefully shut down all four nodes, use
+[`tools/shutdown_nodes.sh`](tools/shutdown_nodes.sh). It is **never** run
+automatically. The user must explicitly request a cluster shutdown; the script
+additionally requires `--yes` and otherwise only prints the plan.
+
+The script preflights SSH to node1-node4, stops the node1 cluster watchdog and
+per-node serve agents so ranks do not relaunch, optionally drains an active
+request with `--drain-seconds N`, TERMs/KILLs the ttdd serve processes, and
+issues `shutdown -h now` to nodes 2-4 before node1. Do not invoke `--yes`
+during normal development or testing.
+
 ## Client CLI testing
 
 - OpenCode CLI checks against the cluster use the **system-installed CLI** — `opencode` on `PATH` (`/opt/homebrew/bin/opencode` → `/Applications/OpenCode.app/Contents/Resources/opencode-cli`) — never a repository-local or ad-hoc copy.
