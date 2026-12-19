@@ -33,11 +33,11 @@ final class Mistral5NanoLZMESHCompressionTests: XCTestCase {
         }
         let original = records.reduce(0) { $0 + $1.count }
         let algorithms: [Algorithm] = [
-            Algorithm(name: "lz4", value: compression_algorithm(rawValue: 0x100)!),
-            Algorithm(name: "zlib", value: compression_algorithm(rawValue: 0x205)!),
-            Algorithm(name: "lzfse", value: compression_algorithm(rawValue: 0x801)!),
-            Algorithm(name: "lzmesh", value: compression_algorithm(rawValue: 0xE05)!),
-            Algorithm(name: "lzraven", value: compression_algorithm(rawValue: 0xD05)!),
+            Algorithm(name: "lz4", value: compression_algorithm(rawValue: 0x100)),
+            Algorithm(name: "zlib", value: compression_algorithm(rawValue: 0x205)),
+            Algorithm(name: "lzfse", value: compression_algorithm(rawValue: 0x801)),
+            Algorithm(name: "lzmesh", value: compression_algorithm(rawValue: 0xE05)),
+            Algorithm(name: "lzraven", value: compression_algorithm(rawValue: 0xD05)),
         ]
         for algorithm in algorithms {
             let encodeScratchSize = compression_encode_scratch_buffer_size(algorithm.value)
