@@ -124,7 +124,7 @@ public final class Mistral5NanoBatch4BlockExecutor {
         var preparedMoE: Mistral5NanoBatch4MoEPrepared?
         var pendingMoE: Mistral5NanoBatch4PendingExperts?
         let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
-            [self] input, _ in
+            [self] input, shortcut in
             guard input.count == 4 * hidden else {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "batch4 attention input must contain four tokens")
