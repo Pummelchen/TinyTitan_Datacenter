@@ -63,3 +63,9 @@ all-gather. The header carries request ID, up to 8 prompt lengths, max tokens,
 temperature, top-K, seed, EOS ID, and total prompt token count; prompts follow
 in fixed-size all-gather chunks. A zero command shuts workers down. This is the
 first Mistral-specific request-control component; no HTTP server loop yet.
+
+Physical four-rank control check (`MISTRAL5NANO_SERVE_CONTROL_CHECK=1`)
+broadcast two prompts `[[34,1073,2731],[14852,1376]]` with maxTokens 16,
+temperature 0, seed 42, EOS 2. All four ranks received identical prompts and
+parameters. This verifies the request broadcast/prompt-chunk path; the HTTP
+server loop and worker generate loop are still not wired.
