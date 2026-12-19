@@ -74,7 +74,23 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         self.bAcc1 = UnsafeMutablePointer<Float>.allocate(capacity: 2560 * 64)
     }
 
+    public func dumpPhaseTiming() {
+        guard phaseTimingEnabled else { return }
+        let keys = phaseSamples.keys.sorted()
+        let parts = keys.map { key -> String in
+            let values = (phaseSamples[key] ?? []).sorted()
+            let count = values.count
+            let median = count > 0 ? values[count / 2] : 0
+            let mean = count > 0
+                ? values.reduce(0, &+) / UInt64(count) : 0
+            return "\(key)=n\(count)/mean\(mean / 1000)us/p50\(median / 1000)us"
+        }
+        let line = "RINGPHASE " + parts.joined(separator: " ") + "\n"
+        FileHandle.standardError.write(Data(line.utf8))
+    }
+
     deinit {
+        dumpPhaseTiming()
         close()
         bPrev.deallocate()
         bNext.deallocate()

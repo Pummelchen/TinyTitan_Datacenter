@@ -225,6 +225,7 @@ public enum TB4NetRingBenchmark {
             payloadSizeBytes: configuration.payloadSizeBytes,
             samplesMicroseconds: allGatherMeasuredSamples
         )
+        connection.transport.dumpPhaseTiming()
         return TB4NetRingBenchmarkReport(
             rank: configuration.rank,
             rounds: configuration.rounds,
