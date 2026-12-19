@@ -154,22 +154,24 @@ public final class Mistral5NanoBatch8GEMV {
                 return;
             }
             const ulong stride = ulong(K);
-            for (uint r = 0u; r < 4u && (row0 + r) < M; ++r) {
-                const uint row = row0 + r;
-                device const ushort* wRow = W + ulong(row) * stride;
-                float a[8] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
-                uint k = simd_lane * 4u;
-                for (; k < K; k += 128u) {
-                    float4 xv[8];
-                    for (uint t = 0u; t < 8u; ++t)
-                        xv[t] = *(device const float4*)(xs[t] + k);
+            float acc[4][8];
+            for (uint r = 0u; r < 4u; ++r)
+                for (uint t = 0u; t < 8u; ++t) acc[r][t] = 0.f;
+            for (uint k = simd_lane * 4u; k < K; k += 128u) {
+                float4 xv[8];
+                for (uint t = 0u; t < 8u; ++t)
+                    xv[t] = *(device const float4*)(xs[t] + k);
+                for (uint r = 0u; r < 4u && (row0 + r) < M; ++r) {
+                    device const ushort* wRow = W + ulong(row0 + r) * stride;
                     const float4 wv = bf16x4ToFloat4(wRow + k);
                     for (uint t = 0u; t < 8u; ++t)
-                        a[t] += dot(wv, xv[t]);
+                        acc[r][t] += dot(wv, xv[t]);
                 }
+            }
+            for (uint r = 0u; r < 4u && (row0 + r) < M; ++r) {
                 for (uint t = 0u; t < 8u; ++t) {
-                    a[t] = simd_sum(a[t]);
-                    if (simd_lane == 0u) ys[t][row] = a[t];
+                    const float v = simd_sum(acc[r][t]);
+                    if (simd_lane == 0u) ys[t][row0 + r] = v;
                 }
             }
         }
