@@ -230,3 +230,20 @@ verified production budget is: **~4.8 GB process footprint per node plus
 temporary swap**; a zero-swap production deployment needs more RAM or a
 smaller resident working set. This remains a production gap, not a completed
 zero-swap qualification.
+
+## Serving phase split
+
+`MISTRAL_SERVE_TRACE_TIMING=1`, 8 concurrent requests, canonical prompt,
+max_tokens 8, default mapped weights/cache=64:
+
+- batch n=8, prompt positions 208, generated 64
+- batch64 target prefill used: true
+- **prefill 19.12 s** (10.9 prompt positions/s)
+- **decode 8.23 s** (7.8 generated tok/s aggregate)
+- total 27.35 s (10.2 prompt+generated positions/s)
+- wall 27.41 s, all 8 responses correct
+
+Prompt prefill now dominates the request; decode is within ~15% of the 9.16
+tok/s single-stream decode baseline. Lowering the mmap threshold to 64 KB did
+not change the footprint (fresh 1.11 GB, one-batch 3.45 GB, 967 MB residual
+Malloc Large), so the remaining resident heap is not those small tensors.
