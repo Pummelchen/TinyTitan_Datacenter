@@ -125,6 +125,8 @@ public final class Mistral5NanoBatch8BlockExecutor {
         let hidden = Mistral5NanoModelGeometry.hiddenSize
         var prefetches: [Mistral5NanoExpertPrefetch] = []
         for _ in 0..<8 { prefetches.append(Mistral5NanoExpertPrefetch()) }
+        let unionExperts = ProcessInfo.processInfo.environment[
+            "MISTRAL5NANO_EXPERT_UNION"] == "1"
         var preparedMoE: Mistral5NanoBatch8MoEPrepared?
         var pendingMoE: Mistral5NanoBatch8PendingExperts?
         let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
@@ -145,16 +147,48 @@ public final class Mistral5NanoBatch8BlockExecutor {
                 }
                 let prepared = try moeFFNBatch.prepare(
                     shortcuts: shortcuts, weights: moeWeights)
-                for token in 0..<8 {
-                    prefetches[token].start(
-                        ids: prepared.routing[token].expertIDs,
-                        recordAt: records[token])
-                }
                 preparedMoE = prepared
                 var recordClosures: [() throws -> [Data]] = []
-                for token in 0..<8 {
-                    let prefetch = prefetches[token]
-                    recordClosures.append { try prefetch.wait() }
+                if unionExperts {
+                    var uniqueIDs = Set<Int>()
+                    for routing in prepared.routing {
+                        uniqueIDs.formUnion(routing.expertIDs)
+                    }
+                    let orderedIDs = uniqueIDs.sorted()
+                    let table = Dictionary(
+                        uniqueKeysWithValues: orderedIDs.enumerated().map {
+                            ($0.element, $0.offset)
+                        })
+                    let unionPrefetch = Mistral5NanoExpertPrefetch()
+                    let unionWorkerLimit = Int(
+                        ProcessInfo.processInfo.environment[
+                            "MISTRAL5NANO_UNION_WORKERS"] ?? "8") ?? 8
+                    unionPrefetch.start(
+                        ids: orderedIDs, recordAt: records[0],
+                        workerLimitOverride: unionWorkerLimit)
+                    for token in 0..<8 {
+                        let tokenRouting = prepared.routing[token]
+                        recordClosures.append {
+                            let allRecords = try unionPrefetch.wait()
+                            return try tokenRouting.expertIDs.map { id in
+                                guard let slot = table[id] else {
+                                    throw Mistral5NanoMetalError.invalidBuffer(
+                                        "union expert prefetch missing \(id)")
+                                }
+                                return allRecords[slot]
+                            }
+                        }
+                    }
+                } else {
+                    for token in 0..<8 {
+                        prefetches[token].start(
+                            ids: prepared.routing[token].expertIDs,
+                            recordAt: records[token])
+                    }
+                    for token in 0..<8 {
+                        let prefetch = prefetches[token]
+                        recordClosures.append { try prefetch.wait() }
+                    }
                 }
                 pendingMoE = moeFFNBatch.startRoutedExperts(
                     prepared: prepared, records: recordClosures)
