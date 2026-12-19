@@ -26,3 +26,32 @@ This is a component result, not yet an end-to-end model result. The batch4
 kernel is the first primitive for the approved batch4+ target rewrite; next
 steps are batch-4 GDP, sparse MQA, dense FFN, MoE, block/model forward,
 state/rollback, and K=3 verification.
+
+## Batch-4 dense FFN
+
+`Mistral5NanoClampedFFNBatch4` uses batch4 GEMV for both w1 and w2 and runs
+the four activation calls in one command.
+
+Real dense FFN block 0, intermediate 3,072, four positions:
+
+- Four single FFN calls: **2.198 ms**
+- One batch4 FFN: **0.643 ms**
+- Speedup: **3.42×**
+- Max diff: **0.0**
+
+## Batch-4 MoE local
+
+`Mistral5NanoMoEFFNBatch4` batches gate/down projections and the shared clamped
+FFN; routed experts remain per-position with per-token routing.
+
+Real MoE block 3:
+
+- Four single `Mistral5NanoMoEFFN.local` calls: **7.077 ms**
+- One batch4 MoE local: **5.100 ms**
+- Speedup: **1.39×**
+- Max diff: **0.0**
+- All four routes equal the single-token routes
+
+The MoE gain is smaller because routed expert work does not batch and dominates
+the stage. Next: batch-4 GDP attention and sparse MQA, then block/model forward,
+target state/rollback, and K=3 verification.
