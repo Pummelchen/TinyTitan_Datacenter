@@ -226,3 +226,15 @@ attention work remains sequential.
 
 K=7 with `MISTRAL5NANO_PREFETCH_WORKERS=8`: target 30.2 s, rollback 26.0 s,
 1.09 tok/s vs 1.076 tok/s at 4 workers. No material gain.
+
+## Expert cache depth
+
+With `--expert-cache-slots 16` (default 1), K=7 measured:
+
+- target forward: 30.76 s
+- rollback: 28.71 s
+- throughput: 1.032 tok/s
+- accepted/rejected unchanged (41/127)
+
+Deeper target expert caching did not improve K=7, so expert-cache capacity is
+not the limiting factor at this batch size.
