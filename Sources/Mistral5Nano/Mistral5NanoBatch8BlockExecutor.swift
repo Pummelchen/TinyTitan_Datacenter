@@ -123,6 +123,10 @@ public final class Mistral5NanoBatch8BlockExecutor {
                 "batch8 block requires eight expert record providers")
         }
         let hidden = Mistral5NanoModelGeometry.hiddenSize
+        var prefetches: [Mistral5NanoExpertPrefetch] = []
+        for _ in 0..<8 { prefetches.append(Mistral5NanoExpertPrefetch()) }
+        var preparedMoE: Mistral5NanoBatch8MoEPrepared?
+        var pendingMoE: Mistral5NanoBatch8PendingExperts?
         let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
             [self] input, _ in
             guard input.count == 8 * hidden else {
@@ -131,6 +135,24 @@ public final class Mistral5NanoBatch8BlockExecutor {
             }
             let inputs = (0..<8).map {
                 Array(input[($0 * hidden)..<(($0 + 1) * hidden)])
+            }
+            if let shortcut,
+                case .moe(let moeWeights) = weights.ffn,
+                let moeFFNBatch, shortcut.count == 8 * hidden
+            {
+                let shortcuts = (0..<8).map {
+                    Array(shortcut[($0 * hidden)..<(($0 + 1) * hidden)])
+                }
+                let prepared = try moeFFNBatch.prepare(
+                    shortcuts: shortcuts, weights: moeWeights)
+                for token in 0..<8 {
+                    prefetches[token].start(
+                        ids: prepared.routing[token].expertIDs,
+                        recordAt: records[token])
+                }
+                preparedMoE = prepared
+                pendingMoE = moeFFNBatch.startRoutedExperts(
+                    prepared: prepared, records: records)
             }
             let outputs: [[Float]]
             switch weights.attention {
@@ -186,12 +208,13 @@ public final class Mistral5NanoBatch8BlockExecutor {
                         throw Mistral5NanoMetalError.invalidBuffer(
                             "batch8 MoE requires eight shortcut inputs")
                     }
-                    let shortcuts = (0..<8).map {
-                        Array(shortcut[($0 * hidden)..<(($0 + 1) * hidden)])
+                    guard let prepared = preparedMoE, let pending = pendingMoE else {
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "batch8 MoE expert work was not prepared")
                     }
-                    let local = try moeFFNBatch.local(
-                        ffnInputs: ffnInputs, shortcuts: shortcuts,
-                        weights: moeWeights, records: records)
+                    let local = try moeFFNBatch.localWithPending(
+                        ffnInputs: ffnInputs, weights: moeWeights,
+                        prepared: prepared, pending: pending)
                     let combined = (0..<8).map {
                         local.routedLatent[$0] + local.sharedHidden[$0]
                     }
