@@ -7,6 +7,15 @@ import Package
 import TB4Net
 import Transport
 
+public struct Mistral5NanoBatch8TargetBenchReport: Codable, Sendable {
+    public let rank: Int
+    public let promptTokens: Int
+    public let calls: Int
+    public let seconds: Double
+    public let secondsPerCall: Double
+    public let secondsPerPosition: Double
+}
+
 public struct Mistral5NanoBatch8CheckReport: Codable, Sendable {
     public let rank: Int
     public let tokens: [Int]
@@ -449,9 +458,45 @@ public enum Mistral5NanoRunCommand {
         }
         let collectives = Mistral5NanoRingCollectives(transport: ring)
         let context = try MetalContext()
+        if ProcessInfo.processInfo.environment[
+            "MISTRAL5NANO_BATCH8_TARGET_BENCH"] == "1"
+        {
+            let batchModel = try Mistral5NanoBatch8Model(
+                blocks: geometry.blocks, weights: blockWeights,
+                topLevel: topLevel, collectives: collectives,
+                context: context,
+                expertRecordAt: { block, expert in
+                    try expertCache.record(block: block, expert: expert)
+                })
+            for token in promptTokens {
+                _ = try batchModel.forwardSingleTokenWithHidden(token: token)
+            }
+            let calls = 24
+            let start = Date()
+            for call in 0..<calls {
+                var tokens: [Int] = []
+                for offset in 0..<8 {
+                    tokens.append(
+                        promptTokens[(call * 8 + offset) % promptTokens.count])
+                }
+                _ = try batchModel.forwardEightTokens(tokens)
+            }
+            let seconds = Date().timeIntervalSince(start)
+            let report = Mistral5NanoBatch8TargetBenchReport(
+                rank: Int(rank.rawValue), promptTokens: promptTokens.count,
+                calls: calls, seconds: seconds,
+                secondsPerCall: seconds / Double(calls),
+                secondsPerPosition: seconds / Double(calls * 8))
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            print(String(decoding: try encoder.encode(report), as: UTF8.self))
+            return
+        }
         var model: Mistral5NanoModel!
         if !mtpSpeculate && !mtpSpeculate3 && !batch4Speculate
             && !batch8Speculate && batch8AdaptiveMargin == nil
+            && ProcessInfo.processInfo.environment[
+                "MISTRAL5NANO_BATCH8_TARGET_BENCH"] != "1"
         {
             model = try Mistral5NanoModel(
                 blocks: geometry.blocks,
