@@ -44,6 +44,7 @@ public final class Mistral5NanoExpertKernel {
     private let topKReducePipeline: MTLComputePipelineState
     private let topK1SplitPipeline: MTLComputePipelineState
     private let topK1SubgroupPipeline: MTLComputePipelineState
+    private let topK1SubgroupExactPipeline: MTLComputePipelineState
     private let topK2SplitPipeline: MTLComputePipelineState
     private let topK2ReduceSplitPipeline: MTLComputePipelineState
     private let inputBuffer: MTLBuffer
@@ -92,6 +93,9 @@ public final class Mistral5NanoExpertKernel {
         self.topK1SubgroupPipeline = try Self.makePipeline(
             device: device, library: library,
             name: "mxfp4_topk_w1_activation_split8")
+        self.topK1SubgroupExactPipeline = try Self.makePipeline(
+            device: device, library: library,
+            name: "mxfp4_topk_w1_activation_split8exact")
         self.topK2SplitPipeline = try Self.makePipeline(
             device: device, library: library, name: "mxfp4_topk_w2_split")
         self.topK2ReduceSplitPipeline = try Self.makePipeline(
@@ -240,13 +244,27 @@ public final class Mistral5NanoExpertKernel {
         }
         w1Buffers.append((inputBuffer, topK))
         w1Buffers.append((intermediateBuffer, topK + 1))
+        let useSubgroupExact = ProcessInfo.processInfo.environment[
+            "TTDD_EXPERT_W1_SUBGROUP_EXACT"] == "1"
         let useSubgroup = ProcessInfo.processInfo.environment[
             "TTDD_EXPERT_W1_SUBGROUP"] == "1"
+        let selectedPipeline: MTLComputePipelineState
+        let rowsPerGroup: Int?
+        if useSubgroupExact {
+            selectedPipeline = topK1SubgroupExactPipeline
+            rowsPerGroup = 16
+        } else if useSubgroup {
+            selectedPipeline = topK1SubgroupPipeline
+            rowsPerGroup = 16
+        } else {
+            selectedPipeline = topK1SplitPipeline
+            rowsPerGroup = nil
+        }
         try encode(
-            pipeline: useSubgroup ? topK1SubgroupPipeline : topK1SplitPipeline,
+            pipeline: selectedPipeline,
             buffers: w1Buffers,
             rows: topK * Mistral5NanoExpertWeights.w1Rows, command: command,
-            warpPerRow: true, rowsPerGroup: useSubgroup ? 16 : nil)
+            warpPerRow: true, rowsPerGroup: rowsPerGroup)
         var w2Buffers = recordBuffers.enumerated().map {
             ($0.element, $0.offset)
         }
@@ -690,6 +708,70 @@ public final class Mistral5NanoExpertKernel {
                 float sum = 0.0f;
                 for (uint k = 0u; k < 8u; ++k) sum += partial[first + k];
                 const float clamped = 16.0f * tanh(sum * (1.0f / 16.0f));
+                const float relu = max(0.0f, clamped);
+                y[row] = relu * relu;
+            }
+        }
+
+        kernel void mxfp4_topk_w1_activation_split8exact(
+            device const uchar* r0 [[buffer(0)]],
+            device const uchar* r1 [[buffer(1)]],
+            device const uchar* r2 [[buffer(2)]],
+            device const uchar* r3 [[buffer(3)]],
+            device const uchar* r4 [[buffer(4)]],
+            device const uchar* r5 [[buffer(5)]],
+            device const uchar* r6 [[buffer(6)]],
+            device const uchar* r7 [[buffer(7)]],
+            device const uchar* r8 [[buffer(8)]],
+            device const uchar* r9 [[buffer(9)]],
+            device const float* x [[buffer(10)]],
+            device float* y [[buffer(11)]],
+            uint tgid [[threadgroup_position_in_grid]],
+            uint tid [[thread_index_in_threadgroup]])
+        {
+            const uint subgroup = tid / 8u;
+            const uint lane = tid % 8u;
+            const uint row = tgid * 16u + subgroup;
+            const uint slot = row / 1024u;
+            const uint localRow = row % 1024u;
+            device const uchar* record = r0;
+            if (slot == 1u) record = r1;
+            else if (slot == 2u) record = r2;
+            else if (slot == 3u) record = r3;
+            else if (slot == 4u) record = r4;
+            else if (slot == 5u) record = r5;
+            else if (slot == 6u) record = r6;
+            else if (slot == 7u) record = r7;
+            else if (slot == 8u) record = r8;
+            else if (slot == 9u) record = r9;
+            const uint base = localRow * 24u * 17u;
+            threadgroup float values[16 * 32];
+            const uint rowBase = subgroup * 32u;
+            for (uint iteration = 0u; iteration < 3u; ++iteration) {
+                const uint block = lane + iteration * 8u;
+                const uint offset = base + block * 17u;
+                const float scale = e8m0_scale(record[offset + 16u]);
+                const uint xBase = block * 32u;
+                float acc = 0.0f;
+                for (uint j = 0u; j < 16u; ++j) {
+                    const uchar b = record[offset + j];
+                    acc = fma(mxfp4_value(uint(b & 15u)) * scale, x[xBase + j * 2u], acc);
+                    acc = fma(mxfp4_value(uint(b >> 4)) * scale, x[xBase + j * 2u + 1u], acc);
+                }
+                values[rowBase + block] = acc;
+            }
+            for (uint block = 24u; block < 32u; ++block) values[rowBase + block] = 0.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0u) {
+                float vals[32];
+                for (uint i = 0u; i < 32u; ++i) vals[i] = values[rowBase + i];
+                uint n = 32u;
+                while (n > 1u) {
+                    const uint half = n / 2u;
+                    for (uint i = 0u; i < half; ++i) vals[i] = vals[i * 2u] + vals[i * 2u + 1u];
+                    n = half;
+                }
+                const float clamped = 16.0f * tanh(vals[0] * (1.0f / 16.0f));
                 const float relu = max(0.0f, clamped);
                 y[row] = relu * relu;
             }
