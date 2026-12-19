@@ -82,3 +82,18 @@ Two exactness attempts followed:
 
 The fast 8-lane subgroup kernel remains the only speed-positive variant and is
 still opt-in because it changes the 256-token stream at index 86.
+
+### Follow-up: precise::fma
+
+`precise::add` is unavailable in MSL, but `precise::fma(1.0, a, b)` compiles and
+was used to force the 6-lane group/final association. The result then matched
+baseline exactly (`exact6=0.0`). Speed stayed baseline-like/slower:
+
+| Run | Baseline distinct | exact6 distinct |
+|---|---:|---:|
+| 1 | 0.74196 ms | 0.82302 ms |
+| 2 | 0.76604 ms | 0.75102 ms |
+
+The bit-exact 6-lane kernel is therefore rejected: no verified speedup. The
+fast 8-lane kernel remains the only speed-positive variant and stays opt-in
+because of its rounding change.
