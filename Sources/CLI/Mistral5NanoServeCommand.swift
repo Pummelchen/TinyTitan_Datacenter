@@ -492,6 +492,7 @@ public enum Mistral5NanoServeCommand {
                 token = try Mistral5NanoSampler.sample(
                     logits: all, temperature: sampling.temperature,
                     topK: sampling.topK, topP: sampling.topP,
+                    minP: sampling.minP,
                     seed: sampling.seed &+ UInt64(step))
             }
             if token == request.eosID {
