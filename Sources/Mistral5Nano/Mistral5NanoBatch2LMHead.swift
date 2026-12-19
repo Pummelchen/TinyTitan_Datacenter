@@ -1,6 +1,7 @@
 import Foundation
 import Metal
 import MetalBackend
+import Package
 
 /// Shared batch-2 final readout + LM head. Both requests' final streams are
 /// normalized independently, then the two hidden vectors are multiplied against
