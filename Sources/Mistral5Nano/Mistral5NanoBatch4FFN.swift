@@ -75,7 +75,7 @@ public final class Mistral5NanoClampedFFNBatch4 {
             rows: hidden, columns: intermediate, command: command)
         try Mistral5NanoCommandWait.commitAndSpin(
             command, context: context, failure: "batch-4 FFN command failed")
-        return try outputBuffers.map { buffer in
+        return outputBuffers.map { buffer in
             let pointer = buffer.contents().bindMemory(
                 to: Float.self, capacity: hidden)
             return Array(UnsafeBufferPointer(start: pointer, count: hidden))
