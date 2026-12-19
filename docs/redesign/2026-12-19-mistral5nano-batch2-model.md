@@ -31,3 +31,24 @@ physical pair transport; the ring pair method itself was tested separately.
 - Physical four-rank model-level batch2 run with pair allreduce
 - Batch2 prefix state initialization and MTP verification/rejection/rollback
 - End-to-end single-stream decode throughput measurement
+
+## Physical four-rank validation
+
+`--batch2-check 1` constructed both the single-token model and the batch2 model
+on all four nodes with the real Thunderbolt ring and paired allreduce. It ran
+tokens 34 and 1073 at positions 0 and 1 and compared local 65,536-element LM
+logits:
+
+| Rank | maxDiffA | maxDiffB |
+|---:|---:|---:|
+| 0 | 0 | 0 |
+| 1 | 0 | 0 |
+| 2 | 0 | 0 |
+| 3 | 0 | 0 |
+
+The physical model-level batch2 path therefore matches two sequential
+single-token forwards exactly, including the ring pair allreduce and all 40
+blocks.
+
+Still to do: initialize batch2 prefix state for verification, run the MTP
+draft/verify loop with rejection and rollback, and measure single-stream speed.
