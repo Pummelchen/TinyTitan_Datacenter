@@ -21,9 +21,126 @@ private enum MistralServeError: Error, CustomStringConvertible {
     }
 }
 
-/// First Mistral serving path: `ttdd serve --engine mistral`. Rank 0 hosts the
-/// OpenAI HTTP server; ranks 1-3 wait on the request-control broadcast and run
-/// the same generation. This initial path handles one active request at a time.
+private enum MistralServeSamplingTLS {
+    private static let key = "MistralServeSampling"
+    static func set(_ value: SamplingConfiguration) {
+        Thread.current.threadDictionary[key] = value
+    }
+    static func current() -> SamplingConfiguration {
+        (Thread.current.threadDictionary[key] as? SamplingConfiguration)
+            ?? SamplingConfiguration.greedy
+    }
+}
+
+private final class MistralServeJob: @unchecked Sendable {
+    let prompt: [Int]
+    let maxTokens: Int
+    let sampling: Mistral5NanoServeSampling
+    let eosID: Int
+    let semaphore = DispatchSemaphore(value: 0)
+    var result: Result<(tokens: [Int], stopped: Bool), Error>?
+
+    init(prompt: [Int], maxTokens: Int, sampling: Mistral5NanoServeSampling,
+         eosID: Int) {
+        self.prompt = prompt
+        self.maxTokens = maxTokens
+        self.sampling = sampling
+        self.eosID = eosID
+    }
+}
+
+/// Rank-0 HTTP requests are queued here and coalesced into batches of up to 8;
+/// rank 0 broadcasts each batch through `Mistral5NanoServeControl` and all ranks
+/// run the same batch generation.
+private final class MistralServeScheduler: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var queue: [MistralServeJob] = []
+    private let model: Mistral5NanoBatch64Model
+    private let collectives: Mistral5NanoCollectives
+    private let cache: Mistral5NanoExpertRecordCache
+    private let control: Mistral5NanoServeControl
+    private var nextRequestID = 1
+
+    init(model: Mistral5NanoBatch64Model, collectives: Mistral5NanoCollectives,
+         cache: Mistral5NanoExpertRecordCache,
+         control: Mistral5NanoServeControl) {
+        self.model = model
+        self.collectives = collectives
+        self.cache = cache
+        self.control = control
+    }
+
+    func start() {
+        Thread.detachNewThread { [self] in
+            loop()
+        }
+    }
+
+    func submit(
+        prompt: [Int], maxTokens: Int, sampling: Mistral5NanoServeSampling,
+        eosID: Int
+    ) throws -> (tokens: [Int], stopped: Bool) {
+        let job = MistralServeJob(
+            prompt: prompt, maxTokens: maxTokens, sampling: sampling,
+            eosID: eosID)
+        condition.lock()
+        queue.append(job)
+        condition.signal()
+        condition.unlock()
+        job.semaphore.wait()
+        guard let result = job.result else {
+            throw MistralServeError.unsupported(
+                "Mistral scheduler produced no result")
+        }
+        return try result.get()
+    }
+
+    private func loop() {
+        while true {
+            condition.lock()
+            while queue.isEmpty {
+                condition.wait()
+            }
+            let deadline = Date().addingTimeInterval(0.005)
+            while queue.count < Mistral5NanoServeControl.maximumSequences,
+                Date() < deadline
+            {
+                condition.wait(until: deadline)
+            }
+            let count = min(
+                queue.count, Mistral5NanoServeControl.maximumSequences)
+            let jobs = Array(queue.prefix(count))
+            queue.removeFirst(count)
+            condition.unlock()
+            let request = Mistral5NanoServeRequest(
+                requestID: nextRequestID,
+                prompts: jobs.map { $0.prompt },
+                maxTokens: jobs.map { $0.maxTokens },
+                samplings: jobs.map { $0.sampling },
+                eosID: jobs[0].eosID)
+            nextRequestID += 1
+            do {
+                _ = try control.broadcast(request: request)
+                let output = try Mistral5NanoServeCommand.generateBatch(
+                    request: request, model: model,
+                    collectives: collectives, cache: cache)
+                for (index, job) in jobs.enumerated() {
+                    job.result = .success((
+                        tokens: output.tokens[index],
+                        stopped: output.stopped[index]))
+                }
+            } catch {
+                FileHandle.standardError.write(Data(
+                    "MISTRAL_SERVE_BATCH_ERROR \(error)\n".utf8))
+                for job in jobs { job.result = .failure(error) }
+            }
+            for job in jobs { job.semaphore.signal() }
+        }
+    }
+}
+
+/// Mistral `ttdd serve` path. Rank 0 hosts the OpenAI HTTP server; ranks 1-3
+/// wait on request-control broadcasts and run the same batch generation.
 public enum Mistral5NanoServeCommand {
     private static let chatPrefix = "MISTRAL_CHAT_WIRE_V1:"
 
@@ -35,7 +152,7 @@ public enum Mistral5NanoServeCommand {
         let loader = Mistral5NanoModelLoader(reader: reader)
         let topLevel = try loader.loadTopLevel(rank: Int(options.rank.rawValue))
         let blockWeights = try loader.loadAllBlocks(geometry: geometry)
-        let cache = Mistral5NanoExpertRecordCache(capacityPerBlock: 1) {
+        let cache = Mistral5NanoExpertRecordCache(capacityPerBlock: 512) {
             block, expert in
             try reader.readExpertRecord(
                 kind: .routed, block: block, expert: expert)
@@ -58,13 +175,12 @@ public enum Mistral5NanoServeCommand {
         let model = try Mistral5NanoBatch64Model(
             blocks: geometry.blocks, weights: blockWeights,
             topLevel: topLevel, collectives: collectives,
-            sequenceCount: 1, context: context,
+            sequenceCount: 8, context: context,
             expertRecordAt: { block, expert in
                 try cache.record(block: block, expert: expert)
             }, resetExpertCache: { cache.clear() })
         let control = Mistral5NanoServeControl(
             transport: ring, rank: Int(options.rank.rawValue))
-        // All ranks have loaded the model and are ready for request traffic.
         _ = try collectives.allReduce([0], layer: 0, phase: .attention)
         if options.rank.rawValue != 0 {
             while true {
@@ -72,9 +188,9 @@ public enum Mistral5NanoServeCommand {
                     return
                 }
                 do {
-                    _ = try generate(
-                        request: request, model: model, collectives: collectives,
-                        cache: cache)
+                    _ = try generateBatch(
+                        request: request, model: model,
+                        collectives: collectives, cache: cache)
                 } catch {
                     FileHandle.standardError.write(Data(
                         "MISTRAL_SERVE_WORKER_ERROR \(error)\n".utf8))
@@ -83,7 +199,10 @@ public enum Mistral5NanoServeCommand {
             }
         }
         let tokenizer = try Mistral5NanoTokenizer(reader: reader)
-        let samplingBox = ServeSamplingBox()
+        let scheduler = MistralServeScheduler(
+            model: model, collectives: collectives, cache: cache,
+            control: control)
+        scheduler.start()
         let router = OpenAIClusterRouter(
             modelID: "mistral-5-nano",
             modelCapabilities: OpenAIModelCapabilities(
@@ -103,7 +222,7 @@ public enum Mistral5NanoServeCommand {
                 }
             },
             applySampling: { configuration in
-                samplingBox.set(configuration)
+                MistralServeSamplingTLS.set(configuration)
             },
             generateTextWithEvents: { prompt, attachments, maxTokens, emit in
                 let cancellation = OpenAIGenerationCancellation.current
@@ -134,7 +253,7 @@ public enum Mistral5NanoServeCommand {
                     throw OpenAIServerError.invalidRequest(
                         "prompt plus max tokens exceeds context")
                 }
-                let sampling = samplingBox.current
+                let sampling = MistralServeSamplingTLS.current()
                 guard sampling.minP == 0,
                     sampling.presencePenalty == 0,
                     sampling.repetitionPenalty == 1,
@@ -148,22 +267,13 @@ public enum Mistral5NanoServeCommand {
                     throw OpenAIServerError.invalidRequest(
                         "Mistral 5 Nano serving supports greedy/temperature/top-k/seed sampling only")
                 }
-                let request = Mistral5NanoServeRequest(
-                    requestID: 1, prompts: [promptIDs], maxTokens: limit,
+                let serviceSampling = Mistral5NanoServeSampling(
                     temperature: sampling.temperature,
                     topK: sampling.topK > 0 ? sampling.topK : nil,
-                    seed: sampling.seed, eosID: tokenizer.eosID)
-                let output: (tokens: [Int], stopped: Bool)
-                do {
-                    _ = try control.broadcast(request: request)
-                    output = try generate(
-                        request: request, model: model, collectives: collectives,
-                        cache: cache)
-                } catch {
-                    FileHandle.standardError.write(Data(
-                        "MISTRAL_SERVE_GENERATE_ERROR \(error)\n".utf8))
-                    throw error
-                }
+                    seed: sampling.seed)
+                let output = try scheduler.submit(
+                    prompt: promptIDs, maxTokens: limit,
+                    sampling: serviceSampling, eosID: tokenizer.eosID)
                 if ProcessInfo.processInfo.environment[
                     "MISTRAL_SERVE_TRACE_TOKENS"] == "1"
                 {
@@ -174,12 +284,12 @@ public enum Mistral5NanoServeCommand {
                         "MISTRAL_SERVE_TRACE prompt=\(promptText) generated=\(generatedText) stopped=\(output.stopped)\n".utf8))
                 }
                 var emitted = ""
-                var full = ""
                 for token in output.tokens {
-                    if token == request.eosID { break }
-                    full = try tokenizer.decode(
-                        ids: output.tokens.prefix(while: { $0 != request.eosID })
-                            .map { $0 }, keepSpecialTokens: false)
+                    let prefixIDs = output.tokens.prefix(while: { $0 != token })
+                        .map { $0 }
+                    _ = prefixIDs
+                    let full = try tokenizer.decode(
+                        ids: output.tokens, keepSpecialTokens: false)
                     let prefix = String(full.prefix(emitted.count))
                     if prefix == emitted {
                         let delta = String(full.dropFirst(emitted.count))
@@ -190,19 +300,16 @@ public enum Mistral5NanoServeCommand {
                     } else {
                         emitted = full
                     }
+                    _ = token
                 }
                 let finalText = try tokenizer.decode(
-                    ids: output.tokens.filter { $0 != request.eosID },
-                    keepSpecialTokens: false)
-                let finish: OpenAIFinishReason = output.stopped
-                    ? .stop : .length
+                    ids: output.tokens, keepSpecialTokens: false)
                 return OpenAIGenerationResult(
                     text: finalText, promptTokens: promptIDs.count,
-                    completionTokens: output.tokens.filter {
-                        $0 != request.eosID
-                    }.count,
-                    finishReason: finish)
+                    completionTokens: output.tokens.count,
+                    finishReason: output.stopped ? .stop : .length)
             })
+        router.serializeGeneration = false
         router.countPromptTokens = { prompt in
             (try? tokenizePrompt(prompt, tokenizer: tokenizer))?.count ?? 0
         }
@@ -265,51 +372,112 @@ public enum Mistral5NanoServeCommand {
         return tokenizer.encode(prompt, bos: true)
     }
 
-    private static func generate(
+    static func generateBatch(
         request: Mistral5NanoServeRequest,
         model: Mistral5NanoBatch64Model,
         collectives: Mistral5NanoCollectives,
         cache: Mistral5NanoExpertRecordCache
-    ) throws -> (tokens: [Int], stopped: Bool) {
+    ) throws -> (tokens: [[Int]], stopped: [Bool]) {
+        let promptCount = request.prompts.count
+        guard promptCount > 0, promptCount <= 8,
+            request.maxTokens.count == promptCount,
+            request.samplings.count == promptCount
+        else {
+            throw MistralServeError.unsupported(
+                "invalid Mistral serve batch shape")
+        }
+        for sequence in 0..<promptCount {
+            guard !request.prompts[sequence].isEmpty,
+                request.prompts[sequence].count + request.maxTokens[sequence]
+                    <= Mistral5NanoModelGeometry.contextLength
+            else {
+                throw MistralServeError.unsupported(
+                    "Mistral prompt or token limit exceeds context")
+            }
+        }
         model.reset()
         cache.clear()
         defer {
             model.reset()
             cache.clear()
         }
-        guard let prompt = request.prompts.first, !prompt.isEmpty else {
-            throw MistralServeError.unsupported("empty Mistral prompt")
+        var lastLogits = [[Float]](repeating: [], count: 8)
+        var commonChunks = 0
+        if promptCount == 8 {
+            commonChunks = request.prompts.map { $0.count / 8 }.min() ?? 0
         }
-        let maximum = min(
-            request.maxTokens[0],
-            max(0, Mistral5NanoModelGeometry.contextLength - prompt.count))
-        guard maximum > 0 else {
-            throw MistralServeError.unsupported("Mistral context exceeded")
+        if promptCount == 8, commonChunks > 0 {
+            for chunk in 0..<commonChunks {
+                let chunkTokens = request.prompts.map { prompt in
+                    Array(prompt[(chunk * 8)..<(chunk * 8 + 8)])
+                }
+                let result = try model.forwardBatchedSequences(chunkTokens)
+                for sequence in 0..<8 {
+                    lastLogits[sequence] = result.logits[sequence * 8 + 7]
+                }
+            }
+            for sequence in 0..<8 {
+                let consumed = commonChunks * 8
+                if request.prompts[sequence].count > consumed {
+                    lastLogits[sequence] = try model.prefill(
+                        sequence: sequence,
+                        tokens: Array(request.prompts[sequence][consumed...])
+                    ).logits
+                }
+            }
+        } else {
+            for sequence in 0..<promptCount {
+                lastLogits[sequence] = try model.prefill(
+                    sequence: sequence, tokens: request.prompts[sequence]).logits
+            }
         }
-        var logits = try model.prefill(
-            sequence: 0, tokens: prompt).logits
-        var generated: [Int] = []
-        var stopped = false
+        let maximum = request.maxTokens.max() ?? 0
+        var generated = [[Int]](repeating: [], count: promptCount)
+        var stopped = [Bool](repeating: false, count: promptCount)
         for step in 0..<maximum {
-            let token: Int
-            let sampling = request.samplings[0]
-            if sampling.temperature == 0 {
-                token = try collectives.globalArgmax(localLogits: logits)
-            } else {
-                let all = try collectives.allGatherLogits(logits)
-                token = try Mistral5NanoSampler.sample(
-                    logits: all, temperature: sampling.temperature,
-                    topK: sampling.topK,
-                    seed: sampling.seed &+ UInt64(step))
+            var feed = [Int](repeating: request.eosID, count: 8)
+            for sequence in 0..<promptCount {
+                if stopped[sequence]
+                    || generated[sequence].count >= request.maxTokens[sequence]
+                {
+                    continue
+                }
+                let sampling = request.samplings[sequence]
+                let token: Int
+                if sampling.temperature == 0 {
+                    token = try collectives.globalArgmax(
+                        localLogits: lastLogits[sequence])
+                } else {
+                    let all = try collectives.allGatherLogits(
+                        lastLogits[sequence])
+                    token = try Mistral5NanoSampler.sample(
+                        logits: all, temperature: sampling.temperature,
+                        topK: sampling.topK,
+                        seed: sampling.seed &+ UInt64(step))
+                }
+                if token == request.eosID {
+                    stopped[sequence] = true
+                } else {
+                    generated[sequence].append(token)
+                    feed[sequence] = token
+                }
             }
-            if token == request.eosID {
-                stopped = true
-                break
+            var needsForward = false
+            for sequence in 0..<promptCount {
+                if !stopped[sequence]
+                    && generated[sequence].count < request.maxTokens[sequence]
+                {
+                    needsForward = true
+                }
             }
-            generated.append(token)
-            if step + 1 < maximum {
-                logits = try model.forwardSingleTokenWithHidden(
-                    token: token, sequence: 0).logits
+            if !needsForward { break }
+            let result = try model.forwardIndependentTokens(feed)
+            for sequence in 0..<promptCount {
+                if !stopped[sequence]
+                    && generated[sequence].count < request.maxTokens[sequence]
+                {
+                    lastLogits[sequence] = result.logits[sequence]
+                }
             }
         }
         return (generated, stopped)
