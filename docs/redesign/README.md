@@ -8,6 +8,7 @@ Current state: `main` as of 2026-12-12 (the promoted-bf16 dispatch layer landed 
 
 ## Current (V3 — 2026-11-29)
 
+- **[Mistral 5 Nano integrated batch-2 block executor (2026-12-19)](2026-12-19-mistral5nano-batch2-block-integration.md)** — all 40 blocks match two sequential single-token forwards exactly across GDP/sparse-MQA/dense/MoE/no-FFN; pair-allreduce protocol added; model-level batch forward and physical pair test remain.
 - **[Mistral 5 Nano shared-sequence batch-2 sparse MQA (2026-12-19)](2026-12-19-mistral5nano-batch2-sparse.md)** — q/k/v projections batched across two positions, KV appended causally; bit-exact, 1.13× faster (0.943 vs 1.062 ms); remaining forward/verification integration.
 - **[Mistral 5 Nano shared-sequence batch-2 GDP (2026-12-19)](2026-12-19-mistral5nano-batch2-gdp.md)** — two-position GDP decode is bit-exact and 1.94× faster (0.814 vs 1.583 ms); projection/output GEMVs batched, recurrence sequential; fixed shared norm-buffer aliasing.
 - **[Mistral 5 Nano shared-sequence batch-2 MoE (2026-12-19)](2026-12-19-mistral5nano-batch2-moe.md)** — bit-exact two-position local MoE (gate/down/shared batched, routed experts per token) is 1.22× faster (3.24 vs 3.95 ms); batch attention/MoE-union/forward still open.
