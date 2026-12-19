@@ -347,3 +347,20 @@ table rates this costs $0.00000513, so a two-decimal monitor display correctly
 shows `$0.00` for that small request. Larger accumulations will show nonzero
 Mistral cost; the monitor must read the node1 metrics directory (or be given
 `TTDD_METRICS_DIR`).
+
+## Monitor `r` reset key
+
+Verified end to end:
+
+- ran `ttdd-monitor` under a pty with real metrics and an isolated temp usage
+  summary, pressed `r`; the monitor wrote
+  `ttdd-usage-reset.request` to that temp directory (production directory
+  untouched) and immediately displayed zeroed token/cost rows while pending
+- on the live node1 server, created the same reset request in the production
+  usage directory; within one summary tick the ledger went from 195 records to
+  0, the request file was removed, and the monthly summary zeroed
+- backed up the production ledger/summary before the test and restored the 195
+  records, then restarted the Mistral server
+
+`r` clears the shared rolling usage ledger, so both Qwen 3.8 and Mistral Nano
+lines reset together.
