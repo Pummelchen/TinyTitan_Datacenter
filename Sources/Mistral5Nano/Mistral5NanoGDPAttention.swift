@@ -72,6 +72,8 @@ public final class Mistral5NanoGDPAttention {
     private let gdp: Mistral5NanoGDPKernel
     private let batch2GEMV: Mistral5NanoBatch2GEMV
     private var batch2Weights: [String: MTLBuffer] = [:]
+    private let batch4GEMV: Mistral5NanoBatch4GEMV
+    private var batch4Weights: [String: MTLBuffer] = [:]
     private let qConvState: MTLBuffer
     private let kConvState: MTLBuffer
     private let vConvState: MTLBuffer
@@ -89,6 +91,7 @@ public final class Mistral5NanoGDPAttention {
         self.linear = try Mistral5NanoBF16LinearKernel(context: resolved)
         self.gdp = try Mistral5NanoGDPKernel(context: resolved)
         self.batch2GEMV = try Mistral5NanoBatch2GEMV(context: resolved)
+        self.batch4GEMV = try Mistral5NanoBatch4GEMV(context: resolved)
         let qChannels = Mistral5NanoModelGeometry.gdpQKHeads
             / Mistral5NanoModelGeometry.ranks * Mistral5NanoModelGeometry.gdpQKHeadDim
         let kChannels = Mistral5NanoModelGeometry.gdpQKHeads
@@ -311,6 +314,126 @@ public final class Mistral5NanoGDPAttention {
             Array(UnsafeBufferPointer(start: pointerA, count: hidden)),
             Array(UnsafeBufferPointer(start: pointerB, count: hidden))
         )
+    }
+
+    /// Shared-sequence batch-4 GDP decode. Projection and output GEMVs reuse
+    /// weights across four positions; convolution and recurrent state updates
+    /// remain strictly sequential in token order.
+    public func decodeBatch4(
+        inputs: [[Float]],
+        weights: Mistral5NanoGDPAttentionWeights
+    ) throws -> [[Float]] {
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        guard inputs.count == 4, inputs.allSatisfy({ $0.count == hidden }) else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch-4 GDP inputs must each have 3072 elements")
+        }
+        let localKeyHeads = Mistral5NanoModelGeometry.gdpQKHeads
+            / Mistral5NanoModelGeometry.ranks
+        let localValueHeads = Mistral5NanoModelGeometry.gdpVHeads
+            / Mistral5NanoModelGeometry.ranks
+        let keyDim = Mistral5NanoModelGeometry.gdpQKHeadDim
+        let valueDim = Mistral5NanoModelGeometry.gdpVHeadDim
+        let householders = Mistral5NanoModelGeometry.gdpHouseholderCount
+        let qDim = localKeyHeads * keyDim
+        let kDim = localKeyHeads * householders * keyDim
+        let vDim = localValueHeads * householders * valueDim
+        let outDim = localValueHeads * valueDim
+        let totalRows = qDim + kDim + vDim + outDim
+            + localValueHeads + localValueHeads * householders
+        let kRow = qDim
+        let vRow = kRow + kDim
+        let gateRow = vRow + vDim
+        let decayRow = gateRow + outDim
+        let betaRow = decayRow + localValueHeads
+        let command = try linear.makeCommandBuffer()
+        let inputBuffers = try inputs.map { try batch4GEMV.makeFloatBuffer($0) }
+        guard let fusedA = context.device.makeBuffer(
+                length: totalRows * 4, options: .storageModeShared),
+            let fusedB = context.device.makeBuffer(
+                length: totalRows * 4, options: .storageModeShared),
+            let fusedC = context.device.makeBuffer(
+                length: totalRows * 4, options: .storageModeShared),
+            let fusedD = context.device.makeBuffer(
+                length: totalRows * 4, options: .storageModeShared)
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate batch-4 GDP fused buffers")
+        }
+        let fusedBuffers = [fusedA, fusedB, fusedC, fusedD]
+        let projectionWeights = try batch4Weight(
+            "projection", data: weights.projection)
+        try batch4GEMV.encodeGEMV(
+            weights: projectionWeights,
+            inputA: inputBuffers[0], inputB: inputBuffers[1],
+            inputC: inputBuffers[2], inputD: inputBuffers[3],
+            outputA: fusedA, outputB: fusedB,
+            outputC: fusedC, outputD: fusedD,
+            rows: totalRows, columns: hidden, command: command)
+        var normedBuffers: [MTLBuffer] = []
+        for token in 0..<4 {
+            let fused = fusedBuffers[token]
+            let convolutions = try convolveBatch(
+                input: fused, offsets: [0, kRow, vRow],
+                states: [qConvState, kConvState, vConvState],
+                weights: [weights.qConv, weights.kConv, weights.vConv],
+                channels: [qDim, kDim, vDim], command: command)
+            let delta = try gdp.encodePrepareAndDelta(
+                qConv: convolutions[0], kConv: convolutions[1],
+                vConv: convolutions[2], decayLogits: fused,
+                betaLogits: fused,
+                aLogBF16: weights.aLog, dtBiasBF16: weights.dtBias,
+                state: recurrentState, command: command,
+                decayOffset: decayRow * 4, betaOffset: betaRow * 4)
+            guard let normed = context.device.makeBuffer(
+                    length: outDim * 4, options: .storageModeShared)
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "cannot allocate batch-4 GDP norm buffer")
+            }
+            _ = try gdp.encodeGatedNorm(
+                yBuffer: delta, gateBuffer: fused,
+                weightBF16: weights.oNorm,
+                eps: Float(Mistral5NanoModelGeometry.rmsNormEps),
+                command: command, gateOffset: gateRow * 4,
+                outputBuffer: normed)
+            normedBuffers.append(normed)
+        }
+        guard let outputA = context.device.makeBuffer(
+                length: hidden * 4, options: .storageModeShared),
+            let outputB = context.device.makeBuffer(
+                length: hidden * 4, options: .storageModeShared),
+            let outputC = context.device.makeBuffer(
+                length: hidden * 4, options: .storageModeShared),
+            let outputD = context.device.makeBuffer(
+                length: hidden * 4, options: .storageModeShared)
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate batch-4 GDP outputs")
+        }
+        let woWeights = try batch4Weight("wo", data: weights.wo)
+        try batch4GEMV.encodeGEMV(
+            weights: woWeights,
+            inputA: normedBuffers[0], inputB: normedBuffers[1],
+            inputC: normedBuffers[2], inputD: normedBuffers[3],
+            outputA: outputA, outputB: outputB,
+            outputC: outputC, outputD: outputD,
+            rows: hidden, columns: outDim, command: command)
+        try Mistral5NanoCommandWait.commitAndSpin(
+            command, context: context,
+            failure: "batch-4 GDP decode command failed")
+        return [outputA, outputB, outputC, outputD].map { buffer in
+            let pointer = buffer.contents().bindMemory(
+                to: Float.self, capacity: hidden)
+            return Array(UnsafeBufferPointer(start: pointer, count: hidden))
+        }
+    }
+
+    private func batch4Weight(_ key: String, data: Data) throws -> MTLBuffer {
+        if let cached = batch4Weights[key] { return cached }
+        let buffer = try batch4GEMV.makeWeightBuffer(data)
+        batch4Weights[key] = buffer
+        return buffer
     }
 
     private func batch2Weight(_ key: String, data: Data) throws -> MTLBuffer {
