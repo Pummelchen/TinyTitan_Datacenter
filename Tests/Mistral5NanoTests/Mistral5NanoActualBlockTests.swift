@@ -70,6 +70,11 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         if ProcessInfo.processInfo.environment["MISTRAL5NANO_LOCAL_REPEAT"] == "1" {
             let firstPassSeconds = firstSeconds + secondSeconds + extraSeconds
             model.reset()
+            if ProcessInfo.processInfo.environment[
+                "MISTRAL5NANO_LOCAL_CLEAR_CACHE_REPEAT"] == "1"
+            {
+                cache.clear()
+            }
             let repeatStart = Date()
             for token in 0..<max(2, localTokens) {
                 _ = try model.forward(token: token)
