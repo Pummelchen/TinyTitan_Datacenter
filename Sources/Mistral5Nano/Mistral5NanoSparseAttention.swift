@@ -83,6 +83,21 @@ public final class Mistral5NanoSparseAttention {
         storage.reset()
     }
 
+    public func snapshotAllRows() throws -> (keys: Data, values: Data, rowCount: Int) {
+        let snapshot = try storage.snapshotAllRows()
+        return (snapshot.keys, snapshot.values, storage.count)
+    }
+
+    public func restoreAllRows(
+        keys: Data, values: Data, rowCount: Int
+    ) throws {
+        guard let memory = storage as? Mistral5NanoMemoryKVCacheStorage else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "row snapshot restore requires memory KV storage")
+        }
+        try memory.restoreAllRows(keys: keys, values: values, rowCount: rowCount)
+    }
+
     public func setRowsForAudit(_ rows: Int) throws {
         guard let file = storage as? Mistral5NanoFileKVCacheStorage else {
             throw Mistral5NanoMetalError.invalidBuffer(

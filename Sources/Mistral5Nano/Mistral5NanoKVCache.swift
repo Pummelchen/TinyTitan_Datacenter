@@ -58,6 +58,21 @@ public final class Mistral5NanoMemoryKVCacheStorage: Mistral5NanoKVCacheStorage 
         (keys, values)
     }
 
+    public func restoreAllRows(
+        keys: Data, values: Data, rowCount: Int
+    ) throws {
+        guard rowCount >= 0,
+            keys.count == rowCount * 256 * 2,
+            values.count == rowCount * 256 * 2
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "sparse KV snapshot has inconsistent row geometry")
+        }
+        self.keys = keys
+        self.values = values
+        self.rows = rowCount
+    }
+
     public func reset() {
         keys = Data()
         values = Data()

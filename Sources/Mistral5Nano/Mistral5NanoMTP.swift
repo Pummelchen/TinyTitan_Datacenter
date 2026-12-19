@@ -116,6 +116,11 @@ public final class Mistral5NanoMTPInputProjection {
     }
 }
 
+public struct Mistral5NanoMTPBlockSnapshot: Sendable {
+    public let sparse: Mistral5NanoSparseMQADCPAllVisibleSnapshot
+    public let nextPosition: Int
+}
+
 /// One depth step of the MTP decoder: Eagle input projection, SparseMQA,
 /// pre-attention shortcut latent MoE, and the megatron output norm.
 public final class Mistral5NanoMTPBlock {
@@ -144,6 +149,23 @@ public final class Mistral5NanoMTPBlock {
     public func reset() {
         nextPosition = 0
         sparseAttention.reset()
+    }
+
+    /// Short-context (<2048) all-visible snapshot. It snapshots the replicated
+    /// MTP KV and position counters; the DCP-local shadow cache/indexer is not
+    /// restored, so this is for iterative draft rollback in the all-visible
+    /// regime only.
+    public func snapshotAllVisibleState() throws -> Mistral5NanoMTPBlockSnapshot {
+        Mistral5NanoMTPBlockSnapshot(
+            sparse: try sparseAttention.snapshotAllVisibleState(),
+            nextPosition: nextPosition)
+    }
+
+    public func restoreAllVisibleState(
+        _ snapshot: Mistral5NanoMTPBlockSnapshot
+    ) throws {
+        try sparseAttention.restoreAllVisibleState(snapshot.sparse)
+        nextPosition = snapshot.nextPosition
     }
 
     public func forward(

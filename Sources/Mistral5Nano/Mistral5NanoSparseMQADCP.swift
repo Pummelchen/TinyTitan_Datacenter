@@ -9,6 +9,14 @@ public struct Mistral5NanoSparseMQADCPStage: Sendable {
     public let candidates: [Mistral5NanoIndexerCandidate]
 }
 
+public struct Mistral5NanoSparseMQADCPAllVisibleSnapshot: Sendable {
+    public let keys: Data
+    public let values: Data
+    public let rowCount: Int
+    public let nextPosition: Int
+    public let localKeyCount: Int
+}
+
 /// Rank-local sparse-MQA state for the token-interleaved DCP layout.
 ///
 /// `stage` must be called for every global position on every rank. Only the
@@ -58,6 +66,24 @@ public final class Mistral5NanoSparseMQADCP {
             context: resolved, kvStorage: Mistral5NanoMemoryKVCacheStorage())
         self.commandQueue = resolved.commandQueue
         self.bf16Round = try Mistral5NanoBF16RoundKernel(context: resolved)
+    }
+
+    public func snapshotAllVisibleState() throws -> Mistral5NanoSparseMQADCPAllVisibleSnapshot {
+        let snapshot = try replicatedAttention.snapshotAllRows()
+        return Mistral5NanoSparseMQADCPAllVisibleSnapshot(
+            keys: snapshot.keys, values: snapshot.values,
+            rowCount: snapshot.rowCount, nextPosition: nextPosition,
+            localKeyCount: localKeyCount)
+    }
+
+    public func restoreAllVisibleState(
+        _ snapshot: Mistral5NanoSparseMQADCPAllVisibleSnapshot
+    ) throws {
+        try replicatedAttention.restoreAllRows(
+            keys: snapshot.keys, values: snapshot.values,
+            rowCount: snapshot.rowCount)
+        nextPosition = snapshot.nextPosition
+        localKeyCount = snapshot.localKeyCount
     }
 
     public func reset() {
