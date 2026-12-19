@@ -1,0 +1,46 @@
+# Mistral 5 Nano serve integration audit
+
+## Findings
+
+`ttdd serve` is currently a Qwen 3.8 Flash Next server:
+
+- `ServeOptions` exposes `--packages`, Qwen tokenizer paths, Qwen cache/ANE
+  options, `maxContextLength`, MTP draft K, and no Mistral package option.
+- `ServeCommand.run` loads Qwen through `ProductionRuntime`, Qwen
+  `QwenRawTokenizer`, Qwen chat formatting, Qwen control frames, and Qwen
+  prefill/decoder paths.
+- There is no Mistral request-distribution, cancellation, streaming,
+  sampling, or tokenizer integration in `serve`.
+
+## Batch64 decode constraint
+
+The batch64 target is a known-multi-token batch engine. It processes 8-token
+chunks per sequence block-major. The 8x8 serving benchmark is therefore a
+**batched prompt/prefill or known-token verification** workload, not
+autoregressive decode.
+
+For concurrent autoregressive requests, each sequence supplies one new token
+per step. Using batch64 for that would require a new kernel/layout that
+processes **one token per independent sequence** (8 or 64 sequences) while
+sharing MoE expert reads. The current batch8 attention kernels process 8
+sequential positions from one sequence state, not 8 independent states at one
+position. That independent-token batch path does not exist.
+
+## Required architecture
+
+1. **Mistral request/control protocol**: prompt broadcast to ranks 1-3,
+   sampling/max-token parameters, cancellation, streaming tokens, request
+   admission and shutdown. Qwen's control-frame path is Qwen-specific.
+2. **Mistral serving runtime** inside rank 0 plus worker loops, with a real
+   Mistral tokenizer and OpenAI prompt formatting.
+3. **Independent-token decode batching**: batch attention/GDP/sparse/MoE over
+   one token per active sequence, either for 8 or 64 sequences, with shared
+   expert reads and per-sequence states.
+4. **Scheduler**: prompt prefill packing, active-sequence admission, decode
+   step batching, cancellation and completion.
+5. **Production memory/swap qualification** for the resulting batch sizes.
+
+Model-level per-sequence prefill is now available in
+`Mistral5NanoBatch64Model.prefill(sequence:tokens:)`; prefill chunk batching
+can use `forwardBatchedSequences` when 8 sequences each have an 8-token chunk.
+No Mistral `ttdd serve` path or independent-token decode kernel exists yet.

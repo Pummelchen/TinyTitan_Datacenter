@@ -312,4 +312,27 @@ public final class Mistral5NanoBatch64Model {
         }
         return (logits, hiddenStates)
     }
+
+    /// Prefill an arbitrary prompt for one independent sequence. Returns the
+    /// final position's logits and hidden state. This is the request-ingress
+    /// path for batched serving; it uses per-sequence attention state and can
+    /// be called for each active sequence.
+    public func prefill(
+        sequence: Int, tokens: [Int]
+    ) throws -> (logits: [Float], hidden: [Float]) {
+        guard sequence >= 0, sequence < sequenceCount, !tokens.isEmpty else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch64 prefill requires an active sequence and nonempty tokens")
+        }
+        var last: (logits: [Float], hidden: [Float])?
+        for token in tokens {
+            last = try forwardSingleTokenWithHidden(
+                token: token, sequence: sequence)
+        }
+        guard let last else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch64 prefill produced no result")
+        }
+        return last
+    }
 }
