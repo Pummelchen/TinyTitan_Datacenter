@@ -690,7 +690,12 @@ public enum Mistral5NanoRunCommand {
                 generatedTokenIDs: generated, decodeSeconds: decodeSeconds,
                 decodeTokensPerSecond: decodeSeconds > 0
                     ? Double(generated.count) / decodeSeconds : 0,
-                acceptedDrafts: accepted, rejectedDrafts: rejected)
+                acceptedDrafts: accepted, rejectedDrafts: rejected,
+                targetPairSeconds: targetPairSeconds,
+                mtpProposalSeconds: mtpProposalSeconds,
+                mtpPrefixUpdateSeconds: mtpPrefixUpdateSeconds,
+                snapshotSeconds: snapshotSeconds,
+                rollbackReplaySeconds: rollbackReplaySeconds)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             print(String(decoding: try encoder.encode(report), as: UTF8.self))
