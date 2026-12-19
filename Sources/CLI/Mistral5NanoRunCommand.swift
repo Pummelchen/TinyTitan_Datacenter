@@ -15,6 +15,11 @@ public struct Mistral5NanoSpeculativeReport: Codable, Sendable {
     public let decodeTokensPerSecond: Double
     public let acceptedDrafts: Int
     public let rejectedDrafts: Int
+    public let targetPairSeconds: Double
+    public let mtpProposalSeconds: Double
+    public let mtpPrefixUpdateSeconds: Double
+    public let snapshotSeconds: Double
+    public let rollbackReplaySeconds: Double
 }
 
 public struct Mistral5NanoBatch2CheckReport: Codable, Sendable {
@@ -569,7 +574,10 @@ public enum Mistral5NanoRunCommand {
                 generatedTokenIDs: generated, decodeSeconds: decodeSeconds,
                 decodeTokensPerSecond: decodeSeconds > 0
                     ? Double(generated.count) / decodeSeconds : 0,
-                acceptedDrafts: accepted, rejectedDrafts: rejected)
+                acceptedDrafts: accepted, rejectedDrafts: rejected,
+                targetPairSeconds: 0, mtpProposalSeconds: 0,
+                mtpPrefixUpdateSeconds: 0, snapshotSeconds: 0,
+                rollbackReplaySeconds: 0)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             print(String(decoding: try encoder.encode(report), as: UTF8.self))
@@ -618,8 +626,14 @@ public enum Mistral5NanoRunCommand {
             var generated: [Int] = []
             var accepted = 0
             var rejected = 0
+            var targetPairSeconds = 0.0
+            var mtpProposalSeconds = 0.0
+            var mtpPrefixUpdateSeconds = 0.0
+            var snapshotSeconds = 0.0
+            var rollbackReplaySeconds = 0.0
             let decodeStart = Date()
             while generated.count < maxTokens {
+                let proposalStart = Date()
                 let mtpHidden = try mtpBlock.forward(
                     embedding: try batchModel.fullEmbeddingForToken(bonus),
                     hidden: lastHidden, position: position - 1,
@@ -630,15 +644,21 @@ public enum Mistral5NanoRunCommand {
                 let draft = try collectives.globalArgmax(
                     localLogits: try lmHead.localLogits(
                         hidden: mtpHidden, weights: topLevel.lmHead))
+                mtpProposalSeconds += Date().timeIntervalSince(proposalStart)
+                let snapshotStart = Date()
                 let snapshot = try batchModel.snapshotState()
+                snapshotSeconds += Date().timeIntervalSince(snapshotStart)
+                let pairStart = Date()
                 let pair = try batchModel.forwardTwoTokensWithHidden(
                     tokenA: bonus, tokenB: draft)
                 let actual = try collectives.globalArgmax(
                     localLogits: pair.a)
+                targetPairSeconds += Date().timeIntervalSince(pairStart)
                 if actual == draft {
                     accepted += 1
                     if generated.count < maxTokens { generated.append(bonus) }
                     if generated.count < maxTokens { generated.append(draft) }
+                    let updateStart = Date()
                     _ = try mtpBlock.forward(
                         embedding: try batchModel.fullEmbeddingForToken(draft),
                         hidden: pair.hiddenA, position: position,
@@ -646,17 +666,20 @@ public enum Mistral5NanoRunCommand {
                         expertRecordAt: { expert in
                             try mtpCache.record(block: 0, expert: expert)
                         })
+                    mtpPrefixUpdateSeconds += Date().timeIntervalSince(updateStart)
                     bonus = try collectives.globalArgmax(localLogits: pair.b)
                     lastHidden = pair.hiddenB
                     position += 2
                 } else {
                     rejected += 1
                     if generated.count < maxTokens { generated.append(bonus) }
+                    let rollbackStart = Date()
                     try batchModel.restoreState(snapshot)
                     let single = try batchModel.forwardSingleTokenWithHidden(
                         token: bonus)
                     bonus = try collectives.globalArgmax(
                         localLogits: single.logits)
+                    rollbackReplaySeconds += Date().timeIntervalSince(rollbackStart)
                     lastHidden = single.hidden
                     position += 1
                 }
