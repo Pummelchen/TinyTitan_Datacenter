@@ -729,16 +729,19 @@ public enum Mistral5NanoRunCommand {
                 snapshotSeconds += Date().timeIntervalSince(snapStart)
                 let targetStart = Date()
                 let target = try batchModel.forwardEightTokens([bonus] + drafts)
-                let targetArg = try (0..<8).map {
-                    try collectives.globalArgmax(localLogits: target.logits[$0])
-                }
-                targetSeconds += Date().timeIntervalSince(targetStart)
                 var acceptedCount = 0
-                while acceptedCount < 7,
-                    targetArg[acceptedCount] == drafts[acceptedCount]
-                {
+                while acceptedCount < 7 {
+                    let actual = try collectives.globalArgmax(
+                        localLogits: target.logits[acceptedCount])
+                    if actual != drafts[acceptedCount] { break }
                     acceptedCount += 1
                 }
+                var targetBonus: Int?
+                if acceptedCount == 7 {
+                    targetBonus = try collectives.globalArgmax(
+                        localLogits: target.logits[7])
+                }
+                targetSeconds += Date().timeIntervalSince(targetStart)
                 accepted += acceptedCount
                 rejected += (7 - acceptedCount)
                 highAccepted += acceptedCount
@@ -783,7 +786,7 @@ public enum Mistral5NanoRunCommand {
                     rollbackSeconds += Date().timeIntervalSince(rollbackStart)
                 } else {
                     lastHidden = target.hidden[7]
-                    bonus = targetArg[7]
+                    bonus = targetBonus!
                     position += 8
                     let prefixStart = Date()
                     for offset in 0..<7 {
