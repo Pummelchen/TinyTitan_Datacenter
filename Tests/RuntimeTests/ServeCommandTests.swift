@@ -34,7 +34,7 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertEqual(defaults.rank.rawValue, 0)
         XCTAssertEqual(defaults.packagesDirectory.path, "/tmp/pkg")
         XCTAssertEqual(defaults.tokenizerPath.path, "/tmp/pkg/tokenizer")
-        XCTAssertEqual(defaults.host, "127.0.0.1")
+        XCTAssertEqual(defaults.host, "100.121.201.101")
         XCTAssertEqual(defaults.port, 8080)
         XCTAssertEqual(defaults.cacheCapacity, 3_392)
         XCTAssertEqual(defaults.mtpDraftK, 0)

@@ -50,6 +50,9 @@ public struct ServeOptions: Equatable, Sendable {
     /// `0` (the default) runs a request to completion or EOS, bounded only by
     /// the model context. Pass `--timeout <seconds>` to bound a wedged run.
     public static let defaultRequestTimeoutSeconds: Double = 0
+    /// Node1's Tailscale address. `ttdd serve` binds here by default and
+    /// `--host` remains the explicit override.
+    public static let defaultHost = "100.121.201.101"
 
     public static func parse(_ args: [String]) throws -> ServeOptions {
         var engine: ServeEngine = .qwen
@@ -57,7 +60,7 @@ public struct ServeOptions: Equatable, Sendable {
         var rank: Rank?
         var packages: String?
         var tokenizer: String?
-        var host = "127.0.0.1"
+        var host = ServeOptions.defaultHost
         var port: UInt16 = 8080
         var cacheCapacity = 3_392
         var maxContextLength = ServeCommand.maxPromptTokens
