@@ -8,6 +8,7 @@ Current state: `main` as of 2026-12-12 (the promoted-bf16 dispatch layer landed 
 
 ## Current (V3 — 2026-11-29)
 
+- **[Mistral 5 Nano speculative draft acceptance (2026-12-19)](2026-12-19-mistral5nano-speculative-acceptance.md)** — prompt-lookup n-gram coverage is only 15/64 at 80% match (n=2); a real draft model/MTP would be required, so no speculative implementation was added.
 - **[Mistral 5 Nano two-input BF16 GEMV (2026-12-19)](2026-12-19-mistral5nano-batch2-gemv.md)** — first batched kernel: real LM-head shape 65536×3072 is bit-exact and 1.86–1.87× faster than two separate GEMVs (4.76–4.87 ms vs 8.89–9.05 ms); not yet wired into the paired model.
 - **[Mistral 5 Nano batch-2 paired-allreduce prototype (2026-12-19)](2026-12-19-mistral5nano-batch2-paired-prototype.md)** — `--paired-requests 2` runs two identical greedy requests concurrently with exact paired all-reduce; 13.36–13.50 aggregate tok/s vs 9.46–9.64 single, pair-on +~4% vs pair-off; not batched kernels and not yet a single-stream gain.
 - **[Mistral 5 Nano LZMESH evaluation (2026-12-19)](2026-12-19-mistral5nano-lzmesh-evaluation.md)** — LZMESH raw ratio 0.964, 17-plane split 0.921; decompression only ~2.4–2.6 GB/s, so Mistral native MXFP4 expert records do not benefit; not integrated.
