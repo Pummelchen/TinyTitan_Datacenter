@@ -164,7 +164,8 @@ public final class Mistral5NanoRingCollectives: Mistral5NanoCollectives {
             let name = phase == .attention ? "attention" : "ffn"
             return "\(name)=\(calls)calls/\(seconds)s/\(bytes)bytes"
         }
-        print("MISTRAL_RING_PROFILE " + parts.joined(separator: " "))
+        let line = "MISTRAL_RING_PROFILE " + parts.joined(separator: " ") + "\n"
+        FileHandle.standardError.write(Data(line.utf8))
     }
 
     public func allReduce(

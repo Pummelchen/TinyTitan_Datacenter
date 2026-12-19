@@ -109,11 +109,20 @@ public final class Mistral5NanoMoEFFN {
         weights: Mistral5NanoMoEFFNWeights,
         routing: Mistral5NanoRouterResult,
         records: @escaping () throws -> [Data],
-        down: Mistral5NanoMoEPendingDown
+        down: Mistral5NanoMoEPendingDown,
+        tracePosition: Int? = nil
     ) -> Mistral5NanoPendingExperts {
         let pending = Mistral5NanoPendingExperts()
+        let backgroundStart = Date()
+        let trace = Mistral5NanoDecodeTrace.shared
         let work = Mistral5NanoExpertWork { [self] in
+            let downWaitStart = Date()
             down.command.waitUntilCompleted()
+            if let tracePosition {
+                trace.record(
+                    "expert.down_wait", position: tracePosition,
+                    since: downWaitStart)
+            }
             guard down.command.status == .completed else {
                 throw Mistral5NanoMetalError.commandFailed(
                     down.command.error?.localizedDescription
@@ -123,9 +132,19 @@ public final class Mistral5NanoMoEFFN {
                 down.buffer,
                 count: Mistral5NanoModelGeometry.expertLatentSize)
             let expertRecords = try records()
-            return try routed.routedExperts(
+            let kernelStart = Date()
+            let result = try routed.routedExperts(
                 latent: latent, routing: routing, records: expertRecords,
                 useEventWait: false)
+            if let tracePosition {
+                trace.record(
+                    "expert.kernel", position: tracePosition,
+                    since: kernelStart)
+                trace.record(
+                    "expert.background", position: tracePosition,
+                    since: backgroundStart)
+            }
+            return result
         }
         DispatchQueue.global(qos: .userInitiated).async {
             do {

@@ -188,6 +188,8 @@ public enum Mistral5NanoRunCommand {
                 logits = try model.prefill(tokens: promptTokens)
             }
             prefillSeconds = Date().timeIntervalSince(prefillStart)
+            Mistral5NanoDecodeTrace.shared.setDecodeStart(
+                position: promptTokens.count)
             let decodeStart = Date()
             if let firstGreedyToken {
                 var token = firstGreedyToken
@@ -208,6 +210,7 @@ public enum Mistral5NanoRunCommand {
             }
             decodeSeconds = Date().timeIntervalSince(decodeStart)
         }
+        Mistral5NanoDecodeTrace.shared.report()
         let memory = currentMemory()
         let cacheStatistics = expertCache.statistics
         let report = Mistral5NanoRunReport(

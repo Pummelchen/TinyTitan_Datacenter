@@ -98,6 +98,8 @@ public final class Mistral5NanoBlockExecutor {
                 "collective rank/world does not match block executor")
         }
         let layer = block.block
+        let blockStart = Date()
+        let trace = Mistral5NanoDecodeTrace.shared
         let prefetch = Mistral5NanoExpertPrefetch()
         var moePrepared: (
             routing: Mistral5NanoRouterResult,
@@ -112,15 +114,25 @@ public final class Mistral5NanoBlockExecutor {
             {
                 let down = try moeFFN.startDown(
                     weights: moeWeights, shortcut: shortcut)
+                let routeStart = Date()
                 let routing = try moeFFN.routing(
                     weights: moeWeights, shortcut: shortcut)
+                trace.record("block.route", position: position, since: routeStart)
+                let fetchStart = Date()
                 prefetch.start(ids: routing.expertIDs, recordAt: expertRecordAt)
                 let experts = moeFFN.startRoutedExperts(
                     weights: moeWeights, routing: routing,
-                    records: { try prefetch.wait() }, down: down)
+                    records: {
+                        let records = try prefetch.wait()
+                        trace.record(
+                            "block.fetch_wait", position: position,
+                            since: fetchStart)
+                        return records
+                    }, down: down, tracePosition: position)
                 moePrepared = (routing, prefetch, experts)
             }
             let local: [Float]
+            let mixerStart = Date()
             switch weights.attention {
             case .gdp(let attentionWeights):
                 guard let gdpAttention = self.gdpAttention else {
@@ -169,8 +181,14 @@ public final class Mistral5NanoBlockExecutor {
                         attended: combined, weights: attentionWeights)
                 }
             }
-            return try collectives.allReduce(
+            trace.record("block.mixer", position: position, since: mixerStart)
+            let attentionAllReduceStart = Date()
+            let reduced = try collectives.allReduce(
                 local, layer: layer, phase: .attention)
+            trace.record(
+                "block.allreduce_attn", position: position,
+                since: attentionAllReduceStart)
+            return reduced
         }
 
         let ffnUpdate: (([Float], [Float]?) throws -> [Float])?
@@ -182,10 +200,17 @@ public final class Mistral5NanoBlockExecutor {
                         throw Mistral5NanoMetalError.invalidBuffer(
                             "dense weights loaded into a non-dense block")
                     }
+                    let denseStart = Date()
                     let local = try denseFFN.forward(
                         input: input, weights: denseWeights)
-                    return try collectives.allReduce(
+                    let allReduceStart = Date()
+                    let reduced = try collectives.allReduce(
                         local, layer: layer, phase: .ffn)
+                    trace.record(
+                        "block.allreduce_ffn", position: position,
+                        since: allReduceStart)
+                    trace.record("block.ffn", position: position, since: denseStart)
+                    return reduced
                 case .moe(let moeWeights):
                     guard let moeFFN = self.moeFFN, let shortcut,
                         let prepared = moePrepared,
@@ -194,28 +219,38 @@ public final class Mistral5NanoBlockExecutor {
                         throw Mistral5NanoMetalError.invalidBuffer(
                             "MoE block requires a prepared shortcut input")
                     }
-                    return try moeFFN.forwardCombined(
+                    let ffnStart = Date()
+                    let result = try moeFFN.forwardCombined(
                         ffnInput: input, shortcut: shortcut,
                         weights: moeWeights,
                         routing: prepared.routing,
                         experts: experts,
                         allReduce: {
-                            try collectives.allReduce(
+                            let allReduceStart = Date()
+                            let reduced = try collectives.allReduce(
                                 $0, layer: layer, phase: .ffn)
+                            trace.record(
+                                "block.allreduce_ffn", position: position,
+                                since: allReduceStart)
+                            return reduced
                         })
+                    trace.record("block.ffn", position: position, since: ffnStart)
+                    return result
                 }
             }
         } else {
             ffnUpdate = nil
         }
 
-        return try decoder.forward(
+        let result = try decoder.forward(
             streams: streams,
             attention: weights.wide.attention,
             ffn: weights.wide.ffn,
             shortcut: weights.wide.shortcut,
             attentionUpdate: attentionUpdate,
             ffnUpdate: ffnUpdate)
+        trace.record("block.total", position: position, since: blockStart)
+        return result
     }
 }
 
