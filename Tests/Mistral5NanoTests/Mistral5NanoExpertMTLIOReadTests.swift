@@ -1,6 +1,7 @@
 import Foundation
 import Metal
 import XCTest
+@testable import MetalBackend
 @testable import Mistral5Nano
 @testable import Package
 
