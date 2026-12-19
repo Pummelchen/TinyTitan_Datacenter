@@ -1,5 +1,6 @@
 import Core
 import Foundation
+import Package
 import Transport
 
 public enum Mistral5NanoReductionPhase: Sendable {
