@@ -174,6 +174,12 @@ public final class Mistral5NanoRingCollectives: Mistral5NanoCollectives {
         guard !values.isEmpty else {
             throw Mistral5NanoMetalError.invalidBuffer("empty all-reduce payload")
         }
+        if skipAllGather
+            || (phase == .attention && skipAttentionRing)
+            || (phase == .ffn && skipFFNRing)
+        {
+            return values
+        }
         var result = values
         let count = result.count
         let started = profileRing ? Date() : nil
@@ -276,7 +282,8 @@ public final class Mistral5NanoRingCollectives: Mistral5NanoCollectives {
     }
 
     public func allGatherLogits(_ local: [Float]) throws -> [Float] {
-        try allGatherFloats(local)
+        if skipAllGather { return local }
+        return try allGatherFloats(local)
     }
 
     public func globalArgmax(localLogits: [Float]) throws -> Int {
