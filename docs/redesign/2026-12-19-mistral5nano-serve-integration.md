@@ -306,3 +306,21 @@ parallel path served the same request with the eight-parallel label.
 Mistral serving; `--host` remains the explicit override. Verified by starting
 Mistral serve with no `--host` and reaching
 `http://100.121.201.101:8089/v1/models` from the MacBook.
+
+## Fixed Mistral serving sampling
+
+Mistral serving no longer honors client sampling overrides. The internal policy
+is fixed to the recommended values:
+
+- temperature = 1.0
+- top_p = 1.0
+- min_p = 0.005
+- top_k = none (client top_k is ignored)
+- only the request seed is carried through
+
+The sampler now implements top-p and min-p. Requests with different sampling
+values still succeed, but the overrides are ignored and logged as
+`MISTRAL_SERVE_SAMPLING_FIXED requested ... enforced temp=1.0 topP=1.0
+topK=nil minP=0.005`. Verified with a request sending
+`temperature=0, top_p=0.5, top_k=5, min_p=0.5`: it returned normally and the
+logged enforced policy was the fixed one.
